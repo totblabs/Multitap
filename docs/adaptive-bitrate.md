@@ -195,8 +195,11 @@ fed by the UDP leg (`native/windows_video/udp_media.hpp`):
   trip that stays up: both are cut as before. A probe that overflows a shallow
   queue gives a short report too, but drops only its excess, so the short
   report must be under 60 % (at 80 % the 8 ms queue of the loop test was probed
-  into again and again: 273 recoveries against 205). A card that holds only
-  64 KB loses most of each pause and is still cut.
+  into again and again: 273 recoveries against 205; at 60 % 202). A card that
+  holds only 64 KB went from 35 Mbps during the episode and 58 s back to 97-98
+  Mbps and none. Each pause still loses a frame to a recovery (28 in the
+  minute); with 256 KB held no picture gap reaches 100 ms, with 64 KB about 25
+  gaps of 105 ms.
 - **Backlog.** Video refused by the UDP pacer triggers the overflow guard.
 
 These three rules come from `udp_rate_loop_test.cpp`, which runs the real

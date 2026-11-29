@@ -9,8 +9,11 @@ namespace multitap::video {
 // Windows x64 SSE2. The caller validates both planes and output dimensions.
 // Matches the scalar integer conversion byte for byte, including superblack
 // clamping and saturated output. No colour-space guess from frame dimensions.
-inline void nv12ToRgba(const uint8_t* nv12,uint8_t* rgba,uint32_t width,uint32_t height,
-                       uint32_t stride,uint32_t planeHeight,bool bt709,bool fullRange) {
+// Rows firstRow..endRow-1 only: each row reads its own luma row and its chroma
+// row y/2 and writes its own RGBA row, so a picture converted in bands (on
+// several threads, color_parallel.hpp) is the same picture byte for byte.
+inline void nv12ToRgbaRows(const uint8_t* nv12,uint8_t* rgba,uint32_t width,uint32_t height,
+                           uint32_t stride,uint32_t planeHeight,bool bt709,bool fullRange,uint32_t firstRow,uint32_t endRow) {
   const int lumaScale=fullRange?256:298;
   const int redV=fullRange?(bt709?403:359):(bt709?459:409);
   const int greenU=fullRange?(bt709?48:88):(bt709?55:100);
@@ -21,7 +24,8 @@ inline void nv12ToRgba(const uint8_t* nv12,uint8_t* rgba,uint32_t width,uint32_t
   const auto yWeights=weights(lumaScale),rvWeights=weights(redV),guWeights=weights(greenU),gvWeights=weights(greenV),buWeights=weights(blueU);
   const auto pack=[&](__m128i value){value=_mm_srai_epi32(_mm_add_epi32(value,round),8);return _mm_packus_epi16(_mm_packs_epi32(value,zero),zero);};
   const uint8_t* chromaPlane=nv12+size_t(stride)*planeHeight;
-  for(uint32_t y=0;y<height;++y){
+  endRow=std::min(endRow,height);
+  for(uint32_t y=firstRow;y<endRow;++y){
     const uint8_t* row=nv12+size_t(y)*stride;
     const uint8_t* uv=chromaPlane+size_t(y/2)*stride;
     uint8_t* target=rgba+size_t(y)*width*4;
@@ -49,5 +53,9 @@ inline void nv12ToRgba(const uint8_t* nv12,uint8_t* rgba,uint32_t width,uint32_t
       target[size_t(x)*4+3]=255;
     }
   }
+}
+inline void nv12ToRgba(const uint8_t* nv12,uint8_t* rgba,uint32_t width,uint32_t height,
+                       uint32_t stride,uint32_t planeHeight,bool bt709,bool fullRange) {
+  nv12ToRgbaRows(nv12,rgba,width,height,stride,planeHeight,bt709,fullRange,0,height);
 }
 }

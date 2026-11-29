@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.20)
-project(MultitapHost VERSION 1.1.53 LANGUAGES CXX)
+project(MultitapHost VERSION 1.1.54 LANGUAGES CXX)
 # No build-machine folder in the programs (__FILE__, std::source_location); before any target.
 include(../../native/cmake/msvc-source-paths.cmake)
 option(MULTITAP_SIGNIN_BACKEND "Compile the broker-admitted signin backend (machine preference defaults ON)" OFF)
@@ -167,6 +167,10 @@ if(MULTITAP_X264_SRC OR MULTITAP_NASM)
   target_include_directories(MultitapHostX264EncoderTest PRIVATE ../windows_client/windows/runner)
   target_link_libraries(MultitapHostX264EncoderTest PRIVATE host_engine)
   target_compile_options(MultitapHostX264EncoderTest PRIVATE /W4 /WX /permissive- /EHsc /utf-8)
+  # Client decode time per picture against the slices of the stream (manual benchmark, synthetic pixels).
+  add_executable(MultitapHostSliceDecodeBenchmark EXCLUDE_FROM_ALL src/slice_decode_benchmark.cpp)
+  target_link_libraries(MultitapHostSliceDecodeBenchmark PRIVATE host_engine mfplat mfuuid wmcodecdspuuid)
+  target_compile_options(MultitapHostSliceDecodeBenchmark PRIVATE /W4 /WX /permissive- /EHsc /utf-8)
   add_executable(MultitapHostX264PolicyTest EXCLUDE_FROM_ALL src/x264_policy_test.cpp ../windows_client/windows/runner/remote_decoder.cpp)
   target_include_directories(MultitapHostX264PolicyTest PRIVATE ../windows_client/windows/runner)
   target_link_libraries(MultitapHostX264PolicyTest PRIVATE host_engine)
@@ -303,6 +307,9 @@ target_link_libraries(MultitapHostTextInputTest PRIVATE host_engine winhttp cryp
 target_compile_options(MultitapHostTextInputTest PRIVATE /W4 /WX /permissive- /EHsc /utf-8)
 # A session worker's stream start that fails before its capture thread: recorded and told to the client,
 # on the worker Agent path (no capture, encoder or display change is started).
+# The app's NV12 -> RGBA conversion in bands on helper threads (native/windows_video/color_parallel.hpp): byte for byte the single-threaded picture.
+add_executable(MultitapHostColorParallelTest EXCLUDE_FROM_ALL src/color_parallel_test.cpp)
+target_compile_options(MultitapHostColorParallelTest PRIVATE /W4 /WX /permissive- /EHsc /utf-8)
 # motion-rest-v1: when lossless tiles rest for a picture that keeps moving, and when they come back (pure).
 add_executable(MultitapHostTileMotionTest EXCLUDE_FROM_ALL src/tile_motion_test.cpp)
 target_compile_options(MultitapHostTileMotionTest PRIVATE /W4 /WX /permissive- /EHsc /utf-8)

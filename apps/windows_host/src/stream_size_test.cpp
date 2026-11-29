@@ -192,6 +192,20 @@ int main() {
       require(c.fps() == 144 && c.reason() == EncodeLimit::none, "A client with room again did not get its rate back");
     }
     ++checks;
+    // The reason a rate is held reads the side that has no room now (field 2026-11-30: a 120 fps game to a 180 Hz
+    // display, the Host 2 ms a picture, the client's decoder 5.25 ms; the rate was held by the client's decoder
+    // while the reason still said the Host's CPU, from the step down at the start).
+    {
+      const auto start = Clock::now(); auto at = start;
+      EncodeScaleController c(bounds(1920, 1080, fast, 180), EncodeScaleMemory{0, EncodeLimit::hostCpu, 120, false}, start);
+      require(c.fps() == 120 && c.reason() == EncodeLimit::hostCpu, "Fixture: the rate learned at the start");
+      for (int second = 1; second <= 120; ++second) { at = start + std::chrono::seconds(second); (void)c.observe(still(), ClientDecodeReport{int(5.25 * c.fps()), 5}, at, false, 180); }
+      require(c.fps() == 120 && c.reason() == EncodeLimit::decoderLoad, "A rate the client's decoder held was put down to the Host's CPU");
+      // The client gets faster: the rate goes up and nothing holds it.
+      for (int second = 121; second <= 300; ++second) { at = start + std::chrono::seconds(second); (void)c.observe(still(), ClientDecodeReport{int(3.0 * c.fps()), 5}, at, false, 180); }
+      require(c.fps() == 180 && c.reason() == EncodeLimit::none, "A client with room did not get the display's rate");
+    }
+    ++checks;
     // A client that reports only a backlog (no busy share): a rate that fails soon after it is tried waits twice as
     // long each time, so the stream is not taken up and down every ten seconds; a minute at a rate clears the wait.
     {

@@ -72,6 +72,8 @@ struct Result {
   std::vector<int> lostPerSecond, keysPerSecond, shownPerSecond;
   int generated = 0, delivered = 0, idrs = 0, recoveries = 0, backlogKeys = 0, clientKeys = 0, stalls = 0, fallbacks = 0;
   uint64_t stallUs = 0, longestStallUs = 0, wssUs = 0, gaps = 0;
+  // Picture gaps of 100 ms or more (a hitch the eye sees, short of a stall) and their total.
+  int hitches = 0; uint64_t hitchUs = 0;
   double target(uint64_t atUs) const { return targetMbps[std::min(targetMbps.size() - 1, size_t(atUs / second))]; }
   double lowest(uint64_t from, uint64_t to) const { double v = 1e9; for (size_t n = size_t(from / second); n < size_t(to / second) && n < targetMbps.size(); ++n) v = std::min(v, targetMbps[n]); return v; }
   double mean(const std::vector<double>& values, uint64_t from, uint64_t to) const { double s = 0; int count = 0; for (size_t n = size_t(from / second); n < size_t(to / second) && n < values.size(); ++n) { s += values[n]; ++count; } return count ? s / count : 0; }
@@ -215,6 +217,7 @@ Result simulate(const Scenario& s, uint64_t seed) {
       if (content == Content::game) {
         ++r.delivered; ++shownNow;
         if (lastShown && now - lastShown >= 250 * ms) { ++r.stalls; r.stallUs += now - lastShown; r.longestStallUs = std::max(r.longestStallUs, now - lastShown); }
+        if (lastShown && now - lastShown >= 100 * ms) { ++r.hitches; r.hitchUs += now - lastShown; }
         lastShown = now;
       } else lastShown = 0;
     }
@@ -381,7 +384,7 @@ int main(int argc, char** argv) {
     {
       struct Periodic { const char* name; uint64_t pauseUs; size_t hold; };
       const std::vector<Periodic> periodic{{"80 ms / 2.111 s, holds 1 MB", 80 * ms, 1000000}, {"80 ms / 2.111 s, holds 256 KB", 80 * ms, 262144}, {"80 ms / 2.111 s, holds 64 KB", 80 * ms, 65536}};
-      std::printf("%-32s %5s %7s %8s %8s %8s %8s %6s %7s %5s\n", "periodic stall 60-120 s, 2084x1340", "seed", "before", "during", "+10 s", "+30 s", "back in", "stalls", "stall s", "IDRs");
+      std::printf("%-32s %5s %7s %8s %8s %8s %8s %6s %7s %5s %6s %8s %7s\n", "periodic stall 60-120 s, 2084x1340", "seed", "before", "during", "+10 s", "+30 s", "back in", "stalls", "stall s", "IDRs", "recov", "hitches", "mean ms");
       for (const auto& c : periodic) for (int seed = 0; seed < 2; ++seed) {
         Scenario s; s.name = c.name; s.width = 2084; s.height = 1340; s.fps = 120; s.durationUs = 180 * second; s.capacity = [](uint64_t) { return 300e6; }; s.silentRetries = 2;
         for (uint64_t t = 60 * second; t < 120 * second; t += 2111 * ms) s.pauses.push_back(t);
@@ -390,11 +393,10 @@ int main(int argc, char** argv) {
         const double before = r.mean(r.targetMbps, 50 * second, 59 * second);
         int back = -1; for (uint64_t t = 120 * second; t < s.durationUs; t += second) if (r.target(t) >= before * 0.9) { back = int((t - 120 * second) / second); break; }
         char took[16]; if (back < 0) std::snprintf(took, sizeof(took), "never"); else std::snprintf(took, sizeof(took), "%d s", back);
-        std::printf("%-32s %5d %7.1f %8.1f %8.1f %8.1f %8s %6d %7.2f %5d\n", c.name, seed, before, r.mean(r.targetMbps, 70 * second, 119 * second),
-                    r.target(130 * second), r.target(150 * second), took, r.stalls, double(r.stallUs) / 1e6, r.idrs);
-        // path-pause-v1: the field case (about 256 datagrams held) keeps its rate through the episode and after it.
-        // 64 KB is shown, not required: a card that holds that little drops most of each pause, as a shallow queue does.
-        if (c.hold >= 262144) require(r.mean(r.targetMbps, 70 * second, 119 * second) >= 0.9 * before && back >= 0 && back <= 5 && r.stalls == 0, std::string(c.name) + ": periodic pauses of the path lowered the rate");
+        std::printf("%-32s %5d %7.1f %8.1f %8.1f %8.1f %8s %6d %7.2f %5d %6d %8d %7.0f\n", c.name, seed, before, r.mean(r.targetMbps, 70 * second, 119 * second),
+                    r.target(130 * second), r.target(150 * second), took, r.stalls, double(r.stallUs) / 1e6, r.idrs, r.recoveries, r.hitches, r.hitches ? double(r.hitchUs) / 1000 / r.hitches : 0.0);
+        // path-pause-v1: the rate holds through the episode and after it, whatever the card holds (the field: about 256 datagrams).
+        require(r.mean(r.targetMbps, 70 * second, 119 * second) >= 0.9 * before && back >= 0 && back <= 5 && r.stalls == 0, std::string(c.name) + ": periodic pauses of the path lowered the rate");
       }
     }
     std::printf("udp-rate-loop: %lld checks passed\n", checks);

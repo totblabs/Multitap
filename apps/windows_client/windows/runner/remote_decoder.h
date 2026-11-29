@@ -13,6 +13,7 @@
 #include <optional>
 #include <vector>
 #include "gpu_video.h"
+namespace multitap::video { class ParallelNv12ToRgba; }
 
 namespace multitap {
 // One decoded picture. CPU path: `rgba` (width x height x 4, R G B A). GPU
@@ -153,6 +154,10 @@ class RemoteDecoder {
   Microsoft::WRL::ComPtr<IMFMediaBuffer> output_buffer_;
   DWORD output_capacity_ = 0;
   std::vector<uint8_t> nv12_, spare_rgba_;
+  // NV12 -> RGBA of a picture of parallelRows rows or more, in bands on helper threads
+  // (native/windows_video/color_parallel.hpp), made at the first such picture.
+  std::shared_ptr<video::ParallelNv12ToRgba> rows_;
+  void ConvertRgba(const uint8_t* nv12, uint8_t* rgba, uint32_t width, uint32_t height, uint32_t stride, uint32_t plane_height, bool bt709, bool full_range);
   uint32_t width_ = 0, height_ = 0, coded_width_ = 0, coded_height_ = 0, out_width_ = 0, out_height_ = 0;
   // Old hosts emitted BT.601 limited pixels without colour metadata.
   bool matrix_709_ = false, full_range_ = false;

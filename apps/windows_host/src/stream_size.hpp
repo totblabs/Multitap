@@ -318,11 +318,17 @@ class EncodeScaleController {
       int next = maximumRate;
       for (const int rate : softwareRates) if (rate > fps_ && rate < next) next = rate;
       const bool clientRoom = !clientKnown || client->busy <= 0 || double(client->busy) * next / fps_ <= upClientBusy;
-      if ((!measured || fixed + scalable <= upWork * 1000.0 / next) && clientRoom) {
+      const bool hostRoom = !measured || fixed + scalable <= upWork * 1000.0 / next;
+      if (hostRoom && clientRoom) {
         rateUp_ = now;
         fps_ = next; lastChange_ = now; memory_.fps = fps_ < bounds_.fps ? fps_ : 0;
         if (!memory_.fps && !memory_.pixels) memory_ = {};
         settleReason();
+      } else {
+        // What holds the rate now, not what lowered it: the step down at a stream's start can be the Host's while the
+        // client's decoder is what has no room at the next rate (field 2026-11-30: a 120 fps game to a 180 Hz display,
+        // the Host 2 ms a picture, the client 5.25 ms; the reason said host_cpu).
+        downReason_ = reason_ = hostRoom ? EncodeLimit::decoderLoad : EncodeLimit::hostCpu;
       }
     }
     return false;

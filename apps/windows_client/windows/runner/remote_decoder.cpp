@@ -3,6 +3,7 @@
 #include "video_memory.h"
 #include "../../../../native/windows_video/delayed_output.hpp"
 #include "../../../../native/windows_video/color.hpp"
+#include "../../../../native/windows_video/color_parallel.hpp"
 #include <codecapi.h>
 #include <wmcodecdsp.h>
 #include <algorithm>
@@ -411,7 +412,7 @@ HRESULT RemoteDecoder::Convert(IMFSample* sample, const FrameCallback& callback)
     if (FAILED(hr = two_d->ContiguousCopyTo(nv12_.data(), length))) return hr;
     if (nv12_.size() < required) return MF_E_BUFFERTOOSMALL;
     take();
-    video::nv12ToRgba(nv12_.data(), frame.rgba.data(), width_, height_, coded_width_, coded_height_, matrix_709_, full_range_);
+    ConvertRgba(nv12_.data(), frame.rgba.data(), width_, height_, coded_width_, coded_height_, matrix_709_, full_range_);
   } else {
     // Contiguous system memory (the software MFT path): convert in place under
     // the lock instead of copying the whole NV12 picture first.
@@ -419,12 +420,23 @@ HRESULT RemoteDecoder::Convert(IMFSample* sample, const FrameCallback& callback)
     if (FAILED(hr = buffer->Lock(&source, nullptr, &length))) return hr;
     if (length < required) { buffer->Unlock(); return MF_E_BUFFERTOOSMALL; }
     try { take(); } catch (...) { buffer->Unlock(); throw; }
-    video::nv12ToRgba(source, frame.rgba.data(), width_, height_, coded_width_, coded_height_, matrix_709_, full_range_);
+    ConvertRgba(source, frame.rgba.data(), width_, height_, coded_width_, coded_height_, matrix_709_, full_range_);
     buffer->Unlock();
   }
   ++frames_out_;
   callback(std::move(frame));
   return S_OK;
+}
+
+// The conversion on the decoding thread set the stream's frame rate ceiling (color_parallel.hpp): a picture of
+// kParallelRows rows or more is converted in bands, byte for byte the same; small ones (thumbnails) as before.
+void RemoteDecoder::ConvertRgba(const uint8_t* nv12, uint8_t* rgba, uint32_t width, uint32_t height, uint32_t stride, uint32_t plane_height, bool bt709, bool full_range) {
+  constexpr uint32_t kParallelRows = 360;
+  if (height >= kParallelRows && !rows_) {
+    try { rows_ = std::make_shared<video::ParallelNv12ToRgba>(video::ParallelNv12ToRgba::helpersFor(std::thread::hardware_concurrency())); } catch (...) { rows_.reset(); }
+  }
+  if (height >= kParallelRows && rows_) rows_->convert(nv12, rgba, width, height, stride, plane_height, bt709, full_range);
+  else video::nv12ToRgba(nv12, rgba, width, height, stride, plane_height, bt709, full_range);
 }
 
 HRESULT RemoteDecoder::Defer(IMFMediaBuffer* buffer, LONGLONG pts) {
@@ -459,7 +471,7 @@ HRESULT RemoteDecoder::ConvertDeferred(const FrameCallback& callback) {
   const size_t pixels = static_cast<size_t>(held.width) * held.height * 4;
   if (spare_rgba_.size() == pixels) { frame.rgba = std::move(spare_rgba_); spare_rgba_.clear(); }
   else { if (!VideoAllocationFits(pixels)) return E_OUTOFMEMORY; frame.rgba.resize(pixels); }
-  video::nv12ToRgba(nv12_.data(), frame.rgba.data(), held.width, held.height, held.coded_width, held.coded_height, held.matrix_709, held.full_range);
+  ConvertRgba(nv12_.data(), frame.rgba.data(), held.width, held.height, held.coded_width, held.coded_height, held.matrix_709, held.full_range);
   // A shown window's software decoder converts in place and needs no copy.
   std::vector<uint8_t>().swap(nv12_);
   callback(std::move(frame));

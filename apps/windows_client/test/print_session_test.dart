@@ -461,6 +461,10 @@ void main() {
       final folder = Directory(
         '${storage.path}${Platform.pathSeparator}$_session',
       );
+      // The session stops receiving first, then closes and deletes the file
+      // (print_session.dart _abortReceive): wait for the delete itself. A full
+      // run under load once looked before it finished (2026-11-30).
+      await _until(() => folder.listSync().whereType<File>().isEmpty);
       expect(
         folder.listSync().whereType<File>(),
         isEmpty,
