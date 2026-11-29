@@ -262,6 +262,8 @@ flutter::EncodableMap RemoteTrackEngine::Stats(){
   return stats;
 }
 void RemoteTrackEngine::Run(tracks::Configuration configuration,bool power)noexcept{
+  // Above normal, as the one-output engine's decoding (remote_engine.cpp Run).
+  SetThreadPriority(GetCurrentThread(),THREAD_PRIORITY_ABOVE_NORMAL);
   SessionPowerActivity activity;if(power)activity.Set(true);  // one request per engine
   const auto& own=configuration.tracks.front();const uint8_t id=own.id;auto& lane=lanes_[id];
   const HRESULT com=CoInitializeEx(nullptr,COINIT_MULTITHREADED);if(FAILED(com)){Fail(com);return;}

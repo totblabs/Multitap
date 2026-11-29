@@ -348,6 +348,10 @@ flutter::EncodableMap RemoteEngine::Stats() {
   return stats;
 }
 void RemoteEngine::Run(uint32_t width, uint32_t height) {
+  // Above normal: other work of this PC at normal priority no longer holds the decoding (field 2026-11-30,
+  // app 1.1.48: the decoding thread stopped about 0.5 s seven times in one morning while video kept arriving
+  // and its queue stood full). The conversion helpers follow it (color_parallel.hpp).
+  SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_ABOVE_NORMAL);
   SessionPowerActivity activity;
   activity.Set(true);
   const HRESULT com = CoInitializeEx(nullptr, COINIT_MULTITHREADED);

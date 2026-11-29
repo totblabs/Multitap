@@ -8,6 +8,8 @@
 #include <stdexcept>
 #include <string>
 #include <vector>
+#include <thread>
+#include <algorithm>
 
 namespace {
 unsigned checks = 0;
@@ -35,6 +37,37 @@ int main() try {
         }
       }
     }
+  }
+  // A busy PC: helpers that start late. The caller takes every band no helper has started, so the picture is
+  // whole and exact long before the helpers wake, and no slower than one thread.
+  {
+    std::vector<uint8_t> nv12(1920 * 1088 * 3 / 2), reference(1920 * 1080 * 4), rgba(reference.size());
+    for (auto& b : nv12) b = uint8_t(random());
+    multitap::video::nv12ToRgba(nv12.data(), reference.data(), 1920, 1080, 1920, 1088, false, false);
+    multitap::video::ParallelNv12ToRgba converter(3);
+    multitap::video::ParallelNv12ToRgba::testHelperDelayMs = 300;
+    const auto began = std::chrono::steady_clock::now();
+    converter.convert(nv12.data(), rgba.data(), 1920, 1080, 1920, 1088, false, false);
+    const double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - began).count();
+    multitap::video::ParallelNv12ToRgba::testHelperDelayMs = 0;
+    require(rgba == reference && converter.callerBands() == 8 && ms < 150, "late helpers held the caller (" + std::to_string(ms) + " ms, " + std::to_string(converter.callerBands()) + " bands)");
+    // The next picture after they woke: bands shared again, still exact.
+    std::this_thread::sleep_for(std::chrono::milliseconds(400));
+    std::fill(rgba.begin(), rgba.end(), uint8_t(0));
+    converter.convert(nv12.data(), rgba.data(), 1920, 1080, 1920, 1088, false, false);
+    require(rgba == reference, "the picture after late helpers differs");
+  }
+  // Helpers run at the caller's priority (the app's decoding thread runs above normal).
+  {
+    multitap::video::ParallelNv12ToRgba converter(2);
+    std::vector<uint8_t> nv12(640 * 480 * 3 / 2, 128), rgba(640 * 480 * 4);
+    const int before = GetThreadPriority(GetCurrentThread());
+    SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_ABOVE_NORMAL);
+    converter.convert(nv12.data(), rgba.data(), 640, 480, 640, 480, false, false);
+    require(converter.helperPriority(0) == THREAD_PRIORITY_ABOVE_NORMAL && converter.helperPriority(1) == THREAD_PRIORITY_ABOVE_NORMAL, "helpers did not take the caller's priority");
+    SetThreadPriority(GetCurrentThread(), before);
+    converter.convert(nv12.data(), rgba.data(), 640, 480, 640, 480, false, false);
+    require(converter.helperPriority(0) == before, "helpers did not follow the caller back");
   }
   require(multitap::video::ParallelNv12ToRgba::helpersFor(16) == 3 && multitap::video::ParallelNv12ToRgba::helpersFor(8) == 2 &&
           multitap::video::ParallelNv12ToRgba::helpersFor(4) == 1 && multitap::video::ParallelNv12ToRgba::helpersFor(2) == 0 && multitap::video::ParallelNv12ToRgba::helpersFor(0) == 0, "helpers for a processor");
