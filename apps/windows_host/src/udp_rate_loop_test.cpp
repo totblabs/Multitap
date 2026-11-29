@@ -376,6 +376,27 @@ int main(int argc, char** argv) {
         std::printf("%-32s %5d %7.1f %6.1f %6.1f %6.1f %6.1f %6.1f %6.1f %8s %6d %7.2f %5d\n", c.name, seed, before, r.target(at + 2 * second), r.target(at + 5 * second), r.target(at + 10 * second), r.target(at + 20 * second), r.target(at + 40 * second), r.target(at + 80 * second), took, r.stalls, double(r.stallUs) / 1e6, r.idrs);
       }
     }
+    // A path that stalls 80 ms every 2.111 s for a minute (field 2026-11-26/27: flows through one Proxmox host's
+    // physical card, in episodes of minutes; the card holds what it cannot send, up to its ring).
+    {
+      struct Periodic { const char* name; uint64_t pauseUs; size_t hold; };
+      const std::vector<Periodic> periodic{{"80 ms / 2.111 s, holds 1 MB", 80 * ms, 1000000}, {"80 ms / 2.111 s, holds 256 KB", 80 * ms, 262144}, {"80 ms / 2.111 s, holds 64 KB", 80 * ms, 65536}};
+      std::printf("%-32s %5s %7s %8s %8s %8s %8s %6s %7s %5s\n", "periodic stall 60-120 s, 2084x1340", "seed", "before", "during", "+10 s", "+30 s", "back in", "stalls", "stall s", "IDRs");
+      for (const auto& c : periodic) for (int seed = 0; seed < 2; ++seed) {
+        Scenario s; s.name = c.name; s.width = 2084; s.height = 1340; s.fps = 120; s.durationUs = 180 * second; s.capacity = [](uint64_t) { return 300e6; }; s.silentRetries = 2;
+        for (uint64_t t = 60 * second; t < 120 * second; t += 2111 * ms) s.pauses.push_back(t);
+        s.pauseUs = c.pauseUs; s.holdBytes = c.hold;
+        const Result r = simulate(s, 0x5eed + uint64_t(seed) * 7919);
+        const double before = r.mean(r.targetMbps, 50 * second, 59 * second);
+        int back = -1; for (uint64_t t = 120 * second; t < s.durationUs; t += second) if (r.target(t) >= before * 0.9) { back = int((t - 120 * second) / second); break; }
+        char took[16]; if (back < 0) std::snprintf(took, sizeof(took), "never"); else std::snprintf(took, sizeof(took), "%d s", back);
+        std::printf("%-32s %5d %7.1f %8.1f %8.1f %8.1f %8s %6d %7.2f %5d\n", c.name, seed, before, r.mean(r.targetMbps, 70 * second, 119 * second),
+                    r.target(130 * second), r.target(150 * second), took, r.stalls, double(r.stallUs) / 1e6, r.idrs);
+        // path-pause-v1: the field case (about 256 datagrams held) keeps its rate through the episode and after it.
+        // 64 KB is shown, not required: a card that holds that little drops most of each pause, as a shallow queue does.
+        if (c.hold >= 262144) require(r.mean(r.targetMbps, 70 * second, 119 * second) >= 0.9 * before && back >= 0 && back <= 5 && r.stalls == 0, std::string(c.name) + ": periodic pauses of the path lowered the rate");
+      }
+    }
     std::printf("udp-rate-loop: %lld checks passed\n", checks);
     return 0;
   } catch (const std::exception& error) { std::fprintf(stderr, "udp rate loop check failed: %s\n", error.what()); return 1; }

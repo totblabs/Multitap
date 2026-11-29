@@ -177,6 +177,26 @@ fed by the UDP leg (`native/windows_video/udp_media.hpp`):
   above or below. A loss far below it is another limit with the first wait.
   Before, the later cuts of one episode (each from a rate already cut) counted
   as repeats, doubled the wait and left the limit at the reduced rate.
+- **A pause of the path is not capacity** (`path-pause-v1`). A report under
+  60 % arrived, then a whole one (at least 80 %) with the round trip back
+  within 15 ms of its floor, is a pause: the path stopped, held what it could
+  and dropped the rest, and has room again. Loss reported within 800 ms of it
+  while the round trip stays at its floor is the pause's: it is not cut for, not
+  remembered as a limit, and does not stop probing. Field 2026-11-26/27: one
+  Proxmox host's network card stopped 67–87 ms every 2.111 s in episodes of
+  minutes, held about 256 datagrams and dropped the rest. Each pause took the
+  single-report 15 % and probing gave back about 4 % before the next one, so a
+  120 fps game went from 100 to about 45 Mbps and needed 30–60 s after the
+  episode to come back. The pause costs its own frames whatever the rate.
+  Simulated (`udp_rate_loop_test.cpp`, a minute of such pauses at 2084×1340,
+  120 fps): with 256 KB held, 47 Mbps during the episode and 33–39 s back
+  before, 100 Mbps throughout after; no more stalls or key frames. A path that
+  carries less gives two short reports in a row and a congested queue a round
+  trip that stays up: both are cut as before. A probe that overflows a shallow
+  queue gives a short report too, but drops only its excess, so the short
+  report must be under 60 % (at 80 % the 8 ms queue of the loop test was probed
+  into again and again: 273 recoveries against 205). A card that holds only
+  64 KB loses most of each pause and is still cut.
 - **Backlog.** Video refused by the UDP pacer triggers the overflow guard.
 
 These three rules come from `udp_rate_loop_test.cpp`, which runs the real

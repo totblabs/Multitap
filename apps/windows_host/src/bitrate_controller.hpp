@@ -78,6 +78,21 @@ class BitrateController {
   // to mean anything.
   static constexpr double arrivalShort = 0.8, arrivalDrain = 0.95, arrivalBlackout = 0.1;
   static constexpr uint64_t arrivalMinimumBytes = 30000;
+  // path-pause-v1: a pause of the path is one report under arrivalShort followed by one at or above it, with the
+  // round trip back within pauseClearUs of its floor (the path has room again: no standing queue). What the path
+  // dropped while paused is reported as given up 60-600 ms later; loss reported within pauseLossUs of the pause,
+  // while the round trip stays at its floor, is the pause's: it is not cut for, not remembered as a limit, and does
+  // not stop probing. Field 2026-11-26/27: a Proxmox host's card stalled 67-87 ms every 2.111 s in episodes of
+  // minutes, held about 256 datagrams and dropped the rest. Each pause cut 14 % (one report with loss: the spike
+  // rule) and probing gave back 4 % before the next, so a 120 fps game went from 100 to about 45 Mbps and needed
+  // 30-60 s after the episode to come back (udp_rate_loop_test.cpp, periodic rows). The pause costs its own
+  // frames whatever the rate; a lower rate only lowers the picture. A path that carries less shows as two short
+  // reports in a row (shortfall) and a queue as a round trip that stays up: both are cut as before. The short report
+  // must be under pauseShare: a probe that overflows a shallow queue also gives one short report followed by a full
+  // one, but it drops only the excess (closed loop: at arrivalShort the 8 ms queue was probed into again and again,
+  // 273 recoveries against 205; at pauseShare as before).
+  static constexpr uint64_t pauseClearUs = 15000, pauseLossUs = 800000;
+  static constexpr double pauseShare = 0.6;
   static constexpr double ceilingMargin = 0.97, ceilingRepeat = 1.1, ceilingPassed = 1.05;
   // Only a loss within ceilingRepeat of the limit, either way, is the same limit again (a longer
   // wait): one at a rate far below it is another limit, with the first wait. Closed loop
@@ -100,6 +115,9 @@ class BitrateController {
   int maximum() const { return maximum_; }
   int floor() const { return floor_; }
   bool encoderLimited() const { return encoderLimited_; }
+  // path-pause-v1: pauses of the path seen, and the datagrams given up to them (not cut for).
+  uint64_t pauses() const { return pauses_; }
+  uint64_t pauseLost() const { return pauseLost_; }
   // Standing one-way queueing delay after the host send queue (ms), or -1.
   double standingDelayMs(uint64_t nowUs) const { return delayAtUs_ && nowUs - delayAtUs_ <= 2000000 ? double(standingDelayUs_) / 1000 : -1; }
   double deliveredKbps() const { return delivered() / 1000; }
@@ -206,6 +224,7 @@ class BitrateController {
     losses_.clear(); lossSeenUs_ = lossCutUs_ = lossHoldUs_ = 0; lossCutFraction_ = spikeBase_ = 0; lossStuck_ = false;
     lossCeiling_ = 0; lossCeilingAtUs_ = ceilingTryAtUs_ = 0; ceilingWaitUs_ = ceilingWaitFirstUs;
     udpAtUs_ = 0; arrival_[0] = arrival_[1] = {}; restoreRate_ = 0; restoreAtUs_ = restoreFailedUs_ = 0; restoreJumped_ = false;
+    pauseAtUs_ = 0;
   }
   // One UDP FEEDBACK: the round trip (0 when it echoed no TAIL) and the datagrams
   // received and given up since the last. TAIL skips the pacer, so its round trip
@@ -230,8 +249,13 @@ class BitrateController {
     const bool shortfall = told && arrival_[0].sent && shareOf(arrival_[0]) < arrivalShort && shareOf(arrival_[1]) < arrivalShort;
     const bool blackout = told && share < arrivalBlackout;
     if (rttUs) { baseline(nowUs, int64_t(rttUs)); standingDelayUs_ = standingExcessUs_ = std::max<int64_t>(0, int64_t(rttUs) - baseline_); delayAtUs_ = nowUs; }
-    if (lost) lossSeenUs_ = nowUs;
-    losses_.push_back({nowUs, received, lost});
+    // path-pause-v1 (above): a deep short report, then a full one with the round trip back at its floor.
+    const bool clear = !rttUs || standingExcessUs_ <= int64_t(pauseClearUs);
+    if (told && arrival_[0].sent && shareOf(arrival_[0]) < pauseShare && shareOf(arrival_[1]) >= arrivalShort && clear) { pauseAtUs_ = nowUs; ++pauses_; }
+    const bool pauseLoss = lost && pauseAtUs_ && nowUs - pauseAtUs_ <= pauseLossUs && clear && !shortfall && !blackout;
+    if (pauseLoss) pauseLost_ += lost;
+    if (lost && !pauseLoss) lossSeenUs_ = nowUs;
+    losses_.push_back({nowUs, received, pauseLoss ? 0 : lost});
     while (nowUs - losses_.front().atUs > lossWindowUs) losses_.pop_front();
     // From the first report with loss on, so clean reports before it do not dilute it, unless
     // that leaves too few datagrams to mean anything.
@@ -489,6 +513,7 @@ class BitrateController {
   double restoreRate_ = 0; uint64_t restoreAtUs_ = 0, restoreFailedUs_ = 0; bool restoreJumped_ = false;  // restoring
   struct Arrival { uint64_t sent = 0, arrived = 0; };
   uint64_t udpAtUs_ = 0; Arrival arrival_[2];  // udpFeedback: the report before this one, and this one
+  uint64_t pauseAtUs_ = 0, pauses_ = 0, pauseLost_ = 0;  // path-pause-v1: the last pause; pauses and the datagrams given up to them
   double undoTarget_ = 0, undoCongestion_ = 0, limitedRestore_ = 0, idleRestore_ = 0;
   int64_t standingDelayUs_ = 0, standingExcessUs_ = 0, relayExcessUs_ = 0, previousExcessUs_ = 0, cutDelayUs_ = 0, baseline_ = 0;
   int overuseRuns_ = 0;

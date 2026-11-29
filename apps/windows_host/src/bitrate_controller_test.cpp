@@ -493,7 +493,23 @@ int main(int argc, char** argv) {
         const int low = t.controller.target(); require(low < int(0.62 * before), "Limit: fixture, the cuts");
         t.run(60, 1, 0); require(t.controller.target() >= int(0.9 * before), "Limit: the rate stayed where the later cuts of one episode left it");
       }
-      std::cout << "{\"kind\":\"bitrate-controller-arrival\",\"passed\":7}\n";
+      {  // path-pause-v1: a pause of the path (a deep short report, then a whole one with the round trip back at its
+         // floor). What it dropped, reported as given up after it, is not cut for, not remembered, and counted.
+        Told t; const int before = t.controller.target(); t.run(1, 0.3, 0, 80000); t.run(1, 1, 0); t.run(1, 1, 60); t.run(1, 1, 30);
+        require(t.controller.target() >= before && t.controller.pauses() == 1 && t.controller.pauseLost() == 90, "Pause: the loss a pause dropped was cut for");
+        // Every 2.1 s for a minute (field 2026-11-26/27): still the rate it had.
+        for (int n = 0; n < 28; ++n) { t.run(1, 0.3, 0, 80000); t.run(1, 1, 0); t.run(1, 1, 60); t.run(18, 1, 0); }
+        require(t.controller.target() >= int(0.98 * before) && t.controller.pauses() == 29, "Pause: periodic pauses lowered the rate");
+      }
+      {  // The same loss while the round trip stays up (a queue that stands): congestion, cut as before.
+        Told t; const int before = t.controller.target(); t.run(1, 0.3, 0, 80000); t.run(1, 1, 0, 60000); t.run(1, 1, 60, 60000);
+        require(t.controller.target() < before && t.controller.pauses() == 0 && t.controller.pauseLost() == 0, "Pause: loss behind a standing queue was taken for a pause");
+      }
+      {  // A shallow short report (70 % arrived: a probe that overflowed a shallow queue drops only the excess): no pause.
+        Told t; t.run(1, 0.7, 0); t.run(1, 1, 0); t.run(1, 1, 60);
+        require(t.controller.pauses() == 0 && t.controller.pauseLost() == 0, "Pause: a shallow overflow was taken for a pause");
+      }
+      std::cout << "{\"kind\":\"bitrate-controller-arrival\",\"passed\":10}\n";
     }
     udpLossPatterns();
     std::cout << "{\"kind\":\"bitrate-controller-sim-summary\",\"passed\":true,\"simulatedLink\":true,\"realRelay\":false,\"realEncoder\":false}\n";
