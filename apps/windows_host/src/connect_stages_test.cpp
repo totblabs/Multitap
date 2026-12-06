@@ -1,6 +1,7 @@
 // connect-timing-v1 (connect_stages.hpp): the stages a stream start reports,
 // their stream.info member and their Host log fields.
 #include "connect_stages.hpp"
+#include "media_start_stages.hpp"
 #include "operational_log.hpp"
 #include <iostream>
 #include <stdexcept>
@@ -56,11 +57,37 @@ void hostLogKeepsStages() {
   require(parsed.get("values").get("workerMs").number() == 140 && parsed.get("values").get("frameMs").number() == 42 && parsed.get("values").get("stage").number() == 10, "The stage 10 record lost its stages");
   require(record.find("secret") == std::string::npos, "Only listed fields are kept");
 }
+
+// media_start_stages.hpp: the worker's own steps, its private packet and the service's reading of it.
+void mediaStagesPacket() {
+  MediaStartStages stages; stages.preMs = 4; stages.deviceMs = 1900; stages.captureMs = 120; stages.wgcMs = 0; stages.encoderMs = 60; stages.setupMs = 5; stages.audioMs = 20; stages.workerMs = 2110; stages.warm = 1;
+  const auto packet = mediaStartStagesPacket("s-1", stages);
+  require(packet == R"({"type":"worker.media.stages","sessionId":"s-1","stages":{"preMs":4,"deviceMs":1900,"captureMs":120,"wgcMs":0,"encoderMs":60,"setupMs":5,"audioMs":20,"workerMs":2110,"warm":1}})", "The packet's exact shape");
+  const auto read = mediaStartStagesFrom(JsonParser::parse(packet), "s-1");
+  require(read && read->deviceMs == 1900 && read->workerMs == 2110 && read->warm == 1 && read->preMs == 4 && read->setupMs == 5, "The service reads what the worker sent");
+  require(!mediaStartStagesFrom(JsonParser::parse(packet), "s-2") && !mediaStartStagesFrom(JsonParser::parse(packet), ""), "Another session's packet is no record");
+  const auto broken = [&](const std::string& from, const std::string& to) { auto text = packet; const auto at = text.find(from); require(at != std::string::npos, "test text"); text.replace(at, from.size(), to); return !mediaStartStagesFrom(JsonParser::parse(text), "s-1"); };
+  require(broken("\"warm\":1", "\"warm\":2") && broken("\"preMs\":4", "\"preMs\":-1") && broken("\"preMs\":4", "\"preMs\":4.5") && broken("\"preMs\":4", "\"preMs\":\"4\"")
+    && broken("\"deviceMs\":1900", "\"deviceMs\":600001") && broken(",\"warm\":1", "") && broken("\"warm\":1", "\"warm\":1,\"extra\":1")
+    && broken("worker.media.stages", "worker.media.stage") && broken("}}", "},\"x\":1}"), "Anything but the exact shape is no record");
+  const auto limit = mediaStartStagesFrom(JsonParser::parse(R"({"type":"worker.media.stages","sessionId":"s-1","stages":{"preMs":600000,"deviceMs":0,"captureMs":0,"wgcMs":0,"encoderMs":0,"setupMs":0,"audioMs":0,"workerMs":0,"warm":0}})"), "s-1");
+  require(limit && limit->preMs == resizeStageMaxMs && limit->warm == 0, "The maximum is a value");
+  // The service's record: every field a Host log number; none without a packet.
+  const std::optional<MediaStartStages> none, some = stages;
+  const auto fields = mediaStartStageFields(stages);
+  require(fields.size() == 9, "nine record fields");
+  for (const auto& [name, value] : fields) require(hostLogField(name) && !hostLogBoolean(name), "A media stage is not a Host log number");
+  require(fields[1].first == std::string("mediaDeviceMs") && fields[1].second == 1900 && fields[8].first == std::string("mediaWarm") && fields[8].second == 1, "Record names and values");
+  require(mediaStageLogged(none, &MediaStartStages::deviceMs) < 0 && mediaStageLogged(some, &MediaStartStages::deviceMs) == 1900 && mediaStageLogged(some, &MediaStartStages::wgcMs) == 0, "No packet leaves the fields out; a zero is kept");
+  const auto record = safeHostLogRecord(JsonParser::parse(R"({"time":"2026-12-07T03:00:00.000Z","event":"hostAction","values":{"action":200,"ok":true,"stage":10,"error":0,"mediaMs":2200,"mediaPreMs":4,"mediaDeviceMs":1900,"mediaCaptureMs":120,"mediaWgcMs":0,"mediaEncoderMs":60,"mediaSetupMs":5,"mediaAudioMs":20,"mediaWorkerMs":2110,"mediaWarm":1}})"));
+  const auto parsed = JsonParser::parse(record);
+  require(parsed.get("values").get("mediaDeviceMs").number() == 1900 && parsed.get("values").get("mediaWarm").number() == 1 && parsed.get("values").get("mediaWorkerMs").number() == 2110, "The Host log keeps the media stages");
+}
 }  // namespace
 int main() {
   try {
-    stagesFromOneClock(); startInfoMember(); hostLogKeepsStages();
-    std::cout << "connect stages: 3 groups passed\n";
+    stagesFromOneClock(); startInfoMember(); hostLogKeepsStages(); mediaStagesPacket();
+    std::cout << "connect stages: 4 groups passed\n";
     return 0;
   } catch (const std::exception& error) { std::cerr << error.what() << '\n'; return 1; }
 }

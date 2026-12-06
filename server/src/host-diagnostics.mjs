@@ -21,8 +21,11 @@ for (const reason of ['native_topology_foreign_changed', 'native_topology_target
 // boot-ready-v1: hostAction 274 (apps/windows_host/src/boot_timeline.hpp) is one service start's way to 연결 준비됨:
 // Windows uptime when the service started (uptimeMs) and each stage in ms after that start.
 export const bootStageFields = ['configMs', 'brokerMs', 'virtualDisplayMs', 'logonMs', 'sessionWorkerMs', 'readyMs'];
+// Host 1.1.57: the same record also carries the session worker's own steps inside mediaMs
+// (apps/windows_host/src/media_start_stages.hpp); mediaWarm is 1 when a warm capture device was handed over.
+export const mediaStartFields = ['mediaPreMs', 'mediaDeviceMs', 'mediaCaptureMs', 'mediaWgcMs', 'mediaEncoderMs', 'mediaSetupMs', 'mediaAudioMs', 'mediaWorkerMs', 'mediaWarm'];
 const logNumbers = new Set(['action', 'stage', 'runSeconds', 'monitors', 'width', 'height', 'error', 'expected', 'missing', 'missingOwned', 'fallback', 'stale', 'dropped', 'format', 'items', 'kib', 'cause', 'win32',
-  'admitMs', 'workerMs', 'displayMs', 'mediaMs', 'frameMs', 'uptimeMs', ...bootStageFields]);
+  'admitMs', 'workerMs', 'displayMs', 'mediaMs', 'frameMs', ...mediaStartFields, 'uptimeMs', ...bootStageFields]);
 const logBooleans = new Set(['ok', 'installed', 'started', 'active', 'owned', 'pending', 'recovery', 'reboot', 'remote', 'running', 'registered', 'online', 'changed', 'restartAttempted', 'consoleExpected', 'consoleActive', 'remapped']);
 const time = value => typeof value === 'string' && /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d{3}Z$/.test(value) && Number.isFinite(Date.parse(value)) && new Date(value).toISOString() === value;
 // Optional native profile-recovery explanation. Fixed

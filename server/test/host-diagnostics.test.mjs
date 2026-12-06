@@ -228,3 +228,12 @@ test('connect-timing-v1: hostAction 200 stage 10 keeps the start stages as numbe
   const raw = report();raw.events = [{ time: new Date().toISOString(), event: 'hostAction', values: { action: 200, ok: true, stage: 10, error: 0, admitMs: 3, workerMs: 180, displayMs: 240, mediaMs: 120, frameMs: 41, startMs: 9, displayMsText: 'DO_NOT_SEND', mediaMsFlag: true } }];
   assert.deepEqual(safeDiagnosticReport(raw).events[0].values, { action: 200, ok: true, stage: 10, error: 0, admitMs: 3, workerMs: 180, displayMs: 240, mediaMs: 120, frameMs: 41 });
 });
+
+test('Host 1.1.57: the first-video record keeps the session worker steps inside mediaMs', () => {
+  const steps = { mediaPreMs: 4, mediaDeviceMs: 1900, mediaCaptureMs: 120, mediaWgcMs: 0, mediaEncoderMs: 60, mediaSetupMs: 5, mediaAudioMs: 20, mediaWorkerMs: 2110, mediaWarm: 1 };
+  const raw = report();raw.events = [{ time: new Date().toISOString(), event: 'hostAction', values: { action: 200, ok: true, stage: 10, error: 0, mediaMs: 2200, ...steps, mediaDeviceText: 'DO_NOT_SEND', mediaWarmFlag: true } }];
+  assert.deepEqual(safeDiagnosticReport(raw).events[0].values, { action: 200, ok: true, stage: 10, error: 0, mediaMs: 2200, ...steps });
+  // A step that is not a whole number is left out like any other bad number.
+  raw.events[0].values.mediaDeviceMs = 'x';
+  assert.equal(safeDiagnosticReport(raw).events[0].values.mediaDeviceMs, undefined);
+});

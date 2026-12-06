@@ -21,6 +21,7 @@
 #include "worker_relay_diagnostic.hpp"
 #include "worker_service_binding.hpp"
 #include "connect_stages.hpp"
+#include "media_start_stages.hpp"
 #include "stream_worker_watchdog.hpp"
 #include "track_tunnel.hpp"
 #include "udp_tracks_session.hpp"
@@ -1230,7 +1231,7 @@ class ServiceBridge final : public AgentBridge {
     workerQuiescent_=false;worker_ = std::thread([this, request,trackSession,wantsProfile,initial,initialGroup,v2,encoderTicket,startLease=profileLease,startSnapshot=profileSnapshot,received] {
       struct UdpWorkerExit{std::shared_ptr<UdpTracksSession> session;~UdpWorkerExit(){if(session)session->close();}}udpExit{udpTracks_.load()};
       // connect_stages.hpp: where this start's time goes (diagnostics only).
-      ConnectStages stages;stages.received=received;stages.admitted=ConnectStages::Clock::now();bool firstVideo=false;
+      ConnectStages stages;stages.received=received;stages.admitted=ConnectStages::Clock::now();bool firstVideo=false;std::optional<MediaStartStages> mediaStages;
       // This thread relays the stream (worker pipe -> send queue): keep the
       // relay ahead of normal-priority applications while it runs.
       StreamPriority streamPriority;
@@ -1531,6 +1532,8 @@ class ServiceBridge final : public AgentBridge {
               // observations are all consumed here and never reach the broker.
               consumeV2Trace(value);
               if(value.get("type").string()=="worker.encoder.usage"){observeEncoderUsage(value,encoderTicket);return ControlAction::handled;}
+              // media_start_stages.hpp: the worker's own steps of this start, for the first video's record (never forwarded).
+              if(value.get("type").string()==mediaStartStagesType){if(!mediaStages)mediaStages=mediaStartStagesFrom(value,id_);return ControlAction::handled;}
               // pointer_device.hpp: no mouse on this PC, so Windows hides the pointer. The Host's own mouse is plugged in off this thread.
               if(value.get("type").string()=="worker.pointer.absent"){if(value.get("sessionId").string()==id_)if(auto* pointer=usb::servicePointerDevice().load())pointer->ask();return ControlAction::handled;}
               // Role::secure: request / active / stop, and anything else under worker.secure.*, end here.
@@ -1579,7 +1582,12 @@ class ServiceBridge final : public AgentBridge {
           // Its flushed log record follows the first video instead of delaying it.
           if(firstVideo){firstVideo=false;recordHostEvent("hostAction",{{"action",uint32_t(200)},{"ok",true},{"stage",uint32_t(10)},{"error",uint32_t(0)},
             {"admitMs",ConnectStages::logged(stages.admitMs())},{"workerMs",ConnectStages::logged(stages.workerMs())},{"displayMs",ConnectStages::logged(stages.displayMs())},
-            {"mediaMs",ConnectStages::logged(stages.mediaMs())},{"frameMs",ConnectStages::logged(stages.frameMs())}});}
+            {"mediaMs",ConnectStages::logged(stages.mediaMs())},{"frameMs",ConnectStages::logged(stages.frameMs())},
+            {"mediaPreMs",mediaStageLogged(mediaStages,&MediaStartStages::preMs)},{"mediaDeviceMs",mediaStageLogged(mediaStages,&MediaStartStages::deviceMs)},
+            {"mediaCaptureMs",mediaStageLogged(mediaStages,&MediaStartStages::captureMs)},{"mediaWgcMs",mediaStageLogged(mediaStages,&MediaStartStages::wgcMs)},
+            {"mediaEncoderMs",mediaStageLogged(mediaStages,&MediaStartStages::encoderMs)},{"mediaSetupMs",mediaStageLogged(mediaStages,&MediaStartStages::setupMs)},
+            {"mediaAudioMs",mediaStageLogged(mediaStages,&MediaStartStages::audioMs)},{"mediaWorkerMs",mediaStageLogged(mediaStages,&MediaStartStages::workerMs)},
+            {"mediaWarm",mediaStageLogged(mediaStages,&MediaStartStages::warm)}});}
           if(!deliverPending())break;
           if(terminal){stopping_=true;resizeDeadline_=0;const auto stop="{\"type\":\"session.stop\",\"sessionId\":"+jsonQuote(id_)+'}';if(!pipePacket(pipe,true,{stop.begin(),stop.end()},stopped_,writeMutex_)){relayFacts.ended(WorkerRelayCause::commandWriteFailed);break;}terminal=false;}
         }

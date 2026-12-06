@@ -21,6 +21,8 @@ inline bool hostLogField(const std::string& name) {
     "format","items","kib","cause","win32",
     // hostAction 200 stage 10 (connect_stages.hpp): a stream start's stages in ms.
     "admitMs","workerMs","displayMs","mediaMs","frameMs",
+    // ... and inside mediaMs, the session worker's own steps (media_start_stages.hpp).
+    "mediaPreMs","mediaDeviceMs","mediaCaptureMs","mediaWgcMs","mediaEncoderMs","mediaSetupMs","mediaAudioMs","mediaWorkerMs","mediaWarm",
     // hostAction 274 (boot_timeline.hpp): Windows uptime at service start and each boot stage in ms after it.
     "uptimeMs","configMs","brokerMs","virtualDisplayMs","logonMs","sessionWorkerMs","readyMs",
     // hostAction 275 (process_exit_record.hpp): how long the process that ended had run.
@@ -29,6 +31,7 @@ inline bool hostLogField(const std::string& name) {
 }
 inline bool hostLogBoolean(const std::string& name) {
   static const std::set<std::string> numbers{"action","stage","monitors","width","height","error","expected","missing","missingOwned","fallback","stale","dropped","format","items","kib","cause","win32","admitMs","workerMs","displayMs","mediaMs","frameMs",
+    "mediaPreMs","mediaDeviceMs","mediaCaptureMs","mediaWgcMs","mediaEncoderMs","mediaSetupMs","mediaAudioMs","mediaWorkerMs","mediaWarm",
     "uptimeMs","configMs","brokerMs","virtualDisplayMs","logonMs","sessionWorkerMs","readyMs","runSeconds"};
   return numbers.count(name)==0;
 }

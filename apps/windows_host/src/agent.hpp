@@ -50,6 +50,7 @@
 #include "udp_probe_leg.hpp"
 #include "broker_route.hpp"
 #include "resize_stages.hpp"
+#include "media_start_stages.hpp"
 #include "thumbnail_capture.hpp"
 #include "host_resume.hpp"
 #include "broker_reconnect.hpp"
@@ -1198,7 +1199,12 @@ class Agent {
         // sourceWidth x sourceHeight and the picture keeps its size.
         RECT current=source;CaptureSelection selection=selectedCapture;
         auto stages=resizeStages.value_or(ResizeStages{});auto stageBegan=std::chrono::steady_clock::now();
-        failureReason="capture_failed";captureStage=2;validateCaptureSelection(selectedCapture,currentCaptureMonitors());captureStage=3;captureSlot.emplace(width, height, source, captureDevices_.take());Capture& capture=*captureSlot;
+        // media_start_stages.hpp: an initial start's own steps, for the service's first-video record.
+        MediaStartStages mediaStages;mediaStages.preMs=resizeStageMs(startBegan,stageBegan);
+        failureReason="capture_failed";captureStage=2;validateCaptureSelection(selectedCapture,currentCaptureMonitors());captureStage=3;
+        {auto warmDevice=captureDevices_.take();mediaStages.warm=warmDevice?1u:0u;auto step=std::chrono::steady_clock::now();mediaStages.deviceMs=resizeStageMs(stageBegan,step);
+         captureSlot.emplace(width, height, source, std::move(warmDevice));mediaStages.captureMs=resizeStageMs(step,std::chrono::steady_clock::now());}
+        Capture& capture=*captureSlot;
         // capture_wgc_retry.hpp: WGC made while Windows still applies the new mode can fail and leave a GDI copy (17-33 ms a
         // frame). A start or a resize tries again a few times before the encoder opens on the capture's device; a capture
         // still on GDI tries WGC now and then while it streams. Records: hostAction 200 stage 251 (on GDI; the WGC failure)
@@ -1220,7 +1226,7 @@ class Agent {
             noteCapture();
           }
         };
-        retryWgcStart(source);
+        {const auto retryBegan=std::chrono::steady_clock::now();retryWgcStart(source);mediaStages.wgcMs=resizeStageMs(retryBegan,std::chrono::steady_clock::now());}
         stages.captureMs=resizeStageMs(stageBegan,std::chrono::steady_clock::now());stageBegan=std::chrono::steady_clock::now();
         failureReason="encoder_failed";captureStage=4;encoderSlot.emplace(width, height, fps, applied,EncoderTuning{},EncoderBackend::automatic,capture.adapterLuid(),capture.gpuDevice());Encoder& encoder=*encoderSlot;
         // path_frame_rate.hpp: with an encoder that can be told the paced rate, the frame rate follows the automatic
@@ -1228,7 +1234,7 @@ class Agent {
         std::optional<PathFrameRate> pathRate; int pacedFps = encoder.captureFps();
         const auto followPath = [&] { pathRate.reset(); pacedFps = encoder.captureFps(); if (rate.adaptive && encoder.setFrameRate(pacedFps)) pathRate.emplace(fps); floorBitrate = std::min(adaptiveBitrateFloor(width, height, pathRate ? pathRate->lowest() : fps), rate.maximum); };
         followPath();
-        stages.encoderMs=resizeStageMs(stageBegan,std::chrono::steady_clock::now());
+        stages.encoderMs=resizeStageMs(stageBegan,std::chrono::steady_clock::now());mediaStages.encoderMs=stages.encoderMs;const auto setupBegan=std::chrono::steady_clock::now();
         const auto observeEncoderOutput=[this,session](const EncoderOutputObservation& output){const auto packet=encoderUsagePacket({session,0,{"0",mediaEpoch_.load(),encoderDiagnostic(output.backend,output.hardware,output.softwareFallbackCode)}});if(!packet.empty())text(packet);};
         // encoder_gpu_retry.hpp: each step of a way back to the GPU encoder, as a fixed
         // record (hostAction 200 stage 245, error = kind | attempt << 8 | GPU code << 16).
@@ -1271,9 +1277,12 @@ class Agent {
             const auto pts = uint64_t(std::chrono::duration_cast<std::chrono::microseconds>(Clock::now() - beginning).count());
             cursorChannel->echo(seen, fresh, hostMonotonicUs(), [&](const std::vector<uint8_t>& record) { enqueue({false, mediaPacket(cursor::mediaKind, pts, record)}); });
           });
-        stageBegan=std::chrono::steady_clock::now();
+        stageBegan=std::chrono::steady_clock::now();mediaStages.setupMs=resizeStageMs(setupBegan,stageBegan);
         captureStage=5;const bool audioAvailable = audioRequested&&ready.wait_for(std::chrono::seconds(3)) == std::future_status::ready && ready.get();
-        stages.audioMs=resizeStageMs(stageBegan,std::chrono::steady_clock::now());
+        stages.audioMs=resizeStageMs(stageBegan,std::chrono::steady_clock::now());mediaStages.audioMs=stages.audioMs;
+        // Sent before the stream.info, so the service holds it when the first video's record is written. Only the
+        // session worker's initial start: a resize reports its own, and a direct Host has no service to read it.
+        if(local_&&!resizeStages)try{mediaStages.workerMs=resizeStageMs(startBegan,std::chrono::steady_clock::now());text(mediaStartStagesPacket(session,mediaStages));}catch(...){ }
         // stream-size-v1 pictures also state their scale of the source and why.
         // Only the first one of a resize restart carries its stages.
         const auto announce = [&] { std::ostringstream info; info << "{\"type\":\"stream.info\",\"codec\":\"h264\",\"width\":" << width << ",\"height\":" << height << ",\"sourceWidth\":" << sourceWidth << ",\"sourceHeight\":" << sourceHeight << ",\"captureBackend\":"<<jsonQuote(capture.backend())<<",\"fpsTarget\":" << fps << (pathRate ? ",\"fpsFloor\":" + std::to_string(pathRate->lowest()) : std::string()) << ",\"bitrate\":" << applied << (rate.adaptive ? ",\"bitrateMode\":\"auto\",\"bitrateMax\":" + std::to_string(rate.maximum) : std::string()) << ",\"audio\":" << streamAudioInfoJson(audioAvailable, audioOpus) << (scaler ? ",\"encodeScale\":" + std::to_string(scaler->scalePermille()) + ",\"encodeLimit\":\"" + encodeLimitName(scaler->reason()) + '"' : std::string()) <<epochFields;
