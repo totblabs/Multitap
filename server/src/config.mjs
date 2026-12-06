@@ -262,5 +262,6 @@ export function configuration(env = process.env, { readAccessFile = readProtecte
     consoleUpdateDir: deploymentKind === 'docker' ? consoleUpdateDir(env.MULTITAP_CONSOLE_UPDATE_DIR) : null,
     udp,
     hostRoute: hostRoute(env.MULTITAP_HOST_ROUTE),
+    hostChannelRoute: hostRoute(env.MULTITAP_HOST_CHANNEL_ROUTE),
   };
 }

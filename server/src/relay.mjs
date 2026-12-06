@@ -128,7 +128,7 @@ function signinInput(value, sessionId, textAllowed) {
 // Only a silent peer is pinged, so released Hosts are protected as well.
 
 export class Relay {
-  constructor({ store, vault, proxmox, publicOrigin, brokerVersion = null, heartbeatMs = 10000, authorizationMs = 250, resizeReadyMs = 15000, viewportReadyMs = 90000, trackMediaMs = 10000, displayReadyMs = 30000, consoleReadyMs = 25000, stopReadyMs = 45000, stopPollMs = 1000, consoleProofReadMs = 10000, clipboardOptions = {}, printOptions = {}, driveOptions = {}, usbOptions = {}, consoleOptions = {}, qemuConsoleOptions = {}, imeOptions = {}, udp = null, hostRoute = null, resumeGraceMs = 15000, hostResumeGraceMs = 30000, previewOptions = {}, hostReadyOptions = {}, signinOptions = null, takeoverContextOptions = {} }) {
+  constructor({ store, vault, proxmox, publicOrigin, brokerVersion = null, heartbeatMs = 10000, authorizationMs = 250, resizeReadyMs = 15000, viewportReadyMs = 90000, trackMediaMs = 10000, displayReadyMs = 30000, consoleReadyMs = 25000, stopReadyMs = 45000, stopPollMs = 1000, consoleProofReadMs = 10000, clipboardOptions = {}, printOptions = {}, driveOptions = {}, usbOptions = {}, consoleOptions = {}, qemuConsoleOptions = {}, imeOptions = {}, udp = null, hostRoute = null, udpHostRoute = hostRoute, resumeGraceMs = 15000, hostResumeGraceMs = 30000, previewOptions = {}, hostReadyOptions = {}, signinOptions = null, takeoverContextOptions = {} }) {
     Object.assign(this, { store, vault, proxmox, publicOrigin, heartbeatMs, resizeReadyMs, viewportReadyMs, trackMediaMs, displayReadyMs, hostRoute, consoleProofReadMs });
     // Explicit constructor-injected qualification seam only. No environment,
     // version inference or ordinary readiness relaxation enables this feature.
@@ -172,7 +172,7 @@ export class Relay {
     this.previews = new DesktopPreviews({ store, send: (host, value) => this.send(host.ws, value), ...previewOptions, allowed: host => ![...this.sessions.values()].some(session => session.host === host && session.signinPolicy) });
     // Null unless a UDP port is configured: no worker, socket or timer exists.
     // A session waiting for its Host (host-resume-v1) keeps its binding.
-    this.udp = udp && new UdpRelay({ ...udp, hostRoute, live: id => { const session = this.sessions.get(id); return !!session && (this.current(session) || !!session.hostHeld) && this.authorized(session); } });
+    this.udp = udp && new UdpRelay({ ...udp, hostRoute: udpHostRoute, live: id => { const session = this.sessions.get(id); return !!session && (this.current(session) || !!session.hostHeld) && this.authorized(session); } });
     if (this.udp) this.udp.onPeer = (id, role, candidates, scope) => {
       const session = this.sessions.get(id);
       if (!udpPeerDirectAllowed(this.udp) || !session?.udpDirect || !session.udpGranted || !this.authorized(session) || !this.current(session)) return;

@@ -38,6 +38,9 @@ test('the capabilities acknowledgement carries the configured route and nothing 
   const plain = await ack(t, {});
   assert.equal(plain.accepted, true);
   assert.equal('hostRoute' in plain, false);
+  // The channel's own address (TLS taken by another machine): offered to the channel instead of the route.
+  const split = await ack(t, { hostRoute: '192.0.2.101', hostChannelRoute: '192.0.2.102' });
+  assert.equal(split.hostRoute, '192.0.2.102');
 });
 
 test('MULTITAP_HOST_ROUTE takes an IPv4 address only', () => {
@@ -46,4 +49,7 @@ test('MULTITAP_HOST_ROUTE takes an IPv4 address only', () => {
   assert.equal(read({}).hostRoute, null);
   assert.equal(read({ MULTITAP_HOST_ROUTE: '192.0.2.101' }).hostRoute, '192.0.2.101');
   for (const bad of ['vdi.example.com', '192.0.2', '192.0.2.101:443', '::1']) assert.throws(() => read({ MULTITAP_HOST_ROUTE: bad }), /invalid_host_route/, bad);
+  assert.equal(read({}).hostChannelRoute, null);
+  assert.equal(read({ MULTITAP_HOST_CHANNEL_ROUTE: '192.0.2.102' }).hostChannelRoute, '192.0.2.102');
+  for (const bad of ['proxy.example.com', '192.0.2.102:443']) assert.throws(() => read({ MULTITAP_HOST_CHANNEL_ROUTE: bad }), /invalid_host_route/, bad);
 });

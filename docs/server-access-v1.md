@@ -115,7 +115,9 @@ docker compose run --rm --no-deps -T --entrypoint node broker /app/src/access-cl
 
 UDP 미디어는 이 방식에서 `.env`의 중계 목록 없이 동작한다. 앱과 Host 각각에 자기가 접속한 주소의 호스트와 게시된 UDP 포트(`MULTITAP_UDP_PUBLISHED_PORT`, Compose가 넘김)를 준다. UDP 포트가 루프백에만 게시됐거나, 접속 주소가 IPv6 숫자 주소이거나, 목록이 하나만 설정된 경우에는 쓰지 않는다([Docker 배포](docker-deployment.md#udp-미디어)).
 
-Host가 같은 내부망에서 서버에 닿는 주소(host-route-v1, `src/host-route.mjs`)는 상태 응답의 `hostRoute {fixed, saved, current}`에 있다. `fixed`는 `.env`의 `MULTITAP_HOST_ROUTE`, `saved`는 콘솔에서 저장한 값, `current`는 그중 쓰는 것이다. `PUT /api/v1/admin/host-route {address}`로 저장하고(빈 문자열은 지운다) 접속 설정 저장과 따로 바로 적용된다. IPv4가 아니거나 0.0.0.0/8, 루프백, 링크 로컬, 멀티캐스트, 브로드캐스트면 400 `invalid_host_route`, `.env`가 정하면 409 `host_route_fixed`다. 저장하면 그때부터 시작하는 세션이 Host의 UDP 중계 목록 맨 앞에 그 주소를 넣고, Host 채널은 다음에 연결할 때 `host.capabilities.ack`로 받는다.
+Host가 같은 내부망에서 서버에 닿는 주소(host-route-v1, `src/host-route.mjs`)는 상태 응답의 `hostRoute {fixed, saved, current, channel {fixed, saved, current}}`에 있다. `fixed`는 `.env`의 `MULTITAP_HOST_ROUTE`, `saved`는 콘솔에서 저장한 값, `current`는 그중 쓰는 것이다. `PUT /api/v1/admin/host-route {address}`로 저장하고(빈 문자열은 지운다) 접속 설정 저장과 따로 바로 적용된다. IPv4가 아니거나 0.0.0.0/8, 루프백, 링크 로컬, 멀티캐스트, 브로드캐스트면 400 `invalid_host_route`, `.env`가 정하면 409 `host_route_fixed`다. 저장하면 그때부터 시작하는 세션이 Host의 UDP 중계 목록 맨 앞에 그 주소를 넣고, Host 채널은 다음에 연결할 때 `host.capabilities.ack`로 받는다.
+
+`channel`은 HTTPS를 다른 기계(nginx 같은 프록시)가 받을 때 Host 채널만 보낼 주소다. `fixed`는 `.env`의 `MULTITAP_HOST_CHANNEL_ROUTE`, `saved`는 콘솔에서 저장한 값이다. `PUT {address?, channel?}`는 둘 중 하나 이상을 받고(둘 다 없으면 400), 준 것만 저장한다. 하나라도 틀리면 아무것도 저장하지 않는다. `host.capabilities.ack`의 `hostRoute`는 `channel`이 있으면 그 주소, 없으면 위 주소다. UDP 중계 목록은 언제나 위 주소를 쓴다. Host는 그 주소에 외부 접속 주소의 포트(보통 443)와 이름(SNI·인증서)으로 TLS를 열기 때문에, 서버가 HTTPS를 직접 받지 않는데 위 주소만 넣으면 채널 시도가 실패하고(거절되면 바로, 응답이 없으면 8초 뒤), 그다음 연결부터 10분 동안은 외부 주소로 간다(`broker_route.hpp`). 콘솔은 HTTPS가 프록시 방식이고 믿는 프록시가 IPv4 하나뿐이면 그 주소를 안내한다.
 
 `POST /api/v1/admin/server-restart {confirm:true}`는 이 방식에서 서버를 다시 시작한다(202). 저장이나 복원이 진행 중이면 409, 다른 설치에서는 503 `server_restart_unavailable`이다.
 

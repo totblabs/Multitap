@@ -999,4 +999,69 @@ test('같은 내부망의 Host: what the server refuses is said; fixed by .env i
     if (value && typeof value === 'object') assert.equal(older.find('[data-access-host-route]').textContent, '정해 두지 않았어요. Host는 외부 접속 주소로 와요.', 'a value that is no address is not shown');
     else assert.equal(routePanel(older), null, String(value));
   }
+  // An older server sends no channel address: its field is not offered and the one address is saved as before.
+  const plain = fixture(t, { snapshot: response({ hostRoute: route() }) });
+  assert.equal(plain.find('[name="hostChannelRoute"]'), null); assert.equal(plain.find('[data-access-host-channel-enter]'), null);
+});
+
+// The channel's own address (a server whose HTTPS another machine takes): the Host's channel goes there, its UDP to the address above.
+const none = { fixed: null, saved: null, current: null };
+const split = (extra = {}, channel = {}) => route({ channel: { ...none, ...channel }, ...extra });
+const proxied = trusted => ({ ...config(), trustedProxies: trusted });
+
+test('같은 내부망의 Host: the channel address is entered beside the route and both go in one save; the trusted proxy is named', async t => {
+  let answer = split({ saved: '10.20.30.40', current: '10.20.30.40' }, { saved: '10.20.30.41', current: '10.20.30.41' });
+  const f = fixture(t, { snapshot: response({ applied: proxied(['127.0.0.1', '::1', '10.20.30.41']), hostRoute: split() }), handler: async () => answer });
+  assert.equal(f.find('[name="hostChannelRoute"]').value, '');
+  assert.equal(f.find('[data-access-host-channel-enter]').textContent, 'HTTPS를 다른 기계(nginx 같은 프록시)가 받을 때만 넣으세요.\nHost의 연결 채널은 그 기계로, UDP 화면과 소리는 위 주소로 가요.');
+  assert.equal(f.find('[data-access-host-channel-proxy]').textContent, '서버 접속 설정에서 믿는 프록시: 10.20.30.41');
+  assert.equal(f.find('[data-access-host-channel]'), null, 'nothing saved: no channel line');
+  assert.equal(f.document.querySelectorAll('[data-access-host-route-save]').length, 1, 'one save button for both');
+  // A wrong channel address is said and nothing is sent.
+  f.change('hostRoute', '10.20.30.40'); f.change('hostChannelRoute', 'proxy.lan'); f.find('[data-access-host-route-save]').click(); await flush();
+  assert.equal(f.writes.length, 0);
+  assert.equal(f.find('[data-access-host-route-message]').textContent, 'IPv4 주소를 넣으세요. 예: 192.168.0.10');
+  f.change('hostChannelRoute', ' 10.20.30.41 '); f.find('[data-access-host-route-save]').click(); await flush();
+  assert.deepEqual(f.writes, [{ path: '/host-route', method: 'PUT', body: { address: '10.20.30.40', channel: '10.20.30.41' } }]);
+  assert.equal(f.find('[data-access-host-route-message]').textContent, '저장했어요. 새로 시작하는 연결부터 이 주소를 써요.');
+  f.setSnapshot(response({ applied: proxied(['127.0.0.1', '::1', '10.20.30.41']), hostRoute: answer }));
+  assert.equal(f.find('[data-access-host-channel]').textContent, 'Host의 연결 채널은 10.20.30.41로 가요.');
+  assert.equal(f.find('[name="hostChannelRoute"]').value, '10.20.30.41');
+  // Only the channel emptied: the route stays, the channel is cleared.
+  answer = split({ saved: '10.20.30.40', current: '10.20.30.40' });
+  f.change('hostChannelRoute', ''); f.find('[data-access-host-route-save]').click(); await flush();
+  assert.deepEqual(f.writes.at(-1), { path: '/host-route', method: 'PUT', body: { address: '10.20.30.40', channel: '' } });
+  assert.equal(f.find('[data-access-host-route-message]').textContent, '저장했어요. 새로 시작하는 연결부터 이 주소를 써요.');
+  f.setSnapshot(response({ applied: proxied(['127.0.0.1', '::1', '10.20.30.41']), hostRoute: answer }));
+  assert.equal(f.find('[data-access-host-channel]'), null); assert.equal(f.find('[name="hostChannelRoute"]').value, '');
+  // Both emptied: cleared.
+  answer = split();
+  f.change('hostRoute', ''); f.find('[data-access-host-route-save]').click(); await flush();
+  assert.deepEqual(f.writes.at(-1), { path: '/host-route', method: 'PUT', body: { address: '', channel: '' } });
+  assert.equal(f.find('[data-access-host-route-message]').textContent, '지웠어요. 새로 시작하는 연결부터 외부 접속 주소를 써요.');
+});
+
+test('같은 내부망의 Host: a proxy is named only when it is the one trusted IPv4 and HTTPS is a proxy; .env-fixed addresses are not sent', async t => {
+  const direct = { ...config(), https: { ...config().https, mode: 'direct' }, trustedProxies: ['10.20.30.41'] };
+  const noHttps = { ...config(), https: { ...config().https, enabled: false }, trustedProxies: ['10.20.30.41'] };
+  for (const applied of [proxied(['127.0.0.1']), proxied(['10.20.30.41', '10.20.30.42']), proxied(['10.20.30.0/24']), proxied(['2001:db8::5']), direct, noHttps]) {
+    const f = fixture(t, { snapshot: response({ applied, hostRoute: split() }) });
+    assert.ok(f.find('[name="hostChannelRoute"]'));
+    assert.equal(f.find('[data-access-host-channel-proxy]'), null, JSON.stringify(applied.trustedProxies) + ' ' + applied.https.mode + ' ' + applied.https.enabled);
+  }
+  // The route fixed by .env: only the channel is sent.
+  const routeFixed = fixture(t, { snapshot: response({ hostRoute: split({ fixed: '192.0.2.101', current: '192.0.2.101' }) }), handler: async () => split({ fixed: '192.0.2.101', current: '192.0.2.101' }, { saved: '192.0.2.102', current: '192.0.2.102' }) });
+  assert.equal(routeFixed.find('[name="hostRoute"]'), null);
+  routeFixed.change('hostChannelRoute', '192.0.2.102'); routeFixed.find('[data-access-host-route-save]').click(); await flush();
+  assert.deepEqual(routeFixed.writes, [{ path: '/host-route', method: 'PUT', body: { channel: '192.0.2.102' } }]);
+  // The channel fixed by .env: shown with its value, no field; the route alone is sent.
+  const channelFixed = fixture(t, { snapshot: response({ applied: proxied(['10.20.30.41']), hostRoute: split({}, { fixed: '192.0.2.102', current: '192.0.2.102' }) }), handler: async () => split() });
+  assert.equal(channelFixed.find('[data-access-host-channel]').getAttribute('data-access-host-channel'), 'fixed');
+  assert.equal(channelFixed.find('[data-access-host-channel]').textContent, 'Host의 연결 채널은 서버 .env의 MULTITAP_HOST_CHANNEL_ROUTE(192.0.2.102)로 정해져 있어요.');
+  assert.equal(channelFixed.find('[name="hostChannelRoute"]'), null); assert.equal(channelFixed.find('[data-access-host-channel-proxy]'), null);
+  channelFixed.change('hostRoute', '10.20.30.40'); channelFixed.find('[data-access-host-route-save]').click(); await flush();
+  assert.deepEqual(channelFixed.writes, [{ path: '/host-route', method: 'PUT', body: { address: '10.20.30.40' } }]);
+  // Both fixed: nothing to save.
+  const both = fixture(t, { snapshot: response({ hostRoute: split({ fixed: '192.0.2.101', current: '192.0.2.101' }, { fixed: '192.0.2.102', current: '192.0.2.102' }) }) });
+  assert.equal(both.find('[data-access-host-route-save]'), null);
 });

@@ -577,35 +577,60 @@ function udpPanel(ctx, model, snapshot, disabled, repaint) {
 // host-route-v1 (src/host-route.mjs): the address Hosts in this server's own network are sent to, so they skip the
 // router's loop back to its own public address. Saved on its own and at once: it cannot shut anyone out, because
 // a Host that does not reach it goes to the external address as before. Fixed, with its value, where .env decides.
+// The channel's own address (a server whose HTTPS another machine takes, such as nginx in front of it): the Host's
+// channel goes there and its UDP media to this server. The proxy this server trusts is named as the likely one.
 const ipv4Text = value => typeof value === 'string' && /^(?:(?:25[0-5]|2[0-4]\d|1\d\d|[1-9]?\d)\.){3}(?:25[0-5]|2[0-4]\d|1\d\d|[1-9]?\d)$/.test(value);
+// The one proxy in front of this server that a Host in its network could reach: HTTPS taken by a proxy, and exactly
+// one trusted proxy that is an IPv4 address other than this machine's own (127.x).
+function trustedProxyRoute(snapshot) {
+  const applied = snapshot?.applied;
+  if (!applied?.https?.enabled || applied.https.mode !== 'proxy' || !Array.isArray(applied.trustedProxies)) return null;
+  const candidates = applied.trustedProxies.filter(ip => ipv4Text(ip) && !ip.startsWith('127.'));
+  return candidates.length === 1 ? candidates[0] : null;
+}
 export function hostRoutePanel(ctx, snapshot) {
   const value = snapshot?.hostRoute;
   if (!value || typeof value !== 'object') return null;
   const fixed = ipv4Text(value.fixed) ? value.fixed : null, saved = ipv4Text(value.saved) ? value.saved : null;
+  // An older server has no channel address: its field is not offered.
+  const channelValue = value.channel && typeof value.channel === 'object' ? value.channel : null;
+  const channelFixed = ipv4Text(channelValue?.fixed) ? channelValue.fixed : null, channelSaved = ipv4Text(channelValue?.saved) ? channelValue.saved : null;
+  const channelEditable = !!channelValue && !channelFixed;
   ctx.state.ui ??= {};
-  const ui = ctx.state.ui.hostRoute ??= { text: null, message: '', error: false, busy: false };
+  const ui = ctx.state.ui.hostRoute ??= { text: null, channelText: null, message: '', error: false, busy: false };
   const status = fixed ? t('server-access.hostRouteEnv', { value: fixed }) : saved ? t('server-access.hostRouteOn', { value: saved }) : t('server-access.hostRouteOff');
+  const channelStatus = channelFixed ? t('server-access.hostRouteChannelEnv', { value: channelFixed }) : channelSaved ? t('server-access.hostRouteChannelOn', { value: channelSaved }) : null;
+  const proxy = channelEditable ? trustedProxyRoute(snapshot) : null;
   const save = async () => {
     if (ui.busy) return;
-    const text = (ui.text ?? saved ?? '').trim();
-    if (text && !ipv4Text(text)) { ui.message = t('server-access.hostRouteInvalid'); ui.error = true; ctx.render(); return; }
+    const text = (ui.text ?? saved ?? '').trim(), channelText = (ui.channelText ?? channelSaved ?? '').trim();
+    if ((!fixed && text && !ipv4Text(text)) || (channelEditable && channelText && !ipv4Text(channelText))) { ui.message = t('server-access.hostRouteInvalid'); ui.error = true; ctx.render(); return; }
+    const data = { ...(fixed ? {} : { address: text }), ...(channelEditable ? { channel: channelText } : {}) };
     ui.busy = true; ui.message = ''; ui.error = false; ctx.render();
     try {
-      await ctx.api('/host-route', 'PUT', { address: text });
-      ui.text = null; ui.message = text ? t('server-access.hostRouteSaved') : t('server-access.hostRouteCleared');
+      await ctx.api('/host-route', 'PUT', data);
+      ui.text = null; ui.channelText = null;
+      ui.message = Object.values(data).some(Boolean) ? t('server-access.hostRouteSaved') : t('server-access.hostRouteCleared');
       await ctx.load('serverAccess', { force: true });
     } catch (error) {
       ui.error = true;
       ui.message = error?.code === 'invalid_host_route' ? t('server-access.hostRouteInvalid') : error?.message || t('server-access.hostRouteFailed');
     } finally { ui.busy = false; ctx.render(); }
   };
+  const saveButton = button(t('common.20'), save, 'secondary', null, { 'data-access-host-route-save': '', disabled: ui.busy });
   return panel({ title: t('server-access.hostRouteTitle'), className: 'server-access-host-route' },
     el('p', { role: 'status', 'data-access-host-route': fixed ? 'fixed' : saved ? 'saved' : 'off' }, status),
+    channelStatus ? el('p', { role: 'status', 'data-access-host-channel': channelFixed ? 'fixed' : 'saved' }, channelStatus) : null,
     el('p', { class: 'field-hint' }, t('server-access.hostRouteHelp')),
     fixed ? null : el('div', { class: 'server-access-host-route-row' },
       addressField(t('server-access.hostRouteField'), 'hostRoute', ui.text ?? saved ?? '', text => { ui.text = text; }, { placeholder: t('server-access.hostRoutePlaceholder'), max: 15, disabled: ui.busy }),
-      button(t('common.20'), save, 'secondary', null, { 'data-access-host-route-save': '', disabled: ui.busy })),
+      channelEditable ? null : saveButton),
     fixed ? null : el('p', { class: 'field-hint', 'data-access-host-route-enter': '' }, t('server-access.hostRouteEnter')),
+    channelEditable ? el('div', { class: 'server-access-host-route-row' },
+      addressField(t('server-access.hostRouteChannelField'), 'hostChannelRoute', ui.channelText ?? channelSaved ?? '', text => { ui.channelText = text; }, { placeholder: t('server-access.hostRoutePlaceholder'), max: 15, disabled: ui.busy }),
+      saveButton) : null,
+    channelEditable ? el('p', { class: 'field-hint', 'data-access-host-channel-enter': '' }, t('server-access.hostRouteChannelEnter')) : null,
+    proxy ? el('p', { class: 'field-hint', 'data-access-host-channel-proxy': '' }, t('server-access.hostRouteChannelProxy', { value: proxy })) : null,
     ui.message ? el('p', { class: ui.error ? 'server-access-warning' : 'field-hint', role: ui.error ? 'alert' : 'status', 'data-access-host-route-message': '' }, ui.message) : null);
 }
 function endpointCard(ctx, model, snapshot, kind, edit, redraw, disabled, { editExtra, settle }) {

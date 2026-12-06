@@ -175,9 +175,9 @@ export async function buildServer({ store, vault, proxmox = new Proxmox(), publi
   // desktop-preview-v1: about one read per assigned desktop a minute, plus refreshes.
   const previewAttempts = new Limiter(300);
   // host-route-v1 (host-route.mjs): .env's route where it sets one, else the one saved in the console, taken over at once.
-  const hostRoute = new HostRoute({ store, fixed: relayOptions.hostRoute ?? null });
-  const relay = new Relay({ store, vault, proxmox, publicOrigin, ...relayOptions, hostRoute: hostRoute.current(), brokerVersion: VERSION });
-  hostRoute.apply = value => { relay.hostRoute = value; if (relay.udp) relay.udp.hostRoute = value; };
+  const hostRoute = new HostRoute({ store, fixed: relayOptions.hostRoute ?? null, fixedChannel: relayOptions.hostChannelRoute ?? null });
+  const relay = new Relay({ store, vault, proxmox, publicOrigin, ...relayOptions, hostRoute: hostRoute.channel(), udpHostRoute: hostRoute.current(), brokerVersion: VERSION });
+  hostRoute.apply = (udpRoute, channelRoute) => { relay.hostRoute = channelRoute; if (relay.udp) relay.udp.hostRoute = udpRoute; };
   // A registered VM that moved (migration, HA recovery, restore to a new VM
   // ID) is found again by its UUID (vm-relocate.mjs): inventory and power
   // refreshes, Console and the stream console proof share one lookup.

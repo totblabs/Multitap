@@ -374,14 +374,14 @@ export function adminRoutes({ store, vault, proxmox, relay, hostRoute = null, po
         if (noticeWithdraw) { fields(input, []); send(200, notices.withdraw(noticeWithdraw[1], current, currentAdmin), false); return true; }
         send(201, notices.send(input, current, currentAdmin, requestLanguage(req.headers['accept-language'])), false); return true;
       }
-      // host-route-v1 (host-route.mjs): GET what is in force, PUT {address} to save one ('' clears it).
+      // host-route-v1 (host-route.mjs): GET what is in force, PUT {address?, channel?} to save them ('' clears one).
       if (path === '/api/v1/admin/host-route') {
         if (!hostRoute) throw new HttpError(503, 'host_route_unavailable');
         if (req.method === 'GET') { send(200, hostRoute.describe()); return true; }
         if (req.method !== 'PUT') throw new HttpError(405, 'method_not_allowed');
-        const input = await body(req, 256); fields(input, ['address']);
+        const input = await body(req, 256); fields(input, ['address', 'channel']);
         const current = currentAdmin();
-        send(200, hostRoute.save(input.address, current.id)); return true;
+        send(200, hostRoute.save(input, current.id)); return true;
       }
       // desktop-preview-v1 off switch (미리보기 화면 끄기); on unless turned off.
       // Turning it off forgets every picture; clients re-read their list.
