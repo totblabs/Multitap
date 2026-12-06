@@ -1,6 +1,9 @@
+import { randomUUID } from 'node:crypto';
+import { accessSync, constants, lstatSync, readFileSync, renameSync, unlinkSync, writeFileSync } from 'node:fs';
+import { join } from 'node:path';
 import { HttpError } from './errors.mjs';
 import { ServerUpdateClient } from './server-update.mjs';
-import { compareVersion, decodeFeed, feedUrl } from '../update/protocol.mjs';
+import { activePhases, compareVersion, decodeFeed, feedUrl, versionPattern } from '../update/protocol.mjs';
 
 // docker-release-check-v1. A Docker Compose installation has no root updater:
 // the broker only reads the project's public, signed server feed and tells the
@@ -135,11 +138,133 @@ export class DockerReleaseCheck {
   apply() { throw new HttpError(409, 'update_manual_docker'); }
 }
 
+// console-update-v1: the admin console's server update on a Docker server that
+// the install command set up (deploy/docker/multitap, "the admin console's
+// server update"). This process still cannot reach Docker or root. Its only
+// part is one small request file in <dir>/request, a folder of its own on the
+// machine, and reading what the machine's helper writes into <dir>/state
+// (root's folder, mounted read-only). The helper does exactly `multitap update`
+// to the release the request names, and only when that release is the newest
+// public one and newer than the one running: nothing here can choose what else
+// runs on the machine or take the server back to an older release.
+//   state/helper.json  {schema:1, protocol, commands:['update']}: the helper is installed
+//   state/update.json  the last request it took: its operation, the two releases, its state
+//   request/update.json {schema, operationId, version, fromVersion}: written here, taken there
+// Without the helper (a Compose install of one's own, or an install command
+// from before 1.2.29 whose helper is not set up yet) this is the read-only
+// check above, with its commands.
+export const consoleUpdateProtocol = 'console-update-v1';
+const uuid = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
+const isoTime = /^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\dZ$/;
+const helperStates = new Set(['verifying', 'downloading', 'backing_up', 'applying', 'restarting', 'health_check', 'succeeded', 'rolled_back', 'failed', 'recovery_required']);
+// MULTITAP_CONSOLE_UPDATE_DIR (compose.yaml): unset = no helper, the read-only check.
+export function consoleUpdateDir(value) {
+  if (value === undefined || value === '') return null;
+  if (typeof value !== 'string' || !/^\/[A-Za-z0-9_./-]{1,120}$/.test(value) || value.split('/').includes('..')) throw Error('invalid_console_update_dir');
+  return value;
+}
+const exactKeys = (value, keys) => value && typeof value === 'object' && !Array.isArray(value) && Object.keys(value).length === keys.length && keys.every(key => Object.hasOwn(value, key));
+function readSmall(path, limit = 4096) {
+  try { const stat = lstatSync(path); if (!stat.isFile() || stat.size > limit) return null; return readFileSync(path, 'utf8'); } catch { return null; }
+}
+// What the helper wrote about the last request, or null for anything else.
+export function decodeConsoleOperation(text) {
+  let v; try { v = JSON.parse(text); } catch { return null; }
+  if (!exactKeys(v, ['schema', 'operationId', 'fromVersion', 'toVersion', 'state', 'errorCode', 'startedAt', 'updatedAt']) || v.schema !== 1 || !helperStates.has(v.state)) return null;
+  // A request the helper could not read has no operation and no releases: it still says that one was refused.
+  if (typeof v.operationId !== 'string' || (v.operationId !== '' && !uuid.test(v.operationId))) return null;
+  for (const name of ['fromVersion', 'toVersion']) if (typeof v[name] !== 'string' || (v[name] !== '' && !versionPattern.test(v[name]))) return null;
+  if (v.errorCode !== null && (typeof v.errorCode !== 'string' || !/^update_[a-z_]{1,60}$/.test(v.errorCode))) return null;
+  if (!isoTime.test(v.startedAt) || !isoTime.test(v.updatedAt) || !Number.isFinite(Date.parse(v.startedAt)) || !Number.isFinite(Date.parse(v.updatedAt))) return null;
+  return v;
+}
+
+export class DockerConsoleUpdate extends DockerReleaseCheck {
+  // pickupMs: how long a request may wait for the helper to take it. resultMs:
+  // how long the end of an update stays on the page. stuckMs: a state that has
+  // not moved for this long is an update that was cut off (the machine went
+  // down in the middle); the longest step, the wait for the new release, takes
+  // at most three minutes.
+  constructor({ consoleDir, pickupMs = 30000, resultMs = 30 * 60 * 1000, stuckMs = 20 * 60 * 1000, ...options }) {
+    super(options);
+    // The setting itself is checked where it is read (consoleUpdateDir, config.mjs).
+    if (typeof consoleDir !== 'string' || !consoleDir) throw Error('invalid_console_update_dir');
+    this.dir = consoleDir;
+    Object.assign(this, { pickupMs, resultMs, stuckMs });
+    this.pending = null; this.lost = null; this.dismissed = null;
+  }
+  helperReady() {
+    const text = readSmall(join(this.dir, 'state', 'helper.json'));
+    let value; try { value = JSON.parse(text); } catch { return false; }
+    if (!exactKeys(value, ['schema', 'protocol', 'commands']) || value.schema !== 1 || value.protocol !== consoleUpdateProtocol || !Array.isArray(value.commands) || !value.commands.includes('update')) return false;
+    try { accessSync(join(this.dir, 'request'), constants.W_OK); return true; } catch { return false; }
+  }
+  operation() { const text = readSmall(join(this.dir, 'state', 'update.json')); return text === null ? null : decodeConsoleOperation(text); }
+  stuck(op, now) { return activePhases.has(op.state) && !(now - Date.parse(op.updatedAt) < this.stuckMs); }
+  // The request that was never taken is taken back, so that it cannot start later on its own.
+  withdraw(operationId) {
+    const target = join(this.dir, 'request', 'update.json');
+    try { if (JSON.parse(readSmall(target) ?? 'null')?.operationId === operationId) unlinkSync(target); } catch { /* gone already */ }
+  }
+  status() {
+    const base = super.status();
+    if (!this.helperReady()) return base;
+    const result = { ...base, applySupported: true, channel: 'docker-console-update' };
+    delete result.manual;
+    const now = this.now(), op = this.operation();
+    if (this.pending) {
+      if (op?.operationId === this.pending.operationId) this.pending = null;
+      else if (now - this.pending.at < this.pickupMs) return { ...result, state: 'verifying', operationId: this.pending.operationId };
+      else { this.withdraw(this.pending.operationId); this.lost = { operationId: this.pending.operationId, at: now }; this.pending = null; }
+    }
+    if (this.lost) {
+      if (this.lost.operationId !== this.dismissed && now - this.lost.at < this.resultMs) return { ...result, state: 'failed', errorCode: 'update_helper_unavailable', operationId: this.lost.operationId };
+      this.lost = null;
+    }
+    if (!op || op.operationId === '' || op.operationId === this.dismissed) return result;
+    if (activePhases.has(op.state)) return this.stuck(op, now) ? { ...result, state: 'failed', errorCode: 'update_interrupted', operationId: op.operationId } : { ...result, state: op.state, operationId: op.operationId };
+    const age = now - Date.parse(op.updatedAt);
+    if (!(age >= -60000 && age < this.resultMs)) return result;
+    // The new release reads the end of its own update; the one that came back after a failed one, why.
+    if (op.state === 'succeeded') return op.toVersion === this.currentVersion ? { ...result, state: 'succeeded', operationId: op.operationId } : result;
+    if (op.fromVersion === this.currentVersion) return { ...result, state: op.state, errorCode: op.errorCode ?? 'update_failed', operationId: op.operationId };
+    return result;
+  }
+  // 업데이트 확인 also puts away the end of the last update, so that the release can be tried again.
+  check() {
+    const op = this.operation();
+    if (op && (!activePhases.has(op.state) || this.stuck(op, this.now()))) this.dismissed = op.operationId;
+    if (this.lost) this.dismissed = this.lost.operationId;
+    this.lost = null;
+    return super.check();
+  }
+  apply({ releaseId, fromVersion } = {}) {
+    if (!this.helperReady()) throw new HttpError(409, 'update_manual_docker');
+    const now = this.now(), op = this.operation();
+    if ((this.pending && now - this.pending.at < this.pickupMs) || (op && activePhases.has(op.state) && !this.stuck(op, now))) throw new HttpError(409, 'update_busy');
+    // What the console shows must be the release offered: the end of a failed
+    // update is put away by 업데이트 확인 first, as on the native updater.
+    const s = this.state;
+    if (this.status().state !== 'available' || s.phase !== 'available' || !s.release || releaseId !== s.releaseId) throw new HttpError(409, 'update_check_required');
+    if (fromVersion !== this.currentVersion) throw new HttpError(409, 'update_version_changed');
+    const operationId = randomUUID();
+    const body = JSON.stringify({ schema: 1, operationId, version: s.release.version, fromVersion: this.currentVersion }) + '\n';
+    const target = join(this.dir, 'request', 'update.json'), temporary = join(this.dir, 'request', '.update-' + operationId + '.tmp');
+    // Whole or not at all: the helper wakes when update.json appears.
+    try { writeFileSync(temporary, body, { flag: 'wx', mode: 0o600 }); renameSync(temporary, target); }
+    catch { try { unlinkSync(temporary); } catch { /* not written */ } throw new HttpError(503, 'server_update_unavailable'); }
+    this.pending = { operationId, at: now }; this.lost = null; this.dismissed = null;
+    return { accepted: true, operationId };
+  }
+}
+
 // The broker's server update source. An updater socket (the native install, or
-// a root Docker updater) keeps the full check/apply path unchanged; only a
-// Docker Compose install without one gets the read-only signed feed check.
+// a root Docker updater) keeps the full check/apply path unchanged; a Docker
+// install with the console helper's folder gets the console update, and
+// without it the read-only signed feed check.
 export function selectServerUpdate(config, currentVersion) {
   if (config.updateSocket) return new ServerUpdateClient(config.updateSocket);
+  if (config.deploymentKind === 'docker' && config.dockerUpdateFeed && config.consoleUpdateDir) return new DockerConsoleUpdate({ feed: config.dockerUpdateFeed, currentVersion, consoleDir: config.consoleUpdateDir });
   if (config.deploymentKind === 'docker' && config.dockerUpdateFeed) return new DockerReleaseCheck({ feed: config.dockerUpdateFeed, currentVersion });
   return null;
 }

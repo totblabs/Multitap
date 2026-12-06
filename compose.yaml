@@ -7,9 +7,11 @@ name: multitap
 
 services:
   broker:
-    # MULTITAP_VERSION is the release to run; the admin console's server update
-    # page shows the exact commands when a newer signed release exists.
-    image: ${MULTITAP_IMAGE:-ghcr.io/totblabs/multitap-broker}:${MULTITAP_VERSION:-1.2.28}
+    # MULTITAP_VERSION is the release to run. A server set up with the install
+    # command is updated from the admin console (its helper, see
+    # MULTITAP_CONSOLE_UPDATE_DIR) or with `multitap update`; for a Compose
+    # install of one's own the console shows the exact commands.
+    image: ${MULTITAP_IMAGE:-ghcr.io/totblabs/multitap-broker}:${MULTITAP_VERSION:-1.2.29}
     user: "1000:1000"
     init: true
     restart: unless-stopped
@@ -42,6 +44,12 @@ services:
       MULTITAP_TLS_MODE: proxy
       MULTITAP_TRUSTED_PROXIES: ${MULTITAP_TRUSTED_PROXIES:-}
       MULTITAP_DOCKER_UPDATE_FEED: ${MULTITAP_DOCKER_UPDATE_FEED:-}
+      # The admin console's server update (console-update-v1): the server
+      # leaves its request in console/request and reads the result in
+      # console/state, the two folders mounted below. The helper that does the
+      # update is the install command's (deploy/docker/multitap); without it
+      # the console shows the commands, as for a Compose install of one's own.
+      MULTITAP_CONSOLE_UPDATE_DIR: /run/multitap-console
       # UDP media relay on 18481 like the native install. Apps and Hosts send
       # to the address they connected on, at the published UDP port: the server
       # must be told that port. The two relay lists and MULTITAP_UDP_MEDIA are
@@ -58,6 +66,8 @@ services:
       - "${MULTITAP_UDP_PUBLISH_PORT:-18481}:${MULTITAP_UDP_PORT:-18481}/udp"
     volumes:
       - broker-data:/var/lib/multitap
+      - ./console/request:/run/multitap-console/request
+      - ./console/state:/run/multitap-console/state:ro
     read_only: true
     tmpfs:
       - /tmp:rw,nosuid,nodev,noexec,size=16777216,uid=1000,gid=1000,mode=1770

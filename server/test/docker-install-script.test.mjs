@@ -9,7 +9,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
-import { writeFileSync, readFileSync, existsSync, mkdirSync, copyFileSync } from 'node:fs';
+import { writeFileSync, readFileSync, existsSync, mkdirSync, copyFileSync, readdirSync } from 'node:fs';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { VERSION } from '../src/restore-cli.mjs';
@@ -94,7 +94,10 @@ test('outside access is opened only when asked for: the address is listed for th
   assert.equal(m.dotenv().MULTITAP_HTTP_ORIGIN, 'http://192.0.2.20:18480,http://203.0.113.7:18480');
   assert.deepEqual(m.policy().publicIp, { follow: true, origin: 'http://203.0.113.7:18480' });
   assert.match(result.out, /In apps and Hosts, enter http:\/\/192\.0\.2\.20:18480\n\s+→ From outside: http:\/\/203\.0\.113\.7:18480/); assert.match(result.out, /http:\/\/203\.0\.113\.7:18480 is registered, and the server follows the public IP when it changes\./);
-  assert.equal(m.read('systemctl-calls'), ''); assert.equal(existsSync(join(m.dir, 'public-ip')), false);
+  // No public IP timer: the only units are the console helper's (deploy/docker/multitap, the admin console's server update).
+  assert.equal(m.read('systemctl-calls'), 'daemon-reload\nenable --now multitap-console.path\n'); assert.equal(existsSync(join(m.dir, 'public-ip')), false);
+  assert.deepEqual(readdirSync(m.units).sort(), ['multitap-console.path', 'multitap-console.service']);
+  assert.deepEqual(JSON.parse(readFileSync(join(m.dir, 'console', 'state', 'helper.json'), 'utf8')).protocol, 'console-update-v1');
   assert.equal((result.calls.match(/^compose (up|restart|start)/gm) ?? []).length, 1, 'one start: the setup code that was printed stays valid');
   // Without a terminal nothing unencrypted is opened to the internet unless it was asked for.
   const quiet = installer(t);

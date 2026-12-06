@@ -43,7 +43,8 @@ case "$1" in
       inspect) [ -z "${FAKE_NO_IMAGE:-}" ] ;;
       *) exit 0 ;;
     esac ;;
-  pull) exit 0 ;;
+  # FAKE_PULL_FAIL: the registry cannot be reached.
+  pull) [ -z "${FAKE_PULL_FAIL:-}" ] || exit 1 ;;
   info) printf '%s\n' "$F" ;;
   # docker inspect -f <format> <id>: state, health, restart count and the image's release label.
   # A server that cannot start keeps restarting: the restart count says so at once.

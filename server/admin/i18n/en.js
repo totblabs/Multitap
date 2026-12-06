@@ -3175,6 +3175,7 @@ export default {
   "system.dockerCompose": "If you run Compose yourself, change MULTITAP_VERSION in .env to the new version and run docker compose pull && docker compose up -d .",
   "system.dockerCliStep": "Run this on a server installed with the install command. It backs up first, then moves to the new version.",
   "system.dockerComposeSummary": "If you run Compose yourself",
+  "system.dockerConsoleOnce": "After it runs once, later updates can be applied right here.",
   "backup.dockerNote": "This server (a Docker install) restores with a command on the server. Here you can check the file.",
   "backup.dockerCommand": "{command} <backup file>",
   "backup.dockerHelp": "Copy the backup file to the server and run the command above. It asks for the backup password, shows the contents and asks before restoring.\nThe data from before the restore stays as a safety backup in /opt/multitap/backups.",

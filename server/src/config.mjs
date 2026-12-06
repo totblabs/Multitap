@@ -6,7 +6,7 @@ import { fileURLToPath } from 'node:url';
 import { trustedProxies } from './security.mjs';
 import { normalizeBrokerOrigin, deploymentPort, explicitHttpOptIn } from './transport-policy.mjs';
 import { parseUdpMediaScope, parseUdpRelays } from './udp-media.mjs';
-import { dockerUpdateFeed } from './docker-update-check.mjs';
+import { dockerUpdateFeed, consoleUpdateDir } from './docker-update-check.mjs';
 import { normalizeServerAccess, legacyServerAccess, allowedServerOrigins, serverAccessTransport, decodeServerAccessState, maxExtraOrigins, serverAccessHash } from '../update/server-access-policy.mjs';
 import { selfAccessPaths, selfAccessFixed, conformSelfAccess, decodeSelfPolicy, selfPolicyRevision, selfEnvSeed, revertUnloadableSelfPolicy } from './self-access.mjs';
 
@@ -258,6 +258,8 @@ export function configuration(env = process.env, { readAccessFile = readProtecte
     // Docker Compose installs without an updater socket: the signed public
     // release feed that docker-update-check.mjs reads (null = no check).
     dockerUpdateFeed: dockerUpdateFeed(env.MULTITAP_DOCKER_UPDATE_FEED),
+    // A Docker install whose machine has the console helper (deploy/docker/multitap): the folder it shares with it.
+    consoleUpdateDir: deploymentKind === 'docker' ? consoleUpdateDir(env.MULTITAP_CONSOLE_UPDATE_DIR) : null,
     udp,
     hostRoute: hostRoute(env.MULTITAP_HOST_ROUTE),
   };

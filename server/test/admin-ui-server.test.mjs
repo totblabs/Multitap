@@ -101,6 +101,8 @@ test('Docker Compose server update shows the verified newer version and its exac
   assert.match(content.textContent, /새 버전 1\.0\.0/); assert.match(content.textContent, /공개 1\.0\.0/);
   // A server made with the install command: one command; editing Compose by hand and building from source are folded below.
   assert.deepEqual([...content.querySelectorAll('.docker-update > .shell-command code')].map(node => node.textContent), ['sudo multitap update']);
+  // The same command sets up the console's update (console-update-v1).
+  assert.equal(content.querySelector('.docker-update [data-console-once]').textContent, '한 번 실행하면 다음부터는 이 화면에서 바로 업데이트할 수 있어요.');
   const folds = [...content.querySelectorAll('.docker-update details')];
   assert.deepEqual(folds.map(node => node.querySelector('summary').textContent), ['Compose를 직접 운영한다면', '소스에서 빌드했다면']);
   assert.deepEqual([...folds[0].querySelectorAll('.shell-command code')].map(node => node.textContent), commands);
@@ -111,6 +113,33 @@ test('Docker Compose server update shows the verified newer version and its exac
   assert.deepEqual(writes.map(w => w.path), ['/api/v1/admin/server-update/check']);
   assert.equal(content.querySelector('.docker-update'), null, 'commands disappear once the server is current');
   assert.match(content.textContent, /최신 버전/);
+});
+
+test('a Docker server with the console helper updates from here: the 업데이트 button, no commands, and the progress while it restarts', async t => {
+  const user = { id: 'fixture-owner', username: 'owner', role: 'admin', mustChangeCredentials: false }, inventory = { users: [user], desktops: [], assignments: [], audit: [], proxmox: { configured: true } };
+  const releaseId = 'd'.repeat(64), update = { state: 'available', feedConfigured: true, applySupported: true, channel: 'docker-console-update', currentVersion: '1.2.29', releaseId, latest: { version: '1.2.30', releasedAt: '2026-12-06T00:00:00.000Z', changelog: '서버 1.2.30' } };
+  let down = false;
+  const f = await loadAdmin(t, 'server-update-docker-console', user, inventory, { deploymentKind: 'docker', respond: async url => {
+    if (url.endsWith('/server-info')) { if (down) throw new TypeError('Failed to fetch'); return { ok: true, status: 200, json: async () => ({ service: 'multitap-broker', version: '1.2.29', deployment: { kind: 'docker', configured: true }, update, checkedAt: '2026-12-06T01:00:00.000Z' }) }; }
+    if (url.endsWith('/server-update/apply')) return { ok: true, status: 202, json: async () => ({ accepted: true, operationId: 'op' }) };
+    return null;
+  } });
+  f.navigate('updates'); await f.settle();
+  assert.match(f.content.textContent, /새 버전 1\.2\.30/);
+  assert.equal(f.content.querySelector('.docker-update'), null, 'no commands to copy');
+  assert.doesNotMatch(f.content.textContent, /적용은 서버에서 직접 해요|sudo multitap update/);
+  const apply = [...f.content.querySelectorAll('button')].find(b => b.textContent === '업데이트');
+  assert.ok(apply, 'the button'); assert.equal(apply.disabled, false);
+  assert.match(f.content.textContent, /백업 → 적용 → 재시작 → 상태 확인/);
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  f.click(f.content, '업데이트'); await f.settle(); await document.querySelector('#modal-form').onsubmit({ preventDefault() {} }); await f.settle();
+  assert.deepEqual(f.writes.map(write => [write.path, write.data]), [['/api/v1/admin/server-update/apply', { releaseId, fromVersion: '1.2.29', confirm: true }]]);
+  const progress = () => f.content.querySelector('.server-release .progress-block p')?.textContent ?? null;
+  update.state = 'backing_up'; t.mock.timers.tick(1500); await f.settle();
+  assert.ok(progress(), 'the helper\'s step is shown');
+  // The server stops for the copy: the page waits for it, as on the native install.
+  down = true; t.mock.timers.tick(1500); await f.settle();
+  assert.equal(progress(), '서버가 다시 시작되는 동안 연결을 확인하고 있어요.');
 });
 
 test('header update indicator: the sidebar badge source, shown only for a verified newer version, opens 업데이트, icon only when narrow', async t => {

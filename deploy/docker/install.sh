@@ -560,6 +560,9 @@ main() {
   ok "$(t "서버($VERSION)가 응답해요" "Server $VERSION is answering")"
 
   touch "$DIR/.installed"
+  # The helper that lets the admin console update this server (deploy/docker/multitap,
+  # "the admin console's server update"). Without it the console shows the command.
+  /usr/local/bin/multitap console-helper >/dev/null 2>&1 || true
   # The same command an administrator would run: the server follows its public IP itself.
   if [ "$FOLLOW_PUBLIC" = yes ]; then
     /usr/local/bin/multitap public-ip on >/dev/null 2>&1 || warn "$(t "공인 IP 따라가기를 켜지 못했어요. 나중에: 관리자 페이지 > 서버 접속 설정" "Could not turn on public IP following. Later: admin console > Server access")"

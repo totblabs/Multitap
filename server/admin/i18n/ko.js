@@ -3176,6 +3176,7 @@ export default {
   "system.dockerCompose": "Compose를 직접 운영한다면 .env의 MULTITAP_VERSION을 새 버전으로 바꾸고 docker compose pull && docker compose up -d 를 실행해요.",
   "system.dockerCliStep": "설치 명령으로 설치한 서버에서 실행하세요. 먼저 백업하고 새 버전으로 바꿔요.",
   "system.dockerComposeSummary": "Compose를 직접 운영한다면",
+  "system.dockerConsoleOnce": "한 번 실행하면 다음부터는 이 화면에서 바로 업데이트할 수 있어요.",
   "backup.dockerNote": "이 서버(Docker 설치)는 서버에서 명령으로 복원해요. 여기서는 파일 확인까지 할 수 있어요.",
   "backup.dockerCommand": "{command} <백업 파일>",
   "backup.dockerHelp": "백업 파일을 서버로 옮긴 뒤 위 명령을 실행하세요. 백업 암호를 묻고, 내용을 보여 준 뒤 복원할지 물어요.\n복원 전 데이터는 /opt/multitap/backups에 안전 백업으로 남아요.",

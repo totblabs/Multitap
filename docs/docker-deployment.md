@@ -154,11 +154,19 @@ MULTITAP_UDP_MEDIA=on
 | 연결한 Proxmox | 데스크톱 목록, 전원, Console | Proxmox 연결 지우기 |
 | 저장한 자기 주소 | 서버 접속 설정을 저장한 직후, 새 주소로 자기 자신에게 닿는지 확인 | (저장할 때만) |
 
-`install.sh`와 `multitap update`는 실행할 때 `github.com`·`raw.githubusercontent.com`(버전 확인, `compose.yaml`과 `multitap`), `ghcr.io`(이미지), `download.docker.com`(Docker가 없을 때)에서 받습니다. `install.sh`는 밖에서 접속하는 주소를 묻기 위해 공인 IP를 한 번 확인합니다.
+`install.sh`, `multitap update`, 관리자 페이지의 서버 업데이트(도우미)는 실행할 때 `github.com`·`raw.githubusercontent.com`(버전 확인, `compose.yaml`과 `multitap`), `ghcr.io`(이미지), `download.docker.com`(Docker가 없을 때)에서 받습니다. `install.sh`는 밖에서 접속하는 주소를 묻기 위해 공인 IP를 한 번 확인합니다.
 
 ## 업데이트
 
-관리자 페이지 **업데이트** 화면이 실행 중인 버전과 새 버전 여부를 보여줍니다. 새 버전이 있으면 변경 내역과 실행할 명령을 그대로 보여줍니다. 관리자 페이지가 직접 이미지를 받거나 재시작하지는 않습니다.
+관리자 페이지 **업데이트** 화면이 실행 중인 버전과 새 버전 여부를 보여줍니다.
+
+설치 명령(`install.sh`)으로 만든 서버는 그 화면의 **업데이트** 버튼으로 올립니다(console-update-v1). 일은 설치 명령이 함께 깐 도우미가 서버 컴퓨터에서 `multitap update`와 똑같이 합니다.
+- 브로커는 Docker나 root에 닿지 않습니다. `/opt/multitap/console/request`(브로커 계정의 폴더)에 요청 파일 하나를 남기고, `/opt/multitap/console/state`(root 폴더, 읽기 전용으로 마운트)에서 결과를 읽습니다.
+- systemd 경로 단위 `multitap-console.path`가 요청을 보고 `multitap console-run`(`multitap-console.service`)을 한 번 실행합니다.
+- 도우미는 요청을 만든 버전이 지금 실행 중이고, 요청한 버전이 그보다 새 버전이면서 GitHub가 말하는 공개 최신 버전일 때만 올립니다. 다른 버전, 예전 버전, 다른 명령은 하지 않습니다. 진행 단계와 끝난 결과(성공, 되돌림, 실패 이유)는 관리자 페이지에 나오고, 출력 전체는 `/opt/multitap/console/last-update.log`(root만)에 남습니다.
+- 도우미는 `multitap update`·`status`·`start`·`restart`가 설치하거나 고칩니다. 화면에 버튼 대신 명령이 보이는 서버는 `sudo multitap update`를 한 번 실행하면 그다음부터 버튼으로 됩니다.
+
+Compose를 직접 운영하면 화면에 변경 내역과 실행할 명령이 나옵니다. 브로커가 직접 이미지를 받거나 재시작하지는 않습니다.
 
 ```sh
 sed -i '/^MULTITAP_VERSION=/d' .env && echo 'MULTITAP_VERSION=1.1.1' >> .env
@@ -267,7 +275,7 @@ node tools/release/github-release-bundle.mjs bundle <모은 폴더> server/relea
 - **HTTP (no certificate):** enter `http://<server IP>:18480` as the HTTP address in Server access; the published port must be `MULTITAP_PUBLISH_PORT=0.0.0.0:18480` (IPv4 only: with a bare `18480`, Docker's IPv6 proxy hop arrives from the network gateway and can pose as the trusted HTTPS proxy). Works alone or beside the HTTPS address on the same listener (not with `compose.direct-https.yaml`). **No encryption:** passwords, screens and keystrokes travel in clear. Use it on a trusted network. Forwarding it from the internet works too (turn on "Follow the public IP" to keep the public IP registered), but then all of it crosses the internet in clear: HTTPS is the recommendation from outside. In the Windows client choose `HTTP`, enter `<server IP>:18480`, run the connection test and accept the per-address HTTP prompt.
 - **Reverse proxy:** forward HTTPS to `http://127.0.0.1:18480` with `Host`, `X-Forwarded-Proto: https` and WebSocket upgrade headers (nginx example above).
 - **UDP media:** the relay listens on UDP 18481 (as on the native install) and Compose publishes it and tells the server the published port. Apps and Hosts send to the host of the address they connected on, at that port, so opening and forwarding UDP 18481 in the firewall and router is all it takes. UDP stays off (sessions stay on WebSocket) when the UDP port is published on loopback only, when the address is an IPv6 literal, when the HTTPS name is a proxy or tunnel on another machine that does not forward UDP, or when only one relay list is set. `MULTITAP_UDP_HOST_RELAYS`, `MULTITAP_UDP_CLIENT_RELAYS` (both) with `MULTITAP_UDP_MEDIA=on` name another UDP address. The server contacts no STUN server.
-- **Updates:** the admin console checks the project's signed `server-updates-docker.json` (GitHub Releases, Ed25519, pinned key) and shows the exact commands; it never pulls or restarts by itself. `MULTITAP_DOCKER_UPDATE_FEED=off` disables the outbound check. Feed: `https://github.com/totblabs/Multitap/releases/latest/download/server-updates-docker.json`. Images: built by GitHub Actions for linux/amd64 on every GitHub Release and pushed as `ghcr.io/totblabs/multitap-broker:<version>` and `:latest` ([docs/releasing.md](releasing.md)). Data, `vault.key` and downloads live in the `multitap-broker-data` volume; never use `down -v`.
+- **Updates:** the admin console checks the project's signed `server-updates-docker.json` (GitHub Releases, Ed25519, pinned key) A server set up with `install.sh` is updated with the console's **Update** button: the broker leaves one request file in `/opt/multitap/console/request` and a systemd path unit on the machine runs `multitap console-run`, which does exactly `multitap update` and only to the newest public release, newer than the running one (console-update-v1). A Compose install of one's own gets the exact commands; the broker never pulls or restarts by itself. `MULTITAP_DOCKER_UPDATE_FEED=off` disables the outbound check. Feed: `https://github.com/totblabs/Multitap/releases/latest/download/server-updates-docker.json`. Images: built by GitHub Actions for linux/amd64 on every GitHub Release and pushed as `ghcr.io/totblabs/multitap-broker:<version>` and `:latest` ([docs/releasing.md](releasing.md)). Data, `vault.key` and downloads live in the `multitap-broker-data` volume; never use `down -v`.
 - **Build from source:** `docker compose -f compose.yaml -f compose.build.yaml up -d --build`, with a prepared bundle in `server/release-bundle/` (the release's `multitap-release-bundle-<version>.tar.gz`: `rm -rf server/release-bundle && mkdir server/release-bundle && tar -xzf multitap-release-bundle-<version>.tar.gz -C server/release-bundle`), or an empty development bundle and `MULTITAP_ALLOW_EMPTY_RELEASE_BUNDLE=true`.
 - **Outbound connections:** the signed release feed on GitHub (at most hourly while the console is open; `MULTITAP_DOCKER_UPDATE_FEED=off`), `https://1.1.1.1/cdn-cgi/trace` every 10 minutes only while public IP following is on, the Proxmox you connected, and its own new addresses right after a save.
 - **Memory:** the container is limited to 512 MB; `MULTITAP_MEMORY_LIMIT=1g` in `.env` raises it.

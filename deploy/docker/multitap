@@ -29,6 +29,10 @@ KERNEL=${MULTITAP_KERNEL_DIR:-/proc/sys/net/core}
 SYSCTLS=${MULTITAP_SYSCTL_DIR:-/etc/sysctl.d}
 # How many of the copies `multitap update` makes by itself are kept (see backup).
 UPDATE_COPIES=3
+# The folder this machine shares with the server for the admin console's
+# server update, and the request being done now (see console_run).
+CONSOLE=$DIR/console
+CONSOLE_OPERATION='' CONSOLE_FROM='' CONSOLE_TO='' CONSOLE_STARTED=''
 
 # Language (docs/i18n.md). .env is root-only: without root the locale decides.
 saved_lang=$( { grep -E '^MULTITAP_LANG=' "$DIR/.env" 2>/dev/null | tail -n 1 | cut -d= -f2-; } || true)
@@ -63,6 +67,8 @@ step() {
   local n=$1 total=$2 bar='' i; shift 2
   for ((i = 1; i <= total; i++)); do if [ "$i" -le "$n" ]; then bar+=$BAR_DONE; else bar+=$BAR_TODO; fi; done
   printf '  %s[%s]%s %d/%d %s\n' "$CYAN" "$bar" "$OFF" "$n" "$total" "$*"
+  # An update the admin console asked for: the console shows the same step.
+  [ -z "$CONSOLE_OPERATION" ] || console_step "$n"
 }
 
 usage() {
@@ -258,13 +264,16 @@ wait_ready_once() {
   return 1
 }
 
-newest_version() {
+latest_release() { # the newest public release, as the redirect of releases/latest names it; false when it cannot be found
   local url
   url=$(curl -fsI -o /dev/null -w '%{redirect_url}' "https://github.com/$REPOSITORY/releases/latest" || true)
   case "$url" in
     */tag/v[0-9]*) printf '%s\n' "${url##*/tag/v}" ;;
-    *) fail "$(t "새 버전을 확인하지 못했어요. 'multitap update 1.2.3'처럼 버전을 정해 주세요." "Could not find the newest release. Choose a version, e.g. 'multitap update 1.2.3'.")" ;;
+    *) return 1 ;;
   esac
+}
+newest_version() {
+  latest_release || fail "$(t "새 버전을 확인하지 못했어요. 'multitap update 1.2.3'처럼 버전을 정해 주세요." "Could not find the newest release. Choose a version, e.g. 'multitap update 1.2.3'.")"
 }
 
 # ---- server access -----------------------------------------------------------
@@ -814,6 +823,214 @@ restore() {
   fail "$(t "되돌리기도 하지 못했어요. 이유: $reason  안전 백업 파일은 남아 있어요: $DIR/backups/$safety  되돌리려면: sudo multitap restore $DIR/backups/$safety  기록: multitap logs" "Going back failed too. Reason: $reason  The safety backup is still there: $DIR/backups/$safety  To put it back: sudo multitap restore $DIR/backups/$safety  Log: multitap logs")"
 }
 
+# ---- update ------------------------------------------------------------------
+update_server() { # update_server [release]: back up, then move to that release (the newest public one without it)
+  local current target arrow policy
+  current=$(version)
+  target=${1:-$(newest_version)}
+  case "$target" in [0-9]*.[0-9]*.[0-9]*) ;; *) fail "$(t "버전을 알 수 없어요: $target" "Unknown version: $target")" ;; esac
+  if [ "$target" = "$current" ] && running; then
+    ok "$(t "이미 $current이에요." "Already on $current.")"
+    install_console_helper
+    # The release is the same, the machine's limit may not be: a server that
+    # started under the small one keeps its small buffer until it starts again.
+    if udp_buffers_note; then
+      say "$(t "새 한도로 서버를 다시 시작해요. 접속 중인 연결은 끊겨요." "Restarting the server under the new limit. Open connections end.")"
+      compose restart broker >/dev/null 2>&1 || fail "$(t "다시 시작하지 못했어요. 기록: multitap logs" "Could not restart. Log: multitap logs")"
+      wait_ready || fail "$(t "다시 시작했지만 서버가 응답하지 않아요. 기록: multitap logs" "Restarted, but the server does not answer. Log: multitap logs")"
+      ok "$(t "다시 시작했어요." "Restarted.")"
+    fi
+    exit 0
+  fi
+  # Without a version the newest public release is the target, and it never
+  # takes the server back: a server on a newer release than that one stays.
+  # Going back is asked for by name (multitap update 1.2.3).
+  if [ -z "${1:-}" ] && older_release "$target" "$current"; then
+    ok "$(t "지금 $current은 공개된 최신 버전($target)보다 새 버전이에요. 바꾼 것은 없어요." "This server runs $current, which is newer than the latest public release ($target). Nothing was changed.")"
+    note "$(t "예전 버전으로 돌아가려면 버전을 적어요: multitap update $target" "To go back to an earlier release, name it: multitap update $target")"
+    exit 0
+  fi
+  arrow='→'; [ "$VT" = no ] || arrow='->'
+  say "$(t "Multitap 서버 $current $arrow $target" "Multitap server $current $arrow $target")"
+  step 1 5 "$(t "새 버전 받기" "Downloading the new version")"
+  if docker image inspect "$(image):$target" >/dev/null 2>&1; then
+    note "$(t "이미 받아 둔 이미지예요." "The image is already here.")"
+  elif [ -t 1 ]; then
+    # Docker's own progress: the bytes each layer actually received.
+    docker pull "$(image):$target" || fail "$(t "$target 이미지를 받지 못했어요. 지금 서버는 그대로예요." "Could not download the $target image. The current server is unchanged.")"
+  else
+    docker pull --quiet "$(image):$target" >/dev/null || fail "$(t "$target 이미지를 받지 못했어요. 지금 서버는 그대로예요." "Could not download the $target image. The current server is unchanged.")"
+  fi
+  step 2 5 "$(t "데이터 백업 (서버를 잠깐 멈춰요)" "Backing up the data (the server stops for a moment)")"
+  backup update
+  prune_update_copies
+  step 3 5 "$(t "새 버전의 설정 파일 받기" "Getting the new release's files")"
+  # The new release's compose file, kept beside the previous one.
+  if [ -z "${MULTITAP_LOCAL:-}" ]; then
+    if curl -fsSL "https://raw.githubusercontent.com/$REPOSITORY/v$target/compose.yaml" -o "$DIR/compose.yaml.new"; then
+      cp "$DIR/compose.yaml" "$DIR/compose.yaml.previous"; mv "$DIR/compose.yaml.new" "$DIR/compose.yaml"
+    fi
+    curl -fsSL "https://raw.githubusercontent.com/$REPOSITORY/v$target/deploy/docker/multitap" -o /usr/local/bin/multitap.new \
+      && chmod 0755 /usr/local/bin/multitap.new && mv /usr/local/bin/multitap.new /usr/local/bin/multitap || true
+  fi
+  cp "$DIR/.env" "$DIR/.env.previous"
+  # The container is recreated now: address lines that a saved policy has
+  # superseded go (see "server access" above). A server that does not know
+  # the command yet gives no answer, and its lines stay. A release from
+  # before the saved policy gets the saved addresses as its lines instead.
+  policy=''
+  if access show && [ "$(kv source "$ACCESS")" = saved ]; then policy=$ACCESS; fi
+  set_env MULTITAP_VERSION "$target"
+  if [ -n "$policy" ]; then
+    if knows_policy; then drop_env_seed; else write_env_seed "$policy"; fi
+  fi
+  # The folders a release with the console's update mounts (compose.yaml): made
+  # here, so that Docker does not make the server's own one as root.
+  console_folders
+  step 4 5 "$(t "새 버전 시작" "Starting the new version")"
+  udp_buffers_note || true
+  compose up -d --quiet-pull >/dev/null 2>&1 || true
+  step 5 5 "$(t "새 버전이 응답하기를 기다려요" "Waiting for the new version to answer")"
+  if WAIT_CLOCK=yes wait_ready "$target"; then
+    ok "$(t "$target 버전으로 올렸어요. 데이터는 그대로예요." "Updated to $target. Your data is unchanged.")"
+    # Run again on the same release, the one before it is not known here:
+    # nothing is removed, so the way back stays.
+    [ "$target" = "$current" ] || prune_images "$target" "$current"
+    unusable_policy || adopt_host_timer
+    install_console_helper
+  else
+    warn "$(t "새 버전이 응답하지 않아 $current 버전으로 되돌려요." "The new version did not answer; going back to $current.")"
+    cp "$DIR/.env.previous" "$DIR/.env"
+    [ -f "$DIR/compose.yaml.previous" ] && cp "$DIR/compose.yaml.previous" "$DIR/compose.yaml"
+    compose up -d >/dev/null 2>&1 || true
+    if wait_ready "$current"; then
+      console_end rolled_back update_health_failed
+      fail "$(t "$target 버전이 시작하지 않았어요. $current 버전으로 되돌렸고 서버는 다시 실행 중이에요. 기록: multitap logs" "$target did not start. Went back to $current and the server is running again. Log: multitap logs")"
+    fi
+    console_end recovery_required update_recovery_required
+    fail "$(t "$target 버전이 시작하지 않았고, 되돌린 $current 버전도 응답하지 않아요. 기록: multitap logs  백업: $DIR/backups" "$target did not start, and $current does not answer after going back either. Log: multitap logs  Backups: $DIR/backups")"
+  fi
+}
+
+# ---- the admin console's server update ---------------------------------------
+# console-update-v1 (server/src/docker-update-check.mjs, DockerConsoleUpdate).
+# 업데이트 in the admin console moves the server to the newest release as
+# `multitap update` does, without anybody signing in to this machine. The
+# server has no way to Docker or to root. It leaves one small request file in
+# $CONSOLE/request, a folder of its own that compose.yaml mounts into the
+# container, and reads the result in $CONSOLE/state, root's folder, mounted
+# read-only. A systemd path unit on this machine sees the request and starts
+# `multitap console-run` once, which takes the request and runs update_server.
+# That is all the helper does. The request names a release, and it is done only
+# when the release running now made it, for a release newer than itself that
+# is also the newest public one (asked of GitHub here, not of the server). So
+# the server cannot choose what runs on this machine, take itself back to an
+# older release or start anything else, and a request it repeats changes
+# nothing once the update is done.
+console_folders() {
+  install -d -o root -g root -m 0755 "$CONSOLE" "$CONSOLE/state"
+  install -d -o "$BROKER_UID" -g "$BROKER_GID" -m 0700 "$CONSOLE/request"
+  # Docker makes a missing folder of a mount itself, as root's: the server's own one is given to it.
+  chown "$BROKER_UID:$BROKER_GID" "$CONSOLE/request" && chmod 0700 "$CONSOLE/request"
+}
+systemd_here() { [ -n "${MULTITAP_UNIT_DIR:-}" ] || [ -d /run/systemd/system ]; }
+console_units_text() { # console_units_text path|service
+  printf '%s\n' "# Multitap: the admin console's server update (deploy/docker/multitap, console-update-v1)" '[Unit]'
+  if [ "$1" = path ]; then
+    printf '%s\n' 'Description=Multitap: wait for a server update asked for in the admin console' '' '[Path]' \
+      "PathExists=$CONSOLE/request/update.json" 'Unit=multitap-console.service' '' '[Install]' 'WantedBy=multi-user.target'
+  else
+    printf '%s\n' 'Description=Multitap: update the server as the admin console asked' 'After=docker.service' 'Wants=docker.service' '' '[Service]' \
+      'Type=oneshot' 'Environment=HOME=/root' "Environment=MULTITAP_DIR=$DIR" 'ExecStart=/usr/local/bin/multitap console-run' 'TimeoutStartSec=30min'
+  fi
+}
+console_helper_ready() { [ -f "$UNITS/multitap-console.path" ] && [ -f "$UNITS/multitap-console.service" ] && [ -f "$CONSOLE/state/helper.json" ]; }
+# Sets the helper up, or brings its units up to date. It says so when it was not there before.
+install_console_helper() {
+  local was=no kind changed=no
+  systemd_here || return 0
+  console_helper_ready && was=yes
+  console_folders
+  for kind in path service; do
+    console_units_text "$kind" > "$UNITS/multitap-console.$kind.new"
+    if cmp -s "$UNITS/multitap-console.$kind.new" "$UNITS/multitap-console.$kind"; then rm -f "$UNITS/multitap-console.$kind.new"
+    else mv -f "$UNITS/multitap-console.$kind.new" "$UNITS/multitap-console.$kind"; changed=yes; fi
+  done
+  [ "$changed" = no ] || systemctl daemon-reload >/dev/null 2>&1 || true
+  if ! systemctl enable --now multitap-console.path >/dev/null 2>&1; then
+    rm -f "$CONSOLE/state/helper.json"
+    warn "$(t "관리자 페이지에서 서버를 업데이트하는 도우미를 켜지 못했어요. 업데이트는 multitap update 로 해요." "Could not turn on the helper that updates the server from the admin console. Update with multitap update.")"
+    return 0
+  fi
+  # Written last: the server offers the console's update only once something here waits for its request.
+  printf '%s\n' '{"schema":1,"protocol":"console-update-v1","commands":["update"]}' > "$CONSOLE/state/helper.json.new"
+  chmod 0644 "$CONSOLE/state/helper.json.new" && mv -f "$CONSOLE/state/helper.json.new" "$CONSOLE/state/helper.json"
+  [ "$was" = yes ] || ok "$(t "이제 관리자 페이지 > 업데이트에서 서버도 업데이트할 수 있어요." "The server can now be updated from the admin console > Updates as well.")"
+}
+remove_console_helper() {
+  systemctl disable --now multitap-console.path >/dev/null 2>&1 || true
+  rm -f "$UNITS/multitap-console.path" "$UNITS/multitap-console.service" "$CONSOLE/state/helper.json"
+  systemctl daemon-reload >/dev/null 2>&1 || true
+}
+# What the admin console reads about the request being done: its operation,
+# the two releases, the state and the reason it ended. Never a log line.
+console_state() { # console_state <state> [error code]
+  local error=null now
+  [ -z "${2:-}" ] || error="\"$2\""
+  now=$(date -u +%Y-%m-%dT%H:%M:%SZ)
+  {
+    printf '{"schema":1,"operationId":"%s","fromVersion":"%s","toVersion":"%s","state":"%s","errorCode":%s,"startedAt":"%s","updatedAt":"%s"}\n' \
+      "$CONSOLE_OPERATION" "$CONSOLE_FROM" "$CONSOLE_TO" "$1" "$error" "${CONSOLE_STARTED:-$now}" "$now" > "$CONSOLE/state/update.json.new" \
+      && chmod 0644 "$CONSOLE/state/update.json.new" && mv -f "$CONSOLE/state/update.json.new" "$CONSOLE/state/update.json"
+  } 2>/dev/null || true
+}
+console_step() { case "$1" in 1) console_state downloading ;; 2) console_state backing_up ;; 3) console_state applying ;; 4) console_state restarting ;; 5) console_state health_check ;; esac; }
+console_end() { [ -z "$CONSOLE_OPERATION" ] || console_state "$@"; }
+console_last_state() { sed -n 's/.*"state":"\([a-z_]*\)".*/\1/p' "$CONSOLE/state/update.json" 2>/dev/null | head -n 1 || true; }
+console_run() {
+  local file=$CONSOLE/request/update.json body='' current newest result=0 last
+  local re='^\{"schema":1,"operationId":"([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})","version":"([0-9]{1,6}\.[0-9]{1,6}\.[0-9]{1,6})","fromVersion":"([0-9]{1,6}\.[0-9]{1,6}\.[0-9]{1,6})"\}$'
+  [ -e "$file" ] || [ -L "$file" ] || return 0
+  # The server's folder is the server's: only a plain file is read, at most
+  # 512 bytes and five seconds, and whatever is there is removed unread or
+  # read. Content that is not exactly a request is never used or shown.
+  if [ -f "$file" ] && [ ! -L "$file" ]; then body=$(timeout 5 head -c 512 -- "$file" 2>/dev/null || true); fi
+  rm -f -- "$file"
+  CONSOLE_STARTED=$(date -u +%Y-%m-%dT%H:%M:%SZ)
+  if ! [[ $body =~ $re ]]; then
+    CONSOLE_OPERATION='' CONSOLE_FROM='' CONSOLE_TO=''
+    console_state failed update_command_invalid
+    return 0
+  fi
+  CONSOLE_OPERATION=${BASH_REMATCH[1]} CONSOLE_TO=${BASH_REMATCH[2]} CONSOLE_FROM=${BASH_REMATCH[3]}
+  console_state verifying
+  current=$(version)
+  if [ "$CONSOLE_FROM" != "$current" ] || ! running; then console_state failed update_version_changed; return 0; fi
+  if ! older_release "$current" "$CONSOLE_TO"; then console_state failed update_version_invalid; return 0; fi
+  newest=$(latest_release || true)
+  [ -n "$newest" ] || { console_state failed update_download_failed; return 0; }
+  [ "$newest" = "$CONSOLE_TO" ] || { console_state failed update_version_changed; return 0; }
+  # The update itself, as `multitap update <release>` does it. What it prints
+  # stays on this machine (root's only) for whoever looks into it later.
+  ( update_server "$CONSOLE_TO" ) > "$CONSOLE/last-update.log" 2>&1 || result=$?
+  chmod 0600 "$CONSOLE/last-update.log" 2>/dev/null || true
+  if [ "$result" = 0 ]; then console_state succeeded; return 0; fi
+  last=$(console_last_state)
+  case "$last" in
+    rolled_back|recovery_required) return 0 ;;
+    verifying|downloading) console_state failed update_download_failed; return 0 ;;
+  esac
+  # Stopped in the middle (the data copy, or the release's files: a full
+  # disk): the server is started again as the settings now say, never left
+  # stopped for want of somebody at this machine.
+  if ! running; then
+    compose up -d >/dev/null 2>&1 || true
+    if ! wait_ready; then console_state recovery_required update_recovery_required; return 0; fi
+  fi
+  if [ "$(version)" = "$CONSOLE_TO" ]; then console_state succeeded; return 0; fi
+  case "$last" in backing_up) console_state failed update_backup_failed ;; *) console_state failed update_failed ;; esac
+}
+
 case "${1:-status}" in
   status)
     # What the container is doing now, in one line; when it is not answering,
@@ -850,6 +1067,7 @@ case "${1:-status}" in
     note "$(t "데이터: $(volume)   설정: $DIR/.env" "Data: $(volume)   Settings: $DIR/.env")"
     disk_space
     adopt_host_timer
+    install_console_helper
     ;;
   logs) compose logs -f --tail 200 broker ;;
   code)
@@ -1019,95 +1237,23 @@ case "${1:-status}" in
     wait_ready || { unusable_policy || true; fail "$(t "다시 시작했지만 서버가 응답하지 않아요. 기록: multitap logs" "Restarted, but the server does not answer. Log: multitap logs")"; }
     ok "$(t "다시 시작했어요." "Restarted.")"
     unusable_policy || true
+    install_console_helper
     ;;
   stop) compose stop broker >/dev/null 2>&1 && ok "$(t "멈췄어요. 다시 켜려면: multitap start" "Stopped. To start it again: multitap start")" ;;
   start)
     say "$(t "시작해요." "Starting.")"
     udp_buffers_note || true
+    console_folders
     compose up -d >/dev/null 2>&1 || fail "$(t "시작하지 못했어요. 기록: multitap logs" "Could not start. Log: multitap logs")"
     wait_ready || { unusable_policy || true; fail "$(t "시작했지만 서버가 응답하지 않아요. 기록: multitap logs" "Started, but the server does not answer. Log: multitap logs")"; }
     ok "$(t "시작했어요." "Started.")"
     if access show; then show_addresses "$ACCESS"; elif policy_unusable "$(kv code "$ACCESS")"; then say_unusable "$(kv code "$ACCESS")"; fi
+    install_console_helper
     ;;
-  update)
-    current=$(version)
-    target=${2:-$(newest_version)}
-    case "$target" in [0-9]*.[0-9]*.[0-9]*) ;; *) fail "$(t "버전을 알 수 없어요: $target" "Unknown version: $target")" ;; esac
-    if [ "$target" = "$current" ] && running; then
-      ok "$(t "이미 $current이에요." "Already on $current.")"
-      # The release is the same, the machine's limit may not be: a server that
-      # started under the small one keeps its small buffer until it starts again.
-      if udp_buffers_note; then
-        say "$(t "새 한도로 서버를 다시 시작해요. 접속 중인 연결은 끊겨요." "Restarting the server under the new limit. Open connections end.")"
-        compose restart broker >/dev/null 2>&1 || fail "$(t "다시 시작하지 못했어요. 기록: multitap logs" "Could not restart. Log: multitap logs")"
-        wait_ready || fail "$(t "다시 시작했지만 서버가 응답하지 않아요. 기록: multitap logs" "Restarted, but the server does not answer. Log: multitap logs")"
-        ok "$(t "다시 시작했어요." "Restarted.")"
-      fi
-      exit 0
-    fi
-    # Without a version the newest public release is the target, and it never
-    # takes the server back: a server on a newer release than that one stays.
-    # Going back is asked for by name (multitap update 1.2.3).
-    if [ -z "${2:-}" ] && older_release "$target" "$current"; then
-      ok "$(t "지금 $current은 공개된 최신 버전($target)보다 새 버전이에요. 바꾼 것은 없어요." "This server runs $current, which is newer than the latest public release ($target). Nothing was changed.")"
-      note "$(t "예전 버전으로 돌아가려면 버전을 적어요: multitap update $target" "To go back to an earlier release, name it: multitap update $target")"
-      exit 0
-    fi
-    arrow='→'; [ "$VT" = no ] || arrow='->'
-    say "$(t "Multitap 서버 $current $arrow $target" "Multitap server $current $arrow $target")"
-    step 1 5 "$(t "새 버전 받기" "Downloading the new version")"
-    if docker image inspect "$(image):$target" >/dev/null 2>&1; then
-      note "$(t "이미 받아 둔 이미지예요." "The image is already here.")"
-    elif [ -t 1 ]; then
-      # Docker's own progress: the bytes each layer actually received.
-      docker pull "$(image):$target" || fail "$(t "$target 이미지를 받지 못했어요. 지금 서버는 그대로예요." "Could not download the $target image. The current server is unchanged.")"
-    else
-      docker pull --quiet "$(image):$target" >/dev/null || fail "$(t "$target 이미지를 받지 못했어요. 지금 서버는 그대로예요." "Could not download the $target image. The current server is unchanged.")"
-    fi
-    step 2 5 "$(t "데이터 백업 (서버를 잠깐 멈춰요)" "Backing up the data (the server stops for a moment)")"
-    backup update
-    prune_update_copies
-    step 3 5 "$(t "새 버전의 설정 파일 받기" "Getting the new release's files")"
-    # The new release's compose file, kept beside the previous one.
-    if [ -z "${MULTITAP_LOCAL:-}" ]; then
-      if curl -fsSL "https://raw.githubusercontent.com/$REPOSITORY/v$target/compose.yaml" -o "$DIR/compose.yaml.new"; then
-        cp "$DIR/compose.yaml" "$DIR/compose.yaml.previous"; mv "$DIR/compose.yaml.new" "$DIR/compose.yaml"
-      fi
-      curl -fsSL "https://raw.githubusercontent.com/$REPOSITORY/v$target/deploy/docker/multitap" -o /usr/local/bin/multitap.new \
-        && chmod 0755 /usr/local/bin/multitap.new && mv /usr/local/bin/multitap.new /usr/local/bin/multitap || true
-    fi
-    cp "$DIR/.env" "$DIR/.env.previous"
-    # The container is recreated now: address lines that a saved policy has
-    # superseded go (see "server access" above). A server that does not know
-    # the command yet gives no answer, and its lines stay. A release from
-    # before the saved policy gets the saved addresses as its lines instead.
-    policy=''
-    if access show && [ "$(kv source "$ACCESS")" = saved ]; then policy=$ACCESS; fi
-    set_env MULTITAP_VERSION "$target"
-    if [ -n "$policy" ]; then
-      if knows_policy; then drop_env_seed; else write_env_seed "$policy"; fi
-    fi
-    step 4 5 "$(t "새 버전 시작" "Starting the new version")"
-    udp_buffers_note || true
-    compose up -d --quiet-pull >/dev/null 2>&1 || true
-    step 5 5 "$(t "새 버전이 응답하기를 기다려요" "Waiting for the new version to answer")"
-    if WAIT_CLOCK=yes wait_ready "$target"; then
-      ok "$(t "$target 버전으로 올렸어요. 데이터는 그대로예요." "Updated to $target. Your data is unchanged.")"
-      # Run again on the same release, the one before it is not known here:
-      # nothing is removed, so the way back stays.
-      [ "$target" = "$current" ] || prune_images "$target" "$current"
-      unusable_policy || adopt_host_timer
-    else
-      warn "$(t "새 버전이 응답하지 않아 $current 버전으로 되돌려요." "The new version did not answer; going back to $current.")"
-      cp "$DIR/.env.previous" "$DIR/.env"
-      [ -f "$DIR/compose.yaml.previous" ] && cp "$DIR/compose.yaml.previous" "$DIR/compose.yaml"
-      compose up -d >/dev/null 2>&1 || true
-      if wait_ready "$current"; then
-        fail "$(t "$target 버전이 시작하지 않았어요. $current 버전으로 되돌렸고 서버는 다시 실행 중이에요. 기록: multitap logs" "$target did not start. Went back to $current and the server is running again. Log: multitap logs")"
-      fi
-      fail "$(t "$target 버전이 시작하지 않았고, 되돌린 $current 버전도 응답하지 않아요. 기록: multitap logs  백업: $DIR/backups" "$target did not start, and $current does not answer after going back either. Log: multitap logs  Backups: $DIR/backups")"
-    fi
-    ;;
+  update) update_server "${2:-}" ;;
+  # Only the helper's systemd unit runs this, and install.sh the second (see "the admin console's server update").
+  console-run) console_run ;;
+  console-helper) install_console_helper ;;
   uninstall)
     pf '서버를 멈추고 지워요. 데이터(%s)와 %s 는 남겨요. 계속할까요? [y/N] ' \
        'This stops and removes the server. The data (%s) and %s stay. Continue? [y/N] ' "$(volume)" "$DIR"
@@ -1115,6 +1261,7 @@ case "${1:-status}" in
     case "$answer" in y|Y|yes) ;; *) ok "$(t "취소했어요." "Cancelled.")"; exit 0 ;; esac
     compose down >/dev/null 2>&1
     remove_host_timer
+    remove_console_helper
     rm -f /usr/local/bin/multitap "$DIR/.installed"
     ok "$(t "서버를 지웠어요." "Server removed.")"
     note "$(t "데이터까지 지우려면:  docker volume rm $(volume) && rm -rf $DIR" "To remove the data too:  docker volume rm $(volume) && rm -rf $DIR")"

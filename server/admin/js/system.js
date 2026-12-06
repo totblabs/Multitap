@@ -116,6 +116,8 @@ function dockerSteps(update) {
     el('p', {}, t('system.dockerCliStep')),
     commandBox(el, button, 'sudo multitap update'),
     el('p', { class: 'field-hint' }, t('system.63')),
+    // The same command sets up the helper (console-update-v1): from then on 업데이트 here applies it.
+    el('p', { class: 'field-hint', 'data-console-once': '' }, t('system.dockerConsoleOnce')),
     el('details', {}, el('summary', {}, t('system.dockerComposeSummary')), el('p', {}, t('system.62')), ...update.manual.commands.map(command => commandBox(el, button, command))),
     Array.isArray(update.manual.sourceCommands) ? el('details', {}, el('summary', {}, t('system.64')), ...update.manual.sourceCommands.map(command => commandBox(el, button, command))) : null);
 }
