@@ -450,6 +450,8 @@ class Agent {
   std::shared_ptr<UdpProbeLeg> publicationTestUdpLeg(){return udpProbe_.load();}
   // host-resume-v1: run()'s end of a channel and the start of the next one, without WinHTTP.
   void publicationTestChannelLost(const char* failure){closeTransport(failure);channelEnded(failure);}
+  // The sender's write failed before run() closed the channel (the order a dark network gives a waiting write).
+  void publicationTestSendFailedThenLost(){sendFailed(ERROR_WINHTTP_CONNECTION_ERROR);closeTransport("transport_closed");channelEnded("transport_closed");}
   void publicationTestNewChannel(){{std::lock_guard lock(queueMutex_);queueClosed_=false;}resume_.channel();}
   // Restart recovery: run()'s wait after a channel end, and a dial that got through.
   uint32_t publicationTestChannelEndWait(uint32_t remoteCloseCode){return channelEndWait(remoteCloseCode);}
@@ -836,6 +838,11 @@ class Agent {
   // A channel ended: a granted stream outlives a lost (not refused) one for the
   // next channel; anything else stops it. A stopping service stops it right after.
   void channelEnded(const char* failure){if(auto input=directInput_.load())input->pause();if(!resume_.lost(bridge_&&active_&&!sessionId_.empty(),failure,GetTickCount64()))stopStream();else if(bridge_)bridge_->clipboardAway();}
+  // The sender's write failed: the channel ends. A worker's stream (bridge_) is left to channelEnded, which keeps
+  // a granted one. Clearing active_ here first made it look like no stream whenever a write was waiting when
+  // the network went dark (field 12-06: two of three cuts during a session stopped the stream within a second;
+  // the one kept had nothing waiting). The in-process capture still stops here.
+  void sendFailed(DWORD error){{std::lock_guard lock(queueMutex_);sending_=false;}queueCondition_.notify_all();if(!bridge_){streamStop_=true;active_=false;}input_.reset();closeTransport("send_failed",error);}
   bool udpEligible_=false,udpRelativeAllowed_=false;  // auto bitrate, one output, no tracks: all else stays on the channel
   void udpGrant(const Json& message,size_t bytes) noexcept {
     try {
@@ -1969,7 +1976,7 @@ class Agent {
       if (!found && !resourcesEarly && !heartbeatDue) continue;
       if (resourcesEarly || heartbeatDue) { const std::string capabilities = heartbeatCapabilities(); const std::string ping = "{\"type\":\"host.heartbeat\",\"version\":\"" MULTITAP_HOST_VERSION_UTF8 "\"" + (bridge_ ? ",\"capabilities\":" + capabilities : "") + (latestResources ? ",\"resources\":" + ResourcesJson(*latestResources, resourcesUptime_) : std::string()) + '}'; if (latestResources) resourcePolicy.Sent(*latestResources, Clock::now()); if (const DWORD error = writeMessage(true, reinterpret_cast<const uint8_t*>(ping.data()), ping.size()); error != NO_ERROR) { finishSending(); closeTransport("send_failed", error); return; } heartbeat = Clock::now(); if (bridge_) bootReady(capabilities); }
       DWORD sendError = NO_ERROR;
-      if (found && !publishOutgoing(packet,[&](bool text,const std::vector<uint8_t>& bytes){sendError=writeMessage(text,bytes.data(),bytes.size());return sendError==NO_ERROR;})) { finishSending(); streamStop_ = true; active_ = false; input_.reset(); closeTransport("send_failed", sendError); return; }
+      if (found && !publishOutgoing(packet,[&](bool text,const std::vector<uint8_t>& bytes){sendError=writeMessage(text,bytes.data(),bytes.size());return sendError==NO_ERROR;})) { sendFailed(sendError); return; }
       if (found) finishSending();
       // Adaptive: a completed write (host uplink rate) and the remaining depth.
       if (found && !packet.text && adaptive_.active()) {

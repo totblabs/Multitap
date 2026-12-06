@@ -284,6 +284,17 @@ int main(){try{
       f.agent.publicationTestChannelLost("transport_closed");f.agent.publicationTestNewChannel();f.agent.localControl(ack);
       f.agent.localControl(R"({"type":"session.stop","sessionId":"00000000-0000-0000-0000-000000000001","reason":"resume_refused"})");
       require(f.bridge.stops==stops+1,"A refused resume kept the stream");++checks;}
+    // A write waiting when the network went dark fails before run() closes the channel: the stream is still
+    // kept, and after the resume a resize still reaches the worker (field 12-06: it was stopped instead).
+    {Fixture f;f.agent.localControl(ack);require(f.drain(),"Drain failed");const int stops=f.bridge.stops;
+      f.agent.publicationTestSendFailedThenLost();
+      require(f.bridge.stops==stops,"A failed write stopped the granted stream");
+      f.agent.publicationTestNewChannel();f.agent.localControl(ack);
+      f.agent.localControl(R"({"type":"host.session.resumed","sessionId":"00000000-0000-0000-0000-000000000001"})");
+      const auto controls=f.bridge.controls.size();
+      f.agent.localControl(R"({"type":"stream.resize","sessionId":"00000000-0000-0000-0000-000000000001","width":1920,"height":1080})");
+      require(f.bridge.stops==stops&&f.bridge.controls.size()==controls+1&&f.bridge.controls.back().get("type").string()=="stream.resize","The resumed stream after a failed write ignored a resize");++checks;}
+    {Fixture f;f.agent.localControl(released);const int stops=f.bridge.stops;f.agent.publicationTestSendFailedThenLost();require(f.bridge.stops==stops+1,"A failed write kept a released Broker's stream");++checks;}
     {Fixture f;f.agent.localControl(ack);const int stops=f.bridge.stops;f.agent.publicationTestChannelLost("protocol_rejected");require(f.bridge.stops==stops+1,"A refused channel kept the stream");++checks;}
     {Fixture f;f.agent.localControl(released);const int stops=f.bridge.stops;f.agent.publicationTestChannelLost("transport_closed");require(f.bridge.stops==stops+1,"A released Broker's stream was kept");++checks;}
     {Fixture f;f.agent.localControl(ack);const int stops=f.bridge.stops;f.agent.publicationTestChannelLost("transport_closed");f.agent.publicationTestNewChannel();
