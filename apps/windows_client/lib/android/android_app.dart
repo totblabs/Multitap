@@ -403,6 +403,12 @@ HttpBrokerApi androidBrokerApi(
   // drive-v1: folders picked on this device (Android's folder picker) are
   // drives in the desktop, where the administrator allows shared folders.
   requestDrives: true,
+  // session-resume-v1, as on Windows: a lost socket (this device's network,
+  // or the desktop's channel to the server) is replaced and the stream goes
+  // on. Without it the server ended a phone's stream on any such loss and the
+  // app had to connect again (12-06: resetting a desktop's channel to the
+  // server ended a phone's stream within the same second).
+  requestSessionResume: true,
 );
 
 class _StartFlow {

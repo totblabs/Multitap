@@ -92,6 +92,14 @@ int main() {
       require(wait.next(true, 5000 + BrokerReconnectWait::rearmMs, 500) == 250, "A later restart did not dial fast again");
       ++passed;
     }
+    { // Which ends are lost channels: no close frame, and a first close that was a transport failure.
+      for (const char* first : {"send_failed", "heartbeat_timeout", "send_queue_stalled"})
+        require(hostChannelLost(first, 0, 0) && hostChannelLost(first, 12017, 0) && !hostChannelLost(first, 12017, 1000), "A transport failure misread");
+      require(hostChannelLost("transport_closed", 12030, 0) && !hostChannelLost("transport_closed", 0, 0) && !hostChannelLost("transport_closed", 12030, 1001), "A receive end misread");
+      for (const char* first : {"", "protocol_rejected", "service_stopping", "network_unavailable", "Transport_closed"})
+        require(!hostChannelLost(first, 12030, 0), "A deliberate end or a failed dial was taken for a lost channel");
+      ++passed;
+    }
     { // Which ends are restarts: 1012, or the broker's server_stopping at most 5 s before.
       require(brokerRestartClose(1012, 0, 100) && !brokerRestartClose(1000, 0, 100) && !brokerRestartClose(1001, 0, 100) && !brokerRestartClose(0, 0, 100), "Close status misread");
       require(brokerRestartClose(0, 1000, 6000) && !brokerRestartClose(0, 1000, 6001) && !brokerRestartClose(0, 7000, 6000), "server_stopping window misread");
@@ -115,6 +123,21 @@ int main() {
       for (uint64_t down = 10; down <= 4000; down += 10, ++samples) { lateBefore += reconnectAt(down, false) - down; lateAfter += reconnectAt(down, true) - down; }
       require(lateAfter * 10 <= lateBefore * 6, "The restart steps did not cut the wait after the broker was back");
       std::cout << "{\"simulated\":true,\"hostReconnectAfterBrokerRestart\":[" << rows << "],\"meanLateMs\":{\"before\":" << lateBefore / samples << ",\"after\":" << lateAfter / samples << "}}\n";
+      ++passed;
+    }
+    { // Simulated (no network): a lost channel the broker let go of `down` ms after the Host saw the end (field
+      // 11-30 to 12-06: within 0.3 s, once 5.4 s); a refused dial costs 20 ms. Jitter at its middle.
+      const auto reconnectAt = [](uint64_t down, bool fast) {
+        BrokerReconnectWait wait; uint64_t now = 0; bool lost = fast;
+        for (;;) { now += wait.next(lost, now, 500); lost = false; if (now >= down) return now; now += 20; }
+      };
+      std::string rows;
+      for (const uint64_t down : {0u, 50u, 300u, 1500u, 5400u}) {
+        const uint64_t before = reconnectAt(down, false), after = reconnectAt(down, true);
+        rows += std::string(rows.empty() ? "" : ",") + "{\"brokerLateMs\":" + std::to_string(down) + ",\"beforeMs\":" + std::to_string(before) + ",\"afterMs\":" + std::to_string(after) + "}";
+      }
+      require(reconnectAt(0, true) == 250 && reconnectAt(50, true) == 250 && reconnectAt(300, true) < reconnectAt(300, false) / 2, "A lost channel the broker already let go of was not dialled again at once");
+      std::cout << "{\"simulated\":true,\"hostReconnectAfterLostChannel\":[" << rows << "]}\n";
       ++passed;
     }
     std::cout << "Host resume checks passed: " << passed << '\n';

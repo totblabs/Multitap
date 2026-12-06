@@ -314,6 +314,23 @@ int main(){try{
     {Fixture f;require(within(f.agent.publicationTestChannelEndWait(1012),250),"A 1012 Service Restart close was not dialled again at once");
       uint32_t total=0;int dials=0;for(uint32_t wait=0;(wait=f.agent.publicationTestChannelEndWait(0))!=2000;++dials)total+=wait;
       require(dials==int(host::BrokerReconnectWait::restartMs.size())-1&&total<=7000,"The restart steps were not capped");++checks;}}
+  // A lost channel (broker_reconnect.hpp, hostChannelLost): the first close of the channel says why it ended. A
+  // failed receive or write, a silent broker or a stalled send is dialled again after about 250 ms; a close frame,
+  // a refused ACK, a control message that failed or a dial that never reached the broker keeps the released 2 s.
+  {const auto within=[](uint32_t wait,uint32_t base){return wait>=base*4/5&&wait<=base*6/5;};
+    {Fixture f;f.agent.publicationTestChannelLost("transport_closed");
+      require(within(f.agent.publicationTestEndWait(ERROR_WINHTTP_CONNECTION_ERROR,0),250),"A lost channel waited the released 2 s");
+      require(within(f.agent.publicationTestEndWait(ERROR_WINHTTP_CANNOT_CONNECT,0),500),"A failed dial after a lost channel left the steps");
+      f.agent.publicationTestDialed();f.agent.publicationTestNewChannel();f.agent.publicationTestChannelLost("transport_closed");
+      require(f.agent.publicationTestEndWait(ERROR_WINHTTP_CONNECTION_ERROR,0)==2000,"A channel lost again within rearmMs was dialled fast");++checks;}
+    // The sender's failed write closes first; run()'s own close after it does not rename the end.
+    {Fixture f;f.agent.publicationTestSendFailedThenLost();require(within(f.agent.publicationTestEndWait(ERROR_WINHTTP_OPERATION_CANCELLED,0),250),"A failed write was not dialled again at once");++checks;}
+    for(const char* reason:{"heartbeat_timeout","send_queue_stalled"}){Fixture f;f.agent.publicationTestChannelLost(reason);
+      require(within(f.agent.publicationTestEndWait(ERROR_WINHTTP_OPERATION_CANCELLED,0),250),"A silent broker or a stalled send was not dialled again at once");++checks;}
+    {Fixture f;f.agent.publicationTestChannelLost("transport_closed");require(f.agent.publicationTestEndWait(0,1000)==2000,"A close frame was taken for a lost channel");++checks;}
+    {Fixture f;f.agent.publicationTestChannelLost("transport_closed");require(f.agent.publicationTestEndWait(0,0)==2000,"A control message that failed was taken for a lost channel");++checks;}
+    {Fixture f;f.agent.publicationTestChannelLost("protocol_rejected");require(f.agent.publicationTestEndWait(ERROR_WINHTTP_OPERATION_CANCELLED,0)==2000,"A refused ACK was taken for a lost channel");++checks;}
+    {Fixture f;require(f.agent.publicationTestEndWait(ERROR_WINHTTP_CANNOT_CONNECT,0)==2000,"A dial that never reached the broker was taken for a lost channel");++checks;}}
   // boot-ready-v1: only a capabilities report with "streaming":true that was
   // actually written marks the boot timeline's ready stage, once.
   {Fixture f;host::BootTimeline boot(GetTickCount64());f.agent.publicationTestBoot(boot);

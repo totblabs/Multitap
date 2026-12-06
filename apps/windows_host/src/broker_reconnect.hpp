@@ -11,19 +11,29 @@
 // with a stream session.stop "server_stopping" before it drops the channel.
 // After such an end the waits are 250 ms, 500 ms, then 1 s, each 80-120 %
 // (jitter: Hosts of one broker do not all arrive at once), for at most
-// restartMs.size() dials; then the released 2 s. Every other end keeps the
-// released fixed 2 s. A restart sequence starts at most once per rearmMs, so a
-// broker that keeps accepting and closing with 1012 is not dialled faster.
+// restartMs.size() dials; then the released 2 s. A restart sequence starts at
+// most once per rearmMs, so a broker that keeps accepting and closing with 1012
+// is not dialled faster.
+//
+// A lost channel takes the same steps. Field 11-30 to 12-06: the channels of
+// all Hosts dropped within the same seconds 15 times (no close frame, mostly
+// 12030). Where the broker recorded the end it saw it within 0.3 s (once 5.4 s
+// late), and in 11 of the 15 the Hosts' first dial after the 2 s wait got
+// through. Since Host 1.1.55 keeps a stream through such a loss, its picture
+// stayed dark those 2 s for nothing. Every other end (a close frame, a refused
+// capabilities ACK, a control message that failed) keeps the released fixed 2 s.
+#include <string_view>
 namespace host {
 class BrokerReconnectWait {
  public:
   static constexpr uint32_t normalMs = 2000;
   static constexpr std::array<uint32_t, 6> restartMs{250, 500, 1000, 1000, 1000, 1000};
   static constexpr uint64_t rearmMs = 15000;
-  // The channel, or a dial, ended. restart: the broker said it restarts.
-  // random: any value (the jitter). The wait in milliseconds.
-  uint32_t next(bool restart, uint64_t nowMs, uint32_t random) {
-    if (restart && (!armed_ || nowMs - armedAt_ >= rearmMs)) { armed_ = fast_ = true; armedAt_ = nowMs; step_ = 0; }
+  // The channel, or a dial, ended. fast: the broker said it restarts, or the
+  // channel was lost (hostChannelLost). random: any value (the jitter). The
+  // wait in milliseconds.
+  uint32_t next(bool fast, uint64_t nowMs, uint32_t random) {
+    if (fast && (!armed_ || nowMs - armedAt_ >= rearmMs)) { armed_ = fast_ = true; armedAt_ = nowMs; step_ = 0; }
     if (!fast_ || step_ >= restartMs.size()) { fast_ = false; return normalMs; }
     const uint32_t base = restartMs[step_++];
     return base * 4 / 5 + uint32_t(uint64_t(random % 1001) * (base * 2 / 5) / 1000);
@@ -38,5 +48,14 @@ class BrokerReconnectWait {
 // broker's session.stop said server_stopping at most 5 s before.
 inline bool brokerRestartClose(uint32_t remoteCloseCode, uint64_t stoppingAtMs, uint64_t nowMs) {
   return remoteCloseCode == 1012 || (stoppingAtMs != 0 && nowMs >= stoppingAtMs && nowMs - stoppingAtMs <= 5000);
+}
+// The channel that ended was up and its transport failed: no close frame, and
+// the first close of the channel was a failed receive (transport_closed with a
+// receive error), a failed write, a silent broker or a stalled send. firstClose
+// is the reason the first close of the channel gave ("" when none did).
+inline bool hostChannelLost(std::string_view firstClose, uint32_t receiveError, uint32_t remoteCloseCode) {
+  if (remoteCloseCode != 0) return false;
+  if (firstClose == "transport_closed") return receiveError != 0;
+  return firstClose == "send_failed" || firstClose == "heartbeat_timeout" || firstClose == "send_queue_stalled";
 }
 }

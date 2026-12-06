@@ -455,6 +455,8 @@ class Agent {
   void publicationTestNewChannel(){{std::lock_guard lock(queueMutex_);queueClosed_=false;}resume_.channel();}
   // Restart recovery: run()'s wait after a channel end, and a dial that got through.
   uint32_t publicationTestChannelEndWait(uint32_t remoteCloseCode){return channelEndWait(remoteCloseCode);}
+  // run()'s wait after the channel ended with this receive error and peer close status (its first close already made).
+  uint32_t publicationTestEndWait(DWORD receiveError,uint32_t remoteCloseCode){return channelEndWait(remoteCloseCode,channelLost(receiveError,remoteCloseCode));}
   void publicationTestDialed(){reconnectWait_.connected();}
 #endif
   void localControl(const std::string& bytes) { control(bytes); }
@@ -721,9 +723,10 @@ class Agent {
   std::mutex speakerRecoveredMutex_; std::vector<uint32_t> speakerRecovered_;
   void speakerMuteFlush() noexcept { try{std::vector<uint32_t> values;{std::lock_guard lock(speakerRecoveredMutex_);values.swap(speakerRecovered_);}for(const auto value:values)speakerMuteRecord(value);}catch(...){ } }
   std::atomic<HINTERNET> socket_{nullptr}; std::thread worker_, capture_;
-  // queueMutex_ guards the queue, queueClosed_ and sending_ (the sender has
-  // taken a packet and is writing it).
-  std::mutex queueMutex_; std::condition_variable queueCondition_; HostSendQueue queue_; bool queueClosed_ = true, sending_ = false;
+  // queueMutex_ guards the queue, queueClosed_, sending_ (the sender has
+  // taken a packet and is writing it) and firstClose_ (the reason the first
+  // close of the current channel gave, a literal; null before it).
+  std::mutex queueMutex_; std::condition_variable queueCondition_; HostSendQueue queue_; bool queueClosed_ = true, sending_ = false; const char* firstClose_ = nullptr;
   // audio-stats-v1 (audio_stats.hpp): the worker's capture window, the service's send window.
   AudioCaptureWindow audioCapture_; AudioSendWindow audioSend_;
   // A video drop asks the encoder owner for an IDR (bridge, or this Agent's
@@ -834,7 +837,11 @@ class Agent {
   // jitter, and when the broker last ended a stream as server_stopping (0: never).
   BrokerReconnectWait reconnectWait_; std::minstd_rand reconnectJitter_{std::random_device{}()}; std::atomic<uint64_t> brokerStoppingAt_{0};
   // run() only: the wait after a channel (or a dial) ended with this peer close status (0: none).
-  uint32_t channelEndWait(uint32_t remoteCloseCode){const auto now=GetTickCount64();return reconnectWait_.next(brokerRestartClose(remoteCloseCode,brokerStoppingAt_.exchange(0),now),now,uint32_t(reconnectJitter_()));}
+  // lost: the channel was up and its transport failed (channelLost).
+  uint32_t channelEndWait(uint32_t remoteCloseCode,bool lost=false){const auto now=GetTickCount64();const bool restart=brokerRestartClose(remoteCloseCode,brokerStoppingAt_.exchange(0),now);return reconnectWait_.next(restart||lost,now,uint32_t(reconnectJitter_()));}
+  // run() only, once per channel end: whether the channel that just ended was lost (hostChannelLost), from the reason
+  // its first close gave (closeTransport, any thread) and run()'s own receive error and peer close status.
+  bool channelLost(DWORD receiveError,uint32_t remoteCloseCode){const char* first=nullptr;{std::lock_guard lock(queueMutex_);first=std::exchange(firstClose_,nullptr);}return hostChannelLost(first?first:"",uint32_t(receiveError),remoteCloseCode);}
   // A channel ended: a granted stream outlives a lost (not refused) one for the
   // next channel; anything else stops it. A stopping service stops it right after.
   void channelEnded(const char* failure){if(auto input=directInput_.load())input->pause();if(!resume_.lost(bridge_&&active_&&!sessionId_.empty(),failure,GetTickCount64()))stopStream();else if(bridge_)bridge_->clipboardAway();}
@@ -871,7 +878,8 @@ class Agent {
     if(brokerStatus_&&!stopped_)brokerStatus_->disconnected(brokerAttempt_.load(),std::string_view(reason)=="send_queue_stalled"?"send_failed":reason);
     const auto socket=socket_.exchange(nullptr);signinNegotiated_=false;
     if(socket){if(bridge_)try{bridge_->mainDisconnected(socket);}catch(...){}WinHttpCloseHandle(socket);if(brokerStatus_&&!stopped_&&!closing_)recordChannelClose(reason,error,remoteCode);}
-    { std::lock_guard lock(queueMutex_); queueClosed_ = true; queue_.clear(); }
+    // The first close of an open channel names why it ended (restart recovery, channelLost).
+    { std::lock_guard lock(queueMutex_); if (!queueClosed_) firstClose_ = reason; queueClosed_ = true; queue_.clear(); }
     queueCondition_.notify_all();
   }
   void recordChannelClose(const char* reason,DWORD error,uint32_t remoteCode){
@@ -2010,7 +2018,7 @@ class Agent {
         if(brokerStatus_)brokerStatus_->upgraded(attempt);failure="transport_closed";
         if(bridge_)boot_->mark(BootStage::broker);
         if(routed_)recordHostEvent("hostAction",{{"action",brokerRouteAction},{"stage",uint32_t(1)},{"ok",true}});
-        { std::lock_guard lock(queueMutex_); queueClosed_ = false; sending_ = false; queue_.clear(); }
+        { std::lock_guard lock(queueMutex_); queueClosed_ = false; sending_ = false; firstClose_ = nullptr; queue_.clear(); }
         diagnosticSchedule_.Reset();closingNegotiated_=false;resourcesUptime_=false;signinNegotiated_=false;resume_.channel();
         if(bridge_)bridge_->mainConnected(socket,[this,socket](const std::string& value){try{return admitMainText(socket,value);}catch(...){return false;}},[this](HINTERNET expected){return expected&&socket_.load()==expected&&!stopped_;});
         {std::lock_guard lock(queueMutex_);queue_.clear();} // Old callbacks drained by lifecycle hooks; publish only this connection's fresh capabilities.
@@ -2047,9 +2055,9 @@ class Agent {
       // machine (a copy of a registered desktop). Dialling again cannot succeed
       // and only fills its log: hand it to the service and stop.
       if (machineRefused && !stopped_) { if (machineChanged_) try { machineChanged_(); } catch (...) {} break; }
-      // Released: 2 s after any end. After a broker restart (broker_reconnect.hpp)
-      // 250 ms, 500 ms, then 1 s for a few dials.
-      const auto ended = GetTickCount64(), until = ended + channelEndWait(remoteCloseCode);
+      // Released: 2 s after any end. After a broker restart or a lost channel
+      // (broker_reconnect.hpp) 250 ms, 500 ms, then 1 s for a few dials.
+      const auto ended = GetTickCount64(), until = ended + channelEndWait(remoteCloseCode, channelLost(receiveError, remoteCloseCode));
       for (auto now = ended; !stopped_ && now < until; now = GetTickCount64()) { input_.retry(); std::this_thread::sleep_for(std::chrono::milliseconds(std::min<uint64_t>(100, until - now))); }
       if (resume_.expired(GetTickCount64())) stopStream();
     }
