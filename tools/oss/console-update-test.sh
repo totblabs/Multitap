@@ -19,8 +19,11 @@
 #    (/access/permissions) over TLS with a pinned certificate. That stand-in is
 #    the only thing here that is not the product. Then it saves one more
 #    address on the console's Server access page (test, then save), so that
-#    the server runs from a saved policy as a server in use does
-#    (SAVED_ADDRESSES=0 leaves the addresses as the install wrote them);
+#    the server runs from a saved policy as a server in use does. Which
+#    address: SAVED_ADDRESSES=another (the default), a second address of this
+#    machine, Docker's bridge address; =loopback, http://127.0.0.1:<port>,
+#    the address the container's own health check asks (the console through
+#    an SSH tunnel); =none leaves the addresses as the install wrote them;
 # 4. presses 업데이트 확인 and 업데이트 through the same two API calls the page
 #    makes (/api/v1/admin/server-update/check and /apply);
 # 5. follows the helper's state file and /healthz until the update ends, and
@@ -39,7 +42,7 @@ set -Eeuo pipefail
 REPOSITORY=totblabs/Multitap
 DIR=/opt/multitap
 PROXMOX_PORT=${PROXMOX_PORT:-28006}
-SAVED_ADDRESSES=${SAVED_ADDRESSES:-1}
+SAVED_ADDRESSES=${SAVED_ADDRESSES:-another}
 from=${1:-}
 
 say() { printf '%s\n' "console-update: $*"; }
@@ -69,6 +72,7 @@ report() {
 }
 
 case "$from" in [0-9]*.[0-9]*.[0-9]*) ;; *) fail "name the release to install first, e.g. 1.2.29" ;; esac
+case "$SAVED_ADDRESSES" in another|loopback|none) ;; *) fail "SAVED_ADDRESSES is another, loopback or none" ;; esac
 [ "$(id -u)" = 0 ] || fail "run as root"
 [ "${MULTITAP_THROWAWAY_MACHINE:-}" = yes ] || fail "this installs a server into $DIR and leaves it there; on a machine that is thrown away afterwards, set MULTITAP_THROWAWAY_MACHINE=yes"
 [ -d /run/systemd/system ] || fail "systemd is not running here"
@@ -186,7 +190,15 @@ say "first setup done: account, Proxmox connection (stand-in), setup complete"
 
 # One more address saved the way the page saves it: the connection test, then
 # the save. The server writes the policy and starts its process again by itself.
-loopback="http://127.0.0.1:${origin##*:}"
+extra=''
+case "$SAVED_ADDRESSES" in
+  loopback) extra="http://127.0.0.1:${origin##*:}" ;;
+  another)
+    bridge=$(docker network inspect bridge -f '{{(index .IPAM.Config 0).Gateway}}' 2>/dev/null || true)
+    case "$bridge" in [0-9]*.[0-9]*.[0-9]*.[0-9]*) ;; *) fail "cannot find Docker's bridge address for a second address (SAVED_ADDRESSES=loopback or none do without it)" ;; esac
+    [ "$bridge" != "$address" ] || fail "Docker's bridge address is the server's own address"
+    extra="http://$bridge:${origin##*:}" ;;
+esac
 status_of() { curl -sS -m 10 -o /dev/null -w '%{http_code}' "$@" || true; }
 access() { api GET /server-access; }
 wait_access() { # wait_access <state>: a saved policy gives each address its own sign-in, so it signs in again when there is no answer
@@ -199,17 +211,33 @@ wait_access() { # wait_access <state>: a saved policy gives each address its own
     sleep 2
   done
 }
-if [ "$SAVED_ADDRESSES" = 1 ]; then
-  [ "$(status_of "$loopback/api/v1/downloads")" = 403 ] || fail "$loopback answers before it is listed"
-  body=$(access | compose exec -T broker node -e 'let t="";process.stdin.on("data",d=>t+=d).on("end",()=>{const s=JSON.parse(t),c=s.applied;c.http={...c.http,extraOrigins:[...(c.http.extraOrigins??[]),process.argv[1]]};process.stdout.write(JSON.stringify({config:c,baseRevision:s.revision}))})' "$loopback")
+# The exit code of the container's first own health check that started after
+# a moment (epoch seconds), waited for: Docker runs one every 30 s.
+health_after() {
+  local cid i=0 code=''
+  cid=$(compose ps -q broker)
+  while :; do
+    code=$(docker inspect -f '{{range .State.Health.Log}}{{.Start.Unix}} {{.ExitCode}};{{end}}' "$cid" 2>/dev/null | tr ';' '\n' | awk -v t="$1" '$1 > t { print $2; exit }' || true)
+    [ -z "$code" ] || { printf '%s' "$code"; return 0; }
+    i=$((i + 1)); [ "$i" -le 45 ] || { printf 'none'; return 0; }
+    sleep 2
+  done
+}
+if [ -n "$extra" ]; then
+  [ "$(status_of "$extra/api/v1/downloads")" = 403 ] || fail "$extra answers before it is listed"
+  body=$(access | compose exec -T broker node -e 'let t="";process.stdin.on("data",d=>t+=d).on("end",()=>{const s=JSON.parse(t),c=s.applied;c.http={...c.http,extraOrigins:[...(c.http.extraOrigins??[]),process.argv[1]]};process.stdout.write(JSON.stringify({config:c,baseRevision:s.revision}))})' "$extra")
   test_id=$(api POST /server-access/test "$body" | json testId)
   [ -n "$test_id" ] || fail "the server access test was refused"
   body=$(printf '%s' "$body" | compose exec -T broker node -e 'let t="";process.stdin.on("data",d=>t+=d).on("end",()=>process.stdout.write(JSON.stringify({...JSON.parse(t),testId:process.argv[1],confirm:true})))' "$test_id")
   api POST /server-access/save "$body" | grep -q '"accepted":true' || fail "the server access save was refused"
   wait_access applied
-  [ "$(status_of "$loopback/api/v1/downloads")" = 200 ] || fail "the saved address does not answer"
+  [ "$(status_of "$extra/api/v1/downloads")" = 200 ] || fail "the saved address $extra does not answer"
   i=0; until [ "$(health_version)" = "$from" ]; do i=$((i + 1)); [ "$i" -le 30 ] || fail "the server does not answer after the save"; sleep 1; done
-  say "one more address saved in Server access: the server runs from its saved policy"
+  say "one more address saved in Server access ($SAVED_ADDRESSES: $extra): the server runs from its saved policy"
+  # Not a reason to stop here: whether the update still works from that state is what is being asked.
+  code=$(health_after "$(date +%s)")
+  if [ "$code" = 0 ]; then say "the container's own health check passes with the saved addresses"
+  else say "NOTE: with these saved addresses the container's own health check of $from fails (exit $code) although the server answers"; fi
 fi
 vault_before=$(vault_hash)
 
@@ -262,8 +290,8 @@ running=$(docker inspect -f '{{.Config.Image}}' "$(compose ps -q broker)")
 grep -q "\"toVersion\":\"$newest\"" "$DIR/console/state/update.json" || fail "the helper's state does not name $newest"
 [ "$(vault_hash)" = "$vault_before" ] || fail "the vault key changed"
 [ "$(status_of "$origin/api/v1/downloads")" = 200 ] || fail "the main address does not answer after the update"
-if [ "$SAVED_ADDRESSES" = 1 ]; then
-  [ "$(status_of "$loopback/api/v1/downloads")" = 200 ] || fail "the address saved in the console does not answer after the update"
+if [ -n "$extra" ]; then
+  [ "$(status_of "$extra/api/v1/downloads")" = 200 ] || fail "the address saved in the console does not answer after the update"
   # Beside a saved policy no line of .env names an address any more (deploy/docker/multitap, "server access").
   [ -z "$(env_value MULTITAP_HTTP_ORIGIN)$(env_value MULTITAP_PUBLIC_ORIGIN)" ] || fail "the update left address lines in .env beside the saved policy"
 else
@@ -282,6 +310,8 @@ for file in compose.yaml deploy/docker/multitap; do
 done
 [ "$(stat -c '%a' "$DIR/console/last-update.log")" = 600 ] || fail "last-update.log is not root's only"
 why=$(helper_ready) || fail "after the update: $why"
+code=$(health_after "$(date +%s)")
+[ "$code" = 0 ] || fail "the container's own health check of $newest fails (exit $code) although the server answers"
 # 업데이트 확인 once more puts the result away; nothing newer is offered.
 api POST /server-update/check '{}' | grep -q '"accepted":true' || fail "the update check after the update was refused"
 i=0
@@ -294,8 +324,8 @@ done
 NO_COLOR=1 multitap status >"$work/status.out" 2>&1 || { cat "$work/status.out" >&2; fail "multitap status failed after the update"; }
 grep -q "$newest is running and answering" "$work/status.out" || { cat "$work/status.out" >&2; fail "multitap status does not see $newest answering"; }
 grep -q "$origin (primary)" "$work/status.out" || { cat "$work/status.out" >&2; fail "multitap status does not show $origin as the primary address"; }
-if [ "$SAVED_ADDRESSES" = 1 ]; then grep -q "$loopback" "$work/status.out" || { cat "$work/status.out" >&2; fail "multitap status does not show the address saved in the console"; }; fi
+if [ -n "$extra" ]; then grep -q "$extra" "$work/status.out" || { cat "$work/status.out" >&2; fail "multitap status does not show the address saved in the console"; }; fi
 say "what the update printed on the machine:"
 sed 's/^/    /' "$DIR/console/last-update.log" | cut -c1-200
-saved='addresses from the install'; [ "$SAVED_ADDRESSES" != 1 ] || saved='addresses saved in the console'
+saved='addresses from the install'; [ -z "$extra" ] || saved="saved addresses: $SAVED_ADDRESSES"
 say "PASS: $from -> $newest from the admin console in $((took / 1000)) s, no answer for $((down_ms / 1000)).$(( (down_ms % 1000) / 100 )) s ($saved)"

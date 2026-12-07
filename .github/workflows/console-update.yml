@@ -21,9 +21,10 @@ on:
         required: true
         type: string
       saved_addresses:
-        description: Save an address in Server access before the update (a server in use); off = the addresses as the install wrote them
-        type: boolean
-        default: true
+        description: The address saved in Server access before the update (another = a second address of the machine, loopback = the one the container's health check asks, none = as the install wrote them)
+        type: choice
+        options: [another, loopback, none]
+        default: another
 
 permissions: {}
 
@@ -43,7 +44,7 @@ jobs:
       contents: read
     env:
       FROM: ${{ inputs.from }}
-      SAVED_ADDRESSES: ${{ inputs.saved_addresses && '1' || '0' }}
+      SAVED_ADDRESSES: ${{ inputs.saved_addresses }}
     steps:
       - name: Release to start from
         run: |
