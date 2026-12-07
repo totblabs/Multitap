@@ -10,6 +10,7 @@
 // share only what `mutex_` guards, held for a few assignments, so the pipe reader
 // never waits for pacing or sealing.
 #include "udp_probe.hpp"
+#include "udp_path_pause.hpp"
 #include "../../../native/windows_video/udp_media_crypto.hpp"
 #include "../../../native/windows_video/udp_direct.hpp"
 #include <atomic>
@@ -24,7 +25,11 @@ namespace udpcore=multitap::udp;
 inline constexpr uint32_t udpPathAction=271,udpPathOnUdp=1,udpPathOnWss=2,udpPathHeld=3;  // 3: stayed on UDP through a dark network
 // 4: this PC's socket refused datagrams. `error` is how many since the last such row (at most one every 10 s), `cause` the socket error.
 inline constexpr uint32_t udpPathRefused=4;
-enum UdpPathReason:uint32_t{udpPathProven=1,udpPathNewStream=2,udpPathSilent=3,udpPathTooLarge=4,udpPathStalled=5,udpPathExhausted=6,udpPathSealFailed=7,udpPathSocketFailed=8};
+enum UdpPathReason:uint32_t{udpPathProven=1,udpPathNewStream=2,udpPathSilent=3,udpPathTooLarge=4,udpPathStalled=5,udpPathExhausted=6,udpPathSealFailed=7,udpPathSocketFailed=8,
+  // With stage 3: the client's network was away and is heard again on UDP (udp_path_pause.hpp). `cause` is how long
+  // no report came, in milliseconds. Written for pauses of udpPauseRecordUs and more: the ones a verdict was near.
+  udpPathPaused=9};
+inline constexpr uint64_t udpPauseRecordUs=700000;
 // What the path may ask of its session. They only store (AgentBridge::keyFrame) or
 // take a short lock, and none is called once `detach` returns: the leg's thread can
 // outlive the Agent.
@@ -248,7 +253,7 @@ class UdpMediaPath {
   uint16_t epoch(){std::lock_guard lock(mutex_);return epoch_;}
   void askKeyFrame(){std::lock_guard lock(hookMutex_);if(hooks_.keyFrame)hooks_.keyFrame();}
   void apply(const Change& change,uint64_t nowUs){
-    onUdp_=change.onUdp;silentRetries_=0;
+    onUdp_=change.onUdp;silentRetries_=0;holding_=false;pause_.reset();
     if(change.onUdp)switchedAt_=nowUs;
     else if(change.reason!=udpPathNewStream){++fallbacks_;backoff_.failed(nowUs);}
     if(change.needsKey)askKeyFrame();
@@ -270,29 +275,37 @@ class UdpMediaPath {
   void decide(uint64_t nowUs){
     if(onUdp_){
       if(sender_->exhausted()||sealer_->exhausted())leave(udpPathExhausted,nowUs,true);
-      // After a retry the Sender's clock is as old as the outage: the key frame gets the
-      // same second to arrive that silence is allowed.
-      else if(nowUs-switchedAt_>=udpcore::feedbackSilenceUs&&sender_->silent(nowUs)){
+      else{
+        // Nothing heard on UDP nor on WSS, whose stream.feedback runs every 100 ms while media arrives: the
+        // client's network is away, not this path, and WSS would only add an IDR and a backoff to come back
+        // (field cases: a phone, WSS RTT 2.7 s at that moment; a PC whose wireless adapter scans). No verdict
+        // while that lasts, from the third missing report on (udp_path_pause.hpp).
+        const bool silent=sender_->silent(nowUs);
+        const auto pause=pause_.step(nowUs,sender_->heardUs(),wssHeard_.load(),silent);
+        // Heard again: video gets the second a switch gets for its key frame.
+        if(pause.again)switchedAt_=nowUs;
+        if(pause.endedUs>=udpPauseRecordUs&&record_)record_(udpPathHeld,udpPathPaused,uint32_t(std::min<uint64_t>(pause.endedUs/1000,UINT32_MAX)));
+        if(pause.hold){
+          // Recorded once, when it has lasted the second after which the path would have left: cause 1 as before.
+          if(!holding_&&silent&&pause_.lastingUs(nowUs)>=udpcore::feedbackSilenceUs){holding_=true;if(record_)record_(udpPathHeld,udpPathSilent,1);}
+          return;
+        }
+        holding_=false;
+        // After a retry the Sender's clock is as old as the outage: the key frame gets the
+        // same second to arrive that silence is allowed.
+        if(!silent||nowUs-switchedAt_<udpcore::feedbackSilenceUs){if(nowUs-switchedAt_>=udpcore::feedbackSilenceUs)silentRetries_=0;return;}
         const auto brokerHeard=wssHeard_.load();
         if(directTarget(nowUs)&&direct_.relayReady(nowUs)&&brokerHeard&&nowUs-brokerHeard<udpcore::feedbackSilenceUs){
           direct_.backoff(nowUs+30000000);switchedAt_=nowUs;sender_->recovering(nowUs);askKeyFrame();return;
         }
-        // Nothing heard on UDP nor on WSS, whose stream.feedback runs every 100 ms: the
-        // client's network is dark, not this path, and WSS would only add an IDR and a
-        // backoff to come back (field case, a phone: WSS RTT 2.7 s at that moment).
-        const uint32_t cause=sender_->silenceCause(nowUs);const uint64_t wss=wssHeard_.load();
-        const bool dark=cause==1&&wss&&nowUs>wss&&nowUs-wss>=udpcore::feedbackSilenceUs;
-        if(dark){if(!holding_){holding_=true;if(record_)record_(udpPathHeld,udpPathSilent,cause);}}
-        // Heard again: video gets the second a switch gets for its key frame.
-        else if(holding_){holding_=false;switchedAt_=nowUs;}
+        const uint32_t cause=sender_->silenceCause(nowUs);
         // Datagrams arrive but no picture was made whole (cause 3): the path carries less than was sent, and the
         // rate has been cut by now. Once more from a key frame at that rate, udpSilentRetries times, before the
         // stream leaves for WebSocket and its backoff (30 s and more). Closed loop (udp_rate_loop_test.cpp): a
         // link that fell to an eighth under a 144 fps game, or was gone for 1.5 s, cost 30 to 60 s away from UDP.
-        else if(cause==3&&silentRetries_<udpSilentRetries){++silentRetries_;switchedAt_=nowUs;sender_->recovering(nowUs);askKeyFrame();if(record_)record_(udpPathHeld,udpPathSilent,cause);}
+        if(cause==3&&silentRetries_<udpSilentRetries){++silentRetries_;switchedAt_=nowUs;sender_->recovering(nowUs);askKeyFrame();if(record_)record_(udpPathHeld,udpPathSilent,cause);}
         else leave(udpPathSilent,nowUs,false,cause);
       }
-      else{holding_=false;if(nowUs-switchedAt_>=udpcore::feedbackSilenceUs)silentRetries_=0;}
       return;
     }
     const bool fresh=feedbackAt_&&nowUs-feedbackAt_<udpcore::feedbackSilenceUs;bool ask=false;
@@ -324,7 +337,7 @@ class UdpMediaPath {
   std::unique_ptr<udpcore::Sender> sender_;std::unique_ptr<udpcore::Sealer> sealer_;std::unique_ptr<udpcore::Opener> opener_;
   udpcore::ProbeBackoff backoff_;std::array<uint8_t,udpcore::maxDatagram> datagram_{};
   bool onUdp_=false,over_=false,holding_=false;uint64_t switchedAt_=0,feedbackAt_=0,keyFrameAt_=0,lossAt_=0;uint32_t received_=0,lost_=0;
-  static constexpr int udpSilentRetries=2;int silentRetries_=0;
+  static constexpr int udpSilentRetries=2;int silentRetries_=0;UdpPathPause pause_;
   static constexpr uint64_t refusedRecordUs=10000000;uint64_t refusedRecorded_=0,refusedAt_=0;uint32_t sendError_=0;
   uint64_t wireAt_=0,datagramsAt_=0;double meanDatagram_=1200;  // the sender's counters at the last FEEDBACK
 };

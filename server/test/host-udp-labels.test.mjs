@@ -25,6 +25,15 @@ test('The admin console names the UDP relay leg and the path that carries video'
   assert.equal(unknown.detail.length, 2, 'an unknown reason stays visible as its number');
 });
 
+test('A pause of the network on the viewing side that ended is named with how long nothing was heard', () => {
+  const [paused, held, unmeasured] = entries([
+    { action: 271, stage: 3, error: 9, cause: 1059, ok: true }, { action: 271, stage: 3, error: 3, cause: 1, ok: true }, { action: 271, stage: 3, error: 9, cause: 0, ok: true }]);
+  assert.deepEqual(paused.detail, ['네트워크가 잠시 멈춰도 UDP 유지', '보는 쪽 네트워크가 멈췄다 돌아옴', '1.1초 동안 응답 없음']);
+  assert.notEqual(paused.failure, true);
+  assert.deepEqual(held.detail, ['네트워크가 잠시 멈춰도 UDP 유지', '수신 확인이 끊김'], 'the cause of another reason is no length');
+  assert.deepEqual(unmeasured.detail, ['네트워크가 잠시 멈춰도 UDP 유지', '보는 쪽 네트워크가 멈췄다 돌아옴']);
+});
+
 test('Host codes without a detail formatter still get a name', () => {
   for (const action of [211, 217, 262, 263, 264]) assert.ok(hostActions[action], `hostAction ${action} has no label`);
 });

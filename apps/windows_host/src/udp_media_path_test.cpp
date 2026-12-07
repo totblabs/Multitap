@@ -66,13 +66,17 @@ struct Link {
     for(int n=0;n<milliseconds;++n){
       now+=1000;
       if(wssFeedback&&now%100000==0)path.wssHeard(now);  // the client's stream.feedback on WSS
-      path.pump(now,[&](std::span<const uint8_t> bytes){if(socketFull){path.refused(10035);return;}++wire;if(!downCut&&!(dropDown&&dropDown(wire)))client.datagram(bytes,now);});
+      path.pump(now,[&](std::span<const uint8_t> bytes){if(socketFull){path.refused(10035);return;}++wire;if(away){if(!downCut)heldDown.emplace_back(bytes.begin(),bytes.end());return;}if(!downCut&&!(dropDown&&dropDown(wire)))client.datagram(bytes,now);});
       client.tick(now);
-      for(auto& bytes:client.outbound)if(!upCut)flying.push_back({now+upDelayUs,std::move(bytes)});
+      for(auto& bytes:client.outbound)if(away)heldUp.push_back(std::move(bytes));else if(!upCut)flying.push_back({now+upDelayUs,std::move(bytes)});
       client.outbound.clear();
       while(!flying.empty()&&flying.front().first<=now){path.received(flying.front().second,now);flying.pop_front();}
     }
   }
+  // The client's network away (`away`): what either side sends is held, the Host's only without downCut, and
+  // arrives in order when it is back.
+  bool away=false;std::vector<Bytes> heldDown,heldUp;
+  void back(){away=false;for(const auto& bytes:heldDown)client.datagram(bytes,now);heldDown.clear();for(const auto& bytes:heldUp)path.received(bytes,now);heldUp.clear();}
   void handshake(){
     path.probePassed();const auto reply=path.exchange(keyMessage(client.publicKey()),sessionId,target);
     require(bool(reply),"The key exchange failed");client.adopt(*reply,now);
@@ -230,6 +234,76 @@ void fallback(){
     require(link.stat("udpPath")==1&&link.stat("udpFallbacks")==0,"A path that came back during a try still left UDP");++passed;}
   // Every other reason records no cause.
   {Link link;onUdp(link);require(link.causes==std::vector<uint32_t>{0},"The switch to UDP carried a cause");++passed;}
+}
+// A pause of the client's network (udp_path_pause.hpp): both channels unheard, then everything again.
+void pauses(){
+  // The rule itself.
+  {UdpPathPause pause;const uint64_t t=10000000;
+    require(!pause.step(t,t-100000,t-100000,false).hold,"Reports a moment old read as a pause");
+    require(!pause.step(t+250000,t,t,false).hold,"Two missing reports read as a pause");
+    require(pause.step(t+300000,t,t,false).hold&&pause.lastingUs(t+300000)==300000,"Three missing reports on both channels were not a pause");
+    // UDP unheard under a broker channel that is heard: UDP's own outage.
+    UdpPathPause alone;require(!alone.step(t+900000,t,t+850000,true).hold,"A UDP outage under a live broker channel was held");
+    // No stream.feedback ever (a client without it): nothing is a pause.
+    UdpPathPause never;require(!never.step(t+900000,t,0,true).hold,"A client that never reports on the broker channel was held");
+    // Heard again on UDP: the pause ends with its length, and the video gets its second, once per silence.
+    auto step=pause.step(t+1200000,t+1200000,t,true);require(!step.hold&&step.again&&step.endedUs==1200000,"A UDP report did not end the pause");
+    require(pause.step(t+1600000,t+1200000,t,true).hold,"A second pause in one silence was not held");
+    step=pause.step(t+1700000,t+1700000,t,true);require(!step.hold&&!step.again&&step.endedUs==500000,"One silence got a second second");
+    // The video moved: the next pause has its own.
+    (void)pause.step(t+1800000,t+1800000,t+1800000,false);require(pause.step(t+2200000,t+1800000,t+1800000,true).hold,"Fixture: a third pause");
+    require(pause.step(t+2300000,t+2300000,t+1800000,true).again,"A new silence did not get its second");
+    // The broker channel heard again, UDP not: held for aloneUs, then UDP's own outage.
+    UdpPathPause back;require(back.step(t+1000000,t,t,true).hold,"Fixture: a pause");
+    require(back.step(t+1100000,t,t+1100000,true).hold&&back.step(t+1599000,t,t+1590000,true).hold,"UDP was not given its time to follow the broker channel");
+    step=back.step(t+1600000,t,t+1590000,true);require(!step.hold&&!step.again&&!step.endedUs&&!back.lastingUs(t+1600000),"A UDP outage that outlived the pause stayed held");
+    ++passed;}
+  // The path through such a pause. Away `awayMs` from `phase` ms into a report interval; what the Host sent
+  // meanwhile is held and arrives at once (an access point that keeps it) or is gone; the client's own reports
+  // of that time arrive first, or are gone too; its stream.feedback is back `lagMs` later. The encoder answers
+  // each request with a key frame.
+  struct Seen {bool left=false;int askedAway=0,askedAfter=0,tries=0,holds=0;uint32_t pausedMs=0;uint64_t resumedUs=0;double fallbacks=0,onUdp=0;};
+  const auto count=[](const Link& link,uint32_t reason,uint32_t cause){int n=0;for(size_t k=0;k<link.records.size();++k)n+=link.records[k]==std::pair{udpPathHeld,reason}&&link.causes[k]==cause;return n;};
+  const auto asked=[](const Link& link){return link.keyFrames+int(link.recoveries.size());};
+  const auto scan=[&](int awayMs,int phase,bool held,bool reports,int lagMs,bool deadAfter=false){
+    Link link;link.wssFeedback=true;auto pts=onUdp(link);play(link,600,pts);link.step(phase);
+    Seen seen;const int before=asked(link);
+    link.away=true;link.downCut=!held;link.wssFeedback=false;
+    for(int ms=0;ms<awayMs;ms+=16){pts+=16667;if(!route(link,video(pts)))seen.left=true;link.step(16);}
+    seen.askedAway=asked(link)-before;
+    link.downCut=deadAfter;if(!reports)link.heldUp.clear();if(deadAfter)link.heldDown.clear();link.back();
+    const auto returned=link.now,newest=pts;int answered=asked(link);
+    for(int ms=0;ms<3000;ms+=16){
+      if(ms>=lagMs)link.wssFeedback=true;
+      const bool key=asked(link)>answered;answered=asked(link);
+      pts+=16667;if(!route(link,video(pts,key)))seen.left=true;link.step(16);
+      if(!seen.resumedUs&&!link.client.delivered.empty()&&link.client.delivered.back().pts>newest)seen.resumedUs=link.now-returned;
+    }
+    seen.askedAfter=asked(link)-before-seen.askedAway;seen.tries=count(link,udpPathSilent,3);seen.holds=count(link,udpPathSilent,1);
+    for(size_t k=0;k<link.records.size();++k)if(link.records[k]==std::pair{udpPathHeld,uint32_t(udpPathPaused)})seen.pausedMs=link.causes[k];
+    seen.fallbacks=link.stat("udpFallbacks");seen.onUdp=link.stat("udpPath");return seen;
+  };
+  for(const int awayMs:{500,850,950,1050,1300,1700,2500})for(const int phase:{0,20,40,60,80})for(const bool held:{true,false})for(const bool reports:{true,false})for(const int lagMs:{0,250}){
+    const auto seen=scan(awayMs,phase,held,reports,lagMs);
+    require(!seen.left&&seen.fallbacks==0&&seen.onUdp==1,"A pause of the client's network sent the stream to WebSocket");
+    require(seen.askedAway==0&&seen.tries==0,"A key frame was asked for into a paused network");
+    // What it costs after: the frames it dropped (one request, a second when the first answer's report is still on its way).
+    require(seen.askedAfter<=(held?1:2),"A pause cost more key frames than its own loss");
+    require(seen.resumedUs&&seen.resumedUs<=1500000,"The picture did not come back within a second and a half of the network");
+    // Recorded: the hold once it has lasted the second that silence is allowed, and how long no report came.
+    if(awayMs>=1300)require(seen.holds==1,"A pause of over a second was not recorded as held once");
+    if(awayMs<=850&&reports)require(seen.holds==0,"A pause under a second was recorded as held");
+    if(awayMs>=850)require(seen.pausedMs>=uint32_t(awayMs)&&seen.pausedMs<=uint32_t(awayMs)+250,"The length of a pause was not recorded");
+    // Half a second away is under what is recorded, unless its reports were lost as well (unheard up to 0.2 s longer).
+    else require(seen.pausedMs==0||(!reports&&seen.pausedMs>=udpPauseRecordUs/1000&&seen.pausedMs<=uint32_t(awayMs)+250),"A short pause was recorded");
+  }
+  ++passed;
+  // The network is back but the path to the client is not (its reports come, nothing arrives): one second, then WebSocket.
+  for(const int awayMs:{950,1700}){
+    const auto seen=scan(awayMs,40,true,true,0,true);
+    require(seen.left&&seen.fallbacks==1&&seen.askedAway==0,"A path that stayed dead after a pause was held on UDP");
+  }
+  ++passed;
 }
 void retry(){
   Link link;auto pts=onUdp(link);play(link,300,pts);link.step(50);
@@ -490,7 +564,7 @@ void socketRefusals(){
 int main(){
   try{
     socketRefusals();
-    for(const auto& scenario:{exchangeRules,proofRequired,switching,firstIdrStaysOnWss,directInputGates,staleProof,fallback,retry,legEnds,tooLarge,soundAgain,stalledLeg,hostile,keyframeRequests,lossAnswers,tilesKept,bitrate,arrival,statistics,exhausted,sessionSignals})scenario();
+    for(const auto& scenario:{exchangeRules,proofRequired,switching,firstIdrStaysOnWss,directInputGates,staleProof,fallback,pauses,retry,legEnds,tooLarge,soundAgain,stalledLeg,hostile,keyframeRequests,lossAnswers,tilesKept,bitrate,arrival,statistics,exhausted,sessionSignals})scenario();
     std::cout<<"{\"kind\":\"udp-media-path\",\"passed\":"<<passed<<",\"link\":\"simulated\",\"sockets\":false}\n";return 0;
   }catch(const std::exception& error){std::cerr<<"UDP media path check failed: "<<error.what()<<"\n";return 1;}
 }

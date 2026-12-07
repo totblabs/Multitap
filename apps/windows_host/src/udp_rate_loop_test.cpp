@@ -12,6 +12,7 @@
 #include "bitrate_controller.hpp"
 #include "reference_history.hpp"
 #include "path_frame_rate.hpp"
+#include "udp_path_pause.hpp"
 #include "../../../native/windows_video/udp_media.hpp"
 #include <cstdio>
 #include <cstdlib>
@@ -66,12 +67,21 @@ struct Scenario {
   size_t idrBytes = 40000;     // the least an IDR takes, whatever the target
   int silentRetries = 0;       // UdpMediaPath: key frames tried again on UDP before the stream leaves it
   bool arrival = true;         // the controller is told what arrived (false: counts only, as a Host before 1.1.39)
+  uint64_t audioUs = 0;        // a sound message this often (0: none)
+  // The client's stream.feedback on the broker channel: every 100 ms while media arrives. After a pause it is
+  // heard again this much later than the path is back (TCP's own retransmission).
+  uint64_t wssLagUs = 0;
+  // UdpMediaPath's rule on silence. true: udp_path_pause.hpp, as built. false: a Host before 1.1.63 (a verdict a
+  // second after the last report that showed video; held only when both channels were unheard a full second then).
+  bool pauseRule = true;
 };
 struct Result {
   std::vector<double> targetMbps, sentMbps, arrivedMbps;  // per second
   std::vector<int> lostPerSecond, keysPerSecond, shownPerSecond;
   int generated = 0, delivered = 0, idrs = 0, recoveries = 0, backlogKeys = 0, clientKeys = 0, stalls = 0, fallbacks = 0;
   uint64_t stallUs = 0, longestStallUs = 0, wssUs = 0, gaps = 0;
+  int tries = 0, held = 0;  // UdpMediaPath: key frames asked again on silence (cause 3); pauses of the client's network held through
+  std::vector<uint32_t> left;  // the cause of each departure for WebSocket
   // Picture gaps of 100 ms or more (a hitch the eye sees, short of a stall) and their total.
   int hitches = 0; uint64_t hitchUs = 0;
   double target(uint64_t atUs) const { return targetMbps[std::min(targetMbps.size() - 1, size_t(atUs / second))]; }
@@ -134,7 +144,9 @@ Result simulate(const Scenario& s, uint64_t seed) {
   uint64_t lastShown = 0, restarted = false;
   // Per-second accounting.
   uint64_t sentBytes = 0, arrivedBytes = 0; int lostNow = 0, keysNow = 0, shownNow = 0; uint64_t secondAt = second;
-  uint64_t burstUntil = 0, nextBurst = 2 * second, lastIdleFrame = 0;
+  uint64_t burstUntil = 0, nextBurst = 2 * second, lastIdleFrame = 0, nextAudio = 1000;
+  // The broker channel: the client's stream.feedback, and UdpMediaPath's pause of the client's network.
+  uint64_t nextWss = 1000, wssHeard = 0; bool mediaArrived = false, holding = false; std::deque<uint64_t> wssFlying; host::UdpPathPause pause;
 
   for (uint64_t now = 1000; now < s.durationUs; now += 250) {
     const Content content = s.content(now);
@@ -186,6 +198,8 @@ Result simulate(const Scenario& s, uint64_t seed) {
         }
       }
     }
+    if (s.audioUs && now >= nextAudio) { nextAudio += s.audioUs; if (onUdp) { Bytes sound(12 + 160, 0x33); sound[0] = 2; (void)sender.audio(std::move(sound), true); } }
+    while (!wssFlying.empty() && wssFlying.front() <= now) { wssHeard = now; wssFlying.pop_front(); }
     if (now >= nextPump) {
       nextPump += 1000;
       while (sender.next(now, plain)) { sentBytes += plain.size + headerBytes + tagBytes; if (!forward.send(plain.bytes.data(), plain.size, now) && plain.bytes[0] == kindFragment) ++lostNow; }
@@ -193,20 +207,44 @@ Result simulate(const Scenario& s, uint64_t seed) {
       // the key frame gets its second before silence counts again.
       if (wssUntil && now >= wssUntil) { wssUntil = 0; switchedAt = now; forceIdr = true; controller.pathChanged(); }
       // UdpMediaPath::decide: media made whole nowhere for a second sends the stream to WebSocket for a backoff.
-      else if (onUdp && now - switchedAt >= feedbackSilenceUs && sender.silent(now) && sender.silenceCause(now) == 3 && retries < s.silentRetries) {
-        // Datagrams arrive but no picture was made whole: once more from a key frame at the rate as it is now.
-        ++retries; switchedAt = now; sender.recovering(now); forceIdr = true;
-        if (traceRequested) std::printf("    %.3f s: UDP silent (cause 3), key frame again (%d)\n", double(now) / 1e6, retries);
-      }
-      else if (onUdp && now - switchedAt >= feedbackSilenceUs && sender.silent(now)) {
-        ++r.fallbacks; retries = 0; { uint64_t wait = probeBackoffFirstUs; for (int k = 1; k < r.fallbacks; ++k) wait = std::min(wait * 2, probeBackoffMaximumUs); wssUntil = now + wait; }  // ProbeBackoff: 30 s, doubling to 5 minutes
-        forceIdr = true; controller.pathChanged();
-        if (traceRequested) std::printf("    %.3f s: UDP silent (cause %u), on WebSocket for %.0f s\n", double(now) / 1e6, sender.silenceCause(now), double(wssUntil - now) / 1e6);
+      else if (onUdp) {
+        const bool silent = sender.silent(now); const uint32_t cause = sender.silenceCause(now); bool hold = false;
+        if (s.pauseRule) {
+          // The client's network away (both channels unheard): no verdict; heard again, the video gets its second.
+          const auto step = pause.step(now, sender.heardUs(), wssHeard, silent);
+          if (step.again) switchedAt = now;
+          hold = step.hold;
+          if (hold && !holding && silent && pause.lastingUs(now) >= feedbackSilenceUs) { holding = true; ++r.held; }
+          if (!hold) holding = false;
+        } else if (silent && now - switchedAt >= feedbackSilenceUs) {
+          hold = cause == 1 && wssHeard && now > wssHeard && now - wssHeard >= feedbackSilenceUs;
+          if (hold) { if (!holding) { holding = true; ++r.held; } }
+          else if (holding) { holding = false; switchedAt = now; }
+        } else holding = false;
+        if (hold) {}
+        else if (!silent || now - switchedAt < feedbackSilenceUs) { if (now - switchedAt >= feedbackSilenceUs) retries = 0; }
+        else if (cause == 3 && retries < s.silentRetries) {
+          // Datagrams arrive but no picture was made whole: once more from a key frame at the rate as it is now.
+          ++retries; ++r.tries; switchedAt = now; sender.recovering(now); forceIdr = true;
+          if (traceRequested) std::printf("    %.3f s: UDP silent (cause 3), key frame again (%d)\n", double(now) / 1e6, retries);
+        } else {
+          ++r.fallbacks; r.left.push_back(cause); retries = 0; holding = false; pause.reset();
+          { uint64_t wait = probeBackoffFirstUs; for (int k = 1; k < r.fallbacks; ++k) wait = std::min(wait * 2, probeBackoffMaximumUs); wssUntil = now + wait; }  // ProbeBackoff: 30 s, doubling to 5 minutes
+          forceIdr = true; controller.pathChanged();
+          if (traceRequested) std::printf("    %.3f s: UDP silent (cause %u), on WebSocket for %.0f s\n", double(now) / 1e6, cause, double(wssUntil - now) / 1e6);
+        }
       }
       if (!onUdp) r.wssUs += 1000;
-      if (onUdp && retries && now - switchedAt >= feedbackSilenceUs && !sender.silent(now)) retries = 0;
     }
-    forward.arrive(now, [&](const Bytes& d) { arrivedBytes += d.size() + headerBytes + tagBytes; receiver.datagram(d.data(), d.size(), now, out); });
+    forward.arrive(now, [&](const Bytes& d) { arrivedBytes += d.size() + headerBytes + tagBytes; mediaArrived = mediaArrived || d[0] == kindFragment; receiver.datagram(d.data(), d.size(), now, out); });
+    if (now >= nextWss) {
+      nextWss += 100 * ms;
+      if (mediaArrived) {
+        uint64_t at = now + s.rttUs / 2;
+        for (const uint64_t from : s.pauses) if (now >= from && now < from + s.pauseUs + s.wssLagUs) at = std::max(at, from + s.pauseUs + s.wssLagUs + s.rttUs / 2);
+        wssFlying.push_back(at); mediaArrived = false;
+      }
+    }
     if (now >= nextClient) {
       nextClient += 2000; receiver.tick(now, out);
       for (const auto& c : out.control) reverse.send(c.data(), c.size(), now);
@@ -353,7 +391,7 @@ int main(int argc, char** argv) {
     }
     // A wireless pause or a burst of interference: the target is back within seconds (as built: 1 to 8 s after
     // pauses, 2 to 21 s after two seconds of loss). The field once took two minutes (2026-11-24, 100 to 30 Mbps
-    // after two stalls two seconds apart); that is not reproduced here, so nothing was changed for it.
+    // after two stalls two seconds apart): pauses of 0.3 s do not show it, the scan rows below do.
     {
       struct Wireless { const char* name; std::vector<uint64_t> at; size_t hold; double lossPct = 0; uint64_t lossUs = 0; };
       const std::vector<Wireless> wireless{
@@ -377,6 +415,79 @@ int main(int argc, char** argv) {
         char took[16]; if (back < 0) std::snprintf(took, sizeof(took), "never"); else std::snprintf(took, sizeof(took), "%d s", back);
         require(back >= 0 && back <= (c.lossUs ? 30 : 15), std::string(c.name) + ": the target stayed low after a wireless pause or burst");
         std::printf("%-32s %5d %7.1f %6.1f %6.1f %6.1f %6.1f %6.1f %6.1f %8s %6d %7.2f %5d\n", c.name, seed, before, r.target(at + 2 * second), r.target(at + 5 * second), r.target(at + 10 * second), r.target(at + 20 * second), r.target(at + 40 * second), r.target(at + 80 * second), took, r.stalls, double(r.stallUs) / 1e6, r.idrs);
+      }
+    }
+    // A wireless adapter that scans (field 2026-12-07: a viewing PC, every 35 minutes, its own scan counter in the
+    // same 30 s each time): two pauses of half a second three seconds apart. A 1920x1080 stream at 60 fps that uses
+    // its target, ten phases of the pause against the client's reports and the frames. Before path-pause-v2
+    // (bitrate_controller.hpp) the first report after a pause, late by the pause, cut such a stream to what a paused
+    // path had delivered, and what the pause dropped became the remembered limit. Measured with this file against
+    // that controller: in every row the target fell to 4 % of what it was (60 to 2.7 Mbps), stood at 7 to 16 % ten
+    // seconds after the second pause, and was not back at nine tenths when the run ended 37 s after it. As built:
+    // 100 % throughout on the 300 Mbps link; on the 80 Mbps one a cut to 44-48 % for the queue the pause left,
+    // undone within 1 to 5 s.
+    {
+      struct Scan { const char* name; double linkMbps; size_t hold; double least; };
+      const std::vector<Scan> scans{{"300 Mbps link, holds 1 MB", 300, 1000000, 0.9}, {"300 Mbps link, holds 256 KB", 300, 262144, 0.9}, {"80 Mbps link, holds 1 MB", 80, 1000000, 0.3}, {"80 Mbps link, holds 256 KB", 80, 262144, 0.3}};
+      std::printf("%-32s %6s %7s %8s %8s %8s %6s %7s %8s %5s %6s %6s\n", "scan: 0.5 s x2, 3 s apart, x10", "", "before", "lowest", "at +10 s", "back in", "stalls", "stall s", "longest", "IDRs", "recov", "WSS s");
+      for (const auto& c : scans) {
+        double before = 1e9, lowest = 1e9, later = 1e9, stalled = 0, longest = 0, wss = 0; int back = 0, stalls = 0, idrs = 0, recoveries = 0;
+        for (int phase = 0; phase < 10; ++phase) {
+          Scenario s; s.name = c.name; s.width = 1920; s.height = 1080; s.fps = 60; s.maximum = 60000000; s.gameDemand = 60e6; s.durationUs = 100 * second; s.silentRetries = 2;
+          s.capacity = [rate = c.linkMbps * 1e6](uint64_t) { return rate; };
+          const uint64_t at = 60 * second + uint64_t(phase) * 53 * ms; s.pauses = {at, at + 3 * second}; s.pauseUs = 500 * ms; s.holdBytes = c.hold;
+          const Result r = simulate(s, 0x5eed + uint64_t(phase) * 7919);
+          const double was = r.mean(r.targetMbps, 50 * second, 59 * second); int took = 99;
+          for (uint64_t t = 64 * second; t < s.durationUs; t += second) if (r.target(t) >= was * 0.9) { took = int((t - 63 * second) / second); break; }
+          before = std::min(before, was); lowest = std::min(lowest, r.lowest(60 * second, 100 * second) / was); later = std::min(later, r.target(73 * second) / was); back = std::max(back, took);
+          stalls += r.stalls; stalled += double(r.stallUs) / 1e6; longest = std::max(longest, double(r.longestStallUs) / 1e6); idrs += r.idrs; recoveries += r.recoveries; wss += double(r.wssUs) / 1e6;
+        }
+        std::printf("%-32s %6s %7.1f %7.0f%% %7.0f%% %6d s %6d %7.2f %8.2f %5d %6d %6.0f\n", c.name, "", before, lowest * 100, later * 100, back, stalls, stalled, longest, idrs, recoveries, wss);
+        // The rate stays: never under `least` of what it was (a link with little to spare drains what the pause left
+        // behind it), at nine tenths of it within eight seconds of the second pause and from ten on, still on UDP.
+        require(lowest >= c.least && back <= 8 && later >= 0.9 && wss == 0, std::string("scan, ") + c.name + ": two pauses of a scanning adapter lowered the rate");
+        // The picture is away for the pause and what its loss costs, not more.
+        require(longest <= 1.0, std::string("scan, ") + c.name + ": a pause of half a second cost more than a second of picture");
+      }
+    }
+    // The same adapter away for longer: 0.9 to 1.7 s, twice, three seconds apart. The path's rule on silence
+    // (udp_media_path.hpp) is a second without newer video made whole. "Host 1.1.62": the verdict came at fixed
+    // times after the pause began, so a key frame was asked for into a network that was away (cause 3), and the
+    // reports the client wrote while away, arriving first when it was back, sent the stream to WebSocket for 30 s
+    // and more (cause 2). "as built" (udp_path_pause.hpp): both channels unheard is the client's network, no verdict
+    // while that lasts, and the video gets its second from the first report after it. Two streams: one that uses
+    // its target, and a still screen with sound (the client reports on the broker channel only while media
+    // arrives). Two access points: one that keeps 1 MB for the client, and one that keeps 64 KB while the client's
+    // stream.feedback is heard 0.3 s after the path. Ten phases each. The old rule fails where the pause ends just as
+    // its second runs out (0.9 s: three of ten phases left UDP, a still screen was asked for eleven key frames);
+    // from 1.2 s on both channels had been unheard for the full second it needed, and it held.
+    {
+      struct Away { const char* name; uint64_t pauseUs; bool still; size_t hold; uint64_t lagUs; };
+      std::vector<Away> rows;
+      for (const uint64_t length : {900 * ms, 1200 * ms, 1700 * ms}) for (const bool still : {false, true}) for (const bool shallow : {false, true}) {
+        static char names[12][48]; char* name = names[rows.size()];
+        std::snprintf(name, 48, "%.1f s, %s, %s", double(length) / 1e6, still ? "still+sound" : "60 fps", shallow ? "64 KB, lag" : "1 MB");
+        rows.push_back({name, length, still, shallow ? size_t(65536) : size_t(1000000), shallow ? 300 * ms : 0});
+      }
+      std::printf("%-32s %-12s %5s %6s %6s %6s %6s %8s %5s %s\n", "scan: away x2, 3 s apart, x10", "", "left", "tries", "held", "WSS s", "stalls", "longest", "IDRs", "causes of leaving");
+      for (const auto& c : rows) for (int k = 0; k < 2; ++k) {
+        int left = 0, tries = 0, held = 0, stalls = 0, idrs = 0, causes[4] = {}; double wss = 0, longest = 0;
+        for (int phase = 0; phase < 10; ++phase) {
+          Scenario s; s.name = c.name; s.width = 1920; s.height = 1080; s.fps = 60; s.maximum = 60000000; s.gameDemand = 60e6; s.durationUs = 75 * second; s.silentRetries = 2;
+          s.capacity = [](uint64_t) { return 300e6; }; s.audioUs = 10 * ms; s.wssLagUs = c.lagUs; s.pauseRule = k == 1;
+          if (c.still) s.content = [](uint64_t) { return Content::idle; };
+          const uint64_t at = 60 * second + uint64_t(phase) * 53 * ms; s.pauses = {at, at + 3 * second}; s.pauseUs = c.pauseUs; s.holdBytes = c.hold;
+          const Result r = simulate(s, 0x5eed + uint64_t(phase) * 7919);
+          left += r.fallbacks ? 1 : 0; tries += r.tries; held += r.held; stalls += r.stalls; idrs += r.idrs; wss += double(r.wssUs) / 1e6; longest = std::max(longest, double(r.longestStallUs) / 1e6);
+          for (const uint32_t cause : r.left) if (cause < 4) ++causes[cause];
+        }
+        std::printf("%-32s %-12s %5d %6d %6d %6.0f %6d %8.2f %5d c1 %d c2 %d c3 %d\n", c.name, k ? "as built" : "Host 1.1.62", left, tries, held, wss, stalls, longest, idrs, causes[1], causes[2], causes[3]);
+        if (!k) continue;
+        // The stream stays on UDP, no key frame is asked for into the pause, and the picture is away for the pause
+        // and what its loss costs.
+        require(left == 0 && wss == 0, std::string("away ") + c.name + ": a pause of the client's network sent the stream to WebSocket");
+        require(tries == 0, std::string("away ") + c.name + ": a key frame was asked for into a paused network");
+        require(longest <= double(c.pauseUs) / 1e6 + 1.0, std::string("away ") + c.name + ": the picture stayed away a second longer than the network");
       }
     }
     // A path that stalls 80 ms every 2.111 s for a minute (field 2026-11-26/27: flows through one Proxmox host's

@@ -458,6 +458,16 @@ int main(int argc, char** argv) {
             (void)controller.udpFeedback(now, rttUs, datagrams - std::min(lost, datagrams), lost, uint64_t(double(sent) * share), sent);
           }
         }
+        // No report for `gapUs` while the stream goes on at `load` of its target. Then the report that ends the hole:
+        // it counts everything sent over it, `share` of that as arrived, with that round trip; `held` more come with
+        // it and tell nothing (the client wrote them while its adapter was away).
+        void hole(uint64_t gapUs, double share, uint64_t rttUs, int held, double load = 1) {
+          uint64_t sent = 0;
+          for (const uint64_t end = now + gapUs; now < end;) { now += 16667; const auto frame = size_t(double(controller.target()) * load / 8 / 60); controller.sent(now, true, 1, pts += 16667, frame); sent += frame; }
+          const auto arrived = uint64_t(double(sent) * share);
+          (void)controller.udpFeedback(now, rttUs, arrived / 1200, 0, arrived, sent);
+          for (int n = 0; n < held; ++n) (void)controller.udpFeedback(now, 0, 0, 0, 0, 0);
+        }
       };
       {  // Late loss reports while everything sent arrives: the episode is over, 5 %, not the share reported lost.
         Told t; const int before = t.controller.target(); t.run(1, 1, 150); t.run(1, 1, 150);
@@ -509,7 +519,50 @@ int main(int argc, char** argv) {
         Told t; t.run(1, 0.7, 0); t.run(1, 1, 0); t.run(1, 1, 60);
         require(t.controller.pauses() == 0 && t.controller.pauseLost() == 0, "Pause: a shallow overflow was taken for a pause");
       }
-      std::cout << "{\"kind\":\"bitrate-controller-arrival\",\"passed\":10}\n";
+      {  // path-pause-v2: a pause longer than a report interval (a wireless adapter that scans: field 2026-12-07, two
+         // of 0.5 s three seconds apart). The report that ends it is late by the pause and shows almost nothing of half
+         // a second's sending as arrived, four more come with it, and what the pause dropped is reported 0.3 s later.
+         // A stream that uses its target keeps its rate; the loss is the pause's, counted once per pause.
+        Told t; const int before = t.controller.target();
+        t.hole(500000, 0.03, 480000, 4); require(t.controller.target() >= before, "Scan: the first report after a pause was cut for");
+        t.run(2, 1, 0); t.run(1, 1, 75); t.run(1, 1, 0);
+        require(t.controller.target() >= before && t.controller.pauses() == 1 && t.controller.pauseLost() == 75, "Scan: the loss a long pause dropped was cut for");
+        t.run(22, 1, 0); t.hole(500000, 0.03, 480000, 4); t.run(2, 1, 0); t.run(1, 1, 49); t.run(10, 1, 0);
+        require(t.controller.target() >= before && t.controller.pauses() == 2 && t.controller.pauseLost() == 124, "Scan: the second pause of a pair lowered the rate");
+      }
+      {  // The report behind the burst may still be short, with loss (the access point dropped part of what it held):
+         // that is the pause's too, and the report that ended the hole is not the first of two short ones. A second
+         // short report is a path that carries less.
+        Told t; t.hole(500000, 0.03, 480000, 4); const int before = t.controller.target(); t.run(1, 0.5, 60);
+        require(t.controller.target() >= before && t.controller.pauseLost() == 60, "Scan: the short report behind a pause was cut for");
+        t.run(1, 0.5, 60); require(t.controller.target() <= int(0.55 * before), "Scan: a path that carries half after a pause was not cut to it");
+      }
+      {  // The same pause, but the queue behind it stands (the round trip stays up, not shrinking): still cut, by the
+         // two-reports rule, on the first report after the burst.
+        Told t; const int before = t.controller.target(); t.hole(500000, 0.03, 480000, 4); t.run(2, 1, 0, 470000);
+        require(t.controller.target() < int(0.9 * before), "Scan: a queue that stands behind a pause was not cut");
+      }
+      {  // Reports lost on a path that works leave the same hole in time, but the next one shows what arrived, on
+         // time: no pause. A path that then carries 70 % is cut to it at the second short report, loss and all.
+        Told t; t.hole(300000, 0.7, 20000, 0); const int before = t.controller.target(); t.run(1, 0.7, 100);
+        require(t.controller.pauses() == 0 && t.controller.pauseLost() == 0 && t.controller.target() <= int(0.7 * before), "Scan: lost reports on a path that carries less were taken for a pause");
+      }
+      {  // A stream that sends too little to say what arrived: the pause shows in the round trip of the report that
+         // ends the hole. The same hole with the round trip at its floor is lost reports.
+        Told late; late.hole(500000, 0.03, 480000, 4, 0.005); late.run(2, 1, 0); late.run(1, 1, 5);
+        Told lost; lost.hole(500000, 0.03, 20000, 0, 0.005);
+        require(late.controller.pauses() == 1 && late.controller.pauseLost() == 5 && lost.controller.pauses() == 0, "Scan: a light stream's pause was not read from its round trip");
+      }
+      {  // Two short reports are compared across reports that tell nothing, but not across more than 0.4 s: a short one,
+         // one empty, a short one with loss is a path that carries less; with five empty ones between, a blip.
+        Told near; const int before = near.controller.target(); near.run(1, 0.5, 0);
+        (void)near.controller.udpFeedback(near.now += 100000, 20000, 10, 0, 1000, 1000); near.run(1, 0.5, 60);
+        Told far; far.run(1, 0.5, 0);
+        for (int n = 0; n < 5; ++n) (void)far.controller.udpFeedback(far.now += 100000, 20000, 10, 0, 1000, 1000);
+        far.run(1, 0.5, 60);
+        require(near.controller.target() <= int(0.55 * before) && far.controller.target() >= int(0.84 * before), "Arrival: short reports were not compared across an empty one, or were across half a second");
+      }
+      std::cout << "{\"kind\":\"bitrate-controller-arrival\",\"passed\":16}\n";
     }
     udpLossPatterns();
     std::cout << "{\"kind\":\"bitrate-controller-sim-summary\",\"passed\":true,\"simulatedLink\":true,\"realRelay\":false,\"realEncoder\":false}\n";

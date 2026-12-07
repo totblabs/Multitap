@@ -633,6 +633,19 @@ still refuses is counted: `udpSendRefused` in `stream.stats`, and hostAction
 271 stage 4 in the Host's records (`error` how many since the last such row,
 at most one every 10 s, `cause` the socket error).
 
+A Host leaves UDP for WebSocket when no newer video was made whole for a
+second (hostAction 271 stage 2, `error` 3; `cause` 1 no report came, 2 reports
+came but what was sent did not arrive, 3 it arrived but no picture was made
+whole, and then the Host first asks for a key frame on UDP twice, stage 3).
+A pause of the client's network is not that. The client reports on UDP every
+100 ms, and with `stream.feedback` every 100 ms while media arrives: once both
+are unheard for 0.3 s the Host takes no such verdict. When a UDP report is
+heard again the video gets a second from then, once per silence; when only
+`stream.feedback` is heard again, UDP has half a second to follow before the
+verdict stands. The Host's records: stage 3 `error` 3 `cause` 1 once for a
+pause that has lasted a second, and stage 3 `error` 9 when a pause of 0.7 s
+or more ended with a UDP report, `cause` the milliseconds without one.
+
 ### Direct UDP (udp-direct-v1)
 
 This is a bounded IPv4 hole-punching extension to the existing encrypted UDP

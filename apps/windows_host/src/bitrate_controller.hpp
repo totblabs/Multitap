@@ -93,6 +93,25 @@ class BitrateController {
   // 273 recoveries against 205; at pauseShare as before).
   static constexpr uint64_t pauseClearUs = 15000, pauseLossUs = 800000;
   static constexpr double pauseShare = 0.6;
+  // path-pause-v2: a pause longer than the client's report interval (a wireless adapter that scans is off its
+  // channel for about half a second, and again a few seconds later). No report comes for the length of it, then
+  // the ones it held come in one burst: the first carries a round trip of about the pause and an arrival share
+  // near nothing, the others tell nothing. Field 2026-12-07 (a viewing PC whose adapter scanned every 35 minutes,
+  // two pauses of 0.5 s three seconds apart) and closed loop (udp_rate_loop_test.cpp, scan rows): that first report
+  // alone took a stream that used its target from 54 to 5.3 Mbps (decide: one interval with an overflow-sized
+  // queue, cut to what was delivered, which a pause emptied), the loss reported 0.3 s later was not taken for the
+  // pause's (the burst had shifted the short report out of the two that are compared) and became the remembered
+  // limit, and the rate needed about 40 s to come back. Now:
+  //  - a report that follows pauseGapUs without one, and shows under pauseShare of what was sent over that time as
+  //    arrived (or, with too little sent to say, a round trip of half that time), ends a pause: the loss reported
+  //    after it is the pause's, and what that report says arrived is neither a rate nor a share of what the path
+  //    carries. Reports lost on a working path leave the same hole, but the next one shows what arrived;
+  //  - a report that tells nothing leaves the two compared reports standing (the earlier one counts for
+  //    arrivalPairUs);
+  //  - the round trip of that report, of the ones right behind it and of one after a deep short report is the
+  //    pause's own: it is no overflow-sized queue. A queue that stands is still cut when two reports in a row
+  //    show it not shrinking.
+  static constexpr uint64_t pauseGapUs = 250000, arrivalPairUs = 400000;
   static constexpr double ceilingMargin = 0.97, ceilingRepeat = 1.1, ceilingPassed = 1.05;
   // Only a loss within ceilingRepeat of the limit, either way, is the same limit again (a longer
   // wait): one at a rate far below it is another limit, with the first wait. Closed loop
@@ -236,23 +255,33 @@ class BitrateController {
   std::optional<int> udpFeedback(uint64_t nowUs, uint64_t rttUs, uint64_t received, uint64_t lost, uint64_t arrivedBytes = 0, uint64_t sentBytes = 0) {
     drain(nowUs);
     lastFeedbackUs_ = nowUs;
-    // This report and the one before it: what was sent and what of it arrived.
-    arrival_[0] = arrival_[1]; arrival_[1] = {};
-    if (const uint64_t interval = udpAtUs_ ? nowUs - udpAtUs_ : 0; (arrivedBytes || sentBytes) && interval >= 10000 && interval <= 5000000) {
+    // This report and the one before it that told something: what was sent and what of it arrived.
+    const uint64_t interval = udpAtUs_ ? nowUs - udpAtUs_ : 0; bool told = false;
+    // path-pause-v2 (above): no report for pauseGapUs. What arrived over the gap is no rate the path carries and no
+    // share of what it can: the report that ends it is left out of both.
+    // Reports that were lost on a path that works leave the same hole in time, but the one after them says most of
+    // what was sent arrived, and on time. A pause's first report counts the whole gap as sent and at most one
+    // interval of it as arrived; when too little was sent to say, it is late by the pause.
+    const bool gap = interval >= pauseGapUs && interval <= 5000000 &&
+      (sentBytes >= arrivalMinimumBytes ? double(arrivedBytes) < pauseShare * double(sentBytes) : rttUs >= interval / 2);
+    if ((arrivedBytes || sentBytes) && interval >= 10000 && !gap && interval <= 5000000) {
       delivered_.push_back({interval, arrivedBytes}); while (delivered_.size() > 5) delivered_.pop_front();
-      if (sentBytes >= arrivalMinimumBytes) arrival_[1] = {sentBytes, std::min(arrivedBytes, sentBytes)};
+      if (sentBytes >= arrivalMinimumBytes) { arrival_[0] = arrival_[1]; arrival_[1] = {sentBytes, std::min(arrivedBytes, sentBytes), nowUs}; told = true; }
     }
     udpAtUs_ = nowUs;
     const auto shareOf = [](const Arrival& a) { return a.sent ? double(a.arrived) / double(a.sent) : -1.0; };
-    const bool told = arrival_[1].sent != 0;
-    const double share = told ? double(arrival_[0].arrived + arrival_[1].arrived) / double(arrival_[0].sent + arrival_[1].sent) : -1;
-    const bool shortfall = told && arrival_[0].sent && shareOf(arrival_[0]) < arrivalShort && shareOf(arrival_[1]) < arrivalShort;
+    const bool before = arrival_[0].sent && nowUs - arrival_[0].atUs <= arrivalPairUs;
+    const double share = told ? double((before ? arrival_[0].arrived : 0) + arrival_[1].arrived) / double((before ? arrival_[0].sent : 0) + arrival_[1].sent) : -1;
+    const bool shortfall = told && before && shareOf(arrival_[0]) < arrivalShort && shareOf(arrival_[1]) < arrivalShort;
     const bool blackout = told && share < arrivalBlackout;
     if (rttUs) { baseline(nowUs, int64_t(rttUs)); standingDelayUs_ = standingExcessUs_ = std::max<int64_t>(0, int64_t(rttUs) - baseline_); delayAtUs_ = nowUs; }
-    // path-pause-v1 (above): a deep short report, then a full one with the round trip back at its floor.
     const bool clear = !rttUs || standingExcessUs_ <= int64_t(pauseClearUs);
-    if (told && arrival_[0].sent && shareOf(arrival_[0]) < pauseShare && shareOf(arrival_[1]) >= arrivalShort && clear) { pauseAtUs_ = nowUs; ++pauses_; }
-    const bool pauseLoss = lost && pauseAtUs_ && nowUs - pauseAtUs_ <= pauseLossUs && clear && !shortfall && !blackout;
+    // A pause shows as the gap (v2), and as a deep short report followed by a full one with the round trip back at
+    // its floor (v1). One pause may show as both: it is counted once.
+    const bool shown = told && before && shareOf(arrival_[0]) < pauseShare && shareOf(arrival_[1]) >= arrivalShort && clear;
+    if (gap || shown) { if (!pauseAtUs_ || nowUs - pauseAtUs_ > arrivalPairUs) ++pauses_; pauseAtUs_ = nowUs; }
+    // The report that ends the gap is short and late by the pause itself.
+    const bool pauseLoss = lost && pauseAtUs_ && nowUs - pauseAtUs_ <= pauseLossUs && !shortfall && (gap || (clear && !blackout));
     if (pauseLoss) pauseLost_ += lost;
     if (lost && !pauseLoss) lossSeenUs_ = nowUs;
     losses_.push_back({nowUs, received, pauseLoss ? 0 : lost});
@@ -294,7 +323,9 @@ class BitrateController {
         return cut(base, 0.3);
       }
     }
-    return decide(nowUs, rttUs != 0);
+    // The round trip of this report is the pause's own: the report that ends a gap, the ones right behind it, and
+    // one that follows a deep short report.
+    return decide(nowUs, rttUs != 0, gap || (pauseAtUs_ && nowUs - pauseAtUs_ <= arrivalPairUs) || (told && before && shareOf(arrival_[0]) < pauseShare));
   }
   // The UDP pacer refused video: the overflow guard of local(), with no written
   // rate to bound it (the broker channel carries only control now).
@@ -402,7 +433,8 @@ class BitrateController {
       if (encoderLimited_ && nowUs >= limitedUntilUs_ && output < 1.2 * target_) encoderLimited_ = false;
     }
   }
-  std::optional<int> decide(uint64_t nowUs, bool informative) {
+  // `paused` (udpFeedback): this interval's delay is a pause's own, so it alone is no overflow-sized queue.
+  std::optional<int> decide(uint64_t nowUs, bool informative, bool paused = false) {
     overshoot(nowUs);
     if (!informative) return publish();  // no delay evidence this interval: hold
     const int64_t excess = std::max(standingExcessUs_, relayExcessUs_);
@@ -427,7 +459,7 @@ class BitrateController {
       return publish();
     }
     // Two consecutive growing intervals; an overflow-sized queue on one.
-    if ((overuseRuns_ >= 2 || (over && excess > burstExcessUs)) && nowUs >= holdUntilUs_) {
+    if ((overuseRuns_ >= 2 || (over && excess > burstExcessUs && !paused)) && nowUs >= holdUntilUs_) {
       lastOveruseUs_ = nowUs; overuseRuns_ = 0;
       if (restoreRate_ > 0 && restoreJumped_) { restoreRate_ = 0; restoreFailedUs_ = nowUs; }
       // After a cut the queue drains for a while; cut again only if it is not
@@ -511,8 +543,8 @@ class BitrateController {
   uint64_t lossSeenUs_ = 0, lossCutUs_ = 0, lossHoldUs_ = 0; double lossCutFraction_ = 0, spikeBase_ = 0; bool lossStuck_ = false;
   double lossCeiling_ = 0; uint64_t lossCeilingAtUs_ = 0, ceilingTryAtUs_ = 0, ceilingWaitUs_ = ceilingWaitFirstUs;
   double restoreRate_ = 0; uint64_t restoreAtUs_ = 0, restoreFailedUs_ = 0; bool restoreJumped_ = false;  // restoring
-  struct Arrival { uint64_t sent = 0, arrived = 0; };
-  uint64_t udpAtUs_ = 0; Arrival arrival_[2];  // udpFeedback: the report before this one, and this one
+  struct Arrival { uint64_t sent = 0, arrived = 0, atUs = 0; };
+  uint64_t udpAtUs_ = 0; Arrival arrival_[2];  // udpFeedback: the last two reports that told something
   uint64_t pauseAtUs_ = 0, pauses_ = 0, pauseLost_ = 0;  // path-pause-v1: the last pause; pauses and the datagrams given up to them
   double undoTarget_ = 0, undoCongestion_ = 0, limitedRestore_ = 0, idleRestore_ = 0;
   int64_t standingDelayUs_ = 0, standingExcessUs_ = 0, relayExcessUs_ = 0, previousExcessUs_ = 0, cutDelayUs_ = 0, baseline_ = 0;

@@ -368,7 +368,9 @@ export function hostEntries(hostList) {
       : v.action === 241 ? [hostChannelCloseText[hostChannelCloseCodes[v.stage]] ?? t('timeline.20', { stage: v.stage }), v.error ? valueText('error', v.error) : null]
       // The UDP relay leg: whether it bound (the relay's list index) and which path carries video, with the reason it changed.
       : v.action === 270 ? [hostUdpProbeText[v.stage] ?? t('timeline.20', { stage: v.stage }), Number.isInteger(v.error) ? t('timeline.205', { value: v.error + 1 }) : null]
-      : v.action === 271 ? [hostUdpPathText[v.stage] ?? t('timeline.20', { stage: v.stage }), hostUdpPathReasonText[v.error] ?? (v.error ? valueText('error', v.error) : null)]
+      // Reason 9 (the viewer's network stopped and came back) carries how long nothing was heard, in milliseconds.
+      : v.action === 271 ? [hostUdpPathText[v.stage] ?? t('timeline.20', { stage: v.stage }), hostUdpPathReasonText[v.error] ?? (v.error ? valueText('error', v.error) : null),
+        v.error === 9 && Number.isInteger(v.cause) && v.cause > 0 ? t('timeline.219', { value: (v.cause / 1000).toFixed(1) }) : null]
       // A launcher picture (hostAction 280): what the Host answered and the picture's size, never the picture.
       : displayTrace ? displayTrace.detail : null;
     // 282 waits and skips are recorded ok:false; only an unorderly re-arm or a re-arm that cannot happen is a problem.

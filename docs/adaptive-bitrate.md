@@ -200,6 +200,36 @@ fed by the UDP leg (`native/windows_video/udp_media.hpp`):
   Mbps and none. Each pause still loses a frame to a recovery (28 in the
   minute); with 256 KB held no picture gap reaches 100 ms, with 64 KB about 25
   gaps of 105 ms.
+- **A pause longer than a report interval** (`path-pause-v2`). A wireless
+  adapter that scans is off its channel for about half a second, and again a
+  few seconds later. No report comes for that long; then the ones the client
+  wrote meanwhile come at once. The first counts everything sent over the gap
+  and at most one interval of it as arrived, with a round trip of about the
+  pause; the others tell nothing. Field 2026-12-07: a viewing PC scanned every
+  35 min 7 s and again 5 min 4 s later (its own scan counter in the same 30 s
+  each time), two pauses of 0.5 s three seconds apart on every desktop it
+  viewed. That first report alone took a stream that used its target to what
+  a paused path had delivered (one interval with an overflow-sized queue), the
+  burst behind it shifted the short report out of the two that are compared,
+  so the loss reported 0.3 s later was not the pause's and became the
+  remembered limit. Now: a report that follows 250 ms without one and shows
+  under 60 % of what was sent over that time as arrived (or, where too little
+  was sent to say, a round trip of half that time) ends a pause; it is left
+  out of the delivered rate and of the two compared reports, the loss after it
+  is the pause's, and its round trip, and that of the reports within 400 ms
+  behind it, is no overflow-sized queue. Reports that tell nothing leave the
+  two compared reports standing, and two short reports are compared across
+  them for 400 ms. A queue that stands behind the pause is still cut when two
+  reports in a row show it not shrinking, and reports lost on a working path
+  leave the same hole but the next one shows what arrived. Simulated
+  (`udp_rate_loop_test.cpp`, scan rows: a 1920×1080 stream at 60 fps and 60
+  Mbps, two pauses of 0.5 s three seconds apart, ten phases): before, the
+  target fell to 4 % (2.7 Mbps) in every row, stood at 7–16 % ten seconds
+  later and was not back at nine tenths 37 s later; now 100 % throughout on a
+  300 Mbps link, and on an 80 Mbps link a cut to 44–48 % for the queue the
+  pause left, undone within 1–5 s. The existing rows: 20 % loss for 2 s back in
+  6–12 s where it took 13–18 s; a pause followed by 2 s of 30 % loss keeps
+  44–58 Mbps at +2 s where it had 27–45, with 3–4 stalls where it had 2.
 - **Backlog.** Video refused by the UDP pacer triggers the overflow guard.
 
 These three rules come from `udp_rate_loop_test.cpp`, which runs the real

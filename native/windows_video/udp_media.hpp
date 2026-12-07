@@ -660,6 +660,8 @@ class Sender {
   }
   bool proven() const { return proven_; }
   uint64_t rttUs() const { return rtt_; }
+  // When the last authenticated FEEDBACK came, stale echo or not; 0 before the first.
+  uint64_t heardUs() const { return heard_; }
 
   // tooLarge: the message cannot go on UDP. A key frame goes on WSS, which makes
   // WSS active; after a P-frame the Host returns to WSS at a forced IDR.
