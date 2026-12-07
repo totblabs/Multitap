@@ -104,6 +104,10 @@ try {
         try {
             Invoke-LoggedNative 'cl.exe' @('/nologo','/std:c++17','/EHsc','/W4','/WX','/permissive-','/utf-8','/DNOMINMAX','/O1',"/I$runner",'/Fe:udp_media_leg_test.exe',(Join-Path $app 'test/native/udp_media_leg_test.cpp'),(Join-Path $runner 'udp_media_leg.cpp'),'ws2_32.lib','bcrypt.lib') "$logPrefix-udp-leg-test-build.log" | Out-Null
             Invoke-LoggedNative (Join-Path $nativeTests 'udp_media_leg_test.exe') @() "$logPrefix-udp-leg-test.log" | Out-Null
+            # wlan-watch-v1: the Wi-Fi link reader against a model of the WLAN service that counts every call it must
+            # not make (a location-gated query, a call after the close), and the location store reader on its own tree.
+            Invoke-LoggedNative 'cl.exe' @('/nologo','/std:c++17','/EHsc','/W4','/WX','/permissive-','/utf-8','/DNOMINMAX','/DUNICODE','/D_UNICODE','/D_WIN32_WINNT=0x0A00','/O1',"/I$runner",'/Fe:wlan_streaming_test.exe',(Join-Path $app 'test/native/wlan_streaming_test.cpp'),(Join-Path $runner 'wlan_link_speed.cpp'),'advapi32.lib','iphlpapi.lib','ws2_32.lib') "$logPrefix-wlan-test-build.log" | Out-Null
+            Invoke-LoggedNative (Join-Path $nativeTests 'wlan_streaming_test.exe') @() "$logPrefix-wlan-test.log" | Out-Null
         } finally { Pop-Location }
     }
     Push-Location $app

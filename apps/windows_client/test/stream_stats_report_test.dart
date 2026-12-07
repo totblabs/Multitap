@@ -1,5 +1,6 @@
 import 'dart:async';
 import 'dart:convert';
+import 'dart:io';
 
 import 'package:flutter_test/flutter_test.dart';
 import 'package:multitap_client/data/broker_api.dart';
@@ -182,6 +183,101 @@ void main() {
     expect(next['decodeVendor'], 0x8086);
     expect(next['queuedFrames'], 0);
     expect(next['textureWaitUs'], 4000);
+  });
+
+  test('wlan-watch-v1: a window reports the Wi-Fi link and what went with its scans', () {
+    final window = StreamStatsWindow(firstPeriod: const Duration(seconds: 10));
+    StreamStatsSample link({
+      int? channel,
+      int? negDbm,
+      int? mbps,
+      int? links,
+      int? hops,
+      int? rearms,
+      int? set,
+      int? location,
+      int? locationMs,
+    }) => StreamStatsSample(
+      width: 1264,
+      height: 760,
+      decodedFps: 60,
+      wlanMode: 1,
+      wlanError: 0,
+      wlanScans: set == null ? 0 : 1,
+      wlanChannel: channel,
+      wlanNegDbm: negDbm,
+      wlanLinkMbps: mbps,
+      wlanLinks: links,
+      wlanHops: hops,
+      wlanRearms: rearms,
+      wlanScanSet: set,
+      wlanScanLocation: location,
+      wlanScanLocationMs: locationMs,
+    );
+    window.add(link(channel: 149, negDbm: 52, mbps: 866, links: 0, hops: 0, rearms: 0), 0);
+    window.add(
+      link(channel: 36, negDbm: 71, mbps: 144, links: 1, hops: 1, set: 0, location: 2),
+      1000000,
+    );
+    window.add(
+      link(negDbm: 60, mbps: 400, links: 0, hops: 1, rearms: 1, set: 2, location: 1, locationMs: 3900),
+      2000000,
+    );
+    window.add(link(mbps: 650, links: 0, hops: 0, set: 1, location: 0), 3000000);
+    final report = window.take(10000000)!;
+    expect(report['wlanScans'], 3);
+    expect(report['wlanChannel'], 36, reason: 'the last one known, not a later gap');
+    expect(report['wlanNegDbm'], 71, reason: 'the weakest signal of the window');
+    expect(report['wlanLinkMbps'], 144, reason: 'the lowest link speed of the window');
+    expect(report['wlanLinks'], 1);
+    expect(report['wlanHops'], 2);
+    expect(report['wlanRearms'], 1);
+    expect(report['wlanScanSet'], 3, reason: 'every setting a scan found lost');
+    expect(report['wlanScanLocation'], 1, reason: 'a beginning says more than a use going on');
+    expect(report['wlanScanLocationMs'], 3900);
+    expect(report.keys.every(streamStatsFields.contains), isTrue);
+
+    // A window without a scan or a sample says nothing of them: no zero is made up.
+    window.add(link(links: 0, hops: 0, rearms: 0), 11000000);
+    final quiet = window.take(21000000)!;
+    for (final key in [
+      'wlanChannel',
+      'wlanNegDbm',
+      'wlanLinkMbps',
+      'wlanScanSet',
+      'wlanScanLocation',
+      'wlanScanLocationMs',
+    ]) {
+      expect(quiet.containsKey(key), isFalse, reason: key);
+    }
+    expect(quiet['wlanLinks'], 0);
+    expect(quiet['wlanHops'], 0);
+    expect(quiet['wlanRearms'], 0);
+
+    // A use that was only going on carries no time.
+    window.add(link(channel: 6, set: 0, location: 2), 22000000);
+    window.add(link(channel: 6, set: 0, location: 0), 23000000);
+    final going = window.take(32000000)!;
+    expect(going['wlanScanLocation'], 2);
+    expect(going.containsKey('wlanScanLocationMs'), isFalse);
+    expect(going['wlanScanSet'], 0);
+
+    // The broker keeps every one of them.
+    final server = File('../../server/src/client-diagnostics.mjs').readAsStringSync();
+    for (final key in [
+      'wlanChannel',
+      'wlanNegDbm',
+      'wlanLinkMbps',
+      'wlanLinks',
+      'wlanHops',
+      'wlanRearms',
+      'wlanScanSet',
+      'wlanScanLocation',
+      'wlanScanLocationMs',
+    ]) {
+      expect(server.contains("'$key'"), isTrue, reason: key);
+      expect(streamStatsFields.contains(key), isTrue, reason: key);
+    }
   });
 
   test('A window reports where input -> frame goes (latest host and client shares)', () {
@@ -624,4 +720,136 @@ void main() {
       await media.events.close();
     },
   );
+
+  testWidgets(
+    'wlan-watch-v1: a session takes the engine readings of the Wi-Fi link inside their bounds',
+    (t) async {
+      final socket = SessionSocket(), media = WlanMedia();
+      final clock = ManualClock();
+      final reports = <Map<String, Object>>[];
+      final current = RemoteSession(
+        connection: BrokerConnection(
+          sessionId: 'qa-session',
+          webSocketUrl: Uri.parse(
+            'wss://cloud.example.com/api/v1/sessions/qa-session',
+          ),
+          options: selectedOptions,
+        ),
+        token: 'fixture-only-token',
+        media: media,
+        clock: clock,
+        dialer: (_, _) async => socket,
+        statsSink: reports.add,
+      );
+      unawaited(current.start());
+      await t.pump();
+      socket.incoming.add(jsonEncode(info));
+      await t.pump();
+      var answered = 0, second = 0;
+      Future<void> advance(int seconds, [Map<String, dynamic>? wlan]) async {
+        for (var i = 0; i < seconds; i++) {
+          clock.now = ++second * 1000000;
+          expect(current.closed, isFalse, reason: current.error);
+          for (; answered < socket.sent.length; answered++) {
+            final sent = socket.sent[answered];
+            if (sent['type'] == 'ping') {
+              socket.incoming.add(
+                jsonEncode({'type': 'pong', 'id': sent['id']}),
+              );
+            }
+          }
+          if (wlan != null) media.wlan = wlan;
+          socket.incoming.add(packet());
+          await t.pump(const Duration(seconds: 1));
+        }
+      }
+
+      const steady = {
+        'wlanMode': 1,
+        'wlanError': 0,
+        'wlanScans': 0,
+        'wlanChannel': 149,
+        'wlanNegDbm': 52,
+        'wlanLinkMbps': 866,
+        'wlanLinks': 0,
+        'wlanHops': 0,
+        'wlanRearms': 0,
+      };
+      await advance(4, steady);
+      // The second of a scan: the signal and the link speed dip, the record follows.
+      await advance(1, {
+        ...steady,
+        'wlanScans': 1,
+        'wlanRearms': 1,
+        'wlanNegDbm': 70,
+        'wlanLinkMbps': 433,
+        'wlanScanSet': 0,
+        'wlanScanLocation': 1,
+        'wlanScanLocationMs': 4100,
+      });
+      expect(current.wlanScanLocationTick, 1);
+      expect(current.wlanScanLocationMsTick, 4100);
+      // Values no engine of ours writes: each is dropped, none becomes a number.
+      await advance(1, {
+        'wlanMode': 1,
+        'wlanError': 0,
+        'wlanScans': 0,
+        'wlanChannel': 0,
+        'wlanNegDbm': 'x',
+        'wlanLinkMbps': 1 << 40,
+        'wlanLinks': -1,
+        'wlanHops': 100001,
+        'wlanRearms': -2,
+        'wlanScanSet': 4,
+        'wlanScanLocation': 3,
+        'wlanScanLocationMs': 60001,
+      });
+      expect(current.wlanChannel, isNull);
+      expect(current.wlanNegDbm, isNull);
+      expect(current.wlanLinkMbps, isNull);
+      expect(current.wlanLinksTick, isNull);
+      expect(current.wlanHopsTick, isNull);
+      expect(current.wlanRearmsTick, isNull);
+      expect(current.wlanScanSetTick, isNull);
+      expect(current.wlanScanLocationTick, isNull);
+      expect(current.wlanScanLocationMsTick, isNull);
+      await advance(8, steady);
+      expect(reports, hasLength(1));
+      final report = reports.first;
+      expect(report['wlanScans'], 1);
+      expect(report['wlanChannel'], 149);
+      expect(report['wlanNegDbm'], 70);
+      expect(report['wlanLinkMbps'], 433);
+      expect(report['wlanLinks'], 0);
+      expect(report['wlanHops'], 0);
+      expect(report['wlanRearms'], 1);
+      expect(report['wlanScanSet'], 0);
+      expect(report['wlanScanLocation'], 1);
+      expect(report['wlanScanLocationMs'], 4100);
+      expect(report.keys.every(streamStatsFields.contains), isTrue);
+      // A PC on a cable: the engine sends none of them, and a window of such
+      // readings alone has none (the second window still began on Wi-Fi).
+      const cable = {'wlanMode': 0, 'wlanError': 0, 'wlanScans': 0};
+      await advance(30, cable);
+      expect(reports, hasLength(2));
+      await advance(30, cable);
+      expect(reports, hasLength(3));
+      expect(reports[2]['wlanMode'], 0);
+      expect(
+        reports[2].keys.where((key) => key.startsWith('wlan')).toSet(),
+        {'wlanMode', 'wlanError', 'wlanScans'},
+      );
+      await current.close();
+      await media.events.close();
+    },
+  );
+}
+
+class WlanMedia extends RecoveryMedia {
+  Map<String, dynamic> wlan = const {};
+  @override
+  Future<Map<String, dynamic>> stats() async => {
+    ...await super.stats(),
+    ...wlan,
+  };
 }

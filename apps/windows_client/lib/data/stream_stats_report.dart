@@ -111,6 +111,23 @@ const streamStatsFields = <String>{
   'wlanMode',
   'wlanError',
   'wlanScans',
+  // wlan-watch-v1, while a Wi-Fi adapter is connected: the channel last
+  // known, the weakest signal (dBm below zero) and the lowest receive link
+  // speed of the window, the times it connected anew and changed channel,
+  // the times the two settings were found lost and set again;
+  // for the window's scans, the settings that were not in force (1 streaming
+  // mode, 2 background scans, 3 both; 0 none) and Windows' location service
+  // (1 a use began within the minute before, with the ms; 2 one was going
+  // on; 0 neither).
+  'wlanChannel',
+  'wlanNegDbm',
+  'wlanLinkMbps',
+  'wlanLinks',
+  'wlanHops',
+  'wlanRearms',
+  'wlanScanSet',
+  'wlanScanLocation',
+  'wlanScanLocationMs',
   // Where H.264 decodes (0 CPU, 1 hardware on the render adapter, 2 another
   // adapter) and its PCI vendor id. Brokers before these fields drop them.
   'decodeTier',
@@ -343,6 +360,15 @@ class StreamStatsSample {
     this.wlanMode,
     this.wlanError,
     this.wlanScans,
+    this.wlanChannel,
+    this.wlanNegDbm,
+    this.wlanLinkMbps,
+    this.wlanLinks,
+    this.wlanHops,
+    this.wlanRearms,
+    this.wlanScanSet,
+    this.wlanScanLocation,
+    this.wlanScanLocationMs,
     this.mediaWaits,
     this.videoGapMaxMs,
     this.audioDroppedFrames,
@@ -417,6 +443,11 @@ class StreamStatsSample {
 
   /// This PC's Wi-Fi (see RemoteSession); wlanScans counts this reading's.
   final int? wlanMode, wlanError, wlanScans;
+
+  /// wlan-watch-v1 (see RemoteSession): the link as last sampled, this
+  /// reading's new connections and channel changes, and its newest scan.
+  final int? wlanChannel, wlanNegDbm, wlanLinkMbps, wlanLinks, wlanHops;
+  final int? wlanScanSet, wlanScanLocation, wlanScanLocationMs, wlanRearms;
 
   /// Where H.264 decodes (0 CPU, 1 hardware on the render adapter, 2 on
   /// another one) and that adapter's PCI vendor id.
@@ -548,6 +579,9 @@ class StreamStatsWindow {
   var _convertMax = _Max(), _encodeMax = _Max();
   var _wait = _Mean(), _upload = _Mean();
   var _queued = _Sum(), _skipped = _Sum(), _wlanScans = _Sum();
+  var _wlanLinks = _Sum(), _wlanHops = _Sum(), _wlanRearms = _Sum();
+  var _wlanNegDbm = _Max(), _wlanLinkMbps = _Min(), _wlanLocationMs = _Min();
+  int? _wlanChannel, _wlanScanSet, _wlanLocation;
   var _mediaWaits = _Sum(), _audioDropped = _Sum();
   var _decoderBusy = _Mean();
   var _appCpu = _Mean(), _systemCpu = _Mean(), _gpuDecode = _Mean();
@@ -596,6 +630,23 @@ class StreamStatsWindow {
     _queued.add(sample.textureQueuedFrames);
     _skipped.add(sample.skippedFrames);
     _wlanScans.add(sample.wlanScans);
+    _wlanLinks.add(sample.wlanLinks);
+    _wlanHops.add(sample.wlanHops);
+    _wlanRearms.add(sample.wlanRearms);
+    _wlanNegDbm.add(sample.wlanNegDbm?.toDouble());
+    _wlanLinkMbps.add(sample.wlanLinkMbps?.toDouble());
+    _wlanChannel = sample.wlanChannel ?? _wlanChannel;
+    // Two scans in one window: every setting either found lost; a use of
+    // location that began just before one of them says more than one that was
+    // going on, and that more than none.
+    final set = sample.wlanScanSet, location = sample.wlanScanLocation;
+    if (set != null) _wlanScanSet = (_wlanScanSet ?? 0) | set;
+    if (location != null) {
+      const rank = [0, 2, 1];
+      final had = _wlanLocation;
+      if (had == null || rank[location] > rank[had]) _wlanLocation = location;
+    }
+    _wlanLocationMs.add(sample.wlanScanLocationMs?.toDouble());
     _mediaWaits.add(sample.mediaWaits);
     _audioDropped.add(sample.audioDroppedFrames);
     _audio.add(sample.audio);
@@ -755,6 +806,15 @@ class StreamStatsWindow {
       'wlanMode': last.wlanMode,
       'wlanError': last.wlanError,
       'wlanScans': _wlanScans.value,
+      'wlanChannel': _wlanChannel,
+      'wlanNegDbm': _wlanNegDbm.scaled(1),
+      'wlanLinkMbps': _wlanLinkMbps.scaled(1),
+      'wlanLinks': _wlanLinks.value,
+      'wlanHops': _wlanHops.value,
+      'wlanRearms': _wlanRearms.value,
+      'wlanScanSet': _wlanScanSet,
+      'wlanScanLocation': _wlanLocation,
+      'wlanScanLocationMs': _wlanLocation == 1 ? _wlanLocationMs.scaled(1) : null,
       'remoteSession': last.remoteSession,
       'decodeTier': last.decodeTier,
       'decodeVendor': last.decodeVendor,
@@ -827,6 +887,13 @@ class StreamStatsWindow {
     _queued = _Sum();
     _skipped = _Sum();
     _wlanScans = _Sum();
+    _wlanLinks = _Sum();
+    _wlanHops = _Sum();
+    _wlanRearms = _Sum();
+    _wlanNegDbm = _Max();
+    _wlanLinkMbps = _Min();
+    _wlanLocationMs = _Min();
+    _wlanChannel = _wlanScanSet = _wlanLocation = null;
     _mediaWaits = _Sum();
     _audioDropped = _Sum();
     _decoderBusy = _Mean();

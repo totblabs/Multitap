@@ -4,7 +4,30 @@
 #include <wlanapi.h>
 #include <atomic>
 #include <cstdint>
+#include <cstring>
+#include <functional>
+#include <thread>
+#include <utility>
+#include "location_use.h"
 namespace multitap {
+// The link speed Windows reports for a network adapter, in bits per second
+// (wlan_link_speed.cpp). A Win32 code when Windows has none.
+DWORD WlanAdapterLinkSpeed(const GUID* adapter, uint64_t* receiveBps, uint64_t* transmitBps) noexcept;
+
+// What WlanStreaming calls: wlanapi.dll's own functions, or a test's.
+struct WlanFunctions {
+  using Open = DWORD(WINAPI*)(DWORD, PVOID, PDWORD, PHANDLE);
+  using Close = DWORD(WINAPI*)(HANDLE, PVOID);
+  using Enum = DWORD(WINAPI*)(HANDLE, PVOID, PWLAN_INTERFACE_INFO_LIST*);
+  using Set = DWORD(WINAPI*)(HANDLE, const GUID*, WLAN_INTF_OPCODE, DWORD, const PVOID, PVOID);
+  using Query = DWORD(WINAPI*)(HANDLE, const GUID*, WLAN_INTF_OPCODE, PVOID, PDWORD, PVOID*, PWLAN_OPCODE_VALUE_TYPE);
+  using Notify = DWORD(WINAPI*)(HANDLE, DWORD, BOOL, WLAN_NOTIFICATION_CALLBACK, PVOID, PVOID, PDWORD);
+  using Free = VOID(WINAPI*)(PVOID);
+  using Speed = DWORD(*)(const GUID*, uint64_t*, uint64_t*) noexcept;
+  Open open = nullptr; Close close = nullptr; Enum enumerate = nullptr; Set set = nullptr;
+  Query query = nullptr; Notify notify = nullptr; Free free = nullptr; Speed speed = nullptr;
+};
+
 // While a stream runs on a PC that is on Wi-Fi: each connected Wi-Fi adapter
 // is told that media is streaming (wlan_intf_opcode_media_streaming_mode) and
 // that it should not scan for networks in the background
@@ -20,36 +43,60 @@ namespace multitap {
 //    when Windows refuses, the stream runs as before and mode() says which.
 //  - Scans that still complete are counted, so the records show whether the
 //    adapter kept scanning.
-// The window's thread calls Hold, Touch and Release; Windows calls Notified on
-// a thread of its own, which only sets flags.
+//  - What the link does is read as well (wlan-watch-v1), on a thread of this
+//    class, because a driver may answer slowly while it scans and the window
+//    must not wait for it: every 30 seconds the channel, the signal and the
+//    link speed of the connected adapter; after a scan, whether the two
+//    settings were still in force and what Windows' location service was
+//    doing (location_use.h).
+//  - Only calls that Windows does not tie to location consent are made: no
+//    network name, no access point address, no MSM notifications
+//    (learn.microsoft.com/windows/win32/nativewifi/wi-fi-access-location-changes).
+// The window's thread calls Hold, Touch, Release and the readers; Windows
+// calls Notified on a thread of its own, which only sets flags and wakes the
+// watching thread.
 class WlanStreaming {
  public:
   // What mode() returns: no connected Wi-Fi adapter (or no WLAN service); both
   // settings taken by every connected adapter; one of them taken; none taken.
   enum Mode : int { kNoWifi = 0, kSet = 1, kPartly = 2, kRefused = 3 };
+  using LocationReader = std::function<LocationUses()>;
   WlanStreaming() = default;
+  // A test's own WLAN functions, location store and time between samples.
+  WlanStreaming(const WlanFunctions& functions, LocationReader location, DWORD periodMs)
+      : api_(functions), location_(std::move(location)), period_ms_(periodMs), loaded_(true) {}
   WlanStreaming(const WlanStreaming&) = delete;
   WlanStreaming& operator=(const WlanStreaming&) = delete;
-  ~WlanStreaming() { Release(); if (library_) FreeLibrary(library_); }
+  ~WlanStreaming() { Release(); if (wake_) CloseHandle(wake_); if (library_) FreeLibrary(library_); }
 
   // A stream started. Again while held: nothing.
   void Hold() {
     if (handle_ || !Load()) return;
     DWORD version = 0; HANDLE handle = nullptr;
-    error_ = open_(2, nullptr, &version, &handle);
+    error_ = api_.open(2, nullptr, &version, &handle);
     if (error_ != ERROR_SUCCESS) return;
-    handle_ = handle; scans_ = 0; again_ = false;
+    handle_ = handle; scans_ = 0; links_ = 0; hops_ = 0; rearms_ = 0; again_ = false; scan_at_ = 0; record_ = 0;
+    channel_ = -1; neg_dbm_ = -1; mbps_ = -1;
+    if (!wake_) wake_ = CreateEventW(nullptr, FALSE, FALSE, nullptr);
     // Scan results and connections of every adapter, from Windows' auto configuration.
-    notify_(handle_, WLAN_NOTIFICATION_SOURCE_ACM, TRUE, &WlanStreaming::Notified, this, nullptr, nullptr);
+    api_.notify(handle_, WLAN_NOTIFICATION_SOURCE_ACM, TRUE, &WlanStreaming::Notified, this, nullptr, nullptr);
     Apply(true);
+    if (wake_ && api_.query) {
+      stop_ = false;
+      // No thread: the stream runs, the link is not read. (The app is built with _HAS_EXCEPTIONS=0, where the
+      // library ends the program instead of throwing, here as for every other thread of the app.)
+      try { watch_ = std::thread([this] { Watch(); }); } catch (...) {}
+    }
   }
   // Every second while the stream runs: an adapter that connected since is set too.
   void Touch() { if (handle_ && again_.exchange(false)) Apply(true); }
   // The stream ended.
   void Release() {
     if (!handle_) return;
+    if (watch_.joinable()) { stop_ = true; SetEvent(wake_); watch_.join(); }
     Apply(false);
-    close_(handle_, nullptr); handle_ = nullptr; mode_ = kNoWifi;
+    api_.close(handle_, nullptr); handle_ = nullptr; mode_ = kNoWifi;
+    channel_ = -1; neg_dbm_ = -1; mbps_ = -1;
   }
   bool held() const { return handle_ != nullptr; }
   bool tried() const { return loaded_; }  // Hold was called: mode() and error() say what came of it
@@ -58,33 +105,59 @@ class WlanStreaming {
   // Scans completed or failed since the last call (or Hold).
   uint64_t TakeScans() { return scans_.exchange(0); }
 
+  // The connected adapter as last sampled; -1: not known (no connected adapter,
+  // not sampled yet, or the driver does not say). `negDbm` is the signal as a
+  // count below zero (58: -58 dBm), `mbps` the receive link speed.
+  struct Link { int channel = -1, negDbm = -1, mbps = -1; };
+  Link link() const { return {channel_.load(), neg_dbm_.load(), mbps_.load()}; }
+  // Since the last call: times an adapter connected anew; times the sampled
+  // channel differed from the sample before (another access point or band).
+  uint64_t TakeLinks() { return links_.exchange(0); }
+  uint64_t TakeHops() { return hops_.exchange(0); }
+  // Since the last call: times the two settings, taken before, were found no
+  // longer in force on a connection that had not changed (they are set again
+  // at the next Touch; at most three times in a row while they do not hold).
+  uint64_t TakeRearms() { return rearms_.exchange(0); }
+  // The newest scan of the connected adapter since the last call, once the
+  // watching thread has looked (a moment after TakeScans counts it).
+  //  set: what Windows reported for the two settings right after it: 0 both in
+  //    force, 1 streaming mode not on, 2 background scans on, 3 both; -1 not told.
+  //  location: LocationAtScan::Kind, with locationMs for kBegan; -1 the store
+  //    could not be read.
+  struct ScanRecord { int set = -1, location = -1; uint32_t locationMs = 0; };
+  bool TakeScanRecord(ScanRecord& out) {
+    const uint64_t word = record_.exchange(0);
+    if (!word) return false;
+    out.set = static_cast<int>(word >> 1 & 7) - 1;
+    out.location = static_cast<int>(word >> 4 & 3) - 1;
+    out.locationMs = static_cast<uint32_t>(word >> 8);
+    return true;
+  }
+
  private:
-  using Open = DWORD(WINAPI*)(DWORD, PVOID, PDWORD, PHANDLE);
-  using Close = DWORD(WINAPI*)(HANDLE, PVOID);
-  using Enum = DWORD(WINAPI*)(HANDLE, PVOID, PWLAN_INTERFACE_INFO_LIST*);
-  using Set = DWORD(WINAPI*)(HANDLE, const GUID*, WLAN_INTF_OPCODE, DWORD, const PVOID, PVOID);
-  using Notify = DWORD(WINAPI*)(HANDLE, DWORD, BOOL, WLAN_NOTIFICATION_CALLBACK, PVOID, PVOID, PDWORD);
-  using Free = VOID(WINAPI*)(PVOID);
   // wlanapi.dll is not on every Windows (server editions without the Wireless
   // LAN Service), so it is not imported: loaded from System32 when first needed.
   bool Load() {
-    if (loaded_) return open_ != nullptr;
+    if (loaded_) return api_.open != nullptr;
     loaded_ = true;
     library_ = LoadLibraryExW(L"wlanapi.dll", nullptr, LOAD_LIBRARY_SEARCH_SYSTEM32);
     if (!library_) { error_ = GetLastError(); return false; }
-    const auto open = reinterpret_cast<Open>(GetProcAddress(library_, "WlanOpenHandle"));
-    close_ = reinterpret_cast<Close>(GetProcAddress(library_, "WlanCloseHandle"));
-    enum_ = reinterpret_cast<Enum>(GetProcAddress(library_, "WlanEnumInterfaces"));
-    set_ = reinterpret_cast<Set>(GetProcAddress(library_, "WlanSetInterface"));
-    notify_ = reinterpret_cast<Notify>(GetProcAddress(library_, "WlanRegisterNotification"));
-    free_ = reinterpret_cast<Free>(GetProcAddress(library_, "WlanFreeMemory"));
-    if (!open || !close_ || !enum_ || !set_ || !notify_ || !free_) { error_ = ERROR_PROC_NOT_FOUND; return false; }
-    open_ = open; return true;
+    WlanFunctions found;
+    found.open = reinterpret_cast<WlanFunctions::Open>(GetProcAddress(library_, "WlanOpenHandle"));
+    found.close = reinterpret_cast<WlanFunctions::Close>(GetProcAddress(library_, "WlanCloseHandle"));
+    found.enumerate = reinterpret_cast<WlanFunctions::Enum>(GetProcAddress(library_, "WlanEnumInterfaces"));
+    found.set = reinterpret_cast<WlanFunctions::Set>(GetProcAddress(library_, "WlanSetInterface"));
+    found.query = reinterpret_cast<WlanFunctions::Query>(GetProcAddress(library_, "WlanQueryInterface"));
+    found.notify = reinterpret_cast<WlanFunctions::Notify>(GetProcAddress(library_, "WlanRegisterNotification"));
+    found.free = reinterpret_cast<WlanFunctions::Free>(GetProcAddress(library_, "WlanFreeMemory"));
+    found.speed = &WlanAdapterLinkSpeed;
+    if (!found.open || !found.close || !found.enumerate || !found.set || !found.notify || !found.free) { error_ = ERROR_PROC_NOT_FOUND; return false; }
+    api_ = found; return true;
   }
   // `on`: streaming mode on and background scans off; otherwise both back.
   void Apply(bool on) {
     PWLAN_INTERFACE_INFO_LIST list = nullptr;
-    const DWORD listed = enum_(handle_, nullptr, &list);
+    const DWORD listed = api_.enumerate(handle_, nullptr, &list);
     if (listed != ERROR_SUCCESS || !list) { if (on) { error_ = listed; mode_ = kNoWifi; } return; }
     unsigned connected = 0, both = 0, one = 0; DWORD refused = ERROR_SUCCESS;
     for (DWORD n = 0; n < list->dwNumberOfItems; ++n) {
@@ -92,29 +165,122 @@ class WlanStreaming {
       if (adapter.isState != wlan_interface_state_connected) continue;
       ++connected;
       BOOL streaming = on ? TRUE : FALSE, scanning = on ? FALSE : TRUE;
-      const DWORD first = set_(handle_, &adapter.InterfaceGuid, wlan_intf_opcode_media_streaming_mode, sizeof(streaming), &streaming, nullptr);
-      const DWORD second = set_(handle_, &adapter.InterfaceGuid, wlan_intf_opcode_background_scan_enabled, sizeof(scanning), &scanning, nullptr);
+      const DWORD first = api_.set(handle_, &adapter.InterfaceGuid, wlan_intf_opcode_media_streaming_mode, sizeof(streaming), &streaming, nullptr);
+      const DWORD second = api_.set(handle_, &adapter.InterfaceGuid, wlan_intf_opcode_background_scan_enabled, sizeof(scanning), &scanning, nullptr);
       if (first == ERROR_SUCCESS && second == ERROR_SUCCESS) ++both; else if (first == ERROR_SUCCESS || second == ERROR_SUCCESS) ++one;
       if (first != ERROR_SUCCESS) refused = first; else if (second != ERROR_SUCCESS) refused = second;
     }
-    free_(list);
+    api_.free(list);
     if (!on) return;
     error_ = refused;
     mode_ = !connected ? kNoWifi : both == connected ? kSet : both + one ? kPartly : kRefused;
   }
+  static uint64_t FileTimeNow() {
+    FILETIME now; GetSystemTimeAsFileTime(&now);
+    return static_cast<uint64_t>(now.dwHighDateTime) << 32 | now.dwLowDateTime;
+  }
   static VOID WINAPI Notified(PWLAN_NOTIFICATION_DATA data, PVOID context) {
     auto* self = static_cast<WlanStreaming*>(context);
     if (!data || !self || data->NotificationSource != WLAN_NOTIFICATION_SOURCE_ACM) return;
-    if (data->NotificationCode == wlan_notification_acm_scan_complete || data->NotificationCode == wlan_notification_acm_scan_fail) ++self->scans_;
-    else if (data->NotificationCode == wlan_notification_acm_connection_complete) self->again_ = true;
+    if (data->NotificationCode == wlan_notification_acm_scan_complete || data->NotificationCode == wlan_notification_acm_scan_fail) {
+      ++self->scans_; self->scan_at_ = FileTimeNow();
+    } else if (data->NotificationCode == wlan_notification_acm_connection_complete) {
+      self->again_ = true; ++self->links_;
+    } else return;
+    if (self->wake_) SetEvent(self->wake_);
   }
+
+  // The watching thread: a sample now and every period_ms_, and at once after
+  // a scan or a new connection.
+  void Watch() {
+    uint32_t last = 0;  // the channel of the sample before
+    unsigned lost = 0;  // times in a row the settings were set again and found off at the sample after
+    while (!stop_.load()) {
+      GUID adapter{};
+      const bool connected = Connected(adapter);
+      const int set = Sample(connected ? &adapter : nullptr, last, lost);
+      if (const uint64_t at = scan_at_.exchange(0)) Record(connected, set, at);
+      WaitForSingleObject(wake_, period_ms_);
+    }
+  }
+  // The first connected adapter.
+  bool Connected(GUID& adapter) {
+    PWLAN_INTERFACE_INFO_LIST list = nullptr;
+    if (api_.enumerate(handle_, nullptr, &list) != ERROR_SUCCESS || !list) return false;
+    bool found = false;
+    for (DWORD n = 0; n < list->dwNumberOfItems && !found; ++n)
+      if (list->InterfaceInfo[n].isState == wlan_interface_state_connected) { adapter = list->InterfaceInfo[n].InterfaceGuid; found = true; }
+    api_.free(list);
+    return found;
+  }
+  template <typename T> bool Read(const GUID* adapter, WLAN_INTF_OPCODE opcode, T& value) {
+    DWORD size = 0; PVOID data = nullptr; WLAN_OPCODE_VALUE_TYPE type = wlan_opcode_value_type_invalid;
+    if (api_.query(handle_, adapter, opcode, nullptr, &size, &data, &type) != ERROR_SUCCESS || !data) return false;
+    const bool whole = size >= sizeof(T);
+    if (whole) memcpy(&value, data, sizeof(T));
+    api_.free(data);
+    return whole;
+  }
+  // Returns what Windows reports for the two settings (ScanRecord::set).
+  int Sample(const GUID* adapter, uint32_t& last, unsigned& lost) {
+    int channel = -1, negDbm = -1, mbps = -1, set = -1;
+    if (adapter) {
+      ULONG number = 0; LONG rssi = 0;
+      if (Read(adapter, wlan_intf_opcode_channel_number, number) && number >= 1 && number <= 1000) channel = static_cast<int>(number);
+      if (Read(adapter, wlan_intf_opcode_rssi, rssi) && rssi < 0 && rssi >= -200) negDbm = static_cast<int>(-rssi);
+      uint64_t receive = 0, transmit = 0;
+      if (api_.speed && api_.speed(adapter, &receive, &transmit) == NO_ERROR && receive >= 500'000 && receive <= 100'000'000'000ull)
+        mbps = static_cast<int>((receive + 500'000) / 1'000'000);
+      if (channel > 0) { if (last && static_cast<uint32_t>(channel) != last) ++hops_; last = static_cast<uint32_t>(channel); }
+    }
+    channel_ = channel; neg_dbm_ = negDbm; mbps_ = mbps;
+    if (adapter) {
+      BOOL streaming = FALSE, scanning = FALSE;
+      if (Read(adapter, wlan_intf_opcode_media_streaming_mode, streaming) && Read(adapter, wlan_intf_opcode_background_scan_enabled, scanning))
+        set = (streaming ? 0 : 1) | (scanning ? 2 : 0);
+      // Taken before and lost since (Windows drops both when the adapter leaves its network, and a driver may
+      // on its own): the next Touch sets them again. A new connection already waiting for that Touch is not counted.
+      // A driver that takes the call and still reports them off is asked kRearmsInARow times in a row and then
+      // left alone, until a sample finds them in force again.
+      if (set == 0) lost = 0;
+      else if (set > 0 && mode_ == kSet && lost < kRearmsInARow && !again_.exchange(true)) { ++rearms_; ++lost; }
+    }
+    return set;
+  }
+  // After a scan that completed at `at` (a FILETIME). A scan of an adapter that
+  // is not connected carries nothing of the stream: no record.
+  void Record(bool connected, int set, uint64_t at) {
+    if (!connected) return;
+    int location = -1; uint32_t ms = 0;
+    try {
+      if (location_) {
+        const LocationUses uses = location_();
+        if (uses.readable) { const LocationAtScan found = LocationAtScanTime(uses.spans, at); location = found.kind; ms = found.ms; }
+      }
+    } catch (...) {}  // a reader that throws: the record says the store was not read
+    // One word, so the window's thread takes a whole record:
+    // 1 | (set + 1) << 1 (three bits) | (location + 1) << 4 (two bits) | ms << 8.
+    record_ = 1ull | static_cast<uint64_t>(set + 1) << 1 | static_cast<uint64_t>(location + 1) << 4 | static_cast<uint64_t>(ms) << 8;
+  }
+
+  WlanFunctions api_;
+  LocationReader location_ = [] { return ReadLocationUses(); };
+  // Between samples: one for each 30 s window of the records. Seldom on purpose: the readings are there to
+  // explain a freeze, and nothing is asked of a driver more often than that needs.
+  DWORD period_ms_ = 30000;
+  static constexpr unsigned kRearmsInARow = 3;
   HMODULE library_ = nullptr;
   bool loaded_ = false;
-  Open open_ = nullptr; Close close_ = nullptr; Enum enum_ = nullptr; Set set_ = nullptr; Notify notify_ = nullptr; Free free_ = nullptr;
   HANDLE handle_ = nullptr;
+  HANDLE wake_ = nullptr;  // made at the first Hold, closed with the object: Windows' thread may set it late
+  std::thread watch_;
+  std::atomic<bool> stop_{false};
   std::atomic<int> mode_{kNoWifi};
   std::atomic<uint32_t> error_{0};
-  std::atomic<uint64_t> scans_{0};
+  std::atomic<uint64_t> scans_{0}, links_{0}, hops_{0}, rearms_{0};
+  std::atomic<uint64_t> scan_at_{0};  // when the newest scan completed, until the watching thread takes it
+  std::atomic<uint64_t> record_{0};
+  std::atomic<int> channel_{-1}, neg_dbm_{-1}, mbps_{-1};
   std::atomic<bool> again_{false};
 };
 }

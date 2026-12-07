@@ -37,7 +37,14 @@ const udpProbeBounds = Object.freeze({ udpProbe: 5, udpRttP50Ms: 60000, udpRttP9
   stallKind: 2, stallKey: 1 });
 // gamepad-v1 (client lib/data/gamepad.dart GamepadTally): the pads the Host was asked to hold (gamepad.dart gamepadMaxPads).
 const gamepadBounds = Object.freeze({ gamepadPads: 4 });
-const diagnosticBounds = { ...observabilityDiagnosticBounds, ...udpProbeBounds, ...gamepadBounds };
+// wlan-watch-v1 (Windows client windows/runner/wlan_streaming.h): the channel last known, the weakest signal as dBm
+// below zero, the lowest receive link speed (Mbps), the times the adapter connected anew, changed channel, and had the two
+// settings found lost and set again; for the window's scans the settings that were not in force (1 streaming
+// mode, 2 background scans, 3 both) and Windows' location service (1 a use began within the minute before, with the ms;
+// 2 one was going on; 0 neither). No network name, access point address or program name is ever sent.
+const wlanBounds = Object.freeze({ wlanChannel: 1000, wlanNegDbm: 200, wlanLinkMbps: 100000, wlanLinks: 100000, wlanHops: 100000, wlanRearms: 100000,
+  wlanScanSet: 3, wlanScanLocation: 2, wlanScanLocationMs: 60000 });
+const diagnosticBounds = { ...observabilityDiagnosticBounds, ...udpProbeBounds, ...gamepadBounds, ...wlanBounds };
 // Host capture loop fields of streamStats rows and (summed or the largest over the covering windows) streamStall rows.
 const hostLoopNumeric = ['hostBackgroundTicks', 'hostBackgroundMs', 'hostSecureHoldTicks', 'hostSecureHoldMs', 'hostSecureNoticeTicks', 'hostSecureNoticeMs',
   'hostSecureHelperTicks', 'hostSecureHelperMs', 'hostFollows', 'hostFollowMs', 'hostOvershootMaxUs', 'hostTailMaxUs', 'hostPipeWriteMaxUs',
@@ -61,6 +68,8 @@ const streamStatsNumeric = [...Object.keys(observabilityDiagnosticBounds), 'samp
   // The client PC's Wi-Fi while the stream runs: 0 no connected Wi-Fi adapter, 1 streaming mode on and
   // background scans off, 2 one of the two, 3 neither; the Win32 code of a refusal; scans in the window.
   'wlanMode', 'wlanError', 'wlanScans',
+  // wlan-watch-v1 (see wlanBounds): the link while a Wi-Fi adapter is connected and what went with the window's scans.
+  'wlanChannel', 'wlanNegDbm', 'wlanLinkMbps', 'wlanLinks', 'wlanHops', 'wlanRearms', 'wlanScanSet', 'wlanScanLocation', 'wlanScanLocationMs',
   // Per-stage maxima of the host pipeline (which stage a slow frame spent its time in).
   'topologyMaxUs', 'captureMaxUs', 'convertMaxUs', 'encodeMaxUs',
   // Backpressure that does not end the stream (video packets

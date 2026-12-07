@@ -244,6 +244,24 @@ test('audio-stats-v1 fields are kept as fixed non-negative integers; anything el
   for(const key of ['audioDepthMs','audioAvLagMs','audioUnderruns','hostAudioSent','audioPcm'])assert.equal(dropped[key],undefined,key);
 });
 
+test('wlan-watch-v1 fields are kept inside their bounds; a network name, an access point or a program is never kept',()=>{
+  const link={wlanChannel:149,wlanNegDbm:58,wlanLinkMbps:866,wlanLinks:1,wlanHops:2,wlanRearms:1,wlanScanSet:3,wlanScanLocation:1,wlanScanLocationMs:3900};
+  const value=statsReport(1);Object.assign(value.events[0].values,link);
+  const safe=safeClientDiagnosticReport(value).events[0].values;
+  for(const [key,expected] of Object.entries(link))assert.equal(safe[key],expected,key);
+  assert.equal(safe.wlanScans,3);
+  const least=statsReport(2);Object.assign(least.events[0].values,{wlanChannel:1,wlanNegDbm:0,wlanLinkMbps:1,wlanLinks:0,wlanHops:0,wlanRearms:0,wlanScanSet:0,wlanScanLocation:0,wlanScanLocationMs:0});
+  const low=safeClientDiagnosticReport(least).events[0].values;
+  for(const key of ['wlanLinks','wlanHops','wlanRearms','wlanScanSet','wlanScanLocation','wlanScanLocationMs'])assert.equal(low[key],0,key);
+  const bad=statsReport(3);Object.assign(bad.events[0].values,{wlanChannel:1001,wlanNegDbm:-58,wlanLinkMbps:100001,wlanLinks:1.5,wlanHops:'2',wlanRearms:100001,wlanScanSet:4,wlanScanLocation:3,wlanScanLocationMs:60001,
+    wlanSsid:'PRIVATE_SENTINEL',wlanBssid:'PRIVATE_SENTINEL',wlanScanProgram:'PRIVATE_SENTINEL',wlanAccessPoint:17});
+  const dropped=safeClientDiagnosticReport(bad);
+  for(const key of ['wlanChannel','wlanNegDbm','wlanLinkMbps','wlanLinks','wlanHops','wlanRearms','wlanScanSet','wlanScanLocation','wlanScanLocationMs','wlanSsid','wlanBssid','wlanScanProgram','wlanAccessPoint'])
+    assert.equal(dropped.events[0].values[key],undefined,key);
+  assert.equal(JSON.stringify(dropped).includes('PRIVATE_SENTINEL'),false);
+  assert.equal(dropped.events[0].values.wlanMode,1,'the row survives');
+});
+
 test('stream-stats-v1 rows keep only integer/boolean fields, are acknowledged, and stay routine in retention',()=>{
   const store=new Store(':memory:');accounts(store);const alice=store.findUser('alice'),now=Date.now();
   try {

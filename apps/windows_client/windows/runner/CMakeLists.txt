@@ -51,6 +51,7 @@ add_executable(${BINARY_NAME} WIN32
   "remote_track_presenter.cpp"
   "remote_track_window.cpp"
   "udp_media_leg.cpp"
+  "wlan_link_speed.cpp"
   "thumbnail_writer.cpp"
   "usb_capture.cpp"
   "usb_topology.cpp"
@@ -401,6 +402,17 @@ target_compile_features(multitap_zone_identifier_test PRIVATE cxx_std_17)
 target_compile_options(multitap_zone_identifier_test PRIVATE /W4 /WX /permissive- /EHsc /utf-8)
 set_target_properties(multitap_zone_identifier_test PROPERTIES RUNTIME_OUTPUT_DIRECTORY_RELEASE "${CMAKE_BINARY_DIR}/qa")
 
+# wlan-watch-v1 (wlan_streaming.h, location_use.h, wlan_link_speed.cpp): the WLAN service as a model that counts
+# every call the class must not make, the location store as a tree the test writes and removes, the link speed
+# reader against a real adapter, then the class against this PC's own WLAN service (printed).
+add_executable(multitap_wlan_streaming_test EXCLUDE_FROM_ALL "../../test/native/wlan_streaming_test.cpp" "wlan_link_speed.cpp")
+target_include_directories(multitap_wlan_streaming_test PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}")
+target_compile_definitions(multitap_wlan_streaming_test PRIVATE UNICODE _UNICODE NOMINMAX _WIN32_WINNT=0x0A00)
+target_compile_features(multitap_wlan_streaming_test PRIVATE cxx_std_17)
+target_compile_options(multitap_wlan_streaming_test PRIVATE /W4 /WX /permissive- /EHsc /utf-8)
+target_link_libraries(multitap_wlan_streaming_test PRIVATE "advapi32.lib" "iphlpapi.lib" "ws2_32.lib")
+set_target_properties(multitap_wlan_streaming_test PROPERTIES RUNTIME_OUTPUT_DIRECTORY_RELEASE "${CMAKE_BINARY_DIR}/qa")
+
 # The SMBIOS system UUID reader (machine_uuid.h) against the Host's own reader on built tables and on this PC's
 # table. An argument (Win32_ComputerSystemProduct.UUID) is compared with the live read.
 add_executable(multitap_machine_uuid_test EXCLUDE_FROM_ALL "../../test/native/machine_uuid_test.cpp")
@@ -475,7 +487,7 @@ set_target_properties(multitap_remote_keyboard_test PROPERTIES RUNTIME_OUTPUT_DI
 
 target_link_libraries(${BINARY_NAME} PRIVATE "uuid.lib")
 target_link_libraries(${BINARY_NAME} PRIVATE "gdi32.lib" "comctl32.lib" "d2d1.lib")
-target_link_libraries(${BINARY_NAME} PRIVATE "ws2_32.lib")
+target_link_libraries(${BINARY_NAME} PRIVATE "ws2_32.lib" "iphlpapi.lib")
 add_executable(multitap_window_smoke EXCLUDE_FROM_ALL "../../test/native/window_presentation_smoke.cpp")
 target_include_directories(multitap_window_smoke PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}")
 target_compile_features(multitap_window_smoke PRIVATE cxx_std_17)

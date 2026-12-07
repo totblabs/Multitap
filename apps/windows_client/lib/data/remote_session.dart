@@ -1225,6 +1225,21 @@ class RemoteSession extends ChangeNotifier {
   /// without it.
   int? wlanMode, wlanError, wlanScansTick;
 
+  /// wlan-watch-v1, while a Wi-Fi adapter of this PC is connected: its channel,
+  /// its signal as dBm below zero (58: -58 dBm) and its receive link speed as
+  /// last sampled; in the tick, the times it connected anew and the times its
+  /// channel changed (another access point or band); and for the newest scan
+  /// whether the two settings were still in force (0 both, 1 streaming mode
+  /// not on, 2 background scans on, 3 both lost) and what Windows' location
+  /// service was doing (0 nothing near, 1 a use began within the minute before,
+  /// with the ms, 2 one that began earlier was going on). Null: not told.
+  int? wlanChannel, wlanNegDbm, wlanLinkMbps, wlanLinksTick, wlanHopsTick;
+
+  /// The times, in the tick, the two settings were found no longer in force
+  /// on a connection that had not changed (they are set again at once).
+  int? wlanRearmsTick;
+  int? wlanScanSetTick, wlanScanLocationTick, wlanScanLocationMsTick;
+
   /// This client's own cost in tenths of a percent (0..1000), read from the
   /// native/Android sampler: this process's CPU, the whole PC's CPU (null on
   /// Android, which hides it), and this process's GPU video-decode / 3D engine.
@@ -4137,6 +4152,20 @@ class RemoteSession extends ChangeNotifier {
     wlanScansTick = scans is int && scans >= 0 && scans <= 100000
         ? scans
         : null;
+    int? within(String key, int least, int most) {
+      final value = stats[key];
+      return value is int && value >= least && value <= most ? value : null;
+    }
+
+    wlanChannel = within('wlanChannel', 1, 1000);
+    wlanNegDbm = within('wlanNegDbm', 1, 200);
+    wlanLinkMbps = within('wlanLinkMbps', 1, 100000);
+    wlanLinksTick = within('wlanLinks', 0, 100000);
+    wlanHopsTick = within('wlanHops', 0, 100000);
+    wlanRearmsTick = within('wlanRearms', 0, 100000);
+    wlanScanSetTick = within('wlanScanSet', 0, 3);
+    wlanScanLocationTick = within('wlanScanLocation', 0, 2);
+    wlanScanLocationMsTick = within('wlanScanLocationMs', 0, 60000);
     appCpuPct10 = _tenths(stats['appCpuPct10']);
     systemCpuPct10 = _tenths(stats['systemCpuPct10']);
     gpuDecodePct10 = _tenths(stats['gpuDecodePct10']);
@@ -4264,6 +4293,15 @@ class RemoteSession extends ChangeNotifier {
         wlanMode: wlanMode,
         wlanError: wlanError,
         wlanScans: wlanScansTick,
+        wlanChannel: wlanChannel,
+        wlanNegDbm: wlanNegDbm,
+        wlanLinkMbps: wlanLinkMbps,
+        wlanLinks: wlanLinksTick,
+        wlanHops: wlanHopsTick,
+        wlanRearms: wlanRearmsTick,
+        wlanScanSet: wlanScanSetTick,
+        wlanScanLocation: wlanScanLocationTick,
+        wlanScanLocationMs: wlanScanLocationMsTick,
         mediaWaits: mediaWaitsTick,
         videoGapMaxMs: videoGapMaxMsTick,
         udpProbe: _udp?.report,

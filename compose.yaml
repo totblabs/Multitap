@@ -11,7 +11,7 @@ services:
     # command is updated from the admin console (its helper, see
     # MULTITAP_CONSOLE_UPDATE_DIR) or with `multitap update`; for a Compose
     # install of one's own the console shows the exact commands.
-    image: ${MULTITAP_IMAGE:-ghcr.io/totblabs/multitap-broker}:${MULTITAP_VERSION:-1.2.37}
+    image: ${MULTITAP_IMAGE:-ghcr.io/totblabs/multitap-broker}:${MULTITAP_VERSION:-1.2.38}
     user: "1000:1000"
     init: true
     restart: unless-stopped

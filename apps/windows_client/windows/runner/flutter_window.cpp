@@ -1018,8 +1018,26 @@ bool FlutterWindow::OnCreate() {
       if(const auto hz=multitap::CompositionRefreshHz())stats[V("displayHz")]=V(hz);
       // This PC's Wi-Fi while the stream runs (wlan_streaming.h): what the adapter took, the
       // Win32 code of a refusal, and the scans that completed since the last reading.
+      // wlan-watch-v1, while a Wi-Fi adapter is connected: its channel, signal (dBm below zero)
+      // and receive link speed as last sampled, the times it connected anew or changed channel,
+      // the times the two settings were found lost and set again,
+      // and for the newest scan whether the two settings were in force and what Windows'
+      // location service was doing. A value Windows or the driver did not give is left out.
       wlan_streaming_.Touch();
       if(wlan_streaming_.tried()){stats[V("wlanMode")]=V(wlan_streaming_.mode());stats[V("wlanError")]=V(int64_t(wlan_streaming_.error()));stats[V("wlanScans")]=V(int64_t(wlan_streaming_.TakeScans()));}
+      if(wlan_streaming_.held()){
+        const auto link=wlan_streaming_.link();const auto links=wlan_streaming_.TakeLinks(),hops=wlan_streaming_.TakeHops(),rearms=wlan_streaming_.TakeRearms();
+        if(link.channel>=0)stats[V("wlanChannel")]=V(link.channel);
+        if(link.negDbm>=0)stats[V("wlanNegDbm")]=V(link.negDbm);
+        if(link.mbps>=0)stats[V("wlanLinkMbps")]=V(link.mbps);
+        if(wlan_streaming_.mode()!=multitap::WlanStreaming::kNoWifi||links||hops||rearms){stats[V("wlanLinks")]=V(int64_t(links));stats[V("wlanHops")]=V(int64_t(hops));stats[V("wlanRearms")]=V(int64_t(rearms));}
+        multitap::WlanStreaming::ScanRecord scan;
+        if(wlan_streaming_.TakeScanRecord(scan)){
+          if(scan.set>=0)stats[V("wlanScanSet")]=V(scan.set);
+          if(scan.location>=0)stats[V("wlanScanLocation")]=V(scan.location);
+          if(scan.location==multitap::LocationAtScan::kBegan)stats[V("wlanScanLocationMs")]=V(int64_t(scan.locationMs));
+        }
+      }
       stats[V("remoteSession")]=V(multitap::RemoteDesktopSession());
       result->Success(V(stats));return;
     }
