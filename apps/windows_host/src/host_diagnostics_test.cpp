@@ -262,8 +262,9 @@ int wmain(int argc,wchar_t** argv){try{
     const auto kept=bounded.delivered();require(kept.size()==256&&!kept.count("0")&&kept.count("299"),"The delivered rows were not bounded to the newest");
   }
   {
-    // hostAction 271: the newest fallback (stage 2, with its cause) or hold (stage 3)
-    // outlives newer ordinary events; a switch onto UDP (stage 1) earns no slot.
+    // hostAction 271: the newest fallback (stage 2, with its cause) and the newest hold
+    // or pause (stage 3) outlive newer ordinary events, each in its own slot; a switch
+    // onto UDP (stage 1) earns none.
     const auto path=[](const char* time,unsigned stage,unsigned reason,unsigned cause){return JsonParser::parse("{\"time\":"+jsonQuote(time)+",\"event\":\"hostAction\",\"values\":{\"action\":271,\"stage\":"+std::to_string(stage)+",\"error\":"+std::to_string(reason)+",\"cause\":"+std::to_string(cause)+",\"ok\":"+(stage==2?"false":"true")+"}}");};
     const auto retained=[&](std::vector<Json> results){Json history;auto& rows=history.value.emplace<Json::Array>();for(auto& row:results)rows.push_back(std::move(row));for(unsigned i=0;i<30;++i)rows.push_back(std::get<Json::Array>(events.value)[i%20]);
       const auto bytes=buildHostDiagnosticReport(display,true,true,false,"viewport_probe_failed",native,history);require(bytes.size()<=6144,"A path row escaped the diagnostic bounds");
@@ -272,6 +273,12 @@ int wmain(int argc,wchar_t** argv){try{
       require(kept.size()==1&&kept[0].get("time").string()=="2026-11-01T00:00:01.000Z"&&kept[0].get("values").get("cause").number()==3,"The newest UDP fallback and its cause were lost under newer events");}
     {const auto kept=retained({path("2026-11-01T00:00:00.000Z",3,3,1)});require(kept.size()==1&&kept[0].get("values").get("stage").number()==3,"A hold through a dark network was lost under newer events");}
     require(retained({path("2026-11-01T00:00:00.000Z",1,1,0)}).empty(),"A switch onto UDP took a protected slot");
+    // A departure and the pauses recorded after it: the departure stays, with the newest pause.
+    {const auto kept=retained({path("2026-11-01T00:00:00.000Z",2,3,2),path("2026-11-01T00:00:01.000Z",3,9,812),path("2026-11-01T00:00:02.000Z",3,9,1059)});
+      require(kept.size()==2&&kept[0].get("values").get("stage").number()==2&&kept[0].get("values").get("cause").number()==2&&kept[1].get("values").get("stage").number()==3&&kept[1].get("values").get("cause").number()==1059,"A UDP departure was pushed out by the pauses recorded after it");}
+    // The other order: a hold, then departures.
+    {const auto kept=retained({path("2026-11-01T00:00:00.000Z",3,3,1),path("2026-11-01T00:00:01.000Z",2,3,1),path("2026-11-01T00:00:02.000Z",2,3,2)});
+      require(kept.size()==2&&kept[0].get("values").get("stage").number()==3&&kept[1].get("values").get("stage").number()==2&&kept[1].get("values").get("cause").number()==2,"A hold was pushed out by the departures recorded after it");}
   }
   require(report.find("DO_NOT_EXPORT")==std::string::npos,"Private fields escaped the production diagnostic projection");
   require(parsed.get("protocol").string()=="host-diagnostics-v1"&&parsed.get("source").string()=="host-service","Diagnostic protocol/source was not explicit");

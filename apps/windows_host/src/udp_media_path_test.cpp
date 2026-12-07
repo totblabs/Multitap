@@ -62,10 +62,20 @@ struct Link {
   UdpMediaPath path;Client client;uint64_t now=10000000,upDelayUs=0;size_t wire=0;bool upCut=false,downCut=false,wssFeedback=false,socketFull=false;std::function<bool(size_t)> dropDown;std::deque<std::pair<uint64_t,Bytes>> flying;
   UdpMediaHooks hooks(){UdpMediaHooks out{[this]{++keyFrames;},[this](uint64_t rtt,uint32_t received,uint32_t lost,uint32_t arrivedBytes,uint32_t sentBytes){samples.push_back({rtt,received,lost});arrived.push_back({arrivedBytes,sentBytes});return target;},[this]{++backlogs;},[this](bool onUdp){paths.push_back(onUdp);return target;},[this](uint64_t lastGood){tilesAtRecover=tilesLost;recoveries.push_back(lastGood);}};out.tilesLost=[this](uint32_t from){tilesLost.push_back(from);};out.input=[this](uint32_t,uint16_t,const std::string&){++inputs;};return out;}
   explicit Link(bool direct=false):path(hostLeg,hooks(),[this](uint32_t stage,uint32_t reason,uint32_t cause){records.push_back({stage,reason});causes.push_back(cause);},direct){}
+  // The client on the broker channel, as the app does it (`wssFeedback`): stream.feedback for each 100 ms in
+  // which a media message arrived, and a ping each second whatever arrives, heard `pingLagUs` later. One that
+  // falls due while that channel carries nothing (`brokerCut`, `away`) is written when it carries again.
+  bool brokerCut=false,pingDue=false;uint64_t pingLagUs=0;size_t reported=0;std::vector<uint64_t> pings;
   void step(int milliseconds=1){
     for(int n=0;n<milliseconds;++n){
       now+=1000;
-      if(wssFeedback&&now%100000==0)path.wssHeard(now);  // the client's stream.feedback on WSS
+      if(wssFeedback){
+        const bool up=!away&&!brokerCut;
+        if(up&&now%100000==0){if(client.delivered.size()!=reported)path.wssHeard(now);reported=client.delivered.size();}
+        if(now%1000000==0)pingDue=true;
+        if(pingDue&&up){pings.push_back(now+pingLagUs);pingDue=false;}
+      }
+      for(auto ping=pings.begin();ping!=pings.end();)if(*ping<=now){path.pingHeard(now);ping=pings.erase(ping);}else ++ping;
       path.pump(now,[&](std::span<const uint8_t> bytes){if(socketFull){path.refused(10035);return;}++wire;if(away){if(!downCut)heldDown.emplace_back(bytes.begin(),bytes.end());return;}if(!downCut&&!(dropDown&&dropDown(wire)))client.datagram(bytes,now);});
       client.tick(now);
       for(auto& bytes:client.outbound)if(away)heldUp.push_back(std::move(bytes));else if(!upCut)flying.push_back({now+upDelayUs,std::move(bytes)});
@@ -197,28 +207,50 @@ void fallback(){
   {Link link;auto pts=onUdp(link);play(link,200,pts);link.step(3000);link.upCut=true;const auto cut=link.now;require(link.stepUntil([&]{return link.stat("udpPath")==0;},1300),"Silence on an idle screen was missed");require(link.now-cut>=900000&&link.hasRecord(udpPathOnWss,udpPathSilent),"The idle fallback came early, or unrecorded");++passed;}
   {Link link;auto pts=onUdp(link);play(link,200,pts);link.step(3000);link.downCut=true;require(link.stepUntil([&]{return link.stat("udpPath")==0;},6000),"A one-way outage on an idle screen was missed");
     require(link.causes.back()==2,"An idle one-way outage was not recorded as cause 2");++passed;}
-  // The client's whole network goes dark: its stream.feedback on WSS stops with UDP, so WSS
+  // The client's whole network goes dark: its stream.feedback and its pings on WSS stop with UDP, so WSS
   // has nothing to offer. The path holds, recorded once, and UDP carries on when it returns.
   {Link link;link.wssFeedback=true;auto pts=onUdp(link);play(link,300,pts);link.step(50);
-    link.upCut=link.downCut=true;link.wssFeedback=false;
+    link.upCut=link.downCut=true;link.brokerCut=true;
     for(int ms=0;ms<4000;ms+=16){pts+=16667;require(route(link,video(pts)),"A dark network left UDP");link.step(16);}
     const auto held=std::count(link.records.begin(),link.records.end(),std::pair{udpPathHeld,uint32_t(udpPathSilent)});
     require(held==1&&link.causes.back()==1&&link.stat("udpFallbacks")==0,"The hold was not recorded once, or it fell back");
-    link.upCut=link.downCut=false;link.wssFeedback=true;const int asked=link.keyFrames;const size_t recovering=link.recoveries.size();
+    link.upCut=link.downCut=false;link.brokerCut=false;const int asked=link.keyFrames;const size_t recovering=link.recoveries.size();
     // A LOSS now, which the encoder answers with an IDR: its last good frame is 4 s old.
     require(link.stepUntil([&]{return link.keyFrames>asked||link.recoveries.size()>recovering;},1000),"No key frame was asked for after the dark spell");
     pts+=1000;const auto before=link.client.delivered.size();const auto key=video(pts,true);require(route(link,key),"The key frame after the dark spell left UDP");play(link,2000,pts);
     require(link.client.delivered.size()>before+100&&link.client.delivered[before].bytes==key,"Video did not resume on UDP");
     require(link.stat("udpPath")==1&&link.stat("udpFallbacks")==0,"UDP did not carry on after the dark spell");++passed;}
-  // WSS still heard: the outage is UDP's alone, so the path leaves as before.
-  {Link link;link.wssFeedback=true;auto pts=onUdp(link);play(link,300,pts);link.step(50);link.upCut=link.downCut=true;
+  // The client's reports are lost on UDP while media arrives: its stream.feedback goes on, the outage is
+  // UDP's alone, and the path leaves as before.
+  {Link link;link.wssFeedback=true;auto pts=onUdp(link);play(link,300,pts);link.step(50);link.upCut=true;
     uint64_t left=0;const auto cut=link.now;for(int ms=0;ms<1500&&!left;ms+=16){pts+=16667;if(!route(link,video(pts)))left=link.now;link.step(16);}
     require(left&&left-cut<=1300000&&link.causes.back()==1&&link.records.size()==2,"A UDP-only outage with WSS alive did not leave at once");++passed;}
-  // Dark, then WSS comes back but UDP stays dead: it leaves within about a second more.
-  {Link link;link.wssFeedback=true;auto pts=onUdp(link);play(link,300,pts);link.step(50);link.upCut=link.downCut=true;link.wssFeedback=false;
-    play(link,2000,pts);require(link.stat("udpPath")==1,"Fixture: the hold");link.wssFeedback=true;const auto back=link.now;
+  // UDP dead both ways under a broker channel that works: nothing arrives, so the client reports on neither
+  // (a pause, as far as those two tell), but it pings each second. The first ping a second after its last
+  // UDP report says it is there; UDP gets half a second more, then the stream leaves. Held once meanwhile.
+  {Link link;link.wssFeedback=true;auto pts=onUdp(link);play(link,300,pts);link.step(50);link.upCut=link.downCut=true;
+    uint64_t left=0;const auto cut=link.now;for(int ms=0;ms<4000&&!left;ms+=16){pts+=16667;if(!route(link,video(pts)))left=link.now;link.step(16);}
+    require(left&&left-cut>=1400000&&left-cut<=2600000,"UDP dead both ways under a client that pings did not leave within its ping and half a second");
+    require(link.causes.back()==1&&link.records.size()==3&&link.records[1]==std::pair{udpPathHeld,uint32_t(udpPathSilent)}&&link.records.back()==std::pair{udpPathOnWss,uint32_t(udpPathSilent)},"The hold and the departure were not recorded once each");
+    require(link.stat("udpFallbacks")==1&&!route(link,video(pts+1,true)),"The stream did not go to WebSocket");++passed;}
+  // The same from every phase of the client's second: never sooner than a second and a half, never later than two and a half.
+  for(int phase=0;phase<1000;phase+=125){Link link;link.wssFeedback=true;auto pts=onUdp(link);play(link,300,pts);link.step(phase);link.upCut=link.downCut=true;
+    uint64_t left=0;const auto cut=link.now;for(int ms=0;ms<4000&&!left;ms+=16){pts+=16667;if(!route(link,video(pts)))left=link.now;link.step(16);}
+    require(left&&left-cut>=1400000&&left-cut<=2600000&&link.causes.back()==1,"UDP dead both ways did not leave between 1.5 and 2.5 s");}
+  ++passed;
+  // UDP dead both ways for 1.2 s and back: within the time a pause gets, so the stream stays, as before.
+  for(int phase=0;phase<1000;phase+=125){Link link;link.wssFeedback=true;auto pts=onUdp(link);play(link,300,pts);link.step(phase);link.upCut=link.downCut=true;
+    for(int ms=0;ms<1200;ms+=16){pts+=16667;require(route(link,video(pts)),"A short UDP outage left UDP");link.step(16);}
+    link.upCut=link.downCut=false;int answered=link.keyFrames+int(link.recoveries.size());
+    for(int ms=0;ms<3000;ms+=16){const int now=link.keyFrames+int(link.recoveries.size());pts+=16667;require(route(link,video(pts,now>answered)),"A short UDP outage left UDP after it ended");answered=now;link.step(16);}
+    require(link.stat("udpFallbacks")==0&&link.stat("udpPath")==1,"A short UDP outage cost the path");}
+  ++passed;
+  // Dark, then WSS comes back but UDP stays dead: the ping written meanwhile is heard at once, and the
+  // stream leaves half a second after it.
+  {Link link;link.wssFeedback=true;auto pts=onUdp(link);play(link,300,pts);link.step(50);link.upCut=link.downCut=true;link.brokerCut=true;
+    play(link,2000,pts);require(link.stat("udpPath")==1,"Fixture: the hold");link.brokerCut=false;const auto back=link.now;
     uint64_t left=0;for(int ms=0;ms<2500&&!left;ms+=16){pts+=16667;if(!route(link,video(pts)))left=link.now;link.step(16);}
-    require(left&&left-back<=1300000&&link.records.back()==std::pair{udpPathOnWss,uint32_t(udpPathSilent)},"UDP stayed dead under a live WSS and did not leave");++passed;}
+    require(left&&left-back>=450000&&left-back<=700000&&link.records.back()==std::pair{udpPathOnWss,uint32_t(udpPathSilent)},"UDP stayed dead under a live WSS and did not leave half a second after the ping");++passed;}
   // Datagrams arrive but no picture is made whole (the path carries a fraction of what is sent): a key frame
   // again, twice, each with its own second, and only then WebSocket. Each try is recorded as held, cause 3.
   {Link link;auto pts=onUdp(link);play(link,500,pts);link.step(100);link.dropDown=[](size_t n){return n%8!=0;};const int before=link.keyFrames;const auto cut=link.now;
@@ -239,44 +271,61 @@ void fallback(){
 void pauses(){
   // The rule itself.
   {UdpPathPause pause;const uint64_t t=10000000;
-    require(!pause.step(t,t-100000,t-100000,false).hold,"Reports a moment old read as a pause");
-    require(!pause.step(t+250000,t,t,false).hold,"Two missing reports read as a pause");
-    require(pause.step(t+300000,t,t,false).hold&&pause.lastingUs(t+300000)==300000,"Three missing reports on both channels were not a pause");
+    require(!pause.step(t,t-100000,t-100000,0,false).hold,"Reports a moment old read as a pause");
+    require(!pause.step(t+250000,t,t,0,false).hold,"Two missing reports read as a pause");
+    require(pause.step(t+300000,t,t,0,false).hold&&pause.lastingUs(t+300000)==300000,"Three missing reports on both channels were not a pause");
     // UDP unheard under a broker channel that is heard: UDP's own outage.
-    UdpPathPause alone;require(!alone.step(t+900000,t,t+850000,true).hold,"A UDP outage under a live broker channel was held");
+    UdpPathPause alone;require(!alone.step(t+900000,t,t+850000,0,true).hold,"A UDP outage under a live broker channel was held");
     // No stream.feedback ever (a client without it): nothing is a pause.
-    UdpPathPause never;require(!never.step(t+900000,t,0,true).hold,"A client that never reports on the broker channel was held");
+    UdpPathPause never;require(!never.step(t+900000,t,0,0,true).hold,"A client that never reports on the broker channel was held");
     // Heard again on UDP: the pause ends with its length, and the video gets its second, once per silence.
-    auto step=pause.step(t+1200000,t+1200000,t,true);require(!step.hold&&step.again&&step.endedUs==1200000,"A UDP report did not end the pause");
-    require(pause.step(t+1600000,t+1200000,t,true).hold,"A second pause in one silence was not held");
-    step=pause.step(t+1700000,t+1700000,t,true);require(!step.hold&&!step.again&&step.endedUs==500000,"One silence got a second second");
+    auto step=pause.step(t+1200000,t+1200000,t,0,true);require(!step.hold&&step.again&&step.endedUs==1200000,"A UDP report did not end the pause");
+    require(pause.step(t+1600000,t+1200000,t,0,true).hold,"A second pause in one silence was not held");
+    step=pause.step(t+1700000,t+1700000,t,0,true);require(!step.hold&&!step.again&&step.endedUs==500000,"One silence got a second second");
     // The video moved: the next pause has its own.
-    (void)pause.step(t+1800000,t+1800000,t+1800000,false);require(pause.step(t+2200000,t+1800000,t+1800000,true).hold,"Fixture: a third pause");
-    require(pause.step(t+2300000,t+2300000,t+1800000,true).again,"A new silence did not get its second");
+    (void)pause.step(t+1800000,t+1800000,t+1800000,0,false);require(pause.step(t+2200000,t+1800000,t+1800000,0,true).hold,"Fixture: a third pause");
+    require(pause.step(t+2300000,t+2300000,t+1800000,0,true).again,"A new silence did not get its second");
     // The broker channel heard again, UDP not: held for aloneUs, then UDP's own outage.
-    UdpPathPause back;require(back.step(t+1000000,t,t,true).hold,"Fixture: a pause");
-    require(back.step(t+1100000,t,t+1100000,true).hold&&back.step(t+1599000,t,t+1590000,true).hold,"UDP was not given its time to follow the broker channel");
-    step=back.step(t+1600000,t,t+1590000,true);require(!step.hold&&!step.again&&!step.endedUs&&!back.lastingUs(t+1600000),"A UDP outage that outlived the pause stayed held");
+    UdpPathPause back;require(back.step(t+1000000,t,t,0,true).hold,"Fixture: a pause");
+    require(back.step(t+1100000,t,t+1100000,0,true).hold&&back.step(t+1599000,t,t+1590000,0,true).hold,"UDP was not given its time to follow the broker channel");
+    step=back.step(t+1600000,t,t+1590000,0,true);require(!step.hold&&!step.again&&!step.endedUs&&!back.lastingUs(t+1600000),"A UDP outage that outlived the pause stayed held");
+    // The client's ping: its network works. One heard a second or more after its last UDP report ends the
+    // hold aloneUs later, and the verdict is not held again while UDP stays unheard.
+    UdpPathPause dead;require(dead.step(t+400000,t,t,t-200000,true).hold,"Fixture: a pause");
+    require(dead.step(t+1100000,t,t,t+1050000,true).hold&&dead.step(t+1599000,t,t,t+1050000,true).hold,"UDP was not given its time to follow the ping");
+    step=dead.step(t+1600000,t,t,t+1050000,true);require(!step.hold&&!step.again&&!step.endedUs&&!dead.lastingUs(t+1600000),"UDP dead under a client that pings stayed held");
+    require(!dead.step(t+5000000,t,t,t+4900000,true).hold&&!dead.lastingUs(t+5000000),"The verdict on a dead UDP path was held a second time");
+    step=dead.step(t+5100000,t+5100000,t,t+4900000,true);require(!step.hold&&!step.again&&!step.endedUs,"An outage the verdict was taken on ended as a pause");
+    // A ping heard sooner than that was written before the silence (a slow broker channel): still a pause.
+    UdpPathPause early;require(early.step(t+1000000,t,t,t+900000,true).hold&&early.step(t+1900000,t,t,t+900000,true).hold&&early.step(t+9000000,t,t,t+999999,true).hold,"A ping from before the silence ended the hold");
+    // The ping that was written while away is heard first when the network is back, the UDP report after it:
+    // a pause that ended, with its length and the video's second.
+    UdpPathPause first;require(first.step(t+1200000,t,t,0,true).hold&&first.step(t+1210000,t,t,t+1210000,true).hold,"A ping at the end of a pause took the hold away");
+    step=first.step(t+1250000,t+1250000,t,t+1210000,true);require(!step.hold&&step.again&&step.endedUs==1250000,"A pause whose ping came first was not ended by the UDP report");
+    // Media arrives (stream.feedback heard) and the client pings: no pause at all, as without the ping.
+    UdpPathPause oneWay;require(!oneWay.step(t+2000000,t,t+1950000,t+1900000,true).hold,"A UDP outage under a live broker channel was held for its ping");
     ++passed;}
   // The path through such a pause. Away `awayMs` from `phase` ms into a report interval; what the Host sent
   // meanwhile is held and arrives at once (an access point that keeps it) or is gone; the client's own reports
-  // of that time arrive first, or are gone too; its stream.feedback is back `lagMs` later. The encoder answers
-  // each request with a key frame.
-  struct Seen {bool left=false;int askedAway=0,askedAfter=0,tries=0,holds=0;uint32_t pausedMs=0;uint64_t resumedUs=0;double fallbacks=0,onUdp=0;};
+  // of that time arrive first, or are gone too; the broker channel is back `lagMs` later, with the ping the
+  // client wrote meanwhile. `udpDead`: UDP carries nothing either way afterwards. `inFlightMs`: a ping written
+  // just before is heard that far into the pause. The encoder answers each request with a key frame.
+  struct Seen {bool left=false;int askedAway=0,askedAfter=0,tries=0,holds=0;uint32_t pausedMs=0;uint64_t resumedUs=0,leftUs=0;double fallbacks=0,onUdp=0;};
   const auto count=[](const Link& link,uint32_t reason,uint32_t cause){int n=0;for(size_t k=0;k<link.records.size();++k)n+=link.records[k]==std::pair{udpPathHeld,reason}&&link.causes[k]==cause;return n;};
   const auto asked=[](const Link& link){return link.keyFrames+int(link.recoveries.size());};
-  const auto scan=[&](int awayMs,int phase,bool held,bool reports,int lagMs,bool deadAfter=false){
+  const auto scan=[&](int awayMs,int phase,bool held,bool reports,int lagMs,bool deadAfter=false,bool udpDead=false,int inFlightMs=0){
     Link link;link.wssFeedback=true;auto pts=onUdp(link);play(link,600,pts);link.step(phase);
     Seen seen;const int before=asked(link);
-    link.away=true;link.downCut=!held;link.wssFeedback=false;
+    if(inFlightMs)link.pings.push_back(link.now+uint64_t(inFlightMs)*1000);
+    link.away=true;link.downCut=!held;link.brokerCut=true;
     for(int ms=0;ms<awayMs;ms+=16){pts+=16667;if(!route(link,video(pts)))seen.left=true;link.step(16);}
     seen.askedAway=asked(link)-before;
-    link.downCut=deadAfter;if(!reports)link.heldUp.clear();if(deadAfter)link.heldDown.clear();link.back();
+    link.downCut=deadAfter||udpDead;link.upCut=udpDead;if(!reports||udpDead)link.heldUp.clear();if(deadAfter||udpDead)link.heldDown.clear();link.back();
     const auto returned=link.now,newest=pts;int answered=asked(link);
     for(int ms=0;ms<3000;ms+=16){
-      if(ms>=lagMs)link.wssFeedback=true;
+      if(ms>=lagMs)link.brokerCut=false;
       const bool key=asked(link)>answered;answered=asked(link);
-      pts+=16667;if(!route(link,video(pts,key)))seen.left=true;link.step(16);
+      pts+=16667;if(!route(link,video(pts,key))){if(!seen.left)seen.leftUs=link.now-returned;seen.left=true;}link.step(16);
       if(!seen.resumedUs&&!link.client.delivered.empty()&&link.client.delivered.back().pts>newest)seen.resumedUs=link.now-returned;
     }
     seen.askedAfter=asked(link)-before-seen.askedAway;seen.tries=count(link,udpPathSilent,3);seen.holds=count(link,udpPathSilent,1);
@@ -302,6 +351,21 @@ void pauses(){
   for(const int awayMs:{950,1700}){
     const auto seen=scan(awayMs,40,true,true,0,true);
     require(seen.left&&seen.fallbacks==1&&seen.askedAway==0,"A path that stayed dead after a pause was held on UDP");
+  }
+  ++passed;
+  // The network is back and UDP is not, either way: nothing arrives, so the client reports on neither channel,
+  // and its ping says it is there. The one it wrote while away is heard as soon as the broker channel is, and
+  // the stream leaves half a second later; after a pause under a second the next ping is the one that counts.
+  for(const int awayMs:{500,950,1300,1700,2500})for(const int phase:{0,40,80})for(const int lagMs:{0,250}){
+    const auto seen=scan(awayMs,phase,true,true,lagMs,false,true);
+    require(seen.left&&seen.fallbacks==1&&seen.askedAway==0&&seen.tries==0,"UDP dead both ways after a pause was held on UDP");
+    require(seen.leftUs>=450000&&seen.leftUs<=(awayMs>=1300?uint64_t(lagMs)*1000+650000:2200000),"UDP dead after a pause was not left half a second after the client's ping");
+  }
+  ++passed;
+  // A ping written just before the pause and heard well into it (a slow broker channel) is not the client back.
+  for(const int awayMs:{950,1300,1700,2500})for(const int phase:{0,40})for(const int inFlightMs:{300,800}){
+    const auto seen=scan(awayMs,phase,true,true,0,false,false,inFlightMs);
+    require(!seen.left&&seen.fallbacks==0&&seen.onUdp==1&&seen.askedAway==0&&seen.tries==0,"A ping from before a pause ended its hold");
   }
   ++passed;
 }

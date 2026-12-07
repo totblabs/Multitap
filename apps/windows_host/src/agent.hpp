@@ -1932,7 +1932,9 @@ class Agent {
         if (local_) if (const auto report = inputLatency_.injected(message, injected, hostMonotonicUs(), frameCandidate)) text(*report);
       }
     }
-    else if (type == "ping") { const auto nonce = message.get("id").string(); if (nonce.size() <= 128) { if (losslessTilesOptIn(nonce)) requestLossless(true, losslessTilesMoves(nonce), losslessTilesResync(nonce), losslessTilesKeep(nonce)); else if (losslessTilesPause(nonce)) requestLossless(false); text("{\"type\":\"pong\",\"id\":" + jsonQuote(nonce) + '}'); } }
+    // The ping also tells the UDP path that the client's network works (udp_path_pause.hpp): it comes every
+    // second whatever arrives, where stream.feedback comes only while media does.
+    else if (type == "ping") { if (const auto leg = udpProbe_.load()) leg->pingHeard(); const auto nonce = message.get("id").string(); if (nonce.size() <= 128) { if (losslessTilesOptIn(nonce)) requestLossless(true, losslessTilesMoves(nonce), losslessTilesResync(nonce), losslessTilesKeep(nonce)); else if (losslessTilesPause(nonce)) requestLossless(false); text("{\"type\":\"pong\",\"id\":" + jsonQuote(nonce) + '}'); } }
     else if (type == "stream.lossless") { if (!bridge_ && message.get("protocol").string() == "tiles-v1") { const auto* on = std::get_if<bool>(&message.get("on").value); const auto* moves = std::get_if<bool>(&message.get("moves").value); const auto* resync = std::get_if<bool>(&message.get("resync").value); const auto* keep = std::get_if<bool>(&message.get("keep").value); requestLossless(!on || *on, moves && *moves, resync && *resync, keep && *keep); } }
     // display-scale-v1: the worker owning the output applies it (service.hpp).
     else if (type == "display.scale") { if (bridge_) bridge_->control(message); }

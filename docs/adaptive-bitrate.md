@@ -243,7 +243,13 @@ and none; a link at an eighth, 159 s and 293 s against 12.7 s and none; a
 seconds, 11 Mbps arrived (the rate never came back) against 43 Mbps. A dip
 itself still freezes the picture for about its length. The UDP leg also tries
 a key frame again, twice, before it leaves for WebSocket when datagrams arrive
-but no picture is made whole (`udp_media_path.hpp`).
+but no picture is made whole (`udp_media_path.hpp`). A UDP path that carries
+nothing either way under a client whose network works is told from a network
+that is away by the client's `ping` (`path-pause-v3`, `udp_path_pause.hpp`).
+Simulated (the "UDP dead" rows, ten phases of the client's second): a Host
+that did not read the ping stayed on the dead path for the whole outage in
+every run; now the stream is on WebSocket 1.4–2.3 s after UDP stops, and an
+outage of 1.2 s stays on UDP.
 
 ## Independent outputs (`bitrate-adaptive-tracks-v1`)
 

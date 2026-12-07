@@ -1,5 +1,5 @@
 #pragma once
-// A pause of the client's network, as the Host's UDP media path sees it (path-pause-v2).
+// A pause of the client's network, as the Host's UDP media path sees it (path-pause-v3).
 //
 // A wireless adapter that scans is off its channel for half a second to a second, and again a few seconds
 // later (field 2026-12-07: a viewing PC, every 35 minutes; its own scan counter in the same 30 s each time).
@@ -22,41 +22,49 @@
 // broker channel is heard again and UDP is not, UDP gets aloneUs to follow; after that the outage is UDP's
 // alone and the verdict stands as before.
 //
-// What it cannot tell: UDP dead both ways under a broker channel that works, with media on UDP. Nothing
-// arrives, so the client reports on neither. That was held before as well (a full second of both unheard).
+// UDP dead both ways under a broker channel that works looks the same on those two: nothing arrives, so the
+// client reports on neither, and the stream stayed on the dead path until the client gave up (its watchdog:
+// 15 s without a picture). Before any pause rule it had gone to WebSocket within a second. What tells the two
+// apart is the client's ping on the broker channel, sent every second whatever arrives: a network that is
+// away sends none, one that works keeps sending them. A ping heard pingAfterUs or more after the last UDP
+// report says the client is there and UDP is not, and UDP gets aloneUs from then on as above. The margin is
+// a full second because a ping written just before a pause can still arrive through a slow broker channel
+// after UDP fell quiet; one heard when a pause ends comes with UDP reports 100 ms behind it at most.
 #include <cstdint>
 
 namespace host {
 class UdpPathPause {
  public:
-  static constexpr uint64_t quietUs = 300000, aloneUs = 500000;
+  static constexpr uint64_t quietUs = 300000, aloneUs = 500000, pingAfterUs = 1000000;
   struct Step {
     bool hold = false;     // the client's network is away: no verdict on silence now
     bool again = false;    // a UDP report is heard again: the video's second starts now
     uint64_t endedUs = 0;  // a pause ended with a UDP report heard: how long it was unheard
   };
   // Every pump while media is on UDP. `udpHeardUs`: the last authenticated FEEDBACK; `wssHeardUs`: the last
-  // stream.feedback on the broker channel, 0 when none ever came (then nothing is a pause). `silent`: the
-  // path's own test (no newer video made whole for a second).
-  Step step(uint64_t nowUs, uint64_t udpHeardUs, uint64_t wssHeardUs, bool silent) {
+  // stream.feedback on the broker channel, 0 when none ever came (then nothing is a pause); `pingHeardUs`:
+  // the client's last ping there, 0 when none came. `silent`: the path's own test (no newer video made whole
+  // for a second).
+  Step step(uint64_t nowUs, uint64_t udpHeardUs, uint64_t wssHeardUs, uint64_t pingHeardUs, bool silent) {
     Step out;
     if (!silent) graced_ = false;
-    const bool udpQuiet = nowUs > udpHeardUs && nowUs - udpHeardUs >= quietUs;
+    if (nowUs <= udpHeardUs || nowUs - udpHeardUs < quietUs) {  // heard on UDP: no pause, or the end of one
+      if (since_) { out.endedUs = nowUs - since_; if (!graced_) { graced_ = true; out.again = true; } }
+      since_ = alone_ = 0; return out;
+    }
     const bool wssQuiet = wssHeardUs && nowUs > wssHeardUs && nowUs - wssHeardUs >= quietUs;
-    if (udpQuiet && wssQuiet) {
+    // The client's network works: it pinged well after its last report on UDP. This stays so until a UDP
+    // report is heard, as both times stand until then.
+    const bool pinged = pingHeardUs && pingHeardUs >= udpHeardUs + pingAfterUs;
+    if (wssQuiet) {
       if (!since_) since_ = udpHeardUs ? udpHeardUs : 1;
-      alone_ = 0; out.hold = true; return out;
-    }
-    if (!since_) return out;
-    if (!udpQuiet) {
-      out.endedUs = nowUs - since_; since_ = alone_ = 0;
-      if (!graced_) { graced_ = true; out.again = true; }
-      return out;
-    }
-    // The broker channel is heard and UDP is not.
+      if (!pinged) { alone_ = 0; out.hold = true; return out; }
+    } else if (!since_) return out;
+    // The client is heard on the broker channel and not on UDP. alone_ stands until UDP is heard again, so
+    // the verdict is not held a second time.
     if (!alone_) alone_ = nowUs;
     if (nowUs - alone_ < aloneUs) { out.hold = true; return out; }
-    since_ = alone_ = 0; return out;
+    since_ = 0; return out;
   }
   // Unheard for this long so far; 0 outside a pause.
   uint64_t lastingUs(uint64_t nowUs) const { return since_ && nowUs > since_ ? nowUs - since_ : 0; }

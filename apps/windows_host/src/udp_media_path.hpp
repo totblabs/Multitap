@@ -133,6 +133,8 @@ class UdpMediaPath {
 
   // Channel's receive thread: the client's stream.feedback arrived on WSS (udpProbeNowUs clock).
   void wssHeard(uint64_t nowUs)noexcept{wssHeard_=nowUs;}
+  // The client's ping on the broker channel, every second whatever arrives (udp_path_pause.hpp).
+  void pingHeard(uint64_t nowUs)noexcept{pingHeard_=nowUs;}
   void pauseInputs(){std::lock_guard lock(mutex_);inputMinimumEpoch_=uint32_t(epoch_)+1;}
   // audio-stats-v1, any thread: audio messages the sender took and refused since the last call.
   std::pair<uint64_t,uint64_t> takeAudio()noexcept{return {audioSent_.exchange(0),audioDropped_.exchange(0)};}
@@ -279,9 +281,10 @@ class UdpMediaPath {
         // Nothing heard on UDP nor on WSS, whose stream.feedback runs every 100 ms while media arrives: the
         // client's network is away, not this path, and WSS would only add an IDR and a backoff to come back
         // (field cases: a phone, WSS RTT 2.7 s at that moment; a PC whose wireless adapter scans). No verdict
-        // while that lasts, from the third missing report on (udp_path_pause.hpp).
+        // while that lasts, from the third missing report on, unless the client's ping says its network
+        // works: then the outage is UDP's and the verdict stands (udp_path_pause.hpp).
         const bool silent=sender_->silent(nowUs);
-        const auto pause=pause_.step(nowUs,sender_->heardUs(),wssHeard_.load(),silent);
+        const auto pause=pause_.step(nowUs,sender_->heardUs(),wssHeard_.load(),pingHeard_.load(),silent);
         // Heard again: video gets the second a switch gets for its key frame.
         if(pause.again)switchedAt_=nowUs;
         if(pause.endedUs>=udpPauseRecordUs&&record_)record_(udpPathHeld,udpPathPaused,uint32_t(std::min<uint64_t>(pause.endedUs/1000,UINT32_MAX)));
@@ -327,7 +330,7 @@ class UdpMediaPath {
   const bool directEnabled_;udpcore::DirectPath direct_;std::vector<udpcore::DirectEndpoint> candidates_;
   std::atomic<bool> probePassed_{false},exchanged_{false},keyed_{false};
   std::atomic<uint32_t> inputMinimumEpoch_{0};
-  std::atomic<uint64_t> datagrams_{0},repairs_{0},fallbacks_{0},wssHeard_{0},recoveries_{0},audioSent_{0},audioDropped_{0},backlogKeys_{0},clientKeys_{0},refused_{0},sendRefused_{0};
+  std::atomic<uint64_t> datagrams_{0},repairs_{0},fallbacks_{0},wssHeard_{0},pingHeard_{0},recoveries_{0},audioSent_{0},audioDropped_{0},backlogKeys_{0},clientKeys_{0},refused_{0},sendRefused_{0};
   std::atomic<uint32_t> wssTiles_{0};  // tiles-keep-v1: the sequence of the newest tile packet that stayed on WebSocket
   // Guarded by mutex_.
   std::mutex mutex_;Route route_=Route::wss;bool firstKey_=false,firstKeyAsked_=false,ended_=false,audioOpus_=false;uint16_t epoch_=0;int target_=0;

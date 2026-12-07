@@ -642,7 +642,13 @@ A pause of the client's network is not that. The client reports on UDP every
 are unheard for 0.3 s the Host takes no such verdict. When a UDP report is
 heard again the video gets a second from then, once per silence; when only
 `stream.feedback` is heard again, UDP has half a second to follow before the
-verdict stands. The Host's records: stage 3 `error` 3 `cause` 1 once for a
+verdict stands. UDP that carries nothing either way under a client whose
+network works is quiet on both as well, since nothing arrives to report. The
+client's `ping` tells the two apart: it is sent every second whatever
+arrives, and a network that is away sends none. A ping heard a second or more
+after the last UDP report gives UDP the same half second, then the verdict
+stands, so such a stream is on WebSocket 1.5 to 2.5 s after UDP died. A ping
+heard sooner than that may have been written before the pause. The Host's records: stage 3 `error` 3 `cause` 1 once for a
 pause that has lasted a second, and stage 3 `error` 9 when a pause of 0.7 s
 or more ended with a UDP report, `cause` the milliseconds without one.
 

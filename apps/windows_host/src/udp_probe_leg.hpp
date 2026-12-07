@@ -173,6 +173,7 @@ class UdpProbeLeg {
     auto reply=media_->exchange(message,session,target);if(reply)SetEvent(events_->wake);return reply;
   }
   void wssHeard()noexcept{media_->wssHeard(udpProbeNowUs());}
+  void pingHeard()noexcept{media_->pingHeard(udpProbeNowUs());}
   void pauseInputs(){media_->pauseInputs();}
   void peer(const Json& message){
     if(message.get("protocol").string()!="udp-direct-v1")return;

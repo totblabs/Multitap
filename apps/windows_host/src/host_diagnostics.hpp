@@ -63,13 +63,15 @@ inline bool hostDiagnosticUdpProbeEvent(const Json& row){
  return ok&&action&&stage&&relay&&*action==270&&*stage>=1&&*stage<=4&&std::floor(*stage)==*stage&&*relay>=0&&*relay<8&&std::floor(*relay)==*relay&&*ok==(*stage==1);
 }
 // hostAction 271 (udp_media_path.hpp) leaving UDP (stage 2, with its cause) or
-// holding through a dark network (stage 3): the newest one, as a phone session's
-// fallbacks were pushed out by its own later probes and switches.
-inline bool hostDiagnosticUdpPathEvent(const Json& row){
- if(row.get("event").string()!="hostAction")return false;const auto& values=row.get("values");
+// holding through a dark network (stage 3, with a pause's length): the newest of
+// each, as a phone session's fallbacks were pushed out by its own later probes and
+// switches, and a departure would be by the pauses recorded after it. 0: neither.
+inline int hostDiagnosticUdpPathStage(const Json& row){
+ if(row.get("event").string()!="hostAction")return 0;const auto& values=row.get("values");
  const auto* action=std::get_if<double>(&values.get("action").value);const auto* stage=std::get_if<double>(&values.get("stage").value);
- return action&&stage&&*action==271&&(*stage==2||*stage==3);
+ return action&&stage&&*action==271&&(*stage==2||*stage==3)?int(*stage):0;
 }
+inline bool hostDiagnosticUdpPathEvent(const Json& row){return hostDiagnosticUdpPathStage(row)!=0;}
 // hostAction 272 (broker_route.hpp): whether the channel took the Broker's inside
 // address. It comes right before routine observations, so keep the newest one.
 inline bool hostDiagnosticBrokerRouteEvent(const Json& row){
@@ -258,7 +260,7 @@ inline std::string buildHostDiagnosticReport(const DisplayState& display,bool in
     }
     // Existing clipboard/admission priorities stay first. With one slot the
     // newer valid failure wins; with room for two retain both distinct kinds.
-    bool gpuFailure=false,relayFailure=false,udpProbe=false,brokerRoute=false,udpPath=false,adapters=false,virtualMouse=false,boot=false,processExit=false;
+    bool gpuFailure=false,relayFailure=false,udpProbe=false,brokerRoute=false,udpLeft=false,udpHeld=false,adapters=false,virtualMouse=false,boot=false,processExit=false;
     for(size_t i=array->size();i>first&&kept.size()<8;--i){
       const auto& row=(*array)[i-1];
       if(!processExit&&hostDiagnosticProcessExitEvent(row)){if(admit(i-1))processExit=true;}
@@ -268,9 +270,9 @@ inline std::string buildHostDiagnosticReport(const DisplayState& display,bool in
       else if(!relayFailure&&hostDiagnosticWorkerRelayFailureEvent(row)){if(admit(i-1))relayFailure=true;}
       else if(!udpProbe&&hostDiagnosticUdpProbeEvent(row)){if(admit(i-1))udpProbe=true;}
       else if(!brokerRoute&&hostDiagnosticBrokerRouteEvent(row)){if(admit(i-1))brokerRoute=true;}
-      else if(!udpPath&&hostDiagnosticUdpPathEvent(row)){if(admit(i-1))udpPath=true;}
+      else if(const int stage=hostDiagnosticUdpPathStage(row);stage&&!(stage==2?udpLeft:udpHeld)){if(admit(i-1))(stage==2?udpLeft:udpHeld)=true;}
       else if(!adapters&&hostDiagnosticDisplayAdapterEvent(row)){if(admit(i-1))adapters=true;}
-      if(gpuFailure&&relayFailure&&udpProbe&&brokerRoute&&udpPath&&adapters&&virtualMouse&&boot&&processExit)break;
+      if(gpuFailure&&relayFailure&&udpProbe&&brokerRoute&&udpLeft&&udpHeld&&adapters&&virtualMouse&&boot&&processExit)break;
     }
     for(size_t i=array->size();i>first&&kept.size()<8;--i){
       const auto& row=(*array)[i-1];

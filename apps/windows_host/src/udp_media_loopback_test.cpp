@@ -251,10 +251,16 @@ void mediaMoves(){
     scene.client.sendKeyFrameRequest();require(waitUntil([&]{return scene.bridge.keyFrames>keys;},1000),"A sealed KEYFRAME did not reach the worker path");++passed;}
   // A still screen is not silence, on real timers either.
   Sleep(2500);require(scene.stat("udpPath")==1&&scene.stat("udpFallbacks")==0,"An idle screen read as a failed path");++passed;
-  // The path dies. No session ends: video returns to WebSocket at a forced IDR.
-  scene.relay.severed=true;const int keys=scene.bridge.keyFrames;const auto cut=GetTickCount64();uint64_t back=0;
-  while(GetTickCount64()-cut<3000&&!back){pts+=16667;const auto bytes=media(1,false,pts,30000);scene.bridge.output(false,bytes);for(const auto& each:scene.drain())if(!each.text&&each.bytes==bytes)back=GetTickCount64()-cut;Sleep(16);}
-  require(back>=800&&back<=2000,"The fallback did not come about 1 s after the silence");require(scene.bridge.keyFrames>keys,"The fallback forced no IDR");++passed;
+  // The path dies under a client whose network works. As the app does, it reported on the broker channel
+  // while media arrived (stream.feedback) and pings there each second. Nothing arrives now, so only the pings
+  // go on: the first one a second after its last UDP report says the client is there, UDP gets half a second
+  // more, and video returns to WebSocket at a forced IDR. No session ends. Through the agent's own handlers.
+  uint32_t pings=0;const auto ping=[&]{scene.agent.localControl("{\"type\":\"ping\",\"id\":\""+std::to_string(++pings)+"\"}");};
+  for(int n=0;n<24;++n){pts+=16667;scene.bridge.output(false,media(1,false,pts,3000));if(n%6==5)scene.agent.localControl(R"({"type":"stream.feedback","epoch":1,"frames":[],"bytes":18000,"intervalUs":100000})");if(n==0)ping();Sleep(16);}
+  scene.drain();require(scene.stat("udpPath")==1,"Fixture: video on UDP under a client that reports on the broker channel");
+  scene.relay.severed=true;const int keys=scene.bridge.keyFrames;const auto cut=GetTickCount64();uint64_t back=0,pinged=cut;
+  while(GetTickCount64()-cut<5000&&!back){if(GetTickCount64()-pinged>=1000){pinged+=1000;ping();}pts+=16667;const auto bytes=media(1,false,pts,30000);scene.bridge.output(false,bytes);for(const auto& each:scene.drain())if(!each.text&&each.bytes==bytes)back=GetTickCount64()-cut;Sleep(16);}
+  require(back>=1300&&back<=3000,"The fallback did not come with the client's ping, about 1.5 s after the silence");require(scene.bridge.keyFrames>keys,"The fallback forced no IDR");++passed;
   pts+=16667;const auto idr=media(1,true,pts,80000);scene.bridge.output(false,idr);const auto after=scene.drain();require(after.size()==1&&after[0].bytes==idr,"The forced IDR did not go on WebSocket");
   auto sound=media(2,false,pts+1,1920);const auto copy=sound;scene.bridge.output(false,std::move(sound));const auto audible=scene.drain();require(audible.size()==1&&audible[0].bytes==copy,"Audio stayed on the dead path");
   require(scene.stat("udpPath")==0&&scene.stat("udpFallbacks")==1,"Stats missed the fallback");

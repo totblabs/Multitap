@@ -74,6 +74,10 @@ struct Scenario {
   // UdpMediaPath's rule on silence. true: udp_path_pause.hpp, as built. false: a Host before 1.1.63 (a verdict a
   // second after the last report that showed video; held only when both channels were unheard a full second then).
   bool pauseRule = true;
+  // The client's ping on the broker channel (each second, the next after the answer; one written while its
+  // network is away is heard when the channel is back) tells that rule its network works. false: Host 1.1.63,
+  // which heard nothing of it.
+  bool pingRule = true;
 };
 struct Result {
   std::vector<double> targetMbps, sentMbps, arrivedMbps;  // per second
@@ -82,6 +86,7 @@ struct Result {
   uint64_t stallUs = 0, longestStallUs = 0, wssUs = 0, gaps = 0;
   int tries = 0, held = 0;  // UdpMediaPath: key frames asked again on silence (cause 3); pauses of the client's network held through
   std::vector<uint32_t> left;  // the cause of each departure for WebSocket
+  std::vector<uint64_t> leftAtUs;  // and when
   // Picture gaps of 100 ms or more (a hitch the eye sees, short of a stall) and their total.
   int hitches = 0; uint64_t hitchUs = 0;
   double target(uint64_t atUs) const { return targetMbps[std::min(targetMbps.size() - 1, size_t(atUs / second))]; }
@@ -147,6 +152,7 @@ Result simulate(const Scenario& s, uint64_t seed) {
   uint64_t burstUntil = 0, nextBurst = 2 * second, lastIdleFrame = 0, nextAudio = 1000;
   // The broker channel: the client's stream.feedback, and UdpMediaPath's pause of the client's network.
   uint64_t nextWss = 1000, wssHeard = 0; bool mediaArrived = false, holding = false; std::deque<uint64_t> wssFlying; host::UdpPathPause pause;
+  uint64_t nextPing = 1000, pingHeard = 0; std::deque<uint64_t> pingFlying;
 
   for (uint64_t now = 1000; now < s.durationUs; now += 250) {
     const Content content = s.content(now);
@@ -200,6 +206,7 @@ Result simulate(const Scenario& s, uint64_t seed) {
     }
     if (s.audioUs && now >= nextAudio) { nextAudio += s.audioUs; if (onUdp) { Bytes sound(12 + 160, 0x33); sound[0] = 2; (void)sender.audio(std::move(sound), true); } }
     while (!wssFlying.empty() && wssFlying.front() <= now) { wssHeard = now; wssFlying.pop_front(); }
+    while (!pingFlying.empty() && pingFlying.front() <= now) { pingHeard = now; pingFlying.pop_front(); }
     if (now >= nextPump) {
       nextPump += 1000;
       while (sender.next(now, plain)) { sentBytes += plain.size + headerBytes + tagBytes; if (!forward.send(plain.bytes.data(), plain.size, now) && plain.bytes[0] == kindFragment) ++lostNow; }
@@ -211,7 +218,7 @@ Result simulate(const Scenario& s, uint64_t seed) {
         const bool silent = sender.silent(now); const uint32_t cause = sender.silenceCause(now); bool hold = false;
         if (s.pauseRule) {
           // The client's network away (both channels unheard): no verdict; heard again, the video gets its second.
-          const auto step = pause.step(now, sender.heardUs(), wssHeard, silent);
+          const auto step = pause.step(now, sender.heardUs(), wssHeard, s.pingRule ? pingHeard : 0, silent);
           if (step.again) switchedAt = now;
           hold = step.hold;
           if (hold && !holding && silent && pause.lastingUs(now) >= feedbackSilenceUs) { holding = true; ++r.held; }
@@ -228,7 +235,7 @@ Result simulate(const Scenario& s, uint64_t seed) {
           ++retries; ++r.tries; switchedAt = now; sender.recovering(now); forceIdr = true;
           if (traceRequested) std::printf("    %.3f s: UDP silent (cause 3), key frame again (%d)\n", double(now) / 1e6, retries);
         } else {
-          ++r.fallbacks; r.left.push_back(cause); retries = 0; holding = false; pause.reset();
+          ++r.fallbacks; r.left.push_back(cause); r.leftAtUs.push_back(now); retries = 0; holding = false; pause.reset();
           { uint64_t wait = probeBackoffFirstUs; for (int k = 1; k < r.fallbacks; ++k) wait = std::min(wait * 2, probeBackoffMaximumUs); wssUntil = now + wait; }  // ProbeBackoff: 30 s, doubling to 5 minutes
           forceIdr = true; controller.pathChanged();
           if (traceRequested) std::printf("    %.3f s: UDP silent (cause %u), on WebSocket for %.0f s\n", double(now) / 1e6, cause, double(wssUntil - now) / 1e6);
@@ -243,6 +250,14 @@ Result simulate(const Scenario& s, uint64_t seed) {
         uint64_t at = now + s.rttUs / 2;
         for (const uint64_t from : s.pauses) if (now >= from && now < from + s.pauseUs + s.wssLagUs) at = std::max(at, from + s.pauseUs + s.wssLagUs + s.rttUs / 2);
         wssFlying.push_back(at); mediaArrived = false;
+      }
+    }
+    if (now >= nextPing) {
+      nextPing += second;
+      if (pingFlying.empty()) {
+        uint64_t at = now + s.rttUs / 2;
+        for (const uint64_t from : s.pauses) if (now >= from && now < from + s.pauseUs + s.wssLagUs) at = std::max(at, from + s.pauseUs + s.wssLagUs + s.rttUs / 2);
+        pingFlying.push_back(at);
       }
     }
     if (now >= nextClient) {
@@ -488,6 +503,36 @@ int main(int argc, char** argv) {
         require(left == 0 && wss == 0, std::string("away ") + c.name + ": a pause of the client's network sent the stream to WebSocket");
         require(tries == 0, std::string("away ") + c.name + ": a key frame was asked for into a paused network");
         require(longest <= double(c.pauseUs) / 1e6 + 1.0, std::string("away ") + c.name + ": the picture stayed away a second longer than the network");
+      }
+    }
+    // UDP carries nothing either way for a while, and the client's network works (its broker channel does).
+    // Nothing arrives, so the client reports on neither channel, which is all "Host 1.1.63" heard: a pause, held
+    // for as long as it lasted (the client's watchdog ends the session after 15 s without a picture). "as built":
+    // the client's ping, each second whatever arrives, says its network is there; the first one a second after
+    // its last UDP report gives UDP half a second more, then the stream goes to WebSocket. An outage of 1.2 s is
+    // within what a pause gets and stays on UDP. Ten phases of the client's second each.
+    {
+      struct Dead { const char* name; uint64_t deadUs; };
+      const Dead rows[] = {{"1.2 s", 1200 * ms}, {"3 s", 3 * second}, {"20 s", 20 * second}};
+      std::printf("%-32s %-12s %5s %6s %10s %10s\n", "UDP dead, broker channel alive, x10", "", "left", "held", "soonest s", "latest s");
+      for (const auto& c : rows) for (int k = 0; k < 2; ++k) {
+        int left = 0, held = 0; double soonest = 1e9, latest = 0;
+        for (int phase = 0; phase < 10; ++phase) {
+          Scenario s; s.name = c.name; s.width = 1920; s.height = 1080; s.fps = 60; s.maximum = 60000000; s.gameDemand = 60e6; s.durationUs = 85 * second; s.silentRetries = 2;
+          s.capacity = [](uint64_t) { return 300e6; }; s.audioUs = 10 * ms; s.pingRule = k == 1;
+          const uint64_t at = 60 * second + uint64_t(phase) * 97 * ms, until = at + c.deadUs;
+          s.lossAt = [at, until](uint64_t t) { return t >= at && t < until ? 100.0 : 0.0; };
+          const Result r = simulate(s, 0xdead + uint64_t(phase) * 7919);
+          held += r.held;
+          if (r.fallbacks) { ++left; const double after = double(r.leftAtUs.front() - at) / 1e6; soonest = std::min(soonest, after); latest = std::max(latest, after); }
+        }
+        if (left) std::printf("%-32s %-12s %5d %6d %10.2f %10.2f\n", c.name, k ? "as built" : "Host 1.1.63", left, held, soonest, latest);
+        else std::printf("%-32s %-12s %5d %6d %10s %10s\n", c.name, k ? "as built" : "Host 1.1.63", left, held, "-", "-");
+        const std::string name = std::string("dead ") + c.name;
+        // The scenario shows the hole: without the ping the stream stays on a path that carries nothing.
+        if (!k) { require(left == 0, name + ": the model no longer shows a Host 1.1.63 holding a dead path"); continue; }
+        if (c.deadUs < 1500 * ms) require(left == 0, name + ": a UDP outage shorter than a ping and half a second left UDP");
+        else require(left == 10 && soonest >= 1.4 && latest <= 2.7, name + ": a dead UDP path was not left between a second and a half and two and a half");
       }
     }
     // A path that stalls 80 ms every 2.111 s for a minute (field 2026-11-26/27: flows through one Proxmox host's
