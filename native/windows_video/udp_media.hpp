@@ -153,6 +153,16 @@ inline bool parseEnvelope(const uint8_t* message, size_t size, uint8_t cls, Enve
   return true;
 }
 
+// A lossless tile packet behind the 12-byte header (lossless_tiles.hpp) is no encoder frame: 1, or 2 for one
+// that names the packet it follows (tiles-keep-v1), which its compositor takes whatever was lost before it.
+inline int tileKind(const uint8_t* message, size_t size) {
+  return size >= 16 && message[12] == 'T' && message[13] == 'S' && message[14] == 'L' ? (message[15] == '1' ? 1 : message[15] == '2' ? 2 : 0) : 0;
+}
+// Its sequence (little endian, like every field of that payload), or 0 for anything else.
+inline uint32_t tileSequence(const uint8_t* message, size_t size) {
+  return size >= 24 && tileKind(message, size) ? uint32_t(message[20]) | uint32_t(message[21]) << 8 | uint32_t(message[22]) << 16 | uint32_t(message[23]) << 24 : 0;
+}
+
 inline size_t fragmentCount(size_t messageBytes) {
   return messageBytes && messageBytes <= maxMessageBytes ? (messageBytes + fragmentPayload - 1) / fragmentPayload : 0;
 }
@@ -343,7 +353,7 @@ class Receiver {
   // because a switch back opens with a key frame that may just be arriving.
   void keyFrameOtherPath() {
     // The decoder now has WSS frames this path never saw: none of its PTS is the decoder's last.
-    awaitKey_ = lossWait_ = haveLast_ = false; gaps_.clear();
+    awaitKey_ = lossWait_ = haveLast_ = false; gaps_.clear(); carried_.clear();
     if (window_.empty()) return;
     abandonBefore(next_ + window_.size() - 1);
     held_ -= window_.front().reserved(); window_.front() = Entry{}; closed_ = next_ - 1;
@@ -362,7 +372,8 @@ class Receiver {
 
  private:
   // indices below frontier are passed. parity: the parities that came and are not used up, by slot.
-  struct Entry : Partial { uint16_t frontier = 0; bool known = false, skip = false, recovery = false; Envelope envelope; uint16_t lastSize = 0; std::vector<std::vector<uint8_t>> parity; };
+  // based: a tile packet that names the packet it follows (tileKind 2), known from fragment 0.
+  struct Entry : Partial { uint16_t frontier = 0; bool known = false, skip = false, recovery = false, based = false; Envelope envelope; uint16_t lastSize = 0; std::vector<std::vector<uint8_t>> parity; };
   // Oldest first. `whole`: no fragment of that message arrived, so its size is unknown.
   struct Gap { uint32_t id = 0; uint16_t index = 0; uint8_t nacks = 0; bool whole = false; uint64_t at = 0, due = 0; };
   struct Audio : Partial { uint32_t id = 0; };
@@ -398,10 +409,14 @@ class Receiver {
   bool answers(const Entry& e) const { return !e.skip && ((e.known && e.envelope.key) || (lossWait_ && e.recovery)); }
   void abandonBefore(uint64_t id) {
     while (next_ < id && !window_.empty()) {
-      const Entry& m = window_.front();
+      Entry& m = window_.front();
       // The answer itself is lost: no other is coming, so the repeat need not wait out its interval.
       if (awaitKey_ && answers(m)) answerLost_ = true;
       if (!m.skip) lost_ += m.started() ? uint32_t(m.missing()) : 1;
+      // tiles-keep-v1: the Host sends such a packet right before its answer to a LOSS. An answer
+      // that arrives gives up everything before it, and a frame still missing its first
+      // fragment would hold this packet back until then: it goes on, in its place, with drain.
+      if (m.based && !m.skip && m.whole()) carried_.push_back({true, false, m.envelope.epoch, m.envelope.pts, m.take()});
       held_ -= m.reserved(); window_.pop_front(); ++next_;
     }
     next_ = std::max(next_, id); closed_ = std::max(closed_, next_ - 1);
@@ -414,15 +429,19 @@ class Receiver {
     // Whole and handed on: a whole frame that is dropped must not read as progress.
     highestWhole_ = uint32_t(next_);
     auto bytes = m.take();
-    // Tiles (TSL1 after the 12-byte header) are no encoder frame: the Host knows no such PTS.
-    if (!(bytes.size() >= 16 && bytes[12] == 'T' && bytes[13] == 'S' && bytes[14] == 'L' && bytes[15] == '1')) { lastPts_ = m.envelope.pts; haveLast_ = true; }
+    // Tiles are no encoder frame: the Host knows no such PTS.
+    if (!tileKind(bytes.data(), bytes.size())) { lastPts_ = m.envelope.pts; haveLast_ = true; }
     out.messages.push_back({true, m.envelope.key, m.envelope.epoch, m.envelope.pts, std::move(bytes)});
   }
   // Video is delivered in order only.
   void drain(Output& out) {
+    for (auto& message : carried_) out.messages.push_back(std::move(message));
+    carried_.clear();
     while (!window_.empty()) {
       Entry& m = window_.front();
-      const bool useless = m.skip || (awaitKey_ && m.known && !ends(m));
+      // A wait drops what the decoder cannot use. A tile packet that names what it follows
+      // (tiles-keep-v1) is none of that: it was made for a client in this very wait.
+      const bool useless = m.skip || (awaitKey_ && m.known && !ends(m) && !m.based);
       if (!useless && !m.whole()) return;
       if (!useless) deliver(m, out);
       held_ -= m.reserved(); window_.pop_front(); ++next_;
@@ -462,7 +481,7 @@ class Receiver {
   void inspect(uint32_t id, Entry& m, const Fragment& f, uint64_t nowUs) {
     const bool valid = parseEnvelope(f.data, f.size, classVideo, m.envelope);
     m.known = true;
-    if (valid && m.envelope.epoch == epoch_) { if (ends(m)) abandonBefore(oldestNeeded(id)); return; }
+    if (valid && m.envelope.epoch == epoch_) { m.based = tileKind(f.data, f.size) == 2; if (ends(m)) abandonBefore(oldestNeeded(id)); return; }
     if (!valid || m.envelope.epoch > epoch_) dropUntilKey(nowUs);
     m.skip = true; held_ -= m.reserved(); m.release(); m.parity.clear();
   }
@@ -604,6 +623,7 @@ class Receiver {
   size_t held_ = 0;
   uint32_t received_ = 0, lost_ = 0, highestWhole_ = 0;
   std::deque<Entry> window_;  // window_[0] is message next_
+  std::vector<Message> carried_;  // whole tile packets abandonBefore kept for drain (tiles-keep-v1)
   std::deque<Gap> gaps_;
   std::array<Audio, audioPartials> audio_;
 };
@@ -621,7 +641,10 @@ class Sender {
  public:
   struct Admission { bool queued = false, requestKey = false, tooLarge = false; };
   // loss: a LOSS to act on, with the message ID given up and the decoder's newest frame.
-  struct Control { bool feedback = false, keyFrame = false, loss = false; uint16_t epoch = 0; uint32_t highestWhole = 0, received = 0, lost = 0, lostId = 0; uint64_t rttUs = 0, lastGood = 0; };
+  // tilesFrom (tiles-keep-v1): the sequence of the first tile packet that went out at or after the
+  // message given up, or the one after the last sent when none did: no tile packet from it on
+  // reached the client's compositor. 0: not known; tilesNone: none ever left here.
+  struct Control { bool feedback = false, keyFrame = false, loss = false, tilesNone = false; uint16_t epoch = 0; uint32_t highestWhole = 0, received = 0, lost = 0, lostId = 0, tilesFrom = 0; uint64_t rttUs = 0, lastGood = 0; };
   // wireBytes: every datagram emitted (media, repairs, TAIL), as it goes on the wire.
   // audioRepeats: sound datagrams sent again (see audioRepeats above).
   // parities: parity datagrams sent (parity-v1), parityBytes on the wire.
@@ -652,9 +675,18 @@ class Sender {
     if (key) awaitingKey_ = false;
     if (key || recovery) {
       recoverAt_ = 0;
-      while (queue_.size() > (!queue_.empty() && queue_.front().sent ? 1u : 0u)) { account(queue_.back(), false); queue_.pop_back(); }
+      // tiles-keep-v1: the tile packet the Host made with this answer stays in front of it. It names what
+      // it follows, so it is good to the client whatever else waited here; every other tile
+      // packet dropped here is a gap that packet covers.
+      const size_t sending = !queue_.empty() && queue_.front().sent ? 1u : 0u;
+      Item with; const bool keep = queue_.size() > sending && queue_.back().based;
+      if (keep) { with = std::move(queue_.back()); queue_.pop_back(); }
+      while (queue_.size() > sending) { account(queue_.back(), false); queue_.pop_back(); }
+      if (keep) queue_.push_back(std::move(with));
     }
-    Item item; item.count = uint16_t(fragmentCount(message.size())); item.key = key; item.recovery = recovery && !key; item.bytes = std::move(message);
+    Item item; item.count = uint16_t(fragmentCount(message.size())); item.key = key; item.recovery = recovery && !key;
+    item.tiles = key ? 0 : tileSequence(message.data(), message.size()); item.based = item.tiles && tileKind(message.data(), message.size()) == 2;
+    item.bytes = std::move(message);
     account(item, true); queue_.push_back(std::move(item)); result.queued = true; return result;
   }
   // The caller acts on a LOSS: until its answer is queued, a KEYFRAME that came with it is merged.
@@ -685,6 +717,7 @@ class Sender {
     // A key frame in flight answers a LOSS too: the client takes one in any wait.
     else if (size == lossBytes && plain[0] == kindLoss && !plain[1]) {
       result.loss = !keyInFlight(nowUs); result.epoch = get16(plain + 2); result.lostId = get32(plain + 4); result.lastGood = get64(plain + 8);
+      result.tilesFrom = tilesFrom(result.lostId); result.tilesNone = tileIds_.empty() && !tileIdsCut_;
       gaveUp(nowUs);
     }
     // parity-v1: what the client takes, and what parity has repaired for it so far.
@@ -743,7 +776,15 @@ class Sender {
     }
     writeFragment(out, cls, item.sent ? item.id : videoId_, item.bytes, item.sent);
     if (!charge(out.size)) return false;
-    if (!item.sent) { item.id = videoId_++; item.parity = uint8_t(parityOn(nowUs) ? parityCount(item.count) : 0); }
+    if (!item.sent) {
+      item.id = videoId_++; item.parity = uint8_t(parityOn(nowUs) ? parityCount(item.count) : 0);
+      if (item.tiles) {
+        // A source that numbers from 1 again (tiles-resync-v1) starts the list over.
+        if (!tileIds_.empty() && item.tiles <= tileIds_.back().sequence) { tileIds_.clear(); tileIdsCut_ = false; }
+        tileIds_.push_back({item.id, item.tiles});
+        if (tileIds_.size() > maxTileIds) { tileIds_.pop_front(); tileIdsCut_ = true; }
+      }
+    }
     stats_.videoBytes += out.size + headerBytes + tagBytes;
     if (++item.sent == item.count && !item.parity) finish(nowUs);
     return emitted(out);
@@ -781,8 +822,19 @@ class Sender {
 
  private:
   // parity, paritySent: parity datagrams this message is followed by, and how many have gone.
-  struct Item { std::vector<uint8_t> bytes; uint32_t id = 0; uint16_t count = 0, sent = 0; uint8_t parity = 0, paritySent = 0; bool key = false, recovery = false, again = false; uint64_t doneAt = 0; };
+  // tiles, based: a tile packet's sequence (0: not one), and whether it names the packet it follows.
+  struct Item { std::vector<uint8_t> bytes; uint32_t id = 0, tiles = 0; uint16_t count = 0, sent = 0; uint8_t parity = 0, paritySent = 0; bool key = false, recovery = false, again = false, based = false; uint64_t doneAt = 0; };
   struct Repair { uint32_t id = 0; uint16_t index = 0; };
+  // tiles-keep-v1: the tile packets that got a message ID here, oldest first, each with its sequence.
+  struct TileId { uint32_t id = 0, sequence = 0; };
+  static constexpr size_t maxTileIds = 512;
+  // The client delivers in order and gave message `lostId` up: every tile packet with a smaller ID
+  // reached its compositor, none from there on does until the answer. 0 when the list no longer
+  // reaches back to `lostId`, or holds nothing.
+  uint32_t tilesFrom(uint32_t lostId) const {
+    for (size_t n = 0; n < tileIds_.size(); ++n) if (tileIds_[n].id >= lostId) return n || !tileIdsCut_ ? tileIds_[n].sequence : 0;
+    return tileIds_.empty() ? 0 : tileIds_.back().sequence + 1;
+  }
 
   // From `video` taking a key frame until a round trip after its last fragment. It
   // starts there and not at the request, which the caller may rightly ignore. A
@@ -901,6 +953,7 @@ class Sender {
   uint64_t shareAt_ = 0, shareSent_ = 0; uint32_t shareReceived_ = 0;
   uint64_t sent_ = 0, sentAtConfirm_ = 0, heard_ = 0; uint32_t confirmed_ = 0, confirmedLost_ = 0, whole_ = 0, finished_ = 0;
   std::deque<Item> queue_, kept_, audio_;
+  std::deque<TileId> tileIds_; bool tileIdsCut_ = false;
   std::deque<Item> sentAudio_;  // the last audioRepeats sound messages sent that may go again
   size_t repeatAt_ = 0;         // which of them goes next, before the sound message now waiting
   std::deque<Repair> repairs_;

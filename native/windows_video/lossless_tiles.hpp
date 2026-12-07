@@ -24,9 +24,17 @@
 //      adds: u16 index, u8 codec (1 = TQ1), u8 0, u32 size, size bytes
 // Tiles are 64x64, row-major, edge tiles partial. Header-only C++17: shared by
 // the host (C++20) and the Flutter Windows runner. See docs/lossless-tiles-design.md.
+//
+// tiles-keep-v1, sent only to a client that asked for it: a packet that says what it
+// stands on. 'T''S''L''2' is the same layout with one more field after the header,
+//   24 u32 base
+// and its drop indices from byte 28. It follows packet `base` whatever the client took
+// after that: its drops name every tile a packet after `base` touched, so a client
+// that took packets up to anywhere from `base` to this one goes on from here with all
+// its other tiles. Base 0 stands on nothing: the client forgets every tile first.
 namespace multitap::lossless {
 constexpr uint32_t tileSize = 64;
-constexpr size_t headerBytes = 24, addHeaderBytes = 8;
+constexpr size_t headerBytes = 24, addHeaderBytes = 8, basedHeaderBytes = headerBytes + 4;
 // Both media envelopes (12-byte legacy, 28-byte tracks) must stay <= 4 MiB.
 constexpr size_t maximumPayloadBytes = 4 * 1024 * 1024 - 28;
 // TQ1 worst case: one 4-byte RGB op per pixel.
@@ -58,8 +66,10 @@ inline TileRect tileRect(uint32_t index, uint32_t width, uint32_t height) {
   return {x, y, std::min(tileSize, width - x), std::min(tileSize, height - y)};
 }
 inline bool isTilePayload(const uint8_t* payload, size_t size) {
-  return payload && size >= 4 && payload[0] == 'T' && payload[1] == 'S' && payload[2] == 'L' && payload[3] == '1';
+  return payload && size >= 4 && payload[0] == 'T' && payload[1] == 'S' && payload[2] == 'L' && (payload[3] == '1' || payload[3] == '2');
 }
+// tiles-keep-v1: a tile payload that names the packet it follows.
+inline bool isBasedTilePayload(const uint8_t* payload, size_t size) { return isTilePayload(payload, size) && payload[3] == '2'; }
 inline uint16_t read16(const uint8_t* p) { return uint16_t(p[0] | (p[1] << 8)); }
 inline uint32_t read32(const uint8_t* p) { return uint32_t(p[0]) | (uint32_t(p[1]) << 8) | (uint32_t(p[2]) << 16) | (uint32_t(p[3]) << 24); }
 inline uint64_t read64(const uint8_t* p) { return uint64_t(read32(p)) | (uint64_t(read32(p + 4)) << 32); }
@@ -161,13 +171,16 @@ inline bool decodeTq1(const uint8_t* data, size_t size, uint32_t width, uint32_t
 // Host side: one tiles-v1 payload, drops first, then encoded adds.
 class PayloadBuilder {
  public:
-  PayloadBuilder(uint32_t width, uint32_t height, uint32_t sequence, uint64_t dropPts, const std::vector<uint16_t>& drops) : width_(width), height_(height) {
-    bytes_.resize(headerBytes + drops.size() * 2);
-    bytes_[0] = 'T'; bytes_[1] = 'S'; bytes_[2] = 'L'; bytes_[3] = '1';
+  // `base` (tiles-keep-v1): the packet this one follows, for a client that may have lost the ones between.
+  PayloadBuilder(uint32_t width, uint32_t height, uint32_t sequence, uint64_t dropPts, const std::vector<uint16_t>& drops, const uint32_t* base = nullptr) : width_(width), height_(height) {
+    const size_t header = base ? basedHeaderBytes : headerBytes;
+    bytes_.resize(header + drops.size() * 2);
+    bytes_[0] = 'T'; bytes_[1] = 'S'; bytes_[2] = 'L'; bytes_[3] = base ? '2' : '1';
     write16(bytes_.data() + 4, uint16_t(width)); write16(bytes_.data() + 6, uint16_t(height));
     write32(bytes_.data() + 8, sequence); write64(bytes_.data() + 12, dropPts);
     write16(bytes_.data() + 20, uint16_t(drops.size()));
-    for (size_t n = 0; n < drops.size(); ++n) write16(bytes_.data() + headerBytes + n * 2, drops[n]);
+    if (base) write32(bytes_.data() + headerBytes, *base);
+    for (size_t n = 0; n < drops.size(); ++n) write16(bytes_.data() + header + n * 2, drops[n]);
   }
   // Encodes tile `index` from its BGRA origin. Returns the bytes added.
   size_t add(uint16_t index, const uint8_t* bgra, size_t pitch) {
@@ -232,7 +245,9 @@ class PayloadBuilder {
 class Compositor {
  public:
   enum class Outcome { notTile, accepted, ignored };
-  struct Stats { uint64_t packets = 0, addedTiles = 0, droppedTiles = 0, bytes = 0; uint32_t presentTiles = 0; bool poisoned = false; uint64_t moves = 0, restarts = 0; };
+  // rebases (tiles-keep-v1): packets taken that named an older packet than the one before them
+  // (the Host counted the packets between as lost here).
+  struct Stats { uint64_t packets = 0, addedTiles = 0, droppedTiles = 0, bytes = 0; uint32_t presentTiles = 0; bool poisoned = false; uint64_t moves = 0, restarts = 0, rebases = 0; };
   // `width` x `height` is the decoded video. With `allowScaledSource` (legacy
   // single output only) the first tile packet may declare a larger unscaled
   // source; tiles then live in source coordinates and every composition
@@ -250,10 +265,12 @@ class Compositor {
     // asks for that while poisoned: over UDP an unrepaired loss or a path switch
     // drops tile packets until the next key frame, and the gap poisons). What
     // came before it is gone; the new source starts with no tile present here.
-    if (video_width_ && size >= headerBytes && read32(payload + 8) == 1 && (poisoned_ || sequence_ != 0)) {
-      const auto restarts = stats_.restarts + 1;
+    // tiles-keep-v1: a packet that stands on nothing (base 0) says the same with any number.
+    const bool based = isBasedTilePayload(payload, size);
+    if (video_width_ && size >= (based ? basedHeaderBytes : headerBytes) && (based ? read32(payload + headerBytes) == 0 : read32(payload + 8) == 1) && (poisoned_ || sequence_ != 0)) {
+      const auto restarts = stats_.restarts + 1, rebases = stats_.rebases;
       Configure(video_width_, video_height_, allow_scaled_);
-      stats_.restarts = restarts;
+      stats_.restarts = restarts; stats_.rebases = rebases;
     }
     if (poisoned_ || (!count_ && !allow_scaled_) || !video_width_) return Outcome::ignored;
     if (!parse(payload, size)) { poison(); return Outcome::ignored; }
@@ -353,7 +370,9 @@ class Compositor {
     present_[i] = 0; drop_at_[i] = noDrop; --present_count_; ++stats_.droppedTiles; return true;
   }
   bool parse(const uint8_t* p, size_t size) {
-    if (size < headerBytes || size > maximumPayloadBytes) return false;
+    const bool based = isBasedTilePayload(p, size);
+    const size_t header = based ? basedHeaderBytes : headerBytes;
+    if (size < header || size > maximumPayloadBytes) return false;
     if (!count_) {
       // First packet of a scaled-capable compositor: the unscaled source size,
       // never smaller than the video. Wire/stride/memory checks replace an
@@ -365,10 +384,13 @@ class Compositor {
     }
     if (read16(p + 4) != width_ || read16(p + 6) != height_) return false;
     const uint32_t sequence = read32(p + 8);
-    if (sequence != sequence_ + 1) return false;
+    // tiles-keep-v1: it follows packet `base`, and its drops name every tile a packet
+    // after that touched, so it is the next one for a client anywhere from `base` on.
+    const bool rebase = based && read32(p + headerBytes) != 0 && sequence != read32(p + headerBytes) + 1;
+    if (based ? read32(p + headerBytes) > sequence_ || sequence <= sequence_ : sequence != sequence_ + 1) return false;
     const uint64_t dropPts = read64(p + 12);
     const uint32_t drops = read16(p + 20), adds = read16(p + 22);
-    if (size < headerBytes + size_t(drops) * 2) return false;
+    if (size < header + size_t(drops) * 2) return false;
     // Allocated on the first tile packet: sessions with released hosts pay nothing.
     if (layer_.empty()) { layer_.assign(size_t(width_) * height_ * 4, 0); present_.assign(count_, 0); drop_at_.assign(count_, noDrop); }
     // tiles-v2 entries wait for their frame. Everything that arrives while any of
@@ -377,7 +399,7 @@ class Compositor {
     // still waits. A stream without such entries never enters this path.
     bool timed = !ops_.empty();
     {
-      size_t scan = headerBytes + size_t(drops) * 2;
+      size_t scan = header + size_t(drops) * 2;
       for (uint32_t n = 0; n < adds && !timed; ++n) {
         if (size - scan < addHeaderBytes) return false;
         const uint32_t length = read32(p + scan + 4);
@@ -386,13 +408,13 @@ class Compositor {
         scan += addHeaderBytes + length;
       }
     }
-    if (timed) return queue(p, size, dropPts, drops, adds, sequence);
+    if (timed) { if (!queue(p, size, header, dropPts, drops, adds, sequence)) return false; stats_.rebases += rebase; return true; }
     for (uint32_t n = 0; n < drops; ++n) {
-      const uint32_t index = read16(p + headerBytes + n * 2);
+      const uint32_t index = read16(p + header + n * 2);
       if (index >= count_) return false;
       if (present_[index]) drop_at_[index] = std::min(drop_at_[index], dropPts);
     }
-    size_t at = headerBytes + size_t(drops) * 2;
+    size_t at = header + size_t(drops) * 2;
     for (uint32_t n = 0; n < adds; ++n) {
       if (size - at < addHeaderBytes) return false;
       const uint32_t index = read16(p + at), length = read32(p + at + 4);
@@ -405,23 +427,23 @@ class Compositor {
       at += addHeaderBytes + length;
     }
     if (at != size) return false;
-    sequence_ = sequence; ++stats_.packets; stats_.bytes += size;
+    sequence_ = sequence; ++stats_.packets; stats_.bytes += size; stats_.rebases += rebase;
     return true;
   }
   // tiles-v2. One entry of a packet that has to wait: notBefore is the decoded pts at
   // which it may be applied, never earlier than the entry queued before it.
   struct Op { uint64_t notBefore = 0, dropPts = noDrop; uint8_t kind = 0; uint32_t index = 0; uint16_t x = 0, y = 0, width = 0, height = 0; int16_t dy = 0; std::vector<uint8_t> pixels; };
   enum : uint8_t { opDrop, opAdd, opMove, opRect };
-  bool queue(const uint8_t* p, size_t size, uint64_t dropPts, uint32_t drops, uint32_t adds, uint32_t sequence) {
+  bool queue(const uint8_t* p, size_t size, size_t header, uint64_t dropPts, uint32_t drops, uint32_t adds, uint32_t sequence) {
     std::vector<Op> staged;
     uint64_t last = ops_.empty() ? 0 : ops_.back().notBefore;
     const auto push = [&](Op&& op, uint64_t own) { last = std::max(last, own); op.notBefore = last; staged.push_back(std::move(op)); };
     for (uint32_t n = 0; n < drops; ++n) {
-      Op op; op.kind = opDrop; op.index = read16(p + headerBytes + n * 2); op.dropPts = dropPts;
+      Op op; op.kind = opDrop; op.index = read16(p + header + n * 2); op.dropPts = dropPts;
       if (op.index >= count_) return false;
       push(std::move(op), dropPts);
     }
-    size_t at = headerBytes + size_t(drops) * 2;
+    size_t at = header + size_t(drops) * 2;
     for (uint32_t n = 0; n < adds; ++n) {
       if (size - at < addHeaderBytes) return false;
       const uint32_t index = read16(p + at), length = read32(p + at + 4);

@@ -43,6 +43,27 @@ class PoisonedMoveMedia extends MoveMedia implements LosslessResyncMedia {
   };
 }
 
+/// The Windows engine as it is now: its compositor also takes a packet that
+/// names the one it follows (tiles-keep-v1); `rebases` counts those it took.
+class KeepMedia extends PoisonedMoveMedia implements LosslessKeepMedia {
+  KeepMedia({this.keeps = true});
+  final bool keeps;
+  @override
+  bool get losslessKeep => keeps;
+  int? rebases;
+  @override
+  Future<Map<String, dynamic>> stats() async => {
+    ...await super.stats(),
+    'losslessRebases': ?rebases,
+  };
+}
+
+/// An engine that keeps but takes neither moves nor restarts.
+class KeepTileMedia extends TileMedia implements LosslessKeepMedia {
+  @override
+  bool get losslessKeep => true;
+}
+
 /// Android's engine: composites tiles only while its current start can.
 class SwitchingTileMedia extends SessionMedia implements LosslessTileMedia {
   bool composite = true;
@@ -440,6 +461,104 @@ void main() {
     await remote.close();
     await media.events.close();
   }, timeout: const Timeout(Duration(seconds: 60)));
+
+  // tiles-keep-v1: the mark comes last, so a Host that does not know it reads
+  // the opt-in, the moves and the restart request as before.
+  test('An engine that keeps tiles through a loss says so last in its opt-in '
+      '(lt1-mk, lt1-mrk, lt1-k), never in a pause', () async {
+    final socket = SessionSocket(), media = KeepMedia();
+    final remote = session(socket, media);
+    unawaited(remote.start());
+    await flush();
+    socket.incoming.add(jsonEncode(info));
+    await flush();
+    socket.incoming.add(idr());
+    await flush();
+    List<String> pings() => [
+      for (final event in socket.sent)
+        if (event['type'] == 'ping') event['id'] as String,
+    ];
+    Future<void> answer() async {
+      socket.incoming.add(jsonEncode({'type': 'pong', 'id': pings().last}));
+      await flush();
+    }
+
+    Future<void> run(int ms) async {
+      final end = DateTime.now().add(Duration(milliseconds: ms));
+      while (DateTime.now().isBefore(end)) {
+        socket.incoming.add(idr());
+        await Future<void>.delayed(const Duration(milliseconds: 200));
+        await answer();
+      }
+    }
+
+    await answer();
+    await run(1050);
+    expect(pings().length, greaterThan(1));
+    expect(
+      pings().every((id) => RegExp(r'^lt1-mk\d+$').hasMatch(id)),
+      isTrue,
+      reason: pings().join(' '),
+    );
+    // The pong of a marked ping is still its own: the round trip is measured.
+    expect(remote.losslessRebases, isNull);
+    // What the engine counted reaches the session.
+    media.rebases = 3;
+    // Poisoned all the same (a lost packet whose answer was lost too): the restart request keeps the mark.
+    media.poisoned = true;
+    await run(2100);
+    final asked = pings().where((id) => id.startsWith('lt1-mr')).toList();
+    expect(asked, hasLength(1), reason: pings().join(' '));
+    expect(RegExp(r'^lt1-mrk\d+$').hasMatch(asked.single), isTrue);
+    expect(asked.single.length, lessThanOrEqualTo(64));
+    expect(remote.losslessRebases, 3);
+    media.poisoned = false;
+    // A pause carries no mark; the opt-in after it does again.
+    final before = pings().length;
+    remote.pauseLosslessTiles(true);
+    await flush();
+    await answer();
+    await run(1050);
+    final paused = pings().sublist(before);
+    expect(paused, isNotEmpty);
+    expect(
+      paused.every((id) => RegExp(r'^lt0-\d+$').hasMatch(id)),
+      isTrue,
+      reason: paused.join(' '),
+    );
+    remote.pauseLosslessTiles(false);
+    await flush();
+    await answer();
+    expect(RegExp(r'^lt1-mr?k\d+$').hasMatch(pings().last), isTrue, reason: pings().last);
+    await remote.close();
+    await media.events.close();
+  }, timeout: const Timeout(Duration(seconds: 60)));
+
+  test('The keep mark follows the engine: alone after the prefix, absent when '
+      'the engine does not keep', () async {
+    for (final (media, pattern) in <(SessionMedia, String)>[
+      (KeepTileMedia(), r'^lt1-k\d+$'),
+      (KeepMedia(keeps: false), r'^lt1-m\d+$'),
+      (MoveMedia(), r'^lt1-m\d+$'),
+      (TileMedia(), r'^lt1-\d+$'),
+    ]) {
+      final socket = SessionSocket();
+      final remote = session(socket, media);
+      unawaited(remote.start());
+      await flush();
+      socket.incoming.add(jsonEncode(info));
+      await flush();
+      socket.incoming.add(idr());
+      await flush();
+      final id =
+          socket.sent.firstWhere((event) => event['type'] == 'ping')['id']
+              as String;
+      expect(id.startsWith(losslessTilesPingPrefix), isTrue);
+      expect(RegExp(pattern).hasMatch(id), isTrue, reason: '$id / $pattern');
+      await remote.close();
+      await media.events.close();
+    }
+  });
 
   test('An engine that cannot start its tiles over never asks for it', () async {
     final socket = SessionSocket(),

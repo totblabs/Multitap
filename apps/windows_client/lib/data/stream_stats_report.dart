@@ -82,6 +82,7 @@ const streamStatsFields = <String>{
   'losslessMoves',
   'losslessResyncs',
   'losslessRestarts',
+  'losslessRebases',
   'inputHostP50Us',
   'inputHostP95Us',
   'inputFrameP50Us',
@@ -318,6 +319,7 @@ class StreamStatsSample {
     this.losslessMoves,
     this.losslessResyncs,
     this.losslessRestarts,
+    this.losslessRebases,
     this.host,
     this.inputHostP50Ms,
     this.inputHostP95Ms,
@@ -448,6 +450,10 @@ class StreamStatsSample {
   /// tiles-resync-v1: restarts this client asked for after a poison, and the
   /// restarted sources its engine took (counts since the stream began).
   final int? losslessResyncs, losslessRestarts;
+
+  /// tiles-keep-v1: tile packets the engine took that followed an older packet
+  /// than its last (a count since the stream began).
+  final int? losslessRebases;
   final double? decodedFps, textureFps, receivedMbps, rttMs;
 
   /// The relay's own measurement of the Host leg of the ping (relay -> Host
@@ -704,6 +710,7 @@ class StreamStatsWindow {
       'losslessMoves': last.losslessMoves,
       'losslessResyncs': last.losslessResyncs,
       'losslessRestarts': last.losslessRestarts,
+      'losslessRebases': last.losslessRebases,
       'inputHostP50Us': _latest(_inputHost50),
       'inputHostP95Us': _latest(_inputHost95),
       'inputFrameP50Us': _latest(_inputFrame50),

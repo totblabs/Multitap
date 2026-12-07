@@ -396,6 +396,8 @@ class FakeHost {
   // A Host that answers LOSS (as UdpMediaPath does); off, it is a released Host that ignores it.
   std::atomic<bool> answersLoss{false};
   std::atomic<uint64_t> lastGood{0};
+  // tiles-keep-v1: the tile packet a LOSS says the client did not take (the core Sender's answer).
+  std::atomic<uint32_t> tilesFrom{0};
   std::atomic<uint64_t> repairs{0}, sent{0}, dropped{0}, garbled{0};
   std::atomic<bool> proven{false};
   std::atomic<int> dropDownPerMille{0}, dropUpPerMille{0};
@@ -446,7 +448,7 @@ class FakeHost {
     const auto control = sender_->control(plain.bytes.data(), opened, nowUs());
     if (control.feedback) ++feedbacks;
     if (control.keyFrame) { ++keyRequests; lastKeyEpoch = control.epoch; }
-    if (control.loss && answersLoss) { sender_->recovering(nowUs()); lastGood = control.lastGood; ++losses; }
+    if (control.loss && answersLoss) { sender_->recovering(nowUs()); lastGood = control.lastGood; tilesFrom = control.tilesFrom; ++losses; }
     proven = sender_->proven();
   }
   void Send() {
@@ -755,6 +757,47 @@ void givenUpRecovered() {
   require(host.keyRequests.load() == 0 && host.losses.load() == 1, "Requests went on after the recovery frame");
 }
 
+// tiles-keep-v1 through the real socket, crypto, leg and gate. A tile packet is lost for good on
+// a still screen: the Host hears which one the client did not take, and the tile packet of its
+// answer, which names the packet it follows, reaches the engine while the client still waits. A
+// plain one does not.
+std::vector<uint8_t> tiles(uint16_t epoch, uint64_t pts, uint32_t sequence, bool named) {
+  auto packet = media(1, false, epoch, pts, (named ? 28 : 24) + 40);
+  packet[12] = 'T'; packet[13] = 'S'; packet[14] = 'L'; packet[15] = named ? '2' : '1';
+  for (unsigned n = 0; n < 4; ++n) packet[20 + n] = uint8_t(sequence >> (8 * n));
+  return packet;
+}
+void givenUpKeepsTiles() {
+  FakeHost host; host.answersLoss = true;
+  Session session(host);
+  host.Video(frame(true, 1, 100, 3000), true); host.Video(tiles(1, 149, 1, false), false); host.Video(frame(false, 1, 150, 3000), false);
+  waitFor([&] { return session.engine.count() == 3; }, 2000, "The first frames and a tile packet");
+  host.dropDownPerMille = 1000;
+  host.Video(tiles(1, 199, 2, false), false);
+  waitFor([&] { return host.losses.load() > 0; }, 3000, "The give-up's LOSS");
+  require(host.lastGood.load() == 150 && host.tilesFrom.load() == 2, "LOSS did not name the decoder's last frame and the tile packet the client missed");
+  host.dropDownPerMille = 0;
+  host.Video(tiles(1, 299, 3, false), false);
+  std::this_thread::sleep_for(std::chrono::milliseconds(100));
+  require(session.engine.count() == 3, "A plain tile packet passed a loss wait");
+  host.Video(tiles(1, 399, 4, true), false);
+  waitFor([&] { return session.engine.count() == 4; }, 2000, "The tile packet that names what it follows, in the wait");
+  host.Video(frame(false, 1, 350, 3000), false);
+  std::this_thread::sleep_for(std::chrono::milliseconds(100));
+  require(session.engine.count() == 4, "The tile packet ended the loss wait");
+  host.Video(frame(false, 1, 400, 3000), false, true);
+  waitFor([&] { return session.engine.count() == 5; }, 2000, "The recovery frame");
+  host.Video(tiles(1, 499, 5, false), false); host.Video(frame(false, 1, 500, 3000), false);
+  waitFor([&] { return session.engine.count() == 7; }, 2000, "A plain tile packet and a frame after the recovery frame");
+  std::vector<uint64_t> shown; std::vector<uint32_t> sequences;
+  for (const auto& packet : session.engine.copy()) {
+    uint64_t at = 0; for (unsigned n = 0; n < 8; ++n) at |= uint64_t(packet[4 + n]) << (8 * n); shown.push_back(at);
+    if (const uint32_t sequence = udp::tileSequence(packet.data(), packet.size())) sequences.push_back(sequence);
+  }
+  require(shown == std::vector<uint64_t>({100, 149, 150, 399, 400, 499, 500}) && sequences == std::vector<uint32_t>({1, 4, 5}), "The engine did not get exactly the tile packets its compositor can take, in order");
+  require(host.keyRequests.load() == 0 && host.losses.load() == 1, "The tile packet in the wait cost a request");
+}
+
 void phase2Only() {
   // A Broker that never forwards udp.key: the probe runs, no media path changes.
   FakeHost host;
@@ -879,7 +922,7 @@ int main() {
   // Pure first, one after the other; the sockets run side by side, each burst takes 6 s.
   for (const auto& entry : std::vector<Case>{{"probe bytes", probeBytesMatchTheRelay}, {"bind", bindSchedule}, {"failure codes", failureCodes}, {"ping", pingSchedule}, {"waiting", waitingForTheHost}, {"path rule", pathRule}}) failed += run({entry});
   const int pure = checks;
-  failed += run({{"media with loss", mediaWithLoss}, {"idle feedback", idleFeedbackAndBind}, {"paths", pathsOverSockets}, {"hostile datagrams", hostileDatagrams}, {"announced epochs", announcedEpochs}, {"full queue", fullQueue}, {"refused switch key", refusedSwitchKey}, {"given up", givenUp}, {"given up, recovered", givenUpRecovered}, {"phase 2 only", phase2Only}, {"closed relay", firstRelayClosed}, {"late Host", lateHost}, {"failures", failures}, {"teardown", teardown}});
+  failed += run({{"media with loss", mediaWithLoss}, {"idle feedback", idleFeedbackAndBind}, {"paths", pathsOverSockets}, {"hostile datagrams", hostileDatagrams}, {"announced epochs", announcedEpochs}, {"full queue", fullQueue}, {"refused switch key", refusedSwitchKey}, {"given up", givenUp}, {"given up, recovered", givenUpRecovered}, {"given up, tiles kept", givenUpKeepsTiles}, {"phase 2 only", phase2Only}, {"closed relay", firstRelayClosed}, {"late Host", lateHost}, {"failures", failures}, {"teardown", teardown}});
   WSACleanup();
   std::cout << "{\"kind\":\"udp-media-leg-test\",\"pureChecks\":" << pure << ",\"loopbackChecks\":" << checks - pure << ",\"failed\":" << failed << "," << lossSummary << "\"realNetwork\":false,\"realHost\":false,\"realRelay\":false}" << std::endl;
   return failed ? 1 : 0;

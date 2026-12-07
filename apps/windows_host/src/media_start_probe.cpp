@@ -9,7 +9,8 @@
 // Host 1.1.57 sent none for 1, which is every current app's start, and no test ran the worker's own start.
 // Each start's stages are printed. NOT a real session: the display preparation is a plain wait, and the worker
 // runs in this process, not as the service's session worker.
-//   MultitapHostMediaStartProbe [runs=N] [wait=ms] [warm=0|1] [audio=0|1] [trace=0|1]
+//   4. (once, tiles=1) the tiles of a client that keeps them through a loss: see tilesAfterLoss below.
+//   MultitapHostMediaStartProbe [runs=N] [wait=ms] [warm=0|1] [audio=0|1] [trace=0|1] [tiles=0|1]
 #include "agent.hpp"
 #include "media_start_stages.hpp"
 #include <condition_variable>
@@ -80,7 +81,7 @@ std::string startCommand(const Monitor& monitor, const std::string& session, int
   return out;
 }
 
-struct Options { int runs = 1, waitMs = 324; bool warm = true, audio = true, trace = false; };
+struct Options { int runs = 1, waitMs = 324; bool warm = true, audio = true, trace = false, tiles = true; };
 bool tracing = false;
 void trace(const char* step) { if (tracing) std::cerr << "step: " << step << std::endl; }
 // trace=1: a crash names its module and offset before the process ends.
@@ -180,6 +181,82 @@ void plainStart(const Options& options, int run) {
   const auto times = infoAndVideo(sent, 1, began);
   std::cout << "{\"kind\":\"media-start-probe\",\"run\":" << run << ",\"start\":\"plain\",\"stages\":" << stagesJson(stages) << ",\"infoMs\":" << times.first << ",\"videoMs\":" << times.second << "}\n";
 }
+
+// tiles-keep-v1 on the worker's own loop (agent.hpp), which no test runs. A client that keeps its tiles opts in,
+// tile packets leave, and a stream.recover that names a tile packet the client did not take makes the next tile
+// packet say what it follows (TSL2, the packet before the named one), in front of that tick's video. The packets
+// after it count on. Needs a screen that mostly rests: tiles are made of pixels that stopped changing.
+// `keep` false: a client that did not say it keeps them. The same report then changes nothing in its tiles:
+// no packet names what it follows, as with every app before this.
+struct Media { int tile = 0; uint32_t sequence = 0, base = 0; uint64_t pts = 0; size_t bytes = 0; std::chrono::steady_clock::time_point at{}; };
+struct TileWatch {
+  std::mutex mutex; std::condition_variable changed; std::vector<Media> media;
+  void packet(const std::vector<uint8_t>& bytes) {
+    Media m; m.at = std::chrono::steady_clock::now(); m.bytes = bytes.size();
+    if (bytes.size() >= 12) for (unsigned n = 0; n < 8; ++n) m.pts |= uint64_t(bytes[4 + n]) << (8 * n);
+    m.tile = multitap::udp::tileKind(bytes.data(), bytes.size()); m.sequence = multitap::udp::tileSequence(bytes.data(), bytes.size());
+    if (m.tile == 2 && bytes.size() >= 40) m.base = uint32_t(bytes[36]) | uint32_t(bytes[37]) << 8 | uint32_t(bytes[38]) << 16 | uint32_t(bytes[39]) << 24;
+    { std::lock_guard lock(mutex); media.push_back(m); }
+    changed.notify_all();
+  }
+  // Waits until `done` holds for what left so far.
+  template <class Done> void await(Done done, int seconds, const std::string& what) {
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(seconds);
+    std::unique_lock lock(mutex);
+    while (!done(media)) if (changed.wait_until(lock, deadline) == std::cv_status::timeout && !done(media)) throw std::runtime_error(what);
+  }
+};
+size_t tilePackets(const std::vector<Media>& media, size_t from = 0) { size_t n = 0; for (size_t i = from; i < media.size(); ++i) n += media[i].tile != 0; return n; }
+void tilesAfterLoss(const Options& options, bool keep) {
+  const auto monitor = primaryMonitor(); const std::string session = std::string("media-start-probe-tiles-") + (keep ? "keep-" : "plain-") + std::to_string(GetCurrentProcessId());
+  Sent sent; TileWatch watch; uint32_t named = 0; size_t commandedAt = 0; std::chrono::steady_clock::time_point commanded{};
+  {
+    Agent worker([&](const std::wstring& status) { sent.status(status); }, nullptr, [&](bool text, std::vector<uint8_t> bytes) {
+      if (text) sent.text({bytes.begin(), bytes.end()}); else if (!bytes.empty() && bytes[0] == 1) { watch.packet(bytes); sent.video(); } });
+    StopInOrder stop{worker, session};
+    if (options.warm) worker.warmMedia(false);
+    std::this_thread::sleep_for(std::chrono::milliseconds(options.waitMs));
+    worker.localControl(startCommand(monitor, session, -1, {}, false));
+    awaitStart(sent, 1, "tiles: start");
+    // As the service hands the opt-in of a client that keeps its tiles to the worker ("lt1-mk<n>").
+    worker.localControl(keep ? R"({"type":"stream.lossless","protocol":"tiles-v1","moves":true,"keep":true})" : R"({"type":"stream.lossless","protocol":"tiles-v1","moves":true})");
+    // Four tile packets, so that the named one is not the first: that one stands on nothing.
+    watch.await([](const std::vector<Media>& media) { return tilePackets(media) >= 4; }, 30, "tiles: fewer than four tile packets within 30 s (a screen that keeps changing gets no tiles)");
+    uint64_t lastVideo = 0;
+    { std::lock_guard lock(watch.mutex); for (const auto& m : watch.media) { if (m.tile) named = m.sequence; else lastVideo = m.pts; } commandedAt = watch.media.size(); }
+    // The client took every tile packet before the newest one that left, and the video through `lastVideo`.
+    commanded = std::chrono::steady_clock::now();
+    worker.localControl(R"({"type":"stream.recover","pts":)" + std::to_string(lastVideo) + R"(,"tiles":)" + std::to_string(named) + '}');
+    // The packet that names what it follows, the video of its tick, and two tile packets after it.
+    if (!keep) std::this_thread::sleep_for(std::chrono::seconds(2));
+    else watch.await([&](const std::vector<Media>& media) {
+      for (size_t i = commandedAt; i < media.size(); ++i) if (media[i].tile == 2) { bool video = false; for (size_t n = i + 1; n < media.size(); ++n) video = video || !media[n].tile; return video && tilePackets(media, i + 1) >= 2; }
+      return false; }, 20, "tiles: no packet that names what it follows, with its video and two more tile packets, within 20 s of the recover");
+  }
+  const auto media = watch.media;
+  uint32_t expected = 0; size_t based = 0, basedAt = 0, bytesBefore = 0, bytesAfter = 0, packetsAfter = 0;
+  for (size_t i = 0; i < media.size(); ++i) {
+    const auto& m = media[i]; if (!m.tile) continue;
+    require(m.sequence == ++expected, "tiles: packet " + std::to_string(expected) + " carries sequence " + std::to_string(m.sequence));
+    if (m.tile == 2) { ++based; if (based == 1) basedAt = i; require(i >= commandedAt, "tiles: a packet named what it follows before any loss was reported"); }
+    (i < commandedAt ? bytesBefore : bytesAfter) += m.bytes; packetsAfter += i >= commandedAt;
+  }
+  require(!media.empty() && tilePackets(media) && [&] { for (const auto& m : media) if (m.tile) return m.tile == 1 && m.sequence == 1; return false; }(), "tiles: the first packet of a session's first source named a packet");
+  if (!keep) {
+    require(based == 0, "tiles: a client that did not say it keeps its tiles got a packet that names what it follows");
+    std::cout << R"({"kind":"media-start-probe","start":"tiles-plain","tilePacketsBefore":)" << (expected - packetsAfter) << R"(,"named":)" << named << R"(,"basedPackets":0,"tilePacketsAfter":)" << packetsAfter << "}" << std::endl;
+    return;
+  }
+  require(based == 1, "tiles: " + std::to_string(based) + " packets named what they follow for one reported loss");
+  const auto& answer = media[basedAt];
+  require(answer.base + 1 == named, "tiles: the packet follows " + std::to_string(answer.base) + ", the client had taken everything before " + std::to_string(named));
+  // In front of its tick's video (tiles carry the tick's PTS less one).
+  size_t next = basedAt + 1; while (next < media.size() && media[next].tile) ++next;
+  require(next < media.size() && media[next].pts == answer.pts + 1, "tiles: the packet did not leave in front of its tick's video");
+  std::cout << R"({"kind":"media-start-probe","start":"tiles-keep","tilePacketsBefore":)" << (expected - packetsAfter) << R"(,"tileBytesBefore":)" << bytesBefore << R"(,"named":)" << named
+            << R"(,"basedSequence":)" << answer.sequence << R"(,"base":)" << answer.base << R"(,"basedBytes":)" << answer.bytes << R"(,"basedAfterMs":)" << msBetween(commanded, answer.at)
+            << R"(,"tilePacketsAfter":)" << packetsAfter << R"(,"tileBytesAfter":)" << bytesAfter << "}" << std::endl;
+}
 }
 
 int main(int argc, char** argv) {
@@ -197,7 +274,8 @@ int main(int argc, char** argv) {
     else if (key == "warm" && (value == 0 || value == 1)) options.warm = value == 1;
     else if (key == "audio" && (value == 0 || value == 1)) options.audio = value == 1;
     else if (key == "trace" && (value == 0 || value == 1)) options.trace = value == 1;
-    else { std::cerr << "MultitapHostMediaStartProbe [runs=N] [wait=ms] [warm=0|1] [audio=0|1] [trace=0|1]\n"; return 2; }
+    else if (key == "tiles" && (value == 0 || value == 1)) options.tiles = value == 1;
+    else { std::cerr << "MultitapHostMediaStartProbe [runs=N] [wait=ms] [warm=0|1] [audio=0|1] [trace=0|1] [tiles=0|1]\n"; return 2; }
   }
   tracing = options.trace; if (tracing) AddVectoredExceptionHandler(1, crashNote);
   unsigned failed = 0;
@@ -205,6 +283,7 @@ int main(int argc, char** argv) {
     try { viewportStartThenResize(options, run); } catch (const std::exception& error) { ++failed; std::cerr << "viewport start, run " << run << ": " << error.what() << '\n'; }
     try { plainStart(options, run); } catch (const std::exception& error) { ++failed; std::cerr << "plain start, run " << run << ": " << error.what() << '\n'; }
   }
-  std::cout << "{\"kind\":\"media-start-probe\",\"runs\":" << options.runs << ",\"failed\":" << failed << ",\"checks\":" << checks << ",\"captureStarted\":true,\"displayChanged\":false,\"realSession\":false}\n";
+  if (options.tiles) for (const bool keep : {true, false}) try { tilesAfterLoss(options, keep); } catch (const std::exception& error) { ++failed; std::cerr << (keep ? "tiles kept: " : "tiles of a client that does not keep them: ") << error.what() << std::endl; }
+  std::cout << "{\"kind\":\"media-start-probe\",\"runs\":" << options.runs << ",\"failed\":" << failed << ",\"checks\":" << checks << ",\"tiles\":" << (options.tiles ? "true" : "false") << ",\"captureStarted\":true,\"displayChanged\":false,\"realSession\":false}\n";
   return failed ? 1 : 0;
 }

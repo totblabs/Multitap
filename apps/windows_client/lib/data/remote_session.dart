@@ -102,6 +102,18 @@ abstract interface class LosslessResyncMedia {
 /// poisoned each wait doubles up to [losslessResyncLongest] (a poison a restart
 /// does not end would otherwise resend every tile every few seconds).
 const losslessTilesResyncMark = 'r';
+
+/// tiles-keep-v1: an engine whose compositor takes a tile packet that names the
+/// packet it follows (lossless_tiles.hpp, TSL2). The opt-in then carries this
+/// mark last (`lt1-mk<n>`, `lt1-mrk<n>`). After a lost packet the Host sends
+/// such a packet, which drops only the tiles the lost ones touched; before, the
+/// gap poisoned the compositor and every tile was sent again. A Host without it
+/// reads the opt-in, the moves and the restart request as before.
+abstract interface class LosslessKeepMedia {
+  bool get losslessKeep;
+}
+
+const losslessTilesKeepMark = 'k';
 const losslessResyncInterval = Duration(seconds: 3);
 const losslessResyncLongest = Duration(seconds: 60);
 
@@ -184,6 +196,7 @@ class NativeRemoteMedia
         LosslessTileMedia,
         LosslessMoveMedia,
         LosslessResyncMedia,
+        LosslessKeepMedia,
         InputFrameWatchMedia,
         RemoteCursorMedia,
         RemoteThumbnailPrivacy,
@@ -239,6 +252,9 @@ class NativeRemoteMedia
   // Both runner engines take a restarted source (lossless_tiles.hpp).
   @override
   bool get losslessResync => losslessTiles;
+  // The runner's compositor takes a packet that names the one it follows.
+  @override
+  bool get losslessKeep => losslessTiles;
   @override
   bool udpPathRule = false;
   int _generation = 0;
@@ -1428,6 +1444,10 @@ class RemoteSession extends ChangeNotifier {
   int losslessResyncs = 0;
   int? losslessRestarts;
 
+  /// tiles-keep-v1: packets the engine took that followed an older packet than
+  /// its last one (a loss that cost only the tiles the lost packets touched).
+  int? losslessRebases;
+
   void _noteLosslessPoisoned(bool poisoned, int now) {
     if (!poisoned) {
       _losslessResyncWait = losslessResyncInterval;
@@ -1471,6 +1491,11 @@ class RemoteSession extends ChangeNotifier {
         _media is LosslessMoveMedia &&
         (_media as LosslessMoveMedia).losslessMoves;
     final resync = tiles && !_losslessPaused && _losslessResyncWanted;
+    final keep =
+        tiles &&
+        !_losslessPaused &&
+        _media is LosslessKeepMedia &&
+        (_media as LosslessKeepMedia).losslessKeep;
     if (resync) {
       _losslessResyncWanted = false;
       _losslessResyncAtUs = now;
@@ -1478,7 +1503,8 @@ class RemoteSession extends ChangeNotifier {
     }
     _ping =
         '$prefix${moves ? losslessTilesMovesMark : ''}'
-        '${resync ? losslessTilesResyncMark : ''}${++_nonce}';
+        '${resync ? losslessTilesResyncMark : ''}'
+        '${keep ? losslessTilesKeepMark : ''}${++_nonce}';
     _pingUs = now;
     _send({'type': 'ping', 'id': _ping!});
   }
@@ -3796,6 +3822,8 @@ class RemoteSession extends ChangeNotifier {
         _noteLosslessPoisoned(stats['losslessPoisoned'] == true, statsAt);
         final restarts = stats['losslessRestarts'];
         losslessRestarts = restarts is int && restarts >= 0 ? restarts : null;
+        final rebases = stats['losslessRebases'];
+        losslessRebases = rebases is int && rebases >= 0 ? rebases : null;
         if (_tracks != null) {
           final acknowledgement = _tracks.acknowledge(stats, statsAt);
           if (acknowledgement != null) {
@@ -4207,6 +4235,7 @@ class RemoteSession extends ChangeNotifier {
         losslessMoves: losslessMoves,
         losslessResyncs: _losslessOffered ? losslessResyncs : null,
         losslessRestarts: losslessRestarts,
+        losslessRebases: losslessRebases,
         losslessKbps: losslessKbps,
         host: hostTelemetryFresh ? hostTelemetry : null,
         inputHostP50Ms: inputToHostP50Ms,

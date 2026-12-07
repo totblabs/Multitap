@@ -78,6 +78,75 @@ label).
 A lost packet that carried drops still shows an old tile over newer video until
 the next tile packet arrives (which poisons, then restarts).
 
+## Keeping the tiles through a loss (tiles-keep-v1)
+
+A restart sends every tile again: the whole picture is plain 4:2:0 video until
+the tiles settle, and a still page pays its full lossless size once more. Most
+losses touch a few tiles (field case 2026-12-07: on a nearly still screen every
+unrepaired loss was a tile packet, 17 restarts of the whole picture in one
+session). A client that says so keeps every tile the lost packets did not touch.
+
+- Opt-in: a `k` last in the ping mark (`lt1-k<n>`, `lt1-mk<n>`, `lt1-mrk<n>`;
+  `LosslessKeepMedia`, the Windows engines). Session0 forwards `"keep":true`
+  with the opt-in. A Host without it reads the other marks as before. Android
+  and independent outputs (`TrackSourcePipeline`) do not use it.
+- What was lost: the client delivers UDP messages in order, so after it gives
+  message `lostId` up no later tile packet reaches its compositor until the
+  answer. The Host's UDP sender notes the message ID of every tile packet as it
+  leaves; a LOSS then names the sequence of the first tile packet with an ID
+  from `lostId` on (one past the last sent when there is none; the packet after
+  the last that stayed on WebSocket when none left on UDP). The session hears
+  it right before the LOSS (`UdpMediaHooks::tilesLost`), the service adds
+  `"tiles":N` to `stream.recover`, and the worker hands it to the tile source
+  on the tick that answers the LOSS (`LosslessTileSource::lost`).
+- The source remembers for every tile the last packet that named it (a drop, an
+  add or a move over it). `lost(from)` counts every tile named from `from` on as
+  absent, and the packet of that tick drops them on the client with the answer
+  frame, which carries their pixels. They come back as they settle.
+- That packet is `TSL2`: it says which packet it follows (`base` = `from - 1`),
+  and its drops name every tile a packet after `base` touched. The client takes
+  it when `base` is not ahead of the last packet it took, whatever it took after
+  `base`. It is sent at once, even with nothing to drop, so the next plain
+  packet finds no gap.
+- The UDP receiver passes a `TSL2` packet on while it waits for the answer (a
+  plain tile packet is dropped there as before), and the Host's send queue keeps
+  it in front of the answer when the answer replaces what waited.
+- The tick that answers a LOSS marks its own packet in any case, also when no
+  tile packet was lost (a lost video frame while the picture changes): `TSL2`
+  with the packet before it as its base. A plain packet on that tick never
+  arrived, and its gap cost the client every tile. With nothing to send that
+  tick sends no tile packet.
+- Base 0 stands on nothing: the client forgets every tile first. The source
+  sends that when `from` reaches back to the packet that last made the client
+  forget everything (its first packet, a retirement), and as its first packet
+  when it replaces an older source of the same session: for a client that keeps,
+  a new source counts on from the last one's sequence, so a packet of an older
+  source can never pass for one of the newer.
+- Everything else falls back to the restart above: a `TSL2` packet that is lost
+  while its answer arrives (the next plain packet shows the gap), a key frame
+  wait without a LOSS, a path switch, a LOSS older than the 512 tile packets the
+  sender remembers. A poisoned compositor ignores a `TSL2` packet unless its
+  base is 0.
+- Statistics: the client's `losslessRebases` (packets taken that named an older
+  packet than the one before them); the Host's `rebases` (packets sent after a
+  loss that named tile packets), `lostTiles` and `forgets` (packets that stood
+  on nothing) in `stream.stats.lossless`.
+- Synthetic measurement (`MultitapHostLosslessTilesTest`, a still 1920×1080
+  picture, the packet of one small change lost): 6 tiles and 54 KB sent again
+  and the picture exact with the answer, against 510 tiles, 6.6 MB and 252
+  ticks for a restart.
+- Open: a `TSL2` packet lost while its answer arrives. The receiver ends its
+  wait with the answer and gives the packet before it up at once, without a
+  LOSS, so the Host never hears of it. Two ways to close it:
+  - The receiver holds the answer until the packet before it is repaired or
+    given up, and asks again then. A packet of which no fragment came cannot be
+    told from a dropped frame, so this needs a short blind hold.
+  - The compositor, at a sequence gap, stops showing its tiles but keeps them,
+    and the client says how far it got in its opt-in ping (a mark with its last
+    sequence). The Host answers with `lost(that + 1)`: one based packet, and the
+    tiles show again. This covers every gap, whatever made it, and holds no
+    frame back; it needs the app and the Host both. Preferred.
+
 ## Retirement under a running client decoder
 
 The client clears its tiles only with a new engine (epoch, topology, stream-size
@@ -162,6 +231,9 @@ forces one submission.
    adds: {u16 index, u8 codec=1, u8 0, u32 size, size bytes}
 ```
 
+`'T''S''L''2'` (tiles-keep-v1, only to a client that asked) is the same with one
+more field, `24 u32 base`, and the drop indices from byte 28.
+
 Little endian. Tile codec `TQ1` (own implementation: QOI-style byte ops plus a
 copy-from-above run; RGB only, alpha = 255 like decoded video). Header-only, no
 new dependency (`native/windows_video/lossless_tiles.hpp`, shared by Host and
@@ -181,7 +253,9 @@ client, C++17).
   frame that carries its change, nor on any later frame.
 - A malformed payload, size mismatch or sequence gap poisons the compositor: no
   tile is composited (plain video), never a stale tile, until the Host's
-  restarted source arrives (tiles-resync-v1, above). WebSocket media is ordered
+  restarted source arrives (tiles-resync-v1, above). A `TSL2` packet is the next
+  one when its base is not ahead of the last packet taken and its own number is
+  (tiles-keep-v1, above). WebSocket media is ordered
   and lossless within an epoch; UDP media is not (a loss NACKs cannot repair
   drops messages until the next key frame), so gaps do occur there.
 - Scaled stream (single output only): the first tile packet declares the

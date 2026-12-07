@@ -23,6 +23,7 @@
 namespace {
 using namespace multitap;
 uint64_t checks = 0;
+int scenario = 0;  // which case of a test with many (0: none), said with a failure
 void require(bool ok, const char* reason) { if (!ok) throw std::runtime_error(reason); ++checks; }
 
 // BGRA -> RGBA(alpha 255) expectation of a decoded tile.
@@ -173,6 +174,18 @@ struct Loop {
   bool retired = false; std::vector<uint8_t> lastPayload;
   // Loses the tile packets it says true for (in transit), like `deliver` false.
   std::function<bool(const std::vector<uint8_t>&)> lose;
+  // tiles-keep-v1: the client gave a message up and waits for the answer (udp_media.hpp,
+  // Receiver): no video reaches its decoder, and of the tile packets only one that names
+  // the packet it follows.
+  bool waiting = false, answering = false;
+  // A client that does not keep, after a lost packet that carried drops: it shows the old tile
+  // over newer video until the next tile packet poisons it (the cost tiles-keep-v1 removes).
+  bool staleExpected = false;
+  // The tick that answers a LOSS, as the client gets it: its receiver still waits, so of this
+  // tick's tile packet only one that names the packet it follows arrives (the Host's send
+  // queue keeps no other in front of the answer either, udp_media.hpp), then the answer's
+  // video, which ends the wait. `deliver` false loses that tile packet on the way.
+  void answer(bool wanted = true, bool deliver = true) { waiting = answering = true; streamTick(wanted, true, deliver); waiting = answering = false; }
   void streamTick(bool wanted, bool force = false, bool deliver = true) {
     now += 16667;
     host::BufferComposedFrame frame(canvas.bgra.data(), canvas.width, canvas.height);
@@ -181,11 +194,15 @@ struct Loop {
     host::FrameEncodeDecision decision;
     if (result) {
       decision = result->decision;
-      if (result->payload) { ++packets; lastPayload = *result->payload; if (deliver && !(lose && lose(*result->payload))) client.offer(*result->payload); }
+      if (result->payload) {
+        ++packets; lastPayload = *result->payload;
+        const bool held = waiting && !lossless::isBasedTilePayload(result->payload->data(), result->payload->size());
+        if (deliver && !held && !(lose && lose(*result->payload))) client.offer(*result->payload);
+      }
     } else { decision = policy.prepare(frameBytes, now, force); encoded = decision.submit; }
     require(decision.submit == encoded, "Encode call does not match the decision");
-    if (decision.submit) { require(policy.output(now, !policy.hasUsableIdr(), now, 100), "Synthetic output"); ++videos; client.decoded(Client::video(canvas), now); shown = canvas; }
-    if (client.havePublished && decision.submit) requireNoStale(client, canvas, canvas, nullptr, "A stale lossless tile overlaid newer video");
+    if (decision.submit) { require(policy.output(now, !policy.hasUsableIdr(), now, 100), "Synthetic output"); ++videos; if (!waiting || answering) { client.decoded(Client::video(canvas), now); shown = canvas; } }
+    if (client.havePublished && decision.submit && (!waiting || answering) && !staleExpected) requireNoStale(client, canvas, canvas, nullptr, "A stale lossless tile overlaid newer video");
   }
   void settle(int maximum) { for (int n = 0; n < maximum && !exact(client, canvas); ++n) streamTick(true); }
   // The capture's composed view shows `view` while the encoder gets the picture
@@ -585,6 +602,299 @@ void restartAfterLoss() {
   require(exact(loop.client, loop.canvas) && !loop.client.compositor.poisoned() && loop.client.compositor.stats().restarts == 1, "The restarted source did not go on");
 }
 
+// tiles-keep-v1. Field 2026-12-07 (one 1920x1080 output over UDP, a still screen of text): in
+// 34 minutes 17 tile packets were lost for good, and each time the client's whole picture
+// went back to plain video and every tile was sent again. A client that takes a packet
+// that names the one it follows keeps its tiles: the Host hears with the LOSS which tile
+// packet the client took last (lost()), counts the tiles the later ones named absent, and
+// its next packet drops only those. The simulated client waits like the real one: until
+// the answer no video reaches it and no tile packet but such a one.
+uint32_t sequenceOf(const std::vector<uint8_t>& payload) { return lossless::read32(payload.data() + 8); }
+bool based(const std::vector<uint8_t>& payload) { return lossless::isBasedTilePayload(payload.data(), payload.size()); }
+uint32_t baseOf(const std::vector<uint8_t>& payload) { return lossless::read32(payload.data() + lossless::headerBytes); }
+void keepsTilesAfterLoss() {
+  const auto still = [](Loop& loop, int seed) { loop.canvas.texture(seed); loop.settle(240); require(exact(loop.client, loop.canvas) && loop.source.presentTiles() == loop.source.tileCount(), "Static frame did not become lossless before the loss"); };
+  // A small change: its packet (the drops, and the same tiles back at once) is lost, and the client waits from there.
+  const auto loseChange = [](Loop& loop) {
+    loop.waiting = true; const auto packets = loop.packets;
+    loop.canvas.fill(70, 70, 200, 130, 10, 200, 30); loop.streamTick(true);
+    require(loop.packets == packets + 1 && !based(loop.lastPayload) && lossless::read16(loop.lastPayload.data() + 20) > 0, "Fixture: the change sent no plain packet with drops");
+    return sequenceOf(loop.lastPayload);
+  };
+  // After a change of the whole picture (dropped with its video, which arrived): the first packet that adds tiles back is lost.
+  const auto loseNextAdds = [](Loop& loop) {
+    uint32_t from = 0;
+    loop.lose = [&](const std::vector<uint8_t>& payload) { if (from || !lossless::read16(payload.data() + 22)) return false; from = sequenceOf(payload); return true; };
+    for (int n = 0; n < 240 && !from; ++n) loop.streamTick(true);
+    require(from != 0, "Fixture: no tile packet was lost");
+    loop.lose = nullptr; loop.waiting = true;
+    return from;
+  };
+  {  scenario = 1;  // A still screen: the packet of a small change is lost, something else changes while the client waits.
+    Loop loop(640, 360, deterministic()); still(loop, 3);
+    const uint32_t from = loseChange(loop);
+    loop.canvas.fill(300, 200, 420, 260, 200, 10, 30);
+    for (int n = 0; n < 4; ++n) loop.streamTick(true);
+    require(loop.source.sequence() > from && !loop.client.compositor.poisoned(), "Fixture: nothing was sent while the client waited");
+    const auto before = loop.source.stats();
+    // The LOSS arrives; the tick that answers it sends the packet and its video.
+    loop.source.lost(from); loop.answer();
+    require(based(loop.lastPayload) && baseOf(loop.lastPayload) == from - 1 && sequenceOf(loop.lastPayload) == loop.source.sequence(), "The answer to a LOSS did not name the packet it follows");
+    require(!loop.client.compositor.poisoned() && loop.client.compositor.stats().rebases == 1 && loop.client.compositor.stats().restarts == 0, "The client did not take the packet that followed an older one");
+    require(loop.client.compositor.presentTiles() == loop.source.presentTiles() && loop.source.presentTiles() >= loop.source.tileCount() - 12, "The tiles no lost packet touched did not stay");
+    loop.settle(240);
+    const auto after = loop.source.stats();
+    require(exact(loop.client, loop.canvas) && !loop.client.compositor.poisoned() && loop.source.presentTiles() == loop.source.tileCount() && loop.client.compositor.presentTiles() == loop.source.tileCount(), "The picture did not become exact again after the loss");
+    require(after.rebases == before.rebases + 1 && after.forgets == before.forgets && after.addedTiles - before.addedTiles <= 12 && after.lostTiles - before.lostTiles <= 12, "More tiles were sent again than the lost packets touched");
+    // It goes on as before: plain packets, one after the other.
+    loop.canvas.fill(10, 10, 60, 60, 1, 2, 3); loop.settle(240);
+    require(exact(loop.client, loop.canvas) && !based(loop.lastPayload) && loop.client.compositor.stats().rebases == 1 && !loop.client.compositor.poisoned(), "The source did not go on with plain packets");
+    // A LOSS that names no tile packet (a video frame was lost, every tile packet arrived) changes nothing.
+    const auto packets = loop.packets; const auto quiet = loop.source.stats();
+    loop.source.lost(loop.source.sequence() + 1); loop.answer();
+    require(loop.packets == packets && loop.source.stats().rebases == quiet.rebases && loop.source.presentTiles() == loop.source.tileCount() && exact(loop.client, loop.canvas), "A LOSS without a lost tile packet cost tiles");
+  }
+  {  scenario = 2;  // The answer's packet is lost as well: the next LOSS names the same packet, and its answer follows the same one.
+    Loop loop(640, 360, deterministic()); still(loop, 4);
+    const uint32_t from = loseChange(loop);
+    loop.source.lost(from); loop.streamTick(true, true, false);
+    require(based(loop.lastPayload) && baseOf(loop.lastPayload) == from - 1, "Fixture: the first answer did not follow the lost packet's predecessor");
+    loop.canvas.fill(300, 200, 420, 260, 200, 10, 30); loop.streamTick(true);
+    loop.source.lost(from); loop.answer();
+    require(based(loop.lastPayload) && baseOf(loop.lastPayload) == from - 1 && !loop.client.compositor.poisoned() && loop.client.compositor.stats().rebases == 1, "A second answer did not reach back to what the client holds");
+    loop.settle(240);
+    require(exact(loop.client, loop.canvas) && loop.client.compositor.stats().restarts == 0 && loop.client.compositor.presentTiles() == loop.source.tileCount(), "The picture did not become exact after two answers");
+  }
+  {  scenario = 3;  // The client took more than the Host heard (the LOSS named an older packet): what it took since is dropped and comes back.
+    Loop loop(640, 360, deterministic()); still(loop, 5);
+    const uint32_t held = loop.source.sequence();
+    loop.canvas.fill(70, 70, 200, 130, 10, 200, 30); loop.settle(240);
+    require(loop.source.sequence() >= held + 1 && exact(loop.client, loop.canvas), "Fixture: the change was not sent");
+    loop.source.lost(held + 1); loop.answer();
+    require(based(loop.lastPayload) && baseOf(loop.lastPayload) == held && !loop.client.compositor.poisoned() && loop.client.compositor.presentTiles() == loop.source.presentTiles(), "A client ahead of the named packet did not take the answer");
+    loop.settle(240);
+    require(exact(loop.client, loop.canvas) && loop.client.compositor.presentTiles() == loop.source.tileCount(), "The picture did not become exact for a client ahead of the named packet");
+  }
+  {  scenario = 4;  // A scrolling pane (tiles-v2): the packet of a move is lost, the pane scrolls on while the client waits.
+    auto settings = deterministic(); settings.moves = true;
+    ScrollScene scene; Loop loop(1280, 720, settings);
+    int offset = 4000; const int thumb = 100;
+    scene.paint(loop.canvas, offset, thumb); loop.settle(400);
+    require(exact(loop.client, loop.canvas), "The page was not exact before the scroll");
+    for (int n = 0; n < 30; ++n) loop.streamTick(true);
+    for (const int dy : {3, 7, 12}) { offset += dy; scene.paint(loop.canvas, offset, thumb); loop.streamTick(true); }
+    require(loop.source.stats().moves == 3 && exact(loop.client, loop.canvas), "Fixture: the scroll was not sent as moves");
+    const uint32_t from = loop.source.sequence() + 1;
+    loop.waiting = true;
+    for (const int dy : {9, 5, 14, 6}) { offset += dy; scene.paint(loop.canvas, offset, thumb); loop.streamTick(true); }
+    require(loop.source.stats().moves == 7 && loop.source.sequence() >= from + 3, "Fixture: the pane did not scroll on while the client waited");
+    offset += 4; scene.paint(loop.canvas, offset, thumb);
+    loop.source.lost(from); loop.answer();
+    require(based(loop.lastPayload) && baseOf(loop.lastPayload) == from - 1 && !loop.client.compositor.poisoned() && loop.client.compositor.stats().rebases == 1, "The answer after lost moves was not taken");
+    require(loop.client.compositor.presentTiles() == loop.source.presentTiles() && loop.source.presentTiles() > 0, "Client and Host disagree about the tiles after lost moves");
+    for (const int dy : {2, 2, 2}) { offset += dy; scene.paint(loop.canvas, offset, thumb); loop.streamTick(true); }
+    loop.settle(400);
+    requireExact(loop, host::LosslessTileSource::Stats{}, "The page did not become exact after lost moves");
+    require(!loop.client.compositor.poisoned() && loop.client.compositor.stats().restarts == 0 && loop.client.compositor.presentTiles() == loop.source.presentTiles(), "The client stopped compositing after lost moves");
+  }
+  {  scenario = 5;  // The answer's packet never comes but its video does: the next plain packet shows the gap, the
+     // client asks for a restart (tiles-resync-v1), and the new source counts on from the old one.
+    Loop loop(640, 360, deterministic()); still(loop, 6);
+    loop.canvas.texture(60); loop.streamTick(true);
+    const uint32_t from = loseNextAdds(loop);
+    loop.source.lost(from); loop.answer(true, false);
+    for (int n = 0; n < 240 && !loop.client.compositor.poisoned(); ++n) loop.streamTick(true);
+    require(loop.client.compositor.poisoned(), "A lost answer packet did not show as a gap");
+    const uint32_t after = loop.source.sequence();
+    std::destroy_at(&loop.source); std::construct_at(&loop.source, 640u, 360u, deterministic(), 0u, 0u, after);
+    std::destroy_at(&loop.helper); std::construct_at(&loop.helper); loop.retired = false;
+    // Its first packet goes at once and stands on nothing, whatever it holds.
+    const auto packets = loop.packets; loop.streamTick(true);
+    require(loop.packets == packets + 1 && based(loop.lastPayload) && baseOf(loop.lastPayload) == 0 && sequenceOf(loop.lastPayload) == after + 1, "A source that counts on did not open with a packet that stands on nothing");
+    require(!loop.client.compositor.poisoned() && loop.client.compositor.stats().restarts == 1 && loop.client.compositor.presentTiles() == 0, "The client did not start over on that packet");
+    loop.settle(240);
+    require(exact(loop.client, loop.canvas) && loop.client.compositor.stats().restarts == 1 && loop.source.stats().forgets == 1, "The source that counts on did not make the client exact");
+    // That opening packet is lost too: nothing the client holds is known, so the next one stands on nothing again.
+    const uint32_t again = loop.source.sequence();
+    std::destroy_at(&loop.source); std::construct_at(&loop.source, 640u, 360u, deterministic(), 0u, 0u, again);
+    std::destroy_at(&loop.helper); std::construct_at(&loop.helper);
+    loop.waiting = true; loop.streamTick(true, false, false);
+    require(based(loop.lastPayload) && baseOf(loop.lastPayload) == 0 && loop.client.compositor.presentTiles() == loop.source.tileCount(), "Fixture: the lost opening packet reached the client");
+    for (int n = 0; n < 20; ++n) loop.streamTick(true);
+    loop.source.lost(again + 1); loop.answer();
+    require(based(loop.lastPayload) && baseOf(loop.lastPayload) == 0 && !loop.client.compositor.poisoned() && loop.client.compositor.stats().restarts == 2, "A lost opening packet was not said again");
+    require(loop.client.compositor.presentTiles() == loop.source.presentTiles(), "Client and Host disagree after the opening packet was said again");
+    loop.settle(240);
+    require(exact(loop.client, loop.canvas) && loop.client.compositor.presentTiles() == loop.source.tileCount(), "The picture did not become exact after a lost opening packet");
+  }
+  {  scenario = 6;  // The packet that retires the tiles (a paused or followed source) is lost: the forced tick that answers says it to a client on any packet.
+    Loop loop(640, 360, deterministic()); still(loop, 7);
+    loop.waiting = true; loop.streamTick(false);
+    const uint32_t from = loop.source.sequence();
+    require(loop.client.compositor.presentTiles() == loop.source.tileCount(), "Fixture: the lost retirement reached the client");
+    loop.source.lost(from); loop.answer(false);
+    require(based(loop.lastPayload) && baseOf(loop.lastPayload) == 0 && !loop.client.compositor.poisoned() && loop.client.compositor.presentTiles() == 0, "A lost retirement left tiles on the client or stopped its compositor");
+    for (int n = 0; n < 10; ++n) { loop.canvas.texture(200 + n); loop.streamTick(false); }
+    loop.canvas.texture(8); loop.settle(240);
+    require(exact(loop.client, loop.canvas) && !loop.client.compositor.poisoned() && loop.client.compositor.presentTiles() == loop.source.tileCount(), "Tiles did not come back after a lost retirement");
+  }
+  {  scenario = 7;  // The very first packet of a stream is lost: the same, for a source that counts from 1.
+    Loop loop(640, 360, deterministic()); loop.canvas.texture(9);
+    loop.waiting = true;
+    for (int n = 0; n < 240 && !loop.source.sequence(); ++n) loop.streamTick(true);
+    require(loop.source.sequence() == 1 && !based(loop.lastPayload), "Fixture: the first packet was not a plain packet 1");
+    loop.source.lost(1); loop.answer();
+    require(based(loop.lastPayload) && baseOf(loop.lastPayload) == 0 && !loop.client.compositor.poisoned(), "A lost first packet was not followed by one that stands on nothing");
+    loop.settle(240);
+    require(exact(loop.client, loop.canvas) && loop.client.compositor.presentTiles() == loop.source.tileCount(), "The picture did not become exact after a lost first packet");
+  }
+  {  scenario = 8;  // A video frame is lost and no tile packet, but the picture changes on the tick that answers: that tick's own
+     // packet names what it follows, or it would never arrive (the client still waits) and its gap would cost every tile.
+    Loop loop(640, 360, deterministic()); still(loop, 10);
+    const uint32_t held = loop.source.sequence();
+    loop.waiting = true; loop.streamTick(true);
+    require(loop.source.sequence() == held, "Fixture: a still picture sent a tile packet");
+    loop.canvas.fill(70, 70, 200, 130, 10, 200, 30);
+    loop.source.lost(held + 1); loop.answer();
+    require(sequenceOf(loop.lastPayload) == held + 1 && based(loop.lastPayload) && baseOf(loop.lastPayload) == held, "The packet of the tick that answers a LOSS did not name what it follows");
+    require(!loop.client.compositor.poisoned() && loop.client.compositor.presentTiles() == loop.source.presentTiles() && loop.client.compositor.stats().rebases == 0 && loop.source.stats().rebases == 0 && loop.source.stats().lostTiles == 0, "A LOSS without a lost tile packet was counted as one, or its tick's packet was not taken");
+    // The next packets are plain again.
+    loop.canvas.fill(300, 200, 420, 260, 200, 10, 30); loop.settle(240);
+    require(exact(loop.client, loop.canvas) && !based(loop.lastPayload) && !loop.client.compositor.poisoned() && loop.client.compositor.stats().restarts == 0 && loop.client.compositor.presentTiles() == loop.source.tileCount(), "The picture did not become exact after a LOSS without a lost tile packet");
+    // A LOSS on a still picture leaves no mark on a later tick's packet.
+    loop.source.lost(loop.source.sequence() + 1); loop.answer();
+    loop.canvas.fill(10, 10, 60, 60, 1, 2, 3); loop.streamTick(true);
+    require(!based(loop.lastPayload) && !loop.client.compositor.poisoned(), "A LOSS marked the packet of a later tick");
+  }
+  {  scenario = 9;  // The same while the tiles rest: the answer's forced tick retires them again, and that packet names what it follows.
+    Loop loop(640, 360, deterministic()); still(loop, 11);
+    loop.streamTick(false);
+    const uint32_t held = loop.source.sequence();
+    require(loop.client.compositor.presentTiles() == 0 && !based(loop.lastPayload), "Fixture: the retirement did not reach the client as a plain packet");
+    loop.source.lost(held + 1); loop.answer(false);
+    require(sequenceOf(loop.lastPayload) == held + 1 && based(loop.lastPayload) && baseOf(loop.lastPayload) == held && !loop.client.compositor.poisoned(), "A retirement said again with the answer did not name what it follows");
+    loop.canvas.texture(12); loop.settle(240);
+    require(exact(loop.client, loop.canvas) && !loop.client.compositor.poisoned() && loop.client.compositor.stats().restarts == 0 && loop.client.compositor.presentTiles() == loop.source.tileCount(), "Tiles did not come back after a LOSS while they rested");
+  }
+}
+// The compositor's rules for a packet that names the one it follows (TSL2).
+// tiles-keep-v1, what one lost tile packet costs (synthetic pixels, a still 1920x1080 picture, the
+// packet of one small change lost, four ticks until the Host hears): tiles and tile bytes sent
+// again, tiles the client shows as plain video right after the answer, and ticks until its
+// picture is exact again. `restart` is a client that does not keep: the next packet poisons it
+// and it asks for a new source (the time until its statistics show that is not in its ticks). Printed
+// with the unit result; beyond "keeping costs a tenth" the numbers are no pass rule.
+std::string lossCostSummary;
+void lossCost() {
+  struct Cost { uint64_t tiles = 0, bytes = 0; int ticks = 0; uint32_t plainTiles = 0; };
+  const auto lose = [](Loop& loop) {
+    loop.canvas.texture(3); loop.settle(2000);
+    require(exact(loop.client, loop.canvas) && loop.source.presentTiles() == loop.source.tileCount(), "Fixture: the still picture did not become lossless");
+    loop.waiting = true; loop.canvas.fill(70, 70, 200, 130, 10, 200, 30); loop.streamTick(true);
+    const uint32_t from = sequenceOf(loop.lastPayload);
+    for (int n = 0; n < 4; ++n) loop.streamTick(true);
+    return from;
+  };
+  const auto untilExact = [](Loop& loop, Cost& cost) { while (cost.ticks < 2000 && !exact(loop.client, loop.canvas)) { loop.streamTick(true); ++cost.ticks; } require(exact(loop.client, loop.canvas), "The picture did not become exact again"); };
+  Cost keep, restart;
+  {  scenario = 101;
+    Loop loop(1920, 1080, deterministic()); const uint32_t from = lose(loop);
+    const auto before = loop.source.stats();
+    loop.source.lost(from); loop.answer(); ++keep.ticks;
+    keep.plainTiles = loop.source.tileCount() - loop.client.compositor.presentTiles();
+    untilExact(loop, keep);
+    keep.tiles = loop.source.stats().addedTiles - before.addedTiles; keep.bytes = loop.source.stats().payloadBytes - before.payloadBytes;
+    require(loop.client.compositor.stats().restarts == 0 && loop.client.compositor.stats().rebases == 1, "The client that keeps was restarted");
+  }
+  {
+    scenario = 102; Loop loop(1920, 1080, deterministic()); lose(loop);
+    // The answer's video ends the wait; the lost packet's tiles are stale on this client until the next tile packet shows the gap.
+    loop.staleExpected = true; loop.answer();
+    require(!exact(loop.client, loop.canvas) && !loop.client.compositor.poisoned(), "Fixture: the client that does not keep showed no stale tile");
+    loop.canvas.fill(300, 200, 420, 260, 200, 10, 30);
+    for (int n = 0; n < 240 && !loop.client.compositor.poisoned(); ++n) loop.streamTick(true);
+    require(loop.client.compositor.poisoned(), "Fixture: the client that does not keep was not poisoned");
+    loop.staleExpected = false;
+    restart.plainTiles = loop.source.tileCount() - loop.client.compositor.presentTiles();
+    std::destroy_at(&loop.source); std::construct_at(&loop.source, 1920u, 1080u, deterministic());
+    std::destroy_at(&loop.helper); std::construct_at(&loop.helper); loop.retired = false;
+    untilExact(loop, restart);
+    restart.tiles = loop.source.stats().addedTiles; restart.bytes = loop.source.stats().payloadBytes;
+    require(loop.client.compositor.stats().restarts == 1, "The client that does not keep was not restarted once");
+  }
+  require(keep.tiles * 10 < restart.tiles && keep.bytes * 10 < restart.bytes && keep.plainTiles * 10 < restart.plainTiles, "Keeping the tiles through a loss did not cost a tenth of a restart");
+  const auto text = [](const Cost& c) { return "{\"tilesSentAgain\":" + std::to_string(c.tiles) + ",\"tileBytes\":" + std::to_string(c.bytes) + ",\"ticksUntilExact\":" + std::to_string(c.ticks) + ",\"tilesPlainAfterLoss\":" + std::to_string(c.plainTiles) + "}"; };
+  scenario = 0;
+  lossCostSummary = ",\"lossCost1920x1080\":{\"keep\":" + text(keep) + ",\"restart\":" + text(restart) + "}";
+}
+
+void basedPacketRules() {
+  const int w = 256, h = 128; Canvas a(w, h), b(w, h); a.texture(1); b.texture(2);
+  const auto payload = [&](uint32_t sequence, const uint32_t* base, uint64_t dropPts, std::vector<uint16_t> drops, const Canvas& source, std::vector<uint16_t> adds) {
+    lossless::PayloadBuilder builder(w, h, sequence, dropPts, drops, base);
+    for (const auto i : adds) { const auto r = lossless::tileRect(i, w, h); builder.add(i, source.bgra.data() + (size_t(r.y) * w + r.x) * 4, size_t(w) * 4); }
+    return builder.finish();
+  };
+  const auto tileOf = [&](const std::vector<uint8_t>& rgba, const Canvas& source, uint16_t i) { const auto r = lossless::tileRect(i, w, h); return sameRgb(source.bgra.data() + (size_t(r.y) * w + r.x) * 4, size_t(w) * 4, rgba.data() + (size_t(r.y) * w + r.x) * 4, size_t(w) * 4, r.width, r.height); };
+  const auto ignored = [](Client& c, const std::vector<uint8_t>& packet) { return c.compositor.Accept(packet.data(), packet.size()) == lossless::Compositor::Outcome::ignored; };
+  {  // The layout: the same header, then the base, then the drops.
+    const uint32_t base = 7; const auto p = payload(9, &base, 123, {4, 5}, a, {});
+    require(p.size() == lossless::basedHeaderBytes + 4 && p[3] == '2' && lossless::isTilePayload(p.data(), p.size()) && lossless::isBasedTilePayload(p.data(), p.size()) && lossless::read32(p.data() + 8) == 9 &&
+            lossless::read32(p.data() + lossless::headerBytes) == 7 && lossless::read16(p.data() + 20) == 2 && lossless::read16(p.data() + lossless::basedHeaderBytes) == 4 && lossless::read16(p.data() + lossless::basedHeaderBytes + 2) == 5, "A based packet's layout");
+    const auto plain = payload(9, nullptr, 123, {4, 5}, a, {});
+    require(plain.size() == lossless::headerBytes + 4 && plain[3] == '1' && !lossless::isBasedTilePayload(plain.data(), plain.size()), "A plain packet's layout changed");
+  }
+  {  // It is the next packet for a client anywhere from its base on.
+    Client c(w, h); c.decoded(Client::video(a), 1000);
+    c.tile(payload(1, nullptr, 0, {}, a, {0, 1, 2}));
+    c.tile(payload(2, nullptr, 0, {}, a, {3}));
+    uint32_t base = 2;
+    c.tile(payload(5, &base, 2000, {1}, a, {6}));  // 3 and 4 were lost; whatever they touched is in its drops
+    require(c.compositor.stats().rebases == 1 && c.compositor.stats().restarts == 0 && c.compositor.presentTiles() == 5 && tileOf(c.published, a, 0) && tileOf(c.published, a, 6), "A packet that follows the client's last one was not taken with the other tiles kept");
+    c.decoded(Client::video(b), 2000);
+    require(!tileOf(c.published, a, 1) && tileOf(c.published, a, 0) && tileOf(c.published, a, 3) && c.compositor.presentTiles() == 4, "Its drops did not apply with their video frame");
+    base = 3; c.tile(payload(7, &base, 0, {}, a, {7}));  // the client is ahead of the base
+    require(c.compositor.stats().rebases == 2 && c.compositor.presentTiles() == 5, "A packet with an older base than the client's last one was not taken");
+    c.tile(payload(8, nullptr, 0, {}, b, {1}));  // plain packets go on from it
+    require(c.compositor.presentTiles() == 6 && !c.compositor.poisoned(), "A plain packet after a based one was not taken");
+    base = 8; c.tile(payload(9, &base, 0, {}, a, {}));  // right behind its base: an ordinary next packet, nothing between was lost
+    require(c.compositor.stats().packets == 6 && c.compositor.stats().rebases == 2 && !c.compositor.poisoned(), "A based packet right after the client's last one was not taken, or was counted as a loss");
+  }
+  {  // A base the client does not hold, or a number it already passed: a gap, as before.
+    Client c(w, h); c.decoded(Client::video(a), 1);
+    c.tile(payload(1, nullptr, 0, {}, a, {0}));
+    uint32_t base = 3;
+    require(ignored(c, payload(5, &base, 0, {}, a, {1})) && c.compositor.poisoned(), "A packet that follows one the client never took was taken");
+    // Poisoned: only a packet that stands on nothing starts it over.
+    base = 1; require(ignored(c, payload(6, &base, 0, {}, a, {1})) && c.compositor.poisoned() && c.compositor.stats().rebases == 0, "A poisoned compositor took a based packet");
+    base = 0; c.tile(payload(7, &base, 0, {}, b, {2}));
+    require(!c.compositor.poisoned() && c.compositor.stats().restarts == 1 && c.compositor.stats().rebases == 0 && c.compositor.presentTiles() == 1 && tileOf(c.published, b, 2), "A packet that stands on nothing did not start the compositor over");
+    // What the old tiles left in the published picture goes with the next video frame.
+    c.decoded(Client::video(b), 5);
+    require(tileOf(c.published, b, 2) && !tileOf(c.published, a, 0), "A tile of before the restart overlaid the next video frame");
+    c.tile(payload(8, nullptr, 0, {}, b, {3}));
+    require(c.compositor.presentTiles() == 2, "The source did not go on after it");
+    Client d(w, h); d.decoded(Client::video(a), 1);
+    d.tile(payload(1, nullptr, 0, {}, a, {0})); d.tile(payload(2, nullptr, 0, {}, a, {1}));
+    base = 1; require(ignored(d, payload(2, &base, 0, {}, a, {2})) && d.compositor.poisoned(), "A based packet with a number the client passed was taken");
+  }
+  {  // A new decoder under a source that counts on: its first packet stands on nothing, with any number.
+    Client c(w, h); c.decoded(Client::video(a), 1);
+    uint32_t base = 0; c.tile(payload(41, &base, 0, {}, a, {0, 1}));
+    require(c.compositor.stats().restarts == 0 && c.compositor.presentTiles() == 2 && !c.compositor.poisoned(), "A new compositor did not take a packet that stands on nothing");
+    c.tile(payload(42, nullptr, 0, {}, a, {2}));
+    require(c.compositor.presentTiles() == 3 && !c.compositor.poisoned(), "Plain packets did not go on from that number");
+  }
+  {  // Truncated at the base, or at its drops.
+    Client c(w, h); c.decoded(Client::video(a), 1);
+    uint32_t base = 0; auto cut = payload(1, &base, 0, {}, a, {}); cut.resize(lossless::headerBytes + 2);
+    require(ignored(c, cut) && c.compositor.poisoned(), "A based packet cut inside its base was taken");
+    Client d(w, h); d.decoded(Client::video(a), 1);
+    auto drops = payload(1, &base, 0, {1, 2, 3}, a, {}); drops.resize(drops.size() - 3);
+    require(ignored(d, drops) && d.compositor.poisoned(), "A based packet cut inside its drops was taken");
+  }
+}
+
 // The capture's composed BGRA view stops following the picture the encoder
 // gets (field case, League of Legends: 540 of 540 tiles of
 // the old desktop stayed present while 32 fps of the game were encoded). The
@@ -764,9 +1074,9 @@ int screenProbe(int ticks, bool moves) {
 int main(int argc, char** argv) {
   try {
     if (argc >= 3 && std::string(argv[1]) == "--screen") return screenProbe(std::atoi(argv[2]), argc >= 4 && std::string(argv[3]) == "moves");
-    codecRoundTrip(); compositorRules(); upscalerMatchesReference(); scaledCompositorRules(); tileSourceDiffing(); smallChangesAreExactAtOnce(); largeChangeSettlesWhenStill(); candidateVerification(); budgetsAndMotion(); retirement(); restartAfterLoss();
-    pictureAnchorsTiles(); pictureAnchorsScaledTiles(); scrollingStaysExact();
-    std::cout << "{\"kind\":\"lossless-tiles-unit\",\"checks\":" << checks << ",\"syntheticPixels\":true,\"encoder\":false,\"realSessionAcceptance\":false}\n";
+    codecRoundTrip(); compositorRules(); upscalerMatchesReference(); scaledCompositorRules(); tileSourceDiffing(); smallChangesAreExactAtOnce(); largeChangeSettlesWhenStill(); candidateVerification(); budgetsAndMotion(); retirement(); restartAfterLoss(); basedPacketRules(); keepsTilesAfterLoss(); lossCost();
+    scenario = 0; pictureAnchorsTiles(); pictureAnchorsScaledTiles(); scrollingStaysExact();
+    std::cout << "{\"kind\":\"lossless-tiles-unit\",\"checks\":" << checks << lossCostSummary << ",\"syntheticPixels\":true,\"encoder\":false,\"realSessionAcceptance\":false}\n";
     return 0;
-  } catch (const std::exception& error) { std::cerr << "lossless tiles: " << error.what() << '\n'; return 1; }
+  } catch (const std::exception& error) { std::cerr << "lossless tiles: " << error.what(); if (scenario) std::cerr << " (case " << scenario << ")"; std::cerr << '\n'; return 1; }
 }

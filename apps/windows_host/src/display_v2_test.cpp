@@ -1246,6 +1246,15 @@ int interleaveCases(){
     require(paused.defer(JsonParser::parse(R"({"type":"stream.lossless","protocol":"tiles-v1","resync":true})"))&&paused.defer(JsonParser::parse(R"({"type":"stream.lossless","protocol":"tiles-v1","on":false})")),"Pause was not kept");
     const auto last=paused.next();
     require(last&&!last->get("on").boolean()&&std::holds_alternative<std::nullptr_t>(last->get("resync").value),"A pause carried a restart request");++passed;}
+  // tiles-keep-v1: what the client keeps is part of the state, said by every opt-in: the latest copy's stands.
+  {WorkerPipeBacklog backlog;
+    require(backlog.defer(JsonParser::parse(R"({"type":"stream.lossless","protocol":"tiles-v1","moves":true,"resync":true,"keep":true})"))&&backlog.defer(JsonParser::parse(R"({"type":"stream.lossless","protocol":"tiles-v1","moves":true,"keep":true})")),"Opt-ins were not kept");
+    const auto kept=backlog.next();
+    require(kept&&!backlog.next()&&kept->get("resync").boolean()&&std::holds_alternative<bool>(kept->get("keep").value)&&kept->get("keep").boolean(),"A later opt-in during an RPC lost the keep mark or the restart request");
+    WorkerPipeBacklog plain;
+    require(plain.defer(JsonParser::parse(R"({"type":"stream.lossless","protocol":"tiles-v1","keep":true})"))&&plain.defer(JsonParser::parse(R"({"type":"stream.lossless","protocol":"tiles-v1","moves":true})")),"Opt-ins were not kept");
+    const auto last=plain.next();
+    require(last&&last->get("moves").boolean()&&std::holds_alternative<std::nullptr_t>(last->get("keep").value),"An older opt-in's keep mark outlived the latest");++passed;}
   // The opt-in is a state: a pause (게임 마우스) that arrives during an RPC
   // after an opt-in replaces it in place, and an opt-in after it wins again.
   {WorkerPipeBacklog backlog;

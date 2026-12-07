@@ -57,9 +57,10 @@ struct Client {
 };
 struct Link {
   int keyFrames=0,backlogs=0,inputs=0,target=20000000;std::vector<bool> paths;std::vector<std::pair<uint32_t,uint32_t>> records;std::vector<uint32_t> causes;std::vector<uint64_t> recoveries;
+  std::vector<uint32_t> tilesLost,tilesAtRecover;  // tiles-keep-v1: what the hook was told, and that as each `recover` came
   struct Sample {uint64_t rtt;uint32_t received,lost;};std::vector<Sample> samples;std::vector<std::pair<uint32_t,uint32_t>> arrived;  // per FEEDBACK: bytes arrived, bytes sent
   UdpMediaPath path;Client client;uint64_t now=10000000,upDelayUs=0;size_t wire=0;bool upCut=false,downCut=false,wssFeedback=false,socketFull=false;std::function<bool(size_t)> dropDown;std::deque<std::pair<uint64_t,Bytes>> flying;
-  UdpMediaHooks hooks(){UdpMediaHooks out{[this]{++keyFrames;},[this](uint64_t rtt,uint32_t received,uint32_t lost,uint32_t arrivedBytes,uint32_t sentBytes){samples.push_back({rtt,received,lost});arrived.push_back({arrivedBytes,sentBytes});return target;},[this]{++backlogs;},[this](bool onUdp){paths.push_back(onUdp);return target;},[this](uint64_t lastGood){recoveries.push_back(lastGood);}};out.input=[this](uint32_t,uint16_t,const std::string&){++inputs;};return out;}
+  UdpMediaHooks hooks(){UdpMediaHooks out{[this]{++keyFrames;},[this](uint64_t rtt,uint32_t received,uint32_t lost,uint32_t arrivedBytes,uint32_t sentBytes){samples.push_back({rtt,received,lost});arrived.push_back({arrivedBytes,sentBytes});return target;},[this]{++backlogs;},[this](bool onUdp){paths.push_back(onUdp);return target;},[this](uint64_t lastGood){tilesAtRecover=tilesLost;recoveries.push_back(lastGood);}};out.tilesLost=[this](uint32_t from){tilesLost.push_back(from);};out.input=[this](uint32_t,uint16_t,const std::string&){++inputs;};return out;}
   explicit Link(bool direct=false):path(hostLeg,hooks(),[this](uint32_t stage,uint32_t reason,uint32_t cause){records.push_back({stage,reason});causes.push_back(cause);},direct){}
   void step(int milliseconds=1){
     for(int n=0;n<milliseconds;++n){
@@ -364,6 +365,51 @@ void lossAnswers(){
     core::put16(&loss[2],streamEpoch);core::put64(&loss[8],0);link.path.received(link.client.seal(loss),link.now);require(link.recoveries.empty(),"A LOSS naming no frame reached the encoder");
     core::put64(&loss[8],pts);for(int n=0;n<20;++n)link.path.received(link.client.seal(loss),link.now);require(link.recoveries.size()==1,"LOSS was not rate limited");++passed;}
 }
+// tiles-keep-v1: with a LOSS the session hears, before `recover`, which tile packet the client
+// did not take; the tile packet that names what it follows passes the client's wait and the
+// plain ones sent meanwhile do not.
+Bytes tiles(uint64_t pts,uint32_t sequence,bool named){
+  Bytes bytes=media(1,false,pts,(named?28:24)+60);bytes[12]='T';bytes[13]='S';bytes[14]='L';bytes[15]=named?'2':'1';
+  for(int n=0;n<4;++n)bytes[20+n]=uint8_t(sequence>>(8*n));return bytes;
+}
+void tilesKept(){
+  const auto sequences=[](const Link& link){std::vector<uint32_t> out;for(const auto& m:link.client.delivered)if(const uint32_t s=core::tileSequence(m.bytes.data(),m.bytes.size()))out.push_back(s);return out;};
+  {Link link;
+    // Before the switch tile packets stay on WebSocket, where they arrive.
+    require(!route(link,video(1000,true)),"The first IDR did not stay on WebSocket");
+    for(uint32_t n=1;n<=3;++n)require(!route(link,tiles(1000+n,n,false)),"A tile packet left WebSocket before the switch");
+    link.handshake();link.armed();require(route(link,video(2000,true)),"The armed key frame did not go on UDP");link.step(5);
+    uint64_t pts=2000;play(link,200,pts);link.step(20);
+    // A still screen: only tile packets. One is lost for good with its repairs; two more follow before the Host hears.
+    for(uint32_t n=4;n<=5;++n){pts+=16667;require(route(link,tiles(pts,n,false)),"A tile packet did not go on UDP");link.step(16);}
+    require(sequences(link)==std::vector<uint32_t>{4,5},"Fixture: tile packets did not arrive on UDP");
+    const uint64_t good=[&]{for(auto it=link.client.delivered.rbegin();it!=link.client.delivered.rend();++it)if(it->video&&!core::tileSequence(it->bytes.data(),it->bytes.size()))return it->pts;return uint64_t(0);}();
+    link.downCut=true;pts+=16667;require(route(link,tiles(pts,6,false)),"The tile packet to lose did not go on UDP");link.step(80);link.downCut=false;
+    link.upCut=true;for(uint32_t n=7;n<=8;++n){pts+=16667;route(link,tiles(pts,n,false));link.step(16);}link.step(90);link.upCut=false;
+    require(link.stepUntil([&]{return !link.recoveries.empty();},700),"No LOSS reached the session");
+    require(link.recoveries==std::vector<uint64_t>{good}&&link.tilesLost==std::vector<uint32_t>{6}&&link.tilesAtRecover==std::vector<uint32_t>{6},"The session did not hear, before the LOSS, the tile packet the client did not take");
+    require(link.client.receiver->awaitingRecovery()&&sequences(link)==std::vector<uint32_t>{4,5},"Fixture: the client is not waiting, or took a tile packet behind the lost one");
+    // The worker's answer: the tile packet that follows 5, then the marked frame.
+    pts+=16667;require(route(link,tiles(pts-1,9,true)),"The answer's tile packet left UDP");
+    auto answer=video(pts,false,3000);require(link.path.outgoing(false,answer,true),"The answer left UDP");
+    require(link.stepUntil([&]{return !link.client.receiver->awaitingKey();},200)&&link.client.delivered.back().pts==pts,"The marked answer did not end the client's wait");
+    require(sequences(link)==std::vector<uint32_t>{4,5,9},"The client did not get exactly the tile packet that names what it follows");
+    const auto& delivered=link.client.delivered;require(core::tileSequence(delivered[delivered.size()-2].bytes.data(),delivered[delivered.size()-2].bytes.size())==9,"The tile packet did not come right before the answer");
+    pts+=16667;route(link,tiles(pts,10,false));link.step(30);
+    require(sequences(link)==std::vector<uint32_t>{4,5,9,10}&&link.stat("udpFallbacks")==0,"Tile packets did not go on after the answer");++passed;}
+  {Link link;
+    // No tile packet ever left on UDP when a video frame is lost: the one after the last that stayed on WebSocket.
+    require(!route(link,video(1000,true)),"The first IDR did not stay on WebSocket");
+    for(uint32_t n=1;n<=3;++n)require(!route(link,tiles(1000+n,n,false)),"A tile packet left WebSocket before the switch");
+    link.handshake();link.armed();require(route(link,video(2000,true)),"The armed key frame did not go on UDP");link.step(5);
+    uint64_t pts=2000;play(link,200,pts);link.step(20);
+    link.downCut=true;play(link,80,pts);link.downCut=false;link.upCut=true;play(link,120,pts);link.upCut=false;
+    require(link.stepUntil([&]{return !link.recoveries.empty();},700)&&link.tilesLost==std::vector<uint32_t>{4}&&link.tilesAtRecover==link.tilesLost,"A LOSS before any tile packet on UDP did not name the one after the last on WebSocket");++passed;}
+  {Link link;auto pts=onUdp(link);play(link,200,pts);link.step(20);
+    // No tile packet at all: nothing to say, the LOSS goes on as before.
+    link.downCut=true;play(link,80,pts);link.downCut=false;link.upCut=true;play(link,120,pts);link.upCut=false;
+    require(link.stepUntil([&]{return !link.recoveries.empty();},700)&&link.tilesLost==std::vector<uint32_t>{1},"A LOSS of a stream without tiles named a wrong packet");++passed;}
+}
 void bitrate(){
   // No FEEDBACK reaches the controller until media is on UDP.
   Link link;link.upDelayUs=20000;require(!route(link,video(1,true)),"First IDR");link.handshake();link.armed();link.step(500);require(link.samples.empty(),"FEEDBACK fed the controller off UDP");
@@ -444,7 +490,7 @@ void socketRefusals(){
 int main(){
   try{
     socketRefusals();
-    for(const auto& scenario:{exchangeRules,proofRequired,switching,firstIdrStaysOnWss,directInputGates,staleProof,fallback,retry,legEnds,tooLarge,soundAgain,stalledLeg,hostile,keyframeRequests,lossAnswers,bitrate,arrival,statistics,exhausted,sessionSignals})scenario();
+    for(const auto& scenario:{exchangeRules,proofRequired,switching,firstIdrStaysOnWss,directInputGates,staleProof,fallback,retry,legEnds,tooLarge,soundAgain,stalledLeg,hostile,keyframeRequests,lossAnswers,tilesKept,bitrate,arrival,statistics,exhausted,sessionSignals})scenario();
     std::cout<<"{\"kind\":\"udp-media-path\",\"passed\":"<<passed<<",\"link\":\"simulated\",\"sockets\":false}\n";return 0;
   }catch(const std::exception& error){std::cerr<<"UDP media path check failed: "<<error.what()<<"\n";return 1;}
 }

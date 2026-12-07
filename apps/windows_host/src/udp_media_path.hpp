@@ -42,6 +42,9 @@ struct UdpMediaHooks {
   std::function<void(const std::string&,uint16_t)> local;
   std::function<void(const std::string&,uint16_t)> reflexive;
   std::function<void(uint32_t,uint16_t,const std::string&)> input;
+  // tiles-keep-v1, right before `recover` for the same LOSS: the client's compositor took no tile packet
+  // from this sequence on (lossless_tile_source.hpp, lost).
+  std::function<void(uint32_t)> tilesLost;
 };
 class UdpMediaPath {
  public:
@@ -89,6 +92,15 @@ class UdpMediaPath {
   // Pipe reader. True: this message left WebSocket for good, with exactly its bytes.
   // `recovery`: video that answers a LOSS (the worker's mark, already taken off the bytes).
   bool outgoing(bool text,std::vector<uint8_t>& bytes,bool recovery=false){
+    // tiles-keep-v1: a tile packet that stays on WebSocket arrives. The newest such one is what a client
+    // has when a LOSS comes before any tile packet left on UDP.
+    const uint32_t tiles=text?0:udpcore::tileSequence(bytes.data(),bytes.size());
+    const bool taken=route(text,bytes,recovery);
+    if(tiles&&!taken)wssTiles_=tiles;
+    return taken;
+  }
+ private:
+  bool route(bool text,std::vector<uint8_t>& bytes,bool recovery){
     if(text){observe(bytes);return false;}
     const uint8_t kind=!bytes.empty()&&bytes[0]==2?udpcore::classAudio:udpcore::classVideo;udpcore::Envelope envelope;
     if(!udpcore::parseEnvelope(bytes.data(),bytes.size(),kind,envelope))return false;
@@ -112,6 +124,7 @@ class UdpMediaPath {
     }
     inboxBytes_+=size;inbox_.push_back({std::move(bytes),envelope.key,video,video&&recovery,!video&&audioOpus_});return true;
   }
+ public:
 
   // Channel's receive thread: the client's stream.feedback arrived on WSS (udpProbeNowUs clock).
   void wssHeard(uint64_t nowUs)noexcept{wssHeard_=nowUs;}
@@ -153,7 +166,11 @@ class UdpMediaPath {
     // The same bound for LOSS, per frame time: each one costs the encoder a forced frame.
     if(control.loss&&control.lastGood&&onUdp_&&control.epoch==epoch()&&nowUs-lossAt_>=lossIntervalUs){
       lossAt_=nowUs;sender_->recovering(nowUs);
-      std::lock_guard lock(hookMutex_);if(hooks_.recover)hooks_.recover(control.lastGood);else if(hooks_.keyFrame)hooks_.keyFrame();
+      // tiles-keep-v1: the first tile packet the client did not take. None ever left on UDP: the one after the
+      // last that stayed on WebSocket, which covers what still waits here and the answer will drop.
+      const uint32_t tiles=control.tilesFrom?control.tilesFrom:control.tilesNone?wssTiles_.load()+1:0;
+      std::lock_guard lock(hookMutex_);
+      if(hooks_.recover){if(tiles&&hooks_.tilesLost)hooks_.tilesLost(tiles);hooks_.recover(control.lastGood);}else if(hooks_.keyFrame)hooks_.keyFrame();
     }
   }
   // Leg thread, every millisecond or so while it has a sender.
@@ -298,6 +315,7 @@ class UdpMediaPath {
   std::atomic<bool> probePassed_{false},exchanged_{false},keyed_{false};
   std::atomic<uint32_t> inputMinimumEpoch_{0};
   std::atomic<uint64_t> datagrams_{0},repairs_{0},fallbacks_{0},wssHeard_{0},recoveries_{0},audioSent_{0},audioDropped_{0},backlogKeys_{0},clientKeys_{0},refused_{0},sendRefused_{0};
+  std::atomic<uint32_t> wssTiles_{0};  // tiles-keep-v1: the sequence of the newest tile packet that stayed on WebSocket
   // Guarded by mutex_.
   std::mutex mutex_;Route route_=Route::wss;bool firstKey_=false,firstKeyAsked_=false,ended_=false,audioOpus_=false;uint16_t epoch_=0;int target_=0;
   std::unique_ptr<udpcore::SessionKeys> keys_;std::deque<Item> inbox_;size_t inboxBytes_=0;std::vector<Change> changes_;

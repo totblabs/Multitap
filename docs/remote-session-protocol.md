@@ -1528,6 +1528,13 @@ the mouse the client sends `lt0-<n>` instead (at once, and in every ping until
 the release): the Host drops every tile with its next video frame and sends
 none until the next `lt1-`.
 
+Marks after the prefix, in this order, each read only by a Host that knows it:
+`m` (the client takes moves), `r` (its tiles are poisoned: start them again),
+`k` (it takes a `TSL2` packet, which names the packet it follows). After a
+udp-media-v1 LOSS a Host that saw `k` sends such a packet in front of its
+answer; it drops only the tiles the lost packets touched, and the client keeps
+the rest (tiles-keep-v1).
+
 The Host also rests the tiles by itself while the whole picture keeps moving
 (motion-rest-v1, `apps/windows_host/src/tile_motion.hpp`): a tick that wants
 tiles reads its picture back to the CPU, which a picture that changes almost

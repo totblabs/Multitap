@@ -41,6 +41,19 @@ inline bool losslessTilesPause(const std::string& nonce) { return nonce.rfind(lo
 // client's compositor, and every tile is sent again as it settles. A Host that
 // does not know it reads the opt-in (and the moves mark) as before.
 inline bool losslessTilesResync(const std::string& nonce) { return nonce.rfind("lt1-r", 0) == 0 || nonce.rfind("lt1-mr", 0) == 0; }
+// tiles-keep-v1: a "k" after those marks ("lt1-k<n>", "lt1-mk<n>", "lt1-mrk<n>"): the client's
+// compositor takes a tile packet that names the packet it follows (TSL2, lossless_tiles.hpp). After
+// a udp-media-v1 LOSS this Host then sends such a packet in front of its answer, which drops
+// only the tiles the lost packets touched: the client keeps every other tile, where before
+// the gap poisoned its compositor and every tile was sent again. The mark comes last, so a
+// Host that does not know it reads the opt-in, the moves and the restart request as before.
+inline bool losslessTilesKeep(const std::string& nonce) {
+  size_t at = std::char_traits<char>::length(losslessTilesPingPrefix);
+  if (nonce.rfind(losslessTilesPingPrefix, 0) != 0) return false;
+  if (at < nonce.size() && nonce[at] == 'm') ++at;
+  if (at < nonce.size() && nonce[at] == 'r') ++at;
+  return at < nonce.size() && nonce[at] == 'k';
+}
 
 // The composed BGRA frame of the current tick: exactly the pixels converted into
 // the NV12 that the encoder receives, cursor included.
@@ -148,12 +161,20 @@ class LosslessTileSource {
     // pane that came back while it scrolled, and the time spent looking.
     uint64_t moves = 0, moveBytes = 0, moveRefusals = 0, growTiles = 0;
     double moveMs = 0, moveCopyMs = 0, moveDetectMs = 0, moveAnchorMs = 0;
+    // tiles-keep-v1: packets sent after a loss that followed an older packet, the tiles counted
+    // absent for it (the ones the lost packets had added), and packets that stood on nothing.
+    uint64_t rebases = 0, lostTiles = 0, forgets = 0;
   };
   // `pictureWidth` x `pictureHeight`: the NV12 picture the encoder gets, smaller
   // than the source when the video is downscaled; 0 = the source size.
-  LosslessTileSource(uint32_t width, uint32_t height, LosslessSettings settings, uint32_t pictureWidth = 0, uint32_t pictureHeight = 0)
-      : width_(width), height_(height), columns_(lossless::tileColumns(width)), settings_(settings),
-        pictureWidth_(pictureWidth ? pictureWidth : width), pictureHeight_(pictureHeight ? pictureHeight : height) {
+  // `after` (tiles-keep-v1, a client that takes TSL2 only): the last sequence of the source this
+  // one replaces under the same client decoder. Its numbers go on from there, and its first
+  // packet stands on nothing (base 0), which makes the client forget every tile it holds.
+  // One numbering for the whole decoder: a packet that follows an older one (lost()) can then
+  // never be taken by a client that still holds the tiles of the source before.
+  LosslessTileSource(uint32_t width, uint32_t height, LosslessSettings settings, uint32_t pictureWidth = 0, uint32_t pictureHeight = 0, uint32_t after = 0)
+      : width_(width), height_(height), columns_(lossless::tileColumns(width)), sequence_(after), settings_(settings),
+        pictureWidth_(pictureWidth ? pictureWidth : width), pictureHeight_(pictureHeight ? pictureHeight : height), floor_(after + 1), restart_(after != 0) {
     if (!lossless::validFrame(width, height) || !settings.packetBytes || settings.packetBytes > lossless::maximumPayloadBytes ||
         settings.packetBytes < lossless::headerBytes + 4096 * 2 + lossless::addHeaderBytes + lossless::maximumTileBytes)
       throw std::runtime_error("Invalid lossless tile settings");
@@ -174,6 +195,8 @@ class LosslessTileSource {
     const auto began = Clock::now();
     if (haveTick_ && nowUs <= nowUs_) throw std::runtime_error("Lossless tile clock did not progress");
     nowUs_ = nowUs; haveTick_ = true; ++tick_; drops_.clear(); dirty(frame); pictureChanges(picture, pictureChanged);
+    // tiles-keep-v1: what lost() counted absent is dropped on the client with this tick's video, like any drop.
+    drops_.swap(lostTiles_); lostTiles_.clear();
     // Consecutive ticks on which no part of the picture changed (the screen stopped).
     stillTicks_ = std::find(pictureChanged_.begin(), pictureChanged_.end(), uint8_t(1)) != pictureChanged_.end() ? 0 : stillTicks_ + 1;
     // retire() freed it; every tile is unknown, so afterEncode refills it before any add reads it.
@@ -208,8 +231,16 @@ class LosslessTileSource {
     refill();
     const bool adds = !ended_ && initialized_ && addsAllowed && tokens_ > 0 && (!haveAdd_ || nowUs_ - lastAddUs_ >= settings_.addIntervalUs);
     const std::vector<uint32_t> quick = quickCandidates(frame, contentChanged, addsAllowed);
-    if (drops_.empty() && !adds && quick.empty() && !move_) return std::nullopt;
-    lossless::PayloadBuilder builder(width_, height_, sequence_ + 1, nowUs_, drops_);
+    // tiles-keep-v1: after lost(), or as a new source's first packet, this tick's packet names what it
+    // follows (beforeEncode took the tiles to drop). It goes at once, empty or not: until it
+    // arrives the client stands on a packet this source no longer counts from, or still shows
+    // the tiles of the source before. Nothing was lost after all: nothing has to go, but a
+    // packet this tick has anyway still says what it follows (answering_).
+    if (base_ && *base_ >= sequence_) base_.reset();
+    const bool answering = std::exchange(answering_, false), forced = restart_ || base_.has_value(), based = forced || answering;
+    const uint32_t base = restart_ ? 0 : base_.value_or(sequence_);
+    if (drops_.empty() && !adds && quick.empty() && !move_ && !forced) return std::nullopt;
+    lossless::PayloadBuilder builder(width_, height_, sequence_ + 1, nowUs_, drops_, based ? &base : nullptr);
     if (move_) {
       // First in the packet: the client shifts its layer, then takes the strip, then
       // whatever else this tick adds (a tile dropped above may come back at once).
@@ -232,7 +263,7 @@ class LosslessTileSource {
         if (!matchesPicture(i)) continue;
         const auto rect = lossless::tileRect(i, width_, height_);
         builder.add(uint16_t(i), mirror_.data() + (size_t(rect.y) * width_ + rect.x) * 4, size_t(width_) * 4);
-        tiles_[i].present = true; ++present_; ++stats_.addedTiles; ++stats_.quickTiles;
+        tiles_[i].present = true; tiles_[i].named = sequence_ + 1; ++present_; ++stats_.addedTiles; ++stats_.quickTiles;
       }
       // The tiles of a scrolling pane come back in whole tile rows (only a whole
       // row helps its next move), and they leave the bucket enough for the moves
@@ -253,7 +284,7 @@ class LosslessTileSource {
           builder.add(uint16_t(i), mirror_.data() + (size_t(rect.y) * width_ + rect.x) * 4, size_t(width_) * 4);
         }
         if (!whole || builder.size() > (first == paneFrom_ && rowBytes == before ? loneLimit : paneLimit)) { builder.rewind(rowBytes, rowAdds); break; }
-        for (size_t m = first; m < n; ++m) { tiles_[quick[m]].present = true; ++present_; ++stats_.addedTiles; ++stats_.quickTiles; ++stats_.growTiles; }
+        for (size_t m = first; m < n; ++m) { tiles_[quick[m]].present = true; tiles_[quick[m]].named = sequence_ + 1; ++present_; ++stats_.addedTiles; ++stats_.quickTiles; ++stats_.growTiles; }
       }
       if (builder.size() > before) tokens_ -= double(builder.size() - before);
     }
@@ -287,17 +318,55 @@ class LosslessTileSource {
           }
           const auto rect = lossless::tileRect(i, width_, height_);
           builder.add(uint16_t(i), mirror_.data() + (size_t(rect.y) * width_ + rect.x) * 4, size_t(width_) * 4);
-          tiles_[i].present = true; ++present_; ++stats_.addedTiles; last = i;
+          tiles_[i].present = true; tiles_[i].named = sequence_ + 1; ++present_; ++stats_.addedTiles; last = i;
         }
         if (builder.adds()) scan_ = (last + 1) % count_;
       }
       if (builder.size() > afterQuick) { tokens_ -= double(builder.size() - afterQuick); lastAddUs_ = nowUs_; haveAdd_ = true; }
     }
     stats_.payloadMs += elapsed(began);
-    if (drops_.empty() && !builder.adds()) return std::nullopt;
+    if (drops_.empty() && !builder.adds() && !forced) return std::nullopt;
     ++sequence_; ++stats_.packets; stats_.payloadBytes += builder.size();
+    if (restart_) { restart_ = false; floor_ = sequence_; ++stats_.forgets; } else if (forced) ++stats_.rebases;
+    base_.reset();
+    // What this packet named, for lost(): its drops and the tiles under its move (an add names its tile as it is coded).
+    for (const auto i : drops_) tiles_[i].named = std::max(tiles_[i].named, sequence_);
+    if (move_) for (uint32_t i = 0; i < count_; ++i) if (movedTiles_[i]) tiles_[i].named = sequence_;
     return builder.finish();
   }
+  // tiles-keep-v1. The client took no tile packet from sequence `from` on (a udp-media-v1 LOSS:
+  // it delivers in order, so the service names the first tile packet that left at or after the
+  // message it gave up; one past the last when none did). The tiles those packets named are
+  // unknown on the client now, an add that never came or a drop that never did: this source
+  // counts them absent, and its next packet drops them there and says that it follows
+  // `from - 1`. The client keeps every other tile. When `from` reaches back to the packet that
+  // made the client forget every tile (this source's first, a retire()), nothing it holds is
+  // known: every tile counts absent and the next packet stands on nothing again.
+  // Call it on the tick that answers the LOSS, before beforeEncode or retire. That tick's own
+  // packet, if it has one, names what it follows even when nothing was lost (answering_): the
+  // client still waits for the answer and its receiver passes no other tile packet, and the
+  // Host's send queue keeps no other in front of the answer (udp_media.hpp). A plain packet on
+  // that tick never arrived, and the gap it left cost the client every tile.
+  void lost(uint32_t from) {
+    if (ended_ || !from) return;
+    answering_ = true;
+    // restart_: nothing has gone since the client was last to forget everything; that packet is
+    // still to come. from > sequence_: every packet this source sent arrived.
+    if (restart_ || from > sequence_) return;
+    if (from <= floor_) {
+      for (auto& tile : tiles_) { if (tile.present) ++stats_.lostTiles; tile.present = false; tile.named = 0; }
+      present_ = 0; base_.reset(); lostTiles_.clear(); restart_ = true;
+      return;
+    }
+    base_ = std::min(base_.value_or(from - 1), from - 1);
+    for (uint32_t i = 0; i < count_; ++i) {
+      if (tiles_[i].named < from) continue;
+      if (tiles_[i].present) { tiles_[i].present = false; --present_; ++stats_.lostTiles; }
+      if (std::find(lostTiles_.begin(), lostTiles_.end(), uint16_t(i)) == lostTiles_.end()) lostTiles_.push_back(uint16_t(i));
+    }
+  }
+  // The last sequence used: what a source that replaces this one counts on from.
+  uint32_t sequence() const { return sequence_; }
   // Phase 3, after this tick's video was emitted: settle timing of the other tiles.
   void afterEncode(ComposedFrame& frame) {
     const auto began = Clock::now();
@@ -321,7 +390,13 @@ class LosslessTileSource {
     std::vector<uint16_t> all;
     if (count_ <= UINT16_MAX) { all.resize(count_); for (uint32_t i = 0; i < count_; ++i) all[i] = uint16_t(i); }
     else { ++sequence_; ended_ = true; }
-    lossless::PayloadBuilder builder(width_, height_, sequence_ + 1, nowUs_, all);
+    // tiles-keep-v1: a packet that drops every tile stands on anything, so after lost() it says so.
+    if (base_ && *base_ >= sequence_) base_.reset();
+    const bool answering = std::exchange(answering_, false), forced = !ended_ && (restart_ || base_.has_value()), based = forced || (answering && !ended_);
+    const uint32_t base = restart_ ? 0 : base_.value_or(sequence_);
+    lossless::PayloadBuilder builder(width_, height_, sequence_ + 1, nowUs_, all, based ? &base : nullptr);
+    if (forced) ++(restart_ ? stats_.forgets : stats_.rebases);
+    restart_ = false; base_.reset(); lostTiles_.clear(); floor_ = sequence_ + 1;
     stats_.droppedTiles += present_;
     for (auto& tile : tiles_) tile = Tile{};
     present_ = 0; initialized_ = false; drops_.clear(); move_.reset(); strip_.clear(); pane_.reset(); std::vector<uint8_t>().swap(current_);
@@ -352,7 +427,8 @@ class LosslessTileSource {
   using Clock = std::chrono::steady_clock;
   // changedTick: the last tick its BGRA changed (or was first seen);
   // pictureTick: the last tick its part of the picture changed.
-  struct Tile { uint64_t changedUs = 0; uint64_t checked = 0, changedTick = 0, pictureTick = 0; bool known = false, present = false; };
+  // named: the last packet (its sequence) that dropped or added the tile or moved over it.
+  struct Tile { uint64_t changedUs = 0; uint64_t checked = 0, changedTick = 0, pictureTick = 0; uint32_t named = 0; bool known = false, present = false; };
   static double elapsed(Clock::time_point began) { return std::chrono::duration<double, std::milli>(Clock::now() - began).count(); }
   capture::PixelRect rectOf(uint32_t i) const { const auto r = lossless::tileRect(i, width_, height_); return {int(r.x), int(r.y), int(r.x + r.width), int(r.y + r.height)}; }
   void dirty(ComposedFrame& frame) {
@@ -596,6 +672,14 @@ class LosslessTileSource {
   std::vector<uint8_t> previous_, pictureChanged_, converted_; const uint8_t* picture_ = nullptr;
   std::vector<capture::PixelRect> footprints_;
   std::vector<uint16_t> drops_;
+  // tiles-keep-v1. floor_: the last packet that made the client forget every tile (this
+  // source's first, a retire(), one that stood on nothing); restart_: the next packet stands
+  // on nothing (base 0) and has not gone yet; base_, lostTiles_: what the next packet
+  // follows after lost(), and the tiles it has to drop; answering_: this tick answers a LOSS,
+  // so its packet names what it follows whatever was lost (cleared by that tick's packet or the
+  // lack of one).
+  uint32_t floor_ = 1; bool restart_ = false, answering_ = false;
+  std::optional<uint32_t> base_; std::vector<uint16_t> lostTiles_;
   // tiles-v2: this tick's move, the coded rectangles that go with it, the tiles it
   // touches, and the current frame where the picture changed when it had to be put
   // together (what the detector compares the mirror with).

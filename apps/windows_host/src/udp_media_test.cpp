@@ -1308,6 +1308,123 @@ void lossRecovery() {
   ++cases;
 }
 
+// tiles-keep-v1. A lossless tile packet (lossless_tiles.hpp) travels as a video message. One
+// that names the packet it follows (TSL2) is good to its compositor whatever was lost before
+// it, so a wait passes it on; the Host learns from a LOSS which tile packet the client took last.
+Bytes tilePacket(uint64_t pts, uint32_t sequence, bool based, size_t extra = 60) {
+  Bytes value = media(1, false, 1, pts, (based ? 28 : 24) + extra, sequence);
+  value[12] = 'T'; value[13] = 'S'; value[14] = 'L'; value[15] = based ? '2' : '1';
+  for (unsigned n = 0; n < 4; ++n) value[20 + n] = uint8_t(sequence >> (8 * n));
+  return value;
+}
+void tilesKeep() {
+  {  // What the core reads of a tile packet.
+    const auto plain = tilePacket(5, 0x01020304, false), named = tilePacket(5, 77, true), frame = video(5);
+    require(tileKind(plain.data(), plain.size()) == 1 && tileKind(named.data(), named.size()) == 2 && !tileKind(frame.data(), frame.size()) && !tileKind(plain.data(), 15), "The kind of a tile packet was not read");
+    require(tileSequence(plain.data(), plain.size()) == 0x01020304 && tileSequence(named.data(), named.size()) == 77 && !tileSequence(frame.data(), frame.size()) && !tileSequence(named.data(), 23), "The sequence of a tile packet was not read");
+  }
+  const auto givenUp = [](Client& c) {  // key 1, P 2, then P 3 is lost
+    c.feed(split(classVideo, 1, video(10, 100, true))); c.feed(split(classVideo, 2, video(20)));
+    const auto lost = split(classVideo, 3, video(30, 5000)); c.feed(lost[0]); c.feed(lost[2]); c.clear();
+    c.at(c.now + 90000);
+  };
+  const auto kinds = [](const Client& c) { std::string text; for (const auto& m : c.out.messages) text += char('0' + tileKind(m.bytes.data(), m.bytes.size())); return text; };
+  {  // In a wait: a plain tile packet is dropped as before, one that names what it follows goes on.
+    Client c(20000); givenUp(c); c.clear();
+    c.feed(split(classVideo, 4, tilePacket(39, 7, false)));
+    require(c.out.messages.empty(), "A plain tile packet passed a wait");
+    const auto named = tilePacket(49, 8, true); c.feed(split(classVideo, 5, named));
+    require(c.out.messages.size() == 1 && c.out.messages[0].bytes == named && c.out.messages[0].video && !c.out.messages[0].key && c.receiver.awaitingRecovery(), "A tile packet that names what it follows did not pass the wait, or ended it");
+    c.clear(); c.feed(split(classVideo, 6, video(45)));
+    require(c.out.messages.empty(), "A P-frame passed the wait after a tile packet did");
+    c.feed(split(classRecovery, 7, video(50, 3000)));
+    require(c.videos() == 1 && c.out.messages[0].pts == 50 && !c.receiver.awaitingKey(), "The recovery frame after it did not end the wait");
+    // It is no encoder frame: the next LOSS names the recovery frame as the decoder's last.
+    c.clear(); c.feed(split(classVideo, 8, tilePacket(59, 9, true)));
+    const auto lost = split(classVideo, 9, video(60, 5000)); c.feed(lost[0]); c.feed(lost[2]); c.clear(); c.at(c.now + 90000);
+    const auto loss = c.taken(kindLoss); require(loss.size() == 1 && get64(&loss[0][8]) == 50, "A tile packet was named as the decoder's last frame");
+  }
+  {  // The answer arrives while an older frame still misses its first fragment: that frame is
+     // given up, and the whole tile packet behind it goes on before the answer, not with it.
+    for (const bool named : {true, false}) {
+      Client c(20000); givenUp(c); c.clear();
+      const auto old = split(classVideo, 4, video(40, 5000)); c.feed(old[1]);
+      c.feed(split(classVideo, 5, tilePacket(49, 8, named)));
+      require(c.out.messages.empty(), "A message passed one that was still unknown");
+      c.feed(split(classRecovery, 6, video(50, 3000)));
+      require(kinds(c) == (named ? "20" : "0") && c.out.messages.back().pts == 50 && !c.receiver.awaitingKey(), named ? "A tile packet behind a frame given up was lost with it" : "A plain tile packet survived a frame given up");
+    }
+    // Still in pieces when the answer comes: it is given up with the rest.
+    Client c(20000); givenUp(c); c.clear();
+    const auto old = split(classVideo, 4, video(40, 5000)); c.feed(old[1]);
+    const auto pieces = split(classVideo, 5, tilePacket(49, 8, true, 3000)); c.feed(pieces[0]);
+    c.feed(split(classRecovery, 6, video(50, 3000)));
+    require(kinds(c) == "0" && !c.receiver.awaitingKey(), "A tile packet in pieces was passed on, or held the answer");
+  }
+  {  // Outside a wait it is delivered in order like any message.
+    Client c(20000); c.feed(split(classVideo, 1, video(10, 100, true))); c.clear();
+    c.feed(split(classVideo, 3, tilePacket(29, 2, true)));
+    require(c.out.messages.empty(), "A tile packet overtook the frame before it");
+    c.feed(split(classVideo, 2, video(20)));
+    require(kinds(c) == "02", "A tile packet was not delivered after the frame before it");
+  }
+  const auto pump = [](Sender& sender, uint64_t& now, uint64_t us) { Plain p; std::vector<Plain> out; for (const uint64_t end = now + us; now < end; now += 500) while (sender.next(now, p)) out.push_back(p); return out; };
+  const auto lossFor = [](uint32_t id) { Bytes loss(lossBytes); loss[0] = kindLoss; put16(&loss[2], 1); put32(&loss[4], id); put64(&loss[8], 20); return loss; };
+  {  // Host: a LOSS names the first tile packet the client did not take.
+    auto sender = provenSender(); uint64_t now = 1000;
+    const auto tiles = [&](uint32_t id) { const auto loss = lossFor(id); return sender.control(loss.data(), loss.size(), now); };
+    require(tiles(1).tilesFrom == 0 && tiles(1).tilesNone, "A Host that sent no tile packet named one");
+    // IDs: 1 video, 2 tiles 5, 3 video, 4 tiles 6, 5 video.
+    sender.video(video(1, 100), false); sender.video(tilePacket(2, 5, false), false); sender.video(video(3, 100), false); sender.video(tilePacket(4, 6, true), false); sender.video(video(5, 100), false);
+    pump(sender, now, 50000);
+    require(!sender.waiting(), "Fixture: the five messages did not leave");
+    for (const auto [id, from] : {std::pair<uint32_t, uint32_t>{1, 5}, {2, 5}, {3, 6}, {4, 6}, {5, 7}, {9, 7}}) {
+      const auto c = tiles(id);
+      require(c.tilesFrom == from && !c.tilesNone && c.lostId == id, "A LOSS did not name the first tile packet at or after the message given up");
+    }
+    // One that still waits here when the answer is queued never leaves: it is the one after the last sent.
+    sender.video(tilePacket(6, 7, false), false);
+    require(tiles(6).tilesFrom == 7, "A tile packet that had not left was not counted as lost");
+  }
+  {  // Host: the answer replaces what waits, but the tile packet made with it stays in front of it.
+    for (const bool key : {false, true}) {
+      auto sender = provenSender(); uint64_t now = 1000;
+      const auto named = tilePacket(29, 9, true), answer = video(30, 3000, key);
+      sender.video(video(10, 2000), false); sender.video(tilePacket(19, 8, false), false); sender.video(named, false);
+      sender.recovering(now);
+      require(sender.video(answer, key, !key).queued && sender.heldBytes() == named.size() + answer.size(), "The answer did not replace what waited, or took the tile packet made with it");
+      Fragment f; std::vector<std::pair<uint32_t, uint8_t>> order;
+      for (const auto& p : pump(sender, now, 50000)) if (parseFragment(p.bytes.data(), p.size, f) && f.index == 0) order.push_back({f.id, f.cls});
+      require(order.size() == 2 && order[0] == std::pair<uint32_t, uint8_t>{1, classVideo} && order[1] == std::pair<uint32_t, uint8_t>{2, uint8_t(key ? classVideo : classRecovery)}, "The tile packet did not leave right before the answer");
+      const auto loss = lossFor(1); require(sender.control(loss.data(), loss.size(), now).tilesFrom == 9, "The kept tile packet was not the first one sent");
+    }
+    // A plain one at the back is dropped as before; one that is not at the back was made for an older answer.
+    auto sender = provenSender(); uint64_t now = 1000;
+    sender.video(tilePacket(9, 8, true), false); sender.video(tilePacket(19, 9, false), false);
+    sender.recovering(now); const auto answer = video(20, 3000);
+    require(sender.video(answer, false, true).queued && sender.heldBytes() == answer.size(), "A tile packet that was not made with the answer stayed");
+    // A message that has begun to leave stays as before, and the tile packet behind it too.
+    auto busy = provenSender(); uint64_t at = 1000; const auto big = video(10, 60000), named = tilePacket(19, 4, true);
+    Plain p; require(busy.video(big, false).queued && busy.next(at, p), "Fixture: the big frame did not start");
+    require(busy.video(video(15, 2000), false).queued && busy.video(named, false).queued, "Fixture: the frames behind it were not taken"); busy.recovering(at);
+    require(busy.video(answer, false, true).queued && busy.heldBytes() == big.size() + named.size() + answer.size(), "A message under way or the tile packet was dropped for the answer");
+  }
+  {  // Host: a source that counts from 1 again starts the list over, and a long list forgets its start.
+    auto sender = provenSender(); uint64_t now = 1000;
+    const auto tiles = [&](uint32_t id) { const auto loss = lossFor(id); return sender.control(loss.data(), loss.size(), now); };
+    sender.video(tilePacket(1, 5, false), false); sender.video(tilePacket(2, 6, false), false); sender.video(tilePacket(3, 1, false), false);
+    pump(sender, now, 50000);
+    require(tiles(1).tilesFrom == 1 && tiles(3).tilesFrom == 1 && tiles(4).tilesFrom == 2, "A new source's numbers were mixed with the old one's");
+    for (uint32_t n = 2; n <= 700; ++n) { sender.video(tilePacket(10 + n, n, false), false); pump(sender, now, 2000); }
+    require(!sender.waiting(), "Fixture: the tile packets did not leave");
+    // IDs 4..702 carry sequences 2..700; the list holds the last 512 (sequences 189..700).
+    const auto old = tiles(100), edge = tiles(191), kept = tiles(300), last = tiles(900);
+    require(old.tilesFrom == 0 && !old.tilesNone, "A LOSS older than the list named a tile packet");
+    require(edge.tilesFrom == 0 && kept.tilesFrom == 298 && last.tilesFrom == 701, "The list did not name the packet after the message given up");
+  }
+  ++cases;
+}
+
 // parity-v1: a message followed by parity loses a fragment and is whole again without a NACK.
 void parityRules() {
   const auto parities = [](uint32_t id, const Bytes& message, uint8_t cls = classVideo) {
@@ -2076,7 +2193,7 @@ int main() {
     if (std::string(only) == "recovery") { recoverySimulation(); std::cout << "udp-media: recovery table only\n"; return 0; }
     rfc7748(); rfc5869(); nistGcm(); keySchedule(); framingLayout(); tamper(); replay(); retransmissionTakesNewSequence();
     fragments(); inOrderDelivery(); nackTiming(); rttFromTail(); giveUpDeadline(); dropUntilKey(); keyFrameRules(); epochs(); tailHandling();
-    feedbackTiming(); audioRules(); pacer(); wirePace(); resendBuffer(); repairBudget(); tailTiming(); silence(); addressProof(); keyFrameMerging(); lossRecovery(); parityRules(); quickNack(); resendMemory(); backoff(); sendQueue(); pathRule();
+    feedbackTiming(); audioRules(); pacer(); wirePace(); resendBuffer(); repairBudget(); tailTiming(); silence(); addressProof(); keyFrameMerging(); lossRecovery(); tilesKeep(); parityRules(); quickNack(); resendMemory(); backoff(); sendQueue(); pathRule();
     maliciousPlaintext(); windowBounds(); fuzz(); simulation(); recoverySimulation(); paritySimulation(); quickSimulation(); aesCost();
     std::cout << "udp-media: " << cases << " cases, " << checks << " checks passed\n";
     return 0;

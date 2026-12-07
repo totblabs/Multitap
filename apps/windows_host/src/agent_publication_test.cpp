@@ -77,6 +77,17 @@ int main(){try{
     require(f.drain()&&f.sent.size()==1&&f.sent[0].get("type").string()=="host.diagnostics"&&f.sent[0].get("report").get("probe").number()==1,"The diagnostics report was not queued");
     f.agent.diagnosticsTestTick();f.agent.diagnosticsTestJoin();require(f.bridge.diagnosticCalls==1,"The schedule's rate limit was bypassed");++checks;}
   {Fixture f;f.agent.diagnosticsTestTick();f.agent.diagnosticsTestJoin();require(f.bridge.diagnosticCalls==0,"Diagnostics ran without the broker's acknowledgement");++checks;}
+  // The capabilities acknowledgement is written to the Host record for a channel's first one and when its
+  // answer changes. A Host that announces on every display probe is acknowledged every ten seconds.
+  {Fixture f;const std::string plain=R"({"type":"host.capabilities.ack","accepted":true})",signin=R"({"type":"host.capabilities.ack","accepted":true,"signinServiceProtocol":"signin-service-v1"})";
+    require(f.agent.publicationTestAckRecords()==0,"An acknowledgement was recorded before one came");
+    f.agent.localControl(plain);require(f.agent.publicationTestAckRecords()==1,"A channel's first acknowledgement was not recorded");
+    for(int i=0;i<500;++i)f.agent.localControl(plain);require(f.agent.publicationTestAckRecords()==1,"The same acknowledgement was recorded again");
+    f.agent.localControl(signin);f.agent.localControl(signin);require(f.agent.publicationTestAckRecords()==2,"A changed answer was not recorded once");
+    f.agent.localControl(plain);require(f.agent.publicationTestAckRecords()==3,"The answer's change back was not recorded");
+    f.agent.publicationTestChannelLost("transport_closed");f.agent.publicationTestNewChannel();
+    f.agent.localControl(plain);f.agent.localControl(plain);require(f.agent.publicationTestAckRecords()==4,"The next channel's first acknowledgement was not recorded once");++checks;
+  }
   // The broker's answer to a report reaches the delivery tracking (tuning #8).
   {Fixture f;f.agent.localControl(R"({"type":"host.diagnostics.ack","accepted":true})");f.agent.localControl(R"({"type":"host.diagnostics.ack","accepted":false})");
     require(f.bridge.acks==std::vector<bool>{true,false}&&f.drain()&&f.sent.empty(),"A diagnostics ACK was lost or answered");++checks;}
@@ -127,6 +138,22 @@ int main(){try{
     worker.localControl(R"({"type":"stream.lossless","protocol":"tiles-v1","moves":true,"resync":true})");require(worker.losslessResyncTestCount(session)==3&&worker.losslessMovesTestRequested(session),"A forwarded restart request was not taken");
     worker.localControl(R"({"type":"stream.lossless","protocol":"tiles-v1","on":false,"resync":true})");require(worker.losslessResyncTestCount(session)==3&&!worker.losslessTestRequested(session),"A pause counted a restart");
     require(worker.losslessResyncTestCount("00000000-0000-0000-0000-000000000002")==0,"Restarts not bound to their session");
+    // tiles-keep-v1: the "k" after the other marks (or the forwarded "keep") says the client takes a
+    // packet that names the one it follows. Each opt-in says it again; a pause says nothing about it.
+    require(!worker.losslessKeepTestRequested(session),"A client that never said so keeps tiles");
+    worker.localControl(R"({"type":"ping","id":"lt1-mrk21"})");require(worker.losslessKeepTestRequested(session)&&worker.losslessResyncTestCount(session)==4&&worker.losslessMovesTestRequested(session)&&worker.losslessTestRequested(session)&&!worker.losslessKeepTestRequested("00000000-0000-0000-0000-000000000002"),"A keep mark with moves and a restart was not taken, or the other marks were lost");
+    worker.localControl(R"({"type":"ping","id":"lt1-mk22"})");require(worker.losslessKeepTestRequested(session)&&worker.losslessResyncTestCount(session)==4&&worker.losslessMovesTestRequested(session),"A keep mark with moves was not taken, or counted a restart");
+    worker.localControl(R"({"type":"ping","id":"lt0-23"})");require(worker.losslessKeepTestRequested(session)&&!worker.losslessTestRequested(session),"A pause changed what the client keeps");
+    worker.localControl(R"({"type":"ping","id":"lt1-k24"})");require(worker.losslessKeepTestRequested(session)&&!worker.losslessMovesTestRequested(session)&&worker.losslessTestRequested(session),"A keep mark alone was not taken");
+    worker.localControl(R"({"type":"ping","id":"lt1-m25"})");require(!worker.losslessKeepTestRequested(session)&&worker.losslessMovesTestRequested(session),"An opt-in without the mark kept it");
+    worker.localControl(R"({"type":"ping","id":"lt1-k24"})");worker.localControl(R"({"type":"ping","id":"lt1-26k"})");require(!worker.losslessKeepTestRequested(session)&&worker.losslessTestRequested(session),"A letter inside the number was read as the mark");
+    worker.localControl(R"({"type":"stream.lossless","protocol":"tiles-v1","moves":true,"keep":true})");require(worker.losslessKeepTestRequested(session)&&worker.losslessMovesTestRequested(session)&&worker.losslessResyncTestCount(session)==4,"A forwarded keep mark was not taken");
+    worker.localControl(R"({"type":"stream.lossless","protocol":"tiles-v1","moves":true,"keep":"yes"})");require(!worker.losslessKeepTestRequested(session),"A keep mark that is not a boolean was taken");
+    worker.localControl(R"({"type":"stream.lossless","protocol":"tiles-v1","moves":true,"resync":true,"keep":true})");require(worker.losslessKeepTestRequested(session)&&worker.losslessResyncTestCount(session)==5,"A forwarded keep mark with a restart was not taken");
+    {Fixture f;f.agent.localControl(R"({"type":"ping","id":"lt1-mrk27"})");
+      require(f.drain()&&f.sent.size()==1&&f.sent[0].get("id").string()=="lt1-mrk27"&&f.bridge.controls.size()==1&&f.bridge.controls[0].get("moves").boolean()&&f.bridge.controls[0].get("resync").boolean()&&std::holds_alternative<bool>(f.bridge.controls[0].get("keep").value)&&f.bridge.controls[0].get("keep").boolean(),"Session0 did not forward the keep mark");
+      f.agent.localControl(R"({"type":"ping","id":"lt1-mr28"})");f.agent.localControl(R"({"type":"ping","id":"lt0-29"})");f.agent.localControl(R"({"type":"ping","id":"lt1-k30"})");
+      require(f.drain()&&f.bridge.controls.size()==4&&std::holds_alternative<std::nullptr_t>(f.bridge.controls[1].get("keep").value)&&std::holds_alternative<std::nullptr_t>(f.bridge.controls[2].get("keep").value)&&!f.bridge.controls[2].get("on").boolean()&&f.bridge.controls[3].get("keep").boolean()&&std::holds_alternative<std::nullptr_t>(f.bridge.controls[3].get("moves").value),"An opt-in without the mark, or a pause, was forwarded with it");}
     {Fixture f;f.agent.localControl(R"({"type":"ping","id":"lt1-mr14"})");
       require(f.drain()&&f.sent.size()==1&&f.sent[0].get("id").string()=="lt1-mr14"&&f.bridge.controls.size()==1&&f.bridge.controls[0].get("moves").boolean()&&std::holds_alternative<bool>(f.bridge.controls[0].get("resync").value)&&f.bridge.controls[0].get("resync").boolean(),"Session0 did not forward the restart request");
       f.agent.localControl(R"({"type":"ping","id":"lt1-m15"})");require(f.drain()&&f.bridge.controls.size()==2&&std::holds_alternative<std::nullptr_t>(f.bridge.controls[1].get("resync").value),"A plain opt-in was forwarded as a restart");}
@@ -221,6 +248,15 @@ int main(){try{
     worker.localControl(R"({"type":"stream.recover","sessionId":"00000000-0000-0000-0000-000000000001","pts":700})");
     worker.localControl(R"({"type":"stream.recover","sessionId":"00000000-0000-0000-0000-000000000001","pts":800})");
     require(worker.publicationTestRecoverRequested()==701,"The worker did not keep the oldest last good frame");
+    // tiles-keep-v1: the LOSS says which tile packet the client did not take; the oldest wins, junk and another session's are not taken.
+    require(worker.publicationTestTilesLost()==0,"A LOSS without a tile packet named one");
+    for(const char* tiles:{"0","-3","1.5","\"7\"","4294967296"})worker.localControl(std::string(R"({"type":"stream.recover","sessionId":"00000000-0000-0000-0000-000000000001","pts":650,"tiles":)")+tiles+"}");
+    require(worker.publicationTestTilesLost()==0&&worker.publicationTestRecoverRequested()==651,"A malformed tile packet number was taken, or stopped the LOSS");
+    worker.localControl(R"({"type":"stream.recover","sessionId":"00000000-0000-0000-0000-000000000002","pts":5,"tiles":3})");
+    worker.localControl(R"({"type":"stream.recover","sessionId":"00000000-0000-0000-0000-000000000001","pts":1.5,"tiles":4})");
+    require(worker.publicationTestTilesLost()==0&&worker.publicationTestRecoverRequested()==651,"A tile packet number came in with a LOSS that was not taken");
+    for(const char* tiles:{"40","30","35","4294967295"})worker.localControl(std::string(R"({"type":"stream.recover","sessionId":"00000000-0000-0000-0000-000000000001","pts":660,"tiles":)")+tiles+"}");
+    require(worker.publicationTestTilesLost()==30&&worker.publicationTestRecoverRequested()==651,"The worker did not keep the oldest tile packet the client missed");
     ++checks;}
   {Fixture f;f.bridge.output(false,video(1,1000));require(f.drain(),"Fixed publication failed");
     for(int k=0;k<3;++k)f.agent.localControl(feedback(1,1,5000000+uint64_t(k)*200000));

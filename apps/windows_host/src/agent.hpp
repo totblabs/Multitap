@@ -149,6 +149,9 @@ class AgentBridge {
   // udp-media-v1 LOSS: frames after `lastGoodPts` never reached the client's decoder. The
   // next frame references only that frame or older, or is an IDR. Any Agent thread; only store it.
   virtual void recover(uint64_t) { keyFrame(); }
+  // tiles-keep-v1, right before `recover` for the same LOSS: the client took no tile packet from this
+  // sequence on (lossless_tile_source.hpp, lost). Any Agent thread; only store it.
+  virtual void tilesLost(uint32_t) {}
 };
 // hostAction 241 stage: why the Host closed an established broker channel
 // (labels: server/admin/js/labels.js hostChannelCloseCodes). Index 0 unused.
@@ -427,6 +430,8 @@ class Agent {
   bool losslessTestRequested(const std::string& session)const{return losslessRequested(session);}
   bool losslessMovesTestRequested(const std::string& session)const{return losslessMoves(session);}
   uint64_t losslessResyncTestCount(const std::string& session)const{return losslessResync(session);}
+  bool losslessKeepTestRequested(const std::string& session)const{return losslessKeep(session);}
+  uint32_t publicationTestTilesLost(){return tilesLostRequested_.load();}
   // The send loop's diagnostics step, and the wait the connection end does.
   void diagnosticsTestTick(){collectDiagnostics();}
   void diagnosticsTestJoin(){joinDiagnostics();}
@@ -454,7 +459,9 @@ class Agent {
   void publicationTestChannelLost(const char* failure){closeTransport(failure);channelEnded(failure);}
   // The sender's write failed before run() closed the channel (the order a dark network gives a waiting write).
   void publicationTestSendFailedThenLost(){sendFailed(ERROR_WINHTTP_CONNECTION_ERROR);closeTransport("transport_closed");channelEnded("transport_closed");}
-  void publicationTestNewChannel(){{std::lock_guard lock(queueMutex_);queueClosed_=false;}resume_.channel();}
+  void publicationTestNewChannel(){{std::lock_guard lock(queueMutex_);queueClosed_=false;}channelState();}
+  // How many capabilities acknowledgements were written to the Host record (hostAction 291).
+  uint32_t publicationTestAckRecords()const{return capabilityAckRecords_.load();}
   // Restart recovery: run()'s wait after a channel end, and a dial that got through.
   uint32_t publicationTestChannelEndWait(uint32_t remoteCloseCode){return channelEndWait(remoteCloseCode);}
   // run()'s wait after the channel ended with this receive error and peer close status (its first close already made).
@@ -738,8 +745,20 @@ class Agent {
   // (the broker keeps only the newest eight Host events).
   // resourcesUptime_: the broker's ACK named host-resources-v2 (uptime in the heartbeat's resources).
   std::atomic<bool> keyFrameRequested_{false}, closingNegotiated_{false}, resourcesUptime_{false}, signinNegotiated_{false};
+  // hostAction 291 (the capabilities acknowledgement) is written for a channel's first one and when its
+  // answer changes (-1: none on this channel yet). Written for every one, a Host that announced on each
+  // display probe (someone on it through Remote Desktop) wrote the row every ten seconds, and the rows the
+  // server keeps for a Host, and the Host's own record, then held under an hour and a half.
+  std::atomic<int> capabilityAckRecorded_{-1}; std::atomic<uint32_t> capabilityAckRecords_{0};
+  void channelState(){capabilityAckRecorded_=-1;resume_.channel();}
   // udp-media-v1 LOSS for the capture loop: the oldest last-good PTS asked for, plus one (0: none).
   std::atomic<uint64_t> recoverRequested_{0};
+  // tiles-keep-v1: with a LOSS, the first tile packet the client did not take (0: not known or none). The oldest waiting.
+  std::atomic<uint32_t> tilesLostRequested_{0};
+  void requestTilesLost(uint32_t from) {
+    uint32_t seen = tilesLostRequested_.load();
+    while (from && (!seen || from < seen) && !tilesLostRequested_.compare_exchange_weak(seen, from)) {}
+  }
   void requestRecover(uint64_t lastGood) {
     const uint64_t want = lastGood + 1; uint64_t seen = recoverRequested_.load();
     while ((!seen || want < seen) && !recoverRequested_.compare_exchange_weak(seen, want)) {}
@@ -795,21 +814,29 @@ class Agent {
   // losslessMoves_: that client also takes moves and rectangles ("lt1-m", tiles-v2).
   // losslessResync_: restarts that client asked for ("lt1-mr", tiles-resync-v1); a
   // stream starts its tile source again whenever it sees this count change.
-  mutable std::mutex losslessMutex_; std::string losslessSession_; bool losslessOn_ = false, losslessMoves_ = false; uint64_t losslessResync_ = 0;
+  // losslessKeep_: that client takes a packet that names the one it follows ("lt1-mrk", tiles-keep-v1).
+  // losslessAfter_: the last tile sequence a source of this session used; the next source of a
+  // client that keeps counts on from it (lossless_tile_source.hpp, `after`).
+  mutable std::mutex losslessMutex_; std::string losslessSession_; bool losslessOn_ = false, losslessMoves_ = false, losslessKeep_ = false; uint64_t losslessResync_ = 0; uint32_t losslessAfter_ = 0;
   bool losslessRequested(const std::string& session) const { std::lock_guard lock(losslessMutex_); return !session.empty() && session == losslessSession_ && losslessOn_; }
   bool losslessMoves(const std::string& session) const { std::lock_guard lock(losslessMutex_); return !session.empty() && session == losslessSession_ && losslessMoves_; }
   uint64_t losslessResync(const std::string& session) const { std::lock_guard lock(losslessMutex_); return !session.empty() && session == losslessSession_ ? losslessResync_ : 0; }
-  void requestLossless(bool on = true, bool moves = false, bool resync = false) {
+  bool losslessKeep(const std::string& session) const { std::lock_guard lock(losslessMutex_); return !session.empty() && session == losslessSession_ && losslessKeep_; }
+  // What a new tile source of this session counts on from, and where one that ends leaves it.
+  uint32_t losslessAfter(const std::string& session) const { std::lock_guard lock(losslessMutex_); return !session.empty() && session == losslessSession_ && losslessKeep_ ? losslessAfter_ : 0; }
+  void losslessEnded(const std::string& session, uint32_t sequence) { std::lock_guard lock(losslessMutex_); if (!session.empty() && session == losslessSession_) losslessAfter_ = std::max(losslessAfter_, sequence); }
+  void requestLossless(bool on = true, bool moves = false, bool resync = false, bool keep = false) {
     // Session0 answers pings itself; the worker owning the encoder needs the opt-in.
     if (bridge_) {
       std::string control = !on ? R"({"type":"stream.lossless","protocol":"tiles-v1","on":false)" : moves ? R"({"type":"stream.lossless","protocol":"tiles-v1","moves":true)" : R"({"type":"stream.lossless","protocol":"tiles-v1")";
       if (on && resync) control += R"(,"resync":true)";
+      if (on && keep) control += R"(,"keep":true)";
       bridge_->control(JsonParser::parse(control + '}')); return;
     }
     std::lock_guard lock(losslessMutex_);
     // A pause says nothing about moves; an opt-in says which entries the client takes.
-    if (losslessSession_ != sessionId_) { losslessMoves_ = false; losslessResync_ = 0; }
-    losslessSession_ = sessionId_; losslessOn_ = on; if (on) losslessMoves_ = moves;
+    if (losslessSession_ != sessionId_) { losslessMoves_ = losslessKeep_ = false; losslessResync_ = 0; losslessAfter_ = 0; }
+    losslessSession_ = sessionId_; losslessOn_ = on; if (on) { losslessMoves_ = moves; losslessKeep_ = keep; }
     if (on && resync) ++losslessResync_;
   }
 #ifdef MULTITAP_TRACK_SOURCE_TEST
@@ -862,7 +889,7 @@ class Agent {
       const auto input=grant->direct?std::make_shared<DirectInputDispatcher>([this](const DirectInputItem& item){directInput(item);}):nullptr;
       directInput_.store(input);
       auto leg=UdpProbeLeg::start(std::move(*grant),{[](uint32_t stage,uint32_t relay){recordHostEvent("hostAction",{{"action",udpProbeAction},{"stage",stage},{"error",relay},{"ok",stage==udpStageBound}});},udpResolveRelay,
-        {[this]{bridge_->keyFrame();},[this](uint64_t rtt,uint32_t received,uint32_t lost,uint32_t arrivedBytes,uint32_t sentBytes){return adaptive_.udpFeedback(rtt,received,lost,arrivedBytes,sentBytes);},[this]{adaptive_.udpBacklog();},[this](bool onUdp){adaptive_.udpPath(onUdp);return adaptive_.target();},[this](uint64_t lastGood){bridge_->recover(lastGood);},[this,session=sessionId_](const std::string& address,uint16_t port){text("{\"type\":\"udp.local\",\"protocol\":\"udp-direct-v1\",\"sessionId\":"+jsonQuote(session)+",\"address\":"+jsonQuote(address)+",\"port\":"+std::to_string(port)+"}");},[this,session=sessionId_](const std::string& address,uint16_t port){text("{\"type\":\"udp.local\",\"protocol\":\"udp-direct-v1\",\"candidateType\":\"srflx\",\"sessionId\":"+jsonQuote(session)+",\"address\":"+jsonQuote(address)+",\"port\":"+std::to_string(port)+"}");},[input,relative=udpRelativeAllowed_](uint32_t sequence,uint16_t,const std::string& body){try{if(input&&validDirectInput(JsonParser::parse(body),relative))input->submit(false,{sequence,body,hostMonotonicUs()});}catch(...){}}},
+        {[this]{bridge_->keyFrame();},[this](uint64_t rtt,uint32_t received,uint32_t lost,uint32_t arrivedBytes,uint32_t sentBytes){return adaptive_.udpFeedback(rtt,received,lost,arrivedBytes,sentBytes);},[this]{adaptive_.udpBacklog();},[this](bool onUdp){adaptive_.udpPath(onUdp);return adaptive_.target();},[this](uint64_t lastGood){bridge_->recover(lastGood);},[this,session=sessionId_](const std::string& address,uint16_t port){text("{\"type\":\"udp.local\",\"protocol\":\"udp-direct-v1\",\"sessionId\":"+jsonQuote(session)+",\"address\":"+jsonQuote(address)+",\"port\":"+std::to_string(port)+"}");},[this,session=sessionId_](const std::string& address,uint16_t port){text("{\"type\":\"udp.local\",\"protocol\":\"udp-direct-v1\",\"candidateType\":\"srflx\",\"sessionId\":"+jsonQuote(session)+",\"address\":"+jsonQuote(address)+",\"port\":"+std::to_string(port)+"}");},[input,relative=udpRelativeAllowed_](uint32_t sequence,uint16_t,const std::string& body){try{if(input&&validDirectInput(JsonParser::parse(body),relative))input->submit(false,{sequence,body,hostMonotonicUs()});}catch(...){}},[this](uint32_t from){bridge_->tilesLost(from);}},
         [](uint32_t stage,uint32_t reason,uint32_t cause){recordHostEvent("hostAction",{{"action",udpPathAction},{"stage",stage},{"error",reason},{"cause",cause},{"ok",stage!=udpPathOnWss}});}});
       if(auto old=udpProbe_.exchange(std::move(leg)))old->close();
     } catch (...) { }
@@ -1048,7 +1075,7 @@ class Agent {
     { std::lock_guard lock(queueMutex_); queue_.clear(); }
     { std::lock_guard lock(dropMutex_); dropReported_ = false; droppedVideo_ = droppedOther_ = 0; }
     audioSend_.clear();
-    keyFrameRequested_ = false; recoverRequested_ = 0;
+    keyFrameRequested_ = false; recoverRequested_ = 0; tilesLostRequested_ = 0;
     sessionId_.clear();
   }
   // The session worker's start. What startStream throws before its capture thread runs (the checks of the
@@ -1343,6 +1370,11 @@ class Agent {
         // Lossless tiles start only after this session's client opted in.
         // losslessRetired: the client was told to drop every tile (losslessStreamTick).
         std::unique_ptr<LosslessTileSource> lossless;std::unique_ptr<ParallelWork> losslessHelper;CapturedComposedFrame<Capture> composed(capture);bool losslessRetired=false;uint64_t losslessResyncSeen=losslessResync(session);
+        // tiles-keep-v1: a source that ends leaves its last sequence for the next one of this session.
+        const auto endLossless=[&]{if(lossless){losslessEnded(session,lossless->sequence());lossless.reset();losslessHelper.reset();}};
+        struct LosslessEnd{decltype(endLossless)& end;~LosslessEnd(){try{end();}catch(...){}}}losslessEnd{endLossless};
+        // The LOSS this tick answers named tile packets the client did not take: the source counts their tiles absent.
+        const auto tilesLost=[&]{const uint32_t from=tilesLostRequested_.exchange(0);if(from&&lossless&&losslessKeep(session))lossless->lost(from);};
         uint64_t losslessBytes=0,losslessPackets=0;double losslessMs=0;
         // A software encoder's overload may pace capture below the requested rate (EncodeScaleController::fps).
         auto period = std::chrono::microseconds(1000000 / encoder.captureFps()); FramePacer pacer; FrameCap cap;
@@ -1441,7 +1473,7 @@ class Agent {
         const auto stillTick=[&](const std::vector<uint8_t>& nv12){
           const auto pts=std::chrono::duration_cast<std::chrono::microseconds>(Clock::now()-beginning).count();failureReason="encoder_failed";captureStage=8;
           const bool keyFrame=keyFrameRequested_.exchange(false);if(keyFrame){encoder.requestKeyFrame();++stall.keyRequests;}
-          if(const uint64_t lost=recoverRequested_.exchange(0)){answerLoss=true;++stall.lossAnswers;if(keyFrame||!encoder.recover(lost-1)){if(!keyFrame)encoder.requestKeyFrame();++stall.lossKeys;}}
+          if(const uint64_t lost=recoverRequested_.exchange(0)){answerLoss=true;++stall.lossAnswers;if(keyFrame||!encoder.recover(lost-1)){if(!keyFrame)encoder.requestKeyFrame();++stall.lossKeys;}tilesLost();}
           const bool force=keyFrame||answerLoss;
           const EncoderPicture picture{nv12.data(),nullptr,{}};
           std::vector<Frame> outputs;std::optional<LosslessTick> tiled;
@@ -1613,12 +1645,12 @@ class Agent {
           // udp-media-v1 LOSS: frames after the client's last good one never reached its
           // decoder. This tick's frame references only that one or older (reference
           // invalidation) or is an IDR, and is marked as the answer.
-          if(const uint64_t lost=recoverRequested_.exchange(0)){answerLoss=true;++stall.lossAnswers;if(keyFrame||!encoder.recover(lost-1)){if(!keyFrame)encoder.requestKeyFrame();++stall.lossKeys;}}
+          if(const uint64_t lost=recoverRequested_.exchange(0)){answerLoss=true;++stall.lossAnswers;if(keyFrame||!encoder.recover(lost-1)){if(!keyFrame)encoder.requestKeyFrame();++stall.lossKeys;}tilesLost();}
           const bool force=keyFrame||answerLoss;
           // tiles-resync-v1: the client's tiles are poisoned and it asked for them
           // again. A new source numbers its packets from 1, which restarts the
           // client's compositor, and assumes no tile there (true once it restarted).
-          if(const auto resync=losslessResync(session);resync!=losslessResyncSeen){losslessResyncSeen=resync;if(lossless){lossless.reset();losslessHelper.reset();}}
+          if(const auto resync=losslessResync(session);resync!=losslessResyncSeen){losslessResyncSeen=resync;endLossless();}
           // Tiles always describe the unscaled source (also when the encoded
           // video is downscaled); a capture without that view (scaled GDI) or a
           // source beyond the tile limits keeps plain video.
@@ -1628,7 +1660,7 @@ class Agent {
             if(rate.adaptive){settings=LosslessSettings::forTargetRate([&tileShare]{return tileShare.load();});settings.minimumRateBytesPerSecond=62500;}
             settings.moves=losslessMoves(session);
             // The encoder's picture (width x height) anchors the tiles (lossless_tile_source.hpp).
-            lossless=std::make_unique<LosslessTileSource>(uint32_t(sourceWidth),uint32_t(sourceHeight),settings,uint32_t(width),uint32_t(height));losslessHelper=std::make_unique<ParallelWork>();losslessRetired=false;}
+            lossless=std::make_unique<LosslessTileSource>(uint32_t(sourceWidth),uint32_t(sourceHeight),settings,uint32_t(width),uint32_t(height),losslessAfter(session));losslessHelper=std::make_unique<ParallelWork>();losslessRetired=false;}
           bool submitted=false,changedTick=false;
           // Tile packet (pts T-1) strictly before this tick's video (pts T). No
           // longer wanted: one packet drops every tile with this tick's video.
@@ -1698,7 +1730,7 @@ class Agent {
             stats << inputLatency_.frameTimingJson(hostMonotonicUs());
             // Only with tiles active (an opted-in client): observational, outside bitrateKbps.
             // mismatches: tiles whose capture BGRA was not the encoder's picture since the source began (0 when consistent).
-            if(lossless&&!losslessRetired)stats<<",\"lossless\":{\"protocol\":\"tiles-v1\",\"presentTiles\":"<<lossless->presentTiles()<<",\"packets\":"<<losslessPackets<<",\"kbps\":"<<double(losslessBytes)*8/seconds/1000<<",\"tileMs\":"<<losslessMs<<",\"mismatches\":"<<lossless->stats().mismatchTiles<<",\"moves\":"<<lossless->stats().moves<<'}';
+            if(lossless&&!losslessRetired)stats<<",\"lossless\":{\"protocol\":\"tiles-v1\",\"presentTiles\":"<<lossless->presentTiles()<<",\"packets\":"<<losslessPackets<<",\"kbps\":"<<double(losslessBytes)*8/seconds/1000<<",\"tileMs\":"<<losslessMs<<",\"mismatches\":"<<lossless->stats().mismatchTiles<<",\"moves\":"<<lossless->stats().moves<<",\"rebases\":"<<lossless->stats().rebases<<",\"lostTiles\":"<<lossless->stats().lostTiles<<",\"forgets\":"<<lossless->stats().forgets<<'}';
             // Only in a separated session: records sent and ticks composed as
             // fallback; with cursor-echo-v1 also the echoed positions.
             if(cursorChannel){const auto counted=cursorChannel->takeCounters();stats<<",\"cursor\":{\"protocol\":\"cursor-v1\",\"shapes\":"<<counted.shapes<<",\"states\":"<<counted.states<<",\"warps\":"<<counted.warps<<",\"composed\":"<<counted.composed;if(cursorEcho)stats<<",\"echoes\":"<<counted.echoes;stats<<'}';}
@@ -1746,7 +1778,7 @@ class Agent {
                 followPath();
                 policySlot.emplace(size_t(width)*height*3/2,FrameRefinement::forCbr(applied,pacedFps));
                 // Tiles describe the source; the client's new decoder starts without them.
-                lossless.reset();losslessHelper.reset();
+                endLossless();
                 *scaler=std::move(candidate);keepScale();
                 // cursor-v1: the client's new decoder knows no shape or state (cursor_channel.hpp).
                 if(cursorChannel)cursorChannel->pictureRestart();
@@ -1820,7 +1852,7 @@ class Agent {
     }
     if (type == "session.start") { stream(message); return; }
     if (type == "host.heartbeat.ack") {if(brokerStatus_)brokerStatus_->acknowledged(brokerAttempt_.load(),true);return;}
-    if (type == "host.capabilities.ack") {signinNegotiated_=message.get("accepted").boolean()&&message.get("signinServiceProtocol").string()=="signin-service-v1";/* Whether streamed sign-in was negotiated (active); the record itself is information, not a failure (the broker does not offer it, so ok:false would mark every connection as failed). */recordHostEvent("hostAction",{{"action",291},{"ok",true},{"active",signinNegotiated_},{"changed",bridge_!=nullptr}});diagnosticSchedule_.Negotiate(message.get("accepted").boolean()&&message.get("diagnosticsProtocol").string()=="host-diagnostics-v1");closingNegotiated_=message.get("accepted").boolean()&&message.get("closingProtocol").string()==hostClosingProtocol;resourcesUptime_=message.get("accepted").boolean()&&message.get("resourcesProtocol").string()==hostResourcesProtocol;if(brokerStatus_){if(message.get("accepted").boolean())brokerStatus_->acknowledged(brokerAttempt_.load(),false);else closeTransport("protocol_rejected");}
+    if (type == "host.capabilities.ack") {signinNegotiated_=message.get("accepted").boolean()&&message.get("signinServiceProtocol").string()=="signin-service-v1";/* Whether streamed sign-in was negotiated (active); the record itself is information, not a failure (the broker does not offer it, so ok:false would mark every connection as failed). */if(const int answer=signinNegotiated_?1:0;capabilityAckRecorded_.exchange(answer)!=answer){++capabilityAckRecords_;recordHostEvent("hostAction",{{"action",291},{"ok",true},{"active",answer},{"changed",bridge_!=nullptr}});}diagnosticSchedule_.Negotiate(message.get("accepted").boolean()&&message.get("diagnosticsProtocol").string()=="host-diagnostics-v1");closingNegotiated_=message.get("accepted").boolean()&&message.get("closingProtocol").string()==hostClosingProtocol;resourcesUptime_=message.get("accepted").boolean()&&message.get("resourcesProtocol").string()==hostResourcesProtocol;if(brokerStatus_){if(message.get("accepted").boolean())brokerStatus_->acknowledged(brokerAttempt_.load(),false);else closeTransport("protocol_rejected");}
       // host-resume-v1: this channel's first ACK offers the stream kept through
       // the last one (or none); a Broker without the protocol ends it.
       if(bridge_){bool stopHeld=false;if(const auto offer=resume_.acknowledged(message.get("accepted").boolean()&&message.get("hostResumeProtocol").string()==hostResumeProtocol,sessionId_,stopHeld))text(*offer);if(stopHeld)stopStream();}
@@ -1900,8 +1932,8 @@ class Agent {
         if (local_) if (const auto report = inputLatency_.injected(message, injected, hostMonotonicUs(), frameCandidate)) text(*report);
       }
     }
-    else if (type == "ping") { const auto nonce = message.get("id").string(); if (nonce.size() <= 128) { if (losslessTilesOptIn(nonce)) requestLossless(true, losslessTilesMoves(nonce), losslessTilesResync(nonce)); else if (losslessTilesPause(nonce)) requestLossless(false); text("{\"type\":\"pong\",\"id\":" + jsonQuote(nonce) + '}'); } }
-    else if (type == "stream.lossless") { if (!bridge_ && message.get("protocol").string() == "tiles-v1") { const auto* on = std::get_if<bool>(&message.get("on").value); const auto* moves = std::get_if<bool>(&message.get("moves").value); const auto* resync = std::get_if<bool>(&message.get("resync").value); requestLossless(!on || *on, moves && *moves, resync && *resync); } }
+    else if (type == "ping") { const auto nonce = message.get("id").string(); if (nonce.size() <= 128) { if (losslessTilesOptIn(nonce)) requestLossless(true, losslessTilesMoves(nonce), losslessTilesResync(nonce), losslessTilesKeep(nonce)); else if (losslessTilesPause(nonce)) requestLossless(false); text("{\"type\":\"pong\",\"id\":" + jsonQuote(nonce) + '}'); } }
+    else if (type == "stream.lossless") { if (!bridge_ && message.get("protocol").string() == "tiles-v1") { const auto* on = std::get_if<bool>(&message.get("on").value); const auto* moves = std::get_if<bool>(&message.get("moves").value); const auto* resync = std::get_if<bool>(&message.get("resync").value); const auto* keep = std::get_if<bool>(&message.get("keep").value); requestLossless(!on || *on, moves && *moves, resync && *resync, keep && *keep); } }
     // display-scale-v1: the worker owning the output applies it (service.hpp).
     else if (type == "display.scale") { if (bridge_) bridge_->control(message); }
     // caret-v1: the service hands it to the worker, which owns the user session.
@@ -1954,8 +1986,12 @@ class Agent {
     else if (type == "stream.keyframe") { if (bridge_) bridge_->keyFrame(); else { if (const auto* resend = std::get_if<bool>(&message.get("cursor").value); resend && *resend) cursorResend_ = true; keyFrameRequested_ = true; } }
     // udp-media-v1 LOSS, from the service (service.hpp) to the worker's capture loop only.
     else if (type == "stream.recover") {
-      const double pts = message.get("pts").number(-1);
-      if (!bridge_ && pts >= 0 && pts < 9007199254740991.0 && std::floor(pts) == pts) requestRecover(uint64_t(pts));
+      const double pts = message.get("pts").number(-1), tiles = message.get("tiles").number(0);
+      if (!bridge_ && pts >= 0 && pts < 9007199254740991.0 && std::floor(pts) == pts) {
+        // tiles-keep-v1: first, so the tick that answers the LOSS sees both.
+        if (tiles >= 1 && tiles <= 4294967295.0 && std::floor(tiles) == tiles) requestTilesLost(uint32_t(tiles));
+        requestRecover(uint64_t(pts));
+      }
     }
     // udp-media-v1: for the current stream, on the same active and session checks.
     else if (type == "udp.grant") { if (bridge_) udpGrant(message, bytes.size()); }
@@ -2048,7 +2084,7 @@ class Agent {
         if(bridge_)boot_->mark(BootStage::broker);
         if(routed_)recordHostEvent("hostAction",{{"action",brokerRouteAction},{"stage",uint32_t(1)},{"ok",true}});
         { std::lock_guard lock(queueMutex_); queueClosed_ = false; sending_ = false; firstClose_ = nullptr; queue_.clear(); }
-        diagnosticSchedule_.Reset();closingNegotiated_=false;resourcesUptime_=false;signinNegotiated_=false;resume_.channel();
+        diagnosticSchedule_.Reset();closingNegotiated_=false;resourcesUptime_=false;signinNegotiated_=false;channelState();
         if(bridge_)bridge_->mainConnected(socket,[this,socket](const std::string& value){try{return admitMainText(socket,value);}catch(...){return false;}},[this](HINTERNET expected){return expected&&socket_.load()==expected&&!stopped_;});
         {std::lock_guard lock(queueMutex_);queue_.clear();} // Old callbacks drained by lifecycle hooks; publish only this connection's fresh capabilities.
         sender = std::thread([this] { try{sendLoop();}catch(...){input_.reset();closeTransport("send_failed");} }); report(L"서버 응답 확인 중…");

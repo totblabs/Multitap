@@ -1176,7 +1176,7 @@ class ServiceBridge final : public AgentBridge {
       try{const auto snapshot=nativeDisplayLeaseSnapshot();profileSnapshot=snapshot;profileLease=nativeDisplayLeaseKey(snapshot);nativeReady=nativeActivationPublished(snapshot)&&nativeActivationGate_.readinessAllowed(std::to_string(interactiveSession())+":"+profileLease);}catch(...){nativeReady=false;}
     }
     refreshProbe_.yieldToStream();
-    pendingBitrate_=0;pendingScale_=0;pendingCaret_=0;pendingCursorEcho_=0;pendingCursorCompose_=0;pendingBackground_=0;pendingKeyFrame_=false;pendingCursorResend_=false;pendingRecover_=0;send_ = std::move(send); id_ = request.get("sessionId").string(); streaming_ = true;sessionModeIsStream_=streaming_;rejectedStream_.reset();workerCreatedForSession_=false;sessionHadProfile_=false;v2Session_=false;nativeStopGuard_=sessionModeIsStream_&&nativeDisplaySelected();nativeStopInstance_=profileSnapshot.get("deviceInstanceId").string();if(sessionModeIsStream_)lastSessionStop_.reset();epochMedia_=request.get("resizeProtocol").string()=="epoch-v1";streamSizesV2_=streamSizeV2(request);streamMonitor_=request.get("monitor").string();currentEpoch_=0;
+    pendingBitrate_=0;pendingScale_=0;pendingCaret_=0;pendingCursorEcho_=0;pendingCursorCompose_=0;pendingBackground_=0;pendingKeyFrame_=false;pendingCursorResend_=false;pendingRecover_=0;pendingTilesLost_=0;send_ = std::move(send); id_ = request.get("sessionId").string(); streaming_ = true;sessionModeIsStream_=streaming_;rejectedStream_.reset();workerCreatedForSession_=false;sessionHadProfile_=false;v2Session_=false;nativeStopGuard_=sessionModeIsStream_&&nativeDisplaySelected();nativeStopInstance_=profileSnapshot.get("deviceInstanceId").string();if(sessionModeIsStream_)lastSessionStop_.reset();epochMedia_=request.get("resizeProtocol").string()=="epoch-v1";streamSizesV2_=streamSizeV2(request);streamMonitor_=request.get("monitor").string();currentEpoch_=0;
     sessionActivity_=std::move(activity);
     try{pendingEncoderLimits_.reset();encoderLimits_=viewportEncoderLimits(request);if(encoderLimits_&&!hasInitialViewport(request))throw std::runtime_error("initial_viewport_invalid");}catch(...){unavailable("virtual_display_required");return;}
     if(!nativeReady){unavailable("virtual_display_required");return;}
@@ -1510,7 +1510,11 @@ class ServiceBridge final : public AgentBridge {
           // worker codes its next frame as an IDR.
           if(pendingKeyFrame_.exchange(false))if(!sendCommand("{\"type\":\"stream.keyframe\",\"sessionId\":"+jsonQuote(id_)+(pendingCursorResend_.exchange(false)?",\"cursor\":true":"")+'}'))return false;
           // udp-media-v1 LOSS: the worker's next frame references only the client's last good one.
-          if(const uint64_t lost=pendingRecover_.exchange(0))if(!sendCommand("{\"type\":\"stream.recover\",\"sessionId\":"+jsonQuote(id_)+",\"pts\":"+std::to_string(lost-1)+'}'))return false;
+          if(const uint64_t lost=pendingRecover_.exchange(0)){
+            // tiles-keep-v1: with it, the first tile packet the client did not take.
+            const uint32_t tiles=pendingTilesLost_.exchange(0);
+            if(!sendCommand("{\"type\":\"stream.recover\",\"sessionId\":"+jsonQuote(id_)+",\"pts\":"+std::to_string(lost-1)+(tiles?",\"tiles\":"+std::to_string(tiles):std::string())+'}'))return false;
+          }
           if(const auto report=pendingDecoder_.exchange(0))if(!sendCommand(streamDecoderMessage(id_,report)))return false;
           if(const int scale=pendingScale_.exchange(0))if(!sendCommand("{\"type\":\"display.scale\",\"sessionId\":"+jsonQuote(id_)+",\"scale\":"+std::to_string(scale)+'}'))return false;
           if(const int watch=pendingCaret_.exchange(0))if(!sendCommand("{\"type\":\"caret.watch\",\"sessionId\":"+jsonQuote(id_)+",\"on\":"+(watch==1?"true":"false")+'}'))return false;
@@ -1644,6 +1648,11 @@ class ServiceBridge final : public AgentBridge {
     const uint64_t want = lastGood + 1; uint64_t seen = pendingRecover_.load();
     while ((!seen || want < seen) && !pendingRecover_.compare_exchange_weak(seen, want)) {}
     SetEvent(relayWake_.value);
+  }
+  // tiles-keep-v1: the oldest tile sequence waiting; it goes with the next stream.recover.
+  void tilesLost(uint32_t from) override {
+    uint32_t seen = pendingTilesLost_.load();
+    while (from && (!seen || from < seen) && !pendingTilesLost_.compare_exchange_weak(seen, from)) {}
   }
   void control(const Json& value) override {
     std::lock_guard lifecycle(lifecycleMutex_);if(signinRuntime_&&signinRuntime_->control(value))return;const auto pipe=pipe_.load();if(!pipe||stopped_||stopping_)return;
@@ -2027,6 +2036,7 @@ class ServiceBridge final : public AgentBridge {
   ime::Service ime_{[]{auto access=ime::nativeWatchAccess([]()->std::optional<DWORD>{const DWORD session=interactiveSession();if(!sameInteractiveConsole(session)||!sessionUnlocked(session))return std::nullopt;return session;});access.record=[](uint32_t stage,uint32_t error,uint32_t format){recordHostEvent("hostAction",{{"action",uint32_t(296)},{"stage",stage},{"error",error},{"format",format},{"ok",stage==4}});};return access;}()};
   std::atomic<std::shared_ptr<sysinput::ServiceSystemInput>> systemInput_;  // the running relay's system input (system_input.hpp)
   std::atomic<uint64_t> pendingRecover_{0};  // udp-media-v1 LOSS for the worker: last good PTS + 1 (0 = none)
+  std::atomic<uint32_t> pendingTilesLost_{0};  // tiles-keep-v1, with it: the first tile sequence the client did not take (0 = not known)
   std::atomic<uint64_t> pendingDecoder_{0};  // stream-size-v1 client decoder report for the worker (0 = none)
   WinHandle relayWake_{CreateEventW(nullptr,FALSE,FALSE,nullptr)};  // one of the above waits while the relay thread reads the pipe
   std::atomic<bool> workerQuiescent_{true};

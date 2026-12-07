@@ -316,6 +316,10 @@ test('udp-media-v1 probe fields are kept inside their bounds; a value past a bou
   const stall={udpKeyRequests:7,udpStalls:2,udpStallCause:5};
   assert.deepEqual(row(stall),{samples:1,...stall});
   for(const value of [{udpStallCause:7},{udpStalls:-1},{udpKeyRequests:0x100000000}])assert.deepEqual(row(value),{samples:1},JSON.stringify(value));
+  // tiles-keep-v1: the tile counters of a stream, counts since it began; anything that is no count is dropped.
+  const tiles={losslessMoves:12,losslessResyncs:2,losslessRestarts:1,losslessRebases:17};
+  assert.deepEqual(row(tiles),{samples:1,...tiles});
+  for(const value of [{losslessRebases:-1},{losslessRebases:1.5},{losslessRebases:'3'},{losslessRebases:true}])assert.deepEqual(row(value),{samples:1},JSON.stringify(value));
 });
 
 test('client-load fields (tenths of a percent) are kept; unknown integer fields are dropped without rejecting the report',()=>{
