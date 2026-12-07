@@ -232,7 +232,35 @@ void refinementRetarget(){
   FrameEncodePolicy plain(96);rejects([&]{plain.retarget(FrameRefinement::forCbr(20000000,60));},"Retarget enabled refinement on a plain policy");
   auto bad=FrameRefinement::forCbr(20000000,60);bad.settledBytes=bad.budgetBytes+1;rejects([&]{policy.retarget(bad);},"Retarget accepted an invalid budget");
 }
+// arrival_frame_rate.hpp: a loop that ticks faster than the encoder budgets for (113 ticks a second, frames
+// budgeted for 60) refines at the budget's cadence; a change is never held back by it; without the spacing
+// every tick refines, as before.
+void refinementKeepsTheBudgetCadence(){
+  const uint64_t fast=8849;const std::vector<uint8_t> page(96,3),next(96,4);
+  const auto spaced=FrameRefinement::forCbr(20000000,60,113),every=FrameRefinement::forCbr(20000000,113),same=FrameRefinement::forCbr(20000000,60,60),lower=FrameRefinement::forCbr(20000000,60,45);
+  require(spaced.spacingUs==15000&&spaced.budgetBytes==41666&&spaced.maximumFrames==90&&!every.spacingUs&&!same.spacingUs&&!lower.spacingUs&&!FrameRefinement::forCbr(20000000,60).spacingUs,"The spacing is not nine tenths of the budget's period, or is set for a loop that ticks no faster");
+  const auto run=[&](FrameRefinement refinement,std::vector<uint64_t>& refined){
+    SizedEncoder encoder(page.size(),refinement);
+    // One large change, then a still picture: every refinement output stays large, so only the cadence and the bound end it.
+    encoder.tick(page,0,[&](auto& d){return sized(refinement.budgetBytes*5,refinement.budgetBytes,d);});
+    for(uint64_t now=fast;now<=1000000;now+=fast){const auto d=encoder.tick(page,now,[&](auto& x){return sized(refinement.budgetBytes*5,refinement.budgetBytes,x);});if(d.refine)refined.push_back(now);}
+  };
+  std::vector<uint64_t> a,b;run(spaced,a);run(every,b);
+  require(a.size()>=40&&a.front()>=100000&&a.front()<100000+fast,"Spaced refinement did not start at the quiet boundary");
+  for(size_t i=1;i<a.size();++i)require(a[i]-a[i-1]>=15000&&a[i]-a[i-1]<=2*fast,"Spaced refinement left the budget's cadence");
+  // 0.9 s of refinement: about 51 at every second tick, never more than 60 a second.
+  require(a.size()<=54,"Spaced refinement handed the encoder more frames a second than it budgets for");
+  require(b.size()>=95&&b.front()==a.front(),"Unspaced refinement did not take every tick");
+  for(size_t i=1;i<b.size();++i)require(b[i]-b[i-1]==fast,"Unspaced refinement skipped capture ticks");
+  // A change one tick after a refinement frame is submitted at once.
+  SizedEncoder encoder(page.size(),spaced);encoder.tick(page,0,[&](auto& d){return sized(spaced.budgetBytes*5,spaced.budgetBytes,d);});
+  uint64_t now=fast;for(;now<=300000;now+=fast)if(encoder.tick(page,now,[&](auto& d){return sized(spaced.budgetBytes*5,spaced.budgetBytes,d);}).refine)break;
+  require(now<=300000,"Spaced refinement never started");
+  const auto change=encoder.tick(next,now+fast,[&](auto& d){return sized(100,100,d);});
+  require(change.submit&&change.contentChanged&&!change.refine,"A change right after a refinement frame waited for the spacing");
+  auto bad=spaced;bad.spacingUs=FrameEncodePolicy::refreshIntervalUs+1;rejects([&]{FrameEncodePolicy p(96,bad);},"A spacing beyond the refresh interval accepted");
+}
 }int main(){try{staticThirtySeconds();changedFrameAndOwnedSnapshot();refreshMustReachOutput();usableIdrAndPtsProof();independentOutputsAndResize();boundedAndMonotonic();
-  refinementBuildsThenQuiesces();lastOutputNamesRefinement();refinementIsBounded();smallChangesNeverArm();motionIsUnchanged();changesInterruptRefinement();refinementNeedsActualSizes();refinementSettingsValidated();refinementRetarget();
-  std::cout<<"{\"kind\":\"changed-frame-encode-policy\",\"groups\":14,\"syntheticIdleSeconds\":30,\"delayedEncoderFixture\":true,\"finalOwnedNv12Comparison\":true,\"cursorLikeByteChanges\":true,\"changedAndRefreshPtsPriming\":true,\"actualOutputClockRefresh\":true,\"usableIdrRequired\":true,\"boundedPtsLedger\":true,\"perOutputPolicyIndependent\":true,"
+  refinementBuildsThenQuiesces();lastOutputNamesRefinement();refinementIsBounded();smallChangesNeverArm();motionIsUnchanged();changesInterruptRefinement();refinementNeedsActualSizes();refinementSettingsValidated();refinementRetarget();refinementKeepsTheBudgetCadence();
+  std::cout<<"{\"kind\":\"changed-frame-encode-policy\",\"groups\":15,\"syntheticIdleSeconds\":30,\"delayedEncoderFixture\":true,\"finalOwnedNv12Comparison\":true,\"cursorLikeByteChanges\":true,\"changedAndRefreshPtsPriming\":true,\"actualOutputClockRefresh\":true,\"usableIdrRequired\":true,\"boundedPtsLedger\":true,\"perOutputPolicyIndependent\":true,"
               "\"boundedRefinement\":true,\"refinementDebtModel\":true,\"refinementMotionUnchanged\":true,\"refinementSmallChangesUnchanged\":true,\"refinementRetarget\":true,\"realDualStreamingImplemented\":false,\"actualCaptureOrCodecExecuted\":false,\"windowsSettingsChanged\":false}\n";return 0;}catch(const std::exception& error){std::cerr<<error.what()<<'\n';return 1;}}

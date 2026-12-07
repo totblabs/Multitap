@@ -9,10 +9,14 @@
 // Host 1.1.57 sent none for 1, which is every current app's start, and no test ran the worker's own start.
 // Each start's stages are printed. NOT a real session: the display preparation is a plain wait, and the worker
 // runs in this process, not as the service's session worker.
-//   4. (once, tiles=1) the tiles of a client that keeps them through a loss: see tilesAfterLoss below.
-//   MultitapHostMediaStartProbe [runs=N] [wait=ms] [warm=0|1] [audio=0|1] [trace=0|1] [tiles=0|1]
+//   4. (once, tiles=1) the tiles of a client that keeps them through a loss: see tilesAfterLoss below. It blinks
+//      a 48x48 square of its own at the monitor's corner.
+//   5. (once, rate=1, off unless asked: it draws a 640x360 window of noise for about ten seconds) the rate the
+//      encoder is told: see encoderRate below.
+//   MultitapHostMediaStartProbe [runs=N] [wait=ms] [warm=0|1] [audio=0|1] [trace=0|1] [tiles=0|1] [rate=0|1]
 #include "agent.hpp"
 #include "media_start_stages.hpp"
+#include <dwmapi.h>
 #include <condition_variable>
 #include <iostream>
 #include <mutex>
@@ -69,19 +73,22 @@ Monitor primaryMonitor() {
 }
 // A stream start of the primary monitor as the worker receives it. `resize`: the request fields that an initial
 // viewport and a resize restart both carry.
-std::string startCommand(const Monitor& monitor, const std::string& session, int epoch, const std::string& resize, bool audio) {
+// `automaticAt`: an automatic bitrate that starts and stays at this many bits a second (nothing here reports a
+// path, so no controller moves it), at `fps`; 0: the fixed 12 Mbps at 60 of the other starts.
+std::string startCommand(const Monitor& monitor, const std::string& session, int epoch, const std::string& resize, bool audio, int fps = 60, int automaticAt = 0) {
   const auto width = monitor.bounds.right - monitor.bounds.left, height = monitor.bounds.bottom - monitor.bounds.top;
   std::string out = "{\"type\":\"session.start\",\"mode\":\"stream\",\"sessionId\":" + jsonQuote(session) + ",\"monitor\":\"0\"";
   if (epoch >= 0) out += ",\"resizeProtocol\":\"epoch-v1\",\"epoch\":" + std::to_string(epoch);
   if (!resize.empty()) out += ",\"requestId\":" + jsonQuote("q-" + resize) + ",\"resizeId\":" + jsonQuote(resize);
-  out += ",\"width\":" + std::to_string(width) + ",\"height\":" + std::to_string(height) + ",\"fps\":60,\"bitrate\":12000000,\"audio\":" + (audio ? "true" : "false");
+  out += ",\"width\":" + std::to_string(width) + ",\"height\":" + std::to_string(height) + ",\"fps\":" + std::to_string(fps) + ",\"bitrate\":" + std::to_string(automaticAt ? automaticAt : 12000000) + ",\"audio\":" + (audio ? "true" : "false");
+  if (automaticAt) out += ",\"bitrateMode\":\"auto\",\"bitrateMax\":" + std::to_string(automaticAt);
   out += ",\"captureLeft\":" + std::to_string(monitor.bounds.left) + ",\"captureTop\":" + std::to_string(monitor.bounds.top) + ",\"captureWidth\":" + std::to_string(width) + ",\"captureHeight\":" + std::to_string(height);
   out += ",\"displayDeviceName\":" + jsonQuote(monitor.name) + ",\"captureDisplays\":[{\"name\":" + jsonQuote(monitor.name) + ",\"identity\":" + jsonQuote(monitor.identity);
   out += ",\"left\":" + std::to_string(monitor.bounds.left) + ",\"top\":" + std::to_string(monitor.bounds.top) + ",\"right\":" + std::to_string(monitor.bounds.right) + ",\"bottom\":" + std::to_string(monitor.bounds.bottom) + "}]}";
   return out;
 }
 
-struct Options { int runs = 1, waitMs = 324; bool warm = true, audio = true, trace = false, tiles = true; };
+struct Options { int runs = 1, waitMs = 324; bool warm = true, audio = true, trace = false, tiles = true, rate = false; };
 bool tracing = false;
 void trace(const char* step) { if (tracing) std::cerr << "step: " << step << std::endl; }
 // trace=1: a crash names its module and offset before the process ends.
@@ -182,10 +189,42 @@ void plainStart(const Options& options, int run) {
   std::cout << "{\"kind\":\"media-start-probe\",\"run\":" << run << ",\"start\":\"plain\",\"stages\":" << stagesJson(stages) << ",\"infoMs\":" << times.first << ",\"videoMs\":" << times.second << "}\n";
 }
 
+// A window of the probe's own at the primary monitor's corner, which takes no focus and is shown by a live session
+// on this desktop: noise that changes with every composition of the desktop (blinkMs 0), or a small square that
+// changes its colour every blinkMs.
+struct ProbeWindow {
+  std::atomic<bool> stop{false}; std::atomic<uint32_t> painted{0}; std::thread thread;
+  ProbeWindow(RECT monitor, int width, int height, int blinkMs) {
+    thread = std::thread([this, monitor, width, height, blinkMs] {
+      WNDCLASSW type{}; type.lpfnWndProc = DefWindowProcW; type.hInstance = GetModuleHandleW(nullptr); type.lpszClassName = L"MultitapHostProbeWindow";
+      RegisterClassW(&type);
+      const HWND window = CreateWindowExW(WS_EX_TOPMOST | WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW, type.lpszClassName, L"", WS_POPUP, monitor.left + 40, monitor.top + 40, width, height, nullptr, nullptr, type.hInstance, nullptr);
+      if (!window) return;
+      ShowWindow(window, SW_SHOWNOACTIVATE);
+      std::vector<uint32_t> pixels(size_t(width) * size_t(height)); BITMAPINFO info{}; info.bmiHeader.biSize = sizeof(BITMAPINFOHEADER); info.bmiHeader.biWidth = width; info.bmiHeader.biHeight = -height; info.bmiHeader.biPlanes = 1; info.bmiHeader.biBitCount = 32; info.bmiHeader.biCompression = BI_RGB;
+      const auto pump = [] { MSG message; while (PeekMessageW(&message, nullptr, 0, 0, PM_REMOVE)) { TranslateMessage(&message); DispatchMessageW(&message); } };
+      uint64_t state = 0x9E3779B97F4A7C15ull;
+      while (!stop) {
+        pump();
+        if (blinkMs) std::fill(pixels.begin(), pixels.end(), painted.load() & 1 ? 0x00F2A33Au : 0x00303030u);
+        else for (auto& pixel : pixels) { state ^= state << 13; state ^= state >> 7; state ^= state << 17; pixel = uint32_t(state >> 24); }
+        if (const HDC dc = GetDC(window)) { SetDIBitsToDevice(dc, 0, 0, DWORD(width), DWORD(height), 0, 0, 0, UINT(height), pixels.data(), &info, DIB_RGB_COLORS); ReleaseDC(window, dc); ++painted; }
+        // Noise: one paint for each composition; a desktop without one paints every millisecond.
+        if (blinkMs) for (int waited = 0; waited < blinkMs && !stop; waited += 20) { Sleep(20); pump(); }
+        else if (FAILED(DwmFlush())) Sleep(1);
+      }
+      DestroyWindow(window); UnregisterClassW(type.lpszClassName, type.hInstance);
+    });
+  }
+  ~ProbeWindow() { stop = true; if (thread.joinable()) thread.join(); }
+};
+
 // tiles-keep-v1 on the worker's own loop (agent.hpp), which no test runs. A client that keeps its tiles opts in,
 // tile packets leave, and a stream.recover that names a tile packet the client did not take makes the next tile
 // packet say what it follows (TSL2, the packet before the named one), in front of that tick's video. The packets
-// after it count on. Needs a screen that mostly rests: tiles are made of pixels that stopped changing.
+// after it count on. Needs a screen that mostly rests: tiles are made of pixels that stopped changing. A screen
+// that rests completely gets none after its first, so the probe changes a 48x48 square of its own every 0.4 s
+// (before that, the check passed only while something on the desktop happened to blink).
 // `keep` false: a client that did not say it keeps them. The same report then changes nothing in its tiles:
 // no packet names what it follows, as with every app before this.
 struct Media { int tile = 0; uint32_t sequence = 0, base = 0; uint64_t pts = 0; size_t bytes = 0; std::chrono::steady_clock::time_point at{}; };
@@ -211,6 +250,7 @@ void tilesAfterLoss(const Options& options, bool keep) {
   const auto monitor = primaryMonitor(); const std::string session = std::string("media-start-probe-tiles-") + (keep ? "keep-" : "plain-") + std::to_string(GetCurrentProcessId());
   Sent sent; TileWatch watch; uint32_t named = 0; size_t commandedAt = 0; std::chrono::steady_clock::time_point commanded{};
   {
+    ProbeWindow blink(monitor.bounds, 48, 48, 400);
     Agent worker([&](const std::wstring& status) { sent.status(status); }, nullptr, [&](bool text, std::vector<uint8_t> bytes) {
       if (text) sent.text({bytes.begin(), bytes.end()}); else if (!bytes.empty() && bytes[0] == 1) { watch.packet(bytes); sent.video(); } });
     StopInOrder stop{worker, session};
@@ -221,7 +261,7 @@ void tilesAfterLoss(const Options& options, bool keep) {
     // As the service hands the opt-in of a client that keeps its tiles to the worker ("lt1-mk<n>").
     worker.localControl(keep ? R"({"type":"stream.lossless","protocol":"tiles-v1","moves":true,"keep":true})" : R"({"type":"stream.lossless","protocol":"tiles-v1","moves":true})");
     // Four tile packets, so that the named one is not the first: that one stands on nothing.
-    watch.await([](const std::vector<Media>& media) { return tilePackets(media) >= 4; }, 30, "tiles: fewer than four tile packets within 30 s (a screen that keeps changing gets no tiles)");
+    watch.await([](const std::vector<Media>& media) { return tilePackets(media) >= 4; }, 30, "tiles: fewer than four tile packets within 30 s (a screen that keeps changing gets no tiles) " + std::to_string(blink.painted.load()) + " paints of the probe's own square");
     uint64_t lastVideo = 0;
     { std::lock_guard lock(watch.mutex); for (const auto& m : watch.media) { if (m.tile) named = m.sequence; else lastVideo = m.pts; } commandedAt = watch.media.size(); }
     // The client took every tile packet before the newest one that left, and the video through `lastVideo`.
@@ -257,6 +297,84 @@ void tilesAfterLoss(const Options& options, bool keep) {
             << R"(,"basedSequence":)" << answer.sequence << R"(,"base":)" << answer.base << R"(,"basedBytes":)" << answer.bytes << R"(,"basedAfterMs":)" << msBetween(commanded, answer.at)
             << R"(,"tilePacketsAfter":)" << packetsAfter << R"(,"tileBytesAfter":)" << bytesAfter << "}" << std::endl;
 }
+
+// arrival_frame_rate.hpp on the worker's own loop (agent.hpp), which no test runs. A stream paced at 120 with an
+// automatic bitrate of 20 Mbps, while a window of noise changes with every composition of the desktop: every
+// picture is a changed one, and noise fills whatever budget the encoder gives a frame. After three busy seconds
+// the worker records what it tells the encoder (stage 54). Where the desktop composes fewer pictures than the
+// pacing (a 60 Hz screen, a virtual GPU held at 60) the told rate is lower, and the frames after the record are
+// larger by about paced/told. Where it composes as many, the told rate is the pacing and nothing is checked
+// beyond the record. Its window of noise is 640x360, for about ten seconds.
+void encoderRate(const Options& options) {
+  constexpr int fps = 120, bitrate = 20000000;
+  const auto monitor = primaryMonitor(); const std::string session = "media-start-probe-rate-" + std::to_string(GetCurrentProcessId());
+  struct Frame { uint64_t pts = 0; size_t bytes = 0; std::chrono::steady_clock::time_point at{}; };
+  Sent sent; std::mutex mutex; std::vector<Frame> frames; std::optional<uint32_t> record; std::chrono::steady_clock::time_point started{}, recorded{}, ended{}; uint32_t paints = 0;
+  {
+    ProbeWindow noise(monitor.bounds, 640, 360, 0);
+    Agent worker([&](const std::wstring& status) { sent.status(status); }, nullptr, [&](bool text, std::vector<uint8_t> bytes) {
+      if (text) { sent.text({bytes.begin(), bytes.end()}); return; }
+      if (bytes.size() < 12 || bytes[0] != 1) return;
+      uint64_t pts = 0; for (unsigned n = 0; n < 8; ++n) pts |= uint64_t(bytes[4 + n]) << (8 * n);
+      { std::lock_guard lock(mutex); if (!frames.empty() && frames.back().pts == pts) frames.back().bytes += bytes.size(); else frames.push_back({pts, bytes.size(), std::chrono::steady_clock::now()}); }
+      sent.video(); });
+    worker.captureDiagnostic([&](uint32_t stage, uint32_t error) {
+      { std::lock_guard lock(sent.mutex); sent.records.push_back({stage, error}); }
+      if (stage == arrivalRateRecordStage) { std::lock_guard lock(mutex); if (!record) { record = error; recorded = std::chrono::steady_clock::now(); } } });
+    StopInOrder stop{worker, session};
+    if (options.warm) worker.warmMedia(false);
+    std::this_thread::sleep_for(std::chrono::milliseconds(options.waitMs));
+    worker.localControl(startCommand(monitor, session, -1, {}, false, fps, bitrate));
+    awaitStart(sent, 1, "rate: start");
+    started = std::chrono::steady_clock::now();
+    // The third busy second is finished by the first picture of the fourth.
+    for (const auto deadline = started + std::chrono::seconds(10);;) {
+      { std::lock_guard lock(mutex); if (record) break; }
+      if (std::chrono::steady_clock::now() >= deadline) { size_t n = 0; { std::lock_guard lock(mutex); n = frames.size(); } throw std::runtime_error("rate: no record of the encoder's rate within 10 s (" + std::to_string(noise.painted.load()) + " paints, " + std::to_string(n) + " frames)" + seenBy(sent)); }
+      std::this_thread::sleep_for(std::chrono::milliseconds(20));
+    }
+    std::this_thread::sleep_for(std::chrono::seconds(4));
+    ended = std::chrono::steady_clock::now(); paints = noise.painted.load();
+  }
+  const uint32_t told = *record & 0xff, paced = *record >> 8 & 0xff, peak = *record >> 16 & 0xff, fastest = *record >> 24;
+  require(told >= 30 && told <= paced && paced <= uint32_t(fps), "rate: the record tells " + std::to_string(told) + " of a pacing of " + std::to_string(paced));
+  // What the worker told is what the rule gives for what it says it saw.
+  { int ceiling = 240; for (const int rate : arrivalFrameRates) if (peak * 10 <= uint32_t(rate) * 11 && fastest * 4 <= uint32_t(rate) * 5) { ceiling = rate; break; }
+    require(told == std::min(paced, uint32_t(ceiling)), "rate: told " + std::to_string(told) + " for " + std::to_string(peak) + " in a second and a fastest run of " + std::to_string(fastest) + ", paced at " + std::to_string(paced)); }
+  // Frames before the record (the first second left out: the start's key frame and its debt) and from half a second after it.
+  uint64_t beforeBytes = 0, afterBytes = 0; size_t beforeFrames = 0, afterFrames = 0;
+  for (const auto& frame : frames) {
+    if (frame.at >= started + std::chrono::seconds(1) && frame.at < recorded) { beforeBytes += frame.bytes; ++beforeFrames; }
+    else if (frame.at >= recorded + std::chrono::milliseconds(500) && frame.at < ended) { afterBytes += frame.bytes; ++afterFrames; }
+  }
+  require(beforeFrames >= 60 && afterFrames >= 100, "rate: too few frames to compare (" + std::to_string(beforeFrames) + " before the record, " + std::to_string(afterFrames) + " after)");
+  const double beforeSize = double(beforeBytes) / double(beforeFrames), afterSize = double(afterBytes) / double(afterFrames);
+  const double beforeSeconds = std::chrono::duration<double>(recorded - started - std::chrono::seconds(1)).count(), afterSeconds = std::chrono::duration<double>(ended - recorded - std::chrono::milliseconds(500)).count();
+  const bool lowered = told * 5 <= paced * 4;
+  // Noise fills a frame's budget (the target over the told rate), so the frames after the record are that large,
+  // and larger than before it. The pacing before the record may have been another than at it (the path's rule
+  // lowers it for a large picture), so the growth is checked only where it is plain.
+  const double budget = double(bitrate) / 8 / double(told);
+  if (lowered) {
+    require(afterSize >= budget * 0.8, "rate: told " + std::to_string(told) + ", a frame's budget is " + std::to_string(uint64_t(budget)) + " bytes, but the frames after the record are " + std::to_string(uint64_t(afterSize)));
+    if (paced * 2 >= told * 3) require(beforeSize <= afterSize * 0.85, "rate: told " + std::to_string(told) + " of " + std::to_string(paced) + ", but the frames grew only from " + std::to_string(uint64_t(beforeSize)) + " to " + std::to_string(uint64_t(afterSize)) + " bytes");
+  }
+  // What the worker announced: the picture, and each paced rate its statistics named (in order, repeats left out).
+  int width = 0, height = 0; std::string pacing;
+  { std::lock_guard lock(sent.mutex); int last = -1;
+    for (const auto& text : sent.texts) try {
+      const auto message = JsonParser::parse(text.body); const auto type = message.get("type").string();
+      if (type == "stream.info") { width = int(message.get("width").number()); height = int(message.get("height").number()); }
+      if (type != "stream.info" && type != "stream.stats") continue;
+      const int value = int(message.get("fpsTarget").number(-1)); if (value < 0 || value == last) continue;
+      last = value; if (!pacing.empty()) pacing += ','; pacing += std::to_string(value);
+    } catch (...) { } }
+  std::cout << R"({"kind":"media-start-probe","start":"rate","fps":)" << fps << R"(,"targetKbps":)" << bitrate / 1000 << R"(,"told":)" << told << R"(,"paced":)" << paced << R"(,"mostInASecond":)" << peak << R"(,"fastestRun":)" << fastest
+            << R"(,"recordAfterMs":)" << msBetween(started, recorded) << R"(,"lowered":)" << (lowered ? "true" : "false") << R"(,"paints":)" << paints
+            << R"(,"width":)" << width << R"(,"height":)" << height << R"(,"frameBudgetBytes":)" << uint64_t(budget) << R"(,"fpsTargets":[)" << pacing << "]"
+            << R"(,"before":{"frames":)" << beforeFrames << R"(,"framesASecond":)" << uint64_t(double(beforeFrames) / beforeSeconds + 0.5) << R"(,"bytesAFrame":)" << uint64_t(beforeSize) << R"(,"kbps":)" << uint64_t(double(beforeBytes) * 8 / beforeSeconds / 1000)
+            << R"(},"after":{"frames":)" << afterFrames << R"(,"framesASecond":)" << uint64_t(double(afterFrames) / afterSeconds + 0.5) << R"(,"bytesAFrame":)" << uint64_t(afterSize) << R"(,"kbps":)" << uint64_t(double(afterBytes) * 8 / afterSeconds / 1000) << "}}" << std::endl;
+}
 }
 
 int main(int argc, char** argv) {
@@ -275,7 +393,8 @@ int main(int argc, char** argv) {
     else if (key == "audio" && (value == 0 || value == 1)) options.audio = value == 1;
     else if (key == "trace" && (value == 0 || value == 1)) options.trace = value == 1;
     else if (key == "tiles" && (value == 0 || value == 1)) options.tiles = value == 1;
-    else { std::cerr << "MultitapHostMediaStartProbe [runs=N] [wait=ms] [warm=0|1] [audio=0|1] [trace=0|1] [tiles=0|1]\n"; return 2; }
+    else if (key == "rate" && (value == 0 || value == 1)) options.rate = value == 1;
+    else { std::cerr << "MultitapHostMediaStartProbe [runs=N] [wait=ms] [warm=0|1] [audio=0|1] [trace=0|1] [tiles=0|1] [rate=0|1]\n"; return 2; }
   }
   tracing = options.trace; if (tracing) AddVectoredExceptionHandler(1, crashNote);
   unsigned failed = 0;
@@ -284,6 +403,7 @@ int main(int argc, char** argv) {
     try { plainStart(options, run); } catch (const std::exception& error) { ++failed; std::cerr << "plain start, run " << run << ": " << error.what() << '\n'; }
   }
   if (options.tiles) for (const bool keep : {true, false}) try { tilesAfterLoss(options, keep); } catch (const std::exception& error) { ++failed; std::cerr << (keep ? "tiles kept: " : "tiles of a client that does not keep them: ") << error.what() << std::endl; }
-  std::cout << "{\"kind\":\"media-start-probe\",\"runs\":" << options.runs << ",\"failed\":" << failed << ",\"checks\":" << checks << ",\"tiles\":" << (options.tiles ? "true" : "false") << ",\"captureStarted\":true,\"displayChanged\":false,\"realSession\":false}\n";
+  if (options.rate) try { encoderRate(options); } catch (const std::exception& error) { ++failed; std::cerr << "encoder rate: " << error.what() << std::endl; }
+  std::cout << "{\"kind\":\"media-start-probe\",\"runs\":" << options.runs << ",\"failed\":" << failed << ",\"checks\":" << checks << ",\"tiles\":" << (options.tiles ? "true" : "false") << ",\"rate\":" << (options.rate ? "true" : "false") << ",\"captureStarted\":true,\"displayChanged\":false,\"realSession\":false}\n";
   return failed ? 1 : 0;
 }

@@ -7,9 +7,23 @@
 # ordinary account and once as root, because some tests need one and some the
 # other. tools/oss/server-tests-linux.sh makes the certificates the TLS tests
 # ask for and runs it. Nothing is built for release and nothing is published.
+#
+# Runs for every push to main and every pull request that changes the server
+# or this test's own files, and by hand (Run workflow). About 14 minutes.
 name: Server tests
 
 on:
+  push:
+    branches: [main]
+    paths:
+      - server/**
+      - tools/oss/server-tests-linux.sh
+      - .github/workflows/server-tests.yml
+  pull_request:
+    paths:
+      - server/**
+      - tools/oss/server-tests-linux.sh
+      - .github/workflows/server-tests.yml
   workflow_dispatch:
 
 permissions: {}

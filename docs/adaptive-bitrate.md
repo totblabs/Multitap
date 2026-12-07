@@ -113,6 +113,30 @@ negotiated ceiling.
   `fpsFloor` in `stream.info`; `fpsTarget` in `stream.stats` is the paced
   rate. A stream whose target stays above its old floor is not changed. A path
   under the lowest rate's floor is beyond this rule.
+- **The desktop's own rate** (`arrival_frame_rate.hpp`; one picture, an
+  encoder that can be told). A stream is paced at what the client's screen
+  shows, but some desktops never deliver changed pictures that fast: a virtual
+  GPU with a frame rate limiter composes 60 a second whatever the display mode
+  says (an NVIDIA P40-2Q gave a program that presents without waiting exactly
+  60.0 presents a second, and streams paced at 113 captured at most 60.5).
+  Told its pacing and given 60 frames, the encoder spent half its target while
+  the picture moved (NVENC at 1920×1080, opened at 120 and given 60 a second:
+  9.4 of 20 Mbps and 3.8 of 8; told 60, 18.6 and 7.6 in frames twice as
+  large). So once a stream has had three seconds with 45 or more changed
+  pictures submitted, the encoder is told the lowest of 60, 75, 90, 120, 144,
+  165 and 240 that holds everything the stream has shown: the most changed
+  pictures in one second (a tenth above a rate is still that rate) and the
+  fastest run of eight (closer together than four fifths of a rate's period is
+  the next rate). What was seen once stays seen, so a desktop that delivers its
+  pacing is told as before, and one that goes faster later is followed within
+  eight pictures. The pacing, `fpsTarget` and the floor do not change. While an
+  unchanged picture is refined, its frames are submitted no closer than nine
+  tenths of the told rate's period, so the encoder is not handed more frames a
+  second than it budgets for. The Host records the told rate as hostAction 200
+  stage 254 (error = told | paced << 8 | most changed pictures in a second
+  << 16 | fastest run << 24, each at most 255), once when the stream has shown
+  its rate and once for each rise. Fixed-bitrate streams and several pictures
+  are not changed.
 - **Encoder limited.** If the encoder output (bursts and tiles excluded) stays
   above 1.5 × target for 2 s, cuts are futile: no further cut (overflow guard
   included), and the target follows output / 1.3 for at least 5 s.

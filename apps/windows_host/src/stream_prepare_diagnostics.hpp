@@ -43,6 +43,9 @@ inline bool streamObservationOk(uint32_t stage,uint32_t error)noexcept{
   // 53: lossless tiles began or ended a rest for a picture that keeps moving (tile_motion.hpp): an observation.
   // (51, the capture on GDI because WGC failed, is a failure and stays one.)
   if(stage==53)return true;
+  // 54: the rate the stream's changed pictures really come at, which the encoder is told from then on
+  // (arrival_frame_rate.hpp): an observation.
+  if(stage==54)return true;
   // 47: the stream's sound capture (audio_capture_control.hpp): started, restarting and a changed default
   // device are observations; a failed capture is a failure, which the capture itself answers by opening again.
   if(stage==audioCaptureRecordStage)return audioCaptureRecordOk(error);

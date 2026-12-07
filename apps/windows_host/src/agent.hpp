@@ -41,6 +41,7 @@
 #include "stream_size.hpp"
 #include "tile_motion.hpp"
 #include "path_frame_rate.hpp"
+#include "arrival_frame_rate.hpp"
 #include "send_queue.hpp"
 #include "websocket_send.hpp"
 #include "operational_log.hpp"
@@ -76,7 +77,7 @@ namespace host {
 static_assert([] {
   constexpr uint32_t stages[]{streamStartCheckStage, workerLoopExceptionStage, 41, 42, gpucapture::gpuPathStage, secureDesktopNoticeStage, 45,
                               secure::inputRecordStage, audioCaptureRecordStage, cursor::cursorRecordStage, speakerMuteRecordStage,
-                              captureTopologyRecordStage, wgcFailedStage, wgcRecoveredStage, tileMotionRecordStage};
+                              captureTopologyRecordStage, wgcFailedStage, wgcRecoveredStage, tileMotionRecordStage, arrivalRateRecordStage};
   for (size_t i = 0; i < std::size(stages); ++i) for (size_t j = i + 1; j < std::size(stages); ++j) if (stages[i] == stages[j]) return false;
   return true;
 }(), "two worker records share a stage");
@@ -1276,7 +1277,10 @@ class Agent {
         // path_frame_rate.hpp: with an encoder that can be told the paced rate, the frame rate follows the automatic
         // target and the rate's floor is that of the lowest frame rate. Any other encoder keeps its rate and floor.
         std::optional<PathFrameRate> pathRate; int pacedFps = encoder.captureFps();
-        const auto followPath = [&] { pathRate.reset(); pacedFps = encoder.captureFps(); if (rate.adaptive && encoder.setFrameRate(pacedFps)) pathRate.emplace(fps); floorBitrate = std::min(adaptiveBitrateFloor(width, height, pathRate ? pathRate->lowest() : fps), rate.maximum); };
+        // arrival_frame_rate.hpp: such an encoder is told the rate changed pictures have really come at, when the
+        // stream has shown one below its pacing (toldFps; the desktop's rate outlives a new encoder).
+        ArrivalFrameRate arrival; int toldFps = pacedFps;
+        const auto followPath = [&] { pathRate.reset(); pacedFps = toldFps = encoder.captureFps(); if (rate.adaptive && encoder.setFrameRate(pacedFps)) pathRate.emplace(fps); floorBitrate = std::min(adaptiveBitrateFloor(width, height, pathRate ? pathRate->lowest() : fps), rate.maximum); };
         followPath();
         stages.encoderMs=resizeStageMs(stageBegan,std::chrono::steady_clock::now());mediaStages.encoderMs=stages.encoderMs;const auto setupBegan=std::chrono::steady_clock::now();
         const auto observeEncoderOutput=[this,session](const EncoderOutputObservation& output){const auto packet=encoderUsagePacket({session,0,{"0",mediaEpoch_.load(),encoderDiagnostic(output.backend,output.hardware,output.softwareFallbackCode)}});if(!packet.empty())text(packet);};
@@ -1633,7 +1637,7 @@ class Agent {
           if(rate.adaptive){
             if(const int wanted=requestedBitrate_.exchange(0)){
               const int value=std::clamp(wanted,floorBitrate,rate.maximum);
-              if(value!=applied&&encoder.setBitrate(value)){applied=value;autoBitrate_=value;encodePolicy.retarget(FrameRefinement::forCbr(value,pacedFps));++stall.steps;stall.targetMinKbps=stall.targetMinKbps?std::min(stall.targetMinKbps,value/1000):value/1000;}
+              if(value!=applied&&encoder.setBitrate(value)){applied=value;autoBitrate_=value;encodePolicy.retarget(FrameRefinement::forCbr(value,toldFps,pacedFps));++stall.steps;stall.targetMinKbps=stall.targetMinKbps?std::min(stall.targetMinKbps,value/1000):value/1000;}
             }
             shareTiles(0);  // a still screen frees the share again
           }
@@ -1677,6 +1681,7 @@ class Agent {
             for(auto& output:outputs)emit(std::move(output));
           }else{const auto decision=gpuPicture?encodePolicy.prepareChanged(capture.gpuPictureChanged(),uint64_t(pts),force):encodePolicy.prepare(frame,uint64_t(pts),force);submitted=decision.submit;changedTick=decision.contentChanged;inputLatency_.submitted(uint64_t(pts),decision.contentChanged);if(decision.submit)encoder.encode(encoderInput, uint64_t(pts), emit);}
           if(submitted||capture.frameUpdated())lastWork=iteration;
+          if(submitted&&changedTick)arrival.changed(uint64_t(pts));
           // motion-rest-v1: this tick for the tiles' rest. The share is measured only where the tiles compared the
           // picture (a CPU tick that wanted them); a pane scrolled as a move keeps them.
           {
@@ -1797,7 +1802,11 @@ class Agent {
           // The encoder's own rate is not fixed (a CPU encoder takes 60 at most, and the GPU's may come back), so it is asked every time.
           { const int top = std::max(1, std::min(scaler ? scaler->fps() : fps, encoder.captureFps()));
             const int paced = pathRate ? std::min(top, pathRate->decide(uint64_t(std::chrono::duration_cast<std::chrono::microseconds>(now - beginning).count()), applied, width, height, top)) : top;
-            if (paced != pacedFps) { pacedFps = paced; encoder.setFrameRate(paced); encodePolicy.retarget(FrameRefinement::forCbr(applied, paced)); } }
+            // Told the rate this desktop has shown when that is lower (arrival_frame_rate.hpp): only an encoder that
+            // follows its pacing (pathRate), so any other keeps budgeting as it did.
+            const int told = pathRate ? arrival.rate(paced) : paced;
+            if (paced != pacedFps || told != toldFps) { pacedFps = paced; toldFps = told; encoder.setFrameRate(told); encodePolicy.retarget(FrameRefinement::forCbr(applied, told, paced)); }
+            if (pathRate) if (const auto value = arrival.record(told, paced)) try { if (captureDiagnostic_) captureDiagnostic_(arrivalRateRecordStage, *value); } catch (...) { } }
           period = std::chrono::microseconds(1000000 / pacedFps);
           next += period; if (next < now) next = now;
           stall.waitBegan = Clock::now(); loopStats.tail(stall.waitBegan - now);

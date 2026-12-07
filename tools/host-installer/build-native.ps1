@@ -83,6 +83,8 @@ if (-not $SkipTests) {
     'MultitapHostNvencOutputPolicyTest',
     # The frame rate a narrow path still carries a picture at (pure rules; the encoders' side is MultitapHostEncoderFrameRateTest, by hand).
     'MultitapHostPathFrameRateTest',
+    # The rate a desktop's changed pictures really come at, which the encoder is told (pure rules).
+    'MultitapHostArrivalFrameRateTest',
     # The picture's size and capture rate under load: the Host's own and the client decoder's (stream_size.hpp).
     'MultitapHostStreamSizeTest')
   & $cmake --build $tree --config Release --parallel $Parallel --target @tests; if ($LASTEXITCODE) { throw 'test build failed' }

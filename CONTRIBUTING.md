@@ -18,7 +18,7 @@ Questions and ideas go to [Discussions](https://github.com/totblabs/Multitap/dis
 
 | Part | How to run |
 |---|---|
-| Broker | `npm ci` and `npm test` in `server/` (Node.js 24) |
+| Broker | `npm ci` and `npm test` in `server/` (Node.js 24). On Linux, after `npm ci`, `bash tools/oss/server-tests-linux.sh` runs the same tests with the certificates the TLS tests ask for (needs `openssl`). GitHub Actions runs that for every pull request that changes `server/`, once as an ordinary account and once as root (**Server tests**) |
 | Proxmox setup script | `python3 server/test/proxmox_setup_test.py` (and the other `server/test/proxmox_*_test.py`; the TLS tests need `openssl` on `PATH`) |
 | Docker install scripts | `bash -n deploy/docker/install.sh` and `bash -n deploy/docker/multitap` |
 | Clients (Windows and Android UI, Dart) | After `tools\setup-flutter.ps1`, run `..\..\flutter.cmd test` in `apps\windows_client` (Windows) |
@@ -56,7 +56,7 @@ Multitap는 AGPL-3.0-only입니다. 기여한 코드와 문서도 같은 라이�
 
 | 구성요소 | 실행 |
 |---|---|
-| 브로커 | `server/`에서 `npm ci`, `npm test` (Node.js 24) |
+| 브로커 | `server/`에서 `npm ci`, `npm test` (Node.js 24). Linux에서는 `npm ci` 뒤에 `bash tools/oss/server-tests-linux.sh`가 TLS 테스트에 필요한 인증서를 만들어 같은 테스트를 실행합니다(`openssl` 필요). `server/`를 바꾸는 풀 리퀘스트마다 GitHub Actions가 일반 계정으로 한 번, root로 한 번 실행합니다(**Server tests**) |
 | Proxmox 설정 스크립트 | `python3 server/test/proxmox_setup_test.py`(와 다른 `server/test/proxmox_*_test.py`. TLS 테스트는 `PATH`에 `openssl`이 필요) |
 | Docker 설치 스크립트 | `bash -n deploy/docker/install.sh`, `bash -n deploy/docker/multitap` |
 | 클라이언트(Windows·Android 화면, Dart) | `tools\setup-flutter.ps1` 후 `apps\windows_client`에서 `..\..\flutter.cmd test` (Windows) |

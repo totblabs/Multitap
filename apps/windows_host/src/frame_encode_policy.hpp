@@ -34,17 +34,22 @@ struct FrameRefinement {
   uint32_t settledRun = 3;     // consecutive settled outputs (CBR debt repaid) end refinement
   uint32_t maximumFrames = 0;  // hard bound per armed change
   uint64_t quietUs = 100000;   // content must be unchanged this long before refining
+  uint64_t spacingUs = 0;      // a refinement frame comes no sooner than this after the last submission (0: every tick)
   bool enabled() const { return budgetBytes && maximumFrames; }
   // Production values, from measurement. A 100 ms
   // quiet period leaves animation at >= 10 fps exactly as before (50 ms
   // refined between 15 fps map frames: 2x submissions, 4x bytes, lower PSNR).
-  static FrameRefinement forCbr(int bitrate, int fps) {
+  // `fps` is the rate the encoder budgets frames for. `ticks`: the rate the loop ticks at when that is
+  // higher (arrival_frame_rate.hpp): refinement then keeps the budget's cadence, or it would hand the
+  // encoder more frames a second than it budgets for.
+  static FrameRefinement forCbr(int bitrate, int fps, int ticks = 0) {
     FrameRefinement value;
     if (bitrate <= 0 || fps <= 0) return value;
     value.budgetBytes = size_t(bitrate) / 8 / size_t(fps);
     value.triggerBytes = value.budgetBytes / 2;
     value.settledBytes = value.budgetBytes / 4;
     value.maximumFrames = uint32_t(fps) * 3 / 2;
+    if (ticks > fps) value.spacingUs = 900000 / uint64_t(fps);
     return value;
   }
 };
@@ -158,12 +163,13 @@ class FrameEncodePolicy {
   struct Pending { uint64_t pts; bool refine; };
   static void validate(const FrameRefinement& value) {
     if (value.enabled() && (value.maximumFrames > maximumRefinementFrames || !value.settledRun ||
-        value.quietUs > refreshIntervalUs || value.settledBytes > value.budgetBytes))
+        value.quietUs > refreshIntervalUs || value.spacingUs > refreshIntervalUs || value.settledBytes > value.budgetBytes))
       throw std::runtime_error("Invalid encoding refinement policy");
   }
   bool refining(uint64_t nowUs) {
     if (!refinement_.enabled() || !armed_ || !haveIdr_ || requiredOutputPts_) return false;
     if (refineFrames_ >= refinement_.maximumFrames) { armed_ = false; return false; }
+    if (refinement_.spacingUs && haveSubmission_ && nowUs - lastSubmissionUs_ < refinement_.spacingUs) return false;
     return nowUs - lastChangeUs_ >= refinement_.quietUs;
   }
   void observe(uint64_t ptsUs, bool refinementOutput, size_t bytes) {

@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.20)
-project(MultitapHost VERSION 1.1.64 LANGUAGES CXX)
+project(MultitapHost VERSION 1.1.65 LANGUAGES CXX)
 # No build-machine folder in the programs (__FILE__, std::source_location); before any target.
 include(../../native/cmake/msvc-source-paths.cmake)
 option(MULTITAP_SIGNIN_BACKEND "Compile the broker-admitted signin backend (machine preference defaults ON)" OFF)
@@ -316,7 +316,7 @@ target_compile_options(MultitapHostTileMotionTest PRIVATE /W4 /WX /permissive- /
 # The session worker's real stream start on this desktop, by hand: its start stages (media_start_stages.hpp) for a
 # first start with and without a viewport, none for a resize restart. A real capture, encoder and sound capture.
 add_executable(MultitapHostMediaStartProbe EXCLUDE_FROM_ALL src/media_start_probe.cpp)
-target_link_libraries(MultitapHostMediaStartProbe PRIVATE host_engine winhttp crypt32)
+target_link_libraries(MultitapHostMediaStartProbe PRIVATE host_engine winhttp crypt32 dwmapi)
 target_compile_options(MultitapHostMediaStartProbe PRIVATE /W4 /WX /permissive- /EHsc /utf-8)
 target_link_options(MultitapHostMediaStartProbe PRIVATE /MAP)  # a crash note (trace=1) is read against the map
 add_executable(MultitapHostStreamStartFailureTest EXCLUDE_FROM_ALL src/stream_start_failure_test.cpp)
@@ -796,6 +796,9 @@ target_compile_options(MultitapHostEncoderBitrateTest PRIVATE /W4 /WX /permissiv
 add_executable(MultitapHostPathFrameRateTest EXCLUDE_FROM_ALL src/path_frame_rate_test.cpp)
 target_compile_features(MultitapHostPathFrameRateTest PRIVATE cxx_std_20)
 target_compile_options(MultitapHostPathFrameRateTest PRIVATE /W4 /WX /permissive- /EHsc /utf-8)
+add_executable(MultitapHostArrivalFrameRateTest EXCLUDE_FROM_ALL src/arrival_frame_rate_test.cpp)
+target_compile_features(MultitapHostArrivalFrameRateTest PRIVATE cxx_std_20)
+target_compile_options(MultitapHostArrivalFrameRateTest PRIVATE /W4 /WX /permissive- /EHsc /utf-8)
 add_executable(MultitapHostEncoderFrameRateTest EXCLUDE_FROM_ALL src/encoder_frame_rate_test.cpp)
 target_link_libraries(MultitapHostEncoderFrameRateTest PRIVATE host_engine)
 target_compile_options(MultitapHostEncoderFrameRateTest PRIVATE /W4 /WX /permissive- /EHsc /utf-8)
