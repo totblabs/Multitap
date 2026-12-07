@@ -17,16 +17,19 @@
 #    console offers the server update only after Proxmox is connected, so a
 #    stand-in answers the one Proxmox call a server without Hosts makes
 #    (/access/permissions) over TLS with a pinned certificate. That stand-in is
-#    the only thing here that is not the product;
+#    the only thing here that is not the product. Then it saves one more
+#    address on the console's Server access page (test, then save), so that
+#    the server runs from a saved policy as a server in use does
+#    (SAVED_ADDRESSES=0 leaves the addresses as the install wrote them);
 # 4. presses 업데이트 확인 and 업데이트 through the same two API calls the page
 #    makes (/api/v1/admin/server-update/check and /apply);
 # 5. follows the helper's state file and /healthz until the update ends, and
 #    measures how long the server did not answer;
 # 6. checks the end: the newest public release answers, the helper reports
 #    `succeeded` for this request, the console shows it, the account, the
-#    Proxmox connection and the vault key are the ones from before, a backup
-#    was made, compose.yaml and the multitap command are the new release's,
-#    and the helper still waits for the next request.
+#    Proxmox connection, the saved addresses and the vault key are the ones
+#    from before, a backup was made, compose.yaml and the multitap command are
+#    the new release's, and the helper still waits for the next request.
 #
 # Needs: root, systemd, Docker with the compose plugin, bash, curl, openssl,
 # and the internet (github.com, ghcr.io). The newest public release must be
@@ -36,6 +39,7 @@ set -Eeuo pipefail
 REPOSITORY=totblabs/Multitap
 DIR=/opt/multitap
 PROXMOX_PORT=${PROXMOX_PORT:-28006}
+SAVED_ADDRESSES=${SAVED_ADDRESSES:-1}
 from=${1:-}
 
 say() { printf '%s\n' "console-update: $*"; }
@@ -178,8 +182,36 @@ api POST /proxmox/sync '{}' >"$work/sync.json"
 docker logs multitap-test-proxmox >"$work/proxmox-requests.log" 2>&1 || true
 docker rm -f multitap-test-proxmox >/dev/null
 say "the stand-in was asked: $(grep -v '^listening$' "$work/proxmox-requests.log" | sort | uniq -c | sed 's/^ *//' | paste -sd ';' -)"
-vault_before=$(vault_hash)
 say "first setup done: account, Proxmox connection (stand-in), setup complete"
+
+# One more address saved the way the page saves it: the connection test, then
+# the save. The server writes the policy and starts its process again by itself.
+loopback="http://127.0.0.1:${origin##*:}"
+status_of() { curl -sS -m 10 -o /dev/null -w '%{http_code}' "$@" || true; }
+access() { api GET /server-access; }
+wait_access() { # wait_access <state>: a saved policy gives each address its own sign-in, so it signs in again when there is no answer
+  local i=0 state=''
+  while :; do
+    state=$( { access | json state; } 2>/dev/null || true)
+    [ "$state" != "$1" ] || return 0
+    [ -n "$state" ] || csrf=$( { api POST /login "$credentials" | json csrfToken; } 2>/dev/null || true)
+    i=$((i + 1)); [ "$i" -le 60 ] || fail "server access did not reach \"$1\" (last: ${state:-no answer})"
+    sleep 2
+  done
+}
+if [ "$SAVED_ADDRESSES" = 1 ]; then
+  [ "$(status_of "$loopback/api/v1/downloads")" = 403 ] || fail "$loopback answers before it is listed"
+  body=$(access | compose exec -T broker node -e 'let t="";process.stdin.on("data",d=>t+=d).on("end",()=>{const s=JSON.parse(t),c=s.applied;c.http={...c.http,extraOrigins:[...(c.http.extraOrigins??[]),process.argv[1]]};process.stdout.write(JSON.stringify({config:c,baseRevision:s.revision}))})' "$loopback")
+  test_id=$(api POST /server-access/test "$body" | json testId)
+  [ -n "$test_id" ] || fail "the server access test was refused"
+  body=$(printf '%s' "$body" | compose exec -T broker node -e 'let t="";process.stdin.on("data",d=>t+=d).on("end",()=>process.stdout.write(JSON.stringify({...JSON.parse(t),testId:process.argv[1],confirm:true})))' "$test_id")
+  api POST /server-access/save "$body" | grep -q '"accepted":true' || fail "the server access save was refused"
+  wait_access applied
+  [ "$(status_of "$loopback/api/v1/downloads")" = 200 ] || fail "the saved address does not answer"
+  i=0; until [ "$(health_version)" = "$from" ]; do i=$((i + 1)); [ "$i" -le 30 ] || fail "the server does not answer after the save"; sleep 1; done
+  say "one more address saved in Server access: the server runs from its saved policy"
+fi
+vault_before=$(vault_hash)
 
 # ---- 4. 업데이트 확인, then 업데이트 --------------------------------------------
 update_value() { { api GET /server-info | json "update.$1"; } 2>/dev/null || true; }
@@ -229,6 +261,14 @@ running=$(docker inspect -f '{{.Config.Image}}' "$(compose ps -q broker)")
 [ "$running" = "$image:$newest" ] || fail "the running container is $running"
 grep -q "\"toVersion\":\"$newest\"" "$DIR/console/state/update.json" || fail "the helper's state does not name $newest"
 [ "$(vault_hash)" = "$vault_before" ] || fail "the vault key changed"
+[ "$(status_of "$origin/api/v1/downloads")" = 200 ] || fail "the main address does not answer after the update"
+if [ "$SAVED_ADDRESSES" = 1 ]; then
+  [ "$(status_of "$loopback/api/v1/downloads")" = 200 ] || fail "the address saved in the console does not answer after the update"
+  # Beside a saved policy no line of .env names an address any more (deploy/docker/multitap, "server access").
+  [ -z "$(env_value MULTITAP_HTTP_ORIGIN)$(env_value MULTITAP_PUBLIC_ORIGIN)" ] || fail "the update left address lines in .env beside the saved policy"
+else
+  [ "$(env_value MULTITAP_HTTP_ORIGIN | cut -d, -f1)" = "$origin" ] || fail "the update changed the address line in .env although nothing was saved"
+fi
 sign_in "$credentials"
 [ "$(json onboarding.complete <"$work/session.json")" = true ] || fail "the account signs in, but the setup is not complete any more"
 api GET /server-info >"$work/info-after.json"
@@ -253,6 +293,9 @@ while :; do
 done
 NO_COLOR=1 multitap status >"$work/status.out" 2>&1 || { cat "$work/status.out" >&2; fail "multitap status failed after the update"; }
 grep -q "$newest is running and answering" "$work/status.out" || { cat "$work/status.out" >&2; fail "multitap status does not see $newest answering"; }
+grep -q "$origin (primary)" "$work/status.out" || { cat "$work/status.out" >&2; fail "multitap status does not show $origin as the primary address"; }
+if [ "$SAVED_ADDRESSES" = 1 ]; then grep -q "$loopback" "$work/status.out" || { cat "$work/status.out" >&2; fail "multitap status does not show the address saved in the console"; }; fi
 say "what the update printed on the machine:"
 sed 's/^/    /' "$DIR/console/last-update.log" | cut -c1-200
-say "PASS: $from -> $newest from the admin console in $((took / 1000)) s, no answer for $((down_ms / 1000)).$(( (down_ms % 1000) / 100 )) s"
+saved='addresses from the install'; [ "$SAVED_ADDRESSES" != 1 ] || saved='addresses saved in the console'
+say "PASS: $from -> $newest from the admin console in $((took / 1000)) s, no answer for $((down_ms / 1000)).$(( (down_ms % 1000) / 100 )) s ($saved)"

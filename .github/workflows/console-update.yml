@@ -2,7 +2,8 @@
 #
 # On a fresh GitHub-hosted machine (real Docker, real systemd) this installs an
 # earlier release with that release's own install.sh, completes the first
-# setup, and then updates the server to the newest public release the way an
+# setup, saves an address on the console's Server access page as a server in
+# use has, and then updates the server to the newest public release the way an
 # administrator does: 업데이트 확인 and 업데이트 in the admin console, which
 # are the two API calls tools/oss/console-update-test.sh makes. Nothing is
 # built here and nothing is published: it reads the public releases and the
@@ -19,11 +20,15 @@ on:
         description: Release to install first (X.Y.Z, older than the newest one)
         required: true
         type: string
+      saved_addresses:
+        description: Save an address in Server access before the update (a server in use); off = the addresses as the install wrote them
+        type: boolean
+        default: true
 
 permissions: {}
 
 concurrency:
-  group: console-update-${{ inputs.from }}
+  group: console-update-${{ inputs.from }}-${{ inputs.saved_addresses }}
   cancel-in-progress: false
 
 defaults:
@@ -38,6 +43,7 @@ jobs:
       contents: read
     env:
       FROM: ${{ inputs.from }}
+      SAVED_ADDRESSES: ${{ inputs.saved_addresses && '1' || '0' }}
     steps:
       - name: Release to start from
         run: |
@@ -50,6 +56,6 @@ jobs:
       - name: Install, then update from the admin console
         run: |
           status=0
-          sudo env MULTITAP_THROWAWAY_MACHINE=yes bash tools/oss/console-update-test.sh "$FROM" 2>&1 | tee "$RUNNER_TEMP/console-update.log" || status=$?
+          sudo env MULTITAP_THROWAWAY_MACHINE=yes "SAVED_ADDRESSES=$SAVED_ADDRESSES" bash tools/oss/console-update-test.sh "$FROM" 2>&1 | tee "$RUNNER_TEMP/console-update.log" || status=$?
           { echo '```'; grep '^console-update: ' "$RUNNER_TEMP/console-update.log" | cut -c1-200 || true; echo '```'; } >> "$GITHUB_STEP_SUMMARY"
           exit "$status"
