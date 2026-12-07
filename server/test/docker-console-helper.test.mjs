@@ -14,7 +14,7 @@ import { join } from 'node:path';
 import { generateKeyPairSync, sign } from 'node:crypto';
 import { VERSION } from '../src/restore-cli.mjs';
 import { DockerConsoleUpdate } from '../src/docker-update-check.mjs';
-import { bash, commandMachine } from './docker-command-fixture.mjs';
+import { bash, commandMachine, posix } from './docker-command-fixture.mjs';
 
 const skip = !bash && 'no bash';
 const seeded = ['MULTITAP_SERVER_ADDRESS=192.0.2.20', 'MULTITAP_PUBLISH_PORT=0.0.0.0:18480', 'MULTITAP_PUBLIC_ORIGIN=', 'MULTITAP_HTTP_ORIGIN=http://192.0.2.20:18480', 'MULTITAP_ALLOW_INSECURE_HTTP=1'];
@@ -39,8 +39,9 @@ test('the helper is set up once: two units, the shared folders, and the file tha
   const first = m.run(['status']);
   assert.equal(first.status, 0, first.out);
   assert.match(first.out, /The server can now be updated from the admin console > Updates as well\./);
-  const opt = m.opt.replaceAll('\\', '/'), path = readFileSync(join(m.units, 'multitap-console.path'), 'utf8'), service = readFileSync(join(m.units, 'multitap-console.service'), 'utf8');
-  const posixOpt = '/' + opt[0].toLowerCase() + opt.slice(2);
+  const path = readFileSync(join(m.units, 'multitap-console.path'), 'utf8'), service = readFileSync(join(m.units, 'multitap-console.service'), 'utf8');
+  // The folder as the command's shell names it (Git Bash on Windows: /c/...).
+  const posixOpt = posix(m.opt);
   assert.match(path, /^# Multitap: the admin console's server update/); assert.ok(path.includes(`PathExists=${posixOpt}/console/request/update.json\n`), path); assert.match(path, /^Unit=multitap-console\.service$/m); assert.match(path, /^WantedBy=multi-user\.target$/m);
   // Exactly the command's own update, nothing the server can name.
   assert.match(service, /^Type=oneshot$/m); assert.match(service, /^ExecStart=\/usr\/local\/bin\/multitap console-run$/m); assert.ok(service.includes(`Environment=MULTITAP_DIR=${posixOpt}\n`)); assert.match(service, /^TimeoutStartSec=30min$/m);

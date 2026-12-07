@@ -44,6 +44,9 @@ function wire({ local = baseBody(), remote = baseBody(), status = 200, tlsError 
   return { calls, http: factory(false), https: factory(true) };
 }
 
+// On Linux and macOS the agent only works on storage that root owns (restore-deployment.mjs privateDirectory,
+// deployment-health.mjs readDeploymentEnvironment), so these run as root there; Windows has no such owner.
+const rootStorage = process.platform !== 'win32' && process.getuid?.() !== 0 ? 'the agent only uses storage that root owns: run as root' : false;
 test('83 to 84: unconfigured proxy transition is blocked rather than trusting forwarded HTTPS or enabling HTTP', () => {
   const runtime = legacyServerAccess(health.deploymentEnvironmentValues(legacy));
   assert.deepEqual(runtime.trustedProxies, ['127.0.0.1', '::1']);
@@ -55,7 +58,7 @@ test('83 to 84: unconfigured proxy transition is blocked rather than trusting fo
   }
 });
 
-test('the protected environment reader used by released 83 provisioner fences before its first apply step', async t => {
+test('the protected environment reader used by released 83 provisioner fences before its first apply step', { skip: rootStorage }, async t => {
   const dir = await mkdtemp(join(tmpdir(), 'multitap-upgrade-proxy-'));
   t.after(() => {
     const absolute = resolve(dir);

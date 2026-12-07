@@ -37,6 +37,9 @@ function scripted(overrides = {}) {
 }
 const engineOf = (adapter, options = {}) => { const storage = options.storage ?? memory(); return { storage, engine: new ServerRestoreEngine({ adapter, storage, sleep: async () => {}, pollMs: 1, ...options }) }; };
 
+// On Linux and macOS the agent only works on storage that root owns (restore-deployment.mjs privateDirectory,
+// deployment-health.mjs readDeploymentEnvironment), so these run as root there; Windows has no such owner.
+const rootStorage = process.platform !== 'win32' && process.getuid?.() !== 0 ? 'the agent only uses storage that root owns: run as root' : false;
 test('a restore runs fence, connection end, durable plan, apply and health check in that order', async () => {
   const adapter = scripted(), { engine, storage } = engineOf(adapter);
   await engine.initialize();
@@ -161,7 +164,7 @@ async function installation(t, { unhealthy = () => false } = {}) {
   return { root, data, directory, state, access, deployment, stage, liveBytes };
 }
 
-test('a restore replaces the database and the vault key of a different, populated server, and keeps a safety copy', async t => {
+test('a restore replaces the database and the vault key of a different, populated server, and keeps a safety copy', { skip: rootStorage }, async t => {
   const site = await installation(t), before = site.liveBytes(), staged = await site.stage(operation(1));
   // A leftover write-ahead file of the old database must not survive next to the new one.
   writeFileSync(join(site.data, 'broker.sqlite-wal'), 'old write-ahead bytes'); const withWal = site.liveBytes();
@@ -182,7 +185,7 @@ test('a restore replaces the database and the vault key of a different, populate
   assert.deepEqual(readdirSync(site.data).filter(name => name.includes('.tmp')), []);
 });
 
-test('when the restored server does not come up healthy, the engine puts every file back and starts the old server', async t => {
+test('when the restored server does not come up healthy, the engine puts every file back and starts the old server', { skip: rootStorage }, async t => {
   const site = await installation(t, { unhealthy: state => state.opened?.owner === 'ownerb' });
   writeFileSync(join(site.data, 'broker.sqlite-wal'), 'old write-ahead bytes');
   const before = site.liveBytes(), staged = await site.stage(operation(1)), storage = memory();
@@ -198,7 +201,7 @@ test('when the restored server does not come up healthy, the engine puts every f
   assert.equal(second.status().state, 'succeeded'); assert.equal(healthy.state.opened.owner, 'ownerb');
 });
 
-test('an agent that died in the middle of a restore puts the safety copy back when it starts again', async t => {
+test('an agent that died in the middle of a restore puts the safety copy back when it starts again', { skip: rootStorage }, async t => {
   const site = await installation(t), before = site.liveBytes(), staged = await site.stage(operation(1)), storage = memory();
   site.state.startError = Error('agent killed here');
   const engine = new ServerRestoreEngine({ adapter: site.deployment, storage, sleep: async () => {}, pollMs: 1 }); await engine.initialize();
@@ -213,7 +216,7 @@ test('an agent that died in the middle of a restore puts the safety copy back wh
   assert.deepEqual(site.state.seenAtStart, before); assert.equal(site.state.opened.owner, 'ownera');
 });
 
-test('what the broker staged is checked again by the agent: changed bytes, a wrong size, not a database, another schema', async t => {
+test('what the broker staged is checked again by the agent: changed bytes, a wrong size, not a database, another schema', { skip: rootStorage }, async t => {
   const site = await installation(t), before = site.liveBytes(), previous = await site.access.current();
   const one = await site.stage(operation(1));
   const bytes = readFileSync(join(one.staging, 'broker.sqlite')); bytes[bytes.length - 1] ^= 1; writeFileSync(join(one.staging, 'broker.sqlite'), bytes);
@@ -232,7 +235,7 @@ test('what the broker staged is checked again by the agent: changed bytes, a wro
   assert.deepEqual(site.state.commands, []); assert.deepEqual(site.liveBytes(), before);
 });
 
-test('a link planted in the staging directory is not followed', async t => {
+test('a link planted in the staging directory is not followed', { skip: rootStorage }, async t => {
   const site = await installation(t), previous = await site.access.current(), staged = await site.stage(operation(1));
   const elsewhere = join(site.root, 'elsewhere.sqlite'); copyFileSync(join(staged.staging, 'broker.sqlite'), elsewhere);
   await rm(join(staged.staging, 'broker.sqlite'));
@@ -241,7 +244,7 @@ test('a link planted in the staging directory is not followed', async t => {
   assert.deepEqual(site.state.commands, []);
 });
 
-test('a plan or a safety copy that was changed is not used', async t => {
+test('a plan or a safety copy that was changed is not used', { skip: rootStorage }, async t => {
   const site = await installation(t), staged = await site.stage(operation(1)), previous = await site.access.current();
   const job = await site.deployment.prepare(staged.input, { previous });
   await assert.rejects(site.deployment.apply({ ...job, operation: join(site.root, 'data') }), /restore_recovery_required/);
@@ -252,7 +255,7 @@ test('a plan or a safety copy that was changed is not used', async t => {
   assert.equal(site.state.commands.at(-1), '/bin/systemctl start multitap-broker', 'a rollback that cannot trust its copy stops nothing');
 });
 
-test('only the two most recent operations keep their files', async t => {
+test('only the two most recent operations keep their files', { skip: rootStorage }, async t => {
   const site = await installation(t), previous = await site.access.current();
   for (const n of [1, 2, 3]) {
     const staged = await site.stage(operation(n)); await site.deployment.prepare(staged.input, { previous });
@@ -280,7 +283,7 @@ test('actual Unix control socket carries a restore and keeps updates out meanwhi
   await assert.rejects(new ServerRestoreClient(join(directory, 'bare.sock')).status(), error => error.status === 503 && error.code === 'restore_unavailable');
 });
 
-test('the journal and the plan hold hashes and paths of the installation only', async t => {
+test('the journal and the plan hold hashes and paths of the installation only', { skip: rootStorage }, async t => {
   const site = await installation(t), staged = await site.stage(operation(1)), storage = memory();
   const engine = new ServerRestoreEngine({ adapter: site.deployment, storage, sleep: async () => {}, pollMs: 1 }); await engine.initialize();
   await engine.apply({ ...staged.input, confirm: true }, context(operation(1))); await engine.task;

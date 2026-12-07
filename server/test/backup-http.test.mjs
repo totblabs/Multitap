@@ -106,7 +106,10 @@ async function exported(t, from, phrase = passphrase) {
 const auditRows = store => store.db.prepare('SELECT event,actor,subject FROM audit_events ORDER BY id').all().map(row => ({ ...row }));
 const events = store => auditRows(store).map(row => row.event);
 
-test('only a signed-in administrator, from this site, with its CSRF token reaches the backup routes', async t => {
+// On Linux and macOS the agent only works on storage that root owns (restore-deployment.mjs privateDirectory,
+// deployment-health.mjs readDeploymentEnvironment), so these run as root there; Windows has no such owner.
+const rootStorage = process.platform !== 'win32' && process.getuid?.() !== 0 ? 'the agent only uses storage that root owns: run as root' : false;
+test('only a signed-in administrator, from this site, with its CSRF token reaches the backup routes', { skip: rootStorage }, async t => {
   const a = await site(t);
   for (const [path, method, body] of [['/backup', 'GET'], ['/backup/export', 'POST', {}], ['/backup/restore/upload', 'POST', { size: 100 }], ['/backup/restore/inspect', 'POST', {}], ['/backup/restore/apply', 'POST', {}], ['/backup/export/' + 'x'.repeat(32), 'GET']])
     assert.equal((await a.call(path, method, body)).status, 401, path);
@@ -126,7 +129,7 @@ test('only a signed-in administrator, from this site, with its CSRF token reache
   assert.equal((await a.call('/backup/export/' + made.info.id, 'GET')).status, 401);
 });
 
-test('making a file asks for the password again, says who and how large, and keeps every secret out of records', async t => {
+test('making a file asks for the password again, says who and how large, and keeps every secret out of records', { skip: rootStorage }, async t => {
   const a = await site(t); await a.login('ownera', password.a);
   const attempt = body => a.call('/backup/export', 'POST', body);
   assert.equal((await attempt({ password: 'wrong-password-123', passphrase, passphraseConfirmation: passphrase })).code, 'current_password_incorrect');
@@ -157,7 +160,7 @@ test('making a file asks for the password again, says who and how large, and kee
   assert.equal((await fresh.call('/backup/export/' + 'y'.repeat(32), 'GET')).code, 'backup_download_expired');
 });
 
-test('password checks and exports are limited per administrator', async t => {
+test('password checks and exports are limited per administrator', { skip: rootStorage }, async t => {
   const a = await site(t); await a.login('ownera', password.a);
   const wrong = () => a.call('/backup/export', 'POST', { password: 'wrong-password-123', passphrase, passphraseConfirmation: passphrase });
   // Three files in ten minutes, and that budget is spent before the password is checked.
@@ -195,7 +198,7 @@ test('a second factor is asked for when the account has one', async t => {
   assert.deepEqual(calls.at(-1), { action: 'reauth', input: { currentPassword: password.a, code: '123456' }, purpose: 'admin', hash });
 });
 
-test('round trip into a different, populated server: nothing changes until the restore, then everything is the backup', async t => {
+test('round trip into a different, populated server: nothing changes until the restore, then everything is the backup', { skip: rootStorage }, async t => {
   const a = await site(t, { seed: 'a', options: { accessConfig: accessOf('vdi-a.fixture.example') } }), b = await site(t, { seed: 'b', options: { accessConfig: accessOf('vdi-b.fixture.example') } });
   await a.login('ownera', password.a); await b.login('ownerb', password.b);
   // What the file should hold: server A as it is at this moment, cleaned the same way.
@@ -258,7 +261,7 @@ test('round trip into a different, populated server: nothing changes until the r
   assert.deepEqual(a.restoreCalls, []); assert.equal(a.starts, 1);
 });
 
-test('the access settings travel only when asked, through the ordinary access pipeline; a dead Proxmox token is said plainly', async t => {
+test('the access settings travel only when asked, through the ordinary access pipeline; a dead Proxmox token is said plainly', { skip: rootStorage }, async t => {
   const a = await site(t, { seed: 'a', options: { accessConfig: accessOf('vdi-a.fixture.example') } }), b = await site(t, { seed: 'b', proxmoxFails: true, options: { accessConfig: accessOf('vdi-b.fixture.example') } });
   await a.login('ownera', password.a); await b.login('ownerb', password.b);
   const file = await exported(t, a), begun = await b.upload(file.bytes);
@@ -278,7 +281,7 @@ test('the access settings travel only when asked, through the ordinary access pi
   assert.equal(b.accessCalls.length, 2); assert.equal(b.proxmoxCalls.length, 1);
 });
 
-test('a restored server that does not come up healthy is rolled back, and the administrator is still signed in', async t => {
+test('a restored server that does not come up healthy is rolled back, and the administrator is still signed in', { skip: rootStorage }, async t => {
   const a = await site(t, { seed: 'a' }), b = await site(t, { seed: 'b', healthy: state => state.store.db.prepare("SELECT 1 FROM users WHERE username='ownerb'").get() !== undefined });
   await a.login('ownera', password.a); await b.login('ownerb', password.b);
   const before = travellingRows(join(b.data, 'broker.sqlite')), keyBefore = sha(readFileSync(join(b.data, 'vault.key')));
@@ -298,7 +301,7 @@ test('a restored server that does not come up healthy is rolled back, and the ad
   assert.equal((await b.login('ownera', password.a)).status, 401);
 });
 
-test('a restore the updater refuses or never starts releases the fence and keeps the server as it was', async t => {
+test('a restore the updater refuses or never starts releases the fence and keeps the server as it was', { skip: rootStorage }, async t => {
   const a = await site(t, { seed: 'a' }), b = await site(t, { seed: 'b' });
   await a.login('ownera', password.a); await b.login('ownerb', password.b);
   const file = await exported(t, a), begun = await b.upload(file.bytes);
@@ -320,7 +323,7 @@ test('a restore the updater refuses or never starts releases the fence and keeps
   assert.equal((await none.call('/backup/restore/apply', 'POST', { uploadId: again.body.uploadId, confirm: true, password: password.b })).code, 'restore_unavailable');
 });
 
-test('a fresh server offers the restore under the protection of its first setup: that session and the setup code', async t => {
+test('a fresh server offers the restore under the protection of its first setup: that session and the setup code', { skip: rootStorage }, async t => {
   const a = await site(t, { seed: 'a' }), f = await site(t, { fresh: true });
   await a.login('ownera', password.a);
   const file = await exported(t, a);
@@ -358,7 +361,7 @@ test('a fresh server offers the restore under the protection of its first setup:
   assert.deepEqual([...new Set(codes.slice(0, 10))], ['setup_code_invalid']); assert.equal(codes[11], 'too_many_setup_attempts');
 });
 
-test('uploads are bounded, in order, and belong to the session that started them', async t => {
+test('uploads are bounded, in order, and belong to the session that started them', { skip: rootStorage }, async t => {
   const a = await site(t, { seed: 'a', options: { maxUploadBytes: 400000 } }); await a.login('ownera', password.a);
   assert.equal((await a.call('/backup/restore/upload', 'POST', { size: 400001 })).status, 413);
   for (const size of [0, 10, -5, 1.5, '1000', null]) assert.equal((await a.call('/backup/restore/upload', 'POST', { size })).status, 400, String(size));
@@ -387,7 +390,7 @@ test('uploads are bounded, in order, and belong to the session that started them
   assert.deepEqual(readdirSync(join(a.data, 'backup-work')).filter(name => name !== 'restore'), []); assert.deepEqual(readdirSync(join(a.data, 'backup-work', 'restore')), []);
 });
 
-test('a file from a newer server, a hostile database and a helper that takes too long are refused and leave nothing behind', async t => {
+test('a file from a newer server, a hostile database and a helper that takes too long are refused and leave nothing behind', { skip: rootStorage }, async t => {
   const b = await site(t, { seed: 'b' }); await b.login('ownerb', password.b);
   const directory = temporaryDirectory(t), seeded = seedServer(directory, { seed: 'a' }), snapshot = join(directory, 'snapshot.sqlite');
   await snapshotDatabase(seeded.store.db, snapshot); sanitizeSnapshot(snapshot); const key = Buffer.from(seeded.vault.key).toString('base64'); seeded.store.close();
@@ -439,7 +442,7 @@ test('certificate file paths never come from a backup: a server that serves TLS 
   assert.deepEqual(service(null).portableAccess(accessOf('vdi-a.fixture.example')), accessOf('vdi-a.fixture.example'), 'proxy-mode settings carry no path and pass as they are');
 });
 
-test('the broker empties its working directory when it starts', async t => {
+test('the broker empties its working directory when it starts', { skip: rootStorage }, async t => {
   const a = await site(t, { seed: 'a' }); await a.login('ownera', password.a);
   await exported(t, a);
   const work = join(a.data, 'backup-work'); mkdirSync(join(work, 'restore', '11111111-1111-4111-8111-111111111111'), { recursive: true });
