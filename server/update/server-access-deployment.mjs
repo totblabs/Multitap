@@ -9,7 +9,7 @@ import { join, dirname } from 'node:path';
 import { randomBytes, createHash, X509Certificate, createPrivateKey } from 'node:crypto';
 import { deploymentEnvironmentValues, deploymentEnvironment, bootstrapHealthOrigin } from './deployment-health.mjs';
 import { normalizeServerAccess, legacyServerAccess, serverAccessHash, serverAccessTransport, serverAccessListeners, serverAccessPortMismatches, allowedServerOrigins, probedServerOrigins, decodeServerAccessState, serverAccessUnconfiguredRevision } from './server-access-policy.mjs';
-import { localAccessRequest, publicAccessRequest, validAccessHealth } from './server-access-health.mjs';
+import { localAccessRequest, localAnswerOrigin, publicAccessRequest, validAccessHealth } from './server-access-health.mjs';
 import { inspectDockerBindings, planDockerAccess, decodeDockerAccessManifest, renderDockerAccessOverlay } from './server-access-docker-policy.mjs';
 import { feedUrl } from './protocol.mjs';
 
@@ -195,7 +195,7 @@ export class ServerAccessDeployment {
     const current = await this.current(); if (current.revision !== previous.revision) return false;
     // Docker probes inside the owned container, not its host-side mapped port.
     const localTransport = this.kind === 'docker' ? { ...current.transport, host: '127.0.0.1', port: current.internalPort } : current.transport;
-    return validAccessHealth(await this.probeLocal(current), { config: current.config, revision: current.revision, installationId: this.installationId, origin: current.config?.primaryOrigin ?? bootstrapHealthOrigin(localTransport), localTransport, allowHealthProbeOnly: true });
+    return validAccessHealth(await this.probeLocal(current), { config: current.config, revision: current.revision, installationId: this.installationId, origin: localAnswerOrigin(current.config, localTransport) ?? bootstrapHealthOrigin(localTransport), localTransport, allowHealthProbeOnly: true });
   }
   async tlsPreflight(config) {
     if (!config.https.enabled || config.https.mode !== 'direct') return;

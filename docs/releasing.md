@@ -117,4 +117,6 @@ The digest must equal `image` in `multitap-broker-image-X.Y.Z.json`. X.Y.Z now a
 
 Under Actions → **Console update**, choose **Run workflow** and name the previous release. On a fresh machine with real Docker and systemd, the run installs that release with its own `install.sh`, completes the first setup, saves an address in **Server access**, and then updates the server to X.Y.Z with the two calls the console's update button makes (`tools/oss/console-update-test.sh`). A stand-in answers the one Proxmox call the setup needs; everything else is the published release.
 
+Run it twice, once for each kind of saved address: `another` (a second address of the machine) and `loopback` (`http://127.0.0.1:18480`, the address the container's own health check asks). `none` saves nothing.
+
 The run must end with `PASS`. Its summary shows how long the update took and for how long the server did not answer. A failure here is fixed in a new version; the published one is not rebuilt.

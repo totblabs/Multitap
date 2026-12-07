@@ -6,11 +6,12 @@ import { randomBytes } from 'node:crypto';
 import { Store } from '../src/store.mjs';
 import { Vault } from '../src/vault.mjs';
 import { buildServer } from '../src/http.mjs';
+import { resolveRequestAccess } from '../src/request-origin.mjs';
 import { ServerAccessDeployment } from '../update/server-access-deployment.mjs';
 import * as deploymentHealth from '../update/deployment-health.mjs';
 import * as dockerHealth from '../update/docker.mjs';
-import { normalizeServerAccess, serverAccessHash, serverAccessUnconfiguredRevision } from '../update/server-access-policy.mjs';
-import { publicAccessRequest, validAccessHealth, localAccessRequest } from '../update/server-access-health.mjs';
+import { normalizeServerAccess, serverAccessHash, serverAccessTransport, serverAccessUnconfiguredRevision } from '../update/server-access-policy.mjs';
+import { publicAccessRequest, validAccessHealth, localAccessRequest, localAnswerOrigin } from '../update/server-access-health.mjs';
 const config = normalizeServerAccess({ protocol: 'server-access-v1', primaryOrigin: 'https://alpha.example:8443', https: { enabled: true, origin: 'https://alpha.example:8443', mode: 'proxy', listenHost: '127.0.0.1', listenPort: 18480 }, http: { enabled: false, origin: null, listenHost: '127.0.0.1', listenPort: 18481 }, trustedProxies: ['127.0.0.1'] });
 const identity = 'a'.repeat(64), expected = { config, revision: serverAccessHash(config), installationId: identity, origin: config.primaryOrigin };
 function response(value, status = 200) {
@@ -174,6 +175,94 @@ test('actual TCP bootstrap local health binds restore to the owned receiver and 
   assert.equal(validAccessHealth({ ...value, access: { ...value.access, bootstrapOnly: false } }, localExpected), false);
   const options = deploymentHealth.localHealthOptions(localTransport, { internalAuthority: true });
   assert.equal(options.options.headers.Host, '127.0.0.1:' + port); assert.equal(options.options.path, '/healthz');
+});
+
+// The local health request carries the listener's loopback authority. What the
+// server names in its answer depends on whether the policy lists that very
+// address; the checks that read the answer (the container's health check, the
+// updater after a restart) must expect what the server really says. Each
+// policy below runs on the real server over TCP: the expectation is compared
+// with the answer, not with a copy of the server's rule.
+test('a local health answer names the listed loopback address when the policy lists it, the primary address otherwise; the health checks expect exactly that', { timeout: 30000 }, async t => {
+  const policies = (port, other) => {
+    const lan = 'http://192.0.2.10:' + port, loop = 'http://127.0.0.1:' + port, name = 'https://public-fixture.invalid';
+    const http = extra => ({ enabled: true, origin: lan, ...(extra ? { extraOrigins: extra } : {}), listenHost: '127.0.0.1', listenPort: port });
+    const off = { enabled: false, origin: null, listenHost: '127.0.0.1', listenPort: port };
+    const proxied = extra => ({ enabled: true, origin: name, ...(extra ? { extraOrigins: extra } : {}), mode: 'proxy', listenHost: '127.0.0.1', listenPort: port });
+    return [
+      ['HTTP only, loopback not listed', { primaryOrigin: lan, https: { ...off, mode: 'proxy' }, http: http() }, lan, true],
+      ['HTTP only, loopback listed beside the LAN address', { primaryOrigin: lan, https: { ...off, mode: 'proxy' }, http: http([loop]) }, loop, false],
+      ['the loopback address is the primary one', { primaryOrigin: loop, https: { ...off, mode: 'proxy' }, http: { ...http(), origin: loop } }, loop, false],
+      ['HTTPS behind a proxy as primary, HTTP beside it with the loopback listed', { primaryOrigin: name, https: proxied(), http: http([loop]) }, loop, false],
+      ['HTTPS behind a proxy as primary, HTTP beside it without the loopback', { primaryOrigin: name, https: proxied(), http: http() }, name, true],
+      // Two listeners: the HTTP endpoint lists the loopback address with the port of the HTTPS listener, which is the one asked.
+      ['the loopback listed on the HTTP endpoint of another listener', { primaryOrigin: name, https: proxied(), http: { ...http(['http://127.0.0.1:' + port]), origin: 'http://192.0.2.10:' + other, listenPort: other } }, name, true],
+      ['HTTPS behind a proxy only: a plain local request is never one of its addresses', { primaryOrigin: name, https: proxied(), http: off }, name, true],
+      ['HTTP turned off with its addresses kept, the loopback among them', { primaryOrigin: name, https: proxied(), http: { ...http([loop]), enabled: false } }, name, true],
+    ];
+  };
+  const freePort = async () => { const probe = createServer(); await listen(probe, 0); const port = probe.address().port; await new Promise(done => probe.close(done)); return port; };
+  for (const index of policies(1, 2).keys()) {
+    const port = await freePort(), other = port === 65535 ? 65534 : port + 1;
+    const [name, raw, origin, probeOnly] = policies(port, other)[index];
+    const policy = normalizeServerAccess({ protocol: 'server-access-v1', trustedProxies: ['127.0.0.1'], ...raw }), revision = serverAccessHash(policy);
+    const store = new Store(':memory:'), sockets = new Set();
+    const server = await buildServer({ store, vault: new Vault(randomBytes(32)), publicOrigin: policy.primaryOrigin, allowInsecureHttp: policy.http.enabled, accessConfig: policy, accessRevision: revision,
+      accessInstallationId: identity, trustedProxies: policy.trustedProxies, logger: { error: () => assert.fail('unexpected fixture server error: ' + name) } });
+    server.on('connection', socket => { sockets.add(socket); socket.once('close', () => sockets.delete(socket)); }); await listen(server, port);
+    try {
+      const localTransport = { ...serverAccessTransport(policy), host: '127.0.0.1' };
+      assert.equal(localTransport.port, port, name);
+      const value = await localAccessRequest(localTransport), predicted = localAnswerOrigin(policy, localTransport);
+      assert.equal(value?.access.origin, origin, name + ': what the server says');
+      assert.equal(value.access.healthProbeOnly === true, probeOnly, name + ': probe-only or a listed address');
+      assert.equal(predicted, origin, name + ': what the check expects');
+      const judge = expectedOrigin => validAccessHealth(value, { config: policy, revision, installationId: identity, origin: expectedOrigin, localTransport, allowHealthProbeOnly: true });
+      assert.equal(judge(predicted), true, name);
+      // The other candidate is refused: the choice is not a formality.
+      const candidate = predicted === policy.primaryOrigin ? 'http://127.0.0.1:' + port : policy.primaryOrigin;
+      if (candidate !== predicted) assert.equal(judge(candidate), false, name + ': the other address');
+      // The updater after a restart, native and Docker (only the container-exec boundary is injected).
+      const systemd = new ServerAccessDeployment({ adapter: { platform: 'linux-x64-systemd' }, directory: '/unused-memory-fixture', fixture: { id: '0123456789abcdef' }, run: () => assert.fail('no service or filesystem command') });
+      systemd.installationId = identity; systemd.current = async () => ({ config: policy, revision, transport: localTransport });
+      const docker = new ServerAccessDeployment({ adapter: { platform: 'linux-x64-docker', runInput: async (_args, bytes) => {
+        const input = JSON.parse(bytes.toString('utf8')); assert.equal(input.port, port);
+        return JSON.stringify(await localAccessRequest({ ...serverAccessTransport(normalizeServerAccess(input.config)), host: '127.0.0.1', port: input.port }));
+      } }, directory: '/unused-memory-fixture', run: () => assert.fail('no real Docker command') });
+      docker.installationId = identity;
+      docker.current = async () => ({ config: policy, revision, transport: { ...localTransport, port: other }, internalPort: port, containerId: 'synthetic-owned-container' });
+      assert.equal(await systemd.unchangedAfterRestart({ revision }), true, name + ': native updater');
+      assert.equal(await docker.unchangedAfterRestart({ revision }), true, name + ': Docker updater');
+    } finally { for (const socket of sockets) socket.destroy(); await new Promise(done => server.close(done)); store.close(); }
+  }
+  // A server that ends TLS itself is asked over TLS. No certificate is made
+  // here: the expectation is compared with the server's own rule for a request
+  // shaped as the local one (resolveRequestAccess), on an encrypted socket.
+  const asServer = (policy, transport) => {
+    const tls = transport.tlsMode === 'direct', host = '127.0.0.1:' + transport.port;
+    try { return resolveRequestAccess({ rawHeaders: ['Host', host], headers: { host }, socket: { encrypted: tls, remoteAddress: '127.0.0.1', localAddress: '127.0.0.1', localPort: transport.port } }, policy).origin; }
+    catch { return policy.primaryOrigin; }
+  };
+  const ends = extra => normalizeServerAccess({ protocol: 'server-access-v1', trustedProxies: [], primaryOrigin: 'https://public-fixture.invalid:18443',
+    https: { enabled: true, origin: 'https://public-fixture.invalid:18443', ...(extra ? { extraOrigins: extra } : {}), mode: 'direct', certFile: '/unused/cert.pem', keyFile: '/unused/key.pem', listenHost: '0.0.0.0', listenPort: 18443 },
+    http: { enabled: false, origin: null, listenHost: '0.0.0.0', listenPort: 18480 } });
+  for (const [policy, origin] of [[ends(), 'https://public-fixture.invalid:18443'], [ends(['https://127.0.0.1:18443']), 'https://127.0.0.1:18443'], [ends(['https://127.0.0.1:18444']), 'https://public-fixture.invalid:18443']]) {
+    const transport = serverAccessTransport(policy);
+    assert.equal(transport.tlsMode, 'direct'); assert.equal(asServer(policy, transport), origin); assert.equal(localAnswerOrigin(policy, transport), origin);
+  }
+  // An HTTPS address behind a proxy is not reached by a TLS request made here, whatever the transport says.
+  const behind = normalizeServerAccess({ protocol: 'server-access-v1', trustedProxies: ['127.0.0.1'], primaryOrigin: 'https://public-fixture.invalid:18443',
+    https: { enabled: true, origin: 'https://public-fixture.invalid:18443', extraOrigins: ['https://127.0.0.1:18443'], mode: 'proxy', listenHost: '0.0.0.0', listenPort: 18443 },
+    http: { enabled: false, origin: null, listenHost: '0.0.0.0', listenPort: 18480 } });
+  const forced = { ...serverAccessTransport(behind), tlsMode: 'direct' };
+  assert.equal(asServer(behind, forced), 'https://public-fixture.invalid:18443'); assert.equal(localAnswerOrigin(behind, forced), 'https://public-fixture.invalid:18443');
+  // Without a policy there is no address to expect here (the bootstrap check has its own).
+  assert.equal(localAnswerOrigin(null, { publicOrigin: null, tlsMode: 'proxy', tlsFiles: null, bootstrapOnly: true, host: '127.0.0.1', port: 18480 }), null);
+  // A wildcard listener is asked at 127.0.0.1, as localHealthOptions asks it.
+  const wide = normalizeServerAccess({ protocol: 'server-access-v1', trustedProxies: [], primaryOrigin: 'http://192.0.2.10:18480', https: { enabled: false, origin: null, mode: 'proxy', listenHost: '0.0.0.0', listenPort: 18480 },
+    http: { enabled: true, origin: 'http://192.0.2.10:18480', extraOrigins: ['http://127.0.0.1:18480'], listenHost: '0.0.0.0', listenPort: 18480 } });
+  assert.equal(localAnswerOrigin(wide, serverAccessTransport(wide)), 'http://127.0.0.1:18480');
+  assert.equal(localAnswerOrigin(wide, { ...serverAccessTransport(wide), port: 18490 }), 'http://192.0.2.10:18480', 'asked at another port: not that listed address');
 });
 
 test('Docker fallback minimal metadata uses actual origin and preserves revision and bootstrap receiver checks', () => {

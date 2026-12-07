@@ -1,7 +1,7 @@
 import { request as httpRequest } from 'node:http';
 import { request as httpsRequest } from 'node:https';
 import { localHealthOptions, bootstrapHealthOrigin, validBootstrapLocalHealth } from './deployment-health.mjs';
-import { normalizeServerAccess, allowedServerOrigins, serverAccessProtocol, serverAccessHash, serverAccessUnconfiguredRevision } from './server-access-policy.mjs';
+import { normalizeServerAccess, allowedServerOrigins, endpointOrigins, serverAccessProtocol, serverAccessHash, serverAccessUnconfiguredRevision } from './server-access-policy.mjs';
 import { serverAccessTransport } from './server-access-policy.mjs';
 import { pathToFileURL } from 'node:url';
 
@@ -35,6 +35,27 @@ export function localAccessRequest(transport, { activityToken, endConnections = 
     if (endConnections) { options.method = 'POST'; options.headers['Content-Length'] = 0; }
   }
   return boundedJson(tls ? https : http, options);
+}
+
+// The address the server names in its answer to localAccessRequest, or null
+// without a policy. That request carries the loopback authority of the
+// listener. As a rule no policy lists it, and the server answers as its
+// primary address, marked healthProbeOnly. A policy may list that very
+// authority (the console through an SSH tunnel, an app on the server
+// machine): then the request is one for a listed address and the server
+// answers it as that address (src/request-origin.mjs resolveRequestAccess:
+// the endpoint of the socket's own scheme, on this listener's port; an HTTPS
+// address behind a proxy is never reached without the proxy).
+export function localAnswerOrigin(config, transport) {
+  let policy;
+  try { policy = config === null || config === undefined ? null : normalizeServerAccess(config); } catch { return null; }
+  if (!policy) return null;
+  try {
+    const { tls, options } = localHealthOptions(transport, { internalAuthority: true });
+    const endpoint = tls ? policy.https : policy.http, asked = new URL((tls ? 'https://' : 'http://') + options.headers.Host).origin;
+    if (endpoint.enabled && (!tls || endpoint.mode === 'direct') && endpoint.listenPort === options.port && endpointOrigins(endpoint).includes(asked)) return asked;
+  } catch { /* the primary address */ }
+  return policy.primaryOrigin;
 }
 
 export function publicAccessRequest(config, origin, { http = httpRequest, https = httpsRequest } = {}) {
@@ -71,6 +92,18 @@ export function validAccessHealth(value, { config, revision, installationId, ori
   return true;
 }
 
+// The container's health check: whether the server that answers at its own
+// listener is this release running from this configuration (config.mjs).
+export async function containerHealthy(current, version) {
+  const transport = current.accessConfig ? serverAccessTransport(current.accessConfig) : { publicOrigin: null, tlsMode: 'proxy', tlsFiles: null, bootstrapOnly: true, port: current.bootstrapPort };
+  const localTransport = { ...transport, host: '127.0.0.1' };
+  const value = await localAccessRequest(localTransport);
+  if (value?.service !== 'multitap-broker' || value.status !== 'ok' || value.authentication !== 'id-password' || value.version !== version || value.access?.protocol !== serverAccessProtocol || value.access.revision !== current.accessRevision) return false;
+  if (!current.accessConfig && !validBootstrapLocalHealth(value, localTransport)) return false;
+  if (current.accessInstallationId && !validAccessHealth(value, { config: current.accessConfig, revision: current.accessRevision, installationId: current.accessInstallationId, origin: localAnswerOrigin(current.accessConfig, localTransport) ?? bootstrapHealthOrigin(localTransport), localTransport, allowHealthProbeOnly: true })) return false;
+  return true;
+}
+
 // Docker invokes only this installed helper in the already-owned container.
 // The nonce travels on stdin, never the process command line or public output.
 if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href && process.argv[2] === '--local-probe') {
@@ -94,11 +127,6 @@ if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href &
   try {
     const { configuration } = await import('../src/config.mjs'), { readFile } = await import('node:fs/promises');
     const current = configuration(), version = JSON.parse(await readFile(new URL('../package.json', import.meta.url), 'utf8')).version;
-    const transport = current.accessConfig ? serverAccessTransport(current.accessConfig) : { publicOrigin: null, tlsMode: 'proxy', tlsFiles: null, bootstrapOnly: true, port: current.bootstrapPort };
-    const localTransport = { ...transport, host: '127.0.0.1' };
-    const value = await localAccessRequest(localTransport);
-    if (value?.service !== 'multitap-broker' || value.status !== 'ok' || value.authentication !== 'id-password' || value.version !== version || value.access?.protocol !== serverAccessProtocol || value.access.revision !== current.accessRevision) throw Error();
-    if (!current.accessConfig && !validBootstrapLocalHealth(value, localTransport)) throw Error();
-    if (current.accessInstallationId && !validAccessHealth(value, { config: current.accessConfig, revision: current.accessRevision, installationId: current.accessInstallationId, origin: current.accessConfig?.primaryOrigin ?? bootstrapHealthOrigin(localTransport), localTransport, allowHealthProbeOnly: true })) throw Error();
+    if (!await containerHealthy(current, version)) throw Error();
   } catch { process.exitCode = 1; }
 })();

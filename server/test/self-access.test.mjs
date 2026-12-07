@@ -21,8 +21,7 @@ import { SelfAccess, selfAccessRestartCode, publicIpv4, lookupPublicIp, defaultG
 import { buildServer, VERSION } from '../src/http.mjs';
 import { main as accessCli } from '../src/access-cli.mjs';
 import { selfAccessStorage } from '../src/config.mjs';
-import { localAccessRequest, validAccessHealth } from '../update/server-access-health.mjs';
-import { validBootstrapLocalHealth, bootstrapHealthOrigin } from '../update/deployment-health.mjs';
+import { localAccessRequest, containerHealthy as commandHealthy } from '../update/server-access-health.mjs';
 import { serverAccessTransport } from '../update/server-access-policy.mjs';
 import { AccessRuntime } from '../src/access-runtime.mjs';
 import { resolveRequestAccess } from '../src/request-origin.mjs';
@@ -545,19 +544,13 @@ test('the .env address lines are "ignored" only once somebody edits them after a
 
 // ---- the volume changes under a running server (access-cli.mjs from another container) ----
 // The container's health check, as update/server-access-health.mjs
-// --container-health judges the server: the same checks in the same order,
-// with this test's file reader. It loads the configuration from the volume
-// and asks the running server at its own listener.
+// --container-health judges the server (the command's own function), with
+// this test's file reader. It loads the configuration from the volume and
+// asks the running server at its own listener.
 async function containerHealthy(settings) {
   let current;
   try { current = configuration(settings, { readAccessFile }); } catch { return false; }
-  const transport = current.accessConfig ? serverAccessTransport(current.accessConfig) : { publicOrigin: null, tlsMode: 'proxy', tlsFiles: null, bootstrapOnly: true, port: current.bootstrapPort };
-  const localTransport = { ...transport, host: '127.0.0.1' };
-  const value = await localAccessRequest(localTransport);
-  if (value?.service !== 'multitap-broker' || value.status !== 'ok' || value.authentication !== 'id-password' || value.version !== VERSION || value.access?.protocol !== 'server-access-v1' || value.access.revision !== current.accessRevision) return false;
-  if (!current.accessConfig && !validBootstrapLocalHealth(value, localTransport)) return false;
-  if (current.accessInstallationId && !validAccessHealth(value, { config: current.accessConfig, revision: current.accessRevision, installationId: current.accessInstallationId, origin: current.accessConfig?.primaryOrigin ?? bootstrapHealthOrigin(localTransport), localTransport, allowHealthProbeOnly: true })) return false;
-  return true;
+  return commandHealthy(current, VERSION);
 }
 const freePort = () => new Promise(resolve => { const probe = createServer(); probe.listen(0, '127.0.0.1', () => { const port = probe.address().port; probe.close(() => resolve(port)); }); });
 // One running server on the volume, as index.mjs builds it, and the command line beside it.
@@ -580,6 +573,34 @@ async function running(t, directory, port, options = {}) {
   const healthz = () => localAccessRequest({ ...serverAccessTransport(config.accessConfig), host: '127.0.0.1' });
   return { ...run, run, server, stop, cli, healthz, healthy: () => containerHealthy(run.settings), here, outside, status: () => server.accessRuntime.status({ managementOrigin: here }) };
 }
+
+// Found on a real Docker machine (1.2.38, the console's update): with
+// http://127.0.0.1:<the server's own port> among the saved addresses the
+// container turned unhealthy for good, and every update went back and ended
+// as "recovery required" although the server answered.
+test('saved addresses that include the loopback address the health check itself asks: the server answers it as that listed address and the check passes', { timeout: 30000 }, async t => {
+  const directory = await volume(t), port = await freePort(), loop = 'http://127.0.0.1:' + port;
+  const first = await running(t, directory, port);
+  assert.equal(await first.healthy(), true);
+  // The console through an SSH tunnel, or an app on the server machine: its address is listed beside the LAN one.
+  const set = await first.cli('set', first.here, loop);
+  assert.equal(set.code, 0); assert.equal(set.values.changed, '1'); assert.equal(set.values.source, 'saved');
+  await first.stop();
+  // The server as it starts again from the saved policy.
+  const f = await running(t, directory, port);
+  assert.equal(f.config.selfAccess.saved, true); assert.match(f.config.accessInstallationId, /^[a-f0-9]{64}$/);
+  assert.equal(f.config.accessConfig.primaryOrigin, f.here); assert.deepEqual(f.config.accessConfig.http.extraOrigins, [loop]);
+  const answer = await f.healthz();
+  assert.equal(answer.access.origin, loop, 'a listed address is answered as itself'); assert.equal(answer.access.healthProbeOnly, undefined);
+  assert.equal(answer.access.installationId, f.config.accessInstallationId); assert.equal(answer.access.revision, f.config.accessRevision);
+  for (let index = 0; index < 3; index++) assert.equal(await f.healthy(), true, 'check ' + (index + 1));
+  // Without that address the answer is the probe's again, and the check passes as before.
+  assert.equal((await f.cli('set', f.here)).code, 0);
+  await f.stop();
+  const g = await running(t, directory, port), plain = await g.healthz();
+  assert.equal(plain.access.origin, g.here); assert.equal(plain.access.healthProbeOnly, true);
+  assert.equal(await g.healthy(), true);
+});
 
 test('a first policy written by the command line under a running server: the health check keeps passing, the server takes it over and nobody is disconnected', { timeout: 30000 }, async t => {
   const directory = await volume(t), port = await freePort();
