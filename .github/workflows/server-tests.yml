@@ -1,0 +1,76 @@
+# The server's tests on Linux.
+#
+# The server runs on Linux, and part of its tests only run there (Unix
+# sockets, file ownership, the root-only steps of an update). This runs the
+# whole suite (server/package.json "test") inside the base image the release
+# image is built from (the FROM line of server/Dockerfile), once as an
+# ordinary account and once as root, because some tests need one and some the
+# other. Nothing is built for release and nothing is published.
+name: Server tests
+
+on:
+  workflow_dispatch:
+
+permissions: {}
+
+concurrency:
+  group: server-tests-${{ github.ref }}
+  cancel-in-progress: true
+
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  test:
+    name: Server tests (${{ matrix.account }})
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    permissions:
+      contents: read
+    strategy:
+      fail-fast: false
+      matrix:
+        account: [ordinary, root]
+    env:
+      ACCOUNT: ${{ matrix.account }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: The release image's base, with OpenSSL for the TLS tests
+        run: |
+          base=$(sed -n 's/^FROM \(node:[^ ]*\) AS bundle$/\1/p' server/Dockerfile)
+          [ -n "$base" ] || { echo "::error::server/Dockerfile names no base image"; exit 1; }
+          echo "base image: $base"
+          printf 'FROM %s\nRUN apt-get update && apt-get install -y --no-install-recommends openssl ca-certificates && rm -rf /var/lib/apt/lists/*\n' "$base" | docker build -q -t multitap-server-test -
+          docker run --rm multitap-server-test sh -c 'node --version; openssl version; bash --version | head -n 1'
+
+      - name: Dependencies
+        run: |
+          docker run --rm --user "$(id -u):$(id -g)" -e HOME=/tmp -e npm_config_update_notifier=false -v "$PWD:/src" -w /src/server multitap-server-test npm ci --ignore-scripts --no-audit --no-fund
+
+      - name: Tests
+        run: |
+          user=(--user "$(id -u):$(id -g)")
+          [ "$ACCOUNT" = root ] && user=()
+          status=0
+          docker run --rm "${user[@]}" -e HOME=/tmp -e NO_COLOR=1 -v "$PWD:/src" -w /src/server multitap-server-test npm test > "$RUNNER_TEMP/server-tests.log" 2>&1 || status=$?
+          echo '::group::Full log'
+          cat "$RUNNER_TEMP/server-tests.log"
+          echo '::endgroup::'
+          tail -n 12 "$RUNNER_TEMP/server-tests.log"
+          {
+            echo "Server tests as the $ACCOUNT account (exit $status)"
+            echo '```'
+            grep -E '^ℹ (tests|pass|fail|cancelled|skipped|duration_ms) ' "$RUNNER_TEMP/server-tests.log" || true
+            echo '```'
+            if grep -q '^✖ ' "$RUNNER_TEMP/server-tests.log"; then
+              echo 'Failed:'
+              echo '```'
+              grep '^✖ ' "$RUNNER_TEMP/server-tests.log" | sort -u | cut -c1-220 | head -n 100
+              echo '```'
+            fi
+          } >> "$GITHUB_STEP_SUMMARY"
+          exit "$status"
