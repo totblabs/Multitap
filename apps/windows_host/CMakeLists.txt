@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.20)
-project(MultitapHost VERSION 1.1.58 LANGUAGES CXX)
+project(MultitapHost VERSION 1.1.61 LANGUAGES CXX)
 # No build-machine folder in the programs (__FILE__, std::source_location); before any target.
 include(../../native/cmake/msvc-source-paths.cmake)
 option(MULTITAP_SIGNIN_BACKEND "Compile the broker-admitted signin backend (machine preference defaults ON)" OFF)
@@ -846,6 +846,11 @@ target_compile_options(MultitapHostCaptureLoopStatsTest PRIVATE /W4 /WX /permiss
 add_executable(MultitapHostCaptureWgcRetryTest EXCLUDE_FROM_ALL src/capture_wgc_retry_test.cpp)
 target_compile_features(MultitapHostCaptureWgcRetryTest PRIVATE cxx_std_20)
 target_compile_options(MultitapHostCaptureWgcRetryTest PRIVATE /W4 /WX /permissive- /EHsc /utf-8)
+# encoder_early.hpp: the encoder opened beside the capture's build (header only; reads the worker's call sites).
+add_executable(MultitapHostEncoderEarlyTest EXCLUDE_FROM_ALL src/encoder_early_test.cpp)
+target_compile_features(MultitapHostEncoderEarlyTest PRIVATE cxx_std_20)
+target_compile_definitions(MultitapHostEncoderEarlyTest PRIVATE "MULTITAP_AGENT_SOURCE=\"${CMAKE_CURRENT_SOURCE_DIR}/src/agent.hpp\"")
+target_compile_options(MultitapHostEncoderEarlyTest PRIVATE /W4 /WX /permissive- /EHsc /utf-8)
 add_executable(MultitapHostCapturePacingBenchmark EXCLUDE_FROM_ALL src/capture_pacing_benchmark.cpp)
 target_link_libraries(MultitapHostCapturePacingBenchmark PRIVATE host_engine)
 target_compile_options(MultitapHostCapturePacingBenchmark PRIVATE /W4 /WX /permissive- /EHsc /utf-8)
@@ -894,9 +899,10 @@ add_executable(MultitapHostServiceControlSecurityTest EXCLUDE_FROM_ALL src/servi
 target_compile_definitions(MultitapHostServiceControlSecurityTest PRIVATE UNICODE _UNICODE)
 target_compile_options(MultitapHostServiceControlSecurityTest PRIVATE /W4 /WX /permissive- /EHsc /utf-8)
 # The Host installer's own checks (installer/host_installer.cpp compiled in): squatted lock, untrusted cache folder, held package,
-# and its status window (the bar is filled only from the bytes written; drawn off screen, no window is shown).
+# its status window (the bar is filled only from the bytes written; drawn off screen, no window is shown), and the Host service
+# stopped before msiexec and put back after it (a stand-in service; no real service is asked to stop or start).
 add_executable(MultitapHostInstallerTest EXCLUDE_FROM_ALL src/host_installer_test.cpp)
-target_compile_definitions(MultitapHostInstallerTest PRIVATE UNICODE _UNICODE "MULTITAP_HOST_VERSION=\"9.9.9\"")
+target_compile_definitions(MultitapHostInstallerTest PRIVATE UNICODE _UNICODE "MULTITAP_HOST_VERSION=\"9.9.9\"" "MULTITAP_INSTALLER_SOURCE=\"${CMAKE_CURRENT_SOURCE_DIR}/installer/host_installer.cpp\"")
 target_link_libraries(MultitapHostInstallerTest PRIVATE shell32 ole32 advapi32 user32 gdi32 wtsapi32 userenv)
 target_compile_options(MultitapHostInstallerTest PRIVATE /W4 /WX /permissive- /EHsc /utf-8)
 add_executable(MultitapHostResizeTest src/resize_test.cpp ../windows_client/windows/runner/remote_decoder.cpp)

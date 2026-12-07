@@ -21,14 +21,22 @@
 //   deviceMs   the capture selection checked against the monitors again and
 //              the warm D3D11 device handed over (media_warmup.hpp take(),
 //              which may wait for a warm-up still creating it)
-//   captureMs  the capture built on it (Windows Graphics Capture or GDI)
+//   captureMs  the capture built on it (Windows Graphics Capture or GDI), and inside it
+//              capGdiMs, capDeviceMs, capItemMs, capPoolMs, capSessionMs, capStartMs
+//              (media.hpp CaptureBuildStages)
 //   wgcMs      a capture left on GDI made again (capture_wgc_retry.hpp)
-//   encoderMs  the encoder opened
+//   encoderMs  the wait for the encoder once the capture is there: its whole open, or
+//              what is left of an open that ran beside the capture's build
+//   encoderOpenMs  the encoder's own open, wherever it ran
+//   early      encoder_early.hpp earlyOpen*: 1 the encoder opened beside the capture's
+//              build is the stream's, 0 none was started, 2 and 3 why it was opened again
 //   setupMs    GPU path, priority and cursor set up
 //   audioMs    the wait for the sound capture's start
 //   workerMs   startStream -> stream.info as a whole
-//   warm       1 when take() handed over the warm device, else 0
+//   warm       take()'s answer: 1 the warm device was handed over, 0 none was
+//              held, 2 to 4 why a held one was not used (mediaStartWarmMax)
 // Fixed millisecond fields, diagnostics only: nothing decides on them.
+#include "encoder_early.hpp"
 #include "resize_stages.hpp"
 #include "support.hpp"
 #include <cmath>
@@ -42,8 +50,14 @@
 namespace host {
 struct MediaStartStages {
   uint32_t preMs = 0, deviceMs = 0, captureMs = 0, wgcMs = 0, encoderMs = 0, setupMs = 0, audioMs = 0, workerMs = 0, warm = 0;
+  uint32_t capGdiMs = 0, capDeviceMs = 0, capItemMs = 0, capPoolMs = 0, capSessionMs = 0, capStartMs = 0, encoderOpenMs = 0, early = 0;
 };
 inline constexpr const char* mediaStartStagesType = "worker.media.stages";
+// "warm" is the capture's take() answer (media_warmup.hpp captureTake*): 1 a warm device was handed on, 0 none was
+// held, 2 it was removed, 3 it sat on another adapter than a new device would be created on, 4 the warm-up was late.
+inline constexpr uint32_t mediaStartWarmMax = 4;
+// The fields of a packet and of the record.
+inline constexpr size_t mediaStartStageCount = 17;
 
 namespace detail {
 template <class Stages, class Each> void eachMediaStartStage(Stages& stages, Each&& each) {
@@ -52,6 +66,10 @@ template <class Stages, class Each> void eachMediaStartStage(Stages& stages, Eac
   each("encoderMs", "mediaEncoderMs", stages.encoderMs); each("setupMs", "mediaSetupMs", stages.setupMs);
   each("audioMs", "mediaAudioMs", stages.audioMs); each("workerMs", "mediaWorkerMs", stages.workerMs);
   each("warm", "mediaWarm", stages.warm);
+  each("capGdiMs", "mediaCapGdiMs", stages.capGdiMs); each("capDeviceMs", "mediaCapDeviceMs", stages.capDeviceMs);
+  each("capItemMs", "mediaCapItemMs", stages.capItemMs); each("capPoolMs", "mediaCapPoolMs", stages.capPoolMs);
+  each("capSessionMs", "mediaCapSessionMs", stages.capSessionMs); each("capStartMs", "mediaCapStartMs", stages.capStartMs);
+  each("encoderOpenMs", "mediaEncoderOpenMs", stages.encoderOpenMs); each("early", "mediaEarly", stages.early);
 }
 }  // namespace detail
 
@@ -69,18 +87,19 @@ inline std::string mediaStartStagesPacket(const std::string& session, MediaStart
 }
 
 // The service's reading of the packet: exactly its type, this session and the
-// nine fields, each a whole number of milliseconds within resizeStageMaxMs
-// (warm 0 or 1). Anything else is no record.
+// mediaStartStageCount fields, each a whole number of milliseconds within
+// resizeStageMaxMs (warm within mediaStartWarmMax, early within earlyOpenMax).
+// Anything else is no record.
 inline std::optional<MediaStartStages> mediaStartStagesFrom(const Json& value, const std::string& session) {
   const auto* fields = std::get_if<Json::Object>(&value.value);
   if (!fields || fields->size() != 3 || value.get("type").string() != mediaStartStagesType || session.empty() || value.get("sessionId").string() != session) return std::nullopt;
   const auto& members = value.get("stages");
   const auto* stageFields = std::get_if<Json::Object>(&members.value);
-  if (!stageFields || stageFields->size() != 9) return std::nullopt;
+  if (!stageFields || stageFields->size() != mediaStartStageCount) return std::nullopt;
   MediaStartStages stages; bool valid = true;
   detail::eachMediaStartStage(stages, [&](const char* key, const char*, uint32_t& target) {
     const auto* number = std::get_if<double>(&members.get(key).value);
-    const double maximum = std::string_view(key) == "warm" ? 1.0 : double(resizeStageMaxMs);
+    const double maximum = std::string_view(key) == "warm" ? double(mediaStartWarmMax) : std::string_view(key) == "early" ? double(earlyOpenMax) : double(resizeStageMaxMs);
     if (!number || !std::isfinite(*number) || std::floor(*number) != *number || *number < 0 || *number > maximum) { valid = false; return; }
     target = uint32_t(*number);
   });

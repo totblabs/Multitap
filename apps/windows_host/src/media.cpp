@@ -3,6 +3,7 @@
 #include "audio_capture_control.hpp"
 #include "opus_audio.hpp"
 #include "gpu_h264.hpp"
+#include "render_adapter_choice.hpp"
 
 #ifdef MULTITAP_X264
 #include "x264_encoder_testing.hpp"
@@ -659,11 +660,46 @@ std::shared_ptr<ID3D11Device> createCaptureDevice(){
   ID3D11Device* raw=device.Get();
   return std::shared_ptr<ID3D11Device>(raw,[keep=std::move(device)](ID3D11Device*)mutable{keep.Reset();});
 }
+std::shared_ptr<ID3D11Device> createWarmCaptureDevice(){
+  try{
+    Com<ID3D11Device> made;
+    // The display service's own rule and inventory order; the probe's device is the warm device.
+    const auto chosen=chooseNativeRenderAdapter(gpu::enumerateAdapters(),[&](const gpu::Adapter& wanted)->std::optional<uint64_t>{
+      made.Reset();
+      Com<IDXGIFactory1> factory;if(FAILED(CreateDXGIFactory1(IID_PPV_ARGS(&factory))))return std::nullopt;
+      for(UINT ordinal=0;ordinal<256;++ordinal){
+        Com<IDXGIAdapter1> adapter;DXGI_ADAPTER_DESC1 description{};
+        if(FAILED(factory->EnumAdapters1(ordinal,&adapter)))break;
+        if(FAILED(adapter->GetDesc1(&description))||(description.Flags&DXGI_ADAPTER_FLAG_SOFTWARE))continue;
+        if(((uint64_t(uint32_t(description.AdapterLuid.HighPart))<<32)|description.AdapterLuid.LowPart)!=wanted.luid||description.VendorId!=wanted.vendorId||description.DeviceId!=wanted.deviceId)continue;
+        // A capture's own flags (createCaptureHardwareDevice), on this adapter.
+        Com<ID3D11DeviceContext> context;
+        if(FAILED(D3D11CreateDevice(adapter.Get(),D3D_DRIVER_TYPE_UNKNOWN,nullptr,D3D11_CREATE_DEVICE_BGRA_SUPPORT|D3D11_CREATE_DEVICE_VIDEO_SUPPORT,nullptr,0,D3D11_SDK_VERSION,&made,nullptr,&context))){
+          made.Reset();context.Reset();
+          if(FAILED(D3D11CreateDevice(adapter.Get(),D3D_DRIVER_TYPE_UNKNOWN,nullptr,D3D11_CREATE_DEVICE_BGRA_SUPPORT,nullptr,0,D3D11_SDK_VERSION,&made,nullptr,&context))){made.Reset();return std::nullopt;}
+        }
+        return captureDeviceAdapter(made.Get());
+      }
+      return std::nullopt;
+    });
+    if(chosen&&made){ID3D11Device* raw=made.Get();return std::shared_ptr<ID3D11Device>(raw,[keep=std::move(made)](ID3D11Device*)mutable{keep.Reset();});}
+  }catch(...){ }
+  return createCaptureDevice();
+}
 std::optional<uint64_t> captureDeviceAdapter(ID3D11Device* device){
   if(!device)return std::nullopt;
   Com<IDXGIDevice> dxgi;Com<IDXGIAdapter> adapter;DXGI_ADAPTER_DESC description{};
   if(FAILED(device->QueryInterface(IID_PPV_ARGS(&dxgi)))||FAILED(dxgi->GetAdapter(&adapter))||FAILED(adapter->GetDesc(&description)))return std::nullopt;
   return (uint64_t(uint32_t(description.AdapterLuid.HighPart))<<32)|description.AdapterLuid.LowPart;
+}
+std::optional<uint64_t> captureDeviceGpuAdapter(ID3D11Device* device){
+  if(!device)return std::nullopt;
+  // As Capture::Modern reads its own device.
+  Com<IDXGIDevice> dxgi;Com<IDXGIAdapter> adapter;Com<IDXGIAdapter1> described;DXGI_ADAPTER_DESC1 description{};
+  if(FAILED(device->QueryInterface(IID_PPV_ARGS(&dxgi)))||FAILED(dxgi->GetAdapter(&adapter))||FAILED(adapter.As(&described))||FAILED(described->GetDesc1(&description)))return std::nullopt;
+  if(description.Flags&DXGI_ADAPTER_FLAG_SOFTWARE)return std::nullopt;
+  const auto luid=(uint64_t(uint32_t(description.AdapterLuid.HighPart))<<32)|description.AdapterLuid.LowPart;
+  return luid?std::optional<uint64_t>(luid):std::nullopt;
 }
 std::optional<uint64_t> defaultCaptureAdapter(){
   // D3D11CreateDevice with no adapter uses the first one IDXGIFactory1 enumerates.
@@ -694,6 +730,11 @@ void warmLoopbackAudio(){
   const HRESULT com=CoInitializeEx(nullptr,COINIT_MULTITHREADED);
   try{Loopback opened;(void)opened.available();}catch(...){ }
   if(SUCCEEDED(com))CoUninitialize();
+}
+// CaptureBuildStages: the time since `at` in whole ms, and `at` moved to now.
+static uint32_t captureLapMs(std::chrono::steady_clock::time_point& at){
+  const auto now=std::chrono::steady_clock::now();const auto us=std::chrono::duration_cast<std::chrono::microseconds>(now-at).count();at=now;
+  return uint32_t(std::clamp<int64_t>((us+500)/1000,0,600000));
 }
 // WGC reads compositor frames without a synchronous GetDC(screen) readback per frame.
 // Its D3D11 device explicitly falls back to WARP on GPUless guests. Encoder
@@ -745,8 +786,9 @@ struct Capture::Modern {
   gpucapture::CursorOverlayRenderer overlay;
   bool refreshAll=false,gpuFailed=false;
   HCURSOR blockedCursor=nullptr;
-  Modern(RECT source,ID3D11Device* reuse) {
+  Modern(RECT source,ID3D11Device* reuse,CaptureBuildStages& stages) {
     using namespace winrt::Windows::Graphics::Capture;
+    auto lap=std::chrono::steady_clock::now();
     requireSupported();
     // A follow keeps the previous capture's device (an encoder may be on it).
     HRESULT hr=E_FAIL;
@@ -763,10 +805,12 @@ struct Capture::Modern {
         if(!warp){const auto luid=(uint64_t(uint32_t(description.AdapterLuid.HighPart))<<32)|description.AdapterLuid.LowPart;if(luid)adapter=luid;}}}
     check(CreateDirect3D11DeviceFromDXGIDevice(dxgi.Get(),inspectable.put()),"Capture WinRT D3D device");
     const auto winDevice=inspectable.as<winrt::Windows::Graphics::DirectX::Direct3D11::IDirect3DDevice>();
+    stages.deviceMs=captureLapMs(lap);
     std::vector<std::pair<HMONITOR,RECT>> monitors;
     EnumDisplayMonitors(nullptr,nullptr,[](HMONITOR monitor,HDC,LPRECT bounds,LPARAM value)->BOOL{reinterpret_cast<decltype(monitors)*>(value)->push_back({monitor,*bounds});return TRUE;},reinterpret_cast<LPARAM>(&monitors));
     const auto factory=winrt::get_activation_factory<GraphicsCaptureItem,IGraphicsCaptureItemInterop>();
     uint64_t covered=0;
+    stages.itemMs=captureLapMs(lap);
     for(const auto& [monitor,bounds]:monitors){RECT overlap{};if(!IntersectRect(&overlap,&source,&bounds))continue;
       // Selected monitors must be complete; never capture a neighbouring display
       // through an overlapping or partially clipped topology.
@@ -775,8 +819,10 @@ struct Capture::Modern {
       surface->placed={int(bounds.left-source.left),int(bounds.top-source.top),int(bounds.right-source.left),int(bounds.bottom-source.top)};
       check(factory->CreateForMonitor(monitor,winrt::guid_of<GraphicsCaptureItem>(),winrt::put_abi(surface->item)),"Capture selected monitor");
       const auto size=surface->item.Size();if(size.Width!=bounds.right-bounds.left||size.Height!=bounds.bottom-bounds.top)throw std::runtime_error("Capture monitor pixel geometry mismatch");
+      stages.itemMs+=captureLapMs(lap);
       surface->pool=Direct3D11CaptureFramePool::CreateFreeThreaded(winDevice,winrt::Windows::Graphics::DirectX::DirectXPixelFormat::B8G8R8A8UIntNormalized,2,size);
       const auto shared=signal;surface->arrived=surface->pool.FrameArrived([shared](auto const&,auto const&){shared->arrivedUs.store(qpcMicroseconds(),std::memory_order_relaxed);SetEvent(shared->handle);});
+      stages.poolMs+=captureLapMs(lap);
       surface->session=surface->pool.CreateCaptureSession(surface->item);surface->session.IsCursorCaptureEnabled(false);
       // The loop's own pacing caps the rate; WGC's 16 ms default would hold a
       // jittered frame until the next composition (capture_session_interval.hpp).
@@ -785,7 +831,9 @@ struct Capture::Modern {
       // reads back only the rectangles WGC reports as changed. Not on a GPU
       // device (capture_dirty.hpp: its reports were stale on 23% of frames).
       if(warp&&Capture::dirtyReadbackEnabled)surface->dirtyReporting=enableDirtyRegionReports(surface->session);
+      stages.sessionMs+=captureLapMs(lap);
       surface->session.StartCapture();
+      stages.startMs+=captureLapMs(lap);
       covered+=uint64_t(size.Width)*size.Height;surfaces.push_back(std::move(surface));
     }
     if(surfaces.empty()||surfaces.size()>16||covered!=uint64_t(source.right-source.left)*(source.bottom-source.top))throw std::runtime_error("Selected displays are not contiguous");
@@ -963,6 +1011,7 @@ static size_t captureBytes(int width,int height){
 static int captureSourceSide(LONG first,LONG last){const auto side=int64_t(last)-first;if(side<16||side>INT32_MAX)throw std::runtime_error("Invalid capture source rectangle");return int(side);}
 Capture::Capture(int width,int height):Capture(width,height,RECT{0,0,GetSystemMetrics(SM_CXSCREEN),GetSystemMetrics(SM_CYSCREEN)}){}
 Capture::Capture(int width, int height,RECT source,std::shared_ptr<ID3D11Device> reuse) : width_(width), height_(height), sourceWidth_(captureSourceSide(source.left,source.right)), sourceHeight_(captureSourceSide(source.top,source.bottom)),sourceLeft_(source.left),sourceTop_(source.top), nv12_(captureBytes(width,height)) {
+  auto lap=std::chrono::steady_clock::now();
   if (!interactiveDesktopAvailable()) throw std::runtime_error("Interactive desktop is locked, secure or unavailable");
   if(sourceWidth_<16||sourceHeight_<16||!checkedFrameLayout(uint64_t(sourceWidth_),uint64_t(sourceHeight_),false))throw std::runtime_error("Invalid capture source rectangle");
   validateFrameMemory(sourceWidth_,sourceHeight_,4,0,false);
@@ -972,7 +1021,8 @@ Capture::Capture(int width, int height,RECT source,std::shared_ptr<ID3D11Device>
   bitmap_ = CreateDIBSection(screen_, &info, DIB_RGB_COLORS, reinterpret_cast<void**>(&pixels_), nullptr, 0);
   if (!screen_ || !memory_ || !bitmap_ || !pixels_) throw std::runtime_error("Desktop capture is unavailable");
   previous_ = SelectObject(memory_, bitmap_); SetStretchBltMode(memory_,HALFTONE);SetBrushOrgEx(memory_,0,0,nullptr);
-  try{modern_=std::make_unique<Modern>(source,reuse.get());}catch(const winrt::hresult_error& error){std::ostringstream code;code<<"wgc_hresult_0x"<<std::hex<<uint32_t(error.code());backendError_=code.str();modern_.reset();}catch(const std::exception& error){backendError_=error.what();modern_.reset();}
+  buildStages_.gdiMs=captureLapMs(lap);
+  try{modern_=std::make_unique<Modern>(source,reuse.get(),buildStages_);}catch(const winrt::hresult_error& error){std::ostringstream code;code<<"wgc_hresult_0x"<<std::hex<<uint32_t(error.code());backendError_=code.str();modern_.reset();}catch(const std::exception& error){backendError_=error.what();modern_.reset();}
   // Unscaled even layouts convert straight from WGC readback and compose only
   // the cursor patch; otherwise (scaling, odd placement) keep the DIB path.
   direct_=modern_&&modern_->evenLayout(width,height,source)&&

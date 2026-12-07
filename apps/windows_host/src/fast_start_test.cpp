@@ -1,11 +1,13 @@
 // Faster stream start (media_warmup.hpp): which device the next capture of a
 // worker starts with, the warm-up beside the display preparation, the cached
-// WGC support answer, a real hardware D3D11 device on this PC (created and
+// WGC support answer, real hardware D3D11 devices on this PC (created and
 // compared only: no capture, display, audio stream or input) and the worker's
 // call sites.
 #include "media_warmup.hpp"
+#include "render_adapter_choice.hpp"
 #include <d3d11.h>
 #include <atomic>
+#include <cstdio>
 #include <fstream>
 #include <iostream>
 #include <string>
@@ -39,27 +41,27 @@ struct World {
 void handOver() {
   {  // A kept device is the next capture's, once.
     World w; CaptureDevices devices(w.access());
-    require(!devices.take(), "Nothing kept, yet a device was handed out");
+    require(!devices.take() && devices.lastTake() == captureTakeNone, "Nothing kept, yet a device was handed out");
     devices.keep(w.fakes.device(1));
-    require(devices.take().get() == w.fakes.device(1).get(), "A resize restart did not get the previous capture's device");
-    require(!devices.take() && !devices.holding(), "A kept device was handed out twice");
+    require(devices.take().get() == w.fakes.device(1).get() && devices.lastTake() == captureTakeHanded, "A resize restart did not get the previous capture's device");
+    require(!devices.take() && !devices.holding() && devices.lastTake() == captureTakeNone, "A kept device was handed out twice");
   }
   {  // Only on the adapter a new device would be created on now.
     World w; CaptureDevices devices(w.access());
     devices.keep(w.fakes.device(1)); w.current = 9;
-    require(!devices.take() && !devices.holding(), "A device on another adapter than the current default was handed out");
+    require(!devices.take() && !devices.holding() && devices.lastTake() == captureTakeOtherAdapter, "A device on another adapter than the current default was handed out");
     w.current = 0; devices.keep(w.fakes.device(1));
-    require(!devices.take(), "A device was handed out while the default adapter was unreadable");
+    require(!devices.take() && devices.lastTake() == captureTakeOtherAdapter, "A device was handed out while the default adapter was unreadable");
     w.current = 7; w.adapters[2] = 0; devices.keep(w.fakes.device(2));
-    require(!devices.take(), "A device whose adapter was unreadable was handed out");
+    require(!devices.take() && devices.lastTake() == captureTakeOtherAdapter, "A device whose adapter was unreadable was handed out");
   }
   {  // Never a removed device; strict without a removal check.
     World w; CaptureDevices devices(w.access());
     w.removed[3] = true; devices.keep(w.fakes.device(3));
-    require(!devices.take(), "A removed device was handed out");
+    require(!devices.take() && devices.lastTake() == captureTakeRemoved, "A removed device was handed out");
     auto strict = w.access(); strict.removed = nullptr; CaptureDevices unchecked(strict);
     unchecked.keep(w.fakes.device(1));
-    require(!unchecked.take(), "A device was handed out without a removal check");
+    require(!unchecked.take() && unchecked.lastTake() == captureTakeRemoved, "A device was handed out without a removal check");
   }
   {  // clear() and an empty keep() drop the device.
     World w; CaptureDevices devices(w.access());
@@ -75,7 +77,7 @@ void warmUp() {
     World w; CaptureDevices devices(w.access());
     devices.warm(true); devices.join();
     require(w.created == 1 && w.warmedCapture == 1 && w.capturedWith.load() == w.fakes.device(5).get() && w.warmedAudio == 1, "The warm-up did not create the device, load WGC with it and open audio");
-    require(devices.take().get() == w.fakes.device(5).get(), "The first capture did not get the warmed device");
+    require(devices.take().get() == w.fakes.device(5).get() && devices.lastTake() == captureTakeHanded, "The first capture did not get the warmed device");
     World quiet; CaptureDevices silent(quiet.access());
     silent.warm(false); silent.join();
     require(quiet.created == 1 && quiet.warmedAudio == 0, "A stream without audio opened the loopback endpoint");
@@ -86,12 +88,12 @@ void warmUp() {
     std::shared_ptr<ID3D11Device> taken; std::thread capture([&] { taken = devices.take(); });
     std::this_thread::sleep_for(std::chrono::milliseconds(30));
     w.block = false; capture.join(); devices.join();
-    require(taken.get() == w.fakes.device(5).get(), "A capture during the warm-up did not wait for its device");
+    require(taken.get() == w.fakes.device(5).get() && devices.lastTake() == captureTakeHanded, "A capture during the warm-up did not wait for its device");
   }
   {  // ... but only within the bound; the late device is then dropped, not stored.
     World w; w.block = true; CaptureDevices devices(w.access(), std::chrono::milliseconds(20));
     devices.warm(false);
-    require(!devices.take(), "A capture waited past the bound or got an unfinished device");
+    require(!devices.take() && devices.lastTake() == captureTakeLate, "A capture waited past the bound or got an unfinished device");
     w.block = false; devices.join();
     require(!devices.holding(), "A warm-up that finished after the capture gave up stored its device");
   }
@@ -106,7 +108,7 @@ void warmUp() {
     require(w.created == 0 && w.warmedAudio == 0, "A warm-up ran although a device was held");
     World broken; broken.throwOnCreate = true; CaptureDevices failing(broken.access());
     failing.warm(true); failing.join();
-    require(!failing.take() && broken.warmedCapture == 0 && broken.warmedAudio == 1, "A failed device creation was not a plain cold start");
+    require(!failing.take() && failing.lastTake() == captureTakeNone && broken.warmedCapture == 0 && broken.warmedAudio == 1, "A failed device creation was not a plain cold start");
   }
 }
 
@@ -120,7 +122,11 @@ void supportCache() {
   answer = false;
   require(cache.supported(ask) && cache.supported(ask) && asked == 3, "Windows was asked again after a yes (18 ms per capture creation)");
 }
-// This PC's own hardware device (created and compared; nothing captured).
+std::string luidText(const std::optional<uint64_t>& luid) {
+  if (!luid) return "none";
+  char text[24]{}; std::snprintf(text, sizeof(text), "%08x:%08x", unsigned(*luid >> 32), unsigned(*luid & 0xffffffffu)); return text;
+}
+// This PC's own hardware devices (created and compared; nothing captured).
 void realDevice() {
   Runtime runtime;  // the worker's process-wide apartment
   auto device = createCaptureDevice();
@@ -130,11 +136,23 @@ void realDevice() {
   CaptureDevices devices(windowsCaptureDeviceAccess());
   devices.keep(device);
   require(devices.take().get() == device.get(), "A real kept device was not handed on");
+  // The warm device sits on the GPU the virtual display is asked to render on (render_adapter_choice.hpp). That is
+  // Windows' first adapter once that display is the desktop; on another display (a virtual machine's console on the
+  // Basic Render Driver) the first adapter is another one, and take() must then refuse it and say why.
+  const auto warm = createWarmCaptureDevice();
+  require(warm && warm.get() != device.get() && !captureDeviceRemoved(warm.get()), "No warm capture device was created");
+  const auto warmAdapter = captureDeviceAdapter(warm.get());
+  D3D_FEATURE_LEVEL level = warm->GetFeatureLevel();
+  require(warmAdapter && level >= D3D_FEATURE_LEVEL_9_1 && (warm->GetCreationFlags() & D3D11_CREATE_DEVICE_BGRA_SUPPORT), "The warm device is not the capture's BGRA device");
+  // The rule's answer from the inventory alone (a probe that opens nothing): the first GPU of a known vendor.
+  const auto inventory = gpu::enumerateAdapters();
+  const auto ruled = chooseNativeRenderAdapter(inventory, [](const gpu::Adapter& wanted) -> std::optional<uint64_t> { return wanted.luid; });
+  require(ruled ? *warmAdapter == *ruled : *warmAdapter == *current, "The warm device is not on the GPU the virtual display is asked to render on (or, without one, on the first adapter)");
   devices.warm(false);
   const auto warmed = devices.take(); devices.join();
-  require(warmed && warmed.get() != device.get() && captureDeviceAdapter(warmed.get()) == current, "The real warm-up did not produce a device on the default adapter");
-  D3D_FEATURE_LEVEL level = warmed->GetFeatureLevel();
-  require(level >= D3D_FEATURE_LEVEL_9_1 && (warmed->GetCreationFlags() & D3D11_CREATE_DEVICE_BGRA_SUPPORT), "The warmed device is not the capture's BGRA device");
+  if (*warmAdapter == *current) require(warmed && warmed.get() != device.get() && captureDeviceAdapter(warmed.get()) == current && devices.lastTake() == captureTakeHanded, "The real warm-up's device on the first adapter was not handed on");
+  else require(!warmed && devices.lastTake() == captureTakeOtherAdapter, "A warm device on another adapter than the first was handed on, or the reason was not recorded");
+  std::cout << "{\"realDevice\":{\"firstAdapter\":\"" << luidText(current) << "\",\"warmAdapter\":\"" << luidText(warmAdapter) << "\",\"ruled\":\"" << luidText(ruled) << "\",\"take\":" << devices.lastTake() << "}}\n";
 }
 
 std::string code(const char* path) {
@@ -151,6 +169,8 @@ void callSites() {
   // createCaptureHardwareDevice asks for a video-support device first and falls back to a plain one: both are hardware devices.
   require(count(media, "hr=createCaptureHardwareDevice(device,context);") == 1 && count(media, "D3D_DRIVER_TYPE_HARDWARE") == 2, "A capture creates its device differently from the warmed one");
   // Taken into a local first, so that its wait is timed apart from the capture's build (media_start_stages.hpp).
+  // The warm device is created on one explicit adapter, by the display service's rule; a capture's own stays as it was.
+  require(count(media, "chooseNativeRenderAdapter(gpu::enumerateAdapters(),") == 1 && count(media, "D3D_DRIVER_TYPE_UNKNOWN") == 2 && count(agent, "mediaStages.warm=captureDevices_.lastTake();") == 1, "The warm device is not created by the display's render adapter rule, or the start record does not carry take()'s answer");
   require(count(agent, "auto warmDevice=captureDevices_.take();") == 1 && count(agent, "captureSlot.emplace(width, height, source, std::move(warmDevice));") == 1, "A stream's first capture does not start with the kept or warmed device");
   require(count(agent, "keepCaptureDevice{captureDevices_,captureSlot}") == 1 && count(agent, "devices.keep(capture->sharedDevice())") == 1, "A capture no longer leaves its device for the next one");
   require(count(agent, "captureDevices_.keep(captureSlot->sharedDevice());captureSlot.reset();") == 1 && count(agent, "captureSlot.emplace(width,height,current,captureDevices_.take())") == 1, "An encode-scale rebuild no longer keeps its device");

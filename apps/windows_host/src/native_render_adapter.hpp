@@ -1,6 +1,7 @@
 #pragma once
 #include "support.hpp"
 #include "gpu_h264.hpp"
+#include "render_adapter_choice.hpp"
 #include <virtual_display/driver/control_client.h>
 #include <dxgi1_4.h>
 #include <d3d11.h>
@@ -18,19 +19,7 @@ struct NativeRenderPreference {
 inline bool nativeRenderOutputsAbsent(const render_api::QueryDisplayStateResult& state){
   return render_api::is_valid_api_namespace(state.api_namespace)&&!state.reserved&&!state.permanent_display_count&&!state.temporary_display_count&&!state.entry_count;
 }
-// Inventory is not an open-device proof. The probe must return the SAME LUID.
-inline std::optional<uint64_t> chooseNativeRenderAdapter(std::span<const gpu::Adapter> adapters,
-    const std::function<std::optional<uint64_t>(const gpu::Adapter&)>& probe){
-  if(adapters.size()>256||!probe)return {};
-  std::set<uint64_t> seen;for(const auto& adapter:adapters)if(gpu::vendorFromId(adapter.vendorId)!=gpu::Vendor::unknown&&(!adapter.luid||!seen.insert(adapter.luid).second))return {};
-  size_t tried=0;for(const auto& adapter:adapters){
-    // Basic Render Driver can lack DXGI's SOFTWARE flag on a virtual machine.
-    if(gpu::vendorFromId(adapter.vendorId)==gpu::Vendor::unknown)continue;
-    if(tried++==3)break;
-    try{const auto opened=probe(adapter);if(opened&&*opened==adapter.luid)return opened;}catch(...){ }
-  }
-  return {};
-}
+// chooseNativeRenderAdapter: render_adapter_choice.hpp (the session worker's warm capture device uses the same rule).
 inline std::optional<uint64_t> openNativeRenderAdapter(const gpu::Adapter& requested){
   if(gpu::vendorFromId(requested.vendorId)==gpu::Vendor::unknown)return {};
   Com<IDXGIFactory4> factory;if(FAILED(CreateDXGIFactory1(IID_PPV_ARGS(&factory))))return {};

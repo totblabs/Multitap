@@ -276,10 +276,15 @@ void retrySecondaryCapture(){
     [&](const auto& output){++builds[output.media.id];return std::make_unique<Capture>(output,!output.media.id||available);},
     host::currentDisplayModeRect,[&](uint32_t stage,uint32_t error){records.emplace_back(stage,error);});
   require(builds[0]==1&&builds[1]==4&&records.size()==1&&records[0]==std::make_pair(host::wgcFailedStage,5u),"Persistent GDI at startup was not recorded once");
-  (void)source.step();available=true;
-  std::this_thread::sleep_for(host::WgcRetry::steps[0]);pts+=600000;
-  (void)source.step();
-  require(builds[0]==1&&builds[1]==5&&records.size()==2&&records[1].first==host::wgcRecoveredStage&&records[1].second>=500,"Secondary capture did not recover while streaming");
+  // The first try while streaming is due WgcRetry::steps[0] after the last start try. The pipeline opens its real
+  // encoders after that try, and on a busy GPU that took longer than steps[0] in about half the runs (2026-12-07, a
+  // stream running on this PC): the first step() then already tried once, with the capture still unavailable, and
+  // the next try is steps[1] later. Either way one more build recovers it, and a try that failed adds no record.
+  (void)source.step();const int tried=builds[1];available=true;
+  require(builds[0]==1&&(tried==4||tried==5)&&records.size()==1,"A first step tried the secondary capture more than once, or recorded a try that failed");
+  const auto until=std::chrono::steady_clock::now()+host::WgcRetry::steps[0]+host::WgcRetry::steps[1]+std::chrono::seconds(3);
+  while(records.size()<2&&std::chrono::steady_clock::now()<until){std::this_thread::sleep_for(std::chrono::milliseconds(50));pts+=50000;(void)source.step();}
+  require(builds[0]==1&&builds[1]==tried+1&&records.size()==2&&records[1].first==host::wgcRecoveredStage&&records[1].second>=500,"Secondary capture did not recover while streaming");
 }
 void opusAndKeyFrames(){
   auto granted=command();std::get<host::Json::Object>(granted.value)["audioCodec"].value=std::string("opus");

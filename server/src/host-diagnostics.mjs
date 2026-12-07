@@ -22,8 +22,12 @@ for (const reason of ['native_topology_foreign_changed', 'native_topology_target
 // Windows uptime when the service started (uptimeMs) and each stage in ms after that start.
 export const bootStageFields = ['configMs', 'brokerMs', 'virtualDisplayMs', 'logonMs', 'sessionWorkerMs', 'readyMs'];
 // Host 1.1.57: the same record also carries the session worker's own steps inside mediaMs
-// (apps/windows_host/src/media_start_stages.hpp); mediaWarm is 1 when a warm capture device was handed over.
-export const mediaStartFields = ['mediaPreMs', 'mediaDeviceMs', 'mediaCaptureMs', 'mediaWgcMs', 'mediaEncoderMs', 'mediaSetupMs', 'mediaAudioMs', 'mediaWorkerMs', 'mediaWarm'];
+// (apps/windows_host/src/media_start_stages.hpp). mediaWarm is what became of the warm capture device:
+// 1 handed over, 0 none was held, 2 to 4 why a held one was not used (Host 1.1.59).
+// Host 1.1.60: the capture's own build steps (mediaCap*), the encoder's own open (mediaEncoderOpenMs) and
+// mediaEarly: 1 the encoder opened beside the capture's build was used, 0 none was started, 2 and 3 why it was opened again.
+export const mediaStartFields = ['mediaPreMs', 'mediaDeviceMs', 'mediaCaptureMs', 'mediaWgcMs', 'mediaEncoderMs', 'mediaSetupMs', 'mediaAudioMs', 'mediaWorkerMs', 'mediaWarm',
+  'mediaCapGdiMs', 'mediaCapDeviceMs', 'mediaCapItemMs', 'mediaCapPoolMs', 'mediaCapSessionMs', 'mediaCapStartMs', 'mediaEncoderOpenMs', 'mediaEarly'];
 const logNumbers = new Set(['action', 'stage', 'runSeconds', 'monitors', 'width', 'height', 'error', 'expected', 'missing', 'missingOwned', 'fallback', 'stale', 'dropped', 'format', 'items', 'kib', 'cause', 'win32',
   'admitMs', 'workerMs', 'displayMs', 'mediaMs', 'frameMs', ...mediaStartFields, 'uptimeMs', ...bootStageFields]);
 const logBooleans = new Set(['ok', 'installed', 'started', 'active', 'owned', 'pending', 'recovery', 'reboot', 'remote', 'running', 'registered', 'online', 'changed', 'restartAttempted', 'consoleExpected', 'consoleActive', 'remapped']);

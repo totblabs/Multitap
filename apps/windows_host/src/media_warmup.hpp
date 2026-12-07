@@ -8,7 +8,8 @@
 //
 // CaptureDevices holds one device for the next capture of this worker:
 //  - warm(): while the display is prepared, its own thread creates the device
-//    a capture would create (default adapter, hardware, BGRA) and loads
+//    a capture will create after that change (createWarmCaptureDevice: the GPU
+//    the virtual display is asked to render on, hardware, BGRA) and loads
 //    Windows Graphics Capture, then opens and closes the loopback endpoint.
 //    None of this depends on the prepared display; nothing is captured.
 //  - keep(): a capture leaves its device for the next capture (a resize
@@ -18,7 +19,9 @@
 //    (the first DXGI adapter). Otherwise empty: the capture creates its own
 //    exactly as before, WARP fallback included.
 // A failed or late warm-up only means the start is as cold as before.
+// lastTake() says which it was (the start record's "warm", media_start_stages.hpp).
 #include "media.hpp"
+#include <atomic>
 #include <chrono>
 #include <condition_variable>
 #include <cstdint>
@@ -42,6 +45,11 @@ struct CaptureDeviceAccess {
 // A capture waits at most this long for a warm-up still creating its device;
 // then it creates its own, as before.
 inline constexpr std::chrono::milliseconds captureDeviceWarmWait{2000};
+// What a take() answered: no device was held (no warm-up, or it failed); the held
+// device was handed on; it was removed, or that could not be read; it sits on
+// another adapter than a new device would be created on now, or an adapter could
+// not be read; the warm-up was still creating it when the wait ended.
+inline constexpr uint32_t captureTakeNone = 0, captureTakeHanded = 1, captureTakeRemoved = 2, captureTakeOtherAdapter = 3, captureTakeLate = 4;
 
 class CaptureDevices {
  public:
@@ -84,21 +92,24 @@ class CaptureDevices {
     ready_.notify_all();
   }
   Device take() {
-    Device device;
+    Device device; bool finished = true;
     {
       std::unique_lock lock(mutex_);
-      ready_.wait_for(lock, wait_, [this] { return !creating_; });
+      finished = ready_.wait_for(lock, wait_, [this] { return !creating_; });
       device = std::move(device_); device_.reset(); ++generation_;
     }
-    if (!device) return {};
+    if (!device) { lastTake_ = finished ? captureTakeNone : captureTakeLate; return {}; }
     try {
-      if (!access_.removed || access_.removed(device.get())) return {};
+      if (!access_.removed || access_.removed(device.get())) { lastTake_ = captureTakeRemoved; return {}; }
       const auto mine = access_.adapter ? access_.adapter(device.get()) : std::nullopt;
       const auto now = access_.current ? access_.current() : std::nullopt;
-      if (!mine || !now || *mine != *now) return {};
-    } catch (...) { return {}; }
+      if (!mine || !now || *mine != *now) { lastTake_ = captureTakeOtherAdapter; return {}; }
+    } catch (...) { lastTake_ = captureTakeRemoved; return {}; }
+    lastTake_ = captureTakeHanded;
     return device;
   }
+  // The most recent take()'s answer (captureTake*).
+  uint32_t lastTake() const { return lastTake_; }
   void clear() { keep({}); }
   bool holding() { std::lock_guard lock(mutex_); return bool(device_); }
   // Waits for a warm-up thread (it may still be opening the audio endpoint).
@@ -107,12 +118,13 @@ class CaptureDevices {
   CaptureDeviceAccess access_; std::chrono::milliseconds wait_;
   std::mutex mutex_; std::condition_variable ready_;
   Device device_; bool creating_ = false;
+  std::atomic<uint32_t> lastTake_{captureTakeNone};
   // Bumped by keep() and take(): a warm-up started before them does not store.
   uint64_t generation_ = 0;
   std::thread thread_;
 };
 // The worker's devices: media.cpp's own capture device creation and checks.
 inline CaptureDeviceAccess windowsCaptureDeviceAccess() {
-  return {createCaptureDevice, captureDeviceAdapter, defaultCaptureAdapter, captureDeviceRemoved, warmCaptureRuntime, warmLoopbackAudio};
+  return {createWarmCaptureDevice, captureDeviceAdapter, defaultCaptureAdapter, captureDeviceRemoved, warmCaptureRuntime, warmLoopbackAudio};
 }
 }  // namespace host

@@ -33,6 +33,7 @@
 #include "capture_topology_watch.hpp"
 #include "capture_follow.hpp"
 #include "capture_wgc_retry.hpp"
+#include "encoder_early.hpp"
 #include "stream_priority.hpp"
 #include "stream_gpu_priority.hpp"
 #include "gpu_capture.hpp"
@@ -1173,6 +1174,8 @@ class Agent {
         // media_warmup.hpp: when this capture ends, its device goes to the next
         // capture of this worker (a resize restart) instead of being released.
         struct KeepCaptureDevice{CaptureDevices& devices;std::optional<Capture>& capture;~KeepCaptureDevice(){try{if(capture)devices.keep(capture->sharedDevice());}catch(...){ }}}keepCaptureDevice{captureDevices_,captureSlot};
+        // encoder_early.hpp: declared after the two slots, so its thread has ended before they go.
+        EarlyEncoderOpen earlyEncoder;
         const StreamMemoryShape initialMemory{uint32_t(sourceWidth),uint32_t(sourceHeight),uint32_t(width),uint32_t(height),true};
         validateStreamMemory({&initialMemory,1});
         // Audio starts first: its loopback device opens while the capture and
@@ -1204,8 +1207,14 @@ class Agent {
         // media_start_stages.hpp: an initial start's own steps, for the service's first-video record.
         MediaStartStages mediaStages;mediaStages.preMs=resizeStageMs(startBegan,stageBegan);
         failureReason="capture_failed";captureStage=2;validateCaptureSelection(selectedCapture,currentCaptureMonitors());captureStage=3;
-        {auto warmDevice=captureDevices_.take();mediaStages.warm=warmDevice?1u:0u;auto step=std::chrono::steady_clock::now();mediaStages.deviceMs=resizeStageMs(stageBegan,step);
-         captureSlot.emplace(width, height, source, std::move(warmDevice));mediaStages.captureMs=resizeStageMs(step,std::chrono::steady_clock::now());}
+        {auto warmDevice=captureDevices_.take();mediaStages.warm=captureDevices_.lastTake();auto step=std::chrono::steady_clock::now();mediaStages.deviceMs=resizeStageMs(stageBegan,step);
+         // encoder_early.hpp: with a device handed over, the encoder opens on it beside the capture's build, on a thread
+         // of the worker's multithreaded apartment like this one. The values are this start's own, copied.
+         if(warmDevice){const auto adapter=captureDeviceGpuAdapter(warmDevice.get());earlyEncoder.begin(adapter,warmDevice.get(),[&encoderSlot,width,height,fps,applied,adapter,device=warmDevice]{
+           struct Apartment{HRESULT entered=CoInitializeEx(nullptr,COINIT_MULTITHREADED);~Apartment(){if(SUCCEEDED(entered))CoUninitialize();}}apartment;
+           encoderSlot.emplace(width, height, fps, applied,EncoderTuning{},EncoderBackend::automatic,adapter,device.get());});}
+         captureSlot.emplace(width, height, source, std::move(warmDevice));mediaStages.captureMs=resizeStageMs(step,std::chrono::steady_clock::now());
+         const auto built=captureSlot->buildStages();mediaStages.capGdiMs=built.gdiMs;mediaStages.capDeviceMs=built.deviceMs;mediaStages.capItemMs=built.itemMs;mediaStages.capPoolMs=built.poolMs;mediaStages.capSessionMs=built.sessionMs;mediaStages.capStartMs=built.startMs;}
         Capture& capture=*captureSlot;
         // capture_wgc_retry.hpp: WGC made while Windows still applies the new mode can fail and leave a GDI copy (17-33 ms a
         // frame). A start or a resize tries again a few times before the encoder opens on the capture's device; a capture
@@ -1230,7 +1239,12 @@ class Agent {
         };
         {const auto retryBegan=std::chrono::steady_clock::now();retryWgcStart(source);mediaStages.wgcMs=resizeStageMs(retryBegan,std::chrono::steady_clock::now());}
         stages.captureMs=resizeStageMs(stageBegan,std::chrono::steady_clock::now());stageBegan=std::chrono::steady_clock::now();
-        failureReason="encoder_failed";captureStage=4;encoderSlot.emplace(width, height, fps, applied,EncoderTuning{},EncoderBackend::automatic,capture.adapterLuid(),capture.gpuDevice());Encoder& encoder=*encoderSlot;
+        // The early open stands only for the capture as it is now (after its WGC retries). Anything else is dropped
+        // and opened as a start always did, where a failure is this start's encoder failure.
+        failureReason="encoder_failed";captureStage=4;
+        {mediaStages.early=earlyEncoder.settled(capture.adapterLuid(),capture.gpuDevice());mediaStages.encoderOpenMs=earlyEncoder.openMs();
+         if(mediaStages.early!=earlyOpenUsed){const auto openBegan=std::chrono::steady_clock::now();encoderSlot.reset();encoderSlot.emplace(width, height, fps, applied,EncoderTuning{},EncoderBackend::automatic,capture.adapterLuid(),capture.gpuDevice());mediaStages.encoderOpenMs=resizeStageMs(openBegan,std::chrono::steady_clock::now());}}
+        Encoder& encoder=*encoderSlot;
         // path_frame_rate.hpp: with an encoder that can be told the paced rate, the frame rate follows the automatic
         // target and the rate's floor is that of the lowest frame rate. Any other encoder keeps its rate and floor.
         std::optional<PathFrameRate> pathRate; int pacedFps = encoder.captureFps();

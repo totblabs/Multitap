@@ -1587,7 +1587,11 @@ class ServiceBridge final : public AgentBridge {
             {"mediaCaptureMs",mediaStageLogged(mediaStages,&MediaStartStages::captureMs)},{"mediaWgcMs",mediaStageLogged(mediaStages,&MediaStartStages::wgcMs)},
             {"mediaEncoderMs",mediaStageLogged(mediaStages,&MediaStartStages::encoderMs)},{"mediaSetupMs",mediaStageLogged(mediaStages,&MediaStartStages::setupMs)},
             {"mediaAudioMs",mediaStageLogged(mediaStages,&MediaStartStages::audioMs)},{"mediaWorkerMs",mediaStageLogged(mediaStages,&MediaStartStages::workerMs)},
-            {"mediaWarm",mediaStageLogged(mediaStages,&MediaStartStages::warm)}});}
+            {"mediaWarm",mediaStageLogged(mediaStages,&MediaStartStages::warm)},
+            {"mediaCapGdiMs",mediaStageLogged(mediaStages,&MediaStartStages::capGdiMs)},{"mediaCapDeviceMs",mediaStageLogged(mediaStages,&MediaStartStages::capDeviceMs)},
+            {"mediaCapItemMs",mediaStageLogged(mediaStages,&MediaStartStages::capItemMs)},{"mediaCapPoolMs",mediaStageLogged(mediaStages,&MediaStartStages::capPoolMs)},
+            {"mediaCapSessionMs",mediaStageLogged(mediaStages,&MediaStartStages::capSessionMs)},{"mediaCapStartMs",mediaStageLogged(mediaStages,&MediaStartStages::capStartMs)},
+            {"mediaEncoderOpenMs",mediaStageLogged(mediaStages,&MediaStartStages::encoderOpenMs)},{"mediaEarly",mediaStageLogged(mediaStages,&MediaStartStages::early)}});}
           if(!deliverPending())break;
           if(terminal){stopping_=true;resizeDeadline_=0;const auto stop="{\"type\":\"session.stop\",\"sessionId\":"+jsonQuote(id_)+'}';if(!pipePacket(pipe,true,{stop.begin(),stop.end()},stopped_,writeMutex_)){relayFacts.ended(WorkerRelayCause::commandWriteFailed);break;}terminal=false;}
         }

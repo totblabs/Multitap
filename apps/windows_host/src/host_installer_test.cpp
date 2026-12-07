@@ -8,6 +8,9 @@
 //     which needs the Administrators owner, so it reports failure);
 //   - a package is written only as a new file, and while it is held nobody can
 //     change, replace or delete it.
+//   - the Host service is stopped before msiexec and runs again after it, whatever
+//     msiexec did (a stand-in service and clock: no real service is asked to stop
+//     or start; the real calls are made only for a name that does not exist).
 #define wWinMain hostInstallerMain
 #include "../installer/host_installer.cpp"
 #undef wWinMain
@@ -18,6 +21,94 @@ namespace {
 unsigned checks = 0, failed = 0;
 void check(bool value, const char* name) { ++checks; if (!value) { ++failed; std::printf("FAIL %s\n", name); } }
 std::string read(const fs::path& path) { std::ifstream file(path, std::ios::binary); return std::string((std::istreambuf_iterator<char>(file)), {}); }
+
+// A service that follows a script: each read of its state takes the next entry (the last one
+// stays), a stop or start request is taken once `refusals` have been refused, and time passes
+// only in sleep().
+struct ScriptedService {
+  std::vector<DWORD> states; size_t at = 0;
+  int stopRefusals = 0, startRefusals = 0, stops = 0, starts = 0;
+  bool processEnds = true; DWORD processWait = 0; int processWaits = 0;
+  ULONGLONG clock = 1000;
+  ServiceAccess access() {
+    ServiceAccess a;
+    a.state = [this] { const DWORD s = states[at]; if (at + 1 < states.size()) ++at; return s; };
+    a.stop = [this] { ++stops; return stops > stopRefusals; };
+    a.start = [this] { ++starts; return starts > startRefusals; };
+    a.processEnded = [this](DWORD ms) { ++processWaits; processWait = ms; return processEnds; };
+    a.now = [this] { return clock; };
+    a.sleep = [this](DWORD ms) { clock += ms; };
+    return a;
+  }
+};
+void serviceChecks() {
+  {  // Not running: nothing is asked of it, and it is not this installer's to start afterwards.
+    ScriptedService s; s.states = {SERVICE_STOPPED};
+    check(stopService(s.access(), 30000) == ServiceStop::idle && s.stops == 0 && s.processWaits == 0, "a service that was not running was asked to stop, or counts as stopped here");
+  }
+  {  // Running: asked once, waited for through its stop, and for its process after that.
+    ScriptedService s; s.states = {SERVICE_RUNNING, SERVICE_STOP_PENDING, SERVICE_STOP_PENDING, SERVICE_STOPPED};
+    check(stopService(s.access(), 30000) == ServiceStop::stopped && s.stops == 1 && s.processWaits == 1, "a running service was not stopped with one request and a wait for its process");
+    check(s.clock == 1000 + 150 && s.processWait == 30000 - 150, "the wait for the process is not what is left of the service's time");
+  }
+  {  // Still starting: the request is refused and asked again until it is taken.
+    ScriptedService s; s.states = {SERVICE_START_PENDING, SERVICE_START_PENDING, SERVICE_RUNNING, SERVICE_STOP_PENDING, SERVICE_STOPPED}; s.stopRefusals = 2;
+    check(stopService(s.access(), 30000) == ServiceStop::stopped && s.stops == 3, "a refused stop request was not asked again, or was asked after it was taken");
+  }
+  {  // Someone else is already stopping it: waited for, never asked, and not ours to start again.
+    ScriptedService s; s.states = {SERVICE_STOP_PENDING, SERVICE_STOP_PENDING, SERVICE_STOPPED};
+    check(stopService(s.access(), 30000) == ServiceStop::idle && s.stops == 0 && s.processWaits == 1, "a stop already under way was asked for again or taken as this installer's");
+  }
+  {  // It never stops: msiexec goes on after exactly the wait, and nothing is started afterwards.
+    ScriptedService s; s.states = {SERVICE_RUNNING, SERVICE_STOP_PENDING};
+    check(stopService(s.access(), 30000) == ServiceStop::running && s.clock == 1000 + 30000 && s.stops == 1 && s.processWaits == 0, "a service that does not stop did not end the wait at its limit");
+  }
+  {  // Stopped, but its process (and so its files) outlives the wait.
+    ScriptedService s; s.states = {SERVICE_RUNNING, SERVICE_STOPPED}; s.processEnds = false;
+    check(stopService(s.access(), 30000) == ServiceStop::running, "a service whose process has not ended counts as stopped");
+  }
+  {  // A state that cannot be read, at once or later.
+    ScriptedService first; first.states = {0};
+    ScriptedService later; later.states = {SERVICE_RUNNING, 0};
+    check(stopService(first.access(), 30000) == ServiceStop::running && first.stops == 0 && stopService(later.access(), 30000) == ServiceStop::running && later.clock < 1000 + 30000,
+      "an unreadable service counts as stopped, or is waited for");
+  }
+  {  // After msiexec: a service the package started is left alone.
+    ScriptedService running; running.states = {SERVICE_RUNNING};
+    ScriptedService starting; starting.states = {SERVICE_START_PENDING};
+    check(startService(running.access(), 30000) == ServiceStart::running && startService(starting.access(), 30000) == ServiceStart::running && running.starts == 0 && starting.starts == 0 && running.clock == 1000,
+      "a service that already runs was started again");
+  }
+  {  // msiexec left it stopped (a failure and its rollback, a run that changed nothing): started once.
+    ScriptedService s; s.states = {SERVICE_STOPPED, SERVICE_START_PENDING, SERVICE_RUNNING};
+    check(startService(s.access(), 30000) == ServiceStart::started && s.starts == 1, "a service left stopped was not started with one request");
+  }
+  {  // Its stop is still ending: the request is refused and asked again.
+    ScriptedService s; s.states = {SERVICE_STOP_PENDING, SERVICE_STOPPED, SERVICE_START_PENDING, SERVICE_RUNNING}; s.startRefusals = 1;
+    check(startService(s.access(), 30000) == ServiceStart::started && s.starts == 2, "a refused start request was not asked again");
+  }
+  {  // It does not come up: reported after exactly the wait.
+    ScriptedService s; s.states = {SERVICE_STOPPED};
+    check(startService(s.access(), 30000) == ServiceStart::failed && s.clock == 1000 + 30000, "a service that does not start did not end the wait at its limit");
+  }
+  // The real calls, for a service that does not exist (a first install): nothing to stop, nothing to start.
+  const std::wstring none = L"MultitapNoSuchService-" + std::to_wstring(GetCurrentProcessId());
+  check(stopHostService(1000, none.c_str()) == ServiceStop::absent, "a service that does not exist was not reported absent");
+  check(startHostService(1000, none.c_str()) == ServiceStart::failed, "a service that does not exist was reported running");
+  check(std::wstring(kHostService) == L"MultitapHost" && kServiceStopWaitMs == 30000 && kServiceStartWaitMs == 30000, "the service's name or the waits changed");
+  // The install's own order (comments left out): the service stops, then the session programs close,
+  // then msiexec runs, and the service is put back before the outcome is looked at.
+  std::string source;
+  { std::ifstream file(MULTITAP_INSTALLER_SOURCE); std::string line;
+    while (std::getline(file, line)) { const auto comment = line.find("//"); source += (comment == std::string::npos ? line : line.substr(0, comment)) + '\n'; } }
+  const auto install = source.rfind("int installPackage(bool quiet, bool foreignLock) {");
+  const auto find = [&](const char* text) { return install == std::string::npos ? std::string::npos : source.find(text, install); };
+  const auto stop = find("stopHostService(kServiceStopWaitMs)"), close = find("closeSessionProcesses()"), msiexec = find("runMsiexec(package, log, quiet"),
+    start = find("if (serviceStop == ServiceStop::stopped) {"), started = find("startHostService(kServiceStartWaitMs)"), outcome = find("if (succeeded(code)) {");
+  check(stop != std::string::npos && close != std::string::npos && msiexec != std::string::npos && stop < close && close < msiexec, "the service is not stopped before the session programs close and msiexec runs");
+  check(start != std::string::npos && started != std::string::npos && outcome != std::string::npos && msiexec < start && start < started && started < outcome,
+    "the service stopped before msiexec is not put back before the outcome is looked at (so: on every outcome)");
+}
 }
 
 int wmain() {
@@ -102,6 +193,7 @@ int wmain() {
     check(none.view().stage == Text::StatusOpening && !none.view().measured, "a new step kept the previous step's measure");
   }
   std::error_code ignored; fs::remove_all(root, ignored);
+  serviceChecks();
   // --render <folder>: the status window's picture of every step, in both languages, drawn off
   // screen into <folder>\host-installer-<language>-<step>.bmp. No window is shown.
   int count = 0; wchar_t** values = CommandLineToArgvW(GetCommandLineW(), &count);

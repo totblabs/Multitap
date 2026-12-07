@@ -319,6 +319,18 @@ void setEncoderFallbackObserver(std::function<void(uint32_t)> observer);
 // under the capture (capture_follow.hpp). what() keeps the released text, so
 // the fixed diagnostic code stays 2 (stream_prepare_diagnostics.hpp).
 struct CaptureGeometryChanged : std::runtime_error { CaptureGeometryChanged() : std::runtime_error("Virtual display geometry changed; reconnect") {} };
+// Where a capture's own construction spent its time, in ms (diagnostics only: a first
+// start's record, media_start_stages.hpp). Field 2026-12-07, a vGPU VM right after its
+// display change: 240 and 275 ms as a whole, with and without a device handed over,
+// against 8-22 ms on a display that did not change.
+//   gdiMs      the interactive desktop check, the screen DC and the DIB section
+//   deviceMs   the D3D11 device (handed over or created) and its WinRT wrapper
+//   itemMs     the monitors listed and each selected one's capture item
+//   poolMs     the frame pools
+//   sessionMs  the capture sessions and their options
+//   startMs    StartCapture
+// A capture left on GDI carries the steps WGC completed before it failed.
+struct CaptureBuildStages { uint32_t gdiMs = 0, deviceMs = 0, itemMs = 0, poolMs = 0, sessionMs = 0, startMs = 0; };
 class Capture {
  public:
   Capture(int width, int height);
@@ -347,6 +359,7 @@ class Capture {
   // GDI). Diagnostics only (input_latency.hpp).
   uint64_t lastArrivedUs() const;
   const std::string& backendError() const { return backendError_; }
+  CaptureBuildStages buildStages() const { return buildStages_; }
   // capture-dirty-v1 (capture_dirty.hpp): every captured monitor reports its
   // dirty rectangles and the CPU path reads back only those (WARP device on
   // Windows 11 24H2). false: whole-frame readback as before.
@@ -432,6 +445,7 @@ class Capture {
   bool observeReadback_ = false;
   std::optional<double> lastReadbackMs_;
   std::string backendError_;
+  CaptureBuildStages buildStages_;
   struct Modern;
   std::unique_ptr<Modern> modern_;
   HDC screen_ = nullptr, memory_ = nullptr;
@@ -451,10 +465,25 @@ extern bool captureProbeLegacyPath; // Probe build only; never in the product.
 // (no WARP fallback here: the Capture still falls back by itself); empty when
 // Windows refuses one.
 std::shared_ptr<ID3D11Device> createCaptureDevice();
+// The warm-up's device: on the GPU the Host asks its virtual display to render on
+// (render_adapter_choice.hpp), created with a capture's own flags; without such a
+// GPU, createCaptureDevice(). A capture creates its device on the adapter Windows
+// lists first at that moment, which is the one showing the primary display. The
+// warm-up runs before the display change, when the first adapter can be another:
+// a virtual machine's console display on the Basic Render Driver, or a monitor on
+// another GPU. take() drops a device made there after the change. The first
+// start record of a vGPU VM had no warm device (field 2026-12-07: capture 240 ms
+// against 8-22 ms with one); with its virtual display as the desktop Windows
+// lists that GPU first and the Basic Render Driver, not flagged as software, third.
+std::shared_ptr<ID3D11Device> createWarmCaptureDevice();
 // The adapter LUID `device` runs on, and the one a new capture device would be
 // created on now (the first DXGI adapter); nullopt when unreadable.
 std::optional<uint64_t> captureDeviceAdapter(ID3D11Device* device);
 std::optional<uint64_t> defaultCaptureAdapter();
+// What a capture built on `device` reports as its adapterLuid(), known before that
+// capture exists (encoder_early.hpp): its adapter, or nothing on an adapter flagged
+// as software, where a capture has no GPU device.
+std::optional<uint64_t> captureDeviceGpuAdapter(ID3D11Device* device);
 // A removed device (TDR, driver update) is never handed on.
 bool captureDeviceRemoved(ID3D11Device* device);
 // Loads Windows Graphics Capture and its D3D interop for this process. Nothing

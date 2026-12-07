@@ -358,6 +358,107 @@ std::vector<DWORD> closeSessionProcesses() {
   return traySessions;
 }
 
+// The Host service is stopped here, before msiexec. Windows Installer stops it too (the package's
+// ServiceControl row), but only after InstallValidate, and InstallValidate looks through every
+// running process for whoever holds a package file that is in use. With the service running that
+// took 13 to 15 seconds, twice in an update (the new package, then the removal of the old one), and
+// minutes on a busy PC (field 2026-12-07: 148 s and 180 s), all with the stream already closed.
+// With no Host program left running no file is in use and the step takes 0.1 s (measured the same
+// day: the whole msiexec run 3 s). The service goes first, the session programs after it, so it
+// cannot start a stream worker again in between.
+// A package that installs starts the service itself. After anything else (a failure and its
+// rollback, a run that changed nothing) startHostService() puts back the service stopped here.
+const wchar_t* const kHostService = L"MultitapHost";
+// As long as Windows Installer itself waits for a service.
+constexpr DWORD kServiceStopWaitMs = 30000, kServiceStartWaitMs = 30000;
+// The service as these steps see it (the service control manager below; a stand-in in the test).
+struct ServiceAccess {
+  std::function<DWORD()> state;                 // SERVICE_* state, 0 when it cannot be read
+  std::function<bool()> stop, start;            // the request was taken
+  std::function<bool(DWORD ms)> processEnded;   // the process that ran the service has ended
+  std::function<ULONGLONG()> now = [] { return GetTickCount64(); };
+  std::function<void(DWORD ms)> sleep = [](DWORD ms) { Sleep(ms); };
+};
+// absent: no such service (a first install). idle: it was not running, or someone else was already
+// stopping it: not ours to start again. stopped: it ran, and it and its process have ended.
+// running: it did not stop in time, or may not be stopped: msiexec goes on as it always did.
+enum class ServiceStop { absent, idle, stopped, running };
+ServiceStop stopService(const ServiceAccess& service, DWORD waitMs) {
+  DWORD state = service.state();
+  if (!state) return ServiceStop::running;
+  if (state == SERVICE_STOPPED) return ServiceStop::idle;
+  const bool ours = state != SERVICE_STOP_PENDING;
+  const ULONGLONG deadline = service.now() + waitMs;
+  bool asked = false;
+  while (state != SERVICE_STOPPED) {
+    // Refused while the service is still starting: asked again until it takes it.
+    if (ours && !asked) asked = service.stop();
+    if (service.now() >= deadline) return ServiceStop::running;
+    service.sleep(50);
+    state = service.state();
+    if (!state) return ServiceStop::running;
+  }
+  // SERVICE_STOPPED is set a moment before the process ends, and until it ends its files are in use.
+  const ULONGLONG now = service.now();
+  if (!service.processEnded(now < deadline ? DWORD(deadline - now) : 0)) return ServiceStop::running;
+  return ours ? ServiceStop::stopped : ServiceStop::idle;
+}
+// running: it already ran (the package started it). started: started here. failed: it does not run.
+enum class ServiceStart { running, started, failed };
+ServiceStart startService(const ServiceAccess& service, DWORD waitMs) {
+  DWORD state = service.state();
+  if (state == SERVICE_RUNNING || state == SERVICE_START_PENDING) return ServiceStart::running;
+  const ULONGLONG deadline = service.now() + waitMs;
+  bool asked = false;
+  while (state != SERVICE_RUNNING) {
+    // Refused while a stop is still ending: asked again until it takes it.
+    if (!asked && state != SERVICE_START_PENDING) asked = service.start();
+    if (service.now() >= deadline) return ServiceStart::failed;
+    service.sleep(50);
+    state = service.state();
+  }
+  return ServiceStart::started;
+}
+
+struct ServiceHandle {
+  SC_HANDLE value = nullptr;
+  explicit ServiceHandle(SC_HANDLE handle) : value(handle) {}
+  ~ServiceHandle() { if (value) CloseServiceHandle(value); }
+  ServiceHandle(const ServiceHandle&) = delete; ServiceHandle& operator=(const ServiceHandle&) = delete;
+};
+DWORD serviceState(SC_HANDLE service, DWORD* process = nullptr) {
+  SERVICE_STATUS_PROCESS status{}; DWORD needed = 0;
+  if (!QueryServiceStatusEx(service, SC_STATUS_PROCESS_INFO, reinterpret_cast<BYTE*>(&status), sizeof(status), &needed)) return 0;
+  if (process) *process = status.dwProcessId;
+  return status.dwCurrentState;
+}
+ServiceStop stopHostService(DWORD waitMs, const wchar_t* name = kHostService) {
+  const ServiceHandle manager(OpenSCManagerW(nullptr, nullptr, SC_MANAGER_CONNECT));
+  if (!manager.value) return ServiceStop::running;
+  const ServiceHandle service(OpenServiceW(manager.value, name, SERVICE_STOP | SERVICE_QUERY_STATUS));
+  if (!service.value) return GetLastError() == ERROR_SERVICE_DOES_NOT_EXIST ? ServiceStop::absent : ServiceStop::running;
+  // The process as it is before the stop is asked for; none when the service is not running.
+  DWORD id = 0; serviceState(service.value, &id);
+  const HANDLE process = id ? OpenProcess(SYNCHRONIZE, FALSE, id) : nullptr;
+  ServiceAccess access;
+  access.state = [&] { return serviceState(service.value); };
+  access.stop = [&] { SERVICE_STATUS ignored{}; return ControlService(service.value, SERVICE_CONTROL_STOP, &ignored) != FALSE; };
+  access.processEnded = [&](DWORD ms) { return !process || WaitForSingleObject(process, ms) == WAIT_OBJECT_0; };
+  const ServiceStop result = stopService(access, waitMs);
+  if (process) CloseHandle(process);
+  return result;
+}
+ServiceStart startHostService(DWORD waitMs, const wchar_t* name = kHostService) {
+  const ServiceHandle manager(OpenSCManagerW(nullptr, nullptr, SC_MANAGER_CONNECT));
+  if (!manager.value) return ServiceStart::failed;
+  const ServiceHandle service(OpenServiceW(manager.value, name, SERVICE_START | SERVICE_QUERY_STATUS));
+  if (!service.value) return ServiceStart::failed;
+  ServiceAccess access;
+  access.state = [&] { return serviceState(service.value); };
+  access.start = [&] { return StartServiceW(service.value, 0, nullptr) != FALSE || GetLastError() == ERROR_SERVICE_ALREADY_RUNNING; };
+  return startService(access, waitMs);
+}
+
 void startTray();
 
 // Service mode runs as SYSTEM: start the tray as the signed-in user of each session that had one.
@@ -663,11 +764,25 @@ int installPackage(bool quiet, bool foreignLock) {
   const fs::path log = folder / L"install.log";
   if (foreignLock) note(folder, "Global\\MultitapHostInstaller exists but is not owned by SYSTEM or Administrators (or cannot be opened): not ours, ignored");
   status.stage(Text::StatusClosing);
+  // The service first, then the session programs: nothing of the Host runs when msiexec starts.
+  const ULONGLONG stopBegan = GetTickCount64();
+  const ServiceStop serviceStop = stopHostService(kServiceStopWaitMs);
+  note(folder, (std::string("Host service: ") + (serviceStop == ServiceStop::stopped ? "stopped before msiexec" : serviceStop == ServiceStop::idle ? "was not running" :
+      serviceStop == ServiceStop::absent ? "not installed" : "did not stop before msiexec (not in time, or not allowed): Windows Installer stops it") +
+      ", " + std::to_string(GetTickCount64() - stopBegan) + " ms").c_str());
   const std::vector<DWORD> traySessions = closeSessionProcesses();
   // Until Windows Installer's own progress window is on screen this one stays; then it steps
   // aside (one progress window at a time) and comes back when msiexec has ended.
   status.stage(Text::StatusStarting);
+  const ULONGLONG msiexecBegan = GetTickCount64();
   const DWORD code = runMsiexec(package, log, quiet, [&](bool shown) { if (shown) status.hide(); else status.stage(Text::StatusInstalling); });
+  note(folder, ("msiexec: exit " + std::to_string(code) + ", " + std::to_string(GetTickCount64() - msiexecBegan) + " ms").c_str());
+  // The service stopped above runs again whatever msiexec did: started by the package, or here.
+  if (serviceStop == ServiceStop::stopped) {
+    const ServiceStart back = startHostService(kServiceStartWaitMs);
+    note(folder, back == ServiceStart::running ? "Host service: running after msiexec" : back == ServiceStart::started ? "Host service: msiexec left it stopped, started again" :
+        "Host service: msiexec left it stopped and it could not be started again");
+  }
   // Back only for what follows a successful install. After a failure or a cancel nothing
   // long follows: the message box (or nothing, for a cancel) is next.
   if (succeeded(code)) status.show(Text::StatusFinishing); else status.hide();
