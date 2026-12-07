@@ -484,6 +484,10 @@ std::optional<uint64_t> defaultCaptureAdapter();
 // capture exists (encoder_early.hpp): its adapter, or nothing on an adapter flagged
 // as software, where a capture has no GPU device.
 std::optional<uint64_t> captureDeviceGpuAdapter(ID3D11Device* device);
+// For a device two threads are about to use (the capture's build and the encoder's open,
+// encoder_early.hpp): its context is serialized before either starts. An encoder that opens
+// on a capture's device sets the same protection itself; this only sets it sooner.
+void shareCaptureDevice(ID3D11Device* device);
 // A removed device (TDR, driver update) is never handed on.
 bool captureDeviceRemoved(ID3D11Device* device);
 // Loads Windows Graphics Capture and its D3D interop for this process. Nothing

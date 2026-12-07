@@ -188,6 +188,34 @@ void main() {
       final (missed, _) = run(StallWatch(), at: 60, extra: (serial) => shown(serial, gapMs: 1610, ptsGapMs: 1600));
       expect(missed, hasLength(1));
     });
+
+    test('A picture that changes four times a second is its own pace, not a stall', () {
+      // Field rows of one working session: the Host stamped the two frames
+      // 184-249 ms apart and the way added 1-76 ms.
+      for (final (gapMs, ptsGapMs) in [(250, 246), (250, 249), (257, 184), (279, 203), (261, 234), (254, 218), (263, 221)]) {
+        final (rows, stalls) = run(StallWatch(), at: 30, extra: (serial) => shown(serial, gapMs: gapMs, ptsGapMs: ptsGapMs));
+        expect(rows, isEmpty, reason: '$gapMs ms shown, $ptsGapMs ms stamped');
+        expect(stalls, 0);
+      }
+      expect(StallWatch.idle({'stallKind': 1, 'stallMs': 250, 'stallPtsGapMs': 246}), isTrue);
+    });
+
+    test('The same slow picture still counts when the way made it late or video was lost', () {
+      // 100 ms or more added on the way (a late arrival the watch keeps).
+      final (late, lateStalls) = run(StallWatch(), at: 30, extra: (serial) => shown(serial, gapMs: 300, ptsGapMs: 200));
+      expect(late, hasLength(1));
+      expect(late.single['stallMs'], 300);
+      expect(lateStalls, 1);
+      expect(StallWatch.idle({'stallKind': 1, 'stallMs': 299, 'stallPtsGapMs': 200}), isTrue);
+      expect(StallWatch.idle({'stallKind': 1, 'stallMs': 300, 'stallPtsGapMs': 200}), isFalse);
+      // Datagrams given up and a key frame asked for during the gap (field row: 309 ms shown, 291 ms stamped).
+      expect(StallWatch.idle({'stallKind': 1, 'stallMs': 309, 'stallPtsGapMs': 291, 'stallUdpLost': 4, 'stallUdpKeys': 2}), isFalse);
+      expect(StallWatch.idle({'stallKind': 1, 'stallMs': 277, 'stallPtsGapMs': 240, 'stallUdpKeys': 1}), isFalse);
+      // A fast picture: the whole gap is the way's.
+      expect(StallWatch.idle({'stallKind': 1, 'stallMs': 250, 'stallPtsGapMs': 16}), isFalse);
+      // Flutter did not take a waiting frame: always a stall.
+      expect(StallWatch.idle({'stallKind': 2, 'stallMs': 250, 'stallPtsGapMs': 246}), isFalse);
+    });
   });
 
   test('Rows are capped per minute; the rest are counted in the next row', () {

@@ -19,7 +19,7 @@ A grant is created only when all of these hold:
 
 The identity and permission checks run again before dialling Proxmox, after dialling but before any upstream byte reaches the user, and every 5 seconds while the console is open. The account, assignment and identity are also checked on every client message and every delayed upstream delivery. Logout, account disablement, a removed assignment, a changed VM identity or Proxmox configuration end the exact grant. These checks are fresh reads, not an atomic guarantee against a VM being replaced in Proxmox.
 
-While a console is open the VM refuses new streaming and display operations. Nothing here starts or stops a stream, changes power or touches drivers; an explicitly authorised power action can still end the VM, which ends the console.
+While a console is open the VM refuses new streaming and display operations: 409 `console_busy` with `details.reason` `console_connection`. The desktop list says it beforehand (`consoleInUse: true`, and `canConnect` and `connectionModes.stream` false, whether or not that console reserved the display), so the apps show "Console에서 사용 중이에요" with **Console 끊고 연결** on the card and on a connection window's card. That button calls `POST /api/v1/desktops/:id/console/release`, which ends every console on the VM for an account assigned to it (`{released: n}`, audited as `console_taken_over`); the stream is offered again once the ended console's sockets have closed. Nothing here starts or stops a stream, changes power or touches drivers; an explicitly authorised power action can still end the VM, which ends the console.
 
 ### Limits
 

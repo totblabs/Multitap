@@ -192,6 +192,7 @@ class RemoteView extends StatefulWidget {
     this.onOpenConsole,
     this.onTakeover,
     this.onConfirmTakeover,
+    this.onEndConsoles,
     this.takeoverServer,
     this.pointerMemory,
     this.transferNoticeWindow,
@@ -238,6 +239,10 @@ class RemoteView extends StatefulWidget {
     bool Function() authorized,
   )?
   onConfirmTakeover;
+
+  /// Ends the desktop's Console connections ('Console 끊고 연결' on the card
+  /// a refused stream shows). Null: the broker does not offer it.
+  final Future<void> Function()? onEndConsoles;
   final String? takeoverServer;
 
   /// This PC's local memory (session windows only): an earlier client's
@@ -3179,6 +3184,7 @@ class _RemoteViewState extends State<RemoteView> with WidgetsBindingObserver {
         _transferBlocked ||
         _presentationChanging ||
         _canTakeover ||
+        _consoleHeld ||
         (_error == null && session?.error == null && session?.closed != true)) {
       return ConnectionRecovery.none;
     }
@@ -3324,6 +3330,93 @@ class _RemoteViewState extends State<RemoteView> with WidgetsBindingObserver {
     } finally {
       _unholdPointer();
       _settingsOpen = false;
+    }
+  }
+
+  bool _consoleReleaseRunning = false;
+
+  /// How long the card waits for the broker to list no Console (and no
+  /// display change after one) before it asks for the stream anyway.
+  static const consoleReleaseWait = Duration(seconds: 15);
+
+  /// The broker refuses the stream because a Console connection holds the
+  /// desktop (console_busy: the desktop's fresh state, or the request's
+  /// answer). The card says so and its button ends that Console.
+  bool get _consoleHeld =>
+      _error != null &&
+      _requestErrorCode == 'console_busy' &&
+      widget.onEndConsoles != null;
+
+  /// The card's 'Console 끊고 연결'. The card is the one question, as for a
+  /// connection somewhere else: this ends the desktop's Console connections,
+  /// waits until the broker lists none, then connects the ordinary way.
+  Future<void> _releaseConsoleAndConnect() async {
+    final end = widget.onEndConsoles, refresh = widget.onRefreshDesktop;
+    if (!_consoleHeld ||
+        end == null ||
+        _reconnecting ||
+        _closingWindow ||
+        _consoleReleaseRunning) {
+      return;
+    }
+    final attempt = _connectionAttempt, intent = _connectionIntent;
+    final desktopId = _machine.id;
+    bool current() =>
+        mounted &&
+        !_closingWindow &&
+        _consoleReleaseRunning &&
+        _connectionAttempt == attempt &&
+        _connectionIntent == intent &&
+        _machine.id == desktopId &&
+        widget.machine.id == desktopId;
+    // Set before anything is awaited: a second press finds it and returns.
+    _consoleReleaseRunning = true;
+    _release();
+    _holdPointer();
+    try {
+      setState(() {
+        _reconnecting = true;
+        _error = null;
+        _requestErrorCode = null;
+        _waitStep = ConnectionWaitStep.reconnect;
+      });
+      await end().timeout(const Duration(seconds: 15));
+      if (!current()) return;
+      if (refresh != null) {
+        // The broker lets an ended Console go once both its sockets have
+        // closed; a Console that had the display changes it back after that.
+        final waited = Stopwatch()..start();
+        while (true) {
+          final fresh = await refresh().timeout(const Duration(seconds: 8));
+          if (!current()) return;
+          if (fresh.id != desktopId) {
+            throw const BrokerException('invalid_response');
+          }
+          if (!fresh.consoleInUse && !fresh.display.busy) break;
+          // Past the wait the request itself says what still holds it.
+          if (waited.elapsed >= consoleReleaseWait) break;
+          await Future<void>.delayed(const Duration(milliseconds: 300));
+          if (!current()) return;
+        }
+      }
+      _reconnecting = false;
+      await _load(reconnect: true, newIntent: true);
+    } catch (error) {
+      if (!current()) return;
+      final failure = SessionFailure.request(error);
+      setState(() {
+        _reconnecting = false;
+        _error = failure.message;
+        _requestErrorCode = error is BrokerException
+            ? error.code
+            : failure.code;
+        _retryAllowed = failure.canRetry;
+        _takeoverAllowed = false;
+        _takeoverOffer = null;
+      });
+    } finally {
+      _consoleReleaseRunning = false;
+      _unholdPointer();
     }
   }
 
@@ -3583,6 +3676,11 @@ class _RemoteViewState extends State<RemoteView> with WidgetsBindingObserver {
         }
         _machine = fresh;
         _entryDisplaysPrepared = false;
+        // A Console connection holds the desktop: the broker refuses the
+        // stream with this answer. Said now, before the window is sized.
+        if (fresh.consoleInUse) {
+          throw const BrokerException('console_busy', 409);
+        }
       }
       // Entry from the main list already offers this step. A surviving remote
       // window must perform the same fresh check on retry after an RDP session.
@@ -5107,6 +5205,8 @@ class _RemoteViewState extends State<RemoteView> with WidgetsBindingObserver {
                                 _takeoverOffer == null &&
                                 widget.onConfirmTakeover != null
                             ? streamTakeoverUnavailableMessage
+                            : _consoleHeld
+                            ? l10n.youCanDisconnectConsoleConnect
                             : failure ?? session!.status,
                         onSettings: _recovery == ConnectionRecovery.none
                             ? null
@@ -5136,16 +5236,28 @@ class _RemoteViewState extends State<RemoteView> with WidgetsBindingObserver {
                         onRetry: _retryAllowed && (session?.canRetry ?? true)
                             ? _canTakeover
                                   ? _acceptShownTakeover()
+                                  : _consoleHeld
+                                  ? () => unawaited(_releaseConsoleAndConnect())
                                   : () => unawaited(
                                       _load(reconnect: true, newIntent: true),
                                     )
                             : null,
-                        title: _canTakeover ? l10n.connectedSomewhereElse : null,
-                        retryLabel: _canTakeover ? l10n.disconnectConnectHere : l10n.reconnect,
+                        title: _canTakeover
+                            ? l10n.connectedSomewhereElse
+                            : _consoleHeld
+                            ? l10n.useConsole
+                            : null,
+                        retryLabel: _canTakeover
+                            ? l10n.disconnectConnectHere
+                            : _consoleHeld
+                            ? l10n.disconnectConsoleConnect2
+                            : l10n.reconnect,
                         retryKey: _canTakeover
                             ? const Key('takeover-remote-connection')
+                            : _consoleHeld
+                            ? const Key('release-console-connection')
                             : const Key('retry-remote-connection'),
-                        retryIcon: _canTakeover
+                        retryIcon: _canTakeover || _consoleHeld
                             ? Icons.swap_horiz_rounded
                             : Icons.refresh_rounded,
                       ),

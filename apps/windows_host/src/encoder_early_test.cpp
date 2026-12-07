@@ -97,6 +97,10 @@ void callSites() {
   const auto take = at("auto warmDevice=captureDevices_.take();"), begin = at("earlyEncoder.begin("), build = at("captureSlot.emplace(width, height, source, std::move(warmDevice));");
   require(take != std::string::npos && begin != std::string::npos && build != std::string::npos && take < begin && begin < build && count(agent, "earlyEncoder.begin(") == 1,
     "The encoder's open does not start between the device's hand-over and the capture's build");
+  // Two threads use the device once the open has begun: its context is serialized before that.
+  const auto shared = at("shareCaptureDevice(warmDevice.get());");
+  require(shared != std::string::npos && take < shared && shared < begin && count(agent, "shareCaptureDevice(") == 1,
+    "The handed-over device is not made safe for two threads before the encoder's open begins on it");
   const auto retried = at("retryWgcStart(source);"), settled = at("earlyEncoder.settled(capture.adapterLuid(),capture.gpuDevice())");
   require(retried != std::string::npos && settled != std::string::npos && retried < settled && count(agent, "earlyEncoder.settled(") == 1,
     "The early open is not judged against the capture as it is after its WGC retries");

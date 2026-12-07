@@ -50,6 +50,9 @@ import { HostReadyWaits, hostReadyProtocol } from './host-ready-wait.mjs';
 import { ImeState, imeStateProtocol, imeStateCapability } from './ime-state.mjs';
 
 const MAX_MESSAGE = 4 * 1024 * 1024;
+// console_busy for a stream or a display change: a Console connection holds the VM. The code alone also names
+// the Host's own Windows session hand-over, so clients tell the two apart by this reason.
+const consoleHeldReason = 'console_connection';
 const MAX_QUEUE = 8 * 1024 * 1024;
 const MAX_CLIENT_BYTES_PER_SECOND = 32 * 1024 * 1024;
 // A grant that allows every streaming device channel: what a stream could carry, apart from its permission.
@@ -289,7 +292,11 @@ export class Relay {
       const host = this.hosts.get(desktop.id);
       const connected = this.hostAuthenticated(host);
       const thumbnailPrivacy = freshThumbnailPrivacy(host, connected, this.heartbeatMs * 3);
-      const connectionModes = { stream: connected && !this.displayBusy.has(desktop.id) && this.modes(host).stream && !this.sessionStop.blocked(desktop.id) };
+      // A Console connection holds the VM: a stream is refused (console_busy) until it ends, also when that
+      // Console reserved no display (a Host or display model without the console-only display). The list
+      // must not call such a desktop connectable: clients then offer 'Console 끊고 연결'.
+      const consoleHeld = this.console?.blocked(desktop.id) === true;
+      const connectionModes = { stream: connected && !consoleHeld && !this.displayBusy.has(desktop.id) && this.modes(host).stream && !this.sessionStop.blocked(desktop.id) };
       const activeSession = actor ? this.activeSession(desktop.id, actor) : null;
       return { ...desktop, status: connected ? 'ready' : 'host_offline', canConnect: connectionModes.stream, connectionModes, display: this.displayView(desktop.id, actor), hostReadyProtocol,
         ...(desktop.kind === 'vm' ? { consoleRelayProtocol, ...(typeof origin === 'string' && origin.startsWith('https:') ? { consoleBrowserProtocol: 'console-browser-v1', consoleWebViewProtocol } : {}) } : {}),
@@ -298,7 +305,7 @@ export class Relay {
         ...(clipboardPolicy ? { clipboardPolicy } : {}),
         // A console connection holds this VM (and its display); clients offer
         // 'Console 끊고 연결' instead of a display-preparation wait.
-        ...(this.console?.blocked(desktop.id) ? { consoleInUse: true } : {}),
+        ...(consoleHeld ? { consoleInUse: true } : {}),
         // The VM's Proxmox option for the QEMU guest agent is off: the tile
         // says so. Unknown (not yet read, read failed): absent.
         ...(this.store.qemuAgentOption?.get(desktop.id) === false ? { qemuAgentOff: true } : {}),
@@ -490,7 +497,7 @@ export class Relay {
     }
     return count;
   }
-  assertDisplayIdle(desktopId,mode='stream',consoleGrant,reservation) { if (this.vmConfigBusy?.(desktopId)) throw new HttpError(409, 'vm_audio_busy'); if (this.console?.blocked(desktopId,consoleGrant)) throw new HttpError(409,'console_busy'); this.sessionStop.guard(desktopId,mode); const operation=this.displayBusy.get(desktopId); if (operation && operation !== reservation) throw new HttpError(409, 'display_in_progress'); this.hostUpdate?.guard(desktopId); }
+  assertDisplayIdle(desktopId,mode='stream',consoleGrant,reservation) { if (this.vmConfigBusy?.(desktopId)) throw new HttpError(409, 'vm_audio_busy'); if (this.console?.blocked(desktopId,consoleGrant)) throw new HttpError(409,'console_busy','console_busy',{reason:consoleHeldReason}); this.sessionStop.guard(desktopId,mode); const operation=this.displayBusy.get(desktopId); if (operation && operation !== reservation) throw new HttpError(409, 'display_in_progress'); this.hostUpdate?.guard(desktopId); }
   // VM power resets Windows: a stream cleanup still waiting for a display
   // restore, or a display/console operation past its deadline, is no reason to
   // refuse it (a reboot or shutdown drops the Host, which clears both). That

@@ -381,6 +381,23 @@ void main() {
       expect(r.headline, 'Console에서 사용 중이에요');
       expect(r.primary, ReadinessAction.releaseConsole);
     });
+    test('a console that did not reserve the display holds the VM just the same', () {
+      // The broker's list says the stream can start (no display operation
+      // runs for this Console), yet it refuses the stream while the Console
+      // is open: the tile is not "연결할 수 있어요".
+      final held = vm('a', consoleInUse: true), free = vm('a');
+      expect(free.isReady, isTrue);
+      expect(DesktopReadiness.of(free).phase, TilePhase.ready);
+      expect(held.status, MachineStatus.ready);
+      expect(held.display.busy, isFalse);
+      expect(held.isReady, isFalse);
+      expect(held.canRecoverConsole, isFalse);
+      final r = DesktopReadiness.of(held, consoleRecovery: true);
+      expect(r.phase, TilePhase.attention);
+      expect(r.headline, 'Console에서 사용 중이에요');
+      expect(r.detail, 'Console을 끊고 스트리밍으로 연결할 수 있어요.');
+      expect(r.primary, ReadinessAction.releaseConsole);
+    });
     test('the main button is a reboot only for a restart-required state', () {
       for (final prep in StreamPreparation.values) {
         final r = DesktopReadiness.of(vm('a', preparation: prep));

@@ -173,6 +173,8 @@ class DesktopMachine {
   bool get canRecoverConsole =>
       !samePc &&
       kind == MachineKind.vm &&
+      // The broker refuses it while a Console connection holds the VM.
+      !consoleInUse &&
       sessionCleanup.allowsEmergencyControl &&
       hostOnline == true &&
       consolePreparation.supported &&
@@ -566,9 +568,13 @@ class DesktopMachine {
   /// A connection would move every window, the app included, onto the Host's
   /// virtual display, so the desktop is never ready to connect from here.
   final bool samePc;
+  /// A stream can start now. Not while a Console connection holds the VM:
+  /// the broker refuses the stream (console_busy) whether or not that
+  /// Console reserved the display, so the tile offers 'Console 끊고 연결'.
   bool get isReady =>
       !samePc &&
       status == MachineStatus.ready &&
+      !consoleInUse &&
       !powerBusy &&
       !display.busy &&
       !sessionCleanup.pending;

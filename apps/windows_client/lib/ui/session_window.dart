@@ -319,6 +319,23 @@ class _SessionWindowState extends State<SessionWindow> {
     _check();
   }
 
+  /// 'Console 끊고 연결' on the card of a stream the broker refused: ends
+  /// this VM's Console connections (anyone's, as the launcher's tile does).
+  Future<void> _endConsoles() async {
+    _check();
+    final api = _api;
+    if (api is! ConsoleTakeoverBrokerApi) {
+      throw const BrokerException('console_recovery_unavailable');
+    }
+    await _authenticationBound(
+      (api as ConsoleTakeoverBrokerApi).endConsoles(
+        widget.launch.token,
+        widget.launch.desktopId,
+      ),
+    );
+    _check();
+  }
+
   /// host-ready-wait-v1: the broker answers once this desktop's Host is back
   /// (null where it does not offer the wait; the view then reads the list).
   Future<bool?> _waitHostReady() async {
@@ -808,6 +825,9 @@ class _SessionWindowState extends State<SessionWindow> {
                       }
                     : null,
                 onConfirmTakeover: _confirmTakeover,
+                onEndConsoles: _api is ConsoleTakeoverBrokerApi
+                    ? _endConsoles
+                    : null,
                 takeoverServer: widget.launch.origin.toString(),
                 prepareDisplaysOnEntry: true,
                 machine: machine,

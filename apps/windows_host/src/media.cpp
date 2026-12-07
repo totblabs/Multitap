@@ -36,6 +36,7 @@
 #include <sstream>
 #include <thread>
 #include <d3d11.h>
+#include <d3d11_4.h>
 #include <dxgi1_2.h>
 #include <roapi.h>
 #include <windows.graphics.capture.interop.h>
@@ -700,6 +701,11 @@ std::optional<uint64_t> captureDeviceGpuAdapter(ID3D11Device* device){
   if(description.Flags&DXGI_ADAPTER_FLAG_SOFTWARE)return std::nullopt;
   const auto luid=(uint64_t(uint32_t(description.AdapterLuid.HighPart))<<32)|description.AdapterLuid.LowPart;
   return luid?std::optional<uint64_t>(luid):std::nullopt;
+}
+void shareCaptureDevice(ID3D11Device* device){
+  if(!device)return;
+  Com<ID3D11Multithread> protection;
+  if(SUCCEEDED(device->QueryInterface(IID_PPV_ARGS(&protection))))protection->SetMultithreadProtected(TRUE);
 }
 std::optional<uint64_t> defaultCaptureAdapter(){
   // D3D11CreateDevice with no adapter uses the first one IDXGIFactory1 enumerates.

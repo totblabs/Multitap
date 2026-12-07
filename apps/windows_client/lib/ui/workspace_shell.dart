@@ -1818,6 +1818,9 @@ class _WorkspaceShellState extends State<WorkspaceShell> {
                 onCheckTakeover: widget.onCheckTakeover == null
                     ? null
                     : () => widget.onCheckTakeover!(target.id),
+                onEndConsoles: widget.onEndConsoles == null
+                    ? null
+                    : () => widget.onEndConsoles!(target.id),
                 load: () => onConnect!(
                   target.id,
                   options: options.forMonitors(target.monitors),

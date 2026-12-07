@@ -1210,7 +1210,8 @@ class Agent {
         {auto warmDevice=captureDevices_.take();mediaStages.warm=captureDevices_.lastTake();auto step=std::chrono::steady_clock::now();mediaStages.deviceMs=resizeStageMs(stageBegan,step);
          // encoder_early.hpp: with a device handed over, the encoder opens on it beside the capture's build, on a thread
          // of the worker's multithreaded apartment like this one. The values are this start's own, copied.
-         if(warmDevice){const auto adapter=captureDeviceGpuAdapter(warmDevice.get());earlyEncoder.begin(adapter,warmDevice.get(),[&encoderSlot,width,height,fps,applied,adapter,device=warmDevice]{
+         // Two threads use the device from here on, so its context is serialized first (shareCaptureDevice).
+         if(warmDevice){shareCaptureDevice(warmDevice.get());const auto adapter=captureDeviceGpuAdapter(warmDevice.get());earlyEncoder.begin(adapter,warmDevice.get(),[&encoderSlot,width,height,fps,applied,adapter,device=warmDevice]{
            struct Apartment{HRESULT entered=CoInitializeEx(nullptr,COINIT_MULTITHREADED);~Apartment(){if(SUCCEEDED(entered))CoUninitialize();}}apartment;
            encoderSlot.emplace(width, height, fps, applied,EncoderTuning{},EncoderBackend::automatic,adapter,device.get());});}
          captureSlot.emplace(width, height, source, std::move(warmDevice));mediaStages.captureMs=resizeStageMs(step,std::chrono::steady_clock::now());

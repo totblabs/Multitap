@@ -121,6 +121,9 @@ class BrokerException implements Exception {
   @override
   String toString() => message;
   String get message =>
+      // The broker's console_busy for a stream: a Console connection holds
+      // the desktop. (The same code alone is the Windows session hand-over.)
+      (reason == 'console_connection' ? l10n.useConsole : null) ??
       consolePreparationMessage(reason) ??
       consolePreparationMessage(code) ??
       (code == 'desktop_busy' && takeover == true

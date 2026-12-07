@@ -50,8 +50,27 @@ function fixture(t, { model = 'std', supported = true, attach = true } = {}) {
     target.packet({ type: 'host.qemu-console.held', protocol: qemuConsoleProtocol, operationId: req.operationId, nonce: req.nonce, sequence: req.sequence, leaseMs: 30000, ...extra });
   };
   t.after(() => { relay.close(); store.close(); });
-  return { store, relay, wire, host, clock, calls, capabilities, grant, request, reply, acknowledge };
+  return { store, relay, wire, host, clock, calls, capabilities, grant, request, reply, acknowledge, hash };
 }
+
+test('A Console that reserves no display still holds the VM in the list, and the refused stream says why', async t => {
+  // A Host without the console-only display (or a display model it is not used for): no display operation runs for
+  // the Console, so nothing but the grant itself keeps the list from calling the desktop connectable.
+  const f = fixture(t, { supported: false }), alice = f.store.findUser('alice');
+  const view = () => f.relay.decorate(f.store.listDesktops(alice.id), alice.id)[0];
+  assert.equal(view().canConnect, true); assert.equal(view().consoleInUse, undefined);
+  await f.grant(); assert.equal(f.request(), undefined); assert.equal(f.relay.displayBusy.has('pve-149'), false);
+  const held = view();
+  assert.equal(held.consoleInUse, true); assert.equal(held.canConnect, false); assert.deepEqual(held.connectionModes, { stream: false });
+  assert.equal(held.status, 'ready', 'the Host is there; only the stream is not offered');
+  const refused = error => error.status === 409 && error.code === 'console_busy' && error.details?.reason === 'console_connection';
+  assert.throws(() => f.relay.connect(alice, f.hash, 'pve-149'), refused);
+  assert.throws(() => f.relay.assertDisplayIdle('pve-149'), refused);
+  // 'Console 끊고 연결': the list offers the stream again once the ended Console is let go.
+  assert.equal(f.relay.console.release(alice, 'pve-149'), 1); await settle();
+  assert.equal(f.relay.console.blocked('pve-149'), false);
+  assert.equal(view().canConnect, true); assert.equal(view().consoleInUse, undefined);
+});
 
 for (const reason of ['qemu_console_active', 'qemu_console_restored']) test(`A v2 Host ${reason} strict proof precedes ticket issue and retains the exact grant lock`, async t => {
   const f = fixture(t), pending = f.grant(); await settle(); const request = f.request();

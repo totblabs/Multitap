@@ -10,6 +10,12 @@
 /// its way here, lost, or late on the Host while the picture changed (see
 /// [StallWatch.idle]); rows are capped per session and per minute, and the
 /// rest are counted (`stallDropped`, also as one row at the session's end).
+///
+/// A picture that changes a few times a second is no stall either: a spinner
+/// or a terminal's output is stamped almost a stall apart by the Host itself,
+/// and a few milliseconds on the way make it a gap (13 of 17 rows of one
+/// working session in the field). Such a gap counts only when the way added
+/// a late arrival to the Host's spacing.
 library;
 
 import 'host_loop_stats.dart';
@@ -72,6 +78,10 @@ const _stallMs = 250;
 
 /// The Host refreshes a still picture this often (FrameEncodePolicy).
 const _hostRefreshMs = 1000;
+
+/// Video this late on its way here is a late arrival: the gap between two
+/// arrivals the watch keeps ([StallWatch.arrivalGapUs]).
+const _lateMs = 100;
 
 /// Any of these during the stall means video was lost, refused or replaced
 /// by a key frame on its way: the gap is no idle one.
@@ -241,12 +251,18 @@ class StallWatch {
   /// more that leaves less than a stall of the spacing unexplained). Kind 2
   /// (Flutter did not take a waiting frame) and a record without the Host's
   /// spacing always count.
+  ///
+  /// The picture's own pace: the Host stamped the two frames less than a
+  /// stall apart, nothing was lost, and the way added less than a late
+  /// arrival ([_lateMs]) to that spacing. The gap is then as long as it is
+  /// because the picture changes that slowly.
   static bool idle(Map<String, int> values) {
     final spacing = values['stallPtsGapMs'], gap = values['stallMs'];
     if (values['stallKind'] != 1 || spacing == null || gap == null) return false;
-    if (spacing < _stallMs || spacing * 4 > _hostRefreshMs * 5) return false;
-    if (gap - spacing >= _stallMs) return false;
+    if (spacing * 4 > _hostRefreshMs * 5) return false;
     if (_lossFields.any((key) => (values[key] ?? 0) > 0)) return false;
+    if (spacing < _stallMs) return gap - spacing < _lateMs;
+    if (gap - spacing >= _stallMs) return false;
     // shortcut: a window reports only its longest wait, so a typing pause as
     // long as a Host stall in the same window counts too (rare, one row).
     final late = values['hostChangeLateMs'] ?? 0;
