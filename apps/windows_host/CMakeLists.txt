@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.20)
-project(MultitapHost VERSION 1.1.57 LANGUAGES CXX)
+project(MultitapHost VERSION 1.1.58 LANGUAGES CXX)
 # No build-machine folder in the programs (__FILE__, std::source_location); before any target.
 include(../../native/cmake/msvc-source-paths.cmake)
 option(MULTITAP_SIGNIN_BACKEND "Compile the broker-admitted signin backend (machine preference defaults ON)" OFF)
@@ -313,6 +313,12 @@ target_compile_options(MultitapHostColorParallelTest PRIVATE /W4 /WX /permissive
 # motion-rest-v1: when lossless tiles rest for a picture that keeps moving, and when they come back (pure).
 add_executable(MultitapHostTileMotionTest EXCLUDE_FROM_ALL src/tile_motion_test.cpp)
 target_compile_options(MultitapHostTileMotionTest PRIVATE /W4 /WX /permissive- /EHsc /utf-8)
+# The session worker's real stream start on this desktop, by hand: its start stages (media_start_stages.hpp) for a
+# first start with and without a viewport, none for a resize restart. A real capture, encoder and sound capture.
+add_executable(MultitapHostMediaStartProbe EXCLUDE_FROM_ALL src/media_start_probe.cpp)
+target_link_libraries(MultitapHostMediaStartProbe PRIVATE host_engine winhttp crypt32)
+target_compile_options(MultitapHostMediaStartProbe PRIVATE /W4 /WX /permissive- /EHsc /utf-8)
+target_link_options(MultitapHostMediaStartProbe PRIVATE /MAP)  # a crash note (trace=1) is read against the map
 add_executable(MultitapHostStreamStartFailureTest EXCLUDE_FROM_ALL src/stream_start_failure_test.cpp)
 target_compile_definitions(MultitapHostStreamStartFailureTest PRIVATE MULTITAP_INPUT_LATENCY_TEST MULTITAP_AGENT_PUBLICATION_TEST)
 target_link_libraries(MultitapHostStreamStartFailureTest PRIVATE host_engine winhttp crypt32)

@@ -150,7 +150,8 @@ void callSites() {
   require(count(media, "IsSupported()") == 1 && count(media, "static void requireSupported(){if(!graphicsCaptureSupported())") == 1, "A capture asks Windows whether capture is supported again instead of the process's answer");
   // createCaptureHardwareDevice asks for a video-support device first and falls back to a plain one: both are hardware devices.
   require(count(media, "hr=createCaptureHardwareDevice(device,context);") == 1 && count(media, "D3D_DRIVER_TYPE_HARDWARE") == 2, "A capture creates its device differently from the warmed one");
-  require(count(agent, "captureSlot.emplace(width, height, source, captureDevices_.take())") == 1, "A stream's first capture does not start with the kept or warmed device");
+  // Taken into a local first, so that its wait is timed apart from the capture's build (media_start_stages.hpp).
+  require(count(agent, "auto warmDevice=captureDevices_.take();") == 1 && count(agent, "captureSlot.emplace(width, height, source, std::move(warmDevice));") == 1, "A stream's first capture does not start with the kept or warmed device");
   require(count(agent, "keepCaptureDevice{captureDevices_,captureSlot}") == 1 && count(agent, "devices.keep(capture->sharedDevice())") == 1, "A capture no longer leaves its device for the next one");
   require(count(agent, "captureDevices_.keep(captureSlot->sharedDevice());captureSlot.reset();") == 1 && count(agent, "captureSlot.emplace(width,height,current,captureDevices_.take())") == 1, "An encode-scale rebuild no longer keeps its device");
   const auto start = service.find("\"worker.v2.start\""), warm = service.find("worker.warmMedia(", start), change = service.find("displayV2->start(", start);

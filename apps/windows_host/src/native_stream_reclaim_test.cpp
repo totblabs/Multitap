@@ -327,7 +327,11 @@ void retirement(){
   }
 }
 void retirementFiles(){
-  RetirementFixture f;f.expire();const auto root=std::filesystem::current_path()/(L"native-retirement-qa-"+randomName());const auto privateDirectory=root/L"private";
+  // A short name: the archive of one operation is 167 characters below this folder (64-character operation, file name,
+  // the temporary name's GUID), and a path past MAX_PATH fails to open. With the older 53-character name the test
+  // failed as "archive_failed" from any working folder longer than 38 characters.
+  RetirementFixture f;f.expire();const auto root=std::filesystem::current_path()/(L"rq-"+randomName().substr(0,8));const auto privateDirectory=root/L"private";
+  if(root.wstring().size()+167>=MAX_PATH)throw std::runtime_error("Run this test from a shorter folder: its files need "+std::to_string(root.wstring().size()+167)+" characters of path (limit "+std::to_string(MAX_PATH-1)+")");
   require(std::filesystem::create_directory(root)&&std::filesystem::create_directory(privateDirectory));
   const std::string operation(64,'d');const auto history=privateDirectory/L"native-stream-history"/wide(operation);
   struct Cleanup{std::filesystem::path root,privateDirectory,history;std::vector<std::filesystem::path> records;~Cleanup(){std::error_code error;for(const auto& path:records)std::filesystem::remove(path,error);for(const auto* name:nativeRetirementFiles){std::filesystem::remove(privateDirectory/name,error);std::filesystem::remove(history/name,error);}std::filesystem::remove(history,error);std::filesystem::remove(history.parent_path()/L"records",error);std::filesystem::remove(history.parent_path(),error);std::filesystem::remove(privateDirectory,error);std::filesystem::remove(root,error);}}cleanupFiles{root,privateDirectory,history,{}};
@@ -336,11 +340,16 @@ void retirementFiles(){
   require(io.active[0].save({},*f.profiles.bytes)&&io.active[1].save({},*f.launches.bytes)&&io.active[2].save({},*f.runtimes.bytes)&&io.active[3].save({},*f.identities.bytes));
   require(!io.erase(0,"different bytes")&&io.active[0].load()==f.profiles.bytes&&!io.erase(2,*f.runtimes.bytes));
   int historyWrites=0;bool historySaved=false;const auto saveHistory=io.saveHistory;io.saveHistory=[&](const auto& op,const auto& digest,const auto& bytes){++historyWrites;historySaved=saveHistory(op,digest,bytes);return historySaved;};
-  NativeStreamRetirementJournal journal(io);const auto prepared=f.prepareRetirement(journal);require(prepared.has_value());
+  NativeStreamRetirementJournal journal(io);const auto prepared=f.prepareRetirement(journal);if(!prepared)throw std::runtime_error("File retirement was not prepared: "+journal.rejection());
   const auto committed=journal.commit(*prepared,f.retirementAuthority);if(!committed)throw std::runtime_error("File retirement incomplete: profile="+std::to_string(io.active[0].load().has_value())+", launch="+std::to_string(io.active[1].load().has_value())+", rotated="+std::to_string(unsealNativeDisplayIdentity(*io.active[3].load()).value.lease==prepared->replacement)+", stopped="+std::to_string(parseNativeRuntimeRecord(*io.active[2].load()).phase=="stopped")+", historyWrites="+std::to_string(historyWrites)+", historySaved="+std::to_string(historySaved));
   require(parseNativeStreamRetirement(*io.marker.load()).phase=="retired"&&!io.active[0].load()&&!io.active[1].load());
   const auto finalDigest=nativeBaselineDigest(*io.marker.load());cleanupFiles.records.push_back(history.parent_path()/L"records"/(wide(finalDigest)+L".record.json"));
-  require(io.archive(operation,0)==f.profiles.bytes&&io.archive(operation,1)==f.launches.bytes&&io.archive(operation,2)==f.runtimes.bytes&&io.archive(operation,3)==f.identities.bytes&&io.history(operation,finalDigest)==io.marker.load());
+  // One check a line: a failure names the file by its line.
+  require(io.archive(operation,0)==f.profiles.bytes);
+  require(io.archive(operation,1)==f.launches.bytes);
+  require(io.archive(operation,2)==f.runtimes.bytes);
+  require(io.archive(operation,3)==f.identities.bytes);
+  require(io.history(operation,finalDigest)==io.marker.load());
   require(unsealNativeDisplayIdentity(*io.active[3].load()).value.lease==prepared->replacement&&parseNativeRuntimeRecord(*io.active[2].load()).phase=="stopped");
   rejected([&]{(void)nativeStreamRetirementFileAccess(root,trusted);});rejected([&]{(void)io.archive("../other",0);});rejected([&]{(void)io.archive(operation,7);});
 }

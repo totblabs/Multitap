@@ -6,11 +6,16 @@
 // process needs about 0.2 s, so the time is spent between the worker's start
 // and its GPU path, with no breakdown.
 //
-// The capture thread of an initial single-output start measures its steps on
-// one steady clock and sends them to the service just before its stream.info
-// as a private worker packet (never forwarded). The service adds them to the
-// first video's hostAction 200 stage 10 record. A resize restart reports its
-// own stages in its stream.info instead (resize_stages.hpp).
+// The capture thread of a session's first single-output start measures its
+// steps on one steady clock and sends them to the service just before its
+// stream.info as a private worker packet (never forwarded). The service adds
+// them to the first video's hostAction 200 stage 10 record. A resize restart
+// reports its own stages in its stream.info instead (resize_stages.hpp).
+// "First" is the worker's own count (mediaStartStagesDue), not the command's
+// shape: a first start with a viewport carries a requestId and resizeId, as a
+// resize does. Host 1.1.57 judged by that shape and so sent nothing for any
+// current app (field 2026-12-07: two starts, no fields); MultitapHostMediaStartProbe
+// runs the worker's real start with both shapes.
 //   preMs      startStream -> the capture thread begins its capture (the
 //              previous stream's stop, the command's checks, thread start)
 //   deviceMs   the capture selection checked against the monitors again and
@@ -49,6 +54,9 @@ template <class Stages, class Each> void eachMediaStartStage(Stages& stages, Eac
   each("warm", "mediaWarm", stages.warm);
 }
 }  // namespace detail
+
+// Whether a start of `session` reports its stages: the worker has sent none for this session yet.
+inline bool mediaStartStagesDue(const std::string& sentFor, const std::string& session) { return !session.empty() && sentFor != session; }
 
 inline std::string mediaStartStagesPacket(const std::string& session, MediaStartStages stages) {
   std::string out = std::string("{\"type\":\"") + mediaStartStagesType + "\",\"sessionId\":" + jsonQuote(session) + ",\"stages\":{";

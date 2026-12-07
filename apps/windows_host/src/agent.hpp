@@ -629,6 +629,8 @@ class Agent {
   // controller; the encoder owner applies a requested target of its session.
   AdaptiveBitrateSession adaptive_;
   std::atomic<int> requestedBitrate_{0}, autoBitrate_{0}; std::string autoSession_;
+  // media_start_stages.hpp: the session whose start stages this worker has sent (its capture thread's alone; one runs at a time).
+  std::string mediaStagesSession_;
   // stream.tracks.bitrate: the latest shares (topology, output id -> bitrate), taken by the track loop.
   std::mutex trackRateMutex_; std::optional<std::pair<uint32_t, std::vector<std::pair<uint8_t, int>>>> trackRates_;
   std::array<std::optional<TrackRepair>,2> trackRepairs_{};
@@ -1281,8 +1283,11 @@ class Agent {
         captureStage=5;const bool audioAvailable = audioRequested&&ready.wait_for(std::chrono::seconds(3)) == std::future_status::ready && ready.get();
         stages.audioMs=resizeStageMs(stageBegan,std::chrono::steady_clock::now());mediaStages.audioMs=stages.audioMs;
         // Sent before the stream.info, so the service holds it when the first video's record is written. Only the
-        // session worker's initial start: a resize reports its own, and a direct Host has no service to read it.
-        if(local_&&!resizeStages)try{mediaStages.workerMs=resizeStageMs(startBegan,std::chrono::steady_clock::now());text(mediaStartStagesPacket(session,mediaStages));}catch(...){ }
+        // session worker's first start of a session that gets this far: a later one is a resize restart, which reports
+        // its own, and a direct Host has no service to read it. The command's shape does not tell them apart: a first
+        // start with a viewport carries a requestId and resizeId like a resize (Host 1.1.57 judged by that and sent
+        // nothing for every current app).
+        if(local_&&mediaStartStagesDue(mediaStagesSession_,session))try{mediaStages.workerMs=resizeStageMs(startBegan,std::chrono::steady_clock::now());text(mediaStartStagesPacket(session,mediaStages));mediaStagesSession_=session;}catch(...){ }
         // stream-size-v1 pictures also state their scale of the source and why.
         // Only the first one of a resize restart carries its stages.
         const auto announce = [&] { std::ostringstream info; info << "{\"type\":\"stream.info\",\"codec\":\"h264\",\"width\":" << width << ",\"height\":" << height << ",\"sourceWidth\":" << sourceWidth << ",\"sourceHeight\":" << sourceHeight << ",\"captureBackend\":"<<jsonQuote(capture.backend())<<",\"fpsTarget\":" << fps << (pathRate ? ",\"fpsFloor\":" + std::to_string(pathRate->lowest()) : std::string()) << ",\"bitrate\":" << applied << (rate.adaptive ? ",\"bitrateMode\":\"auto\",\"bitrateMax\":" + std::to_string(rate.maximum) : std::string()) << ",\"audio\":" << streamAudioInfoJson(audioAvailable, audioOpus) << (scaler ? ",\"encodeScale\":" + std::to_string(scaler->scalePermille()) + ",\"encodeLimit\":\"" + encodeLimitName(scaler->reason()) + '"' : std::string()) <<epochFields;

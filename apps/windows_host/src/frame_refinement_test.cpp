@@ -1,9 +1,19 @@
-// Encoder-in-the-loop check of FrameEncodePolicy refinement: the production
-// encoder (host::Encoder: x264 when built in, else the software H.264 MFT; the
-// MFT is also checked explicitly as the fallback) and the client's RemoteDecoder, driven on a
-// synthetic 60 Hz clock with generated text pages (no desktop is read). It
-// verifies bounded behaviour and that refinement actually sharpens decoded text
-// versus the original policy. Not a real-session, relay or latency result.
+// Encoder-in-the-loop check of FrameEncodePolicy refinement: host::Encoder with
+// the automatic choice (this PC's hardware encoder where it has one, else x264
+// when built in, else the software H.264 MFT), then x264 and the MFT explicitly,
+// and the client's RemoteDecoder, driven on a synthetic 60 Hz clock with
+// generated text pages (no desktop is read). It verifies bounded behaviour and
+// that refinement actually sharpens decoded text versus the original policy.
+// Not a real-session, relay or latency result.
+//
+// Two kinds of encoder. The software ones settle: a refinement output soon
+// costs under a quarter of the frame budget, the episode ends, and a
+// cursor-sized change after it starts none. A hardware encoder in one-frame CBR
+// (NVENC, measured 2026-12-07 at 1080p 12 Mbps) keeps spending near its budget
+// on a full text page for the whole 90-frame bound, so a cursor-sized change
+// that lands while the page is still being built is coded above the trigger and
+// starts a new episode. The bounds that hold for every encoder are checked for
+// all; the settling ones only where the encoder settles.
 #include "media.hpp"
 #include "frame_encode_policy.hpp"
 #include "remote_decoder.h"
@@ -54,10 +64,14 @@ struct Run {
   Run(host::FrameRefinement refinement, host::EncoderBackend backend) : encoder(width, height, fps, bitrate, {}, backend), policy(frameBytes, refinement) { host::check(decoder.Initialize(width, height), "Decoder"); }
   host::Encoder encoder; host::FrameEncodePolicy policy; multitap::RemoteDecoder decoder;
   size_t submits = 0, refines = 0, bytes = 0, maxBytes = 0, keys = 0; std::map<uint64_t, double> quality; std::vector<uint64_t> submitted, refined;
+  // Refinement submissions since the picture last changed, and the most there ever were.
+  uint32_t sinceChange = 0, longestEpisode = 0;
   const std::vector<uint8_t>* source = nullptr; bool measure = false;
   void tick(const std::vector<uint8_t>& frame, int n, bool score) {
     const auto decision = policy.prepare(frame, tickUs(n)); if (!decision.submit) return;
     ++submits; refines += decision.refine; submitted.push_back(tickUs(n)); if (decision.refine) refined.push_back(tickUs(n)); source = &frame; measure = score;
+    if (decision.contentChanged) sinceChange = 0;
+    if (decision.refine) longestEpisode = std::max(longestEpisode, ++sinceChange);
     encoder.encode(frame.data(), tickUs(n), [&](host::Frame output) {
       require(policy.output(output.ptsUs, output.key, tickUs(n), output.bytes.size()), "Actual encoder output rejected");
       bytes += output.bytes.size(); maxBytes = std::max(maxBytes, output.bytes.size()); keys += output.key;
@@ -72,9 +86,8 @@ struct Run {
   size_t refinesIn(uint64_t from, uint64_t to) const { size_t n = 0; for (const auto pts : refined) n += pts >= from && pts < to; return n; }
 };
 
-// The production backend (x264 when built in) and the explicit MFT (its
-// fallback) go through the same scenario and the same bounds.
-void scenario(host::EncoderBackend backend) {
+// Every backend goes through the same scenario. Returns the encoder it ran on.
+host::EncoderBackend scenario(host::EncoderBackend backend) {
     const auto a = page(1), b = page(2);
     Run plain{host::FrameRefinement{}, backend}, refined{host::FrameRefinement::forCbr(bitrate, fps), backend};
     require(plain.encoder.backend() == refined.encoder.backend(), "Backends differ");
@@ -98,15 +111,21 @@ void scenario(host::EncoderBackend backend) {
     }
     const double plainStart = plain.last(0, tickUs(120)), refinedStartFirst = refined.first(0, tickUs(120)), refinedStart = refined.last(0, tickUs(120));
     const double plainSwitch = plain.last(tickUs(120), tickUs(240)), refinedSwitch = refined.last(tickUs(120), tickUs(240));
-    std::cout << "{\"encoder\":\"" << refined.encoder.backendName() << "\",\"startPsnr\":{\"original\":" << plainStart << ",\"refinedFirst\":" << refinedStartFirst << ",\"refined\":" << refinedStart << "},\"switchPsnr\":{\"original\":" << plainSwitch << ",\"refined\":" << refinedSwitch
+    const bool settles = !host::hardwareEncoderBackend(refined.encoder.backend());
+    const uint32_t bound = host::FrameRefinement::forCbr(bitrate, fps).maximumFrames;
+    std::cout << "{\"encoder\":\"" << refined.encoder.backendName() << "\",\"settles\":" << (settles ? "true" : "false") << ",\"longestEpisode\":" << refined.longestEpisode << ",\"bytes\":{\"original\":" << plain.bytes << ",\"refined\":" << refined.bytes << "},\"startPsnr\":{\"original\":" << plainStart << ",\"refinedFirst\":" << refinedStartFirst << ",\"refined\":" << refinedStart << "},\"switchPsnr\":{\"original\":" << plainSwitch << ",\"refined\":" << refinedSwitch
               << "},\"submits\":{\"original\":" << plain.submits << ",\"refined\":" << refined.submits << ",\"refinements\":" << refined.refines << ",\"refinementsPerPhase\":[" << refined.refinesIn(0, tickUs(120)) << ',' << refined.refinesIn(tickUs(120), tickUs(240)) << ',' << refined.refinesIn(tickUs(240), tickUs(480)) << ',' << refined.refinesIn(tickUs(480), tickUs(540)) << "]},\"phase2Bytes\":" << phase2Bytes << ",\"maxFrameBytes\":{\"original\":" << plain.maxBytes << ",\"refined\":" << refined.maxBytes << "}}\n";
     require(plain.refines == 0 && plain.keys == 1 && refined.keys == 1, "Refinement produced key frames or the original policy refined");
-    // Each armed change is bounded by maximumFrames (90). The start-up IDR and
-    // the page switch arm; cursor-sized changes and continuous motion never
+    // Every encoder: one change never gets more than maximumFrames (90)
+    // refinement submissions, the start-up IDR and the page switch arm, and the
+    // whole run stays inside the configured rate.
+    require(refined.longestEpisode <= bound, "One change was refined past its bound");
+    require(refined.refinesIn(0, tickUs(120)) > 0 && refined.refinesIn(0, tickUs(120)) <= bound && refined.refinesIn(tickUs(120), tickUs(240)) > 0 && refined.refinesIn(tickUs(120), tickUs(240)) <= bound, "Refinement did not run or exceeded its bound for an armed change");
+    require(refined.bytes <= size_t(bitrate) / 8 * 540 / fps, "The refined run exceeded the configured bitrate over its 9 s");
+    // A settling encoder: cursor-sized changes and continuous motion never
     // refine; the moving band's final frame may arm once more (x264 codes it
     // above the trigger at its quality cap), bounded the same way.
-    require(refined.refinesIn(0, tickUs(120)) > 0 && refined.refinesIn(0, tickUs(120)) <= 90 && refined.refinesIn(tickUs(120), tickUs(240)) > 0 && refined.refinesIn(tickUs(120), tickUs(240)) <= 90, "Refinement did not run or exceeded its bound for an armed change");
-    require(refined.refinesIn(tickUs(240), tickUs(480)) == 0 && refined.refinesIn(tickUs(480), tickUs(540)) <= 90, "Refinement ran during cursor-sized changes or motion, or exceeded its bound");
+    if (settles) require(refined.refinesIn(tickUs(240), tickUs(480)) == 0 && refined.refinesIn(tickUs(480), tickUs(540)) <= bound, "Refinement ran during cursor-sized changes or motion, or exceeded its bound");
     require(refinedStart >= refinedStartFirst + 3 && refinedStart >= plainStart + 3, "Refinement did not sharpen the start-up IDR");
     require(refinedSwitch >= plainSwitch + 6 && refinedSwitch >= 30, "Refinement did not sharpen the page switch");
     require(phase2Bytes <= size_t(bitrate) / 8 * 2, "Page-switch refinement exceeded the configured bitrate over its 2 s window");
@@ -114,20 +133,24 @@ void scenario(host::EncoderBackend backend) {
     // episode has ended, at the latest after the 100 ms quiet period (6 ticks)
     // plus maximumFrames (90). The MFT settles earlier; x264 at its CRF cap and
     // 12 Mbps keeps adding detail (~54 dB) up to that bound on a full text page.
-    const int episodeEnd = 6 + int(host::FrameRefinement::forCbr(bitrate, fps).maximumFrames) + 1;
+    const int episodeEnd = 6 + int(bound) + 1;
     require(refined.submitsIn(tickUs(episodeEnd), tickUs(120)) <= 1 && refined.submitsIn(tickUs(120 + episodeEnd), tickUs(240)) <= 1, "Settled refinement kept submitting frames");
-    // Cursor-sized changes and continuous motion: identical submissions to the original policy.
-    require(refined.submitsIn(tickUs(240), tickUs(420)) == plain.submitsIn(tickUs(240), tickUs(420)), "Cursor-sized changes triggered refinement");
+    // Cursor-sized changes: identical submissions to the original policy where the encoder settles.
+    if (settles) require(refined.submitsIn(tickUs(240), tickUs(420)) == plain.submitsIn(tickUs(240), tickUs(420)), "Cursor-sized changes triggered refinement");
+    // Continuous motion: every tick is a change, so refinement never fills one.
     require(refined.submitsIn(tickUs(420), tickUs(480)) == 60 && plain.submitsIn(tickUs(420), tickUs(480)) == 60, "Continuous motion submissions changed");
+    return refined.encoder.backend();
 }
 }
 
 int main() {
   try {
     host::Runtime runtime;
-    scenario(host::EncoderBackend::automatic);
-    if (host::x264EncoderAvailable()) scenario(host::EncoderBackend::mft);
-    std::cout << "{\"kind\":\"frame-refinement-encoder-loop\",\"production\":\"" << (host::x264EncoderAvailable() ? "x264" : "mft") << "\",\"mftChecked\":true,\"actualClientDecoder\":true,\"syntheticPixels\":true,\"desktopCaptured\":false,\"realSessionAcceptance\":false}\n";
+    const auto production = scenario(host::EncoderBackend::automatic);
+    if (production != host::EncoderBackend::x264 && host::x264EncoderAvailable()) scenario(host::EncoderBackend::x264);
+    if (production != host::EncoderBackend::mft) scenario(host::EncoderBackend::mft);
+    const char* name = production == host::EncoderBackend::x264 ? "x264" : production == host::EncoderBackend::nvenc ? "nvenc" : production == host::EncoderBackend::amf ? "amf" : production == host::EncoderBackend::qsvMft ? "qsv-mft" : "mft";
+    std::cout << "{\"kind\":\"frame-refinement-encoder-loop\",\"production\":\"" << name << "\",\"x264Checked\":" << (host::x264EncoderAvailable() ? "true" : "false") << ",\"mftChecked\":true,\"actualClientDecoder\":true,\"syntheticPixels\":true,\"desktopCaptured\":false,\"realSessionAcceptance\":false}\n";
     return 0;
   } catch (const std::exception& error) { std::cerr << error.what() << '\n'; return 1; }
 }
