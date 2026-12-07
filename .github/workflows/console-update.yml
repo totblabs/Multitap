@@ -1,0 +1,55 @@
+# The admin console's server update, run for real (console-update-v1).
+#
+# On a fresh GitHub-hosted machine (real Docker, real systemd) this installs an
+# earlier release with that release's own install.sh, completes the first
+# setup, and then updates the server to the newest public release the way an
+# administrator does: 업데이트 확인 and 업데이트 in the admin console, which
+# are the two API calls tools/oss/console-update-test.sh makes. Nothing is
+# built here and nothing is published: it reads the public releases and the
+# public image only.
+#
+# Run it by hand after a release has its signed Docker feed (docs/releasing.md),
+# naming the release to start from.
+name: Console update
+
+on:
+  workflow_dispatch:
+    inputs:
+      from:
+        description: Release to install first (X.Y.Z, older than the newest one)
+        required: true
+        type: string
+
+permissions: {}
+
+concurrency:
+  group: console-update-${{ inputs.from }}
+  cancel-in-progress: false
+
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  update:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    permissions:
+      contents: read
+    env:
+      FROM: ${{ inputs.from }}
+    steps:
+      - name: Release to start from
+        run: |
+          [[ "$FROM" =~ ^(0|[1-9][0-9]{0,5})\.(0|[1-9][0-9]{0,5})\.(0|[1-9][0-9]{0,5})$ ]] || { echo "::error::Releases are X.Y.Z, not $FROM"; exit 1; }
+
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Install, then update from the admin console
+        run: |
+          status=0
+          sudo env MULTITAP_THROWAWAY_MACHINE=yes bash tools/oss/console-update-test.sh "$FROM" 2>&1 | tee "$RUNNER_TEMP/console-update.log" || status=$?
+          { echo '```'; grep '^console-update: ' "$RUNNER_TEMP/console-update.log" | cut -c1-200 || true; echo '```'; } >> "$GITHUB_STEP_SUMMARY"
+          exit "$status"

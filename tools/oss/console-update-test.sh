@@ -1,0 +1,258 @@
+#!/usr/bin/env bash
+# Multitap: the admin console's server update, run for real (console-update-v1).
+#
+#   sudo MULTITAP_THROWAWAY_MACHINE=yes bash tools/oss/console-update-test.sh 1.2.29
+#
+# For a machine that is thrown away afterwards (a CI runner, a fresh VM): it
+# installs a server into /opt/multitap as the documented one-line install does
+# and leaves it there. It refuses to start where a Multitap server is already
+# installed.
+#
+# What it does, with nothing of the product replaced by a model:
+# 1. installs the release named on the command line with that release's own
+#    install.sh (real Docker, real systemd, the published image);
+# 2. checks that the install set up the helper (the path unit, helper.json,
+#    the server's own request folder);
+# 3. completes the first setup through the admin API as the console does. The
+#    console offers the server update only after Proxmox is connected, so a
+#    stand-in answers the one Proxmox call a server without Hosts makes
+#    (/access/permissions) over TLS with a pinned certificate. That stand-in is
+#    the only thing here that is not the product;
+# 4. presses 업데이트 확인 and 업데이트 through the same two API calls the page
+#    makes (/api/v1/admin/server-update/check and /apply);
+# 5. follows the helper's state file and /healthz until the update ends, and
+#    measures how long the server did not answer;
+# 6. checks the end: the newest public release answers, the helper reports
+#    `succeeded` for this request, the console shows it, the account, the
+#    Proxmox connection and the vault key are the ones from before, a backup
+#    was made, compose.yaml and the multitap command are the new release's,
+#    and the helper still waits for the next request.
+#
+# Needs: root, systemd, Docker with the compose plugin, bash, curl, openssl,
+# and the internet (github.com, ghcr.io). The newest public release must be
+# newer than the one named.
+set -Eeuo pipefail
+
+REPOSITORY=totblabs/Multitap
+DIR=/opt/multitap
+PROXMOX_PORT=${PROXMOX_PORT:-28006}
+from=${1:-}
+
+say() { printf '%s\n' "console-update: $*"; }
+fail() { printf '%s\n' "console-update: FAIL: $*" >&2; exit 1; }
+
+work='' pve=''
+compose() { ( cd "$DIR" && docker compose "$@" ); }
+# What a failed run needs to be understood, without the line that carries the setup code.
+report() {
+  local status=$?
+  trap - EXIT
+  if [ "$status" -ne 0 ] && [ -d "$DIR" ]; then
+    {
+      echo '---- state/update.json'; cat "$DIR/console/state/update.json" 2>/dev/null || echo '(none)'
+      echo '---- last-update.log'; cat "$DIR/console/last-update.log" 2>/dev/null || echo '(none)'
+      echo '---- request folder'; ls -la "$DIR/console/request" 2>/dev/null || echo '(none)'
+      echo '---- multitap-console units'; systemctl --no-pager status multitap-console.path multitap-console.service 2>&1 | head -n 40 || true
+      echo '---- containers'; docker ps -a --format '{{.Names}}  {{.Image}}  {{.Status}}' 2>/dev/null || true
+      echo '---- server log (last lines)'; compose logs --no-color --tail 60 broker 2>/dev/null | grep -v -i 'setupCode\|setup_code' | cut -c1-300 || true
+      echo '---- stand-in Proxmox'; { cat "$work/proxmox-requests.log" 2>/dev/null || docker logs multitap-test-proxmox 2>&1; } | tail -n 20 || true
+    } >&2
+  fi
+  docker rm -f multitap-test-proxmox >/dev/null 2>&1 || true
+  [ -z "$work" ] || rm -rf "$work"
+  [ -z "$pve" ] || rm -rf "$pve"
+  exit "$status"
+}
+
+case "$from" in [0-9]*.[0-9]*.[0-9]*) ;; *) fail "name the release to install first, e.g. 1.2.29" ;; esac
+[ "$(id -u)" = 0 ] || fail "run as root"
+[ "${MULTITAP_THROWAWAY_MACHINE:-}" = yes ] || fail "this installs a server into $DIR and leaves it there; on a machine that is thrown away afterwards, set MULTITAP_THROWAWAY_MACHINE=yes"
+[ -d /run/systemd/system ] || fail "systemd is not running here"
+for tool in curl openssl docker; do command -v "$tool" >/dev/null || fail "$tool is required"; done
+docker compose version >/dev/null 2>&1 || fail "the Docker compose plugin is required"
+if [ -e "$DIR" ] || [ -e /usr/local/bin/multitap ] || [ -e /etc/systemd/system/multitap-console.path ]; then fail "a Multitap server is already installed on this machine"; fi
+if docker ps -a --format '{{.Names}}' | grep -q multitap; then fail "a Multitap container already exists on this machine"; fi
+
+trap report EXIT
+trap 'echo "console-update: FAIL: a command failed at line $LINENO" >&2' ERR
+work=$(mktemp -d "${TMPDIR:-/tmp}/multitap-console-update.XXXXXX")
+
+newest=$(curl -fsI -o /dev/null -w '%{redirect_url}' "https://github.com/$REPOSITORY/releases/latest" || true)
+case "$newest" in */tag/v[0-9]*) newest=${newest##*/tag/v} ;; *) fail "cannot find the newest public release" ;; esac
+[ "$from" != "$newest" ] && [ "$(printf '%s\n%s\n' "$from" "$newest" | sort -V | tail -n 1)" = "$newest" ] || fail "$from is not older than the newest public release ($newest)"
+say "install $from, then update to $newest from the admin console"
+
+# ---- 1. the documented install, of the old release ---------------------------
+raw="https://raw.githubusercontent.com/$REPOSITORY"
+curl -fsSL "$raw/v$from/deploy/docker/install.sh" -o "$work/install.sh" || fail "release $from has no install.sh"
+started=$SECONDS
+if ! MULTITAP_VERSION=$from MULTITAP_LAN_HTTP=1 MULTITAP_PUBLIC_HTTP=0 MULTITAP_LANG=en NO_COLOR=1 bash "$work/install.sh" >"$work/install.out" 2>&1 </dev/null; then
+  grep -v -i 'setup code' "$work/install.out" | tail -n 40 >&2
+  fail "install.sh of $from failed"
+fi
+say "installed in $((SECONDS - started)) s"
+
+env_value() { { grep -E "^$1=" "$DIR/.env" | tail -n 1 | cut -d= -f2-; } || true; }
+origin=$(env_value MULTITAP_HTTP_ORIGIN | cut -d, -f1)
+[ -n "$origin" ] || fail "the install wrote no HTTP address"
+address=${origin#http://}; address=${address%%:*}
+health_version() { { curl -fsS -m 3 "$origin/healthz" 2>/dev/null | sed -n 's/.*"service":"multitap-broker","version":"\([0-9.]*\)".*/\1/p'; } || true; }
+[ "$(env_value MULTITAP_VERSION)" = "$from" ] || fail "the settings do not name $from"
+[ "$(health_version)" = "$from" ] || fail "$origin/healthz does not report $from"
+
+# ---- 2. the helper the install set up ----------------------------------------
+helper_ready() {
+  [ "$(systemctl is-enabled multitap-console.path 2>/dev/null)" = enabled ] || { echo "multitap-console.path is not enabled"; return 1; }
+  [ "$(systemctl is-active multitap-console.path 2>/dev/null)" = active ] || { echo "multitap-console.path is not active"; return 1; }
+  grep -q '"protocol":"console-update-v1"' "$DIR/console/state/helper.json" 2>/dev/null || { echo "no helper.json"; return 1; }
+  [ "$(stat -c '%u:%g %a' "$DIR/console/request")" = '1000:1000 700' ] || { echo "the request folder is $(stat -c '%u:%g %a' "$DIR/console/request" 2>&1), not the server's own"; return 1; }
+  [ ! -e "$DIR/console/request/update.json" ] || { echo "a request is waiting"; return 1; }
+}
+why=$(helper_ready) || fail "after the install: $why"
+compose exec -T broker sh -c 'test -w "$MULTITAP_CONSOLE_UPDATE_DIR/request" && test -r "$MULTITAP_CONSOLE_UPDATE_DIR/state/helper.json" && ! test -w "$MULTITAP_CONSOLE_UPDATE_DIR/state"' </dev/null || fail "inside the container: the request folder is not writable, or the state folder is not read-only"
+say "the helper is set up (path unit active, helper.json, the server's request folder)"
+
+# ---- 3. first setup, as the console does it ----------------------------------
+jar="$work/cookies"
+csrf=''
+# One value of the JSON on stdin by its dotted path, read by the Node in the server's container.
+json() {
+  compose exec -T broker node -e 'let t="";process.stdin.on("data",d=>t+=d).on("end",()=>{let v=JSON.parse(t);for(const k of process.argv[1].split("."))v=v?.[k];process.stdout.write(v===null||v===undefined?"":typeof v==="object"?JSON.stringify(v):String(v))})' "$1"
+}
+api() { # api <method> <path> [json body]: the answer's body
+  if [ -n "${3:-}" ]; then
+    curl -sS -m 30 -b "$jar" -c "$jar" -X "$1" -H "Origin: $origin" -H "X-CSRF-Token: $csrf" -H 'Content-Type: application/json' --data "$3" "$origin/api/v1/admin$2"
+  else
+    curl -sS -m 30 -b "$jar" -c "$jar" -X "$1" -H "Origin: $origin" -H "X-CSRF-Token: $csrf" "$origin/api/v1/admin$2"
+  fi
+}
+sign_in() { # sign_in <json credentials>: the answer is kept in $work/session.json
+  csrf=''
+  api POST /login "$1" >"$work/session.json"
+  csrf=$(json csrfToken <"$work/session.json")
+  [ -n "$csrf" ] || fail "sign-in failed: $(cut -c1-200 "$work/session.json")"
+}
+vault_hash() { compose exec -T broker node -e 'process.stdout.write(require("crypto").createHash("sha256").update(require("fs").readFileSync("/var/lib/multitap/vault.key")).digest("hex"))' </dev/null; }
+
+password="Test-$(openssl rand -hex 10)-pw"
+credentials="{\"username\":\"update-admin\",\"password\":\"$password\"}"
+code=$( { compose logs --no-color broker | grep -o '"setupCode":"[^"]*"' | tail -n 1 | cut -d'"' -f4; } || true)
+[ -n "$code" ] || fail "no setup code in the server log"
+sign_in '{"username":"admin","password":"admin"}'
+api POST /setup "{\"username\":\"update-admin\",\"password\":\"$password\",\"passwordConfirmation\":\"$password\",\"setupCode\":\"$code\"}" | grep -q '"requiresLogin":true' || fail "the first setup did not complete"
+sign_in "$credentials"
+[ "$(json onboarding.stage <"$work/session.json")" = proxmox ] || fail "after the first setup the console does not ask for Proxmox"
+
+# The stand-in for Proxmox: TLS with its own certificate, the token checked,
+# one call answered. It runs on the Node of the installed image.
+pve=$(mktemp -d "${TMPDIR:-/tmp}/multitap-test-proxmox.XXXXXX")
+openssl req -x509 -newkey rsa:2048 -nodes -keyout "$pve/key.pem" -out "$pve/cert.pem" -days 2 -subj '/CN=multitap-test-proxmox' >/dev/null 2>&1 || fail "could not make the stand-in's certificate"
+token_id='multitap@pve!update-test'
+secret=$(openssl rand -hex 18)
+printf '%s' "PVEAPIToken=$token_id=$secret" >"$pve/authorization"
+cat >"$pve/server.mjs" <<'EOF'
+import { createServer } from 'node:https';
+import { readFileSync } from 'node:fs';
+const expected = readFileSync('/pve/authorization', 'utf8');
+createServer({ key: readFileSync('/pve/key.pem'), cert: readFileSync('/pve/cert.pem') }, (req, res) => {
+  const token = req.headers.authorization === expected;
+  const known = req.method === 'GET' && req.url === '/api2/json/access/permissions?path=%2Fvms';
+  const status = !token ? 401 : known ? 200 : 501;
+  console.log(`${req.method} ${req.url} ${status}`);
+  res.writeHead(status, { 'Content-Type': 'application/json' });
+  res.end(status === 200 ? JSON.stringify({ data: { '/vms': { 'VM.Audit': 1, 'VM.Console': 1 } } }) : '{"data":null}');
+}).listen(Number(process.argv[2]), '0.0.0.0', () => console.log('listening'));
+EOF
+# The image runs as the server account: it reads these throwaway files as anybody.
+chmod 0755 "$pve"; chmod 0644 "$pve"/*
+image=$(env_value MULTITAP_IMAGE); image=${image:-ghcr.io/totblabs/multitap-broker}
+docker run -d --name multitap-test-proxmox --network host --read-only -v "$pve:/pve:ro" --entrypoint node "$image:$from" /pve/server.mjs "$PROXMOX_PORT" >/dev/null || fail "could not start the stand-in for Proxmox"
+i=0; until docker logs multitap-test-proxmox 2>&1 | grep -q '^listening$'; do i=$((i + 1)); [ "$i" -le 30 ] || fail "the stand-in for Proxmox did not start"; sleep 1; done
+fingerprint=$(openssl x509 -in "$pve/cert.pem" -noout -fingerprint -sha256 | cut -d= -f2)
+pem=$(awk '{printf "%s\\n", $0}' "$pve/cert.pem")
+api PUT /proxmox "{\"endpoint\":\"https://$address:$PROXMOX_PORT\",\"tokenId\":\"$token_id\",\"secret\":\"$secret\",\"ca\":\"$pem\",\"fingerprint\":\"$fingerprint\"}" >"$work/proxmox.json"
+grep -q '"onboarding"' "$work/proxmox.json" || fail "the Proxmox connection was refused: $(cut -c1-200 "$work/proxmox.json")"
+api POST /proxmox/sync '{}' >"$work/sync.json"
+[ "$(json onboarding.complete <"$work/sync.json")" = true ] || fail "the Proxmox check did not complete the setup: $(cut -c1-200 "$work/sync.json")"
+# Gone before the update: nothing but the product is on the machine while it runs.
+docker logs multitap-test-proxmox >"$work/proxmox-requests.log" 2>&1 || true
+docker rm -f multitap-test-proxmox >/dev/null
+say "the stand-in was asked: $(grep -v '^listening$' "$work/proxmox-requests.log" | sort | uniq -c | sed 's/^ *//' | paste -sd ';' -)"
+vault_before=$(vault_hash)
+say "first setup done: account, Proxmox connection (stand-in), setup complete"
+
+# ---- 4. 업데이트 확인, then 업데이트 --------------------------------------------
+update_value() { { api GET /server-info | json "update.$1"; } 2>/dev/null || true; }
+api POST /server-update/check '{}' | grep -q '"accepted":true' || fail "the update check was refused"
+i=0; state=''
+while :; do
+  state=$(update_value state)
+  [ "$state" = available ] && break
+  i=$((i + 1)); [ "$i" -le 30 ] || fail "the console does not offer an update (state: ${state:-none}, error: $(update_value errorCode))"
+  sleep 2
+done
+api GET /server-info >"$work/info.json"
+[ "$(json update.latest.version <"$work/info.json")" = "$newest" ] || fail "the console offers $(json update.latest.version <"$work/info.json"), not $newest"
+[ "$(json update.applySupported <"$work/info.json")" = true ] || fail "the console shows the command instead of the button (applySupported is not true)"
+[ "$(json update.channel <"$work/info.json")" = docker-console-update ] || fail "the update channel is $(json update.channel <"$work/info.json")"
+release_id=$(json update.releaseId <"$work/info.json")
+api POST /server-update/apply "{\"releaseId\":\"$release_id\",\"fromVersion\":\"$from\",\"confirm\":true}" >"$work/apply.json"
+operation=$(json operationId <"$work/apply.json")
+[ -n "$operation" ] || fail "the update was refused: $(cut -c1-200 "$work/apply.json")"
+say "the console offered $newest and took the update (request $operation)"
+
+# ---- 5. the helper at work ---------------------------------------------------
+ms() { date +%s%3N; }
+t0=$(ms); last=''; down_at=''; down_ms=0; end=''
+while :; do
+  now=$(( $(ms) - t0 ))
+  line=$(cat "$DIR/console/state/update.json" 2>/dev/null || true)
+  state=''
+  case "$line" in *"\"operationId\":\"$operation\""*) state=$(printf '%s' "$line" | sed -n 's/.*"state":"\([a-z_]*\)".*/\1/p') ;; esac
+  if [ -n "$state" ] && [ "$state" != "$last" ]; then say "  +$((now / 1000)).$(( (now % 1000) / 100 )) s  $state"; last=$state; fi
+  version=$(health_version)
+  if [ -z "$version" ]; then [ -n "$down_at" ] || down_at=$(ms)
+  elif [ -n "$down_at" ]; then down_ms=$((down_ms + $(ms) - down_at)); down_at=''; fi
+  case "$state" in succeeded|failed|rolled_back|recovery_required) end=$state; break ;; esac
+  [ "$now" -lt 900000 ] || fail "the update did not end within 15 minutes (last state: ${last:-none; the helper never took the request})"
+  sleep 0.5
+done
+took=$(( $(ms) - t0 ))
+[ -z "$down_at" ] || down_ms=$((down_ms + $(ms) - down_at))
+[ "$end" = succeeded ] || fail "the update ended as $end ($(sed -n 's/.*"errorCode":"\([a-z_]*\)".*/\1/p' "$DIR/console/state/update.json"))"
+say "the helper reports succeeded after $((took / 1000)) s; the server did not answer for $((down_ms / 1000)).$(( (down_ms % 1000) / 100 )) s of them"
+
+# ---- 6. the end --------------------------------------------------------------
+[ "$(health_version)" = "$newest" ] || fail "$origin/healthz does not report $newest"
+[ "$(env_value MULTITAP_VERSION)" = "$newest" ] || fail "the settings do not name $newest"
+running=$(docker inspect -f '{{.Config.Image}}' "$(compose ps -q broker)")
+[ "$running" = "$image:$newest" ] || fail "the running container is $running"
+grep -q "\"toVersion\":\"$newest\"" "$DIR/console/state/update.json" || fail "the helper's state does not name $newest"
+[ "$(vault_hash)" = "$vault_before" ] || fail "the vault key changed"
+sign_in "$credentials"
+[ "$(json onboarding.complete <"$work/session.json")" = true ] || fail "the account signs in, but the setup is not complete any more"
+api GET /server-info >"$work/info-after.json"
+[ "$(json version <"$work/info-after.json")" = "$newest" ] || fail "the console reports version $(json version <"$work/info-after.json")"
+[ "$(json update.state <"$work/info-after.json")" = succeeded ] || fail "the console shows the update as $(json update.state <"$work/info-after.json"), not succeeded"
+ls "$DIR"/backups/multitap-data-"$from"-*-before-update.tar.gz >/dev/null 2>&1 || fail "the update left no backup of $from"
+for file in compose.yaml deploy/docker/multitap; do
+  curl -fsSL "$raw/v$newest/$file" -o "$work/new-file" || fail "cannot read $file of $newest"
+  if [ "$file" = compose.yaml ]; then here=$DIR/compose.yaml; else here=/usr/local/bin/multitap; fi
+  cmp -s "$work/new-file" "$here" || fail "$here is not the one of $newest"
+done
+[ "$(stat -c '%a' "$DIR/console/last-update.log")" = 600 ] || fail "last-update.log is not root's only"
+why=$(helper_ready) || fail "after the update: $why"
+# 업데이트 확인 once more puts the result away; nothing newer is offered.
+api POST /server-update/check '{}' | grep -q '"accepted":true' || fail "the update check after the update was refused"
+i=0
+while :; do
+  state=$(update_value state)
+  [ "$state" = current ] && break
+  i=$((i + 1)); [ "$i" -le 30 ] || fail "after the update the console shows ${state:-nothing}, not that the server is current"
+  sleep 2
+done
+NO_COLOR=1 multitap status >"$work/status.out" 2>&1 || { cat "$work/status.out" >&2; fail "multitap status failed after the update"; }
+grep -q "$newest is running and answering" "$work/status.out" || { cat "$work/status.out" >&2; fail "multitap status does not see $newest answering"; }
+say "what the update printed on the machine:"
+sed 's/^/    /' "$DIR/console/last-update.log" | cut -c1-200
+say "PASS: $from -> $newest from the admin console in $((took / 1000)) s, no answer for $((down_ms / 1000)).$(( (down_ms % 1000) / 100 )) s"
