@@ -1681,7 +1681,7 @@ class Agent {
             for(auto& output:outputs)emit(std::move(output));
           }else{const auto decision=gpuPicture?encodePolicy.prepareChanged(capture.gpuPictureChanged(),uint64_t(pts),force):encodePolicy.prepare(frame,uint64_t(pts),force);submitted=decision.submit;changedTick=decision.contentChanged;inputLatency_.submitted(uint64_t(pts),decision.contentChanged);if(decision.submit)encoder.encode(encoderInput, uint64_t(pts), emit);}
           if(submitted||capture.frameUpdated())lastWork=iteration;
-          if(submitted&&changedTick)arrival.changed(uint64_t(pts));
+          if(submitted&&changedTick)arrival.changed(uint64_t(pts),pacedFps);
           // motion-rest-v1: this tick for the tiles' rest. The share is measured only where the tiles compared the
           // picture (a CPU tick that wanted them); a pane scrolled as a move keeps them.
           {

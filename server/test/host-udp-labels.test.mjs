@@ -81,6 +81,30 @@ test('The stand-still labels cover every stage and part the Host records', { ski
   assert.ok(hostActions[277]);
 });
 
+// arrival_frame_rate.hpp: what the encoder is told for the desktop's own frame rate.
+test('The frame rate an encoder is told for its desktop is named with what the Host saw', () => {
+  const [lowered, paced, top, other, empty] = entries([
+    { action: 200, stage: 254, error: 60 | 113 << 8 | 60 << 16 | 60 << 24, ok: true },
+    { action: 200, stage: 254, error: 113 | 113 << 8 | 62 << 16 | 118 << 24, ok: true },
+    { action: 200, stage: 254, error: 4294963440, ok: true },
+    { action: 200, stage: 253, error: 60 | 113 << 8, ok: true },
+    { action: 200, stage: 254, error: 0, ok: true }]);
+  assert.equal(lowered.title, 'Host 작업 · 스트리밍 준비');
+  assert.deepEqual(lowered.detail, ['데스크톱 프레임률에 맞춤: 인코더 60fps (전송 113fps)', '최근 1초에 최대 60장, 가장 빠른 4장은 60fps']);
+  assert.notEqual(lowered.failure, true);
+  assert.deepEqual(paced.detail, ['전송 프레임률 그대로: 113fps', '최근 1초에 최대 62장, 가장 빠른 4장은 118fps']);
+  assert.deepEqual(top.detail, ['전송 프레임률 그대로: 240fps', '최근 1초에 최대 255장, 가장 빠른 4장은 255fps'], 'a record above 2^31 is read as unsigned');
+  assert.ok(!other.detail.some(text => text.includes('프레임률')), 'another stage of the same action is not read as this record');
+  assert.ok(!empty.detail.some(text => text.includes('프레임률')), 'an empty record stays as its numbers');
+});
+
+test('The frame rate label reads the stage the Host records', { skip: !hostSources }, () => {
+  const rule = readFileSync(source('arrival_frame_rate.hpp'), 'utf8');
+  assert.match(rule, /arrivalRateRecordStage = 54;/);
+  assert.match(rule, /arrivalRunFrames = 4,/, 'the label names the fastest four pictures');
+  assert.match(rule, /uint32_t\(std::clamp\(told, 0, 255\)\) \| uint32_t\(std::clamp\(paced, 0, 255\)\) << 8 \| std::min<uint32_t>\(all\.sustained, 255\) << 16 \| std::min<uint32_t>\(all\.run, 255\) << 24;/);
+});
+
 test('Host codes without a detail formatter still get a name', () => {
   for (const action of [211, 217, 262, 263, 264]) assert.ok(hostActions[action], `hostAction ${action} has no label`);
 });

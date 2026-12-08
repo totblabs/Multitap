@@ -12,8 +12,9 @@
 //   4. (once, tiles=1) the tiles of a client that keeps them through a loss: see tilesAfterLoss below. It blinks
 //      a 48x48 square of its own at the monitor's corner.
 //   5. (once, rate=1, off unless asked: it draws a 640x360 window of noise for about ten seconds) the rate the
-//      encoder is told: see encoderRate below.
-//   MultitapHostMediaStartProbe [runs=N] [wait=ms] [warm=0|1] [audio=0|1] [trace=0|1] [tiles=0|1] [rate=0|1]
+//      encoder is told: see encoderRate below. rate=N (5 to 600) watches N seconds after the first record
+//      instead of four, and prints every record of that time.
+//   MultitapHostMediaStartProbe [runs=N] [wait=ms] [warm=0|1] [audio=0|1] [trace=0|1] [tiles=0|1] [rate=0|1|seconds]
 #include "agent.hpp"
 #include "media_start_stages.hpp"
 #include <dwmapi.h>
@@ -88,7 +89,7 @@ std::string startCommand(const Monitor& monitor, const std::string& session, int
   return out;
 }
 
-struct Options { int runs = 1, waitMs = 324; bool warm = true, audio = true, trace = false, tiles = true, rate = false; };
+struct Options { int runs = 1, waitMs = 324, rateSeconds = 4; bool warm = true, audio = true, trace = false, tiles = true, rate = false; };
 bool tracing = false;
 void trace(const char* step) { if (tracing) std::cerr << "step: " << step << std::endl; }
 // trace=1: a crash names its module and offset before the process ends.
@@ -300,16 +301,17 @@ void tilesAfterLoss(const Options& options, bool keep) {
 
 // arrival_frame_rate.hpp on the worker's own loop (agent.hpp), which no test runs. A stream paced at 120 with an
 // automatic bitrate of 20 Mbps, while a window of noise changes with every composition of the desktop: every
-// picture is a changed one, and noise fills whatever budget the encoder gives a frame. After three busy seconds
-// the worker records what it tells the encoder (stage 54). Where the desktop composes fewer pictures than the
-// pacing (a 60 Hz screen, a virtual GPU held at 60) the told rate is lower, and the frames after the record are
-// larger by about paced/told. Where it composes as many, the told rate is the pacing and nothing is checked
-// beyond the record. Its window of noise is 640x360, for about ten seconds.
+// picture is a changed one, and noise fills whatever budget the encoder gives a frame. Where the desktop composes
+// fewer pictures than the pacing (a 60 Hz screen, a virtual GPU held at 60), the worker records what it tells the
+// encoder after three such seconds (stage 54): the told rate is lower, and the frames after the record are larger
+// by about paced/told. Where it composes as many as the loop ticks, no rate under the pacing is shown and nothing
+// is recorded: then the frames a second must be what the pacing holds, and that is all that is checked. Its
+// window of noise is 640x360, for about ten seconds.
 void encoderRate(const Options& options) {
   constexpr int fps = 120, bitrate = 20000000;
   const auto monitor = primaryMonitor(); const std::string session = "media-start-probe-rate-" + std::to_string(GetCurrentProcessId());
   struct Frame { uint64_t pts = 0; size_t bytes = 0; std::chrono::steady_clock::time_point at{}; };
-  Sent sent; std::mutex mutex; std::vector<Frame> frames; std::optional<uint32_t> record; std::chrono::steady_clock::time_point started{}, recorded{}, ended{}; uint32_t paints = 0;
+  Sent sent; std::mutex mutex; std::vector<Frame> frames; std::vector<std::pair<std::chrono::steady_clock::time_point, uint32_t>> records; std::chrono::steady_clock::time_point started{}, ended{}; uint32_t paints = 0;
   {
     ProbeWindow noise(monitor.bounds, 640, 360, 0);
     Agent worker([&](const std::wstring& status) { sent.status(status); }, nullptr, [&](bool text, std::vector<uint8_t> bytes) {
@@ -320,7 +322,7 @@ void encoderRate(const Options& options) {
       sent.video(); });
     worker.captureDiagnostic([&](uint32_t stage, uint32_t error) {
       { std::lock_guard lock(sent.mutex); sent.records.push_back({stage, error}); }
-      if (stage == arrivalRateRecordStage) { std::lock_guard lock(mutex); if (!record) { record = error; recorded = std::chrono::steady_clock::now(); } } });
+      if (stage == arrivalRateRecordStage) { std::lock_guard lock(mutex); records.push_back({std::chrono::steady_clock::now(), error}); } });
     StopInOrder stop{worker, session};
     if (options.warm) worker.warmMedia(false);
     std::this_thread::sleep_for(std::chrono::milliseconds(options.waitMs));
@@ -329,33 +331,58 @@ void encoderRate(const Options& options) {
     started = std::chrono::steady_clock::now();
     // The third busy second is finished by the first picture of the fourth.
     for (const auto deadline = started + std::chrono::seconds(10);;) {
-      { std::lock_guard lock(mutex); if (record) break; }
-      if (std::chrono::steady_clock::now() >= deadline) { size_t n = 0; { std::lock_guard lock(mutex); n = frames.size(); } throw std::runtime_error("rate: no record of the encoder's rate within 10 s (" + std::to_string(noise.painted.load()) + " paints, " + std::to_string(n) + " frames)" + seenBy(sent)); }
+      { std::lock_guard lock(mutex); if (!records.empty()) break; }
+      if (std::chrono::steady_clock::now() >= deadline) {
+        // No record. That is right where the frames of the last five seconds came as fast as the loop ticked (the
+        // last pacing the worker's statistics named), and a fault anywhere else.
+        size_t n = 0, late = 0; { std::lock_guard lock(mutex); n = frames.size(); for (const auto& frame : frames) if (frame.at >= deadline - std::chrono::seconds(5)) ++late; }
+        int target = fps; { std::lock_guard lock(sent.mutex); for (const auto& text : sent.texts) try { const auto message = JsonParser::parse(text.body); const auto type = message.get("type").string(); if (type == "stream.info" || type == "stream.stats") { const int value = int(message.get("fpsTarget").number(-1)); if (value > 0) target = value; } } catch (...) { } }
+        const uint32_t aSecond = uint32_t(late / 5);
+        if (aSecond >= arrivalBusyFrames && arrivalCeiling(aSecond, 0) >= target) {
+          std::cout << R"({"kind":"media-start-probe","start":"rate","fps":)" << fps << R"(,"targetKbps":)" << bitrate / 1000 << R"(,"record":false,"paced":)" << target << R"(,"framesASecond":)" << aSecond << R"(,"paints":)" << noise.painted.load() << "}" << std::endl;
+          return;
+        }
+        throw std::runtime_error("rate: no record of the encoder's rate within 10 s (" + std::to_string(noise.painted.load()) + " paints, " + std::to_string(n) + " frames, " + std::to_string(aSecond) + " a second at the end, paced at " + std::to_string(target) + ")" + seenBy(sent));
+      }
       std::this_thread::sleep_for(std::chrono::milliseconds(20));
     }
-    std::this_thread::sleep_for(std::chrono::seconds(4));
+    std::this_thread::sleep_for(std::chrono::seconds(options.rateSeconds));
     ended = std::chrono::steady_clock::now(); paints = noise.painted.load();
   }
-  const uint32_t told = *record & 0xff, paced = *record >> 8 & 0xff, peak = *record >> 16 & 0xff, fastest = *record >> 24;
+  // The first record is the one compared; a later one (the desktop went faster, or back) ends the frames compared
+  // with it, and every record is printed with its time.
+  const uint32_t record = records.front().second; const auto recorded = records.front().first, until = records.size() > 1 ? std::min(records[1].first, ended) : ended;
+  const uint32_t told = record & 0xff, paced = record >> 8 & 0xff, peak = record >> 16 & 0xff, fastest = record >> 24;
   require(told >= 30 && told <= paced && paced <= uint32_t(fps), "rate: the record tells " + std::to_string(told) + " of a pacing of " + std::to_string(paced));
   // What the worker told is what the rule gives for what it says it saw.
-  { int ceiling = 240; for (const int rate : arrivalFrameRates) if (peak * 10 <= uint32_t(rate) * 11 && fastest * 4 <= uint32_t(rate) * 5) { ceiling = rate; break; }
+  { const int ceiling = arrivalCeiling(peak, fastest);
     require(told == std::min(paced, uint32_t(ceiling)), "rate: told " + std::to_string(told) + " for " + std::to_string(peak) + " in a second and a fastest run of " + std::to_string(fastest) + ", paced at " + std::to_string(paced)); }
   // Frames before the record (the first second left out: the start's key frame and its debt) and from half a second after it.
   uint64_t beforeBytes = 0, afterBytes = 0; size_t beforeFrames = 0, afterFrames = 0;
   for (const auto& frame : frames) {
     if (frame.at >= started + std::chrono::seconds(1) && frame.at < recorded) { beforeBytes += frame.bytes; ++beforeFrames; }
-    else if (frame.at >= recorded + std::chrono::milliseconds(500) && frame.at < ended) { afterBytes += frame.bytes; ++afterFrames; }
+    else if (frame.at >= recorded + std::chrono::milliseconds(500) && frame.at < until) { afterBytes += frame.bytes; ++afterFrames; }
   }
-  require(beforeFrames >= 60 && afterFrames >= 100, "rate: too few frames to compare (" + std::to_string(beforeFrames) + " before the record, " + std::to_string(afterFrames) + " after)");
-  const double beforeSize = double(beforeBytes) / double(beforeFrames), afterSize = double(afterBytes) / double(afterFrames);
-  const double beforeSeconds = std::chrono::duration<double>(recorded - started - std::chrono::seconds(1)).count(), afterSeconds = std::chrono::duration<double>(ended - recorded - std::chrono::milliseconds(500)).count();
+  // A second record within about two seconds of the first leaves too few frames at the first one's rate: then the
+  // sizes are not compared, and the output says so.
+  const bool compared = afterFrames >= 100 || records.size() == 1;
+  require(beforeFrames >= 60 && (!compared || afterFrames >= 100), "rate: too few frames to compare (" + std::to_string(beforeFrames) + " before the record, " + std::to_string(afterFrames) + " after)");
+  const double beforeSize = double(beforeBytes) / double(beforeFrames), afterSize = afterFrames ? double(afterBytes) / double(afterFrames) : 0;
+  const double beforeSeconds = std::chrono::duration<double>(recorded - started - std::chrono::seconds(1)).count(), afterSeconds = std::max(0.001, std::chrono::duration<double>(until - recorded - std::chrono::milliseconds(500)).count());
   const bool lowered = told * 5 <= paced * 4;
+  // Every record as [ms after the start, told, paced, most in a second, fastest run], and how long the encoder was
+  // told a rate under the pacing from the first record to the end.
+  std::string all; uint64_t underMs = 0;
+  for (size_t n = 0; n < records.size(); ++n) {
+    const uint32_t value = records[n].second; const auto to = n + 1 < records.size() ? std::min(records[n + 1].first, ended) : ended;
+    if ((value & 0xff) < (value >> 8 & 0xff) && to > records[n].first) underMs += uint64_t(msBetween(records[n].first, to));
+    all += (n ? ",[" : "[") + std::to_string(msBetween(started, records[n].first)) + "," + std::to_string(value & 0xff) + "," + std::to_string(value >> 8 & 0xff) + "," + std::to_string(value >> 16 & 0xff) + "," + std::to_string(value >> 24) + "]";
+  }
   // Noise fills a frame's budget (the target over the told rate), so the frames after the record are that large,
   // and larger than before it. The pacing before the record may have been another than at it (the path's rule
   // lowers it for a large picture), so the growth is checked only where it is plain.
   const double budget = double(bitrate) / 8 / double(told);
-  if (lowered) {
+  if (lowered && compared) {
     require(afterSize >= budget * 0.8, "rate: told " + std::to_string(told) + ", a frame's budget is " + std::to_string(uint64_t(budget)) + " bytes, but the frames after the record are " + std::to_string(uint64_t(afterSize)));
     if (paced * 2 >= told * 3) require(beforeSize <= afterSize * 0.85, "rate: told " + std::to_string(told) + " of " + std::to_string(paced) + ", but the frames grew only from " + std::to_string(uint64_t(beforeSize)) + " to " + std::to_string(uint64_t(afterSize)) + " bytes");
   }
@@ -373,7 +400,8 @@ void encoderRate(const Options& options) {
             << R"(,"recordAfterMs":)" << msBetween(started, recorded) << R"(,"lowered":)" << (lowered ? "true" : "false") << R"(,"paints":)" << paints
             << R"(,"width":)" << width << R"(,"height":)" << height << R"(,"frameBudgetBytes":)" << uint64_t(budget) << R"(,"fpsTargets":[)" << pacing << "]"
             << R"(,"before":{"frames":)" << beforeFrames << R"(,"framesASecond":)" << uint64_t(double(beforeFrames) / beforeSeconds + 0.5) << R"(,"bytesAFrame":)" << uint64_t(beforeSize) << R"(,"kbps":)" << uint64_t(double(beforeBytes) * 8 / beforeSeconds / 1000)
-            << R"(},"after":{"frames":)" << afterFrames << R"(,"framesASecond":)" << uint64_t(double(afterFrames) / afterSeconds + 0.5) << R"(,"bytesAFrame":)" << uint64_t(afterSize) << R"(,"kbps":)" << uint64_t(double(afterBytes) * 8 / afterSeconds / 1000) << "}}" << std::endl;
+            << R"(},"after":{"frames":)" << afterFrames << R"(,"framesASecond":)" << uint64_t(double(afterFrames) / afterSeconds + 0.5) << R"(,"bytesAFrame":)" << uint64_t(afterSize) << R"(,"kbps":)" << uint64_t(double(afterBytes) * 8 / afterSeconds / 1000)
+            << R"(},"compared":)" << (compared ? "true" : "false") << R"(,"watchedMs":)" << msBetween(recorded, ended) << R"(,"underPacingMs":)" << underMs << R"(,"records":[)" << all << "]}" << std::endl;
 }
 }
 
@@ -393,8 +421,8 @@ int main(int argc, char** argv) {
     else if (key == "audio" && (value == 0 || value == 1)) options.audio = value == 1;
     else if (key == "trace" && (value == 0 || value == 1)) options.trace = value == 1;
     else if (key == "tiles" && (value == 0 || value == 1)) options.tiles = value == 1;
-    else if (key == "rate" && (value == 0 || value == 1)) options.rate = value == 1;
-    else { std::cerr << "MultitapHostMediaStartProbe [runs=N] [wait=ms] [warm=0|1] [audio=0|1] [trace=0|1] [tiles=0|1] [rate=0|1]\n"; return 2; }
+    else if (key == "rate" && value >= 0 && value <= 600) { options.rate = value != 0; options.rateSeconds = std::max(value, 4); }
+    else { std::cerr << "MultitapHostMediaStartProbe [runs=N] [wait=ms] [warm=0|1] [audio=0|1] [trace=0|1] [tiles=0|1] [rate=0|1|seconds]\n"; return 2; }
   }
   tracing = options.trace; if (tracing) AddVectoredExceptionHandler(1, crashNote);
   unsigned failed = 0;

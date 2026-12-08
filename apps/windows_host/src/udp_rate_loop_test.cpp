@@ -9,6 +9,7 @@
 // probed the target to 78.7 Mbps, a minute of idle kept it, the game started
 // at it, and the target fell 78.7 -> 25 -> 8.3 Mbps (its floor) and stayed
 // there for two minutes of freezes.
+#include "arrival_frame_rate.hpp"
 #include "bitrate_controller.hpp"
 #include "reference_history.hpp"
 #include "path_frame_rate.hpp"
@@ -78,6 +79,11 @@ struct Scenario {
   // network is away is heard when the channel is back) tells that rule its network works. false: Host 1.1.63,
   // which heard nothing of it.
   bool pingRule = true;
+  // The desktop's own rate (arrival_frame_rate.hpp): how many changed pictures a second the game gives the loop
+  // (unset: one every tick). The encoder budgets a frame as the target over the rate it is told. toldRule 0: the
+  // pacing (a Host before 1.1.65); 1: the lowest rate that holds everything the stream ever showed (1.1.65 to
+  // 1.1.67); 2: as built.
+  std::function<double(uint64_t)> desktopRate; int toldRule = 2;
 };
 struct Result {
   std::vector<double> targetMbps, sentMbps, arrivedMbps;  // per second
@@ -89,6 +95,8 @@ struct Result {
   std::vector<uint64_t> leftAtUs;  // and when
   // Picture gaps of 100 ms or more (a hitch the eye sees, short of a stall) and their total.
   int hitches = 0; uint64_t hitchUs = 0;
+  // The told rate: how often it rose and fell, and the game's frames told under the pacing.
+  int rises = 0, falls = 0, toldUnder = 0;
   double target(uint64_t atUs) const { return targetMbps[std::min(targetMbps.size() - 1, size_t(atUs / second))]; }
   double lowest(uint64_t from, uint64_t to) const { double v = 1e9; for (size_t n = size_t(from / second); n < size_t(to / second) && n < targetMbps.size(); ++n) v = std::min(v, targetMbps[n]); return v; }
   double mean(const std::vector<double>& values, uint64_t from, uint64_t to) const { double s = 0; int count = 0; for (size_t n = size_t(from / second); n < size_t(to / second) && n < values.size(); ++n) { s += values[n]; ++count; } return count ? s / count : 0; }
@@ -153,6 +161,7 @@ Result simulate(const Scenario& s, uint64_t seed) {
   // The broker channel: the client's stream.feedback, and UdpMediaPath's pause of the client's network.
   uint64_t nextWss = 1000, wssHeard = 0; bool mediaArrived = false, holding = false; std::deque<uint64_t> wssFlying; host::UdpPathPause pause;
   uint64_t nextPing = 1000, pingHeard = 0; std::deque<uint64_t> pingFlying;
+  host::ArrivalFrameRate arrival; double due = 0; uint32_t everMost = 0, everFastest = 0; int toldBefore = 0;
 
   for (uint64_t now = 1000; now < s.durationUs; now += 250) {
     const Content content = s.content(now);
@@ -166,9 +175,17 @@ Result simulate(const Scenario& s, uint64_t seed) {
       if (s.frameRate) { paced = ladder.decide(now, int(controller.target()), s.width, s.height); controller.paced(paced); }
       const uint64_t frameUs = second / uint64_t(paced);
       nextFrame += frameUs;
-      const double target = controller.target(), budget = target / 8 / paced;
+      // The desktop's own rate: a tick has a changed picture when the desktop made one since the tick before.
+      bool picture = true;
+      if (s.desktopRate) { due += s.desktopRate(now) * double(frameUs) / 1e6; picture = due >= 1; if (picture) due = std::min(due - 1, 1.0); }
+      int told = paced;
+      if (s.desktopRate && s.toldRule == 2) told = arrival.rate(paced);
+      else if (s.desktopRate && s.toldRule == 1) { everMost = std::max(everMost, arrival.peak()); everFastest = std::max(everFastest, arrival.fastest()); if (arrival.shown()) told = std::min(paced, host::arrivalCeiling(everMost, everFastest)); }
+      if (toldBefore && told > toldBefore) ++r.rises; else if (toldBefore && told < toldBefore && paced >= toldBefore) ++r.falls;
+      toldBefore = told;
+      const double target = controller.target(), budget = target / 8 / told;
       size_t size = 0; bool tile = false;
-      if (content == Content::game) size = size_t(std::max(least, std::min(budget, s.gameDemand / 8 / s.fps) * (0.7 + 0.6 * uniform())));
+      if (content == Content::game) { if (picture) { size = size_t(std::max(least, std::min(budget, s.gameDemand / 8 / s.fps) * (0.7 + 0.6 * uniform()))); if (s.desktopRate) { arrival.changed(now, paced); if (told < paced) ++r.toldUnder; } } }
       else if (content == Content::desktop) {
         // A page change every two seconds: 0.7 s of full frames with as many bytes of tiles, then light updates.
         if (now >= nextBurst) { burstUntil = now + 700 * ms; nextBurst = now + 2 * second; }
@@ -554,6 +571,50 @@ int main(int argc, char** argv) {
         // path-pause-v1: the rate holds through the episode and after it, whatever the card holds (the field: about 256 datagrams).
         require(r.mean(r.targetMbps, 70 * second, 119 * second) >= 0.9 * before && back >= 0 && back <= 5 && r.stalls == 0, std::string(c.name) + ": periodic pauses of the path lowered the rate");
       }
+    }
+    // The desktop's own rate (arrival_frame_rate.hpp). A 1920x1080 stream paced at 120 whose game gives 60 changed
+    // pictures a second, full frames, with a tenth of a second at 120 now and then (a window's animation). Three
+    // seeds each; the numbers are of 60 to 180 s, the counts summed over the seeds.
+    {
+      struct Own { const char* name; double linkMbps; int maximumMbps, rule; uint64_t every; };
+      struct Sum { double target = 0, arrived = 0, frames = 0, under = 0; int rises = 0, falls = 0, stalls = 0, hitches = 0, dropped = 0, recoveries = 0; };
+      const auto run = [](const Own& c) {
+        Sum sum;
+        for (int seed = 0; seed < 3; ++seed) {
+          Scenario s; s.name = c.name; s.width = 1920; s.height = 1080; s.fps = 120; s.gameDemand = 400e6; s.durationUs = 180 * second; s.silentRetries = 2; s.toldRule = c.rule; s.maximum = c.maximumMbps * 1000000;
+          s.capacity = [mbps = c.linkMbps](uint64_t) { return mbps * 1e6; };
+          s.desktopRate = [every = c.every * second](uint64_t t) { return t % every >= every / 2 && t % every < every / 2 + 100 * ms ? 120.0 : 60.0; };
+          const Result r = simulate(s, 0x5eed + uint64_t(seed) * 7919);
+          sum.target += r.mean(r.targetMbps, 60 * second, 180 * second) / 3; sum.arrived += r.mean(r.arrivedMbps, 60 * second, 180 * second) / 3; sum.frames += r.framesBetween(60 * second, 180 * second) / 120.0 / 3;
+          sum.under += (r.generated ? 100.0 * r.toldUnder / r.generated : 0.0) / 3; sum.rises += r.rises; sum.falls += r.falls; sum.stalls += r.stalls; sum.hitches += r.hitches; sum.dropped += r.lost(60 * second, 180 * second); sum.recoveries += r.recoveries;
+        }
+        std::printf("%-30s %4llu s %7.1f %8.1f %5.0f%% %7.1f %6.0f%% %6d %6d %6d %8d %8d %6d\n", c.name, (unsigned long long)c.every, sum.target, sum.arrived, 100 * sum.arrived / sum.target, sum.frames, sum.under, sum.rises, sum.falls, sum.stalls, sum.hitches, sum.dropped, sum.recoveries);
+        return sum;
+      };
+      std::printf("%-30s %6s %7s %8s %6s %7s %7s %6s %6s %6s %8s %8s %6s\n", "desktop at 60 of a pacing of 120", "faster", "target", "arrived", "used", "frames", "under", "rises", "falls", "stalls", "hitches", "dropped", "recov");
+      // A link far wider than the target's top (100 Mbps), a faster moment every 20 s. Told its pacing, the encoder
+      // spends half the target, the bitrate rule sees a stream that does not use it and never raises it. Told the
+      // lowest rate that holds everything the stream ever showed, it is the same from the first faster moment on.
+      const Sum pacing = run({"300 Mbps, told the pacing", 300, 100, 0, 20}), ever = run({"300 Mbps, all it ever showed", 300, 100, 1, 20}), built = run({"300 Mbps, as built", 300, 100, 2, 20});
+      require(pacing.target < 25 && pacing.arrived < 13 && pacing.under == 0, "Told its pacing, a desktop at half of it raised the target (the rule on the desktop's own rate stands on that)");
+      require(ever.under < 10 && ever.arrived < 0.6 * ever.target, "Told all it ever showed, a desktop used its target after a faster moment");
+      require(built.target >= 95 && built.arrived >= 0.9 * built.target && built.arrived >= 1.6 * ever.arrived && built.arrived >= 5 * pacing.arrived, "As built, a desktop at 60 with a faster moment every 20 s does not use its target");
+      require(built.under >= 70 && built.stalls == 0 && built.hitches == 0 && built.dropped == 0, "As built, a desktop at 60 was told its pacing most of the time, or lost pictures on a wide link");
+      // Every 5 s: the rate falls no more often than every ten remembered seconds, so half the time is at the pacing.
+      const Sum often = run({"300 Mbps, as built", 300, 100, 2, 5});
+      require(often.target >= 95 && often.arrived >= 0.5 * often.target && often.arrived >= 5 * pacing.arrived && often.falls <= 3 * 20 && often.stalls == 0, "As built, a faster moment every 5 s was followed down each time, or left the target unused");
+      // A link an eighth wider than the target's top (45 and 40 Mbps): each rise is a burst over the budget, and
+      // that is what the link has to carry: 202 datagrams lost in these six minutes with a faster moment every
+      // 5 s. With runs of eight and thirty-two and no limit on falls it was 4,359.
+      const Sum edgeOften = run({"45 Mbps, top 40, as built", 45, 40, 2, 5}), edge = run({"45 Mbps, top 40, as built", 45, 40, 2, 20}), edgeRare = run({"45 Mbps, top 40, as built", 45, 40, 2, 60});
+      require(edgeOften.dropped <= 400 && edgeOften.stalls == 0 && edgeOften.hitches <= 4 && edgeOften.arrived >= 0.5 * edgeOften.target, "A faster moment every 5 s cost a link an eighth wider than the target more than 400 datagrams in six minutes");
+      require(edge.dropped <= 250 && edge.stalls == 0 && edge.hitches <= 2 && edge.arrived >= 0.9 * edge.target, "A faster moment every 20 s cost a link an eighth wider than the target more than 250 datagrams in six minutes");
+      require(edgeRare.dropped <= 150 && edgeRare.stalls == 0 && edgeRare.hitches <= 2 && edgeRare.arrived >= 0.95 * edgeRare.target, "A faster moment every minute cost a link an eighth wider than the target more than 150 datagrams in six minutes");
+      // A desktop that delivers its pacing is not touched: the same run with and without the rule, number for number.
+      Scenario s; s.name = "a desktop at its pacing"; s.width = 1920; s.height = 1080; s.fps = 120; s.gameDemand = 400e6; s.durationUs = 120 * second; s.silentRetries = 2;
+      s.capacity = [](uint64_t) { return 30e6; }; s.desktopRate = [](uint64_t) { return 120.0; };
+      s.toldRule = 0; const Result plain = simulate(s, 0x5eed); s.toldRule = 2; const Result ruled = simulate(s, 0x5eed);
+      require(ruled.toldUnder == 0 && ruled.rises == 0 && ruled.falls == 0 && ruled.generated == plain.generated && ruled.delivered == plain.delivered && ruled.targetMbps == plain.targetMbps && ruled.arrivedMbps == plain.arrivedMbps && ruled.lostPerSecond == plain.lostPerSecond, "The rule on the desktop's own rate changed a stream whose desktop delivers its pacing");
     }
     std::printf("udp-rate-loop: %lld checks passed\n", checks);
     return 0;

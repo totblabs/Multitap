@@ -115,28 +115,77 @@ negotiated ceiling.
   under the lowest rate's floor is beyond this rule.
 - **The desktop's own rate** (`arrival_frame_rate.hpp`; one picture, an
   encoder that can be told). A stream is paced at what the client's screen
-  shows, but some desktops never deliver changed pictures that fast: a virtual
-  GPU with a frame rate limiter composes 60 a second whatever the display mode
-  says (an NVIDIA P40-2Q gave a program that presents without waiting exactly
-  60.0 presents a second, and streams paced at 113 captured at most 60.5).
-  Told its pacing and given 60 frames, the encoder spent half its target while
-  the picture moved (NVENC at 1920×1080, opened at 120 and given 60 a second:
-  9.4 of 20 Mbps and 3.8 of 8; told 60, 18.6 and 7.6 in frames twice as
-  large). So once a stream has had three seconds with 45 or more changed
-  pictures submitted, the encoder is told the lowest of 60, 75, 90, 120, 144,
-  165 and 240 that holds everything the stream has shown: the most changed
-  pictures in one second (a tenth above a rate is still that rate) and the
-  fastest run of eight (closer together than four fifths of a rate's period is
-  the next rate). What was seen once stays seen, so a desktop that delivers its
-  pacing is told as before, and one that goes faster later is followed within
-  eight pictures. The pacing, `fpsTarget` and the floor do not change. While an
-  unchanged picture is refined, its frames are submitted no closer than nine
-  tenths of the told rate's period, so the encoder is not handed more frames a
-  second than it budgets for. The Host records the told rate as hostAction 200
-  stage 254 (error = told | paced << 8 | most changed pictures in a second
-  << 16 | fastest run << 24, each at most 255), once when the stream has shown
-  its rate and once for each rise. Fixed-bitrate streams and several pictures
-  are not changed.
+  shows, but many desktops deliver changed pictures slower than that for long
+  stretches: a video or a game at 60 on a stream paced at 120, and a virtual
+  GPU whose frame rate limiter holds each program at 60 a second whatever the
+  display mode says (an NVIDIA P40-2Q gave a program that presents without
+  waiting exactly 60.0 presents a second; a desktop of several windows gave at
+  most 62 changed pictures in any second of thirteen minutes, with one run of
+  eight at 118 a second among them). Told its pacing and given 60 frames, the
+  encoder spent half its target while the picture moved (NVENC at 1920×1080,
+  opened at 120 and given 60 a second: 9.4 of 20 Mbps and 3.8 of 8; told 60,
+  18.6 and 7.6 in frames twice as large), and the probing rule above, which
+  needs 70 % of the target used, never raised it. So the encoder is told the
+  lowest of 60, 75, 90, 120, 144, 165 and 240 that holds what the stream has
+  shown lately:
+  - **What counts.** The changed pictures submitted in one busy second (45 or
+    more) and any run of sixteen of them (a tenth above a rate is still that
+    rate), and any run of four (closer together than four fifths of a rate's
+    period is the next rate).
+  - **Rising is at once**, with the picture that completes such a run: 60 to
+    120 is followed with the fourth faster picture, 60 to 75 with about the
+    eighth. Until then the encoder is handed frames faster than it budgets
+    for: 22 ms of the target from 60 to 120, 27 ms to 75, 40 ms at most (60
+    to 144). Every rise is such a burst over the budget, which is why the
+    runs are short and the falls few.
+  - **Falling waits.** What was seen is remembered with the next busy second
+    that shows a rate under its pacing, and forgotten when three further such
+    seconds have finished. Only they age it: a desktop that showed 120 and
+    then stood still, or was typed on for an hour, is still budgeted for 120;
+    one that then plays a video at 60 is budgeted for 60 after four seconds
+    of it. And the told rate falls no more often than every ten such seconds
+    (one fall may take three of them to finish), so a desktop that goes
+    faster for a moment every few seconds stays at its pacing instead of
+    being followed down and up each time.
+  - **A second at the pacing shows nothing under it.** When the changed
+    pictures of a second came as fast as the loop ticked (no standard rate
+    under the slowest pacing in that second holds their count), the desktop
+    may be able to do more. Such a second ages nothing and what it showed is
+    carried to the next one under the pacing. So while the path's rule or the
+    load paces a stream at 60, a desktop's 120 is not forgotten, and the
+    pacing that comes back is not met with a budget for 60.
+  - **Nothing before three such seconds.** A stream that has not had three
+    busy seconds under its pacing, and one that delivers what it is paced at,
+    is told its pacing.
+
+  The closed loop (`udp_rate_loop_test.cpp`: 1920×1080 paced at 120, a
+  desktop at 60 with a tenth of a second at 120 every 20 s, a 300 Mbps link):
+  told its pacing, the target stays at its first 20 Mbps and 10.5 Mbps
+  arrive; told the lowest rate that holds everything the stream ever showed,
+  52.1 of 100 from the first faster moment on; told as above, 94.8 of 100,
+  under the pacing for 80 % of the frames. A faster moment every 5 s leaves
+  58.4 of 100. On a link an eighth wider than the target (45 Mbps, a target
+  of 40 at most) the rises cost 202 datagrams in six minutes every 5 s, 127
+  every 20 s and 69 every minute.
+
+  The worker's own loop (`MultitapHostMediaStartProbe rate=60`, a virtual GPU
+  held at 60, paced at 120, one window of noise): told 60 after 3.0 s, a
+  frame 19.9 KB before and 40.5 KB after (8.6 and 16.8 of 20 Mbps). In the
+  minute after that the told rate was under the pacing throughout, and three
+  times a run of four read as 76 to 93 a second (ticks bunched after a late
+  one): 75 for 3 to 5.5 s each, 12 s of the 60.
+
+  The pacing, `fpsTarget` and the floor do not change. While an unchanged
+  picture is refined, its frames are submitted no closer than nine tenths of
+  the told rate's period, so the encoder is not handed more frames a second
+  than it budgets for. The Host records what the rule gives as hostAction 200
+  stage 254 (error = told | paced << 8 | most changed pictures a second << 16
+  | fastest run of four << 24, each at most 255 and each of what is
+  remembered at that moment): when the stream has shown its rate, and each
+  time the rule's rate changes (a rate under the stream's own pacing, or
+  none). The first sixteen of a stream are written as they happen, later ones
+  no closer than five minutes. Fixed-bitrate streams and several pictures are
+  not changed.
 - **Encoder limited.** If the encoder output (bursts and tiles excluded) stays
   above 1.5 × target for 2 s, cuts are futile: no further cut (overflow guard
   included), and the target follows output / 1.3 for at least 5 s.

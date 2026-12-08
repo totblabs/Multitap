@@ -227,6 +227,12 @@ const gpuEncoderReturn = {
   4: t('timeline.142'),
   5: t('timeline.143'),
 };
+// What the encoder is told for the desktop's own frame rate (hostAction 200 stage 254, arrival_frame_rate.hpp):
+// error = told | paced << 8 | most changed pictures a second << 16 | fastest run of eight << 24, each at most 255.
+const arrivalRateDetail = error => {
+  const told = error & 0xff, paced = (error >>> 8) & 0xff;
+  return [told < paced ? t('timeline.225', { told, paced }) : t('timeline.226', { paced }), t('timeline.227', { count: (error >>> 16) & 0xff, run: error >>> 24 })];
+};
 export function streamGpuObservation(v) {
   if (!v || v.action !== 200 || ![242, 243, 244, 245].includes(v.stage)) return null;
   const uint = n => Number.isInteger(n) && n >= 0 && n <= 0xffffffff;
@@ -379,6 +385,8 @@ export function hostEntries(hostList) {
         v.stage === 2 && v.cause ? t('timeline.221', { part: hostHeldPartText[v.cause] ?? v.cause, value: ((v.expected ?? 0) / 1000).toFixed(1) }) : null,
         v.stage === 4 && Number.isInteger(v.expected) ? t('timeline.222', { value: (v.expected / 1000).toFixed(1) }) : null,
         v.items ? t('timeline.223', { count: v.items }) : null]
+      // The desktop's own frame rate, as the encoder is told it.
+      : v.action === 200 && v.stage === 254 && Number.isInteger(v.error) && v.error > 0 ? arrivalRateDetail(v.error)
       // A launcher picture (hostAction 280): what the Host answered and the picture's size, never the picture.
       : displayTrace ? displayTrace.detail : null;
     // 282 waits and skips are recorded ok:false; only an unorderly re-arm or a re-arm that cannot happen is a problem.
