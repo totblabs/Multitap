@@ -124,6 +124,39 @@ test('The label of a rate at its path limit reads what the Host records', { skip
   assert.ok(hostActions[278]);
 });
 
+// refresh-ceiling-v1 (apps/windows_host/src/refresh_ceiling.hpp): the highest frame rate the Host says its encoder takes.
+test('The encoder\'s highest frame rate is named with what the Host tells from then on', () => {
+  const [saved, first, changed, same, failed, lost, cut, cutEmpty, unknown] = entries([
+    { action: 279, stage: 1, ok: true, expected: 113 }, { action: 279, stage: 2, ok: true, expected: 113, stale: 0 },
+    { action: 279, stage: 2, ok: true, expected: 90, stale: 113 }, { action: 279, stage: 2, ok: true, expected: 113, stale: 113 },
+    { action: 279, stage: 3, ok: false, expected: 113 }, { action: 279, stage: 3, ok: false, expected: 0 },
+    { action: 279, stage: 4, ok: true, expected: 113 }, { action: 279, stage: 4, ok: true, expected: 0 }, { action: 279, stage: 9, ok: true, expected: 113 }]);
+  assert.equal(saved.title, 'Host 작업 · 인코더 최고 프레임률');
+  assert.deepEqual(saved.detail, ['저장해 둔 값으로 시작: 113fps']);
+  assert.deepEqual(first.detail, ['측정함: 113fps']);
+  assert.deepEqual(changed.detail, ['측정함: 90fps', '그 전에 알리던 값 113fps']);
+  assert.deepEqual(same.detail, ['측정함: 113fps'], 'a confirmed value is not shown twice');
+  assert.deepEqual(failed.detail, ['측정하지 못함', '알리는 값은 113fps 그대로']);
+  assert.equal(failed.failure, true);
+  assert.deepEqual(lost.detail, ['측정하지 못함', '아는 값이 없어 60fps로 알림']);
+  assert.deepEqual(cut.detail, ['연결이 시작되어 측정을 멈춤', '알리는 값은 113fps 그대로']);
+  assert.notEqual(cut.failure, true, 'a stream that began is no failure');
+  assert.deepEqual(cutEmpty.detail, ['연결이 시작되어 측정을 멈춤', '아는 값이 없어 60fps로 알림']);
+  assert.equal(unknown.detail.length, 1, 'an unknown stage stays visible as its number');
+});
+
+test('The label of the encoder\'s highest frame rate reads what the Host records', { skip: !hostSources }, () => {
+  const rule = readFileSync(source('refresh_ceiling.hpp'), 'utf8'), service = readFileSync(source('service.hpp'), 'utf8');
+  assert.match(rule, /refreshCeilingAction = 279;/);
+  assert.match(rule, /record\(1, true, saved->rate, 0\);/);
+  assert.match(rule, /record\(2, true, rate, previous\);/);
+  assert.match(rule, /record\(3, false, told\(triedKey_\), 0\);/);
+  assert.match(rule, /record\(4, true, told\(triedKey_\), 0\);/);
+  assert.match(service, /if\(stage==2\)recordHostEvent\("hostAction",\{\{"action",refreshCeilingAction\},\{"stage",stage\},\{"ok",ok\},\{"expected",rate\},\{"stale",previous\}\}\);/);
+  assert.match(service, /else recordHostEvent\("hostAction",\{\{"action",refreshCeilingAction\},\{"stage",stage\},\{"ok",ok\},\{"expected",rate\}\}\);/);
+  assert.ok(hostActions[279]);
+});
+
 test('Host codes without a detail formatter still get a name', () => {
   for (const action of [211, 217, 262, 263, 264]) assert.ok(hostActions[action], `hostAction ${action} has no label`);
 });

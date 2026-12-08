@@ -85,6 +85,11 @@ if (-not $SkipTests) {
     'MultitapHostPathFrameRateTest',
     # The rate a desktop's changed pictures really come at, which the encoder is told (pure rules).
     'MultitapHostArrivalFrameRateTest',
+    # The highest frame rate the Host says its encoder takes: kept during a stream and across a service start (pure rules).
+    'MultitapHostRefreshCeilingTest',
+    # ... and the file a service start takes it from. Started as an administrator it writes and reads real private
+    # files; here it shows that a file anyone could have planted is no answer.
+    'MultitapHostRefreshCeilingStoreTest',
     # The picture's size and capture rate under load: the Host's own and the client decoder's (stream_size.hpp).
     'MultitapHostStreamSizeTest')
   & $cmake --build $tree --config Release --parallel $Parallel --target @tests; if ($LASTEXITCODE) { throw 'test build failed' }

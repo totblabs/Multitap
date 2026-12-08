@@ -229,6 +229,18 @@ const gpuEncoderReturn = {
 };
 // What the encoder is told for the desktop's own frame rate (hostAction 200 stage 254, arrival_frame_rate.hpp):
 // error = told | paced << 8 | most changed pictures a second << 16 | fastest run of eight << 24, each at most 255.
+// hostAction 279: `expected` is the rate told from then on (0: none is known and 60 is told); stage 1 a service start
+// took the saved answer, 2 a measurement finished (`stale`: the rate told before it), 3 one failed, 4 a stream's
+// start ended one.
+const refreshCeilingDetail = v => {
+  const rate = Number.isInteger(v.expected) && v.expected > 0 ? v.expected : 0;
+  const still = rate ? t('timeline.235', { value: rate }) : t('timeline.236');
+  return v.stage === 1 ? [rate ? t('timeline.230', { value: rate }) : null]
+    : v.stage === 2 ? [rate ? t('timeline.231', { value: rate }) : null, Number.isInteger(v.stale) && v.stale > 0 && v.stale !== rate ? t('timeline.232', { value: v.stale }) : null]
+    : v.stage === 3 ? [t('timeline.233'), still]
+    : v.stage === 4 ? [t('timeline.234'), still]
+    : [t('timeline.20', { stage: v.stage })];
+};
 const arrivalRateDetail = error => {
   const told = error & 0xff, paced = (error >>> 8) & 0xff;
   return [told < paced ? t('timeline.225', { told, paced }) : t('timeline.226', { paced }), t('timeline.227', { count: (error >>> 16) & 0xff, run: error >>> 24 })];
@@ -389,6 +401,8 @@ export function hostEntries(hostList) {
       // the rate it left in kbit/s, the queue that stood then in ms, and the steps since the last row that got none.
       : v.action === 278 ? [Number.isInteger(v.expected) && v.expected > 0 ? t('timeline.228', { value: (v.expected / 1000).toFixed(1) }) : null,
         Number.isInteger(v.stale) ? t('timeline.229', { value: v.stale }) : null, v.items ? t('timeline.223', { count: v.items }) : null]
+      // The highest frame rate the Host says its encoder takes (hostAction 279, apps/windows_host/src/refresh_ceiling.hpp).
+      : v.action === 279 ? refreshCeilingDetail(v)
       // The desktop's own frame rate, as the encoder is told it.
       : v.action === 200 && v.stage === 254 && Number.isInteger(v.error) && v.error > 0 ? arrivalRateDetail(v.error)
       // A launcher picture (hostAction 280): what the Host answered and the picture's size, never the picture.

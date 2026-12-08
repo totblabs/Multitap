@@ -73,6 +73,7 @@
 #include "render_observation.hpp"
 #include "gpu_h264.hpp"
 #include "stream_refresh.hpp"
+#include "refresh_ceiling_store.hpp"
 #include <dxgi1_4.h>
 #include "qemu_console.hpp"
 #include "qemu_console_protocol.hpp"
@@ -756,10 +757,12 @@ class ServiceBridge final : public AgentBridge {
     try{const auto observation=observeStreamConsoleRecovery([this](DWORD id){return capabilityInputs_.identity(id);});consoleRecovery=observation.native;consolePlan=planStreamConsoleRecovery(observation);}catch(...){ }
 #endif
     const auto signinFields=signinRuntime_?signinRuntime_->capabilityFields():std::string();
+    // refresh-ceiling-v1: what was measured last is told for as long as it is known, also during a stream and
+    // while the displays cannot be read; a measurement needs their sizes and an idle Host (refresh_ceiling.hpp).
     int maxStreamFps=60;
-    if(viewport&&v2Mode()&&nativeDisplaySelected()){
+    if(v2Mode()&&nativeDisplaySelected()){
       StreamRefreshProbe::Shapes shapes;
-      for(const auto& m:display.monitors)shapes.emplace_back(m.width,m.height);
+      if(viewport)for(const auto& m:display.monitors)shapes.emplace_back(m.width,m.height);
       try{maxStreamFps=refreshProbe_.maximum(shapes,!streaming_);}catch(...){ }
     }
     const auto refreshFields=maxStreamFps>60?",\"maxStreamFps\":"+std::to_string(maxStreamFps):std::string();
@@ -1808,7 +1811,9 @@ class ServiceBridge final : public AgentBridge {
   ThumbnailShooter thumbnailShooter_{
     [] { ThumbnailSession value; value.id = interactiveSession(); value.unlocked = sessionUnlocked(value.id); value.console = sameInteractiveConsole(value.id); return value; },
     [](DWORD session) { return drive::runDriveMountHelper(session, "{}", thumbnailHelperTimeoutMs, L"--thumbnail-capture"); }};
-  StreamRefreshProbe refreshProbe_;
+  StreamRefreshProbe refreshProbe_{{loadRefreshCeiling,saveRefreshCeiling,[](uint32_t stage,bool ok,int rate,int previous){
+    if(stage==2)recordHostEvent("hostAction",{{"action",refreshCeilingAction},{"stage",stage},{"ok",ok},{"expected",rate},{"stale",previous}});
+    else recordHostEvent("hostAction",{{"action",refreshCeilingAction},{"stage",stage},{"ok",ok},{"expected",rate}});}}};
   EncoderDiagnosticCache encoderDiagnostics_;EncoderUsageJournalPolicy encoderUsage_;uint32_t encoderDiagnosticEpoch_=0;
   void observeEncoderStats(const Json& value,EncoderDiagnosticCache::Ticket ticket){
     const auto type=value.get("type").string();

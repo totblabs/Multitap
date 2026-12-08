@@ -1,5 +1,7 @@
 #pragma once
 #include "gpu_h264.hpp"
+#include "refresh_ceiling.hpp"
+#include <cstdio>
 #include <future>
 #include <mutex>
 
@@ -7,40 +9,52 @@ namespace host {
 // Test the configured encoder at the current output sizes, holding both
 // encoder instances together for a dual desktop. One verified IDR is enough
 // to establish format support. The capture loop measures sustained load.
+// What is told from the measurements, and when one runs: refresh_ceiling.hpp.
 class StreamRefreshProbe {
  public:
-  using Shapes = std::vector<std::pair<int, int>>;
+  using Shapes = RefreshCeiling::Shapes;
+  // The file a service start takes the last answer from and the journal's row: whoever owns the probe gives them.
+  struct Outside {
+    std::function<std::optional<RefreshCeiling::Saved>()> load;
+    std::function<void(const RefreshCeiling::Saved&)> save;
+    std::function<void(uint32_t stage, bool ok, int rate, int previous)> record;
+  };
 
+  explicit StreamRefreshProbe(Outside outside = {}) : ceiling_(hooks(std::move(outside))) {}
+  ~StreamRefreshProbe() { yieldToStream(); }
+
+  // `shapes`: the sizes of the displays now, empty when they cannot be read. A measurement starts only when idle
+  // and with one or two sizes; what is known is told either way.
   int maximum(const Shapes& shapes, bool idle) {
     const auto selection = gpu::configuredSelection();
-    if (!selection.valid || selection.mode == gpu::Mode::disabled || shapes.empty() || shapes.size() > 2) return 60;
+    if (!selection.valid || selection.mode == gpu::Mode::disabled) return 60;
+    const auto now = std::chrono::duration_cast<std::chrono::milliseconds>(Clock::now().time_since_epoch()).count();
     std::lock_guard lock(mutex_);
-    if (job_.valid()) {
-      if (job_.wait_for(std::chrono::seconds(0)) != std::future_status::ready) return 60;
-      try {
-        rate_ = job_.get();
-        recheck_ = Clock::time_point::max();
-      } catch (...) {
-        rate_ = 60;
-        recheck_ = cancel_ && cancel_->load() ? Clock::time_point{} : Clock::now() + std::chrono::minutes(2);
-      }
-    }
-    if (Clock::now() < recheck_ && shapes == shapes_ &&
-        selection.mode == selection_.mode && selection.adapterLuid == selection_.adapterLuid) return rate_;
-    if (idle) {
-      auto stop = std::make_shared<std::atomic_bool>(false);
-      job_ = std::async(std::launch::async, [shapes, selection, stop] { return supportedRate(shapes, selection, stop.get()); });
-      cancel_ = std::move(stop);
-      shapes_ = shapes;
-      selection_ = selection;
-      rate_ = 60;
-    }
-    return 60;
+    return ceiling_.maximum({int(selection.mode), selection.adapterLuid}, shapes, idle && !shapes.empty() && shapes.size() <= 2, now);
   }
 
   void yieldToStream() {
     std::lock_guard lock(mutex_);
-    if (job_.valid() && cancel_) *cancel_ = true;
+    ceiling_.yieldToStream();
+  }
+
+  // The cards the choice resolves to: vendor, device and a hash of the adapter's name, which on a virtual GPU
+  // carries its profile. Empty when there is none or the inventory cannot be read.
+  static std::string adapterSignature(const gpu::Selection& selection) noexcept {
+    try {
+      std::vector<std::string> cards;
+      for (const auto& adapter : gpu::orderedCandidates(gpu::enumerateAdapters(), selection)) {
+        uint32_t name = 2166136261u;
+        for (const unsigned char c : adapter.description) name = (name ^ c) * 16777619u;
+        char text[32];
+        std::snprintf(text, sizeof(text), "%04x:%04x:%08x", unsigned(adapter.vendorId & 0xffff), unsigned(adapter.deviceId & 0xffff), unsigned(name));
+        cards.emplace_back(text);
+      }
+      std::sort(cards.begin(), cards.end());
+      std::string out;
+      for (const auto& card : cards) { if (!out.empty()) out += ';'; out += card; }
+      return out;
+    } catch (...) { return {}; }
   }
 
   static int supportedRate(const Shapes& shapes, const gpu::Selection& selection, const std::atomic_bool* stop = nullptr) {
@@ -83,12 +97,37 @@ class StreamRefreshProbe {
   }
 
  private:
+  struct Measurement final : RefreshCeiling::Job {
+    std::shared_ptr<std::atomic_bool> stop = std::make_shared<std::atomic_bool>(false);
+    std::future<RefreshCeiling::Answer> work;
+    // The future waits for its thread; told to stop, that thread ends at its next encoder.
+    ~Measurement() override { *stop = true; }
+    bool ready() override { return work.wait_for(std::chrono::seconds(0)) == std::future_status::ready; }
+    RefreshCeiling::Answer take() override { return work.get(); }
+    void cancel() override { *stop = true; }
+    bool cancelled() const override { return stop->load(); }
+  };
+  static gpu::Selection selectionOf(const RefreshCeiling::Key& key) {
+    gpu::Selection selection; selection.mode = gpu::Mode(key.mode); selection.adapterLuid = key.adapter; return selection;
+  }
+  static RefreshCeiling::Hooks hooks(Outside outside) {
+    RefreshCeiling::Hooks hooks;
+    hooks.start = [](const RefreshCeiling::Key& key, const Shapes& shapes) -> std::unique_ptr<RefreshCeiling::Job> {
+      auto job = std::make_unique<Measurement>();
+      job->work = std::async(std::launch::async, [shapes, selection = selectionOf(key), stop = job->stop] {
+        RefreshCeiling::Answer answer;
+        answer.adapters = adapterSignature(selection);
+        if (answer.adapters.empty()) { answer.absent = true; return answer; }
+        answer.rate = supportedRate(shapes, selection, stop.get());
+        return answer;
+      });
+      return job;
+    };
+    hooks.adapters = [](const RefreshCeiling::Key& key) { return adapterSignature(selectionOf(key)); };
+    hooks.load = std::move(outside.load); hooks.save = std::move(outside.save); hooks.record = std::move(outside.record);
+    return hooks;
+  }
   std::mutex mutex_;
-  Shapes shapes_;
-  gpu::Selection selection_;
-  int rate_ = 60;
-  Clock::time_point recheck_{};
-  std::shared_ptr<std::atomic_bool> cancel_;
-  std::future<int> job_;
+  RefreshCeiling ceiling_;
 };
 }
