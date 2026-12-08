@@ -2,8 +2,9 @@
 // drive or USB channel may be dialled again, whether the stream is away (this
 // Host's Broker channel or the client), and the redial itself: three fresh
 // pairs, nothing spent while the stream is away, one fresh set when it
-// continues, a refusal that no resume brings back, and no dial after the
-// session ended. Real threads, delays divided by 50; nothing is dialled for real.
+// continues and after a pair that lived a minute, a refusal that no resume
+// brings back, and no dial after the session ended. Real threads, delays
+// divided by 50; nothing is dialled for real.
 #include "channel_redial.hpp"
 #include <atomic>
 #include <iostream>
@@ -11,6 +12,8 @@
 #include <vector>
 using namespace host;
 namespace {
+using Clock = std::chrono::steady_clock;
+double msSince(Clock::time_point from) { return std::chrono::duration<double, std::milli>(Clock::now() - from).count(); }
 void require(bool ok, const char* message) { if (!ok) throw std::runtime_error(message); }
 bool eventually(const std::function<bool()>& condition, int ms = 3000) {
   for (int i = 0; i < ms / 5; ++i) { if (condition()) return true; std::this_thread::sleep_for(std::chrono::milliseconds(5)); }
@@ -37,6 +40,7 @@ int main() {
       require(!channelEndTransient("print", "usb_stream_away") && !channelEndTransient("usb", "drive_transport_closed"), "Another channel's reason was taken");
       // The clipboard channel knows the new reason too (ClipboardReconnect).
       require(ClipboardReconnect::transientReason("clipboard_stream_away") && !ClipboardReconnect::transientReason("clipboard_policy_changed"), "The clipboard does not wait on an absent stream");
+      require(channelSettled.count() == 60000 && ClipboardReconnect::steadyDelay.count() == 15000, "The delays are not the documented ones");
       ++passed;
     }
     { // A dial: 101 pairs, no answer and "not now" are transient, every other answer is a refusal.
@@ -65,6 +69,25 @@ int main() {
       // The stream continues after an outage: one fresh set.
       channel.redial.away(); channel.redial.resumed();
       require(channel.dialled(4), "The resumed stream did not restart the waiting channel");
+      ++passed;
+    }
+    { // A pair that lived the settling time was a working pair: its end gets a fresh set of three, as the client's count does.
+      Channel channel; channel.begin();
+      for (unsigned n = 1; n <= 3; ++n) { channel.redial.ended(true); require(channel.dialled(n), "A transient end was not dialled again"); }
+      std::this_thread::sleep_for(channelSettled / 50 + std::chrono::milliseconds(100));
+      // The fourth loss of a session, long after the third: dialled after the first delay, not left waiting.
+      const auto ended = Clock::now(); channel.redial.ended(true);
+      require(channel.dialled(4) && msSince(ended) < 250 && !channel.redial.waiting(), "The end of a pair that had lived was not dialled again");
+      // The pairs that follow do not live: two more, then it waits.
+      for (unsigned n = 5; n <= 6; ++n) { channel.redial.ended(true); require(channel.dialled(n), "The fresh set was not three"); }
+      channel.redial.ended(true); quiet();
+      require(channel.dials == 6 && channel.redial.waiting() && !channel.redial.stopped(), "Pairs that did not live got more than three attempts");
+      // A pair that lived less than the settling time is not a working one (the Broker ends an unpaired dial after 15 seconds).
+      Channel brief; brief.begin();
+      for (unsigned n = 1; n <= 3; ++n) { brief.redial.ended(true); require(brief.dialled(n), "A transient end was not dialled again"); }
+      std::this_thread::sleep_for(channelSettled / 50 / 2);
+      brief.redial.ended(true); quiet();
+      require(brief.dials == 3 && brief.redial.waiting(), "A pair that lived half the settling time got a fresh set");
       ++passed;
     }
     { // While the stream is away nothing is dialled, however often the channel ends; then one fresh set of three.

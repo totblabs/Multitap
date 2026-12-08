@@ -118,7 +118,8 @@ test('two VMs of one user carry independent grants in the desktop list, connect 
   assert.deepEqual([granted.connection.clipboardPolicy, granted.start.clipboardPolicy], [textToVm, textToVm]);
   assert.deepEqual([denied.connection.clipboardPolicy, denied.start.clipboardPolicy], [clipDeny, clipDeny]);
   assert.equal(denied.connection.clipboardWebSocketUrl, undefined); assert.equal(denied.start.clipboardUrl, undefined);
-  await assert.rejects(f.open('/api/v1/sessions/' + denied.connection.sessionId + '/clipboard', 'Bearer ' + f.tokens.alice), error => error.status === 401);
+  // clipboard-redial-v1: the session's own login hears "never in this session" (403), not the 401 of a session that is over.
+  await assert.rejects(f.open('/api/v1/sessions/' + denied.connection.sessionId + '/clipboard', 'Bearer ' + f.tokens.alice), error => error.status === 403);
   const local = await f.open(new URL(granted.connection.clipboardWebSocketUrl).pathname, 'Bearer ' + f.tokens.alice), remote = await f.open(new URL(granted.start.clipboardUrl).pathname, 'Host ' + f.hostTokens[750]);
   assert.deepEqual((await local.take(v => v.type === 'clipboard.ready')).clipboardPolicy, textToVm); assert.deepEqual((await remote.take(v => v.type === 'clipboard.ready')).clipboardPolicy, textToVm);
   for (const { media } of [granted, denied]) { media.json({ type: 'session.stop' }); await media.take(v => v.type === 'session.ended'); }

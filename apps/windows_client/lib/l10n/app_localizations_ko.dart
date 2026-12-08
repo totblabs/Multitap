@@ -2845,6 +2845,12 @@ class AppLocalizationsKo extends AppLocalizations {
   }
 
   @override
+  String get reconnectingClipboard => '클립보드를 다시 연결하고 있어요';
+
+  @override
+  String get clipboardConnectedAgain => '클립보드가 다시 연결됐어요';
+
+  @override
   String get connectionRequest => '연결 요청';
 
   @override

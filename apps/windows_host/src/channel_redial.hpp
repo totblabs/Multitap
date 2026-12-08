@@ -22,10 +22,14 @@
 // Broker gets the released behaviour: no session names the protocol, so
 // nothing below is started.
 //
-// The rule is the clipboard's (clipboard_reconnect.hpp), now for all four:
-// three fresh pairs after 1, 2 and 4 seconds, no attempt spent while the
-// stream is away, one fresh set when it continues, a refusal ends it.
+// The rule of these three (ClipboardReconnect without the steady dials): three
+// fresh pairs after 1, 2 and 4 seconds, no attempt spent while the stream is
+// away, one fresh set when it continues and after a pair that lived
+// `channelSettled`, a refusal ends it. Before, the three were for the whole
+// session: the client counts again after every pair that worked, so from the
+// fourth loss of a long session it dialled alone and gave up.
 #include "clipboard_reconnect.hpp"
+#include <chrono>
 #include <condition_variable>
 #include <functional>
 #include <mutex>
@@ -34,6 +38,9 @@
 
 namespace host {
 inline constexpr char channelResumeProtocol[] = "channel-resume-v1";
+// A print, drive or USB pair that lived this long was a working pair (a pair that never gets ready is ended by
+// the Broker after 15 seconds): its end is dialled again from the first delay.
+inline constexpr std::chrono::milliseconds channelSettled{60000};
 
 // A side channel of `kind` ("print", "drive", "usb") that ended with `reason`
 // may be dialled again in the same session: its transport or the stream itself
@@ -76,7 +83,7 @@ class ChannelRedial {
   void begin(Dial dial) {
     std::lock_guard lifecycle(lifecycle_);
     end();
-    { std::lock_guard lock(mutex_); dial_ = std::move(dial); reconnect_ = ClipboardReconnect{}; quitting_ = pending_ = resumed_ = final_ = dialling_ = false; redials_ = 0; }
+    { std::lock_guard lock(mutex_); dial_ = std::move(dial); reconnect_ = ClipboardReconnect{false}; quitting_ = pending_ = resumed_ = final_ = dialling_ = false; redials_ = 0; pairBegan_ = std::chrono::steady_clock::now(); }
     thread_ = std::thread([this] { run(); });
   }
   // The channel ended by itself. `transient`: the same session may pair again.
@@ -106,14 +113,16 @@ class ChannelRedial {
  private:
   const unsigned speed_;
   std::recursive_mutex lifecycle_; mutable std::mutex mutex_; std::condition_variable wake_; std::thread thread_;
-  Dial dial_; ClipboardReconnect reconnect_;
+  Dial dial_; ClipboardReconnect reconnect_{false};
   bool quitting_ = true, pending_ = false, transient_ = false, resumed_ = false, final_ = false, dialling_ = false; unsigned redials_ = 0;
+  std::chrono::steady_clock::time_point pairBegan_{};  // the session's start, then the return of each dial
   void run() {
     std::unique_lock lock(mutex_);
     for (;;) {
       wake_.wait(lock, [this] { return quitting_ || (pending_ && !final_); });
       if (quitting_) return;
       pending_ = false;
+      if (std::chrono::steady_clock::now() - pairBegan_ >= channelSettled / speed_) reconnect_.paired();
       std::chrono::milliseconds delay{};
       auto step = reconnect_.next(transient_, delay);
       for (;;) {
@@ -137,7 +146,7 @@ class ChannelRedial {
       bool failed = false;
       try { if (dial) dial(); else failed = true; } catch (...) { failed = true; }
       lock.lock();
-      dialling_ = false;
+      dialling_ = false; pairBegan_ = std::chrono::steady_clock::now();
       // It could not even be started (a URL this Host refuses, a closing service): final.
       if (failed) final_ = true;
     }

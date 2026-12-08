@@ -808,6 +808,8 @@
   "couldntTransferWhatYouCopied": "Couldn't transfer what you copied. Copy it again, then paste.",
   "clipboardSharingStoppedReconnectDesktop": "Clipboard sharing stopped. Reconnect to the desktop to use it again.",
   "clipboardSharingStopped": "Clipboard sharing stopped. {status}",
+  "reconnectingClipboard": "Reconnecting the clipboard",
+  "clipboardConnectedAgain": "Clipboard connected again",
   "connectionRequest": "Connection request",
   "preparingVirtualDisplay": "Preparing virtual display",
   "serverConnection": "Server connection",

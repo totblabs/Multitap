@@ -769,10 +769,13 @@ stream that already shows pictures (`server/src/session-resume.mjs`).
   session; a new dial of a role the broker still holds replaces that pair; new
   pairs are bounded per channel and session (6 per minute). Nothing of an
   ended pair is kept by the broker or the Host: the client offers its folders
-  and USB devices again on the new pair. Both peers try three times (after 1,
-  2 and 4 s), spend nothing while the stream is away and get one fresh set
-  when it continues. Every other mix of peers keeps the earlier behaviour: an
-  ended print, drive or USB pair stays ended for the session.
+  and USB devices again on the new pair. For print, drive and USB both peers
+  try three times (after 1, 2 and 4 s), spend nothing while the stream is away
+  and get one fresh set when it continues or after a pair that worked (the
+  Host: one that lived 60 s). The clipboard is dialled for as long as the
+  session lives ([clipboard-redial-v1](#channel)). Every other mix of peers
+  keeps the earlier behaviour: an ended print, drive or USB pair stays ended
+  for the session.
 
 ## Background video (background-video-v1)
 
@@ -1594,6 +1597,39 @@ denied and enforced by the relay on every message
 - When both peers are attached the relay sends each
   `clipboard.ready {sessionId, protocol:'clipboard-v1', limits, ...}`. The
   `limits` object depends on the profiles both peers announced (below).
+- `clipboard-redial-v1`: a streaming session keeps its clipboard for as long
+  as it lives. It is each side's own rule, with no negotiation.
+  - The relay answers a dial of the session's own authenticated peer that
+    cannot pair: 401 the session is over for this peer; 403 never in this
+    session (the clipboard was not granted to it, or its grant was narrowed);
+    503 not at this moment (the Host's clipboard is not ready, a side's
+    session socket is not open, the stream is away). A new dial of a role the
+    relay still holds replaces that pair (both old sockets end with
+    `clipboard_transport_closed`), and the new pair passes every check of a
+    first one.
+  - The client and the Host dial a fresh pair after 1, 2 and 4 s, then every
+    15 s. A pair that stayed ready for 10 s starts the count again; one that
+    got ready and fell at once does not. Nothing is dialled while the stream
+    is away (session-resume-v1, host-resume-v1); the resumed stream starts
+    from the first delay.
+  - "Not now" for both: a dial that got no answer (the network, a TLS
+    handshake, a timeout), the statuses 401, 408, 409, 429, 502, 503 and 504
+    (401 and 409 are what brokers before 1.2.41 answered), the `/healthz`
+    probe that precedes every dial of a plain-HTTP server when it got no
+    answer or one of 408, 429, 502, 503 and 504 (any other failure of that
+    probe is final), and a pair that ended with `clipboard_transport_closed`,
+    `clipboard_pair_timeout`, `clipboard_timeout`, `clipboard_stream_away` or
+    `clipboard_unavailable`. Final for the session: 403, any other status, a
+    narrower grant (`clipboard_policy_changed`), a protocol failure, an
+    overflow of the Host's queue, a failed cleanup of the client's native
+    clipboard, and for the client an upgrade that broke the WebSocket
+    protocol (the Host cannot tell that from a dial that failed, and dials
+    again).
+  - The client says "reconnecting the clipboard" once the 15 s dials begin
+    and "connected again" when a pair is ready; "sharing stopped" only for a
+    final end. A dial that failed exactly as the one before writes no second
+    diagnostic row (clipboard action 3, `error` 5, `stage` = the HTTP
+    status).
 
 ### Transfers
 

@@ -1165,6 +1165,27 @@ class RemoteSession extends ChangeNotifier {
   bool _clipboardReplacing = false;
   bool get clipboardRecovering =>
       _clipboardReconnectTimer != null || _clipboardReplacing;
+
+  /// clipboard-redial-v1: the delay before the next fresh pair after
+  /// [attempts] that did not last: 1, 2 and 4 seconds, then
+  /// [clipboardSteadyRedial] for as long as the connection lives. A pair that
+  /// stayed ready for [clipboardSettled] starts the count again; one that got
+  /// ready and fell at once does not, so a channel that keeps falling is
+  /// dialled four times a minute and not every second.
+  static const clipboardQuickRedials = 3;
+  static const clipboardSteadyRedial = Duration(seconds: 15);
+  static const clipboardSettled = Duration(seconds: 10);
+  Timer? _clipboardSettleTimer;
+  static Duration clipboardRedialDelay(int attempts) =>
+      attempts < clipboardQuickRedials
+      ? Duration(seconds: 1 << attempts)
+      : clipboardSteadyRedial;
+
+  /// The quick attempts are over and the clipboard is still down in a live
+  /// connection: it is dialled every [clipboardSteadyRedial] and comes back
+  /// by itself. The views say so once, and once more when it is back.
+  bool get clipboardLost => _clipboardLost;
+  bool _clipboardLost = false;
   Future<void>? _closing;
   Future<void>? _starting;
   int _captureRevision = 0;
@@ -2343,8 +2364,23 @@ class RemoteSession extends ChangeNotifier {
     if (!_closed) {
       final current = clipboard;
       if (current != null && current.closed) {
+        _clipboardSettleTimer?.cancel();
+        _clipboardSettleTimer = null;
+        // Ended for good: nothing is dialled, and the views' stop notice says so.
+        if (!current.canReconnect) _clipboardLost = false;
         _scheduleClipboardReconnect(current);
       } else {
+        if (current != null && current.ready) {
+          // The clipboard works again; the count starts again only once the
+          // pair has lasted.
+          _clipboardLost = false;
+          if (_clipboardReconnectAttempts > 0) {
+            _clipboardSettleTimer ??= Timer(clipboardSettled, () {
+              _clipboardSettleTimer = null;
+              _clipboardReconnectAttempts = 0;
+            });
+          }
+        }
         unawaited(current?.setSharingActive(captured));
       }
       notifyListeners();
@@ -4598,11 +4634,17 @@ class RemoteSession extends ChangeNotifier {
         // session-resume-v1: while the stream itself is away the channel is
         // lost with it and a dial says nothing about the channel, so it costs
         // no attempt. [_clipboardAfterResume] starts it again.
-        resuming ||
-        _clipboardReconnectAttempts >= 3) {
+        resuming) {
       return;
     }
-    final delay = Duration(seconds: 1 << _clipboardReconnectAttempts++);
+    // clipboard-redial-v1: never the last attempt of a live connection.
+    final delay = clipboardRedialDelay(_clipboardReconnectAttempts);
+    if (_clipboardReconnectAttempts < clipboardQuickRedials) {
+      _clipboardReconnectAttempts++;
+    } else if (!_clipboardLost) {
+      _clipboardLost = true;
+      notifyListeners();
+    }
     _clipboardReconnectTimer = Timer(delay, () {
       _clipboardReconnectTimer = null;
       if (resuming) {
@@ -4616,12 +4658,10 @@ class RemoteSession extends ChangeNotifier {
 
   /// session-resume-v1: the stream continues (the client's socket was replaced
   /// or the Host came back). A clipboard channel that was lost for a transient
-  /// reason gets one fresh set of the same three attempts: the ones spent in
-  /// the first seconds of the outage said nothing about the channel, and the
-  /// resumed connection used to keep a dead clipboard. A refusal, a policy
-  /// change or a failed cleanup ([ClipboardSession.canReconnect] false) stays
-  /// closed, and a channel that is really broken ends after these three: the
-  /// views then show [clipboardStopNotice].
+  /// reason starts from the first delay again: the attempts spent in the first
+  /// seconds of the outage said nothing about the channel. A narrower grant, a
+  /// protocol failure or a failed cleanup ([ClipboardSession.canReconnect]
+  /// false) stays closed: the views then show [clipboardStopNotice].
   void _channelsAfterResume() {
     _clipboardAfterResume();
     if (_closed || resuming) return;
@@ -4677,6 +4717,8 @@ class RemoteSession extends ChangeNotifier {
             syncSupported: connection.clipboardSync,
           );
       fresh.inheritRecoveryFrom(previous);
+      _clipboardSettleTimer?.cancel();
+      _clipboardSettleTimer = null;
       clipboard = fresh..addListener(_clipboardChanged);
       unawaited(fresh.start().catchError((Object _) {}));
     } catch (_) {
@@ -5036,6 +5078,8 @@ class RemoteSession extends ChangeNotifier {
     _timer?.cancel();
     _clipboardReconnectTimer?.cancel();
     _clipboardReconnectTimer = null;
+    _clipboardSettleTimer?.cancel();
+    _clipboardSettleTimer = null;
     _feedbackTimer?.cancel();
     _viewportFrameTimer?.cancel();
     _releaseHeldPicture(now: true);

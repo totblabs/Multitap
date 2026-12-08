@@ -11,10 +11,6 @@ class ClipboardChannel {
  public:
   using Receive=std::function<void(const std::string&)>;
   uint64_t generation()const{return generation_.current();}
-  static bool transientNetworkError(DWORD error){
-    return error==ERROR_WINHTTP_TIMEOUT||error==ERROR_WINHTTP_CANNOT_CONNECT||
-      error==ERROR_WINHTTP_CONNECTION_ERROR||error==ERROR_WINHTTP_NAME_NOT_RESOLVED;
-  }
   ~ClipboardChannel(){stop();}
   void stop(){
     std::lock_guard lifecycle(lifecycle_);quitting_=true;close();
@@ -42,10 +38,12 @@ class ClipboardChannel {
         std::chrono::milliseconds delay{};
         std::unique_lock lock(mutex_);
         if(quitting_)break;
+        reconnect_.ended(std::chrono::steady_clock::now());
         auto step=reconnect_.next(retryAllowed_&&!retryDenied_,delay);
-        // host-resume-v1: a channel lost with the held stream (or out of
-        // attempts) waits for the stream to continue; stop() also ends the wait
-        // (close() takes this mutex before it notifies).
+        // host-resume-v1: a channel lost with the held stream waits for the
+        // stream to continue; stop() also ends the wait (close() takes this
+        // mutex before it notifies). Every other end the session outlives is
+        // dialled again for as long as the session lives (clipboard-redial-v1).
         while(step==ClipboardReconnect::Step::wait){
           condition_.wait(lock,[this]{return quitting_.load()||resumed_;});
           if(quitting_)break;
@@ -72,16 +70,22 @@ class ClipboardChannel {
   std::deque<std::string> queue_;size_t bytes_=0;
   void checked(BOOL ok,const char* message){
     if(ok)return;
-    const auto error=GetLastError();
-    // Certificate and authentication failures never become network outages.
+    // clipboard-redial-v1: a dial that failed before any answer (the network, a
+    // TLS handshake cut by a pause of the path, a certificate that did not
+    // verify) said nothing against the channel and sent nothing on it. It is
+    // dialled again like a lost transport, with every check of a first dial.
     // Do not inspect or report arbitrary exception text.
-    retryAllowed_=transientNetworkError(error);
+    retryAllowed_=true;
     throw std::runtime_error(message);
   }
   void connectOnce(const Credentials& credentials,const std::string& sessionId){
     std::thread sender;
     try{
-      const auto origin=verifiedCredentialOrigin(credentials);
+      // A server reached over plain HTTP is probed before every dial (verifiedBrokerOrigin). A probe that got no
+      // answer, or a gateway's "not now", says as little against the channel as the same from the dial; a server
+      // that answers as another product, or an address this Host may not dial at all, is final.
+      const auto origin=credentialOrigin(credentials);
+      if(!origin.policy.secure()){try{(void)brokerHealth(origin);}catch(const BrokerProbeFailure& failure){retryAllowed_=ClipboardReconnect::probeRetry(failure.network,failure.status);throw;}}
       Internet session(httpSession()),connection(WinHttpConnect(session.handle,origin.hostname.c_str(),origin.port,0));
       const auto path=L"/api/v1/hosts/sessions/"+wide(sessionId)+L"/clipboard";
       Internet request(WinHttpOpenRequest(connection.handle,L"GET",path.c_str(),nullptr,WINHTTP_NO_REFERER,WINHTTP_DEFAULT_ACCEPT_TYPES,origin.flags()));
@@ -95,7 +99,7 @@ class ClipboardChannel {
       checked(WinHttpReceiveResponse(request.handle,nullptr),"Clipboard relay response");
       DWORD status=0,length=sizeof(status);
       checked(WinHttpQueryHeaders(request.handle,WINHTTP_QUERY_STATUS_CODE|WINHTTP_QUERY_FLAG_NUMBER,WINHTTP_HEADER_NAME_BY_INDEX,&status,&length,WINHTTP_NO_HEADER_INDEX),"Clipboard relay status");
-      if(status!=101){retryAllowed_=status==408||status==502||status==503||status==504;throw std::runtime_error("Clipboard relay unavailable");}
+      if(status!=101){retryAllowed_=ClipboardReconnect::retryStatus(status);throw std::runtime_error("Clipboard relay unavailable");}
       const auto web=WinHttpWebSocketCompleteUpgrade(request.handle,0);
       if(!web)checked(FALSE,"Clipboard relay upgrade");
       {std::lock_guard lock(mutex_);if(quitting_){WinHttpCloseHandle(web);return;}socket_=web;retryAllowed_=true;}
@@ -108,7 +112,7 @@ class ClipboardChannel {
           {std::unique_lock lock(mutex_);condition_.wait(lock,[this]{return stopped_||!queue_.empty();});
             if(stopped_)break;json=std::move(queue_.front());queue_.pop_front();bytes_-=json.size();drained=queue_.empty();}
           const auto sent=sendWebSocketMessageOn(socket_.load(),true,json.data(),json.size());
-          if(sent!=NO_ERROR){if(!stopped_)retryAllowed_=transientNetworkError(sent);break;}
+          if(sent!=NO_ERROR){if(!stopped_)retryAllowed_=true;break;}
           if((++written%16==0||drained)&&receive_)try{receive_("{\"type\":\"clipboard.flow\",\"sent\":"+std::to_string(written)+'}');}catch(...){}
         }}catch(...){}close();
       });
@@ -117,12 +121,14 @@ class ClipboardChannel {
         DWORD count=0;WINHTTP_WEB_SOCKET_BUFFER_TYPE type{};const auto socket=socket_.load();
         if(!socket)break;
         const auto received=WinHttpWebSocketReceive(socket,buffer.data(),DWORD(buffer.size()),&count,&type);
-        if(received!=NO_ERROR){if(!stopped_)retryAllowed_=transientNetworkError(received);break;}
+        // A socket that broke is a lost transport, whatever Windows calls the failure.
+        if(received!=NO_ERROR){if(!stopped_)retryAllowed_=true;break;}
         if(type==WINHTTP_WEB_SOCKET_CLOSE_BUFFER_TYPE){
           USHORT code=0;DWORD used=0;std::array<char,128> reason{};
           const auto queried=WinHttpWebSocketQueryCloseStatus(socket,&code,reason.data(),DWORD(reason.size()),&used);
-          if(queried!=NO_ERROR)retryAllowed_=false;
-          else if(code!=1000&&code!=1001)retryAllowed_=ClipboardReconnect::transientReason(std::string(reason.data(),used));
+          // The relay's own end names its reason (after a clipboard.error that already decided); an ordinary
+          // close (a proxy that reloads, a relay that restarts) and one that cannot be read are a lost transport.
+          if(queried==NO_ERROR&&code!=1000&&code!=1001)retryAllowed_=ClipboardReconnect::closeRetry(retryAllowed_,std::string(reason.data(),used));
           break;
         }
         // Invalid data and callbacks fail closed. Only a fully checked packet
@@ -137,6 +143,8 @@ class ClipboardChannel {
           const bool ended=packetType=="clipboard.error"&&parsed.get("requestId").string().empty();
           if(receive_)receive_(json);
           retryAllowed_=ended?ClipboardReconnect::transientReason(parsed.get("reason").string()):previous;
+          // A pair that stays ready for the settling time starts the count again (ClipboardReconnect::ended).
+          if(packetType=="clipboard.ready"){std::lock_guard lock(mutex_);reconnect_.ready(std::chrono::steady_clock::now());}
           json.clear();
         }else retryAllowed_=previous;
       }

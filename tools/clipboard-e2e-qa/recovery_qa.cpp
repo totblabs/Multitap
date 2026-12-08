@@ -78,15 +78,16 @@ class Rig {
 }
 int main(){
   try{
+    // clipboard-redial-v1 (clipboard_reconnect.hpp): 1, 2 and 4 s, then every 15 s for as long as the session lives.
+    using Step=host::ClipboardReconnect::Step;
     host::ClipboardReconnect policy;std::chrono::milliseconds delay{};
-    for(int expected:{1000,2000,4000}){require(policy.next(true,delay),"Retry missing");require(delay.count()==expected,"Unbounded retry delay");}
-    require(!policy.next(true,delay),"Retry count exceeded");
+    for(int expected:{1000,2000,4000,15000,15000}){require(policy.next(true,delay)==Step::retry,"Retry missing");require(delay.count()==expected,"Retry delay");}
     host::ClipboardReconnect denied;
-    require(!denied.next(false,delay),"Policy rejection retried");
+    require(denied.next(false,delay)==Step::stop,"Policy rejection retried");
     for(const char* reason:{"authorization_revoked","clipboard_policy_denied","clipboard_invalid_message","clipboard_rate_limit","clipboard_commit_uncertain"})require(!host::ClipboardReconnect::transientReason(reason),"Unsafe reason retried");
     for(const char* reason:{"clipboard_transport_closed","clipboard_pair_timeout","clipboard_timeout"})require(host::ClipboardReconnect::transientReason(reason),"Transient reason lost");
-    require(host::ClipboardChannel::transientNetworkError(ERROR_WINHTTP_CONNECTION_ERROR),"Established network failure was not classified");
-    for(DWORD error:std::array<DWORD,4>{ERROR_WINHTTP_SECURE_FAILURE,ERROR_WINHTTP_CLIENT_AUTH_CERT_NEEDED,ERROR_INVALID_DATA,ERROR_INVALID_HANDLE})require(!host::ClipboardChannel::transientNetworkError(error),"Established security/protocol I/O failure retried");
+    for(unsigned status:std::array<unsigned,7>{401,408,409,429,502,503,504})require(host::ClipboardReconnect::retryStatus(status),"A dial refused for the moment was final");
+    for(unsigned status:std::array<unsigned,5>{200,403,404,426,500})require(!host::ClipboardReconnect::retryStatus(status),"A final refusal was dialled again");
     host::ClipboardPairGeneration generation;require(generation.advance(),"Initial generation missing");
     Rig rig;rig.ready(generation.current());rig.text(std::string(32,'a')+"-0000000000000001",'a');
     const auto buffered=rig.appliedGeneration(std::string(32,'a')+"-0000000000000001");

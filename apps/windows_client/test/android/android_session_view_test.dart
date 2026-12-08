@@ -119,11 +119,28 @@ class _NoticeClipboard extends ClipboardSession {
   Future<void> close({String reason = 'clipboard_transport_closed'}) async {}
 }
 
-/// A granted clipboard whose sharing the relay can end ([stopped]).
+/// A granted clipboard whose sharing the relay can end ([stopped]): for
+/// good, or as one the connection dials again ([again]).
 class _StoppingClipboard extends _NoticeClipboard {
-  bool stopped = false;
+  bool stopped = false, again = false;
   @override
   bool get closed => stopped;
+  @override
+  bool get canReconnect => stopped && again;
+}
+
+/// A connection whose clipboard outage a test sets (clipboard-redial-v1:
+/// [RemoteSession.clipboardLost] is true while the steady dials run).
+class _OutageSession extends RemoteSession {
+  _OutageSession({
+    required super.connection,
+    required super.media,
+    super.statsSink,
+    super.dialer,
+  }) : super(token: 'not-persisted');
+  bool lost = false;
+  @override
+  bool get clipboardLost => lost;
 }
 
 class _UncertainShortcutSession extends RemoteSession {
@@ -189,6 +206,7 @@ Future<_Harness> _open(
   bool? boldText,
   bool uncertainShortcut = false,
   bool deferredCapture = false,
+  bool clipboardOutage = false,
   bool firstFrame = true,
   List<Object?> loadFailures = const [],
   bool initialViewport = false,
@@ -289,6 +307,13 @@ Future<_Harness> _open(
             )
           : uncertainShortcut
           ? _UncertainShortcutSession(
+              connection: connection,
+              media: media,
+              statsSink: statsSink,
+              dialer: dial,
+            )
+          : clipboardOutage
+          ? _OutageSession(
               connection: connection,
               media: media,
               statsSink: statsSink,
@@ -3989,6 +4014,68 @@ void main() {
     await tester.pump();
     await tester.pump();
     expect(find.textContaining('클립보드 공유가 멈췄어요'), findsNothing);
+    await _close(tester);
+  });
+
+  // clipboard-redial-v1: a clipboard that fell is dialled again for as long
+  // as the connection lives.
+  testWidgets('a clipboard that fell is dialled again in silence; one that '
+      'stays down is said once and once when it is back; "stopped" is only '
+      'for one that ended for good', (tester) async {
+    const reconnecting = '클립보드를 다시 연결하고 있어요';
+    const back = '클립보드가 다시 연결됐어요';
+    const stopped = '클립보드 공유가 멈췄어요';
+    final clipboard = _StoppingClipboard();
+    final h = await _open(tester, clipboard: clipboard, clipboardOutage: true);
+    final session = h.session as _OutageSession;
+    Future<void> told() async {
+      session.notifyListeners();
+      await tester.pump();
+      await tester.pump();
+    }
+
+    Future<void> gone() async {
+      await tester.pump(const Duration(seconds: 16));
+      await told();
+      expect(find.textContaining('클립보드'), findsNothing);
+    }
+
+    await told();
+    // The socket fell: between two quick attempts nothing is said.
+    clipboard
+      ..stopped = true
+      ..again = true
+      ..error = 'clipboard_transport_closed';
+    await gone();
+    // The quick attempts are over: said once, however long it takes.
+    session.lost = true;
+    await told();
+    expect(find.text(reconnecting), findsOneWidget);
+    await gone();
+    await gone();
+    // A pair is ready again.
+    clipboard.stopped = false;
+    session.lost = false;
+    await told();
+    expect(find.text(back), findsOneWidget);
+    expect(find.textContaining(stopped), findsNothing);
+    await gone();
+    // A second outage of the same connection is said again, and this one ends
+    // for good: "stopped", not "connected again".
+    clipboard.stopped = true;
+    session.lost = true;
+    await told();
+    expect(find.text(reconnecting), findsOneWidget);
+    await gone();
+    clipboard
+      ..again = false
+      ..error = 'clipboard_policy_changed'
+      ..status = '관리자가 클립보드 권한을 바꿨어요.';
+    session.lost = false;
+    await told();
+    expect(find.text('$stopped. 관리자가 클립보드 권한을 바꿨어요.'), findsOneWidget);
+    expect(find.text(back), findsNothing);
+    await gone();
     await _close(tester);
   });
 

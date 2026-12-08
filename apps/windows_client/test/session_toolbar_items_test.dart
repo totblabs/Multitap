@@ -98,6 +98,42 @@ class _HeldCaptureMedia extends SessionMedia {
   }
 }
 
+/// A connection whose clipboard outage a test sets (clipboard-redial-v1:
+/// [RemoteSession.clipboardLost] is true while the steady dials run).
+class _OutageSession extends RemoteSession {
+  _OutageSession({
+    required super.connection,
+    required super.token,
+    required super.media,
+    super.dialer,
+  });
+  bool lost = false;
+  @override
+  bool get clipboardLost => lost;
+}
+
+/// A clipboard owner whose end a test sets: fallen and dialled again
+/// ([again]) or ended for good.
+class _OutageClipboard extends ClipboardSession {
+  _OutageClipboard()
+    : super(
+        url: Uri.parse(
+          'wss://fixture.invalid/api/v1/sessions/items-qa/clipboard',
+        ),
+        token: 'fixture-only',
+        sessionId: 'items-qa',
+      ) {
+    this.ready = true;
+  }
+  bool stopped = false, again = false;
+  @override
+  bool get closed => stopped;
+  @override
+  bool get canReconnect => stopped && again;
+  @override
+  Future<void> close({String reason = 'clipboard_transport_closed'}) async {}
+}
+
 class _View {
   _View({
     this.monitors = 1,
@@ -155,7 +191,7 @@ class _View {
   final calls = <String>[];
   final reconnects = <StreamOptions>[];
   var _connected = false;
-  late final session = RemoteSession(
+  late final session = _OutageSession(
     connection: BrokerConnection(
       sessionId: 'items-qa',
       webSocketUrl: Uri.parse('wss://fixture.invalid/api/v1/sessions/items-qa'),
@@ -1273,13 +1309,18 @@ void main() {
         await tester.pump(const Duration(milliseconds: 300));
         expect(find.byKey(const Key('clipboard-transfer')), findsOneWidget);
         expect(find.text('취소'), findsOneWidget);
-        // The channel drops: the transfer ends and one notice says why.
-        await socket.incoming.close();
+        // The relay ends sharing for good (a narrower grant): the transfer
+        // ends and one notice says why.
+        socket.emit({
+          'type': 'clipboard.error',
+          'reason': 'clipboard_policy_changed',
+        });
         bridge.captureGate!.complete();
         for (var i = 0; i < 8; i++) {
           await tester.pump(const Duration(milliseconds: 50));
         }
         expect(clipboard.closed, isTrue);
+        expect(clipboard.canReconnect, isFalse);
         expect(find.textContaining('클립보드 공유가 멈췄어요'), findsOneWidget);
         await tester.pump(const Duration(seconds: 7));
         await tester.pumpAndSettle();
@@ -1288,6 +1329,77 @@ void main() {
         clipboard.removeListener(view.session.notifyListeners);
         unawaited(clipboard.close());
         await tester.pump(const Duration(seconds: 3));
+        await view.close(tester);
+      }
+    },
+  );
+
+  // clipboard-redial-v1: a clipboard that fell is dialled again for as long
+  // as the connection lives. Before, any end of the channel was "sharing
+  // stopped, reconnect to the desktop".
+  testWidgets(
+    'A clipboard that fell is dialled again in silence; one that stays down is said once and once when it is back; "stopped" is only for one that ended for good',
+    (tester) async {
+      const reconnecting = '클립보드를 다시 연결하고 있어요';
+      const back = '클립보드가 다시 연결됐어요';
+      const stopped = '클립보드 공유가 멈췄어요';
+      final view = _View();
+      await view.mount(tester);
+      final clipboard = _OutageClipboard();
+      try {
+        view.session.clipboard = clipboard;
+        Future<void> told() async {
+          view.session.notifyListeners();
+          await tester.pump();
+          await tester.pump();
+        }
+
+        Future<void> gone() async {
+          await tester.pump(const Duration(seconds: 7));
+          await tester.pumpAndSettle();
+          await told();
+          for (final text in [reconnecting, back, stopped]) {
+            expect(find.textContaining(text), findsNothing, reason: text);
+          }
+        }
+
+        await told();
+        // The socket fell: between two quick attempts nothing is said.
+        clipboard
+          ..stopped = true
+          ..again = true
+          ..error = 'clipboard_transport_closed';
+        await gone();
+        // The quick attempts are over: said once, however long it takes.
+        view.session.lost = true;
+        await told();
+        expect(find.text(reconnecting), findsOneWidget);
+        await gone();
+        await gone();
+        // A pair is ready again.
+        clipboard.stopped = false;
+        view.session.lost = false;
+        await told();
+        expect(find.text(back), findsOneWidget);
+        expect(find.textContaining(stopped), findsNothing);
+        await gone();
+        // A second outage of the same connection is said again, and this one
+        // ends for good: "stopped", not "connected again".
+        clipboard.stopped = true;
+        view.session.lost = true;
+        await told();
+        expect(find.text(reconnecting), findsOneWidget);
+        await gone();
+        clipboard
+          ..again = false
+          ..error = 'clipboard_policy_changed'
+          ..status = '관리자가 클립보드 권한을 바꿨어요.';
+        view.session.lost = false;
+        await told();
+        expect(find.textContaining(stopped), findsOneWidget);
+        expect(find.text(back), findsNothing);
+        await gone();
+      } finally {
         await view.close(tester);
       }
     },

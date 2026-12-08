@@ -247,14 +247,30 @@ export class ClipboardRelay{
   available(session,stored,signinOwner=null){return session.mode==='stream'&&session.clipboardEnabled&&session.host.capabilities?.clipboard===true&&(!session.clipboardSync||session.host.capabilities?.clipboardSync===true)&&this.relay.current(session)&&session.ws?.readyState===WebSocket.OPEN&&this.relay.authorized(session)&&!clipboardPolicyRestricted(session.clipboardPolicy,stored??=this.relay.store.clipboardPolicy(session.userId,session.desktopId))&&anyClipboardAllowed(this.policy(session,stored))&&(!session.signinPolicy||this.relay.signinRedirectAvailable?.(session,signinOwner)===true);}
   // channel-resume-v1: while the stream waits for a side the channel may be dialled again.
   unavailableReason(session){return this.relay.channels?.away(session)?'clipboard_stream_away':!this.relay.current(session)||!this.relay.authorized(session)?'authorization_revoked':clipboardPolicyRestricted(session.clipboardPolicy,this.relay.store.clipboardPolicy(session.userId,session.desktopId))?'clipboard_policy_changed':'clipboard_unavailable';}
+  // clipboard-redial-v1: what the session's own, authenticated peer hears when its dial cannot pair. Its peers
+  // keep the clipboard for as long as the session lives, so the answer says whether to come again:
+  //   401  the session is over for this peer (no session is answered the same, before any credential is read);
+  //   403  never in this session: the clipboard was not granted to it, or its grant was narrowed;
+  //   503  not at this moment: the Host's clipboard was not ready when asked (its display between two states,
+  //        a locked desktop), a side's socket is not open, the stream is away (channel-resume-v1).
+  // Before, everything but the absent stream was 401 or 409, which every released peer takes as final: a Host
+  // whose display was "pending" for eight seconds while a path paused (the field case) refused the one dial
+  // that would have brought the clipboard back. Released peers read 403 as they read 409 and 401, and they
+  // dial a 503 again within their own bound. A sign-in session keeps its released answers.
+  dialRefusal(session){
+    if(this.available(session))return 0;
+    if(session.signinPolicy||!this.relay.current(session)||!this.relay.authorized(session))return 401;
+    if(session.mode!=='stream'||!session.clipboardEnabled)return 403;
+    // A grant that is no narrower still allows a direction: the session got the clipboard because one was allowed.
+    if(clipboardPolicyRestricted(session.clipboardPolicy,this.relay.store.clipboardPolicy(session.userId,session.desktopId)))return 403;
+    return 503;
+  }
   upgrade(req,socket,head,url,reject){
     const hostId=/^\/api\/v1\/hosts\/sessions\/([^/]+)\/clipboard$/.exec(url.pathname)?.[1];
     const clientId=/^\/api\/v1\/sessions\/([^/]+)\/clipboard$/.exec(url.pathname)?.[1];
     if(hostId===undefined&&clientId===undefined)return false;
     const role=hostId===undefined?'client':'host',session=this.relay.sessions.get(hostId??clientId);
-    // channel-resume-v1 (channel-resume.mjs): not now (503) while the stream is away, never again (409) after its grant was narrowed.
-    const refusal=session?this.relay.channels?.refusal(session,'clipboard')??0:0;
-    if(!session||(!refusal&&!this.available(session))){reject(401,'Unauthorized');return true;}
+    if(!session){reject(401,'Unauthorized');return true;}
     if(role==='client'){
       const token=/^Bearer ([A-Za-z0-9_-]{43})$/.exec(req.headers.authorization??'')?.[1];
       if(!token||tokenHash(token)!==session.tokenHash){reject(401,'Unauthorized');return true;}
@@ -263,10 +279,14 @@ export class ClipboardRelay{
       const identity=hash?this.relay.store.authenticateHost(hash):null;
       if(!identity||identity.id!==session.host.identity.id||hash!==session.host.tokenHash){reject(401,'Unauthorized');return true;}
     }
-    if(refusal){reject(refusal,refusal===503?'Unavailable':'Conflict');return true;}
-    // The same peer dials again while its old socket is still held: that pair is gone.
-    if(session.clipboardPair?.[role]&&this.relay.channels?.enabled(session))this.closePair(session.clipboardPair,'clipboard_transport_closed');
-    if(session.clipboardPair?.[role]){reject(409,'Conflict');return true;}
+    // channel-resume-v1 (channel-resume.mjs): not now (503) while the stream is away, never again (403) after its grant was narrowed.
+    const final=this.relay.channels?.refusal(session,'clipboard')??0;
+    const refusal=final===409?403:final||this.dialRefusal(session);
+    if(refusal){reject(refusal,refusal===503?'Unavailable':refusal===403?'Forbidden':'Unauthorized');return true;}
+    // The same peer dials again while its old socket is still held: that pair is gone (a network change this
+    // relay has not noticed yet). Only the session's own credential gets here, and the fresh pair passes every check of a first one.
+    if(session.clipboardPair?.[role])this.closePair(session.clipboardPair,'clipboard_transport_closed');
+    if(session.clipboardPair?.[role]){reject(503,'Unavailable');return true;}
     if(!session.clipboardPair&&this.pairs.size>=128){reject(503,'Unavailable');return true;}
     const extended=req.headers[clipboardLimitsHeader]==='2';
     // The formats profile builds on the extended limits: announcing it alone changes nothing.

@@ -1495,6 +1495,10 @@ class _RemoteViewState extends State<RemoteView> with WidgetsBindingObserver {
   TransferNoticeWindow? _noticeWindow;
   bool _clipboardStopNoticed = false;
 
+  /// clipboard-redial-v1: the connection whose lost clipboard was announced
+  /// ("reconnecting"); its return is announced once too.
+  Object? _clipboardLostNoticed;
+
   /// The card window and the taskbar progress exist on Windows only (the
   /// Android card is the in-session one); a test supplies its own.
   TransferNoticeWindow? get _transferWindow => _noticeWindow ??=
@@ -1575,10 +1579,43 @@ class _RemoteViewState extends State<RemoteView> with WidgetsBindingObserver {
         ),
       );
     }
+    // clipboard-redial-v1: the quick attempts are over and sharing is still
+    // down. It keeps being dialled and comes back by itself: said once, and
+    // once more when it is back.
+    final session = _session;
+    if (session != null && !session.resuming) {
+      final announced = identical(_clipboardLostNoticed, session);
+      if (session.clipboardLost && !announced) {
+        _clipboardLostNoticed = session;
+        final notice = l10n.reconnectingClipboard;
+        WidgetsBinding.instance.addPostFrameCallback(
+          (_) => _showToast(
+            notice,
+            icon: Icons.content_paste_off_rounded,
+            duration: const Duration(seconds: 6),
+          ),
+        );
+      } else if (!session.clipboardLost && announced) {
+        _clipboardLostNoticed = null;
+        if (clipboard.ready && !clipboard.closed) {
+          final notice = l10n.clipboardConnectedAgain;
+          WidgetsBinding.instance.addPostFrameCallback(
+            (_) => _showToast(
+              notice,
+              icon: Icons.content_paste_rounded,
+              duration: const Duration(seconds: 4),
+            ),
+          );
+        }
+      }
+    }
     // Not while the stream itself is away (session-resume-v1): the channel
     // falls with it, and a stream that ends is reconnected with a new channel.
-    // The notice is for a channel that stays stopped in a live connection.
+    // The notice is for a channel that stays stopped in a live connection:
+    // one that no dial brings back (a channel that may be dialled again is
+    // between two attempts, or waits for a resize to end).
     if (_clipboardStopped(clipboard) &&
+        !clipboard.canReconnect &&
         !_clipboardStopNoticed &&
         _session?.clipboardRecovering != true &&
         _session?.resuming != true) {

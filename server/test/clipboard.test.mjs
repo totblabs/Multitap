@@ -117,7 +117,11 @@ test('default-denied accounts receive no clipboard URLs and no user-visible clip
   assert.equal(session.connection.clipboardWebSocketUrl,undefined);assert.equal(session.start.clipboardUrl,undefined);
   const decorated=f.relay.decorate(f.store.listDesktops(f.users.alice),f.users.alice);
   assert.deepEqual(decorated[0].clipboardPolicy,deny);assert.equal(decorated[0].host.capabilities.clipboard,false);
-  await assert.rejects(socket(f.base+'/api/v1/sessions/'+session.connection.sessionId+'/clipboard','Bearer '+f.tokens.alice),error=>error.status===401);
+  // The session's own login is told "never in this session" (clipboard-redial-v1); anyone else learns nothing.
+  await assert.rejects(socket(f.base+'/api/v1/sessions/'+session.connection.sessionId+'/clipboard','Bearer '+f.tokens.alice),error=>error.status===403);
+  await assert.rejects(socket(f.base+'/api/v1/sessions/'+session.connection.sessionId+'/clipboard','Bearer '+f.tokens.bobby),error=>error.status===401);
+  await assert.rejects(socket(f.base+'/api/v1/hosts/sessions/'+session.connection.sessionId+'/clipboard','Host '+f.hostTokens[810]),error=>error.status===403);
+  await assert.rejects(socket(f.base+'/api/v1/hosts/sessions/'+session.connection.sessionId+'/clipboard','Host '+f.hostTokens[811]),error=>error.status===401);
 });
 
 test('new and legacy client/host combinations retain manual clipboard compatibility and negotiate automatic watch only mutually',async t=>{
@@ -412,10 +416,73 @@ test('Clipboard upgrades bind both credentials, exact controller, VM, role, orig
   await assert.rejects(socket(hostUrl,'Bearer '+f.tokens.alice),e=>e.status===401);
   await assert.rejects(socket(clientUrl+'?token='+f.tokens.alice,'Bearer '+f.tokens.alice),e=>e.status===403);
   await assert.rejects(socket(clientUrl,'Bearer '+f.tokens.alice,{headers:{Authorization:'Bearer '+f.tokens.alice,Origin:'https://other.example'}}),e=>e.status===403);
-  const pair=await f.pair(session);await assert.rejects(socket(clientUrl,'Bearer '+f.tokens.alice),e=>e.status===409);
-  await assert.rejects(socket(hostUrl,'Host '+f.hostTokens[810]),e=>e.status===409);
-  pair.host.json({type:'clipboard.read',requestId:'unsolicited'});assert.equal((await pair.client.take(v=>v.type==='clipboard.error')).reason,'clipboard_invalid_message');
+  const pair=await f.pair(session);
+  // One socket per side: the session's own peer that dials again says its old socket is gone. That pair ends
+  // as a lost transport on both sides, and the new socket starts a fresh one (clipboard-redial-v1).
+  for(const [dialUrl,authorization] of [[clientUrl,'Bearer '+f.tokens.alice],[hostUrl,'Host '+f.hostTokens[810]]]){
+    const old=f.relay.sessions.get(session.connection.sessionId).clipboardPair,held={client:old.client,host:old.host};
+    const again=await socket(dialUrl,authorization,f.options);
+    const fresh=f.relay.sessions.get(session.connection.sessionId).clipboardPair;
+    assert.notEqual(fresh,old);assert.equal(old.closed,true);assert.equal(f.relay.clipboard.pairs.size,1);
+    assert.equal(fresh.ready,false);assert.equal([fresh.client,fresh.host].filter(Boolean).length,1);
+    for(const ws of Object.values(held))if(ws.readyState!==WebSocket.CLOSED)await once(ws,'close');
+    again.close();await once(again,'close');
+    await new Promise(resolve=>setTimeout(resolve,20));assert.equal(f.relay.clipboard.pairs.size,0);
+    if(dialUrl===clientUrl)assert.equal((await pair.client.take(v=>v.type==='clipboard.error')).reason,'clipboard_transport_closed');
+    if(dialUrl===clientUrl)assert.equal((await pair.host.take(v=>v.type==='clipboard.error')).reason,'clipboard_transport_closed');
+    if(dialUrl===clientUrl)await f.pair(session);
+  }
+  const last=await f.pair(session);
+  last.host.json({type:'clipboard.read',requestId:'unsolicited'});assert.equal((await last.client.take(v=>v.type==='clipboard.error')).reason,'clipboard_invalid_message');
   assert.equal(host.readyState,WebSocket.OPEN);assert.equal(session.media.readyState,WebSocket.OPEN);
+});
+
+test('A Host whose clipboard is not ready for a moment says "not now": the pair ends, a dial is 503, and the next one pairs',async t=>{
+  const f=await fixture(t),host=await f.host(),session=await f.session(host);
+  const clientUrl=f.url(session.connection.clipboardWebSocketUrl),hostUrl=f.url(session.start.clipboardUrl);
+  const pair=await f.pair(session);
+  // The Host's display is between two states for a few seconds (the field case: eight seconds in a live stream).
+  host.json({type:'host.capabilities',capabilities:{...caps,virtualDisplayReady:false,clipboard:false,clipboardSync:false}});await host.take(v=>v.type==='host.capabilities.ack');
+  pair.client.json({type:'clipboard.read',requestId:'while-away'});
+  assert.equal((await pair.client.take(v=>v.type==='clipboard.error')).reason,'clipboard_unavailable');
+  assert.equal((await pair.host.take(v=>v.type==='clipboard.error')).reason,'clipboard_unavailable');
+  // The stream itself goes on, and both of its peers hear "not now" (released relays answered 401, which every peer took as final).
+  assert.equal(f.relay.sessions.has(session.connection.sessionId),true);assert.equal(session.media.readyState,WebSocket.OPEN);
+  await assert.rejects(socket(clientUrl,'Bearer '+f.tokens.alice),e=>e.status===503);
+  await assert.rejects(socket(hostUrl,'Host '+f.hostTokens[810]),e=>e.status===503);
+  // Anyone else still learns nothing, and a query or foreign origin is refused as before.
+  await assert.rejects(socket(clientUrl,'Bearer '+f.tokens.bobby),e=>e.status===401);
+  await assert.rejects(socket(hostUrl,'Host '+f.hostTokens[811]),e=>e.status===401);
+  await assert.rejects(socket(hostUrl,'Bearer '+f.tokens.alice),e=>e.status===401);
+  // Ready again: the same session pairs with every check of a first pair.
+  host.json({type:'host.capabilities',capabilities:caps});await host.take(v=>v.type==='host.capabilities.ack');
+  const again=await f.pair(session);
+  again.client.json({type:'clipboard.read',requestId:'after'});assert.equal((await again.host.take(v=>v.type==='clipboard.read')).requestId,'after');
+});
+
+test('A narrower grant is "never in this session" for a dial, and an ended session is 401',async t=>{
+  const f=await fixture(t),host=await f.host(),session=await f.session(host);
+  const clientUrl=f.url(session.connection.clipboardWebSocketUrl),hostUrl=f.url(session.start.clipboardUrl);
+  const pair=await f.pair(session);
+  f.store.updateAssignmentPolicy('alice','pve-810',{clipboardPolicy:{...allowedPolicy,filesToRemote:false}},'fixture');
+  pair.client.json({type:'clipboard.read',requestId:'narrowed'});
+  assert.equal((await pair.client.take(v=>v.type==='clipboard.error')).reason,'clipboard_policy_changed');
+  await assert.rejects(socket(clientUrl,'Bearer '+f.tokens.alice),e=>e.status===403);
+  await assert.rejects(socket(hostUrl,'Host '+f.hostTokens[810]),e=>e.status===403);
+  // The grant as wide as the session's again: a dial pairs (the peers of the narrowed pair do not dial; theirs ended for good).
+  f.store.updateAssignmentPolicy('alice','pve-810',{clipboardPolicy:allowedPolicy},'fixture');
+  const again=await f.pair(session);
+  // The assignment is gone and the relay has not ended the session yet: over for this peer, whatever the grant says.
+  f.store.revoke('alice','pve-810','fixture');
+  again.client.json({type:'clipboard.read',requestId:'unassigned'});
+  assert.equal((await again.client.take(v=>v.type==='clipboard.error')).reason,'authorization_revoked');
+  assert.ok(f.relay.sessions.has(session.connection.sessionId),'the session is still there: the answer comes from the dial rule');
+  await assert.rejects(socket(clientUrl,'Bearer '+f.tokens.alice),e=>e.status===401);
+  await assert.rejects(socket(hostUrl,'Host '+f.hostTokens[810]),e=>e.status===401);
+  f.relay.stop(f.relay.sessions.get(session.connection.sessionId));await host.take(v=>v.type==='session.stop');
+  assert.ok(!f.relay.sessions.has(session.connection.sessionId));
+  await assert.rejects(socket(clientUrl,'Bearer '+f.tokens.alice),e=>e.status===401);
+  await assert.rejects(socket(hostUrl,'Host '+f.hostTokens[810]),e=>e.status===401);
 });
 
 test('Malformed paths, duplicates, bounds, hashes and ordering are rejected before unsafe completion reaches the receiver',async t=>{

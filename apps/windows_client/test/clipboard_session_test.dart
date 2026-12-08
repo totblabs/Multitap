@@ -5,6 +5,7 @@ import 'dart:typed_data';
 
 import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
+import 'package:multitap_client/data/broker_probe.dart';
 import 'package:multitap_client/data/clipboard_session.dart';
 import 'package:multitap_client/data/native_clipboard.dart';
 import 'package:multitap_client/data/clipboard_policy.dart';
@@ -307,6 +308,205 @@ void main() {
       );
       expect(session.canReconnect, isFalse);
       expect(bridge.events.where((event) => event == 'capture'), isEmpty);
+    },
+  );
+
+  // clipboard-redial-v1. 2026-12-08: a path paused three times in fifteen
+  // seconds; the clipboard socket broke, the dial one second later failed
+  // and was final, and the clipboard stayed off until the next connection.
+  ClipboardSession dialling(Object Function() failure) => ClipboardSession(
+    url: Uri.parse(
+      'wss://cloud.example.com/api/v1/sessions/$sessionId/clipboard',
+    ),
+    token: 'test-token',
+    sessionId: sessionId,
+    bridge: bridge,
+    dialer: (_, _) async => throw failure(),
+  );
+
+  test(
+    'A dial the network failed or the broker answered "not now" is dialled again; a refusal, a broken upgrade and an error of the app are final',
+    () async {
+      final again = <Object>[
+        const SocketException('no route'),
+        const HandshakeException('cut by a pause of the path'),
+        const TlsException('cut'),
+        const HttpException('Connection closed before full header'),
+        TimeoutException('dial'),
+        for (final status in [401, 408, 409, 429, 502, 503, 504])
+          WebSocketException('not upgraded', status),
+        // A server over plain HTTP is probed before the dial.
+        for (final code in [
+          'dns',
+          'tls',
+          'timeout',
+          'connection_refused',
+          'connection_reset',
+          'network',
+        ])
+          BrokerProbeException(code),
+        for (final status in [408, 429, 502, 503, 504])
+          BrokerProbeException('http', status: status),
+      ];
+      final never = <Object>[
+        const WebSocketException('no Sec-WebSocket-Accept'),
+        for (final status in [200, 301, 302, 400, 403, 404, 426, 500, 501])
+          WebSocketException('not upgraded', status),
+        ArgumentError('A relay origin must match the configured broker.'),
+        const FormatException('The server settings changed'),
+        for (final code in [
+          'wrong_server',
+          'http_consent',
+          'http_unsupported',
+          'http_disabled',
+          'origin_not_allowed',
+          'setup_only',
+          'http_profile_mismatch',
+          'http',
+        ])
+          BrokerProbeException(code),
+        for (final status in [401, 403, 404, 500])
+          BrokerProbeException('http', status: status),
+        StateError('a fault of the app'),
+        const ClipboardTransferException('clipboard_protocol_error'),
+      ];
+      for (final (failures, expected) in [(again, true), (never, false)]) {
+        for (final failure in failures) {
+          final dial = dialling(() => failure);
+          await expectLater(
+            dial.start(),
+            throwsA(isA<ClipboardTransferException>()),
+          );
+          expect(dial.closed, isTrue, reason: '$failure');
+          expect(dial.canReconnect, expected, reason: '$failure');
+          expect(clipboardDialRetryable(failure), expected, reason: '$failure');
+        }
+      }
+      expect(bridge.events.where((event) => event == 'capture'), isEmpty);
+      expect(clipboardRetryStatuses, {401, 408, 409, 429, 502, 503, 504});
+      expect(clipboardProbeNetworkCodes, {
+        'dns',
+        'tls',
+        'timeout',
+        'connection_refused',
+        'connection_reset',
+        'network',
+      });
+    },
+  );
+
+  test(
+    'A pair the relay ends with "not now" is dialled again; its own final reasons are not',
+    () async {
+      for (final (reason, expected) in [
+        ('clipboard_unavailable', true),
+        ('clipboard_stream_away', true),
+        ('clipboard_pair_timeout', true),
+        ('clipboard_transport_closed', true),
+        ('clipboard_timeout', true),
+        ('clipboard_policy_changed', false),
+        ('authorization_revoked', false),
+        ('session_ended', false),
+        ('server_stopping', false),
+        ('clipboard_invalid_message', false),
+        ('redirect_unavailable', false),
+      ]) {
+        expect(clipboardEndRetryable(reason), expected, reason: reason);
+        final pairSocket = ClipboardSocket();
+        final pair = ClipboardSession(
+          policy: const ClipboardPolicy.all(),
+          url: Uri.parse(
+            'wss://cloud.example.com/api/v1/sessions/$sessionId/clipboard',
+          ),
+          token: 'test-token',
+          sessionId: sessionId,
+          bridge: MemoryClipboard(),
+          dialer: (_, _) async => pairSocket,
+        );
+        final opened = pair.start();
+        await settle();
+        pairSocket.emit(ready);
+        await opened;
+        pairSocket.emit({'type': 'clipboard.error', 'reason': reason});
+        await settle();
+        expect(pair.closed, isTrue, reason: reason);
+        expect(pair.canReconnect, expected, reason: reason);
+        await pair.close();
+      }
+    },
+  );
+
+  List<Map<String, Object>> channelEnds(List<ProductLogEntry> records) => [
+    for (final entry in records)
+      if (entry.event == LogEvent.clipboard && entry.values['action'] == 3)
+        entry.values,
+  ];
+
+  test(
+    'A dial that got no pair is recorded as such with the broker\'s answer (error 5, stage = HTTP status), once for as long as it fails the same way',
+    () async {
+      final records = <ProductLogEntry>[];
+      final recording = ProductLog.instance.localRecords.listen(records.add);
+      addTearDown(recording.cancel);
+      Object failure = WebSocketException('not upgraded', 503);
+      Future<ClipboardSession> dial(ClipboardSession? before) async {
+        final next = dialling(() => failure);
+        if (before != null) next.inheritRecoveryFrom(before);
+        await expectLater(
+          next.start(),
+          throwsA(isA<ClipboardTransferException>()),
+        );
+        await next.close();
+        await settle();
+        return next;
+      }
+
+      var owner = await dial(null);
+      expect(channelEnds(records), hasLength(1));
+      expect(channelEnds(records).single['error'], 5);
+      expect(channelEnds(records).single['stage'], 503);
+      expect(channelEnds(records).single['ok'], isFalse);
+      // The steady dials of a channel that stays down: no row each.
+      for (var n = 0; n < 6; n++) {
+        owner = await dial(owner);
+      }
+      expect(channelEnds(records), hasLength(1));
+      // Another answer is another row; so is no answer at all.
+      failure = WebSocketException('not upgraded', 401);
+      owner = await dial(owner);
+      expect(channelEnds(records), hasLength(2));
+      expect(channelEnds(records).last['stage'], 401);
+      failure = const SocketException('no route');
+      owner = await dial(owner);
+      owner = await dial(owner);
+      expect(channelEnds(records), hasLength(3));
+      expect(channelEnds(records).last['error'], 5);
+      expect(channelEnds(records).last.containsKey('stage'), isFalse);
+      // After a pair that worked, the same failure is a new story.
+      final pairSocket = ClipboardSocket();
+      final pair = ClipboardSession(
+        policy: const ClipboardPolicy.all(),
+        url: Uri.parse(
+          'wss://cloud.example.com/api/v1/sessions/$sessionId/clipboard',
+        ),
+        token: 'test-token',
+        sessionId: sessionId,
+        bridge: MemoryClipboard(),
+        dialer: (_, _) async => pairSocket,
+      )..inheritRecoveryFrom(owner);
+      final opened = pair.start();
+      await settle();
+      pairSocket.emit(ready);
+      await opened;
+      unawaited(pairSocket.incoming.close());
+      await settle();
+      await pair.close();
+      expect(channelEnds(records), hasLength(4));
+      expect(channelEnds(records).last['error'], 4);
+      expect(pair.canReconnect, isTrue);
+      owner = await dial(pair);
+      expect(channelEnds(records), hasLength(5));
+      expect(channelEnds(records).last['error'], 5);
     },
   );
 

@@ -104,6 +104,9 @@ void main() {
     _Fit('couldntSendInputWhileScreen', 13, 296, sample: 'Documents'),
     _Fit('desktopHasNoSoundDevice2', 12, 256, sample: 'Documents'),
     _Fit('couldntApplySharpSoShows', 13, 296, sample: 'Documents'),
+    // clipboard-redial-v1: the two notices over the picture.
+    _Fit('reconnectingClipboard', 13, 296),
+    _Fit('clipboardConnectedAgain', 13, 296),
     _Fit('shareFolderDesktopAsDrive', 17, 240, bold: true, sample: 'Documents'),
     _Fit('signOutElsewhereSignHere', 17, 240, bold: true, sample: 'Documents'),
     _Fit('disconnectConsoleConnect', 17, 240, bold: true, sample: 'Documents'),

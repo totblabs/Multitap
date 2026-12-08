@@ -96,7 +96,7 @@ other targets there with `cmake --build <build> --config Release --target <name>
 | Target | What it checks |
 | --- | --- |
 | `clipboard_client_smoke` | the client adapter's native smoke test; run as a normal user with `$env:MULTITAP_CLIPBOARD_QA_SUBSTITUTED_ONLY = '1'` and a new folder named `run-...` as argument (no real clipboard) |
-| `clipboard_recovery_qa` | the real Host worker with the real WinHTTP channel compiled in but every clipboard accessor substituted: an old publication gated before its write, close/new-ready/a fresh copy queued, ordered native mutations and the fresh copy last; private pipe pair generations, request prefixes, bounded retry delays, non-retryable WinHTTP security errors. No socket, no driver, no real clipboard |
+| `clipboard_recovery_qa` | the real Host worker with the real WinHTTP channel compiled in but every clipboard accessor substituted: an old publication gated before its write, close/new-ready/a fresh copy queued, ordered native mutations and the fresh copy last; private pipe pair generations, request prefixes, the redial delays (1, 2, 4 s, then every 15 s) and which HTTP answers of a dial are final. No socket, no driver, no real clipboard |
 | `clipboard_diagnostic_qa` | the real Host worker with substituted reads: after an acknowledged 86 KiB image, a failed read (`clipboard_entry_count_limit`) must report its own stage, cause, peer reason and entry bound, with unknown format/size instead of the previous image's |
 | `clipboard_stage_bench` | per-chunk CPU of each Host step (above) |
 

@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.20)
-project(MultitapHost VERSION 1.1.65 LANGUAGES CXX)
+project(MultitapHost VERSION 1.1.66 LANGUAGES CXX)
 # No build-machine folder in the programs (__FILE__, std::source_location); before any target.
 include(../../native/cmake/msvc-source-paths.cmake)
 option(MULTITAP_SIGNIN_BACKEND "Compile the broker-admitted signin backend (machine preference defaults ON)" OFF)
@@ -271,13 +271,19 @@ target_compile_options(MultitapHostWebSocketSendTest PRIVATE /W4 /WX /permissive
 # host-resume-v1: which lost channels keep the stream and what the next channel offers.
 add_executable(MultitapHostResumeTest EXCLUDE_FROM_ALL src/host_resume_test.cpp)
 target_compile_options(MultitapHostResumeTest PRIVATE /W4 /WX /permissive- /EHsc /utf-8)
-# The clipboard channel's retry bound, and what a held and resumed stream changes about it.
+# clipboard-redial-v1: the clipboard channel is dialled again for as long as the session lives (1, 2, 4 s, then every
+# 15 s; a pair that stayed ready starts the count again), and what a held and resumed stream changes about it.
 add_executable(MultitapHostClipboardReconnectTest EXCLUDE_FROM_ALL src/clipboard_reconnect_test.cpp)
 target_compile_options(MultitapHostClipboardReconnectTest PRIVATE /W4 /WX /permissive- /EHsc /utf-8)
 # channel-resume-v1: which ends of a print, drive or USB channel are dialled again, whether the stream is away,
-# and the bounded redial after a resume.
+# and the bounded redial after a resume or after a pair that lived.
 add_executable(MultitapHostChannelRedialTest EXCLUDE_FROM_ALL src/channel_redial_test.cpp)
 target_compile_options(MultitapHostChannelRedialTest PRIVATE /W4 /WX /permissive- /EHsc /utf-8)
+# clipboard-redial-v1 through the actual WinHTTP channel against a fake broker on loopback: which answers are
+# dialled again, after which delays, and which end the channel. Takes about a minute and a half (the product's delays).
+add_executable(MultitapHostClipboardChannelRedialTest EXCLUDE_FROM_ALL src/clipboard_channel_redial_test.cpp)
+target_link_libraries(MultitapHostClipboardChannelRedialTest PRIVATE host_engine winhttp crypt32 advapi32 shell32 normaliz ws2_32)
+target_compile_options(MultitapHostClipboardChannelRedialTest PRIVATE /W4 /WX /permissive- /EHsc /utf-8)
 # TCP_NODELAY of the Host's WinHTTP WebSocket, read from its own socket (WinHTTP has no option for it).
 add_executable(MultitapHostWebSocketNoDelayProbe EXCLUDE_FROM_ALL src/websocket_nodelay_probe.cpp)
 target_link_libraries(MultitapHostWebSocketNoDelayProbe PRIVATE winhttp crypt32 bcrypt ws2_32)

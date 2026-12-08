@@ -41,6 +41,12 @@ class _Clipboard extends ClipboardSession {
     ready = true;
   }
 
+  /// The pair is ready, as the real owner tells its listeners.
+  void announceReady() {
+    ready = true;
+    notifyListeners();
+  }
+
   @override
   Future<void> setSharingActive(bool active) async {
     sharingCalls++;
@@ -163,24 +169,144 @@ void main() {
     },
   );
 
+  // clipboard-redial-v1. Before, a connection had three attempts in all and
+  // the fourth loss left the clipboard off until the next connection.
   testWidgets(
-    'A feature has at most three fresh pair attempts, backoff1/2/4, without stopping the main session',
+    'A channel that keeps failing is dialled after 1, 2 and 4 s, then every 15 s for as long as the connection lives, and the views are told once it takes long',
     (t) async {
+      expect(RemoteSession.clipboardQuickRedials, 3);
+      expect(RemoteSession.clipboardSteadyRedial, const Duration(seconds: 15));
+      expect(RemoteSession.clipboardSettled, const Duration(seconds: 10));
+      expect(
+        [for (var n = 0; n < 6; n++) RemoteSession.clipboardRedialDelay(n)],
+        const [
+          Duration(seconds: 1),
+          Duration(seconds: 2),
+          Duration(seconds: 4),
+          Duration(seconds: 15),
+          Duration(seconds: 15),
+          Duration(seconds: 15),
+        ],
+      );
       final f = _Fixture();
       await f.start(t);
-      for (final seconds in [1, 2, 4]) {
+      var told = 0;
+      var lost = f.current.clipboardLost;
+      f.current.addListener(() {
+        if (f.current.clipboardLost != lost) {
+          lost = f.current.clipboardLost;
+          told++;
+        }
+      });
+      expect(lost, isFalse);
+      for (final seconds in [1, 2, 4, ...List.filled(40, 15)]) {
         final count = f.created.length;
         f.created.last.fail();
+        expect(f.current.clipboardRecovering, isTrue);
+        expect(
+          f.current.clipboardLost,
+          seconds == 15,
+          reason: 'The quick attempts say nothing; the steady ones do',
+        );
         await t.pump(Duration(milliseconds: seconds * 1000 - 1));
         expect(f.created, hasLength(count));
         await t.pump(const Duration(milliseconds: 1));
         await t.pump();
         expect(f.created, hasLength(count + 1));
       }
-      f.created.last.fail();
-      await t.pump(const Duration(seconds: 10));
-      expect(f.created, hasLength(4));
+      expect(f.created, hasLength(44));
+      expect(told, 1, reason: 'One notice for one outage');
+      await f.videoStillWorks(t);
+      // The pair is ready at last: the views are told it is back.
+      f.created.last.announceReady();
+      expect(f.current.clipboardLost, isFalse);
+      expect(told, 2);
       expect(f.current.clipboardRecovering, isFalse);
+      await f.close();
+    },
+  );
+
+  testWidgets(
+    'A pair that stayed ready for ten seconds starts the count again; one that got ready and fell at once does not',
+    (t) async {
+      final f = _Fixture();
+      await f.start(t);
+      Future<void> lose(int seconds) async {
+        final count = f.created.length;
+        f.created.last.fail();
+        await t.pump(Duration(milliseconds: seconds * 1000 - 1));
+        expect(f.created, hasLength(count), reason: '$seconds s');
+        await t.pump(const Duration(milliseconds: 1));
+        await t.pump();
+        expect(f.created, hasLength(count + 1), reason: '$seconds s');
+        f.created.last.announceReady();
+        expect(f.current.clipboardLost, isFalse);
+      }
+
+      // Ready, and gone again one millisecond before the settling time: the
+      // delays grow as if no pair had come, four dials a minute at most.
+      for (final seconds in [1, 2, 4, 15, 15, 15]) {
+        await lose(seconds);
+        await t.pump(const Duration(milliseconds: 9999));
+      }
+      await lose(15);
+      // A later notice of the same pair (a transfer, a setting) does not
+      // move the start of its time.
+      await t.pump(const Duration(seconds: 6));
+      f.created.last.announceReady();
+      await t.pump(const Duration(seconds: 4));
+      // This pair lasted: the next losses start from the first delay.
+      for (final seconds in [1, 2, 4, 15]) {
+        await lose(seconds);
+      }
+      await f.videoStillWorks(t);
+      await f.close();
+    },
+  );
+
+  testWidgets(
+    'A channel that ends for good after the steady dials began is no longer "being reconnected", and nothing is dialled',
+    (t) async {
+      final f = _Fixture();
+      await f.start(t);
+      for (final seconds in [1, 2, 4]) {
+        f.created.last.fail();
+        await t.pump(Duration(seconds: seconds));
+        await t.pump();
+      }
+      f.created.last.fail();
+      expect(f.current.clipboardLost, isTrue);
+      await t.pump(const Duration(seconds: 15));
+      await t.pump();
+      expect(f.created, hasLength(5));
+      f.created.last.fail(transient: false, code: 'clipboard_policy_changed');
+      expect(f.current.clipboardLost, isFalse);
+      await t.pump(const Duration(seconds: 60));
+      expect(f.created, hasLength(5));
+      expect(f.current.clipboardRecovering, isFalse);
+      await f.videoStillWorks(t);
+      await f.close();
+    },
+  );
+
+  // The field case of 2026-12-08: three losses within fifteen seconds, each
+  // dial answered; then hours later a fourth. Every one is dialled.
+  testWidgets(
+    'A long connection that loses its clipboard again and again gets it back every time',
+    (t) async {
+      final f = _Fixture();
+      await f.start(t);
+      for (var loss = 0; loss < 30; loss++) {
+        final count = f.created.length;
+        f.created.last.fail();
+        await t.pump(const Duration(seconds: 1));
+        await t.pump();
+        expect(f.created, hasLength(count + 1), reason: 'loss ${loss + 1}');
+        expect(f.created.last.starts, 1);
+        f.created.last.announceReady();
+        expect(f.current.clipboardLost, isFalse);
+        await t.pump(const Duration(minutes: 13));
+      }
       await f.videoStillWorks(t);
       await f.close();
     },
@@ -197,9 +323,10 @@ void main() {
         final f = _Fixture();
         await f.start(t);
         f.created.single.fail(transient: false, code: code);
-        await t.pump(const Duration(seconds: 8));
+        await t.pump(const Duration(seconds: 60));
         expect(f.created, hasLength(1));
         expect(f.current.clipboardRecovering, isFalse);
+        expect(f.current.clipboardLost, isFalse);
         await f.videoStillWorks(t);
         await f.close();
       },
@@ -226,20 +353,28 @@ void main() {
   );
 
   testWidgets(
-    'An old native cleanup that times out never permits an overlapping fresh owner',
+    'An old native cleanup that does not end never permits an overlapping fresh owner, however long; once it ends the next attempt owns the clipboard',
     (t) async {
       final f = _Fixture();
       await f.start(t);
-      f.created.single.cleanup = Completer<void>();
-      f.created.single.fail();
-      for (final seconds in [1, 2, 4]) {
-        await t.pump(Duration(seconds: seconds));
-        await t.pump(const Duration(seconds: 6));
-        await t.pump();
-        expect(f.created, hasLength(1));
+      final old = f.created.single..cleanup = Completer<void>();
+      old.fail();
+      for (var second = 0; second < 120; second++) {
+        await t.pump(const Duration(seconds: 1));
+        expect(
+          f.created,
+          hasLength(1),
+          reason: 'Never overlap native clipboard owners.',
+        );
       }
-      expect(f.current.clipboardRecovering, isFalse);
+      expect(f.current.clipboardLost, isTrue);
       await f.videoStillWorks(t);
+      old.cleanup!.complete();
+      await t.pump(const Duration(seconds: 21));
+      await t.pump();
+      expect(f.created, hasLength(2));
+      expect(f.created.last.inheritedAtStart, same(old));
+      expect(f.created.last.starts, 1);
       await f.close();
     },
   );
@@ -247,7 +382,7 @@ void main() {
   // attempts used to be spent in the first seconds of the outage, so a
   // connection that resumed later kept a dead clipboard.
   testWidgets(
-    'While the Host is away a lost channel spends no attempt; the resumed stream starts it again with a fresh three',
+    'While the Host is away a lost channel spends no attempt; the resumed stream starts it again from the first delay',
     (t) async {
       final f = _Fixture(resume: true);
       await f.start(t);
@@ -266,8 +401,8 @@ void main() {
       await t.pump();
       expect(f.current.resuming, isFalse);
       expect(f.current.clipboardRecovering, isTrue);
-      // The same bound as before, counted from the resume: 1, 2 and 4 s.
-      for (final seconds in [1, 2, 4]) {
+      // Counted from the resume: 1, 2 and 4 s, then every 15 s.
+      for (final seconds in [1, 2, 4, 15, 15]) {
         final count = f.created.length;
         if (count > 1) f.created.last.fail();
         await t.pump(Duration(milliseconds: seconds * 1000 - 1));
@@ -276,11 +411,7 @@ void main() {
         await t.pump();
         expect(f.created, hasLength(count + 1));
       }
-      // A channel that is really broken still ends: no fourth attempt.
-      f.created.last.fail();
-      await t.pump(const Duration(seconds: 10));
-      expect(f.created, hasLength(4));
-      expect(f.current.clipboardRecovering, isFalse);
+      expect(f.current.clipboardLost, isTrue);
       await f.videoStillWorks(t);
       await f.close();
     },
@@ -312,17 +443,15 @@ void main() {
       expect(f.current.clipboardRecovering, isFalse);
       f.socket.incoming.add(message('session.resumed'));
       await t.pump();
-      for (final seconds in [1, 2, 4]) {
+      for (final seconds in [1, 2, 4, 15]) {
         final count = f.created.length;
         if (count > 3) f.created.last.fail();
-        await t.pump(Duration(seconds: seconds));
+        await t.pump(Duration(milliseconds: seconds * 1000 - 1));
+        expect(f.created, hasLength(count), reason: '$seconds s');
+        await t.pump(const Duration(milliseconds: 1));
         await t.pump();
-        expect(f.created, hasLength(count + 1));
+        expect(f.created, hasLength(count + 1), reason: '$seconds s');
       }
-      f.created.last.fail();
-      await t.pump(const Duration(seconds: 10));
-      expect(f.created, hasLength(6));
-      expect(f.current.clipboardRecovering, isFalse);
       await f.close();
     },
   );
@@ -338,9 +467,10 @@ void main() {
       f.socket.incoming.add(message('session.resumed'));
       await t.pump();
       expect(f.current.resuming, isFalse);
-      await t.pump(const Duration(seconds: 8));
+      await t.pump(const Duration(seconds: 60));
       expect(f.created, hasLength(1));
       expect(f.current.clipboardRecovering, isFalse);
+      expect(f.current.clipboardLost, isFalse);
       await f.videoStillWorks(t);
       await f.close();
     },

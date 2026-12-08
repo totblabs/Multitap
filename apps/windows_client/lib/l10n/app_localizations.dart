@@ -4961,6 +4961,18 @@ abstract class AppLocalizations {
   /// **'클립보드 공유가 멈췄어요. {status}'**
   String clipboardSharingStopped(Object status);
 
+  /// No description provided for @reconnectingClipboard.
+  ///
+  /// In ko, this message translates to:
+  /// **'클립보드를 다시 연결하고 있어요'**
+  String get reconnectingClipboard;
+
+  /// No description provided for @clipboardConnectedAgain.
+  ///
+  /// In ko, this message translates to:
+  /// **'클립보드가 다시 연결됐어요'**
+  String get clipboardConnectedAgain;
+
   /// No description provided for @connectionRequest.
   ///
   /// In ko, this message translates to:

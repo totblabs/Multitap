@@ -2821,6 +2821,9 @@ class _AndroidRemoteViewState extends State<AndroidRemoteView>
   /// session is in front. What surfaces is what the PC says too: a paste in
   /// the VM that could not be applied, and sharing that stopped (once).
   Object? _clipboardStopNoticed;
+
+  /// clipboard-redial-v1: the connection whose lost clipboard was announced.
+  Object? _clipboardLostNoticed;
   void _watchClipboard(RemoteSession? session) {
     final clipboard = session?.clipboard;
     if (session == null || clipboard == null || session.closed) return;
@@ -2830,9 +2833,32 @@ class _AndroidRemoteViewState extends State<AndroidRemoteView>
         (_) => _notice(paste, duration: const Duration(seconds: 6)),
       );
     }
+    // The quick attempts are over and sharing is still down: it keeps being
+    // dialled and comes back by itself. Said once, and once when it is back
+    // (as on Windows, RemoteView._watchClipboard).
+    if (!session.resuming) {
+      final announced = identical(_clipboardLostNoticed, session);
+      if (session.clipboardLost && !announced) {
+        _clipboardLostNoticed = session;
+        final notice = l10n.reconnectingClipboard;
+        WidgetsBinding.instance.addPostFrameCallback(
+          (_) => _notice(notice, duration: const Duration(seconds: 6)),
+        );
+      } else if (!session.clipboardLost && announced) {
+        _clipboardLostNoticed = null;
+        if (clipboard.ready && !clipboard.closed) {
+          final notice = l10n.clipboardConnectedAgain;
+          WidgetsBinding.instance.addPostFrameCallback(
+            (_) => _notice(notice, duration: const Duration(seconds: 4)),
+          );
+        }
+      }
+    }
     if (clipboard.closed &&
         clipboard.error != null &&
         clipboard.error != 'clipboard_session_closed' &&
+        // Only a channel that no dial brings back (clipboard-redial-v1).
+        !clipboard.canReconnect &&
         !session.clipboardRecovering &&
         // Not while the stream itself is away: see RemoteView._watchClipboard.
         !session.resuming &&

@@ -3033,6 +3033,12 @@ class AppLocalizationsEn extends AppLocalizations {
   }
 
   @override
+  String get reconnectingClipboard => 'Reconnecting the clipboard';
+
+  @override
+  String get clipboardConnectedAgain => 'Clipboard connected again';
+
+  @override
   String get connectionRequest => 'Connection request';
 
   @override

@@ -170,7 +170,8 @@ test('a session that did not negotiate keeps the released lifecycle: a closed pa
   s.client.terminate();
   // The released reason, and nothing told to the Host.
   for (const kind of kinds) assert.equal((await all[kind].host.take(type(kind + '.error'))).reason, kind + '_unavailable', kind);
-  for (const kind of kinds) assert.equal(await status(dialHost(f, s, kind)), 401, kind);
+  // clipboard-redial-v1: the clipboard's own peers hear "not now" (503) while a side's socket is not open; the other three keep 401.
+  for (const kind of kinds) assert.equal(await status(dialHost(f, s, kind)), kind === 'clipboard' ? 503 : 401, kind);
   await hostWs.none(type('session.channels'), 100);
   const { client } = await resumeClient(f, s, s.token.token);
   await hostWs.none(type('session.channels'), 100);
@@ -261,7 +262,8 @@ test('a permission the administrator turned off during the outage stays off for 
   // Turned on again before the client is back: still off for this session, as for a pair that was open.
   await f.grant({ devicePolicy: devices, clipboardPolicy: clipboardAll });
   const { client } = await resumeClient(f, s, s.token.token);
-  for (const kind of ['print', 'clipboard']) { assert.equal(await status(dialClient(f, s, kind)), 409, kind); assert.equal(await status(dialHost(f, s, kind)), 409, kind); }
+  // "Never in this session": 409 for printing, 403 for the clipboard (clipboard-redial-v1: its peers dial a 409 again).
+  for (const [kind, never] of [['print', 409], ['clipboard', 403]]) { assert.equal(await status(dialClient(f, s, kind)), never, kind); assert.equal(await status(dialHost(f, s, kind)), never, kind); }
   const drive = await pair(f, s, 'drive'), usb = await pair(f, s, 'usb');
   // Turned off while the pair is open: that end is final too.
   await f.grant({ devicePolicy: { ...devices, drives: false } });

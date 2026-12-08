@@ -146,8 +146,15 @@ inline const char* brokerNetworkFailure(DWORD error) {
     default:return "broker_network_failed";
   }
 }
+// A /healthz probe that got no answer (`network`), or an answer that was not 200 and named no reason of the
+// server's own (`status`). what() is the reason it always was; every other failure of the probe (a server that is
+// not this product, a profile that does not match, an address the server does not serve) stays a plain error.
+struct BrokerProbeFailure : std::runtime_error {
+  bool network; DWORD status;
+  BrokerProbeFailure(const char* reason,bool noAnswer,DWORD answered):std::runtime_error(reason),network(noAnswer),status(answered){}
+};
 inline void brokerNetworkCheck(BOOL ok) {
-  if(!ok)throw std::runtime_error(brokerNetworkFailure(GetLastError()));
+  if(!ok)throw BrokerProbeFailure(brokerNetworkFailure(GetLastError()),true,0);
 }
 inline std::string brokerAccessFailure(const Json& value) {
   const auto& error=value.get("error");
@@ -168,7 +175,8 @@ inline Json brokerHealth(const Origin& origin) {
   if(status!=200){
     std::string reason;
     try{reason=brokerAccessFailure(JsonParser::parse(bytes));}catch(...){ }
-    throw std::runtime_error(reason.empty()?"broker_health_failed":reason);
+    if(reason.empty())throw BrokerProbeFailure("broker_health_failed",false,status);
+    throw std::runtime_error(reason);
   }
   const auto value=JsonParser::parse(bytes);
   validateBrokerHealth(origin.policy,value);

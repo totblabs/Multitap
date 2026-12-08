@@ -1,4 +1,5 @@
 import 'broker_transport.dart';
+import 'broker_probe.dart';
 
 import 'dart:async';
 import 'dart:convert';
@@ -684,9 +685,21 @@ class ClipboardSession extends ChangeNotifier {
 
   /// Why the channel ended, recorded in the action 3 diagnostics (error): 1 a
   /// protocol check of this session failed, 2 a pull violation, 3 the handler
-  /// threw something unexpected, 4 the socket ended or broke, 6 the relay sent
-  /// the end (its reason is the record's code); 0 not attributed.
+  /// threw something unexpected, 4 the socket ended or broke, 5 the dial got
+  /// no pair (the record's stage is the broker's HTTP status, absent when
+  /// there was no answer), 6 the relay sent the end (its reason is the
+  /// record's code); 0 not attributed.
   int _closeKind = 0;
+
+  /// The HTTP status of a refused dial ([_closeKind] 5).
+  int? _dialStatus;
+
+  /// How this owner's dial got no pair (the end's code and the HTTP status),
+  /// and how the owner before it did. A channel that stays down is dialled
+  /// four times a minute (clipboard-redial-v1): a dial that failed exactly as
+  /// the one before writes no second action 3 row. The first one, any change
+  /// and the ready pair (action 1) tell when it began and when it ended.
+  String? _dialFailure, _dialFailureBefore;
   bool ready = false;
   bool get busy => _transfer != null || _cleaning;
 
@@ -702,7 +715,10 @@ class ClipboardSession extends ChangeNotifier {
 
   /// A fresh authenticated pair may replace this closed channel once [close]
   /// completes. Never reuse native ownership or resume an interrupted transfer.
-  /// Protocol, policy and rejected handshakes require an explicit new session.
+  /// A protocol failure, a narrower grant and a broker that says "never in
+  /// this session" require an explicit new session; everything the session
+  /// outlives is dialled again for as long as it lives (clipboard-redial-v1,
+  /// [clipboardDialRetryable], [clipboardEndRetryable]).
   bool get canReconnect => _closed && _reconnectable;
   bool _uncertainRecovery = false;
   int? _inheritedRemoteSequence;
@@ -714,6 +730,7 @@ class ClipboardSession extends ChangeNotifier {
     if (_starting != null || _closed) {
       throw StateError('Clipboard already started');
     }
+    _dialFailureBefore = previous._dialFailure;
     _uncertainRecovery |= previous._uncertainRecovery;
     if (_uncertainRecovery) {
       _inheritedRemoteSequence =
@@ -869,13 +886,14 @@ class ClipboardSession extends ChangeNotifier {
           : failure is TimeoutException
           ? 'clipboard_pair_timeout'
           : 'clipboard_transport_closed';
+      if (_socket == null && _closeKind == 0) {
+        _closeKind = 5;
+        if (failure is WebSocketException) _dialStatus = failure.httpStatusCode;
+        if (failure is BrokerProbeException) _dialStatus = failure.status;
+      }
       await _transportFailed(
         code,
-        // 503: channel-resume-v1's "not now" (the stream is away), not a refusal.
-        transientDial:
-            failure is SocketException ||
-            failure is TimeoutException ||
-            (failure is WebSocketException && failure.httpStatusCode == 503),
+        transientDial: clipboardDialRetryable(failure),
       );
       throw ClipboardTransferException(code);
     }
@@ -3190,12 +3208,7 @@ class ClipboardSession extends ChangeNotifier {
   }) async {
     if (_closed) return;
     _reconnectable =
-        (code == 'clipboard_transport_closed' ||
-            code == 'clipboard_pair_timeout' ||
-            // channel-resume-v1: the pair ended because the stream is away.
-            code == 'clipboard_stream_away' ||
-            code == 'clipboard_timeout') &&
-        (_socket != null || transientDial);
+        clipboardEndRetryable(code) && (_socket != null || transientDial);
     final transfer = _transfer;
     if (transfer?.stage == 'commit' || transfer?.stage == 'localCommit') {
       code = 'clipboard_commit_uncertain';
@@ -3305,12 +3318,16 @@ class ClipboardSession extends ChangeNotifier {
     if (reason == 'clipboard_session_closed') {
       ProductLog.instance.record(LogEvent.clipboard, {'action': 3, 'ok': true});
     } else {
-      // error: what ended the channel (see [_closeKind]); absent when it was an ordinary close.
-      ProductLog.instance.recordFailure(LogEvent.clipboard, reason, {
-        'action': 3,
-        'ok': normalChannelEnds.contains(reason),
-        if (_closeKind != 0) 'error': _closeKind,
-      });
+      _dialFailure = _closeKind == 5 ? '$reason ${_dialStatus ?? 0}' : null;
+      if (_dialFailure == null || _dialFailure != _dialFailureBefore) {
+        // error: what ended the channel (see [_closeKind]); absent when it was an ordinary close.
+        ProductLog.instance.recordFailure(LogEvent.clipboard, reason, {
+          'action': 3,
+          'ok': normalChannelEnds.contains(reason),
+          if (_closeKind != 0) 'error': _closeKind,
+          'stage': ?_dialStatus,
+        });
+      }
     }
     notifyListeners();
     if (sourceCleanupFailed) {
@@ -3357,12 +3374,69 @@ class ClipboardSession extends ChangeNotifier {
   };
 }
 
+/// clipboard-redial-v1: a streaming connection keeps its clipboard for as long
+/// as it lives. Before, a connection had three attempts in all and any refused
+/// or broken dial was final: a connection of hours lost its clipboard at the
+/// third transport loss, and one bad moment was enough (in the field a path
+/// paused three times in fifteen seconds, the dial one second after the first
+/// loss failed, and the clipboard stayed off until the next connection).
+///
+/// The reason a pair ended ([code], this app's own or the relay's) is one the
+/// connection outlives: the transport, a pair that never got ready, a stream
+/// that is away (channel-resume-v1), the relay's own "not now".
+bool clipboardEndRetryable(String code) =>
+    code == 'clipboard_transport_closed' ||
+    code == 'clipboard_pair_timeout' ||
+    code == 'clipboard_stream_away' ||
+    code == 'clipboard_unavailable' ||
+    code == 'clipboard_timeout';
+
+/// The broker's answers to a dial that say "not now": what released brokers
+/// answer while the clipboard is not available at that moment or while they
+/// still hold this app's old socket (401, 409), the stream being away (503)
+/// and a gateway's own failures. 403 is "never in this connection".
+const clipboardRetryStatuses = {401, 408, 409, 429, 502, 503, 504};
+
+/// A dial that got no pair says nothing against the channel when the network
+/// failed it (no route, a TLS handshake cut by a pause of the path, a broken
+/// HTTP exchange, a timeout) or when the broker answered one of
+/// [clipboardRetryStatuses]. It is dialled again, with every check of a first
+/// dial. Everything else is final: an upgrade that broke the WebSocket
+/// protocol (no status), an address or a server setting this app refuses to
+/// dial, an error of the app itself.
+///
+/// A server reached over plain HTTP is probed before every dial
+/// (broker-transport-v1, [ensureBrokerTransport]). A probe the network failed
+/// is the same "not now"; one the server answered with what it is or allows
+/// (another server, HTTP turned off, an address it does not list) is final.
+bool clipboardDialRetryable(Object failure) {
+  if (failure is WebSocketException) {
+    return clipboardRetryStatuses.contains(failure.httpStatusCode);
+  }
+  if (failure is BrokerProbeException) {
+    return clipboardProbeNetworkCodes.contains(failure.code) ||
+        (failure.code == 'http' &&
+            const {408, 429, 502, 503, 504}.contains(failure.status));
+  }
+  return failure is IOException || failure is TimeoutException;
+}
+
+/// The [BrokerProbeException] codes of a probe that got no answer of the
+/// server itself.
+const clipboardProbeNetworkCodes = {
+  'dns',
+  'tls',
+  'timeout',
+  'connection_refused',
+  'connection_reset',
+  'network',
+};
+
 /// The one notice a view shows when clipboard sharing stopped in this
-/// connection: the channel ended and the automatic attempts (three per
-/// connection, RemoteSession._scheduleClipboardReconnect) are over, so it does
-/// not come back by itself and only a new connection starts a fresh one. A
-/// cause the person should know (a permission, a locked screen) is [status];
-/// a lost or broken channel is not named, only what brings sharing back.
+/// connection for good: the channel ended for a reason no dial changes
+/// ([ClipboardSession.canReconnect] false), so only a new connection starts a
+/// fresh one. A cause the person should know (a permission, a locked screen)
+/// is [status]; a broken channel is not named, only what brings sharing back.
 String clipboardStopNotice(String? error, String status) => switch (error) {
   'clipboard_transport_closed' ||
   'clipboard_stream_away' ||
