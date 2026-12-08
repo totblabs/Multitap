@@ -125,6 +125,32 @@ class BitrateController {
   static constexpr double restoreDeep = 0.7, restoreShare = 0.9, restoreStep = 1.072;
   static constexpr uint64_t restoreAgainUs = 10000000, restoreMemoryUs = 30000000;
   static constexpr uint64_t ceilingWaitFirstUs = 2000000, ceilingWaitLongestUs = 32000000, ceilingMemoryUs = 300000000;
+  // path-edge-v1: the edge of the path. A link that carries less than the stream would use is found by raising the
+  // rate into it, and each time that ended in loss. Closed loop (udp_rate_loop_test.cpp, "the edge of a link"; a
+  // 30 Mbps link with a 40 ms queue under a 1920x1080 game at 120 pictures a second, traced): the gentle climb
+  // crosses the link, probing stops once the queue stands probeExcessUs deep, and the rate is then held where it
+  // is while the queue grows 3 ms a report. The delay cut comes at overuseExcessUs, when the queue is all but full;
+  // the repairs of what it then drops come on top (37.8 Mbps into the 30 Mbps link for one report) and one such
+  // push costs about 200 datagrams and a hitch of 110-150 ms. The cut is climbed back in 3 s and nothing of it is
+  // kept, so the next push follows: in three runs of two minutes 33 picture gaps of 100 ms and more, 172 of 50 ms,
+  // 7,933 datagrams dropped.
+  // Now a queue that stands over reports in a row and has grown by edgeGrowUs since the first of them, within
+  // edgePushUs of a raise by probing, is that raise's own (the second such report at the earliest): the rate steps
+  // back by edgeBack at once and comes back gently up to edgeNear of the rate it left. The same runs: 2 gaps of
+  // 100 ms, 20 of 50 ms, 666 datagrams, the mean target 28.3 Mbps where it was 27.4 and the queue's 95th percentile
+  // 24 ms where it was 34.
+  // "Stands": at or above probeExcessUs and edgeFrameShare of a frame's interval (edgeStandsUs, below).
+  // No limit is kept from a step. Tried in the same loop: a remembered limit sank under another flow's delay (a
+  // 300 Mbps link whose delay rose 25 ms every 3 s took a 100 Mbps stream to 31 in two minutes), and trims that
+  // were held under one kept the rate at a narrow link's after it had widened.
+  // Not while the delay read is a pause's own, the encoder does not follow its target, or the stream uses less than
+  // its target (no raise of ours fills anything then). The gain is smaller at 60 pictures a second (a third of the
+  // hitches stay) and there is none on a link so narrow that the stream is paced at 30-44. The cost: beside another
+  // flow's delay that returns every few seconds each of its ramps is one more step back while the rate climbs, so
+  // the way back after a link widened took 18-41 s where it took 11-20 s. Simulated; not seen on a real narrow path.
+  static constexpr double edgeBack = 0.94, edgeFrameShare = 0.6, edgeNear = 1.05;
+  static constexpr int64_t edgeGrowUs = 2000;
+  static constexpr uint64_t edgePushUs = 1000000;
 
   BitrateController(int start, int maximum, int fps = 60)
       : maximum_(std::clamp(maximum, adaptiveMinimumBitrate, adaptiveMaximumBitrate)), floor_(adaptiveMinimumBitrate), fps_(std::clamp(fps, 1, 240)) {
@@ -137,6 +163,10 @@ class BitrateController {
   // path-pause-v1: pauses of the path seen, and the datagrams given up to them (not cut for).
   uint64_t pauses() const { return pauses_; }
   uint64_t pauseLost() const { return pauseLost_; }
+  // path-edge-v1: how often the rate stepped back from a queue its own raise was filling.
+  uint64_t edges() const { return edges_; }
+  // false: without that rule, as a Host before 1.1.69 (udp_rate_loop_test.cpp compares the two).
+  void pathEdge(bool on) { edge_ = on; }
   // Standing one-way queueing delay after the host send queue (ms), or -1.
   double standingDelayMs(uint64_t nowUs) const { return delayAtUs_ && nowUs - delayAtUs_ <= 2000000 ? double(standingDelayUs_) / 1000 : -1; }
   double deliveredKbps() const { return delivered() / 1000; }
@@ -243,7 +273,7 @@ class BitrateController {
     losses_.clear(); lossSeenUs_ = lossCutUs_ = lossHoldUs_ = 0; lossCutFraction_ = spikeBase_ = 0; lossStuck_ = false;
     lossCeiling_ = 0; lossCeilingAtUs_ = ceilingTryAtUs_ = 0; ceilingWaitUs_ = ceilingWaitFirstUs;
     udpAtUs_ = 0; arrival_[0] = arrival_[1] = {}; restoreRate_ = 0; restoreAtUs_ = restoreFailedUs_ = 0; restoreJumped_ = false;
-    pauseAtUs_ = 0;
+    pauseAtUs_ = 0; edgeRuns_ = 0; edgeBeforeUs_ = edgeFirstUs_ = 0; raisedUs_ = edgeRateAtUs_ = 0; edgeRate_ = 0;
   }
   // One UDP FEEDBACK: the round trip (0 when it echoed no TAIL) and the datagrams
   // received and given up since the last. TAIL skips the pacer, so its round trip
@@ -275,6 +305,13 @@ class BitrateController {
     const bool shortfall = told && before && shareOf(arrival_[0]) < arrivalShort && shareOf(arrival_[1]) < arrivalShort;
     const bool blackout = told && share < arrivalBlackout;
     if (rttUs) { baseline(nowUs, int64_t(rttUs)); standingDelayUs_ = standingExcessUs_ = std::max<int64_t>(0, int64_t(rttUs) - baseline_); delayAtUs_ = nowUs; }
+    // path-edge-v1: reports in a row whose queue stands (edgeStandsUs) and does not shrink by a tenth; the first
+    // one's depth is kept for how far it grew since. A report that echoed no TAIL says nothing either way.
+    if (rttUs) {
+      if (standingExcessUs_ >= edgeStandsUs() && (!edgeRuns_ || standingExcessUs_ * 10 >= edgeBeforeUs_ * 9)) { if (!edgeRuns_) edgeFirstUs_ = standingExcessUs_; ++edgeRuns_; }
+      else edgeRuns_ = 0;
+      edgeBeforeUs_ = standingExcessUs_;
+    }
     const bool clear = !rttUs || standingExcessUs_ <= int64_t(pauseClearUs);
     // A pause shows as the gap (v2), and as a deep short report followed by a full one with the round trip back at
     // its floor (v1). One pause may show as both: it is counted once.
@@ -491,6 +528,15 @@ class BitrateController {
       holdUntilUs_ = nowUs + uint64_t(std::clamp(double(excess), 300000.0, 1000000.0));
       return publish();
     }
+    // path-edge-v1 (above): the queue our own raise is filling. One step back for one raise, at once; the way back to
+    // the rate it left is the gentle one.
+    if (edge_ && edgeRuns_ && excess >= edgeFirstUs_ + edgeGrowUs && raisedUs_ && nowUs - raisedUs_ <= edgePushUs && nowUs >= holdUntilUs_ && !encoderLimited_ && !paused && !limited(nowUs)) {
+      cutting(true);
+      edgeRate_ = target_; edgeRateAtUs_ = nowUs;
+      target_ = std::clamp(edgeBack * target_, double(floor_), double(maximum_));
+      lastOveruseUs_ = nowUs; edgeRuns_ = 0; raisedUs_ = 0; ++edges_;
+      return publish();
+    }
     const uint64_t elapsed = lastProbeUs_ ? std::min<uint64_t>(200000, nowUs - lastProbeUs_) : 100000;
     lastProbeUs_ = nowUs;
     // UDP: any datagram given up in the last second is no room to probe into.
@@ -513,6 +559,9 @@ class BitrateController {
     }
     // Gentle only around the last congestion rate; past it the path changed.
     bool gentle = congestionVideo_ > 0 && nowUs - congestionAtUs_ < 30000000 && target_ >= 0.9 * congestionVideo_ && target_ <= 1.15 * congestionVideo_;
+    // path-edge-v1: and around the rate last stepped back from, up to edgeNear of it. A link's edge is not passed by
+    // that much without its queue standing again; a rate that is, was stepped back from for another flow's delay.
+    if (edgeRate_ > 0 && nowUs - edgeRateAtUs_ < 30000000 && target_ >= 0.9 * edgeRate_ && target_ <= edgeNear * edgeRate_) gentle = true;
     // The rate that lost (remember): below it until the next try, then gently past it.
     if (lossCeiling_ > 0 && nowUs - lossCeilingAtUs_ >= ceilingMemoryUs) { lossCeiling_ = 0; ceilingWaitUs_ = ceilingWaitFirstUs; }
     double cap = 0;
@@ -522,7 +571,9 @@ class BitrateController {
     }
     double next = target_ * std::pow(gentle ? nearProbeStep : probeStep, double(elapsed) / 100000);
     if (cap > 0) next = std::min(next, std::max(cap, target_));  // holds, never lowers
+    const double before = target_;
     target_ = std::min({double(maximum_), next, std::max(target_, 1.5 * used)});
+    if (target_ > before) raisedUs_ = nowUs;  // path-edge-v1: a queue that grows right after this is this raise's
     // A try that passed it by 5 % without loss: the path carries more now; the next limit is new.
     if (lossCeiling_ > 0 && target_ >= ceilingPassed * lossCeiling_) { lossCeiling_ = target_; ceilingWaitUs_ = ceilingWaitFirstUs; ceilingTryAtUs_ = nowUs; }
     if (target_ >= idleRestore_) idleRestore_ = 0;
@@ -546,6 +597,11 @@ class BitrateController {
   struct Arrival { uint64_t sent = 0, arrived = 0, atUs = 0; };
   uint64_t udpAtUs_ = 0; Arrival arrival_[2];  // udpFeedback: the last two reports that told something
   uint64_t pauseAtUs_ = 0, pauses_ = 0, pauseLost_ = 0;  // path-pause-v1: the last pause; pauses and the datagrams given up to them
+  // path-edge-v1: reports in a row with a standing queue, the queue of the last and of the first of them, the last raise by probing.
+  // A frame takes its own time through the path's narrowest link and the TAIL behind it waits for part of that: at
+  // 30-60 pictures a second on a narrow link the round trip reads 10-17 ms above its floor with no queue behind it.
+  int64_t edgeStandsUs() const { return std::max<int64_t>(probeExcessUs, int64_t(edgeFrameShare * 1e6 / fps_)); }
+  int edgeRuns_ = 0; int64_t edgeBeforeUs_ = 0, edgeFirstUs_ = 0; uint64_t raisedUs_ = 0, edges_ = 0, edgeRateAtUs_ = 0; double edgeRate_ = 0; bool edge_ = true;
   double undoTarget_ = 0, undoCongestion_ = 0, limitedRestore_ = 0, idleRestore_ = 0;
   int64_t standingDelayUs_ = 0, standingExcessUs_ = 0, relayExcessUs_ = 0, previousExcessUs_ = 0, cutDelayUs_ = 0, baseline_ = 0;
   int overuseRuns_ = 0;

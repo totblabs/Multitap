@@ -215,9 +215,35 @@ void simulated() {
 }
 }
 
+// path-edge-v1 (bitrate_controller.hpp, path_edge_record.hpp): both legs on UDP, the outputs use the target and it is
+// being raised; then the legs' round trips rise 11 and 14 ms above their floor. One step back, and one journal row
+// for the session's owner to write.
+void edge() {
+  uint64_t now = 1000;
+  TrackBitrateSession rate; rate.clock([&] { return now; });
+  rate.start("s", {true, 20000000, 100000000}, 60, [] {});
+  rate.outgoing(true, text(info(1))); rate.udpPath("0", true); rate.udpPath("1", true);
+  const auto round = [&](uint64_t rttUs) {
+    for (int frame = 0; frame < 6; ++frame) { now += 16667; const size_t bytes = size_t(rate.target()) / 8 / 60 / 2; rate.outgoing(false, packet(1, 0, 1, now, bytes)); rate.outgoing(false, packet(1, 1, 1, now, bytes)); }
+    rate.udpFeedback("0", rttUs, 400, 0, 100000, 100000); rate.udpFeedback("1", rttUs, 400, 0, 100000, 100000);
+  };
+  for (int n = 0; n < 20; ++n) round(20000);
+  const int before = rate.target();
+  require(before >= 30000000 && before < 100000000 && !rate.takeEdge(), "edge: fixture, a rate that is being raised");
+  round(31000); require(rate.target() == before && !rate.takeEdge(), "edge: one round with a standing queue moved the rate");
+  round(34000); const auto row = rate.takeEdge();
+  require(rate.target() >= int(0.93 * before) && rate.target() <= int(0.96 * before), "edge: the legs' growing queue was not stepped back from");
+  require(row && *row == PathEdgeGate::Row{uint32_t(before) / 1000, 14, 0} && !rate.takeEdge(), "edge: the step back left no journal row, or left it twice");
+  // A new session starts its own record: its first step gets a row though the minute is not over.
+  rate.start("s", {true, 20000000, 100000000}, 60, [] {});
+  rate.outgoing(true, text(info(1))); rate.udpPath("0", true); rate.udpPath("1", true);
+  for (int n = 0; n < 20; ++n) round(20000);
+  round(31000); round(34000); require(rate.takeEdge().has_value(), "edge: a new session's first step back was held back by the session before it");
+}
+
 int main() {
   try {
-    split(); command(); request(); session(); simulated();
+    split(); command(); request(); session(); simulated(); edge();
     std::cout << "{\"kind\":\"track-bitrate\",\"checks\":" << checks << ",\"simulatedLink\":true,\"realRelay\":false,\"realEncoder\":false}\n";
     return 0;
   } catch (const std::exception& error) { std::cerr << "FAILED: " << error.what() << '\n'; return 1; }

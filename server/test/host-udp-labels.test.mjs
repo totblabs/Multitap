@@ -105,6 +105,25 @@ test('The frame rate label reads the stage the Host records', { skip: !hostSourc
   assert.match(rule, /uint32_t\(std::clamp\(told, 0, 255\)\) \| uint32_t\(std::clamp\(paced, 0, 255\)\) << 8 \| std::min<uint32_t>\(all\.sustained, 255\) << 16 \| std::min<uint32_t>\(all\.run, 255\) << 24;/);
 });
 
+// path-edge-v1 (apps/windows_host/src/path_edge_record.hpp): a stream on a link that carries less than it would use.
+test('A rate that stepped back at the limit of its path is named with the rate it left and the queue', () => {
+  const [first, minute, bare] = entries([
+    { action: 278, ok: true, expected: 28300, stale: 14, items: 0 }, { action: 278, ok: true, expected: 31040, stale: 22, items: 11 }, { action: 278, ok: true, expected: 0 }]);
+  assert.equal(first.title, 'Host 작업 · 회선 한계에서 전송률을 낮춤');
+  assert.deepEqual(first.detail, ['28.3Mbps에서 한 걸음 물러남', '그때 회선에 밀린 지연 14ms']);
+  assert.notEqual(first.failure, true, 'the rule at work is no failure');
+  assert.deepEqual(minute.detail, ['31.0Mbps에서 한 걸음 물러남', '그때 회선에 밀린 지연 22ms', '그 사이 11번 더 있었음']);
+  assert.deepEqual(bare.detail, [], 'a row without its numbers shows none');
+});
+
+test('The label of a rate at its path limit reads what the Host records', { skip: !hostSources }, () => {
+  const record = readFileSync(source('path_edge_record.hpp'), 'utf8'), agent = readFileSync(source('agent.hpp'), 'utf8');
+  assert.match(record, /pathEdgeAction = 278;/);
+  assert.match(record, /Row \{ uint32_t kbps = 0, queueMs = 0, more = 0;/);
+  assert.match(agent, /\{"action",pathEdgeAction\},\{"ok",true\},\{"expected",row\.kbps\},\{"stale",row\.queueMs\},\{"items",row\.more\}/);
+  assert.ok(hostActions[278]);
+});
+
 test('Host codes without a detail formatter still get a name', () => {
   for (const action of [211, 217, 262, 263, 264]) assert.ok(hostActions[action], `hostAction ${action} has no label`);
 });

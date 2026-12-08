@@ -1,5 +1,6 @@
 #pragma once
 #include "bitrate_controller.hpp"
+#include "path_edge_record.hpp"
 #include "support.hpp"
 #include "owned_output_size.hpp"
 #include <algorithm>
@@ -10,6 +11,7 @@
 #include <span>
 #include <sstream>
 #include <string>
+#include <utility>
 #include <vector>
 
 // Glue between the socket-owning Agent and BitrateController
@@ -39,11 +41,13 @@ class AdaptiveBitrateSession {
   using Publish = std::function<void(const std::string& session, int bitrate)>;
   void start(const std::string& session, const AdaptiveBitrateRequest& request, int fps, Publish publish) {
     std::lock_guard lock(mutex_);
-    controller_.reset(); session_.clear(); publish_ = {}; udp_ = false;
+    controller_.reset(); session_.clear(); publish_ = {}; udp_ = false; edge_ = PathEdgeGate{}; edgeRow_.reset();
     if (!request.adaptive) return;
     controller_.emplace(request.bitrate, request.maximum, fps); session_ = session; publish_ = std::move(publish); origin_ = Clock::now();
   }
-  void stop() { std::lock_guard lock(mutex_); controller_.reset(); session_.clear(); publish_ = {}; udp_ = false; }
+  void stop() { std::lock_guard lock(mutex_); controller_.reset(); session_.clear(); publish_ = {}; udp_ = false; edgeRow_.reset(); }
+  // Tests: a simulated clock in microseconds (above 0); kept across sessions.
+  void clock(std::function<uint64_t()> now) { std::lock_guard lock(mutex_); clock_ = std::move(now); }
   bool active() const { std::lock_guard lock(mutex_); return controller_.has_value(); }
   // A packet entering the host send queue (before it is queued).
   void outgoing(bool text, const std::vector<uint8_t>& bytes) {
@@ -90,8 +94,14 @@ class AdaptiveBitrateSession {
   // Datagrams since the last call; the pacing target that follows, 0 with no controller.
   int udpFeedback(uint64_t rttUs, uint32_t received, uint32_t lost, uint32_t arrivedBytes = 0, uint32_t sentBytes = 0) {
     std::lock_guard lock(mutex_); if (!controller_) return 0;
-    apply(controller_->udpFeedback(micros(), rttUs, received, lost, arrivedBytes, sentBytes)); return controller_->target();
+    const auto now = micros(); const uint64_t edges = controller_->edges(); const int from = controller_->target();
+    apply(controller_->udpFeedback(now, rttUs, received, lost, arrivedBytes, sentBytes));
+    // path-edge-v1: this report stepped the rate back from the path's edge.
+    if (controller_->edges() != edges) if (const auto row = edge_.stepped(now, from, controller_->standingExcessMs())) edgeRow_ = row;
+    return controller_->target();
   }
+  // path-edge-v1 (path_edge_record.hpp): the journal row a step back is due, once; the caller writes it.
+  std::optional<PathEdgeGate::Row> takeEdge() { std::lock_guard lock(mutex_); return std::exchange(edgeRow_, std::nullopt); }
   void udpBacklog() { std::lock_guard lock(mutex_); if (controller_) apply(controller_->udpBacklog(micros())); }
   void written(size_t bytes) {
     std::lock_guard lock(mutex_); if (!controller_) return;
@@ -129,14 +139,16 @@ class AdaptiveBitrateSession {
   }
   int target() const { std::lock_guard lock(mutex_); return controller_ ? controller_->target() : 0; }
  private:
-  uint64_t micros() const { return uint64_t(std::chrono::duration_cast<std::chrono::microseconds>(Clock::now() - origin_).count()) + 1; }
+  uint64_t micros() const { if (clock_) return clock_(); return uint64_t(std::chrono::duration_cast<std::chrono::microseconds>(Clock::now() - origin_).count()) + 1; }
   void apply(std::optional<int> value) { if (value && publish_) publish_(session_, *value); }
   mutable std::mutex mutex_;
   std::optional<BitrateController> controller_;
   std::string session_;
   Publish publish_;
+  std::function<uint64_t()> clock_;
   Clock::time_point origin_ = Clock::now();
   uint64_t lastTickUs_ = 0;
   bool udp_ = false;
+  PathEdgeGate edge_; std::optional<PathEdgeGate::Row> edgeRow_;
 };
 }

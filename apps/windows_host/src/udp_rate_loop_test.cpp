@@ -84,6 +84,12 @@ struct Scenario {
   // pacing (a Host before 1.1.65); 1: the lowest rate that holds everything the stream ever showed (1.1.65 to
   // 1.1.67); 2: as built.
   std::function<double(uint64_t)> desktopRate; int toldRule = 2;
+  // Another flow's delay on the way to the client, in microseconds at a time: on top of every datagram, whatever
+  // our rate (a queue we do not fill).
+  std::function<uint64_t(uint64_t)> foreign;
+  // path-edge-v1 (bitrate_controller.hpp): a queue the rate's own raise is filling is stepped back from. false: a
+  // Host before 1.1.69.
+  bool edgeRule = true;
 };
 struct Result {
   std::vector<double> targetMbps, sentMbps, arrivedMbps;  // per second
@@ -97,6 +103,12 @@ struct Result {
   int hitches = 0; uint64_t hitchUs = 0;
   // The told rate: how often it rose and fell, and the game's frames told under the pacing.
   int rises = 0, falls = 0, toldUnder = 0;
+  // From 60 s on (a stream that has found its rate): picture gaps of 50 ms and of 100 ms or more, recovery frames,
+  // and the link's queue each millisecond in bins of 1 ms. In the whole run: the controller's step-backs.
+  int gaps50 = 0, hitchesLate = 0, recoveriesLate = 0; uint64_t edges = 0;
+  std::vector<uint32_t> queueBins = std::vector<uint32_t>(201, 0);
+  double queueMean() const { double s = 0, n = 0; for (size_t k = 0; k < queueBins.size(); ++k) { s += double(k) * queueBins[k]; n += queueBins[k]; } return n ? s / n : 0; }
+  double queueAt(double share) const { double n = 0, c = 0; for (const auto v : queueBins) n += v; for (size_t k = 0; k < queueBins.size(); ++k) { c += queueBins[k]; if (c >= share * n) return double(k); } return 200; }
   double target(uint64_t atUs) const { return targetMbps[std::min(targetMbps.size() - 1, size_t(atUs / second))]; }
   double lowest(uint64_t from, uint64_t to) const { double v = 1e9; for (size_t n = size_t(from / second); n < size_t(to / second) && n < targetMbps.size(); ++n) v = std::min(v, targetMbps[n]); return v; }
   double mean(const std::vector<double>& values, uint64_t from, uint64_t to) const { double s = 0; int count = 0; for (size_t n = size_t(from / second); n < size_t(to / second) && n < values.size(); ++n) { s += values[n]; ++count; } return count ? s / count : 0; }
@@ -122,15 +134,20 @@ class Link {
     }
     if (queueUs_ && free_ > now + queueUs_) return false;  // the queue is full: dropped at its end
     free_ = std::max(free_, now) + uint64_t(double(size + 28) * 8e6 / std::max(rate_(now), 1.0));
-    queue_.push({free_ + delayUs_, order_++, Bytes(data, data + size)});
+    // Another flow's delay comes on top; the datagrams stay in order.
+    last_ = std::max(last_, free_ + delayUs_ + (foreign_ ? foreign_(now) : 0));
+    queue_.push({last_, order_++, Bytes(data, data + size)});
     return true;
   }
+  void foreign(std::function<uint64_t(uint64_t)> delay) { foreign_ = std::move(delay); }
+  double queuedMs(uint64_t now) const { return free_ > now ? double(free_ - now) / 1000 : 0; }
   template <class F> void arrive(uint64_t now, F handle) { while (!queue_.empty() && queue_.top().at <= now) { handle(queue_.top().bytes); queue_.pop(); } }
  private:
   struct Packet { uint64_t at, order; Bytes bytes; bool operator>(const Packet& o) const { return at != o.at ? at > o.at : order > o.order; } };
   double uniform() { return double(random_() >> 11) / double(1ull << 53); }
   std::mt19937_64 random_; std::function<double(uint64_t)> rate_; uint64_t delayUs_, queueUs_; double lossPct_; uint64_t free_ = 0, order_ = 0;
   std::vector<uint64_t> pauses_; uint64_t pauseUs_ = 0, heldFor_ = 0; size_t hold_ = 0, held_ = 0; std::function<double(uint64_t)> lossAt_;
+  std::function<uint64_t(uint64_t)> foreign_; uint64_t last_ = 0;
   std::priority_queue<Packet, std::vector<Packet>, std::greater<Packet>> queue_;
 };
 
@@ -139,13 +156,14 @@ bool traceRequested = false;
 Result simulate(const Scenario& s, uint64_t seed) {
   Result r; std::mt19937_64 random(seed);
   const auto uniform = [&] { return double(random() >> 11) / double(1ull << 53); };
-  host::BitrateController controller(s.start, s.maximum, s.fps); controller.geometry(s.width, s.height, s.fps, s.frameRate ? host::pathFrameLowest(s.fps) : 0); controller.pathChanged();
+  host::BitrateController controller(s.start, s.maximum, s.fps); controller.geometry(s.width, s.height, s.fps, s.frameRate ? host::pathFrameLowest(s.fps) : 0); controller.pathChanged(); controller.pathEdge(s.edgeRule);
   host::PathFrameRate ladder(s.fps); int paced = s.fps; const double least = s.encoderLeast * s.width * s.height / 8;
   Sender sender(controller.target(), 1000, [&] { return random() | 1; });
   Receiver receiver(1, 1000); Receiver::Output out; Plain plain;
   Link forward(seed + 1, s.capacity, s.rttUs / 2, s.queueUs, s.lossPct), reverse(seed + 2, [](uint64_t) { return 1e9; }, s.rttUs / 2, 0, 0);
   if (!s.pauses.empty()) { forward.pauses(s.pauses, s.pauseUs, s.holdBytes); reverse.pauses(s.pauses, s.pauseUs, size_t(1) << 30); }
   if (s.lossAt) { forward.lossAt(s.lossAt); reverse.lossAt(s.lossAt); }
+  if (s.foreign) forward.foreign(s.foreign);
   uint16_t epoch = 1; uint64_t pts = 0, nextFrame = 1000, nextPump = 1000, nextClient = 1000, nextTick = 1000;
   // UdpMediaPath's own state.
   uint64_t keyFrameAt = 0, lossAt = 0, switchedAt = 1000, wssUntil = 0; uint32_t received = 0, lost = 0;
@@ -206,7 +224,7 @@ Result simulate(const Scenario& s, uint64_t seed) {
         // A recovery frame: half as large again from the last good frame (a guess); from a long-term reference as large as the P-frames around it (measured on a Tesla P40, CBR with a one-frame VBV: 6.4-6.7 KB among 6.6 KB at 720p144, 15.7-16.6 among 16.3 at 1080p60, where an IDR took 1.3-2.3 times a P-frame). Twice a P-frame instead would cost more stalls than the IDRs it replaces.
         if (idr) size = std::max(size, s.idrBytes); else if (recovery) size = size_t(double(std::max<size_t>(size, 1200)) * (s.recovery == 2 ? 1.0 : 1.5));
         answerLoss = false; forceIdr = false;
-        if (idr) { ++r.idrs; ++keysNow; recentPts.clear(); } else if (recovery) ++r.recoveries;
+        if (idr) { ++r.idrs; ++keysNow; recentPts.clear(); } else if (recovery) { ++r.recoveries; if (now >= 60 * second) ++r.recoveriesLate; }
         recentPts.push_back(pts); if (recentPts.size() > 16) recentPts.erase(recentPts.begin());
         if (longTerm) { const auto mark = longTerm->due(pts, idr); longTerm->encoded(pts, idr, mark); }
         if (content == Content::game) ++r.generated;
@@ -227,6 +245,7 @@ Result simulate(const Scenario& s, uint64_t seed) {
     if (now >= nextPump) {
       nextPump += 1000;
       while (sender.next(now, plain)) { sentBytes += plain.size + headerBytes + tagBytes; if (!forward.send(plain.bytes.data(), plain.size, now) && plain.bytes[0] == kindFragment) ++lostNow; }
+      if (now >= 60 * second) ++r.queueBins[std::min<size_t>(200, size_t(forward.queuedMs(now)))];
       // UdpMediaPath: back on UDP at a key frame once the backoff allows a try; that is a switch, and
       // the key frame gets its second before silence counts again.
       if (wssUntil && now >= wssUntil) { wssUntil = 0; switchedAt = now; forceIdr = true; controller.pathChanged(); }
@@ -287,7 +306,8 @@ Result simulate(const Scenario& s, uint64_t seed) {
       if (content == Content::game) {
         ++r.delivered; ++shownNow;
         if (lastShown && now - lastShown >= 250 * ms) { ++r.stalls; r.stallUs += now - lastShown; r.longestStallUs = std::max(r.longestStallUs, now - lastShown); }
-        if (lastShown && now - lastShown >= 100 * ms) { ++r.hitches; r.hitchUs += now - lastShown; }
+        if (lastShown && now - lastShown >= 100 * ms) { ++r.hitches; r.hitchUs += now - lastShown; if (now >= 60 * second) ++r.hitchesLate; }
+        if (lastShown && now - lastShown >= 50 * ms && now >= 60 * second) ++r.gaps50;
         lastShown = now;
       } else lastShown = 0;
     }
@@ -314,6 +334,7 @@ Result simulate(const Scenario& s, uint64_t seed) {
       sentBytes = arrivedBytes = 0; lostNow = keysNow = 0; secondAt += second;
     }
   }
+  r.edges = controller.edges();
   return r;
 }
 
@@ -615,6 +636,104 @@ int main(int argc, char** argv) {
       s.capacity = [](uint64_t) { return 30e6; }; s.desktopRate = [](uint64_t) { return 120.0; };
       s.toldRule = 0; const Result plain = simulate(s, 0x5eed); s.toldRule = 2; const Result ruled = simulate(s, 0x5eed);
       require(ruled.toldUnder == 0 && ruled.rises == 0 && ruled.falls == 0 && ruled.generated == plain.generated && ruled.delivered == plain.delivered && ruled.targetMbps == plain.targetMbps && ruled.arrivedMbps == plain.arrivedMbps && ruled.lostPerSecond == plain.lostPerSecond, "The rule on the desktop's own rate changed a stream whose desktop delivers its pacing");
+    }
+    // path-edge-v1 (bitrate_controller.hpp): a link that carries less than the stream would use, so the rate is raised
+    // into it again and again. "Host 1.1.68": without the rule. Three seeds of 180 s each; the numbers are of 60 to
+    // 180 s: target, arrived, frames and the link's queue as means over the seeds, the counts summed over them.
+    {
+      struct Edge { const char* name; double linkMbps; int topMbps, fps, width, height; double demandMbps; };
+      struct Sum { double target = 0, arrived = 0, frames = 0, queue = 0, queue95 = 0, lowest = 1e9; int gaps = 0, hitches = 0, dropped = 0, recoveries = 0, stalls = 0; uint64_t edges = 0, wssUs = 0; };
+      const auto run = [](const Edge& c, bool rule) {
+        Sum sum;
+        for (int seed = 0; seed < 3; ++seed) {
+          Scenario s; s.name = c.name; s.width = c.width; s.height = c.height; s.fps = c.fps; s.gameDemand = c.demandMbps * 1e6; s.durationUs = 180 * second; s.silentRetries = 2; s.maximum = c.topMbps * 1000000; s.edgeRule = rule;
+          s.capacity = [mbps = c.linkMbps](uint64_t) { return mbps * 1e6; };
+          const Result r = simulate(s, 0x5eed + uint64_t(seed) * 7919);
+          sum.target += r.mean(r.targetMbps, 60 * second, 180 * second) / 3; sum.arrived += r.mean(r.arrivedMbps, 60 * second, 180 * second) / 3; sum.frames += r.framesBetween(60 * second, 180 * second) / 120.0 / 3;
+          sum.queue += r.queueMean() / 3; sum.queue95 += r.queueAt(0.95) / 3; sum.lowest = std::min(sum.lowest, r.lowest(60 * second, 180 * second));
+          sum.gaps += r.gaps50; sum.hitches += r.hitchesLate; sum.dropped += r.lost(60 * second, 180 * second); sum.recoveries += r.recoveriesLate; sum.stalls += r.stalls; sum.edges += r.edges; sum.wssUs += r.wssUs;
+        }
+        std::printf("%-30s %-12s %7.2f %8.2f %7.1f %7d %8d %8d %6d %7.1f %6.0f %7.1f %6llu\n", c.name, rule ? "as built" : "Host 1.1.68", sum.target, sum.arrived, sum.frames, sum.gaps, sum.hitches, sum.dropped, sum.recoveries, sum.queue, sum.queue95, sum.lowest, (unsigned long long)sum.edges);
+        return sum;
+      };
+      std::printf("%-30s %-12s %7s %8s %7s %7s %8s %8s %6s %7s %6s %7s %6s\n", "the edge of a link, 60-180 s x3", "", "target", "arrived", "frames", "50 ms", "hitches", "dropped", "recov", "queue", "p95", "lowest", "backs");
+      // At 120 pictures a second and more a frame is small against the queue, and what stands in the round trip is
+      // the queue: the push is seen two reports in, long before the queue is full.
+      const std::vector<Edge> fast{{"30 Mbps, 1920x1080 at 120", 30, 100, 120, 1920, 1080, 400}, {"30 Mbps, 1264x760 at 144", 30, 100, 144, 1264, 760, 90}, {"60 Mbps, 2084x1340 at 144", 60, 100, 144, 2084, 1340, 90}};
+      for (const auto& c : fast) {
+        const Sum before = run(c, false), built = run(c, true); const std::string name = c.name;
+        require(before.edges == 0 && before.hitches >= 15, name + ": the model no longer shows a Host 1.1.68 pushing into the link again and again");
+        require(built.edges > 0 && built.hitches * 4 <= before.hitches && built.dropped * 4 <= before.dropped, name + ": stepping back from the edge did not take three quarters of the hitches and of the loss");
+        require(built.target >= before.target && built.arrived >= before.arrived && built.queue <= before.queue && built.wssUs == 0 && built.stalls <= before.stalls, name + ": stepping back from the edge cost rate, queue or picture");
+      }
+      // At 60 a frame takes 6 to 17 ms of such a link by itself, the round trip reads that as well, and the queue has
+      // less room left above what counts as standing: about a third of the hitches stay.
+      const std::vector<Edge> slow{{"12 Mbps, 1920x1080 at 60", 12, 100, 60, 1920, 1080, 400}, {"20 Mbps, 1920x1080 at 60", 20, 100, 60, 1920, 1080, 400}};
+      for (const auto& c : slow) {
+        const Sum before = run(c, false), built = run(c, true); const std::string name = c.name;
+        require(before.edges == 0 && built.edges > 0 && built.hitches * 2 <= before.hitches && built.dropped * 2 <= before.dropped, name + ": stepping back from the edge did not halve the hitches and the loss");
+        require(built.target >= 0.97 * before.target && built.wssUs == 0 && built.stalls <= before.stalls, name + ": stepping back from the edge cost rate or picture");
+      }
+      // Shown, with only "no worse" required. A link so narrow that the frame rate rule paces the stream at 30 to 44:
+      // a frame's own time is most of what the round trip shows, and the rule finds little. And a link wider than the
+      // target's top: the rate is never raised into it.
+      const std::vector<Edge> same{{"12 Mbps, 2084x1340 at 144", 12, 100, 144, 2084, 1340, 90}, {"8 Mbps, 2084x1340 at 144", 8, 100, 144, 2084, 1340, 90}, {"42 Mbps, top 40, 1920x1080", 42, 40, 120, 1920, 1080, 400}};
+      for (const auto& c : same) {
+        const Sum before = run(c, false), built = run(c, true); const std::string name = c.name;
+        require(built.hitches <= before.hitches + 6 && built.dropped <= before.dropped * 5 / 4 + 100 && built.target >= 0.95 * before.target && built.wssUs == 0 && built.stalls <= before.stalls + 1, name + ": the rule made a link it gains little on worse");
+      }
+      // The link widens again (narrow from 40 to 80 s): the gentle way back must not hold the rate at the narrow
+      // link's. Seconds until the target is at nine tenths of what it was, per seed.
+      struct Widen { const char* name; double wideMbps, narrowMbps; int fps, width, height; double demandMbps; };
+      const std::vector<Widen> widen{{"60-25-60, 1264x760 at 144", 60, 25, 144, 1264, 760, 90}, {"60-25-60, 1920x1080 at 60", 60, 25, 60, 1920, 1080, 400}, {"100-30-100, 1920x1080 at 120", 100, 30, 120, 1920, 1080, 400}};
+      // Another flow's delay on the same path: 25 ms that build up over half a second, every 3 s or every 7 s. A queue
+      // we do not fill looks like one we do while it grows, and a step back for it is rate given away.
+      const auto ramp = [](uint64_t everyUs) { return [everyUs](uint64_t at) { const uint64_t in = at % everyUs; return at > 5 * second && in < 500 * ms ? uint64_t(double(in) * 25.0 / 500.0) : uint64_t(0); }; };
+      std::printf("%-30s %-12s %-12s %7s %7s %7s %8s %8s %6s\n", "the link widens at 80 s, x3", "", "other flow", "before", "narrow", "after", "back in", "hitches", "backs");
+      for (const auto& c : widen) for (const uint64_t every : {uint64_t(0), 7 * second, 3 * second}) {
+        int worst[2] = {};
+        for (int k = 0; k < 2; ++k) {
+          double was = 0, low = 0, after = 0; int hitches = 0; uint64_t edges = 0; char took[32] = ""; size_t at = 0;
+          for (int seed = 0; seed < 3; ++seed) {
+            Scenario s; s.name = c.name; s.width = c.width; s.height = c.height; s.fps = c.fps; s.gameDemand = c.demandMbps * 1e6; s.durationUs = 130 * second; s.silentRetries = 2; s.edgeRule = k == 1;
+            s.capacity = [wide = c.wideMbps, low = c.narrowMbps](uint64_t t) { return (t >= 40 * second && t < 80 * second ? low : wide) * 1e6; };
+            if (every) s.foreign = ramp(every);
+            const Result r = simulate(s, 0x5eed + uint64_t(seed) * 7919);
+            const double before = r.mean(r.targetMbps, 30 * second, 40 * second); int back = 99;
+            for (uint64_t t = 80 * second; t < s.durationUs; t += second) if (r.target(t) >= 0.9 * before) { back = int((t - 80 * second) / second); break; }
+            worst[k] = std::max(worst[k], back); was += before / 3; low += r.mean(r.targetMbps, 45 * second, 80 * second) / 3; after += r.mean(r.targetMbps, 80 * second, 130 * second) / 3; hitches += r.hitches; edges += r.edges;
+            at += size_t(std::snprintf(took + at, sizeof(took) - at, "%s%d", seed ? "/" : "", back));
+          }
+          std::printf("%-30s %-12s %-12s %7.1f %7.1f %7.1f %6s s %8d %6llu\n", c.name, k ? "as built" : "Host 1.1.68", every ? (every == 3 * second ? "every 3 s" : "every 7 s") : "none", was, low, after, took, hitches, (unsigned long long)edges);
+        }
+        // Alone on the path the rate is back as soon as before. Beside another flow's delay each of its ramps is one
+        // more step back on the way up: the way back takes longer, and that is this rule's cost.
+        if (!every) require(worst[1] <= worst[0] + 3, std::string(c.name) + ": the rate came back later after the link widened");
+        else require(worst[1] <= 45, std::string(c.name) + ": beside another flow's delay the rate did not come back after the link widened");
+      }
+      // That delay on a link that carries all the stream asks for: a limit kept from such steps sank under it (tried:
+      // 100 to 31 Mbps in two minutes on the 300 Mbps link). Nothing is kept, and the rate stays.
+      struct Foreign { const char* name; double linkMbps; int fps, width, height; double demandMbps; std::function<uint64_t(uint64_t)> delay; };
+      const std::vector<Foreign> foreign{
+        {"60 Mbps, ramps every 3 s", 60, 144, 1264, 760, 90, ramp(3 * second)}, {"60 Mbps, ramps every 7 s", 60, 144, 1264, 760, 90, ramp(7 * second)},
+        {"60 Mbps, 20 ms from 60 s on", 60, 144, 1264, 760, 90, [](uint64_t at) { return at > 60 * second ? uint64_t(20 * ms) : uint64_t(0); }},
+        {"300 Mbps, ramps every 3 s", 300, 120, 1920, 1080, 400, ramp(3 * second)}};
+      std::printf("%-30s %-12s %7s %8s %7s %8s %8s %6s\n", "another flow's delay, 60-130 s x2", "", "target", "arrived", "lowest", "hitches", "dropped", "backs");
+      for (const auto& c : foreign) {
+        double target[2] = {}, lowest[2] = {1e9, 1e9};
+        for (int k = 0; k < 2; ++k) {
+          double arrived = 0; int hitches = 0, dropped = 0; uint64_t edges = 0;
+          for (int seed = 0; seed < 2; ++seed) {
+            Scenario s; s.name = c.name; s.width = c.width; s.height = c.height; s.fps = c.fps; s.gameDemand = c.demandMbps * 1e6; s.durationUs = 130 * second; s.silentRetries = 2; s.edgeRule = k == 1;
+            s.capacity = [mbps = c.linkMbps](uint64_t) { return mbps * 1e6; }; s.foreign = c.delay;
+            const Result r = simulate(s, 0x5eed + uint64_t(seed) * 7919);
+            target[k] += r.mean(r.targetMbps, 60 * second, 130 * second) / 2; arrived += r.mean(r.arrivedMbps, 60 * second, 130 * second) / 2; lowest[k] = std::min(lowest[k], r.lowest(60 * second, 130 * second));
+            hitches += r.hitchesLate; dropped += r.lost(60 * second, 130 * second); edges += r.edges;
+          }
+          std::printf("%-30s %-12s %7.2f %8.2f %7.1f %8d %8d %6llu\n", c.name, k ? "as built" : "Host 1.1.68", target[k], arrived, lowest[k], hitches, dropped, (unsigned long long)edges);
+        }
+        require(target[1] >= 0.95 * target[0] && lowest[1] >= 0.8 * lowest[0], std::string(c.name) + ": another flow's delay lowered the rate");
+      }
     }
     std::printf("udp-rate-loop: %lld checks passed\n", checks);
     return 0;

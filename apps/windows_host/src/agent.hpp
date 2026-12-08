@@ -71,6 +71,10 @@
 #include <thread>
 
 namespace host {
+// path-edge-v1 (path_edge_record.hpp): the journal row of a stream whose rate stepped back from its path's edge.
+inline void recordPathEdge(const PathEdgeGate::Row& row) noexcept {
+  recordHostEvent("hostAction",{{"action",pathEdgeAction},{"ok",true},{"expected",row.kbps},{"stale",row.queueMs},{"items",row.more}});
+}
 // The worker's records (hostAction 200 stage 200 + N, stream_prepare_diagnostics.hpp) each have their own stage:
 // two meanings under one number read as each other, and one of them may be journalled ok and the other not.
 // 41 a followed mode, 42 the GPU priority and 45 the way back to the GPU encoder are written as numbers below.
@@ -890,7 +894,7 @@ class Agent {
       const auto input=grant->direct?std::make_shared<DirectInputDispatcher>([this](const DirectInputItem& item){directInput(item);}):nullptr;
       directInput_.store(input);
       auto leg=UdpProbeLeg::start(std::move(*grant),{[](uint32_t stage,uint32_t relay){recordHostEvent("hostAction",{{"action",udpProbeAction},{"stage",stage},{"error",relay},{"ok",stage==udpStageBound}});},udpResolveRelay,
-        {[this]{bridge_->keyFrame();},[this](uint64_t rtt,uint32_t received,uint32_t lost,uint32_t arrivedBytes,uint32_t sentBytes){return adaptive_.udpFeedback(rtt,received,lost,arrivedBytes,sentBytes);},[this]{adaptive_.udpBacklog();},[this](bool onUdp){adaptive_.udpPath(onUdp);return adaptive_.target();},[this](uint64_t lastGood){bridge_->recover(lastGood);},[this,session=sessionId_](const std::string& address,uint16_t port){text("{\"type\":\"udp.local\",\"protocol\":\"udp-direct-v1\",\"sessionId\":"+jsonQuote(session)+",\"address\":"+jsonQuote(address)+",\"port\":"+std::to_string(port)+"}");},[this,session=sessionId_](const std::string& address,uint16_t port){text("{\"type\":\"udp.local\",\"protocol\":\"udp-direct-v1\",\"candidateType\":\"srflx\",\"sessionId\":"+jsonQuote(session)+",\"address\":"+jsonQuote(address)+",\"port\":"+std::to_string(port)+"}");},[input,relative=udpRelativeAllowed_](uint32_t sequence,uint16_t,const std::string& body){try{if(input&&validDirectInput(JsonParser::parse(body),relative))input->submit(false,{sequence,body,hostMonotonicUs()});}catch(...){}},[this](uint32_t from){bridge_->tilesLost(from);}},
+        {[this]{bridge_->keyFrame();},[this](uint64_t rtt,uint32_t received,uint32_t lost,uint32_t arrivedBytes,uint32_t sentBytes){const int target=adaptive_.udpFeedback(rtt,received,lost,arrivedBytes,sentBytes);if(const auto edge=adaptive_.takeEdge())recordPathEdge(*edge);return target;},[this]{adaptive_.udpBacklog();},[this](bool onUdp){adaptive_.udpPath(onUdp);return adaptive_.target();},[this](uint64_t lastGood){bridge_->recover(lastGood);},[this,session=sessionId_](const std::string& address,uint16_t port){text("{\"type\":\"udp.local\",\"protocol\":\"udp-direct-v1\",\"sessionId\":"+jsonQuote(session)+",\"address\":"+jsonQuote(address)+",\"port\":"+std::to_string(port)+"}");},[this,session=sessionId_](const std::string& address,uint16_t port){text("{\"type\":\"udp.local\",\"protocol\":\"udp-direct-v1\",\"candidateType\":\"srflx\",\"sessionId\":"+jsonQuote(session)+",\"address\":"+jsonQuote(address)+",\"port\":"+std::to_string(port)+"}");},[input,relative=udpRelativeAllowed_](uint32_t sequence,uint16_t,const std::string& body){try{if(input&&validDirectInput(JsonParser::parse(body),relative))input->submit(false,{sequence,body,hostMonotonicUs()});}catch(...){}},[this](uint32_t from){bridge_->tilesLost(from);}},
         [](uint32_t stage,uint32_t reason,uint32_t cause){recordHostEvent("hostAction",{{"action",udpPathAction},{"stage",stage},{"error",reason},{"cause",cause},{"ok",stage!=udpPathOnWss}});}});
       if(auto old=udpProbe_.exchange(std::move(leg)))old->close();
     } catch (...) { }

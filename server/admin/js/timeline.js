@@ -385,6 +385,10 @@ export function hostEntries(hostList) {
         v.stage === 2 && v.cause ? t('timeline.221', { part: hostHeldPartText[v.cause] ?? v.cause, value: ((v.expected ?? 0) / 1000).toFixed(1) }) : null,
         v.stage === 4 && Number.isInteger(v.expected) ? t('timeline.222', { value: (v.expected / 1000).toFixed(1) }) : null,
         v.items ? t('timeline.223', { count: v.items }) : null]
+      // The rate stepped back from the edge of its path (hostAction 278, apps/windows_host/src/path_edge_record.hpp):
+      // the rate it left in kbit/s, the queue that stood then in ms, and the steps since the last row that got none.
+      : v.action === 278 ? [Number.isInteger(v.expected) && v.expected > 0 ? t('timeline.228', { value: (v.expected / 1000).toFixed(1) }) : null,
+        Number.isInteger(v.stale) ? t('timeline.229', { value: v.stale }) : null, v.items ? t('timeline.223', { count: v.items }) : null]
       // The desktop's own frame rate, as the encoder is told it.
       : v.action === 200 && v.stage === 254 && Number.isInteger(v.error) && v.error > 0 ? arrivalRateDetail(v.error)
       // A launcher picture (hostAction 280): what the Host answered and the picture's size, never the picture.

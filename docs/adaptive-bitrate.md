@@ -303,6 +303,57 @@ fed by the UDP leg (`native/windows_video/udp_media.hpp`):
   pause left, undone within 1–5 s. The existing rows: 20 % loss for 2 s back in
   6–12 s where it took 13–18 s; a pause followed by 2 s of 30 % loss keeps
   44–58 Mbps at +2 s where it had 27–45, with 3–4 stalls where it had 2.
+- **The edge of the path** (`path-edge-v1`). A link that carries less than the
+  stream would use is found by raising the rate into it, and each time that
+  ended in loss. Traced in the loop test on a 30 Mbps link with a 40 ms queue
+  under a 1920×1080 game at 120 fps: the gentle climb crosses the link, probing
+  stops once the queue stands 10 ms deep, and the rate is then held where it is
+  while the queue grows 3 ms a report. The delay cut comes at 30 ms, when the
+  queue is all but full; the repairs of what it then drops come on top (37.8
+  Mbps into the 30 Mbps link for one report), and one such push costs about 200
+  datagrams and a picture gap of 110–150 ms. The cut is climbed back in 3 s and
+  nothing of it is kept, so the next push follows. Now a queue that stands over
+  reports in a row and has grown 2 ms since the first of them (the second
+  report at the earliest; one that shrank by a tenth starts the measure
+  again), within a second of a raise by probing, is that raise's own: the target steps back 6 % at once and
+  comes back at the gentle step up to 5 % past the rate it left. "Stands" is
+  10 ms or 0.6 of a frame's interval, whichever is more: a frame takes its own
+  time through the narrowest link and the `TAIL` behind it waits for part of
+  that, so at 30–60 fps on a narrow link the round trip reads 10–17 ms above
+  its floor with no queue behind it. Not while the delay read is a pause's own,
+  the encoder does not follow its target, or the stream uses less than 70 % of
+  its target. No limit is kept from a step: tried in the same loop, a
+  remembered limit sank under another flow's delay (a 300 Mbps link whose
+  delay rose 25 ms every 3 s took a 100 Mbps stream to 31 in two minutes), and
+  trims held under one kept the rate at a narrow link's after it had widened.
+  Simulated (`udp_rate_loop_test.cpp`, "the edge of a link": three runs each,
+  the counts of 60–180 s summed, a Host without the rule against this one):
+
+  | link, stream | gaps ≥ 100 ms | gaps ≥ 50 ms | datagrams dropped | mean target (Mbps) | queue p95 (ms) |
+  | --- | --- | --- | --- | --- | --- |
+  | 30 Mbps, 1920×1080 at 120 | 33 → 2 | 172 → 20 | 7,933 → 666 | 27.4 → 28.3 | 34 → 24 |
+  | 30 Mbps, 1264×760 at 144 | 27 → 0 | 153 → 16 | 8,793 → 184 | 27.5 → 28.4 | 35 → 25 |
+  | 60 Mbps, 2084×1340 at 144 | 27 → 0 | 158 → 18 | 19,321 → 742 | 54.9 → 57.0 | 36 → 26 |
+  | 12 Mbps, 1920×1080 at 60 | 38 → 12 | 175 → 77 | 6,691 → 2,010 | 10.8 → 11.0 | 33 → 29 |
+  | 20 Mbps, 1920×1080 at 60 | 34 → 13 | 171 → 71 | 9,454 → 3,247 | 18.1 → 18.2 | 31 → 28 |
+  | 12 Mbps, 2084×1340 (paced at 60–70) | 32 → 14 | 214 → 78 | 5,558 → 2,326 | 10.7 → 10.9 | 34 → 28 |
+  | 8 Mbps, 2084×1340 (paced at 44) | 18 → 17 | 196 → 222 | 4,119 → 3,157 | 7.3 → 7.4 | 33 → 33 |
+  | 42 Mbps, top 40, 1920×1080 at 120 | 2 → 2 | 12 → 12 | 667 → 667 | 39.8 → 39.8 | 22 → 21 |
+
+  The gain is in the first three rows; at 60 fps a third of the gaps stay, and
+  a link so narrow that the stream is paced at 44 gains nothing. On the 12 Mbps
+  row of the larger picture the steadier target also keeps the frame rate rule
+  at 60 fps, where it had moved between 60 and 75 (70 pictures a second on
+  average before, 60 now). A link wider than the target's top is not touched. After a link widens again (60–25–60
+  and 100–30–100 Mbps) the target is back at nine tenths as soon as before
+  (4–19 s against 10–25 s). Beside another flow's delay on a link that carries
+  all the stream asks for, the rate stays (56–57 of 60 Mbps, 100 of 100).
+  The cost: beside such a delay that returns every 3 s, each of its ramps is
+  one more step back while the rate climbs, and the way back after a link
+  widened took 18–41 s where it took 11–20 s. Each stream writes its steps to
+  the Host journal, one row a minute at most (hostAction 278,
+  `path_edge_record.hpp`: the rate it left, the queue then, the steps since
+  the last row). Simulated only; not seen on a real narrow path.
 - **Backlog.** Video refused by the UDP pacer triggers the overflow guard.
 
 These three rules come from `udp_rate_loop_test.cpp`, which runs the real

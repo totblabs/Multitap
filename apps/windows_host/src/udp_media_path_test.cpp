@@ -608,6 +608,26 @@ void sessionSignals(){
   session.udpPath(true);session.start("s",{true,20000000,100000000},60,[&](const std::string&,int value){published.push_back(value);});Sleep(200);const auto now=published.size();session.queue(0,8*1024*1024,1);require(published.size()==now+1,"A new stream inherited the UDP path");
   session.stop();require(session.udpFeedback(1000,1,0)==0,"A stopped session answered");++passed;
 }
+// path-edge-v1 (bitrate_controller.hpp, path_edge_record.hpp), one stream on UDP: it uses its target and the target
+// is being raised; then the round trip rises 11 and 14 ms above its floor. One step back of 6 %, published to the
+// worker, and one journal row for the Agent to write.
+void sessionEdge(){
+  uint64_t now=1000,pts=0;AdaptiveBitrateSession session;session.clock([&]{return now;});std::vector<int> published;
+  const auto begin=[&]{session.start("s",{true,20000000,100000000},60,[&](const std::string&,int value){published.push_back(value);});session.udpPath(true);};
+  const auto report=[&](uint64_t rttUs){
+    for(int frame=0;frame<6;++frame){now+=16667;pts+=16667;std::vector<uint8_t> bytes(size_t(session.target())/8/60,0);bytes[0]=1;for(int i=0;i<8;++i)bytes[4+i]=uint8_t(pts>>(8*i));session.outgoing(false,bytes);}
+    return session.udpFeedback(rttUs,400,0,100000,100000);};
+  begin();for(int n=0;n<20;++n)report(20000);
+  const int before=session.target();require(before>=30000000&&before<100000000&&!session.takeEdge(),"Edge: fixture, a rate that is being raised");
+  require(report(31000)==before&&!session.takeEdge(),"Edge: one report with a standing queue moved the rate");
+  const int stepped=report(34000);const auto row=session.takeEdge();
+  require(stepped==session.target()&&stepped>=int(0.93*before)&&stepped<=int(0.96*before)&&published.back()==stepped,"Edge: the growing queue was not stepped back from, or the worker was not told");
+  require(row&&*row==PathEdgeGate::Row{uint32_t(before)/1000,14,0}&&!session.takeEdge(),"Edge: the step back left no journal row, or left it twice");
+  // A new session starts its own record: its first step gets a row though the minute is not over.
+  begin();for(int n=0;n<20;++n)report(20000);report(31000);report(34000);
+  require(session.takeEdge().has_value(),"Edge: a new session's first step back was held back by the session before it");
+  session.stop();require(!session.takeEdge(),"Edge: a stopped session kept a row");++passed;
+}
 }
 // What this PC's socket refuses is counted, said in stream.stats and recorded: at once, then at most every 10 s.
 void socketRefusals(){
@@ -657,7 +677,7 @@ void legLate(){
 int main(){
   try{
     socketRefusals();legLate();
-    for(const auto& scenario:{exchangeRules,proofRequired,switching,firstIdrStaysOnWss,directInputGates,staleProof,fallback,pauses,retry,legEnds,tooLarge,soundAgain,stalledLeg,hostile,keyframeRequests,lossAnswers,tilesKept,bitrate,arrival,statistics,exhausted,sessionSignals})scenario();
+    for(const auto& scenario:{exchangeRules,proofRequired,switching,firstIdrStaysOnWss,directInputGates,staleProof,fallback,pauses,retry,legEnds,tooLarge,soundAgain,stalledLeg,hostile,keyframeRequests,lossAnswers,tilesKept,bitrate,arrival,statistics,exhausted,sessionSignals,sessionEdge})scenario();
     std::cout<<"{\"kind\":\"udp-media-path\",\"passed\":"<<passed<<",\"link\":\"simulated\",\"sockets\":false}\n";return 0;
   }catch(const std::exception& error){std::cerr<<"UDP media path check failed: "<<error.what()<<"\n";return 1;}
 }

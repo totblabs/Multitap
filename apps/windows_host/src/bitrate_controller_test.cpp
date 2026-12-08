@@ -9,6 +9,7 @@
 // are not congestion, and a stable rate on an idle desktop. A simulation, not a
 // real relay/VM measurement.
 #include "bitrate_controller.hpp"
+#include "path_edge_record.hpp"
 #include <algorithm>
 #include <cmath>
 #include <cstdint>
@@ -563,6 +564,75 @@ int main(int argc, char** argv) {
         require(near.controller.target() <= int(0.55 * before) && far.controller.target() >= int(0.84 * before), "Arrival: short reports were not compared across an empty one, or were across half a second");
       }
       std::cout << "{\"kind\":\"bitrate-controller-arrival\",\"passed\":16}\n";
+      // path-edge-v1: the queue a raise of the rate is filling. One report: 100 ms of video at `load` of the target,
+      // `share` of it arrived, with that round trip (its floor is 20 ms). The rate is being raised when a case begins.
+      struct Edge {
+        host::BitrateController controller{20000000, 100000000}; uint64_t now = 1000000, pts = 0;
+        Edge() { controller.geometry(1920, 1080, 60); controller.pathChanged(); run(20, 20000); }
+        void run(int reports, uint64_t rttUs, double load = 1, double share = 1) {
+          for (int n = 0; n < reports; ++n) {
+            for (int frame = 0; frame < 6; ++frame) { now += 16667; controller.sent(now, true, 1, pts += 16667, size_t(double(controller.target()) * load / 8 / 60)); }
+            const uint64_t sent = uint64_t(double(controller.target()) * load / 80);
+            (void)controller.udpFeedback(now, rttUs, sent / 1200, 0, uint64_t(double(sent) * share), sent);
+          }
+        }
+      };
+      {  // A queue of 11 ms, then 14: one step back of 6 % at the second report, long before the 30 ms of a delay cut.
+        Edge e; const int before = e.controller.target(); require(before >= 30000000 && before <= 40000000, "Edge: fixture, the rate that was being raised");
+        e.run(1, 31000); require(e.controller.edges() == 0 && e.controller.target() == before, "Edge: one report of a standing queue moved the rate");
+        e.run(1, 34000); const int stepped = e.controller.target();
+        require(e.controller.edges() == 1 && stepped >= int(0.93 * before) && stepped <= int(0.96 * before), "Edge: a queue that grew behind a raise was not stepped back from by 6 %");
+        // One step for one raise: the queue grows for a moment yet, and no second step follows.
+        e.run(1, 37000); e.run(1, 40000); require(e.controller.edges() == 1 && e.controller.target() == stepped, "Edge: a second step back followed the same raise");
+        // The way back is the gentle one: a second and a half of a clear path brings about the rate it left, not a quarter more.
+        e.run(15, 20000); const int back = e.controller.target();
+        require(back > stepped && back <= int(1.03 * before), "Edge: the way back to the edge was not gentle");
+        // Past the rate it left by 5 % with no queue: no edge there, plain probing again.
+        e.run(30, 20000); require(e.controller.target() >= int(1.5 * before) && e.controller.edges() == 1, "Edge: a rate passed without a queue kept the climb gentle");
+      }
+      {  // A queue that stands and does not grow is held as before (no probing into it, no step).
+        Edge e; const int before = e.controller.target(); e.run(1, 31000); e.run(3, 31500);
+        require(e.controller.edges() == 0 && e.controller.target() == before, "Edge: a queue that did not grow was stepped back from");
+      }
+      {  // A queue that wobbles is not one that grows: after it shrank by a tenth the measure starts again (11, 12,
+         // 10.2, 12.5, 13.2 ms: 2.2 ms above its first report, 0.7 above the first since it shrank).
+        Edge e; const int before = e.controller.target(); e.run(1, 31000); e.run(1, 32000); e.run(1, 30200); e.run(1, 32500); e.run(1, 33200);
+        require(e.controller.edges() == 0 && e.controller.target() == before, "Edge: a queue that wobbles was taken for one that grows");
+      }
+      {  // A queue that grows more than a second after the last raise is not that raise's.
+        Edge e; const int before = e.controller.target(); e.run(12, 32000); e.run(1, 36000);
+        require(e.controller.edges() == 0 && e.controller.target() == before, "Edge: a queue long after the last raise was taken for the raise's");
+      }
+      {  // Paced at 30 pictures a second a frame's own time through a narrow link reads as up to 20 ms: 11 and 14 ms
+         // are no queue there, 21 and 24 are.
+        Edge e; e.controller.paced(30); e.run(1, 31000); e.run(1, 34000);
+        require(e.controller.edges() == 0, "Edge: a frame's own time at 30 pictures a second was taken for a queue");
+        e.run(1, 41000); e.run(1, 44000); require(e.controller.edges() == 1, "Edge: a queue above a frame's own time was not stepped back from at 30 pictures a second");
+      }
+      {  // A stream that uses half its target fills nothing by a raise.
+        Edge e; const int before = e.controller.target(); e.run(5, 20000, 0.5); const int raised = e.controller.target(); e.run(1, 31000, 0.5); e.run(1, 34000, 0.5);
+        require(raised > before && e.controller.edges() == 0 && e.controller.target() == raised, "Edge: a stream that does not use its target was stepped back");
+      }
+      {  // Right after a pause of the path (a deep short report, then a whole one) the round trip is the pause's own.
+        Edge e; e.run(1, 20000, 1, 0.3); e.run(1, 31000); e.run(1, 34000);
+        require(e.controller.pauses() == 1 && e.controller.edges() == 0, "Edge: the delay a pause left was taken for a raise's queue");
+      }
+      {  // Without the rule (a Host before 1.1.69): the rate is held where the queue grows.
+        Edge e; e.controller.pathEdge(false); const int before = e.controller.target(); e.run(1, 31000); e.run(1, 34000);
+        require(e.controller.edges() == 0 && e.controller.target() == before, "Edge: the rule's switch does not switch it off");
+      }
+      {  // The journal's gate (path_edge_record.hpp): the first step gets a row, then one a minute at most, and that
+         // row carries the deepest queue among the steps since, with the rate that one left.
+        host::PathEdgeGate gate;
+        const auto first = gate.stepped(1000000, 30000000, 14.4);
+        require(first && *first == host::PathEdgeGate::Row{30000, 14, 0}, "Edge record: the first step got no row of its own");
+        require(!gate.stepped(20000000, 31000000, 22.0) && !gate.stepped(60900000, 29000000, 12.0), "Edge record: more than one row within a minute");
+        const auto next = gate.stepped(61000000, 28000000, 13.0);
+        require(next && *next == host::PathEdgeGate::Row{31000, 22, 2}, "Edge record: the minute's row does not carry its deepest queue and the steps without a row");
+        const auto alone = gate.stepped(200000000, 27000000, 11.0);
+        require(alone && *alone == host::PathEdgeGate::Row{27000, 11, 0}, "Edge record: a row kept what the row before it told");
+      }
+      std::cout << "{\"kind\":\"bitrate-controller-edge\",\"passed\":9}\n";
     }
     udpLossPatterns();
     std::cout << "{\"kind\":\"bitrate-controller-sim-summary\",\"passed\":true,\"simulatedLink\":true,\"realRelay\":false,\"realEncoder\":false}\n";
