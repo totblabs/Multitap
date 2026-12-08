@@ -461,7 +461,10 @@ test('A Host whose clipboard is not ready for a moment says "not now": the pair 
 });
 
 test('A narrower grant is "never in this session" for a dial, and an ended session is 401',async t=>{
-  const f=await fixture(t),host=await f.host(),session=await f.session(host);
+  // No authorization sweep in this test: it asks what a message and a dial are answered between a change in the
+  // store and the sweep that acts on it. With the fixture's 10 ms sweep the session was often ended first (the pair
+  // then hears session_ended), and the test lost that race in 16 of 40 runs alone and once on the Linux runner.
+  const f=await fixture(t,{relayOptions:{authorizationMs:3600000}}),host=await f.host(),session=await f.session(host);
   const clientUrl=f.url(session.connection.clipboardWebSocketUrl),hostUrl=f.url(session.start.clipboardUrl);
   const pair=await f.pair(session);
   f.store.updateAssignmentPolicy('alice','pve-810',{clipboardPolicy:{...allowedPolicy,filesToRemote:false}},'fixture');
