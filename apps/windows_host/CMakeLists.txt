@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.20)
-project(MultitapHost VERSION 1.1.66 LANGUAGES CXX)
+project(MultitapHost VERSION 1.1.67 LANGUAGES CXX)
 # No build-machine folder in the programs (__FILE__, std::source_location); before any target.
 include(../../native/cmake/msvc-source-paths.cmake)
 option(MULTITAP_SIGNIN_BACKEND "Compile the broker-admitted signin backend (machine preference defaults ON)" OFF)
@@ -275,6 +275,11 @@ target_compile_options(MultitapHostResumeTest PRIVATE /W4 /WX /permissive- /EHsc
 # 15 s; a pair that stayed ready starts the count again), and what a held and resumed stream changes about it.
 add_executable(MultitapHostClipboardReconnectTest EXCLUDE_FROM_ALL src/clipboard_reconnect_test.cpp)
 target_compile_options(MultitapHostClipboardReconnectTest PRIVATE /W4 /WX /permissive- /EHsc /utf-8)
+# host-held-v1: the Host's own stand-still records (one row a minute, the relay's gap, the loop's slow pass and late
+# wait) and the rule that keeps a relayed stream's display ready when only the publication's tick is old.
+add_executable(MultitapHostHeldRecordTest EXCLUDE_FROM_ALL src/held_record_test.cpp)
+target_link_libraries(MultitapHostHeldRecordTest PRIVATE host_engine)
+target_compile_options(MultitapHostHeldRecordTest PRIVATE /W4 /WX /permissive- /EHsc /utf-8)
 # channel-resume-v1: which ends of a print, drive or USB channel are dialled again, whether the stream is away,
 # and the bounded redial after a resume or after a pair that lived.
 add_executable(MultitapHostChannelRedialTest EXCLUDE_FROM_ALL src/channel_redial_test.cpp)

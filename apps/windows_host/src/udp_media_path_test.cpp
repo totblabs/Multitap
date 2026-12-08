@@ -625,9 +625,38 @@ void socketRefusals(){
   require(rows()==2&&link.records.back().first==udpPathRefused&&double(firstRow)+double(link.records.back().second)==link.stat("udpSendRefused"),"The later refusals were not recorded once the 10 s had passed");
   ++passed;
 }
+// host-held-v1: the leg's own thread did not pump for half a second while media was on UDP. One row with the gap
+// and how much of it was the leg's own work; none on WebSocket or for a shorter gap; one every 10 s at most.
+void legLate(){
+  const auto rows=[](const Link& link){return std::count_if(link.records.begin(),link.records.end(),[](const auto& row){return row==std::pair{udpPathHeld,uint32_t(udpPathLegLate)};});};
+  const auto cause=[](const Link& link){for(size_t k=link.records.size();k--;)if(link.records[k]==std::pair{udpPathHeld,uint32_t(udpPathLegLate)})return link.causes[k];return uint32_t(0);};
+  require(udpLegLateCause(4801000,3000)==(4801u|3u<<16)&&udpLegLateCause(999,999)==0&&udpLegLateCause(70000000,90000000)==(65535u|65535u<<16),"The row's two times are not packed as written");
+  {Link link;link.wssFeedback=true;auto pts=onUdp(link);play(link,300,pts);
+    require(rows(link)==0,"An ordinary pace was called late");
+    // 499 ms between two pumps (the step adds its own millisecond): under the limit.
+    link.now+=498000;link.step();require(rows(link)==0,"A gap under half a second was recorded");
+    play(link,300,pts);
+    // 4.801 s between two pumps, of which the thread waited 4.798 s: 3 ms were its own work.
+    link.path.waited(4798000);link.now+=4800000;link.step();
+    require(rows(link)==1&&cause(link)==(4801u|3u<<16),"The leg's 4.8 s were not recorded with the part that was its own work");
+    play(link,2000,pts);require(link.stat("udpPath")==1,"The stream left UDP: the next checks would prove nothing");
+    // Again within 10 s: no second row.
+    link.now+=600000;link.step();require(rows(link)==1,"A second row came within 10 s");
+    play(link,10000,pts);require(link.stat("udpPath")==1,"The stream left UDP: the next check would prove nothing");
+    // After them: a row again, of exactly the limit. No wait was told: all of it was the leg's own work, and the
+    // wait told for an earlier pump is not counted again.
+    link.now+=499000;link.step();require(rows(link)==2&&cause(link)==(500u|500u<<16),"A gap of exactly half a second after the 10 s was not recorded, or kept an older pump's wait");
+    // A wait told longer than the gap (two readings of the clock) is no work at all, not a huge number.
+    play(link,10000,pts);require(link.stat("udpPath")==1,"The stream left UDP: the next check would prove nothing");
+    link.path.waited(9000000);link.now+=499000;link.step();require(rows(link)==3&&cause(link)==500u,"A wait longer than the gap was not read as no work");
+    ++passed;}
+  // Media on WebSocket: the leg carries nothing there, and nothing is recorded.
+  {Link link;require(!route(link,video(1000,true)),"The first IDR did not stay on WebSocket");link.handshake();link.step(5);
+    require(link.stat("udpPath")==0,"The stream is not on WebSocket");link.now+=4800000;link.step();require(rows(link)==0,"A gap was recorded with media on WebSocket");++passed;}
+}
 int main(){
   try{
-    socketRefusals();
+    socketRefusals();legLate();
     for(const auto& scenario:{exchangeRules,proofRequired,switching,firstIdrStaysOnWss,directInputGates,staleProof,fallback,pauses,retry,legEnds,tooLarge,soundAgain,stalledLeg,hostile,keyframeRequests,lossAnswers,tilesKept,bitrate,arrival,statistics,exhausted,sessionSignals})scenario();
     std::cout<<"{\"kind\":\"udp-media-path\",\"passed\":"<<passed<<",\"link\":\"simulated\",\"sockets\":false}\n";return 0;
   }catch(const std::exception& error){std::cerr<<"UDP media path check failed: "<<error.what()<<"\n";return 1;}

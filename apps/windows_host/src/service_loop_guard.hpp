@@ -3,6 +3,7 @@
 #include <array>
 #include <atomic>
 #include <functional>
+#include <optional>
 
 namespace host {
 // Steps of the boot service's one-second loop (serviceMain). Fixed numbers:
@@ -43,6 +44,34 @@ class ServiceLoopGuard {
     } catch (...) {}
   }
   Record record_; uint64_t windowMs_; std::array<State, size_t(ServiceLoopStep::count)> states_{};
+};
+// host-held-v1 (held_record.hpp): the parts of one pass, and the pass's own times. `part` is called when a part
+// is done: the time since the mark before it is that part's. Pure: the caller's clock.
+enum class ServiceLoopPart : uint32_t { marker = 1, autologon = 2, nativeDisplay = 3, privateDiagnostic = 4, sessionChange = 5, connection = 6, maintenance = 7, profileRecovery = 8, displayV2Recovery = 9, displayAdapters = 10, renderObservation = 11, capabilities = 12, boot = 13 };
+class ServiceLoopPass {
+ public:
+  // A pass this long, or a wait this late, is written. The display publication allows a pass two seconds
+  // (native_display_files.hpp); its readers call it old about a second after that.
+  static constexpr uint64_t slowMs = 1500, lateMs = 1500;
+  struct Slow { uint64_t passMs = 0, partMs = 0; ServiceLoopPart part{}; bool operator==(const Slow&) const = default; };
+  // The wait that was asked `askedMs` came back and a pass begins: how late it came, when that is lateMs or
+  // more. A wait that a signal ended early is never late, and the first pass has no wait before it.
+  std::optional<uint64_t> woke(uint64_t nowMs, uint64_t askedMs) {
+    const uint64_t waited = ended_ ? nowMs - endedMs_ : 0;
+    startMs_ = markMs_ = nowMs; slowestMs_ = 0; slowest_ = {};
+    return ended_ && waited >= askedMs + lateMs ? std::optional<uint64_t>(waited - askedMs) : std::nullopt;
+  }
+  void part(ServiceLoopPart part, uint64_t nowMs) {
+    const uint64_t took = nowMs - markMs_; markMs_ = nowMs;
+    if (took > slowestMs_) { slowestMs_ = took; slowest_ = part; }
+  }
+  // The pass is over: itself and its slowest part, when it took slowMs or more.
+  std::optional<Slow> ended(uint64_t nowMs) {
+    ended_ = true; endedMs_ = nowMs;
+    return nowMs - startMs_ >= slowMs ? std::optional<Slow>(Slow{nowMs - startMs_, slowestMs_, slowest_}) : std::nullopt;
+  }
+ private:
+  uint64_t startMs_ = 0, markMs_ = 0, endedMs_ = 0, slowestMs_ = 0; ServiceLoopPart slowest_{}; bool ended_ = false;
 };
 // A flag the loop reads on each pass. Setting it also wakes the loop (its
 // change event), so a new readiness observation is announced at once instead

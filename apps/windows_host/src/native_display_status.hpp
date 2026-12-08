@@ -54,14 +54,24 @@ inline SERVICE_STATUS_PROCESS nativeLeaseServiceStatus(){
   static LeaseServiceStatus status;
   return status.read(std::chrono::steady_clock::now(),GetCurrentProcessId(),queryHostServiceStatus);
 }
-inline Json nativeDisplayLeaseSnapshot(){
+// The lease snapshot with the age of its tick in place of the verdict on it: every other check of
+// nativeDisplayLeaseSnapshot is made. For the one reader that has other proof of the outputs than the tick: the
+// service's own capability report while it relays a stream (ServiceBridge::capabilities).
+struct NativeLeaseReading { Json snapshot; uint64_t ageMs=0; bool fresh()const{return ageMs<=nativeDisplaySnapshotMaxAgeMs;} };
+inline NativeLeaseReading nativeDisplayLeaseReading(){
   const auto path=machineDirectory()/L"native-display-state.json";
   if(!trustedMachineFile(path)||std::filesystem::file_size(path)>4096)throw std::runtime_error("native_display_snapshot_invalid");
-  std::ifstream file(path,std::ios::binary);const auto snapshot=JsonParser::parse(std::string((std::istreambuf_iterator<char>(file)),{}));
+  std::ifstream file(path,std::ios::binary);auto snapshot=JsonParser::parse(std::string((std::istreambuf_iterator<char>(file)),{}));
   const auto status=nativeLeaseServiceStatus();
-  if(status.dwCurrentState!=SERVICE_RUNNING||!nativeDisplaySnapshotFresh(snapshot,GetTickCount64(),status.dwProcessId))throw std::runtime_error("native_display_snapshot_invalid");
+  const auto age=nativeDisplaySnapshotAgeMs(snapshot,GetTickCount64(),status.dwProcessId);
+  if(status.dwCurrentState!=SERVICE_RUNNING||!age)throw std::runtime_error("native_display_snapshot_invalid");
   if(!nativeConfigMatchesLease(nativeDisplayConfig(),snapshot))throw std::runtime_error("native_display_snapshot_invalid");
-  return snapshot;
+  return {std::move(snapshot),*age};
+}
+inline Json nativeDisplayLeaseSnapshot(){
+  auto reading=nativeDisplayLeaseReading();
+  if(!reading.fresh())throw std::runtime_error("native_display_snapshot_invalid");
+  return std::move(reading.snapshot);
 }
 inline Json nativeDisplayCleanupLeaseSnapshot(DWORD expectedServicePid,const std::string& instance,uint32_t generation){
   const auto path=machineDirectory()/L"native-display-state.json";

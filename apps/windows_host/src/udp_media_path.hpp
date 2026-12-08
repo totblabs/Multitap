@@ -28,8 +28,18 @@ inline constexpr uint32_t udpPathRefused=4;
 enum UdpPathReason:uint32_t{udpPathProven=1,udpPathNewStream=2,udpPathSilent=3,udpPathTooLarge=4,udpPathStalled=5,udpPathExhausted=6,udpPathSealFailed=7,udpPathSocketFailed=8,
   // With stage 3: the client's network was away and is heard again on UDP (udp_path_pause.hpp). `cause` is how long
   // no report came, in milliseconds. Written for pauses of udpPauseRecordUs and more: the ones a verdict was near.
-  udpPathPaused=9};
-inline constexpr uint64_t udpPauseRecordUs=700000;
+  udpPathPaused=9,
+  // With stage 3, host-held-v1 (held_record.hpp): this leg's own thread, whose pump runs every millisecond or so while
+  // media is on UDP, did not pump for udpLegLateUs or more. `cause`: that gap in ms in its low 16 bits (65535 at
+  // most), and above them how much of it the thread did not spend waiting for its timer, its socket or a wake, in
+  // ms (all of the gap: the leg was held inside its own work, on a lock, a hook or a journal row; none of it: its
+  // thread asked for a millisecond and was not woken). One row every 10 s at most.
+  udpPathLegLate=10};
+inline constexpr uint64_t udpPauseRecordUs=700000,udpLegLateUs=500000;
+inline uint32_t udpLegLateCause(uint64_t gapUs,uint64_t workedUs){
+  const auto ms=[](uint64_t us){return uint32_t(std::min<uint64_t>(us/1000,65535));};
+  return ms(gapUs)|ms(workedUs)<<16;
+}
 // What the path may ask of its session. They only store (AgentBridge::keyFrame) or
 // take a short lock, and none is called once `detach` returns: the leg's thread can
 // outlive the Agent.
@@ -190,6 +200,12 @@ class UdpMediaPath {
       sender_=std::make_unique<udpcore::Sender>(target,nowUs,udpcore::randomChallenge);keyed_=true;
     }
     if(!sender_)return;
+    // host-held-v1: read before this pump changes the path, so a gap is measured on the path it happened on.
+    if(onUdp_&&pumpedAt_&&nowUs>pumpedAt_&&nowUs-pumpedAt_>=udpLegLateUs&&(!lateAt_||nowUs-lateAt_>=refusedRecordUs)){
+      const uint64_t gap=nowUs-pumpedAt_;
+      lateAt_=nowUs;if(record_)record_(udpPathHeld,udpPathLegLate,udpLegLateCause(gap,gap>waitedUs_?gap-waitedUs_:0));
+    }
+    pumpedAt_=nowUs;waitedUs_=0;
     for(const auto& change:changes)apply(change,nowUs);
     for(auto& item:items)feed(item,nowUs);
     decide(nowUs);
@@ -206,6 +222,9 @@ class UdpMediaPath {
       refusedRecorded_=count;refusedAt_=nowUs;
     }
   }
+  // Leg thread, before a pump: how long the thread waited (for its timer, its socket or a wake) since the pump before.
+  // What is left of the time between the two pumps went into the leg's own work.
+  void waited(uint64_t us){waitedUs_=us;}
   // Leg thread: its sender's timer, in microseconds; 0 with nothing to send. 200 ms
   // TAILs and what is left in the queue need no pacing precision off UDP. On UDP, what the
   // sender holds leaves a clump at a time (udp_media.hpp, wireClumpUs).
@@ -342,6 +361,7 @@ class UdpMediaPath {
   bool onUdp_=false,over_=false,holding_=false;uint64_t switchedAt_=0,feedbackAt_=0,keyFrameAt_=0,lossAt_=0;uint32_t received_=0,lost_=0;
   static constexpr int udpSilentRetries=2;int silentRetries_=0;UdpPathPause pause_;
   static constexpr uint64_t refusedRecordUs=10000000;uint64_t refusedRecorded_=0,refusedAt_=0;uint32_t sendError_=0;
+  uint64_t pumpedAt_=0,waitedUs_=0,lateAt_=0;  // host-held-v1 (udpPathLegLate)
   uint64_t wireAt_=0,datagramsAt_=0;double meanDatagram_=1200;  // the sender's counters at the last FEEDBACK
 };
 }

@@ -38,6 +38,7 @@
 #include "display_maintenance.hpp"
 #include "operational_log.hpp"
 #include "service_loop_guard.hpp"
+#include "held_record.hpp"
 #include "service_configuration_change.hpp"
 #include "host_diagnostics.hpp"
 #include "encoder_diagnostics.hpp"
@@ -709,9 +710,22 @@ class ServiceBridge final : public AgentBridge {
     // Unused value: the read refuses (throws) an untrusted settings file. About
     // 0.2 wakeups (idle_wake_test); a cache would keep an unopened file's {} unchecked.
     const auto settings = readPublicConfig();
-    bool viewportDegraded=false;
+    bool viewportDegraded=false;std::optional<Json> leaseSnapshot;
     if(nativeDisplaySelected()){
-      bool verified=false;std::string leaseKey;try{const auto snapshot=nativeDisplayLeaseSnapshot();leaseKey=nativeDisplayLeaseKey(snapshot);verified=nativeActivationPublished(snapshot)&&nativeActivationGate_.readinessAllowed(std::to_string(session)+":"+leaseKey);}catch(...){ }
+      // The publication's tick is the service loop's: a pass held up for more than three seconds leaves it older
+      // than its readers accept. Field 2026-12-08: that happened under a stream, this report called the display
+      // "pending" for the eight seconds to the next heartbeat, and the broker closed the session's clipboard on
+      // it. An old tick says nothing new about the lease (every change is published at once, by whoever makes
+      // it); what it leaves unproven is that the outputs are still there, and the video this service is relaying
+      // from them proves that (nativeLeaseReadingAccepted). What the publication says is read as before.
+      bool verified=false;std::string leaseKey;
+      try{
+        auto reading=nativeDisplayLeaseReading();
+        if(!nativeLeaseReadingAccepted(reading.fresh(),videoRelayed()))throw std::runtime_error("native_display_snapshot_invalid");
+        if(!reading.fresh()){const auto now=GetTickCount64();std::lock_guard lock(heldLeaseMutex_);if(const auto row=heldLease_.held(reading.ageMs,now))recordHeld(HeldStage::leaseTick,*row);}
+        leaseKey=nativeDisplayLeaseKey(reading.snapshot);verified=nativeActivationPublished(reading.snapshot)&&nativeActivationGate_.readinessAllowed(std::to_string(session)+":"+leaseKey);
+        leaseSnapshot=std::move(reading.snapshot);
+      }catch(...){ }
       if(!verified){display.active=false;display.viewportProvisioning=false;display.monitorControlSupported=false;display.configurationPending=true;if(display.error.empty())display.error="native_display_activation_pending";}
       // An unreadable lease keeps an armed fallback; a different lease clears it.
       viewportDegraded=initialFallback_.armed()&&(leaseKey.empty()||initialFallback_.active(session,leaseKey));
@@ -733,7 +747,7 @@ class ServiceBridge final : public AgentBridge {
     try{profileViewport=nativeStreamProfileViewportCapability(display,nativeDisplayConfig(),nativeDisplaySelected(),viewport,profileSession_&&!stopped_&&streaming_);}catch(...){ }
     // v2 streams hold no profile reservation; the same wire fields are kept.
     try{profileTracks=nativeStreamProfileTracksCapability(display,nativeDisplayConfig(),nativeDisplaySelected(),viewport,
-      nativeStreamProfileTracksActive(profileSession_,v2Session_,stopped_,streaming_),nativeDisplayLeaseSnapshot(),GetCurrentProcessId());}catch(...){ }
+      nativeStreamProfileTracksActive(profileSession_,v2Session_,stopped_,streaming_),leaseSnapshot?*leaseSnapshot:nativeDisplayLeaseSnapshot(),GetCurrentProcessId());}catch(...){ }
 #endif
     const auto maintenanceReason=privateDiagnosticBusy()||recovering?std::string("host_maintenance"):(maintenance_?maintenance_->reason():"");const auto viewportReason=maintenanceReason.empty()?viewportFailureReason(display,interactive,captureAvailable,console):safeViewportFailure(maintenanceReason);
     StreamConsolePlan consolePlan;bool consoleRecovery=false;
@@ -1176,7 +1190,7 @@ class ServiceBridge final : public AgentBridge {
       try{const auto snapshot=nativeDisplayLeaseSnapshot();profileSnapshot=snapshot;profileLease=nativeDisplayLeaseKey(snapshot);nativeReady=nativeActivationPublished(snapshot)&&nativeActivationGate_.readinessAllowed(std::to_string(interactiveSession())+":"+profileLease);}catch(...){nativeReady=false;}
     }
     refreshProbe_.yieldToStream();
-    pendingBitrate_=0;pendingScale_=0;pendingCaret_=0;pendingCursorEcho_=0;pendingCursorCompose_=0;pendingBackground_=0;pendingKeyFrame_=false;pendingCursorResend_=false;pendingRecover_=0;pendingTilesLost_=0;send_ = std::move(send); id_ = request.get("sessionId").string(); streaming_ = true;sessionModeIsStream_=streaming_;rejectedStream_.reset();workerCreatedForSession_=false;sessionHadProfile_=false;v2Session_=false;nativeStopGuard_=sessionModeIsStream_&&nativeDisplaySelected();nativeStopInstance_=profileSnapshot.get("deviceInstanceId").string();if(sessionModeIsStream_)lastSessionStop_.reset();epochMedia_=request.get("resizeProtocol").string()=="epoch-v1";streamSizesV2_=streamSizeV2(request);streamMonitor_=request.get("monitor").string();currentEpoch_=0;
+    videoRelayed_=false;pendingBitrate_=0;pendingScale_=0;pendingCaret_=0;pendingCursorEcho_=0;pendingCursorCompose_=0;pendingBackground_=0;pendingKeyFrame_=false;pendingCursorResend_=false;pendingRecover_=0;pendingTilesLost_=0;send_ = std::move(send); id_ = request.get("sessionId").string(); streaming_ = true;sessionModeIsStream_=streaming_;rejectedStream_.reset();workerCreatedForSession_=false;sessionHadProfile_=false;v2Session_=false;nativeStopGuard_=sessionModeIsStream_&&nativeDisplaySelected();nativeStopInstance_=profileSnapshot.get("deviceInstanceId").string();if(sessionModeIsStream_)lastSessionStop_.reset();epochMedia_=request.get("resizeProtocol").string()=="epoch-v1";streamSizesV2_=streamSizeV2(request);streamMonitor_=request.get("monitor").string();currentEpoch_=0;
     sessionActivity_=std::move(activity);
     try{pendingEncoderLimits_.reset();encoderLimits_=viewportEncoderLimits(request);if(encoderLimits_&&!hasInitialViewport(request))throw std::runtime_error("initial_viewport_invalid");}catch(...){unavailable("virtual_display_required");return;}
     if(!nativeReady){unavailable("virtual_display_required");return;}
@@ -1524,7 +1538,12 @@ class ServiceBridge final : public AgentBridge {
           return true;
         };
         const PipeWake pendingWake{relayWake_.value,deliverPending};
+        RelayGapWatch relayGap;HeldGate heldRelay;
         while (!stopped_ && (relayRead=readPipePacket(pipe, text, bytes, stopped_,std::chrono::seconds(15),&resizeDeadline_,relayWake_.value?&pendingWake:nullptr))) {
+          // host-held-v1 (held_record.hpp, stage 4). A resize and the stream's end are silences the worker means:
+          // a packet that arrives during one is not live, and no gap is measured to it or from it.
+          if(const auto gap=relayGap.arrived(uint64_t(streamMonotonicMillis()),videoRelayed_.load()&&!stopping_&&resizeDeadline_.load()==0)){const auto now=GetTickCount64();if(const auto row=heldRelay.held(gap->gapMs,now,gap->handingMs))recordHeld(HeldStage::relayGap,*row);}
+          struct Handed{RelayGapWatch& watch;~Handed(){watch.handed(uint64_t(streamMonotonicMillis()));}}handed{relayGap};
           uint32_t trackRecovery=0;
           const auto deadline=resizeDeadline_.load();if(deadline>0&&deadline<=streamMonotonicMillis()){relayFacts.ended(WorkerRelayCause::resizeExpired);break;}
           if (text && bytes.size() > 65536){relayFacts.ended(WorkerRelayCause::controlTooLarge);break;}
@@ -1576,9 +1595,9 @@ class ServiceBridge final : public AgentBridge {
               return ControlAction::forward;
             };
             const auto action=dispatch();if(action==ControlAction::invalid||action==ControlAction::ended){relayFacts.ended(action==ControlAction::ended?WorkerRelayCause::workerStopAck:WorkerRelayCause::controlDispatchFailed);break;}handledControl=action==ControlAction::handled;
-          }else if(trackSession){trackRecovery=takeTrackRecovery(bytes);const auto packet=trackWorkerPacket(bytes,trackCursor,trackOpus);if(packet==TrackWorkerPacket::invalid){relayFacts.ended(WorkerRelayCause::trackPacketInvalid);break;}if(packet==TrackWorkerPacket::video)lastVideo=Clock::now();}
+          }else if(trackSession){trackRecovery=takeTrackRecovery(bytes);const auto packet=trackWorkerPacket(bytes,trackCursor,trackOpus);if(packet==TrackWorkerPacket::invalid){relayFacts.ended(WorkerRelayCause::trackPacketInvalid);break;}if(packet==TrackWorkerPacket::video){lastVideo=Clock::now();videoRelayed_=true;}}
           else if(initialPending()){relayFacts.ended(WorkerRelayCause::initialMediaPending);break;}
-          else if(bytes.size()>=12&&bytes[0]==1){lastVideo=Clock::now();if(prepareStage<10){prepareStage=10;firstVideo=true;stages.frame=ConnectStages::Clock::now();}}
+          else if(bytes.size()>=12&&bytes[0]==1){lastVideo=Clock::now();videoRelayed_=true;if(prepareStage<10){prepareStage=10;firstVideo=true;stages.frame=ConnectStages::Clock::now();}}
           if(!streamWorkerVideoAlive(lastVideo,Clock::now(),resizeDeadline_.load(),streamMonotonicMillis())){relayFacts.ended(WorkerRelayCause::videoWatchdog);break;}
           if(handledControl)continue;
           if(stopping_)continue;
@@ -1761,6 +1780,9 @@ class ServiceBridge final : public AgentBridge {
     probeDisplay(current, unlocked);
   }
   bool streaming()const{return (streaming_&&!stopped_)||(signinRuntime_&&signinRuntime_->busy());}
+  // This service is relaying a stream whose video has started. The relay's own watchdog ends a stream that goes
+  // fifteen seconds without video, so while this holds the outputs are being captured.
+  bool videoRelayed()const{return streaming_&&!stopped_&&videoRelayed_;}
   bool readinessChanged(){const bool changed=readinessChanged_.exchange(false);return profileRecoveryRunning_.takeChanged()||changed;}
   // boot-ready-v1: a probe result that changes readiness wakes the service loop.
   void readinessWake(HANDLE event){readinessChanged_.wake(event);}
@@ -2246,6 +2268,7 @@ class ServiceBridge final : public AgentBridge {
   TrackBitrateSession trackRate_;std::atomic<bool> pendingTrackRate_{false};
   std::mutex displayOperationMutex_;std::shared_ptr<PendingDisplayOperation> displayOperation_;std::atomic<bool> displayOperationRunning_{false};std::thread displayOperationWorker_;
   void invalidateDisplay(){displayCache_.invalidate();capabilityInputs_.invalidate();probeStopped_=true;readinessChanged_=true;}
+  std::atomic<bool> videoRelayed_{false};std::mutex heldLeaseMutex_;HeldGate heldLease_;  // host-held-v1 (held_record.hpp, stage 1)
   void performExpiredProfileRecovery(const NativeStreamProfileRecord& profile,DWORD workerSession)noexcept{
 #ifdef MULTITAP_NATIVE_DISPLAY
     struct Changed{ServiceBridge* bridge;~Changed(){bridge->invalidateDisplay();}}changed{this};
@@ -3540,11 +3563,14 @@ inline void WINAPI serviceMain(DWORD, LPWSTR*) {
     // nativeDisplay.tick() on this thread, the only one that creates and resets
     // the bridge, so no bridgeLifetime lock is taken under the display mutex.
     nativeDisplay.setRenderRearmIdle([&bridge]{return bridge&&bridge->renderRearmIdle();});
-    for(bool firstPass=true;;firstPass=false) {const DWORD event=WaitForMultipleObjects(2,events,FALSE,serviceLoopWaitMs(firstPass));if(event==WAIT_OBJECT_0){windowsAutologonRecovery.closeScheduling();break;}
+    // host-held-v1 (held_record.hpp, stages 2 and 3): this loop's own times.
+    ServiceLoopPass loopPass;HeldGate heldPass,heldWake;const auto loopPart=[&](ServiceLoopPart part){loopPass.part(part,GetTickCount64());};
+    for(bool firstPass=true;;firstPass=false) {const DWORD asked=serviceLoopWaitMs(firstPass);const DWORD event=WaitForMultipleObjects(2,events,FALSE,asked);if(event==WAIT_OBJECT_0){windowsAutologonRecovery.closeScheduling();break;}
       if (qaService) continue;
-      if(runMarker)runMarker->alive();
-      windowsAutologonRecovery.tick();
-      nativeDisplay.tick();
+      {const auto now=GetTickCount64();if(const auto late=loopPass.woke(now,asked))if(const auto row=heldWake.held(*late,now))recordHeld(HeldStage::loopWake,*row);}
+      if(runMarker)runMarker->alive();loopPart(ServiceLoopPart::marker);
+      windowsAutologonRecovery.tick();loopPart(ServiceLoopPart::autologon);
+      nativeDisplay.tick();loopPart(ServiceLoopPart::nativeDisplay);
 #ifdef MULTITAP_NATIVE_DISPLAY
       loopGuard.run(ServiceLoopStep::privateDiagnostic,[&]{if(privateDiagnostics&&privateDiagnostics->coordinator().busy()){
         std::lock_guard lifetime(bridgeLifetime);
@@ -3552,6 +3578,7 @@ inline void WINAPI serviceMain(DWORD, LPWSTR*) {
         if(bridge){bridge->underNativeResetLocks(cleanup);bridge->diagnosticActivityChanged();}else cleanup();
       }});
 #endif
+      loopPart(ServiceLoopPart::privateDiagnostic);
       if(event==WAIT_OBJECT_0+1){std::vector<SessionEvent> changes;{std::lock_guard lock(sessionEventsMutex);changes.swap(sessionEvents);}
         serviceConfigurationChanges.processSessionChanges(!changes.empty(),[&]{loopGuard.run(ServiceLoopStep::reload,[&]{
 #ifdef MULTITAP_NATIVE_DISPLAY
@@ -3560,6 +3587,7 @@ inline void WINAPI serviceMain(DWORD, LPWSTR*) {
           loaded=false;struct Release{const decltype(releaseConnection)& release;~Release(){release();}}release{releaseConnection};
           if(catalogMaintenance)catalogMaintenance->cancel();std::lock_guard lifetime(bridgeLifetime);if(agent)agent->stop(true);});},
           [&]{loopGuard.run(ServiceLoopStep::sessionChange,[&]{if(catalogMaintenance)catalogMaintenance->cancel();if(bridge)bridge->sessionChanged(changes);});});}
+      loopPart(ServiceLoopPart::sessionChange);
       // A failed start must not leave an agent bound to a bridge that the next
       // attempt replaces (the old agent's teardown would reach a freed bridge).
       // host-machine-v1 (credential_binding.hpp): a registration copied from another
@@ -3571,13 +3599,15 @@ inline void WINAPI serviceMain(DWORD, LPWSTR*) {
           if(privateDiagnostics)bridge->diagnosticActivity(privateDiagnostics->busyFlag());
 #endif
         } agent = std::make_unique<Agent>([](const auto&) {}, bridge.get(),AgentBridge::Send{},&brokerStatus); {const auto* active=bridge.get();agent->enableHostUpdate([active](const std::wstring& origin){return serviceHostUpdateEnvironment(origin,[active]{return active->hostUpdateSessionActive();});});agent->enableHostPower(serviceHostPowerEnvironment);} agent->onMachineChanged([held=credentials]{try{(void)holdCopiedCredentials(held);}catch(...){ }serviceConfigurationChanges.request(hostServiceReloadControl);SetEvent(serviceChangeEvent);}); agent->start(credentials); loaded = true; boot.mark(BootStage::config); }else brokerStatus.waiting(); } catch (...) {try{releaseConnection();}catch(...){ }brokerStatus.waiting("credentials_unavailable");} }
-      loopGuard.run(ServiceLoopStep::maintenance,[&]{if(catalogMaintenance&&catalogMaintenance->changed()&&bridge)bridge->maintenanceChanged();});
-      loopGuard.run(ServiceLoopStep::profileRecovery,[&]{if(bridge)bridge->recoverPendingStreamProfile();});
-      loopGuard.run(ServiceLoopStep::displayV2Recovery,[&]{if(bridge)bridge->recoverDisplayV2();});
-      loopGuard.run(ServiceLoopStep::displayAdapters,[&]{if(bridge)bridge->maintainDisplayAdapters();});
-      loopGuard.run(ServiceLoopStep::renderObservation,[&]{renderObservation.streaming(bridge&&bridge->streaming());if(const auto reading=renderObservation.tick(GetTickCount64()))recordRenderObservation(*reading);});
-      loopGuard.run(ServiceLoopStep::capabilities,[&]{if(agent&&bridge){const bool changed=bridge->readinessChanged(),requested=serviceConfigurationChanges.takeCapabilitiesRequest();if(requested)bridge->refreshDeviceObservations();if(changed||requested)agent->announceCapabilities();if(boot.window(GetTickCount64()))bridge->bootProbe();}});
+      loopPart(ServiceLoopPart::connection);
+      loopGuard.run(ServiceLoopStep::maintenance,[&]{if(catalogMaintenance&&catalogMaintenance->changed()&&bridge)bridge->maintenanceChanged();});loopPart(ServiceLoopPart::maintenance);
+      loopGuard.run(ServiceLoopStep::profileRecovery,[&]{if(bridge)bridge->recoverPendingStreamProfile();});loopPart(ServiceLoopPart::profileRecovery);
+      loopGuard.run(ServiceLoopStep::displayV2Recovery,[&]{if(bridge)bridge->recoverDisplayV2();});loopPart(ServiceLoopPart::displayV2Recovery);
+      loopGuard.run(ServiceLoopStep::displayAdapters,[&]{if(bridge)bridge->maintainDisplayAdapters();});loopPart(ServiceLoopPart::displayAdapters);
+      loopGuard.run(ServiceLoopStep::renderObservation,[&]{renderObservation.streaming(bridge&&bridge->streaming());if(const auto reading=renderObservation.tick(GetTickCount64()))recordRenderObservation(*reading);});loopPart(ServiceLoopPart::renderObservation);
+      loopGuard.run(ServiceLoopStep::capabilities,[&]{if(agent&&bridge){const bool changed=bridge->readinessChanged(),requested=serviceConfigurationChanges.takeCapabilitiesRequest();if(requested)bridge->refreshDeviceObservations();if(changed||requested)agent->announceCapabilities();if(boot.window(GetTickCount64()))bridge->bootProbe();}});loopPart(ServiceLoopPart::capabilities);
       if(const auto record=boot.take(GetTickCount64()))recordBootTimeline(*record);
+      {const auto now=GetTickCount64();loopPass.part(ServiceLoopPart::boot,now);if(const auto slow=loopPass.ended(now))if(const auto row=heldPass.held(slow->passMs,now,slow->partMs,uint32_t(slow->part)))recordHeld(HeldStage::loopPass,*row);}
     }
     // Close the scheduling/commit gate before an outstanding bridge probe can
     // publish fresh eligibility during teardown. Keep the manager alive until

@@ -211,6 +211,18 @@ In Console on a phone or tablet, Korean and English letters typed with the **Key
 
 The Console text clipboard does not send characters such as Korean. For longer text, connect by **Streaming** and copy there.
 
+## Copy and paste does not work
+
+While you stream, the clipboard reconnects by itself for as long as the connection lives.
+
+| Message | What to do |
+| --- | --- |
+| **Reconnecting the clipboard** | Wait. The screen and input keep working. |
+| **Clipboard connected again** | Copy and paste again. |
+| **Your administrator changed the clipboard permission.** | Reconnect to apply the new permission. |
+
+If no message appears and it still does not work, ask your administrator whether the clipboard is allowed for this desktop.
+
 ## Defender or SmartScreen blocks the install
 
 1. Write down the file name and the detection or block message in the warning window.

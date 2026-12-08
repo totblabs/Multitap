@@ -115,7 +115,7 @@ inline void udpProbeRun(UdpGrant& grant,const UdpProbeLegOptions& options,HANDLE
       return true;
     };
     const HANDLE events[]{stop,sock.readable,wake,sock.pacer};const DWORD count=sock.pacer?4:3;
-    bool localReported=false;
+    bool localReported=false;uint64_t waitedUs=0;
     for(;;){
       uint64_t pumped=0;
       const auto now=udpProbeNowMs();const auto due=probe.tick(now);
@@ -128,6 +128,7 @@ inline void udpProbeRun(UdpGrant& grant,const UdpProbeLegOptions& options,HANDLE
         if(grant.direct&&!localReported){localReported=true;if(const auto local=udpLocalEndpoint(sock.handle,*addresses[*relay])){char text[INET_ADDRSTRLEN]{};in_addr address{};address.s_addr=local->address;if(inet_ntop(AF_INET,&address,text,sizeof(text)))media.local(text,local->port);}}
         if(probe.answered()&&sock.pacer)media.probePassed();
         const auto stamp=udpProbeNowUs();pumped=stamp;
+        media.waited(waitedUs);waitedUs=0;
         media.pump(stamp,[&](std::span<const uint8_t> bytes){if(const auto direct=media.directTarget(stamp))directSend(*direct,bytes);else sendTo(*relay,bytes);});
         media.directTick(stamp,directSend);
       }
@@ -138,7 +139,11 @@ inline void udpProbeRun(UdpGrant& grant,const UdpProbeLegOptions& options,HANDLE
         const uint64_t spent=pumped?udpProbeNowUs()-pumped:0;
         LARGE_INTEGER after{};after.QuadPart=-10LL*LONGLONG(spent<pace?pace-spent:1);SetWaitableTimer(sock.pacer,&after,0,nullptr,nullptr,FALSE);
       }
+      // host-held-v1: the time spent waiting here is told to the path with the next pump, so that a late pump says
+      // whether the leg was held inside its own work or was not woken (udpPathLegLate).
+      const uint64_t waitFrom=udpProbeNowUs();
       const DWORD signaled=WaitForMultipleObjects(count,events,FALSE,due?DWORD(*due>now?*due-now:0):INFINITE);
+      waitedUs+=udpProbeNowUs()-waitFrom;
       if(signaled==WAIT_TIMEOUT||signaled==WAIT_OBJECT_0+2||signaled==WAIT_OBJECT_0+3)continue;
       if(signaled!=WAIT_OBJECT_0+1)return;
       WSAResetEvent(sock.readable);

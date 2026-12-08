@@ -2,7 +2,7 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { readFileSync, existsSync } from 'node:fs';
 import { hostEntries } from '../admin/js/timeline.js';
-import { hostActions, hostUdpProbeText, hostUdpPathText, hostUdpPathReasonText } from '../admin/js/labels.js';
+import { hostActions, hostUdpProbeText, hostUdpPathText, hostUdpPathReasonText, hostHeldText, hostHeldPartText } from '../admin/js/labels.js';
 
 // The Host sources are not part of the Linux QA stage; those cross-checks run where apps/ exists.
 const source = name => new URL(`../../apps/windows_host/src/${name}`, import.meta.url);
@@ -32,6 +32,53 @@ test('A pause of the network on the viewing side that ended is named with how lo
   assert.notEqual(paused.failure, true);
   assert.deepEqual(held.detail, ['네트워크가 잠시 멈춰도 UDP 유지', '수신 확인이 끊김'], 'the cause of another reason is no length');
   assert.deepEqual(unmeasured.detail, ['네트워크가 잠시 멈춰도 UDP 유지', '보는 쪽 네트워크가 멈췄다 돌아옴']);
+});
+
+// host-held-v1 (apps/windows_host/src/held_record.hpp): the Host's own stand-still records.
+test('A UDP leg whose own thread stood still is named with the gap and how much of it was its own work', () => {
+  const [late, bare, none] = entries([
+    { action: 271, stage: 3, error: 10, cause: 4801 | 3 << 16, ok: true }, { action: 271, stage: 3, error: 10, cause: 500, ok: true }, { action: 271, stage: 3, error: 10, cause: 0, ok: true }]);
+  assert.deepEqual(late.detail, ['네트워크가 잠시 멈춰도 UDP 유지', 'Host의 UDP 전송이 한동안 멈춤', '4.8초 동안', '그중 0.0초는 Host가 보내는 작업에 씀']);
+  assert.deepEqual(bare.detail, ['네트워크가 잠시 멈춰도 UDP 유지', 'Host의 UDP 전송이 한동안 멈춤', '0.5초 동안', '그중 0.0초는 Host가 보내는 작업에 씀'], 'no work at all is told too: the thread was not woken');
+  assert.deepEqual(none.detail, ['네트워크가 잠시 멈춰도 UDP 유지', 'Host의 UDP 전송이 한동안 멈춤']);
+  const [long] = entries([{ action: 271, stage: 3, error: 10, cause: 4801 | 4700 << 16, ok: true }]);
+  assert.deepEqual(long.detail.slice(2), ['4.8초 동안', '그중 4.7초는 Host가 보내는 작업에 씀']);
+  const [other] = entries([{ action: 271, stage: 3, error: 9, cause: 4801 | 3 << 16, ok: true }]);
+  assert.ok(!other.detail.some(text => text.includes('보내는 작업')), 'the packed times belong to reason 10 only');
+});
+
+test('The Host that stood still is named: whose wait, how long, and what that stage knows', () => {
+  const [tick, pass, wake, relay, relayIdle, more, unknown] = entries([
+    { action: 277, stage: 1, ok: false, stale: 8200, expected: 0, cause: 0, items: 0 },
+    { action: 277, stage: 2, ok: false, stale: 3200, expected: 3100, cause: 3, items: 0 },
+    { action: 277, stage: 3, ok: false, stale: 4800, expected: 0, cause: 0, items: 0 },
+    { action: 277, stage: 4, ok: false, stale: 4800, expected: 4700, cause: 0, items: 0 },
+    { action: 277, stage: 4, ok: false, stale: 2000, expected: 0, cause: 0, items: 0 },
+    { action: 277, stage: 2, ok: false, stale: 9000, expected: 8000, cause: 99, items: 3 },
+    { action: 277, stage: 9, ok: false, stale: 1500 }]);
+  assert.equal(tick.title, 'Host 작업 · Host가 잠시 멈춤');
+  assert.deepEqual(tick.detail, ['화면 상태 갱신이 늦었지만 스트리밍 중이라 그대로 둠', '8.2초 동안']);
+  assert.equal(tick.failure, true);
+  assert.deepEqual(pass.detail, ['서비스 작업 한 바퀴가 오래 걸림', '3.2초 동안', '가장 오래 걸린 단계: 가상 디스플레이 관리 3.1초']);
+  assert.deepEqual(wake.detail, ['서비스가 한동안 실행되지 못함', '4.8초 동안']);
+  assert.deepEqual(relay.detail, ['스트리밍 작업에서 한동안 아무것도 오지 않음', '4.8초 동안', '그중 4.7초는 Host가 앞의 것을 넘기는 데 씀']);
+  assert.deepEqual(relayIdle.detail, ['스트리밍 작업에서 한동안 아무것도 오지 않음', '2.0초 동안', '그중 0.0초는 Host가 앞의 것을 넘기는 데 씀']);
+  assert.deepEqual(more.detail, ['서비스 작업 한 바퀴가 오래 걸림', '9.0초 동안', '가장 오래 걸린 단계: 99 8.0초', '그 사이 3번 더 있었음'], 'an unknown part stays visible as its number');
+  assert.deepEqual(unknown.detail, ['단계 9', '1.5초 동안'], 'an unknown stage stays visible as its number');
+});
+
+test('The stand-still labels cover every stage and part the Host records', { skip: !hostSources }, () => {
+  const numbers = (text, pattern) => [...text.match(pattern)[1].matchAll(/=\s*(\d+)/g)].map(match => Number(match[1]));
+  const held = readFileSync(source('held_record.hpp'), 'utf8'), loop = readFileSync(source('service_loop_guard.hpp'), 'utf8');
+  assert.match(held, /heldAction=277;/);
+  const stages = numbers(held, /enum class HeldStage:uint32_t\{([^}]*)\}/), parts = numbers(loop, /enum class ServiceLoopPart : uint32_t \{([^}]*)\}/);
+  assert.deepEqual(stages, [1, 2, 3, 4]);
+  assert.equal(parts.length, 13);
+  for (const stage of stages) assert.ok(hostHeldText[stage], `held stage ${stage} has no label`);
+  for (const part of parts) assert.ok(hostHeldPartText[part], `loop part ${part} has no label`);
+  assert.equal(Object.keys(hostHeldText).length, stages.length, 'a label names a stage the Host does not record');
+  assert.equal(Object.keys(hostHeldPartText).length, parts.length, 'a label names a part the Host does not record');
+  assert.ok(hostActions[277]);
 });
 
 test('Host codes without a detail formatter still get a name', () => {

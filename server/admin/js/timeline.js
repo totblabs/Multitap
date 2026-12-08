@@ -3,7 +3,7 @@
 // diagnostics events. Each entry keeps its source; times are as reported by
 // that source (client/Host PCs use their own clocks).
 import { el, button, stateDot, facts, board, detailWindow, clock, day, date, emptyState, fixed, integer, ms } from './dom.js';
-import { own, clientEvents, clientCodes, hostEvents, hostActions, hostClipboardWin32Text, hostUpdateEventStates, hostUpdateEventCodes, hostUpdateStateText, valueNames, eventLabel, auditFailures, hostUpdateCodeText, hostMediaDropText, hostPrintText, hostPrintDefaultReasonText, hostDriveText, hostDriveErrorText, hostChannelCloseCodes, hostChannelCloseText, hostUsbText, usbControllerCodes, usbControllerText, hostDisplayInventoryText, hostUsbReasons, usbRequestClassText, usbErrnoLabel, clientUsbText, clientUsbBack, hostClipboardStageText, hostClipboardFormatText, hostClipboardNoteText, hostClipboardFormatBits, hostClipboardReasons, hostClipboardCauses, hostClipboardCauseText, hostConsoleParkText, hostConsoleParkRefusalText, hostConsoleParkCauseText, hostInputKindText, hostInputLevelText, hostInputInjectorReasonText, hostFinishStepText, hostFinishDisplayCodes, hostFinishWinfspCodes, hostFinishCodeText, hostRemovalReasons, hostRemovalReasonText, hostRemovalCertificates, hostRemovalCertificateText, hostUdpProbeText, hostUdpPathText, hostUdpPathReasonText, hostSpeakerMuteText, hostSpeakerMuteCauseText, hostSpeakerMuteStepText, hostThumbnailText, hostBootStages, failureAdvice, consoleProofCodeText } from './labels.js';
+import { own, clientEvents, clientCodes, hostEvents, hostActions, hostClipboardWin32Text, hostUpdateEventStates, hostUpdateEventCodes, hostUpdateStateText, valueNames, eventLabel, auditFailures, hostUpdateCodeText, hostMediaDropText, hostPrintText, hostPrintDefaultReasonText, hostDriveText, hostDriveErrorText, hostChannelCloseCodes, hostChannelCloseText, hostUsbText, usbControllerCodes, usbControllerText, hostDisplayInventoryText, hostUsbReasons, usbRequestClassText, usbErrnoLabel, clientUsbText, clientUsbBack, hostClipboardStageText, hostClipboardFormatText, hostClipboardNoteText, hostClipboardFormatBits, hostClipboardReasons, hostClipboardCauses, hostClipboardCauseText, hostConsoleParkText, hostConsoleParkRefusalText, hostConsoleParkCauseText, hostInputKindText, hostInputLevelText, hostInputInjectorReasonText, hostFinishStepText, hostFinishDisplayCodes, hostFinishWinfspCodes, hostFinishCodeText, hostRemovalReasons, hostRemovalReasonText, hostRemovalCertificates, hostRemovalCertificateText, hostUdpProbeText, hostUdpPathText, hostUdpPathReasonText, hostHeldText, hostHeldPartText, hostSpeakerMuteText, hostSpeakerMuteCauseText, hostSpeakerMuteStepText, hostThumbnailText, hostBootStages, failureAdvice, consoleProofCodeText } from './labels.js';
 import { t } from './i18n.js';
 
 const uuid = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
@@ -370,7 +370,15 @@ export function hostEntries(hostList) {
       : v.action === 270 ? [hostUdpProbeText[v.stage] ?? t('timeline.20', { stage: v.stage }), Number.isInteger(v.error) ? t('timeline.205', { value: v.error + 1 }) : null]
       // Reason 9 (the viewer's network stopped and came back) carries how long nothing was heard, in milliseconds.
       : v.action === 271 ? [hostUdpPathText[v.stage] ?? t('timeline.20', { stage: v.stage }), hostUdpPathReasonText[v.error] ?? (v.error ? valueText('error', v.error) : null),
-        v.error === 9 && Number.isInteger(v.cause) && v.cause > 0 ? t('timeline.219', { value: (v.cause / 1000).toFixed(1) }) : null]
+        v.error === 9 && Number.isInteger(v.cause) && v.cause > 0 ? t('timeline.219', { value: (v.cause / 1000).toFixed(1) }) : null,
+        // Reason 10 (the leg's own thread stood still): the gap in the low 16 bits, and above them how much of it was
+        // the leg's own work and not a wait, in ms.
+        ...(v.error === 10 && Number.isInteger(v.cause) && v.cause > 0 ? [t('timeline.220', { value: ((v.cause & 0xffff) / 1000).toFixed(1) }), t('timeline.224', { value: ((v.cause >>> 16) / 1000).toFixed(1) })] : [])]
+      // The Host itself stood still (hostAction 277): whose wait, how long, and what the stage knows about it.
+      : v.action === 277 ? [hostHeldText[v.stage] ?? t('timeline.20', { stage: v.stage }), Number.isInteger(v.stale) ? t('timeline.220', { value: (v.stale / 1000).toFixed(1) }) : null,
+        v.stage === 2 && v.cause ? t('timeline.221', { part: hostHeldPartText[v.cause] ?? v.cause, value: ((v.expected ?? 0) / 1000).toFixed(1) }) : null,
+        v.stage === 4 && Number.isInteger(v.expected) ? t('timeline.222', { value: (v.expected / 1000).toFixed(1) }) : null,
+        v.items ? t('timeline.223', { count: v.items }) : null]
       // A launcher picture (hostAction 280): what the Host answered and the picture's size, never the picture.
       : displayTrace ? displayTrace.detail : null;
     // 282 waits and skips are recorded ok:false; only an unorderly re-arm or a re-arm that cannot happen is a problem.

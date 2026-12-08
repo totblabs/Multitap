@@ -38,6 +38,9 @@ inline bool nativeActivationPublished(const Json& snapshot){
   if(!snapshot.get("activationVerified").boolean()||snapshot.get("configurationPending").boolean()||snapshot.get("recoveryRequired").boolean())return false;
   try{return !nativeDisplayLeaseKey(snapshot).empty();}catch(...){return false;}
 }
+// The service's capability report and a publication whose tick is old (ServiceBridge::capabilities): the tick is
+// accepted fresh, or old while the service relays a stream's video. Every other reader keeps the tick's limit.
+inline bool nativeLeaseReadingAccepted(bool fresh,bool videoRelayed){return fresh||videoRelayed;}
 struct NativeBootstrapAccess {
   std::function<bool()> selected,eligible;
   std::function<DisplayState()> probe;

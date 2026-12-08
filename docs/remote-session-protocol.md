@@ -87,6 +87,32 @@ true. Without an interactive user, an owned output or while in maintenance
 the Host reports `streaming:false` and connects are refused with 409
 `stream_unavailable`.
 
+### Stand-still records (host-held-v1)
+
+The display part of `host.capabilities` is read from the service's own
+publication of its virtual outputs. The service loop refreshes that
+publication every 1.9 s and its readers accept it for 5 s, so a loop held up
+for more than about three seconds leaves it too old. While the service relays
+a stream's video the report accepts an older refresh (what the publication
+says is checked as always): the video proves that the outputs are there, and
+the display of a running stream is not reported as pending. The broker closes
+a session's clipboard on a report without `clipboard`.
+
+A Host that stood still records where, as hostAction 277 with `ok:false`,
+`stale` the milliseconds, and `items` how many more of the same stage were
+left out since the last row (one row a minute for each stage, with the longest
+of them):
+
+| `stage` | What stood still | `expected`, `cause` |
+| --- | --- | --- |
+| 1 | The publication was older than 5 s under a relayed stream, and was accepted | |
+| 2 | One pass of the service loop took 1.5 s or more | `cause` the slowest part of the pass (1 run marker, 2 automatic sign-in, 3 virtual display, 4 private diagnostics, 5 session change, 6 broker connection, 7 maintenance, 8 profile recovery, 9 display recovery, 10 display adapters, 11 render observation, 12 capabilities, 13 boot record), `expected` that part's milliseconds |
+| 3 | The service loop woke 1.5 s or more after the time it had asked for | |
+| 4 | Nothing came from the stream worker for 2 s or more while video was being relayed (a resize and the stream's end are not counted) | `expected` the milliseconds the service spent passing the packet before it on |
+
+The UDP leg writes its own record (hostAction 271 stage 3 `error` 10, see
+[UDP media](#udp-media-udp-media-v1)).
+
 ## Connecting
 
 `POST /api/v1/desktops/:id/connect` with the Bearer token. An empty body is a
@@ -651,6 +677,14 @@ stands, so such a stream is on WebSocket 1.5 to 2.5 s after UDP died. A ping
 heard sooner than that may have been written before the pause. The Host's records: stage 3 `error` 3 `cause` 1 once for a
 pause that has lasted a second, and stage 3 `error` 9 when a pause of 0.7 s
 or more ended with a UDP report, `cause` the milliseconds without one.
+
+The Host's UDP leg sends from its own thread, every millisecond or so while
+media is on UDP. Two sends 0.5 s or more apart are recorded as stage 3 `error`
+10 (host-held-v1), at most one row every 10 s: `cause` holds the gap in
+milliseconds in its low 16 bits (65535 at most) and above them how much of it
+the thread did not spend waiting for its timer, its socket or new media. All
+of the gap: the leg was held inside its own work. None of it: its thread was
+not woken.
 
 ### Direct UDP (udp-direct-v1)
 

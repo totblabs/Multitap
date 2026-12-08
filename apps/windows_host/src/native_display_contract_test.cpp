@@ -161,5 +161,9 @@ int main(){try{
   require(nativeDisplaySnapshotFresh(original,15000,441),"Fresh boundary rejected");++passed;
   require(!nativeDisplaySnapshotFresh(original,15001,441)&&!nativeDisplaySnapshotFresh(original,9999,441)&&!nativeDisplaySnapshotFresh(original,10000,442),"Stale future or different service PID accepted");++passed;
   for(const char* key:{"tick","servicePid"}){auto invalid=original;number(invalid,key,10000.5);require(!nativeDisplaySnapshotFresh(invalid,11000,441),"Fractional service evidence accepted");++passed;}
+  // host-held-v1: the tick's age, for the one reader that may accept an old tick (ServiceBridge::capabilities).
+  require(nativeDisplaySnapshotAgeMs(original,10000,441)==std::optional<uint64_t>(0)&&nativeDisplaySnapshotAgeMs(original,15000,441)==std::optional<uint64_t>(5000)&&nativeDisplaySnapshotAgeMs(original,15001,441)==std::optional<uint64_t>(5001)&&nativeDisplaySnapshotAgeMs(original,70000,441)==std::optional<uint64_t>(60000),"A tick's age is not the time since it");++passed;
+  require(!nativeDisplaySnapshotAgeMs(original,9999,441)&&!nativeDisplaySnapshotAgeMs(original,15000,442)&&!nativeDisplaySnapshotAgeMs(original,15000,0),"A tick of the future, of another service or of none has an age");++passed;
+  for(const char* key:{"tick","servicePid"}){auto invalid=original;number(invalid,key,10000.5);require(!nativeDisplaySnapshotAgeMs(invalid,11000,441),"Fractional service evidence has an age");++passed;}
   std::cout<<"{\"cases\":"<<passed<<",\"realWorkerEnvelopeRoundTrip\":true,\"malformedMappingsRejected\":18,\"pnpAbi\":{\"Device\":"<<sizeof(SP_DEVINFO_DATA)<<",\"Parameters\":"<<sizeof(SP_DEVINSTALL_PARAMS_W)<<",\"Driver\":"<<sizeof(SP_DRVINFO_DATA_V2_W)<<"},\"driverCalls\":0,\"serviceOrDeviceChanged\":false}\n";return 0;
 }catch(const std::exception& error){std::cerr<<error.what()<<'\n';return 1;}}

@@ -77,10 +77,14 @@ inline std::vector<NativeDisplayTarget> nativeDisplayTargets(const Json& snapsho
 // Every reader of native-display-state.json goes through this check
 // (native_display_files.hpp keeps an unchanged snapshot's tick within it).
 inline constexpr uint64_t nativeDisplaySnapshotMaxAgeMs=5000;
-inline bool nativeDisplaySnapshotFresh(const Json& snapshot,uint64_t now,DWORD servicePid) {
+// How old the snapshot's tick is: nothing when it is not `servicePid`'s, or its tick is no time at or before `now`.
+inline std::optional<uint64_t> nativeDisplaySnapshotAgeMs(const Json& snapshot,uint64_t now,DWORD servicePid) {
   const auto tick=snapshot.get("tick").number(-1),pid=snapshot.get("servicePid").number(-1);
-  return servicePid&&nativeDisplayInteger(pid,1,4294967295.0)&&DWORD(pid)==servicePid&&
-    nativeDisplayInteger(tick,0,double(now))&&double(now)-tick<=double(nativeDisplaySnapshotMaxAgeMs);
+  if(!servicePid||!nativeDisplayInteger(pid,1,4294967295.0)||DWORD(pid)!=servicePid||!nativeDisplayInteger(tick,0,double(now)))return std::nullopt;
+  return uint64_t(double(now)-tick);
+}
+inline bool nativeDisplaySnapshotFresh(const Json& snapshot,uint64_t now,DWORD servicePid) {
+  const auto age=nativeDisplaySnapshotAgeMs(snapshot,now,servicePid);return age&&*age<=nativeDisplaySnapshotMaxAgeMs;
 }
 inline bool nativeDisplayInstanceId(const std::string& instance){
   const std::string prefix="ROOT\\DISPLAY\\";
