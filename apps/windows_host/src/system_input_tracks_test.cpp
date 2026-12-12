@@ -123,7 +123,7 @@ void twoOutputs() {
   expect(got && got->get("event").string() == "wheel" && got->get("delta").number() == -120 && got->get(placedX).number() == 960, "a wheel is the client's delta at the placed pixel");
   got = stream.send(at(1, "wheel", 1, 1, 0.5, 0.5, ",\"delta\":13,\"horizontal\":true"));
   expect(got && got->get("horizontal").boolean() && got->get("delta").number() == 13 &&
-         got->get(placedX).number() > 1920, "horizontal wheel retained on a second monitor");
+         lands(landed(*got, desktop), 1920 + 1280, 720), "horizontal wheel lands at the center of the second monitor");
   // A key has no position.
   got = stream.send(head(1) + R"("event":"key","vk":65,"scan":30,"down":true,"extended":false})");
   expect(got && got->get("event").string() == "key" && got->get("vk").number() == 65 && got->get("scan").number() == 30 && got->get("down").boolean() && !std::get_if<Json::Object>(&got->value)->contains(placedX), "a key goes through with the client's own fields and no position");
@@ -132,7 +132,8 @@ void twoOutputs() {
   // Without the game-mouse grant relative movement is refused.
   expect(!stream.send(head(1) + R"("event":"moveRelative","dx":4,"dy":2})"), "relative movement needs the session's grant");
   const auto counts = stream.service.close();
-  expect(counts.trackAsked == 11 && counts.trackDropped == 3 && counts.routed == 8, "counts: 11 asked, 8 injected, 3 dropped");
+  // Five moves, a button, both wheel axes and a key. Text, touch and ungranted relative input are dropped.
+  expect(counts.trackAsked == 12 && counts.trackDropped == 3 && counts.routed == 9, "counts: 12 asked, 9 injected, 3 dropped");
 }
 
 void threeOutputs() {
