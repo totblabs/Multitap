@@ -178,7 +178,7 @@ void persistence(){
     require(c.run().ok&&c.run().ok&&c.fake->beginCount==2&&c.fake->restoreStartsCount==2&&
       c.coordinator->busyFlag()==flag&&!flag->load(),"Completed operation corrupted next operator scope/shared flag");}
 }
-void concurrency(){
+void crossThreadCleanupAndHeartbeat(){
   {Case c;c.fake->prepExit=Exit::alive;c.fake->prepPoll=Poll::failed;
     std::thread first([&]{(void)c.run();});first.join();
     c.fake->prepExit=Exit::exited;
@@ -233,6 +233,6 @@ void cleanupRearm(){
   }
 }
 }
-int main(){try{admission();physicalExits();persistence();concurrency();cleanupRearm();
+int main(){try{admission();physicalExits();persistence();crossThreadCleanupAndHeartbeat();cleanupRearm();
   std::cout<<"PASS "<<checks<<" coordinator checks (injected resources; no SYSTEM/SDK/capture/input)\n";return 0;
 }catch(const std::exception& error){std::cerr<<"FAIL after "<<checks<<" checks: "<<error.what()<<'\n';return 1;}}

@@ -72,11 +72,14 @@ class _PointerMedia extends SessionMedia {
 }
 
 class _PointerFixture {
+  _PointerFixture({this.horizontalWheel = false});
+  final bool horizontalWheel;
   final socket = SessionSocket();
   final media = _PointerMedia();
   late final session = RemoteSession(
     connection: BrokerConnection(
       sessionId: 'pointer-fixture',
+      horizontalWheel: horizontalWheel,
       webSocketUrl: Uri.parse('wss://fixture.invalid/api/v1/sessions/pointer'),
       epochMedia: true,
       viewportProvisioning: true,
@@ -177,6 +180,90 @@ class _PointerFixture {
 }
 
 void main() {
+  for (final enabled in [true, false]) {
+    testWidgets('Trackpad scroll preserves distance, axis and position (horizontal $enabled)', (tester) async {
+      final fixture = _PointerFixture(horizontalWheel: enabled);
+      await fixture.mount(tester);
+      try {
+        final pad = await tester.createGesture(kind: PointerDeviceKind.trackpad);
+        final point = fixture.point(tester, .7, .5);
+        await pad.panZoomStart(point);
+        for (var i = 1; i <= 96; ++i) {
+          await pad.panZoomUpdate(point, pan: Offset(.1, -i / 2));
+        }
+        await pad.panZoomEnd();
+        final wheels = fixture.inputs.where((e) => e['event'] == 'wheel').toList();
+        expect(wheels, isNotEmpty);
+        expect(wheels.fold<int>(0, (sum, e) => sum + (e['delta'] as int)), -120);
+        for (final event in wheels) {
+          expect(event['x'], closeTo(.7, 1e-6));
+          expect(event['y'], closeTo(.5, 1e-6));
+          expect(event.containsKey('horizontal'), isFalse);
+          expect(event['delta'], inInclusiveRange(-5, -1));
+        }
+        fixture.socket.sent.clear();
+        await pad.panZoomStart(point);
+        await pad.panZoomUpdate(point, pan: const Offset(-48, 1));
+        await pad.panZoomEnd();
+        final horizontal = fixture.inputs.where((e) => e['event'] == 'wheel');
+        if (enabled) {
+          expect(horizontal.single['horizontal'], true);
+          expect(horizontal.single['delta'], 120);
+        } else {
+          expect(fixture.inputs, isEmpty);
+        }
+      } finally {
+        await fixture.close(tester);
+      }
+    });
+  }
+
+  testWidgets('Trackpad pinch, cancelled input and a late update never leak scroll', (tester) async {
+    final fixture = _PointerFixture(horizontalWheel: true);
+    await fixture.mount(tester);
+    try {
+      final pad = await tester.createGesture(kind: PointerDeviceKind.trackpad);
+      final point = fixture.point(tester, .4, .6);
+      await pad.panZoomStart(point);
+      await pad.panZoomUpdate(point, pan: const Offset(0, 1));
+      await pad.panZoomUpdate(point, pan: const Offset(0, 12), scale: 1.3);
+      await pad.panZoomUpdate(point, pan: const Offset(0, 20));
+      await pad.panZoomEnd();
+      expect(fixture.inputs, isEmpty);
+      await pad.panZoomStart(point);
+      await pad.panZoomUpdate(point, pan: const Offset(0, 12));
+      expect(fixture.inputs.last['delta'], 30);
+      await fixture.session.capture(false);
+      await tester.pump();
+      await fixture.session.capture(true);
+      await tester.pump();
+      fixture.socket.sent.clear();
+      await pad.panZoomUpdate(point, pan: const Offset(0, 45));
+      await pad.panZoomEnd();
+      expect(fixture.inputs, isEmpty);
+    } finally {
+      await fixture.close(tester);
+    }
+  });
+
+  testWidgets('Horizontal wheel on a supported Host and no zero wheel on either axis', (tester) async {
+    final fixture = _PointerFixture(horizontalWheel: true);
+    await fixture.mount(tester);
+    try {
+      for (final delta in [Offset.zero, const Offset(-100, 0)]) {
+        await tester.sendEventToBinding(PointerScrollEvent(
+          position: fixture.point(tester, .6, .7),
+          scrollDelta: delta,
+        ));
+      }
+      final wheel = fixture.inputs.where((e) => e['event'] == 'wheel').single;
+      expect(wheel['horizontal'], true);
+      expect(wheel['delta'], -120);
+    } finally {
+      await fixture.close(tester);
+    }
+  });
+
   testWidgets('A ready session window accepts keyboard input without a picture click', (tester) async {
     final fixture = _PointerFixture();
     try {

@@ -6,6 +6,14 @@
 #include <optional>
 
 namespace host {
+inline constexpr const char* horizontalWheelProtocol="horizontal-wheel-v1";
+// Optional, positioned wheel only. A malformed axis must never become a
+// vertical scroll or a bare action at the last cursor location.
+inline bool validWheelAxis(const Json& message,const Json::Object& fields) {
+  return !fields.contains("horizontal") ||
+    (message.get("event").string()=="wheel" && message.get("horizontal").boolean() &&
+     fields.contains("x") && fields.contains("y"));
+}
 using RemotePointerBounds = std::function<RECT()>;
 struct RemotePointerInput {
   INPUT input{};
@@ -50,7 +58,7 @@ inline RECT remotePointerDesktopBounds() {
 inline std::optional<RemotePointerInput> planRemotePointerInput(
     const Json& message,const RECT& source,const RemotePointerBounds& bounds) {
   const auto* fields=std::get_if<Json::Object>(&message.value);
-  if(!fields)return {};
+  if(!fields||!validWheelAxis(message,*fields))return {};
   const auto kind=message.get("event").string();
   RemotePointerInput result;result.input.type=INPUT_MOUSE;
   if(kind=="moveRelative") {
@@ -73,7 +81,7 @@ inline std::optional<RemotePointerInput> planRemotePointerInput(
   } else if(kind=="wheel") {
     const auto* delta=std::get_if<double>(&message.get("delta").value);
     if(!delta||!std::isfinite(*delta)||*delta<-12000||*delta>12000||std::floor(*delta)!=*delta)return {};
-    result.input.mi.dwFlags=MOUSEEVENTF_WHEEL;
+    result.input.mi.dwFlags=fields->contains("horizontal")?MOUSEEVENTF_HWHEEL:MOUSEEVENTF_WHEEL;
     result.input.mi.mouseData=DWORD(LONG(*delta));
   } else if(kind!="move")return {};
 

@@ -206,6 +206,7 @@ class _SessionAccessBoundaryState extends State<SessionAccessBoundary> {
         event is PointerMoveEvent ||
         event is PointerHoverEvent ||
         event is PointerSignalEvent ||
+        event is PointerPanZoomUpdateEvent ||
         event is PointerUpEvent) {
       _human();
     }

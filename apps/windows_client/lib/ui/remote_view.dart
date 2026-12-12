@@ -20,6 +20,7 @@ import '../data/usb_redirection.dart';
 import '../models/desktop_machine.dart';
 import 'remote_viewport.dart';
 import 'pointer_move_coalescer.dart';
+import 'trackpad_scroll.dart';
 import '../data/window_presentation.dart';
 import '../models/stream_options.dart';
 import '../models/session_display_mode.dart';
@@ -315,6 +316,7 @@ class _RemoteViewState extends State<RemoteView> with WidgetsBindingObserver {
   String? _error;
   int _buttons = 0;
   int _pointerRevision = 0;
+  final _trackpad = TrackpadScroll();
   _PendingRemotePress? _pendingPress;
   RemoteSession? _initialKeyboardFor;
   ({RemoteSession session, int revision})? _initialKeyboardQueued;
@@ -671,6 +673,7 @@ class _RemoteViewState extends State<RemoteView> with WidgetsBindingObserver {
   }
 
   void _relativeMouseChanged() {
+    if (_relativeCapturing) _trackpad.reset();
     if (_relativeCapturing) _pointerMoves.discard();
     // cursor-echo-v1: the Host echoes the VM's cursor exactly while a pinned
     // capture holds the mouse (nothing is sent where it was not granted).
@@ -2865,6 +2868,7 @@ class _RemoteViewState extends State<RemoteView> with WidgetsBindingObserver {
   }
 
   void _discardPointerMoves({bool preserveInitialKeyboard = false}) {
+    _trackpad.reset();
     final context = _releaseInputContext;
     final expectedRelease =
         identical(context?.session, _session) && context != null;
@@ -4618,6 +4622,52 @@ class _RemoteViewState extends State<RemoteView> with WidgetsBindingObserver {
     _pointerMoves.move(point.x, point.y, immediate: immediate);
   }
 
+  void _wheel(
+    RemoteSession session,
+    PointerEvent event,
+    double width,
+    double height,
+    String? track,
+  ) {
+    _syncPointerScope();
+    if (!_captureAllowed ||
+        !identical(session, _pointerSession) ||
+        _pendingPress != null) {
+      _trackpad.reset();
+      return;
+    }
+    final step = switch (event) {
+      PointerPanZoomUpdateEvent e => _trackpad.update(e),
+      PointerScrollEvent e => _trackpad.wheel(e),
+      _ => null,
+    };
+    if (step == null) return;
+    if (_relativeCapturing) {
+      // Locked USB mice carry their own wheel. Bare relative events never
+      // carry an axis, even on a Host with positioned horizontal scrolling.
+      if (_relativeMouse?.usbPath == true || step.horizontal) return;
+      session.input({'type': 'input', 'event': 'wheel', 'delta': step.delta});
+      return;
+    }
+    if (step.horizontal && !session.connection.horizontalWheel) return;
+    final point = _pointerPoint(event, width, height, track);
+    if (point == null || !identical(session, _pointerSession)) return;
+    // A positioned wheel already places the pointer. Flush a different
+    // pending position once instead of sending a duplicate move every tick.
+    if (event is PointerScrollEvent || _lastPointerPoint != point) {
+      _movePointer(point, immediate: true);
+    }
+    session.input({
+      'type': 'input',
+      'event': 'wheel',
+      'delta': step.delta,
+      if (step.horizontal) 'horizontal': true,
+      'x': point.x,
+      'y': point.y,
+      'track': ?point.track,
+    });
+  }
+
   void _point(
     PointerEvent event,
     double width,
@@ -4765,6 +4815,7 @@ class _RemoteViewState extends State<RemoteView> with WidgetsBindingObserver {
             behavior: HitTestBehavior.opaque,
             onPointerDown: (event) async {
               if (!_captureAllowed || !identical(session, _session)) return;
+              _trackpad.reset();
               _pressPicture(event);
               final revision = ++_pointerRevision;
               _PendingRemotePress? pending;
@@ -4828,32 +4879,22 @@ class _RemoteViewState extends State<RemoteView> with WidgetsBindingObserver {
             // A cancelled press (e.g. a right drag leaving the window) lets
             // go: input.reset lifts whatever the remote still holds.
             onPointerCancel: (_) => _release(),
+            onPointerPanZoomStart: (event) {
+              _syncPointerScope();
+              if (_captureAllowed &&
+                  identical(session, _pointerSession) &&
+                  !_relativeCapturing &&
+                  _pendingPress == null &&
+                  _buttons == 0) {
+                _trackpad.start(event);
+              }
+            },
+            onPointerPanZoomUpdate: (event) =>
+                _wheel(session, event, width, height, track?.id),
+            onPointerPanZoomEnd: _trackpad.end,
             onPointerSignal: (event) {
-              if (event is PointerScrollEvent && session.captured) {
-                _syncPointerScope();
-                if (!identical(session, _pointerSession)) return;
-                final delta = (-event.scrollDelta.dy.sign * 120).round();
-                if (_relativeCapturing) {
-                  // The virtual USB mouse carries the wheel itself.
-                  if (_relativeMouse?.usbPath == true) return;
-                  session.input({
-                    'type': 'input',
-                    'event': 'wheel',
-                    'delta': delta,
-                  });
-                  return;
-                }
-                final point = _pointerPoint(event, width, height, track?.id);
-                if (point == null) return;
-                _movePointer(point, immediate: true);
-                session.input({
-                  'type': 'input',
-                  'event': 'wheel',
-                  'delta': delta,
-                  'x': point.x,
-                  'y': point.y,
-                  'track': ?point.track,
-                });
+              if (event is PointerScrollEvent) {
+                _wheel(session, event, width, height, track?.id);
               }
             },
             child: MouseRegion(

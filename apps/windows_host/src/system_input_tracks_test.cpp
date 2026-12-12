@@ -121,6 +121,9 @@ void twoOutputs() {
   expect(got && got->get("event").string() == "button" && got->get("button").string() == "left" && got->get("down").boolean() && lands(landed(*got, desktop), 1920 + LONG(std::lround(0.25 * 2559)), LONG(std::lround(0.75 * 1439))), "a click is the client's button at the placed pixel");
   got = stream.send(at(1, "wheel", 0, 1, 0.5, 0.5, ",\"delta\":-120"));
   expect(got && got->get("event").string() == "wheel" && got->get("delta").number() == -120 && got->get(placedX).number() == 960, "a wheel is the client's delta at the placed pixel");
+  got = stream.send(at(1, "wheel", 1, 1, 0.5, 0.5, ",\"delta\":13,\"horizontal\":true"));
+  expect(got && got->get("horizontal").boolean() && got->get("delta").number() == 13 &&
+         got->get(placedX).number() > 1920, "horizontal wheel retained on a second monitor");
   // A key has no position.
   got = stream.send(head(1) + R"("event":"key","vk":65,"scan":30,"down":true,"extended":false})");
   expect(got && got->get("event").string() == "key" && got->get("vk").number() == 65 && got->get("scan").number() == 30 && got->get("down").boolean() && !std::get_if<Json::Object>(&got->value)->contains(placedX), "a key goes through with the client's own fields and no position");

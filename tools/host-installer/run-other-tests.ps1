@@ -2,7 +2,7 @@
 # apps\windows_host\CMakeLists.txt whose name ends in Test and is not in that script's list.
 # Until Host 1.1.58 no step ran them. The first runs (2026-12-07, 116 programs) found seven failing
 # unseen: six on expectations gone stale or on the test's own file paths (one since the release
-# before), all fixed, and one that does not compile.
+# before) and one compiler name clash. All seven have since been fixed.
 #   powershell -ExecutionPolicy Bypass -File tools\host-installer\run-other-tests.ps1 -Build .artifacts\h<NN>-native
 # Run it from Bash as `powershell.exe -NoProfile -ExecutionPolicy Bypass -File ... > log 2>&1`.
 # Only test targets are built, so MultitapHost.exe keeps its hash (compared at the end).
@@ -25,11 +25,7 @@ foreach ($p in $ninja, (Join-Path $tree 'build.ninja'), (Join-Path $Source 'CMak
 
 # Not run here, with the reason. A test that needs something this script cannot give is not a failure.
 $notRun = [ordered]@{
-  'MultitapHostClipboardTest'                          = 'needs a new QA directory as its argument (clipboard end-to-end harness)'
-  'MultitapHostClipboardPullCancelTest'                = 'needs a new QA directory as its argument (clipboard end-to-end harness)'
-  'MultitapHostNativeStreamGroupExpiredTransactionTest' = 'needs a dedicated QA directory as its argument'
-  'MultitapHostSigninDiagnosticHandoffTest'            = 'needs a fresh workspace path as its argument (sign-in backend, not built into the Host)'
-  'MultitapHostSigninOriginalFileTest'                 = 'needs a fresh workspace path as its argument (sign-in backend, not built into the Host)'
+  'MultitapHostClipboardTest'                          = 'run separately with an isolated window station and a new run-* directory'
   'MultitapHostCaptureArrivalLiveTest'                 = 'reads a live, changing desktop'
   'MultitapHostCaptureDirtyLiveTest'                   = 'reads a live, changing desktop'
   'MultitapHostMftTextureTest'                         = 'needs a GPU with a hardware H.264 Media Foundation encoder'
@@ -38,12 +34,6 @@ $notRun = [ordered]@{
 $arguments = @{}
 if ($GpuBackend) { $arguments['MultitapHostGpuH264InteropTest'] = @('--backend', $GpuBackend) }
 else { $notRun['MultitapHostGpuH264InteropTest'] = 'needs -GpuBackend (the hardware encoder of this PC: nvenc, amf or qsv-mft)' }
-# Run and reported every time, but not counted in the exit code: failures already recorded, with what is known.
-# A test here that passes is reported too, so that its line is removed.
-$knownFailing = [ordered]@{
-  'MultitapHostSigninDiagnosticCoordinatorTest' = 'does not compile (ambiguous Concurrency); the sign-in backend is not built into the Host'
-}
-
 $all = [regex]::Matches((Get-Content -LiteralPath (Join-Path $Source 'CMakeLists.txt') -Raw), 'add_executable\((MultitapHost[A-Za-z0-9]*Test)\b') | ForEach-Object { $_.Groups[1].Value } | Sort-Object -Unique
 $listed = [regex]::Matches((Get-Content -LiteralPath (Join-Path $PSScriptRoot 'build-native.ps1') -Raw), "'(MultitapHost[A-Za-z0-9]*Test)'") | ForEach-Object { $_.Groups[1].Value } | Sort-Object -Unique
 $names = @($all | Where-Object { $listed -notcontains $_ -and -not $notRun.Contains($_) })
@@ -57,8 +47,29 @@ $buildCode = $LASTEXITCODE
 $buildFailures = @($buildLog -split "`n" | Where-Object { $_ -match '^FAILED: ' })
 "build: $($names.Count) targets, ninja exit $buildCode, $($buildFailures.Count) failed steps"
 
-$scratch = Join-Path $Build 'other-tests-out'; New-Item -ItemType Directory -Force $scratch | Out-Null
-$ok = 0; $failed = @(); $known = @(); $fixed = @()
+# Nested journal transactions append several temporary names. Keep the base
+# short, and keep every run's logs and fixtures in its own directory.
+$scratch = Join-Path $root ('.artifacts\ht-' + [guid]::NewGuid().ToString('N').Substring(0, 12))
+New-Item -ItemType Directory -Path $scratch -ErrorAction Stop | Out-Null
+"test output: $scratch"
+# The clipboard cancellation and original file tests create their own leaf.
+# The other two need an existing, empty directory. Use relative paths so the
+# narrow-character test entry points work with non-ASCII checkout names.
+$workspaces = @{
+  MultitapHostClipboardPullCancelTest = 'run-pull-cancel'
+  MultitapHostNativeStreamGroupExpiredTransactionTest = 'tx'
+  MultitapHostSigninDiagnosticHandoffTest = 'handoff'
+  MultitapHostSigninOriginalFileTest = '.artifacts\signin-original-file-test'
+}
+foreach ($name in $workspaces.Keys) {
+  if ($names -notcontains $name) { continue }
+  $path = $workspaces[$name]
+  $arguments[$name] = @($path)
+  if ($name -eq 'MultitapHostClipboardPullCancelTest') { continue }
+  if ($name -eq 'MultitapHostSigninOriginalFileTest') { $path = Split-Path -Parent $path }
+  New-Item -ItemType Directory -Path (Join-Path $scratch $path) -ErrorAction Stop | Out-Null
+}
+$ok = 0; $failed = @()
 foreach ($t in $names) {
   $exe = Join-Path $tree "$t.exe"; $status = ''; $line = ''
   # A program left from an earlier build is not this build's: a target ninja reports as FAILED is not run.
@@ -69,7 +80,7 @@ foreach ($t in $names) {
     $stdout = Join-Path $scratch "$t.out"; $stderr = Join-Path $scratch "$t.err"
     $start = @{ FilePath = $exe; WorkingDirectory = $scratch; NoNewWindow = $true; PassThru = $true; RedirectStandardOutput = $stdout; RedirectStandardError = $stderr }
     if ($arguments.ContainsKey($t)) { $start.ArgumentList = $arguments[$t] }
-    $p = Start-Process @start
+    $p = Start-Process @start -ErrorAction Stop
     $null = $p.Handle  # without the handle Windows PowerShell 5.1 reports no exit code
     if (-not $p.WaitForExit($TimeoutSeconds * 1000)) { try { $p.Kill() } catch { }; $status = 'TIMEOUT' }
     else {
@@ -82,14 +93,14 @@ foreach ($t in $names) {
   if ($line.Length -gt 240) { $line = $line.Substring(0, 240) }
   if ($status -eq 'ok') {
     $ok++
-    if ($knownFailing.Contains($t)) { $fixed += $t; "ok   $t (listed as failing: remove its line) :: $line" } else { "ok   $t :: $line" }
-  } elseif ($knownFailing.Contains($t)) { $known += $t; "KNOWN $status $t :: $($knownFailing[$t]) :: $line" }
-  else { $failed += $t; "$status $t :: $line" }
+    "ok   $t :: $line"
+  } else { $failed += $t; "$status $t :: $line" }
 }
 foreach ($t in $notRun.Keys) { if ($all -contains $t) { "not run $t :: $($notRun[$t])" } }
 $after = if (Test-Path -LiteralPath $hostExe) { (Get-FileHash -LiteralPath $hostExe).Hash.ToLowerInvariant() } else { '' }
 if ($before) { "MultitapHost.exe before $before after $after same=" + ($before -eq $after) } else { 'MultitapHost.exe: none in this tree (not a release build)' }
-"other tests: $ok ok, $($failed.Count) failed, $($known.Count) failing as listed, $(@($notRun.Keys | Where-Object { $all -contains $_ }).Count) not run, of $($all.Count - $listed.Count) outside build-native"
+$skipped = @($notRun.Keys | Where-Object { $all -contains $_ -and $listed -notcontains $_ }).Count
+"other tests: $ok ok, $($failed.Count) failed, $skipped not run, of $($names.Count + $skipped) outside build-native"
 if ($failed.Count) { 'failed: ' + ($failed -join ' ') }
 if ($before -ne $after) { 'MultitapHost.exe changed: this tree is no longer the release build'; exit 99 }
 exit $failed.Count

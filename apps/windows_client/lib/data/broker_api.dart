@@ -1160,6 +1160,7 @@ class BrokerConnection {
     this.udpMedia = false,
     this.udpTracks = false,
     this.audioOpus = false,
+    this.horizontalWheel = false,
     this.relativeMouse = false,
     this.cursorEcho = false,
     this.cursorCompose = false,
@@ -1610,6 +1611,8 @@ class BrokerConnection {
       udpTracks:
           requestedUdpTracks && data['udpTracksProtocol'] == udpTracksProtocol,
       audioOpus: data['audioCodecProtocol'] == audioOpusProtocol,
+      horizontalWheel: mode == 'stream' &&
+          data['horizontalWheelProtocol'] == 'horizontal-wheel-v1',
       relativeMouse: data['relativeMouseProtocol'] == relativeMouseProtocol,
       cursorEcho: data['cursorEchoProtocol'] == cursorEchoProtocol,
       cursorCompose: data['cursorComposeProtocol'] == cursorComposeProtocol,
@@ -1722,6 +1725,9 @@ class BrokerConnection {
   /// The broker granted audio-opus-v1: stream.info may announce Opus audio
   /// (audio_codec.dart), which the Windows runner and Android's engine decode.
   final bool audioOpus;
+
+  /// A positioned wheel can select the horizontal axis on this connection.
+  final bool horizontalWheel;
 
   /// The broker granted relative-mouse-v1: `moveRelative`, and buttons and
   /// wheel steps without a position, may be sent.
@@ -4257,8 +4263,9 @@ class HttpBrokerApi
         : null;
     final admission = capacity?.$2;
     final rate = capacity?.$1 ?? (options?.fps == 30 ? 30 : 60);
-    if (options?.fps != rate)
+    if (options?.fps != rate) {
       options = (options ?? const StreamOptions()).withFps(rate);
+    }
     if (initialViewport != null && initialViewport.fps != rate) {
       initialViewport = InitialViewport(
         width: initialViewport.width,

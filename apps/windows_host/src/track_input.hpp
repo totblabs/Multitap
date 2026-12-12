@@ -58,6 +58,8 @@ class TrackSourceInput {
     const auto integral=[&](const char* name,double minimum,double maximum){const auto n=message.get(name).number(minimum-1);return n>=minimum&&n<=maximum&&n==std::floor(n);};
     const auto boolean=[&](const char* name){return std::holds_alternative<bool>(message.get(name).value);};
     const auto* object=std::get_if<Json::Object>(&message.value);
+    if(!object||!validWheelAxis(message,*object))return false;
+    if(object->contains("horizontal"))fields.insert("horizontal");
     if(event=="key"){
       fields.insert({"vk","scan","down","extended"});
       if(!integral("vk",1,255)||!integral("scan",0,65535)||!boolean("down")||!boolean("extended"))return false;

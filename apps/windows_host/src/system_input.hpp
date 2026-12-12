@@ -138,7 +138,7 @@ inline std::optional<std::string> trackInjectorMessage(const Json& client, const
   if (event == "key") { for (const char* name : {"vk", "scan", "down", "extended"}) copy(name); }
   else if (event == "moveRelative") { copy("dx"); copy("dy"); }
   else if (event == "button") { copy("button"); copy("down"); }
-  else if (event == "wheel") { copy("delta"); }
+  else if (event == "wheel") { copy("delta"); copy("horizontal"); }
   else if (event != "move") return {};
   const bool positional = event == "move" || fields->contains("track");
   if (positional) {

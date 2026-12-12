@@ -166,7 +166,7 @@ export class TrackStream {
       return value.topologyEpoch===this.info.topologyEpoch?'forward':'invalid';
     }
     const pointer=['move','button','wheel'].includes(value.event);
-    const fields=value.event==='key'?['vk','scan','down','extended']:value.event==='move'?['x','y']:value.event==='button'?['x','y','button','down']:value.event==='wheel'?['x','y','delta']:null;
+    const fields=value.event==='key'?['vk','scan','down','extended']:value.event==='move'?['x','y']:value.event==='button'?['x','y','button','down']:value.event==='wheel'?['x','y','delta',...(value.horizontal===true?['horizontal']:[])]:null;
     if(!fields || !shape(value,['type','event','topologyEpoch',...fields,...(pointer?['track','epoch']:[])]) ||
        !integer(value.topologyEpoch,1,u32) || (pointer && !integer(value.epoch,1,u32)))return 'invalid';
     if(value.topologyEpoch<this.info.topologyEpoch)return 'stale';

@@ -883,6 +883,16 @@ void main() {
       },
     );
 
+    test('Horizontal wheel follows only the current connection response', () async {
+      for (final marker in [null, true, 'horizontal-wheel-v2', 'horizontal-wheel-v1']) {
+        final connection = await _connect(released, [
+          (200, {..._connected(), 'horizontalWheelProtocol': ?marker}),
+        ]);
+        expect(connection.$2.horizontalWheel, marker == 'horizontal-wheel-v1');
+        expect(connection.$1.single.containsKey('horizontalWheelProtocol'), isFalse);
+      }
+    });
+
     test('A capable desktop asks and the grant is read', () async {
       final granted = await _connect(capable, [
         (200, _connected(granted: true)),

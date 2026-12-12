@@ -215,10 +215,20 @@ Client -> Host (the relay adds `sessionId`):
 {"type":"input","event":"move","x":0.5,"y":0.5}
 {"type":"input","event":"button","button":"left","down":true,"x":0.5,"y":0.5}
 {"type":"input","event":"wheel","delta":120,"x":0.5,"y":0.5}
+{"type":"input","event":"wheel","delta":120,"horizontal":true,"x":0.5,"y":0.5}
 {"type":"input.reset"}
 {"type":"ping","id":"nonce"}
 {"type":"session.stop"}
 ```
+
+The optional `horizontal: true` field requires both coordinates and a stream
+connection response with `horizontalWheelProtocol: "horizontal-wheel-v1"`.
+The broker grants it only when the Host advertises that capability. It checks
+the grant and current Host on each horizontal wheel event. On independent
+outputs the usual track ID still selects the target. Positive deltas scroll
+right horizontally or up vertically. One wheel detent is 120 units. Smaller
+integer deltas support precision touchpads. Omit the field for vertical scroll
+and drop horizontal scroll entirely without a grant.
 
 `vk` 1-255, `scan` 0-65535, `button` `left`, `right`, `middle`, `x1` or `x2`,
 `delta` at most ±12000, coordinates 0..1. Client messages are text only, at

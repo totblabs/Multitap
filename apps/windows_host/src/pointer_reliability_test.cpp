@@ -60,6 +60,13 @@ void geometryAndActionCases(){
   require(std::abs(value.dx-normalizedX)<1&&std::abs(value.dy-normalizedY)<1,"Negative-origin/unequal-size source coordinate mapping changed");
   if(std::string(kind)=="button")require((value.dwFlags&MOUSEEVENTF_RIGHTDOWN)&&input.pending()==1,"Positioned right press was not tracked");
   if(std::string(kind)=="wheel")require((value.dwFlags&MOUSEEVENTF_WHEEL)&&LONG(value.mouseData)==-240,"Positioned wheel lost signed delta");
+  if(std::string(kind)=="wheel"){
+   pointerField(message,"horizontal",true);pointerField(message,"delta",-17);
+   require(input.apply(message)&&calls.size()==2&&(calls.back().mi.dwFlags&MOUSEEVENTF_HWHEEL)&&
+     !(calls.back().mi.dwFlags&MOUSEEVENTF_WHEEL)&&LONG(calls.back().mi.mouseData)==-17,"Horizontal wheel axis or precision lost");
+   pointerField(message,"horizontal",false);
+   require(!input.apply(message)&&calls.size()==2,"Malformed axis became a vertical action");
+  }
   input.reset();require(input.pending()==0,"Positioned held action survived reset");
  }
 }

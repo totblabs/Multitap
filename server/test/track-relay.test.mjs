@@ -127,6 +127,18 @@ test('Session-bound track socket checks host identity, user token, origin and si
   await f.tunnel(c.start);await assert.rejects(f.tunnel(c.start),e=>e.status===409);await hostStillOnline(f);
 });
 
+test('Horizontal trackpad scroll stays on its acknowledged output and topology',async t=>{
+  const f=await fixture(t);
+  assert.equal((await f.advertise({...capabilities,horizontalWheelProtocol:'horizontal-wheel-v1'})).accepted,true);
+  const c=await f.connect(),{source}=await ready(f,c);
+  assert.equal(c.session.horizontalWheelProtocol,'horizontal-wheel-v1');
+  for(const track of ['1','0']){
+    const wheel=pointer({track,event:'wheel',delta:-13,horizontal:true});
+    c.client.json(wheel);
+    assert.deepEqual(await source.take(v=>v.type==='input'),{...wheel,sessionId:c.session.sessionId});
+  }
+});
+
 test('Actual WS routes separate tracks, gates input/audio on both keys plus acknowledgement and rejects control-channel frame fallback',async t=>{
   const f=await fixture(t),c=await f.connect(),{source,metadata}=await prepare(f,c);
   c.client.json(pointer());c.client.json({type:'ping',id:'before-ready'});await source.take(v=>v.id==='before-ready');

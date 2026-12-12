@@ -1,9 +1,12 @@
 import 'dart:async';
 
 import 'package:fake_async/fake_async.dart';
+import 'package:flutter/gestures.dart';
+import 'package:flutter/material.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:multitap_client/data/broker_api.dart';
 import 'package:multitap_client/data/session_activity.dart';
+import 'package:multitap_client/ui/session_access_boundary.dart';
 
 SessionAccess policyAt(DateTime now) => SessionAccess(
   serverTime: now,
@@ -13,6 +16,38 @@ SessionAccess policyAt(DateTime now) => SessionAccess(
 );
 
 void main() {
+  testWidgets('Two-finger scrolling counts as local activity without a click', (
+    tester,
+  ) async {
+    final state = SessionActivity();
+    // Dispose inside the widget test before Flutter checks pending timers.
+    var reports = 0;
+    state.start(
+      policyAt(DateTime.now()),
+      record: () async {
+        reports++;
+        return policyAt(DateTime.now());
+      },
+      onTerminal: (_) {},
+    );
+    await tester.pumpWidget(MaterialApp(
+      home: SessionAccessBoundary(
+        controller: state,
+        child: const SizedBox.expand(),
+      ),
+    ));
+    final pad = await tester.createGesture(kind: PointerDeviceKind.trackpad);
+    const point = Offset(100, 100);
+    await pad.panZoomStart(point);
+    expect(reports, 0);
+    await pad.panZoomUpdate(point, pan: const Offset(0, 12));
+    await pad.panZoomEnd();
+    await tester.pump();
+    expect(reports, 1);
+    await tester.pumpWidget(const SizedBox.shrink());
+    state.dispose();
+  });
+
   test('server-time policy tolerates client clock skew and subtracts request elapsed', () {
     fakeAsync((async) {
       final server = DateTime.utc(2026, 11, 5);

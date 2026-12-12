@@ -92,6 +92,32 @@ const closed = ws => new Promise(resolve => { if (ws.readyState === WebSocket.CL
 const code = fn => { try { fn(); return 'accepted'; } catch (error) { return error.code; } };
 const ended = async controller => (await controller.take(value => value.type === 'session.ended')).reason;
 
+test('positioned horizontal wheel follows an explicit Host capability, independently of mouse lock', async t => {
+  const f = await fixture(t);
+  const host = await f.host({ ...releasedHost, horizontalWheelProtocol: 'horizontal-wheel-v1' });
+  const { controller, response } = await f.stream(host);
+  assert.equal(response.body.horizontalWheelProtocol, 'horizontal-wheel-v1');
+  for (const delta of [-17, 120, 1]) {
+    const event = { ...wheel, x: 0.2, y: 0.4, delta, horizontal: true };
+    controller.json(event);
+    assert.deepEqual(await host.take(item => item.type === 'input'), event);
+  }
+  controller.json({ ...wheel, x: 0.2, y: 0.4, horizontal: 'true' });
+  assert.equal(await ended(controller), 'invalid_input');
+});
+
+test('an older Host gets vertical input only, never a horizontal swipe as a vertical wheel', async t => {
+  const f = await fixture(t);
+  const host = await f.host(releasedHost);
+  const { controller, response } = await f.stream(host);
+  assert.equal(response.body.horizontalWheelProtocol, undefined);
+  const positioned = { ...wheel, x: 0.2, y: 0.4, delta: 9 };
+  controller.json(positioned);
+  assert.deepEqual(await host.take(value => value.type === 'input'), positioned);
+  controller.json({ ...positioned, horizontal: true });
+  assert.equal(await ended(controller), 'invalid_input');
+});
+
 test('Capability, request, negotiation and message rules are exact', () => {
   assert.equal(relativeMouseCapability(relativeHost), true);
   for (const value of [releasedHost, { ...releasedHost, relativeMouseProtocol: 'relative-mouse-v2' }, { ...releasedHost, relativeMouseProtocol: true }, undefined, null])
