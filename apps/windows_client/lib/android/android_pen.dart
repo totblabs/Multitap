@@ -125,6 +125,13 @@ class AndroidPenInput {
     return true;
   }
 
+  /// The last hardware mouse left. Android may never send its final Up.
+  /// Do not drop the pen owner or the palm-rejection state along with it.
+  void mouseDisconnected() {
+    _heldMice.clear();
+    _ignoredMice.clear();
+  }
+
   void _observeMouse(PointerEvent event) {
     if (event is PointerCancelEvent || event is PointerRemovedEvent) {
       _heldMice.remove(event.device);

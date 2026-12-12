@@ -15,6 +15,7 @@ import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:multitap_client/android/android_app.dart'
     show androidBrokerApi;
+import 'package:multitap_client/android/android_cursor.dart';
 import 'package:multitap_client/android/android_game_mouse.dart';
 import 'package:multitap_client/android/android_remote.dart';
 import 'package:multitap_client/android/android_session_keepalive.dart';
@@ -158,6 +159,7 @@ Future<_Harness> _open(
   bool echo = false,
   bool usb = false,
   bool mouse = true,
+  AndroidTouchMode touch = AndroidTouchMode.trackpad,
 }) async {
   tester.view.physicalSize = const Size(1080, 2400);
   tester.view.devicePixelRatio = 3;
@@ -173,9 +175,10 @@ Future<_Harness> _open(
         token: 'not-persisted',
         options: const StreamOptions(),
         density: () async => null,
-        settings: const AndroidSessionSettings(
+        settings: AndroidSessionSettings(
           helpSeen: true,
-          screens: {
+          touch: touch,
+          screens: const {
             AndroidDeviceClass.phone: AndroidScreenChoice(
               resolution: AndroidResolution.device,
             ),
@@ -489,6 +492,67 @@ void main() {
     expect(find.byKey(const Key('android-session-game-mouse')), findsNothing);
     await _close(tester);
   });
+
+  testWidgets(
+    'Hardware cursor stays legible in direct touch mode with a mouse attached',
+    (tester) async {
+      final h = await _open(
+        tester,
+        mouse: false,
+        touch: AndroidTouchMode.direct,
+      );
+      try {
+        double minimum() => tester
+            .widget<AndroidCursorOverlay>(find.byType(AndroidCursorOverlay))
+            .minimumScale;
+        expect(minimum(), 0);
+        h.capture.plug(true);
+        await _settle(tester);
+        expect(minimum(), .7);
+        h.capture.plug(false);
+        await _settle(tester);
+        expect(minimum(), 0);
+      } finally {
+        await _close(tester);
+      }
+    },
+  );
+
+  testWidgets(
+    'Hardware cursor releases a drag once on unplug and accepts the next device',
+    (tester) async {
+      final h = await _open(tester);
+      try {
+        final mouse = await tester.createGesture(
+          kind: PointerDeviceKind.mouse,
+          pointer: 707,
+        );
+        final at = _picture(tester);
+        await mouse.down(at);
+        await mouse.moveBy(const Offset(40, 0));
+        await _settle(tester);
+        List<bool> buttons() => [
+          for (final e in h.inputs)
+            if (e['event'] == 'button') e['down'] as bool,
+        ];
+        expect(buttons(), [true]);
+        final last = h.inputs.last;
+        h.capture.plug(false);
+        await _settle(tester);
+        expect(buttons(), [true, false]);
+        expect(h.inputs.last['x'], last['x']);
+        expect(h.inputs.last['y'], last['y']);
+        h.capture.plug(true);
+        await _settle(tester);
+        await mouse.up();
+        await mouse.removePointer();
+        await _mouseClick(tester);
+        expect(buttons(), [true, false, true, false]);
+      } finally {
+        await _close(tester);
+      }
+    },
+  );
 
   testWidgets('확인 hands the mouse over with the cursor in the video; Back '
       'takes it back and nothing else', (tester) async {

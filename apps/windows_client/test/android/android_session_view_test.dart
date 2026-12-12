@@ -11,6 +11,7 @@ import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:multitap_client/ui/connection_wait_status.dart';
 import 'package:multitap_client/android/android_application.dart';
+import 'package:multitap_client/android/android_cursor.dart';
 import 'package:multitap_client/android/android_keyboard.dart';
 import 'package:multitap_client/android/android_network.dart';
 import 'package:multitap_client/android/android_reconnect.dart';
@@ -32,6 +33,8 @@ import 'package:multitap_client/ui/app_theme.dart';
 import '../remote_session_test.dart' show SessionSocket;
 import 'android_session_contract_test.dart' show AndroidNativeFake;
 import 'android_session_keepalive_test.dart' show deliverNotificationStop;
+
+part 'android_tablet_pointer_cases.dart';
 
 Uint8List _video(int pts, {bool key = false}) {
   final bytes = Uint8List(17);
@@ -194,6 +197,7 @@ Future<_Harness> _open(
   bool resizable = false,
   bool textInput = false,
   bool inputLatency = false,
+  bool separatedCursor = false,
   bool horizontalWheel = false,
   bool routed = false,
   Size picture = const Size(1280, 720),
@@ -269,6 +273,7 @@ Future<_Harness> _open(
           'wss://fixture.invalid/api/v1/sessions/android-session',
         ),
         epochMedia: resizable,
+        cursor: separatedCursor,
         horizontalWheel: horizontalWheel,
         initialViewport: initialViewport
             ? InitialViewportPreparation.fromJson(
@@ -588,6 +593,7 @@ Future<List<Map<String, dynamic>>> _workspaceWheelTrace(
 }
 
 void main() {
+  _tabletPointerCases();
   TestWidgetsFlutterBinding.ensureInitialized();
   pixelScaleObservationRegressions();
   final keepaliveLeases = <String>[];

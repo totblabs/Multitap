@@ -147,8 +147,13 @@ class AndroidCursorState extends ChangeNotifier {
     if (record[0] == cursorShapeRecord) {
       final shape = decodeCursorShape(record);
       if (shape == null) return;
+      // Never paint the previous bitmap using the replacement's hotspot.
+      // Decoding is asynchronous and the Host can reuse an ID.
+      final previous = _images.remove(shape.id);
+      previous?.dispose();
       _shapes.remove(shape.id);
       _shapes[shape.id] = shape;
+      if (previous != null && shape.id == _shown) _notify();
       while (_shapes.length > _cacheLimit) {
         final oldest = _shapes.keys.first;
         _shapes.remove(oldest);
@@ -160,11 +165,10 @@ class AndroidCursorState extends ChangeNotifier {
         shape.height,
         ui.PixelFormat.rgba8888,
         (image) {
-          if (_disposed || !_shapes.containsKey(shape.id)) {
+          if (_disposed || !identical(_shapes[shape.id], shape)) {
             image.dispose();
             return;
           }
-          _images.remove(shape.id)?.dispose();
           _images[shape.id] = image;
           if (shape.id == _shown) _notify();
         },

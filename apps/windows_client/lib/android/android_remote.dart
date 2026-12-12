@@ -51,6 +51,7 @@ import 'android_cursor.dart';
 import 'android_drive.dart';
 import 'android_folder_chooser.dart';
 import 'android_game_mouse.dart';
+import 'android_mouse.dart';
 import 'android_trackpad.dart';
 import 'android_input.dart';
 import 'android_keyboard.dart';
@@ -432,8 +433,7 @@ class _AndroidRemoteViewState extends State<AndroidRemoteView>
   String? _error;
   ({String message, String code})? _requestFailure;
   int _generation = 0, _pointerRevision = 0, _cueCount = 0;
-  ({int device, int pointer, int buttons})? _mousePress;
-  int get _buttons => _mousePress?.buttons ?? 0;
+  final _hardwareMouse = AndroidMouseInput();
   int _penPointerEpoch = 0;
   StreamSubscription<dynamic>? _penSignals;
   int _queued = 0;
@@ -1130,7 +1130,7 @@ class _AndroidRemoteViewState extends State<AndroidRemoteView>
       _trackpad.reset();
     }
     if (!captured) {
-      _mousePress = null;
+      _hardwareMouse.reset();
       // Capture ended elsewhere (focus loss, a resize): the host already
       // released everything; forget a gesture in progress.
       if (_wasCaptured) {
@@ -1482,7 +1482,7 @@ class _AndroidRemoteViewState extends State<AndroidRemoteView>
     _pen.reset();
     _penPointerEpoch++;
     _moves.discard();
-    _mousePress = null;
+    _hardwareMouse.reset();
     if (_latched.isNotEmpty || _locked.isNotEmpty) {
       _latched.clear();
       _locked.clear();
@@ -2020,28 +2020,22 @@ class _AndroidRemoteViewState extends State<AndroidRemoteView>
   /// Retire only pointer producers. Independent queued keys/text and the
   /// keyboard's selected modifiers keep their existing owner and order.
   void _penTakeOver() {
-    final fingerDrag = _touch.dragging,
-        mouseButtons = _buttons,
-        at = _touch.cursor;
+    final fingerDrag = _touch.dragging, at = _touch.cursor;
     _penPointerEpoch++;
     _moves.discard();
     _touch.reset(); // Also cancels only this gesture's real touch contacts.
-    _mousePress = null;
-    for (final item in const [
-      (kPrimaryMouseButton, 'left'),
-      (kSecondaryMouseButton, 'right'),
-      (kMiddleMouseButton, 'middle'),
-    ]) {
-      if (mouseButtons & item.$1 != 0 || item.$2 == 'left' && fingerDrag) {
-        _touchEvent({
-          'type': 'input',
-          'event': 'button',
-          'button': item.$2,
-          'down': false,
-          'x': at.dx,
-          'y': at.dy,
-        });
-      }
+    for (final event in _hardwareMouse.release()) {
+      _touchEvent(event);
+    }
+    if (fingerDrag) {
+      _touchEvent({
+        'type': 'input',
+        'event': 'button',
+        'button': 'left',
+        'down': false,
+        'x': at.dx,
+        'y': at.dy,
+      });
     }
   }
 
@@ -2063,24 +2057,21 @@ class _AndroidRemoteViewState extends State<AndroidRemoteView>
       }
       return;
     }
-    // A late up, hover or secondary press from another pointer must not
-    // drop the held button or pull a drag to another position.
-    final press = _mousePress;
-    if (event.kind == PointerDeviceKind.mouse) {
-      if (press == null && event is PointerMoveEvent) return;
-      if (press != null && press.device != event.device) {
-        // The pen may still be waiting for this other mouse to let go.
-        // Retire its old press without forwarding the release to the Host.
-        if (event is PointerUpEvent || event is PointerCancelEvent) {
-          _pen.handle(event);
-        }
-        return;
+    // The first drag keeps its target. Skip a stray palm before registering
+    // its Down with the pen filter, which absorbs its later Move and Up.
+    if (_hardwareMouse.pressed &&
+        event.kind == PointerDeviceKind.touch &&
+        event is PointerDownEvent) {
+      return;
+    }
+    if (event.kind == PointerDeviceKind.mouse &&
+        (!_hardwareMouse.accepts(event) || _touch.dragging)) {
+      // A pen may be waiting for an older device to release its button.
+      if ((_hardwareMouse.otherDevice(event) || _touch.dragging) &&
+          (event is PointerUpEvent || event is PointerCancelEvent)) {
+        _pen.handle(event);
       }
-      if (press != null &&
-          event is! PointerScrollEvent &&
-          press.pointer != event.pointer) {
-        return;
-      }
+      return;
     }
     if (event is PointerPanZoomEndEvent) {
       _trackpad.end(event);
@@ -2088,7 +2079,7 @@ class _AndroidRemoteViewState extends State<AndroidRemoteView>
     }
     if (event is PointerPanZoomUpdateEvent && !_trackpad.owns(event)) return;
     if (event is PointerPanZoomStartEvent &&
-        (_trackpad.panning || press != null || _touch.active)) {
+        (_trackpad.panning || _hardwareMouse.pressed || _touch.active)) {
       return;
     }
     // A finger or a pen on the picture takes the mouse back from the VM.
@@ -2146,21 +2137,30 @@ class _AndroidRemoteViewState extends State<AndroidRemoteView>
 
   void _mouse(PointerEvent event) {
     final session = _session!, view = _view!;
-    if (_mousePress == null &&
+    if (!_hardwareMouse.pressed &&
         (event is PointerUpEvent || event is PointerCancelEvent)) {
       return;
     }
     // A finger tap's waiting click goes before the mouse's own input.
     _touch.flushPendingClick();
-    final point = view.normalize(event.localPosition);
+    if (event is PointerDownEvent &&
+        _touch.active &&
+        view.normalize(event.localPosition) != null) {
+      // An established finger drag has priority in _pointer. A finger just
+      // resting on the glass must not right-click during a new mouse drag.
+      _touch.reset();
+    }
     if (event is PointerPanZoomStartEvent) {
-      if (session.captured && point != null && _buttons == 0) {
+      if (session.captured &&
+          !_hardwareMouse.pressed &&
+          view.normalize(event.localPosition) != null) {
         _touch.stopFling();
         _trackpad.start(event);
       }
       return;
     }
     if (event is PointerScrollEvent || event is PointerPanZoomUpdateEvent) {
+      final point = view.normalize(event.localPosition);
       if (point == null || !session.captured) {
         _trackpad.reset();
         return;
@@ -2187,47 +2187,20 @@ class _AndroidRemoteViewState extends State<AndroidRemoteView>
       });
       return;
     }
-    if (event is PointerDownEvent ||
-        event is PointerUpEvent ||
-        event is PointerCancelEvent) {
-      if (point == null && event is PointerDownEvent) return;
-      final at = point ?? view.normalizeClamped(event.localPosition);
-      final buttons = event is PointerCancelEvent ? 0 : event.buttons;
-      final changes = <Map<String, dynamic>>[
-        for (final item in [
-          (kPrimaryMouseButton, 'left'),
-          (kSecondaryMouseButton, 'right'),
-          (kMiddleMouseButton, 'middle'),
-        ])
-          if ((_buttons & item.$1) != (buttons & item.$1))
-            {
-              'type': 'input',
-              'event': 'button',
-              'button': item.$2,
-              'down': buttons & item.$1 != 0,
-              'x': at.dx,
-              'y': at.dy,
-            },
-      ];
-      _mousePress = buttons == 0
-          ? null
-          : (device: event.device, pointer: event.pointer, buttons: buttons);
-      _touch.cursor = at;
-      _media?.cursorState.pointer(at);
-      if (changes.any((e) => e['down'] == true)) _flushPending();
-      _typing.commitRemote();
-      _counters.mouseButtons += changes.length;
-      _moves.flush();
-      _deliver(changes);
+    final sample = _hardwareMouse.update(event, view, captured: session.captured);
+    if (sample == null) return;
+    final (:at, :changes) = sample;
+    _touch.cursor = at;
+    _media?.cursorState.pointer(at);
+    if (changes.isEmpty) {
+      _moves.move(at.dx, at.dy);
       return;
     }
-    if ((event is PointerMoveEvent || event is PointerHoverEvent) &&
-        point != null &&
-        session.captured) {
-      _touch.cursor = point;
-      _media?.cursorState.pointer(point);
-      _moves.move(point.dx, point.dy);
-    }
+    if (changes.any((e) => e['down'] == true)) _flushPending();
+    _typing.commitRemote();
+    _counters.mouseButtons += changes.length;
+    _moves.flush();
+    _deliver(changes);
   }
 
   // --- 마우스 잠금 (formerly 게임 마우스) -----------------------------------------
@@ -2253,6 +2226,13 @@ class _AndroidRemoteViewState extends State<AndroidRemoteView>
 
   void _mouseChanged(bool present) {
     if (!mounted || present == _mousePresent) return;
+    if (!present) {
+      _trackpad.reset();
+      _pen.mouseDisconnected();
+      for (final event in _hardwareMouse.release()) {
+        _touchEvent(event);
+      }
+    }
     setState(() {
       _mousePresent = present;
       // The last mouse left: the option goes off with it.
@@ -4527,8 +4507,12 @@ class _AndroidRemoteViewState extends State<AndroidRemoteView>
           AndroidCursorOverlay(
             cursor: cursor,
             sourceWidth: sourceWidth,
-            // Trackpad: a cursor at least about 22 dp tall to steer.
-            minimumScale: _touch.mode == AndroidTouchMode.trackpad ? .7 : 0,
+            // Keep the same readable minimum for an attached mouse or pad
+            // even when fingers are set to direct touch.
+            minimumScale:
+                _mousePresent || _touch.mode == AndroidTouchMode.trackpad
+                ? .7
+                : 0,
           ),
         // Unknown/missing shapes wait for Host evidence; explicit hidden
         // state stays hidden. Never invent a trackpad arrow over the video.

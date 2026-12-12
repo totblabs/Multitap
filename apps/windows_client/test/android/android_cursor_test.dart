@@ -1,4 +1,5 @@
 import 'dart:typed_data';
+import 'dart:ui' as ui;
 
 import 'package:flutter/material.dart';
 import 'package:flutter_test/flutter_test.dart';
@@ -351,6 +352,107 @@ void main() {
     await media.cursor(1, state(visible: true, id: 9));
     expect(media.cursorState.visible, true);
   });
+
+  testWidgets(
+    'Hardware cursor replacement cannot mix the old image with a new hotspot',
+    (tester) async {
+      final cursor = AndroidCursorState()..source = const Size(100, 100);
+      addTearDown(cursor.dispose);
+      cursor.record(state(visible: true, id: 1, x: 50, y: 50));
+      await tester.runAsync(() async {
+        cursor.record(_tinyShape(1));
+        for (var n = 0; n < 60 && cursor.image == null; n++) {
+          await Future<void>.delayed(const Duration(milliseconds: 10));
+        }
+      });
+      expect(cursor.image?.width, 1);
+      // The host can re-use the ID for a shape with a different size and tip.
+      final replacement = shape(
+        id: 1,
+        format: 1,
+        width: 4,
+        height: 4,
+        hotX: 3,
+        hotY: 1,
+        mask: List.filled(16, 0),
+        color: [
+          for (var i = 0; i < 16; i++) ...[0, 0, 255, i == 7 ? 255 : 0],
+        ],
+      );
+      cursor.record(replacement);
+      expect(cursor.shape!.hotX, 3);
+      expect(
+        cursor.image,
+        isNull,
+        reason: 'Never stretch a stale 1x1 image over the new 4x4 bounds',
+      );
+    },
+  );
+
+  testWidgets(
+    'Hardware cursor paints its off-centre tip at the click after zoom',
+    (tester) async {
+      final cursor = AndroidCursorState()..source = const Size(100, 100);
+      addTearDown(cursor.dispose);
+      final tip = shape(
+        id: 12,
+        format: 1,
+        width: 4,
+        height: 4,
+        hotX: 3,
+        hotY: 1,
+        mask: List.filled(16, 0),
+        color: [
+          for (var i = 0; i < 16; i++) ...[0, 0, 255, i == 7 ? 255 : 0],
+        ],
+      );
+      await tester.runAsync(() async {
+        cursor.record(tip);
+        cursor.record(state(visible: true, id: 12, x: 25, y: 75));
+        for (var n = 0; n < 60 && cursor.image == null; n++) {
+          await Future<void>.delayed(const Duration(milliseconds: 10));
+        }
+      });
+      expect(cursor.image, isNotNull);
+      await tester.pumpWidget(
+        Directionality(
+          textDirection: TextDirection.ltr,
+          child: AndroidCursorOverlay(cursor: cursor, sourceWidth: 100),
+        ),
+      );
+      final paint = tester
+          .widget<CustomPaint>(find.byKey(const Key('android-remote-cursor')))
+          .painter!;
+      for (final side in [100, 200, 300]) {
+        final result = await tester.runAsync(() async {
+          final recorder = ui.PictureRecorder();
+          paint.paint(Canvas(recorder), Size.square(side.toDouble()));
+          final frame = recorder.endRecording();
+          final image = await frame.toImage(side, side);
+          frame.dispose();
+          try {
+            final pixels = await image.toByteData(
+              format: ui.ImageByteFormat.rawRgba,
+            );
+            final point = 4 * ((side * 3 ~/ 4) * side + side ~/ 4);
+            return [
+              pixels!.getUint8(point + 3),
+              pixels.getUint8(point - 1),
+              pixels.getUint8(point - 4 * side + 3),
+            ];
+          } finally {
+            image.dispose();
+          }
+        });
+        expect(
+          result,
+          [255, 0, 0],
+          reason:
+              'At $side px, the first opaque pixel must be the click, not its left or top neighbour.',
+        );
+      }
+    },
+  );
 
   testWidgets('a decoded shape becomes an image drawn by the overlay', (
     tester,

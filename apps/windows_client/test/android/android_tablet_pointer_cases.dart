@@ -1,0 +1,276 @@
+part of 'android_session_view_test.dart';
+
+// Uses the session view's fake relay and real pointer listener. Check both
+// the local cursor hotspot and the coordinates sent to the desktop.
+void _tabletPointerCases() {
+  group('Tablet pointer fidelity', () {
+    Future<_Harness> open(WidgetTester tester, {double dpr = 2}) => _open(
+      tester,
+      separatedCursor: true,
+      physical: Size(1200 * dpr, 750 * dpr),
+      devicePixelRatio: dpr,
+      picture: const Size(1280, 720),
+      source: const Size(2560, 1440),
+    );
+
+    AndroidCursorOverlay overlay(WidgetTester tester) =>
+        tester.widget<AndroidCursorOverlay>(find.byType(AndroidCursorOverlay));
+
+    void checkPosition(WidgetTester tester, _Harness h, Offset expected) {
+      final sent = h.inputs.last;
+      expect(sent['x'], closeTo(expected.dx, .0001));
+      expect(sent['y'], closeTo(expected.dy, .0001));
+      final painted = overlay(tester).cursor.position!;
+      expect(painted.dx, closeTo(expected.dx, .0001));
+      expect(painted.dy, closeTo(expected.dy, .0001));
+    }
+
+    testWidgets(
+      'Hardware cursor follows a zoomed tablet when using a mouse, pen and pad',
+      (tester) async {
+        final h = await open(tester);
+        try {
+          final original = tester.getRect(_penPicture);
+          await _pinchPicture(tester);
+          final zoom = tester.getRect(_penPicture);
+          expect(zoom.width, greaterThan(original.width));
+          final at = original.center + const Offset(90, 60);
+          final expected = Offset(
+            (at.dx - zoom.left) / zoom.width,
+            (at.dy - zoom.top) / zoom.height,
+          );
+          final mouse = await tester.createGesture(
+            kind: PointerDeviceKind.mouse,
+          );
+          await mouse.down(at);
+          await mouse.up();
+          await _penDrain(tester);
+          checkPosition(tester, h, expected);
+          final pen = await tester.createGesture(
+            kind: PointerDeviceKind.stylus,
+          );
+          await pen.down(at);
+          await pen.up();
+          await _penDrain(tester);
+          checkPosition(tester, h, expected);
+          await tester.sendEventToBinding(
+            PointerScrollEvent(position: at, scrollDelta: const Offset(0, -12)),
+          );
+          await _penDrain(tester);
+          expect(h.inputs.last['event'], 'wheel');
+          checkPosition(tester, h, expected);
+        } finally {
+          await _close(tester);
+        }
+      },
+    );
+
+    testWidgets(
+      'An unfinished finger hold cannot add a right click to a mouse drag',
+      (tester) async {
+        final h = await open(tester);
+        try {
+          final at = tester.getCenter(_penPicture);
+          final finger = await tester.startGesture(at - const Offset(140, 0));
+          final mouse = await tester.createGesture(
+            kind: PointerDeviceKind.mouse,
+          );
+          await mouse.down(at);
+          await tester.pump(const Duration(milliseconds: 550));
+          await finger.up();
+          await mouse.moveBy(const Offset(80, 0));
+          await mouse.up();
+          await _penDrain(tester);
+          expect(h.sequence, ['L↓', 'L↑']);
+          expect(h.inputs.last['x'], greaterThan(.5));
+        } finally {
+          await _close(tester);
+        }
+      },
+    );
+
+    for (final dpr in [1.25, 2.0, 3.0]) {
+      testWidgets('Mouse and pen use the same hotspot at DPR $dpr', (
+        tester,
+      ) async {
+        final h = await open(tester, dpr: dpr);
+        try {
+          final rect = tester.getRect(_penPicture);
+          final at = rect.topLeft + Offset(.75 * rect.width, .25 * rect.height);
+          const expected = Offset(.75, .25);
+          expect(h.session.cursorSeparated, isTrue);
+          expect(find.byType(AndroidCursorOverlay), findsOneWidget);
+          expect(
+            find.ancestor(
+              of: find.byType(AndroidCursorOverlay),
+              matching: find.byWidgetPredicate(
+                (w) => w is MouseRegion && w.cursor == SystemMouseCursors.none,
+              ),
+            ),
+            findsOneWidget,
+          );
+          final mouse = await tester.createGesture(
+            kind: PointerDeviceKind.mouse,
+          );
+          await mouse.down(at);
+          await mouse.up();
+          await _penDrain(tester);
+          checkPosition(tester, h, expected);
+          final pen = await tester.createGesture(
+            kind: PointerDeviceKind.stylus,
+          );
+          await pen.down(rect.center);
+          await pen.moveTo(at);
+          await pen.up();
+          await _penDrain(tester);
+          checkPosition(tester, h, expected);
+          expect(h.sequence, ['L↓', 'L↑', 'L↓', 'L↑']);
+        } finally {
+          await _close(tester);
+        }
+      });
+    }
+
+    testWidgets('Cancel with no coordinates releases at the last drag point', (
+      tester,
+    ) async {
+      final h = await open(tester);
+      try {
+        final rect = tester.getRect(_penPicture);
+        final mouse = await tester.createGesture(
+          kind: PointerDeviceKind.mouse,
+          pointer: 812,
+        );
+        await mouse.down(rect.center);
+        await mouse.moveTo(rect.center + Offset(rect.width * .25, 0));
+        await _penDrain(tester);
+        checkPosition(tester, h, const Offset(.75, .5));
+        await tester.sendEventToBinding(
+          const PointerCancelEvent(
+            device: 1,
+            pointer: 812,
+            kind: PointerDeviceKind.mouse,
+          ),
+        );
+        await _penDrain(tester);
+        expect(h.sequence, ['L↓', 'L↑']);
+        checkPosition(tester, h, const Offset(.75, .5));
+      } finally {
+        await _close(tester);
+      }
+    });
+
+    testWidgets('A drag follows the picture edge through the letterbox', (
+      tester,
+    ) async {
+      final h = await open(tester);
+      try {
+        final rect = tester.getRect(_penPicture);
+        final mouse = await tester.createGesture(kind: PointerDeviceKind.mouse);
+        await mouse.down(rect.center);
+        await mouse.moveTo(rect.bottomCenter + Offset(-rect.width * .25, 16));
+        await _penDrain(tester);
+        checkPosition(tester, h, const Offset(.25, 1));
+        await mouse.up();
+        await _penDrain(tester);
+        expect(h.sequence, ['L↓', 'L↑']);
+        checkPosition(tester, h, const Offset(.25, 1));
+      } finally {
+        await _close(tester);
+      }
+    });
+
+    testWidgets('Button changes on a move keep their order within one drag', (
+      tester,
+    ) async {
+      final h = await open(tester);
+      try {
+        final at = tester.getCenter(_penPicture);
+        await tester.sendEventToBinding(
+          PointerDownEvent(
+            kind: PointerDeviceKind.mouse,
+            device: 79,
+            pointer: 802,
+            buttons: kPrimaryMouseButton,
+            position: at,
+          ),
+        );
+        for (final mask in [
+          kPrimaryMouseButton | kSecondaryMouseButton,
+          kSecondaryMouseButton,
+        ]) {
+          await tester.sendEventToBinding(
+            PointerMoveEvent(
+              kind: PointerDeviceKind.mouse,
+              device: 79,
+              pointer: 802,
+              buttons: mask,
+              position: at + const Offset(30, 0),
+            ),
+          );
+        }
+        await tester.sendEventToBinding(
+          PointerUpEvent(
+            kind: PointerDeviceKind.mouse,
+            device: 79,
+            pointer: 802,
+            position: at + const Offset(50, 0),
+          ),
+        );
+        await _penDrain(tester);
+        expect(h.sequence, ['L↓', 'R↓', 'L↑', 'R↑']);
+      } finally {
+        await _close(tester);
+      }
+    });
+
+    testWidgets('A stray finger cannot click or pull a hardware drag', (
+      tester,
+    ) async {
+      final h = await open(tester);
+      try {
+        final at = tester.getCenter(_penPicture);
+        final mouse = await tester.createGesture(kind: PointerDeviceKind.mouse);
+        await mouse.down(at);
+        final finger = await tester.startGesture(at + const Offset(120, 10));
+        await tester.pump(const Duration(milliseconds: 550));
+        await mouse.moveBy(const Offset(60, 0));
+        await mouse.up();
+        await finger.up();
+        await tester.pump(const Duration(milliseconds: 350));
+        expect(h.sequence, ['L↓', 'L↑']);
+        expect(h.inputs.every((e) => (e['x'] as double) >= .499), isTrue);
+        await tester.tapAt(at);
+        await tester.pump(const Duration(milliseconds: 350));
+        expect(h.sequence, ['L↓', 'L↑', 'L↓', 'L↑']);
+      } finally {
+        await _close(tester);
+      }
+    });
+
+    testWidgets('Mouse hover and click cannot interrupt a finger drag', (
+      tester,
+    ) async {
+      final h = await open(tester);
+      try {
+        final at = tester.getCenter(_penPicture);
+        await tester.tapAt(at);
+        await tester.pump(const Duration(milliseconds: 20));
+        final finger = await tester.startGesture(at);
+        await finger.moveBy(const Offset(100, 0));
+        await _penDrain(tester);
+        expect(h.sequence, ['L↓']);
+        final mouse = await tester.createGesture(kind: PointerDeviceKind.mouse);
+        await mouse.moveTo(at - const Offset(260, 0));
+        await mouse.down(at - const Offset(260, 0));
+        await mouse.up();
+        await finger.up();
+        await _penDrain(tester);
+        expect(h.sequence, ['L↓', 'L↑']);
+        expect(h.inputs.every((e) => (e['x'] as double) >= .499), isTrue);
+      } finally {
+        await _close(tester);
+      }
+    });
+  });
+}
