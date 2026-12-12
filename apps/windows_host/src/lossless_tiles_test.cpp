@@ -330,6 +330,63 @@ void requireExact(const Loop& loop, const host::LosslessTileSource::Stats& since
       ", not sent " + std::to_string(s.moveRefusals - since.moveRefusals) + ", came back " + std::to_string(s.growTiles - since.growTiles) + ", dropped " + std::to_string(s.droppedTiles - since.droppedTiles) +
       ", mismatched " + std::to_string(s.mismatchTiles - since.mismatchTiles));
 }
+// A jump can leave most of the pane on screen even though the exposed
+// strip costs more than one packet. Only unchanged or exactly moved tiles
+// may survive. Loop::tick checks the entire composite for stale pixels.
+void scrollBeyondStripBudget() {
+  ScrollScene scene;
+  for (const int dy : {160, -160}) {
+    auto settings = deterministic();
+    settings.moves = true;
+    settings.movePacketBytes = 16 * 1024;
+    Loop loop(1280, 720, settings);
+    scene.paint(loop.canvas, 4000, 100);
+    loop.until(400);
+    require(exact(loop.client, loop.canvas), "Initial page incomplete");
+    for (int n = 0; n < 30; ++n) loop.tick();
+    const auto before = loop.source.presentTiles();
+    const auto bytes = loop.tileBytes;
+    int offset = 4000 + dy;
+    scene.paint(loop.canvas, offset, 103);
+    loop.tick();
+    const auto kept = loop.source.presentTiles();
+    require(kept * 3 >= before * 2 && kept < before,
+            ("Over-budget scroll " + std::to_string(dy) + " kept " + std::to_string(kept) + "/" + std::to_string(before) + " tiles").c_str());
+    require(loop.source.stats().moves == 1 && loop.source.stats().moveBytes <= settings.movePacketBytes &&
+            loop.tileBytes - bytes <= settings.movePacketBytes, "Scroll resent the exposed strip");
+    require(!loop.client.compositor.poisoned() && loop.client.compositor.stats().presentTiles == kept, "Scroll disagreed about surviving tiles");
+    for (int n = 1; n <= 40 && !exact(loop.client, loop.canvas); ++n) {
+      offset += dy > 0 ? 2 : -2;
+      scene.paint(loop.canvas, offset, 103);
+      loop.tick();
+    }
+    require(exact(loop.client, loop.canvas), "Slow scrolling did not restore the page");
+
+    // Lose a packet containing both a move and the drops for its new strip.
+    // The answer must invalidate everything it touched, even the overlap.
+    for (int n = 0; n < 30; ++n) loop.streamTick(true);
+    const auto moves = loop.source.stats().moves;
+    const auto from = loop.source.sequence() + 1;
+    scene.paint(loop.canvas, offset - dy, 100);
+    loop.waiting = true;
+    loop.streamTick(true, false, false);
+    require(loop.source.stats().moves == moves + 1 && loop.source.presentTiles() < before,
+            "Fixture did not lose a partial move");
+    loop.source.lost(from); loop.answer();
+    require(!loop.client.compositor.poisoned() && loop.client.compositor.stats().rebases == 1 &&
+            loop.client.compositor.presentTiles() == loop.source.presentTiles(), "Lost partial move did not rebase");
+    loop.settle(400);
+    require(exact(loop.client, loop.canvas), "Lost partial move did not settle to exact");
+  }
+  // No room even for the corrections inside the overlap.
+  auto settings = deterministic();
+  settings.moves = true;
+  settings.movePacketBytes = lossless::addHeaderBytes + lossless::moveBytes;
+  Loop loop(1280, 720, settings);
+  scene.paint(loop.canvas, 4000, 100); loop.until(400);
+  scene.paint(loop.canvas, 4160, 103); loop.tick();
+  require(loop.source.stats().moves == 0 && loop.source.stats().moveRefusals == 1, "Uncorrected overlap was sent");
+}
 void scrollingStaysExact() {
   auto settings = deterministic(); settings.moves = true;
   ScrollScene scene; Loop loop(1280, 720, settings);
@@ -1075,7 +1132,7 @@ int main(int argc, char** argv) {
   try {
     if (argc >= 3 && std::string(argv[1]) == "--screen") return screenProbe(std::atoi(argv[2]), argc >= 4 && std::string(argv[3]) == "moves");
     codecRoundTrip(); compositorRules(); upscalerMatchesReference(); scaledCompositorRules(); tileSourceDiffing(); smallChangesAreExactAtOnce(); largeChangeSettlesWhenStill(); candidateVerification(); budgetsAndMotion(); retirement(); restartAfterLoss(); basedPacketRules(); keepsTilesAfterLoss(); lossCost();
-    scenario = 0; pictureAnchorsTiles(); pictureAnchorsScaledTiles(); scrollingStaysExact();
+    scenario = 0; pictureAnchorsTiles(); pictureAnchorsScaledTiles(); scrollingStaysExact(); scrollBeyondStripBudget();
     std::cout << "{\"kind\":\"lossless-tiles-unit\",\"checks\":" << checks << lossCostSummary << ",\"syntheticPixels\":true,\"encoder\":false,\"realSessionAcceptance\":false}\n";
     return 0;
   } catch (const std::exception& error) { std::cerr << "lossless tiles: " << error.what(); if (scenario) std::cerr << " (case " << scenario << ")"; std::cerr << '\n'; return 1; }

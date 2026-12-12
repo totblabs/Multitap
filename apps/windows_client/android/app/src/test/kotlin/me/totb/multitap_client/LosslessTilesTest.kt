@@ -137,6 +137,35 @@ class LosslessTilesTest {
     }
 
     @Test
+    fun partialMoveReadsTheBottomTilesBeforeDroppingThemOnTheSameFrame() {
+        val compositor = LosslessCompositor(144, 80, moves = true)
+        val layer = Layer(144, 80)
+        val first = hex(moveSteps().first { it[0] == "packet" }[1])
+        assertEquals(LosslessCompositor.Outcome.ACCEPTED, compositor.accept(first, 0, first.size, layer))
+        compositor.applyDecoded(1000L, layer)
+        val before = layer.compose(compositor)
+        // Packet 2 at PTS 2000 shifts the whole pane up 16 rows. The new
+        // strip is video: tiles 3, 4, 5 are dropped with no replacement.
+        val packet = hex(
+            "54534c319000500002000000d00700000000000003000100" +
+                "030004000500" +
+                "ffff02000a00000000000000900050001000"
+        )
+        assertEquals(LosslessCompositor.Outcome.ACCEPTED, compositor.accept(packet, 0, packet.size, layer))
+        compositor.applyDecoded(1999L, layer)
+        assertArrayEquals(before, layer.compose(compositor))
+        compositor.applyDecoded(2000L, layer)
+        assertFalse(compositor.poisoned)
+        assertEquals(1L, compositor.movesApplied)
+        assertEquals(listOf(true, true, true, false, false, false), (0..5).map { compositor.present(it) })
+        val after = layer.compose(compositor)
+        val stride = 144 * 4
+        assertArrayEquals(before.copyOfRange(16 * stride, 80 * stride), after.copyOfRange(0, 64 * stride))
+        val video = byteArrayOf(0x10, 0x20, 0x30, -1)
+        assertArrayEquals(ByteArray(16 * stride) { video[it % 4] }, after.copyOfRange(64 * stride, 80 * stride))
+    }
+
+    @Test
     fun aDeviceOnWhichMovesAreSlowStopsAskingForThem() {
         // A quarter of a window of frames with moves took too long: too slow here.
         assertFalse(AndroidMedia.slowMoves(AndroidMedia.MOVE_WINDOW - 1, AndroidMedia.MOVE_WINDOW - 1))

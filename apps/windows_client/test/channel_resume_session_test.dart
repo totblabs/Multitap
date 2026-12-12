@@ -249,6 +249,52 @@ class _Fixture {
 }
 
 void main() {
+  testWidgets('USB release finishes during a Host outage: wait for the '
+      'stream before offering the device again', (t) async {
+    final f = _Fixture();
+    await f.start(t);
+    final first = f.usbs.single;
+    first.releasing = Completer<void>();
+    first.fail('usb_transport_closed', shared: ['stick-1']);
+    await t.pump(const Duration(seconds: 1));
+    f.socket.incoming.add(f.message('session.resuming'));
+    await t.pump();
+    expect(f.current.resuming, isTrue);
+    first.releasing!.complete();
+    await t.pump();
+    await t.pump(const Duration(seconds: 5));
+    expect(f.usbs, hasLength(1), reason: 'no USB dial while the Host is away');
+    expect(first.recovering, isTrue);
+    f.socket.incoming.add(f.message('session.resumed'));
+    await t.pump();
+    await t.pump(const Duration(seconds: 1));
+    expect(f.usbs, hasLength(2));
+    expect(f.usbs.last.offeredAgain, ['stick-1']);
+    expect(f.usbs.last.starts, 1);
+    expect(f.current.usb!.ready, isTrue);
+    await f.close();
+  });
+
+  testWidgets('an immediate 503 from replacement printing is retried '
+      'without waiting for a second stream outage', (t) async {
+    final f = _Fixture();
+    await f.start(t);
+    f.printDialFailure = const WebSocketException('away', 503);
+    f.prints.single.fail('print_transport_closed');
+    await t.pump(const Duration(seconds: 1));
+    await t.pump();
+    expect(f.prints, hasLength(2));
+    expect(f.prints.last.closed, isTrue);
+    expect(f.prints.last.recovering, isTrue);
+    f.printDialFailure = null;
+    await t.pump(const Duration(milliseconds: 1999));
+    expect(f.prints, hasLength(2));
+    await t.pump(const Duration(milliseconds: 1));
+    expect(f.prints, hasLength(3));
+    expect(f.current.printer!.ready, isTrue);
+    await f.close();
+  });
+
   testWidgets(
     'Host-side outage: the channels wait while the stream is away, say they are coming back, and each is dialled again one second after it resumed',
     (t) async {

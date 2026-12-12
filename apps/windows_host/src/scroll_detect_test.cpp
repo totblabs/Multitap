@@ -88,6 +88,23 @@ int main() {
     exact(scene, 100, 101, "up by 1");
     exact(scene, 100, 164, "up by a tile");
     exact(scene, 400, 100, "down by 300 (a fling)");
+    {
+      // One isolated line above the pane matches the offset over just five
+      // bands. It can win the first sample, but isn't part of the moved rows.
+      ScrollDetector detector;
+      auto before = scene.frame(100), after = before;
+      const int dy = 17;
+      const size_t stride = size_t(scene.width) * 4;
+      for (int y = scene.pane.y; y < scene.pane.y + scene.pane.height - dy; ++y) {
+        std::memcpy(&after[y * stride + scene.pane.x * 4], &before[(y + dy) * stride + scene.pane.x * 4], size_t(scene.pane.width) * 4);
+      }
+      std::memcpy(&after[16 * stride + 192 * 4], &before[(16 + dy) * stride + 192 * 4], 160 * 4);
+      const auto move = scene.detect(detector, before, after);
+      require(move && isPane(scene, *move) && move->dy == dy, "isolated narrow sample clipped the pane: " + (move ? text(*move) : "no move"));
+      auto layer = replay(before, after, scene.width, *move, detector.moved());
+      std::memcpy(&layer[16 * stride + 192 * 4], &after[16 * stride + 192 * 4], 160 * 4);
+      require(layer == after, "widened move is not exact"); ++cases;
+    }
     // Uniform chrome matches at any offset: the rectangle may grow into it, the replay stays exact.
     Scene plain = scene; plain.uniformChrome = true;
     exact(plain, 100, 137, "uniform chrome", false);

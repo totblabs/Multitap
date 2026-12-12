@@ -163,14 +163,19 @@ class ScrollDetector {
     runs_.assign(all_.begin() + std::ptrdiff_t(low), all_.begin() + std::ptrdiff_t(high) + 1);
     const int y0 = runs_.front().y, y1 = runs_.back().end;
     if (y1 - y0 < minimumRows) return std::nullopt;
-    // The bands are a 32-column grid: widen to the real edges, column by column
-    // (the next band did not agree, so the edge lies inside it).
-    const auto column = [&](int x) {
-      for (const auto& run : runs_) for (int y = run.y; y < run.end; ++y) if (std::memcmp(view.now(x, y), view.before(x, y + dy), 4)) return false;
+    // A sampled row can fall outside the exact runs (for example in a new
+    // strip after a large jump). Its disagreement need not be a pane edge.
+    // Recheck neighbouring bands against the surviving runs only, then
+    // resolve each partial band to the last matching pixel.
+    const auto matches = [&](int x, int columns) {
+      for (const auto& run : runs_) for (int y = run.y; y < run.end; ++y)
+        if (std::memcmp(view.now(x, y), view.before(x, y + dy), size_t(columns) * 4)) return false;
       return true;
     };
-    for (int n = 1; n < band && x0 > view.left && column(x0 - 1); ++n) --x0;
-    for (int n = 1; n < band && x1 < view.right && column(x1); ++n) ++x1;
+    while (x0 - view.left >= band && matches(x0 - band, band)) x0 -= band;
+    while (view.right - x1 >= band && matches(x1, band)) x1 += band;
+    while (x0 > view.left && matches(x0 - 1, 1)) --x0;
+    while (x1 < view.right && matches(x1, 1)) ++x1;
     return ScrollMove{x0, dy > 0 ? y0 : y0 + dy, x1 - x0, y1 - y0 + std::abs(dy), dy};
   }
   static uint64_t signature(const uint8_t* row) {

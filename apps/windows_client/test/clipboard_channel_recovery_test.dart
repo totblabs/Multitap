@@ -7,6 +7,7 @@ import 'package:multitap_client/data/broker_api.dart';
 import 'package:multitap_client/data/clipboard_policy.dart';
 import 'package:multitap_client/data/clipboard_session.dart';
 import 'package:multitap_client/data/remote_session.dart';
+import 'package:multitap_client/ui/clipboard_notices.dart';
 
 import 'remote_session_test.dart' show SessionSocket, packet;
 import 'session_recovery_test.dart' show RecoveryMedia, connected;
@@ -30,6 +31,7 @@ class _Clipboard extends ClipboardSession {
     inheritedFrom = previous;
     super.inheritRecoveryFrom(previous);
   }
+
   @override
   bool get closed => ended;
   @override
@@ -139,6 +141,70 @@ class _Fixture {
 }
 
 void main() {
+  testWidgets('a queued clipboard notice belongs only to its live session', (
+    t,
+  ) async {
+    final notices = ClipboardNotices();
+    final shown = <Duration>[];
+    RemoteSession? current;
+    void watch() =>
+        notices.watch(() => current, (_, duration, _) => shown.add(duration));
+
+    final first = _Fixture(), second = _Fixture();
+    await first.start(t);
+    await second.start(t);
+    current = first.current;
+    first.created.single.fail(
+      transient: false,
+      code: 'clipboard_policy_changed',
+    );
+    watch();
+    current = second.current;
+    // This fixture has no view to request the frame that delivers notices.
+    t.binding.scheduleFrame();
+    await t.pump();
+    expect(shown, isEmpty);
+    second.created.single.fail(
+      transient: false,
+      code: 'clipboard_policy_changed',
+    );
+    watch();
+    watch();
+    t.binding.scheduleFrame();
+    await t.pump();
+    expect(shown, [const Duration(seconds: 6)]);
+    await first.close();
+    await second.close();
+  });
+
+  testWidgets(
+    'a Host outage during native cleanup defers clipboard replacement',
+    (t) async {
+      final f = _Fixture(resume: true);
+      await f.start(t);
+      final old = f.created.single..cleanup = Completer<void>();
+      old.fail();
+      await t.pump(const Duration(seconds: 1));
+      f.socket.incoming.add(message('session.resuming'));
+      await t.pump();
+      expect(f.current.resuming, isTrue);
+      old.cleanup!.complete();
+      await t.pump();
+      await t.pump(const Duration(seconds: 5));
+      expect(f.created, hasLength(1));
+      f.socket.incoming.add(message('session.resumed'));
+      await t.pump();
+      await t.pump(const Duration(milliseconds: 999));
+      expect(f.created, hasLength(1));
+      await t.pump(const Duration(milliseconds: 1));
+      await t.pump();
+      expect(f.created, hasLength(2));
+      expect(f.created.last.inheritedAtStart, same(old));
+      expect(f.created.last.starts, 1);
+      await f.close();
+    },
+  );
+
   testWidgets(
     'A transient pair failure waits for old native cleanup, creates a fresh owner and leaves video running',
     (t) async {

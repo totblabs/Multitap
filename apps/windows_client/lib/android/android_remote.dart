@@ -8,7 +8,6 @@ import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 
 import '../data/broker_api.dart';
-import '../data/clipboard_session.dart' show clipboardStopNotice;
 import '../data/connection_feedback.dart';
 import '../data/display_scale.dart'
     show DisplayScaleApplied, nearestDisplayScale;
@@ -27,6 +26,7 @@ import '../data/touch_input.dart';
 import '../data/usb_game_mouse.dart';
 import '../models/stream_options.dart';
 import '../ui/app_dialog.dart';
+import '../ui/clipboard_notices.dart';
 import '../ui/connection_wait_status.dart';
 import '../ui/drive_panel.dart' show driveEndedMessage;
 import '../ui/session_access_boundary.dart';
@@ -1144,7 +1144,10 @@ class _AndroidRemoteViewState extends State<AndroidRemoteView>
     _syncScale();
     _scaleResult(session);
     _watchAudioDevice(session);
-    _watchClipboard(session);
+    _clipboardNotices.watch(
+      () => mounted ? _session : null,
+      (message, duration, _) => _notice(message, duration: duration),
+    );
     _watchDrive(session);
     _watchSharp(session);
     if (session != null) {
@@ -2816,60 +2819,7 @@ class _AndroidRemoteViewState extends State<AndroidRemoteView>
     );
   }
 
-  /// Clipboard sharing is automatic and silent, as on Windows: a
-  /// VM copy lands on this device, a copy made here goes to the VM when the
-  /// session is in front. What surfaces is what the PC says too: a paste in
-  /// the VM that could not be applied, and sharing that stopped (once).
-  Object? _clipboardStopNoticed;
-
-  /// clipboard-redial-v1: the connection whose lost clipboard was announced.
-  Object? _clipboardLostNoticed;
-  void _watchClipboard(RemoteSession? session) {
-    final clipboard = session?.clipboard;
-    if (session == null || clipboard == null || session.closed) return;
-    final paste = clipboard.takePasteNotice();
-    if (paste != null) {
-      WidgetsBinding.instance.addPostFrameCallback(
-        (_) => _notice(paste, duration: const Duration(seconds: 6)),
-      );
-    }
-    // The quick attempts are over and sharing is still down: it keeps being
-    // dialled and comes back by itself. Said once, and once when it is back
-    // (as on Windows, RemoteView._watchClipboard).
-    if (!session.resuming) {
-      final announced = identical(_clipboardLostNoticed, session);
-      if (session.clipboardLost && !announced) {
-        _clipboardLostNoticed = session;
-        final notice = l10n.reconnectingClipboard;
-        WidgetsBinding.instance.addPostFrameCallback(
-          (_) => _notice(notice, duration: const Duration(seconds: 6)),
-        );
-      } else if (!session.clipboardLost && announced) {
-        _clipboardLostNoticed = null;
-        if (clipboard.ready && !clipboard.closed) {
-          final notice = l10n.clipboardConnectedAgain;
-          WidgetsBinding.instance.addPostFrameCallback(
-            (_) => _notice(notice, duration: const Duration(seconds: 4)),
-          );
-        }
-      }
-    }
-    if (clipboard.closed &&
-        clipboard.error != null &&
-        clipboard.error != 'clipboard_session_closed' &&
-        // Only a channel that no dial brings back (clipboard-redial-v1).
-        !clipboard.canReconnect &&
-        !session.clipboardRecovering &&
-        // Not while the stream itself is away: see RemoteView._watchClipboard.
-        !session.resuming &&
-        !identical(_clipboardStopNoticed, clipboard)) {
-      _clipboardStopNoticed = clipboard;
-      final notice = clipboardStopNotice(clipboard.error, clipboard.status);
-      WidgetsBinding.instance.addPostFrameCallback(
-        (_) => _notice(notice, duration: const Duration(seconds: 6)),
-      );
-    }
-  }
+  final _clipboardNotices = ClipboardNotices();
 
   /// A desktop restart under this view (as on Windows): while
   /// [_plannedRestartTimer] runs, the ended stream waits for the desktop and

@@ -119,7 +119,8 @@ struct LosslessSettings {
   // tiles-v2 (docs/lossless-tiles-design.md, "Moves"): a pane that only scrolled stays
   // lossless, one move and its exposed strip instead of a drop of every tile of it. Only
   // for a client that asked for it. The strip is charged to the token bucket and bounded
-  // per packet; a larger one (a fling) leaves the tick as it was: drops.
+  // per packet. When the strip is too large, a move can still preserve the
+  // overlapping rows while the video carries the newly exposed tiles.
   bool moves = false;
   size_t movePacketBytes = 128 * 1024;
   size_t currentRate() const { return targetBytesPerSecond ? std::max<size_t>(minimumRateBytesPerSecond, targetBytesPerSecond()) : rateBytesPerSecond; }
@@ -519,29 +520,50 @@ class LosslessTileSource {
     // What the client's layer holds at (x, y) after the move alone.
     const auto shifted = [&](int x, int y) { return mirror_.data() + size_t(y >= destTop && y < destBottom ? y + move.dy : y) * stride + size_t(x) * 4; };
     size_t bytes = lossless::addHeaderBytes + lossless::moveBytes;
-    for (int y = a; y < b;) {
-      if (explained_[size_t(y - a)]) { ++y; continue; }
-      int end = y;
-      while (end < b && end - y < tile && !explained_[size_t(end - a)]) ++end;
-      for (int x = move.x; x < move.x + move.width; x += tile) {
-        const int w = std::min(tile, move.x + move.width - x);
-        bool differs = false;
-        for (int row = y; row < end && !differs; ++row) differs = std::memcmp(now(x, row), shifted(x, row), size_t(w) * 4) != 0;
-        if (!differs) continue;  // a blank strip, the part of a row beside the highlight
-        Block block{x, y, w, end - y, {}};
-        lossless::encodeTq1(now(x, y), pitch, uint32_t(w), uint32_t(end - y), block.bytes);
-        bytes += lossless::addHeaderBytes + lossless::rectHeaderBytes + block.bytes.size();
-        strip_.push_back(std::move(block));
-        // Its size decides whether the move is sent: too much (a fling) leaves the tick as it was.
-        if (bytes > settings_.movePacketBytes || double(bytes) > tokens_) { strip_.clear(); pane_->grow = false; ++stats_.moveRefusals; return; }
+    const auto fits = [&] { return bytes <= settings_.movePacketBytes && double(bytes) <= tokens_; };
+    const auto encodeRows = [&](int y, int limit) {
+      while (y < limit) {
+        if (explained_[size_t(y - a)]) { ++y; continue; }
+        int end = y;
+        while (end < limit && end - y < tile && !explained_[size_t(end - a)]) ++end;
+        for (int x = move.x; x < move.x + move.width; x += tile) {
+          const int w = std::min(tile, move.x + move.width - x);
+          bool differs = false;
+          for (int row = y; row < end && !differs; ++row) differs = std::memcmp(now(x, row), shifted(x, row), size_t(w) * 4) != 0;
+          if (!differs) continue;  // a blank strip, the part of a row beside the highlight
+          Block block{x, y, w, end - y, {}};
+          lossless::encodeTq1(now(x, y), pitch, uint32_t(w), uint32_t(end - y), block.bytes);
+          bytes += lossless::addHeaderBytes + lossless::rectHeaderBytes + block.bytes.size();
+          if (!fits()) return false;
+          strip_.push_back(std::move(block));
+        }
+        y = end;
       }
-      y = end;
+      return true;
+    };
+    // Correct the overlap (e.g. the line under the pointer) first in either
+    // direction. If that fails there is no move. If only the exposed strip
+    // fails, keep a move that preserves at least half the pane.
+    if (!fits() || !encodeRows(destTop, destBottom)) {
+      strip_.clear(); pane_->grow = false; ++stats_.moveRefusals; return;
+    }
+    const size_t corrections = strip_.size();
+    const auto exposed = scrollStrip(move);
+    const bool partial = !encodeRows(exposed.y, exposed.y + exposed.height);
+    if (partial) {
+      pane_->grow = false;
+      if (rows * 2 > move.height) { strip_.clear(); ++stats_.moveRefusals; return; }
+      strip_.resize(corrections);
     }
     applyScroll(mirror_.data(), stride, move);
     for (const auto& block : strip_) for (int row = block.y; row < block.y + block.height; ++row)
       std::memcpy(mirror_.data() + size_t(row) * stride + size_t(block.x) * 4, now(block.x, row), size_t(block.width) * 4);
     move_ = move; movedTiles_.assign(count_, 0);
-    for (uint32_t r = uint32_t(a / tile); r <= uint32_t((b - 1) / tile); ++r) for (uint32_t c = c0; c <= c1; ++c) movedTiles_[r * columns_ + c] = 1;
+    for (uint32_t r = uint32_t(a / tile); r <= uint32_t((b - 1) / tile); ++r) for (uint32_t c = c0; c <= c1; ++c) {
+      movedTiles_[r * columns_ + c] = 1;
+      // compare() must retire stale tiles at the move's PTS even outside the dirty hints.
+      if (partial && !dirtyAll_) dirtyTiles_[r * columns_ + c] = 1;
+    }
   }
   bool scaled() const { return pictureWidth_ != width_ || pictureHeight_ != height_; }
   // The part of the picture made from tile i's source pixels alone, in whole

@@ -446,7 +446,53 @@ int main(int argc, char** argv) {
       { Udp u; u.run(30, 0, 400, 0); const auto first = u.controller.udpBacklog(u.now); require(first && *first <= 20000000, "UDP: a pacer backlog did not halve"); require(!u.controller.udpBacklog(u.now + 1000), "UDP: a second backlog cut within 150 ms"); }
       // Round trips and arrival clocks are different numbers: neither floor survives a change of path.
       { Udp u; u.run(30, 200000, 400, 0); u.controller.pathChanged(); const int before = u.controller.target(); u.run(10, 2000, 400, 0); u.cuts = 0; u.run(10, 8000, 400, 0); require(u.cuts == 0 && u.controller.target() >= before, "UDP: a new path inherited the old floor"); }
-      std::cout << "{\"kind\":\"bitrate-controller-udp\",\"passed\":9}\n";
+      { // First reports on a 12 Mbps link with the 20 Mbps starting target.
+        // The half-second usage window is not full yet. The delay cut is
+        // tentative, but confirmed loss must supersede its pending undo.
+        BitrateController c(20000000, 100000000); c.geometry(1920, 1080, 60); c.pathChanged();
+        uint64_t at = 1000;
+        const auto report = [&](uint64_t rtt, uint64_t received, uint64_t lost, uint64_t arrived, uint64_t sent) {
+          for (uint64_t f = 0; f < 6; ++f) {
+            const auto t = at + f * 16667;
+            c.sent(t, true, 1, t, size_t(c.target() / 480));
+          }
+          at += 100000;
+          c.udpFeedback(at + 4000, rtt, received, lost, arrived, sent);
+        };
+        report(8250, 1, 0, 0, 0);
+        report(43750, 102, 0, 118000, 275000);
+        report(43250, 132, 1, 153000, 343000);
+        require(c.target() == 17000000, "Startup fixture did not make a tentative delay cut");
+        report(43750, 132, 10, 152000, 298000);
+        const int cut = c.target();
+        require(cut <= 12000000, "Startup loss did not lower the rate to the link's capacity");
+        report(28000, 135, 29, 147000, 117000);
+        require(c.target() <= cut, "A draining queue undid a newer loss cut");
+      }
+      { // The first report after the switch has no interval. Only a second
+        // severe shortfall with actual loss confirms the initial overload.
+        const auto opening = [](uint64_t firstBytes, uint64_t nextBytes, uint64_t loss, uint64_t delay, bool changePath,
+                                uint64_t received = 132, uint64_t rttUs = 43250) {
+          BitrateController c(20000000, 100000000); c.pathChanged();
+          c.udpFeedback(205000, 43750, 102, 0, firstBytes, 275000);
+          require(c.target() == 20000000, "The first report alone changed the rate");
+          if (changePath) c.pathChanged();
+          c.udpFeedback(205000 + delay, rttUs, received, loss, nextBytes, 343000);
+          return c.target();
+        };
+        require(opening(118000, 153000, 0, 100000, false) == 20000000, "Startup cut without loss");
+        require(opening(118000, 153000, 1, 100000, true) == 20000000, "A path inherited a startup shortfall");
+        require(opening(118000, 153000, 1, 500000, false) == 20000000, "A stale startup report counted");
+        require(opening(118000, 153000, 1, 100000, false, 132, 0) == 20000000, "Startup used a missing RTT");
+        // With fewer than 30 datagrams in the second report the normal
+        // loss window still applies, but it cannot justify a deep cut.
+        require(opening(118000, 153000, 1, 100000, false, 28) >= 17000000, "Startup used too few datagrams");
+        require(opening(10000, 153000, 1, 100000, false) == 20000000, "Startup used a blackout to estimate capacity");
+        require(opening(118000, 343000, 1, 100000, false) == 20000000, "A full second report confirmed an overload");
+        const int cut = opening(118000, 153000, 1, 100000, false);
+        require(cut > 8000000 && cut < 9000000, "Startup ignored two severe shortfalls with confirmed loss");
+      }
+      std::cout << "{\"kind\":\"bitrate-controller-udp\",\"passed\":11}\n";
       // What arrived (arrivedBytes against sentBytes), the remembered limit and the way back after a deep cut.
       // One report: 100 ms of video at the target, `share` of its bytes arrived, `lost` datagrams given up.
       struct Told {
@@ -473,6 +519,22 @@ int main(int argc, char** argv) {
       {  // Late loss reports while everything sent arrives: the episode is over, 5 %, not the share reported lost.
         Told t; const int before = t.controller.target(); t.run(1, 1, 150); t.run(1, 1, 150);
         require(t.controller.target() >= int(0.8 * before) && t.controller.target() < before, "Arrival: reports of an episode already over cut deep");
+      }
+      { // After a fivefold drop in capacity, the first cut stops at 30%.
+        // More than a feedback window later the same loss share with a
+        // standing queue and too little delivery is still congestion.
+        for (const bool queued : {false, true}) {
+          Told t;
+          const int before = t.controller.target();
+          const auto loss = [](int rate) { return uint64_t(rate / 80 / 1200 / 5); };
+          const uint64_t rtt = queued ? 45000 : 20000;
+          t.run(1, 0.2, 0, rtt); t.run(1, 0.2, loss(before), rtt);
+          const int first = t.controller.target();
+          require(first >= before * 0.29 && first <= before * 0.31, "First cut was not bounded");
+          t.run(4, 0.6, loss(first), rtt);
+          if (queued) require(t.controller.target() < first * 0.7, "A full queue with short delivery was mistaken for fixed radio loss");
+          else require(t.controller.target() == first, "Fixed loss without a queue caused a second cut");
+        }
       }
       {  // Two reports in a row with 40 % arrived: the path carries that, decided on the second report, with or without a second lossy one.
         Told t; const int before = t.controller.target(); t.run(1, 0.4, 0); t.run(1, 0.4, 60);
@@ -563,7 +625,7 @@ int main(int argc, char** argv) {
         far.run(1, 0.5, 60);
         require(near.controller.target() <= int(0.55 * before) && far.controller.target() >= int(0.84 * before), "Arrival: short reports were not compared across an empty one, or were across half a second");
       }
-      std::cout << "{\"kind\":\"bitrate-controller-arrival\",\"passed\":16}\n";
+      std::cout << "{\"kind\":\"bitrate-controller-arrival\",\"passed\":17}\n";
       // path-edge-v1: the queue a raise of the rate is filling. One report: 100 ms of video at `load` of the target,
       // `share` of it arrived, with that round trip (its floor is 20 ms). The rate is being raised when a case begins.
       struct Edge {
@@ -577,6 +639,23 @@ int main(int argc, char** argv) {
           }
         }
       };
+      { // At 60 fps, a 5 ms queue is a reason to hold, not to cut.
+        Edge e; const int before = e.controller.target();
+        e.run(3, 25000);
+        require(e.controller.target() == before && !e.controller.edges(), "A busy path was probed at full frame rate");
+        e.run(2, 24000);
+        require(e.controller.target() > before, "The rate did not rise again on a clear path");
+      }
+      { // A reduced frame rate must have room to recover.
+        Edge e; const int before = e.controller.target();
+        e.controller.paced(45); e.run(2, 25000);
+        require(e.controller.target() > before, "Holding probes kept a reduced frame rate down");
+      }
+      { // A new high-refresh geometry keeps the existing probe threshold.
+        Edge e; const int before = e.controller.target();
+        e.controller.geometry(1920, 1080, 120); e.run(2, 25000);
+        require(e.controller.target() > before, "A high-refresh path inherited the 60 fps threshold");
+      }
       {  // A queue of 11 ms, then 14: one step back of 6 % at the second report, long before the 30 ms of a delay cut.
         Edge e; const int before = e.controller.target(); require(before >= 30000000 && before <= 40000000, "Edge: fixture, the rate that was being raised");
         e.run(1, 31000); require(e.controller.edges() == 0 && e.controller.target() == before, "Edge: one report of a standing queue moved the rate");
@@ -632,7 +711,7 @@ int main(int argc, char** argv) {
         const auto alone = gate.stepped(200000000, 27000000, 11.0);
         require(alone && *alone == host::PathEdgeGate::Row{27000, 11, 0}, "Edge record: a row kept what the row before it told");
       }
-      std::cout << "{\"kind\":\"bitrate-controller-edge\",\"passed\":9}\n";
+      std::cout << "{\"kind\":\"bitrate-controller-edge\",\"passed\":12}\n";
     }
     udpLossPatterns();
     std::cout << "{\"kind\":\"bitrate-controller-sim-summary\",\"passed\":true,\"simulatedLink\":true,\"realRelay\":false,\"realEncoder\":false}\n";

@@ -85,7 +85,8 @@ negotiated ceiling.
   (fixed sessions: 32 / 8 MiB); at 100 audio packets/s, 32 packets would be
   only ~0.2 s, which a 100 Mbps stream overflows before a rate change can act.
 - **Probe gently, only with evidence.** After 0.5 s without congestion, with
-  excess < 10 ms and the encoder using ≥ 70 % of the target: × 1.03 per
+  excess below the probe threshold and the encoder using ≥ 70 % of the target,
+  increase the target by a factor of 1.03 per
   100 ms, or × 1.006 within [0.9, 1.15] × the last congestion rate (remembered
   for 30 s), never above 1.5 × the current use or the ceiling. A frame larger
   than four per-frame budgets (a page change) holds probing for its drain plus
@@ -374,6 +375,30 @@ Simulated (the "UDP dead" rows, ten phases of the client's second): a Host
 that did not read the ping stayed on the dead path for the whole outage in
 every run; now the stream is on WebSocket 1.4–2.3 s after UDP stops, and an
 outage of 1.2 s stays on UDP.
+
+### UDP changes under test (2026-12-12)
+
+- The threshold for raising the rate is normally 10 ms. When UDP runs
+  at the requested 50–100 fps, probing pauses at 5 ms of excess. A 60 fps
+  picture takes 16.7 ms and the next report is 100 ms away. Waiting for a
+  clearer path leaves room for bursts between reports. Pacing below the
+  requested rate keeps the 10 ms threshold so the frame rate can recover.
+  The 6% step back still requires the original evidence of queue growth.
+- The first timed interval starts at the first feedback on the new path.
+  The initial packet counts can corroborate an overload only on the next
+  report. Both reports need an RTT, at least 30,000 bytes sent and a delivery
+  share in [10%, 50%). The second must also cover at least 30 datagrams,
+  have confirmed loss, and meet the normal timing rules. Only its share
+  sizes the cut. A path switch discards the hint and pending delay undo.
+- A confirmed reduction invalidates an older pending undo. When loss
+  recurs at a similar fraction after a cut, two consecutive short reports,
+  at least 20 ms of excess RTT and recent delivery below 80% of the
+  reduced target allow another cut. The normal hold interval still applies.
+
+Run `MultitapHostUdpRateLoopTest --quality` for a CSV covering six simulated
+links, ten seeds each. The first picture is the first complete UDP key frame
+after path confirmation. This model excludes WebSocket video delivery,
+decoding and display. See the [comparison](status/log-2026-12.md#udp-20261212).
 
 ## Independent outputs (`bitrate-adaptive-tracks-v1`)
 

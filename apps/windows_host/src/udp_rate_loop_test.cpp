@@ -90,6 +90,9 @@ struct Scenario {
   // path-edge-v1 (bitrate_controller.hpp): a queue the rate's own raise is filling is stepped back from. false: a
   // Host before 1.1.69.
   bool edgeRule = true;
+  // Match UdpMediaPath's switch from WSS to UDP on a fresh key frame.
+  // Leave the older steady-state comparisons on their original sequence.
+  bool keyOnProof = false;
 };
 struct Result {
   std::vector<double> targetMbps, sentMbps, arrivedMbps;  // per second
@@ -101,14 +104,23 @@ struct Result {
   std::vector<uint64_t> leftAtUs;  // and when
   // Picture gaps of 100 ms or more (a hitch the eye sees, short of a stall) and their total.
   int hitches = 0; uint64_t hitchUs = 0;
+  uint64_t firstPictureUs = 0, longestEarlyGapUs = 0;
+  int hitchesEarly = 0;
   // The told rate: how often it rose and fell, and the game's frames told under the pacing.
   int rises = 0, falls = 0, toldUnder = 0;
   // From 60 s on (a stream that has found its rate): picture gaps of 50 ms and of 100 ms or more, recovery frames,
   // and the link's queue each millisecond in bins of 1 ms. In the whole run: the controller's step-backs.
   int gaps50 = 0, hitchesLate = 0, recoveriesLate = 0; uint64_t edges = 0;
   std::vector<uint32_t> queueBins = std::vector<uint32_t>(201, 0);
+  std::vector<uint32_t> earlyBins = std::vector<uint32_t>(201, 0);
   double queueMean() const { double s = 0, n = 0; for (size_t k = 0; k < queueBins.size(); ++k) { s += double(k) * queueBins[k]; n += queueBins[k]; } return n ? s / n : 0; }
-  double queueAt(double share) const { double n = 0, c = 0; for (const auto v : queueBins) n += v; for (size_t k = 0; k < queueBins.size(); ++k) { c += queueBins[k]; if (c >= share * n) return double(k); } return 200; }
+  double queueAt(double share, bool early = false) const {
+    const auto& bins = early ? earlyBins : queueBins;
+    double n = 0, c = 0;
+    for (const auto v : bins) n += v;
+    for (size_t k = 0; k < bins.size(); ++k) { c += bins[k]; if (c >= share * n) return double(k); }
+    return 200;
+  }
   double target(uint64_t atUs) const { return targetMbps[std::min(targetMbps.size() - 1, size_t(atUs / second))]; }
   double lowest(uint64_t from, uint64_t to) const { double v = 1e9; for (size_t n = size_t(from / second); n < size_t(to / second) && n < targetMbps.size(); ++n) v = std::min(v, targetMbps[n]); return v; }
   double mean(const std::vector<double>& values, uint64_t from, uint64_t to) const { double s = 0; int count = 0; for (size_t n = size_t(from / second); n < size_t(to / second) && n < values.size(); ++n) { s += values[n]; ++count; } return count ? s / count : 0; }
@@ -183,7 +195,7 @@ Result simulate(const Scenario& s, uint64_t seed) {
 
   for (uint64_t now = 1000; now < s.durationUs; now += 250) {
     const Content content = s.content(now);
-    const bool onUdp = !wssUntil;
+    const bool onUdp = !wssUntil && (!s.keyOnProof || sender.proven());
     if (s.restartAtUs && !restarted && now >= s.restartAtUs) {
       // A resize: a new stream of a new epoch. Its first key frame switches to UDP again.
       restarted = true; ++epoch; receiver.setEpoch(epoch); forceIdr = true; longTerm.reset(); switchedAt = now; controller.geometry(s.width, s.height, s.fps, s.frameRate ? host::pathFrameLowest(s.fps) : 0); ladder = host::PathFrameRate(s.fps);
@@ -246,6 +258,7 @@ Result simulate(const Scenario& s, uint64_t seed) {
       nextPump += 1000;
       while (sender.next(now, plain)) { sentBytes += plain.size + headerBytes + tagBytes; if (!forward.send(plain.bytes.data(), plain.size, now) && plain.bytes[0] == kindFragment) ++lostNow; }
       if (now >= 60 * second) ++r.queueBins[std::min<size_t>(200, size_t(forward.queuedMs(now)))];
+      if (now < 5 * second) ++r.earlyBins[std::min<size_t>(200, size_t(forward.queuedMs(now)))];
       // UdpMediaPath: back on UDP at a key frame once the backoff allows a try; that is a switch, and
       // the key frame gets its second before silence counts again.
       if (wssUntil && now >= wssUntil) { wssUntil = 0; switchedAt = now; forceIdr = true; controller.pathChanged(); }
@@ -305,6 +318,14 @@ Result simulate(const Scenario& s, uint64_t seed) {
       if (!m.video) continue;
       if (content == Content::game) {
         ++r.delivered; ++shownNow;
+        if (!r.firstPictureUs) {
+          if (s.keyOnProof) require(m.key, "First UDP picture was not a key frame");
+          r.firstPictureUs = now;
+        }
+        if (lastShown && now < 5 * second) {
+          r.longestEarlyGapUs = std::max(r.longestEarlyGapUs, now - lastShown);
+          if (now - lastShown >= 100 * ms) ++r.hitchesEarly;
+        }
         if (lastShown && now - lastShown >= 250 * ms) { ++r.stalls; r.stallUs += now - lastShown; r.longestStallUs = std::max(r.longestStallUs, now - lastShown); }
         if (lastShown && now - lastShown >= 100 * ms) { ++r.hitches; r.hitchUs += now - lastShown; if (now >= 60 * second) ++r.hitchesLate; }
         if (lastShown && now - lastShown >= 50 * ms && now >= 60 * second) ++r.gaps50;
@@ -313,7 +334,11 @@ Result simulate(const Scenario& s, uint64_t seed) {
     }
     out.messages.clear();
     reverse.arrive(now, [&](const Bytes& d) {
+      const bool proven = sender.proven();
       const auto c = sender.control(d.data(), d.size(), now);
+      if (s.keyOnProof && !proven && sender.proven()) {
+        forceIdr = true; switchedAt = now; controller.pathChanged();
+      }
       if (c.feedback) {
         const uint32_t arrived = c.received - received, given = c.lost - lost; received = c.received; lost = c.lost; r.gaps += given;
         // As UdpMediaPath: the wire bytes sent since the last report, and the same mean size for what arrived.
@@ -326,7 +351,9 @@ Result simulate(const Scenario& s, uint64_t seed) {
     });
     // On WebSocket the controller follows that path (not modelled): it is left as it was.
     if (now >= nextTick) { nextTick += 100 * ms; if (onUdp) if (const auto value = controller.tick(now)) sender.setTarget(*value, now); }
-    if (now >= secondAt) {
+    // The loop stops before durationUs. Include the last second in the
+    // per-second counters, including the last 120 s of the 180 s runs.
+    if (now >= secondAt || (secondAt == s.durationUs && now + 250 == secondAt)) {
       r.targetMbps.push_back(controller.target() / 1e6); r.sentMbps.push_back(double(sentBytes) * 8 / 1e6); r.arrivedMbps.push_back(double(arrivedBytes) * 8 / 1e6);
       r.lostPerSecond.push_back(lostNow); r.keysPerSecond.push_back(keysNow); r.shownPerSecond.push_back(shownNow); shownNow = 0;
       if (traceRequested) std::printf("  %3llu s %s target %6.2f sent %6.2f arrived %6.2f dropped %4d keys %2d %s\n", (unsigned long long)(secondAt / second), content == Content::game ? "game   " : content == Content::desktop ? "desktop" : "idle   ",
@@ -344,6 +371,33 @@ void print(const Scenario& s, const Result& r, uint64_t from, uint64_t to) {
     r.stalls, double(r.stallUs) / 1e6, double(r.longestStallUs) / 1e6, r.lost(from, to), r.keys(from, to), r.recoveries, r.backlogKeys, r.clientKeys, double(r.wssUs) / 1e6);
 }
 
+// docs/quality-checks.md P2. Keep individual runs so a bad seed cannot
+// disappear into the mean. Only the simulator sees the link's actual queue.
+void qualityRuns() {
+  struct Case { const char* name; int mbps, fps, rttMs; };
+  const Case cases[] = {
+    {"narrow", 12, 60, 8}, {"medium", 30, 60, 8}, {"wide", 100, 60, 8},
+    {"fast", 30, 120, 8}, {"long-rtt", 30, 60, 80}, {"dip", 60, 60, 8}
+  };
+  std::puts("link,seed,firstUs,earlyMaxGapUs,earlyHitches,earlyLost,earlyP95Ms,earlyMbps,lateHitches,lateLost,lateP95Ms,lateMbps,endMbps,allHitches,stalls,fallbacks");
+  for (const auto& c : cases) for (int n = 0; n < 10; ++n) {
+    Scenario s; s.name = c.name; s.width = 1920; s.height = 1080; s.fps = c.fps;
+    s.gameDemand = 400e6; s.durationUs = 180 * second; s.silentRetries = 2; s.rttUs = c.rttMs * ms; s.keyOnProof = true;
+    s.capacity = [dip = s.name == "dip", mbps = c.mbps](uint64_t at) {
+      return dip && at >= 70 * second && at < 100 * second ? 12e6 : mbps * 1e6;
+    };
+    const int seed = 0x5eed + n * 7919;
+    const Result r = simulate(s, seed);
+    require(r.firstPictureUs && r.arrivedMbps.size() == 180, s.name + ": missing picture or incomplete window");
+    std::printf("%s,%d,%llu,%llu,%d,%d,%.0f,%.3f,%d,%d,%.0f,%.3f,%.3f,%d,%d,%d\n",
+      c.name, seed, (unsigned long long)r.firstPictureUs, (unsigned long long)r.longestEarlyGapUs,
+      r.hitchesEarly, r.lost(0, 5 * second), r.queueAt(0.95, true), r.mean(r.arrivedMbps, 0, 5 * second),
+      r.hitchesLate, r.lost(60 * second, s.durationUs), r.queueAt(0.95), r.mean(r.arrivedMbps, 60 * second, s.durationUs),
+      r.mean(r.arrivedMbps, 150 * second, s.durationUs), r.hitches, r.stalls, r.fallbacks);
+    std::fflush(stdout);
+  }
+}
+
 // Desktop work, a minute of nothing, then a game: the field day's order.
 Scenario fieldDay(bool recovers, uint64_t restartAtUs = 0) {
   Scenario s; s.name = std::string("desktop-idle-game") + (recovers ? "" : ", IDR per loss") + (restartAtUs ? ", resize" : "");
@@ -355,6 +409,7 @@ Scenario fieldDay(bool recovers, uint64_t restartAtUs = 0) {
 
 int main(int argc, char** argv) {
   try {
+    if (argc == 2 && std::string(argv[1]) == "--quality") { qualityRuns(); return 0; }
     traceRequested = argc == 2 && std::string(argv[1]) == "--trace";
     std::printf("SIMULATION: the real Sender, Receiver and BitrateController over a modelled link (60 Mbps, a 40 ms queue, an 8 ms round trip unless named), a 144 fps game. Not a network measurement.\n");
     {  // The field day's order: desktop work, a minute of nothing, then the game.

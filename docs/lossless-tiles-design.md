@@ -388,9 +388,11 @@ only the newly exposed strip as pixels.
 
 - **Detection (Host, built):** `ScrollDetector` (`apps/windows_host/src/scroll_detect.hpp`)
   compares the previous composed BGRA (the mirror) with the current one inside the
-  changed area. 32-column bands vote for one vertical offset from row signatures;
-  the rectangle is then established exactly: rows by `memcmp` at that offset,
-  left and right edges column by column. Nothing is guessed, so a move replayed
+  changed area. 32-column bands vote for one vertical offset from row signatures.
+  The detector finds exact runs of rows by `memcmp` at that offset. A sample
+  outside these runs can narrow the initial vote, so the detector checks adjacent
+  bands against every row of the final runs, then resolves the last few columns
+  one pixel at a time. A move replayed
   on the previous frame plus the strip from the current frame equals the current
   frame inside the rectangle (the test asserts this for every case). Edges need
   not lie on the tile grid. Cost about 3 ms for a full 1080p frame on the test VM,
@@ -399,14 +401,16 @@ only the newly exposed strip as pixels.
   in `beforeEncode`, before `compare`. The detector reads the changed box of the
   frame where it lies (no copy when it is one surface). What it returns is cut to
   the longest run of tile rows the client shows losslessly across the pane; the
-  mirror is shifted there, and everything the move does not give goes as
-  rectangles of at most 64 x 64: the exposed strip, and rows where something else
-  changed (the line under the pointer, the edge of a scroll bar thumb), only the
-  blocks that really differ. Moved tiles then compare equal and stay present; the
-  picture-anchor rule exempts them from "the picture changed without the pixels",
-  and each one is still checked against the encoder's picture. Move and rectangles
-  are charged to the token bucket and bounded by `movePacketBytes`; more than
-  that (a fling) leaves the tick as before: drops.
+  Host encodes differences in rectangles of at most 64 x 64. The move and
+  corrections inside the overlap (e.g. the highlight under the pointer) must
+  fit both the token bucket and `movePacketBytes`. The newly exposed strip
+  comes last. If it doesn't fit, the Host omits the entire strip when at least
+  half of the pane overlaps. With less overlap it cancels the move.
+  The Host shifts its mirror and applies the encoded corrections. For a
+  partial move it checks all affected tiles even outside capture dirty hints.
+  A tile that differs from the current BGRA or the encoder's picture goes
+  back to video. Both compositors shift rows before retiring these drops at
+  the same presentation timestamp. This uses the existing tiles-v2 packet.
   - **Rows that are not lossless** (dropped by an earlier fling, or never added):
     while the pane scrolls by at most a tile per tick they come back with the
     tick's video, in whole tile rows, nearest the lossless rows first, as far as

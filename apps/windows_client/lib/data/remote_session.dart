@@ -2261,6 +2261,9 @@ class RemoteSession extends ChangeNotifier {
       return false;
     }
     if (_closed || !identical(usb, previous)) return true;
+    // A Host or client outage can start while native USB ownership drains.
+    // Leave this channel in place so ChannelRedial waits for the stream.
+    if (resuming) return false;
     previous.removeListener(_usbChanged);
     previous.recovering = false;
     // The devices that were connected then, if they are still plugged in.
@@ -4624,19 +4627,18 @@ class RemoteSession extends ChangeNotifier {
     unawaited(clipboard!.start().catchError((Object _) {}));
   }
 
+  // Native cleanup can outlast the transport. Recheck the same conditions
+  // after every wait; _clipboardAfterResume restarts an interrupted handoff.
+  bool _canReplaceClipboard(ClipboardSession previous) =>
+      !_closed &&
+      frameReady &&
+      !resizing &&
+      !resuming &&
+      identical(clipboard, previous) &&
+      previous.canReconnect;
+
   void _scheduleClipboardReconnect(ClipboardSession previous) {
-    if (_closed ||
-        !frameReady ||
-        resizing ||
-        !identical(clipboard, previous) ||
-        !previous.canReconnect ||
-        clipboardRecovering ||
-        // session-resume-v1: while the stream itself is away the channel is
-        // lost with it and a dial says nothing about the channel, so it costs
-        // no attempt. [_clipboardAfterResume] starts it again.
-        resuming) {
-      return;
-    }
+    if (clipboardRecovering || !_canReplaceClipboard(previous)) return;
     // clipboard-redial-v1: never the last attempt of a live connection.
     final delay = clipboardRedialDelay(_clipboardReconnectAttempts);
     if (_clipboardReconnectAttempts < clipboardQuickRedials) {
@@ -4686,26 +4688,14 @@ class RemoteSession extends ChangeNotifier {
   }
 
   Future<void> _replaceClipboard(ClipboardSession previous) async {
-    if (_closed ||
-        !frameReady ||
-        resizing ||
-        !identical(clipboard, previous) ||
-        !previous.canReconnect) {
-      return;
-    }
+    if (!_canReplaceClipboard(previous)) return;
     _clipboardReplacing = true;
     notifyListeners();
     try {
       // Never overlap native owners. A timed-out old cleanup stays retired;
       // its outstanding Windows work cannot be made safe by a new handshake.
       await previous.close().timeout(const Duration(seconds: 6));
-      if (_closed ||
-          !frameReady ||
-          resizing ||
-          !identical(clipboard, previous) ||
-          !previous.canReconnect) {
-        return;
-      }
+      if (!_canReplaceClipboard(previous)) return;
       previous.removeListener(_clipboardChanged);
       final fresh =
           clipboardFactory?.call(connection, _token) ??

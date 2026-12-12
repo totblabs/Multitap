@@ -34,11 +34,9 @@ bool channelDialRefused(Object error) {
   return status != null && !const {408, 502, 503, 504}.contains(status);
 }
 
-/// The bounded attempts of one side channel, the clipboard's released rule
-/// for all of them: three fresh pairs after 1, 2 and 4 seconds, none spent
-/// while the stream itself is away (a dial then says nothing about the
-/// channel), one fresh set when the stream continues, and a new count once a
-/// pair really worked (the broker bounds new pairs). Where the protocol was
+/// Printing, shared folders and USB try again after 1, 2 and 4 seconds.
+/// Waiting for the stream costs no attempt. A resumed stream and a working
+/// pair each reset the count (the broker bounds new pairs). Where the protocol was
 /// not negotiated nothing is dialled: [recovering] then only covers the
 /// moment in which the stream may turn out to be away, so no notice is shown
 /// for a channel that fell with the stream.
@@ -70,10 +68,11 @@ class ChannelRedial {
 
   int _attempts = 0;
   Timer? _timer;
-  bool _dialling = false, _waiting = false, _ended = false, _final = false;
+  Object? _attempt;
+  bool _waiting = false, _ended = false, _final = false;
 
   /// The channel is down and is being brought back (or waits for the stream).
-  bool get recovering => _timer != null || _dialling || _waiting;
+  bool get recovering => _timer != null || _attempt != null || _waiting;
 
   /// The channel is down and nothing more is tried by itself.
   bool get gaveUp => _ended && !recovering;
@@ -82,7 +81,7 @@ class ChannelRedial {
   void ended() {
     if (_final) return;
     _ended = true;
-    if (_timer != null || _dialling) return;
+    if (_timer != null || _attempt != null) return;
     if (away()) {
       _waiting = true;
       changed();
@@ -112,24 +111,32 @@ class ChannelRedial {
         changed();
         return;
       }
-      _dialling = true;
-      changed();
-      unawaited(
-        dial().catchError((Object _) => false).then((started) {
-          _dialling = false;
-          if (started) {
-            // A fresh channel exists; its own end is told to [ended] again.
-            _ended = false;
-            changed();
-          } else if (_final || !_ended) {
-            changed();
-          } else {
-            ended();
-          }
-        }),
-      );
+      unawaited(_tryDial());
     });
     changed();
+  }
+
+  Future<void> _tryDial() async {
+    // Consume the old end before starting. The replacement can itself end
+    // synchronously (e.g. a transient 503) before dial reports it started.
+    final attempt = _attempt = Object();
+    _ended = false;
+    changed();
+    if (_attempt != attempt) return;
+    var started = false;
+    try {
+      started = await dial();
+    } catch (_) {
+      // As with a timed-out cleanup, no replacement was started.
+    }
+    // reset/refused retired this owner, possibly during USB cleanup.
+    if (_attempt != attempt) return;
+    _attempt = null;
+    if (!started || _ended) {
+      ended();
+    } else {
+      changed();
+    }
   }
 
   /// The fresh channel is paired: it works, and a later loss starts over.
@@ -140,6 +147,7 @@ class ChannelRedial {
 
   /// The channel ended for a reason of its own, or its dial was refused.
   void refused() {
+    _attempt = null;
     _timer?.cancel();
     _timer = null;
     _waiting = false;
@@ -150,7 +158,7 @@ class ChannelRedial {
   /// The stream continues: a channel that waits for it (or ran out of
   /// attempts during the outage) gets one fresh set.
   void resumed() {
-    if (_final || !_ended || _timer != null || _dialling) return;
+    if (_final || !_ended || _timer != null || _attempt != null) return;
     if (!enabled()) {
       if (_waiting) {
         _waiting = false;
@@ -167,6 +175,7 @@ class ChannelRedial {
   /// The session (or its sign-in phase) let the channel go: nothing is
   /// pending, and a channel started later counts from the beginning.
   void reset() {
+    _attempt = null;
     _timer?.cancel();
     _timer = null;
     _waiting = _ended = _final = false;

@@ -77,6 +77,7 @@ class BitrateController {
   // capacity, the rate is held for when the path is back. A report needs arrivalMinimumBytes sent
   // to mean anything.
   static constexpr double arrivalShort = 0.8, arrivalDrain = 0.95, arrivalBlackout = 0.1;
+  static constexpr double startupShort = 0.5;
   static constexpr uint64_t arrivalMinimumBytes = 30000;
   // path-pause-v1: a pause of the path is one report under arrivalShort followed by one at or above it, with the
   // round trip back within pauseClearUs of its floor (the path has room again: no standing queue). What the path
@@ -177,7 +178,7 @@ class BitrateController {
   // (path_frame_rate.hpp), so the floor is the lowest rate's and the target can follow a path
   // that carries less than the stream's own rate needs. 0: the stream keeps its rate.
   std::optional<int> geometry(int width, int height, int fps, int lowest = 0) {
-    fps_ = std::clamp(fps, 1, 240);
+    requestedFps_ = fps_ = std::clamp(fps, 1, 240);
     floor_ = std::min(adaptiveBitrateFloor(width, height, lowest > 0 ? std::min(lowest, fps_) : fps_), maximum_);
     target_ = std::clamp(target_, double(floor_), double(maximum_));
     idleRestore_ = std::min(idleRestore_, double(maximum_));
@@ -188,7 +189,7 @@ class BitrateController {
   // Independent outputs (bitrate-adaptive-tracks-v1): the floor is the sum of
   // the outputs' own floors (each encoder's limit holds at its own geometry).
   std::optional<int> geometryFloor(int floor, int fps) {
-    fps_ = std::clamp(fps, 1, 240);
+    requestedFps_ = fps_ = std::clamp(fps, 1, 240);
     floor_ = std::clamp(floor, adaptiveMinimumBitrate, maximum_);
     target_ = std::clamp(target_, double(floor_), double(maximum_));
     idleRestore_ = std::min(idleRestore_, double(maximum_));
@@ -270,9 +271,10 @@ class BitrateController {
   void pathChanged() {
     buckets_.clear(); delivered_.clear(); written_.clear(); baselineValid_ = false; delayAtUs_ = 0; overuseRuns_ = 0;
     standingDelayUs_ = standingExcessUs_ = relayExcessUs_ = previousExcessUs_ = cutDelayUs_ = 0;
+    undoUntilUs_ = 0; limitedPending_ = false;
     losses_.clear(); lossSeenUs_ = lossCutUs_ = lossHoldUs_ = 0; lossCutFraction_ = spikeBase_ = 0; lossStuck_ = false;
     lossCeiling_ = 0; lossCeilingAtUs_ = ceilingTryAtUs_ = 0; ceilingWaitUs_ = ceilingWaitFirstUs;
-    udpAtUs_ = 0; arrival_[0] = arrival_[1] = {}; restoreRate_ = 0; restoreAtUs_ = restoreFailedUs_ = 0; restoreJumped_ = false;
+    udpAtUs_ = 0; firstShort_ = false; arrival_[0] = arrival_[1] = {}; restoreRate_ = 0; restoreAtUs_ = restoreFailedUs_ = 0; restoreJumped_ = false;
     pauseAtUs_ = 0; edgeRuns_ = 0; edgeBeforeUs_ = edgeFirstUs_ = 0; raisedUs_ = edgeRateAtUs_ = 0; edgeRate_ = 0;
   }
   // One UDP FEEDBACK: the round trip (0 when it echoed no TAIL) and the datagrams
@@ -287,6 +289,11 @@ class BitrateController {
     lastFeedbackUs_ = nowUs;
     // This report and the one before it that told something: what was sent and what of it arrived.
     const uint64_t interval = udpAtUs_ ? nowUs - udpAtUs_ : 0; bool told = false;
+    // The first report has no known interval. Keep only a hint, never
+    // a rate. It expires at the next report, even an uninformative one.
+    const bool opening = firstShort_ && interval <= arrivalPairUs;
+    firstShort_ = !udpAtUs_ && rttUs && sentBytes >= arrivalMinimumBytes &&
+      double(arrivedBytes) >= arrivalBlackout * double(sentBytes) && double(arrivedBytes) < startupShort * double(sentBytes);
     // path-pause-v2 (above): no report for pauseGapUs. What arrived over the gap is no rate the path carries and no
     // share of what it can: the report that ends it is left out of both.
     // Reports that were lost on a path that works leave the same hole in time, but the one after them says most of
@@ -302,7 +309,12 @@ class BitrateController {
     const auto shareOf = [](const Arrival& a) { return a.sent ? double(a.arrived) / double(a.sent) : -1.0; };
     const bool before = arrival_[0].sent && nowUs - arrival_[0].atUs <= arrivalPairUs;
     const double share = told ? double((before ? arrival_[0].arrived : 0) + arrival_[1].arrived) / double((before ? arrival_[0].sent : 0) + arrival_[1].sent) : -1;
-    const bool shortfall = told && before && shareOf(arrival_[0]) < arrivalShort && shareOf(arrival_[1]) < arrivalShort;
+    // On a narrow link the queue can already be full at the first RTT
+    // sample. Two severe shortfalls and a confirmed loss are sufficient;
+    // only the second (timed) report sizes the cut.
+    const bool openingLoss = opening && told && rttUs && lost && received + lost >= lossMinimumDatagrams &&
+      share >= arrivalBlackout && share < startupShort;
+    const bool shortfall = openingLoss || (told && before && shareOf(arrival_[0]) < arrivalShort && shareOf(arrival_[1]) < arrivalShort);
     const bool blackout = told && share < arrivalBlackout;
     if (rttUs) { baseline(nowUs, int64_t(rttUs)); standingDelayUs_ = standingExcessUs_ = std::max<int64_t>(0, int64_t(rttUs) - baseline_); delayAtUs_ = nowUs; }
     // path-edge-v1: reports in a row whose queue stands (edgeStandsUs) and does not shrink by a tenth; the first
@@ -332,7 +344,7 @@ class BitrateController {
     // 2 s without loss, or far more of it than the cut was made for: a new episode.
     if (lossStuck_ && (nowUs - lossSeenUs_ >= 2000000 || fraction > 1.25 * lossCutFraction_)) lossStuck_ = false;
     if (!lossy) spikeBase_ = 0;  // the spike left the window
-    if (given && (fraction >= lossCut || lossy >= 3) && nowUs >= lossHoldUs_ && !encoderLimited_ && !lossStuck_) {
+    if (given && (openingLoss || fraction >= lossCut || lossy >= 3) && nowUs >= lossHoldUs_ && !encoderLimited_ && !lossStuck_) {
       const auto cut = [&](double base, double lowest) {
         cutting(true);
         // How far: the share that arrives now where the caller says it, else the share reported lost.
@@ -351,13 +363,22 @@ class BitrateController {
       // Loss at the level a cut did not lower is the path's own (a radio, an outage), not our
       // rate: more cuts would only ratchet down to the floor. It holds the rate (no probing
       // either) until the loss stops. Much more loss than that is a new event.
-      else if (!(lossStuck_ = lossCutUs_ && nowUs - lossCutUs_ < 3000000 && fraction >= 0.8 * lossCutFraction_ && fraction <= 1.25 * lossCutFraction_)) {
-        const double base = spikeBase_ ? spikeBase_ : target_;
-        // The cut shows in what the client reports a window and a round trip later: decide
-        // again only on reports after it.
-        lossCutUs_ = nowUs; lossCutFraction_ = fraction; losses_.clear(); spikeBase_ = 0;
-        lossHoldUs_ = holdUntilUs_ = nowUs + std::max<uint64_t>(lossWindowUs + 2 * (rttUs ? rttUs : 50000), 400000);
-        return cut(base, 0.3);
+      else {
+        // A large drop in capacity can leave the queue full even after
+        // the first cut. Similar loss alone does not prove a radio fault
+        // when two reports still come up short of the reduced target.
+        const double deliveredNow = recentDelivered();
+        const bool stillOver = shortfall && rttUs && standingExcessUs_ >= 2 * probeExcessUs &&
+          deliveredNow > 0 && deliveredNow < arrivalShort * target_;
+        lossStuck_ = !stillOver && lossCutUs_ && nowUs - lossCutUs_ < 3000000 && fraction >= 0.8 * lossCutFraction_ && fraction <= 1.25 * lossCutFraction_;
+        if (!lossStuck_) {
+          const double base = spikeBase_ ? spikeBase_ : target_;
+          // The cut shows in what the client reports a window and a round trip later: decide
+          // again only on reports after it.
+          lossCutUs_ = nowUs; lossCutFraction_ = fraction; losses_.clear(); spikeBase_ = 0;
+          lossHoldUs_ = holdUntilUs_ = nowUs + std::max<uint64_t>(lossWindowUs + 2 * (rttUs ? rttUs : 50000), 400000);
+          return cut(base, 0.3);
+        }
       }
     }
     // The round trip of this report is the pause's own: the report that ends a gap, the ones right behind it, and
@@ -431,7 +452,12 @@ class BitrateController {
   // that stays idle and therefore never probes. In the field an idle desktop
   // that sat through three minutes of stalls came back at 2.4 of 17.5 Mbps.
   // A cut with evidence (loss, a queue our own sending filled) ends that.
-  void cutting(bool evidence) { idleRestore_ = evidence ? 0 : std::max(idleRestore_, target_); }
+  void cutting(bool evidence) {
+    if (!evidence) { idleRestore_ = std::max(idleRestore_, target_); return; }
+    // A confirmed cut supersedes any tentative delay cut. When the new
+    // rate drains the queue, restoring the old one would overflow it again.
+    idleRestore_ = 0; undoUntilUs_ = 0; limitedPending_ = false;
+  }
   // A loss cut at `lost` (the rate that lost): the same limit again waits twice as long
   // for its next try, a new one starts over.
   void remember(uint64_t nowUs, double lost) {
@@ -541,7 +567,13 @@ class BitrateController {
     lastProbeUs_ = nowUs;
     // UDP: any datagram given up in the last second is no room to probe into.
     const bool lossy = lossSeenUs_ && nowUs - lossSeenUs_ < 1000000;
-    if (excess > overuseExcessUs || nowUs < holdUntilUs_ || nowUs - lastOveruseUs_ < stableUs || nowUs < burstUntilUs_ || encoderLimited_ || excess >= probeExcessUs || lossy) return publish();
+    // At 60 fps a whole frame takes longer than the 10 ms probe
+    // threshold. Start holding raises sooner, without cutting. Keep the
+    // original room to probe when pacing below the requested rate, at
+    // low frame rates where a frame itself looks queued, and at high Hz.
+    const bool fullRate = fps_ == requestedFps_ && fps_ >= 50 && fps_ <= 100;
+    const auto probeLimit = edge_ && udpAtUs_ && fullRate ? probeExcessUs / 2 : probeExcessUs;
+    if (nowUs < holdUntilUs_ || nowUs - lastOveruseUs_ < stableUs || nowUs < burstUntilUs_ || encoderLimited_ || excess >= probeLimit || lossy) return publish();
     // The path is clear here. Cuts made while application-limited took a rate there was no
     // evidence against (cutting): it is back at once, before the next picture needs it.
     if (idleRestore_ > target_) { target_ = idleRestore_; idleRestore_ = 0; return publish(); }
@@ -584,7 +616,7 @@ class BitrateController {
     if (value != published_ && (force || boundary || std::abs(value - published_) >= published_ / 50)) { published_ = value; return value; }
     return std::nullopt;
   }
-  int maximum_, floor_, fps_, published_ = 0;
+  int maximum_, floor_, fps_, requestedFps_ = fps_, published_ = 0;
   double target_ = 0, vqUs_ = 0, congestionVideo_ = 0;
   uint64_t vqAtUs_ = 0, firstVideoUs_ = 0, lastFeedbackUs_ = 0, delayAtUs_ = 0, baselineAtUs_ = 0;
   uint64_t holdUntilUs_ = 0, lastOveruseUs_ = 0, lastProbeUs_ = 0, lastEmergencyUs_ = 0, lastStaleUs_ = 0, burstUntilUs_ = 0;
@@ -596,6 +628,7 @@ class BitrateController {
   double restoreRate_ = 0; uint64_t restoreAtUs_ = 0, restoreFailedUs_ = 0; bool restoreJumped_ = false;  // restoring
   struct Arrival { uint64_t sent = 0, arrived = 0, atUs = 0; };
   uint64_t udpAtUs_ = 0; Arrival arrival_[2];  // udpFeedback: the last two reports that told something
+  bool firstShort_ = false;
   uint64_t pauseAtUs_ = 0, pauses_ = 0, pauseLost_ = 0;  // path-pause-v1: the last pause; pauses and the datagrams given up to them
   // path-edge-v1: reports in a row with a standing queue, the queue of the last and of the first of them, the last raise by probing.
   // A frame takes its own time through the path's narrowest link and the TAIL behind it waits for part of that: at

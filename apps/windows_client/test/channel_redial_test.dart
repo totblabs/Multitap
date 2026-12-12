@@ -24,6 +24,78 @@ class _Channel {
 }
 
 void main() {
+  test('reset retires a pending dial before a new owner starts', () {
+    fakeAsync((time) {
+      final first = Completer<bool>(), second = Completer<bool>();
+      var dials = 0, changes = 0;
+      final redial = ChannelRedial(
+        enabled: () => true,
+        away: () => false,
+        dial: () => ++dials == 1 ? first.future : second.future,
+        changed: () => changes++,
+      );
+      redial.ended();
+      time.elapse(const Duration(seconds: 1));
+      redial.reset();
+      expect(redial.recovering, isFalse);
+      redial.ended();
+      time.elapse(const Duration(seconds: 1));
+      expect(dials, 2);
+      final before = changes;
+      first.complete(false);
+      time.flushMicrotasks();
+      expect(changes, before);
+      expect(redial.recovering, isTrue);
+      second.complete(true);
+      time.elapse(const Duration(seconds: 30));
+      expect(dials, 2);
+      expect(redial.recovering, isFalse);
+      expect(redial.gaveUp, isFalse);
+    });
+  });
+
+  test('a refusal during a dial survives a late success', () {
+    fakeAsync((time) {
+      final reply = Completer<bool>();
+      final redial = ChannelRedial(
+        enabled: () => true,
+        away: () => false,
+        dial: () => reply.future,
+        changed: () {},
+      );
+      redial.ended();
+      time.elapse(const Duration(seconds: 1));
+      redial.refused();
+      expect(redial.gaveUp, isTrue);
+      reply.complete(true);
+      time.flushMicrotasks();
+      redial.resumed();
+      expect(redial.gaveUp, isTrue);
+      expect(redial.recovering, isFalse);
+    });
+  });
+
+  test('synchronous losses still stop at three attempts', () {
+    fakeAsync((time) {
+      var attempts = 0;
+      late final ChannelRedial redial;
+      redial = ChannelRedial(
+        enabled: () => true,
+        away: () => false,
+        dial: () async {
+          attempts++;
+          redial.ended();
+          return true;
+        },
+        changed: () {},
+      );
+      redial.ended();
+      time.elapse(const Duration(seconds: 60));
+      expect(attempts, 3);
+      expect(redial.gaveUp, isTrue);
+    });
+  });
+
   test('only a lost transport or an absent stream is a transient end', () {
     for (final kind in ['print', 'drive', 'usb']) {
       for (final suffix in [
