@@ -7,12 +7,18 @@ import '../ui/trackpad_scroll.dart';
 /// touchscreen mode. Keep fractional wheel units private to one axis/device.
 class AndroidTrackpad {
   final _pan = TrackpadScroll();
+  ({int device, int pointer})? _gesture;
+
+  bool get panning => _gesture != null;
+  bool owns(PointerEvent event) =>
+      _gesture == (device: event.device, pointer: event.pointer);
   int? _device;
   bool? _axis;
   Duration? _last;
   double _fraction = 0;
 
   void reset() {
+    _gesture = null;
     _pan.reset();
     _device = null;
     _axis = null;
@@ -22,10 +28,15 @@ class AndroidTrackpad {
 
   void start(PointerPanZoomStartEvent event) {
     reset();
+    _gesture = (device: event.device, pointer: event.pointer);
     _pan.start(event);
   }
 
-  void end(PointerPanZoomEndEvent event) => _pan.end(event);
+  void end(PointerPanZoomEndEvent event) {
+    if (!owns(event)) return;
+    _gesture = null;
+    _pan.end(event);
+  }
 
   WheelStep? update(PointerPanZoomUpdateEvent event) => _pan.update(event);
 

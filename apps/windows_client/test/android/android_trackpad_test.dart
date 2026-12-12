@@ -16,6 +16,31 @@ void main() {
       )
       ?.delta;
 
+  test('A stray end cannot clear another device or pointer', () {
+    const start = PointerPanZoomStartEvent(pointer: 8, device: 4);
+    pad.start(start);
+    pad.end(const PointerPanZoomEndEvent(pointer: 8, device: 5));
+    pad.end(const PointerPanZoomEndEvent(pointer: 9, device: 4));
+    expect(pad.panning, isTrue);
+    expect(pad.owns(start), isTrue);
+    expect(
+      pad.update(
+        const PointerPanZoomUpdateEvent(
+          pointer: 8,
+          device: 4,
+          pan: Offset(0, 12),
+        ),
+      ),
+      (delta: 30, horizontal: false),
+    );
+    pad.end(const PointerPanZoomEndEvent(pointer: 8, device: 4));
+    expect(pad.panning, isFalse);
+    pad.start(start);
+    pad.reset();
+    expect(pad.owns(start), isFalse);
+    expect(pad.panning, isFalse);
+  });
+
   test('Trackpad and mouse signals are separated by device during a pan', () {
     pad.start(const PointerPanZoomStartEvent(pointer: 2, device: 9));
     expect(wheel(const Offset(0, -40)), isNull);

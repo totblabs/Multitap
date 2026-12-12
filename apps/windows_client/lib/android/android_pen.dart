@@ -75,6 +75,13 @@ class AndroidPenInput {
         return true;
       }
       if (active && event.timeStamp.inMicroseconds < _time) return true;
+      // A two-finger pan can coexist with pen proximity. Keep the native
+      // owner for palm rejection until exit. A held tip or barrel owns a drag.
+      if (event is PointerPanZoomStartEvent ||
+          event is PointerPanZoomUpdateEvent ||
+          event is PointerPanZoomEndEvent) {
+        return _contacting || _buttons != 0;
+      }
       final explicit =
           event is PointerDownEvent ||
           event is PointerScrollEvent ||

@@ -914,6 +914,233 @@ void main() {
     },
   );
 
+  group('Tablet handoff', () {
+    Future<_Harness> openTablet(WidgetTester tester) async {
+      final h = await _open(
+        tester,
+        horizontalWheel: true,
+        physical: const Size(2400, 1500),
+        devicePixelRatio: 2,
+      );
+      await _penSignal(tester, const {
+        'type': 'ready',
+        'protocol': 'pen-signals-v1',
+      });
+      return h;
+    }
+
+    Future<void> hover(WidgetTester tester, int ms) async {
+      await tester.sendEventToBinding(
+        PointerHoverEvent(
+          kind: PointerDeviceKind.stylus,
+          device: 71,
+          position: tester.getCenter(_penPicture) - const Offset(150, 50),
+          timeStamp: Duration(milliseconds: ms),
+        ),
+      );
+      await _penDrain(tester);
+    }
+
+    for (final penFirst in [true, false]) {
+      testWidgets(
+        'S Pen proximity cannot swallow or redirect a pan (pen first $penFirst)',
+        (tester) async {
+          final h = await openTablet(tester);
+          try {
+            final pad = await tester.createGesture(
+              kind: PointerDeviceKind.trackpad,
+            );
+            final at = tester.getCenter(_penPicture);
+            if (penFirst) await hover(tester, 1);
+            h.socket.sent.clear();
+            await pad.panZoomStart(
+              at,
+              timeStamp: const Duration(milliseconds: 5),
+            );
+            await pad.panZoomUpdate(
+              at,
+              pan: const Offset(0, -12),
+              timeStamp: const Duration(milliseconds: 10),
+            );
+            await hover(tester, 15);
+            final palm = await tester.startGesture(at + const Offset(180, 0));
+            await _penSignal(tester, const {
+              'type': 'exit',
+              'device': 71,
+              'kind': 'stylus',
+              'timeMicros': 16000,
+            });
+            await palm.up();
+            await pad.panZoomUpdate(
+              at,
+              pan: const Offset(0, -24),
+              timeStamp: const Duration(milliseconds: 20),
+            );
+            await pad.panZoomEnd(timeStamp: const Duration(milliseconds: 25));
+            await _penDrain(tester);
+            expect(h.inputs.map((e) => e['event']), ['wheel', 'wheel']);
+            for (final wheel in h.inputs) {
+              expect(wheel['delta'], -30);
+              expect(wheel['x'], closeTo(.5, .001));
+            }
+            await hover(tester, 35);
+            expect(h.inputs.last['event'], 'move');
+            expect(h.inputs.last['x'], lessThan(.5));
+            expect(h.sequence, isEmpty);
+          } finally {
+            await _close(tester);
+          }
+        },
+      );
+    }
+
+    testWidgets('S Pen contact ends a pan and release never replays it', (
+      tester,
+    ) async {
+      final h = await openTablet(tester);
+      try {
+        final at = tester.getCenter(_penPicture);
+        final pad = await tester.createGesture(
+          kind: PointerDeviceKind.trackpad,
+        );
+        final pen = await tester.createGesture(kind: PointerDeviceKind.stylus);
+        await pad.panZoomStart(at);
+        await pad.panZoomUpdate(at, pan: const Offset(-12, 0));
+        await pen.down(at);
+        await pad.panZoomUpdate(at, pan: const Offset(-48, 0));
+        await pen.moveBy(const Offset(90, 0));
+        await pen.up();
+        await pad.panZoomUpdate(at, pan: const Offset(-72, 0));
+        await pad.panZoomEnd();
+        await _penDrain(tester);
+        expect(
+          h.inputs.where((e) => e['event'] == 'wheel').single['delta'],
+          30,
+        );
+        expect(h.sequence, ['L↓', 'L↑']);
+        expect(
+          h.inputs.where((e) => e['event'] == 'button').last['x'],
+          greaterThan(.5),
+        );
+      } finally {
+        await _close(tester);
+      }
+    });
+
+    testWidgets('A mouse released during another drag can be used again', (
+      tester,
+    ) async {
+      final h = await openTablet(tester);
+      try {
+        final at = tester.getCenter(_penPicture);
+        Future<void> press(int device, int pointer) => tester.sendEventToBinding(
+          PointerDownEvent(
+            kind: PointerDeviceKind.mouse,
+            device: device,
+            pointer: pointer,
+            position: at,
+            buttons: kPrimaryMouseButton,
+          ),
+        );
+        Future<void> lift(int device, int pointer) => tester.sendEventToBinding(
+          PointerUpEvent(
+            kind: PointerDeviceKind.mouse,
+            device: device,
+            pointer: pointer,
+            position: at,
+          ),
+        );
+        await press(41, 740);
+        final pen = await tester.createGesture(kind: PointerDeviceKind.stylus);
+        await pen.down(at);
+        await pen.up();
+        await press(42, 741);
+        await _penDrain(tester);
+        expect(h.sequence, ['L↓', 'L↑', 'L↓', 'L↑', 'L↓']);
+        await lift(41, 740);
+        await _penDrain(tester);
+        expect(h.sequence.last, 'L↓');
+        await lift(42, 741);
+        await _penDrain(tester);
+        h.socket.sent.clear();
+        await press(41, 742);
+        await lift(41, 742);
+        await _penDrain(tester);
+        expect(h.sequence, ['L↓', 'L↑']);
+      } finally {
+        await _close(tester);
+      }
+    });
+
+    testWidgets('An ignored drag stays ignored when the first mouse lets go', (
+      tester,
+    ) async {
+      final h = await openTablet(tester);
+      try {
+        final at = tester.getCenter(_penPicture);
+        final owner = await tester.createGesture(
+          kind: PointerDeviceKind.mouse,
+          pointer: 750,
+        );
+        final other = await tester.createGesture(
+          kind: PointerDeviceKind.mouse,
+          pointer: 751,
+        );
+        await owner.down(at);
+        await other.down(at - const Offset(180, 0));
+        await owner.up();
+        await other.moveBy(const Offset(-40, 0));
+        await other.up();
+        await _penDrain(tester);
+        expect(h.sequence, ['L↓', 'L↑']);
+        expect(h.inputs.every((e) => (e['x'] as double) >= .499), isTrue);
+        await other.down(at - const Offset(160, 0));
+        await other.up();
+        await _penDrain(tester);
+        expect(h.sequence, ['L↓', 'L↑', 'L↓', 'L↑']);
+        expect(h.inputs.last['x'], lessThan(.5));
+      } finally {
+        await _close(tester);
+      }
+    });
+
+    testWidgets('A second pointer cannot release or redirect a mouse drag', (
+      tester,
+    ) async {
+      final h = await openTablet(tester);
+      try {
+        final at = tester.getCenter(_penPicture);
+        final second = at - const Offset(180, 0);
+        final owner = await tester.createGesture(
+          kind: PointerDeviceKind.mouse,
+          pointer: 760,
+        );
+        final other = await tester.createGesture(
+          kind: PointerDeviceKind.mouse,
+          pointer: 761,
+          buttons: kSecondaryMouseButton,
+        );
+        await owner.down(at);
+        await hover(tester, 1);
+        await other.down(second);
+        await other.up();
+        await _penDrain(tester);
+        expect(h.sequence, ['L↓']);
+        expect(h.inputs.every((e) => (e['x'] as double) >= .499), isTrue);
+        await owner.moveBy(const Offset(140, 0));
+        await owner.up();
+        await _penDrain(tester);
+        expect(h.sequence, ['L↓', 'L↑']);
+        expect(
+          h.inputs.where((e) => e['event'] == 'button').last['x'],
+          greaterThan(.5),
+        );
+      } finally {
+        await _close(tester);
+      }
+    });
+  });
+
   testWidgets(
     'PEN absolute hover and contact use the shown fit while barrel transitions release only pen buttons',
     (tester) async {
