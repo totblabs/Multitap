@@ -630,6 +630,7 @@ class AndroidTouchInput {
     this.speed = AndroidPointerSpeed.standard,
     this.source,
     this.contacts,
+    this.horizontalWheel,
     this.follow,
     this.longPress = const Duration(milliseconds: 500),
     this.doubleTap = const Duration(milliseconds: 300),
@@ -656,6 +657,9 @@ class AndroidTouchInput {
 
   /// The remote picture size in remote pixels (wheel step); optional.
   final Size? Function()? source;
+
+  /// Only a negotiated session can receive positioned horizontal wheels.
+  final bool Function()? horizontalWheel;
 
   /// Real touch contacts of the current session, when it has them.
   final AndroidTouchContacts? Function()? contacts;
@@ -698,6 +702,7 @@ class AndroidTouchInput {
   Duration _fourAt = Duration.zero;
   double _pinchDistance = 1, _pinchScale = 1, _pinchLast = 1;
   double _wheel = 0, _velocity = 0;
+  bool _horizontal = false;
   Offset _pinchAnchor = Offset.zero, _centroid = Offset.zero;
   Offset _scrollRef = Offset.zero, _flingAt = const Offset(.5, .5);
   Duration _scrollAt = Duration.zero;
@@ -766,7 +771,7 @@ class AndroidTouchInput {
   /// loss, a menu, a mode or size change, a new session). The session's own
   /// input reset releases the remote side.
   void reset() {
-    _stopFling();
+    stopFling();
     _cancelHold();
     _dragTimer?.cancel();
     _dragTimer = null;
@@ -824,9 +829,10 @@ class AndroidTouchInput {
     return (60 * rect.width / size.width).clamp(12.0, 96.0);
   }
 
-  void _wheelBy(double dy, Offset at) {
+  void _wheelBy(double distance, Offset at) {
+    if (_horizontal && horizontalWheel?.call() != true) return;
     // Quarter notches (30) as the finger goes: the page follows the finger.
-    _wheel += dy / _notch * 120;
+    _wheel += distance / _notch * 120;
     if (_wheel.abs() < 30) return;
     final delta = (_wheel ~/ 30 * 30).clamp(-1200, 1200);
     _wheel -= delta;
@@ -837,21 +843,24 @@ class AndroidTouchInput {
       'type': 'input',
       'event': 'wheel',
       'delta': delta,
+      if (_horizontal) 'horizontal': true,
       'x': at.dx,
       'y': at.dy,
     });
   }
 
   void _scrollTo(Offset position, Duration time) {
-    final dy = position.dy - _scrollRef.dy;
+    final distance = _horizontal
+        ? _scrollRef.dx - position.dx
+        : position.dy - _scrollRef.dy;
     _scrollRef = position;
     final ms = (time - _scrollAt).inMicroseconds / 1000.0;
     if (ms > 0) {
-      _velocity = _velocity * .4 + dy / ms * .6;
+      _velocity = _velocity * .4 + distance / ms * .6;
       _scrollAt = time;
     }
     _flingAt = _direct ? view().normalizeClamped(position) : cursor;
-    _wheelBy(dy, _flingAt);
+    _wheelBy(distance, _flingAt);
   }
 
   /// After a quick flick the page keeps moving and slows down, like the
@@ -859,7 +868,8 @@ class AndroidTouchInput {
   void _startFling(Duration liftAt) {
     final velocity = _velocity;
     _velocity = 0;
-    if (velocity.abs() < .3 ||
+    if ((_horizontal && horizontalWheel?.call() != true) ||
+        velocity.abs() < .3 ||
         liftAt - _scrollAt > const Duration(milliseconds: 80)) {
       return;
     }
@@ -869,14 +879,15 @@ class AndroidTouchInput {
     _fling = Timer.periodic(const Duration(milliseconds: 16), (_) {
       speed *= .92;
       if (speed.abs() < .05 || ++ticks > 90) {
-        _stopFling();
+        stopFling();
         return;
       }
       _wheelBy(speed * 16, at);
     });
   }
 
-  void _stopFling() {
+  /// A physical pointer can interrupt a swipe without another screen touch.
+  void stopFling() {
     _fling?.cancel();
     _fling = null;
   }
@@ -986,12 +997,13 @@ class AndroidTouchInput {
   // --- gestures ---------------------------------------------------------------
 
   void down(int pointer, Offset position, Duration time) {
-    _stopFling();
+    stopFling();
     _pointers[pointer] = position;
     _starts[pointer] = position;
     switch (_pointers.length) {
       case 1:
         _first = pointer;
+        _horizontal = false;
         _start = _last = _scrollRef = position;
         _downAt = _lastAt = _scrollAt = time;
         _velocity = 0;
@@ -1202,6 +1214,10 @@ class AndroidTouchInput {
           _pinch();
         } else if ((centre - _centroid).distance > slop) {
           _twoTap = false;
+          // Keep the initial axis through lift and inertia. A sideways
+          // swipe on an older Host must never leak its vertical drift.
+          final offset = centre - _centroid;
+          _horizontal = !_direct && offset.dx.abs() > offset.dy.abs();
           _phase = _Phase.twoScroll;
           _scrollTo(centre, time);
         }

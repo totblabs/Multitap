@@ -1,11 +1,13 @@
 import 'dart:convert';
 
+import 'package:flutter/gestures.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:multitap_client/android/android_remote.dart';
 import 'package:multitap_client/android/android_session_keepalive.dart';
 import 'package:multitap_client/android/android_store.dart';
+import 'package:multitap_client/data/broker_api.dart';
 import 'package:multitap_client/data/remote_session.dart';
 import 'package:multitap_client/ui/app_theme.dart';
 
@@ -58,7 +60,15 @@ void main() {
               helpSeen: true,
               touch: AndroidTouchMode.direct,
             ),
-            load: (_, _, _) async => f.connection(),
+            load: (_, _, _) async => BrokerConnection.fromJson(
+              {
+                ...f.response(),
+                'horizontalWheelProtocol': 'horizontal-wheel-v1',
+              },
+              Uri.parse('https://cloud.example.com'),
+              requestedOptions: f.options,
+              requestedTracks: f.plan(),
+            ),
             sessionFactory: (connection, _, _) => session = RemoteSession(
               connection: connection,
               token: 'qa',
@@ -107,6 +117,26 @@ void main() {
         1,
         reason: 'view selection keeps both decoder lanes alive',
       );
+      // Switch to the other independently decoded picture before scrolling.
+      await openLargeDesktopScreenPanel(t);
+      await t.tap(find.byKey(const Key('android-output-1')));
+      await t.pumpAndSettle();
+      final at = t.getCenter(surface);
+      await t.tapAt(at);
+      await t.pump(const Duration(milliseconds: 500));
+      final pad = await t.createGesture(kind: PointerDeviceKind.trackpad);
+      await pad.panZoomStart(at);
+      await pad.panZoomUpdate(at, pan: const Offset(-48, 1));
+      await pad.panZoomEnd();
+      await t.pump();
+      final wheel = socket.sent.singleWhere(
+        (event) => event['event'] == 'wheel',
+      );
+      expect(wheel['track'], '1');
+      expect(wheel['horizontal'], true);
+      expect(wheel['delta'], 120);
+      expect(wheel['epoch'], 1);
+      expect(wheel['topologyEpoch'], 1);
       await t.pumpWidget(const SizedBox.shrink());
       await t.pump(const Duration(seconds: 1));
       await session.close();

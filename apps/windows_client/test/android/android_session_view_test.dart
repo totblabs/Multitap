@@ -194,6 +194,7 @@ Future<_Harness> _open(
   bool resizable = false,
   bool textInput = false,
   bool inputLatency = false,
+  bool horizontalWheel = false,
   bool routed = false,
   Size picture = const Size(1280, 720),
   Size? source,
@@ -268,6 +269,7 @@ Future<_Harness> _open(
           'wss://fixture.invalid/api/v1/sessions/android-session',
         ),
         epochMedia: resizable,
+        horizontalWheel: horizontalWheel,
         initialViewport: initialViewport
             ? InitialViewportPreparation.fromJson(
                 {
@@ -608,6 +610,190 @@ void main() {
     TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger
         .setMockMethodCallHandler(_penChannel, null);
   });
+
+  for (final granted in [true, false]) {
+    testWidgets(
+      'Tablet trackpad pan and wheel on a horizontal grant of $granted',
+      (tester) async {
+        final h = await _open(
+          tester,
+          physical: const Size(2400, 1500),
+          devicePixelRatio: 2,
+          horizontalWheel: granted,
+          settings: const AndroidSessionSettings(
+            helpSeen: true,
+            touch: AndroidTouchMode.direct,
+          ),
+        );
+        try {
+          final rect = tester.getRect(_penPicture);
+          final at = rect.topLeft + Offset(rect.width * .65, rect.height * .55);
+          final pad = await tester.createGesture(
+            kind: PointerDeviceKind.trackpad,
+          );
+          List<Map<String, dynamic>> wheels() =>
+              h.inputs.where((e) => e['event'] == 'wheel').toList();
+          Future<void> scroll(Offset delta) => tester.sendEventToBinding(
+            PointerScrollEvent(position: at, scrollDelta: delta),
+          );
+          await pad.panZoomStart(at);
+          for (var step = 1; step <= 96; step++) {
+            await pad.panZoomUpdate(at, pan: Offset(.1, -step / 2));
+          }
+          await pad.panZoomEnd();
+          final vertical = wheels();
+          expect(vertical, isNotEmpty);
+          expect(
+            vertical.fold<int>(0, (n, e) => n + (e['delta'] as int)),
+            -120,
+          );
+          for (final e in vertical) {
+            expect(e['x'], closeTo(.65, .001));
+            expect(e['y'], closeTo(.55, .001));
+            expect(e.containsKey('horizontal'), isFalse);
+          }
+          h.socket.sent.clear();
+          await pad.panZoomStart(at);
+          await pad.panZoomUpdate(at, pan: const Offset(-48, 1));
+          await pad.panZoomEnd();
+          await scroll(const Offset(-40, .05));
+          await scroll(Offset.zero);
+          expect(
+            wheels().map((e) => e['delta']),
+            granted ? [120, 120] : isEmpty,
+          );
+          expect(wheels().every((e) => e['horizontal'] == true), isTrue);
+          expect(h.sequence, isEmpty);
+          h.socket.sent.clear();
+          await pad.panZoomStart(at);
+          await pad.panZoomUpdate(at, pan: const Offset(0, 32), scale: 1.25);
+          await pad.panZoomUpdate(at, pan: const Offset(0, 36));
+          await pad.panZoomEnd();
+          expect(wheels(), isEmpty);
+        } finally {
+          await _close(tester);
+        }
+      },
+    );
+  }
+
+  testWidgets(
+    'Tablet trackpad fractional wheel movement, right tap and drag stay separate',
+    (tester) async {
+      final h = await _open(
+        tester,
+        horizontalWheel: true,
+        physical: const Size(2400, 1500),
+        devicePixelRatio: 2,
+      );
+      try {
+        final at = tester.getCenter(_penPicture);
+        for (var n = 0; n < 40; n++) {
+          await tester.sendEventToBinding(
+            PointerScrollEvent(
+              position: at,
+              scrollDelta: const Offset(0, .1),
+              timeStamp: Duration(milliseconds: n * 5),
+            ),
+          );
+        }
+        final events = h.inputs.where((e) => e['event'] == 'wheel');
+        expect(events.fold<int>(0, (sum, e) => sum + (e['delta'] as int)), -12);
+        expect(events.every((e) => e['delta'] != 0), isTrue);
+        final secondary = await tester.createGesture(
+          kind: PointerDeviceKind.mouse,
+          buttons: kSecondaryMouseButton,
+        );
+        await secondary.down(at);
+        await secondary.up();
+        final drag = await tester.createGesture(kind: PointerDeviceKind.mouse);
+        await drag.down(at);
+        await drag.moveBy(const Offset(60, 25));
+        await drag.up();
+        await tester.pump();
+        expect(h.sequence, ['R↓', 'R↑', 'L↓', 'L↑']);
+        expect(
+          h.inputs.where((e) => e['event'] == 'button').last['x'],
+          greaterThan(.5),
+        );
+      } finally {
+        await _close(tester);
+      }
+    },
+  );
+
+  testWidgets(
+    'Tablet trackpad input ends the touchscreen fling before a new click',
+    (tester) async {
+      final h = await _open(
+        tester,
+        horizontalWheel: true,
+        physical: const Size(2400, 1500),
+        devicePixelRatio: 2,
+      );
+      try {
+        final center = tester.getCenter(_penPicture);
+        final left = await tester.createGesture(pointer: 830);
+        final right = await tester.createGesture(pointer: 831);
+        await left.down(center - const Offset(60, 0));
+        await right.down(center + const Offset(60, 0));
+        for (var n = 1; n <= 10; n++) {
+          final t = Duration(milliseconds: 12 * n);
+          await left.moveBy(const Offset(0, -12), timeStamp: t);
+          await right.moveBy(
+            const Offset(0, -12),
+            timeStamp: t + const Duration(milliseconds: 1),
+          );
+        }
+        await left.up(timeStamp: const Duration(milliseconds: 130));
+        await right.up(timeStamp: const Duration(milliseconds: 131));
+        int count() => h.inputs.where((e) => e['event'] == 'wheel').length;
+        final before = count();
+        await tester.pump(const Duration(milliseconds: 65));
+        expect(count(), greaterThan(before));
+        final mouse = await tester.createGesture(kind: PointerDeviceKind.mouse);
+        await mouse.down(center + const Offset(100, 50));
+        await mouse.up();
+        final stopped = count();
+        await tester.pump(const Duration(milliseconds: 300));
+        expect(count(), stopped);
+        expect(h.sequence, ['L↓', 'L↑']);
+      } finally {
+        await _close(tester);
+      }
+    },
+  );
+
+  testWidgets(
+    'Tablet trackpad cannot move an old gesture across capture loss',
+    (tester) async {
+      final h = await _open(
+        tester,
+        horizontalWheel: true,
+        physical: const Size(2400, 1500),
+        devicePixelRatio: 2,
+      );
+      try {
+        final at = tester.getCenter(_penPicture);
+        final pad = await tester.createGesture(
+          kind: PointerDeviceKind.trackpad,
+        );
+        await pad.panZoomStart(at);
+        await pad.panZoomUpdate(at, pan: const Offset(0, 12));
+        expect(h.inputs.last['delta'], 30);
+        await h.session.capture(false);
+        await tester.pump();
+        await h.session.capture(true);
+        await tester.pump();
+        h.socket.sent.clear();
+        await pad.panZoomUpdate(at, pan: const Offset(0, 48));
+        await pad.panZoomEnd();
+        expect(h.inputs, isEmpty);
+      } finally {
+        await _close(tester);
+      }
+    },
+  );
 
   testWidgets(
     'No sound device: one plain line, long enough to read, no action; 화질 says the same',

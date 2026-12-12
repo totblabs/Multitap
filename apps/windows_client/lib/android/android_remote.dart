@@ -51,6 +51,7 @@ import 'android_cursor.dart';
 import 'android_drive.dart';
 import 'android_folder_chooser.dart';
 import 'android_game_mouse.dart';
+import 'android_trackpad.dart';
 import 'android_input.dart';
 import 'android_keyboard.dart';
 import 'android_media.dart';
@@ -375,6 +376,7 @@ class _AndroidRemoteViewState extends State<AndroidRemoteView>
       return Size(width.toDouble(), height.toDouble());
     },
     follow: () => !_camera.manual,
+    horizontalWheel: () => _session?.connection.horizontalWheel == true,
     contacts: () {
       final session = _session;
       if (session == null) return null;
@@ -424,6 +426,7 @@ class _AndroidRemoteViewState extends State<AndroidRemoteView>
   bool _barOpen = false;
   final _popups = SessionPopups();
   final _hold = AndroidPointerHold();
+  final _trackpad = AndroidTrackpad();
   bool _resumeConnect = false, _applying = false, _wasCaptured = false;
   bool _hangulHinted = false, _unsupportedHinted = false;
   String? _error;
@@ -944,6 +947,7 @@ class _AndroidRemoteViewState extends State<AndroidRemoteView>
       _engineInput = media.input.listen((event) {
         if (event['type'] == 'capture.released') {
           _captureHold = true;
+          _trackpad.reset();
           _tvInput.currentState?.cancel();
           _pen.reset();
           _penPointerEpoch++;
@@ -1120,6 +1124,9 @@ class _AndroidRemoteViewState extends State<AndroidRemoteView>
     }
     _printOffers.watch(session?.closed == false ? session?.printer : null);
     final captured = session?.captured == true;
+    if (!captured || session?.resizing == true || session?.closed == true) {
+      _trackpad.reset();
+    }
     if (!captured) {
       _buttons = 0;
       // Capture ended elsewhere (focus loss, a resize): the host already
@@ -1468,6 +1475,7 @@ class _AndroidRemoteViewState extends State<AndroidRemoteView>
     _tvInput.currentState?.cancel();
     _actions?.invalidate();
     _pointerRevision++;
+    _trackpad.reset();
     _touch.reset();
     _pen.reset();
     _penPointerEpoch++;
@@ -2009,6 +2017,7 @@ class _AndroidRemoteViewState extends State<AndroidRemoteView>
         at = _touch.cursor;
     _penPointerEpoch++;
     _moves.discard();
+    _trackpad.reset();
     _touch.reset(); // Also cancels only this gesture's real touch contacts.
     _buttons = 0;
     for (final item in const [
@@ -2040,11 +2049,16 @@ class _AndroidRemoteViewState extends State<AndroidRemoteView>
         _allowPop ||
         session.resizing ||
         _menuOpen) {
+      _trackpad.reset();
       _pen.reset();
       if (event is PointerUpEvent || event is PointerCancelEvent) {
         _touch.cancel(event.pointer);
       }
       return;
+    }
+    if (event is PointerDownEvent) {
+      _trackpad.reset();
+      _touch.stopFling();
     }
     // A finger or a pen on the picture takes the mouse back from the VM.
     if (event is PointerDownEvent &&
@@ -2068,7 +2082,8 @@ class _AndroidRemoteViewState extends State<AndroidRemoteView>
       // by the pointer hold, unless pinned).
       setState(() => _toolPanel = null);
     }
-    if (event.kind == PointerDeviceKind.mouse ||
+    if (event is PointerScrollEvent ||
+        event.kind == PointerDeviceKind.mouse ||
         event.kind == PointerDeviceKind.trackpad) {
       if (_gameMouseClick(event)) return;
       _mouse(event);
@@ -2098,18 +2113,43 @@ class _AndroidRemoteViewState extends State<AndroidRemoteView>
     // A finger tap's waiting click goes before the mouse's own input.
     _touch.flushPendingClick();
     final point = view.normalize(event.localPosition);
-    if (event is PointerScrollEvent) {
-      if (point == null || !session.captured) return;
-      _moves.flush();
-      _deliver([
-        {
-          'type': 'input',
-          'event': 'wheel',
-          'delta': (-event.scrollDelta.dy * 3).round().clamp(-1200, 1200),
-          'x': point.dx,
-          'y': point.dy,
-        },
-      ]);
+    if (event is PointerPanZoomEndEvent) {
+      _trackpad.end(event);
+      return;
+    }
+    if (event is PointerPanZoomStartEvent) {
+      _trackpad.reset();
+      if (session.captured && point != null && _buttons == 0) {
+        _touch.stopFling();
+        _trackpad.start(event);
+      }
+      return;
+    }
+    if (event is PointerScrollEvent || event is PointerPanZoomUpdateEvent) {
+      if (point == null || !session.captured) {
+        _trackpad.reset();
+        return;
+      }
+      final step = switch (event) {
+        PointerScrollEvent e => _trackpad.scroll(e),
+        PointerPanZoomUpdateEvent e => _trackpad.update(e),
+        _ => null,
+      };
+      if (step == null ||
+          (step.horizontal && !session.connection.horizontalWheel)) {
+        return;
+      }
+      _touch.stopFling();
+      _touch.cursor = point;
+      _media?.cursorState.pointer(point);
+      _touchEvent({
+        'type': 'input',
+        'event': 'wheel',
+        'delta': step.delta,
+        if (step.horizontal) 'horizontal': true,
+        'x': point.dx,
+        'y': point.dy,
+      });
       return;
     }
     if (event is PointerDownEvent ||
@@ -2321,6 +2361,7 @@ class _AndroidRemoteViewState extends State<AndroidRemoteView>
   }
 
   void _relativeMouseChanged() {
+    if (_relativeMouse.capturing) _trackpad.reset();
     // The Host draws (or echoes) the VM's cursor exactly while the mouse is
     // held; nothing is sent where it was not granted.
     _session?.echoCursor(_relativeMouse.pinnedEngaged);
@@ -5062,6 +5103,9 @@ class _AndroidRemoteViewState extends State<AndroidRemoteView>
                         },
                         onPointerHover: _pointer,
                         onPointerSignal: _pointer,
+                        onPointerPanZoomStart: _pointer,
+                        onPointerPanZoomUpdate: _pointer,
+                        onPointerPanZoomEnd: _pointer,
                         child: ClipRect(
                           child: Stack(
                             children: [

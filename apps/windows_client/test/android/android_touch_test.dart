@@ -34,6 +34,7 @@ class _Rig {
     AndroidTouchMode mode = AndroidTouchMode.direct,
     Rect? visible,
     AndroidTouchContacts? contacts,
+    bool horizontalWheel = false,
     bool Function()? follow,
   }) {
     view = AndroidPictureView.fit(
@@ -54,6 +55,7 @@ class _Rig {
       mode: mode,
       source: () => source,
       contacts: contacts == null ? null : () => contacts,
+      horizontalWheel: () => horizontalWheel,
       follow: follow,
     );
   }
@@ -111,6 +113,59 @@ class _Rig {
 }
 
 void main() {
+  for (final granted in [true, false]) {
+    testWidgets(
+      'Tablet trackpad two-finger horizontal sweep and inertia (grant $granted)',
+      (tester) async {
+        final rig = _Rig(
+          mode: AndroidTouchMode.trackpad,
+          horizontalWheel: granted,
+        );
+        rig.input.cursor = const Offset(.25, .6);
+        rig.down(1, const Offset(190, 400));
+        rig.down(2, const Offset(190, 500));
+        for (var step = 1; step <= 10; step++) {
+          final shift = Offset(-step * 10.0, step * 1.5);
+          rig.move(1, const Offset(190, 400) + shift, ms: 12);
+          rig.move(2, const Offset(190, 500) + shift, ms: 1);
+        }
+        rig.up(1, const Offset(90, 415), ms: 5);
+        rig.up(2, const Offset(90, 515), ms: 1);
+        final before = rig.sent.length;
+        await tester.pump(const Duration(milliseconds: 80));
+        if (granted) {
+          expect(before, greaterThan(0));
+          expect(rig.sent.length, greaterThan(before));
+          for (final e in rig.sent) {
+            expect(e['event'], 'wheel');
+            expect(e['horizontal'], true);
+            expect(e['delta'], greaterThan(0));
+            expect((e['x'], e['y']), (.25, .6));
+          }
+        } else {
+          expect(rig.sent, isEmpty);
+          expect(rig.input.flinging, isFalse);
+        }
+        rig.sent.clear();
+        rig.down(3, const Offset(100, 400));
+        rig.down(4, const Offset(210, 400));
+        rig.move(3, const Offset(100, 370));
+        rig.move(4, const Offset(210, 370));
+        expect(rig.sent, isNotEmpty);
+        expect(
+          rig.sent.every(
+            (e) =>
+                !e.containsKey('horizontal') &&
+                e['event'] == 'wheel' &&
+                (e['delta'] as int) < 0,
+          ),
+          isTrue,
+        );
+        rig.input.dispose();
+      },
+    );
+  }
+
   test('picture view: fit, normalize and the keyboard-limited pan', () {
     // Positions snap to device pixels (2 per dp here: 287.5 is one).
     final view = AndroidPictureView.fit(
