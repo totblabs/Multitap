@@ -135,6 +135,42 @@ int main() {
       require(channel.dialled(1), "An end after a resume was not dialled");
       ++passed;
     }
+    { // A quick away/back while the third dial is sleeping must replace the old reservation.
+      Channel channel; channel.begin();
+      for (unsigned n = 1; n <= 2; ++n) { channel.redial.ended(true); require(channel.dialled(n), "Missing dial before the delay"); }
+      channel.redial.ended(true);
+      require(eventually([&] { return channel.redial.idle(); }) && channel.dials == 2, "Did not observe the pending delay");
+      channel.redial.away(); channel.redial.resumed();
+      require(channel.dialled(3), "A quick resume lost the delayed dial");
+      for (unsigned n = 4; n <= 5; ++n) { channel.redial.ended(true); require(channel.dialled(n), "A quick resume kept a pre-outage attempt"); }
+      channel.redial.ended(true);
+      require(eventually([&] { return channel.redial.waiting(); }) && channel.dials == 5, "The old reservation allowed a fourth dial after resume");
+      ++passed;
+    }
+    { // session.channels back can beat the old channel's close on its independent socket.
+      Channel channel; channel.begin();
+      for (unsigned n = 1; n <= 3; ++n) { channel.redial.ended(true); require(channel.dialled(n), "Missing dial before the stream loss"); }
+      channel.redial.away(); channel.redial.resumed();
+      quiet(); require(channel.dials == 3, "A resume duplicated the still live pair");
+      for (unsigned n = 4; n <= 6; ++n) {
+        channel.redial.ended(true);
+        require(channel.dialled(n), "A late channel close did not receive the resumed stream's three attempts");
+      }
+      channel.redial.ended(true);
+      require(eventually([&] { return channel.redial.waiting(); }), "The resumed channel exceeded three dials");
+      channel.redial.resumed(); quiet();
+      require(channel.dials == 6 && channel.redial.waiting(), "A duplicate back gave another set of attempts");
+      ++passed;
+    }
+    { // Even when a close arrives after the stream recovered, a revoked grant stays revoked.
+      Channel channel; channel.begin();
+      channel.redial.away(); channel.redial.resumed();
+      channel.redial.ended(false);
+      require(eventually([&] { return channel.redial.stopped(); }), "A late refusal was not final");
+      channel.redial.away(); channel.redial.resumed(); channel.redial.ended(true);
+      quiet(); require(channel.dials == 0, "A resumed stream retried a revoked grant");
+      ++passed;
+    }
     { // The session ended: a scheduled dial is dropped, nothing is dialled later, and the next session starts clean.
       Channel channel; channel.begin();
       channel.redial.ended(true); channel.redial.end();

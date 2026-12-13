@@ -94,7 +94,14 @@ class ChannelRedial {
   // The stream is away / continues (ChannelPresence). Any thread; neither blocks.
   void away() { std::lock_guard lock(mutex_); reconnect_.away(); }
   void resumed() {
-    { std::lock_guard lock(mutex_); if (!reconnect_.resumed()) return; resumed_ = true; }
+    {
+      std::lock_guard lock(mutex_);
+      if (quitting_ || final_ || !reconnect_.isAway()) return;
+      // session.channels can return before the old socket reports its end.
+      // Give that late end the same budget as an end already waiting here.
+      if (!reconnect_.resumed()) reconnect_.paired();
+      resumed_ = true;
+    }
     wake_.notify_all();
   }
   // The session ended: no dial starts or still runs after this returns.
@@ -121,7 +128,7 @@ class ChannelRedial {
     for (;;) {
       wake_.wait(lock, [this] { return quitting_ || (pending_ && !final_); });
       if (quitting_) return;
-      pending_ = false;
+      pending_ = resumed_ = false;
       if (std::chrono::steady_clock::now() - pairBegan_ >= channelSettled / speed_) reconnect_.paired();
       std::chrono::milliseconds delay{};
       auto step = reconnect_.next(transient_, delay);
@@ -133,9 +140,12 @@ class ChannelRedial {
           resumed_ = false; step = reconnect_.next(true, delay);
         }
         if (step != Step::retry) break;
-        if (wake_.wait_for(lock, delay / speed_, [this] { return quitting_; })) return;
-        if (!reconnect_.isAway()) break;
-        // The stream went away during the delay: a dial would say nothing.
+        wake_.wait_for(lock, delay / speed_, [this] { return quitting_ || resumed_; });
+        if (quitting_) return;
+        if (!resumed_ && !reconnect_.isAway()) break;
+        // Drop a reservation made before the outage. Even a quick return
+        // must count the next dial against the new set of three.
+        resumed_ = false;
         step = reconnect_.next(true, delay);
       }
       if (step != Step::retry) { final_ = true; continue; }

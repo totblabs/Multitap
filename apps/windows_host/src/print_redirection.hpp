@@ -988,14 +988,10 @@ class PrintRedirection {
   void start(const Credentials& credentials, const std::string& sessionId, const std::string& url, DWORD windowsSession, Options options = {}) {
     std::lock_guard lifecycle(lifecycle_);
     stop();
-    { std::lock_guard lock(mutex_); inbox_.clear(); arrivals_.clear(); skips_.clear(); closed_ = false; }
+    { std::lock_guard lock(mutex_); inbox_.clear(); arrivals_.clear(); skips_.clear(); closed_ = false; finalError_ = false; }
     credentials_ = credentials; url_ = url; if (!redialling_) carried_ = 0;
     options_ = std::move(options); sessionId_ = sessionId; windowsSession_ = windowsSession; stopped_ = false;
-    channel_.start(credentials, sessionId, url, [this](const std::string& json) {
-      Json value; try { value = JsonParser::parse(json); } catch (...) { value = JsonParser::parse("{\"type\":\"print.error\"}"); }
-      { std::lock_guard lock(mutex_); if (value.get("type").string() == "print.channel.closed") closed_ = true; else if (inbox_.size() < 256) inbox_.push_back(std::move(value)); else closed_ = true; }
-      wake_.notify_all();
-    });
+    channel_.start(credentials, sessionId, url, [this](const std::string& json) { receive(json); });
     controller_ = std::thread([this] { run(); });
   }
   void stop() {
@@ -1026,7 +1022,27 @@ class PrintRedirection {
   Options options_; std::string sessionId_; DWORD windowsSession_ = 0xffffffff;
   PrintChannel channel_; PrintListener listener_; std::thread controller_;
   std::mutex mutex_; std::condition_variable wake_; std::deque<Json> inbox_; std::deque<PrintJob> arrivals_; std::deque<const char*> skips_;
-  bool closed_ = false; std::atomic<bool> stopped_{true};
+  bool finalError_ = false;
+  std::atomic<bool> closed_{false}, stopped_{true};
+  friend struct PrintEndOrderTestAccess;  // Exercise the actual receiver and controller without a socket.
+  void receive(const std::string& json) {
+    Json value; try { value = JsonParser::parse(json); } catch (...) { value = JsonParser::parse("{\"type\":\"print.error\"}"); }
+    const auto type = value.get("type").string();
+    {
+      std::lock_guard lock(mutex_);
+      // The receiver can report both the error and the close before the controller
+      // wakes. Keep a final reason even when the ordinary inbox is full or discarded.
+      if (type == "print.error") {
+        if (!channelEndTransient("print", value.get("reason").string())) finalError_ = true;
+        closed_ = true;
+      } else if (type == "print.channel.closed") closed_ = true;
+      else if (!closed_) {
+        if (inbox_.size() >= 256) { finalError_ = true; closed_ = true; }
+        else inbox_.push_back(std::move(value));
+      }
+    }
+    wake_.notify_all();
+  }
   static void defaultResult(uint32_t code) {
     if (code >= uint32_t(PrintStage::defaultClaimed) && code <= uint32_t(PrintStage::defaultRecovered)) {
       const bool failed = code == uint32_t(PrintStage::defaultFailed);
@@ -1064,22 +1080,21 @@ class PrintRedirection {
     // the queue if restoration fails; a later recovery cannot invent ownership
     // after that removal and may conservatively keep the user's later default.
     hooks.remove = [&] { defaultResult(options_.defaultPrinter ? options_.defaultPrinter(windowsSession_, "release") : 0); keeper.remove(); listener_.stop(); };
-    PrintSessionCore core(sessionId_, [this](const std::string& message) { return channel_.trySend(message); }, std::move(hooks));
-    // channel-resume-v1: why the pair ended. The Broker's own reason (print.error), a violation seen here, or
-    // neither (the transport just ended).
-    std::string endReason; bool errored = false, violated = false;
+    PrintSessionCore core(sessionId_, [this](const std::string& message) { return !closed_ && !stopped_ && channel_.trySend(message); }, std::move(hooks));
+    bool violated = false;
     for (;;) {
-      std::deque<Json> messages; std::deque<PrintJob> jobs; std::deque<const char*> skips; bool closed = false;
+      std::deque<Json> messages; std::deque<PrintJob> jobs; std::deque<const char*> skips;
       {
         std::unique_lock lock(mutex_);
         wake_.wait_for(lock, std::chrono::milliseconds(core.busy() ? 20 : 500), [this] { return stopped_ || closed_ || !inbox_.empty() || !arrivals_.empty() || !skips_.empty(); });
-        messages.swap(inbox_); jobs.swap(arrivals_); skips.swap(skips_); closed = closed_ || stopped_;
+        if (closed_ || stopped_) break;
+        messages.swap(inbox_); jobs.swap(arrivals_); skips.swap(skips_);
       }
-      for (auto& message : messages) if (!closed) {
-        if (message.get("type").string() == "print.error") { errored = true; endReason = message.get("reason").string(); }
-        if (!core.message(message)) { closed = true; if (!errored) violated = true; }
+      for (auto& message : messages) {
+        if (closed_ || stopped_) break;
+        if (!core.message(message)) { violated = true; break; }
       }
-      if (closed) break;
+      if (violated || closed_ || stopped_) break;
       // Documents dropped with the pair this one replaces, which the client never heard of: said once.
       if (carried_ && core.installed()) { carried_ = 0; core.skipped("print_job_failed"); }
       for (auto& job : jobs) core.offer(std::move(job));
@@ -1090,14 +1105,15 @@ class PrintRedirection {
     if (!own) carried_ += core.unsent();
     core.closed();
     listener_.stop();
+    channel_.stop();
     { std::lock_guard lock(mutex_); arrivals_.clear(); skips_.clear(); inbox_.clear(); }
     store.reset();
-    channel_.stop();
     // An end of its own (not stop()) is reported once everything is let go: a refused dial, a violation or a
     // reason of the pair's own is final.
     std::function<void(bool)> hook;
-    if (!own) { std::lock_guard lock(mutex_); hook = ended_; }
-    if (hook) hook(!violated && !channel_.refused() && (!errored || channelEndTransient("print", endReason)));
+    bool transient = false;
+    if (!own && !stopped_) { std::lock_guard lock(mutex_); hook = ended_; transient = !violated && !channel_.refused() && !finalError_; }
+    if (hook) hook(transient);
   }
 };
 

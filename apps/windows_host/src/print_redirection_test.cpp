@@ -9,6 +9,36 @@
 #include <winioctl.h>
 #include <cstring>
 #include <iostream>
+
+namespace host {
+// Deliver the same callbacks as PrintChannel before letting the controller
+// run. No thread timing, socket, user lookup, printer or temporary job file.
+struct PrintEndOrderTestAccess {
+  struct Result { unsigned lookups = 0, ends = 0; bool transient = false, released = false; };
+  static Result dispatch(const std::string& id, const std::vector<std::string>& frames, bool ownStop = false) {
+    Result result;
+    PrintRedirection printer;
+    printer.sessionId_ = id;
+    printer.options_.spooler = {};
+    printer.options_.defaultPrinter = {};
+    printer.options_.userSid = [&](DWORD) -> std::optional<std::wstring> { ++result.lookups; return std::nullopt; };
+    printer.stopped_ = false;
+    // The last reference to a queued, undelivered document must go before the hook.
+    printer.arrivals_.emplace_back().owner = std::make_shared<int>(1);
+    const std::weak_ptr<void> pending = printer.arrivals_.back().owner;
+    printer.onEnded([&](bool transient) {
+      ++result.ends;
+      result.transient = transient;
+      result.released = pending.expired();
+    });
+    for (const auto& frame : frames) printer.receive(frame);
+    if (ownStop) printer.stop();
+    printer.run();
+    return result;
+  }
+};
+}  // namespace host
+
 using namespace host;
 namespace {
 unsigned checks = 0;
@@ -167,6 +197,42 @@ PrintJob memoryJob(const std::string& id, std::vector<uint8_t> bytes, const std:
 }
 std::string ready(const std::string& id, int chunk, int window, uint64_t maximum) {
   return "{\"type\":\"print.ready\",\"sessionId\":\"" + id + "\",\"protocol\":\"print-v1\",\"limits\":{\"chunkBytes\":" + std::to_string(chunk) + ",\"windowChunks\":" + std::to_string(window) + ",\"maxJobBytes\":" + std::to_string(maximum) + "}}";
+}
+constexpr const char* printClosed = R"({"type":"print.channel.closed"})";
+constexpr const char* printRevoked = R"({"type":"print.error","reason":"print_policy_changed"})";
+constexpr const char* printAway = R"({"type":"print.error","reason":"print_stream_away"})";
+void expectPrintEnd(const std::vector<std::string>& frames, bool transient) {
+  const auto result = PrintEndOrderTestAccess::dispatch(session, frames);
+  require(result.lookups == 0, "A queued ready ran after the channel ended");
+  require(result.ends == 1 && result.released, "The end was missing, duplicated or reported before releasing the job");
+  require(result.transient == transient, transient ? "A transport end became final" : "A final print error was retried");
+}
+void endRevoked() {
+  expectPrintEnd({ready(session, 1024, 2, 4096), printRevoked, printClosed}, false);
+  expectPrintEnd({printRevoked}, false);
+  expectPrintEnd({R"({"type":"print.error"})", printClosed}, false);
+}
+void endSticky() {
+  expectPrintEnd({printRevoked, printAway, printClosed}, false);
+  expectPrintEnd({printAway, printRevoked, printClosed}, false);
+  std::vector<std::string> full(256, R"({"type":"print.ack","jobId":"test","offset":1})");
+  full.push_back(printRevoked);
+  full.push_back(printClosed);
+  expectPrintEnd(full, false);
+  std::vector<std::string> overflow(257, R"({"type":"print.ack","jobId":"test","offset":1})");
+  overflow.push_back(printClosed);
+  expectPrintEnd(overflow, false);
+}
+void endTransient() {
+  expectPrintEnd({ready(session, 1024, 2, 4096), printClosed}, true);
+  expectPrintEnd({printAway, printClosed}, true);
+  expectPrintEnd({R"({"type":"print.error","reason":"print_pair_timeout"})", printClosed}, true);
+  expectPrintEnd({printAway}, true);
+}
+void endLocal() {
+  expectPrintEnd({R"({"type":"print.ack","jobId":"test","offset":1})"}, false);
+  const auto own = PrintEndOrderTestAccess::dispatch(session, {printAway, printClosed}, true);
+  require(own.ends == 0 && own.lookups == 0, "A local stop reported a fresh end");
 }
 struct Wire {
   std::vector<Json> sent; bool full = false;
@@ -427,13 +493,19 @@ void probes() {
 }
 }  // namespace
 
-int main() {
-  WSADATA data{}; if (WSAStartup(MAKEWORD(2, 2), &data)) return 2;
+int main(int argc, char** argv) {
+  const bool endOnly = argc == 2 && std::strcmp(argv[1], "--end-order-only") == 0;
+  if (argc != 1 && !endOnly) return 2;
+  WSADATA data{}; if (!endOnly && WSAStartup(MAKEWORD(2, 2), &data)) return 2;
   const struct { const char* name; void (*run)(); } cases[] = {{"grant", grant}, {"titles", titles}, {"security", security}, {"lifecycle", lifecycle}, {"session-core", sessionCore}, {"session-unsent", sessionUnsent},
-                                                                {"session-limits", sessionLimits}, {"storage", storage}, {"listener", listener}, {"probes", probes}};
+                                                                {"session-limits", sessionLimits}, {"storage", storage}, {"listener", listener}, {"probes", probes},
+                                                                {"end-revoked", endRevoked}, {"end-sticky", endSticky}, {"end-transient", endTransient}, {"end-local", endLocal}};
   unsigned passed = 0, failed = 0;
-  for (const auto& value : cases) try { value.run(); ++passed; } catch (const std::exception& error) { ++failed; std::cerr << value.name << ": " << error.what() << '\n'; }
+  for (const auto& value : cases) {
+    if (endOnly && std::strncmp(value.name, "end-", 4) != 0) continue;
+    try { value.run(); ++passed; } catch (const std::exception& error) { ++failed; std::cerr << value.name << ": " << error.what() << '\n'; }
+  }
   std::cout << "{\"kind\":\"print-v1\",\"passed\":" << passed << ",\"failed\":" << failed << ",\"checks\":" << checks << ",\"spooler\":\"substituted\",\"printersChanged\":false}\n";
-  WSACleanup();
+  if (!endOnly) WSACleanup();
   return failed ? 1 : 0;
 }

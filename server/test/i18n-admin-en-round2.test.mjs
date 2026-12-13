@@ -49,6 +49,30 @@ test('a wrong password in the backup dialog is named in the Log, in English', as
   assert.equal(causeCell(entry), 'The administrator password was wrong');
 });
 
+test('Drive channel close reasons in English retain unknown error numbers', async () => {
+  const { hostEntries } = await import('../admin/js/timeline.js');
+  for (const [error, label] of [
+    [6, 'Session ended'],
+    [13, 'Stream temporarily disconnected'],
+    [14, 'Drive channel pairing timed out'],
+    [15, 'Drive sharing unavailable'],
+    [16, 'Connection unavailable, message too large or send queue full'],
+    [17, 'Too many messages or bytes per second'],
+    [18, 'Request count, item count or data size limit exceeded'],
+    [19, 'Request or response out of order'],
+    [20, 'Windows sign-in phase changed'],
+    [21, 'Server shutting down'],
+    [99, 'Error number 99'], [123, 'Error number 123'],
+  ]) {
+    const values = { action: 247, stage: 5, error, ok: error === 6 };
+    const events = [{ time: '2026-11-04T09:42:43.406Z', event: 'hostAction', values }];
+    const [row] = hostEntries([{ desktopId: 'fixture-pc', diagnostics: { events } }]);
+    assert.equal(row.title, 'Host task · Shared folder');
+    assert.deepEqual(row.detail, ['Drive channel closed', label]);
+    assert.equal(row.failure, !values.ok);
+  }
+});
+
 test('Updates while the server does not answer, and a proxy range, in English', async t => {
   const { user, inventory } = ownerFixture();
   let down = false;

@@ -97,7 +97,11 @@ inline int httpStatus(const std::string& code) {
 }
 // Host diagnostics (hostAction action 247): fixed numeric codes only.
 inline uint32_t diagnosticCode(const std::string& code) {
-  static const std::map<std::string, uint32_t> codes{{"drive_webclient_unavailable", 1}, {"drive_letter_unavailable", 2}, {"drive_map_failed", 3}, {"no_interactive_session", 4}, {"drive_policy_changed", 5}, {"session_ended", 6}, {"drive_transport_closed", 7}, {"drive_timeout", 8}, {"authorization_revoked", 9}, {"drive_invalid_message", 10}, {"drive_server_failed", 11}, {"drive_helper_failed", 12}};
+  static const std::map<std::string, uint32_t> codes{{"drive_webclient_unavailable", 1}, {"drive_letter_unavailable", 2}, {"drive_map_failed", 3}, {"no_interactive_session", 4}, {"drive_policy_changed", 5}, {"session_ended", 6}, {"drive_transport_closed", 7}, {"drive_timeout", 8}, {"authorization_revoked", 9}, {"drive_invalid_message", 10}, {"drive_server_failed", 11}, {"drive_helper_failed", 12},
+    // Broker drive.error reasons for stage 5. These numbers only describe the closed pair.
+    {"drive_stream_away", 13}, {"drive_pair_timeout", 14}, {"drive_unavailable", 15},
+    {"drive_backpressure", 16}, {"drive_rate_limit", 17}, {"drive_limits_exceeded", 18},
+    {"drive_out_of_order", 19}, {"signin_phase_changed", 20}, {"server_stopping", 21}};
   const auto found = codes.find(code);
   return found == codes.end() ? 99 : found->second;
 }

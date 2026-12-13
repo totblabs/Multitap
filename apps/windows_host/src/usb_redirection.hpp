@@ -301,23 +301,17 @@ class UsbRedirection {
   void start(const Credentials& credentials, const std::string& sessionId, const std::string& url, usb::Grant grant, Options options = {}) {
     std::lock_guard lifecycle(lifecycle_);
     stop();
-    { std::lock_guard lock(mutex_); inbox_.clear(); inboxBytes_ = 0; closed_ = false; }
+    resetInbox();
     credentials_ = credentials; url_ = url;
     options_ = std::move(options); sessionId_ = sessionId; grant_ = grant; stopped_ = false;
-    channel_.start(credentials, sessionId, url, [this](bool text, usb::Bytes bytes) {
-      {
-        std::lock_guard lock(mutex_);
-        if (text && std::string(bytes.begin(), bytes.end()) == "{\"type\":\"usb.channel.closed\"}") closed_ = true;
-        else if (inbox_.size() >= 512 || inboxBytes_ + bytes.size() > 8 * 1024 * 1024) closed_ = true;
-        else { inboxBytes_ += bytes.size(); inbox_.push_back({text, std::move(bytes)}); }
-      }
-      wake_.notify_all();
-    });
+    channel_.start(credentials, sessionId, url, [this](bool text, usb::Bytes bytes) { receive(text, std::move(bytes)); });
     controller_ = std::thread([this] { run(); });
   }
   void stop() {
     std::lock_guard lifecycle(lifecycle_);
-    stopped_ = true; preparing_ = false; wake_.notify_all();
+    stopped_ = true; preparing_ = false;
+    { std::lock_guard lock(mutex_); sealInbox(false); }
+    wake_.notify_all();
     channel_.stop();
     if (controller_.joinable()) controller_.join();
   }
@@ -340,15 +334,55 @@ class UsbRedirection {
   std::recursive_mutex lifecycle_;
   Options options_; std::string sessionId_; usb::Grant grant_;
   usb::UsbChannel channel_; usb::UsbIpServer server_; std::thread controller_;
-  std::mutex mutex_; std::condition_variable wake_; std::deque<Message> inbox_; size_t inboxBytes_ = 0; bool closed_ = false;
+  std::mutex mutex_; std::condition_variable wake_; std::deque<Message> inbox_; size_t inboxBytes_ = 0; bool retry_ = false;
+  std::atomic<bool> closed_{true};
   std::atomic<bool> stopped_{true}, preparing_{false};
+
+  friend struct UsbEndOrderTest;
+  void resetInbox() {
+    std::lock_guard lock(mutex_);
+    inbox_.clear(); inboxBytes_ = 0; retry_ = false; closed_ = false;
+  }
+  void sealInbox(bool transient) {  // under mutex_
+    closed_ = true; retry_ = transient;
+    inbox_.clear(); inboxBytes_ = 0;
+  }
+  void receive(bool text, usb::Bytes bytes) {
+    if (stopped_ || (closed_ && !text)) return;
+    // One receiver, in wire order. A following socket close must not erase a
+    // broker decision. Keep ordinary traffic in the bounded wire-byte queue.
+    std::optional<bool> terminal;
+    if (text) {
+      try {
+        const std::string raw(bytes.begin(), bytes.end());
+        if (raw == "{\"type\":\"usb.channel.closed\"}") terminal = true;
+        else {
+          const auto value = JsonParser::parse(raw);
+          if (value.get("type").string() == "usb.error") terminal = channelEndTransient("usb", value.get("reason").string());
+        }
+      } catch (...) { terminal = false; }
+    }
+    {
+      std::lock_guard lock(mutex_);
+      if (stopped_) return;
+      if (closed_) {
+        // Only a final control error may change a decision during cleanup.
+        if (terminal && !*terminal) retry_ = false;
+        return;
+      }
+      if (terminal.has_value()) sealInbox(*terminal);
+      else if (inbox_.size() >= 512 || inboxBytes_ + bytes.size() > 8 * 1024 * 1024) sealInbox(false);
+      else { inboxBytes_ += bytes.size(); inbox_.push_back({text, std::move(bytes)}); }
+    }
+    wake_.notify_all();
+  }
 
   void run() {
     std::atomic<bool> stopping{false};
     uint16_t port = 0;
     UsbHooks hooks;
-    hooks.sendFrame = [this](const usb::Bytes& bytes) { return channel_.trySend(false, bytes); };
-    hooks.sendText = [this](const std::string& json) { return channel_.trySend(true, usb::Bytes(json.begin(), json.end())); };
+    hooks.sendFrame = [this](const usb::Bytes& bytes) { return !closed_ && !stopped_ && channel_.trySend(false, bytes); };
+    hooks.sendText = [this](const std::string& json) { return !closed_ && !stopped_ && channel_.trySend(true, usb::Bytes(json.begin(), json.end())); };
     hooks.prepare = [this, &stopping]() -> UsbPrepared {
       const auto outcome = usb::prepareController(options_.driver, stopping);
       return {outcome == usb::Prepare::ready, usb::prepareReason(outcome)};
@@ -360,40 +394,48 @@ class UsbRedirection {
     UsbSessionCore core(sessionId_, grant_, std::move(hooks));
     port = server_.start(core, options_.server);
     if (!port) recordUsbEvent(UsbStage::vhciUnavailable, false, uint32_t(WSAGetLastError()));
-    // channel-resume-v1: why the pair ended. The Broker's own reason (usb.error), a violation seen here, or
-    // neither (the transport just ended).
-    std::string reason; bool errored = false, violated = false;
-    for (;;) {
-      std::deque<Message> messages; bool closed = false;
+    pump(core, port, stopping);
+  }
+  template<class Core> void pump(Core& core, uint16_t port, std::atomic<bool>& stopping) {
+    bool violated = false;
+    while (port && !closed_ && !stopped_) {
+      std::deque<Message> messages;
       {
         std::unique_lock lock(mutex_);
         wake_.wait_for(lock, std::chrono::milliseconds(500), [this] { return stopped_ || closed_ || !inbox_.empty(); });
-        messages.swap(inbox_); inboxBytes_ = 0; closed = closed_ || stopped_;
+        if (closed_ || stopped_) break;
+        messages.swap(inbox_); inboxBytes_ = 0;
       }
-      for (auto& message : messages) {
-        if (closed) break;
+      // A terminal message may arrive while the controller owns a batch.
+      for (const auto& message : messages) {
+        if (closed_ || stopped_) break;
         try {
           if (message.text) {
             const auto parsed = JsonParser::parse(std::string(message.bytes.begin(), message.bytes.end()));
-            if (parsed.get("type").string() == "usb.error") { errored = true; reason = parsed.get("reason").string(); }
-            if (!core.message(parsed)) { closed = true; if (!errored) violated = true; }
-          }
-          else if (!core.frame(message.bytes.data(), message.bytes.size())) { closed = true; violated = true; }
-        } catch (...) { closed = true; violated = true; }
+            if (closed_ || stopped_) break;
+            if (!core.message(parsed)) { violated = true; break; }
+          } else if (!core.frame(message.bytes.data(), message.bytes.size())) { violated = true; break; }
+        } catch (...) { violated = true; break; }
       }
+      if (closed_ || stopped_ || violated) break;
       core.tick();
-      if (closed || !port) break;
     }
-    const bool own = stopped_;
+    {
+      std::lock_guard lock(mutex_);
+      if (!closed_) sealInbox(false);
+    }
     stopping = true;
     core.closed();
     server_.stop();
     channel_.stop();
-    // An end of its own (not stop()) is reported once everything is let go: a refused dial, a violation, a
-    // reason of the pair's own or a listener that could not start is final.
     std::function<void(bool)> hook;
-    if (!own) { std::lock_guard lock(mutex_); hook = ended_; }
-    if (hook) hook(port != 0 && !violated && !channel_.refused() && (!errored || channelEndTransient("usb", reason)));
+    bool transient = false;
+    {
+      std::lock_guard lock(mutex_);
+      if (!stopped_) hook = ended_;
+      transient = retry_ && !violated;
+    }
+    if (hook) hook(port != 0 && transient && !channel_.refused());
   }
 };
 

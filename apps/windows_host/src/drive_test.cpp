@@ -127,6 +127,39 @@ Response http(uint16_t port, const std::string& method, const std::string& targe
 }
 std::string pattern(size_t size) { std::string out(size, 0); for (size_t i = 0; i < size; ++i) out[i] = char('a' + (i * 7 + i / 251) % 26); return out; }
 
+void driveDiagnosticCodes() {
+  // The action and existing reason numbers are part of the Host diagnostic history.
+  static_assert(diagnosticAction == 247);
+  CHECK(diagnosticCode("drive_webclient_unavailable") == 1);
+  CHECK(diagnosticCode("drive_letter_unavailable") == 2);
+  CHECK(diagnosticCode("drive_map_failed") == 3);
+  CHECK(diagnosticCode("no_interactive_session") == 4);
+  CHECK(diagnosticCode("drive_policy_changed") == 5);
+  CHECK(diagnosticCode("session_ended") == 6);
+  CHECK(diagnosticCode("drive_transport_closed") == 7);
+  CHECK(diagnosticCode("drive_timeout") == 8);
+  CHECK(diagnosticCode("authorization_revoked") == 9);
+  CHECK(diagnosticCode("drive_invalid_message") == 10);
+  CHECK(diagnosticCode("drive_server_failed") == 11);
+  CHECK(diagnosticCode("drive_helper_failed") == 12);
+
+  // Numbering broker closure reasons must leave file replies and retry decisions unchanged.
+  struct Closure { const char* reason; uint32_t number; bool transient; };
+  constexpr Closure closed[] = {
+    {"drive_stream_away", 13, true}, {"drive_pair_timeout", 14, true}, {"drive_unavailable", 15, false},
+    {"drive_backpressure", 16, false}, {"drive_rate_limit", 17, false}, {"drive_limits_exceeded", 18, false},
+    {"drive_out_of_order", 19, false}, {"signin_phase_changed", 20, false}, {"server_stopping", 21, false},
+  };
+  for (const auto& row : closed) {
+    CHECK(diagnosticCode(row.reason) == row.number);
+    CHECK(channelEndTransient("drive", row.reason) == row.transient);
+    CHECK(!errorCode(row.reason));
+  }
+  CHECK(diagnosticCode("drive_not_found") == 99);
+  CHECK(diagnosticCode("drive_stream_away_extra") == 99);
+  CHECK(diagnosticCode("redirect_unavailable") == 99);
+}
+
 void names() {
   for (const auto* name : {"a", "Documents", "report.final.docx", "x.y.z", "COM0", "LPT10", "CONSOLE", ".hidden"}) CHECK(safeName(std::string(name)));
   CHECK(safeName(utf8(L"한글 폴더"))); CHECK(safeName(std::string(255, 'x'))); CHECK(!safeName(std::string(256, 'x')));
@@ -613,7 +646,7 @@ void tooLarge() {
 
 int main() {
   WSADATA data{}; WSAStartup(MAKEWORD(2, 2), &data);
-  try { names(); targets(); dav(); requests(); mounts(); webClient(); orchestrator(); redials(); tooLarge(); notices(); }
+  try { driveDiagnosticCodes(); names(); targets(); dav(); requests(); mounts(); webClient(); orchestrator(); redials(); tooLarge(); notices(); }
   catch (const std::exception& error) { ++failures; std::cerr << "FAIL exception: " << error.what() << "\n"; }
   std::cout << "drive-v1 host checks: " << checks << ", failures: " << failures << "\n";
   WSACleanup();

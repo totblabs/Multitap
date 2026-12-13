@@ -1089,9 +1089,137 @@ void realPackage() {
 }
 }  // namespace
 
-int main() {
+// Drive the service's real receive callback and controller loop in a fixed order.
+// Neither the channel nor the listener is started. No Winsock or driver setup.
+namespace host {
+struct UsbEndOrderTest {
+  UsbRedirection pair;
+  unsigned commands = 0, frames = 0, ticks = 0, cleanups = 0, notices = 0;
+  bool retry = false, rejectCommand = false, interruptBatch = false, lateData = false, localStop = false;
+  bool afterCleanup = false, lateRefusal = false;
+
+  UsbEndOrderTest() {
+    pair.onEnded([this](bool transient) { ++notices; retry = transient; afterCleanup = cleanups != 0; });
+    begin();
+  }
+  void begin() { pair.resetInbox(); pair.stopped_ = false; }
+  void text(const std::string& json) { pair.receive(true, usb::Bytes(json.begin(), json.end())); }
+  void error(const std::string& reason) { text("{\"type\":\"usb.error\",\"reason\":\"" + reason + "\"}"); }
+  void transport() { text("{\"type\":\"usb.channel.closed\"}"); }
+  void data() { pair.receive(false, usb::Bytes{1, 2, 3}); }
+  bool message(const Json& value) {
+    ++commands;
+    if (interruptBatch) { error("usb_policy_changed"); transport(); }
+    return !rejectCommand && value.get("type").string() != "usb.error";
+  }
+  bool frame(const uint8_t*, size_t) { ++frames; return true; }
+  void tick() { ++ticks; }
+  void closed() {
+    ++cleanups;
+    if (lateData) { data(); text("{\"type\":\"usb.attach\"}"); }
+    if (lateRefusal) error("authorization_revoked");
+    if (localStop) pair.stop();
+  }
+  void run(uint16_t port = 1) {
+    std::atomic<bool> stopping{false};
+    pair.pump(*this, port, stopping);
+  }
+  bool empty() const { return pair.inbox_.empty() && pair.inboxBytes_ == 0; }
+  bool ended(bool transient) const { return notices == 1 && retry == transient && afterCleanup && cleanups == 1; }
+};
+}  // namespace host
+
+namespace {
+void endOrder() {
+  unsigned failed = 0;
+  auto check = [&](bool ok, const char* what) {
+    ++checks;
+    if (!ok) { ++failed; std::cerr << "USB end order: " << what << "\n"; }
+  };
+  for (const auto* reason : {"usb_policy_changed", "authorization_revoked", "usb_rate_limit", "session_ended", "unknown"}) {
+    UsbEndOrderTest t;
+    t.error(reason); t.transport(); t.run();
+    check(t.ended(false), "A final broker error followed by socket close allowed redial");
+  }
+  for (const auto* reason : {"usb_transport_closed", "usb_stream_away", "usb_pair_timeout", "usb_timeout"}) {
+    UsbEndOrderTest t;
+    t.error(reason); t.transport(); t.run();
+    check(t.ended(true), "An allowed transport end lost its original retry classification");
+  }
+  {
+    UsbEndOrderTest t;
+    t.text("{\"type\":\"usb.attach\"}"); t.data(); t.error("usb_policy_changed"); t.data(); t.run();
+    check(t.ended(false) && !t.commands && !t.frames && !t.ticks, "Commands or data ran after the error arrived");
+  }
+  {
+    UsbEndOrderTest t; t.interruptBatch = true;
+    t.text("{\"type\":\"usb.ready\"}"); t.data(); t.text("{\"type\":\"usb.attach\"}"); t.run();
+    check(t.ended(false) && t.commands == 1 && !t.frames && !t.ticks, "The rest of a claimed batch ran after close");
+  }
+  {
+    UsbEndOrderTest t; t.lateData = true;
+    t.transport(); t.run();
+    check(t.ended(true), "Bare socket close must keep its transport classification");
+    check(t.empty(), "Late receive during teardown retained USB payload");
+  }
+  {
+    UsbEndOrderTest t; t.localStop = true;
+    t.transport(); t.run();
+    check(!t.notices && t.empty(), "Local stop during cleanup reported a remote end");
+  }
+  {
+    UsbEndOrderTest t; t.rejectCommand = true; t.lateData = true;
+    t.text("{\"type\":\"usb.attach\"}"); t.data(); t.run();
+    check(t.ended(false) && !t.frames && !t.ticks && t.empty(), "A protocol violation left work behind");
+  }
+  {
+    UsbEndOrderTest t;
+    t.error("usb_policy_changed"); t.transport(); t.run();
+    t.begin(); t.transport(); t.run();
+    check(t.notices == 2 && t.retry && t.cleanups == 2 && t.empty(), "A new pair inherited the earlier closure");
+  }
+  {
+    UsbEndOrderTest t;
+    t.transport(); t.run(0);
+    check(t.ended(false), "A failed listener was retried");
+  }
+  {
+    UsbEndOrderTest t;
+    t.text("{"); t.transport(); t.run();
+    check(t.ended(false) && !t.commands, "Malformed control input became a retry");
+  }
+  {
+    UsbEndOrderTest t;
+    for (int i = 0; i < 513; ++i) t.data();
+    t.transport(); t.run();
+    check(t.ended(false) && t.empty() && !t.frames, "A local inbox limit retried or kept work");
+  }
+  {
+    UsbEndOrderTest t;
+    t.error("usb_stream_away"); t.error("usb_policy_changed"); t.transport(); t.run();
+    check(t.ended(false) && t.empty(), "A temporary error hid a subsequent refusal");
+  }
+  {
+    UsbEndOrderTest t; t.lateRefusal = true;
+    t.error("usb_stream_away"); t.run();
+    check(t.ended(false) && t.empty(), "A refusal during cleanup was lost");
+  }
+  {
+    UsbEndOrderTest t;
+    t.error("usb_policy_changed"); t.error("usb_stream_away"); t.transport(); t.run();
+    check(t.ended(false) && t.empty(), "A temporary error undid a refusal");
+  }
+  require(!failed, "USB end order checks failed");
+}
+}  // namespace
+
+int main(int argc, char** argv) {
   try {
-    const std::pair<const char*, void (*)()> steps[] = {{"grant", grant}, {"policy", policy}, {"wire", wire}, {"attachment", attachment}, {"transfers", transfers}, {"returns", returnsAreChecked}, {"window", window},
+    if (argc == 2 && std::string(argv[1]) == "--end-order") {
+      endOrder(); std::cout << "USB end order passed (" << checks << " checks)\n"; return 0;
+    }
+    if (argc != 1) throw std::runtime_error("Expected --end-order or no arguments");
+    const std::pair<const char*, void (*)()> steps[] = {{"endOrder", endOrder}, {"grant", grant}, {"policy", policy}, {"wire", wire}, {"attachment", attachment}, {"transfers", transfers}, {"returns", returnsAreChecked}, {"window", window},
       {"unlinking", unlinking}, {"storageStart", storageStart}, {"descriptorRequests", descriptorRequestsRefused}, {"cancelled", cancelledRequestsDoNotHangTheVm}, {"vmDeviceNeverStarts", vmDeviceNeverStarts}, {"gameMouse", gameMouse}, {"detaching", detaching}, {"preparation", preparation}, {"abi", abi}, {"server", server}, {"package", realPackage}};
     for (const auto& [name, step] : steps) { std::cout << name << std::endl; step(); }
     std::cout << "Multitap Host USB redirection regression passed (" << checks << " checks)\n";
