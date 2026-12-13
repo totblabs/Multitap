@@ -131,6 +131,57 @@ void _tabletPointerCases() {
       });
     }
 
+    testWidgets('Trackpad handoff after cancellation admits another tablet gesture', (tester) async {
+      final h = await open(tester);
+      try {
+        final at = tester.getCenter(_penPicture);
+        await tester.sendEventToBinding(
+          PointerPanZoomStartEvent(device: 7, pointer: 420, position: at),
+        );
+        await tester.sendEventToBinding(
+          PointerPanZoomUpdateEvent(device: 7, pointer: 420, position: at, pan: const Offset(0, 8)),
+        );
+        tester.binding.cancelPointer(420);
+        await tester.pump();
+        final other = await tester.createGesture(kind: PointerDeviceKind.trackpad);
+        await other.panZoomStart(at);
+        await other.panZoomUpdate(at, pan: const Offset(0, -48));
+        await other.panZoomEnd();
+        await _penDrain(tester);
+        expect(h.inputs.where((e) => e['event'] == 'wheel').map((e) => e['delta']), [20, -120]);
+        expect(h.sequence, isEmpty);
+      } finally {
+        await _close(tester);
+      }
+    });
+
+    testWidgets('Trackpad handoff on a tablet ignores duplicate wheel during pinch', (tester) async {
+      final h = await open(tester);
+      try {
+        final at = tester.getCenter(_penPicture);
+        Future<void> wheel(int device, double dy) => tester.sendEventToBinding(
+          PointerScrollEvent(device: device, position: at, scrollDelta: Offset(0, dy)),
+        );
+        await tester.sendEventToBinding(
+          PointerPanZoomStartEvent(device: 7, pointer: 420, position: at),
+        );
+        await tester.sendEventToBinding(
+          PointerPanZoomUpdateEvent(device: 7, pointer: 420, position: at, scale: 1.2),
+        );
+        await wheel(7, -30);
+        await wheel(8, 40);
+        await tester.sendEventToBinding(
+          PointerPanZoomEndEvent(device: 7, pointer: 420, position: at),
+        );
+        await wheel(7, -20);
+        await _penDrain(tester);
+        expect(h.inputs.where((e) => e['event'] == 'wheel').map((e) => e['delta']), [-120, 60]);
+        expect(h.sequence, isEmpty);
+      } finally {
+        await _close(tester);
+      }
+    });
+
     testWidgets('Cancel with no coordinates releases at the last drag point', (
       tester,
     ) async {

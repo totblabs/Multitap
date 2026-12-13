@@ -54,6 +54,11 @@ relay.clipboard.closePair = (pair, reason) => {
   if (!pair.closed) process.stdout.write(JSON.stringify({ event: 'pairClosed', reason }) + '\n');
   return originalClose(pair, reason);
 };
+let traceTeardown;
+if (process.env.E2E_CLIPBOARD_TRACE === '1') {
+  const { traceClipboard } = await import('./relay_timeline.mjs');
+  traceTeardown = traceClipboard(relay.clipboard, process.env.E2E_WORK);
+}
 
 function open(url, authorization) {
   return new Promise((resolveOpen, reject) => {
@@ -97,6 +102,11 @@ process.stdout.write(JSON.stringify({
 // relay's normal authorization sweep must revoke an in-flight paste itself.
 createInterface({ input: process.stdin }).on('line', line => {
   const value = JSON.parse(line);
+  if (value.cmd === 'traceTeardown' && traceTeardown) {
+    traceTeardown();
+    process.stdout.write(JSON.stringify({ event: 'traceTeardown' }) + '\n');
+    return;
+  }
   // The relay process's own CPU time (the throughput benchmark, xfer_bench.mjs).
   if (value.cmd === 'cpu') { const { user, system } = process.cpuUsage(); process.stdout.write(JSON.stringify({ event: 'cpu', userMs: user / 1000, systemMs: system / 1000 }) + '\n'); return; }
   if (value.cmd !== 'policy' || !value.policy ||

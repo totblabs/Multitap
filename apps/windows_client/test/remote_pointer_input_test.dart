@@ -218,6 +218,32 @@ void main() {
     });
   }
 
+  testWidgets('Trackpad handoff on a PC suppresses a duplicate wheel until a pinch ends', (tester) async {
+    final fixture = _PointerFixture(horizontalWheel: true);
+    await fixture.mount(tester);
+    try {
+      final point = fixture.point(tester, .4, .6);
+      Future<void> wheel(int device, double dy) => tester.sendEventToBinding(
+        PointerScrollEvent(device: device, position: point, scrollDelta: Offset(0, dy)),
+      );
+      await tester.sendEventToBinding(
+        PointerPanZoomStartEvent(device: 4, pointer: 397, position: point),
+      );
+      await tester.sendEventToBinding(
+        PointerPanZoomUpdateEvent(device: 4, pointer: 397, position: point, scale: 1.3),
+      );
+      await wheel(4, -40);
+      await wheel(5, 40);
+      await tester.sendEventToBinding(
+        PointerPanZoomEndEvent(device: 4, pointer: 397, position: point),
+      );
+      await wheel(4, -40);
+      expect(fixture.inputs.where((e) => e['event'] == 'wheel').map((e) => e['delta']), [-120, 120]);
+    } finally {
+      await fixture.close(tester);
+    }
+  });
+
   testWidgets('Trackpad pinch, cancelled input and a late update never leak scroll', (tester) async {
     final fixture = _PointerFixture(horizontalWheel: true);
     await fixture.mount(tester);

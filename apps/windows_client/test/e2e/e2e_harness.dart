@@ -148,7 +148,15 @@ class LineProcess {
 }
 
 class Relay {
-  Relay._(this.process, this.info, this.closures);
+  Relay._(this.process, this.info, this.closures, this._teardown);
+  final Completer<void> _teardown;
+
+  Future<void> markTeardown() async {
+    if (Platform.environment['E2E_CLIPBOARD_TRACE'] != '1') return;
+    process.stdin.writeln(jsonEncode({'cmd': 'traceTeardown'}));
+    await process.stdin.flush();
+    await _teardown.future.timeout(const Duration(seconds: 3));
+  }
   final Process process;
   final Map<String, dynamic> info;
   final List<String> closures;
@@ -176,6 +184,7 @@ class Relay {
       if (policy != null) ...['--policy', policy],
     ]);
     final closures = <String>[];
+    final teardown = Completer<void>();
     final ready = Completer<Map<String, dynamic>>();
     process.stdout
         .transform(utf8.decoder)
@@ -185,6 +194,8 @@ class Relay {
           final value = jsonDecode(line) as Map<String, dynamic>;
           if (value['ready'] == true && !ready.isCompleted) {
             ready.complete(value);
+          } else if (value['event'] == 'traceTeardown') {
+            teardown.complete();
           } else if (value['event'] == 'pairClosed') {
             closures.add(value['reason'] as String);
           }
@@ -199,7 +210,7 @@ class Relay {
       }),
     );
     final info = await ready.future.timeout(const Duration(seconds: 30));
-    return Relay._(process, info, closures);
+    return Relay._(process, info, closures, teardown);
   }
 
   Future<void> stop() async {

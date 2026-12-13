@@ -9,12 +9,18 @@ class TrackpadScroll {
   int? _pointer;
   int? _device;
   bool? _horizontal;
+  bool _rejected = false;
   int _sent = 0;
+
+  bool get active => _pointer != null;
+  bool owns(PointerEvent event) =>
+      _pointer == event.pointer && _device == event.device;
 
   void start(PointerPanZoomStartEvent event) {
     _pointer = event.pointer;
     _device = event.device;
     _horizontal = null;
+    _rejected = false;
     _sent = 0;
   }
 
@@ -24,19 +30,28 @@ class TrackpadScroll {
   }
 
   void end(PointerPanZoomEndEvent event) {
-    if (_pointer == event.pointer) reset();
+    if (owns(event)) reset();
+  }
+
+  bool cancel(PointerCancelEvent event) {
+    // Flutter's cancelPointer synthesizes a cancel with just the pointer id.
+    final synthetic = event.device == 0 && event.kind == PointerDeviceKind.touch;
+    if (_pointer != event.pointer || (!synthetic && !owns(event))) return false;
+    reset();
+    return true;
   }
 
   WheelStep? update(PointerPanZoomUpdateEvent event) {
-    if (_pointer != event.pointer || _device != event.device) return null;
+    if (_rejected || !owns(event)) return null;
     final pan = event.pan;
     if (!pan.isFinite ||
         !event.scale.isFinite ||
         (event.scale - 1).abs() > .01 ||
         !event.rotation.isFinite ||
         event.rotation.abs() > .01) {
-      // Do not resume as the fingers return to their initial separation.
-      reset();
+      // Keep the device until End so a second wheel signal from this same
+      // pinch cannot move the desktop. A separate mouse remains usable.
+      _rejected = true;
       return null;
     }
     if (_horizontal == null && pan.dx.abs() < 2 && pan.dy.abs() < 2) {
@@ -46,7 +61,7 @@ class TrackpadScroll {
     final distance = horizontal ? -pan.dx : pan.dy;
     final units = distance * 2.5;
     if (!units.isFinite) {
-      reset();
+      _rejected = true;
       return null;
     }
     final total = units.round();

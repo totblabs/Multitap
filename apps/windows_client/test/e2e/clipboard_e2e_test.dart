@@ -24,6 +24,8 @@ import 'e2e_harness.dart';
 final _env = Platform.environment;
 final _enabled = _env['MULTITAP_CLIPBOARD_E2E'] == '1';
 
+typedef ClipboardAction = Future<void> Function();
+
 class Rig {
   Rig(
     this.label,
@@ -45,9 +47,13 @@ class Rig {
   final bool sync;
   final bool onPaste, dropWaiting;
   final int delayMs;
-  late final Relay relay;
-  late final LineProcess host, client;
-  late final ClipboardSession session;
+  Relay? _relay;
+  LineProcess? _host, _client;
+  ClipboardSession? _session;
+  Relay get relay => _relay!;
+  LineProcess get host => _host!;
+  LineProcess get client => _client!;
+  ClipboardSession get session => _session!;
   late final Directory work;
   var _counter = 0;
 
@@ -56,7 +62,7 @@ class Rig {
       '${_env['E2E_WORK']}${Platform.pathSeparator}$label-${sync ? 'sync' : 'manual'}-${DateTime.now().microsecondsSinceEpoch}',
     );
     await work.create(recursive: true);
-    relay = await Relay.start(
+    _relay = await Relay.start(
       _env['E2E_NODE'] ?? 'node',
       _env['E2E_RELAY_FIXTURE']!,
       serverDir,
@@ -67,7 +73,7 @@ class Rig {
         'filesToLocal': policy.filesToLocal,
       }),
     );
-    host = await LineProcess.start('host', _env['E2E_HOST_EXE']!, [
+    _host = await LineProcess.start('host', _env['E2E_HOST_EXE']!, [
       '--url',
       relay.hostUrl,
       '--token',
@@ -82,7 +88,7 @@ class Rig {
       if (delayMs > 0) ...['--emit-delay-ms', '$delayMs'],
     ]);
     await host.waitEvent((e) => e['event'] == 'started');
-    client = await LineProcess.start('client', _env['E2E_CLIENT_EXE']!, [
+    _client = await LineProcess.start('client', _env['E2E_CLIENT_EXE']!, [
       '--root',
       '${work.path}${Platform.pathSeparator}client',
       if (delayMs > 0) ...['--serve-delay-ms', '$delayMs'],
@@ -90,7 +96,7 @@ class Rig {
     await client.waitEvent((e) => e['event'] == 'started');
     attachNativeChannel(client);
     final sessionId = relay.info['sessionId'] as String;
-    session = ClipboardSession(
+    _session = ClipboardSession(
       url: Uri.parse(relay.clientUrl.replaceFirst('ws:', 'wss:')),
       token: relay.info['clientToken'] as String,
       sessionId: sessionId,
@@ -108,6 +114,9 @@ class Rig {
       publishCheckDelay: const Duration(milliseconds: 200),
       claimAfter: claimAfter,
     );
+    // Timeouts end a test without cancelling its outstanding futures. Close
+    // the channel before another case attaches, even if finally runs later.
+    addTearDown(down);
     if (initialDesktopText != null) await _copyText(host, initialDesktopText);
     await session.start();
     if (sync) {
@@ -123,14 +132,34 @@ class Rig {
     }
   }
 
-  Future<void> down() async {
-    detachNativeChannel();
+  Future<void>? _closing;
+  Future<void> down() => _closing ??= _shutdown();
+
+  Future<void> _shutdown() async {
     try {
-      await session.close(reason: 'clipboard_session_closed');
+      if (_session != null) await relay.markTeardown();
+    } finally {
+      await _disconnect();
+    }
+  }
+
+  Future<void> _disconnect() async {
+    // Startup may have failed before any helper existed. Only release
+    // resources this rig acquired and keep the original startup error.
+    _client?.onEvent = null;
+    if (_client != null) detachNativeChannel();
+    try {
+      await _session?.close(reason: 'clipboard_session_closed');
     } catch (_) {}
-    await client.stop();
-    await host.stop();
-    await relay.stop();
+    try {
+      await _client?.stop();
+    } finally {
+      try {
+        await _host?.stop();
+      } finally {
+        await _relay?.stop();
+      }
+    }
   }
 
   Directory scratch(String name) {
@@ -158,23 +187,72 @@ class Rig {
     }
   }
 
-  /// Copies on one side and gets the content to the other: manual mode asks the session, sync mode waits for Ctrl+C sharing.
+  /// Return an explicit user action when the negotiated profile needs one.
+  /// A null result means the copy itself must trigger delivery.
+  Future<ClipboardAction?> stageCopy({
+    required bool toVm,
+    required Future<void> Function(LineProcess source) copy,
+    bool pushedFiles = false,
+  }) async {
+    final source = peer(toVm);
+    final ClipboardAction action = toVm
+        ? () => session.sendLocal()
+        : () => session.receiveRemote();
+    if (!sync || session.limits.onPaste || (toVm && !pushedFiles)) {
+      await copy(source);
+      return sync ? null : action;
+    }
+
+    // Earlier peers announce a desktop change without its type. A read can
+    // already start sending file bytes. In the other direction the PC may
+    // send a file offer automatically, but never push the actual files.
+    final receiverSequence = (await board(!toVm))['sequence'];
+    final firstEvent = source.events.length;
+    final firstHostEvent = host.events.length;
+    final chunks = _chunks(this);
+    await copy(source);
+    await eventually(
+      () => source.events.skip(firstEvent).any(
+        (event) => toVm
+            ? event['event'] == 'changed'
+            : event['type'] == 'clipboard.changed',
+      ),
+      'a fresh notification from the copying side',
+      timeout: const Duration(seconds: 10),
+    );
+    if (toVm) {
+      await eventually(
+        () => !session.busy && session.error == 'clipboard_policy_denied',
+        'the automatic push to be declined before transferring bytes',
+        timeout: const Duration(seconds: 10),
+      );
+    } else {
+      await Future<void>.delayed(const Duration(seconds: 1));
+    }
+    expect(session.ready, isTrue);
+    expect(relay.closures, isEmpty);
+    expect(_chunks(this), chunks);
+    expect((await board(!toVm))['sequence'], receiverSequence);
+    expect(
+      host.events.skip(firstHostEvent).any(
+        (event) => event['type'] == 'clipboard.read' || event['type'] == 'clipboard.begin',
+      ),
+      isFalse,
+      reason: 'no automatic read or file push before the explicit action',
+    );
+    return action;
+  }
+
   Future<void> transfer({
     required bool toVm,
     required Future<void> Function(LineProcess source) copy,
+    bool pushedFiles = false,
   }) async {
-    final source = peer(toVm);
-    await copy(source);
-    if (!sync) {
-      if (toVm) {
-        await session.sendLocal();
-      } else {
-        await session.receiveRemote();
-      }
-    }
+    final action = await stageCopy(toVm: toVm, copy: copy, pushedFiles: pushedFiles);
+    if (action != null) await action();
   }
 
-  /// Waits until the receiving board satisfies [check] (sync mode transfers on its own, manual mode has finished already).
+  /// Verify the receiving clipboard after automatic or explicit delivery.
   Future<Map<dynamic, dynamic>> expectArrived({
     required bool toVm,
     required bool Function(Map<dynamic, dynamic>) check,
@@ -255,9 +333,9 @@ String _longText(int length) {
   return out.toString().padRight(length, '.');
 }
 
-/// A transfer that must be refused: manual mode asks the session, sync mode waits for the automatic transfer to fail.
-Future<void> _refused(Rig rig, bool toVm) async {
-  if (rig.sync) {
+/// A refusal can happen during automatic capture or after an explicit read.
+Future<void> _refused(Rig rig, ClipboardAction? action) async {
+  if (action == null) {
     await eventually(
       () =>
           rig.session.error != null &&
@@ -267,10 +345,8 @@ Future<void> _refused(Rig rig, bool toVm) async {
       'the refusal',
       timeout: const Duration(seconds: 60),
     );
-  } else if (toVm) {
-    await expectLater(rig.session.sendLocal(), throwsA(anything));
   } else {
-    await expectLater(rig.session.receiveRemote(), throwsA(anything));
+    await expectLater(action(), throwsA(anything));
   }
 }
 
@@ -305,6 +381,7 @@ Future<void> _filesBothWays(Rig rig, Map<String, int> files) async {
     final paths = await _makeFiles(rig, files, seed: toVm ? 11 : 12);
     late Map<dynamic, dynamic> sent;
     await rig.transfer(
+      pushedFiles: true,
       toVm: toVm,
       copy: (source) async {
         await source.request({'cmd': 'setFiles', 'paths': paths});
@@ -386,6 +463,7 @@ Future<void> _virtualBothWays(
           as Map,
     );
     await rig.transfer(
+      pushedFiles: true,
       toVm: toVm,
       copy: (source) => _copyVirtual(source, items),
     );
@@ -417,6 +495,7 @@ final scenarios = <String, Scenario>{
             }) as Map,
           );
           await rig.transfer(
+            pushedFiles: true,
             toVm: toVm,
             copy: (source) => source.request({
               'cmd': 'setFiles',
@@ -472,6 +551,7 @@ final scenarios = <String, Scenario>{
       expect(top.length, greaterThan(300));
       late Map<dynamic, dynamic> sent;
       await rig.transfer(
+        pushedFiles: true,
         toVm: toVm,
         copy: (s) async {
           await s.request({
@@ -517,6 +597,7 @@ final scenarios = <String, Scenario>{
           if (scale) {
             late Map<dynamic, dynamic> sent;
             await rig.transfer(
+              pushedFiles: true,
               toVm: toVm,
               copy: (s) async {
                 await s.request({
@@ -549,11 +630,14 @@ final scenarios = <String, Scenario>{
           // A pair without the revision: 160 characters, the peer that sees the path first says so; the pair stays up.
           rig.session.error =
               null; // a refusal of an earlier round is not this one
-          await rig.peer(toVm).request({
-            'cmd': 'setFiles',
-            'paths': [top],
-          });
-          await _refused(rig, toVm);
+          final action = await rig.stageCopy(
+            toVm: toVm,
+            copy: (s) => s.request({
+              'cmd': 'setFiles',
+              'paths': [top],
+            }),
+          );
+          await _refused(rig, action);
           expect(rig.session.error, 'clipboard_limits_exceeded');
           if (toVm) {
             expect(rig.session.errorDetail, startsWith('path'));
@@ -580,11 +664,14 @@ final scenarios = <String, Scenario>{
           );
           rig.session.error =
               null; // a refusal of an earlier round is not this one
-          await rig.peer(toVm).request({
-            'cmd': 'setFiles',
-            'paths': ['${root.path}${Platform.pathSeparator}Tree'],
-          });
-          await _refused(rig, toVm);
+          final action = await rig.stageCopy(
+            toVm: toVm,
+            copy: (s) => s.request({
+              'cmd': 'setFiles',
+              'paths': ['${root.path}${Platform.pathSeparator}Tree'],
+            }),
+          );
+          await _refused(rig, action);
           expect(rig.session.error, 'clipboard_limits_exceeded');
           if (toVm || scale) {
             expect(
@@ -641,12 +728,15 @@ final scenarios = <String, Scenario>{
           });
           try {
             rig.session.error = null;
-            await rig.peer(toVm).request({
-              'cmd': 'setFiles',
-              'paths': [path],
-            });
+            final action = await rig.stageCopy(
+              toVm: toVm,
+              copy: (s) => s.request({
+                'cmd': 'setFiles',
+                'paths': [path],
+              }),
+            );
             if (!scale) {
-              await _refused(rig, toVm);
+              await _refused(rig, action);
               expect(rig.session.error, 'clipboard_limits_exceeded');
               if (toVm) {
                 expect(rig.session.errorDetail, 'file');
@@ -654,13 +744,7 @@ final scenarios = <String, Scenario>{
               }
               continue;
             }
-            if (!rig.sync) {
-              if (toVm) {
-                await rig.session.sendLocal();
-              } else {
-                await rig.session.receiveRemote();
-              }
-            }
+            if (action != null) await action();
             await rig.expectArrived(
               toVm: toVm,
               what: 'offer of a 5 GiB file',
@@ -692,10 +776,13 @@ final scenarios = <String, Scenario>{
               await writeFile(directory, 'item$i.txt', noise(30 + i, 300 + i)),
           ];
           late Map<dynamic, dynamic> sent;
-          await rig.peer(toVm).request({'cmd': 'setFiles', 'paths': paths});
+          final action = await rig.stageCopy(
+            toVm: toVm,
+            copy: (s) => s.request({'cmd': 'setFiles', 'paths': paths}),
+          );
           sent = await rig.board(toVm);
           if (!scale) {
-            await _refused(rig, toVm);
+            await _refused(rig, action);
             expect(rig.session.error, 'clipboard_limits_exceeded');
             if (toVm) {
               expect(rig.session.errorDetail, 'count');
@@ -704,13 +791,7 @@ final scenarios = <String, Scenario>{
             await rig.peer(toVm).request({'cmd': 'clear'});
             continue;
           }
-          if (!rig.sync) {
-            if (toVm) {
-              await rig.session.sendLocal();
-            } else {
-              await rig.session.receiveRemote();
-            }
-          }
+          if (action != null) await action();
           await rig.expectArrived(
             toVm: toVm,
             what: 'offer of 300 top-level files',
@@ -735,9 +816,12 @@ final scenarios = <String, Scenario>{
         final text = _longText(length);
         final expected = sha256.convert(utf8.encode(text)).toString();
         for (final toVm in [true, false]) {
-          await rig.peer(toVm).request({'cmd': 'setText', 'text': text});
+          final action = await rig.stageCopy(
+            toVm: toVm,
+            copy: (s) => s.request({'cmd': 'setText', 'text': text}),
+          );
           if (!scale) {
-            await _refused(rig, toVm);
+            await _refused(rig, action);
             expect(rig.session.error, 'clipboard_limits_exceeded');
             if (toVm) {
               expect(rig.session.errorDetail, 'text');
@@ -746,13 +830,7 @@ final scenarios = <String, Scenario>{
             await rig.peer(toVm).request({'cmd': 'clear'});
             continue;
           }
-          if (!rig.sync) {
-            if (toVm) {
-              await rig.session.sendLocal();
-            } else {
-              await rig.session.receiveRemote();
-            }
-          }
+          if (action != null) await action();
           final got = await rig.expectArrived(
             toVm: toVm,
             what: '64 MiB of text',
@@ -770,8 +848,11 @@ final scenarios = <String, Scenario>{
         for (final toVm in [true, false]) {
           rig.session.error =
               null; // a refusal of an earlier round is not this one
-          await rig.peer(toVm).request({'cmd': 'setText', 'text': text});
-          await _refused(rig, toVm);
+          final action = await rig.stageCopy(
+            toVm: toVm,
+            copy: (s) => s.request({'cmd': 'setText', 'text': text}),
+          );
+          await _refused(rig, action);
           expect(rig.session.error, 'clipboard_limits_exceeded');
           if (toVm) {
             expect(rig.session.errorDetail, 'text');
@@ -787,15 +868,21 @@ final scenarios = <String, Scenario>{
           rig.host.events.removeWhere((e) => e['event'] == 'emit');
         }
       },
-  // A newer copy cancels the older transfer that is still crossing (sharing is automatic only in sync mode).
-  'a newer copy replaces a big text still crossing, both ways': (rig) async {
+  // A new PC copy replaces the one crossing. In the opposite direction
+  // only the last announced desktop text may be read on an explicit receive.
+  'a newer copy replaces pending big text, both ways': (rig) async {
     if (!rig.sync) return;
     final length = rig.session.limits.scale ? 64 * mib : 900 * 1024;
     final big = _longText(length);
     for (final toVm in [true, false]) {
-      await rig.peer(toVm).request({'cmd': 'setText', 'text': big});
-      // (A pair without the revision carries 1 MiB at most: that is over before the poll can see it, and the newer copy simply follows.)
-      if (rig.session.limits.scale) {
+      final pending = await rig.stageCopy(
+        toVm: toVm,
+        copy: (source) => _copyText(source, big),
+      );
+      if (pending != null) {
+        expect(toVm, isFalse);
+        expect(rig.session.busy, isFalse);
+      } else if (rig.session.limits.scale) {
         await eventually(
           () => rig.session.busy,
           'the big text to start crossing',
@@ -806,7 +893,7 @@ final scenarios = <String, Scenario>{
         await Future<void>.delayed(const Duration(milliseconds: 20));
       }
       final newer = 'the newer copy ${toVm ? 'on the PC' : 'in the VM'}';
-      await rig.peer(toVm).request({'cmd': 'setText', 'text': newer});
+      await rig.transfer(toVm: toVm, copy: (source) => _copyText(source, newer));
       await rig.expectArrived(
         toVm: toVm,
         what: 'the newer text',
@@ -1009,6 +1096,7 @@ final scenarios = <String, Scenario>{
       ]) {
         late Map<dynamic, dynamic> sent;
         await rig.transfer(
+          pushedFiles: true,
           toVm: toVm,
           copy: (s) async {
             await s.request({
@@ -1038,22 +1126,19 @@ final scenarios = <String, Scenario>{
       _filesBothWays(rig, {'a.bin': 46081, 'b.bin': 70000}),
   'two files copied three times in a row': (rig) async {
     final paths = await _makeFiles(rig, {'first.bin': 80000, 'second.txt': 20});
-    await rig.peer(true).request({'cmd': 'setFiles', 'paths': paths});
-    final sent = await rig.board(true);
     for (var round = 1; round <= 3; round++) {
-      if (rig.sync) {
-        // The same copy again (a new clipboard sequence each time), a moment apart like repeated Ctrl+C.
-        if (round > 1) {
-          await rig.peer(true).request({'cmd': 'setFiles', 'paths': paths});
-        }
-        await Future<void>.delayed(const Duration(milliseconds: 400));
-      } else {
-        await rig.session.sendLocal();
-      }
+      final before = (await rig.board(false))['sequence'];
+      await rig.transfer(
+        toVm: true,
+        pushedFiles: true,
+        copy: (source) => source.request({'cmd': 'setFiles', 'paths': paths}),
+      );
+      final sent = await rig.board(true);
       await rig.expectArrived(
         toVm: true,
         what: 'files, round $round',
         check: (b) =>
+            b['sequence'] != before &&
             b['kind'] == 'files' &&
             entryKeys(b).join('|') == entryKeys(sent).join('|'),
       );
@@ -1068,7 +1153,6 @@ final scenarios = <String, Scenario>{
           what: 'text between rounds',
           check: (b) => b['kind'] == 'text' && b['text'] == 'between $round',
         );
-        await rig.peer(true).request({'cmd': 'setFiles', 'paths': paths});
       }
     }
   },
@@ -1080,6 +1164,7 @@ final scenarios = <String, Scenario>{
       }, seed: 30 + round);
       late Map<dynamic, dynamic> sent;
       await rig.transfer(
+        pushedFiles: true,
         toVm: true,
         copy: (s) async {
           await s.request({'cmd': 'setFiles', 'paths': paths});
@@ -1106,6 +1191,7 @@ final scenarios = <String, Scenario>{
       await writeFile(root, 'loose.txt', noise(7, 6));
       late Map<dynamic, dynamic> sent;
       await rig.transfer(
+        pushedFiles: true,
         toVm: toVm,
         copy: (s) async {
           await s.request({
@@ -1252,6 +1338,7 @@ final scenarios = <String, Scenario>{
     );
     final paths = await _makeFiles(rig, {'a.bin': 70000, 'b.txt': 9});
     await rig.transfer(
+      pushedFiles: true,
       toVm: true,
       copy: (s) => s.request({'cmd': 'setFiles', 'paths': paths}),
     );
@@ -1290,16 +1377,13 @@ final scenarios = <String, Scenario>{
       12 * 1024 * 1024,
       91,
     );
-    await rig.peer(true).request({
-      'cmd': 'setFiles',
-      'paths': [big],
-    });
-    if (rig.sync) {
-      await eventually(() => rig.session.busy, 'the automatic send to start');
-    } else {
-      unawaited(rig.session.sendLocal().then((_) {}, onError: (_) {}));
-      await eventually(() => rig.session.busy, 'the send to start');
-    }
+    final send = await rig.stageCopy(
+      toVm: true,
+      pushedFiles: true,
+      copy: (source) => source.request({'cmd': 'setFiles', 'paths': [big]}),
+    );
+    if (send != null) unawaited(send().then((_) {}, onError: (_) {}));
+    await eventually(() => rig.session.busy, 'the send to start');
     await Future<void>.delayed(const Duration(milliseconds: 200));
     await rig.session.cancelTransfer();
     await eventually(
@@ -1317,9 +1401,14 @@ final scenarios = <String, Scenario>{
       'leave.txt': 7,
     }, seed: 33);
     late Map<dynamic, dynamic> sent;
-    await rig.peer(false).request({'cmd': 'setFiles', 'paths': paths});
-    sent = await rig.board(false);
-    await rig.session.setSharingActive(false);
+    await rig.transfer(
+      toVm: false,
+      copy: (source) async {
+        await source.request({'cmd': 'setFiles', 'paths': paths});
+        sent = await rig.board(false);
+        await rig.session.setSharingActive(false);
+      },
+    );
     final got = await rig.expectArrived(
       toVm: false,
       what: 'files copied just before leaving',
@@ -1346,7 +1435,7 @@ final scenarios = <String, Scenario>{
     await Future<void>.delayed(
       const Duration(milliseconds: 1000),
     ); // the Host's watch is re-enabled
-    await rig.peer(false).request({'cmd': 'setText', 'text': 'back again'});
+    await rig.transfer(toVm: false, copy: (source) => _copyText(source, 'back again'));
     await rig.expectArrived(
       toVm: false,
       what: 'text after returning',
@@ -1366,6 +1455,7 @@ final scenarios = <String, Scenario>{
       }, seed: 80 + round);
       late Map<dynamic, dynamic> sent;
       await rig.transfer(
+        pushedFiles: true,
         toVm: true,
         copy: (s) async {
           await s.request({'cmd': 'setFiles', 'paths': paths});
@@ -1399,14 +1489,12 @@ Future<void> _claimScenario(Rig rig) async {
     12 * 1024 * 1024,
     61,
   );
-  await rig.peer(false).request({
-    'cmd': 'setFiles',
-    'paths': [big],
-  });
+  final receive = await rig.stageCopy(
+    toVm: false,
+    copy: (source) => source.request({'cmd': 'setFiles', 'paths': [big]}),
+  );
   final sent = await rig.board(false);
-  if (!rig.sync) {
-    unawaited(rig.session.receiveRemote().then((_) {}, onError: (_) {}));
-  }
+  if (receive != null) unawaited(receive().then((_) {}, onError: (_) {}));
   // Every look at the PC clipboard while the copy arrives: the older text never comes back once it is gone.
   final kinds = <String>[];
   await eventually(
@@ -1469,6 +1557,57 @@ Future<List<String>> _bigFolder(Rig rig, String name, int count) async {
   return ['${root.path}${Platform.pathSeparator}$name'];
 }
 
+const _fixtureBuild = Duration(minutes: 20);
+const _walkPaste = Duration(minutes: 15);
+const _walkAbort = Duration(minutes: 5);
+const _limitWalk = 'deferred: more than 200,000 entries is refused when pasted, with the entry limit';
+const _copyDuringWalk = 'deferred: a copy made while the paste walks a large folder does not cut it off, both ways';
+const _cancelDuringWalk = 'deferred: a paste cancelled during the walk, then the same copy pasted again, both ways';
+
+// A case can run alone against a cold fixture. The outer timeout must cover
+// both directions. Otherwise the next case attaches to the same platform
+// channel while a previous paste is still running.
+Timeout _onPasteTimeout(String name) {
+  const setup = Duration(minutes: 4);
+  final work = switch (name) {
+    _limitWalk => _fixtureBuild + const Duration(minutes: 1),
+    _copyDuringWalk => _fixtureBuild + _walkPaste * 2,
+    _cancelDuringWalk => _fixtureBuild + (_walkAbort + _walkPaste) * 2,
+    _ => Duration.zero,
+  };
+  return Timeout(setup + work);
+}
+
+// These fixture files are empty. Check every relative name, since the
+// same count alone would miss files replaced by an unrelated copy.
+Set<String> _walkNames(Directory root) => root
+    .listSync(recursive: true, followLinks: false)
+    .whereType<File>()
+    .map((file) => file.path.substring(root.path.length + 1))
+    .toSet();
+
+Set<String> _expectedWalk(List<String> folders) {
+  expect(folders, hasLength(60));
+  final paths = <String>{};
+  for (final path in folders) {
+    final folder = Directory(path);
+    final prefix = path.substring(folder.parent.path.length + 1);
+    for (final relative in _walkNames(folder)) {
+      paths.add('$prefix${Platform.pathSeparator}$relative');
+    }
+  }
+  // At most one folder contains only the 200,001st file.
+  expect(paths.length, anyOf(59001, 60000));
+  return paths;
+}
+
+void _expectWalk(Directory pasted, Set<String> expected, bool toVm) {
+  final actual = _walkNames(pasted);
+  final direction = toVm ? 'PC to VM' : 'VM to PC';
+  expect(actual.length, expected.length, reason: '$direction file count');
+  expect(actual.containsAll(expected), isTrue, reason: '$direction relative paths');
+}
+
 /// 200,001 empty files in folders of a thousand (`Huge/<n>`). Made once (creating them takes minutes where an antivirus watches them)
 /// and kept next to the run folders.
 Future<String> _hugeFixture(Rig rig) async {
@@ -1480,7 +1619,7 @@ Future<String> _hugeFixture(Rig rig) async {
     kept.createSync(recursive: true);
     await rig.client.request(
       {'cmd': 'makeEmptyFiles', 'root': huge, 'total': 200001, 'perFolder': 1000},
-      timeout: const Duration(minutes: 20),
+      timeout: _fixtureBuild,
     );
     File('${kept.path}${sep}complete').writeAsStringSync('200001');
   }
@@ -1514,6 +1653,53 @@ Future<void> _onPasteOffer(Rig rig, bool toVm, List<String> paths) async {
 }
 
 final onPasteScenarios = <String, ({Scenario run, bool dropWaiting, int delayMs})>{
+  'leaving the window preserves the last desktop offer but blocks later copies': (
+    dropWaiting: false,
+    delayMs: 0,
+    run: (rig) async {
+      final paths = await _makeFiles(rig, {'leaving.bin': 70001, '빈 파일.txt': 0});
+      final expected = entryKeys(await rig.host.request({
+        'cmd': 'describePaths', 'paths': paths,
+      }) as Map);
+      final chunks = _chunks(rig);
+      await rig.host.request({'cmd': 'setFiles', 'paths': paths});
+      await rig.session.setSharingActive(false);
+      await rig.expectArrived(
+        toVm: false,
+        what: 'the file offer copied immediately before leaving',
+        check: (board) => board['kind'] == 'offer' && board['offerFormat'] == 'tree',
+        timeout: const Duration(seconds: 10),
+      );
+      expect(_chunks(rig), chunks);
+      await eventually(
+        () => rig.host.events.any((e) => e['type'] == 'clipboard.watch' && e['enabled'] == false),
+        'desktop watch disabled after the grace period',
+        timeout: const Duration(seconds: 6),
+      );
+      expect(_chunks(rig), chunks);
+      final pasted = await rig.renderFiles(onPc: true);
+      expect(entryKeys(pasted['board'] as Map), expected);
+      expect(_chunks(rig), greaterThan(chunks));
+      final sequence = (await rig.board(true))['sequence'];
+      await _copyText(rig.host, 'after leaving');
+      await Future<void>.delayed(const Duration(seconds: 1));
+      expect((await rig.board(true))['sequence'], sequence);
+      final baselines = rig.host.events.where((event) => event['event'] == 'watchBaseline').length;
+      await rig.session.setSharingActive(true);
+      await eventually(
+        () => rig.host.events.where((event) => event['event'] == 'watchBaseline').length > baselines,
+        'watch enabled again',
+        timeout: const Duration(seconds: 10),
+      );
+      await _copyText(rig.host, '돌아와서 다시 복사');
+      await rig.expectArrived(
+        toVm: false,
+        what: 'text after returning to the session',
+        check: (board) => board['text'] == '돌아와서 다시 복사',
+        timeout: const Duration(seconds: 10),
+      );
+    },
+  ),
   'small files are silent until a paste, CF_HDROP and virtual streams reuse one copy':
       (
         dropWaiting: false,
@@ -1710,7 +1896,7 @@ final onPasteScenarios = <String, ({Scenario run, bool dropWaiting, int delayMs}
       }
     },
   ),
-  'deferred: more than 200,000 entries is refused when pasted, with the entry limit': (
+  _limitWalk: (
     dropWaiting: false,
     delayMs: 0,
     run: (rig) async {
@@ -1746,20 +1932,20 @@ final onPasteScenarios = <String, ({Scenario run, bool dropWaiting, int delayMs}
   ),
   // A paste under way keeps its copy from the moment it asks for the list (OfferRegistry::listing): a copy made on the offering side
   // while the list is walked does not throw the walk away (until 1.1.6 the walked copy was dropped and the paste failed as expired).
-  'deferred: a copy made while the paste walks a large folder does not cut it off, both ways': (
+  _copyDuringWalk: (
     dropWaiting: false,
     delayMs: 0,
     run: (rig) async {
       final huge = await _hugeFixture(rig);
       final folders = (Directory(huge).listSync().whereType<Directory>().map((d) => d.path).toList()..sort()).take(60).toList();
-      final files = folders.fold<int>(0, (sum, folder) => sum + Directory(folder).listSync(recursive: true).whereType<File>().length);
+      final files = _expectedWalk(folders);
       for (final toVm in [true, false]) {
         await _onPasteOffer(rig, toVm, folders);
         final asked = _listRequests(rig);
         final destination = rig.scratch('walk-newer');
         final paste = rig
             .peer(!toVm)
-            .request({'cmd': 'paste', 'dest': destination.path}, timeout: const Duration(minutes: 15))
+            .request({'cmd': 'paste', 'dest': destination.path}, timeout: _walkPaste)
             .then<Object?>((value) => value, onError: (Object error) => error);
         await eventually(() => _listRequests(rig) > asked, 'the paste to ask for the list');
         final newer = await _makeFiles(rig, {'newer-during-walk.bin': 777});
@@ -1767,8 +1953,7 @@ final onPasteScenarios = <String, ({Scenario run, bool dropWaiting, int delayMs}
         final older = await paste;
         expect(older, isA<Map<dynamic, dynamic>>(),
             reason: 'the paste ${toVm ? 'PC to VM' : 'VM to PC'} goes on after a copy during its walk: $older; host: ${_hostTrace(rig)}');
-        final pasted = destination.listSync(recursive: true).whereType<File>().length;
-        expect(pasted, files, reason: 'every file of the walked copy');
+        _expectWalk(destination, files, toVm);
         // The next paste gets the newer copy.
         await eventually(() async => (await rig.board(!toVm))['kind'] == 'offer', 'the newer copy announced');
         final next = rig.scratch('walk-newer-next');
@@ -1780,21 +1965,20 @@ final onPasteScenarios = <String, ({Scenario run, bool dropWaiting, int delayMs}
   ),
   // The user cancels a paste while its list is walked and pastes the same copy again at once: the older walk ends (the PC's walk
   // holds its message lane; its cancel is taken as it arrives), and the newer request is answered, on the same channel.
-  'deferred: a paste cancelled during the walk, then the same copy pasted again, both ways': (
+  _cancelDuringWalk: (
     dropWaiting: false,
     delayMs: 0,
     run: (rig) async {
       final huge = await _hugeFixture(rig);
       final folders = (Directory(huge).listSync().whereType<Directory>().map((d) => d.path).toList()..sort()).skip(60).take(60).toList();
-      // (One folder of the fixture holds the 200,001st file alone: count what was copied.)
-      final files = folders.fold<int>(0, (sum, folder) => sum + Directory(folder).listSync(recursive: true).whereType<File>().length);
+      final files = _expectedWalk(folders);
       for (final toVm in [true, false]) {
         await _onPasteOffer(rig, toVm, folders);
         final asked = _listRequests(rig);
         final first = rig.scratch('walk-cancel');
         final paste = rig
             .peer(!toVm)
-            .request({'cmd': 'paste', 'dest': first.path}, timeout: const Duration(minutes: 5))
+            .request({'cmd': 'paste', 'dest': first.path}, timeout: _walkAbort)
             .then<Object?>((value) => value, onError: (Object error) => error);
         await eventually(() => _listRequests(rig) > asked, 'the paste to ask for the list');
         await Future<void>.delayed(const Duration(milliseconds: 300));
@@ -1804,10 +1988,10 @@ final onPasteScenarios = <String, ({Scenario run, bool dropWaiting, int delayMs}
         final again = rig.scratch('walk-cancel-again');
         final result = await rig
             .peer(!toVm)
-            .request({'cmd': 'paste', 'dest': again.path}, timeout: const Duration(minutes: 15))
+            .request({'cmd': 'paste', 'dest': again.path}, timeout: _walkPaste)
             .then<Object?>((value) => value, onError: (Object error) => error);
         expect(result, isA<Map<dynamic, dynamic>>(), reason: 'the same copy pastes again: $result; host: ${_hostTrace(rig)}');
-        expect(again.listSync(recursive: true).whereType<File>().length, files);
+        _expectWalk(again, files, toVm);
         expect(rig.session.ready, isTrue);
       }
     },
@@ -2276,6 +2460,172 @@ void main() {
       item.split('=').first: item.substring(item.indexOf('=') + 1),
   };
   for (final server in servers.entries) {
+    // Explicitly selected long controls. Keep the original three-minute wait
+    // without repeatedly reading a large clipboard or assuming automatic delivery.
+    if (only.contains('legacy-idle/')) {
+      for (final size in [0, 64, 64 * mib, 64 * mib + 1]) {
+        final name = '${server.key}/legacy-idle/$size bytes';
+        if (!name.contains(only)) continue;
+        test(name, () async {
+          final rig = Rig(server.key, server.value, true);
+          try {
+            await rig.up();
+            expect(rig.session.limits.onPaste, isFalse);
+            expect(rig.session.limits.scale, isTrue);
+            final old = (await rig.board(true))['sequence'];
+            if (size != 0) {
+              await _copyText(rig.host, _longText(size));
+              await eventually(
+                () => rig.host.events.any((e) => e['type'] == 'clipboard.changed'),
+                'the change before the idle interval',
+              );
+            }
+            final elapsed = Stopwatch()..start();
+            while (elapsed.elapsed < const Duration(minutes: 3)) {
+              await Future<void>.delayed(const Duration(seconds: 1));
+              expect(rig.relay.closures, isEmpty, reason: 'closed after ${elapsed.elapsed}');
+              expect(rig.session.ready, isTrue, reason: 'lost after ${elapsed.elapsed}');
+            }
+            expect(rig.host.events.any((e) => e['type'] == 'clipboard.read'), isFalse);
+            expect(_chunks(rig), 0);
+            expect((await rig.board(true))['sequence'], old);
+            if (size != 0) {
+              if (size > 64 * mib) {
+                await expectLater(rig.session.receiveRemote(), throwsA(anything));
+                expect(rig.session.error, 'clipboard_limits_exceeded');
+                expect((await rig.board(true))['sequence'], old);
+              } else {
+                await rig.session.receiveRemote();
+                final copy = await rig.board(true);
+                if (size == 64) {
+                  expect(copy['text'], _longText(size));
+                } else {
+                  expect(copy['textLength'], size);
+                  expect(copy['textSha'], sha256.convert(utf8.encode(_longText(size))).toString());
+                }
+              }
+            }
+            const next = '같은 연결에서 다시 복사';
+            await rig.transfer(toVm: true, copy: (p) => _copyText(p, next));
+            await rig.expectArrived(
+              toVm: true,
+              what: 'a small copy after the idle interval',
+              check: (board) => board['text'] == next,
+              timeout: const Duration(seconds: 10),
+            );
+            expect(rig.relay.closures, isEmpty);
+          } finally {
+            await rig.down();
+          }
+        }, timeout: const Timeout(Duration(minutes: 5)));
+      }
+    }
+    final limitCase = '${server.key}/compat/legacy explicit receive at the text limit, refusal and recovery';
+    if (only.isEmpty || limitCase.contains(only)) {
+      test(limitCase, () async {
+        final rig = Rig(server.key, server.value, true);
+        try {
+          await rig.up();
+          expect(rig.session.limits.onPaste, isFalse);
+          final scale = rig.session.limits.scale;
+          if (server.key == 'current') expect(scale, isTrue);
+          final limit = (scale ? 64 : 1) * mib;
+          int messages(String type) =>
+              rig.host.events.where((event) => event['type'] == type).length;
+
+          // An untyped legacy notification alone must not authorize a read.
+          Future<void> announce(String text) async {
+            final changes = messages('clipboard.changed');
+            final reads = messages('clipboard.read');
+            final chunks = _chunks(rig);
+            await _copyText(rig.host, text);
+            await eventually(
+              () => messages('clipboard.changed') > changes,
+              'a legacy change notification',
+            );
+            await Future<void>.delayed(const Duration(seconds: 1));
+            expect(messages('clipboard.read'), reads);
+            expect(_chunks(rig), chunks);
+          }
+
+          final text = _longText(limit);
+          final digest = sha256.convert(utf8.encode(text)).toString();
+          await announce(text);
+          await rig.session.receiveRemote();
+          final received = await rig.board(true);
+          expect(received['kind'], 'text');
+          if (scale) {
+            expect(received['textLength'], limit);
+            expect(received['textSha'], digest);
+          } else {
+            expect(sha256.convert(utf8.encode(received['text'] as String)).toString(), digest);
+          }
+
+          await announce(_longText(limit + 1));
+          await expectLater(rig.session.receiveRemote(), throwsA(anything));
+          expect(rig.session.error, 'clipboard_limits_exceeded');
+          expect(_hostReason(rig), scale ? 'clipboard_text_too_large' : 'clipboard_limits_exceeded');
+          expect((await rig.board(true))['sequence'], received['sequence']);
+          expect(rig.session.ready, isTrue);
+
+          const next = '한도를 넘긴 뒤 다시 복사';
+          await announce(next);
+          await rig.session.receiveRemote();
+          expect((await rig.board(true))['text'], next);
+          expect(messages('clipboard.read'), 3);
+          expect(rig.relay.closures, isEmpty);
+        } finally {
+          await rig.down();
+        }
+      }, timeout: const Timeout(Duration(minutes: 4)));
+    }
+    final earlyExit = '${server.key}/isolation/failed relay startup retains the actual startup error';
+    if (only.isEmpty || earlyExit.contains(only)) {
+      test(earlyExit, () async {
+        Future<void> startMissingRelay() async {
+          final missing = '${_env['E2E_WORK']}${Platform.pathSeparator}no-such-relay';
+          final rig = Rig(server.key, missing, false);
+          try {
+            await rig.up();
+          } finally {
+            await rig.down();
+          }
+        }
+
+        await expectLater(
+          startMissingRelay(),
+          throwsA(isA<StateError>().having((e) => e.message, 'startup failure', contains('relay exited'))),
+        );
+      });
+    }
+    final isolation = '${server.key}/isolation/late teardown leaves the next clipboard channel connected';
+    if (only.isEmpty || isolation.contains(only)) {
+      test(isolation, () async {
+        final first = Rig(server.key, server.value, false);
+        try {
+          await first.up();
+        } finally {
+          await first.down();
+        }
+        final next = Rig(server.key, server.value, false);
+        try {
+          await next.up();
+          // A timed-out body can reach finally after the runner's teardown.
+          await first.down();
+          const text = '두 번째 연결의 복사';
+          await next.transfer(toVm: true, copy: (p) => _copyText(p, text));
+          await next.expectArrived(
+            toVm: true,
+            check: (board) => board['text'] == text,
+            what: 'text on a fresh channel after late teardown',
+            timeout: const Duration(seconds: 5),
+          );
+          expect(next.relay.closures, isEmpty);
+        } finally {
+          await next.down();
+        }
+      }, timeout: const Timeout(Duration(minutes: 1)));
+    }
     for (final onPaste in [false, true]) {
       final name = '${server.key}/compat/desktop to PC text and files, '
           '${onPaste ? 'on paste' : 'legacy'}';
@@ -2436,8 +2786,7 @@ void main() {
         } finally {
           await rig.down();
         }
-      // The first run of the 200,001-entry scenario makes its fixture (minutes).
-      }, timeout: Timeout(Duration(minutes: scenario.key.contains('200,000') ? 25 : 4)));
+      }, timeout: _onPasteTimeout(scenario.key));
     }
     // A Host (or relay) without the deferred manifest: a large copy keeps its list from copy time and pastes as before.
     final withoutDeferred =
@@ -2716,7 +3065,7 @@ void main() {
         } finally {
           await rig.down();
         }
-      }, timeout: const Timeout(Duration(minutes: 5)));
+      }, timeout: Timeout(_fixtureBuild + _walkAbort + const Duration(minutes: 1)));
     }
     for (final sync in [false, true]) {
       for (final scenario in scenarios.entries) {

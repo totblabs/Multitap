@@ -2057,6 +2057,7 @@ class _AndroidRemoteViewState extends State<AndroidRemoteView>
       }
       return;
     }
+    if (event is PointerCancelEvent && _trackpad.cancel(event)) return;
     // The first drag keeps its target. Skip a stray palm before registering
     // its Down with the pen filter, which absorbs its later Move and Up.
     if (_hardwareMouse.pressed &&

@@ -47,9 +47,25 @@ The desktop starts with text that must stay there. Three rounds alternate new Ko
 names and changing contents. The older connection requires an explicit receive. The on-paste connection must sync
 short text and offer files without downloading their bytes until an external paste.
 
+Use `-Only "compat/legacy explicit receive"` to test text at the negotiated limit. On the current relay a legacy
+connection with automatic sharing enabled receives 64 MiB only on request. A copy one byte larger must leave the
+previous text intact. The next short text must arrive through the same connection.
+Use `-Only "isolation/"` to check that cleanup from a previous test cannot detach the next clipboard channel.
+The large folder cases check each relative file path and allow time for both directions and initial fixture creation.
+
 Use `-Only "compat/legacy automatic"` to test both directions of an older connection. A file copy alone must not transfer bytes.
-The explicit send or receive must still deliver the same file names, sizes and hashes. The historical `sync` cases below include
-expectations from before this restriction. Keep those results separate from the checks that negotiate on-paste delivery.
+The explicit send or receive must still deliver the same file names, sizes and hashes. Earlier `sync` runs expected
+automatic reads in both directions, including file pushes. Retain their failure records separately when comparing results.
+
+Use `-Only "current/legacy-idle/"` for four longer controls. Each starts a new pair, waits three minutes, and checks
+a subsequent copy on that pair. The inputs are an idle pair, 64 bytes, 64 MiB, and one byte above the negotiated limit.
+The controls run only when selected. The two large text cases also verify a digest or a precise refusal on explicit receive.
+
+Set `$env:E2E_CLIPBOARD_TRACE = '1'` to write a timeline per relay process under the run directory. It records elapsed
+milliseconds, direction, protocol milestones, cumulative chunk counts, heartbeat replies and close events. Only a closure
+before the teardown marker counts as unexpected. Inspect authorization changes and intentional fault injection separately.
+The observer omits payloads, paths, request IDs and credentials. Run `node --test tools/clipboard-e2e-qa/relay_timeline.test.mjs`
+to check heartbeat loss, replacement pairs and trace redaction.
 
 Use `-Only "onpaste/small files"` to exercise two different CF_HDROP readers on the PC. A clipboard monitor asking while
 the session is in front must not pull bytes. After focus moves away, an external paste can fetch the same offer. The fixture
@@ -58,7 +74,9 @@ simulates that focus change without touching the user's windows.
 ## Scenarios (each per relay and per mode)
 
 * `manual`: the user's explicit send / receive (the session asks for each transfer);
-* `sync`: Ctrl+C sharing is on, so a copy on either side is announced, read and sent by itself.
+* `sync`: Ctrl+C sharing is on. PC text, images and file offers can travel automatically. Untyped desktop notifications
+  require explicit receive. Small PC files require explicit send. The test checks that neither a read nor file bytes
+  leave first, then verifies the same content and recovery conditions as a manual transfer.
 
 These two modes deliberately leave out the on-paste header on both peers to cover older peers. A separate `onpaste` group
 negotiates the on-paste revision: copying files announces metadata only, and the receiver requests data when it pastes. A relay
