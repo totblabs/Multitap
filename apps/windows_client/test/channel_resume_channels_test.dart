@@ -3,6 +3,7 @@
 // names), how a refused dial is told from a lost network, when an ended USB
 // channel has let its devices go, and what the notices say while a channel is
 // coming back by itself. Fake sockets, files and USB backend.
+import 'dart:async';
 import 'dart:io';
 
 import 'package:flutter_test/flutter_test.dart';
@@ -15,8 +16,33 @@ import 'package:multitap_client/data/usb_redirection.dart';
 import 'package:multitap_client/ui/drive_panel.dart';
 
 import 'drive_session_test.dart'
-    show DriveSocket, FakeFiles, driveUrl, flush, ready, sessionId;
+    show DriveSocket, FakeFiles, driveUrl, flush, ready, sessionId, writeFrame;
 import 'usb_redirection_test.dart' show FakeBackend;
+
+class _DelayedRoots extends FakeFiles {
+  Completer<void>? holdOpen;
+  Completer<void>? holdClose;
+  final started = Completer<void>();
+
+  @override
+  Future<String> open(
+    String share,
+    String path, {
+    required bool readOnly,
+  }) async {
+    if (holdOpen != null && !started.isCompleted) {
+      started.complete();
+      await holdOpen!.future;
+    }
+    return super.open(share, path, readOnly: readOnly);
+  }
+
+  @override
+  Future<void> close(String share) async {
+    if (holdClose != null) await holdClose!.future;
+    await super.close(share);
+  }
+}
 
 void main() {
   late FakeFiles files;
@@ -40,6 +66,274 @@ void main() {
     files.pick = DrivePick(path, name);
     expect(await session.addFolder(), isNull);
     files.pick = null;
+  }
+
+  test('a slow reopen cannot hold back another shared folder', () async {
+    final fs = _DelayedRoots();
+    files = fs;
+    final first = DriveSocket();
+    final before = drive(() async => first);
+    await before.start();
+    first.emit(ready);
+    await flush();
+    await share(before, r'C:\Slow', 'Slow');
+    await share(before, r'C:\Data', 'Data');
+    final offered = first.lastOf('drive.shares')['shares'] as List;
+    await first.incoming.close();
+    await flush();
+
+    final second = DriveSocket();
+    final after = drive(() async => second)..inherit(before);
+    addTearDown(after.close);
+    fs.holdOpen = Completer<void>();
+    await after.start();
+    second.emit(ready);
+    await fs.started.future.timeout(const Duration(seconds: 2));
+    await Future<void>.delayed(const Duration(milliseconds: 200));
+    final partial = List.of(second.sent);
+    fs.holdOpen!.complete();
+    await flush();
+    expect(partial, hasLength(1));
+    expect(partial.single['shares'], [offered.last]);
+    expect(second.lastOf('drive.shares')['shares'], offered);
+    expect(second.sent, hasLength(2));
+  });
+
+  for (final action in ['remove', 'read only', 'offline', 'keep']) {
+    test('recheck a queued write when its folder changes ($action)', () async {
+      final fs = _DelayedRoots();
+      files = fs;
+      final socket = DriveSocket();
+      final session = drive(() async => socket);
+      addTearDown(session.close);
+      await session.start();
+      socket.emit(ready);
+      await flush();
+      await share(session, r'C:\Folder', 'Folder');
+      await share(session, r'C:\Other', 'Other');
+      final id = session.shares.first.id;
+      final blocked = fs.gates[id] = Completer<void>();
+      for (var request = 1; request <= 2; request++) {
+        socket.emit({
+          'type': 'drive.request',
+          'id': request,
+          'op': 'stat',
+          'share': id,
+          'path': 'busy',
+        });
+      }
+      socket.incoming.add(
+        writeFrame(
+          3,
+          {
+            'op': 'write',
+            'share': id,
+            'path': 'example.bin',
+            'offset': 0,
+            'truncate': true,
+          },
+          [7],
+        ),
+      );
+      await flush();
+      expect(fs.calls, hasLength(2));
+      expect(session.active, 3);
+      Future<void>? removing;
+      if (action == 'remove') {
+        fs.holdClose = Completer<void>();
+        removing = session.remove(id);
+      } else if (action == 'read only') {
+        await session.setReadOnly(id, true);
+      } else if (action == 'offline') {
+        fs.offline.add(id);
+        await session.checkFolders();
+      }
+      blocked.complete();
+      await flush();
+      fs.holdClose?.complete();
+      await removing;
+      expect(fs.writes, hasLength(action == 'keep' ? 1 : 0));
+      expect(socket.sent.where((m) => m['id'] == 3), hasLength(1));
+      expect(socket.response(3)['ok'], action == 'keep');
+      expect(
+        socket.response(3)['error'],
+        const {
+          'remove': 'drive_share_unknown',
+          'read only': 'drive_read_only',
+          'offline': 'drive_not_found',
+        }[action],
+      );
+      expect(session.active, 0);
+    });
+  }
+
+  for (final code in [401, 409]) {
+    test('a refused replacement cannot pass folders on ($code)', () async {
+      final first = DriveSocket();
+      final before = drive(() async => first);
+      await before.start();
+      first.emit(ready);
+      await flush();
+      await share(before, r'C:\Data', 'Data');
+      await first.incoming.close();
+      await flush();
+      final middle = drive(() async => throw WebSocketException('denied', code))
+        ..inherit(before);
+      await middle.start();
+      expect(middle.dialRefused, isTrue);
+      final third = DriveSocket();
+      final after = drive(() async => third)..inherit(middle);
+      addTearDown(after.close);
+      await after.start();
+      third.emit(ready);
+      await flush();
+      expect(third.lastOf('drive.shares')['shares'], isEmpty);
+      expect(files.opened, isEmpty);
+    });
+  }
+
+  for (final gap in ['503', 'before ready', 'while opening']) {
+    test('two interruptions keep the same chosen folders ($gap)', () async {
+      final fs = _DelayedRoots();
+      files = fs;
+      final first = DriveSocket();
+      final before = drive(() async => first);
+      await before.start();
+      first.emit(ready);
+      await flush();
+      await share(before, r'C:\Data', 'Data');
+      await share(before, r'C:\Removed', 'Removed');
+      await share(before, r'C:\Photos', 'Photos');
+      await before.setReadOnly(before.shares.last.id, true);
+      await before.remove(before.shares[1].id);
+      final offered = first.lastOf('drive.shares')['shares'] as List;
+      expect(offered, hasLength(2));
+      await first.incoming.close();
+      await flush();
+
+      final second = DriveSocket();
+      final middle = drive(() async {
+        if (gap == '503') throw const WebSocketException('away', 503);
+        return second;
+      })..inherit(before);
+      await middle.start();
+      if (gap == 'while opening') {
+        fs.holdOpen = Completer<void>();
+        second.emit(ready);
+        await fs.started.future.timeout(const Duration(seconds: 2));
+      }
+      if (gap != '503') await second.incoming.close();
+      await flush();
+      expect(middle.closed, isTrue);
+      expect(middle.dialRefused, isFalse);
+      expect(second.sent, isEmpty);
+
+      final third = DriveSocket();
+      final after = drive(() async => third)..inherit(middle);
+      addTearDown(after.close);
+      await after.start();
+      third.emit(ready);
+      await flush();
+      fs.holdOpen?.complete();
+      await flush();
+      expect(third.lastOf('drive.shares')['shares'], offered);
+      expect(fs.opened.values.map((s) => s.path).toSet(), {
+        r'C:\Data',
+        r'C:\Photos',
+      });
+      expect(after.shares.last.readOnly, isTrue);
+      expect(fs.opened[after.shares.last.id]?.readOnly, isTrue);
+      expect(second.sent, isEmpty);
+      await after.close();
+      await flush();
+      expect(fs.opened, isEmpty);
+    });
+  }
+
+  test(
+    'revoking sharing while a new folder opens releases the late root',
+    () async {
+      final fs = _DelayedRoots();
+      files = fs;
+      final first = DriveSocket();
+      final before = drive(() async => first);
+      await before.start();
+      first.emit(ready);
+      await flush();
+      fs.holdOpen = Completer<void>();
+      fs.pick = const DrivePick(r'C:\Data', 'Data');
+      final adding = before.addFolder();
+      await fs.started.future.timeout(const Duration(seconds: 2));
+      first.emit({'type': 'drive.error', 'reason': 'drive_policy_changed'});
+      await flush();
+      expect(before.closed, isTrue);
+      fs.holdOpen!.complete();
+      expect(await adding, 'drive_session_closed');
+      await flush();
+      expect(before.sharesAtEnd, isEmpty);
+      expect(
+        first.sent.where((m) => m['type'] == 'drive.shares'),
+        hasLength(1),
+      );
+      expect(fs.opened, isEmpty);
+    },
+  );
+
+  test(
+    'a late close cannot release the root of a replacement channel',
+    () async {
+      final fs = _DelayedRoots();
+      files = fs;
+      final first = DriveSocket();
+      final before = drive(() async => first);
+      await before.start();
+      first.emit(ready);
+      await flush();
+      await share(before, r'C:\Data', 'Data');
+      final id = before.shares.single.id;
+      fs.holdClose = Completer<void>();
+      await first.incoming.close();
+      await flush();
+      final second = DriveSocket();
+      final after = drive(() async => second)..inherit(before);
+      addTearDown(after.close);
+      await after.start();
+      second.emit(ready);
+      await flush();
+      fs.holdClose!.complete();
+      await flush();
+      expect(after.shares.single.id, id);
+      expect(fs.opened[id]?.path, r'C:\Data');
+      expect(
+        second.lastOf('drive.shares')['shares'],
+        first.lastOf('drive.shares')['shares'],
+      );
+    },
+  );
+
+  for (final reason in [
+    'drive_policy_changed',
+    'authorization_revoked',
+    'drive_session_closed',
+    'session_ended',
+  ]) {
+    test('$reason cannot restore a previously opened folder', () async {
+      final first = DriveSocket();
+      final before = drive(() async => first);
+      await before.start();
+      first.emit(ready);
+      await flush();
+      await share(before, r'C:\Data', 'Data');
+      await before.close(reason: reason);
+      final second = DriveSocket();
+      final after = drive(() async => second)..inherit(before);
+      addTearDown(after.close);
+      await after.start();
+      second.emit(ready);
+      await flush();
+      expect(second.lastOf('drive.shares')['shares'], isEmpty);
+      expect(files.opened, isEmpty);
+    });
   }
 
   test('the channel that replaces an ended one shares the same folders again, '

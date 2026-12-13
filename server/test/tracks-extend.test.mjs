@@ -77,7 +77,14 @@ function socket(url, authorization, headers = {}) {
       ws.take = (predicate = () => true, ms = 2000) => {
         const index = queue.findIndex(predicate);
         if (index >= 0) return Promise.resolve(queue.splice(index, 1)[0]);
-        return new Promise((resolve, reject) => { const waiter = { predicate, resolve, timer: setTimeout(() => { waiters.splice(waiters.indexOf(waiter), 1); reject(new Error('message_timeout')); }, ms) }; waiters.push(waiter); });
+        const failure = new Error('message_timeout');
+        return new Promise((resolve, reject) => {
+          const waiter = { predicate, resolve, timer: setTimeout(() => {
+            waiters.splice(waiters.indexOf(waiter), 1);
+            reject(failure);
+          }, ms) };
+          waiters.push(waiter);
+        });
       };
       ws.none = async (predicate, ms = 300) => { await delay(ms); assert.equal(queue.some(predicate), false, 'An unexpected message arrived'); };
       ws.json = value => ws.send(JSON.stringify(value));
@@ -393,6 +400,40 @@ test('Tracks keep the released ending: a deliberate tunnel close, no grant, a re
 });
 
 // Exercise the same two outputs over many losses without starting new sessions.
+for (const refresh of [false, true]) {
+  test('Revalidate after a tunnel outage with ' + (refresh ? 'fresh' : 'stale') + ' Host display capabilities', async t => {
+    const f = await fixture(t, { authorizationMs: 60000 });
+    const relay = f.server.relay;
+    const hostWs = await host(f, resumeHost);
+    const s = await tracks(f, hostWs, resume);
+    await ready(s);
+    const session = relay.sessions.get(s.id);
+    s.tunnel.terminate();
+    await s.client.take(type('session.resuming'));
+    const stale = Date.now() - relay.heartbeatMs * 3 - 1;
+    session.host.capabilitiesAt = stale;
+    // Liveness alone must not renew display readiness.
+    hostWs.json({ type: 'host.heartbeat', ...(refresh ? { capabilities: resumeHost } : {}) });
+    await hostWs.take(type('host.heartbeat.ack'));
+    assert.equal(session.host.capabilitiesAt > stale, refresh);
+    relay.revalidate();
+    assert.ok(relay.sessions.get(s.id) === session, 'The hold ended before the tunnel returned');
+    s.tunnel = await socket(s.tunnelUrl, 'Host ' + f.hostToken);
+    await s.tunnel.take(type('stream.keyframe'));
+    await s.client.take(type('session.resumed'));
+    await restartsAtIdr(s.tunnel, s.client, 10);
+    relay.revalidate();
+    if (refresh) {
+      assert.ok(relay.sessions.get(s.id) === session);
+      await inputBarrier(s.client, s.tunnel, 'still-ready');
+    } else {
+      assert.equal((await s.client.take(type('stream.unavailable'))).reason, 'track_streaming_unavailable');
+      assert.equal((await s.client.take(type('session.ended'))).reason, 'track_streaming_unavailable');
+      assert.ok(!relay.sessions.has(s.id));
+    }
+  });
+}
+
 const extendedTracks = process.env.MULTITAP_RESUME_STRESS === '1';
 test('Repeated stream recovery on loopback: track tunnel', { timeout: extendedTracks ? 110000 : 15000 }, async t => {
   const rounds = extendedTracks ? 20 : 2;
@@ -405,28 +446,49 @@ test('Repeated stream recovery on loopback: track tunnel', { timeout: extendedTr
   const original = f.server.relay.sessions.get(s.id);
   assert.ok(original);
   const timings = [];
-  for (let n = 0; n < rounds; n++) {
-    s.tunnel.terminate();
-    assert.equal((await s.client.take(type('session.resuming'))).sessionId, s.id);
-    s.client.json(keyboard());
-    s.client.json({ type: 'ping', id: 'away' });
-    await delay(outageMs);
-    const start = performance.now();
-    s.tunnel = await socket(s.tunnelUrl, 'Host ' + f.hostToken);
-    assert.equal((await s.tunnel.take(type('stream.keyframe'))).sessionId, s.id);
-    assert.equal((await s.client.take(type('session.resumed'))).sessionId, s.id);
-    await restartsAtIdr(s.tunnel, s.client, 10 + n * 3);
-    const picturesMs = performance.now() - start;
-    s.client.json(keyboard());
-    assert.equal((await s.tunnel.take(type('input'))).event, 'key');
-    await inputBarrier(s.client, s.tunnel, 'after-' + n);
-    assert.equal(s.tunnel.messages.filter(value => value.type === 'input' || value.id === 'away').length, 1);
-    assert.equal(f.server.relay.sessions.size, 1);
-    assert.ok(f.server.relay.sessions.get(s.id) === original);
-    assert.equal(hostWs.messages.filter(type('session.start')).length, 1);
-    timings.push(picturesMs);
+  // Report the round and channel state even if an awaited message never
+  // arrives. Keep wire payloads, addresses, identifiers and credentials out.
+  // The real Host also reports its display state while the media tunnel
+  // is down. Socket pongs alone leave that state stale after three beats.
+  const heartbeat = extendedTracks ? setInterval(() => {
+    if (hostWs.readyState === WebSocket.OPEN) hostWs.json({ type: 'host.heartbeat', capabilities: resumeHost });
+  }, f.server.relay.heartbeatMs) : null;
+  const started = performance.now();
+  try {
+    for (let n = 0; n < rounds; n++) {
+      s.tunnel.terminate();
+      assert.equal((await s.client.take(type('session.resuming'))).sessionId, s.id);
+      s.client.json(keyboard());
+      s.client.json({ type: 'ping', id: 'away' });
+      await delay(outageMs);
+      const start = performance.now();
+      s.tunnel = await socket(s.tunnelUrl, 'Host ' + f.hostToken);
+      assert.equal((await s.tunnel.take(type('stream.keyframe'))).sessionId, s.id);
+      assert.equal((await s.client.take(type('session.resumed'))).sessionId, s.id);
+      await restartsAtIdr(s.tunnel, s.client, 10 + n * 3);
+      const picturesMs = performance.now() - start;
+      s.client.json(keyboard());
+      assert.equal((await s.tunnel.take(type('input'))).event, 'key');
+      await inputBarrier(s.client, s.tunnel, 'after-' + n);
+      assert.equal(s.tunnel.messages.filter(value => value.type === 'input' || value.id === 'away').length, 1);
+      assert.equal(f.server.relay.sessions.size, 1);
+      assert.ok(f.server.relay.sessions.get(s.id) === original);
+      assert.equal(hostWs.messages.filter(type('session.start')).length, 1);
+      timings.push(picturesMs);
+    }
+  } catch (error) {
+    const snapshot = ws => ({ state: ws.readyState, pictures: ws.messages.filter(binary).length,
+      types: ws.messages.filter(m => !binary(m)).slice(-5).map(m => m.type) });
+    t.diagnostic(JSON.stringify({ round: timings.length + 1, elapsedMs: Math.round(performance.now() - started),
+      host: snapshot(hostWs), client: snapshot(s.client), tunnel: snapshot(s.tunnel),
+      hostHeld: Boolean(original.hostHeld), trackHeld: Boolean(original.trackHeld),
+      detached: Boolean(original.detached), retained: f.server.relay.sessions.get(s.id) === original }));
+    throw error;
+  } finally {
+    if (heartbeat) clearInterval(heartbeat);
   }
   if (extendedTracks) {
+    assert.ok(hostWs.messages.some(type('host.heartbeat.ack')));
     timings.sort((a, b) => a - b);
     const p95 = timings[Math.ceil(rounds * .95) - 1];
     t.diagnostic(JSON.stringify({ side: 'tracks', rounds, outageMs, p95, max: timings.at(-1) }));

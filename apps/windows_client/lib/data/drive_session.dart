@@ -56,6 +56,27 @@ class DriveShare {
   /// Requests of this folder in a row that ran out of time (a slow disk or a
   /// OneDrive download is not offline; two in a row is).
   int stalls = 0;
+  // Only a choice already offered in this stream may survive an interruption.
+  // An inherited share can be opening again when the next channel drops.
+  bool _chosen = false;
+
+  // Native workers can finish open and close out of order. The share, including
+  // its pending root changes, follows the same id across channel replacements.
+  // A slow device never holds another folder's slot.
+  Future<void>? _changing;
+  Future<T> _changeRoot<T>(Future<T> Function() action) async {
+    final previous = _changing;
+    final done = Completer<void>();
+    _changing = done.future;
+    try {
+      if (previous != null) await previous;
+      return await action();
+    } finally {
+      if (identical(_changing, done.future)) _changing = null;
+      done.complete();
+    }
+  }
+
   bool get offered =>
       state == DriveShareState.pending ||
       state == DriveShareState.mapped ||
@@ -134,7 +155,7 @@ class DriveSession extends ChangeNotifier {
   final _snapshots = <String, _Snapshot>{};
   WebSocket? _socket;
   StreamSubscription<dynamic>? _subscription;
-  Timer? _readyTimer, _folderTimer;
+  Timer? _readyTimer, _folderTimer, _restoreReport;
   bool _checking = false;
   Future<void>? _starting;
   bool _adding = false;
@@ -255,6 +276,15 @@ class DriveSession extends ChangeNotifier {
   /// them as before; one that cannot be opened any more is listed as
   /// unavailable, never offered. Call before [start].
   void inherit(DriveSession previous) {
+    if (_starting != null ||
+        closed ||
+        !previous.closed ||
+        previous.sessionId != sessionId ||
+        previous.url != url ||
+        previous.dialRefused ||
+        !channelEndTransient('drive', previous.error)) {
+      return;
+    }
     _inherited = List.of(previous.sharesAtEnd);
   }
 
@@ -627,7 +657,7 @@ class DriveSession extends ChangeNotifier {
     String share,
     String relative,
     Map<String, dynamic> value,
-  ) => _run(requestId, share: share, () async {
+  ) => _run(requestId, share: share, op: op, () async {
     switch (op) {
       case 'stat':
         final entry = await files.stat(share, relative);
@@ -746,7 +776,7 @@ class DriveSession extends ChangeNotifier {
     }
     final offset = header['offset'] as int, relative = path as String;
     unawaited(
-      _run(id, share: share, () async {
+      _run(id, share: share, op: 'write', () async {
         await files.write(share, relative, offset, payload, truncate: truncate);
         _ok(id);
       }),
@@ -757,6 +787,7 @@ class DriveSession extends ChangeNotifier {
     int id,
     Future<void> Function() action, {
     required String share,
+    required String op,
   }) async {
     requests++;
     active++;
@@ -777,7 +808,15 @@ class DriveSession extends ChangeNotifier {
         _running[share] = (_running[share] ?? 0) + 1;
       }
       try {
-        if (!answered) await action();
+        if (answered || closed) return;
+        // The folder can be withdrawn, unplugged or made read-only while
+        // this call waits behind other I/O. Never dispatch a stale write.
+        final (_, refusal) = _shareFor(share, op);
+        if (refusal != null) {
+          _fail(id, refusal);
+          return;
+        }
+        await action();
       } finally {
         _leave(share);
       }
@@ -1026,11 +1065,18 @@ class DriveSession extends ChangeNotifier {
     _record(2);
   }
 
+  Future<void> _release(DriveShare share) =>
+      share._changeRoot(() => files.close(share.id).catchError((Object _) {}));
+
   /// Opens [share] natively; null when it can be offered, else the code.
-  Future<String?> _open(DriveShare share, {bool record = true}) async {
+  Future<String?> _open(
+    DriveShare share, {
+    bool record = true,
+  }) => share._changeRoot(() async {
+    if (closed || !_shares.contains(share)) return 'drive_session_closed';
     try {
       await files.open(share.id, share.path, readOnly: share.readOnly);
-      if (closed) return 'drive_session_closed';
+      if (closed || !_shares.contains(share)) return 'drive_session_closed';
       if (share.state == DriveShareState.opening ||
           share.state == DriveShareState.unavailable) {
         share.state = DriveShareState.pending;
@@ -1039,8 +1085,10 @@ class DriveSession extends ChangeNotifier {
       share.offline = false;
       return null;
     } catch (failure) {
-      // Nothing of an earlier open of this share stays usable natively.
-      unawaited(files.close(share.id).catchError((Object _) {}));
+      // Removal or teardown has already queued its own close. A late error
+      // must not mark the replacement's share unavailable or close it again.
+      if (closed || !_shares.contains(share)) return 'drive_session_closed';
+
       final code = failure is DriveFileException
           ? failure.code
           : 'drive_io_failed';
@@ -1056,9 +1104,12 @@ class DriveSession extends ChangeNotifier {
         ..state = DriveShareState.unavailable
         ..letter = null
         ..error = code;
+      // Already inside this root's turn. Release the old handle before
+      // settling the failed mode change or allowing a later open.
+      await files.close(share.id).catchError((Object _) {});
       return code;
     }
-  }
+  });
 
   Future<void>? _forgetting;
 
@@ -1080,6 +1131,20 @@ class DriveSession extends ChangeNotifier {
     unawaited(_forgetRemembered());
     final inherited = _inherited;
     _inherited = const [];
+    // Batch quick opens into one offer. When a device is slow, publish
+    // already-open folders without waiting for its previous channel to drain.
+    Future<void> reopen(DriveShare share) async {
+      await _open(share);
+      if (closed || !_shares.contains(share)) return;
+      _restoreReport ??= Timer(const Duration(milliseconds: 50), () {
+        _restoreReport = null;
+        if (closed) return;
+        _sendShares();
+        if (!closed) notifyListeners();
+      });
+    }
+
+    final reopening = <Future<void>>[];
     for (final share in inherited) {
       if (closed) return;
       if (_shares.length >= driveMaxShares ||
@@ -1093,8 +1158,11 @@ class DriveSession extends ChangeNotifier {
         ..offline = false
         ..stalls = 0;
       _shares.add(share);
-      await _open(share);
+      reopening.add(reopen(share));
     }
+    if (reopening.isNotEmpty) await Future.wait(reopening);
+    _restoreReport?.cancel();
+    _restoreReport = null;
     if (closed) return;
     if (inherited.isNotEmpty) {
       _record(
@@ -1174,6 +1242,8 @@ class DriveSession extends ChangeNotifier {
         _shares.remove(share);
         return failure;
       }
+      if (closed || !_shares.contains(share)) return 'drive_session_closed';
+      share._chosen = true;
       _sendShares();
       _record(9);
       return null;
@@ -1209,11 +1279,7 @@ class DriveSession extends ChangeNotifier {
     // The relay refuses the share at once; then this PC forgets it.
     _sendShares();
     notifyListeners();
-    try {
-      await files.close(id);
-    } catch (_) {
-      /* Already gone. */
-    }
+    await _release(share);
   }
 
   /// Asks each shared folder where it is now. A renamed or moved folder keeps
@@ -1262,11 +1328,7 @@ class DriveSession extends ChangeNotifier {
     // The Host unmaps it at once; then this PC lets go of the folder.
     _sendShares();
     notifyListeners();
-    try {
-      await files.close(share.id);
-    } catch (_) {
-      /* Already gone. */
-    }
+    await _release(share);
   }
 
   /// Retries a remembered folder that could not be shared.
@@ -1280,6 +1342,7 @@ class DriveSession extends ChangeNotifier {
     final prior = share.state, wasOffline = share.offline;
     _acted();
     final failure = await _open(share);
+    if (closed || !_shares.contains(share)) return failure;
     if (failure == null) {
       _sendShares();
     } else if (wasOffline && prior != DriveShareState.unavailable) {
@@ -1310,6 +1373,8 @@ class DriveSession extends ChangeNotifier {
     error = reason;
     _readyTimer?.cancel();
     _folderTimer?.cancel();
+    _restoreReport?.cancel();
+    _restoreReport = null;
     _snapshots.clear();
     // Calls still waiting for a folder's turn never run on a closed session.
     final waiting = [for (final queue in _waiting.values) ...queue];
@@ -1321,14 +1386,16 @@ class DriveSession extends ChangeNotifier {
     final socket = _socket;
     _socket = null;
     if (socket != null) unawaited(socket.close().catchError((Object _) {}));
-    // What the person had shared (a folder still being opened was never
-    // offered): the channel that replaces this one offers it again.
+    // Include choices still waiting for drive.ready, or being reopened. A
+    // first manual open that never completed grants no sharing on redial.
     sharesAtEnd = [
+      ..._inherited,
       for (final share in _shares)
-        if (share.state != DriveShareState.opening) share,
+        if (share._chosen) share,
     ];
+    _inherited = const [];
     for (final share in _shares) {
-      unawaited(files.close(share.id).catchError((Object _) {}));
+      unawaited(_release(share));
       share
         ..letter = null
         ..state = share.state == DriveShareState.unavailable
