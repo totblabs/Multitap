@@ -67,6 +67,11 @@ before the teardown marker counts as unexpected. Inspect authorization changes a
 The observer omits payloads, paths, request IDs and credentials. Run `node --test tools/clipboard-e2e-qa/relay_timeline.test.mjs`
 to check heartbeat loss, replacement pairs and trace redaction.
 
+Use `-Only "inflight/"` for a 6 MiB file paste in each direction. Two controls check size and SHA-256.
+The other four cases wait for a nonempty partial file, then drop the clipboard socket or revoke the relevant file
+permission. They check the consumer's stream error, the channel's close reason, the unchanged source and the absence
+of a second write. The test consumer keeps its partial output for inspection. This does not test Explorer cleanup.
+
 Use `-Only "onpaste/small files"` to exercise two different CF_HDROP readers on the PC. A clipboard monitor asking while
 the session is in front must not pull bytes. After focus moves away, an external paste can fetch the same offer. The fixture
 simulates that focus change without touching the user's windows.

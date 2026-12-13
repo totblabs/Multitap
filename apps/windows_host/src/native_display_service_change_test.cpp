@@ -358,6 +358,37 @@ int liveActivationRecoveryCases(){
     f.transport.checkForeign();++passed;
   }
   {Fixture f;const auto generation=DWORD(f.state().get("generation").number());f.service->activationRecovery(generation);f.recoveryTick=60000;f.service->tick();require(f.state().get("recoveryRequired").boolean()&&f.state().get("generation").number()==generation&&!f.transport.removes&&!f.transport.releases,"An uncertain worker lifetime allowed live recovery");++passed;}
+  // An unchanged display with a newly published tick must reach the
+  // next capability report. A changed lease needs its own activation.
+  {std::string fresh;Fixture f;NativeActivationGate gate;NativeLeaseRecheck recheck;
+    const auto original=f.state();
+    const auto key=nativeIdleLeaseKey(original,2,gate);
+    require(!key.empty(),"Fixture has no verified lease");
+    const auto stamp=uint64_t(original.get("tick").number());
+    require(nativeDisplaySnapshotAgeMs(original,stamp+5001,GetCurrentProcessId())==5001,"Expected an expired lease tick");
+    require(!nativeLeaseReadingAccepted(false,false),"An idle old tick was trusted");
+    recheck.request(key);
+    const auto before=hostDisplayChangeEpoch().load();
+    f.service->testSnapshotPublisher([&](const std::string& bytes){fresh=bytes;},true);
+    f.service->tick();
+    require(!fresh.empty(),"No replacement publication");
+    const auto current=JsonParser::parse(fresh);
+    const auto age=nativeDisplaySnapshotAgeMs(current,GetTickCount64(),GetCurrentProcessId());
+    require(age&&*age<=nativeDisplaySnapshotMaxAgeMs,"Replacement tick not fresh");
+    const auto refreshed=[&]()->std::optional<std::string>{return nativeIdleLeaseKey(current,2,gate);};
+    require(recheck.due(refreshed)&&!recheck.due(refreshed),"Fresh display was not announced once");
+    recheck.request(key);
+    require(!recheck.due([&]()->std::optional<std::string>{return nativeIdleLeaseKey(current,3,gate);}),"Another Windows session announced");
+    require(gate.begin(key),"Could not block activation");
+    recheck.request(key);
+    require(!recheck.due(refreshed),"Blocked activation announced");
+    gate.observed(key,true,false,true);
+    recheck.request(key);
+    const auto generation=DWORD(current.get("generation").number());
+    f.service->activationRecovery(generation,true);f.recoveryTick=2000;f.service->tick();
+    require(f.state().get("generation").number()!=generation&&hostDisplayChangeEpoch().load()>before,"Fixture lease did not change");
+    require(!recheck.due([&]()->std::optional<std::string>{return nativeIdleLeaseKey(f.state(),2,gate);}),"Another lease announced");++passed;}
+
   // backlog #70: a changed lease snapshot is a display change for the display
   // probe (display_cache.hpp); a pass that changes nothing is not.
   {Fixture f;const auto before=host::hostDisplayChangeEpoch().load();f.service->tick();f.service->tick();

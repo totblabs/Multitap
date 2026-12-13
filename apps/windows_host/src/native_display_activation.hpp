@@ -41,6 +41,54 @@ inline bool nativeActivationPublished(const Json& snapshot){
 // The service's capability report and a publication whose tick is old (ServiceBridge::capabilities): the tick is
 // accepted fresh, or old while the service relays a stream's video. Every other reader keeps the tick's limit.
 inline bool nativeLeaseReadingAccepted(bool fresh,bool videoRelayed){return fresh||videoRelayed;}
+// The key includes the Windows session, service, generation and all targets.
+inline std::string nativeIdleLeaseKey(const Json& snapshot,DWORD session,const NativeActivationGate& gate){
+  if(!nativeActivationPublished(snapshot))return {};
+  auto key=std::to_string(session)+":"+nativeDisplayLeaseKey(snapshot);
+  return gate.readinessAllowed(key)?key:std::string{};
+}
+// A stalled service loop can make an otherwise verified idle display pending
+// for a whole broker heartbeat. Check again after the publisher has run. The
+// result asks the agent for a normal report. It never grants readiness.
+class NativeLeaseRecheck {
+ public:
+  void request(std::string key) {
+    std::lock_guard lock(mutex_);
+    // Repeated stale heartbeats must not renew the two-read budget.
+    if(key_==key)return;
+    ++revision_;
+    key_=std::move(key);
+    // The agent may have read the old tick *after* tick() on this very
+    // pass. Allow the next pass too, without waking or blocking the loop.
+    remaining_=key_.empty()?0:2;
+  }
+  // nullopt = still stale, empty = invalid, otherwise the exact session and lease.
+  template<class Read> bool due(Read&& read) {
+    uint64_t revision;
+    {
+      std::lock_guard lock(mutex_);
+      if(!remaining_)return false;
+      revision=revision_;
+      --remaining_;
+    }
+    // File and service queries must not run under the request lock.
+    const auto fresh=read();
+    if(!fresh)return false;
+    std::lock_guard lock(mutex_);
+    // Cancellation and re-registration may have installed the same key.
+    if(revision_!=revision)return false;
+    const bool matches=*fresh==key_;
+    ++revision_;
+    key_.clear();remaining_=0;
+    return matches;
+  }
+ private:
+  std::mutex mutex_;
+  std::string key_;
+  uint64_t revision_=0;
+  unsigned remaining_=0;
+};
+
 struct NativeBootstrapAccess {
   std::function<bool()> selected,eligible;
   std::function<DisplayState()> probe;

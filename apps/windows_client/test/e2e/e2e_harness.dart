@@ -164,6 +164,11 @@ class Relay {
   String get clientUrl => info['clientUrl'] as String;
   String get hostUrl => info['hostUrl'] as String;
 
+  Future<void> dropClipboard() async {
+    process.stdin.writeln(jsonEncode({'cmd': 'dropClipboard'}));
+    await process.stdin.flush();
+  }
+
   Future<void> setPolicy(Map<String, bool> policy) async {
     process.stdin.writeln(jsonEncode({'cmd': 'policy', 'policy': policy}));
     await process.stdin.flush();

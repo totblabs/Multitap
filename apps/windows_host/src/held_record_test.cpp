@@ -91,6 +91,42 @@ void pass() {
   require(loop.ended(71700) == std::optional<Slow>(Slow{1600, 800, ServiceLoopPart::autologon}), "Of two equally slow parts the later one was named");
 }
 
+// An idle stale report is rechecked after publication without repeating the connection request.
+void idleLeaseRecheck() {
+  NativeLeaseRecheck check;
+  using Reading=std::optional<std::string>;
+  constexpr auto lease="10:device:42:8/0:1:2:3:1920:1080";
+  unsigned reads=0;
+  const auto refresh=[&]() -> Reading {++reads;return lease;};
+  const auto stale=[&]() -> Reading {++reads;return {};};
+  require(!check.due(refresh)&&reads==0,"Read a display without a pending report");
+  for(int i=0;i<30;++i)check.request(lease);
+  require(check.due(refresh)&&!check.due(refresh)&&reads==1,"Fresh publication was missed or repeatedly announced");
+  check.request(lease);
+  require(!check.due(stale)&&check.due(refresh)&&reads==3,"The pending report raced the end of a pass");
+  check.request(lease);
+  for(int i=0;i<20;++i){
+    check.request(lease);
+    require(!check.due(stale),"Old publication announced");
+  }
+  require(!check.due(refresh)&&reads==5,"A permanently stale display caused an unbounded recheck");
+  check.request({});
+  check.request(lease);
+  require(!check.due([&]() -> Reading {check.request({});check.request(lease);return lease;}),
+          "A read completed an identical request made after cancellation");
+  require(check.due(refresh),"Lost the request made after cancellation");
+  for(const auto* key:{"","10:device:42:9/0:1:2:3:1920:1080","11:device:42:8/0:1:2:3:1920:1080","10:device:42:8/0:1:2:8:1920:1080"}){
+    check.request(lease);
+    require(!check.due([&]() -> Reading {return key;})&&!check.due(refresh),"Another lease or invalid publication completed a pending report");
+  }
+  check.request(lease);
+  require(!check.due([&]() -> Reading {check.request("other");return lease;}),"Superseded request announced");
+  require(check.due([]() -> Reading {return "other";}),"Lost a request arriving during the read");
+  check.request(lease);
+  check.request({});
+  require(!check.due(refresh),"A regular fresh report left a pending announcement");
+}
+
 // The capability report: a fresh tick as ever; an old one only under a stream whose video is being relayed.
 void reading() {
   require(nativeLeaseReadingAccepted(true, false) && nativeLeaseReadingAccepted(true, true), "A fresh publication was refused");
@@ -100,7 +136,7 @@ void reading() {
 }
 int main() {
   try {
-    gate(); relay(); pass(); reading();
+    gate(); relay(); pass(); reading(); idleLeaseRecheck();
     std::cout << "{\"kind\":\"host-held-record\",\"checks\":" << checks << "}\n";
     return 0;
   } catch (const std::exception& error) { std::cerr << "held record check failed: " << error.what() << "\n"; return 1; }

@@ -14,6 +14,7 @@ import 'dart:convert';
 import 'dart:io';
 
 import 'package:crypto/crypto.dart';
+import 'package:flutter/services.dart' show PlatformException;
 import 'package:flutter_test/flutter_test.dart';
 import 'package:multitap_client/data/clipboard_policy.dart';
 import 'package:multitap_client/data/clipboard_session.dart';
@@ -2460,6 +2461,93 @@ void main() {
       item.split('=').first: item.substring(item.indexOf('=') + 1),
   };
   for (final server in servers.entries) {
+    for (final toVm in [true, false]) {
+      for (final fault in ['control', 'loss', 'revoke']) {
+        final name = '${server.key}/inflight/$fault/${toVm ? 'PC to VM' : 'VM to PC'}';
+        if (only.isNotEmpty && !name.contains(only)) continue;
+        test(name, () async {
+          final rig = Rig(server.key, server.value, true, onPaste: true, delayMs: 18);
+          try {
+            await rig.up();
+            if (!rig.session.limits.onPaste) {
+              markTestSkipped('On-paste revision required.');
+              return;
+            }
+            final paths = await _makeFiles(rig, {'inflight.bin': 6 * mib}, seed: toVm ? 81 : 94);
+            final source = File(paths.single);
+            final expected = await sha256.bind(source.openRead()).first;
+            await _onPasteOffer(rig, toVm, paths);
+            final dest = rig.scratch('sink');
+            final target = File('${dest.path}${Platform.pathSeparator}inflight.bin');
+            final before = _chunks(rig);
+            final paste = rig
+                .peer(!toVm)
+                .request({'cmd': 'paste', 'dest': dest.path})
+                .then<Object?>((value) => value, onError: (Object error) => error);
+            await eventually(
+              () async =>
+                  _chunks(rig) > before && await target.exists() && await target.length() > 0,
+              'a file chunk written by the consumer',
+            );
+            final first = await target.length();
+            expect(first, inExclusiveRange(0, 6 * mib));
+            if (fault == 'revoke') {
+              await rig.relay.setPolicy({
+                'textToRemote': true,
+                'textToLocal': true,
+                'filesToRemote': !toVm,
+                'filesToLocal': toVm,
+              });
+            } else if (fault == 'loss') {
+              await rig.relay.dropClipboard();
+            }
+            final result = await paste;
+            final length = await target.length();
+            final hash = await sha256.bind(target.openRead()).first;
+            // The receiver writes to its own scratch file, like a consumer
+            // of the OLE stream. A failed read must never look like EOF.
+            expect(await sha256.bind(source.openRead()).first, expected);
+            expect(dest.listSync(), hasLength(1));
+            if (fault == 'control') {
+              expect((result as Map)['bytes'], 6 * mib);
+              expect(length, 6 * mib);
+              expect(hash, expected);
+              expect(rig.session.ready, isTrue);
+              expect(rig.relay.closures, isEmpty);
+            } else {
+              if (toVm) {
+                expect(result, isA<StateError>());
+              } else {
+                expect(result, isA<PlatformException>());
+                expect((result as PlatformException).code, 'harness');
+              }
+              expect(result.toString(), contains('paste: stream read failed'));
+              await eventually(
+                () => !rig.session.ready && rig.relay.closures.isNotEmpty,
+                'pair closure',
+              );
+              expect(rig.relay.closures, hasLength(1));
+              if (fault == 'loss') {
+                expect(rig.relay.closures.single, 'clipboard_transport_closed');
+              } else {
+                expect(
+                  rig.relay.closures.single,
+                  anyOf('clipboard_policy_changed', 'clipboard_policy_denied'),
+                );
+              }
+              expect(rig.session.error, rig.relay.closures.single);
+              expect(length, inExclusiveRange(0, 6 * mib));
+              expect(hash, isNot(expected));
+              await Future<void>.delayed(const Duration(milliseconds: 350));
+              expect(await sha256.bind(target.openRead()).first, hash);
+              expect(dest.listSync(), hasLength(1));
+            }
+          } finally {
+            await rig.down();
+          }
+        }, timeout: const Timeout(Duration(minutes: 1)));
+      }
+    }
     // Explicitly selected long controls. Keep the original three-minute wait
     // without repeatedly reading a large clipboard or assuming automatic delivery.
     if (only.contains('legacy-idle/')) {

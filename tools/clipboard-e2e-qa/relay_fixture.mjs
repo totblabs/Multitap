@@ -102,6 +102,13 @@ process.stdout.write(JSON.stringify({
 // relay's normal authorization sweep must revoke an in-flight paste itself.
 createInterface({ input: process.stdin }).on('line', line => {
   const value = JSON.parse(line);
+  if (value.cmd === 'dropClipboard') {
+    const pairs = [...relay.clipboard.pairs];
+    if (pairs.length !== 1 || !pairs[0].client || !pairs[0].host) throw new Error('Expected one active clipboard pair');
+    pairs[0].client.terminate();
+    return;
+  }
+
   if (value.cmd === 'traceTeardown' && traceTeardown) {
     traceTeardown();
     process.stdout.write(JSON.stringify({ event: 'traceTeardown' }) + '\n');

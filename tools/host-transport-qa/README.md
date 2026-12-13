@@ -76,3 +76,24 @@ above both 10% and 64 MiB, or in median handles above both 10% and 20 handles.
 Check flagged intervals against comparable idle periods. The report cannot
 identify idle time or prove that a session stayed connected. CPU averages
 use one logical processor as the unit. Keep the raw samples local.
+
+## Host frame rate decisions
+
+Run the report against copies of the Host event files in chronological order. One file is also sufficient.
+
+```powershell
+node tools/host-transport-qa/frame-rate-report.mjs events.previous.jsonl events.jsonl
+node --test tools/host-transport-qa/frame-rate-report.test.mjs
+```
+
+The report only emits timestamps and fixed numeric fields. It counts malformed lines and invalid
+measurements as unreadable, keeps the usable records and exits with an error when any were unreadable.
+
+- Action 200 stage 254 records the encoder budget in frames per second (`told`), the pacing at that
+  instant (`paced`), sustained activity and the fastest four-frame run. Updates are rate limited.
+- Action 278 shows the previous target in kbit/s and the excess queue delay in milliseconds at a
+  rate reduction. A row can include multiple steps. The values describe the deepest queue.
+- Action 279 reports the encoder capability. A missing measurement uses a fallback of 60.
+
+These sparse records cannot measure displayed FPS, a user-visible stall or average bandwidth.
+Compare timing with independent client and network measurements before adjusting the rate controller.

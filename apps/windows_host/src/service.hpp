@@ -722,7 +722,12 @@ class ServiceBridge final : public AgentBridge {
       bool verified=false;std::string leaseKey;
       try{
         auto reading=nativeDisplayLeaseReading();
-        if(!nativeLeaseReadingAccepted(reading.fresh(),videoRelayed()))throw std::runtime_error("native_display_snapshot_invalid");
+        if(!nativeLeaseReadingAccepted(reading.fresh(),videoRelayed())){
+          if(interactive&&capabilityConsole(view)&&!streaming())
+            idleLeaseRecheck_.request(nativeIdleLeaseKey(reading.snapshot,session,nativeActivationGate_));
+          throw std::runtime_error("native_display_snapshot_invalid");
+        }
+        idleLeaseRecheck_.request({});
         if(!reading.fresh()){const auto now=GetTickCount64();std::lock_guard lock(heldLeaseMutex_);if(const auto row=heldLease_.held(reading.ageMs,now))recordHeld(HeldStage::leaseTick,*row);}
         leaseKey=nativeDisplayLeaseKey(reading.snapshot);verified=nativeActivationPublished(reading.snapshot)&&nativeActivationGate_.readinessAllowed(std::to_string(session)+":"+leaseKey);
         leaseSnapshot=std::move(reading.snapshot);
@@ -1786,7 +1791,23 @@ class ServiceBridge final : public AgentBridge {
   // This service is relaying a stream whose video has started. The relay's own watchdog ends a stream that goes
   // fifteen seconds without video, so while this holds the outputs are being captured.
   bool videoRelayed()const{return streaming_&&!stopped_&&videoRelayed_;}
-  bool readinessChanged(){const bool changed=readinessChanged_.exchange(false);return profileRecoveryRunning_.takeChanged()||changed;}
+  bool readinessChanged(){
+    const bool changed=readinessChanged_.exchange(false);
+    if(profileRecoveryRunning_.takeChanged()||changed)return true;
+    // The service loop has just run nativeDisplay.tick(). Only an idle
+    // report rejected for age can request this extra check. The agent
+    // still builds the report from scratch, including its normal gates.
+    return idleLeaseRecheck_.due([this]() -> std::optional<std::string> {
+      try{
+        const auto reading=nativeDisplayLeaseReading();
+        if(!reading.fresh())return std::nullopt;
+        const auto view=capabilityInputs_.session();
+        if(view.unlocked&&capabilityConsole(view)&&!streaming())
+          return nativeIdleLeaseKey(reading.snapshot,view.session,nativeActivationGate_);
+      }catch(...){}
+      return std::string{};
+    });
+  }
   // boot-ready-v1: a probe result that changes readiness wakes the service loop.
   void readinessWake(HANDLE event){readinessChanged_.wake(event);}
   // boot-ready-v1: while booting, the loop re-probes a not-ready display when the
@@ -2269,6 +2290,7 @@ class ServiceBridge final : public AgentBridge {
   }
   bool qemuConsoleHolding(){(void)qemuConsoleQuiescent();std::lock_guard lock(consoleMutex_);return consoleOperation_&&consoleOperation_->qemu&&consoleOperation_->hold.held();}
   void pollQemuConsoleCompletion(){(void)qemuConsoleQuiescent();}
+  NativeLeaseRecheck idleLeaseRecheck_;
   NativeActivationGate nativeActivationGate_;TrackSourceTunnel tracks_;std::atomic<std::shared_ptr<UdpTracksSession>> udpTracks_;
   TrackBitrateSession trackRate_;std::atomic<bool> pendingTrackRate_{false};
   std::mutex displayOperationMutex_;std::shared_ptr<PendingDisplayOperation> displayOperation_;std::atomic<bool> displayOperationRunning_{false};std::thread displayOperationWorker_;
