@@ -97,6 +97,8 @@ std::wstring Leaf(std::wstring path) {
 struct ClientDriveChannel::State {
   struct Job {
     std::string method;
+    std::string share;
+    drive_core::ShareBindings::Ticket opening;
     M args;
     std::unique_ptr<flutter::MethodResult<V>> result;
     V value;
@@ -105,7 +107,7 @@ struct ClientDriveChannel::State {
   };
   explicit State(HWND window) : window(window) {}
   HWND window;
-  drive_core::Files files;
+  drive_core::ShareBindings shares;
   std::mutex mutex;
   std::condition_variable changed;
   std::deque<Job> jobs, complete;
@@ -125,12 +127,20 @@ struct ClientDriveChannel::State {
       Job job;
       {
         std::unique_lock lock(mutex);
-        changed.wait(lock, [this] { return stopped || !jobs.empty(); });
+        changed.wait(lock, [this] { return stopped || shares.PendingRelease() || !jobs.empty(); });
+        if (shares.PendingRelease()) {
+          auto old = shares.TakeRelease();
+          lock.unlock();
+          old.reset();
+          continue;
+        }
         if (stopped) break;
         job = std::move(jobs.front());
         jobs.pop_front();
       }
       try {
+        const auto owner = job.opening.lock();
+        if (!owner || owner->Retired()) throw drive_core::Failure("drive_share_unknown");
         // While elevated, every file operation runs as the desktop user.
         if (elevated && !token) {
           token = DesktopUserToken();
@@ -140,7 +150,7 @@ struct ClientDriveChannel::State {
             throw drive_core::Failure(job.method == "open" ? "drive_user_unavailable" : "drive_denied");
           }
         }
-        job.value = Run(job.method, job.args);
+        job.value = Run(*owner, job.share, job.method, job.args);
       } catch (const drive_core::Failure& failure) {
         job.error = failure.what();
         job.win32 = failure.win32();
@@ -149,6 +159,7 @@ struct ClientDriveChannel::State {
       }
       {
         std::lock_guard lock(mutex);
+        if (job.method == "open" && !job.error.empty()) shares.FailedOpen(job.share, job.opening);
         complete.push_back(std::move(job));
       }
       PostMessageW(window, completed_message, 0, 0);
@@ -159,8 +170,7 @@ struct ClientDriveChannel::State {
     }
   }
 
-  V Run(const std::string& method, const M& args) {
-    const auto share = method == "pickFolder" ? std::string() : String(args, "share");
+  V Run(drive_core::Files& files, const std::string& share, const std::string& method, const M& args) {
     if (method == "open") {
       const auto label = files.Open(share, Path(args, "path"), Bool(args, "readOnly"));
       return V(M{{V("name"), V(drive_core::WideToUtf8(label))}});
@@ -171,10 +181,6 @@ struct ClientDriveChannel::State {
                  {V("offline"), V(status.offline)},
                  {V("path"), V(drive_core::WideToUtf8(status.path))},
                  {V("name"), V(drive_core::WideToUtf8(status.label))}});
-    }
-    if (method == "close") {
-      files.Close(share);
-      return V();
     }
     const auto path = Path(args, "path");
     if (method == "stat") return EntryValue(files.Stat(share, path));
@@ -275,6 +281,7 @@ ClientDriveChannel::~ClientDriveChannel() {
   {
     std::lock_guard lock(state_->mutex);
     state_->stopped = true;
+    state_->shares.RevokeAll();
     abandoned.swap(state_->jobs);
   }
   state_->changed.notify_all();
@@ -296,16 +303,33 @@ void ClientDriveChannel::Handle(const flutter::MethodCall<V>& call, std::unique_
     result->Error("drive_invalid_path", "Drive operation arguments required.");
     return;
   }
+  std::string share;
+  try {
+    share = String(*args, "share");
+  } catch (const drive_core::Failure& failure) {
+    result->Error(failure.what(), "Drive share required.");
+    return;
+  }
+  const auto& method = call.method_name();
+  bool busy = false;
   {
     std::lock_guard lock(state_->mutex);
-    if (state_->stopped || state_->jobs.size() >= 64) {
-      result->Error("drive_busy", "Drive worker is busy.");
-      return;
+    busy = state_->stopped || state_->jobs.size() >= 64;
+    if (method == "close") {
+      // Logical revocation cannot wait behind the operations it cancels.
+      // The physical handle is released off the platform thread.
+      state_->shares.Revoke(share);
+    } else {
+      auto opening = method == "open" ? state_->shares.BeginOpen(share, !busy) : state_->shares.Bind(share);
+      if (!busy) {
+        state_->Start();
+        state_->jobs.push_back({method, std::move(share), std::move(opening), *args, std::move(result), {}, {}});
+      }
     }
-    state_->Start();
-    state_->jobs.push_back({call.method_name(), *args, std::move(result), {}, {}});
   }
   state_->changed.notify_one();
+  if (method == "close") result->Success(V());
+  else if (busy) result->Error("drive_busy", "Drive worker is busy.");
 }
 
 void ClientDriveChannel::Complete() {
@@ -315,6 +339,14 @@ void ClientDriveChannel::Complete() {
     jobs.swap(state_->complete);
   }
   for (auto& job : jobs) {
+    // A read can finish before revocation yet still be waiting for the
+    // platform thread. Never deliver those bytes or metadata to a new owner.
+    // Keep the actual outcome for any write Windows has already completed.
+    if (job.error.empty() && (job.method == "read" || job.method == "stat" || job.method == "list" ||
+                              job.method == "status" || job.method == "open")) {
+      std::lock_guard lock(state_->mutex);
+      if (!state_->shares.Current(job.share, job.opening)) job.error = "drive_share_unknown";
+    }
     if (job.error.empty()) job.result->Success(job.value);
     else if (job.win32) job.result->Error(job.error, "Drive operation failed.", V(static_cast<int32_t>(job.win32)));
     else job.result->Error(job.error, "Drive operation failed.");

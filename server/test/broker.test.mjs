@@ -76,8 +76,20 @@ test('A standard account sees only its assigned desktops; an administrator sees 
   assert.equal((await f.call('/api/v1/desktops/office', { token: bobby })).status, 200);
   // An administrator that becomes a standard account keeps only what was assigned to it; its own marks on
   // the other desktops go with the role.
-  f.store.addUser({ name: 'carol', passwordHash: await hashPassword(password), role: 'admin' });
+  const user = f.store.addUser({ name: 'carol', passwordHash: await hashPassword(password) });
   f.store.assign('carol', 'private-vm');
+  const devicePolicy = { drives: true, printers: false, usbDevices: false, smartCards: false, serialPorts: false };
+  const clipboardPolicy = { textToRemote: false, textToLocal: true, filesToRemote: false, filesToLocal: false };
+  f.store.updateAssignmentPolicy('carol', 'private-vm', { devicePolicy, clipboardPolicy }, 'test');
+  const original = f.store.userAssignments(user);
+  const standard = (await f.login('carol')).body.sessionToken;
+  f.store.updateUser('carol', { role: 'admin' }, 'test');
+  assert.equal((await f.call('/api/v1/desktops', { token: standard })).status, 401);
+  for (const id of ['office', 'private-vm']) {
+    assert.ok(Object.values(f.store.devicePolicy(user, id)).every(Boolean));
+    assert.ok(Object.values(f.store.clipboardPolicy(user, id)).every(Boolean));
+  }
+
   let carol = (await f.login('carol')).body.sessionToken;
   assert.deepEqual((await f.call('/api/v1/desktops', { token: carol })).body.desktops.map(d => d.id), ['office', 'private-vm']);
   assert.equal((await f.call('/api/v1/desktops/office/favorite', { token: carol, method: 'PUT', data: { favorite: true } })).status, 200);
@@ -88,6 +100,13 @@ test('A standard account sees only its assigned desktops; an administrator sees 
   carol = (await f.login('carol')).body.sessionToken;
   assert.deepEqual((await f.call('/api/v1/desktops', { token: carol })).body.desktops.map(d => d.id), ['private-vm']);
   assert.equal((await f.call('/api/v1/desktops/office', { token: carol })).status, 404);
+  assert.deepEqual(f.store.userAssignments(user), original);
+  assert.deepEqual(f.store.devicePolicy(user, 'private-vm'), devicePolicy);
+  assert.deepEqual(f.store.clipboardPolicy(user, 'private-vm'), clipboardPolicy);
+  assert.equal(Object.values(f.store.devicePolicy(user, 'office')).some(Boolean), false);
+  assert.equal(Object.values(f.store.clipboardPolicy(user, 'office')).some(Boolean), false);
+  assert.equal((await f.call('/api/v1/desktops/office/connect', { token: carol, method: 'POST' })).status, 404);
+
   assert.equal(f.store.db.prepare('SELECT count(*) AS n FROM assignments WHERE via_admin=1').get().n, 0);
   for (const path of ['/api/v1/desktops/private-vm', '/api/v1/desktops/missing']) assert.equal((await f.call(path, { token: alice })).status, 404);
   assert.equal((await f.call('/api/v1/desktops/private-vm/connect', { token: alice, method: 'POST' })).status, 404);

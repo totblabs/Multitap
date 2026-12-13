@@ -911,6 +911,91 @@ class SimulatedProcess final : public fs::UserProcess {
   void reply(const std::string& text) { const auto bytes = wire::encode(wire::controlFrame(text)); state_->output.write(bytes.data(), bytes.size()); }
 };
 
+// The worker queue is independent of the helper control channel. Hold a
+// request in the sole worker so a control change can overtake a write.
+void queuedBridgeCalls() {
+  for (const std::string action : {"keep", "unmount", "replace", "stop", "lost", "readonly", "regrant", "initial-ro"}) {
+    std::cerr << "[queued bridge: " << action << "]\n";
+    const bool restricted = action == "readonly" || action == "regrant" || action == "initial-ro";
+    Mem pc; pc.file("queued.txt", "A");
+    auto state = std::make_shared<SimulatedProcessState>();
+    SimulatedProcess helper(state, "ready");
+    fs::PipeBackend calls([&](const std::vector<uint8_t>& bytes) {
+      state->output.write(bytes.data(), bytes.size()); return true;
+    });
+    fs::FsBridge bridge(pc, [&](uint8_t* b, size_t n) { return helper.read(b, n); },
+      [&](const std::vector<uint8_t>& bytes) {
+        wire::Frame frame;
+        if (bytes.size() < 13 || !wire::decode(bytes.data() + 4, bytes.size() - 4, frame)) return false;
+        if (frame.kind != wire::Kind::result) return helper.write(bytes);
+        calls.deliver(frame); return true;
+      }, [&] { helper.closeInput(); }, {}, 1);
+    const auto timeout = std::chrono::seconds(2);
+    CHECK(bridge.waitReady(timeout).empty());
+    fs::FsShare share{std::string(sharePrefix) + randomToken(), "docs", "Documents", action == "initial-ro"};
+    CHECK(bridge.mount(share, timeout).letter == "Z");
+
+    Call stat; stat.op = Op::stat; stat.share = share.id; stat.path = "queued.txt";
+    pc.hold = true;
+    auto active = calls.submit(stat);
+    CHECK(eventually([&] { return pc.inflight == 1; }));
+    Call write; write.op = Op::write; write.share = share.id; write.path = stat.path; write.data = {'B'};
+    auto queued = calls.submit(write);
+    CHECK(eventually([&] { return bridge.served() == 2; }));
+    CHECK_EQ(pc.count(Op::write), 0u);
+
+    std::future<Result> queuedRead;
+    if (restricted) {
+      Call read = stat; read.op = Op::read; read.length = 1;
+      queuedRead = calls.submit(read);
+      CHECK(eventually([&] { return bridge.served() == 3; }));
+      if (action != "initial-ro") bridge.setReadOnly(share.token, true);
+      if (action == "regrant") bridge.setReadOnly(share.token, false);
+    }
+    if (action == "keep") bridge.setReadOnly(share.token, false); // same mode, no revocation
+    if (action == "unmount" || action == "replace") CHECK(bridge.unmount(share.token, timeout));
+    if (action == "replace") {
+      share.token = std::string(sharePrefix) + randomToken();
+      CHECK(bridge.mount(share, timeout).letter == "Z");
+    }
+    if (action == "stop") { bridge.signalStop(); calls.close(); }
+    if (action == "lost") { helper.closeInput(); CHECK(eventually([&] { return !bridge.alive(); })); }
+    pc.hold = false;
+    if (active.wait_for(timeout) != std::future_status::ready || queued.wait_for(timeout) != std::future_status::ready) {
+      CHECK(false); calls.close();
+    }
+    const auto first = active.get(), result = queued.get();
+    if (action == "stop") bridge.stop();
+    CHECK(first.ok() == (action != "stop"));
+    if (action == "keep") CHECK(result.ok());
+    else if (restricted) CHECK(result.error == "drive_read_only");
+    else if (action == "stop" || action == "lost") CHECK(result.error == "drive_unavailable");
+    else CHECK(result.error == "drive_share_unknown");
+    CHECK_EQ(pc.count(Op::write), action == "keep" ? 1u : 0u);
+    CHECK(pc.content(stat.path) == (action == "keep" ? "B" : "A"));
+    if (restricted) {
+      CHECK(queuedRead.wait_for(timeout) == std::future_status::ready && queuedRead.get().data == std::vector<uint8_t>{'A'});
+      if (action != "regrant") {
+        auto refused = calls.submit(write);
+        CHECK(refused.wait_for(timeout) == std::future_status::ready && refused.get().error == "drive_read_only");
+        CHECK_EQ(pc.count(Op::write), 0u);
+        Call flush = stat; flush.op = Op::flush;
+        auto flushed = calls.submit(flush);
+        CHECK(flushed.wait_for(timeout) == std::future_status::ready && flushed.get().ok());
+        bridge.setReadOnly(share.token, false);
+      }
+    }
+    if (action == "replace" || restricted) {
+      write.data = {'C'};
+      auto fresh = calls.submit(write);
+      CHECK(fresh.wait_for(timeout) == std::future_status::ready && fresh.get().ok());
+      CHECK_EQ(pc.count(Op::write), 1u);
+      CHECK(pc.content(stat.path) == "C");
+    }
+    bridge.stop();
+  }
+}
+
 void mounterStartupAndRecovery() {
   Mem pc; const fs::FsShare requested{std::string(sharePrefix) + randomToken(), "docs", "Documents", false};
   for (const std::string mode : {"unavailable", "eof"}) {
@@ -1215,7 +1300,7 @@ void realWinFsp() {
 
 int main() {
   WSADATA data{}; WSAStartup(MAKEWORD(2, 2), &data);
-  const std::vector<std::pair<const char*, void (*)()>> sections{{"rules", rules}, {"wire", wireChecks}, {"mount", mountAndSecurity}, {"security", securityDescriptor}, {"basic", basicFlow}, {"sizes", sizesAndTruncation}, {"readahead", readAhead}, {"office", officePatterns}, {"directories", directories}, {"readonly", readOnlyShare}, {"failures", failuresAndRevocation}, {"caches", cachesAndIdentity}, {"listing-caches", listingCaches}, {"descriptors", openDescriptorsStayCurrent}, {"open-rename", openDescendantsFollowRename}, {"bounds-flush", boundsAndVolumeFlush}, {"bridge", bridgeAndHelper}, {"append-race", concurrentAppendsKeepBothWrites}, {"mutation-window", mutationGateKeepsChunkWindowAndBoundsWait}, {"flush-write-race", flushDoesNotForgetConcurrentWrite}, {"late-mount", lateMountIsCancelled}, {"helper", helperLossAndMissingWinFsp}, {"startup-recovery", mounterStartupAndRecovery}, {"frame-serialization", helperFramesAreSerialized}, {"queue-bounds", helperQueuesAreBounded}, {"orchestrator", orchestrator}, {"installer", installer}, {"real", realWinFsp}};
+  const std::vector<std::pair<const char*, void (*)()>> sections{{"rules", rules}, {"wire", wireChecks}, {"mount", mountAndSecurity}, {"security", securityDescriptor}, {"basic", basicFlow}, {"sizes", sizesAndTruncation}, {"readahead", readAhead}, {"office", officePatterns}, {"directories", directories}, {"readonly", readOnlyShare}, {"failures", failuresAndRevocation}, {"caches", cachesAndIdentity}, {"listing-caches", listingCaches}, {"descriptors", openDescriptorsStayCurrent}, {"open-rename", openDescendantsFollowRename}, {"bounds-flush", boundsAndVolumeFlush}, {"bridge", bridgeAndHelper}, {"append-race", concurrentAppendsKeepBothWrites}, {"mutation-window", mutationGateKeepsChunkWindowAndBoundsWait}, {"flush-write-race", flushDoesNotForgetConcurrentWrite}, {"late-mount", lateMountIsCancelled}, {"helper", helperLossAndMissingWinFsp}, {"queued-bridge", queuedBridgeCalls}, {"startup-recovery", mounterStartupAndRecovery}, {"frame-serialization", helperFramesAreSerialized}, {"queue-bounds", helperQueuesAreBounded}, {"orchestrator", orchestrator}, {"installer", installer}, {"real", realWinFsp}};
   try { for (const auto& [name, run] : sections) { try { std::cerr << "[" << name << "]\n"; run(); } catch (const std::exception& error) { ++failures; std::cerr << "FAIL exception in " << name << ": " << error.what() << "\n"; } } }
   catch (const std::exception& error) { ++failures; std::cerr << "FAIL exception: " << error.what() << "\n"; }
   std::cout << "winfsp drive backend checks: " << checks << ", failures: " << failures << "\n";

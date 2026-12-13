@@ -16,7 +16,7 @@ async function fixture(t,{desktopEventOptions}={}){
  store.createSession(store.findUser('operator'),tokenHash(token),Date.now(),60000,'admin');
  store.saveSetting('proxmox',vault.seal({endpoint:'https://fixture.invalid',tokenId:'fixture@pve!fixture',secret:'synthetic'}),'fixture');
  const vms=[810,811,812,813].map(vmid=>({vmid,node:'fixture',name:'VM'+vmid,status:'running'}));store.syncProxmox(vms,'fixture');
- function enroll(id){const code=newToken(),hostToken=newToken(),uuid='12345678-1234-4234-8234-'+id.slice(4).padStart(12,'0');store.issueEnrollment(id,uuid,tokenHash(code),admin);const value=store.consumeEnrollment(tokenHash(code),uuid,{hostname:'synthetic-host',version:'1.0.0',tokenHash:tokenHash(hostToken)});hostTokens[id]=hostToken;hostIds[id]=value.hostId;return value.hostId;}
+ function enroll(id,uuid='12345678-1234-4234-8234-'+id.slice(4).padStart(12,'0')){const code=newToken(),hostToken=newToken();store.issueEnrollment(id,uuid,tokenHash(code),admin);const value=store.consumeEnrollment(tokenHash(code),uuid,{hostname:'synthetic-host',version:'1.0.0',tokenHash:tokenHash(hostToken)});hostTokens[id]=hostToken;hostIds[id]=value.hostId;return value.hostId;}
  for(const id of [target,'pve-811','pve-813'])enroll(id);store.db.prepare("UPDATE hosts SET revoked=1 WHERE desktop_id='pve-813'").run();
  for(const vm of vms)store.assign('assigned','pve-'+vm.vmid,admin);
  const errors=[],server=await buildServer({store,vault,publicOrigin:origin,proxmox:{inventory:async()=>vms},relayOptions:{authorizationMs:60000,heartbeatMs:60000},desktopEventOptions,logger:{error:x=>errors.push(x)}});
@@ -67,17 +67,86 @@ test('idle removal deletes the Host record and enrollment, removes this desktop\
  assert.deepEqual(f.store.db.prepare("SELECT actor,subject FROM audit_events WHERE event='host_registration_removed'").all().map(row=>({...row})),[{actor:f.admin,subject:hostId+':'+target+':2'}]);
  assert.deepEqual((await f.call('/inventory')).body.desktops.map(x=>x.id),['pve-811']);
 });
-test('a Host registered again under the same VM number starts with nobody assigned',async t=>{
- const f=await fixture(t);assert.equal(f.store.setFavorite(f.user,target,true),true);
- assert.equal((await f.remove()).status,200);
- f.enroll(target);assert.ok(f.store.registeredHostIds().has(target));
+const allDevices={drives:true,printers:true,usbDevices:true,smartCards:true,serialPorts:true};
+const noDevices={drives:false,printers:false,usbDevices:false,smartCards:false,serialPorts:false};
+const allClipboard={textToRemote:true,textToLocal:true,filesToRemote:true,filesToLocal:true};
+const noClipboard={textToRemote:false,textToLocal:false,filesToRemote:false,filesToLocal:false};
+const limited={devicePolicy:{...noDevices,drives:true},clipboardPolicy:{...noClipboard,textToLocal:true}};
+async function redirectingHost(f){
+ const ws=await f.openHost(),reply=nextEvent(ws);
+ ws.send(JSON.stringify({type:'host.capabilities',capabilities:{
+  service:true,interactiveSession:true,streaming:true,virtualDisplayReady:true,
+  clipboard:true,driveProtocol:'drive-v1',printProtocol:'print-v1',usbProtocol:'usb-v1'
+ }}));
+ const ack=await reply;assert.equal(ack.type,'host.capabilities.ack');assert.equal(ack.accepted,true);
+ return ws;
+}
+function clientSession(f){
+ const token=newToken();
+ assert.ok(f.store.createSession(f.store.findUser('assigned'),tokenHash(token),Date.now(),60000,'client'));
+ return token;
+}
+async function checkGrant(f,token,devices,clipboard){
+ const headers={Origin:origin,Authorization:'Bearer '+token};
+ const response=await fetch(f.base+'/api/v1/desktops/'+target+'/connect',{method:'POST',headers:{...headers,'Content-Type':'application/json'},
+  body:JSON.stringify({mode:'stream',driveProtocol:'drive-v1',printProtocol:'print-v1',usbProtocol:'usb-v1'})});
+ const body=await response.json();
+ if(!devices){assert.equal(response.status,404);assert.equal(body.error.code,'desktop_not_found');assert.equal(body.sessionId,undefined);return;}
+ assert.equal(response.status,200);assert.deepEqual(body.clipboardPolicy,clipboard);
+ assert.equal(!!body.clipboardWebSocketUrl,Object.values(clipboard).some(Boolean));
+ for(const [key,kind] of [['drives','drive'],['printers','print'],['usbDevices','usb']]){
+  assert.equal(!!body[kind+'WebSocketUrl'],devices[key]);
+  assert.equal(body[kind+'Protocol'],devices[key]?kind+'-v1':undefined);
+ }
+ const cancel=await fetch(f.base+'/api/v1/sessions/'+body.sessionId,{method:'DELETE',headers});
+ await cancel.arrayBuffer();assert.equal(cancel.status,200);
+}
+
+for(const newMachine of [false,true])test('a Host registered again under the same VM number starts with nobody assigned'+(newMachine?' (different machine)':''),async t=>{
+ const f=await fixture(t),token=clientSession(f),oldId=f.hostIds[target],oldHash=tokenHash(f.hostTokens[target]);
+ const oldMachine=f.store.hostMachineUuid(oldId);
+ const assignment=()=>f.store.db.prepare('SELECT clipboard_permissions,rdp_redirections,sound_card_add,favorite,last_used_at FROM assignments WHERE user_id=? AND desktop_id=?').get(f.user,target);
+ f.store.updateAssignmentPolicy('assigned',target,{devicePolicy:allDevices,clipboardPolicy:allClipboard,soundCardAdd:true},f.admin);
+ f.store.updateAssignmentPolicy('assigned','pve-811',limited,f.admin);
+ assert.equal(f.store.setFavorite(f.user,target,true),true);
+ const ws=await redirectingHost(f);
+ await checkGrant(f,token,allDevices,allClipboard);
+ const before=assignment();
+ assert.ok(before.clipboard_permissions>0&&before.rdp_redirections>0&&before.sound_card_add===1&&before.favorite===1&&before.last_used_at>0);
+ assert.deepEqual(f.store.devicePolicy(f.user,target),allDevices);
+ const closed=once(ws,'close'),removed=await f.remove();assert.equal(removed.status,200);assert.equal(removed.body.removedAssignments,1);await closed;
+ assert.equal(assignment(),undefined);
+ const newId=f.enroll(target,newMachine?'22345678-1234-4234-8234-000000000810':oldMachine);
+ assert.notEqual(newId,oldId);assert.equal(f.store.hostMachineUuid(newId)!==oldMachine,newMachine);
+ assert.equal(f.store.authenticateHost(oldHash),undefined);
+ assert.ok(f.store.registeredHostIds().has(target));
  assert.equal(f.store.db.prepare('SELECT count(*) n FROM assignments WHERE desktop_id=?').get(target).n,0);
  assert.equal(f.store.listDesktops(f.user).some(row=>row.id===target),false,'the earlier user does not get the new Host');
  assert.deepEqual((await f.call('/inventory')).body.assignments.map(x=>x.desktop_id),['pve-811']);
+ await redirectingHost(f);
+ await checkGrant(f,token,null);
  // Assigning again starts from denied permissions and no favourite.
- f.store.assign('assigned',target,f.admin);const again=f.store.db.prepare('SELECT clipboard_permissions,rdp_redirections,sound_card_add,favorite,last_used_at FROM assignments WHERE user_id=? AND desktop_id=?').get(f.user,target);
- assert.deepEqual({...again},{clipboard_permissions:0,rdp_redirections:0,sound_card_add:0,favorite:0,last_used_at:null});
+ f.store.assign('assigned',target,f.admin);
+ assert.deepEqual({...assignment()},{clipboard_permissions:0,rdp_redirections:0,sound_card_add:0,favorite:0,last_used_at:null});
+ assert.deepEqual(f.store.devicePolicy(f.user,target),noDevices);
+ assert.deepEqual(f.store.clipboardPolicy(f.user,target),noClipboard);
+ assert.equal(f.store.soundCardAddAllowed(f.user,target),false);
+ assert.deepEqual(f.store.devicePolicy(f.user,'pve-811'),limited.devicePolicy);
+ assert.deepEqual(f.store.clipboardPolicy(f.user,'pve-811'),limited.clipboardPolicy);
+ await checkGrant(f,token,noDevices,noClipboard);
 });
+
+test('a fresh stream grant after demotion carries the original channels only',async t=>{
+ const f=await fixture(t);
+ await redirectingHost(f);
+ f.store.updateAssignmentPolicy('assigned',target,limited,f.admin);
+ await checkGrant(f,clientSession(f),limited.devicePolicy,limited.clipboardPolicy);
+ f.store.updateUser('assigned',{role:'admin'},f.admin);
+ await checkGrant(f,clientSession(f),allDevices,allClipboard);
+ f.store.updateUser('assigned',{role:'user'},f.admin);
+ await checkGrant(f,clientSession(f),limited.devicePolicy,limited.clipboardPolicy);
+});
+
 test('a removal without assignments records a zero count and removes nothing else',async t=>{
  const f=await fixture(t);f.store.revoke('assigned',target,f.admin);const before=JSON.stringify(f.store.db.prepare('SELECT * FROM assignments ORDER BY user_id,desktop_id').all());
  const result=await f.remove();assert.equal(result.status,200);assert.equal(result.body.removedAssignments,0);

@@ -86,7 +86,12 @@ class FsBridge {
   }
   FsMountResult mount(const FsShare& share, std::chrono::milliseconds timeout) {
     FsMountResult out; out.token = share.token;
-    { std::lock_guard lock(mutex_); registered_[share.id] = share.token; outcomes_.erase(share.token); }
+    {
+      std::lock_guard lock(mutex_);
+      const auto generation = ++nextGeneration_;
+      registered_[share.id] = {share.token, generation, share.readOnly ? 0 : generation};
+      outcomes_.erase(share.token);
+    }
     if (!send(wire::controlFrame("{\"type\":\"mount\",\"token\":" + jsonQuote(share.token) + ",\"id\":" + jsonQuote(share.id) + ",\"label\":" + jsonQuote(share.label) + ",\"readOnly\":" + (share.readOnly ? "true" : "false") + "}"))) { forget(share); out.error = "drive_map_failed"; return out; }
     std::unique_lock lock(mutex_);
     if (!changed_.wait_for(lock, timeout, [&] { return outcomes_.count(share.token) != 0 || !alive_; }) || !outcomes_.count(share.token)) {
@@ -104,7 +109,7 @@ class FsBridge {
   // them: every answer used to stay for the helper's life (a session), one
   // token per share removal, and a late or unasked one stayed too.
   bool unmount(const std::string& token, std::chrono::milliseconds timeout) {
-    { std::lock_guard lock(mutex_); for (auto it = registered_.begin(); it != registered_.end();) if (it->second == token) it = registered_.erase(it); else ++it; unmounted_.erase(token); ++unmountWaits_[token]; }
+    { std::lock_guard lock(mutex_); for (auto it = registered_.begin(); it != registered_.end();) if (it->second.token == token) it = registered_.erase(it); else ++it; unmounted_.erase(token); ++unmountWaits_[token]; }
     struct Done { FsBridge& self; const std::string& token; ~Done() { std::lock_guard lock(self.mutex_); if (const auto at = self.unmountWaits_.find(token); at != self.unmountWaits_.end() && !--at->second) { self.unmountWaits_.erase(at); self.unmounted_.erase(token); } } } done{*this, token};
     if (!send(wire::controlFrame("{\"type\":\"unmount\",\"token\":" + jsonQuote(token) + "}"))) return false;
     std::unique_lock lock(mutex_);
@@ -118,7 +123,7 @@ class FsBridge {
     uint32_t id = 0;
     {
       std::lock_guard lock(mutex_);
-      const bool registered = std::any_of(registered_.begin(), registered_.end(), [&](const auto& s) { return s.second == token; });
+      const bool registered = std::any_of(registered_.begin(), registered_.end(), [&](const auto& s) { return s.second.token == token; });
       if (!alive_ || stopped_ || openCancelled_ || !registered) return "drive_share_unknown";
       if (openId_ || nextOpenId_ == UINT32_MAX) return "drive_busy";
       id = ++nextOpenId_; openId_ = id; openToken_ = token; openDone_ = false;
@@ -132,7 +137,18 @@ class FsBridge {
     const auto error = openError_; openId_ = 0; openToken_.clear(); return error;
   }
   void cancelOpen() { { std::lock_guard lock(mutex_); openCancelled_ = true; } changed_.notify_all(); }
-  void setReadOnly(const std::string& token, bool value) { send(wire::controlFrame("{\"type\":\"readOnly\",\"token\":" + jsonQuote(token) + ",\"value\":" + (value ? "true" : "false") + "}")); }
+  void setReadOnly(const std::string& token, bool value) {
+    {
+      std::lock_guard lock(mutex_);
+      for (auto& [id, share] : registered_) {
+        if (share.token != token) continue;
+        if (value) share.writeGrant = 0;
+        else if (!share.writeGrant) share.writeGrant = ++nextGeneration_;
+        break;
+      }
+    }
+    send(wire::controlFrame("{\"type\":\"readOnly\",\"token\":" + jsonQuote(token) + ",\"value\":" + (value ? "true" : "false") + "}"));
+  }
   bool alive() { std::lock_guard lock(mutex_); return alive_ && !stopped_; }
   size_t served() { std::lock_guard lock(mutex_); return served_; }
   // Asks the helper to end, closes the transport (which also ends a helper that does not listen) and joins.
@@ -153,7 +169,11 @@ class FsBridge {
   Backend& backend_; Read read_; Write write_; std::function<void()> closeTransport_, lost_; Workers pool_;
   std::mutex mutex_, writeMutex_; std::condition_variable changed_; std::thread reader_;
   bool alive_ = true, ready_ = false, stopped_ = false; std::string readyError_; size_t served_ = 0;
-  std::map<std::string, std::string> registered_;  // share id -> token (the only shares the helper may name)
+  // Each new mount or regrant gets a fresh generation. Read-only mode
+  // retires the write grant without invalidating reads on the same mount.
+  struct Registration { std::string token; uint64_t mount, writeGrant; };
+  std::map<std::string, Registration> registered_;
+  uint64_t nextGeneration_ = 0;
   std::map<std::string, FsMountResult> outcomes_; std::set<std::string> unmounted_; std::map<std::string, unsigned> unmountWaits_;
   uint32_t nextOpenId_ = 0, openId_ = 0; std::string openToken_, openError_;
   bool openDone_ = false, openCancelled_ = false;
@@ -162,7 +182,7 @@ class FsBridge {
   void forget(const FsShare& share) {
     std::lock_guard lock(mutex_);
     const auto found = registered_.find(share.id);
-    if (found != registered_.end() && found->second == share.token) registered_.erase(found);
+    if (found != registered_.end() && found->second.token == share.token) registered_.erase(found);
     outcomes_.erase(share.token);
   }
   void readLoop() {
@@ -180,11 +200,31 @@ class FsBridge {
     Call parsed;
     const auto answer = [this, id = frame.id](Result result) { send(wire::resultFrame(id, result)); };
     if (!wire::callParse(frame, parsed)) { Result r; r.error = "drive_invalid_path"; answer(std::move(r)); return; }
-    { std::unique_lock lock(mutex_); const auto known = registered_.find(parsed.share); if (known == registered_.end()) { Result r; r.error = "drive_share_unknown"; lock.unlock(); answer(std::move(r)); return; } ++served_; }
-    if (!pool_.post([this, parsed = std::move(parsed), answer]() mutable {
+    uint64_t mountGeneration, writeGrant;
+    {
+      std::unique_lock lock(mutex_);
+      const auto known = registered_.find(parsed.share);
+      if (known == registered_.end()) { Result r; r.error = "drive_share_unknown"; lock.unlock(); answer(std::move(r)); return; }
+      mountGeneration = known->second.mount;
+      writeGrant = known->second.writeGrant;
+      ++served_;
+    }
+    if (!pool_.post([this, parsed = std::move(parsed), mountGeneration, writeGrant, answer]() mutable {
       Result result;
-      try { auto future = backend_.submit(std::move(parsed)); result = future.get(); }
-      catch (...) { result.error = "drive_io_failed"; }
+      {
+        // A queued call belongs to the original mount even if the share id
+        // has been reused. Never hold the bridge lock while waiting for I/O.
+        std::lock_guard lock(mutex_);
+        const auto current = registered_.find(parsed.share);
+        if (stopped_ || !alive_) result.error = "drive_unavailable";
+        else if (current == registered_.end() || current->second.mount != mountGeneration) result.error = "drive_share_unknown";
+        else if (parsed.op != Op::stat && parsed.op != Op::list && parsed.op != Op::read && parsed.op != Op::flush &&
+                 (!writeGrant || current->second.writeGrant != writeGrant)) result.error = "drive_read_only";
+      }
+      if (result.ok()) {
+        try { auto future = backend_.submit(std::move(parsed)); result = future.get(); }
+        catch (...) { result.error = "drive_io_failed"; }
+      }
       answer(std::move(result));
     })) { Result r; r.error = "drive_busy"; answer(std::move(r)); }
   }
@@ -193,7 +233,7 @@ class FsBridge {
     const auto type = json.get("type").string(), token = json.get("token").string();
     bool orphanedMount = false;
     { std::lock_guard lock(mutex_);
-      const bool registered = std::any_of(registered_.begin(), registered_.end(), [&](const auto& share) { return share.second == token; });
+      const bool registered = std::any_of(registered_.begin(), registered_.end(), [&](const auto& share) { return share.second.token == token; });
       if (type == "ready") ready_ = true;
       else if (type == "unavailable") readyError_ = json.get("error").string().empty() ? "drive_helper_failed" : "winfsp_missing";
       else if (type == "mounted") {

@@ -42,10 +42,10 @@ async function fixture(t, relayOptions = {}) {
   await new Promise(resolve => server.listen(0, '127.0.0.1', resolve));
   const base = `http://127.0.0.1:${server.address().port}`;
   t.after(async () => { await new Promise(resolve => server.close(resolve)); store.close(); });
-  async function call(path, { method = 'GET', data, token, cookie, csrf } = {}) {
+  async function call(path, { method = 'GET', data, token, cookie, csrf, context } = {}) {
     data = captureAssignmentInput(store, path, data);
     const response = await fetch(base + '/api/v1' + path, { method,
-      headers: { ...(token ? { Authorization: 'Bearer ' + token } : {}), ...(cookie ? { Cookie: cookie } : {}), ...(method !== 'GET' ? { 'Content-Type': 'application/json', Origin: origin, ...(csrf ? { 'X-CSRF-Token': csrf } : {}) } : {}) },
+      headers: { ...(context ? { 'X-Multitap-Takeover-Context': context } : {}), ...(token ? { Authorization: 'Bearer ' + token } : {}), ...(cookie ? { Cookie: cookie } : {}), ...(method !== 'GET' ? { 'Content-Type': 'application/json', Origin: origin, ...(csrf ? { 'X-CSRF-Token': csrf } : {}) } : {}) },
       body: data === undefined ? undefined : JSON.stringify(data) });
     return { status: response.status, body: await response.json(), headers: response.headers };
   }
@@ -106,7 +106,7 @@ async function streaming(f, hostWs, { header = channelHeader, resume = true } = 
   await client.take(type('stream.info'));
   hostWs.send(frame(true, 1));
   await client.take(Buffer.isBuffer);
-  return { id: start.sessionId, url, client, token, start };
+  return { id: start.sessionId, url, client, token, start, response: connection.body };
 }
 const dialClient = (f, s, kind) => socket(f.wsUrl(`/api/v1/sessions/${s.id}/${kind}`), 'Bearer ' + f.alice);
 const dialHost = (f, s, kind) => socket(f.wsUrl(`/api/v1/hosts/sessions/${s.id}/${kind}`), 'Host ' + f.hostToken);
@@ -367,4 +367,123 @@ test('new pairs are bounded per channel and session', async t => {
   f.server.relay.channels.windowMs = 1; await delay(20);
   await pair(f, s, 'usb');
   s.client.close(1000);
+});
+
+// R7. The old desktop is still online and fully capable in both cases.
+// Only the current account's assignment may grant a side channel.
+const noClipboard = Object.fromEntries(clipboardPolicyKeys.map(key => [key, false]));
+const target = '/desktops/pve-170';
+
+async function retired(f, control, old, channels, reason) {
+  const message = await old.client.take(type('session.ended'));
+  assert.equal(message.reason, reason);
+  if (reason === 'taken_over') {
+    assert.equal(message.detail, 'other_account');
+    assert.equal(message.by, 'bobby');
+  }
+  assert.ok((await control.take(type('input.reset'))).sessionId === old.id);
+  const stop = await control.take(type('session.stop'));
+  assert.ok(stop.sessionId === old.id);
+  assert.equal(stop.reason, reason);
+  await old.client.ended;
+  for (const kind of kinds) {
+    for (const role of ['client', 'host']) {
+      const ws = channels[kind][role];
+      assert.equal((await ws.take(type(kind + '.error'))).reason, 'session_ended', kind + ' ' + role);
+      await ws.ended;
+    }
+    assert.equal(await status(dialClient(f, old, kind)), 401, kind + ' retired client');
+    assert.equal(await status(dialHost(f, old, kind)), 401, kind + ' retired Host');
+  }
+  assert.equal(await status(socket(old.url, 'Bearer ' + f.alice,
+    { 'X-Multitap-Resume': old.token.token, ...channelHeader })), 401);
+  assert.equal(f.server.relay.sessions.has(old.id), false);
+}
+
+async function restricted(f, current, drives) {
+  const { response, start } = current;
+  assert.ok(response.sessionId === current.id);
+  for (const payload of [response, start]) {
+    assert.deepEqual(payload.clipboardPolicy, noClipboard);
+    for (const key of ['usbProtocol', 'usbGrant', 'printProtocol']) assert.equal(key in payload, false, key);
+    assert.equal(payload.driveProtocol, drives ? 'drive-v1' : undefined);
+  }
+  for (const kind of kinds) {
+    const granted = drives && kind === 'drive';
+    assert.equal(typeof response[kind + 'WebSocketUrl'], granted ? 'string' : 'undefined', kind + ' connect');
+    assert.equal(typeof start[kind + 'Url'], granted ? 'string' : 'undefined', kind + ' start');
+    if (granted) continue;
+    const refused = kind === 'clipboard' ? 403 : 401;
+    assert.equal(await status(dialClient(f, current, kind)), refused, kind + ' restricted client');
+    assert.equal(await status(dialHost(f, current, kind)), refused, kind + ' restricted Host');
+  }
+}
+
+test('An ordinary account takeover closes all old pairs and grants only the new account’s drive', { timeout: 15000 }, async t => {
+  const f = await fixture(t), control = await host(f);
+  const user = f.store.findUser('alice');
+  assert.equal(user.role, 'user');
+  f.store.addUser({ name: 'bobby', passwordHash: user.password_hash, role: 'user' });
+  assert.equal((await f.call('/admin/assignments/batch', { ...f.admin, method: 'PUT',
+    data: { username: 'bobby', assignments: [{ desktopId: 'pve-170', devicePolicy: { ...deny, drives: true }, clipboardPolicy: noClipboard }] } })).status, 200);
+  const login = await f.call('/auth/login', { method: 'POST', data: { username: 'bobby', password } });
+  assert.equal(login.status, 200);
+  const token = login.body.sessionToken;
+  const old = await streaming(f, control), channels = await pairs(f, old);
+  const busy = await f.call(target + '/connect', { method: 'POST', token, context: 'v1' });
+  assert.equal(busy.status, 409);
+  assert.equal(busy.body.error.code, 'desktop_busy');
+  const { takeover, takeoverOffer } = busy.body.error.details;
+  assert.equal(takeover, true);
+  assert.deepEqual(takeoverOffer.sessions.map(item => item.username), ['alice']);
+  // A review by itself cannot end the current user's stream.
+  control.send(frame(true, 2));
+  assert.equal((await old.client.take(Buffer.isBuffer))[12], 2);
+
+  const accept = () => f.call(target + '/takeover', { method: 'POST', token, context: 'v1', data: { context: takeoverOffer.context } });
+  const confirmed = await accept();
+  assert.equal(confirmed.status, 200);
+  assert.equal(confirmed.body.released, true);
+  await retired(f, control, old, channels, 'taken_over');
+  // The existing helpers use f.alice as the client credential. Keep the first
+  // account available for the cross-account check below.
+  const incoming = { ...f, alice: token };
+  const current = await streaming(incoming, control);
+  assert.ok(current.id !== old.id);
+  await restricted(incoming, current, true);
+  assert.equal(await status(dialClient(f, current, 'drive')), 401);
+  const drive = await pair(incoming, current, 'drive');
+  const shared = { type: 'drive.shares', shares: [{ id: 'd00000001', name: 'Fixture', readOnly: false }] };
+  drive.client.json(shared);
+  assert.deepEqual(await drive.host.take(type('drive.shares')), shared);
+  const replay = await accept();
+  assert.equal(replay.status, 409);
+  assert.equal(replay.body.error.code, 'takeover_context_stale');
+  assert.equal(f.store.db.prepare("SELECT COUNT(*) n FROM audit_events WHERE event='session_taken_over'").get().n, 1);
+  control.send(frame(true, 3));
+  assert.equal((await current.client.take(Buffer.isBuffer))[12], 3);
+  current.client.json({ type: 'session.stop' });
+  assert.equal((await control.take(type('session.stop'))).reason, 'client_stopped');
+});
+
+test('Revoking the entire assignment closes every pair and reassigning starts without device grants', { timeout: 15000 }, async t => {
+  const f = await fixture(t), control = await host(f);
+  const old = await streaming(f, control), channels = await pairs(f, old);
+  const data = { username: 'alice', desktopId: 'pve-170' };
+  assert.equal((await f.call('/admin/assignments', { ...f.admin, method: 'DELETE', data })).status, 200);
+  await retired(f, control, old, channels, 'authorization_revoked');
+  assert.equal((await f.call('/auth/me', { token: f.alice })).status, 200);
+  assert.deepEqual((await f.call('/desktops', { token: f.alice })).body.desktops, []);
+  assert.equal((await f.call(target + '/connect', { method: 'POST', token: f.alice })).status, 404);
+  assert.equal((await f.call('/admin/assignments', { ...f.admin, method: 'POST', data })).status, 200);
+  const account = f.store.findUser('alice');
+  assert.deepEqual(f.store.devicePolicy(account.id, data.desktopId), deny);
+  assert.deepEqual(f.store.clipboardPolicy(account.id, data.desktopId), noClipboard);
+  const current = await streaming(f, control);
+  assert.ok(current.id !== old.id);
+  await restricted(f, current, false);
+  control.send(frame(true, 4));
+  assert.equal((await current.client.take(Buffer.isBuffer))[12], 4);
+  current.client.json({ type: 'session.stop' });
+  assert.equal((await control.take(type('session.stop'))).reason, 'client_stopped');
 });

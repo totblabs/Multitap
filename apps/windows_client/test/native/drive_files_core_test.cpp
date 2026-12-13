@@ -435,6 +435,87 @@ int main() {
     reparse.Close("guard");
   }
 
+  // The source and destination parent are already pinned, but no rename has
+  // been issued yet. Ending the share now must retire this operation even if
+  // a replacement channel immediately reopens the same id and directory.
+  for (const bool reopen : {false, true}) {
+    const auto folder = base + (reopen ? L"\\reopened" : L"\\retired");
+    const auto source = folder + L"\\old.txt", target = folder + L"\\new.txt";
+    Check(CreateDirectoryW(folder.c_str(), nullptr) && WriteFileText(source, "original"), "fixture pending rename");
+    bool interrupted = false;
+    Files* active = nullptr;
+    Files pending([&] {
+      if (interrupted) return;
+      active->Close("pending");
+      if (reopen) active->Open("pending", folder, false);
+      interrupted = true;
+    });
+    active = &pending;
+    Expect("open pending rename share", [&] { pending.Open("pending", folder, false); }, "ok");
+    const auto rename = [&] { pending.Rename("pending", L"old.txt", L"new.txt", false); };
+    Expect(reopen ? "a replacement root cannot authorize a retired rename" : "close retires a pending rename",
+           rename, "drive_share_unknown");
+    Check(interrupted && pending.Has("pending") == reopen, "the intended root change completed before rename");
+    Check(ReadFileText(source) == "original" && GetFileAttributesW(target.c_str()) == INVALID_FILE_ATTRIBUTES,
+          reopen ? "reopening the same id keeps the original file" : "closing the share keeps the original file");
+    if (reopen) {
+      Expect("a fresh rename uses the replacement root", rename, "ok");
+      Check(ReadFileText(target) == "original", "the fresh rename kept the file contents");
+      pending.Close("pending");
+    }
+  }
+
+  // Exercise the same binding and disposal queue as the platform channel.
+  // A worker may already have locked a ticket before the UI retires it.
+  {
+    multitap::drive::ShareBindings shares;
+    const auto folder = base + L"\\bindings";
+    Check(CreateDirectoryW(folder.c_str(), nullptr) != 0, "binding fixture");
+    const auto path = folder + L"\\current.txt";
+    Check(WriteFileText(path, "first"), "binding fixture bytes");
+    const auto other = shares.BeginOpen("other", true);
+    other.lock()->Open("other", outside, true);
+    auto first = shares.BeginOpen("one", true).lock();
+    first->Open("one", folder, false);
+    const auto queued = shares.Bind("one");
+    shares.Revoke("one");
+    shares.Revoke("one");
+    const auto second = shares.BeginOpen("one", true);
+    second.lock()->Open("one", folder, false);
+    shares.FailedOpen("one", queued);
+    Check(shares.Bind("one").lock() == second.lock(), "late failed open leaves the new opening intact");
+    Check(!shares.Current("one", queued) && shares.Current("one", second),
+          "completed reads still belong to their original opening");
+    const uint8_t data[] = {'o', 'k'};
+    Expect("stale write on same directory", [&] {
+      queued.lock()->Write("one", L"current.txt", 0, data, sizeof(data), true);
+    }, "drive_share_unknown");
+    Expect("late open on revoked instance", [&] { first->Open("one", folder, false); }, "drive_share_unknown");
+    Check(ReadFileText(path) == "first", "retired write changed no bytes");
+    Check(first->Retired() && shares.PendingRelease(), "revocation precedes physical release");
+    first.reset();
+    Check(!queued.expired(), "handle retained for worker cleanup");
+    std::thread dispose([&] { shares.TakeRelease().reset(); });
+    dispose.join();
+    Check(queued.expired() && !shares.PendingRelease(), "worker releases old handle just once");
+    Expect("new opening can write", [&] {
+      second.lock()->Write("one", L"current.txt", 0, data, sizeof(data), true);
+    }, "ok");
+    Check(ReadFileText(path) == "ok", "fresh bytes visible");
+    Check(shares.BeginOpen("one", false).expired() && shares.Bind("one").expired(),
+          "a full queue refuses a new open and retires old access");
+    Expect("busy reopen revokes previous write access", [&] { second.lock()->Delete("one", L"current.txt"); },
+           "drive_share_unknown");
+    Check(ReadFileText(path) == "ok" && other.lock()->Has("other"), "retirement does not affect other shares");
+    const auto opening = shares.BeginOpen("one", true);
+    shares.RevokeAll();
+    Expect("an open queued before shutdown cannot start later", [&] { opening.lock()->Open("one", folder, false); },
+           "drive_share_unknown");
+    Check(other.lock()->Retired(), "shutdown revokes every opening");
+    while (shares.PendingRelease()) shares.TakeRelease().reset();
+    Check(other.expired() && second.expired() && opening.expired(), "no retained directories after shutdown");
+  }
+
   // read-only share: reads only
   Expect("open read-only", [&] { files.Open("ro", share, true); }, "ok");
   Expect("read-only read", [&] { bytes = files.Read("ro", L"a.txt", 0, 5); }, "ok");

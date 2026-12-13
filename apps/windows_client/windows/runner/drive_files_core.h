@@ -14,7 +14,9 @@
 // adapter impersonates the desktop user; see drive_channel.h).
 #include <windows.h>
 
+#include <atomic>
 #include <cstdint>
+#include <deque>
 #include <functional>
 #include <map>
 #include <memory>
@@ -77,6 +79,11 @@ class Files {
   std::wstring Open(const std::string& share, const std::wstring& path, bool readOnly);
   void Close(const std::string& share);
   bool Has(const std::string& share) const;
+  // A channel binds one Files instance to one opening of a share. A
+  // superseded instance never serves a new opening, even with the same id.
+  // Revocation on the platform thread must not close a network handle there.
+  void Retire() noexcept { retired_.store(true); }
+  bool Retired() const noexcept { return retired_.load(); }
 
   // Where the shared folder stands now. The share follows the folder itself
   // (a handle opened at Open with share-all, whose file ID is checked), not the
@@ -131,9 +138,58 @@ class Files {
   // The root as refreshed just now (a copy); stores the result back.
   Root Refreshed(const std::string& share);
   Root RootOf(const std::string& share);
+  void RequireCurrent(const std::string& share, const Root& root) const;
+  std::atomic<bool> retired_{false};
   mutable std::mutex mutex_;
   std::map<std::string, Root> roots_;
   std::function<void()> beforeRename_;
+};
+
+// Guarded by the channel's queue mutex. Bind at enqueue time, not when a
+// worker finally runs. Only workers release the last directory handle.
+class ShareBindings {
+ public:
+  using Ticket = std::weak_ptr<Files>;
+
+  Ticket Bind(const std::string& id) const {
+    const auto at = active_.find(id);
+    return at == active_.end() ? Ticket{} : Ticket(at->second);
+  }
+  bool Current(const std::string& id, const Ticket& opening) const {
+    const auto at = active_.find(id);
+    return at != active_.end() && !opening.owner_before(at->second) && !at->second.owner_before(opening);
+  }
+  void Revoke(const std::string& id) {
+    const auto at = active_.find(id);
+    if (at == active_.end()) return;
+    at->second->Retire();
+    retired_.push_back(std::move(at->second));
+    active_.erase(at);
+  }
+  Ticket BeginOpen(const std::string& id, bool room) {
+    // A failed mode change must not leave the old writable share enabled.
+    Revoke(id);
+    if (!room) return {};
+    auto owner = std::make_shared<Files>();
+    active_.emplace(id, owner);
+    return owner;
+  }
+  void FailedOpen(const std::string& id, const Ticket& opening) {
+    if (Current(id, opening)) Revoke(id);
+  }
+  void RevokeAll() {
+    while (!active_.empty()) Revoke(active_.begin()->first);
+  }
+  bool PendingRelease() const { return !retired_.empty(); }
+  std::shared_ptr<Files> TakeRelease() {
+    auto old = std::move(retired_.front());
+    retired_.pop_front();
+    return old;
+  }
+
+ private:
+  std::map<std::string, std::shared_ptr<Files>> active_;
+  std::deque<std::shared_ptr<Files>> retired_;
 };
 
 }  // namespace multitap::drive

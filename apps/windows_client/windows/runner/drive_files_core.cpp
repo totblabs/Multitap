@@ -263,13 +263,15 @@ void SetLength(HANDLE handle, uint64_t length) {
   if (!SetFileInformationByHandle(handle, FileEndOfFileInfo, &info, sizeof(info))) FailLast();
 }
 
-void WriteAt(HANDLE handle, uint64_t offset, const uint8_t* data, size_t size) {
+template <class Check>
+void WriteAt(HANDLE handle, uint64_t offset, const uint8_t* data, size_t size, Check check) {
   LARGE_INTEGER position{};
   position.QuadPart = static_cast<LONGLONG>(offset);
   if (!SetFilePointerEx(handle, position, nullptr, FILE_BEGIN)) FailLast();
   size_t written = 0;
   while (written < size) {
     DWORD count = 0;
+    check();
     if (!WriteFile(handle, data + written, static_cast<DWORD>(std::min<size_t>(size - written, 1 << 20)), &count, nullptr)) FailLast();
     if (!count) Fail("drive_io_failed");
     written += count;
@@ -374,24 +376,31 @@ Files::Root Files::Refreshed(const std::string& share) {
   {
     std::lock_guard lock(mutex_);
     const auto found = roots_.find(share);
-    if (found == roots_.end()) Fail("drive_share_unknown");
+    if (Retired() || found == roots_.end()) Fail("drive_share_unknown");
     copy = found->second;
   }
   Refresh(copy);  // I/O on the root's handle, outside the lock
   {
     std::lock_guard lock(mutex_);
     const auto found = roots_.find(share);
-    // Stored back only when the share is still the one that was refreshed
-    // (it may have been closed or re-opened meanwhile).
-    if (found != roots_.end() && found->second.handle == copy.handle) {
-      found->second.deleted = copy.deleted;
-      found->second.offline = copy.offline;
-      found->second.offlineError = copy.offlineError;
-      found->second.final = copy.final;
-      found->second.prefix = copy.prefix;
-    }
+    if (Retired() || found == roots_.end() || found->second.handle != copy.handle) Fail("drive_share_unknown");
+    found->second.deleted = copy.deleted;
+    found->second.offline = copy.offline;
+    found->second.offlineError = copy.offlineError;
+    found->second.final = copy.final;
+    found->second.prefix = copy.prefix;
   }
   return copy;
+}
+
+// Resolving a path or opening an existing handle can take a network timeout.
+// Recheck the *same opening* before each mutation, outside of any blocking
+// I/O. An operation already submitted to Windows cannot be taken back.
+void Files::RequireCurrent(const std::string& share, const Root& root) const {
+  std::lock_guard lock(mutex_);
+  const auto found = roots_.find(share);
+  if (Retired() || found == roots_.end() || found->second.handle != root.handle) Fail("drive_share_unknown");
+  if (found->second.deleted || found->second.offline) Fail("drive_not_found");
 }
 
 Files::Root Files::RootOf(const std::string& share) {
@@ -415,10 +424,11 @@ Files::Status Files::StatusOf(const std::string& share) {
 
 bool Files::Has(const std::string& share) const {
   std::lock_guard lock(mutex_);
-  return roots_.count(share) != 0;
+  return !Retired() && roots_.count(share) != 0;
 }
 
 std::wstring Files::Open(const std::string& share, const std::wstring& path, bool readOnly) {
+  if (Retired()) Fail("drive_share_unknown");
   if (share.empty() || share.size() > 32 || share.find_first_not_of("ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789_-") != std::string::npos) Fail("drive_invalid_path");
   const auto full = LongPath(path);
   // The root the user picked may itself be a link; it is resolved once here.
@@ -438,6 +448,7 @@ std::wstring Files::Open(const std::string& share, const std::wstring& path, boo
   const std::wstring label = LabelOf(root.final);
   {
     std::lock_guard lock(mutex_);
+    if (Retired()) Fail("drive_share_unknown");
     roots_[share] = std::move(root);
   }
   return label;
@@ -533,10 +544,12 @@ std::vector<uint8_t> Files::Read(const std::string& share, const std::wstring& p
   DWORD total = 0;
   while (total < length) {
     DWORD count = 0;
+    RequireCurrent(share, root);
     if (!ReadFile(handle.value, out.data() + total, length - total, &count, nullptr)) FailLast();
     if (!count) break;
     total += count;
   }
+  RequireCurrent(share, root);
   out.resize(total);
   return out;
 }
@@ -554,14 +567,19 @@ void Files::Write(const std::string& share, const std::wstring& path, uint64_t o
   if (!truncate && walk.existing < segments.size()) Fail("drive_not_found");
   const auto parent = PinParent(root.final, root.prefix, segments);
   const auto full = root.prefix + Join(segments);
+  RequireCurrent(share, root);
   Handle handle(CreateFileW(full.c_str(), GENERIC_WRITE | FILE_READ_ATTRIBUTES, kShareAll, nullptr,
                             truncate ? OPEN_ALWAYS : OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr));
   if (!handle.valid()) FailLast();
   // Nothing is changed before the opened file is known to be inside the share.
   (void)RequireWithin(root.final, root.prefix, handle.value);
+  RequireCurrent(share, root);
   MarkWritten(handle.value, full);
-  if (truncate) SetLength(handle.value, 0);
-  WriteAt(handle.value, offset, data, size);
+  if (truncate) {
+    RequireCurrent(share, root);
+    SetLength(handle.value, 0);
+  }
+  WriteAt(handle.value, offset, data, size, [&] { RequireCurrent(share, root); });
 }
 
 void Files::SetSize(const std::string& share, const std::wstring& path, uint64_t size) {
@@ -581,6 +599,7 @@ void Files::SetSize(const std::string& share, const std::wstring& path, uint64_t
   BY_HANDLE_FILE_INFORMATION info{};
   if (!GetFileInformationByHandle(handle.value, &info)) FailLast();
   if (IsDirectory(info.dwFileAttributes)) Fail("drive_is_directory");
+  RequireCurrent(share, root);
   SetLength(handle.value, size);  // growing zero-fills (sparse where the volume allows)
 }
 
@@ -598,6 +617,7 @@ void Files::Flush(const std::string& share, const std::wstring& path) {
   // locked it or its attributes changed. Failure to flush is not a durable ACK.
   if (!handle.valid()) FailLast();
   (void)RequireWithin(root.final, root.prefix, handle.value);
+  RequireCurrent(share, root);
   if (!FlushFileBuffers(handle.value)) FailLast();
 }
 
@@ -615,6 +635,7 @@ void Files::Create(const std::string& share, const std::wstring& path, bool dir,
   const auto full = root.prefix + Join(segments);
   if (dir) {
     if (exists) Fail("drive_exists");
+    RequireCurrent(share, root);
     if (!CreateDirectoryW(full.c_str(), nullptr)) FailLast();
     Handle handle(CreateFileW(full.c_str(), FILE_READ_ATTRIBUTES, kShareAll, nullptr, OPEN_EXISTING,
                               FILE_FLAG_OPEN_REPARSE_POINT | FILE_FLAG_BACKUP_SEMANTICS, nullptr));
@@ -624,12 +645,17 @@ void Files::Create(const std::string& share, const std::wstring& path, bool dir,
   }
   if (exists && IsDirectory(walk.attributes)) Fail(truncate ? "drive_is_directory" : "drive_exists");
   if (exists && !truncate) Fail("drive_exists");
+  RequireCurrent(share, root);
   Handle handle(CreateFileW(full.c_str(), GENERIC_WRITE | FILE_READ_ATTRIBUTES, kShareAll, nullptr,
                             truncate ? OPEN_ALWAYS : CREATE_NEW, FILE_ATTRIBUTE_NORMAL, nullptr));
   if (!handle.valid()) FailLast();
   (void)RequireWithin(root.final, root.prefix, handle.value);
+  RequireCurrent(share, root);
   MarkWritten(handle.value, full);
-  if (truncate) SetLength(handle.value, 0);
+  if (truncate) {
+    RequireCurrent(share, root);
+    SetLength(handle.value, 0);
+  }
 }
 
 void Files::Rename(const std::string& share, const std::wstring& path, const std::wstring& to, bool replace) {
@@ -674,6 +700,7 @@ void Files::Rename(const std::string& share, const std::wstring& path, const std
   const auto toError = reinterpret_cast<StatusToError>(reinterpret_cast<void*>(GetProcAddress(module, "RtlNtStatusToDosError")));
   if (!set || !toError) FailError(ERROR_NOT_SUPPORTED);
   if (beforeRename_) beforeRename_();
+  RequireCurrent(share, root);
   IO_STATUS_BLOCK io{};
   LONG status = set(source.value, &io, info, ULONG(storage.size()), FILE_INFORMATION_CLASS(10));
   if (status == 0x103) { if (WaitForSingleObject(source.value, INFINITE) != WAIT_OBJECT_0) FailLast(); status = io.Status; }
@@ -694,6 +721,7 @@ void Files::Delete(const std::string& share, const std::wstring& path) {
   // when empty (ERROR_DIR_NOT_EMPTY otherwise).
   FILE_DISPOSITION_INFO disposition{};
   disposition.DeleteFile = TRUE;
+  RequireCurrent(share, root);
   if (!SetFileInformationByHandle(handle.value, FileDispositionInfo, &disposition, sizeof(disposition))) FailLast();
 }
 
@@ -710,6 +738,7 @@ void Files::Touch(const std::string& share, const std::wstring& path, int64_t mo
   if (!handle.valid()) FailLast();
   (void)RequireWithin(root.final, root.prefix, handle.value);
   const FILETIME time = FileTime(modified);
+  RequireCurrent(share, root);
   if (!SetFileTime(handle.value, nullptr, nullptr, &time)) FailLast();
 }
 
