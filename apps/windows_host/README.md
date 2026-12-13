@@ -33,7 +33,7 @@ Windows VM(또는 Windows PC) 안에서 실행되는 Multitap 프로그램입니
 
 ## 빌드
 
-빌드 준비(Visual Studio Build Tools, Flutter, x264와 NASM, 드라이버와 SDK 받기)는 저장소의 [README.md](../../README.md) "소스에서 빌드"를 따릅니다.
+Visual Studio Build Tools와 Flutter, x264, NASM, 드라이버와 SDK를 준비하는 방법은 [공개 Host 빌드 안내](https://github.com/totblabs/Multitap/blob/main/docs/building.md#host-1)를 따릅니다.
 
 ```powershell
 powershell -File tools\host-installer\build-native.ps1 -Source apps\windows_host -Build .artifacts\host-native
@@ -41,5 +41,5 @@ powershell -File tools\host-installer\build-native.ps1 -Source apps\windows_host
 
 - `MultitapHost.exe`와 `MultitapHostTool.exe`를 빌드하고 Host C++ 테스트를 실행합니다. x264는 `.tools\x264`(고정 커밋, 수정 없음을 CMake가 확인), NASM은 `.tools\nasm-2.16.03\nasm.exe`를 씁니다.
 - Host 설정 창은 `tools\build-portable-windows.ps1 -Variant HostSettings`로 빌드합니다.
-- 설치 파일은 `tools\host-installer\reversion-msi.ps1`(이전 버전의 패키지와 설치된 모습 그대로의 파일 폴더로 새 버전 패키지를 만듦)과 `tools\host-installer\build.ps1 -Msi <패키지> -Version <버전>`으로 만듭니다.
+- `tools\release\host-corresponding-source.ps1`로 대응 소스 ZIP을 만듭니다. `tools\host-installer`의 `stage-payload.ps1`로 설치할 파일을 모으고 `new-msi.ps1`로 새 MSI를 만듭니다. `build.ps1`로 설치 EXE를 만들 때도 이전 Host 패키지는 필요하지 않습니다.
 - 설치된 `bin\`에는 `THIRD-PARTY-NOTICES.txt`, `COPYING.*`, Host 소스 묶음(`host-native-corresponding-source-<버전>.zip`)과 `native-display-driver\`, `driver\`, `usb-driver\`, `winfsp\`가 들어 있습니다. 외부 구성요소와 라이선스는 [THIRD_PARTY_NOTICES.md](../../THIRD_PARTY_NOTICES.md)에 있습니다.

@@ -19,6 +19,37 @@ import 'drive_session_test.dart'
     show DriveSocket, FakeFiles, driveUrl, flush, ready, sessionId;
 import 'helpers/pump_work.dart';
 
+// A different session can use the same local id for a different folder.
+// Make that collision deterministic and record any misdirected confirmation.
+class _ReplacementPanelDrive extends DriveSession {
+  _ReplacementPanelDrive(String id)
+    : folder = DriveShare(id: id, path: r'C:\New', label: 'New'),
+      super(
+        url: driveUrl.replace(path: '/api/v1/sessions/other-panel/drive'),
+        token: 'not-persisted',
+        sessionId: 'other-panel',
+        files: FakeFiles(),
+        log: ProductLog(),
+      ) {
+    folder
+      ..state = DriveShareState.mapped
+      ..letter = 'X';
+    this.ready = true;
+  }
+
+  final DriveShare folder;
+  final removed = <String>[];
+
+  @override
+  List<DriveShare> get shares => removed.contains(folder.id) ? [] : [folder];
+
+  @override
+  Future<void> remove(String id) async {
+    removed.add(id);
+    notifyListeners();
+  }
+}
+
 void main() {
   late DriveSocket socket;
   late FakeFiles files;
@@ -418,6 +449,79 @@ void main() {
     await tester.pumpAndSettle();
     expect(drive.shares, isEmpty);
   });
+
+  for (final change in ['disposed', 'replaced', 'reused']) {
+    testWidgets('late folder confirmation targets its original panel ($change)', (
+      tester,
+    ) async {
+      final original = await open(tester, const [
+        DriveFolder(path: r'C:\Old', label: 'Old'),
+        DriveFolder(path: r'C:\Keep', label: 'Keep'),
+      ]);
+      addTearDown(original.close);
+      final old = original.shares.first;
+      final keep = original.shares.last;
+      final next = _ReplacementPanelDrive(old.id);
+      final panel = ValueNotifier<DriveSession?>(original);
+      addTearDown(panel.dispose);
+      await tester.pumpWidget(
+        MaterialApp(
+          theme: buildAppTheme(brightness: Brightness.dark),
+          home: Scaffold(
+            body: Center(
+              child: SizedBox(
+                width: 384,
+                child: ValueListenableBuilder<DriveSession?>(
+                  valueListenable: panel,
+                  builder: (context, drive, _) => drive == null
+                      ? const SizedBox.shrink()
+                      : DrivePanel(
+                          drive: drive,
+                          dialogContext: Navigator.of(context).overlay!.context,
+                        ),
+                ),
+              ),
+            ),
+          ),
+        ),
+      );
+      final firstPanel = tester.element(find.byType(DrivePanel));
+      await tester.tap(find.byKey(ValueKey('drive-remove-${old.id}')));
+      await pumpWork(tester);
+      final confirm = find.byKey(const Key('drive-remove-confirm-yes'));
+      expect(confirm, findsOneWidget);
+
+      // The dialog belongs to the navigator. Its original panel may be
+      // disposed, rebuilt from scratch, or rebound to a different drive.
+      if (change != 'reused') {
+        panel.value = null;
+        await tester.pump();
+        expect(firstPanel.mounted, isFalse);
+        expect(find.byType(DrivePanel), findsNothing);
+      }
+      if (change != 'disposed') {
+        panel.value = next;
+        await tester.pump();
+        expect(firstPanel.mounted, change == 'reused');
+        expect(find.text('New'), findsOneWidget);
+      }
+      expect(confirm, findsOneWidget);
+      expect(original.shares, [old, keep]);
+      await tester.tap(confirm);
+      await tester.runAsync(flush);
+      await pumpWork(tester);
+
+      expect(tester.takeException(), isNull);
+      expect(confirm, findsNothing);
+      expect(original.shares, [keep]);
+      expect(files.closed, [old.id]);
+      expect(files.opened.keys, [keep.id]);
+      final offered = socket.lastOf('drive.shares')['shares'] as List;
+      expect((offered.single as Map)['id'], keep.id);
+      expect(next.removed, isEmpty);
+      expect(next.shares.single.path, r'C:\New');
+    });
+  }
 
   testWidgets('a shared folder deleted on the PC ends its share and says so', (
     tester,

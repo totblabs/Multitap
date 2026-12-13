@@ -5,13 +5,18 @@ param(
   [Parameter(Mandatory)][string]$Msi,
   [Parameter(Mandatory)][ValidatePattern('^\d+\.\d+\.\d+$')][string]$Version,
   # Where the <version>-<time> folder goes (a scratch build for checks names another folder).
-  [string]$OutRoot = '.artifacts\host-installer'
+  [string]$OutRoot = '.artifacts\host-installer',
+  [string]$ToolRoot = ''
 )
 $ErrorActionPreference = 'Stop'
 $root = [IO.Path]::GetFullPath((Join-Path $PSScriptRoot '..\..'))
+if ($ToolRoot) { $ToolRoot = (Resolve-Path -LiteralPath $ToolRoot).Path }
+else { $ToolRoot = Join-Path $root '.tools' }
 $src = Join-Path $root 'apps\windows_host\installer'
-$out = Join-Path ([IO.Path]::GetFullPath((Join-Path $root $OutRoot))) ($Version + '-' + (Get-Date -Format 'yyyyMMdd-HHmmss'))
-New-Item -ItemType Directory -Force $out | Out-Null
+if (![IO.Path]::IsPathRooted($OutRoot)) { $OutRoot = Join-Path $root $OutRoot }
+$out = Join-Path ([IO.Path]::GetFullPath($OutRoot)) ($Version + '-' + (Get-Date -Format 'yyyyMMdd-HHmmss'))
+if (Test-Path -LiteralPath $out) { throw 'Installer output already exists.' }
+New-Item -ItemType Directory -Path $out | Out-Null
 
 # 1. Plain MSI: copy, simplify, check.
 $package = Join-Path $out 'package.msi'
@@ -37,7 +42,7 @@ $rc = (Get-Content -LiteralPath (Join-Path $src 'host_installer.rc') -Raw -Encod
 [IO.File]::WriteAllText((Join-Path $out 'version.h'), "#define MULTITAP_HOST_VERSION `"$Version`"`r`n", [Text.UTF8Encoding]::new($false))
 
 # 3. Compile and link (static CRT: no runtime install needed).
-. (Join-Path $root '.tools\msvc-portable\env.ps1')
+. (Join-Path $ToolRoot 'msvc-portable\env.ps1')
 Push-Location $out
 try {
   & rc.exe /nologo /fo host_installer.res host_installer.rc

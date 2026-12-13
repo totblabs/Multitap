@@ -70,6 +70,10 @@ if ($ResolveOnly) {
 foreach ($required in @($compilerEnvironment, $flutterEnvironment, $flutter, $cmake, $ninja)) {
     if (-not [IO.File]::Exists($required)) { throw "Prepared portable input is missing: $required" }
 }
+if (-not [IO.File]::Exists((Join-Path $app '.dart_tool/package_config.json'))) {
+    throw 'Prepare apps/windows_client dependencies first with flutter pub get --enforce-lockfile.'
+}
+if ($RuntimeDirectory) { $RuntimeDirectory = Resolve-ProjectPath $RuntimeDirectory '' }
 function Invoke-LoggedNative([string]$Executable, [string[]]$Argument, [string]$Log, [switch]$AllowFailure) {
     $previousPreference = $ErrorActionPreference
     try {
@@ -143,7 +147,7 @@ try {
         $usbDkMsi = Join-Path $usbDkFolder $usbDkPin.name
         if (@(Get-ChildItem -LiteralPath $usbDkFolder -Force -ErrorAction SilentlyContinue).Count -ne 1 -or -not [IO.File]::Exists($usbDkMsi) -or (Get-Item -LiteralPath $usbDkMsi).Length -ne $usbDkPin.size -or (Get-FileHash -LiteralPath $usbDkMsi -Algorithm SHA256).Hash.ToLowerInvariant() -cne $usbDkPin.sha256) { throw "usbdk_installer_missing: the bundle needs exactly usbdk\$($usbDkPin.name) as pinned; run tools/fetch-usb-drivers.ps1 -UsbDk" }
     } elseif (Test-Path -LiteralPath $usbDkFolder) { throw 'Host settings must not carry the UsbDk installer (usbdk\).' }
-    $runtimeArguments = @{ Bundle = $bundle }
+    $runtimeArguments = @{ Bundle = $bundle; ToolRoot = $ToolRoot }
     if ($RuntimeDirectory) { $runtimeArguments.RuntimeDirectory = $RuntimeDirectory }
     & (Join-Path $PSScriptRoot 'copy-vc-runtime.ps1') @runtimeArguments | Out-Null
     $files = @(Get-ChildItem -LiteralPath $bundle -Recurse -File | ForEach-Object { [ordered]@{path=$_.FullName.Substring($bundle.Length+1).Replace('\','/');bytes=$_.Length;sha256=(Get-FileHash -LiteralPath $_.FullName -Algorithm SHA256).Hash.ToLowerInvariant()} })

@@ -713,6 +713,39 @@ void main() {
     );
   });
 
+  for (final ending in ['up', 'cancel']) {
+    test('Blocked $ending retires only the matching mouse contact', () {
+      final rig = _Rig();
+      PointerEvent pointer(String phase, int device, int id, int time) => _event(
+        phase,
+        kind: PointerDeviceKind.mouse,
+        device: device,
+        pointer: id,
+        time: time,
+        buttons: phase == 'down' || phase == 'move' ? kPrimaryMouseButton : 0,
+      );
+      rig.input.handle(pointer('down', 1, 11, 10));
+      rig.input.handle(pointer('down', 2, 12, 12));
+      rig.input.handle(_event('down', time: 20));
+      rig.input.reset();
+      rig.order.clear();
+
+      rig.input.observeBlockedEnd(pointer('up', 1, 11, 15));
+      rig.input.observeBlockedEnd(pointer('cancel', 1, 13, 25));
+      rig.input.observeBlockedEnd(pointer('up', 2, 11, 26));
+      rig.input.observeBlockedEnd(const PointerCancelEvent(pointer: 13));
+      expect(rig.input.handle(pointer('move', 1, 11, 30)), isTrue);
+      expect(rig.input.handle(pointer('move', 2, 12, 31)), isTrue);
+
+      rig.input.observeBlockedEnd(pointer(ending, 1, 11, 40));
+      expect(rig.input.handle(pointer('move', 2, 12, 41)), isTrue);
+      expect(rig.input.handle(pointer('down', 1, 14, 42)), isFalse);
+      rig.input.observeBlockedEnd(const PointerCancelEvent(pointer: 12));
+      expect(rig.input.handle(pointer('down', 2, 15, 43)), isFalse);
+      expect(rig.order, isEmpty);
+    });
+  }
+
   test(
     'only a nonstale zero-button or cancel observation frees a retired mouse',
     () {

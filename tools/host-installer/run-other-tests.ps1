@@ -13,13 +13,16 @@ param(
   [string]$Source = 'apps\windows_host',
   [int]$Parallel = [Math]::Min(8, [Environment]::ProcessorCount),
   [int]$TimeoutSeconds = 180,
-  [ValidateSet('', 'nvenc', 'amf', 'qsv-mft')][string]$GpuBackend = ''
+  [ValidateSet('', 'nvenc', 'amf', 'qsv-mft')][string]$GpuBackend = '',
+  [string]$ToolRoot = ''
 )
 $ErrorActionPreference = 'Continue'
 $root = [IO.Path]::GetFullPath((Join-Path $PSScriptRoot '..\..'))
+if ($ToolRoot) { $ToolRoot = (Resolve-Path -LiteralPath $ToolRoot).Path }
+else { $ToolRoot = Join-Path $root '.tools' }
 $Source = [IO.Path]::GetFullPath((Join-Path $root $Source)); $Build = [IO.Path]::GetFullPath((Join-Path $root $Build))
-. (Join-Path $root '.tools\msvc-portable\env.ps1')
-$ninja = Join-Path $root '.tools\ninja\1.13.2\ninja.exe'
+. (Join-Path $ToolRoot 'msvc-portable\env.ps1')
+$ninja = Join-Path $ToolRoot 'ninja\1.13.2\ninja.exe'
 $tree = Join-Path $Build 'tree'
 foreach ($p in $ninja, (Join-Path $tree 'build.ninja'), (Join-Path $Source 'CMakeLists.txt')) { if (-not (Test-Path -LiteralPath $p)) { throw "missing: $p" } }
 

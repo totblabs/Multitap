@@ -5,18 +5,21 @@ param(
   [Parameter(Mandatory)][string]$Source,
   [Parameter(Mandatory)][string]$Build,
   [int]$Parallel = [Math]::Min(12, [Environment]::ProcessorCount),
-  [switch]$SkipTests
+  [switch]$SkipTests,
+  [string]$ToolRoot = ''
 )
 $ErrorActionPreference = 'Stop'
 $root = [IO.Path]::GetFullPath((Join-Path $PSScriptRoot '..\..'))
+if ($ToolRoot) { $ToolRoot = (Resolve-Path -LiteralPath $ToolRoot).Path }
+else { $ToolRoot = Join-Path $root '.tools' }
 $Source = [IO.Path]::GetFullPath((Join-Path $root $Source)); $Build = [IO.Path]::GetFullPath((Join-Path $root $Build))
-. (Join-Path $root '.tools\msvc-portable\env.ps1')
-$cmake = Join-Path $root '.tools\cmake\cmake-3.31.8-windows-x86_64\bin\cmake.exe'
-$git = Join-Path $root '.tools\git\cmd\git.exe'
-$sdk = Join-Path $root '.tools\libvirtualdisplay\libvirtualdisplay-b6874684d82925d0d76f487d8e4ba3ec71c9721a'
-$x264 = Join-Path $root '.tools\x264'
-$nasm = Join-Path $root '.tools\nasm-2.16.03\nasm.exe'
-$opusArchive = Join-Path $root '.tools\opus\1.6.1\opus-1.6.1.tar.gz'
+. (Join-Path $ToolRoot 'msvc-portable\env.ps1')
+$cmake = Join-Path $ToolRoot 'cmake\cmake-3.31.8-windows-x86_64\bin\cmake.exe'
+$git = Join-Path $ToolRoot 'git\cmd\git.exe'
+$sdk = Join-Path $ToolRoot 'libvirtualdisplay\libvirtualdisplay-b6874684d82925d0d76f487d8e4ba3ec71c9721a'
+$x264 = Join-Path $ToolRoot 'x264'
+$nasm = Join-Path $ToolRoot 'nasm-2.16.03\nasm.exe'
+$opusArchive = Join-Path $ToolRoot 'opus\1.6.1\opus-1.6.1.tar.gz'
 foreach ($p in $Source, $cmake, $git, $sdk, $x264, $nasm, $opusArchive) { if (-not (Test-Path -LiteralPath $p)) { throw "missing: $p" } }
 
 New-Item -ItemType Directory -Force $Build | Out-Null

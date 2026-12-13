@@ -23,6 +23,7 @@ class _DelayedRoots extends FakeFiles {
   Completer<void>? holdOpen;
   Completer<void>? holdClose;
   final started = Completer<void>();
+  final openAttempts = <String>[];
 
   @override
   Future<String> open(
@@ -30,6 +31,7 @@ class _DelayedRoots extends FakeFiles {
     String path, {
     required bool readOnly,
   }) async {
+    openAttempts.add(share);
     if (holdOpen != null && !started.isCompleted) {
       started.complete();
       await holdOpen!.future;
@@ -445,6 +447,133 @@ void main() {
     expect(third.lastOf('drive.shares')['shares'], isEmpty);
     await plain.close();
   });
+
+  for (final gap in [
+    'before replacement',
+    'old panel before ready',
+    'new panel before ready',
+    'during reopen',
+    'old panel during reopen',
+    'old panel after remap',
+  ]) {
+    test('confirmed removal survives a drive redial ($gap)', () async {
+      final fs = _DelayedRoots();
+      files = fs;
+      final first = DriveSocket();
+      final before = drive(() async => first);
+      addTearDown(before.close);
+      await before.start();
+      first.emit(ready);
+      await flush();
+      await share(before, r'C:\Stop', 'Stop');
+      await share(before, r'C:\Keep', 'Keep');
+      final stop = before.shares.first.id;
+      final keep = before.shares.last.id;
+      final keptOffer = (first.lastOf('drive.shares')['shares'] as List).last;
+
+      // The user opened the confirmation on the first channel. Its answer
+      // may reach either panel while that channel is being replaced.
+      await first.incoming.close();
+      await flush();
+      expect(before.closed, isTrue);
+      expect(before.sharesAtEnd, hasLength(2));
+      expect(fs.opened, isEmpty);
+      fs.openAttempts.clear();
+      if (gap == 'before replacement') await before.remove(stop);
+
+      final second = DriveSocket();
+      final after = drive(() async => second)..inherit(before);
+      addTearDown(after.close);
+      await after.start();
+      expect(after.ready, isFalse);
+      if (gap == 'old panel before ready') await before.remove(stop);
+      if (gap == 'new panel before ready') await after.remove(stop);
+      expect(second.sent, isEmpty);
+      final reopening = gap.endsWith('during reopen');
+      if (reopening) {
+        final gate = fs.holdOpen = Completer<void>();
+        try {
+          second.emit(ready);
+          await fs.started.future.timeout(const Duration(seconds: 2));
+          await flush();
+          expect(fs.openAttempts.first, stop);
+          expect(fs.opened.keys, [keep]);
+          final removing = (gap.startsWith('old panel') ? before : after)
+              .remove(stop);
+          gate.complete();
+          await removing;
+        } finally {
+          if (!gate.isCompleted) gate.complete();
+        }
+      } else {
+        second.emit(ready);
+      }
+      await flush();
+      if (gap == 'old panel after remap') {
+        expect(fs.opened.keys, containsAll([stop, keep]));
+        second.emit({
+          'type': 'drive.mounted',
+          'shares': [
+            {'id': stop, 'state': 'mapped', 'letter': 'X'},
+            {'id': keep, 'state': 'mapped', 'letter': 'Y'},
+          ],
+        });
+        await flush();
+        second.sent.clear();
+        await before.remove(stop);
+        await flush();
+      } else if (!reopening) {
+        expect(fs.openAttempts, [keep]);
+      }
+      expect(fs.opened.keys, [keep]);
+      expect(after.shares.single.id, keep);
+      final offers = second.sent.where((m) => m['type'] == 'drive.shares');
+      for (final offer in offers) {
+        final ids = (offer['shares'] as List).map((s) => (s as Map)['id']);
+        expect(ids, isNot(contains(stop)));
+      }
+      expect(offers.last['shares'], [keptOffer]);
+
+      // A late desktop write cannot reach the withdrawn folder. The other
+      // folder still accepts a fresh write through the same channel.
+      second.emit({
+        'type': 'drive.mounted',
+        'shares': [
+          {'id': keep, 'state': 'mapped', 'letter': 'Y'},
+        ],
+      });
+      for (final (id, folder) in [(1, stop), (2, keep)]) {
+        second.incoming.add(
+          writeFrame(
+            id,
+            {
+              'op': 'write',
+              'share': folder,
+              'path': 'test.bin',
+              'offset': 0,
+              'truncate': true,
+            },
+            [id],
+          ),
+        );
+      }
+      await flush();
+      expect(second.response(1)['error'], 'drive_share_unknown');
+      expect(second.response(2)['ok'], isTrue);
+      expect(fs.writes.single.data, [2]);
+
+      await second.incoming.close();
+      await flush();
+      final third = DriveSocket();
+      final latest = drive(() async => third)..inherit(after);
+      addTearDown(latest.close);
+      await latest.start();
+      third.emit(ready);
+      await flush();
+      expect(third.lastOf('drive.shares')['shares'], [keptOffer]);
+      expect(fs.opened.keys, [keep]);
+    });
+  }
 
   test('a refused dial is told from "not now" and a lost network', () async {
     Future<DriveSession> dialled(Object failure) async {

@@ -1078,6 +1078,92 @@ void main() {
       }
     });
 
+    for (final ending in ['up', 'cancel', 'held', 'other cancel']) {
+      testWidgets('Mouse retired by S Pen while inactive: $ending', (
+        tester,
+      ) async {
+        final h = await openTablet(tester);
+        final binding = tester.binding;
+        try {
+          final at = tester.getCenter(_penPicture);
+          Future<void> press(int pointer, int ms) => tester.sendEventToBinding(
+            PointerDownEvent(
+              kind: PointerDeviceKind.mouse,
+              device: 41,
+              pointer: pointer,
+              position: at,
+              buttons: kPrimaryMouseButton,
+              timeStamp: Duration(milliseconds: ms),
+            ),
+          );
+          Future<void> lift(int pointer, int ms) => tester.sendEventToBinding(
+            PointerUpEvent(
+              kind: PointerDeviceKind.mouse,
+              device: 41,
+              pointer: pointer,
+              position: at,
+              timeStamp: Duration(milliseconds: ms),
+            ),
+          );
+          await press(743, 10);
+          final pen = await tester.createGesture(
+            kind: PointerDeviceKind.stylus,
+            pointer: 744,
+          );
+          await pen.down(at, timeStamp: const Duration(milliseconds: 20));
+          await pen.up(timeStamp: const Duration(milliseconds: 30));
+          if (ending == 'other cancel') {
+            await tester.sendEventToBinding(
+              PointerDownEvent(
+                device: 9,
+                pointer: 745,
+                position: at,
+                timeStamp: const Duration(milliseconds: 35),
+              ),
+            );
+          }
+          await _penDrain(tester);
+          expect(h.sequence, ['L↓', 'L↑', 'L↓', 'L↑']);
+          binding.handleAppLifecycleStateChanged(AppLifecycleState.inactive);
+          await _penDrain(tester);
+          h.socket.sent.clear();
+          if (ending == 'up') await lift(743, 40);
+          if (ending == 'cancel') binding.cancelPointer(743);
+          if (ending == 'other cancel') binding.cancelPointer(745);
+          await _penDrain(tester);
+          expect(h.inputs, isEmpty);
+
+          binding.handleAppLifecycleStateChanged(AppLifecycleState.resumed);
+          await _penDrain(tester);
+          if (ending == 'held' || ending == 'other cancel') {
+            await tester.sendEventToBinding(
+              PointerMoveEvent(
+                kind: PointerDeviceKind.mouse,
+                device: 41,
+                pointer: 743,
+                position: at + const Offset(60, 0),
+                buttons: kPrimaryMouseButton,
+                timeStamp: const Duration(milliseconds: 50),
+              ),
+            );
+            await lift(743, 60);
+            await _penDrain(tester);
+          }
+          expect(h.sequence, isEmpty, reason: 'No old press on return');
+          // A stationary mouse can click again without an intervening hover.
+          await press(746, 70);
+          await lift(746, 80);
+          await _penDrain(tester);
+          expect(h.sequence, ['L↓', 'L↑']);
+        } finally {
+          if (binding.lifecycleState == AppLifecycleState.inactive) {
+            binding.handleAppLifecycleStateChanged(AppLifecycleState.resumed);
+          }
+          await _close(tester);
+        }
+      });
+    }
+
     testWidgets('An ignored drag stays ignored when the first mouse lets go', (
       tester,
     ) async {

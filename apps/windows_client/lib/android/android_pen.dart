@@ -132,9 +132,35 @@ class AndroidPenInput {
       _cancelOwner();
       return true;
     }
+    _forgetMousePointer(pointer);
+    return false;
+  }
+
+  void _forgetMousePointer(int pointer) {
     _heldMice.removeWhere((_, held) => held == pointer);
     _ignoredMice.removeWhere((_, retired) => retired.pointer == pointer);
-    return false;
+  }
+
+  /// A mouse held through a pen takeover stays suppressed across [reset].
+  /// Observe its last Up or Cancel even when input cannot be sent. Never
+  /// acquire a pointer, take over a gesture or send an event on this path.
+  void observeBlockedEnd(PointerEvent event) {
+    if (_ignoredMice.isEmpty) return;
+    if (event is PointerCancelEvent &&
+        event.device == 0 &&
+        event.kind == PointerDeviceKind.touch) {
+      _forgetMousePointer(event.pointer);
+      return;
+    }
+    if (event is! PointerUpEvent && event is! PointerCancelEvent) return;
+    // Flutter reports keyboard-cover button presses as mouse contacts too.
+    if (event.kind != PointerDeviceKind.mouse) return;
+    final retired = _ignoredMice[event.device];
+    if (retired != null &&
+        retired.pointer == event.pointer &&
+        event.timeStamp.inMicroseconds >= retired.since) {
+      _ignoredMice.remove(event.device);
+    }
   }
 
   /// The last hardware mouse left. Android may never send its final Up.

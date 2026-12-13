@@ -1,0 +1,69 @@
+Multitap Host @VERSION@ - third-party software notices
+===================================================
+
+MultitapHost.exe, MultitapHostTool.exe and MultitapHostSettings.exe belong
+to Host version @VERSION@. The original driver and installer files keep
+their own versions. Their presence does not indicate installation or use.
+
+x264 - H.264/MPEG-4 AVC video encoder library
+  Version 0.165.3222 b35605a, commit b35605ace3ddf7c1a5d67a2eb553f034aef41d55.
+  Copyright (C) 2003-2025 x264 project. Authors are in the source archive.
+  https://code.videolan.org/videolan/x264.git
+  GNU GPL version 2 or later. The original text is in COPYING.x264.txt.
+  Statically linked into MultitapHost.exe and MultitapHostTool.exe.
+
+Multitap is distributed under the GNU Affero General Public License version 3
+(AGPL-3.0, COPYING.Multitap.txt). The Host program is AGPL-3.0 code linked with
+GPL-3.0 code (x264, used under GPL version 3), which section 13 of both
+licences permits. The GPL version 3 text is in COPYING.winfsp.txt.
+Corresponding source (written offer): for at least three years after receiving
+this installer, the operator of its distributing Multitap server will provide
+anyone who has it the complete corresponding source of this Host build under
+those licences on request, for no more than the cost of providing it.
+The native build sources, build scripts and pinned x264, libopus and
+libvirtualdisplay sources are in host-native-corresponding-source-@VERSION@.zip.
+
+libopus 1.6.1 - streaming audio codec
+  Copyright 2001-2023 Xiph.Org, Skype Limited, Octasic, Jean-Marc Valin,
+  Timothy B. Terriberry, CSIRO, Gregory Maxwell, Mark Borgerding,
+  Erik de Castro Lopo, Mozilla and Amazon.
+  https://gitlab.xiph.org/xiph/opus
+  Original BSD notices and patent terms are in COPYING.libopus.txt.
+
+libvirtualdisplay v1.6.5 - native control SDK and original driver files
+  Copyright (c) 2026 Chase Payne. MIT text in COPYING.libvirtualdisplay.txt.
+  https://github.com/Nonary/libvirtualdisplay
+  SDK commit b6874684d82925d0d76f487d8e4ba3ec71c9721a.
+  The Host statically links the control SDK. The signed driver files in
+  native-display-driver/ are unmodified. The driver licence is in
+  data/flutter_assets/assets/licenses/SunshineVirtualDisplayDriver-LICENSE.txt.
+
+Virtual Display Driver 25.7.23 - original legacy helper dependency
+  https://github.com/VirtualDrivers/Virtual-Display-Driver
+  Original MIT licence in driver/LICENSE.upstream.txt.
+  See README.VirtualDisplay.md and driver/upstream.json for provenance.
+
+usbip-win2 0.9.7.5-preview - original driver files in usb-driver/
+  Copyright (c) 2021-2025 Vadym Hrynchyshyn.
+  https://github.com/vadimgrn/usbip-win2
+  The BSD 2-clause licence is in COPYING.usbip-win2.txt.
+
+WinFsp - Windows File System Proxy, Copyright (C) Bill Zissimopoulos
+  The unmodified installer for version 2.1.25156/v2.1 is in winfsp/.
+  https://github.com/winfsp/winfsp
+  GPL version 3 with the FLOSS exception in COPYING.winfsp.txt.
+
+NVIDIA NVENC public API header
+  NVIDIA/VideoProcessingFramework commit
+  529fb192f22ec305b8b237ed9e6014e171339c81, API 12.0.
+  Original MIT notice in COPYING.nvenc.txt.
+
+AMD Advanced Media Framework public API headers
+  AMF v1.4.30, commit a118570647cfa579af8875c3955a314c3ddd7058.
+  Original licence and standards notices in COPYING.amf.txt and NOTICE.amf.txt.
+  Installed GPU drivers or Windows Media Foundation supply the runtime.
+
+Flutter and redistributable components
+  The Flutter bundle includes generated notices in data/flutter_assets/NOTICES.Z
+  and the original font, Microsoft VC runtime and native component notices
+  under data/flutter_assets/assets/licenses/ and data/licenses/.

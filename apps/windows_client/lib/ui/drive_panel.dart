@@ -266,6 +266,8 @@ class _DrivePanelState extends State<DrivePanel> {
   }
 
   Future<void> _remove(DriveShare share) async {
+    // The panel can be replaced or disposed while its dialog stays open.
+    final drive = widget.drive;
     final confirmed = await showAppConfirm(
       _dialogContext,
       icon: Icons.folder_off_rounded,
@@ -278,7 +280,7 @@ class _DrivePanelState extends State<DrivePanel> {
       confirmKey: const Key('drive-remove-confirm-yes'),
       cancelKey: const Key('drive-remove-confirm-no'),
     );
-    if (confirmed) await widget.drive.remove(share.id);
+    if (confirmed) await drive.remove(share.id);
   }
 
   /// The share rows: a list that scrolls by itself, or plain rows where the

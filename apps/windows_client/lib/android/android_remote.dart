@@ -2053,6 +2053,7 @@ class _AndroidRemoteViewState extends State<AndroidRemoteView>
       _trackpad.reset();
       _pen.reset();
       if (event is PointerUpEvent || event is PointerCancelEvent) {
+        _pen.observeBlockedEnd(event);
         _touch.cancel(event.pointer);
       }
       return;

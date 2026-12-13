@@ -10,20 +10,21 @@ rejected before copying. Loading the resulting application is a separate check.
 param(
     [Parameter(Mandatory)][string]$Bundle,
     [string]$RuntimeDirectory,
-    [version]$MinimumVersion = '14.44.35207.0'
+    [version]$MinimumVersion = '14.44.35207.0',
+    [string]$ToolRoot
 )
 $ErrorActionPreference='Stop'
-$projectRoot=Split-Path -Parent $PSScriptRoot
+if (-not $ToolRoot) { $ToolRoot = Join-Path (Split-Path -Parent $PSScriptRoot) '.tools' }
 $bundleItem=Get-Item -LiteralPath $Bundle -Force
 if(-not $bundleItem.PSIsContainer -or ($bundleItem.Attributes -band [IO.FileAttributes]::ReparsePoint)) { throw 'A plain existing build bundle is required.' }
 $Bundle=$bundleItem.FullName
 if(-not $RuntimeDirectory) {
     $candidates=@()
-    $standard=Join-Path $projectRoot '.tools/visualstudio-buildtools/VC/Redist/MSVC'
+    $standard=Join-Path $ToolRoot 'visualstudio-buildtools/VC/Redist/MSVC'
     if(Test-Path -LiteralPath $standard -PathType Container) {
         $candidates+=@(Get-ChildItem -LiteralPath $standard -Directory | ForEach-Object { Join-Path $_.FullName 'x64/Microsoft.VC143.CRT' })
     }
-    $portable=Join-Path $projectRoot '.tools/msvc-portable'
+    $portable=Join-Path $ToolRoot 'msvc-portable'
     if(Test-Path -LiteralPath $portable -PathType Container) {
         foreach($prepared in @(Get-ChildItem -LiteralPath $portable -Directory -Filter 'redist-*')) {
             $versions=Join-Path $prepared.FullName 'Contents/VC/Redist/MSVC'

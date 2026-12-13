@@ -59,6 +59,9 @@ class DriveShare {
   // Only a choice already offered in this stream may survive an interruption.
   // An inherited share can be opening again when the next channel drops.
   bool _chosen = false;
+  // A confirmation may outlive its panel. Only the channel that is actually
+  // opening or offering this exact share can withdraw it and close its root.
+  DriveSession? _channel;
 
   // Native workers can finish open and close out of order. The share, including
   // its pending root changes, follows the same id across channel replacements.
@@ -289,7 +292,7 @@ class DriveSession extends ChangeNotifier {
         !channelEndTransient('drive', previous.error)) {
       return;
     }
-    _inherited = List.of(previous.sharesAtEnd);
+    _inherited = previous.sharesAtEnd.where((share) => share._chosen).toList();
   }
 
   /// Folders whose sharing ended because the folder was deleted on this PC
@@ -1176,7 +1179,7 @@ class DriveSession extends ChangeNotifier {
 
   Future<void> _restore() async {
     unawaited(_forgetRemembered());
-    final inherited = _inherited;
+    final inherited = _inherited.where((share) => share._chosen).toList();
     _inherited = const [];
     // Batch quick opens into one offer. When a device is slow, publish
     // already-open folders without waiting for its previous channel to drain.
@@ -1194,11 +1197,14 @@ class DriveSession extends ChangeNotifier {
     final reopening = <Future<void>>[];
     for (final share in inherited) {
       if (closed) return;
-      if (_shares.length >= driveMaxShares ||
+      if (!share._chosen ||
+          share._channel != null ||
+          _shares.length >= driveMaxShares ||
           _shares.any((item) => item.id == share.id)) {
         continue;
       }
       share
+        .._channel = this
         ..state = DriveShareState.opening
         ..letter = null
         ..error = null
@@ -1280,13 +1286,13 @@ class DriveSession extends ChangeNotifier {
         id: _newId(),
         path: pick.path,
         label: driveLabelFor(pick.path, pick.name),
-      );
+      ).._channel = this;
       _shares.add(share);
       notifyListeners();
       final failure = await _open(share);
       if (failure != null) {
         // A folder that cannot be shared is not remembered.
-        _shares.remove(share);
+        if (_shares.remove(share)) share._channel = null;
         return failure;
       }
       if (closed || !_shares.contains(share)) return 'drive_session_closed';
@@ -1319,9 +1325,24 @@ class DriveSession extends ChangeNotifier {
   }
 
   Future<void> remove(String id) async {
-    final share = _shares.where((share) => share.id == id).firstOrNull;
+    // The old channel may already be closed or the next one may still be
+    // waiting for drive.ready. Revoke the choice before any asynchronous work.
+    final share = _shares
+        .followedBy(_inherited)
+        .followedBy(sharesAtEnd)
+        .where((share) => share.id == id)
+        .firstOrNull;
     if (share == null) return;
-    _shares.remove(share);
+    share._chosen = false;
+    if (closed) {
+      sharesAtEnd = sharesAtEnd.where((item) => item._chosen).toList();
+    }
+    await share._channel?._withdraw(share);
+  }
+
+  Future<void> _withdraw(DriveShare share) async {
+    if (!_shares.remove(share)) return;
+    share._channel = null;
     _acted();
     // The relay refuses the share at once; then this PC forgets it.
     _sendShares();
@@ -1369,6 +1390,9 @@ class DriveSession extends ChangeNotifier {
   }
 
   Future<void> _rootGone(DriveShare share) async {
+    share
+      .._chosen = false
+      .._channel = null;
     _shares.remove(share);
     lastGone = share.shownName;
     goneCount++;
@@ -1437,12 +1461,14 @@ class DriveSession extends ChangeNotifier {
     // Include choices still waiting for drive.ready, or being reopened. A
     // first manual open that never completed grants no sharing on redial.
     sharesAtEnd = [
-      ..._inherited,
+      for (final share in _inherited)
+        if (share._chosen) share,
       for (final share in _shares)
         if (share._chosen) share,
     ];
     _inherited = const [];
     for (final share in _shares) {
+      share._channel = null;
       unawaited(_release(share));
       share
         ..letter = null
