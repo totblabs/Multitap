@@ -8,7 +8,9 @@ import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Assert.fail
 import org.junit.Test
+import java.util.concurrent.CompletableFuture
 import java.util.concurrent.CountDownLatch
+import java.util.concurrent.Executor
 import java.util.concurrent.Executors
 import java.util.concurrent.TimeUnit
 
@@ -1010,6 +1012,638 @@ class DriveFilesTest {
             assertEquals(0, serial.pending)
         } finally {
             pool.shutdownNow()
+        }
+    }
+
+    // ---- Android method calls and delayed provider replies -------------------------------------
+
+    private class Workers : Executor {
+        private val jobs = java.util.ArrayDeque<Runnable>()
+        override fun execute(command: Runnable) { jobs.addLast(command) }
+        fun newest() = jobs.removeLast().run()
+        fun drain() { while (jobs.isNotEmpty()) jobs.removeFirst().run() }
+    }
+
+    private class Calls(pool: Executor, control: Executor = pool) {
+        val released = java.util.Collections.synchronizedList(ArrayList<DriveShare>())
+        val requests = DriveRequests<DriveShare>(pool, control, { it }) { released.add(it) }
+
+        fun call(
+            method: String,
+            create: () -> DriveShare = { error("unexpected open") },
+            path: String = "file",
+            work: (DriveShare) -> Any? = { error("unexpected file operation") },
+        ): CompletableFuture<Any?> {
+            val result = CompletableFuture<Any?>()
+            requests.execute(method, "same", path, create, { work(checkNotNull(it)) }) { answer, _ ->
+                result.complete(answer)
+            }
+            return result
+        }
+
+        // Separate worker completion from delivery on Android's main thread.
+        fun delayed(
+            method: String,
+            create: () -> DriveShare = { error("unexpected open") },
+            work: (DriveShare?) -> Any? = { error("unexpected file operation") },
+        ): () -> Any? {
+            var delivery: (() -> Any?)? = null
+            requests.execute(method, "same", "file", create, work) { answer, owner ->
+                delivery = { requests.deliver(method, "same", owner, answer) }
+            }
+            return { checkNotNull(delivery).invoke() }
+        }
+
+        fun open(root: DriveShare) = call("open", create = { root })
+        fun write(text: String) = call("write") { it.write("file", 0, text.toByteArray(), truncate = false); null }
+    }
+
+    private fun CompletableFuture<Any?>.answer(): Any? = get(5, TimeUnit.SECONDS)
+    private fun CompletableFuture<Any?>.failure(): String = (answer() as DriveFailure).code
+
+    @Test fun aRequestReceivedWithoutAnOpenShareCannotUseAFutureMount() {
+        val pool = Workers()
+        val calls = Calls(pool)
+        val tree = FakeTree()
+        val node = tree.put("file", bytes("a"))
+        val opened = calls.open(DriveShare(tree, false))
+        val early = calls.write("x")
+        pool.drain() // The open finishes first, but had not finished at submission.
+        assertEquals(mapOf("name" to "Shared"), opened.answer())
+        assertEquals("drive_share_unknown", early.failure())
+        assertEquals(0, tree.opens)
+        val current = calls.write("b")
+        pool.drain()
+        assertNull(current.answer())
+        assertArrayEquals(bytes("b"), node.data)
+        val late = calls.write("c")
+        val closed = calls.call("close")
+        pool.drain() // The file worker runs before the close worker.
+        assertEquals("drive_share_unknown", late.failure())
+        assertNull(closed.answer())
+        assertArrayEquals(bytes("b"), node.data)
+        assertEquals(0, tree.live)
+    }
+
+    @Test fun aQueuedWriteCannotFollowItsIdAcrossReconnectWhileAReadIsBusy() {
+        val pool = Executors.newFixedThreadPool(2)
+        val entered = CountDownLatch(1)
+        val resume = CountDownLatch(1)
+        try {
+            val calls = Calls(pool)
+            val first = FakeTree()
+            val original = first.put("file", bytes("a"))
+            val delayed = object : DriveStore by first {
+                override fun open(id: String, mode: DriveOpenMode): DriveChannel {
+                    val channel = first.open(id, mode)
+                    return object : DriveChannel by channel {
+                        override fun readAt(position: Long, target: ByteArray, offset: Int, length: Int): Int {
+                            entered.countDown()
+                            check(resume.await(15, TimeUnit.SECONDS))
+                            return channel.readAt(position, target, offset, length)
+                        }
+                    }
+                }
+            }
+            val a = DriveShare(delayed, false)
+            assertEquals(mapOf("name" to "Shared"), calls.open(a).answer())
+            val read = calls.call("read") { it.read("file", 0, 1) }
+            assertTrue(entered.await(5, TimeUnit.SECONDS))
+            val oldWrite = calls.write("x")
+            assertNull(calls.call("close").answer())
+            val second = FakeTree()
+            val replacement = second.put("file", bytes("b"))
+            val b = DriveShare(second, false)
+            assertEquals(mapOf("name" to "Shared"), calls.open(b).answer())
+            assertFalse(calls.requests.owns("same", a))
+            assertTrue(calls.requests.owns("same", b))
+            assertFalse(oldWrite.isDone)
+            resume.countDown()
+            assertArrayEquals(bytes("a"), read.answer() as ByteArray)
+            assertEquals("drive_share_unknown", oldWrite.failure())
+            assertEquals(0, first.live)
+            assertArrayEquals(bytes("a"), original.data)
+            assertArrayEquals(bytes("b"), replacement.data)
+            assertEquals(0, second.opens)
+            assertNull(calls.write("c").answer())
+            assertArrayEquals(bytes("c"), replacement.data)
+            assertNull(calls.call("close").answer())
+            assertEquals(0, second.live)
+        } finally {
+            resume.countDown()
+            pool.shutdownNow()
+        }
+    }
+
+    @Test fun closeAndReopenFinishWhileAllEightFileWorkersAreInsideReads() {
+        val pool = Executors.newFixedThreadPool(8)
+        val control = Executors.newFixedThreadPool(2)
+        val entered = CountDownLatch(8)
+        val resume = CountDownLatch(1)
+        try {
+            val calls = Calls(pool, control)
+            val tree = FakeTree()
+            val paths = List(8) { if (it == 0) "file" else "file$it" }
+            for (path in paths) tree.put(path, bytes("a"))
+            val delayed = object : DriveStore by tree {
+                override fun open(id: String, mode: DriveOpenMode): DriveChannel {
+                    val channel = tree.open(id, mode)
+                    return object : DriveChannel by channel {
+                        override fun readAt(position: Long, target: ByteArray, offset: Int, length: Int): Int {
+                            entered.countDown()
+                            check(resume.await(30, TimeUnit.SECONDS))
+                            return channel.readAt(position, target, offset, length)
+                        }
+                    }
+                }
+            }
+            val old = DriveShare(delayed, false)
+            assertEquals(mapOf("name" to "Shared"), calls.open(old).answer())
+            val reads = paths.map { path -> calls.call("read", path = path) { it.read(path, 0, 1) } }
+            assertTrue(entered.await(5, TimeUnit.SECONDS))
+            val stale = calls.write("x")
+
+            // As in Flutter, await close before asking to reopen the same id.
+            assertNull(calls.call("close").answer())
+            assertEquals(listOf(old), calls.released)
+            assertEquals(0, old.openDocuments)
+            assertEquals(8, tree.live) // busy handles belong to the outstanding reads
+            val next = DriveShare(tree, false)
+            assertEquals(mapOf("name" to "Shared"), calls.open(next).answer())
+            assertTrue(calls.requests.owns("same", next))
+            assertTrue(reads.none { it.isDone })
+            assertFalse(stale.isDone)
+
+            resume.countDown()
+            for (read in reads) assertArrayEquals(bytes("a"), read.answer() as ByteArray)
+            assertEquals("drive_share_unknown", stale.failure())
+            assertEquals(0, tree.live)
+            assertArrayEquals(bytes("a"), tree.find("file")!!.data)
+            assertNull(calls.write("b").answer())
+            assertNull(calls.call("close").answer())
+            assertEquals(listOf(old, next), calls.released)
+            assertEquals(0, tree.live)
+            assertArrayEquals(bytes("b"), tree.find("file")!!.data)
+        } finally {
+            resume.countDown()
+            control.shutdownNow()
+            pool.shutdownNow()
+        }
+    }
+
+    @Test fun aRevokedRootRejectsQueuedWritesBeforeFlutterSendsClose() {
+        val pool = Workers()
+        val calls = Calls(pool)
+        val tree = FakeTree()
+        val node = tree.put("file", bytes("a"))
+        calls.open(DriveShare(tree, false))
+        pool.drain()
+        val first = calls.write("b")
+        pool.drain()
+        assertNull(first.answer())
+        assertEquals(1, tree.live) // Reusing a cached handle must not bypass revocation.
+        val queued = calls.write("x")
+        tree.revoked = true
+        val status = calls.call("status") { it.status() }
+        pool.newest()
+        assertTrue((status.answer() as DriveRootState).revoked)
+        pool.drain()
+        assertEquals("drive_share_unknown", queued.failure())
+        assertArrayEquals(bytes("b"), node.data)
+        calls.call("close")
+        pool.drain()
+        assertEquals(0, tree.live)
+    }
+
+    @Test fun failedReopenRetiresTheOldRootAndDoesNotReviveItsQueue() {
+        val pool = Workers()
+        val calls = Calls(pool)
+        val first = FakeTree()
+        first.put("file", bytes("a"))
+        val a = DriveShare(first, false)
+        calls.open(a)
+        pool.drain()
+        val read = calls.call("read") { it.read("file", 0, 1) }
+        pool.drain()
+        assertArrayEquals(bytes("a"), read.answer() as ByteArray)
+        val queued = calls.write("x")
+        val bad = DriveShare(FakeTree().apply { revoked = true }, false)
+        val failed = calls.open(bad)
+        pool.newest()
+        assertEquals("drive_denied", failed.failure())
+        assertEquals(0, first.live)
+        assertTrue(calls.requests.snapshot().isEmpty())
+        assertEquals(setOf(a, bad), calls.released.toSet())
+        assertEquals("drive_share_unknown", code { bad.open() })
+        val replacement = DriveShare(first, true)
+        val next = calls.open(replacement)
+        pool.newest()
+        assertEquals(mapOf("name" to "Shared"), next.answer())
+        val readOnly = calls.write("y")
+        pool.drain()
+        assertEquals("drive_share_unknown", queued.failure())
+        assertEquals("drive_read_only", readOnly.failure())
+        assertArrayEquals(bytes("a"), first.find("file")!!.data)
+        calls.call("close")
+        pool.drain()
+    }
+
+    @Test fun aLateOpenCannotPublishOverANewerOpenOrAfterShutdown() {
+        for (stop in listOf(false, true)) {
+            val pool = Workers()
+            val calls = Calls(pool)
+            val tree = FakeTree()
+            val replacement = DriveShare(tree, false)
+            val delayed = object : DriveStore by tree {
+                override fun root(): DriveDoc {
+                    if (stop) calls.requests.stop() else {
+                        calls.call("close")
+                        calls.open(replacement)
+                    }
+                    return tree.root()
+                }
+            }
+            val a = DriveShare(delayed, false)
+            val result = calls.open(a)
+            pool.drain()
+            assertEquals("drive_share_unknown", result.failure())
+            assertEquals(listOf(a), calls.released)
+            assertEquals("drive_share_unknown", code { a.open() })
+            assertEquals(if (stop) emptyList() else listOf(replacement), calls.requests.snapshot())
+            calls.call("close")
+            pool.drain()
+        }
+    }
+
+    @Test fun fileHandlesReturnedAfterCloseAreReleasedWithoutWritingOrCaching() {
+        for (write in listOf(false, true)) {
+            val tree = FakeTree()
+            val node = tree.put("file", bytes("a"))
+            lateinit var files: DriveShare
+            val delayed = object : DriveStore by tree {
+                override fun open(id: String, mode: DriveOpenMode): DriveChannel {
+                    val channel = tree.open(id, mode)
+                    files.close()
+                    return channel
+                }
+            }
+            files = DriveShare(delayed, false)
+            files.open()
+            assertEquals("drive_share_unknown", code {
+                if (write) files.write("file", 0, bytes("x"), truncate = false)
+                else files.read("file", 0, 1)
+            })
+            assertEquals(1, tree.opens)
+            assertEquals(0, files.openDocuments)
+            assertEquals(0, tree.live)
+            assertArrayEquals(bytes("a"), node.data)
+        }
+    }
+
+    @Test fun listingFinishingAfterCloseCannotCreateANewDocument() {
+        val tree = FakeTree()
+        lateinit var files: DriveShare
+        val delayed = object : DriveStore by tree {
+            override fun children(parent: String, limit: Int): List<DriveDoc> {
+                val result = tree.children(parent, limit)
+                files.close()
+                return result
+            }
+        }
+        files = DriveShare(delayed, false)
+        files.open()
+        assertEquals("drive_share_unknown", code { files.write("new", 0, bytes("x"), truncate = true) })
+        assertTrue(tree.names().isEmpty())
+        assertEquals(0, tree.live)
+    }
+
+    @Test fun aDelayedEmptyDirectoryAnswerCannotDeleteNewContentsAfterClose() {
+        val tree = FakeTree()
+        val directory = tree.put("dir")
+        lateinit var files: DriveShare
+        val delayed = object : DriveStore by tree {
+            override fun children(parent: String, limit: Int): List<DriveDoc> {
+                val answer = tree.children(parent, limit)
+                if (parent == tree.id(directory) && limit == 1) {
+                    files.close()
+                    // The old answer still says empty. This provider's delete is recursive.
+                    tree.put("dir/new", bytes("b"))
+                }
+                return answer
+            }
+        }
+        files = DriveShare(delayed, false)
+        files.open()
+        assertEquals("drive_share_unknown", code { files.delete("dir") })
+        assertArrayEquals(bytes("b"), tree.find("dir/new")!!.data)
+        assertEquals(0, tree.live)
+    }
+
+    @Test fun renameDoesNotStartWhenTheShareEndsWhileClosingThePreviousWriter() {
+        for (replace in listOf(false, true)) {
+            val tree = FakeTree()
+            tree.put("from", bytes("a"))
+            if (replace) tree.put("to", bytes("b"))
+            lateinit var files: DriveShare
+            val delayed = object : DriveStore by tree {
+                override fun open(id: String, mode: DriveOpenMode): DriveChannel {
+                    val channel = tree.open(id, mode)
+                    return object : DriveChannel by channel {
+                        override fun sync() {
+                            channel.sync()
+                            files.close()
+                        }
+                    }
+                }
+            }
+            files = DriveShare(delayed, false)
+            files.open()
+            files.write("from", 0, bytes("x"), false)
+            assertEquals("drive_share_unknown", code { files.rename("from", "to", replace) })
+            assertArrayEquals(bytes("x"), tree.find("from")!!.data)
+            if (replace) assertArrayEquals(bytes("b"), tree.find("to")!!.data)
+            else assertNull(tree.find("to"))
+            assertEquals(0, tree.live)
+        }
+    }
+
+    @Test fun aReplacementAlreadyStartedStillRestoresTheOriginalOnFailureAfterWithdrawal() {
+        val tree = FakeTree()
+        tree.put("from", bytes("a"))
+        tree.put("to", bytes("b"))
+        tree.failRename = 2
+        var attempts = 0
+        lateinit var files: DriveShare
+        val delayed = object : DriveStore by tree {
+            override fun rename(id: String, name: String): DriveDoc {
+                attempts++
+                val changed = tree.rename(id, name)
+                if (attempts == 1) files.close() // the old destination is already aside
+                return changed
+            }
+        }
+        files = DriveShare(delayed, false)
+        files.open()
+        assertEquals("drive_io_failed", code { files.rename("from", "to", replace = true) })
+        assertEquals(3, attempts)
+        assertEquals(listOf("from", "to"), tree.names())
+        assertArrayEquals(bytes("a"), tree.find("from")!!.data)
+        assertArrayEquals(bytes("b"), tree.find("to")!!.data)
+    }
+
+    @Test fun mainThreadRechecksDataAndTheNewRootOfAnOpenBeforeDelivery() {
+        val workers = Workers()
+        val calls = Calls(workers)
+        val tree = FakeTree()
+        tree.put("file", bytes("a"))
+        val old = DriveShare(tree, false)
+        val first = calls.delayed("open", create = { old })
+        workers.drain()
+        val read = calls.delayed("read") { it!!.read("file", 0, 1) }
+        val list = calls.delayed("list") { it!!.list("") }
+        val stat = calls.delayed("stat") { it!!.stat("file") }
+        val status = calls.delayed("status") { it!!.status() }
+        val write = calls.delayed("write") { it!!.write("file", 0, bytes("b"), false); null }
+        workers.drain()
+        val fresh = DriveShare(tree, false)
+        val next = calls.delayed("open", create = { fresh })
+        workers.drain()
+        // The old workers finished before the swap. Their main-thread posts did not.
+        for (reply in listOf(first, read, list, stat, status)) {
+            assertEquals("drive_share_unknown", (reply() as DriveFailure).code)
+        }
+        assertNull(write()) // Do not tell the desktop to repeat a completed write.
+        assertEquals(mapOf("name" to "Shared"), next())
+        val currentRead = calls.delayed("read") { it!!.read("file", 0, 1) }
+        val currentList = calls.delayed("list") { it!!.list("") }
+        val currentStat = calls.delayed("stat") { it!!.stat("file") }
+        workers.drain()
+        assertArrayEquals(bytes("b"), currentRead() as ByteArray)
+        assertEquals(1, (currentList() as List<*>).size)
+        assertEquals("file", (currentStat() as DriveEntry).name)
+        calls.call("close")
+        workers.drain()
+        assertEquals(0, tree.live)
+    }
+
+    @Test fun revokedStatusStillReachesFlutterWhileOldDataDoesNot() {
+        val workers = Workers()
+        val calls = Calls(workers)
+        val tree = FakeTree()
+        tree.put("file", bytes("a"))
+        val opened = calls.delayed("open", create = { DriveShare(tree, false) })
+        workers.drain()
+        val data = calls.delayed("read") { it!!.read("file", 0, 1) }
+        workers.drain()
+        tree.revoked = true
+        val status = calls.delayed("status") { it!!.status() }
+        workers.drain()
+        assertEquals("drive_share_unknown", (opened() as DriveFailure).code)
+        assertEquals("drive_share_unknown", (data() as DriveFailure).code)
+        assertTrue((status() as DriveRootState).revoked)
+        calls.call("close")
+        workers.drain()
+    }
+
+    @Test fun disposalCanCleanAQueuedCloseAndDropsLateFolderPicks() {
+        val workers = Workers()
+        val calls = Calls(workers)
+        val tree = FakeTree()
+        tree.put("file", bytes("a"))
+        val share = DriveShare(tree, false)
+        calls.open(share)
+        workers.drain()
+        val received = calls.delayed("storagePick") { "choice" }
+        val data = calls.delayed("read") { it!!.read("file", 0, 1) }
+        workers.drain()
+        assertEquals(1, tree.live)
+        var picks = 0
+        val queued = calls.delayed("storagePick") { picks++; "late" }
+        val closing = calls.call("close")
+        val cleanup = calls.requests.stop()
+        assertEquals(listOf(share), cleanup)
+        cleanup.forEach { it.close() }
+        assertEquals(0, tree.live)
+        assertEquals("drive_share_unknown", (data() as DriveFailure).code)
+        assertEquals("drive_unavailable", (received() as DriveFailure).code)
+        workers.drain()
+        assertEquals("drive_unavailable", (queued() as DriveFailure).code)
+        assertEquals(0, picks)
+        assertNull(closing.answer())
+        assertEquals(0, tree.live)
+    }
+
+    @Test fun disposalDrainsAQueuedControlCloseWithoutDoubleReleasingItsGrant() {
+        val control = Executors.newFixedThreadPool(2)
+        val blocked = CountDownLatch(2)
+        val resume = CountDownLatch(1)
+        try {
+            val tree = FakeTree()
+            tree.put("file", bytes("a"))
+            val root = DriveShare(tree, false)
+            val grants = DriveGrants<String>()
+            val drops = java.util.concurrent.atomic.AtomicInteger()
+            val session = grants.Session { drops.incrementAndGet() }
+            session.pick("tree") { true }
+            val lease = session.open("tree") { true }
+            val releases = java.util.concurrent.atomic.AtomicInteger()
+            val requests = DriveRequests<DriveShare>(Workers(), control, { it }) {
+                releases.incrementAndGet()
+                session.release(lease)
+            }
+            fun change(method: String): CompletableFuture<Any?> {
+                val reply = CompletableFuture<Any?>()
+                requests.execute(method, "same", null, { root }, { error("unexpected I/O") }) { value, _ ->
+                    reply.complete(value)
+                }
+                return reply
+            }
+            assertEquals(mapOf("name" to "Shared"), change("open").answer())
+            root.read("file", 0, 1)
+            assertEquals(1, tree.live)
+            repeat(2) {
+                control.execute {
+                    blocked.countDown()
+                    resume.await(15, TimeUnit.SECONDS)
+                }
+            }
+            assertTrue(blocked.await(5, TimeUnit.SECONDS))
+            val pending = change("close")
+            assertFalse(pending.isDone)
+            session.stop()
+            val cleanup = requests.stop()
+            control.shutdown()
+            session.close()
+            cleanup.forEach { it.close() }
+            assertEquals(1, drops.get())
+            assertEquals(0, tree.live)
+            resume.countDown()
+            assertNull(pending.answer())
+            assertTrue(control.awaitTermination(5, TimeUnit.SECONDS))
+            assertEquals(1, releases.get())
+            assertEquals(1, drops.get())
+            assertEquals(0, tree.live)
+        } finally {
+            resume.countDown()
+            control.shutdownNow()
+        }
+    }
+
+    @Test fun failedSameTreeRetryAndLateReleaseDropEachGrantExactlyOnce() {
+        val grants = DriveGrants<String>()
+        val dropped = ArrayList<String>()
+        val session = grants.Session { dropped.add(it) }
+        var takes = 0
+        val take = { takes++; true }
+        session.pick("tree", take)
+        val first = session.open("tree", take)
+        val failed = session.open("tree", take)
+        session.release(failed)
+        assertTrue(dropped.isEmpty())
+        session.release(first)
+        assertEquals(listOf("tree"), dropped)
+        assertEquals(1, takes)
+        val retry = session.open("tree", take)
+        session.release(failed)
+        session.release(first)
+        assertEquals(2, takes)
+        assertEquals(listOf("tree"), dropped)
+        session.release(retry)
+        session.close()
+        assertEquals(listOf("tree", "tree"), dropped)
+    }
+
+    @Test fun previousActivityAndStartupSweepCannotRevokeANewOwnerOfTheSameUri() {
+        val grants = DriveGrants<String>()
+        val dropped = ArrayList<String>()
+        val previous = grants.Session { dropped.add(it) }
+        val next = grants.Session { dropped.add(it) }
+        previous.pick("tree") { true }
+        val old = previous.open("tree") { true }
+        previous.stop()
+        assertEquals("drive_denied", code { next.open("tree") { true } })
+        next.pick("tree") { true }
+        previous.close()
+        previous.release(old)
+        grants.sweep({ listOf("tree", "unused") }, { it }) { dropped.add(it) }
+        assertEquals(listOf("unused"), dropped)
+        val current = next.open("tree") { true }
+        assertTrue(current.kept)
+        next.close()
+        next.release(current)
+        assertEquals(listOf("unused", "tree"), dropped)
+    }
+
+    @Test fun lateOrAbandonedPicksDoNotLeaveAStoredGrant() {
+        val grants = DriveGrants<String>()
+        val dropped = ArrayList<String>()
+        val session = grants.Session { dropped.add(it) }
+        val abandoned = session.pick("abandoned") { true }
+        session.abandon(abandoned)
+        assertEquals("drive_denied", code { session.open("abandoned") { true } })
+        session.pick("temporary") { false }
+        val temporary = session.open("temporary") { false }
+        assertFalse(temporary.kept)
+        session.release(temporary)
+        assertEquals("drive_unavailable", code {
+            session.pick("late") { session.stop(); true }
+        })
+        assertEquals("drive_unavailable", code {
+            session.pick("queued") { error("must not request access") }
+        })
+        session.close()
+        assertEquals(listOf("abandoned", "late"), dropped)
+    }
+
+    @Test fun disposalCancelsProviderCallsWithoutWaitingForTheFilePoolOrItsTimer() {
+        val timer = Executors.newSingleThreadScheduledExecutor()
+        val pool = Executors.newFixedThreadPool(2)
+        val cleanup = Executors.newSingleThreadExecutor()
+        val calls = DriveProviderCalls(timer, 60000)
+        val entered = CountDownLatch(2)
+        val cancelled = CountDownLatch(2)
+        val count = java.util.concurrent.atomic.AtomicInteger()
+        try {
+            val pending = List(2) {
+                pool.submit<Boolean> {
+                    calls.run({ count.incrementAndGet(); cancelled.countDown() }) {
+                        entered.countDown()
+                        cancelled.await(10, TimeUnit.SECONDS)
+                    }
+                }
+            }
+            assertTrue(entered.await(5, TimeUnit.SECONDS))
+            calls.stop(cleanup)
+            timer.shutdownNow()
+            calls.stop(cleanup)
+            for (result in pending) assertTrue(result.get(5, TimeUnit.SECONDS))
+            assertEquals(2, count.get())
+            assertEquals("drive_unavailable", code { calls.run({}) { error("must not start") } })
+        } finally {
+            cleanup.shutdownNow()
+            timer.shutdownNow()
+            pool.shutdownNow()
+        }
+    }
+
+    @Test fun providerDeadlineAndDisposalCancelOnceAndMissingTimerNeverStartsIO() {
+        val timer = Executors.newSingleThreadScheduledExecutor()
+        try {
+            val cleanup = Workers()
+            val calls = DriveProviderCalls(timer, 1)
+            val cancelled = CountDownLatch(1)
+            val count = java.util.concurrent.atomic.AtomicInteger()
+            calls.run({ count.incrementAndGet(); cancelled.countDown() }) {
+                assertTrue(cancelled.await(5, TimeUnit.SECONDS))
+                calls.stop(cleanup)
+            }
+            cleanup.drain()
+            assertEquals(1, count.get())
+            timer.shutdownNow()
+            val unguarded = DriveProviderCalls(timer, 1)
+            assertEquals("drive_unavailable", code { unguarded.run({}) { error("must not start") } })
+        } finally {
+            timer.shutdownNow()
         }
     }
 

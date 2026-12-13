@@ -58,25 +58,38 @@ class AndroidDrive(private val activity: Activity, engine: FlutterEngine) {
     private val main = Handler(Looper.getMainLooper())
     private val resolver: ContentResolver = activity.contentResolver
     // As many as the session admits at once (driveMaxInFlight): a provider that hangs holds one.
-    private val pool = ThreadPoolExecutor(8, 8, 30, TimeUnit.SECONDS, LinkedBlockingQueue()) { task ->
-        Thread(task, "multitap-drive").apply { isDaemon = true }
-    }.apply { allowCoreThreadTimeOut(true) }
-    private val ordered = KeyedSerial(pool)
+    private val pool = workers(8, "multitap-drive")
+    // Flutter waits for close before reopening the same root. Neither can
+    // queue behind reads waiting for removable storage or a document pipe.
+    private val control = workers(2, "multitap-drive-control")
     private val timer: ScheduledExecutorService = Executors.newSingleThreadScheduledExecutor { task ->
         Thread(task, "multitap-drive-timer").apply { isDaemon = true }
     }
-    /** One open share: its picked tree, or (tree null) its folder of all-files access. */
-    private class Shared(val tree: Uri?, val path: String, val share: DriveShare)
-    private val shares = HashMap<String, Shared>()
-    /** Trees the picker returned in this run, and whether Android kept the grant for each. */
-    private val picked = HashMap<Uri, Boolean>()
+    private val calls = DriveProviderCalls(timer, providerTimeoutMs)
+    private val picked = grants.Session { tree ->
+        resolver.releasePersistableUriPermission(tree,
+            Intent.FLAG_GRANT_READ_URI_PERMISSION or Intent.FLAG_GRANT_WRITE_URI_PERMISSION)
+    }
+    /** A picked tree and its grant, or a folder of all-files access. */
+    private class Shared(val grant: DriveGrants.Lease<Uri>?, val path: String, val share: DriveShare)
+    private val shares = DriveRequests<Shared>(pool, control, { it.share }) { it.grant?.let(picked::release) }
     /** Folders the person chose in this app's own folder list in this run (all-files access). */
     private val pickedFolders = HashSet<String>()
     private var picking: MethodChannel.Result? = null
     private var pickShown = false
-    private var disposed = false
+    @Volatile private var disposed = false
 
     companion object {
+        private fun workers(count: Int, name: String) =
+            ThreadPoolExecutor(count, count, 30, TimeUnit.SECONDS, LinkedBlockingQueue()) { task ->
+                Thread(task, name).apply { isDaemon = true }
+            }.apply { allowCoreThreadTimeOut(true) }
+
+        // Shared by retiring Activities. A slow close must not prevent a
+        // cancellation signal, nor should each disposal start an unbounded pool.
+        private val cancellations = workers(10, "multitap-drive-cancel")
+        private val cleanup = workers(2, "multitap-drive-cleanup")
+        private val grants = DriveGrants<Uri>()
         const val pickRequest = 7322
         const val providerTimeoutMs = 35000L
         private const val external = "com.android.externalstorage.documents"
@@ -95,7 +108,7 @@ class AndroidDrive(private val activity: Activity, engine: FlutterEngine) {
 
     init {
         // Nothing of an earlier run is shared again: grants it left behind are given back.
-        pool.execute { releaseAll() }
+        pool.execute { sweepPreviousGrants() }
         timer.scheduleWithFixedDelay({ sweep() }, 1, 1, TimeUnit.SECONDS)
         channel.setMethodCallHandler(::handle)
     }
@@ -106,12 +119,17 @@ class AndroidDrive(private val activity: Activity, engine: FlutterEngine) {
         channel.setMethodCallHandler(null)
         picking?.success(null)
         picking = null
-        val open = synchronized(shares) { shares.values.map { it.share }.also { shares.clear() } }
+        picked.stop()
+        synchronized(pickedFolders) { pickedFolders.clear() }
+        val open = shares.stop()
+        // The normal workers may all be in provider calls. Request cancellation
+        // independently before retiring their watchdogs, never on the UI thread.
+        calls.stop(cancellations)
         timer.shutdownNow()
-        pool.execute {
-            for (share in open) try { share.close() } catch (_: Exception) {}
-            releaseAll()
-        }
+        cleanup.execute { picked.close() }
+        for (root in open) cleanup.execute { try { root.share.close() } catch (_: Exception) {} }
+        // Drain queued closes, including the final release of their grants.
+        control.shutdown()
         pool.shutdown()
     }
 
@@ -220,9 +238,13 @@ class AndroidDrive(private val activity: Activity, engine: FlutterEngine) {
         val tree = if (result == Activity.RESULT_OK) data?.data else null
         if (tree == null || disposed) { reply.success(null); return true }
         pool.execute {
-            val answer = try { describe(tree, data?.flags ?: 0) } catch (failure: DriveFailure) { failure }
+            val answer = try {
+                if (disposed) null else describe(tree, data?.flags ?: 0)
+            } catch (failure: DriveFailure) { failure } catch (_: Exception) { DriveFailure("drive_io_failed") }
             main.post {
-                if (answer is DriveFailure) reply.error(answer.code, null, null) else reply.success(answer)
+                if (disposed) reply.success(null)
+                else if (answer is DriveFailure) reply.error(answer.code, null, null)
+                else reply.success(answer)
             }
         }
         return true
@@ -231,22 +253,26 @@ class AndroidDrive(private val activity: Activity, engine: FlutterEngine) {
     private fun describe(tree: Uri, flags: Int): Map<String, Any?> {
         if (!DocumentsContract.isTreeUri(tree)) throw DriveFailure("drive_invalid_path")
         val modes = Intent.FLAG_GRANT_READ_URI_PERMISSION or Intent.FLAG_GRANT_WRITE_URI_PERMISSION
-        // Kept by Android across a rotation or the app being stopped behind another one; given
-        // back when the share ends (releaseAll) so grants never pile up.
-        val kept = try { resolver.takePersistableUriPermission(tree, flags and modes); true } catch (_: Exception) { false }
-        synchronized(picked) { picked[tree] = kept }
-        val store = SafDriveStore(activity, tree, kept, timer)
-        val root = store.root()
-        val id = DocumentsContract.getTreeDocumentId(tree)
-        val volume = id.substringBefore(':', "")
-        val inside = id.substringAfter(':', "")
-        val local = tree.authority == external && id.contains(':')
-        val where = when {
-            local && volume == "primary" -> if (inside.isEmpty()) internalName() else "${internalName()}/$inside"
-            local -> if (inside.isEmpty()) externalName() else "${externalName()}/$inside"
-            else -> listOfNotNull(providerLabel(tree), root.name.ifEmpty { null }).joinToString("/")
+        val grant = picked.pick(tree) {
+            try { resolver.takePersistableUriPermission(tree, flags and modes); true } catch (_: Exception) { false }
         }
-        return mapOf("path" to tree.toString(), "name" to root.name, "where" to where.take(300), "whole" to (local && inside.isEmpty()))
+        try {
+            val store = SafDriveStore(activity, tree, grant.kept, calls)
+            val root = store.root()
+            val id = DocumentsContract.getTreeDocumentId(tree)
+            val volume = id.substringBefore(':', "")
+            val inside = id.substringAfter(':', "")
+            val local = tree.authority == external && id.contains(':')
+            val where = when {
+                local && volume == "primary" -> if (inside.isEmpty()) internalName() else "${internalName()}/$inside"
+                local -> if (inside.isEmpty()) externalName() else "${externalName()}/$inside"
+                else -> listOfNotNull(providerLabel(tree), root.name.ifEmpty { null }).joinToString("/")
+            }
+            return mapOf("path" to tree.toString(), "name" to root.name, "where" to where.take(300), "whole" to (local && inside.isEmpty()))
+        } catch (error: Throwable) {
+            picked.abandon(grant)
+            throw error
+        }
     }
 
     private fun providerLabel(tree: Uri): String? = try {
@@ -254,12 +280,12 @@ class AndroidDrive(private val activity: Activity, engine: FlutterEngine) {
         activity.packageManager.resolveContentProvider(authority, 0)?.loadLabel(activity.packageManager)?.toString()?.take(60)
     } catch (_: Exception) { null }
 
-    private fun releaseAll() {
+    private fun sweepPreviousGrants() {
         try {
-            for (grant in resolver.persistedUriPermissions) {
-                if (!DocumentsContract.isTreeUri(grant.uri)) continue
-                val held = synchronized(shares) { shares.values.any { it.tree == grant.uri } }
-                if (held) continue
+            grants.sweep(
+                list = { resolver.persistedUriPermissions.filter { DocumentsContract.isTreeUri(it.uri) } },
+                key = { it.uri },
+            ) { grant ->
                 try {
                     resolver.releasePersistableUriPermission(grant.uri,
                         (if (grant.isReadPermission) Intent.FLAG_GRANT_READ_URI_PERMISSION else 0) or
@@ -270,14 +296,9 @@ class AndroidDrive(private val activity: Activity, engine: FlutterEngine) {
     }
 
     private fun sweep() {
-        val open = synchronized(shares) { shares.values.map { it.share } }
-        for (share in open) try { share.sweep() } catch (_: Exception) {}
+        for (root in shares.snapshot()) try { root.share.sweep() } catch (_: Exception) {}
     }
 
-    private fun share(call: MethodCall): DriveShare {
-        val id = call.argument<String>("share") ?: throw DriveFailure("drive_share_unknown")
-        return synchronized(shares) { shares[id]?.share } ?: throw DriveFailure("drive_share_unknown")
-    }
 
     // ---- all-files access: this app's own folder list, where Android's picker cannot open ----
     //
@@ -341,7 +362,10 @@ class AndroidDrive(private val activity: Activity, engine: FlutterEngine) {
         if (!allFiles()) throw DriveFailure("drive_denied")
         val (folder, root, primary) = located(path)
         if (!folder.isDirectory) throw DriveFailure("drive_not_found")
-        synchronized(pickedFolders) { pickedFolders.add(folder.path) }
+        synchronized(pickedFolders) {
+            if (disposed) throw DriveFailure("drive_unavailable")
+            pickedFolders.add(folder.path)
+        }
         val whole = folder.path == root.path
         return mapOf("path" to folder.path, "name" to if (whole) (if (primary) internalName() else MultitapText.get(activity, R.string.storage_device)) else folder.name,
             "where" to whereOf(folder, root, primary), "whole" to whole)
@@ -373,18 +397,10 @@ class AndroidDrive(private val activity: Activity, engine: FlutterEngine) {
         if (call.method == "storageSettings") { result.success(openStorageSettings()); return }
         val path = call.argument<String>("path")
         val shareId = call.argument<String>("share")
-        // One file's pieces in the order they came, and one share's opening and closing in the
-        // order they came (after a stream resume a share is closed and opened again under the
-        // same id at once); everything else side by side.
-        val key = when (call.method) {
-            "open", "close" -> shareId?.let { "share:$it" }
-            "read", "write", "setSize", "flush" -> if (shareId != null && path != null) shareId + "\n" + path.lowercase(Locale.ROOT) else null
-            else -> null
-        }
-        ordered.execute(key) {
-            val answer: Any? = try { run(call) } catch (failure: DriveFailure) { failure } catch (_: Throwable) { DriveFailure("drive_io_failed") }
+        shares.execute(call.method, shareId, path, create = { open(call) }, run = { run(call, it) }) { answer, owner ->
             main.post {
-                if (answer is DriveFailure) result.error(answer.code, null, null) else result.success(answer)
+                val value = shares.deliver(call.method, shareId, owner, answer)
+                if (value is DriveFailure) result.error(value.code, null, null) else result.success(value)
             }
         }
     }
@@ -401,64 +417,47 @@ class AndroidDrive(private val activity: Activity, engine: FlutterEngine) {
         else -> throw DriveFailure("drive_invalid_path")
     }
 
-    private fun run(call: MethodCall): Any? {
+    private fun open(call: MethodCall): Shared {
+        val path = call.argument<String>("path")
+        val id = call.argument<String>("share") ?: throw DriveFailure("drive_invalid_path")
+        if (!Regex("^[A-Za-z0-9_-]{1,32}$").matches(id)) throw DriveFailure("drive_invalid_path")
+        if (path != null && path.startsWith("/")) {
+            // A folder of all-files access: only one chosen in this app's list in this run.
+            if (!synchronized(pickedFolders) { pickedFolders.contains(path) }) throw DriveFailure("drive_denied")
+            val share = DriveShare(FileDriveStore(File(path), ::allFiles), call.argument<Boolean>("readOnly") == true)
+            return Shared(null, path, share)
+        }
+        val tree = Uri.parse(path ?: throw DriveFailure("drive_invalid_path"))
+        // Only a folder the person picked in this run; never a URI from anywhere else.
+        val grant = picked.open(tree) {
+            try {
+                resolver.takePersistableUriPermission(tree,
+                    Intent.FLAG_GRANT_READ_URI_PERMISSION or Intent.FLAG_GRANT_WRITE_URI_PERMISSION)
+                true
+            } catch (_: Exception) { false }
+        }
+        try {
+            val store = SafDriveStore(activity, tree, grant.kept, calls)
+            return Shared(grant, tree.toString(), DriveShare(store, call.argument<Boolean>("readOnly") == true))
+        } catch (error: Throwable) {
+            picked.release(grant)
+            throw error
+        }
+    }
+
+    private fun run(call: MethodCall, root: Shared?): Any? {
         val path = call.argument<String>("path")
         when (call.method) {
             "storageFolders" -> return storageFolders(path)
             "storagePick" -> return storagePick(path)
-            "open" -> {
-                val id = call.argument<String>("share") ?: throw DriveFailure("drive_invalid_path")
-                if (!Regex("^[A-Za-z0-9_-]{1,32}$").matches(id)) throw DriveFailure("drive_invalid_path")
-                if (path != null && path.startsWith("/")) {
-                    // A folder of all-files access: only one chosen in this app's list in this run.
-                    if (!synchronized(pickedFolders) { pickedFolders.contains(path) }) throw DriveFailure("drive_denied")
-                    val share = DriveShare(FileDriveStore(File(path), ::allFiles), call.argument<Boolean>("readOnly") == true)
-                    val name = share.open()
-                    val before = synchronized(shares) { shares.put(id, Shared(null, path, share)) }
-                    before?.share?.close()
-                    return mapOf("name" to name)
-                }
-                val tree = Uri.parse(path ?: throw DriveFailure("drive_invalid_path"))
-                // Only a folder the person picked in this run; never a URI from anywhere else.
-                var kept = synchronized(picked) { picked[tree] } ?: throw DriveFailure("drive_denied")
-                if (!kept) {
-                    // Opened again after its share ended (다시 시도, a resumed stream): kept by
-                    // Android again where the picker's grant still allows it, so its loss shows.
-                    kept = try {
-                        resolver.takePersistableUriPermission(tree,
-                            Intent.FLAG_GRANT_READ_URI_PERMISSION or Intent.FLAG_GRANT_WRITE_URI_PERMISSION)
-                        true
-                    } catch (_: Exception) { false }
-                    synchronized(picked) { picked[tree] = kept }
-                }
-                val share = DriveShare(SafDriveStore(activity, tree, kept, timer), call.argument<Boolean>("readOnly") == true)
-                val name = share.open()
-                val before = synchronized(shares) { shares.put(id, Shared(tree, tree.toString(), share)) }
-                before?.share?.close()
-                return mapOf("name" to name)
-            }
-            "close" -> {
-                val gone = synchronized(shares) { shares.remove(call.argument<String>("share")) } ?: return null
-                gone.share.close()
-                val tree = gone.tree ?: return null
-                val used = synchronized(shares) { shares.values.any { it.tree == tree } }
-                if (!used) try {
-                    resolver.releasePersistableUriPermission(tree,
-                        Intent.FLAG_GRANT_READ_URI_PERMISSION or Intent.FLAG_GRANT_WRITE_URI_PERMISSION)
-                    // Still usable for 다시 시도 while this activity lives; no longer kept by Android.
-                    synchronized(picked) { if (picked.containsKey(tree)) picked[tree] = false }
-                } catch (_: Exception) {}
-                return null
-            }
             "status" -> {
-                val id = call.argument<String>("share")
-                val found = synchronized(shares) { shares[id] } ?: throw DriveFailure("drive_share_unknown")
+                val found = root ?: throw DriveFailure("drive_share_unknown")
                 val state = found.share.status()
                 return mapOf("deleted" to state.deleted, "offline" to state.offline, "revoked" to state.revoked,
                     "path" to found.path, "name" to state.name)
             }
         }
-        val share = share(call)
+        val share = root?.share ?: throw DriveFailure("drive_share_unknown")
         val relative = path ?: throw DriveFailure("drive_invalid_path")
         return when (call.method) {
             "stat" -> entry(share.stat(relative))
@@ -482,7 +481,7 @@ internal class SafDriveStore(
     private val tree: Uri,
     /** Android keeps this grant (takePersistableUriPermission worked): its loss can be seen. */
     private val kept: Boolean,
-    private val timer: ScheduledExecutorService,
+    private val calls: DriveProviderCalls,
 ) : DriveStore {
     private val resolver = context.contentResolver
     private val columns = arrayOf(Document.COLUMN_DOCUMENT_ID, Document.COLUMN_DISPLAY_NAME, Document.COLUMN_MIME_TYPE,
@@ -493,12 +492,10 @@ internal class SafDriveStore(
     /** [action] with a signal that cancels it after the provider timeout; its exceptions as drive codes. */
     private fun <T> guarded(action: (CancellationSignal) -> T): T {
         val signal = CancellationSignal()
-        val watchdog = try {
-            timer.schedule({ signal.cancel() }, AndroidDrive.providerTimeoutMs, TimeUnit.MILLISECONDS)
-        } catch (_: Exception) { null }
-        try { return action(signal) } catch (failure: DriveFailure) { throw failure } catch (error: Exception) { throw DriveFailure(driveCode(error)) } finally {
-            watchdog?.cancel(false)
-        }
+        try {
+            return calls.run(signal::cancel) { action(signal) }
+        } catch (failure: DriveFailure) { throw failure }
+        catch (error: Exception) { throw DriveFailure(driveCode(error)) }
     }
 
     private fun doc(cursor: Cursor): DriveDoc? {
@@ -572,10 +569,7 @@ internal class SafDriveStore(
 
     private fun descriptor(id: String, mode: String): ParcelFileDescriptor? {
         val signal = CancellationSignal()
-        val watchdog = try {
-            timer.schedule({ signal.cancel() }, AndroidDrive.providerTimeoutMs, TimeUnit.MILLISECONDS)
-        } catch (_: Exception) { null }
-        try { return resolver.openFileDescriptor(uri(id), mode, signal) } finally { watchdog?.cancel(false) }
+        return calls.run(signal::cancel) { resolver.openFileDescriptor(uri(id), mode, signal) }
     }
 
     /**
@@ -593,6 +587,8 @@ internal class SafDriveStore(
         for (attempt in attempts) {
             try {
                 return SafChannel(descriptor(id, attempt) ?: throw FileNotFoundException())
+            } catch (failure: DriveFailure) {
+                throw failure
             } catch (error: SecurityException) {
                 throw DriveFailure("drive_denied")
             } catch (error: OperationCanceledException) {

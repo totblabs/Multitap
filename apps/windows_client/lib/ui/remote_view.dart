@@ -1796,17 +1796,26 @@ class _RemoteViewState extends State<RemoteView> with WidgetsBindingObserver {
   /// itself were said (the "connect again" notice then does not repeat them).
   bool _printLostNoticed = false;
 
+  bool _currentPrinter(PrintSession printer) =>
+      mounted &&
+      !_closingWindow &&
+      _session?.closed == false &&
+      identical(printer, _watchedPrinter) &&
+      !printer.closed;
+
   void _printNotice(
     String message, {
     int seconds = 6,
     IconData icon = Icons.print_rounded,
-  }) => WidgetsBinding.instance.addPostFrameCallback(
-    (_) => _showToast(
-      message,
-      icon: icon,
-      duration: Duration(seconds: seconds),
-    ),
-  );
+    PrintSession? resultOf,
+  }) {
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      // Permission may have changed even between finish and this frame.
+      if (resultOf != null && !_currentPrinter(resultOf)) return;
+      _showToast(message, icon: icon, duration: Duration(seconds: seconds));
+    });
+    WidgetsBinding.instance.ensureVisualUpdate();
+  }
 
   void _printChanged() {
     final printer = _watchedPrinter;
@@ -1845,19 +1854,20 @@ class _RemoteViewState extends State<RemoteView> with WidgetsBindingObserver {
         !_manualGuideOpen &&
         !_printDialogOpen &&
         printer.pending.isNotEmpty &&
-        !printer.closed) {
+        _currentPrinter(printer)) {
       _printDialogOpen = true;
       WidgetsBinding.instance.addPostFrameCallback(
         (_) => unawaited(_offerPrint(printer)),
       );
+      WidgetsBinding.instance.ensureVisualUpdate();
     }
   }
 
   Future<void> _offerPrint(PrintSession printer) async {
     try {
-      if (!mounted ||
+      if (!_currentPrinter(printer) ||
           _transferBlocked ||
-          !identical(printer, _watchedPrinter) ||
+          _manualGuideOpen ||
           printer.pending.isEmpty) {
         return;
       }
@@ -1881,20 +1891,30 @@ class _RemoteViewState extends State<RemoteView> with WidgetsBindingObserver {
         waiting: printer.pending.length > 1 ? printer.pending.length - 1 : 0,
       ).whenComplete(_unholdPointer);
       await printer.finish(document, outcome);
+      if (!_currentPrinter(printer)) return;
       if (outcome == PrintOutcome.printed) {
-        _printNotice(l10n.printed, seconds: 3, icon: Icons.check_circle_rounded);
+        _printNotice(
+          l10n.printed,
+          seconds: 3,
+          icon: Icons.check_circle_rounded,
+          resultOf: printer,
+        );
       } else if (outcome == PrintOutcome.saved) {
         // (the printed case above is the brief "✓ 인쇄했어요".)
-        _printNotice(l10n.savedAsPdf, seconds: 3);
+        _printNotice(l10n.savedAsPdf, seconds: 3, resultOf: printer);
       } else if (outcome == PrintOutcome.cancelled) {
         // The document is gone (the VM's print already finished): say so, so
         // an accidental Esc is not a silent loss.
-        _printNotice(l10n.printingCanceledPrintAgainFrom, seconds: 4);
+        _printNotice(
+          l10n.printingCanceledPrintAgainFrom,
+          seconds: 4,
+          resultOf: printer,
+        );
       }
     } finally {
       _printDialogOpen = false;
-      // The next document, if one is waiting.
-      if (mounted && identical(printer, _watchedPrinter)) _printChanged();
+      // The next document may already be waiting on a replacement channel.
+      if (mounted) _printChanged();
     }
   }
 
@@ -3110,7 +3130,10 @@ class _RemoteViewState extends State<RemoteView> with WidgetsBindingObserver {
     } finally {
       if (identical(_guideRoute, route)) _guideRoute = null;
       _unholdPointer();
-      if (mounted) setState(() => _manualGuideOpen = false);
+      if (mounted) {
+        setState(() => _manualGuideOpen = false);
+        _printChanged();
+      }
     }
     return false;
   }

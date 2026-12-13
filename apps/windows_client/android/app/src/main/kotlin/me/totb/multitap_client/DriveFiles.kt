@@ -2,6 +2,10 @@ package me.totb.multitap_client
 
 import java.util.Locale
 import java.util.concurrent.Executor
+import java.util.concurrent.RejectedExecutionException
+import java.util.concurrent.ScheduledExecutorService
+import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicBoolean
 
 // drive-v1 on Android (docs/drive-redirection.md "Android"): this device's side of a folder the
 // person shared with the desktop. The desktop names files by path; Android's Storage Access
@@ -202,9 +206,18 @@ internal class DriveShare(
         return doc.name
     }
 
+    /** Safe on the caller thread. All provider cleanup stays on a worker. */
+    fun withdraw() { closed = true }
+
+    val withdrawn: Boolean get() = closed
+
+    fun requireOpen() {
+        if (closed) throw DriveFailure("drive_share_unknown")
+    }
+
     /** Lets go of every open document; later calls fail drive_share_unknown. */
     fun close() {
-        closed = true
+        withdraw()
         val open = synchronized(lock) {
             listings.clear(); listedDocs = 0
             (reads.values + writes.values).also { reads.clear(); writes.clear() }
@@ -228,7 +241,12 @@ internal class DriveShare(
             DriveRootState(deleted = false, offline = false, revoked = false, name = doc.name)
         } catch (failure: DriveFailure) {
             when (failure.code) {
-                "drive_denied" -> DriveRootState(deleted = true, offline = false, revoked = true, name = name)
+                "drive_denied" -> {
+                    // Do not wait for the status reply to travel to Flutter and
+                    // its close request to come back before refusing queued I/O.
+                    withdraw()
+                    DriveRootState(deleted = true, offline = false, revoked = true, name = name)
+                }
                 "drive_not_found" -> {
                     val gone = synchronized(lock) { ++misses >= 2 }
                     DriveRootState(deleted = gone, offline = !gone, revoked = false, name = name)
@@ -336,6 +354,7 @@ internal class DriveShare(
                 else synchronized(open.gate) {
                     // In order only; a gap or a step back would silently write another file.
                     if (offset != open.cursor) throw DriveFailure("drive_denied")
+                    requireOpen()
                     open.channel.writeNext(data)
                     open.cursor += data.size
                 }
@@ -378,7 +397,7 @@ internal class DriveShare(
                     when {
                         size == length -> Unit
                         // Writing the last byte grows the file; what lies between reads as zeros.
-                        size > length -> open.channel.writeAt(size - 1, byteArrayOf(0))
+                        size > length -> { requireOpen(); open.channel.writeAt(size - 1, byteArrayOf(0)) }
                         size == 0L -> emptied = true
                         else -> throw DriveFailure("drive_denied")
                     }
@@ -433,6 +452,7 @@ internal class DriveShare(
             if (!doc.deletable) throw DriveFailure("drive_denied")
             if (doc.dir && store.children(doc.id, 1).isNotEmpty()) throw DriveFailure("drive_not_empty")
             letGo(doc.id)
+            requireOpen()
             store.delete(doc.id)
             relist(found.parent.id) { it.remove(doc) }
             forget(doc.id)
@@ -484,10 +504,15 @@ internal class DriveShare(
         forget(source.parent.id)
         forget(destination.parent.id)
         val undo = ArrayList<() -> Unit>()
+        // letGo and the destination lookup can both wait on the provider.
+        // After the first change keep the remainder and rollback paths intact.
+        fun beforeChange() { if (undo.isEmpty()) requireOpen() }
         try {
             var kept: DriveDoc? = null
             if (existing != null && !same) {
-                kept = renamed(existing, temporary(existing.name))
+                val temporaryName = temporary(existing.name)
+                beforeChange()
+                kept = renamed(existing, temporaryName)
                 val aside = kept
                 undo += { store.rename(aside.id, existing.name) }
             }
@@ -497,17 +522,21 @@ internal class DriveShare(
                 val taken = child(destination.parent, doc.name, fresh = true)
                 if (taken != null && taken.id != doc.id) {
                     val before = doc
-                    doc = renamed(doc, temporary(doc.name))
+                    val temporaryName = temporary(doc.name)
+                    beforeChange()
+                    doc = renamed(doc, temporaryName)
                     val current = doc
                     undo += { store.rename(current.id, before.name) }
                 }
                 val before = doc
+                beforeChange()
                 val moved = store.move(doc.id, source.parent.id, destination.parent.id)
                 undo += { store.move(moved.id, destination.parent.id, source.parent.id) }
                 if (moved.name != before.name || moved.dir != before.dir) throw DriveFailure("drive_io_failed")
                 doc = moved
             }
             if (doc.name != leaf) {
+                beforeChange()
                 if (driveFold(doc.name) == driveFold(leaf)) {
                     // Capitalisation only: providers on a case-blind volume see the new name as
                     // taken and invent another, so it goes through a name that is neither.
@@ -559,7 +588,7 @@ internal class DriveShare(
 
     /** The one place an internal code or an unexpected exception becomes a wire code. */
     private inline fun <T> edge(action: () -> T): T {
-        if (closed) throw DriveFailure("drive_share_unknown")
+        requireOpen()
         try { return action() } catch (failure: DriveFailure) {
             throw if (failure.code == driveUnsupported) DriveFailure("drive_denied") else DriveFailure(failure.code)
         } catch (_: RuntimeException) {
@@ -582,6 +611,7 @@ internal class DriveShare(
         val before = synchronized(lock) { changes }
         val docs = store.children(parent.id, driveMaxListEntries).filter { !it.virtual && driveSafeName(it.name) }
         synchronized(lock) {
+            requireOpen()
             // Something changed here while the provider answered: what this listing lacks is
             // asked again rather than believed.
             val listing = Listing(if (changes == before) now() else now() - negativeTrustMs - 1, docs)
@@ -653,6 +683,7 @@ internal class DriveShare(
 
     private fun createIn(parent: DriveDoc, name: String, dir: Boolean): DriveDoc {
         if (!parent.creatable) throw DriveFailure("drive_denied")
+        requireOpen()
         val made = store.create(parent.id, name, dir)
         if (made.name != name || made.dir != dir) {
             // Never another name than the one asked for: what the provider made instead goes again.
@@ -666,6 +697,9 @@ internal class DriveShare(
 
     private fun admit(map: LinkedHashMap<String, Open>, open: Open): Open {
         val (winner, extra) = synchronized(lock) {
+            // close may already have emptied both caches while the provider
+            // was opening the document. Never publish a late handle.
+            if (closed) return@synchronized null
             val present = map[open.id]
             if (present != null) { present.busy++; return@synchronized present to listOf(open) }
             open.busy++
@@ -678,6 +712,9 @@ internal class DriveShare(
                 if (item.busy == 0) { eldest.remove(); out += item }
             }
             open to out
+        } ?: run {
+            try { open.channel.close() } catch (_: Exception) {}
+            throw DriveFailure("drive_share_unknown")
         }
         for (item in extra) retire(item, wait = false, sync = item.write)
         return winner
@@ -715,11 +752,12 @@ internal class DriveShare(
     /** Lets go of [doc]'s channels and opens it anew in [mode] (emptying it). */
     private fun reopened(doc: DriveDoc, mode: DriveOpenMode): Open {
         letGo(doc.id)
+        requireOpen()
         return admit(writes, Open(doc.id, store.open(doc.id, mode), write = true))
     }
 
     private inline fun <T> using(open: Open, action: (Open) -> T): T {
-        try { return action(open) } finally {
+        try { requireOpen(); return action(open) } finally {
             val close = synchronized(lock) {
                 open.busy--
                 open.used = now()
@@ -758,6 +796,259 @@ internal class DriveShare(
         if (sync) try { open.channel.sync() } catch (error: Exception) { failure = error as? DriveFailure ?: DriveFailure("drive_io_failed") }
         try { open.channel.close() } catch (error: Exception) { failure = failure ?: (error as? DriveFailure ?: DriveFailure("drive_io_failed")) }
         if (strict && failure != null) throw failure
+    }
+}
+
+/**
+ * Persisted URI access is shared by the app, including overlapping Activity
+ * lifetimes. A pick holds it until opening. A replacement acquires its own
+ * reference before the previous root or a failed candidate lets go.
+ * Only worker threads enter the monitor. No document I/O runs inside it.
+ */
+internal class DriveGrants<K : Any> {
+    private class Entry(var kept: Boolean = false, var users: Int = 0)
+    class Lease<K>(val key: K, val kept: Boolean)
+    private val active = HashMap<K, Entry>()
+
+    /** The startup sweep must not revoke a grant acquired in another Activity. */
+    @Synchronized fun <G> sweep(list: () -> Iterable<G>, key: (G) -> K, drop: (G) -> Unit) {
+        for (grant in list()) if (!active.containsKey(key(grant))) drop(grant)
+    }
+
+    inner class Session(private val drop: (K) -> Unit) {
+        private val picked = HashMap<K, Lease<K>?>()
+        private val owned = HashSet<Lease<K>>()
+        @Volatile private var stopped = false
+
+        fun stop() { stopped = true }
+
+        private fun acquire(key: K, take: () -> Boolean): Lease<K> {
+            if (stopped) throw DriveFailure("drive_unavailable")
+            val entry = active[key] ?: Entry()
+            if (!entry.kept) entry.kept = take()
+            active[key] = entry
+            entry.users++
+            val lease = Lease(key, entry.kept)
+            owned.add(lease)
+            if (stopped) {
+                release(lease)
+                throw DriveFailure("drive_unavailable")
+            }
+            return lease
+        }
+
+        fun pick(key: K, take: () -> Boolean): Lease<K> = synchronized(this@DriveGrants) {
+            val lease = acquire(key, take)
+            picked.put(key, lease)?.let(::release)
+            lease
+        }
+
+        fun open(key: K, take: () -> Boolean): Lease<K> = synchronized(this@DriveGrants) {
+            if (!picked.containsKey(key)) throw DriveFailure("drive_denied")
+            val lease = acquire(key, take)
+            // Keep the chosen URI for retry, without holding an extra grant.
+            picked.put(key, null)?.let(::release)
+            lease
+        }
+
+        fun abandon(lease: Lease<K>) = synchronized(this@DriveGrants) {
+            if (picked[lease.key] === lease) {
+                picked.remove(lease.key)
+                release(lease)
+            }
+        }
+
+        fun release(lease: Lease<K>) {
+            synchronized(this@DriveGrants) {
+                if (!owned.remove(lease)) return
+                val entry = active.getValue(lease.key)
+                if (--entry.users == 0) {
+                    active.remove(lease.key)
+                    if (entry.kept) try { drop(lease.key) } catch (_: Exception) {}
+                }
+            }
+        }
+
+        fun close() {
+            stop()
+            synchronized(this@DriveGrants) {
+                picked.clear()
+                owned.toList().forEach(::release)
+            }
+        }
+    }
+}
+
+/** Register a provider's cancellation before it starts. Disposal cancels even
+ * when all the normal workers are blocked and their timer is being stopped. */
+internal class DriveProviderCalls(private val timer: ScheduledExecutorService, private val timeoutMs: Long) {
+    private class Cancel(val action: () -> Unit) : Runnable {
+        private val requested = AtomicBoolean()
+        override fun run() {
+            if (requested.compareAndSet(false, true)) try { action() } catch (_: Exception) {}
+        }
+    }
+
+    private val active = HashSet<Cancel>()
+    private var stopped = false
+
+    fun <T> run(cancel: () -> Unit, action: () -> T): T {
+        val request = Cancel(cancel)
+        val watchdog = synchronized(this) {
+            if (stopped) throw DriveFailure("drive_unavailable")
+            val scheduled = try {
+                timer.schedule(request, timeoutMs, TimeUnit.MILLISECONDS)
+            } catch (_: RejectedExecutionException) {
+                throw DriveFailure("drive_unavailable")
+            }
+            active.add(request)
+            scheduled
+        }
+        try {
+            return action()
+        } finally {
+            synchronized(this) { active.remove(request) }
+            watchdog.cancel(false)
+        }
+    }
+
+    fun stop(cleanup: Executor) {
+        val pending = synchronized(this) {
+            stopped = true
+            active.toList().also { active.clear() }
+        }
+        for (request in pending) cleanup.execute(request)
+    }
+}
+
+/**
+ * Capture a root when a method call arrives. The per-file queue may outlive
+ * its mount, including a close and reopen with exactly the same share id.
+ * Only the short map operations below run under the monitor.
+ */
+internal class DriveRequests<T : Any>(
+    pool: Executor,
+    control: Executor,
+    private val files: (T) -> DriveShare,
+    private val released: (T) -> Unit = {},
+) {
+    private val ordered = KeyedSerial(pool)
+    private val mounts = KeyedSerial(control)
+    private val active = HashMap<String, T>()
+    private val opening = HashMap<String, Any>()
+    private val closing = HashSet<T>()
+    @Volatile private var stopped = false
+
+    @Synchronized fun snapshot(): List<T> = active.values.toList()
+
+    @Synchronized fun owns(id: String?, root: T?): Boolean =
+        id != null && root != null && active[id] === root
+
+    /** Called on the main thread when delivering a worker's result. A revoked
+     * status itself must get through. Never rewrite an already executed write. */
+    fun deliver(method: String, id: String?, root: T?, answer: Any?): Any? {
+        if (answer is DriveFailure) return answer
+        when (method) {
+            "status", "open", "read", "list", "stat" -> {
+                if (root == null || !owns(id, root) || (method != "status" && files(root).withdrawn)) {
+                    return DriveFailure("drive_share_unknown")
+                }
+            }
+            "storageFolders", "storagePick" -> if (stopped) return DriveFailure("drive_unavailable")
+        }
+        return answer
+    }
+
+    @Synchronized fun stop(): List<T> {
+        stopped = true
+        opening.clear()
+        // A close may still be in the control queue or retiring handles.
+        val roots = active.values + closing
+        active.clear()
+        closing.clear()
+        for (root in roots) files(root).withdraw()
+        return roots
+    }
+
+    private fun open(id: String, ticket: Any, create: () -> T): Pair<T, String> {
+        var candidate: T? = null
+        try {
+            synchronized(this) {
+                if (opening[id] !== ticket) throw DriveFailure("drive_share_unknown")
+            }
+            val root = create()
+            candidate = root
+            val name = files(root).open()
+            synchronized(this) {
+                if (opening[id] !== ticket) throw DriveFailure("drive_share_unknown")
+                active[id] = root
+                opening.remove(id)
+            }
+            return root to name
+        } catch (error: Throwable) {
+            synchronized(this) { if (opening[id] === ticket) opening.remove(id) }
+            candidate?.let { try { files(it).close() } finally { released(it) } }
+            throw error
+        }
+    }
+
+    /** The caller submits in order. Open and close share a control queue per
+     * mount. File pieces use their own ordered queue on the I/O pool. */
+    fun execute(
+        method: String, id: String?, path: String?,
+        create: () -> T,
+        run: (T?) -> Any?,
+        reply: (Any?, T?) -> Unit,
+    ) {
+        val change = method == "open" || method == "close"
+        val ticket = if (method == "open") Any() else null
+        val root = synchronized(this) {
+            if (stopped || id == null) null
+            else if (change) {
+                if (ticket == null) opening.remove(id) else opening[id] = ticket
+                active.remove(id)?.also { files(it).withdraw(); closing.add(it) }
+            } else active[id]
+        }
+        val key = when (method) {
+            "open", "close" -> id?.let { "share:$it" }
+            "read", "write", "setSize", "flush" ->
+                if (id != null && path != null) id + "\n" + path.lowercase(Locale.ROOT) else null
+            else -> null
+        }
+        val queue = if (change) mounts else ordered
+        queue.execute(key) {
+            var owner = root
+            val answer: Any? = try {
+                if (change) {
+                    try {
+                        root?.let { files(it).close() }
+                        if (ticket == null) null
+                        else if (id == null) throw DriveFailure("drive_invalid_path")
+                        else {
+                            val (mounted, name) = open(id, ticket, create)
+                            owner = mounted
+                            mapOf("name" to name)
+                        }
+                    } finally {
+                        root?.let {
+                            synchronized(this) { closing.remove(it) }
+                            released(it)
+                        }
+                    }
+                } else {
+                    // A lookup by id here could silently pick up a later mount.
+                    if (method == "storageFolders" || method == "storagePick") {
+                        if (stopped) throw DriveFailure("drive_unavailable")
+                    } else {
+                        if (root == null) throw DriveFailure("drive_share_unknown")
+                        files(root).requireOpen()
+                    }
+                    run(root)
+                }
+            } catch (failure: DriveFailure) { failure }
+            catch (_: Throwable) { DriveFailure("drive_io_failed") }
+            reply(answer, owner)
+        }
     }
 }
 

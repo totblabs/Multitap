@@ -63,8 +63,12 @@ class DriveShare {
   // Native workers can finish open and close out of order. The share, including
   // its pending root changes, follows the same id across channel replacements.
   // A slow device never holds another folder's slot.
+  // The id and DriveShare survive a reopen. Retire the old root as soon as
+  // the change is requested, even when a previous close still holds the turn.
+  Object _root = Object();
   Future<void>? _changing;
   Future<T> _changeRoot<T>(Future<T> Function() action) async {
+    _root = Object();
     final previous = _changing;
     final done = Completer<void>();
     _changing = done.future;
@@ -152,7 +156,7 @@ class DriveSession extends ChangeNotifier {
   final ProductLog _log;
 
   final _shares = <DriveShare>[];
-  final _snapshots = <String, _Snapshot>{};
+  final _snapshots = <(Object, String), _Snapshot>{};
   WebSocket? _socket;
   StreamSubscription<dynamic>? _subscription;
   Timer? _readyTimer, _folderTimer, _restoreReport;
@@ -585,8 +589,34 @@ class DriveSession extends ChangeNotifier {
     if (driveModifyingOps.contains(op) && found.readOnly) {
       return (null, 'drive_read_only');
     }
+    if (found._changing != null) return (null, 'drive_busy');
     return (found, null);
   }
+
+  bool _ownsRoot(DriveShare target, Object root) =>
+      !closed &&
+      identical(target._root, root) &&
+      target._changing == null &&
+      target.offered &&
+      _shares.contains(target);
+
+  // Reads have no side effects. Recheck before revealing data or retaining
+  // a directory page. A write that already ran must keep its real outcome.
+  bool _allowReadReply(int id, DriveShare target, Object root) {
+    if (closed || _replyOwners[id]?.replied != false) return false;
+    if (!_ownsRoot(target, root)) {
+      _fail(id, 'drive_share_unknown', counted: true);
+      return false;
+    }
+    if (target.offline) {
+      _fail(id, 'drive_not_found', counted: true);
+      return false;
+    }
+    return true;
+  }
+
+  void _dropSnapshots(Object root) =>
+      _snapshots.removeWhere((key, _) => identical(key.$1, root));
 
   /// Checks a request at once (a malformed one ends the pair) and serves it
   /// asynchronously.
@@ -648,19 +678,21 @@ class DriveSession extends ChangeNotifier {
       _fail(requestId, 'drive_busy');
       return;
     }
-    unawaited(_serve(requestId, op, share, path as String, value));
+    unawaited(_serve(requestId, op, target, path as String, value));
   }
 
   Future<void> _serve(
     int requestId,
     String op,
-    String share,
+    DriveShare target,
     String relative,
     Map<String, dynamic> value,
-  ) => _run(requestId, share: share, op: op, () async {
+  ) => _run(requestId, target: target, op: op, (root) async {
+    final share = target.id;
     switch (op) {
       case 'stat':
         final entry = await files.stat(share, relative);
+        if (!_allowReadReply(requestId, target, root)) return;
         _send({
           'type': 'drive.response',
           'id': requestId,
@@ -675,7 +707,16 @@ class DriveSession extends ChangeNotifier {
           ),
         });
       case 'list':
-        _send(await _page(requestId, share, relative, value['cursor'] as int));
+        final page = await _page(
+          requestId,
+          target,
+          root,
+          relative,
+          value['cursor'] as int,
+        );
+        if (page != null && _allowReadReply(requestId, target, root)) {
+          _send(page);
+        }
       case 'read':
         final data = await files.read(
           share,
@@ -683,6 +724,7 @@ class DriveSession extends ChangeNotifier {
           value['offset'] as int,
           value['length'] as int,
         );
+        if (!_allowReadReply(requestId, target, root)) return;
         if (data.length > (value['length'] as int)) {
           throw const DriveFileException('drive_io_failed');
         }
@@ -706,18 +748,18 @@ class DriveSession extends ChangeNotifier {
           value['to'] as String,
           replace: value['replace'] as bool,
         );
-        _snapshots.clear();
+        _dropSnapshots(root);
         _ok(requestId);
       case 'delete':
         await files.delete(share, relative);
-        _snapshots.clear();
+        _dropSnapshots(root);
         _ok(requestId);
       case 'touch':
         await files.touch(share, relative, value['modified'] as int);
         _ok(requestId);
       case 'setsize':
         await files.setSize(share, relative, value['size'] as int);
-        _snapshots.clear();
+        _dropSnapshots(root);
         _ok(requestId);
       case 'flush':
         await files.flush(share, relative);
@@ -776,7 +818,7 @@ class DriveSession extends ChangeNotifier {
     }
     final offset = header['offset'] as int, relative = path as String;
     unawaited(
-      _run(id, share: share, op: 'write', () async {
+      _run(id, target: target, op: 'write', (_) async {
         await files.write(share, relative, offset, payload, truncate: truncate);
         _ok(id);
       }),
@@ -785,10 +827,12 @@ class DriveSession extends ChangeNotifier {
 
   Future<void> _run(
     int id,
-    Future<void> Function() action, {
-    required String share,
+    Future<void> Function(Object root) action, {
+    required DriveShare target,
     required String op,
   }) async {
+    final share = target.id;
+    final root = target._root;
     requests++;
     active++;
     final owner = _ReplyOwner();
@@ -812,11 +856,11 @@ class DriveSession extends ChangeNotifier {
         // The folder can be withdrawn, unplugged or made read-only while
         // this call waits behind other I/O. Never dispatch a stale write.
         final (_, refusal) = _shareFor(share, op);
-        if (refusal != null) {
-          _fail(id, refusal);
+        if (refusal != null || !_ownsRoot(target, root)) {
+          _fail(id, refusal ?? 'drive_share_unknown', counted: true);
           return;
         }
-        await action();
+        await action(root);
       } finally {
         _leave(share);
       }
@@ -832,9 +876,7 @@ class DriveSession extends ChangeNotifier {
     });
     try {
       await operation.timeout(requestDeadline);
-      for (final item in _shares) {
-        if (item.id == share) item.stalls = 0;
-      }
+      if (_ownsRoot(target, root)) target.stalls = 0;
     } on TimeoutException {
       answered = true;
       // The folder hangs (a network share that stopped answering). Answered
@@ -842,14 +884,15 @@ class DriveSession extends ChangeNotifier {
       // drive; after two in a row the folder counts as offline until it
       // answers again.
       _fail(id, 'drive_io_failed', counted: true);
-      final stalled = _shares.where((item) => item.id == share).firstOrNull;
-      if (stalled != null && ++stalled.stalls >= 2 && !stalled.offline) {
-        stalled.offline = true;
+      if (_ownsRoot(target, root) && ++target.stalls >= 2 && !target.offline) {
+        target.offline = true;
         notifyListeners();
       }
     } on DriveFileException catch (failure) {
       _fail(id, failure.code, counted: true);
-      if (failure.code == 'drive_not_found') unawaited(checkFolders());
+      if (failure.code == 'drive_not_found' && _ownsRoot(target, root)) {
+        unawaited(checkFolders());
+      }
     } catch (_) {
       _fail(id, 'drive_io_failed', counted: true);
     } finally {
@@ -935,24 +978,22 @@ class DriveSession extends ChangeNotifier {
 
   /// One page of a directory, served from the listing taken at cursor 0
   /// (kept [snapshotLifetime]); <= 256 entries and <= 60,000 bytes of JSON.
-  Future<Map<String, Object>> _page(
+  Future<Map<String, Object>?> _page(
     int id,
-    String share,
+    DriveShare target,
+    Object root,
     String path,
     int cursor,
   ) async {
-    final key = '$share\n$path';
+    final key = (root, path);
     final now = DateTime.now();
     _snapshots.removeWhere(
       (_, snapshot) => now.difference(snapshot.at) > snapshotLifetime,
     );
     var snapshot = cursor == 0 ? null : _snapshots[key];
     if (snapshot == null) {
-      final listed = await files.list(share, path);
-      if (listed.length >= driveMaxListEntries && !listingTruncated) {
-        listingTruncated = true;
-        notifyListeners();
-      }
+      final listed = await files.list(target.id, path);
+      if (!_allowReadReply(id, target, root)) return null;
       final entries = <Map<String, Object>>[];
       final names = <String>{};
       for (final entry in listed) {
@@ -965,6 +1006,10 @@ class DriveSession extends ChangeNotifier {
       _snapshots[key] = snapshot;
       while (_snapshots.length > 16) {
         _snapshots.remove(_snapshots.keys.first);
+      }
+      if (listed.length >= driveMaxListEntries && !listingTruncated) {
+        listingTruncated = true;
+        notifyListeners();
       }
     }
     final page = <Map<String, Object>>[];
@@ -1061,7 +1106,8 @@ class DriveSession extends ChangeNotifier {
           {'id': share.id, 'name': share.label, 'readOnly': share.readOnly},
       ],
     });
-    _snapshots.clear();
+    final roots = offered.map((share) => share._root).toSet();
+    _snapshots.removeWhere((key, _) => !roots.contains(key.$1));
     _record(2);
   }
 
@@ -1083,6 +1129,7 @@ class DriveSession extends ChangeNotifier {
       }
       share.error = null;
       share.offline = false;
+      share.stalls = 0;
       return null;
     } catch (failure) {
       // Removal or teardown has already queued its own close. A late error
@@ -1292,7 +1339,8 @@ class DriveSession extends ChangeNotifier {
     _checking = true;
     try {
       for (final share in List.of(_shares)) {
-        if (!share.offered) continue;
+        final root = share._root;
+        if (!_ownsRoot(share, root)) continue;
         final DriveRootStatus status;
         try {
           status = await files.status(share.id);
@@ -1300,7 +1348,7 @@ class DriveSession extends ChangeNotifier {
           continue;
         }
         if (closed) return;
-        if (!_shares.contains(share)) continue;
+        if (!_ownsRoot(share, root)) continue;
         if (status.deleted) {
           await _rootGone(share);
         } else if (status.offline != share.offline) {

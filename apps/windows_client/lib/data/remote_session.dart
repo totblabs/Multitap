@@ -2215,13 +2215,15 @@ class RemoteSession extends ChangeNotifier {
       return true;
     }
     previous.removeListener(_printerChanged);
-    previous.recovering = false;
     final fresh = _printSession(
       url,
       '${connection.sessionId}-r${++_printDials}',
     )..addListener(_printerChanged);
     printer = fresh;
     notifyListeners();
+    // Let both views follow the new printer before the old one stops saying
+    // it is recovering. Otherwise a successful redial says to reconnect.
+    previous.recovering = false;
     unawaited(fresh.start());
     return true;
   }

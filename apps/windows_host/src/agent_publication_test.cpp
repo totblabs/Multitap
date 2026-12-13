@@ -13,6 +13,10 @@ struct Bridge final:host::AgentBridge {
   void control(const host::Json& value)override{controls.push_back(value);}
   void stop()override{++stops;}
   std::string capabilities()override{++reads;if(throwRead)throw std::runtime_error("injected capability failure");return "{\"service\":true,\"rdpCredentialsConfigured\":"+std::string(credentialsConfigured?"true":"false")+",\"streaming\":"+std::string(ready?"true":"false")+",\"monitors\":[{\"id\":\"0\",\"width\":1264,\"height\":760,\"primary\":"+(primary?"true":"false")+"}]}";}
+  bool idlePending=false;
+  std::string capabilitiesForSend(bool& idleLeasePending)override{
+    idleLeasePending=idlePending;return capabilities();
+  }
   void displayControl(const host::Json&,Send)override{}
   std::atomic<int> diagnosticCalls{0};int diagnosticDelayMs=0;std::vector<bool> acks;
   std::string diagnostics()override{++diagnosticCalls;Sleep(DWORD(diagnosticDelayMs));return "{\"probe\":1}";}
@@ -386,6 +390,53 @@ int main(){try{
     require(!host::JsonParser::parse(f.agent.publicationTestHeartbeatCapabilities()).get("streaming").boolean()&&f.bridge.reads==before+2,"A heartbeat repeated a report older than the announcement");++checks;
     f.bridge.ready=true;f.bridge.text(R"({"type":"host.display.result","operationId":"00000000-0000-0000-0000-000000000003","ok":true,"count":1,"capabilities":{"service":true,"streaming":true}})");require(f.drain(),"Display result fixture failed");
     require(host::JsonParser::parse(f.agent.publicationTestHeartbeatCapabilities()).get("streaming").boolean()&&f.bridge.reads==before+3,"A heartbeat after a result with its own report repeated an older one");++checks;}
+  // Drive the sender with and without a packet on the expiry step. CPU and
+  // memory heartbeats stay on their own clock (held_record_test.cpp).
+  {
+    using namespace std::chrono;
+    Fixture f;host::BootTimeline boot(GetTickCount64());f.agent.publicationTestBoot(boot);
+    const auto sink=[&](bool text,const std::vector<uint8_t>& bytes){
+      require(text,"Idle deadline sent binary data");
+      f.sent.push_back(host::JsonParser::parse(std::string(bytes.begin(),bytes.end())));return true;
+    };
+    f.bridge.ready=false;f.bridge.idlePending=true;
+    (void)f.agent.publicationTestHeartbeatCapabilities();
+    const auto before=f.bridge.reads;
+    require(f.agent.publicationTestIdleStep(milliseconds(9749),sink)&&f.bridge.reads==before&&f.sent.empty(),
+            "Idle refresh ran ahead of the coalesced heartbeat deadline");
+    require(f.agent.publicationTestIdleStep(milliseconds(9750),sink)&&f.bridge.reads==before+1&&f.sent.empty(),
+            "An unchanged pending report was not checked once or was resent");
+    f.bridge.ready=true;f.bridge.idlePending=false;
+    require(f.agent.publicationTestIdleStep(seconds(10),sink)&&f.bridge.reads==before+2&&f.sent.size()==1&&
+            f.sent.back().get("type").string()=="host.capabilities"&&f.sent.back().get("capabilities").get("streaming").boolean()&&
+            boot.reached(host::BootStage::ready),"Recovered readiness was not published at its original deadline");
+    require(f.agent.publicationTestIdleStep(seconds(10),sink)&&f.bridge.reads==before+2&&f.sent.size()==1,
+            "A recovered display continued to refresh independently");
+    ++checks;
+  }
+  for(const bool metadata:{false,true}){
+    Fixture f;f.bridge.ready=false;f.bridge.idlePending=true;
+    f.agent.announceCapabilities();require(f.drain()&&f.sent.size()==1,"Idle announcement fixture failed");
+    const auto before=f.bridge.reads;f.sent.clear();
+    f.bridge.ready=true;f.bridge.idlePending=false;
+    if(metadata)f.bridge.info();else f.agent.announceCapabilities();
+    require(f.agent.publicationTestIdleStep(std::chrono::seconds(10),[&](bool text,const std::vector<uint8_t>& bytes){
+      require(text,"Expected a text announcement");f.sent.push_back(host::JsonParser::parse(std::string(bytes.begin(),bytes.end())));return true;
+    }),"Idle sender step failed");
+    require(f.bridge.reads==before+1&&f.sent.size()==(metadata?2u:1u)&&
+            f.sent.front().get("type").string()=="host.capabilities"&&f.sent.front().get("capabilities").get("streaming").boolean()&&
+            (!metadata||f.sent.back().get("type").string()=="stream.info"),"An expiry duplicated an announcement or overtook metadata");
+    ++checks;
+  }
+  {
+    Fixture f;host::BootTimeline boot(GetTickCount64());f.agent.publicationTestBoot(boot);
+    f.bridge.ready=false;f.bridge.idlePending=true;
+    f.agent.announceCapabilities();require(f.drain()&&f.sent.size()==1,"Failed-send fixture missing");
+    f.bridge.ready=true;f.bridge.idlePending=false;
+    require(!f.agent.publicationTestIdleStep(std::chrono::seconds(10),[](bool,const std::vector<uint8_t>&){return false;})&&
+            !boot.reached(host::BootStage::ready),"A failed idle publication marked the desktop ready");
+    ++checks;
+  }
   // The service's reload stops the running agent and connects again: the
   // status says the next connection is being prepared, and neither that stop
   // nor the destructor afterwards says "stopped". A shutdown stop still does.

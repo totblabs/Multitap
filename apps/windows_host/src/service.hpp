@@ -696,6 +696,11 @@ class ServiceBridge final : public AgentBridge {
     return false;
   }
   std::string capabilities() override {
+    bool ignored = false;
+    return capabilitiesForSend(ignored);
+  }
+  std::string capabilitiesForSend(bool& idleLeasePending) override {
+    idleLeasePending = false;
     const auto privacyObservation = thumbnailPrivacy_.begin();
     // One session view for every field (capability_inputs.hpp): kept until a
     // WTS session notification, a display change or 30 s. Read after the
@@ -723,8 +728,11 @@ class ServiceBridge final : public AgentBridge {
       try{
         auto reading=nativeDisplayLeaseReading();
         if(!nativeLeaseReadingAccepted(reading.fresh(),videoRelayed())){
-          if(interactive&&capabilityConsole(view)&&!streaming())
-            idleLeaseRecheck_.request(nativeIdleLeaseKey(reading.snapshot,session,nativeActivationGate_));
+          if(interactive&&capabilityConsole(view)&&!streaming()){
+            auto key=nativeIdleLeaseKey(reading.snapshot,session,nativeActivationGate_);
+            idleLeasePending=!key.empty();
+            idleLeaseRecheck_.request(std::move(key));
+          }
           throw std::runtime_error("native_display_snapshot_invalid");
         }
         idleLeaseRecheck_.request({});

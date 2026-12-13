@@ -200,6 +200,9 @@ class AndroidPrintOffers with WidgetsBindingObserver {
     unawaited(_offer(printer));
   }
 
+  bool _canReport(PrintSession printer) =>
+      !_disposed && identical(printer, _watched) && !printer.closed;
+
   Future<void> _offer(PrintSession printer) async {
     PrintDocument? document;
     try {
@@ -215,7 +218,7 @@ class AndroidPrintOffers with WidgetsBindingObserver {
         written ? PrintOutcome.printed : PrintOutcome.cancelled,
       );
     } on AndroidPrintFailure catch (failure) {
-      if (document != null && !_disposed && identical(printer, _watched)) {
+      if (document != null && _canReport(printer)) {
         onNotice?.call(switch (failure.code) {
           'print_document_invalid' => l10n.couldntOpenReceivedPrintDocument,
           'print_unavailable' => l10n.androidPrintingIsntAvailableCheck,
@@ -223,7 +226,7 @@ class AndroidPrintOffers with WidgetsBindingObserver {
         });
       }
     } catch (_) {
-      if (document != null && !_disposed && identical(printer, _watched)) {
+      if (document != null && _canReport(printer)) {
         onNotice?.call(l10n.couldntPassPrintDocumentPrint);
       }
       /* Finished below; the session folder is removed with the session. */
@@ -233,7 +236,9 @@ class AndroidPrintOffers with WidgetsBindingObserver {
         unawaited(printer.finish(unfinished, PrintOutcome.failed));
       }
       _offering = false;
-      if (!_disposed && identical(printer, _watched)) _changed();
+      // A replacement channel can already have documents waiting. Finish on
+      // the original printer, then check the current one, even after a swap.
+      if (!_disposed) _changed();
     }
   }
 

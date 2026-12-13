@@ -128,10 +128,30 @@ inline std::chrono::milliseconds hostSenderIdleWait(std::chrono::steady_clock::t
 // channel wrote (heartbeat or announcement) while that is younger than a regular
 // heartbeat interval, as on a Host whose load does not move; a result carrying
 // its own report (host.display.result) makes the next heartbeat read again.
-struct HostHeartbeatCapabilities { std::string report; std::chrono::steady_clock::time_point at{}; };
+struct HostHeartbeatCapabilities {
+  std::string report;
+  std::chrono::steady_clock::time_point at{};
+  bool idleLeasePending = false;
+};
+// An early resource heartbeat repeats the last report and restarts its own
+// timer. Keep the original deadline only for an expired idle display lease.
+// This leaves the resource cadence, healthy Hosts and relayed video alone.
+inline auto hostSenderWakeAnchor(std::chrono::steady_clock::time_point heartbeatAt, const HostHeartbeatCapabilities& last) {
+  return last.idleLeasePending ? std::min(heartbeatAt, last.at) : heartbeatAt;
+}
 template<class Read> const std::string& hostHeartbeatCapabilities(HostHeartbeatCapabilities& last, std::chrono::steady_clock::time_point now, Read&& read) {
   if (last.report.empty() || hostHeartbeatDue(now, last.at)) { last.report = read(); last.at = now; }
   return last.report;
+}
+// Between heartbeats publish only a change. Even an unchanged result was
+// rechecked, so its next deadline is a full interval away. A fresh read must
+// still pass the service's normal readiness checks.
+template<class Read> std::optional<std::string> hostRefreshIdleReport(HostHeartbeatCapabilities& last, std::chrono::steady_clock::time_point now, Read&& read) {
+  if (!last.idleLeasePending || !hostHeartbeatDue(now, last.at)) return std::nullopt;
+  const auto previous = last.report;
+  const auto& report = hostHeartbeatCapabilities(last, now, read);
+  if (previous == report) return std::nullopt;
+  return report;
 }
 // uptime: the broker negotiated host-resources-v2 (a released one never gets the field).
 inline std::string ResourcesJson(const ResourceReading& reading, bool uptime = false) {

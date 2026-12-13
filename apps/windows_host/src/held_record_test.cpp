@@ -3,7 +3,9 @@
 #include "held_record.hpp"
 #include "service_loop_guard.hpp"
 #include "native_display_activation.hpp"
+#include "resource_sampler.hpp"
 #include <iostream>
+#include <vector>
 #include <stdexcept>
 using namespace host;
 namespace {
@@ -92,6 +94,105 @@ void pass() {
 }
 
 // An idle stale report is rechecked after publication without repeating the connection request.
+// The two idle rechecks and the sender run on independent clocks. A snapshot
+// that stays old through both reads may recover before an early resource ping.
+// Measure first READY publication, not just cache age at individual sends.
+enum class Load { flat, cpuStep, memoryStep, moving };
+struct IdleRun {
+  int64_t firstReady = -1, firstEarly = -1;
+  int checks = 0, reads = 0, samples = 0, updates = 0;
+  std::vector<int64_t> beats;
+};
+IdleRun idlePublication(Load load, int recoverySecond) {
+  using namespace std::chrono;
+  const auto start = steady_clock::time_point{} + hours(1);
+  auto now = start, sampled = now - hostResourceSampleInterval, beat = now - hostHeartbeatInterval;
+  auto pass = start + seconds(1);
+  ResourceReportPolicy resources;
+  ResourceReading reading; reading.cpuCount = 4; reading.memoryUsed = 50; reading.memoryTotal = 100;
+  NativeLeaseRecheck lease; NativeActivationGate gate; HostHeartbeatCapabilities report;
+  IdleRun run;
+  const auto elapsed = [&] { return duration_cast<milliseconds>(now - start).count(); };
+  const auto snapshot = [&](steady_clock::time_point at) {
+    const uint64_t stamp = 100000 + duration_cast<milliseconds>(at - start).count();
+    const uint64_t tick = at < start + seconds(recoverySecond) ? 100000 - nativeDisplaySnapshotMaxAgeMs - 1 : stamp;
+    const auto value = JsonParser::parse(R"({"schema":1,"provider":"libvirtualdisplay-1.6.4","servicePid":42,"generation":1,"deviceInstanceId":"ROOT\\DISPLAY\\0001","leaseActive":true,"activationVerified":true,"configurationPending":false,"recoveryRequired":false,"targets":[{"id":"0","adapterLow":2,"adapterHigh":0,"target":3,"width":1920,"height":1080}],"tick":)" + std::to_string(tick) + "}");
+    return std::pair{nativeDisplaySnapshotFresh(value, stamp, 42), nativeIdleLeaseKey(value, 10, gate)};
+  };
+  const auto read = [&] {
+    ++run.reads;
+    const auto [fresh,key] = snapshot(now);
+    require(!key.empty(), "Synthetic lease was not valid");
+    const bool ready = nativeLeaseReadingAccepted(fresh, false);
+    report.idleLeasePending = !ready && !key.empty();
+    lease.request(ready ? std::string{} : key);
+    return std::string(ready ? "ready" : "pending");
+  };
+  const auto publish = [&](const std::string& value) {
+    if (value == "ready" && run.firstReady < 0) run.firstReady = elapsed();
+  };
+  while (now < start + minutes(1)) {
+    while (pass <= now) {
+      const bool changed = lease.due([&]() -> std::optional<std::string> {
+        ++run.checks;
+        const auto [fresh,key] = snapshot(pass);
+        if (!fresh) return {};
+        return key;
+      });
+      require(!changed, "Test needed an independent readiness announcement");
+      pass += seconds(1);
+    }
+    if (hostResourceSampleDue(now, sampled)) {
+      sampled = now; ++run.samples;
+      reading.cpuPercent = load == Load::moving ? (run.samples % 2) * 20.0 :
+                           load == Load::cpuStep && elapsed() >= 8000 ? 15.0 : 10.0;
+      reading.memoryUsed = load == Load::memoryStep && elapsed() >= 8000 ? 55 : 50;
+    }
+    const bool early = now - beat >= ResourceReportPolicy::kMinInterval && resources.EarlyDue(reading, now);
+    if (early || hostHeartbeatDue(now, beat)) {
+      if (early && run.firstEarly < 0) run.firstEarly = elapsed();
+      publish(hostHeartbeatCapabilities(report, now, read));
+      resources.Sent(reading, now); beat = now; run.beats.push_back(elapsed());
+    } else if (const auto changed = hostRefreshIdleReport(report, now, read)) {
+      ++run.updates;
+      publish(*changed);
+    }
+    const auto wait = hostSenderIdleWait(now, sampled, hostSenderWakeAnchor(beat, report));
+    require(wait > milliseconds::zero(), "Sender would spin waiting for capability refresh");
+    now += wait + milliseconds(15);
+  }
+  return run;
+}
+void idlePublicationDeadline() {
+  const auto flat = idlePublication(Load::flat, 3);
+  const auto cpu = idlePublication(Load::cpuStep, 3);
+  const auto memory = idlePublication(Load::memoryStep, 3);
+  const auto ready = idlePublication(Load::cpuStep, 0);
+  const auto missing = idlePublication(Load::cpuStep, 90);
+  const auto moving = idlePublication(Load::moving, 3);
+  std::cout << "First ready report ms: flat " << flat.firstReady << ", CPU " << cpu.firstReady
+            << ", memory " << memory.firstReady << ", moving " << moving.firstReady
+            << ", early CPU heartbeat " << cpu.firstEarly << ", never ready " << missing.firstReady << '\n';
+  for (const auto* run : {&flat,&cpu,&memory,&ready,&missing,&moving}) {
+    require(run->samples == 30, "Resource sample cadence changed");
+    require(run->reads <= 7, "Capability reads exceeded the regular refresh budget");
+    for (size_t i = 1; i < run->beats.size(); ++i) {
+      const auto gap = run->beats[i] - run->beats[i-1];
+      require(gap >= 3000 && gap <= 10050, "Resource heartbeat interval changed");
+    }
+  }
+  require(ready.firstReady == 0 && !ready.checks && !ready.updates, "A healthy display was rechecked");
+  require(missing.firstReady == -1 && missing.checks == 2 && !missing.updates, "Repeated retry or false readiness on old data");
+  require(flat.firstReady >= 9750 && flat.firstReady <= 10050 && flat.updates == 0, "No-load control did not refresh with the heartbeat");
+  require(cpu.firstEarly >= 8000 && cpu.firstEarly < 8200 && cpu.beats == memory.beats && cpu.beats.size() == ready.beats.size()
+          && cpu.beats.size() == missing.beats.size(), "Readiness changed the resource heartbeat schedule");
+  for (const auto* run : {&cpu,&memory,&moving}) {
+    require(run->checks == 2, "The retry budget was not exhausted");
+    require(run->firstReady >= 9750 && run->firstReady <= 10050, "An early resource heartbeat deferred idle readiness past one report interval");
+    require(run->updates == 1, "Expected a single changed report between resource heartbeats");
+  }
+}
+
 void idleLeaseRecheck() {
   NativeLeaseRecheck check;
   using Reading=std::optional<std::string>;
@@ -136,7 +237,7 @@ void reading() {
 }
 int main() {
   try {
-    gate(); relay(); pass(); reading(); idleLeaseRecheck();
+    gate(); relay(); pass(); reading(); idleLeaseRecheck(); idlePublicationDeadline();
     std::cout << "{\"kind\":\"host-held-record\",\"checks\":" << checks << "}\n";
     return 0;
   } catch (const std::exception& error) { std::cerr << "held record check failed: " << error.what() << "\n"; return 1; }

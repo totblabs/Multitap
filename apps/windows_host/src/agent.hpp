@@ -110,6 +110,11 @@ class AgentBridge {
   virtual SessionStopEvidence stopSession(const std::string&) {stop();return {};}
   virtual SessionStopEvidence stoppedSession(const std::string&) {return {};}
   virtual std::string capabilities() = 0;
+  // This flag describes this exact report. It never crosses the wire.
+  virtual std::string capabilitiesForSend(bool& idleLeasePending) {
+    idleLeasePending = false;
+    return capabilities();
+  }
   virtual std::string signinEligibility() {return {};}
   // These are called only from actual authenticated main-WSS lifecycle sites.
   virtual void mainConnected(HINTERNET,std::function<bool(const std::string&)>,std::function<bool(HINTERNET)>) {}
@@ -453,6 +458,13 @@ class Agent {
   }
   bool publicationTestClosed(){std::lock_guard lock(queueMutex_);return queueClosed_;}
   std::string publicationTestHeartbeatCapabilities(){return heartbeatCapabilities();}
+  bool publicationTestIdleStep(std::chrono::milliseconds age,const std::function<bool(bool,const std::vector<uint8_t>&)>& sink){
+    Outgoing packet; bool found;
+    {std::lock_guard lock(queueMutex_);found=queue_.pop(packet);}
+    const auto now=Clock::now();
+    heartbeatCapabilities_.at=now-age;
+    return publishSenderStep(found?&packet:nullptr,sink,[&]{return now;});
+  }
   bool publicationTestAwaitingKeyFrame(){std::lock_guard lock(queueMutex_);return queue_.awaitingKeyFrame();}
   // Queues the host-closing-v1 notice as a negotiated close would (no socket here).
   bool publicationTestClosingNotice(const char* reason){if(!closingNegotiated_)return false;queueClosingNotice(reason,false);return true;}
@@ -1014,11 +1026,12 @@ class Agent {
     const bool metadata=type.get("type").string()=="stream.info";
     if(packet.capabilities||metadata){
       if(!bridge_)return false;
-      const auto capabilities=bridge_->capabilities();
+      bool idleLeasePending=false;
+      const auto capabilities=bridge_->capabilitiesForSend(idleLeasePending);
       const auto message="{\"type\":\"host.capabilities\",\"capabilities\":"+capabilities+'}';
       const std::vector<uint8_t> bytes(message.begin(),message.end());
       if(!sink(true,bytes))return false;
-      heartbeatCapabilities_={capabilities,Clock::now()};
+      heartbeatCapabilities_={capabilities,Clock::now(),idleLeasePending};
       bootReady(capabilities);
       if(packet.capabilities)return true;
     }
@@ -2041,7 +2054,21 @@ class Agent {
   // The newest capability report this channel wrote (resource_sampler.hpp). The
   // sending thread's alone, like publishOutgoing; each channel starts empty.
   HostHeartbeatCapabilities heartbeatCapabilities_;
-  std::string heartbeatCapabilities() { return bridge_ ? hostHeartbeatCapabilities(heartbeatCapabilities_, Clock::now(), [this] { return bridge_->capabilities(); }) : std::string(); }
+  std::string readHeartbeatReport() { return bridge_->capabilitiesForSend(heartbeatCapabilities_.idleLeasePending); }
+  std::string heartbeatCapabilities() { return bridge_ ? hostHeartbeatCapabilities(heartbeatCapabilities_, Clock::now(), [this] { return readHeartbeatReport(); }) : std::string(); }
+  // A queued announcement or stream.info already carries a fresh report.
+  // Publish it first so this deadline never triggers a second read or send.
+  template<class Sink,class Now> bool publishSenderStep(const Outgoing* packet,Sink&& sink,Now&& now) {
+    if(packet && !publishOutgoing(*packet,sink))return false;
+    if(!heartbeatCapabilities_.idleLeasePending)return true;
+    const auto changed=hostRefreshIdleReport(heartbeatCapabilities_,now(),[this]{return readHeartbeatReport();});
+    if(!changed)return true;
+    const auto message="{\"type\":\"host.capabilities\",\"capabilities\":"+*changed+'}';
+    const std::vector<uint8_t> bytes(message.begin(),message.end());
+    if(!sink(true,bytes))return false;
+    bootReady(*changed);
+    return true;
+  }
   void sendLoop() {
     auto heartbeat = Clock::now();auto signinEligibilityAt=Clock::time_point{};
     ResourceSampler resources = ResourceSampler::System(); ResourceReportPolicy resourcePolicy; std::optional<ResourceReading> latestResources; auto resourceSampledAt = Clock::now() - std::chrono::seconds(2);
@@ -2051,7 +2078,7 @@ class Agent {
       input_.retry();
       Outgoing packet; bool found = false;
       // Idle: wake when the next sample or heartbeat is due (about every 2 s, was every 1 s).
-      { std::unique_lock lock(queueMutex_); queueCondition_.wait_for(lock, hostSenderIdleWait(Clock::now(), resourceSampledAt, heartbeat), [this] { return queueClosed_ || !queue_.empty(); }); if (queueClosed_) return; found = queue_.pop(packet); sending_ = found; }
+      { std::unique_lock lock(queueMutex_); queueCondition_.wait_for(lock, hostSenderIdleWait(Clock::now(), resourceSampledAt, hostSenderWakeAnchor(heartbeat, heartbeatCapabilities_)), [this] { return queueClosed_ || !queue_.empty(); }); if (queueClosed_) return; found = queue_.pop(packet); sending_ = found; }
       if(brokerStatus_&&brokerStatus_->expired(brokerAttempt_.load())){closeTransport("heartbeat_timeout");return;}
       collectDiagnostics();
       if(updater_)try{updater_->poll();}catch(...){ }
@@ -2061,10 +2088,10 @@ class Agent {
       const bool resourcesEarly = latestResources && Clock::now() - heartbeat >= ResourceReportPolicy::kMinInterval && resourcePolicy.EarlyDue(*latestResources, Clock::now());
       const bool heartbeatDue = hostHeartbeatDue(Clock::now(), heartbeat);
       if(bridge_&&signinNegotiated_&&Clock::now()-signinEligibilityAt>=std::chrono::seconds(1)){signinEligibilityAt=Clock::now();const auto eligibility=bridge_->signinEligibility();if(!eligibility.empty()){if(const DWORD error=writeMessage(true,reinterpret_cast<const uint8_t*>(eligibility.data()),eligibility.size());error!=NO_ERROR){finishSending();closeTransport("send_failed",error);return;}}}
-      if (!found && !resourcesEarly && !heartbeatDue) continue;
+      if (!found && !resourcesEarly && !heartbeatDue && !heartbeatCapabilities_.idleLeasePending) continue;
       if (resourcesEarly || heartbeatDue) { const std::string capabilities = heartbeatCapabilities(); const std::string ping = "{\"type\":\"host.heartbeat\",\"version\":\"" MULTITAP_HOST_VERSION_UTF8 "\"" + (bridge_ ? ",\"capabilities\":" + capabilities : "") + (latestResources ? ",\"resources\":" + ResourcesJson(*latestResources, resourcesUptime_) : std::string()) + '}'; if (latestResources) resourcePolicy.Sent(*latestResources, Clock::now()); if (const DWORD error = writeMessage(true, reinterpret_cast<const uint8_t*>(ping.data()), ping.size()); error != NO_ERROR) { finishSending(); closeTransport("send_failed", error); return; } heartbeat = Clock::now(); if (bridge_) bootReady(capabilities); }
       DWORD sendError = NO_ERROR;
-      if (found && !publishOutgoing(packet,[&](bool text,const std::vector<uint8_t>& bytes){sendError=writeMessage(text,bytes.data(),bytes.size());return sendError==NO_ERROR;})) { sendFailed(sendError); return; }
+      if (!publishSenderStep(found ? &packet : nullptr,[&](bool text,const std::vector<uint8_t>& bytes){sendError=writeMessage(text,bytes.data(),bytes.size());return sendError==NO_ERROR;},[]{return Clock::now();})) { sendFailed(sendError); return; }
       if (found) finishSending();
       // Adaptive: a completed write (host uplink rate) and the remaining depth.
       if (found && !packet.text && adaptive_.active()) {
