@@ -11,12 +11,9 @@ import 'package:multitap_client/data/broker_api.dart';
 import 'package:multitap_client/data/remote_cursor.dart';
 import 'package:multitap_client/data/remote_session.dart';
 
-import 'remote_cursor_test.dart'
-    show cursorPacket, shapeRecord, stateRecord;
-import 'remote_session_test.dart'
-    show SessionMedia, SessionSocket, flush;
-import 'viewport_session_test.dart'
-    show startInfo;
+import 'remote_cursor_test.dart' show cursorPacket, shapeRecord, stateRecord;
+import 'remote_session_test.dart' show SessionMedia, SessionSocket;
+import 'viewport_session_test.dart' show startInfo;
 
 // Mirrors the current native CursorPresenter::Reset/Apply epoch/cache and
 // successful-void S_FALSE contract. This adapter does not test a real HWND,
@@ -26,6 +23,8 @@ class NativeSemanticsMedia extends SessionMedia implements RemoteCursorMedia {
   final shapes = <int>{};
   int? nativeEpoch;
   int lastShapeId = 0, activeId = 0, texture = 0, decoded = 0;
+  int polls = 0;
+  Completer<void>? reportGate;
   bool stateSeen = false, visible = false;
 
   @override
@@ -45,10 +44,12 @@ class NativeSemanticsMedia extends SessionMedia implements RemoteCursorMedia {
   }
 
   @override
-  Future<Map<String, dynamic>> stats() async => {
-    ...await super.stats(),
-    'decodedFrames': decoded,
-  };
+  Future<Map<String, dynamic>> stats() async {
+    polls++;
+    final gate = reportGate;
+    if (gate != null) await gate.future;
+    return {...await super.stats(), 'decodedFrames': decoded};
+  }
 
   @override
   Future<void> cursorView(CursorView view) async {}
@@ -99,14 +100,25 @@ class NativeSemanticsMedia extends SessionMedia implements RemoteCursorMedia {
   }
 }
 
-Uint8List video({required int epoch, bool key = false}) =>
-    Uint8List.fromList([
-      1, key ? 1 : 0, epoch & 255, epoch >> 8,
-      ...List<int>.filled(8, 0),
-      0, 0, 0, 1, key ? 0x65 : 0x41,
-    ]);
+Uint8List video({required int epoch, bool key = false}) => Uint8List.fromList([
+  1,
+  key ? 1 : 0,
+  epoch & 255,
+  epoch >> 8,
+  ...List<int>.filled(8, 0),
+  0,
+  0,
+  0,
+  1,
+  key ? 0x65 : 0x41,
+]);
 
-Future<void> runCase({required bool oldVisible, required bool resize}) async {
+Future<void> runCase(
+  WidgetTester tester, {
+  required bool oldVisible,
+  required bool resize,
+  bool delayed = false,
+}) async {
   final socket = SessionSocket(), media = NativeSemanticsMedia();
   final session = RemoteSession(
     connection: BrokerConnection(
@@ -120,73 +132,92 @@ Future<void> runCase({required bool oldVisible, required bool resize}) async {
     ),
     token: 'fixture',
     media: media,
+    clock: tester.binding.clock.stopwatch()..start(),
     dialer: (_, _) async => socket,
   );
-  Future<bool>? resizing;
+  bool? resizeResult;
+  Future<void>? resizing;
   final defects = <String>[];
+  final running = session.start();
   try {
-    unawaited(session.start());
-    await flush();
+    // Drain the socket and decoder microtasks without advancing the clock.
+    await tester.pump();
     socket.incoming.add(jsonEncode(startInfo));
-    await flush();
+    await tester.pump();
     socket.incoming.add(video(epoch: 0, key: true));
     socket.incoming.add(cursorPacket(shapeRecord(1)));
     socket.incoming.add(cursorPacket(stateRecord(true, 1)));
-    await flush();
+    await tester.pump();
     expect(session.localCursorFallback, isFalse);
     expect(media.nativeEpoch, 0);
 
     expect(session.composeCursor(true), isTrue);
     socket.incoming.add(cursorPacket(stateRecord(false, 0)));
-    await flush();
+    await tester.pump();
     expect(session.remoteCursorHidden, isTrue);
     expect(session.composeCursor(false), isTrue);
     if (oldVisible) socket.incoming.add(cursorPacket(shapeRecord(2)));
-    socket.incoming.add(cursorPacket(stateRecord(oldVisible, oldVisible ? 2 : 0)));
-    await flush();
+    socket.incoming.add(
+      cursorPacket(stateRecord(oldVisible, oldVisible ? 2 : 0)),
+    );
+    await tester.pump();
     expect(session.cursorSettling, isTrue);
     final heldAt = media.attempts.length;
 
     if (resize) {
-      resizing = session.resizeViewport(1346, 812);
-      await flush();
-      final requestId = socket.sent.lastWhere(
-        (event) => event['type'] == 'stream.resize',
-      )['requestId'] as String;
-      socket.incoming.add(jsonEncode({
-        'type': 'stream.resizing',
-        'requestId': requestId,
-        'resizeId': 'held-epoch-resize',
-        'epoch': 1,
-        'width': 1346,
-        'height': 812,
-        'fps': 60,
-        'monitor': '0',
-        'timeoutMs': 90000,
-      }));
-      await flush();
-      socket.incoming.add(jsonEncode({
-        'type': 'stream.info',
-        'codec': 'h264',
-        'sessionId': 'held-epoch-fixture',
-        'requestId': requestId,
-        'resizeId': 'held-epoch-resize',
-        'epoch': 1,
-        'width': 1346,
-        'height': 812,
-        'sourceWidth': 1346,
-        'sourceHeight': 812,
-        'fpsTarget': 60,
-      }));
-      await flush();
+      resizing = session.resizeViewport(1346, 812).then((result) {
+        resizeResult = result;
+      });
+      await tester.pump();
+      final requestId =
+          socket.sent.lastWhere(
+                (event) => event['type'] == 'stream.resize',
+              )['requestId']
+              as String;
+      socket.incoming.add(
+        jsonEncode({
+          'type': 'stream.resizing',
+          'requestId': requestId,
+          'resizeId': 'held-epoch-resize',
+          'epoch': 1,
+          'width': 1346,
+          'height': 812,
+          'fps': 60,
+          'monitor': '0',
+          'timeoutMs': 90000,
+        }),
+      );
+      await tester.pump();
+      socket.incoming.add(
+        jsonEncode({
+          'type': 'stream.info',
+          'codec': 'h264',
+          'sessionId': 'held-epoch-fixture',
+          'requestId': requestId,
+          'resizeId': 'held-epoch-resize',
+          'epoch': 1,
+          'width': 1346,
+          'height': 812,
+          'sourceWidth': 1346,
+          'sourceHeight': 812,
+          'fpsTarget': 60,
+        }),
+      );
+      await tester.pump();
       expect(session.textureId, 42);
       expect(media.nativeEpoch, isNull, reason: 'native Reset at actual start');
       expect(session.localCursorFallback, isTrue);
       expect(session.resizing, isTrue);
     }
 
-    // Actual public compose-off timer, no calls to private product methods.
-    await Future<void>.delayed(const Duration(milliseconds: 320));
+    // No measured RTT in this fixture. Exercise the real compose-off timer
+    // on either side of its deadline, then keep the original 320 ms sample.
+    await tester.pump(const Duration(milliseconds: 249));
+    expect(session.cursorSettling, isTrue);
+    expect(media.attempts, hasLength(heldAt));
+    await tester.pump(const Duration(milliseconds: 1));
+    expect(session.cursorSettling, isFalse);
+    await tester.pump(const Duration(milliseconds: 70));
     final replayed = media.attempts.skip(heldAt).toList();
     final beforeCurrentIdr = <String, Object?>{
       'resize': resize,
@@ -202,9 +233,14 @@ Future<void> runCase({required bool oldVisible, required bool resize}) async {
       'attemptsAfterHold': replayed,
     };
     if (resize) {
-      if (replayed.isNotEmpty) defects.add('retired held epoch reached new native texture');
-      if (!session.localCursorFallback) defects.add('retired held STATE established new texture readiness before current IDR');
-      if (media.nativeEpoch != null) defects.add('new native texture adopted retired capture epoch');
+      if (replayed.isNotEmpty)
+        defects.add('retired held epoch reached new native texture');
+      if (!session.localCursorFallback)
+        defects.add(
+          'retired held STATE established new texture readiness before current IDR',
+        );
+      if (media.nativeEpoch != null)
+        defects.add('new native texture adopted retired capture epoch');
     } else {
       expect(replayed.length, oldVisible ? 2 : 1);
       expect(session.localCursorFallback, isFalse);
@@ -213,18 +249,41 @@ Future<void> runCase({required bool oldVisible, required bool resize}) async {
     }
 
     final currentEpoch = resize ? 1 : 0;
+    final pollsBeforeIdr = media.polls;
+    if (delayed) media.reportGate = Completer<void>();
     socket.incoming.add(video(epoch: currentEpoch, key: true));
     socket.incoming.add(cursorPacket(shapeRecord(3), epoch: currentEpoch));
-    socket.incoming.add(cursorPacket(stateRecord(true, 3), epoch: currentEpoch));
-    await flush();
-    // Production short readiness timer polls the new decoder after50ms.
-    // This checks that the latest IDR completes the real public resize path.
-    await Future<void>.delayed(const Duration(milliseconds: 80));
+    socket.incoming.add(
+      cursorPacket(stateRecord(true, 3), epoch: currentEpoch),
+    );
+    await tester.pump();
+    if (resize) {
+      expect(media.decoded, 1);
+      await tester.pump(const Duration(milliseconds: 49));
+      expect(media.polls, pollsBeforeIdr);
+      expect(session.resizing, isTrue);
+      expect(resizeResult, isNull);
+      await tester.pump(const Duration(milliseconds: 1));
+      expect(media.polls, pollsBeforeIdr + 1);
+      expect(session.resizing, delayed);
+      await tester.pump(const Duration(milliseconds: 30));
+      if (delayed) {
+        // A decoded frame may already exist while the same status call
+        // is still in flight. The resize must wait for that response.
+        expect(session.resizing, isTrue);
+        expect(resizeResult, isNull);
+        expect(media.polls, pollsBeforeIdr + 1);
+        media.reportGate!.complete();
+        await tester.pump();
+        expect(media.polls, pollsBeforeIdr + 1);
+      }
+    } else {
+      await tester.pump(const Duration(milliseconds: 80));
+    }
+    // Exactly 80 ms after the current IDR, including the delayed reply.
     expect(session.frameReady, isTrue);
     expect(session.resizing, isFalse);
-    if (resizing != null) {
-      expect(await resizing.timeout(const Duration(seconds: 1)), isTrue);
-    }
+    if (resize) expect(resizeResult, isTrue);
     expect(session.localCursorFallback, isFalse);
     expect(session.remoteCursorHidden, isFalse);
     expect(media.nativeEpoch, currentEpoch);
@@ -233,39 +292,50 @@ Future<void> runCase({required bool oldVisible, required bool resize}) async {
     if (resize) {
       // Retired packets on the public wire are filtered before native.
       socket.incoming.add(cursorPacket(stateRecord(false, 0), epoch: 0));
-      await flush();
+      await tester.pump();
       expect(media.attempts.length, currentAttempts);
       expect(session.localCursorFallback, isFalse);
       expect(session.remoteCursorHidden, isFalse);
     }
-    debugPrintSynchronously('CURSOR_EPOCH_OBSERVATION ${jsonEncode({
-      'beforeCurrentIdr': beforeCurrentIdr,
-      'afterCurrentIdr': {
-        'texture': session.textureId,
-        'localFallback': session.localCursorFallback,
-        'nativeEpoch': media.nativeEpoch,
-        'nativeId': media.activeId,
-        'frameReady': session.frameReady,
-        'resizeComplete': !session.resizing,
-        'currentCursorRecovered': true,
-        'staleWireFiltered': resize,
-      },
-      'defects': defects,
-    })}');
-    expect(defects, isEmpty,
-      reason: 'Only a current-epoch cursor STATE may establish current texture readiness.');
+    debugPrintSynchronously(
+      'CURSOR_EPOCH_OBSERVATION ${jsonEncode({
+        'beforeCurrentIdr': beforeCurrentIdr,
+        'afterCurrentIdr': {'texture': session.textureId, 'localFallback': session.localCursorFallback, 'nativeEpoch': media.nativeEpoch, 'nativeId': media.activeId, 'frameReady': session.frameReady, 'resizeComplete': !session.resizing, 'currentCursorRecovered': true, 'staleWireFiltered': resize},
+        'defects': defects,
+      })}',
+    );
+    expect(
+      defects,
+      isEmpty,
+      reason: 'Only a current-epoch cursor STATE may establish current texture readiness.',
+    );
   } finally {
-    await session.close();
-    await media.events.close();
+    final gate = media.reportGate;
+    if (gate != null && !gate.isCompleted) gate.complete();
+    final closing = session.close();
+    await tester.pump();
+    await closing;
+    await running;
     if (resizing != null) await resizing;
+    await media.events.close();
+    await tester.pump();
   }
 }
 
 void main() {
   for (final oldVisible in [false, true]) {
-    test('same epoch compose-off preserves ${oldVisible ? 'visible' : 'hidden'} held cursor',
-      () => runCase(oldVisible: oldVisible, resize: false));
-    test('resize retires ${oldVisible ? 'SHAPE+visible STATE' : 'hidden STATE'} held by compose-off',
-      () => runCase(oldVisible: oldVisible, resize: true));
+    testWidgets(
+      'same epoch compose-off preserves ${oldVisible ? 'visible' : 'hidden'} held cursor',
+      (tester) => runCase(tester, oldVisible: oldVisible, resize: false),
+    );
+    testWidgets(
+      'resize retires ${oldVisible ? 'SHAPE+visible STATE' : 'hidden STATE'} held by compose-off',
+      (tester) => runCase(tester, oldVisible: oldVisible, resize: true),
+    );
+    testWidgets(
+      'resize waits for a late decoder reply with old visible=$oldVisible',
+      (tester) =>
+          runCase(tester, oldVisible: oldVisible, resize: true, delayed: true),
+    );
   }
 }
