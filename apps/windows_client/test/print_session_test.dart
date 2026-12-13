@@ -369,6 +369,140 @@ void main() {
       return pdf;
     }
 
+    for (final phase in ['open', 'write', 'close']) {
+      test('ending the session during PDF $phase joins the receiver', () async {
+        final io = _PrintIo(phase);
+        var returned = false, lateChanges = 0, lateOffers = 0;
+        session.addListener(() {
+          if (returned) lateChanges++;
+          if (session.closed && session.pending.isNotEmpty) lateOffers++;
+        });
+        await IOOverrides.runWithIOOverrides(() async {
+          await open();
+          final data = _bytes(128, 92);
+          relay.send({
+            'type': 'print.job',
+            'jobId': 'slow',
+            'format': 'pdf',
+            'size': data.length,
+            'title': 'delayed',
+          });
+          relay.send({
+            'type': 'print.chunk',
+            'jobId': 'slow',
+            'offset': 0,
+            'data': base64.encode(data),
+          });
+          relay.send({
+            'type': 'print.end',
+            'jobId': 'slow',
+            'sha256': sha256.convert(data).toString(),
+          });
+          await io.blocked.future.timeout(const Duration(seconds: 4));
+          final stopped = session.close().then((_) {
+            returned = true;
+          });
+          await pumpEventQueue();
+          final tooEarly = returned;
+          io.release.complete();
+          await stopped.timeout(const Duration(seconds: 5));
+          await pumpEventQueue();
+          expect(session.closed, isTrue);
+          expect(
+            tooEarly,
+            isFalse,
+            reason: 'close returned while a file operation was outstanding',
+          );
+          expect(session.receiving, isFalse);
+          expect(session.pending, isEmpty);
+          expect(session.lostDocuments, 1);
+          expect(lateOffers, 0);
+          expect(lateChanges, 0);
+          expect(io.opens, 1);
+          expect(io.closes, 1);
+          expect(storage.listSync(), isEmpty);
+          expect(
+            relay.received.where((m) => m['type'] == 'print.result'),
+            isEmpty,
+          );
+        }, io);
+      });
+    }
+    test(
+      'a replacement print channel keeps its document when a late PDF closes',
+      () async {
+        final io = _PrintIo('close');
+        await IOOverrides.runWithIOOverrides(open, io);
+        await transfer('same-job', _bytes(78, 1));
+        await io.blocked.future.timeout(const Duration(seconds: 5));
+        final stopping = session.close();
+        final replacement = FakeRelay();
+        await replacement.start();
+        final next = PrintSession(
+          url: session.url,
+          token: 'print-token',
+          sessionId: _session,
+          folderName: '$_session-new',
+          storage: storage,
+          dialer: (_, token) => WebSocket.connect(
+            'ws://127.0.0.1:${replacement.server.port}/print',
+            headers: {HttpHeaders.authorizationHeader: 'Bearer $token'},
+          ),
+        );
+        try {
+          final starting = next.start();
+          await replacement.connected;
+          replacement.send(_ready());
+          await starting;
+          final data = _bytes(160, 8);
+          replacement.send({
+            'type': 'print.job',
+            'jobId': 'same-job',
+            'format': 'pdf',
+            'size': data.length,
+            'title': 'new',
+          });
+          replacement.send({
+            'type': 'print.chunk',
+            'jobId': 'same-job',
+            'offset': 0,
+            'data': base64.encode(data),
+          });
+          replacement.send({
+            'type': 'print.end',
+            'jobId': 'same-job',
+            'sha256': sha256.convert(data).toString(),
+          });
+          await _until(() => next.pending.isNotEmpty);
+          io.release.complete();
+          await stopping.timeout(const Duration(seconds: 5));
+          expect(session.lostDocuments, 1);
+          expect(session.pending, isEmpty);
+          expect(next.closed, isFalse);
+          final document = next.pending.single;
+          expect(await document.file.readAsBytes(), data);
+          await next.finish(document, PrintOutcome.printed);
+          final result = await replacement.next(
+            (m) => m['type'] == 'print.result',
+          );
+          expect(result['result'], 'printed');
+          await next.finish(document, PrintOutcome.printed);
+          await next.close();
+          for (final peer in [relay, replacement]) {
+            expect(
+              peer.received.where((m) => m['type'] == 'print.result'),
+              isEmpty,
+            );
+          }
+        } finally {
+          if (!io.release.isCompleted) io.release.complete();
+          await next.close();
+          await replacement.close();
+          await stopping;
+        }
+      },
+    );
+
     test('a document arrives in order, is verified, waits for the user and is deleted after the choice', () async {
       await open();
       relay.send({'type': 'print.queue', 'state': 'ready'});
@@ -1041,6 +1175,71 @@ void main() {
       expect(find.byKey(const Key('print-confirm')), findsOneWidget);
     });
   });
+}
+
+// Complete the real disk operation, then delay its result so session
+// shutdown can run while the socket receiver is still waiting for it.
+final class _PrintIo extends IOOverrides {
+  _PrintIo(this.step);
+  final String step;
+  final blocked = Completer<void>(), release = Completer<void>();
+  int opens = 0, closes = 0;
+  Future<void> pause(String phase) async {
+    if (step != phase || blocked.isCompleted) return;
+    blocked.complete();
+    await release.future;
+  }
+
+  @override
+  File createFile(String path) {
+    final file = super.createFile(path);
+    return path.endsWith('.pdf') ? _DelayedPdf(file, this) : file;
+  }
+}
+
+class _DelayedPdf extends Fake implements File {
+  _DelayedPdf(this.file, this.io);
+  final File file;
+  final _PrintIo io;
+  @override
+  File get absolute => file.absolute;
+  @override
+  Directory get parent => file.parent;
+  @override
+  String get path => file.path;
+  @override
+  Future<FileSystemEntity> delete({bool recursive = false}) =>
+      file.delete(recursive: recursive);
+  @override
+  Future<RandomAccessFile> open({FileMode mode = FileMode.read}) async {
+    final handle = await file.open(mode: mode);
+    io.opens++;
+    await io.pause('open');
+    return _DelayedHandle(handle, io);
+  }
+}
+
+class _DelayedHandle extends Fake implements RandomAccessFile {
+  _DelayedHandle(this.file, this.io);
+  final RandomAccessFile file;
+  final _PrintIo io;
+  @override
+  Future<RandomAccessFile> writeFrom(
+    List<int> buffer, [
+    int start = 0,
+    int? end,
+  ]) async {
+    await file.writeFrom(buffer, start, end);
+    await io.pause('write');
+    return this;
+  }
+
+  @override
+  Future<void> close() async {
+    await file.close();
+    io.closes++;
+    await io.pause('close');
+  }
 }
 
 class FakeAndroidPrint implements AndroidPrintBridge {

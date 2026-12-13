@@ -6,8 +6,9 @@ What changed for the people who install and use Multitap. A release is numbered 
 
 ## [1.2.55](https://github.com/totblabs/Multitap/releases/tag/v1.2.55)
 
-This release includes server 1.2.55 and Host 1.1.76. The Windows app stays at 1.1.57 and the Android app at 1.1.37.
+This release includes server 1.2.55, Host 1.1.76, Windows app 1.1.58 and Android app 1.1.38.
 
+- **Windows and Android printing.** When you disconnect during a print transfer, the app waits for file cleanup. A document from the previous connection can no longer reappear in the print queue. You can still print or save a document already open in a dialog.
 - **Connecting to an idle desktop.** A delayed display status could leave the desktop unavailable until the next scheduled report. Host now checks for a fresh status on the next two service passes and reports readiness when it can verify the same display and Windows session.
 - Install the Host update on each desktop. The app still waits for you to start a connection.
 

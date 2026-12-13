@@ -142,6 +142,8 @@ class PrintSession extends ChangeNotifier {
   WebSocket? _socket;
   StreamSubscription<dynamic>? _subscription;
   Future<void>? _starting, _closing;
+  Completer<void>? _processing;
+  bool _opening = false;
   Directory? _folder;
   Timer? _deadline;
   _Receiving? _receiving;
@@ -256,18 +258,25 @@ class PrintSession extends ChangeNotifier {
 
   Future<void> _receive(dynamic message) async {
     if (closed) return;
+    // The socket is paused for this message. Shutdown can also come from
+    // outside the socket (logout, channel replacement or an idle timeout).
+    final done = _processing = Completer<void>();
+    String? failureCode;
     try {
       _require(message is String && message.length <= 256 * 1024);
       final value = jsonDecode(message as String);
       _require(value is Map<String, dynamic> && value['type'] is String);
       await _handle(value as Map<String, dynamic>);
     } catch (failure) {
-      await _end(
-        failure is PrintSessionException
-            ? failure.code
-            : 'print_invalid_message',
-      );
+      failureCode = failure is PrintSessionException
+          ? failure.code
+          : 'print_invalid_message';
+    } finally {
+      _processing = null;
+      done.complete();
     }
+    // Finish this message before joining shutdown, which waits for it.
+    if (failureCode != null) await _end(failureCode);
   }
 
   Future<void> _handle(Map<String, dynamic> value) async {
@@ -335,6 +344,7 @@ class PrintSession extends ChangeNotifier {
         _fields(value, ['type', 'jobId']);
         if (_receiving?.jobId == value['jobId']) {
           await _abortReceive();
+          if (closed) return;
           // The Host could not read its copy any more: the document will not
           // arrive, and the user is told instead of waiting (edge-case audit).
           skipped = 'print_job_failed';
@@ -342,7 +352,7 @@ class PrintSession extends ChangeNotifier {
         }
       case 'print.error':
         _require(value['reason'] is String);
-        await _end(value['reason'] as String);
+        throw PrintSessionException(value['reason'] as String);
       default:
         throw const PrintSessionException('print_invalid_message');
     }
@@ -450,14 +460,17 @@ class PrintSession extends ChangeNotifier {
     }
     final File file;
     final RandomAccessFile output;
+    _opening = true;
     try {
       final folder = await _storage();
+      if (closed) return;
       final name =
           'job-${List.generate(16, (_) => _random.nextInt(256).toRadixString(16).padLeft(2, '0')).join()}.pdf';
       file = File('${folder.path}${Platform.pathSeparator}$name');
       requirePlainUserDataPath(file.path);
       output = await file.open(mode: FileMode.writeOnly);
     } catch (_) {
+      if (closed) return;
       // No room or no access here: this document is declined, the printer and
       // the other documents are not (an end of the whole channel would hide
       // the cause behind a protocol error).
@@ -465,6 +478,8 @@ class PrintSession extends ChangeNotifier {
       skipped = 'print_local_storage_failed';
       notifyListeners();
       return;
+    } finally {
+      _opening = false;
     }
     _receiving = _Receiving(
       jobId as String,
@@ -473,7 +488,8 @@ class PrintSession extends ChangeNotifier {
       file,
       output,
     );
-    notifyListeners();
+    // Shutdown will close and remove a file that opened after it began.
+    if (!closed) notifyListeners();
   }
 
   Future<void> _chunk(Map<String, dynamic> value) async {
@@ -503,11 +519,13 @@ class PrintSession extends ChangeNotifier {
       // The disk filled up (or the folder went away) while the document
       // arrived: this document is dropped, the channel stays.
       await _abortReceive();
+      if (closed) return;
       _send({'type': 'print.cancel', 'jobId': current.jobId});
       skipped = 'print_local_storage_failed';
       notifyListeners();
       return;
     }
+    if (closed) return;
     current.hash.add(bytes);
     current.received += bytes.length;
     current.at = DateTime.now();
@@ -524,13 +542,14 @@ class PrintSession extends ChangeNotifier {
     final current = _receiving;
     if (current == null || current.jobId != value['jobId']) return;
     _require(current.received == current.size, 'print_out_of_order');
-    _receiving = null;
+    // Keep the job visible to the lost-document count until close finishes.
     current.hash.close();
     try {
       await current.output.close();
     } on FileSystemException {
       // The last buffered bytes could not be written: not a whole document.
       await _delete(current.file);
+      if (closed) return;
       _send({
         'type': 'print.result',
         'jobId': current.jobId,
@@ -539,10 +558,17 @@ class PrintSession extends ChangeNotifier {
       skipped = 'print_local_storage_failed';
       notifyListeners();
       return;
+    } finally {
+      _receiving = null;
+    }
+    if (closed) {
+      await _delete(current.file);
+      return;
     }
     final digest = current.digest.value?.toString();
     if (digest == null || digest != value['sha256']) {
       await _delete(current.file);
+      if (closed) return;
       _send({
         'type': 'print.result',
         'jobId': current.jobId,
@@ -623,7 +649,9 @@ class PrintSession extends ChangeNotifier {
     notifyListeners();
   }
 
-  Future<void> _end(String code) async {
+  Future<void> _end(String code) => _closing ??= _shutdown(code);
+
+  Future<void> _shutdown(String code) async {
     if (closed) return;
     closed = true;
     error = code == 'session_ended' ? null : code;
@@ -634,7 +662,7 @@ class PrintSession extends ChangeNotifier {
     pending.clear();
     lostDocuments =
         documents.where((document) => !_held.contains(document)).length +
-        (_receiving == null ? 0 : 1);
+        (_opening || _receiving != null ? 1 : 0);
     if (!_ready.isCompleted) _ready.complete();
     _deadline?.cancel();
     final subscription = _subscription, socket = _socket;
@@ -646,6 +674,9 @@ class PrintSession extends ChangeNotifier {
     try {
       await socket?.close();
     } catch (_) {}
+    // Never close a handle under an outstanding write or sweep the folder
+    // before an in-flight open or final flush has handed back its result.
+    await _processing?.future;
     await _abortReceive();
     for (final document in documents) {
       if (!_held.contains(document)) await _delete(document.file);
@@ -657,7 +688,7 @@ class PrintSession extends ChangeNotifier {
 
   /// Ends printing for this session (stream closed): unprinted documents are
   /// deleted with the session folder.
-  Future<void> close() => _closing ??= _end('session_ended');
+  Future<void> close() => _end('session_ended');
 }
 
 /// Documents that were arriving or waiting when the printer connection fell
