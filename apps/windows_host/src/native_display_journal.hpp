@@ -50,7 +50,11 @@ inline NativeRuntimeJournalAccess nativeJournalFileAccess(const std::filesystem:
     std::filesystem::path temporary;bool created=false;
     try{
       if(bytes.size()>maximum)return false;validate(bytes);if(readNativeJournalFile(path,trusted,maximum)!=expected)return false;
-      temporary=path.wstring()+temporarySuffix();WinHandle file(CreateFileW(temporary.c_str(),GENERIC_WRITE,0,nullptr,CREATE_NEW,FILE_ATTRIBUTE_NORMAL|FILE_FLAG_OPEN_REPARSE_POINT,nullptr));created=file.value!=INVALID_HANDLE_VALUE;DWORD written=0;
+      // History records already use a 64-hex digest as their name. Appending
+      // the GUID can put an otherwise valid record beyond MAX_PATH. Stage a
+      // unique sibling on the same volume for the checked atomic replacement.
+      temporary=path.parent_path()/temporarySuffix();
+      WinHandle file(CreateFileW(temporary.c_str(),GENERIC_WRITE,0,nullptr,CREATE_NEW,FILE_ATTRIBUTE_NORMAL|FILE_FLAG_OPEN_REPARSE_POINT,nullptr));created=file.value!=INVALID_HANDLE_VALUE;DWORD written=0;
       if(file.value==INVALID_HANDLE_VALUE||!WriteFile(file.value,bytes.data(),DWORD(bytes.size()),&written,nullptr)||written!=bytes.size()||!FlushFileBuffers(file.value))throw std::runtime_error("native_display_journal_write_failed");file=WinHandle();
       if(!trusted(temporary)||readNativeJournalFile(path,trusted,maximum)!=expected||!MoveFileExW(temporary.c_str(),path.c_str(),MOVEFILE_WRITE_THROUGH|(expected?MOVEFILE_REPLACE_EXISTING:0)))throw std::runtime_error("native_display_journal_write_failed");return true;
     }catch(...){if(created&&!temporary.empty())DeleteFileW(temporary.c_str());return false;}

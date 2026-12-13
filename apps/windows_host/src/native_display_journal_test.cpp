@@ -33,5 +33,42 @@ int main(){try{int passed=0,fileCases=0;
     const auto changed=nativeRuntimeBytes(changing);{std::ofstream file(path,std::ios::binary|std::ios::trunc);file<<"independent edit";}auto next=fixture();next.generation=9;require(!interrupted.store(next)&&readNativeRuntimeFile(path,trusted)==std::optional<std::string>("independent edit"),"Actual file replacement overwrote independent bytes");++passed;++fileCases;
     const auto refused=nativeRuntimeFileAccess(path,[](const auto&){return false;});bool denied=false;try{(void)refused.load();}catch(...){denied=true;}require(denied&&!refused.save(std::nullopt,changed),"Untrusted runtime path was read or replaced");++passed;++fileCases;
   }
+  {
+    // The group recovery history uses a 64-hex digest and .json. The
+    // destination fits, but appending a second GUID to it can exceed MAX_PATH.
+    auto dir = std::filesystem::current_path() / L".artifacts" / temporarySuffix();
+    if (dir.native().size() < 175) dir += std::wstring(175 - dir.native().size(), L'q');
+    require(std::filesystem::create_directories(dir), "Long journal directory collision");
+    const auto history = dir / (std::wstring(64, L'a') + L".json");
+    const auto sibling = dir / (std::wstring(64, L'b') + L".json");
+    std::filesystem::path pending;
+    bool allowTemp = true;
+    const auto trust = [&](const std::filesystem::path& value) {
+      const auto flags = GetFileAttributesW(value.c_str());
+      if (flags == INVALID_FILE_ATTRIBUTES || (flags & FILE_ATTRIBUTE_REPARSE_POINT)) return false;
+      if (value == dir) return true;
+      if (value.parent_path() != dir) return false;
+      if (value == history || value == sibling) return true;
+      pending = value;
+      return allowTemp;
+    };
+    const auto journal = nativeJournalFileAccess(history,4096,[](const auto&){},trust);
+    const auto other = nativeJournalFileAccess(sibling,4096,[](const auto&){},trust);
+    require(journal.save(std::nullopt,"first") && journal.load() == "first" &&
+            !pending.empty() && pending.native().size() < history.native().size(),
+            "Long journal creation did not use a compact sibling"); ++passed; ++fileCases;
+    const auto previous = pending;
+    require(other.save(std::nullopt,"unrelated") && pending != previous &&
+            journal.save("first","second") && journal.load() == "second" &&
+            other.load() == "unrelated", "Long journal replacement affected another record"); ++passed; ++fileCases;
+    pending.clear();
+    allowTemp = false;
+    require(!journal.save("second","rejected") && !pending.empty() && !std::filesystem::exists(pending) &&
+            journal.load() == "second" && other.load() == "unrelated",
+            "Refusing an untrusted temporary file did not preserve the original"); ++passed; ++fileCases;
+    pending.clear();
+    require(!journal.save("first","stale") && pending.empty() && journal.load() == "second",
+            "A stale writer reached the temporary file"); ++passed; ++fileCases;
+  }
   std::cout<<"{\"cases\":"<<passed<<",\"actualWorkspaceFileCases\":"<<fileCases<<",\"actualFileCreateFlushRename\":true,\"fileAclValidation\":\"substituted\",\"deviceCertificateRegistryChanges\":0,\"driverCalls\":0,\"crash\":\"journal reopen fixture; no power-loss test\"}\n";return 0;
 }catch(const std::exception& error){std::cerr<<error.what()<<'\n';return 1;}}

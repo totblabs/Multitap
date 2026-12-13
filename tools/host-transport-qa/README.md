@@ -24,3 +24,42 @@ build; build them by name.
 These fixtures check the address policy only. They do not exercise WinHTTP,
 TLS, a broker channel or enrolment; never run the Host against real stored
 credentials as a substitute.
+
+## Repeated disconnects
+
+From the server directory, run the two loopback suites below. Set
+`MULTITAP_RESUME_STRESS=1` for twenty interruptions of three seconds per
+scenario. Without it, the same cases do two short interruptions each.
+
+```powershell
+$env:MULTITAP_RESUME_STRESS = '1'
+node --test --test-name-pattern="Repeated stream recovery" test/session-resume.test.mjs test/tracks-extend.test.mjs
+```
+
+Both suites use an in-memory broker and local sockets. They check session
+identity, key frames, input and recovery after the client, Host, both peers
+or the independent display tunnel go away. Timings start after the simulated
+outage and end at the receiving socket. Real displays, input devices and
+network paths need separate tests.
+
+## Observe Windows resources
+
+From the repository root, choose a new local output file in an existing
+private directory. The sampler runs for 24 hours by default and writes once
+a minute, including a first and last observation. It reads process counters
+and service status locally. It does not change service state or collect window
+contents, input, command lines or credentials.
+
+```powershell
+.\tools\host-transport-qa\sample-resources.ps1 -OutputFile <new-file.jsonl>
+node tools/host-transport-qa/resource-report.mjs <new-file.jsonl>
+node --test tools/host-transport-qa/resource-report.test.mjs
+```
+
+The report separates process lifetimes by start time and PID. The growth
+comparison requires the complete one-minute series and samples from the same
+process in hours 1–3 and 22–24. It flags increases in median private memory
+above both 10% and 64 MiB, or in median handles above both 10% and 20 handles.
+Check flagged intervals against comparable idle periods. The report cannot
+identify idle time or prove that a session stayed connected. CPU averages
+use one logical processor as the unit. Keep the raw samples local.

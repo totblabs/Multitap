@@ -391,3 +391,45 @@ test('Tracks keep the released ending: a deliberate tunnel close, no grant, a re
     await assert.rejects(socket(s.tunnelUrl, 'Host ' + f.hostToken), error => error.status === 401, 'An ended session took a tunnel');
   }
 });
+
+// Exercise the same two outputs over many losses without starting new sessions.
+const extendedTracks = process.env.MULTITAP_RESUME_STRESS === '1';
+test('Repeated stream recovery on loopback: track tunnel', { timeout: extendedTracks ? 110000 : 15000 }, async t => {
+  const rounds = extendedTracks ? 20 : 2;
+  const outageMs = extendedTracks ? 3000 : 40;
+  const f = await fixture(t);
+  const hostWs = await host(f, resumeHost);
+  const s = await tracks(f, hostWs, resume);
+  await ready(s);
+  await s.client.take(type('session.resume.token'));
+  const original = f.server.relay.sessions.get(s.id);
+  assert.ok(original);
+  const timings = [];
+  for (let n = 0; n < rounds; n++) {
+    s.tunnel.terminate();
+    assert.equal((await s.client.take(type('session.resuming'))).sessionId, s.id);
+    s.client.json(keyboard());
+    s.client.json({ type: 'ping', id: 'away' });
+    await delay(outageMs);
+    const start = performance.now();
+    s.tunnel = await socket(s.tunnelUrl, 'Host ' + f.hostToken);
+    assert.equal((await s.tunnel.take(type('stream.keyframe'))).sessionId, s.id);
+    assert.equal((await s.client.take(type('session.resumed'))).sessionId, s.id);
+    await restartsAtIdr(s.tunnel, s.client, 10 + n * 3);
+    const picturesMs = performance.now() - start;
+    s.client.json(keyboard());
+    assert.equal((await s.tunnel.take(type('input'))).event, 'key');
+    await inputBarrier(s.client, s.tunnel, 'after-' + n);
+    assert.equal(s.tunnel.messages.filter(value => value.type === 'input' || value.id === 'away').length, 1);
+    assert.equal(f.server.relay.sessions.size, 1);
+    assert.ok(f.server.relay.sessions.get(s.id) === original);
+    assert.equal(hostWs.messages.filter(type('session.start')).length, 1);
+    timings.push(picturesMs);
+  }
+  if (extendedTracks) {
+    timings.sort((a, b) => a - b);
+    const p95 = timings[Math.ceil(rounds * .95) - 1];
+    t.diagnostic(JSON.stringify({ side: 'tracks', rounds, outageMs, p95, max: timings.at(-1) }));
+    assert.ok(p95 <= 5000);
+  }
+});

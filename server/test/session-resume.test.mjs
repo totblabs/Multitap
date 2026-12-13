@@ -452,3 +452,75 @@ test('gamepad-v1: a Host hold forgets the kept rumble, and a client that went aw
   await back.take(type('session.resumed'));
   await back.none(type('gamepad.rumble'));
 });
+
+// Exercise more than one loss on the same session. The extended run uses
+// real loopback sockets and timers. Its pictures and input endpoints are
+// simulated, so the timings stop at the receiving socket, not at a screen.
+const extendedResume = process.env.MULTITAP_RESUME_STRESS === '1';
+for (const side of ['client', 'host', 'both']) {
+  test('Repeated stream recovery on loopback: ' + side, { timeout: extendedResume ? 110000 : 15000 }, async t => {
+    const rounds = extendedResume ? 20 : 2;
+    const outageMs = extendedResume ? 3000 : 40;
+    const f = await fixture(t);
+    let sender = await host(f, resumeCapabilities);
+    const session = await streaming(f, sender);
+    let receiver = session.client;
+    let token = (await receiver.take(type('session.resume.token'))).token;
+    const { id, url } = session;
+    const original = f.server.relay.sessions.get(id);
+    assert.ok(original);
+    const timings = [];
+    for (let n = 1; n <= rounds; n++) {
+      if (side !== 'client') {
+        sender.terminate();
+        assert.equal((await receiver.take(type('session.resuming'))).sessionId, id);
+        receiver.json({ type: 'input', event: 'move', x: .75, y: .75 });
+      }
+      if (side !== 'host') {
+        receiver.terminate();
+        if (side === 'client') assert.equal((await sender.take(type('input.reset'))).sessionId, id);
+      }
+      await delay(outageMs);
+      const start = performance.now();
+      if (side !== 'host') {
+        receiver = await socket(url, 'Bearer ' + f.alice, { 'X-Multitap-Resume': token });
+        const message = await receiver.take(type('session.resumed'));
+        assert.equal(message.sessionId, id);
+        assert.ok(tokenPattern.test(message.token) && message.token !== token, 'Missing token rotation');
+        token = message.token;
+        if (side === 'both') assert.equal((await receiver.take(type('session.resuming'))).sessionId, id);
+      }
+      if (side !== 'client') {
+        sender = await host(f, resumeCapabilities);
+        sender.json({ type: 'host.session.resume', sessions: [id] });
+        assert.equal((await sender.take(type('host.session.resumed'))).sessionId, id);
+        assert.equal((await receiver.take(type('session.resumed'))).sessionId, id);
+      }
+      assert.equal((await sender.take(type('stream.keyframe'))).sessionId, id);
+      const acceptedMs = performance.now() - start;
+      sender.send(frame(false, 2)); // stale dependent picture must not be delivered
+      sender.send(frame(true, 2 * n + 1));
+      assert.equal((await receiver.take(Buffer.isBuffer))[12], 2 * n + 1);
+      const pictureMs = performance.now() - start;
+      receiver.json({ type: 'input', event: 'move', x: .25, y: .25 });
+      const input = await sender.take(type('input'));
+      assert.equal(input.event, 'move');
+      assert.equal(input.x, .25, 'Replayed input from before the Host returned');
+      const inputMs = performance.now() - start;
+      assert.equal(f.server.relay.sessions.size, 1);
+      assert.ok(f.server.relay.sessions.get(id) === original, 'A resume created a second session');
+      assert.equal(sender.messages.filter(type('session.start')).length, side === 'client' ? 1 : 0);
+      if (side === 'client') assert.equal(sender.messages.filter(type('input.reset')).length, n);
+      timings.push({ acceptedMs, pictureMs, inputMs });
+    }
+    if (extendedResume) {
+      const stats = key => {
+        const values = timings.map(item => item[key]).sort((a, b) => a - b);
+        return { p50: values[Math.ceil(rounds * .5) - 1], p95: values[Math.ceil(rounds * .95) - 1], max: values.at(-1) };
+      };
+      const result = { side, rounds, outageMs, accepted: stats('acceptedMs'), picture: stats('pictureMs'), input: stats('inputMs') };
+      t.diagnostic(JSON.stringify(result));
+      assert.ok(result.picture.p95 <= 5000);
+    }
+  });
+}
