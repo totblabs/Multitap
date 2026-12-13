@@ -140,9 +140,19 @@ class ClipboardWorker {
       if(intent_){const auto epoch=value.get("watchEpoch").number(-1);if(epoch<1||epoch>0xffffffff||std::floor(epoch)!=epoch)return;
         if(value.get("enabled").boolean()){if(epoch<=double(requestedWatchEpoch_))return;requestedWatchEpoch_=uint32_t(epoch);}
         else if(epoch!=double(requestedWatchEpoch_))return;}
-      // Preserve ordering with old-channel teardown and the new ready packet.
-      if(!value.get("enabled").boolean())watchWanted_=false;
-      if(queue_.size()<64)queue_.push_back(queued(value,generation));
+      // The listener is installed asynchronously. Record only the sequence
+      // at admission, never the contents. A later request invalidates it.
+      const bool enabled=value.get("enabled").boolean();
+      if(!enabled)watchWanted_=false;
+      if(queue_.size()<64){
+        auto item=queued(value,generation);
+        std::get<Json::Object>(item.value)["_watchSerial"].value=double(++watchSerial_);
+        watchStartSequence_=0;
+        if(enabled&&(textToLocal_||filesToLocal_)){
+          try{if(check_())watchStartSequence_=access_.watch.sequence();}catch(...){}
+        }
+        queue_.push_back(std::move(item));
+      }else if(!enabled)++watchSerial_;
       condition_.notify_all();SetEvent(wake_.value);return;
     }
     if(type=="clipboard.ready") {
@@ -173,7 +183,7 @@ class ClipboardWorker {
       pullQueue_=limits_.onPaste&&value.get("clipboardPullQueue").string()=="pull-queue-4-v1";skippedPulls_.clear();
       // Deferred manifest (like RDP): a copy that is not small is announced without its list, which is walked when a paste asks for it.
       deferred_=limits_.onPaste&&value.get("clipboardDeferred").string()=="manifest-on-paste-v1";
-      requestedWatchEpoch_=0;
+      requestedWatchEpoch_=0;++watchSerial_;watchWanted_=false;
       if(!activeId_.empty())cancelled_=true;SetEvent(wake_.value);
     }
     if(type=="clipboard.channel.closed"||(type=="clipboard.error"&&id.empty())){ready_=false;settled_=false;intent_=false;pullQueue_=false;deferred_=false;watchWanted_=false;cancelled_=true;queue_.clear();acks_.clear();queue_.push_front(queued(value,generation));condition_.notify_all();SetEvent(wake_.value);return;}
@@ -225,6 +235,7 @@ class ClipboardWorker {
   std::deque<std::string> skippedPulls_;  // mutex_: pulls the PC cancelled while they waited behind another
   uint32_t watchEpoch_=0;
   uint32_t requestedWatchEpoch_=0; // submit mutex protects queued watch order.
+  uint32_t watchSerial_=0; DWORD watchStartSequence_=0; // both under mutex_, never supplied by a peer
   std::optional<DWORD> intentSequence_;
   std::string intentKind_;
   clip::ChangeWatch watch_;
@@ -897,10 +908,17 @@ class ClipboardWorker {
     if(type=="clipboard.channel.closed"||(type=="clipboard.error"&&id.empty())){ready_=false;cancelReceive();reset();closeOffers(true);std::lock_guard lock(mutex_);sequenceConfigured_=false;sequenceSync_=false;requestSequence_=clip::RequestSequence{};used_.clear();lastSent_.reset();return;}
     if(type=="clipboard.ready"){require(value.get("protocol").string()=="clipboard-v1"&&value.get("sessionId").string()==sessionId_);std::lock_guard lock(mutex_);const bool sync=value.get("clipboardSync").boolean();require(!sequenceConfigured_||sync==sequenceSync_);sequenceSync_=sync;sequenceConfigured_=true;pairGeneration_=clipboardGenerationNumber(value.get("_channelGeneration").number());settled_=sync&&limits_.onPaste&&value.get("clipboardSettled").string()=="text-image-250-v1";intent_=settled_&&value.get("clipboardIntent").string()=="text-image-pending-v1";watchEpoch_=0;intentSequence_.reset();intentKind_.clear();ready_=true;return;}
     if(type=="clipboard.watch"){
-      if(intent_){const auto epoch=uint32_t(wholeNumber(value.get("watchEpoch"),0xffffffff));require(epoch>0);
-        if(value.get("enabled").boolean()){if(epoch<=watchEpoch_)return;watchEpoch_=epoch;intentSequence_.reset();intentKind_.clear();}
-        else if(epoch!=watchEpoch_)return;}
-      watchWanted_=ready_&&value.get("enabled").boolean();return;}
+      DWORD before=0;
+      {
+        std::lock_guard lock(mutex_);
+        if(value.get("_watchSerial").number(-1)!=double(watchSerial_))return;
+        if(intent_){const auto epoch=uint32_t(wholeNumber(value.get("watchEpoch"),0xffffffff));require(epoch>0);
+          if(value.get("enabled").boolean()){if(epoch<=watchEpoch_)return;watchEpoch_=epoch;intentSequence_.reset();intentKind_.clear();}
+          else if(epoch!=watchEpoch_)return;}
+        watchWanted_=ready_&&value.get("enabled").boolean();
+        before=watchStartSequence_;
+      }
+      syncWatch(before);return;}
     if(type=="clipboard.offer.withdraw"){withdrawReceived(id);return;}
     require(ready_);
     if(type=="clipboard.read"){read(value);return;}
@@ -994,7 +1012,7 @@ class ClipboardWorker {
       else note(ClipboardDiagnostic::changeDropped,ClipboardNote::notActive);
     }
   }
-  void syncWatch() {
+  void syncWatch(DWORD before=0) {
     try {
       const bool allowed=!stopped_&&ready_&&watchWanted_&&(textToLocal_||filesToLocal_)&&check_();
       if(!allowed){
@@ -1004,6 +1022,7 @@ class ClipboardWorker {
       if(!watch_.active()) {
         const bool listening=watch_.enable(owner_,sessionId_).has_value();
         if(!listening||!SetTimer(owner_,1,100,nullptr)){note(ClipboardDiagnostic::watchFailed,listening?ClipboardNote::timerFailed:ClipboardNote::listenerRejected);watch_.close();watchWanted_=false;return;}
+        watch_.changedDuringRegistration(before);
       }
       watch_.validate();
     } catch (...) {note(ClipboardDiagnostic::watchFailed,ClipboardNote::watchException);watch_.close();watchWanted_=false;if(owner_)KillTimer(owner_,1);}

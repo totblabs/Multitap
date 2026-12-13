@@ -145,6 +145,77 @@ ClipboardWorkerAccess standIn(const std::filesystem::path& file) {
   access.readFormats = [file](HWND, const clip::ReadOptions&) { clip::Snapshot snapshot; snapshot.sequence = 7; snapshot.files = {file}; return snapshot; };
   return access;
 }
+// Hold the listener registration open. Windows has not installed it yet, so
+// a new copy here has no WM_CLIPBOARDUPDATE to deliver. Only metadata is used.
+void watchStartChecks(const std::filesystem::path& root) {
+  enum class Case { copy, unchanged, self, denied, disable, closed, unavailable, multiple, reconnect, intent };
+  for (const auto kind : {Case::copy, Case::unchanged, Case::self, Case::denied,
+                          Case::disable, Case::closed, Case::unavailable, Case::multiple, Case::reconnect, Case::intent}) {
+    Peer peer;
+    auto access = standIn(root / L"unused");
+    std::atomic<DWORD> sequence{kind == Case::unavailable ? 0u : 71u};
+    std::atomic<HWND> window{nullptr};
+    std::atomic<bool> allowed{true};
+    bool release = false;
+    unsigned registrations = 0;
+    std::atomic<unsigned> reads{0};
+    access.readFormats = [&](HWND, const clip::ReadOptions&) -> clip::Snapshot {
+      ++reads; throw std::runtime_error("watch must not read clipboard data");
+    };
+    access.watch.sequence = [&] { return sequence.load(); };
+    access.watch.owner = [&]() -> HWND { return kind == Case::self ? window.load() : nullptr; };
+    access.watch.add = [&](HWND w) {
+      std::unique_lock lock(peer.m);
+      window = w; ++registrations;
+      peer.cv.notify_all();
+      return peer.cv.wait_for(lock, std::chrono::seconds(5), [&] { return release; });
+    };
+    ClipboardWorker worker("qa-start", [&](const std::string& text) { peer.output(text); },
+                           [&] { return allowed.load(); }, root / L"watch-start", access);
+    const auto send = [&](const std::string& json) { worker.message(JsonParser::parse(json), 1); };
+    const std::string enable = R"({"type":"clipboard.watch","sessionId":"qa-start","enabled":true})";
+    const auto ready = readyJson("qa-start", false);
+    if (kind == Case::intent) {
+      send(ready.substr(0, ready.size() - 1) + R"(,"clipboardSettled":"text-image-250-v1","clipboardIntent":"text-image-pending-v1"})");
+      send(R"({"type":"clipboard.watch","sessionId":"qa-start","enabled":true,"watchEpoch":9})");
+    } else {
+      send(ready);
+      send(enable);
+    }
+    require(peer.waitFor([&] { return window.load() != nullptr; }), "listener did not start");
+    if (kind != Case::unchanged) sequence = 72;
+    if (kind == Case::multiple) sequence = 73;
+    if (kind == Case::denied) allowed = false;
+    if (kind == Case::disable) send(R"({"type":"clipboard.watch","sessionId":"qa-start","enabled":false})");
+    if (kind == Case::closed || kind == Case::reconnect) send(R"({"type":"clipboard.channel.closed"})");
+    if (kind == Case::reconnect) {
+      worker.message(JsonParser::parse(ready), 2);
+      worker.message(JsonParser::parse(enable), 2);
+    }
+    { std::lock_guard lock(peer.m); release = true; }
+    peer.cv.notify_all();
+    if (kind == Case::reconnect)
+      require(peer.waitFor([&] { return registrations == 2; }), "the new pair did not register");
+    const bool expected = kind == Case::copy || kind == Case::multiple || kind == Case::intent;
+    const auto count = [&] { return peer.count("clipboard.changed", ""); };
+    if (expected) {
+      require(peer.waitFor([&] { return count() == 1; }), "a copy during listener registration was lost");
+      require(PostMessageW(window.load(), WM_CLIPBOARDUPDATE, 0, 0) != FALSE, "post duplicate change");
+    }
+    require(!peer.waitFor([&] { return count() > size_t(expected); }, std::chrono::milliseconds(400)),
+            "duplicated or unauthorized watch announcement");
+    worker.stop();
+    require(reads == 0, "registration read the clipboard");
+    require(peer.count("clipboard.intent", "") == size_t(kind == Case::intent), "unexpected intent count");
+    for (const auto& packet : peer.packets) {
+      const auto type = packet.get("type").string();
+      if (kind == Case::intent) require(packet.get("watchEpoch").number(-1) == 9, "stale watch epoch");
+      require(expected && (type == "clipboard.changed" || type == "clipboard.intent") &&
+              packet.get("sequence").number(-1) == double(sequence.load()), "unexpected watch packet");
+    }
+  }
+  std::cout << "{\"watchStartChecks\":10,\"clipboardTouched\":false}\n";
+}
 // The relay's pull queue: four pulls of the PC at once, served in order with a 4 MiB window; one the PC cancels before its turn is skipped.
 void pullQueueChecks(const std::filesystem::path& root) {
   const auto file = root / L"src" / L"queued.bin";
@@ -199,6 +270,7 @@ int wmain(int argc, wchar_t** argv) {
     const auto root = std::filesystem::absolute(argv[1]);
     require(!std::filesystem::exists(root) && root.filename().wstring().rfind(L"run-", 0) == 0, "Unsafe QA directory");
     std::filesystem::create_directories(root / L"src");
+    watchStartChecks(root);
     fastPathChecks();
     readAheadChecks(root);
     const auto file = root / L"src" / L"copied.bin";
@@ -212,9 +284,9 @@ int wmain(int argc, wchar_t** argv) {
     access.publishOffer = [&](const std::shared_ptr<clip::PullOffer>&, std::optional<DWORD>) -> DWORD { throw refuse("publishOffer"); };
     access.offerCurrent = [](const std::shared_ptr<clip::PullOffer>&) { return false; };
     access.withdrawOffer = [](const std::shared_ptr<clip::PullOffer>&) -> DWORD { return 0; };
-    std::atomic<uint32_t> formats{1}; std::atomic<DWORD> sequence{7}; std::atomic<bool> listening{false};
+    std::atomic<uint32_t> formats{1}; std::atomic<DWORD> sequence{7}; std::atomic<HWND> listening{nullptr};
     access.formats = [&] { return formats.load(); };
-    access.watch.add = [&](HWND) { listening = true; return true; }; access.watch.remove = [](HWND) {};
+    access.watch.add = [&](HWND window) { listening = window; return true; }; access.watch.remove = [](HWND) {};
     access.watch.sequence = [&] { return sequence.load(); }; access.watch.owner = []() -> HWND { return nullptr; };
     // The VM's copy: this test's own file, as a clipboard read would have found it.
     access.readFormats = [&](HWND, const clip::ReadOptions&) { clip::Snapshot snapshot; snapshot.sequence = 7; snapshot.files = {file}; return snapshot; };
@@ -264,8 +336,8 @@ int wmain(int argc, wchar_t** argv) {
       send("{\"type\":\"clipboard.cancel\",\"requestId\":\"pullc-2\"}");  // the second paste ends (the worker serves one thing at a time)
       require(peer.waitFor([&] { return peer.stage(ClipboardDiagnostic::peerCancelled) == 2; }), "the second pull did not end");
       send("{\"type\":\"clipboard.watch\",\"sessionId\":\"qa-pull-cancel\",\"enabled\":true}");
-      require(peer.waitFor([&] { return listening.load(); }), "the watch did not start");
-      const HWND window = FindWindowExW(HWND_MESSAGE, nullptr, L"Multitap.Clipboard.Worker.v1", nullptr); require(window != nullptr, "worker window");
+      require(peer.waitFor([&] { return listening.load() != nullptr; }), "the watch did not start");
+      const HWND window = listening.load();
       const auto announced = [&](DWORD value, uint32_t kinds) {
         sequence = value; formats = kinds; const auto start = std::chrono::steady_clock::now();
         require(PostMessageW(window, WM_CLIPBOARDUPDATE, 0, 0) != FALSE, "post change");

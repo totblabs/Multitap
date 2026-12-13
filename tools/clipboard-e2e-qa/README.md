@@ -25,7 +25,7 @@ tools\clipboard-e2e-qa\Run-ClipboardE2E.ps1 -Relays current -Only "sync/files"
 tools\clipboard-e2e-qa\Run-ClipboardE2E.ps1 -Relays "current,old=<commit-ish or server dir>"
 ```
 
-The script needs the repository's `.tools` (Visual Studio build tools, Flutter, Node.js 24.22.0) and a client checkout that has
+The script needs the repository's `.tools` (Visual Studio Build Tools or the portable MSVC and Ninja setup used by the Host build, Flutter and Node.js 24.22.0) and a client checkout that has
 built the Windows client once (`apps/windows_client/windows/flutter/ephemeral`; otherwise pass `-FlutterEphemeral <path>`, only its
 C++ client wrapper headers are used). It builds the two helpers into `-Work` (default `%TEMP%\multitap-clipboard-e2e`; keep the path
 short) at BelowNormal priority with at most two build workers (`-SkipBuild` reuses them), prepares one relay tree per `-Relays` entry
@@ -35,6 +35,25 @@ link to `server/node_modules`). Without `-Relays` the script runs against `curre
 `run-<id>` and `relay-<label>-<id>` folders below `-Work` and never deletes earlier ones.
 
 Without `MULTITAP_CLIPBOARD_E2E=1` (which the script sets) the test file is skipped, so a normal `flutter test` never starts it.
+
+## Compatibility and focus checks
+
+Rebuild both helpers once when updating this harness. For automatic sharing, the fixture waits for the Host worker
+to read its initial clipboard sequence. A change made before this baseline can be treated as existing content.
+This signal is local to the fixture. It does not acknowledge readiness to a deployed client.
+
+Use `-Only "compat/desktop to PC"` to compare the older and on-paste protocols with the same sequence of copies.
+The desktop starts with text that must stay there. Three rounds alternate new Korean text and files with the same
+names and changing contents. The older connection requires an explicit receive. The on-paste connection must sync
+short text and offer files without downloading their bytes until an external paste.
+
+Use `-Only "compat/legacy automatic"` to test both directions of an older connection. A file copy alone must not transfer bytes.
+The explicit send or receive must still deliver the same file names, sizes and hashes. The historical `sync` cases below include
+expectations from before this restriction. Keep those results separate from the checks that negotiate on-paste delivery.
+
+Use `-Only "onpaste/small files"` to exercise two different CF_HDROP readers on the PC. A clipboard monitor asking while
+the session is in front must not pull bytes. After focus moves away, an external paste can fetch the same offer. The fixture
+simulates that focus change without touching the user's windows.
 
 ## Scenarios (each per relay and per mode)
 

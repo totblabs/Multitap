@@ -36,7 +36,54 @@ async function fixture(t,{negotiate=true,stopReadyMs=45000}={}){
  async function end(session){session.client.close();await until(()=>host.messages.some(v=>v.type==='session.stop'&&v.sessionId===session.ticket.sessionId));return host.messages.find(v=>v.type==='session.stop'&&v.sessionId===session.ticket.sessionId);}
  const cleanup=async()=>(await call('/desktops')).body.desktops[0].sessionCleanup;
  function ack(stop,changes={}){host.json({type:'host.session.stopped',sessionId:stop.sessionId,sessionStopProtocol:'stop-v1',stopRequestId:stop.stopRequestId,workerQuiescent:true,profileRequired:true,profileRestored:true,...changes});}
- return {store,call,create,start,end,cleanup,advertise,ack,get host(){return host;},async reconnectHost(){host.terminate();await new Promise(resolve=>setTimeout(resolve,40));host=await open('/api/v1/hosts/channel','host');await advertise();}};
+ return {store,call,create,start,end,cleanup,advertise,ack,sessionCount:()=>server.relay.sessions.size,get host(){return host;},async reconnectHost(){host.terminate();await new Promise(resolve=>setTimeout(resolve,40));host=await open('/api/v1/hosts/channel','host');await advertise();}};
+}
+
+if (process.env.MULTITAP_RESUME_STRESS === '1') {
+  test('Repeated session cleanup: reject a late stop and wait for the new display', async t => {
+    const f = await fixture(t);
+    const ids = new Set(), readyMs = [];
+    const pending = { ...baseCaps, sessionStopProtocol: 'stop-v1', streaming: false,
+      virtualDisplayReady: false, virtualMonitorControl: false, monitors: [] };
+    let previous, blocked = 0;
+    async function expectBlocked() {
+      const response = await f.create();
+      assert.equal(response.status, 409);
+      assert.equal(response.body.error.code, 'session_cleanup_pending');
+      blocked++;
+    }
+    for (let i = 0; i < 20; i++) {
+      const session = await f.start();
+      ids.add(session.ticket.sessionId);
+      assert.equal(ids.size, i + 1);
+      assert.equal(f.sessionCount(), 1);
+      const stop = await f.end(session);
+      await expectBlocked();
+      if (previous) {
+        f.ack(previous);
+        await f.advertise();
+        assert.equal((await f.cleanup()).pending, true);
+        await expectBlocked();
+      }
+      f.ack(stop);
+      assert.equal((await f.advertise(pending)).accepted, true);
+      assert.equal((await f.cleanup()).phase, 'awaiting_capabilities');
+      await new Promise(resolve => setTimeout(resolve, i % 5 === 0 ? 3000 : 180));
+      await expectBlocked();
+      assert.equal(f.sessionCount(), 0);
+      const start = performance.now();
+      await f.advertise();
+      assert.equal((await f.cleanup()).pending, false);
+      readyMs.push(Number((performance.now() - start).toFixed(3)));
+      previous = stop;
+    }
+    assert.equal(blocked, 59);
+    for (const type of ['session.start', 'session.stop']) {
+      assert.equal(f.host.messages.filter(message => message.type === type).length, 20);
+    }
+    assert.equal(f.sessionCount(), 0);
+    t.diagnostic(JSON.stringify({ cycles: ids.size, blocked, readyMs }));
+  });
 }
 
 test('Stopped client cannot reopen or reconfigure outputs before exact Host completion',async t=>{

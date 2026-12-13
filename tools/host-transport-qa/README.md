@@ -42,6 +42,19 @@ or the independent display tunnel go away. Timings start after the simulated
 outage and end at the receiving socket. Real displays, input devices and
 network paths need separate tests.
 
+With the same environment variable set, these two additional tests exercise
+the channels and the interval between successive sessions.
+
+```powershell
+node --test --test-name-pattern="Repeated side channel recovery|Repeated session cleanup" test/channel-resume.test.mjs test/session-stop-barrier.test.mjs
+```
+
+The channel test uses four sessions of five interruptions for each peer.
+It checks a new key frame and both ends of all four channels. The cleanup
+test starts and ends 20 sessions, delays display readiness and sends late
+acknowledgements from the previous session. Premature connects must return
+409 with `session_cleanup_pending`. The fixtures do not open real devices.
+
 ## Observe Windows resources
 
 From the repository root, choose a new local output file in an existing

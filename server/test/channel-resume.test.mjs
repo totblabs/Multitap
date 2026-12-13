@@ -130,6 +130,55 @@ async function resumeClient(f, s, token) {
   return { client, resumed: await client.take(type('session.resumed')) };
 }
 
+// Five interruptions per session stay inside the channel admission budget.
+// Each new batch starts with a fresh session and the normal production limits.
+if (process.env.MULTITAP_RESUME_STRESS === '1') {
+  for (const side of ['client', 'host']) {
+    for (let batch = 1; batch <= 4; batch++) {
+      test('Repeated side channel recovery: ' + side + ' ' + batch, async t => {
+        const f = await fixture(t);
+        let control = await host(f);
+        const s = await streaming(f, control);
+        const session = f.server.relay.sessions.get(s.id);
+        assert.ok(session);
+        let all = await pairs(f, s);
+        let token = s.token.token, client = s.client;
+        const reconnectMs = [];
+        for (let i = 0; i < 5; i++) {
+          (side === 'client' ? client : control).terminate();
+          await ended(all, '_stream_away');
+          if (side === 'client') assert.equal((await control.take(type('session.channels'))).state, 'away');
+          else await client.take(type('session.resuming'));
+          await delay(3000);
+          const start = performance.now();
+          if (side === 'client') {
+            const back = await resumeClient(f, s, token);
+            client = back.client;
+            assert.ok(back.resumed.token && back.resumed.token !== token);
+            token = back.resumed.token;
+            assert.equal((await control.take(type('session.channels'))).state, 'back');
+          } else {
+            control = await host(f);
+            control.json({ type: 'host.session.resume', sessions: [s.id] });
+            assert.deepEqual(await control.take(), { type: 'session.channels', sessionId: s.id, state: 'back' });
+            assert.deepEqual(await control.take(), { type: 'host.session.resumed', sessionId: s.id });
+            await client.take(type('session.resumed'));
+          }
+          await control.take(type('stream.keyframe'));
+          const next = frame(true, 10 + i);
+          control.send(next);
+          assert.deepEqual(await client.take(Buffer.isBuffer), next);
+          all = await pairs(f, s);
+          assert.ok(f.server.relay.sessions.get(s.id) === session);
+          reconnectMs.push(Number((performance.now() - start).toFixed(3)));
+        }
+        t.diagnostic(JSON.stringify({ side, batch, reconnectMs }));
+        client.close(1000);
+      });
+    }
+  }
+}
+
 test('channel-resume-v1 is granted only where the client asked, the Host redials and the session resumes', async t => {
   const f = await fixture(t);
   let hostWs = await host(f);

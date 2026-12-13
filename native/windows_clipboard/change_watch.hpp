@@ -65,6 +65,17 @@ class ChangeWatch {
     const DWORD sequence = access_.sequence();
     if (last_ && *last_ == sequence) return;
     last_ = sequence;
+    announce(sequence);
+  }
+  // enable() has taken its baseline after registering. A copy between the
+  // accepted request and registration has no Windows message of its own.
+  // Keep last_ at that baseline so a queued WM_CLIPBOARDUPDATE is a duplicate.
+  void changedDuringRegistration(DWORD before) {
+    if (!before || !validate() || !last_ || !*last_ || before == *last_) return;
+    announce(*last_);
+  }
+ private:
+  void announce(DWORD sequence) {
     if (applied_) { const bool own = *applied_ == sequence; applied_.reset(); if (own) { skip(kSkipAppliedOwn); return; } }
     // The applied sequence alone is not enough: the number read here can be
     // newer than the one sampled inside our own write (another listener adding
@@ -74,7 +85,6 @@ class ChangeWatch {
     if (own_ && own_(sequence)) { skip(kSkipOwnOffer); return; }
     notify_(owner_, sequence);
   }
- private:
   void skip(uint32_t reason) { if (skipped_) try { skipped_(reason); } catch (...) {} }
   std::function<void(uint32_t)> skipped_;
   bool ownerIs(HWND window) { try { return access_.owner() == window; } catch (...) { return false; } }

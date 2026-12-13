@@ -38,9 +38,20 @@ New-Item -ItemType Directory -Force $Work | Out-Null
 $build = Join-Path $Work 'build'
 
 if (-not $SkipBuild) {
-  & $cmake -S (Join-Path $PSScriptRoot '.') -B $build -G 'Visual Studio 17 2022' -A x64 "-DCMAKE_GENERATOR_INSTANCE=$vs" "-DMULTITAP_FLUTTER_EPHEMERAL=$($FlutterEphemeral.Replace('\','/'))" | Out-Null
+  $arguments = @('-S', $PSScriptRoot, '-B', $build, "-DMULTITAP_FLUTTER_EPHEMERAL=$($FlutterEphemeral.Replace('\','/'))")
+  $portable = Join-Path $toolsReal 'msvc-portable/env.ps1'
+  if (Test-Path -LiteralPath $cmake) {
+    $arguments += @('-G', 'Visual Studio 17 2022', '-A', 'x64', "-DCMAKE_GENERATOR_INSTANCE=$vs")
+  } elseif (Test-Path -LiteralPath $portable) {
+    . $portable
+    $cmake = Join-Path $multitapCmakeBin 'cmake.exe'
+    $arguments += @('-G', 'Ninja', '-DCMAKE_BUILD_TYPE=Release', "-DCMAKE_RUNTIME_OUTPUT_DIRECTORY_RELEASE=$($build.Replace('\','/'))/Release")
+  } else {
+    throw 'Missing Visual Studio Build Tools or the portable MSVC environment used by build-native.ps1.'
+  }
+  & $cmake @arguments | Out-Null
   if ($LASTEXITCODE -ne 0) { throw 'CMake configuration failed.' }
-  & $cmake --build $build --config Release --parallel 2 --target clipboard_e2e_host clipboard_e2e_client -- /m:2 | Select-Object -Last 4
+  & $cmake --build $build --config Release --parallel 2 --target clipboard_e2e_host clipboard_e2e_client | Select-Object -Last 4
   if ($LASTEXITCODE -ne 0) { throw 'Building the helpers failed.' }
 }
 

@@ -51,7 +51,7 @@ class Rig {
   late final Directory work;
   var _counter = 0;
 
-  Future<void> up() async {
+  Future<void> up({String? initialDesktopText}) async {
     work = Directory(
       '${_env['E2E_WORK']}${Platform.pathSeparator}$label-${sync ? 'sync' : 'manual'}-${DateTime.now().microsecondsSinceEpoch}',
     );
@@ -108,8 +108,19 @@ class Rig {
       publishCheckDelay: const Duration(milliseconds: 200),
       claimAfter: claimAfter,
     );
+    if (initialDesktopText != null) await _copyText(host, initialDesktopText);
     await session.start();
-    if (sync) await session.setSharingActive(true);
+    if (sync) {
+      await session.setSharingActive(true);
+      // Sending clipboard.watch does not mean the worker has taken its
+      // baseline yet. Only changes after the baseline are new copies.
+      if (policy.textToLocal || policy.filesToLocal) {
+        await host.waitEvent(
+          (event) => event['event'] == 'watchBaseline',
+          timeout: const Duration(seconds: 10),
+        );
+      }
+    }
   }
 
   Future<void> down() async {
@@ -132,6 +143,20 @@ class Rig {
   LineProcess peer(bool pc) => pc ? client : host;
   Future<Map<dynamic, dynamic>> board(bool pc) async =>
       (await peer(pc).request({'cmd': 'get'}))! as Map<dynamic, dynamic>;
+
+  Future<Map> renderFiles({required bool onPc}) async {
+    final receiver = peer(onPc);
+    if (onPc) {
+      await receiver.request({'cmd': 'setSessionForeground', 'active': false});
+    }
+    try {
+      return await receiver.request({'cmd': 'renderHdrop'}) as Map;
+    } finally {
+      if (onPc) {
+        await receiver.request({'cmd': 'setSessionForeground', 'active': true});
+      }
+    }
+  }
 
   /// Copies on one side and gets the content to the other: manual mode asks the session, sync mode waits for Ctrl+C sharing.
   Future<void> transfer({
@@ -1523,8 +1548,21 @@ final onPasteScenarios = <String, ({Scenario run, bool dropWaiting, int delayMs}
               isFalse,
               reason: 'the Multitap card owns progress',
             );
-            final rendered =
-                await rig.peer(!toVm).request({'cmd': 'renderHdrop'}) as Map;
+            final receiver = rig.peer(!toVm);
+            if (!toVm) {
+              // A clipboard monitor asking while the session is in front must
+              // not start a download. An external paste of the same offer can.
+              await expectLater(
+                receiver.request({'cmd': 'renderHdrop'}),
+                throwsA(isA<StateError>().having(
+                  (e) => e.message,
+                  'message',
+                  contains('GetData(CF_HDROP) failed 0x80004004'),
+                )),
+              );
+              expect(_chunks(rig), before);
+            }
+            final rendered = await rig.renderFiles(onPc: !toVm);
             expect(entryKeys(rendered['board'] as Map), expected);
             final afterHdrop = _chunks(rig);
             expect(afterHdrop, greaterThan(before));
@@ -2238,6 +2276,135 @@ void main() {
       item.split('=').first: item.substring(item.indexOf('=') + 1),
   };
   for (final server in servers.entries) {
+    for (final onPaste in [false, true]) {
+      final name = '${server.key}/compat/desktop to PC text and files, '
+          '${onPaste ? 'on paste' : 'legacy'}';
+      if (only.isNotEmpty && !name.contains(only)) continue;
+      test(name, () async {
+        final rig = Rig(server.key, server.value, true, onPaste: onPaste);
+        try {
+          const existing = '연결 전에 복사한 내용';
+          await rig.up(initialDesktopText: existing);
+          if (onPaste && !rig.session.limits.onPaste && server.key != 'current') {
+            markTestSkipped('This relay predates on-paste delivery.');
+            return;
+          }
+          expect(rig.session.limits.onPaste, onPaste);
+          int messages(String type) =>
+              rig.host.events.where((e) => e['type'] == type).length;
+
+          expect((await rig.board(false))['text'], existing);
+          expect((await rig.board(true))['kind'], 'empty');
+          expect(messages('clipboard.changed'), 0);
+          expect(messages('clipboard.read'), 0);
+          expect(_chunks(rig), 0);
+
+          Future<void> copyFromDesktop(Future<void> Function() copy) async {
+            final sequence = (await rig.board(true))['sequence'];
+            final changes = messages('clipboard.changed');
+            final reads = messages('clipboard.read');
+            final chunks = _chunks(rig);
+            await copy();
+            try {
+              await eventually(
+                () => messages('clipboard.changed') > changes,
+                'desktop change number ${changes + 1}',
+                timeout: const Duration(seconds: 5),
+              );
+            } on TimeoutException {
+              throw TestFailure(
+                'Missed desktop change ${changes + 1}. '
+                'Host ${rig._tail(rig.host)}. PC ${rig._tail(rig.client)}.',
+              );
+            }
+            if (onPaste) return;
+            // Older notifications cannot say whether a read will send files.
+            await Future<void>.delayed(const Duration(seconds: 1));
+            expect(messages('clipboard.read'), reads);
+            expect(_chunks(rig), chunks);
+            expect((await rig.board(true))['sequence'], sequence);
+            await rig.session.receiveRemote();
+          }
+
+          // Reuse the same session so an earlier offer cannot satisfy a later copy.
+          for (var i = 0; i < 3; i++) {
+            final text = '한글 문서 ${i + 1} — 새 복사본';
+            await copyFromDesktop(() => _copyText(rig.host, text));
+            await rig.expectArrived(
+              toVm: false,
+              what: 'desktop text',
+              check: (b) => b['kind'] == 'text' && b['text'] == text,
+            );
+            final paths = await _makeFiles(
+              rig, {'한글 문서.bin': 150123, '빈 파일.txt': 0}, seed: 41 + i,
+            );
+            final expected = entryKeys(await rig.host.request({
+              'cmd': 'describePaths', 'paths': paths,
+            }) as Map);
+            final chunks = _chunks(rig);
+            await copyFromDesktop(() async {
+              await rig.host.request({'cmd': 'setFiles', 'paths': paths});
+            });
+            if (onPaste) {
+              await rig.expectArrived(
+                toVm: false,
+                what: 'a file offer after text',
+                check: (b) => b['kind'] == 'offer' && b['offerFormat'] == 'tree',
+              );
+              expect(_chunks(rig), chunks);
+              final result = await rig.renderFiles(onPc: true);
+              expect(entryKeys(result['board'] as Map), expected);
+            } else {
+              expect(entryKeys(await rig.board(true)), expected);
+            }
+            expect(_chunks(rig), greaterThan(chunks));
+            expect(rig.relay.closures, isEmpty);
+          }
+        } finally {
+          await rig.down();
+        }
+      }, timeout: const Timeout(Duration(minutes: 2)));
+    }
+    for (final toVm in [true, false]) {
+      final name = '${server.key}/compat/legacy automatic file copy stays local, ${toVm ? 'PC to VM' : 'VM to PC'}';
+      if (only.isNotEmpty && !name.contains(only)) continue;
+      test(name, () async {
+        final rig = Rig(server.key, server.value, true);
+        try {
+          await rig.up();
+          expect(rig.session.limits.onPaste, isFalse);
+          final paths = await _makeFiles(rig, {'legacy.bin': 150123, 'empty': 0});
+          final receiver = await rig.board(!toVm);
+          final before = _chunks(rig);
+          await rig.peer(toVm).request({'cmd': 'setFiles', 'paths': paths});
+          final sent = await rig.board(toVm);
+          await eventually(
+            () => toVm
+                ? rig.client.events.any((e) => e['event'] == 'changed')
+                : rig.host.events.any((e) => e['type'] == 'clipboard.changed'),
+            'source clipboard change',
+          );
+          await Future<void>.delayed(const Duration(milliseconds: 1000));
+          expect(_chunks(rig), before);
+          expect((await rig.board(!toVm))['sequence'], receiver['sequence']);
+          if (toVm) {
+            await rig.session.sendLocal();
+          } else {
+            expect(rig.host.events.any((e) => e['type'] == 'clipboard.read'), isFalse);
+            await rig.session.receiveRemote();
+          }
+          final received = await rig.expectArrived(
+            toVm: toVm,
+            what: 'explicit transfer after legacy automatic sharing declined',
+            check: (b) => b['kind'] == 'files',
+          );
+          expect(entryKeys(received), entryKeys(sent));
+          expect(rig.relay.closures, isEmpty);
+        } finally {
+          await rig.down();
+        }
+      });
+    }
     for (final scenario in onPasteScenarios.entries) {
       final name = '${server.key}/onpaste/${scenario.key}';
       if (only.isNotEmpty && !name.contains(only)) continue;

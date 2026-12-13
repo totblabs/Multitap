@@ -6,6 +6,7 @@
 #include "e2e_common.hpp"
 #include <flutter/method_call.h>
 #include <flutter/method_result.h>
+#include <atomic>
 #include <thread>
 
 namespace {
@@ -16,6 +17,7 @@ using M = flutter::EncodableMap;
 constexpr UINT kCommand = WM_APP + 1;
 
 e2e::Board board;
+std::atomic<bool> sessionInFront{true};
 std::unique_ptr<multitap::ClientClipboardChannel> channel;
 HWND window = nullptr;
 int serveDelayMs = 0;
@@ -64,6 +66,7 @@ void handle(const JV& command) {
     if (const auto name = command.str("cmd"); !name.empty()) {
       if (e2e::handleRender(board, command, id)) return;
       if (name == "ping") respond(id, true);
+      else if (name == "setSessionForeground") { sessionInFront.store(command.flag("active")); respond(id, true); }
       else if (name == "quit") { respond(id, true); PostQuitMessage(0); }
       else if (name == "setText") { board.userText(e2e::wide(command.str("text"))); respond(id, true); }
       else if (name == "setRich") { const auto html = command.str("html"); board.userRich(e2e::wide(command.str("text")), std::vector<uint8_t>(html.begin(), html.end())); respond(id, true); }
@@ -174,7 +177,7 @@ int wmain(int argc, wchar_t** argv) {
     access.offerCurrent = [](const std::shared_ptr<clip::PullOffer>& o) { return board.offerCurrent(o); };
     access.withdrawOffer = [](const std::shared_ptr<clip::PullOffer>& o) { return board.withdraw(o); };
     board.changed = [] { PostMessageW(window, WM_CLIPBOARDUPDATE, 0, 0); };
-    channel = std::make_unique<multitap::ClientClipboardChannel>(window, watch, [] { return true; }, access, root / L"client-receives");
+    channel = std::make_unique<multitap::ClientClipboardChannel>(window, watch, [] { return sessionInFront.load(); }, access, root / L"client-receives");
     channel->SetChanged([](const std::string& owner, DWORD sequence) { e2e::emitLine(object({{"event", "changed"}, {"owner", owner}, {"sequence", int64_t(sequence)}})); });
     channel->SetPullHandler([](const multitap::PullEvent& event) {
       e2e::emitLine(object({{"event", "pull"}, {"kind", event.kind}, {"rangeId", int64_t(event.rangeId)}, {"offerId", event.offerId}, {"reason", event.reason},

@@ -85,6 +85,9 @@ class PlainChannel {
 };
 
 e2e::Board board;
+// ChangeWatch::enable reads the initial sequence on the listener thread
+// after add(). A copy before that read belongs to the initial clipboard.
+thread_local bool readingWatchBaseline = false;
 std::string argument(int argc, wchar_t** argv, const wchar_t* name) {
   for (int i = 1; i + 1 < argc; ++i) if (!wcscmp(argv[i], name)) return e2e::utf8(argv[i + 1]);
   throw std::runtime_error(std::string("missing ") + e2e::utf8(name));
@@ -106,9 +109,16 @@ int wmain(int argc, wchar_t** argv) {
     access.publishOffer = [](const std::shared_ptr<clip::PullOffer>& o, std::optional<DWORD> e) { return board.publishOffer(o, e); };
     access.offerCurrent = [](const std::shared_ptr<clip::PullOffer>& o) { return board.offerCurrent(o); };
     access.withdrawOffer = [](const std::shared_ptr<clip::PullOffer>& o) { return board.withdraw(o); };
-    access.watch.add = [](HWND) { return true; };
-    access.watch.remove = [](HWND) {};
-    access.watch.sequence = [] { return board.sequence(); };
+    access.watch.add = [](HWND) { readingWatchBaseline = true; return true; };
+    access.watch.remove = [](HWND) { readingWatchBaseline = false; };
+    access.watch.sequence = [] {
+      const auto sequence = board.sequence();
+      if (readingWatchBaseline) {
+        readingWatchBaseline = false;
+        if (!quiet) e2e::emitLine(object({{"event", "watchBaseline"}}));
+      }
+      return sequence;
+    };
     access.watch.owner = [] { return board.owner(); };
     access.publishers.rich = [](HWND w, const std::wstring& t, const std::vector<uint8_t>* h, const std::vector<uint8_t>*, std::optional<DWORD> e) { return board.putRich(w, t, h, e); };
     access.publishers.image = [](HWND w, const clip::Image& i, std::optional<DWORD> e) { return board.putImage(w, i, e); };
