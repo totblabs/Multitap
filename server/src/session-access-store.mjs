@@ -34,11 +34,15 @@ export function createSessionAccessStore(store, { now = Date.now } = {}) {
     store.db.prepare(`INSERT OR IGNORE INTO session_activity(token_hash,tracking_started_at,last_input_at)
       SELECT s.token_hash,?,NULL FROM sessions s WHERE s.purpose='client' AND s.replaced_at IS NULL AND s.created_at<=? AND s.expires_at>?`).run(at, at, at);
   }
+  // Reuse only the prepared SQL. Every access reads current session and
+  // account state with the supplied time, including within a transaction.
+  let currentQuery;
   function currentClient(hash, at) {
-    let row = store.db.prepare(`SELECT s.token_hash AS tokenHash,s.user_id AS userId,s.purpose,s.created_at AS createdAt,s.expires_at AS expiresAt,
+    const query = currentQuery ??= store.db.prepare(`SELECT s.token_hash AS tokenHash,s.user_id AS userId,s.purpose,s.created_at AS createdAt,s.expires_at AS expiresAt,
       a.tracking_started_at AS activityStartedAt,a.last_input_at AS lastInputAt,a.idle_enabled AS idleEnabled
       FROM sessions s JOIN users u ON u.id=s.user_id LEFT JOIN session_activity a ON a.token_hash=s.token_hash
-      WHERE s.token_hash=? AND s.purpose='client' AND s.replaced_at IS NULL AND s.created_at<=? AND s.expires_at>? AND u.disabled=0 AND u.must_change_credentials=0`).get(hash, at, at);
+      WHERE s.token_hash=? AND s.purpose='client' AND s.replaced_at IS NULL AND s.created_at<=? AND s.expires_at>? AND u.disabled=0 AND u.must_change_credentials=0`);
+    let row = query.get(hash, at, at);
     if (row && row.activityStartedAt === null) {
       store.db.prepare('INSERT OR IGNORE INTO session_activity(token_hash,tracking_started_at,last_input_at) VALUES(?,?,NULL)').run(hash, at);
       row = { ...row, activityStartedAt: at, lastInputAt: null, idleEnabled: 1 };

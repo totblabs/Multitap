@@ -33,3 +33,44 @@ for (const disabledCount of [0, 1, 1024]) test(`periodic idle cleanup reaches du
     }
   } finally { store.close(); }
 });
+
+
+test('each prepared client lookup still observes fresh identity, expiry, policy and rollback', () => {
+  const now = Date.UTC(2026, 10, 5, 7);
+  const dbs = [new Store(':memory:'), new Store(':memory:')];
+  try {
+    const hash = createHash('sha256').update('current-session-lookup').digest('hex');
+    for (const store of dbs) {
+      const user = store.addUser({ name: 'client', passwordHash: 'synthetic-hash' });
+      store.createSession(store.findUser('client'), hash, now, 3600000, 'client');
+      const { authority } = createSessionAccessStore(store, { now: () => now });
+      const prepare = store.db.prepare;
+      let prepares = 0;
+      store.db.prepare = function (sql, ...rest) {
+        if (sql.includes('a.tracking_started_at AS activityStartedAt')) prepares++;
+        return prepare.call(this, sql, ...rest);
+      };
+      const current = (at = now) => authority.currentClient(hash, at);
+      assert.equal(current()?.userId, user);
+      assert.equal(current(now - 1), null);
+      assert.equal(current(now + 3600000), null);
+      assert.equal(current(now + 3599999)?.userId, user);
+      assert.equal(authority.currentClient('0'.repeat(64), now), null);
+      store.db.prepare('UPDATE session_activity SET idle_enabled=0 WHERE token_hash=?').run(hash);
+      assert.equal(current()?.idleEnabled, false);
+      store.db.exec('BEGIN');
+      try {
+        store.db.prepare('UPDATE users SET disabled=1 WHERE id=?').run(user);
+        assert.equal(current(), null);
+      } finally { store.db.exec('ROLLBACK'); }
+      assert.equal(current()?.userId, user);
+      store.db.prepare('UPDATE users SET must_change_credentials=1 WHERE id=?').run(user);
+      assert.equal(current(), null);
+      store.db.prepare('UPDATE users SET must_change_credentials=0 WHERE id=?').run(user);
+      assert.equal(current()?.userId, user);
+      store.db.prepare('DELETE FROM sessions WHERE token_hash=?').run(hash);
+      assert.equal(current(), null);
+      assert.equal(prepares, 1, 'prepare once for this database');
+    }
+  } finally { for (const store of dbs) store.close(); }
+});
