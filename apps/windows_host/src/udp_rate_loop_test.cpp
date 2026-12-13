@@ -373,20 +373,26 @@ void print(const Scenario& s, const Result& r, uint64_t from, uint64_t to) {
 
 // docs/quality-checks.md P2. Keep individual runs so a bad seed cannot
 // disappear into the mean. Only the simulator sees the link's actual queue.
-void qualityRuns() {
+void qualityRuns(bool startup = false) {
   struct Case { const char* name; int mbps, fps, rttMs; };
-  const Case cases[] = {
+  const std::vector<Case> standard = {
     {"narrow", 12, 60, 8}, {"medium", 30, 60, 8}, {"wide", 100, 60, 8},
     {"fast", 30, 120, 8}, {"long-rtt", 30, 60, 80}, {"dip", 60, 60, 8}
   };
+  const std::vector<Case> opening = {{"narrow", 12, 60, 8}, {"rise", 12, 60, 8}};
+  const auto& cases = startup ? opening : standard;
   std::puts("link,seed,firstUs,earlyMaxGapUs,earlyHitches,earlyLost,earlyP95Ms,earlyMbps,lateHitches,lateLost,lateP95Ms,lateMbps,endMbps,allHitches,stalls,fallbacks");
-  for (const auto& c : cases) for (int n = 0; n < 10; ++n) {
+  for (const auto& c : cases) for (int n = 0; n < (startup ? 60 : 10); ++n) {
     Scenario s; s.name = c.name; s.width = 1920; s.height = 1080; s.fps = c.fps;
     s.gameDemand = 400e6; s.durationUs = 180 * second; s.silentRetries = 2; s.rttUs = c.rttMs * ms; s.keyOnProof = true;
-    s.capacity = [dip = s.name == "dip", mbps = c.mbps](uint64_t at) {
+    s.capacity = [dip = s.name == "dip", rise = s.name == "rise", mbps = c.mbps](uint64_t at) {
+      if (rise && at >= 15 * second) return 60e6;
       return dip && at >= 70 * second && at < 100 * second ? 12e6 : mbps * 1e6;
     };
-    const int seed = 0x5eed + n * 7919;
+    // Keep the original ten runs, then the two independent series used
+    // to check recovery. The two links start with identical traffic.
+    const int seed = n < 10 ? 0x5eed + n * 7919
+      : n < 20 ? 0x39f7d + (n - 10) * 7919 : 0xfabcd + (n - 20) * 7907;
     const Result r = simulate(s, seed);
     require(r.firstPictureUs && r.arrivedMbps.size() == 180, s.name + ": missing picture or incomplete window");
     std::printf("%s,%d,%llu,%llu,%d,%d,%.0f,%.3f,%d,%d,%.0f,%.3f,%.3f,%d,%d,%d\n",
@@ -410,6 +416,7 @@ Scenario fieldDay(bool recovers, uint64_t restartAtUs = 0) {
 int main(int argc, char** argv) {
   try {
     if (argc == 2 && std::string(argv[1]) == "--quality") { qualityRuns(); return 0; }
+    if (argc == 2 && std::string(argv[1]) == "--quality-startup") { qualityRuns(true); return 0; }
     traceRequested = argc == 2 && std::string(argv[1]) == "--trace";
     std::printf("SIMULATION: the real Sender, Receiver and BitrateController over a modelled link (60 Mbps, a 40 ms queue, an 8 ms round trip unless named), a 144 fps game. Not a network measurement.\n");
     {  // The field day's order: desktop work, a minute of nothing, then the game.

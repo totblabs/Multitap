@@ -274,7 +274,7 @@ class BitrateController {
     undoUntilUs_ = 0; limitedPending_ = false;
     losses_.clear(); lossSeenUs_ = lossCutUs_ = lossHoldUs_ = 0; lossCutFraction_ = spikeBase_ = 0; lossStuck_ = false;
     lossCeiling_ = 0; lossCeilingAtUs_ = ceilingTryAtUs_ = 0; ceilingWaitUs_ = ceilingWaitFirstUs;
-    udpAtUs_ = 0; firstShort_ = false; arrival_[0] = arrival_[1] = {}; restoreRate_ = 0; restoreAtUs_ = restoreFailedUs_ = 0; restoreJumped_ = false;
+    udpAtUs_ = 0; firstShort_ = false; openingArrival_ = 0; openingAtUs_ = 0; arrival_[0] = arrival_[1] = {}; restoreRate_ = 0; restoreAtUs_ = restoreFailedUs_ = 0; restoreJumped_ = false;
     pauseAtUs_ = 0; edgeRuns_ = 0; edgeBeforeUs_ = edgeFirstUs_ = 0; raisedUs_ = edgeRateAtUs_ = 0; edgeRate_ = 0;
   }
   // One UDP FEEDBACK: the round trip (0 when it echoed no TAIL) and the datagrams
@@ -350,8 +350,17 @@ class BitrateController {
         // How far: the share that arrives now where the caller says it, else the share reported lost.
         const double factor = std::clamp(told ? share * arrivalDrain : (1 - fraction) * lossDrain, lowest, 0.95);
         target_ = std::clamp(std::min(target_, base * factor), double(floor_), double(maximum_));
-        remember(nowUs, base);
-        restoring(nowUs, base);
+        // The initial setting has never been delivered. After two short
+        // reports and confirmed loss, only the timed report gives a rate
+        // to recover toward. A clear path can still probe beyond it.
+        double prior = base;
+        if (openingLoss) {
+          prior = std::min(base, double(arrivedBytes) * 8e6 / double(interval));
+          openingArrival_ = prior;
+          openingAtUs_ = nowUs;
+        }
+        remember(nowUs, prior);
+        restoring(nowUs, prior);
         lastOveruseUs_ = nowUs; congestionVideo_ = target_; congestionAtUs_ = nowUs;  // probing comes back gently around it
         return publish();
       };
@@ -572,7 +581,18 @@ class BitrateController {
     // original room to probe when pacing below the requested rate, at
     // low frame rates where a frame itself looks queued, and at high Hz.
     const bool fullRate = fps_ == requestedFps_ && fps_ >= 50 && fps_ <= 100;
-    const auto probeLimit = edge_ && udpAtUs_ && fullRate ? probeExcessUs / 2 : probeExcessUs;
+    auto probeLimit = probeExcessUs;
+    if (edge_ && udpAtUs_ && fullRate) {
+      probeLimit /= 2;
+      // A small standing queue can refill a narrow path during startup.
+      // Leave room to recover below the rates reached before later cuts.
+      // Once throughput has doubled, allow more variation between frames.
+      const bool recovering = target_ < restoreShare * lossCeiling_ || target_ < edgeBack * edgeRate_;
+      if (!recovering && openingArrival_ > 0 && nowUs - openingAtUs_ < ceilingMemoryUs &&
+          target_ >= 0.85 * openingArrival_) {
+        probeLimit = probeExcessUs / (target_ > 2 * openingArrival_ ? 3 : 4);
+      }
+    }
     if (nowUs < holdUntilUs_ || nowUs - lastOveruseUs_ < stableUs || nowUs < burstUntilUs_ || encoderLimited_ || excess >= probeLimit || lossy) return publish();
     // The path is clear here. Cuts made while application-limited took a rate there was no
     // evidence against (cutting): it is back at once, before the next picture needs it.
@@ -629,6 +649,8 @@ class BitrateController {
   struct Arrival { uint64_t sent = 0, arrived = 0, atUs = 0; };
   uint64_t udpAtUs_ = 0; Arrival arrival_[2];  // udpFeedback: the last two reports that told something
   bool firstShort_ = false;
+  double openingArrival_ = 0;
+  uint64_t openingAtUs_ = 0;
   uint64_t pauseAtUs_ = 0, pauses_ = 0, pauseLost_ = 0;  // path-pause-v1: the last pause; pauses and the datagrams given up to them
   // path-edge-v1: reports in a row with a standing queue, the queue of the last and of the first of them, the last raise by probing.
   // A frame takes its own time through the path's narrowest link and the TAIL behind it waits for part of that: at

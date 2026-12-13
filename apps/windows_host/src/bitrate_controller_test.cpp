@@ -492,7 +492,44 @@ int main(int argc, char** argv) {
         const int cut = opening(118000, 153000, 1, 100000, false);
         require(cut > 8000000 && cut < 9000000, "Startup ignored two severe shortfalls with confirmed loss");
       }
-      std::cout << "{\"kind\":\"bitrate-controller-udp\",\"passed\":11}\n";
+      { // A 20 Mbps starting setting is not evidence that a new path
+        // carried 20 Mbps. Only the second report spans a known interval.
+        const auto openingRecovery = [](bool changePath, int fps) {
+          BitrateController c(20000000, 100000000, fps);
+          c.geometry(1920, 1080, fps, 30);  // Same lower bound at both refresh rates.
+          c.pathChanged();
+          c.udpFeedback(205000, 43750, 102, 0, 118000, 275000);
+          c.udpFeedback(305000, 43250, 132, 1, 153000, 343000);
+          const int low = c.target();
+          require(low > 8000000 && low < 9000000, "Ordinary initial loss cut changed");
+          uint64_t now = 305000;
+          const auto advance = [&](uint64_t rtt) {
+            const auto bytes = size_t(c.target() / 80);
+            for (int n = 0; n < 6; ++n) c.sent(now + n * 16666, true, 1, now + n * 16666, bytes / 6);
+            now += 100000;
+            c.udpFeedback(now, rtt, 115, 0, bytes, bytes);
+          };
+          // Keep the pipe busy. Let the queue drain, then leave 3.5 ms
+          // standing while the encoder nears the observed 12.24 Mbps.
+          for (int n = 0; n < 35 && c.target() < 10500000; ++n) advance(12000);
+          require(c.target() >= 10500000, "Startup protection kept a clear path at the cut rate");
+          // Small variations should not prevent recovery to 90% of the
+          // measured delivery rate. At that point the same queue matters.
+          for (int n = 0; n < 15 && c.target() < 11016000; ++n) advance(15500);
+          const int reached = c.target();
+          require(reached >= 11016000, "Opening queue margin blocked recovery below the measured rate");
+          if (changePath) { c.pathChanged(); advance(12000); }
+          for (int n = 0; n < 15; ++n) advance(15500);
+          const int queued = c.target();
+          for (int n = 0; n < 110; ++n) advance(12000);
+          require(c.target() > 20000000, "Measured opening rate became a permanent cap");
+          return queued - reached;
+        };
+        require(openingRecovery(false, 60) == 0, "Probed back into a queue at an unproven starting rate");
+        require(openingRecovery(true, 60) > 0, "A path inherited the previous opening's queue margin");
+        require(openingRecovery(false, 120) > 0, "Opening margin changed the high-refresh probe threshold");
+      }
+      std::cout << "{\"kind\":\"bitrate-controller-udp\",\"passed\":12}\n";
       // What arrived (arrivedBytes against sentBytes), the remembered limit and the way back after a deep cut.
       // One report: 100 ms of video at the target, `share` of its bytes arrived, `lost` datagrams given up.
       struct Told {

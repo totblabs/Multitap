@@ -37,4 +37,26 @@ test('distinguish recovery from the mean over the last two minutes', () => {
   assert.deepEqual(dip.endMbps, [20, 18.8]);
   assert.deepEqual(dip.lateMbps, [19, 19.1]);
   assert.deepEqual(dip.lateLost, [100, 120]);
+  assert.deepEqual(dip.worstRecovery, { seed: 24301, before: 20, after: 8, ratio: 0.4 });
+  const delayed = compareRuns(base, csv(change(1, { firstUs: 120001 }))).narrow;
+  assert.equal(delayed.slowerFirstPictures, 1);
+  assert.equal(delayed.worstRecovery, null);
+});
+
+test('startup pairs all sixty seeds on each link and reports early and late regressions separately', () => {
+  const seeds = [[10, 0x5eed, 7919], [10, 0x39f7d, 7919], [40, 0xfabcd, 7907]]
+    .flatMap(([count, start, step]) => Array.from({ length: count }, (_, i) => start + step * i));
+  const runs = ['narrow', 'rise'].flatMap(link => seeds.map(seed =>
+    [link, seed, 120000, 100000, 1, 3, 4, 6.5, 5, 10, 24, 19, 20, 6, 0, 0].join(',')));
+  const before = csv(runs);
+  const after = runs.map((row, i) => i < 30 ? row.replace(',1,3,', ',2,3,') : row);
+  const { narrow, rise } = compareRuns(before, csv(after.reverse()), true);
+  assert.deepEqual(narrow.earlyHitches, [60, 90]);
+  assert.deepEqual(narrow.earlyHitchesMedian, [1, 1.5]);
+  assert.deepEqual(narrow.worstEarlyIncrease, { seed: seeds[0], before: 1, after: 2 });
+  assert.equal(narrow.worstIncrease, null);
+  assert.equal(rise.worstEarlyIncrease, null);
+  assert.throws(() => compareRuns(before, csv(runs.slice(1)), true));
+  assert.throws(() => compareRuns(base, base, true));
+  assert.throws(() => compareRuns(before, before));
 });
