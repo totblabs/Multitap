@@ -263,14 +263,13 @@ class _UsbPanelState extends State<UsbPanel> {
   /// 연결 끊기 on a device the VM has asks first. 취소 while it is still
   /// connecting does not.
   Future<void> _stop(UsbEntry entry) async {
+    final usb = widget.usb;
     if (entry.state == UsbEntryState.shared) {
-      final confirmed = await _confirmDisconnect(entry);
-      // The device may have changed state while the question was up.
-      if (!confirmed || !mounted || entry.state != UsbEntryState.shared) {
-        return;
-      }
+      // The panel may follow a replacement channel while this route is up.
+      await usb.confirmStop(entry, () => _confirmDisconnect(entry));
+      return;
     }
-    await widget.usb.stop(entry);
+    await usb.stop(entry);
   }
 
   /// 이 창으로 옮기기: the other window's VM loses the device, so the same

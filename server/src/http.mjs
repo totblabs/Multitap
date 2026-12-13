@@ -1091,8 +1091,7 @@ export async function buildServer({ store, vault, proxmox = new Proxmox(), publi
       const desktopMatch = /^\/api\/v1\/desktops\/([^/]+)(\/connect)?$/.exec(path);
       if (desktopMatch && (req.method === 'GET' || req.method === 'POST')) {
         let id; try { id = desktopId(decodeURIComponent(desktopMatch[1])); } catch { throw new HttpError(404, 'desktop_not_found'); }
-        const desktop = store.listDesktops(user.id).find(item => item.id === id);
-        if (!desktop) throw new HttpError(404, 'desktop_not_found');
+        if (!store.hasListedDesktop(user.id, id)) throw new HttpError(404, 'desktop_not_found');
         if (req.method === 'GET' && !desktopMatch[2]) { await power.refresh(); const viewer = store.authenticate(hash); if (!viewer) throw new HttpError(401, 'session_expired'); const current = store.listDesktops(user.id).find(value => value.id === id); if (!current) throw new HttpError(404, 'desktop_not_found'); const views = await withHostUpdates(vmStates.decorate(power.decorate(relay.decorate([current], user.id, requestOrigin), user.id)), viewer); const available = req.headers['x-multitap-signin-protocol'] === 'signin-stream-v1' ? relay.withSigninAvailability(views, hash, user.id) : views; if (!available[0]) throw new HttpError(404, 'desktop_not_found'); send(200, { desktop: available[0] }); return; }
         if (req.method === 'POST' && desktopMatch[2]) {
           // Older stream clients send an empty POST. New clients select a

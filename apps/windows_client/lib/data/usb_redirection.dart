@@ -818,6 +818,14 @@ class _UsbReturn {
   }
 }
 
+// Only the automatic continuation of this particular share inherits the
+// dialog. Device IDs and channel-local numbers can both be reused.
+class _UsbStopRequest {
+  _UsbStopRequest(this.owner, this.entry);
+  UsbSession owner;
+  UsbEntry? entry;
+}
+
 class UsbSession extends ChangeNotifier {
   UsbSession({
     required this.url,
@@ -866,6 +874,7 @@ class UsbSession extends ChangeNotifier {
   int unreadable = 0, superSpeed = 0;
   String _lastListing = '';
   final _pending = <UsbEntry, int>{};
+  final _stopRequests = <String, _UsbStopRequest>{};
   final _preparing = <UsbEntry, Future<UsbPrepareResult>>{};
   final _finishing = <UsbEntry, Future<void>>{};
   static final _returnsByBackend = Expando<Map<String, _UsbReturn>>();
@@ -1238,7 +1247,9 @@ class UsbSession extends ChangeNotifier {
 
   /// Offers [entry] to the VM. It stays on this PC until the VM has taken it.
   /// Returns a fixed code when it cannot be offered.
-  String? share(UsbEntry entry) {
+  String? share(UsbEntry entry) => _share(entry, automatic: false);
+
+  String? _share(UsbEntry entry, {required bool automatic}) {
     if (!ready) return _unavailable ?? 'usb_vhci_unavailable';
     if (entry.state == UsbEntryState.connecting ||
         entry.state == UsbEntryState.shared ||
@@ -1258,6 +1269,12 @@ class UsbSession extends ChangeNotifier {
     }
     if (_attaches >= usbMaxAttaches || _nextId > 255) {
       return 'usb_limit_session';
+    }
+    if (automatic) {
+      _stopRequests[entry.device.id]?.entry = entry;
+    } else {
+      // A new explicit share supersedes any dialog for an earlier one.
+      _stopRequests.remove(entry.device.id);
     }
     entry.notReturned = false;
     entry._returnEpoch++;
@@ -1413,6 +1430,46 @@ class UsbSession extends ChangeNotifier {
       'speed': entry.device.speed,
     });
     notifyListeners();
+  }
+
+  /// Bind a disconnect confirmation to the displayed share before asking.
+  /// A channel replacement may already be waiting for its return, preparing
+  /// it, or sharing it again by the time the person answers.
+  Future<void> confirmStop(UsbEntry entry, Future<bool> Function() ask) async {
+    final id = entry.device.id;
+    if (_closed ||
+        entry.state != UsbEntryState.shared ||
+        !identical(_shared[entry.id]?.entry, entry) ||
+        _stopRequests.containsKey(id)) {
+      return;
+    }
+    final request = _stopRequests[id] = _UsbStopRequest(this, entry);
+    try {
+      if (!await ask()) return;
+      final current = request.owner;
+      if (!identical(current._stopRequests[id], request)) return;
+      current._stopRequests.remove(id);
+      if (current._closed) {
+        // The redial has not taken the list yet. Never detach on this wire.
+        current.sharedAtEnd = [...current.sharedAtEnd]..remove(id);
+      } else if (current._waitingForReturn.containsKey(id) ||
+          current._resume.contains(id)) {
+        current._stopWaiting(id);
+        current._resume = {...current._resume}..remove(id);
+        current._settleResume();
+        current.notifyListeners();
+      } else {
+        final active = request.entry;
+        if (active != null &&
+            (current._pending.containsKey(active) ||
+                identical(current._shared[active.id]?.entry, active))) {
+          await current.stop(active);
+        }
+      }
+    } finally {
+      final pending = request.owner._stopRequests;
+      if (identical(pending[id], request)) pending.remove(id);
+    }
   }
 
   /// Gives [entry] back to this PC. Without [verifyReturn] (a device another
@@ -2225,6 +2282,23 @@ class UsbSession extends ChangeNotifier {
   String? _resumeFailure;
   bool _resumedAny = false;
 
+  /// Only a USB redial inside the same stream can inherit a live question.
+  /// A different stream starts with device IDs alone through [resume].
+  void resumeChannel(UsbSession previous) {
+    if (_closed) return;
+    if (sessionId == previous.sessionId &&
+        identical(backend, previous.backend)) {
+      for (final id in previous.sharedAtEnd) {
+        final request = previous._stopRequests.remove(id);
+        if (request == null) continue;
+        _stopRequests[id] = request
+          ..owner = this
+          ..entry = null;
+      }
+    }
+    resume(previous.sharedAtEnd);
+  }
+
   /// The devices [ids] were shared in the session this one replaces: each that
   /// is still plugged in is offered again once the remote computer can take
   /// devices, through the same checks as a click (the broker and the Host
@@ -2305,7 +2379,7 @@ class UsbSession extends ChangeNotifier {
       final found = entries.where((entry) => entry.device.id == id).toList();
       final refused = found.isEmpty
           ? 'usb_device_removed'
-          : share(found.first);
+          : _share(found.first, automatic: true);
       if (refused != null) {
         _resumeFailure ??= refused;
       } else {

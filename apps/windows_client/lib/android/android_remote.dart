@@ -292,6 +292,15 @@ class AndroidRemoteView extends StatefulWidget {
   State<AndroidRemoteView> createState() => _AndroidRemoteViewState();
 }
 
+// Queued captures and inputs belong to a single stream. Even when the old
+// native request completes late it can drain only its own queue.
+class _StreamInputQueue {
+  Future<void> tail = Future<void>.value();
+  int pending = 0;
+  bool captureQueued = false;
+  DateTime? lastCaptureAttempt;
+}
+
 class _AndroidRemoteViewState extends State<AndroidRemoteView>
     with WidgetsBindingObserver {
   RemoteSession? _session;
@@ -436,7 +445,6 @@ class _AndroidRemoteViewState extends State<AndroidRemoteView>
   final _hardwareMouse = AndroidMouseInput();
   int _penPointerEpoch = 0;
   StreamSubscription<dynamic>? _penSignals;
-  int _queued = 0;
   Timer? _resizeTimer;
   Size? _viewport;
 
@@ -456,7 +464,7 @@ class _AndroidRemoteViewState extends State<AndroidRemoteView>
   String? _attemptedViewport;
   int _viewportRevision = 0;
   Object? _viewportInFlight;
-  Future<void> _inputQueue = Future<void>.value();
+  var _inputQueue = _StreamInputQueue();
   AndroidPictureView? _view;
   Size? _viewSource;
   Rect _visible = Rect.zero;
@@ -469,7 +477,6 @@ class _AndroidRemoteViewState extends State<AndroidRemoteView>
   late AndroidScreenDensity? _density = widget.initialDensity;
   int _densityRead = 0;
   AndroidOrientation? _orientation;
-  bool _captureQueued = false;
   final _tvInput = GlobalKey<AndroidTvRemoteState>();
   bool _tvMenuOpen = false;
   AndroidTvPointerMode _tvMode = AndroidTvPointerMode.pointer;
@@ -991,6 +998,7 @@ class _AndroidRemoteViewState extends State<AndroidRemoteView>
       session.caretUpdates.addListener(_caretChanged);
       setState(() {
         _session = session;
+        _inputQueue = _StreamInputQueue();
         _media = media;
         _actions = actions;
         // Hosts with text-input-v1 receive the field's text; older ones keys.
@@ -1491,7 +1499,6 @@ class _AndroidRemoteViewState extends State<AndroidRemoteView>
     unawaited(_session?.capture(false));
   }
 
-  DateTime? _captureTried;
   StreamSubscription<Map<String, dynamic>>? _engineInput;
   bool _captureHold = false;
 
@@ -1516,7 +1523,8 @@ class _AndroidRemoteViewState extends State<AndroidRemoteView>
             _barKey.currentState?.isOpen == true)) {
       return;
     }
-    if (_captureQueued ||
+    final queue = _inputQueue;
+    if (queue.captureQueued ||
         _captureHold ||
         session == null ||
         session.closed ||
@@ -1524,26 +1532,27 @@ class _AndroidRemoteViewState extends State<AndroidRemoteView>
         session.resizing ||
         !session.frameReady ||
         _menuOpen ||
-        _queued > 0 ||
+        queue.pending > 0 ||
         !_inFront) {
       return;
     }
-    final tried = _captureTried;
+    final tried = queue.lastCaptureAttempt;
     if (tried != null &&
         DateTime.now().difference(tried) < const Duration(seconds: 2)) {
       return;
     }
-    _captureQueued = true;
+    queue.captureQueued = true;
     WidgetsBinding.instance.addPostFrameCallback((_) {
-      _captureQueued = false;
+      queue.captureQueued = false;
       if (!mounted ||
+          _captureHold ||
           !identical(session, _session) ||
           session.closed ||
           session.captured ||
           _menuOpen) {
         return;
       }
-      _captureTried = DateTime.now();
+      queue.lastCaptureAttempt = DateTime.now();
       _deliver(const []);
     });
   }
@@ -1576,7 +1585,8 @@ class _AndroidRemoteViewState extends State<AndroidRemoteView>
       if (events.isNotEmpty) onDiscarded?.call();
       return;
     }
-    if (_queued == 0 && session.captured) {
+    final queue = _inputQueue;
+    if (queue.pending == 0 && session.captured) {
       for (final event in events) {
         _sendToOutput(session, event);
       }
@@ -1590,8 +1600,8 @@ class _AndroidRemoteViewState extends State<AndroidRemoteView>
     bool current() =>
         _current(session, revision) &&
         (!pointerBatch || pointerEpoch == _penPointerEpoch);
-    _queued++;
-    _inputQueue = _inputQueue
+    queue.pending++;
+    queue.tail = queue.tail
         .then((_) async {
           if (!current()) {
             onDiscarded?.call();
@@ -1609,7 +1619,7 @@ class _AndroidRemoteViewState extends State<AndroidRemoteView>
         .catchError((Object _) {
           onDiscarded?.call();
         })
-        .whenComplete(() => _queued--);
+        .whenComplete(() => queue.pending--);
   }
 
   void _sendToOutput(RemoteSession session, Map<String, dynamic> event) {

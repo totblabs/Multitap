@@ -3735,6 +3735,174 @@ void main() {
     await _close(tester);
   });
 
+  group('Fast reconnect input', () {
+    late _FakeNetwork network;
+    setUp(() {
+      network = _FakeNetwork();
+      addTearDown(network.events.close);
+    });
+
+    Future<void> reconnect(WidgetTester tester, _Harness h) async {
+      final first = h.session;
+      network.events.add('lost');
+      await tester.pump(const Duration(milliseconds: 50));
+      expect(h.sockets.single.wasClosed, isTrue);
+      network.events.add('available');
+      await tester.pump(const Duration(milliseconds: 100));
+      await _frame(tester, h);
+      expect(h.sockets, hasLength(2));
+      expect(h.session, isNot(same(first)));
+      expect(find.byKey(const Key('android-reconnecting')), findsNothing);
+    }
+
+    for (final kind in [
+      PointerDeviceKind.trackpad,
+      PointerDeviceKind.stylus,
+      PointerDeviceKind.mouse,
+    ]) {
+      testWidgets('first ${kind.name} input needs no click', (tester) async {
+        final h = await _open(tester, network: network);
+        try {
+          expect(h.session.captured, isTrue);
+          if (kind == PointerDeviceKind.stylus) {
+            await _penSignal(tester, const {
+              'type': 'ready',
+              'protocol': 'pen-signals-v1',
+            });
+          }
+          await reconnect(tester, h);
+          final rect = tester.getRect(_penPicture);
+          final at = rect.topLeft + Offset(rect.width * .25, rect.height * .75);
+          final pan = kind == PointerDeviceKind.trackpad;
+          if (pan) {
+            final pad = await tester.createGesture(kind: kind);
+            await pad.panZoomStart(
+              at,
+              timeStamp: const Duration(milliseconds: 5),
+            );
+            await pad.panZoomUpdate(
+              at,
+              pan: const Offset(0, -12),
+              timeStamp: const Duration(milliseconds: 10),
+            );
+            await pad.panZoomEnd(timeStamp: const Duration(milliseconds: 15));
+          } else {
+            await tester.sendEventToBinding(
+              PointerHoverEvent(
+                kind: kind,
+                device: 71,
+                position: at,
+                timeStamp: const Duration(milliseconds: 10),
+              ),
+            );
+          }
+          await _penDrain(tester);
+          final input = h.socket.sent.where((e) => e['type'] == 'input');
+          expect(input.map((e) => e['event']), [pan ? 'wheel' : 'move']);
+          if (pan) expect(input.single['delta'], -30);
+          expect(input.single['x'], closeTo(.25, .001));
+          expect(input.single['y'], closeTo(.75, .001));
+          expect(h.session.captured, isTrue);
+        } finally {
+          await _close(tester);
+        }
+      });
+    }
+
+    testWidgets('the same stream still throttles capture retries', (
+      tester,
+    ) async {
+      final h = await _open(tester, network: network);
+      try {
+        expect(h.session.captured, isTrue);
+        await h.session.capture(false);
+        final before = h.native.methods.length;
+        await _penDrain(tester);
+        expect(h.native.methods.skip(before), isNot(contains('capture')));
+        expect(h.session.captured, isFalse);
+      } finally {
+        await _close(tester);
+      }
+    });
+
+    testWidgets('native F12 release still suppresses a new capture', (
+      tester,
+    ) async {
+      final h = await _open(tester, network: network);
+      try {
+        expect(h.session.captured, isTrue);
+        tester.binding.channelBuffers.push(
+          'multitap/remote/input',
+          const StandardMethodCodec().encodeSuccessEnvelope({
+            'lease': h.native.lease,
+            'type': 'capture.released',
+          }),
+          (_) {},
+        );
+        await _penDrain(tester);
+        expect(h.session.captured, isFalse);
+        await reconnect(tester, h);
+        expect(h.session.captured, isFalse);
+        await tester.sendEventToBinding(
+          PointerHoverEvent(
+            kind: PointerDeviceKind.mouse,
+            device: 71,
+            position: tester.getCenter(_penPicture),
+          ),
+        );
+        await _penDrain(tester);
+        expect(h.socket.sent.where((e) => e['type'] == 'input'), isEmpty);
+        expect(h.session.captured, isFalse);
+      } finally {
+        await _close(tester);
+      }
+    });
+
+    testWidgets('new click does not wait for the old capture queue', (
+      tester,
+    ) async {
+      final h = await _open(tester, network: network, deferredCapture: true);
+      final old = h.session as _DeferredCaptureSession;
+      final gate = Completer<void>();
+      try {
+        old.gate = gate;
+        await old.capture(false);
+        final prior = await tester.createGesture(
+          kind: PointerDeviceKind.mouse,
+          pointer: 881,
+        );
+        await prior.down(tester.getCenter(_penPicture) - const Offset(70, 0));
+        await tester.pump();
+        expect(old.held, 1);
+        await prior.up();
+        await reconnect(tester, h);
+
+        final next = await tester.createGesture(
+          kind: PointerDeviceKind.mouse,
+          pointer: 882,
+        );
+        await next.down(tester.getCenter(_penPicture));
+        await next.up();
+        await _penDrain(tester);
+        final clicks = h.socket.sent.where((e) => e['event'] == 'button');
+        expect(clicks.map((e) => e['down']), [
+          true,
+          false,
+        ], reason: 'Old capture is still pending');
+        for (final click in clicks) {
+          expect(click['x'], closeTo(.5, .001));
+        }
+        gate.complete();
+        await _penDrain(tester);
+        expect(h.sequence, ['L↓', 'L↑'], reason: 'No late replay');
+        expect(h.session.captured, isTrue);
+      } finally {
+        if (!gate.isCompleted) gate.complete();
+        await _close(tester);
+      }
+    });
+  });
+
   testWidgets('a lost network ends the connection at once and a new one '
       'reconnects without waiting', (tester) async {
     final network = _FakeNetwork();

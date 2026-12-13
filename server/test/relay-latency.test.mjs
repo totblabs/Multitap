@@ -130,3 +130,53 @@ test('Reused authorization statements observe every live revocation', t => {
   assert.equal(store.authenticate(hash, Date.now() + 7200000), undefined);
   store.db.prepare('UPDATE hosts SET revoked=1').run(); assert.equal(store.authenticateHost(hostHash), undefined);
 });
+
+test('Live relay permission checks skip desktop metadata and observe revocation immediately', t => {
+  const store = new Store(':memory:');
+  t.after(() => store.close());
+  const desktopId = 'pve-822', uuid = '12345678-1234-1234-1234-000000000822';
+  const login = (name, role) => {
+    store.addUser({ name, role, passwordHash: 'fixture-only' });
+    const user = store.findUser(name), hash = tokenHash(newToken());
+    store.createSession(user, hash, Date.now(), 3600000);
+    return { userId: user.id, tokenHash: hash, desktopId };
+  };
+  const admin = login('admin-check', 'admin'), user = login('alice', 'user');
+  store.syncProxmox([{ vmid: 822, node: 'fixture', name: 'Latency 822', status: 'running' }], 'fixture');
+  const assigned = store.assignedDesktop.bind(store);
+  let checks = 0, returnedColumns = 0;
+  store.assignedDesktop = (...args) => {
+    checks++;
+    const row = assigned(...args);
+    if (row) returnedColumns = Math.max(returnedColumns, Object.keys(row).length);
+    return row;
+  };
+  function verify(session, expected) {
+    const before = checks;
+    assert.equal(!!assigned(session.userId, desktopId), expected);
+    assert.equal(Relay.prototype.authorized.call({ store }, session), expected);
+    assert.equal(checks, before + 1);
+  }
+
+  verify(user, false);
+  verify(admin, false);
+  const code = tokenHash(newToken());
+  store.issueEnrollment(desktopId, uuid, code, 'fixture');
+  store.consumeEnrollment(code, uuid, { hostname: 'Latency host', version: '0.2.3', tokenHash: tokenHash(newToken()) });
+  verify(admin, true);
+  verify(user, false);
+  store.assign('alice', desktopId);
+  assert.equal(assigned(user.userId, desktopId).id, desktopId);
+  verify(user, true);
+  store.revoke('alice', desktopId);
+  verify(user, false);
+  store.assign('alice', desktopId);
+  verify(user, true);
+  store.db.prepare('UPDATE hosts SET revoked=1').run();
+  verify(admin, false);
+  store.setUserEnabled('alice', false);
+  assert.equal(assigned(user.userId, desktopId), undefined);
+  assert.equal(Relay.prototype.authorized.call({ store }, user), false);
+  t.diagnostic('largest assignment row returned during authorization: ' + returnedColumns + ' columns');
+  assert.equal(returnedColumns, 1);
+});

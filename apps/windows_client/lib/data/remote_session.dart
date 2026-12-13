@@ -2269,7 +2269,7 @@ class RemoteSession extends ChangeNotifier {
     previous.removeListener(_usbChanged);
     previous.recovering = false;
     // The devices that were connected then, if they are still plugged in.
-    final fresh = factory(connection, _token)..resume(previous.sharedAtEnd);
+    final fresh = factory(connection, _token)..resumeChannel(previous);
     usb = fresh..addListener(_usbChanged);
     notifyListeners();
     unawaited(fresh.start().catchError((Object _) {}));

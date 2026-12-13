@@ -21,6 +21,10 @@ import { readFileSync } from 'node:fs';
 const registeredDesktopSql = `EXISTS (SELECT 1 FROM hosts rh WHERE rh.desktop_id=d.id AND rh.revoked=0 AND (
   (d.kind='vm' AND d.pve_vmid IS NOT NULL AND (d.pve_machine_uuid IS NULL OR lower(rh.machine_uuid)=lower(d.pve_machine_uuid))) OR (${approvedPcSql})))`;
 
+// Single-desktop admission must have exactly the same visibility rules as
+// the list, including a registered Host for ordinary assignments.
+const listedDesktopSql = `FROM desktops d JOIN users u ON u.id=? LEFT JOIN assignments a ON a.desktop_id=d.id AND a.user_id=u.id WHERE u.disabled=0 AND (a.via_admin=0 OR u.role='admin') AND ${availableDesktopSql} AND ${registeredDesktopSql}`;
+
 // The relay re-checks the bearer session, assignment and host token on every
 // forwarded input/track message and in its 250 ms authorization sweep.
 // Compiling those statements dominated each check (~50 of ~60 us measured
@@ -791,8 +795,9 @@ export class Store {
   }
   // The desktop row when this account may use it: an assignment, or (an
   // administrator) any desktop with a registered Host (adminDesktop).
-  assignedDesktop(userId, id) {
-    return reusable(this.db, `SELECT d.* FROM desktops d JOIN users u ON u.id=? WHERE d.id=? AND u.disabled=0 AND ${availableDesktopSql} AND (EXISTS (SELECT 1 FROM assignments a WHERE a.user_id=u.id AND a.desktop_id=d.id AND a.via_admin=0) OR (u.role='admin' AND ${registeredDesktopSql}))`).get(userId, id);
+  // Live relay checks only need to know whether the same query finds a row.
+  assignedDesktop(userId, id, { existsOnly = false } = {}) {
+    return reusable(this.db, `SELECT ${existsOnly ? '1' : 'd.*'} FROM desktops d JOIN users u ON u.id=? WHERE d.id=? AND u.disabled=0 AND ${availableDesktopSql} AND (EXISTS (SELECT 1 FROM assignments a WHERE a.user_id=u.id AND a.desktop_id=d.id AND a.via_admin=0) OR (u.role='admin' AND ${registeredDesktopSql}))`).get(userId, id);
   }
   guardAdmin(user) {
     if (user.is_primary_admin) throw new Error('primary_admin_required');
@@ -940,6 +945,9 @@ export class Store {
       return { count: parsed.length, changedUserIds };
     });
   }
+  hasListedDesktop(userId, id) {
+    return !!reusable(this.db, `SELECT 1 ${listedDesktopSql} AND d.id=?`).get(userId, id);
+  }
   listDesktops(userId) {
     // Only a current approved Host is a client desktop (removing a Host also
     // removes its assignments). Offline registration remains valid authority.
@@ -947,7 +955,7 @@ export class Store {
     // hostMachineTag (same-pc.mjs): derived from the current Host's machine UUID;
     // the UUID itself is not part of the row. An administrator lists every
     // such desktop (adminDesktop), with its own marks where it has a row.
-    return reusable(this.db, `SELECT d.id,d.name,d.kind,d.description,d.os,d.pve_os_type,d.pve_os_family,d.pve_os_source,d.pve_tags,d.pve_pool,a.favorite,a.last_used_at,(SELECT g.id FROM desktop_groups g WHERE g.id=a.group_id AND g.user_id=u.id) AS group_id,(SELECT ch.machine_uuid FROM hosts ch WHERE ch.desktop_id=d.id AND ch.revoked=0) AS host_machine_uuid FROM desktops d JOIN users u ON u.id=? LEFT JOIN assignments a ON a.desktop_id=d.id AND a.user_id=u.id WHERE u.disabled=0 AND (a.via_admin=0 OR u.role='admin') AND ${availableDesktopSql} AND ${registeredDesktopSql} ORDER BY d.pve_vmid IS NULL,d.pve_vmid,d.name,d.id`).all(userId)
+    return reusable(this.db, `SELECT d.id,d.name,d.kind,d.description,d.os,d.pve_os_type,d.pve_os_family,d.pve_os_source,d.pve_tags,d.pve_pool,a.favorite,a.last_used_at,(SELECT g.id FROM desktop_groups g WHERE g.id=a.group_id AND g.user_id=u.id) AS group_id,(SELECT ch.machine_uuid FROM hosts ch WHERE ch.desktop_id=d.id AND ch.revoked=0) AS host_machine_uuid ${listedDesktopSql} ORDER BY d.pve_vmid IS NULL,d.pve_vmid,d.name,d.id`).all(userId)
       .map(({ pve_tags, pve_pool, favorite, last_used_at, group_id, host_machine_uuid, ...row }) => ({ ...row, ...(row.kind === 'pc' ? { localPcApproved: true } : {}), ...sameMachineTag(row.id, host_machine_uuid), tags: storedTags(pve_tags), pool: pve_pool ?? null, favorite: favorite === 1, lastUsedAt: Number.isFinite(last_used_at) ? new Date(last_used_at).toISOString() : null, group: group_id ?? null, status: 'host_not_registered', canConnect: false }));
   }
   // The account's own desktop groups, [{id, name}] in its order.

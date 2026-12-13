@@ -3,10 +3,13 @@
 import 'dart:async';
 import 'dart:convert';
 
+import 'package:flutter/material.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:multitap_client/data/broker_api.dart';
 import 'package:multitap_client/data/remote_session.dart';
 import 'package:multitap_client/data/usb_redirection.dart';
+import 'package:multitap_client/ui/app_theme.dart';
+import 'package:multitap_client/ui/session_panels.dart';
 
 import 'remote_session_test.dart' show SessionSocket;
 import 'session_recovery_test.dart' show RecoveryMedia, connected;
@@ -133,6 +136,52 @@ class _Fixture {
     await pair();
   }
 
+  // Keep the same follower and confirmation route as the Windows share panel
+  // while the real RemoteSession redials its USB channel in the background.
+  Future<void> askStop({ValueNotifier<UsbSession?>? replacement}) async {
+    tester.view.physicalSize = const Size(1280, 900);
+    tester.view.devicePixelRatio = 1;
+    addTearDown(tester.view.resetPhysicalSize);
+    addTearDown(tester.view.resetDevicePixelRatio);
+    await tester.pumpWidget(
+      MaterialApp(
+        theme: buildAppTheme(),
+        home: Scaffold(
+          body: Center(
+            child: SizedBox(
+              width: SessionSharePanel.width,
+              child: SessionShareFollower(
+                session: replacement == null
+                    ? current
+                    : Listenable.merge([current, replacement]),
+                drive: () => null,
+                usb: () => replacement?.value ?? current.usb,
+                builder: (_, usb) =>
+                    SessionSharePanel(usb: usb, initial: SessionShareTab.usb),
+              ),
+            ),
+          ),
+        ),
+      ),
+    );
+    await drain();
+    final stop = find.byKey(const ValueKey('usb-stop-slow'));
+    await tester.ensureVisible(stop);
+    await tester.tap(stop);
+    await drain();
+    await drain(const Duration(milliseconds: 350));
+    expect(find.byKey(const Key('usb-stop-confirm')), findsOneWidget);
+  }
+
+  Future<void> answerStop({bool confirm = true}) async {
+    final key = confirm ? 'usb-stop-confirm-yes' : 'usb-stop-confirm-no';
+    await tester.tap(find.byKey(Key(key)));
+    await drain();
+    await drain(const Duration(milliseconds: 350));
+    expect(find.byKey(const Key('usb-stop-confirm')), findsNothing);
+    await tester.pumpWidget(const SizedBox.shrink());
+  }
+
   Future<void> close() async {
     if (!release.isCompleted) release.complete();
     if (!verification.isCompleted) verification.complete(1);
@@ -163,6 +212,197 @@ void _case(
 
 void main() {
   TestWidgetsFlutterBinding.ensureInitialized();
+
+  for (final phase in [
+    'before redial',
+    'before ready',
+    'waiting for return',
+    'cancel',
+  ]) {
+    _case('USB disconnect confirmation across redial: $phase', (f) async {
+      await f.askStop();
+      final previous = f.usb;
+      final old = f.wires.single;
+      unawaited(old.incoming.close());
+      await f.drain();
+      expect(previous.recovering, isTrue);
+      expect(previous.sharedAtEnd, unorderedEquals(['slow', 'normal']));
+      if (phase == 'before redial') {
+        await f.answerStop();
+        expect(f.wires, hasLength(1));
+        expect(previous.sharedAtEnd, ['normal']);
+      }
+      await f.drain(const Duration(seconds: 1));
+      await f.drain(const Duration(milliseconds: 4001));
+      expect(f.wires, hasLength(2));
+      if (phase == 'before ready') await f.answerStop();
+      await f.pair();
+      await f.accept('normal');
+      expect(f.offers, 1);
+      if (phase == 'waiting for return' || phase == 'cancel') {
+        await f.answerStop(confirm: phase != 'cancel');
+      }
+      f.release.complete();
+      await f.drain();
+      expect(old.texts.where((m) => m['type'] == 'usb.detach'), isEmpty);
+      expect(f.backend.captures.first.releaseCalls, 1);
+      expect(f.entry('normal').state, UsbEntryState.shared);
+      if (phase == 'cancel') {
+        expect(f.backend.prepared, ['normal', 'slow']);
+        expect(f.offers, 2);
+        await f.accept('slow');
+      } else {
+        expect(f.backend.prepared, ['normal']);
+        expect(f.offers, 1);
+        expect(f.entry('slow').state, UsbEntryState.available);
+      }
+      expect(f.usb.resumeNotices, 1);
+      expect(f.usb.resumeFailed, isFalse);
+    }, second: true);
+  }
+
+  for (final phase in ['prepare', 'capture', 'shared', 'manual']) {
+    _case('USB disconnect confirmation after automatic $phase', (f) async {
+      await f.askStop();
+      final old = f.wires.single;
+      final oldId = f.entry('slow').id;
+      await f.reconnect();
+      await f.accept('normal');
+      // The same number now belongs to the OTHER device.
+      expect(f.entry('normal').id, oldId);
+      final gate = Completer<void>();
+      final wire = f.wires.last;
+      try {
+        if (phase == 'prepare') f.backend.prepareGate = gate;
+        if (phase == 'capture') f.backend.captureGate = gate;
+        f.release.complete();
+        await f.drain();
+        final slow = f.entry('slow');
+        final resumedId = slow.id;
+        if (phase == 'prepare') {
+          expect(slow.id, isNull);
+          expect(slow.state, UsbEntryState.connecting);
+        } else if (phase == 'capture') {
+          expect(resumedId, isNotNull);
+          wire.emit({'type': 'usb.attached', 'device': resumedId});
+          await f.drain();
+          expect(slow.state, UsbEntryState.connecting);
+        } else {
+          await f.accept('slow');
+        }
+        if (phase == 'manual') {
+          // A new explicit share, reusing the very same UsbEntry.
+          wire.emit({
+            'type': 'usb.detach',
+            'device': resumedId,
+            'reason': 'usb_vm_detached',
+          });
+          await f.drain();
+          expect(f.usb.share(slow), isNull);
+          await f.drain();
+          await f.accept('slow');
+          expect(slow.id, isNot(resumedId));
+        }
+        await f.answerStop();
+        gate.complete();
+        await f.drain();
+        expect(old.texts.where((m) => m['type'] == 'usb.detach'), isEmpty);
+        expect(f.entry('normal').state, UsbEntryState.shared);
+        final detaches = wire.texts.where((m) => m['type'] == 'usb.detach');
+        if (phase == 'manual') {
+          expect(detaches, isEmpty);
+          expect(slow.state, UsbEntryState.shared);
+          expect(f.backend.captures.last.releaseCalls, 0);
+        } else {
+          expect(slow.state, UsbEntryState.available);
+          if (phase == 'prepare') {
+            expect(detaches, isEmpty);
+            expect(f.offers, 1);
+          } else {
+            expect(detaches.single['device'], resumedId);
+            expect(detaches.single['reason'], 'usb_user_stopped');
+            expect(f.backend.captures.last.releaseCalls, 1);
+          }
+        }
+      } finally {
+        if (!gate.isCompleted) gate.complete();
+        await f.drain();
+      }
+    }, second: true);
+  }
+
+  _case(
+    'USB disconnect confirmation survives a late acceptance and a second redial',
+    (f) async {
+      await f.askStop();
+      await f.reconnect();
+      await f.accept('normal');
+      f.release.complete();
+      await f.drain();
+      final middle = f.usb, wire = f.wires.last;
+      final device = f.entry('slow').id;
+      expect(device, isNotNull);
+      expect(f.entry('slow').state, UsbEntryState.connecting);
+      final captures = f.backend.captures.length;
+      await f.answerStop();
+      final detaches = wire.texts.where((m) => m['type'] == 'usb.detach');
+      expect(detaches.single['device'], device);
+      expect(detaches.single['reason'], 'usb_user_stopped');
+      wire.emit({'type': 'usb.attached', 'device': device});
+      await f.drain();
+      expect(f.backend.captures, hasLength(captures));
+      expect(detaches, hasLength(1));
+      expect(f.entry('normal').state, UsbEntryState.shared);
+      f.backend.prepared.clear();
+      unawaited(wire.incoming.close());
+      await f.drain();
+      await f.drain(const Duration(seconds: 1));
+      expect(f.wires, hasLength(3));
+      expect(middle.sharedAtEnd, ['normal']);
+      await f.pair();
+      expect(f.offers, 1);
+      expect(f.backend.prepared, ['normal']);
+      expect(f.entry('slow').id, isNull);
+      await f.accept('normal');
+    },
+    second: true,
+  );
+
+  _case('USB disconnect confirmation does not follow a new stream', (f) async {
+    final replacement = ValueNotifier<UsbSession?>(null);
+    final wire = FakeSocket();
+    const nextId = 'other-session';
+    final next = UsbSession(
+      sessionId: nextId,
+      url: Uri.parse('wss://fixture.invalid/api/v1/sessions/$nextId/usb'),
+      token: 'synthetic',
+      backend: f.backend,
+      dialer: (_, _) async => wire,
+    );
+    try {
+      await f.askStop(replacement: replacement);
+      final oldId = f.entry('slow').id;
+      f.release.complete();
+      await f.usb.close();
+      next.resume(f.usb.sharedAtEnd);
+      replacement.value = next;
+      await next.start();
+      wire.emit({...ready, 'sessionId': nextId});
+      wire.emit({'type': 'usb.status', 'state': 'ready'});
+      await f.drain();
+      final device = next.entries.single;
+      expect(device.id, oldId);
+      wire.emit({'type': 'usb.attached', 'device': device.id});
+      await f.drain();
+      expect(device.state, UsbEntryState.shared);
+      await f.answerStop();
+      expect(device.state, UsbEntryState.shared);
+      expect(wire.texts.where((m) => m['type'] == 'usb.detach'), isEmpty);
+    } finally {
+      await next.close();
+      replacement.dispose();
+    }
+  });
 
   _case(
     'USB redial offers the released device now and the held one after return',

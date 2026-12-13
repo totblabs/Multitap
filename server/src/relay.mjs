@@ -435,7 +435,7 @@ export class Relay {
   }
   authorized(session) {
     const user = this.store.authenticate(session.tokenHash);
-    return !!user && user.id === session.userId && !user.must_change_credentials && !!this.store.assignedDesktop(user.id, session.desktopId);
+    return !!user && user.id === session.userId && !user.must_change_credentials && !!this.store.assignedDesktop(user.id, session.desktopId, { existsOnly: true });
   }
   // Permissions belong to one assignment (user x VM). Each live session is
   // compared with its own VM's current grant, so a change ends only the
@@ -885,12 +885,6 @@ export class Relay {
     // capability; a request whose geometry needs it is refused (409) without.
     const streamSize = mode === 'stream' ? negotiateStreamSize(streamSizeRequested, host, tracks, requestedViewport, options, trackRequest.streamSizeProtocol) : null;
     const streamSizeVersion = streamSize ? trackRequest.streamSizeProtocol : null;
-    // Optional printer redirection (print-v1): the assignment's `printers`
-    // permission AND a capable Host; never a refusal.
-    const print = mode === 'stream' && negotiatePrint(printRequested, host, this.store.devicePolicy(user.id, desktopId));
-    // Optional USB devices (usb-v1): the assignment's usbDevices permission AND a
-    // Host that advertised the channel; otherwise the stream simply has none.
-    const usb = mode === 'stream' && negotiateUsb(usbRequested, host, this.store.devicePolicy(user.id, desktopId));
     const udpTracks=negotiateUdpTracks(udpTracksRequested,udpMediaRequested,host,tracks,this.udp,desktopId);
     const udpMedia = negotiateUdpMedia(udpMediaRequested, host, tracks, this.udp)||udpTracks;
     const udpDirect = udpMedia && udpPeerDirectAllowed(this.udp) && trackRequest.udpDirectProtocol === udpDirectProtocol && directCapability(host.capabilities);
@@ -913,9 +907,13 @@ export class Relay {
     const clipboardPolicy = this.store.clipboardPolicy(user.id, desktopId);
     const clipboardEnabled = mode === 'stream' && host.capabilities?.clipboard === true && anyClipboardAllowed(clipboardPolicy);
     const clipboardSync = clipboardProtocol === 'clipboard-sync-v1' && host.capabilities?.clipboardSync === true;
-    // Streaming drive redirection (drive-v1): the per-assignment `drives`
-    // permission, for any stream session whose Host advertises it.
-    const driveEnabled = mode === 'stream' && negotiateDrive(driveRequested, host, this.store.devicePolicy(user.id, desktopId));
+    // Read one live assignment for this synchronous grant. A later connection
+    // or permission change reads its own policy, even for the same desktop.
+    const devices = mode === 'stream' && (printRequested || usbRequested || driveRequested)
+      ? this.store.devicePolicy(user.id, desktopId) : null;
+    const print = mode === 'stream' && negotiatePrint(printRequested, host, devices);
+    const usb = mode === 'stream' && negotiateUsb(usbRequested, host, devices);
+    const driveEnabled = mode === 'stream' && negotiateDrive(driveRequested, host, devices);
     // What this stream would carry under a full grant (asked for by the client, offered by the Host): a grant widened
     // later reaches it only with the next connection (devicePolicyChanged counts those for the administrator).
     const deviceReach = mode === 'stream' ? { usb: negotiateUsb(usbRequested, host, fullDeviceGrant), print: negotiatePrint(printRequested, host, fullDeviceGrant), drive: negotiateDrive(driveRequested, host, fullDeviceGrant) } : null;

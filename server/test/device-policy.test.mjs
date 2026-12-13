@@ -77,8 +77,9 @@ async function socket(url, authorization) {
   ws.take = (predicate = () => true) => { const index = queue.findIndex(predicate); if (index >= 0) return Promise.resolve(queue.splice(index, 1)[0]); return new Promise((resolve, reject) => { const waiter = { predicate, resolve, reject, timer: setTimeout(() => { const at = waiters.indexOf(waiter); if (at >= 0) waiters.splice(at, 1); reject(new Error('message_timeout')); }, 2500) }; waiters.push(waiter); }); };
   await new Promise((resolve, reject) => { ws.once('open', resolve); ws.once('error', reject); ws.once('unexpected-response', (_req, response) => { response.resume(); reject(Object.assign(new Error('upgrade_rejected'), { status: response.statusCode })); }); }); return ws;
 }
-async function fixture(t, capabilities = baseCaps) {
+async function fixture(t, capabilities = baseCaps, observeStore) {
   const store = new Store(':memory:'), vault = new Vault(randomBytes(32)), sockets = [], logs = [];
+  observeStore?.(store);
   store.addUser({ name: 'fixture-admin', role: 'admin', passwordHash: 'fixture-unused-password-hash' });
   for (const name of ['alice', 'bobby']) store.addUser({ name, role: 'user', passwordHash: 'fixture-unused-password-hash' });
   store.saveSetting('proxmox_initialized', '1', 'fixture');
@@ -96,8 +97,104 @@ async function fixture(t, capabilities = baseCaps) {
     const response = await fetch(base + '/api/v1' + path, { method, headers: { Origin: origin, ...(data !== undefined ? { 'Content-Type': 'application/json' } : {}), ...(as === 'admin' ? { Cookie: '__Secure-multitap-admin=' + tokens.admin, 'X-CSRF-Token': vault.csrf(tokens.admin) } : { Authorization: 'Bearer ' + tokens[as] }), ...headers }, body: data === undefined ? undefined : JSON.stringify(data) }); return { status: response.status, body: await response.json() };
   };
   const host = await open('/api/v1/hosts/channel', 'Host ' + tokens.host); host.json({ type: 'host.capabilities', capabilities }); assert.equal((await host.take(v => v.type === 'host.capabilities.ack')).accepted, true);
-  return { store, tokens, host, call, open };
+  return { store, tokens, host, call, open, relay: server.relay };
 }
+
+test('Connecting checks one listed desktop without constructing the desktop list', async t => {
+  const f = await fixture(t);
+  const list = f.store.listDesktops.bind(f.store);
+  let fullReads = 0;
+  f.store.listDesktops = (...args) => { fullReads++; return list(...args); };
+  const connect = (id, as = 'alice') => f.call('/desktops/' + id + '/connect', { method: 'POST', as, data: { mode: 'stream' } });
+  const grant = await connect('pve-740');
+  assert.equal(grant.status, 200);
+  f.relay.stop(f.relay.sessions.get(grant.body.sessionId));
+  assert.equal((await connect('pve-740', 'bobby')).status, 404, 'no assignment');
+  assert.equal((await connect('pve-741', 'bobby')).status, 404, 'no registered Host');
+  f.store.revoke('alice', 'pve-740');
+  assert.equal((await connect('pve-740')).status, 404, 'withdrawn assignment');
+  t.diagnostic('full list reads while connecting: ' + fullReads);
+  assert.equal(fullReads, 0);
+});
+
+test('Desktop presence matches the list before and after registration, assignment and account changes', async t => {
+  const f = await fixture(t);
+  const check = () => {
+    for (const name of ['fixture-admin', 'alice', 'bobby']) {
+      const userId = f.store.findUser(name).id;
+      const listed = f.store.listDesktops(userId).map(item => item.id);
+      for (const id of ['pve-740', 'pve-741', 'pve-742']) {
+        assert.equal(f.store.hasListedDesktop(userId, id), listed.includes(id), name + ' ' + id);
+      }
+    }
+  };
+  check();
+  f.store.assign('bobby', 'pve-740');
+  check();
+  f.store.revoke('alice', 'pve-740');
+  check();
+  f.store.setUserEnabled('bobby', false);
+  check();
+  f.store.db.prepare('UPDATE hosts SET revoked=1').run();
+  check();
+});
+
+test('stream admission reads device policy once for any requested channels and observes each updated grant', async t => {
+  // Attach before the per-DB statement cache is populated. Count actual get()
+  // calls in devicePolicy only, excluding the shared administrator query when
+  // it is used by clipboardPolicy, markUsed or fixture setup.
+  let active = null, inPolicy = false;
+  const channels = { printProtocol: 'print-v1', usbProtocol: 'usb-v1', driveProtocol: 'drive-v1' };
+  const f = await fixture(t, { ...baseCaps, ...channels }, store => {
+    const prepare = store.db.prepare, policy = store.devicePolicy;
+    store.db.prepare = function (...args) {
+      const statement = prepare.apply(this, args), get = statement.get;
+      statement.get = function (...bindings) {
+        if (inPolicy) active.reads++;
+        return get.apply(this, bindings);
+      };
+      return statement;
+    };
+    store.devicePolicy = function (...args) {
+      if (!active) return policy.apply(this, args);
+      active.calls++;
+      inPolicy = true;
+      try { return policy.apply(this, args); }
+      finally { inPolicy = false; }
+    };
+  });
+  const user = f.store.findUser('alice'), counts = [];
+  function reserve(request, allowed) {
+    const sample = { calls: 0, reads: 0 };
+    let grant;
+    active = sample;
+    try {
+      grant = f.relay.connect(user, tokenHash(f.tokens.alice), 'pve-740', 'stream',
+        undefined, undefined, undefined, request);
+    } finally { active = null; }
+    const session = f.relay.sessions.get(grant.sessionId);
+    try {
+      for (const key of ['print', 'usb', 'drive']) {
+        const name = key + 'Protocol';
+        assert.equal(session.deviceReach[key], Object.hasOwn(request, name), key + ' reach');
+        assert.equal(Object.hasOwn(grant, name), allowed.includes(key), key + ' grant');
+        assert.equal(Object.hasOwn(grant, key + 'WebSocketUrl'), allowed.includes(key), key + ' endpoint');
+      }
+    } finally { f.relay.stop(session); }
+    counts.push(sample);
+  }
+  const setPolicy = devicePolicy => f.store.updateUser('alice', { devicePolicy }, 'fixture', user.id);
+  setPolicy(all);
+  reserve({}, []);
+  reserve({ driveProtocol: channels.driveProtocol }, ['drive']);
+  setPolicy({ ...deny, printers: true });
+  reserve({ printProtocol: channels.printProtocol, usbProtocol: channels.usbProtocol }, ['print']);
+  reserve(channels, ['print']);
+  setPolicy({ ...deny, usbDevices: true });
+  reserve(channels, ['usb']);
+  t.diagnostic('devicePolicy calls/SQL reads in request order: ' + counts.map(s => s.calls + '/' + s.reads).join(', '));
+  assert.deepEqual(counts, [0, 1, 1, 1, 1].map(n => ({ calls: n, reads: n * 2 })));
+});
 
 test('administrator API keeps the account-wide device policy field as an update of every current assignment, defaults deny and keeps clipboard separate', async t => {
   const f = await fixture(t);
