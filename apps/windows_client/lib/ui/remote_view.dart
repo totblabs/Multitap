@@ -4899,9 +4899,15 @@ class _RemoteViewState extends State<RemoteView> with WidgetsBindingObserver {
                 _point(event, width, height, track: track?.id),
             onPointerMove: (event) =>
                 _point(event, width, height, track: track?.id),
-            // A cancelled press (e.g. a right drag leaving the window) lets
-            // go: input.reset lifts whatever the remote still holds.
-            onPointerCancel: (_) => _release(),
+            // Flutter can cancel a pan by pointer id alone, even after a
+            // mouse press has taken over. Only the held press owns release.
+            onPointerCancel: (event) {
+              if (_heldPointer == event.pointer) {
+                _release();
+              } else {
+                _trackpad.cancel(event);
+              }
+            },
             onPointerPanZoomStart: (event) {
               _syncPointerScope();
               if (_captureAllowed &&

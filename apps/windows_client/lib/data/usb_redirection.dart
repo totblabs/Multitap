@@ -800,6 +800,24 @@ class _Shared {
   bool done = false;
 }
 
+// The window keeps the same backend across channel and stream replacements.
+// The bounded channel close is not proof that the native owner has returned
+// a particular device. Keep only that backend's outstanding returns.
+class _UsbReturn {
+  bool pending = true;
+  String? failure;
+  final listeners = <VoidCallback>{};
+
+  void finish(String? code) {
+    pending = false;
+    failure = code;
+    for (final listener in listeners.toList()) {
+      listener();
+    }
+    listeners.clear();
+  }
+}
+
 class UsbSession extends ChangeNotifier {
   UsbSession({
     required this.url,
@@ -850,6 +868,9 @@ class UsbSession extends ChangeNotifier {
   final _pending = <UsbEntry, int>{};
   final _preparing = <UsbEntry, Future<UsbPrepareResult>>{};
   final _finishing = <UsbEntry, Future<void>>{};
+  static final _returnsByBackend = Expando<Map<String, _UsbReturn>>();
+  Map<String, _UsbReturn> get _returns =>
+      _returnsByBackend[backend] ??= <String, _UsbReturn>{};
   StreamSubscription<void>? _changes;
   Timer? _refreshTimer;
   bool _refreshAgain = false;
@@ -882,8 +903,8 @@ class UsbSession extends ChangeNotifier {
     notifyListeners();
   }
 
-  /// Completes when this ended channel gave every device back to the PC
-  /// (at once while it runs): a channel that replaces it waits for that.
+  /// The ended channel's bounded shutdown. A native release can last longer.
+  /// The replacement still checks each device's actual return before offering it.
   Future<void> get settled => _ending ?? Future<void>.value();
   Future<void>? _ending;
   UsbDriverState driver = UsbDriverState.missing;
@@ -1046,6 +1067,9 @@ class UsbSession extends ChangeNotifier {
         } else {
           next.add(UsbEntry(device, decision));
         }
+        // A return that failed on the previous channel still needs a positive
+        // check on this PC. The new list alone does not establish that.
+        _showReturnFailure(next.last);
       }
       // A device being shared stays in the list even when Windows no longer
       // lists it (its PC driver is gone while it is captured).
@@ -1224,6 +1248,8 @@ class UsbSession extends ChangeNotifier {
     if (entry.returnUncertain) {
       return entry.notReturned ? usbNotReturned : usbReturnUnknown;
     }
+    final returning = _returns[entry.device.id];
+    if (returning != null) return returning.failure ?? usbReturnUnknown;
     if (entry.device.otherWindow != null) return usbDeviceRedirected;
     if (entry.device.busy) return 'usb_device_busy';
     if (entry.device.busyElsewhere) return usbBusyElsewhere;
@@ -1339,10 +1365,27 @@ class UsbSession extends ChangeNotifier {
 
   void _trackCleanup(UsbEntry entry, Future<void> finishing) {
     _finishing[entry] = finishing;
+    final id = entry.device.id;
+    final owner = _returns[id] = _UsbReturn();
+    void complete(String? failure) {
+      if (identical(_finishing[entry], finishing)) _finishing.remove(entry);
+      if (failure == null && identical(_returns[id], owner)) {
+        _returns.remove(id);
+      }
+      owner.finish(failure);
+    }
+
     unawaited(
-      finishing.then((_) {
-        if (identical(_finishing[entry], finishing)) _finishing.remove(entry);
-      }),
+      finishing.then<void>(
+        (_) => complete(
+          !entry.returnUncertain
+              ? null
+              : entry.notReturned
+              ? usbNotReturned
+              : usbReturnUnknown,
+        ),
+        onError: (Object _) => complete(usbReturnUnknown),
+      ),
     );
   }
 
@@ -1412,6 +1455,7 @@ class UsbSession extends ChangeNotifier {
   /// bounded by [moveWait]; a fixed code says what did not happen.
   Future<String?> moveHere(UsbEntry entry) async {
     if (!ready) return _unavailable ?? 'usb_vhci_unavailable';
+    if (_returns[entry.device.id]?.pending == true) return usbReturnUnknown;
     if (entry.moving ||
         entry.state == UsbEntryState.connecting ||
         entry.state == UsbEntryState.shared ||
@@ -1453,6 +1497,7 @@ class UsbSession extends ChangeNotifier {
   }
 
   Future<String?> _takeBack(UsbEntry entry) async {
+    final prior = _returns[entry.device.id];
     if (!await backend.handOver(entry.device)) return null; // nobody holds it
     const step = Duration(milliseconds: 100);
     var waited = Duration.zero;
@@ -1470,19 +1515,16 @@ class UsbSession extends ChangeNotifier {
           .returned(entry.device)
           .timeout(const Duration(seconds: 20));
     } catch (_) {}
-    if (back == 2) {
-      entry
-        ..notReturned = true
-        ..returnUncertain = true
-        ..state = UsbEntryState.failed
-        ..code = usbNotReturned;
-      return usbNotReturned;
+    if (back != 1) {
+      _applyReturnState(entry, back);
+      return back == 2 ? usbNotReturned : usbReturnUnknown;
     }
-    if (back == 1) {
-      entry
-        ..notReturned = false
-        ..returnUncertain = false;
+    if (prior != null && !prior.pending && identical(_returns[entry.device.id], prior)) {
+      _returns.remove(entry.device.id);
     }
+    entry
+      ..notReturned = false
+      ..returnUncertain = false;
     return null;
   }
 
@@ -1490,13 +1532,26 @@ class UsbSession extends ChangeNotifier {
   /// has (이 창으로 옮기기 there): it is given back like 연결 끊기, so this VM
   /// is told, and this window says where it went.
   Future<void> _giveTo(String id, String window) async {
+    if (_closed) return;
+    // The other window takes precedence even before this channel has a
+    // device number. A later release must not offer the device back here.
+    if (_waitingForReturn.containsKey(id) || _resume.contains(id)) {
+      _stopWaiting(id);
+      _resume = {..._resume}..remove(id);
+      _resumeFailure ??= usbDeviceRedirected;
+      _settleResume();
+      notifyListeners();
+      return;
+    }
     final found = entries.where(
       (item) =>
           item.device.id == id &&
           (item.state == UsbEntryState.shared ||
-              item.state == UsbEntryState.connecting && item.id != null),
+              item.state == UsbEntryState.connecting &&
+                  (item.id != null || _resuming.contains(item))),
     );
     if (_closed || found.isEmpty) return;
+    _resuming.remove(found.first);
     moves++;
     lastMovedTo = window;
     ProductLog.instance.record(LogEvent.usb, {'stage': 13, 'ok': true});
@@ -2037,7 +2092,28 @@ class UsbSession extends ChangeNotifier {
     return state;
   }
 
+  void _showReturnFailure(UsbEntry entry) {
+    final failure = _returns[entry.device.id]?.failure;
+    if (failure == null || entry.state == UsbEntryState.returning) return;
+    if (entry.device.otherWindow != null) {
+      // A different window can own a healthy device while Windows reports
+      // it as absent. Allow an explicit move, never an automatic offer.
+      if (entry.returnUncertain) {
+        entry
+          ..returnUncertain = false
+          ..notReturned = false
+          ..state = UsbEntryState.available
+          ..code = null;
+      }
+    } else if (!entry.returnUncertain) {
+      _applyReturnState(entry, failure == usbNotReturned ? 2 : 0);
+    }
+  }
+
   void _applyReturnState(UsbEntry entry, int returned) {
+    if (returned == 1 && _returns[entry.device.id]?.pending == false) {
+      _returns.remove(entry.device.id);
+    }
     entry
       ..returnUncertain = returned != 1
       ..notReturned = returned == 2
@@ -2052,6 +2128,7 @@ class UsbSession extends ChangeNotifier {
   /// Read-only recovery check; never offers or captures the device itself.
   Future<void> recheckReturn(UsbEntry entry) async {
     if (_closed ||
+        _returns[entry.device.id]?.pending == true ||
         !entry.returnUncertain ||
         entry.state == UsbEntryState.returning) {
       return;
@@ -2073,6 +2150,7 @@ class UsbSession extends ChangeNotifier {
   /// only the read-only check runs.
   Future<void> bringBack(UsbEntry entry) async {
     if (_closed ||
+        _returns[entry.device.id]?.pending == true ||
         !entry.returnUncertain ||
         entry.state == UsbEntryState.returning ||
         _finishing.containsKey(entry)) {
@@ -2141,6 +2219,8 @@ class UsbSession extends ChangeNotifier {
   bool resumeFailed = false;
   int resumeNotices = 0;
   Set<String> _resume = const {};
+  final _waitingForReturn =
+      <String, ({_UsbReturn owner, VoidCallback listener, Timer timer})>{};
   final _resuming = <UsbEntry>{};
   String? _resumeFailure;
   bool _resumedAny = false;
@@ -2151,19 +2231,74 @@ class UsbSession extends ChangeNotifier {
   /// still decide whether it is allowed). Never silent: [resumeNotice].
   void resume(Iterable<String> ids) {
     if (_closed) return;
-    _resume = {..._resume, ...ids};
+    final candidates = {..._resume, ...ids};
+    _resume = {};
+    for (final id in candidates) {
+      final owner = _returns[id];
+      if (owner != null && owner.pending) {
+        _waitForReturn(id, owner);
+      } else {
+        _resume.add(id);
+      }
+    }
     _tryResume();
   }
 
+  void _stopWaiting(String id) {
+    final waiting = _waitingForReturn.remove(id);
+    if (waiting == null) return;
+    waiting.timer.cancel();
+    waiting.owner.listeners.remove(waiting.listener);
+  }
+
+  void _stopWaitingForAll() {
+    for (final id in _waitingForReturn.keys.toList()) {
+      _stopWaiting(id);
+    }
+  }
+
+  void _waitForReturn(String id, _UsbReturn owner) {
+    if (_waitingForReturn.containsKey(id)) return;
+    void finish(String? failure) {
+      if (_closed || !identical(_waitingForReturn[id]?.owner, owner)) return;
+      _stopWaiting(id);
+      if (failure != null) {
+        // The list might already be visible when the original release fails.
+        // Offer a read-only recheck immediately, without another hotplug.
+        for (final entry in entries) {
+          if (entry.device.id == id) _showReturnFailure(entry);
+        }
+        _resumeFailure ??= failure;
+        _settleResume();
+        notifyListeners();
+        return;
+      }
+      // The first listing may have seen a captured or absent device. Only
+      // a fresh listing may offer it, with normal busy and policy checks.
+      _resume = {..._resume, id};
+      if (_ready) unawaited(refresh());
+    }
+
+    void released() => finish(owner.failure);
+    owner.listeners.add(released);
+    _waitingForReturn[id] = (
+      owner: owner,
+      listener: released,
+      // Bound the automatic offer, never the original native ownership.
+      timer: Timer(captureTimeout, () => finish(usbReturnUnknown)),
+    );
+  }
+
   void _tryResume() {
-    if (_resume.isEmpty || _closed) return;
+    if (_closed || (_resume.isEmpty && _waitingForReturn.isEmpty)) return;
     if (_unavailable != null) {
+      _stopWaitingForAll();
       _resume = const {};
       _resumeFailure ??= _unavailable;
       _settleResume();
       return;
     }
-    if (!ready || listing) return; // the next listing tries again
+    if (!ready || listing || _refreshAgain) return;
     final ids = _resume;
     _resume = const {};
     for (final id in ids) {
@@ -2195,7 +2330,10 @@ class UsbSession extends ChangeNotifier {
           break;
       }
     }
-    if (_resuming.isNotEmpty || (!_resumedAny && _resumeFailure == null)) {
+    if (_waitingForReturn.isNotEmpty ||
+        _resume.isNotEmpty ||
+        _resuming.isNotEmpty ||
+        (!_resumedAny && _resumeFailure == null)) {
       return;
     }
     final failure = _resumeFailure;
@@ -2229,12 +2367,26 @@ class UsbSession extends ChangeNotifier {
   Future<void> _endNow(String? reason) async {
     if (_closed) return;
     // Those still waiting to be offered again count too (a second reconnect).
-    sharedAtEnd = {
-      for (final shared in _shared.values)
-        if (!shared.done && shared.capture != null) shared.entry.device.id,
-      ..._resume,
-      for (final entry in _resuming) entry.device.id,
-    }.toList();
+    // During a Host restart the broker can end USB before the stream.
+    // Only a new, separately granted stream may reuse those choices.
+    final transferable = reason == null ||
+        (!dialRefused &&
+            (reason == 'session_ended' || channelEndTransient('usb', reason)));
+    sharedAtEnd = transferable
+        ? {
+            for (final shared in _shared.values)
+              if (!shared.done && shared.capture != null) shared.entry.device.id,
+            ..._resume,
+            ..._waitingForReturn.keys,
+            // A cancelled or revoked offer can still be returning while its
+            // native work drains. The next channel must not restart it.
+            for (final entry in _resuming)
+              if (entry.state == UsbEntryState.connecting) entry.device.id,
+          }.toList()
+        : const [];
+    _stopWaitingForAll();
+    _resume = const {};
+    _resuming.clear();
     _closed = true;
     error = reason;
     // Retire connected UI now, even while the native device release is pending.

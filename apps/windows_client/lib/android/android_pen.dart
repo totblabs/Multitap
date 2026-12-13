@@ -19,8 +19,8 @@ class AndroidPenInput {
   final VoidCallback takeOver;
   final _forwardedFingers = <int>{};
   final _ignoredFingers = <int>{};
-  final _heldMice = <int>{};
-  final _ignoredMice = <int, int>{};
+  final _heldMice = <int, int>{}; // device -> contact pointer
+  final _ignoredMice = <int, ({int pointer, int since})>{};
   int? _device, _pointer;
   PointerDeviceKind? _kind;
   int _time = -1, _retiredAt = -1, _buttons = 0;
@@ -57,8 +57,8 @@ class AndroidPenInput {
     }
     if (event.kind == PointerDeviceKind.mouse ||
         event.kind == PointerDeviceKind.trackpad) {
-      final ignoredSince = _ignoredMice[event.device];
-      if (ignoredSince != null && event is! PointerScrollEvent) {
+      final ignored = _ignoredMice[event.device];
+      if (ignored != null && event is! PointerScrollEvent) {
         final released =
             event is PointerUpEvent ||
             event is PointerCancelEvent ||
@@ -66,7 +66,7 @@ class AndroidPenInput {
                     event is PointerMoveEvent ||
                     event is PointerHoverEvent) &&
                 event.buttons == 0);
-        if (released && event.timeStamp.inMicroseconds >= ignoredSince) {
+        if (released && event.timeStamp.inMicroseconds >= ignored.since) {
           _ignoredMice.remove(event.device);
           _heldMice.remove(event.device);
         }
@@ -125,6 +125,18 @@ class AndroidPenInput {
     return true;
   }
 
+  /// Flutter can cancel a contact by pointer alone, with no tool or time.
+  /// The caller still handles a live mouse press or a real finger gesture.
+  bool cancelPointer(int pointer) {
+    if (_contacting && _pointer == pointer) {
+      _cancelOwner();
+      return true;
+    }
+    _heldMice.removeWhere((_, held) => held == pointer);
+    _ignoredMice.removeWhere((_, retired) => retired.pointer == pointer);
+    return false;
+  }
+
   /// The last hardware mouse left. Android may never send its final Up.
   /// Do not drop the pen owner or the palm-rejection state along with it.
   void mouseDisconnected() {
@@ -142,7 +154,7 @@ class AndroidPenInput {
       if (event.buttons == 0) {
         _heldMice.remove(event.device);
       } else {
-        _heldMice.add(event.device);
+        _heldMice[event.device] = event.pointer;
       }
     }
   }
@@ -186,8 +198,8 @@ class AndroidPenInput {
       if (_revision != before) return;
       _ignoredFingers.addAll(_forwardedFingers);
       _forwardedFingers.clear();
-      for (final device in _heldMice) {
-        _ignoredMice[device] = at;
+      for (final held in _heldMice.entries) {
+        _ignoredMice[held.key] = (pointer: held.value, since: at);
       }
       _heldMice.clear();
       _device = event.device;

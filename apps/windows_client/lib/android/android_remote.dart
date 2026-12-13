@@ -2057,7 +2057,22 @@ class _AndroidRemoteViewState extends State<AndroidRemoteView>
       }
       return;
     }
-    if (event is PointerCancelEvent && _trackpad.cancel(event)) return;
+    if (event is PointerCancelEvent) {
+      if (_trackpad.cancel(event)) return;
+      // GestureBinding.cancelPointer supplies only the contact id. An
+      // unrelated finger cancellation must still go through palm rejection.
+      if (event.device == 0 && event.kind == PointerDeviceKind.touch) {
+        if (_pen.cancelPointer(event.pointer)) return;
+        if (_hardwareMouse.ownsPointer(event.pointer)) {
+          _penPointerEpoch++;
+          _moves.discard();
+          for (final up in _hardwareMouse.release()) {
+            _touchEvent(up);
+          }
+          return;
+        }
+      }
+    }
     // The first drag keeps its target. Skip a stray palm before registering
     // its Down with the pen filter, which absorbs its later Move and Up.
     if (_hardwareMouse.pressed &&

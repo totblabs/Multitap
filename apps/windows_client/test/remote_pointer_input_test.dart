@@ -244,6 +244,45 @@ void main() {
     }
   });
 
+  for (final dragging in [false, true]) {
+    testWidgets(
+      'Trackpad cancellation preserves PC capture (mouse dragging $dragging)',
+      (tester) async {
+        final fixture = _PointerFixture();
+        await fixture.mount(tester);
+        try {
+          final point = fixture.point(tester, .4, .6);
+          await tester.sendEventToBinding(
+            PointerPanZoomStartEvent(device: 4, pointer: 397, position: point),
+          );
+          if (dragging) {
+            await fixture.mouse.down(point);
+            await tester.pump();
+          }
+          tester.binding.cancelPointer(397);
+          await tester.pump();
+          expect(fixture.session.captured, isTrue);
+          expect(fixture.socket.sent.where((e) => e['type'] == 'input.reset'), isEmpty);
+          if (dragging) {
+            await fixture.mouse.moveTo(fixture.point(tester, .8, .5));
+            await fixture.mouse.up();
+            await tester.pump();
+            final buttons = fixture.inputs.where((e) => e['event'] == 'button');
+            expect(buttons.map((e) => e['down']), [true, false]);
+            expect(buttons.last['x'], closeTo(.8, 1e-6));
+          }
+          await tester.sendEventToBinding(
+            PointerScrollEvent(device: 4, position: point, scrollDelta: const Offset(0, -20)),
+          );
+          expect(fixture.inputs.last['delta'], 120);
+        } finally {
+          await fixture.close(tester);
+        }
+      },
+    );
+  }
+
+
   testWidgets('Trackpad pinch, cancelled input and a late update never leak scroll', (tester) async {
     final fixture = _PointerFixture(horizontalWheel: true);
     await fixture.mount(tester);

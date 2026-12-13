@@ -3034,6 +3034,7 @@ class RemoteSession extends ChangeNotifier {
               keptSizeMessage;
           if (!outputChange.done.isCompleted) outputChange.done.complete(false);
           status = l10n.connected;
+          _clipboardAfterResize();
           notifyListeners();
         } else {
           diagnosticCode = 'track_resize_failed';
@@ -3302,6 +3303,7 @@ class RemoteSession extends ChangeNotifier {
           return;
         }
         status = l10n.connected;
+        _clipboardAfterResize();
         notifyListeners();
       case 'stream.tracks.stats':
         // tracks-v1: the Host's capture/encode rates per output (statistics
@@ -4629,8 +4631,14 @@ class RemoteSession extends ChangeNotifier {
     unawaited(clipboard!.start().catchError((Object _) {}));
   }
 
-  // Native cleanup can outlast the transport. Recheck the same conditions
-  // after every wait; _clipboardAfterResume restarts an interrupted handoff.
+  // A rejected size change keeps the old picture. There is no new first
+  // frame to restart a clipboard redial deferred during the resize.
+  void _clipboardAfterResize() {
+    final current = clipboard;
+    if (current != null) _scheduleClipboardReconnect(current);
+  }
+
+  // Native cleanup can outlast the transport. Recheck after every wait.
   bool _canReplaceClipboard(ClipboardSession previous) =>
       !_closed &&
       frameReady &&
@@ -4643,19 +4651,12 @@ class RemoteSession extends ChangeNotifier {
     if (clipboardRecovering || !_canReplaceClipboard(previous)) return;
     // clipboard-redial-v1: never the last attempt of a live connection.
     final delay = clipboardRedialDelay(_clipboardReconnectAttempts);
-    if (_clipboardReconnectAttempts < clipboardQuickRedials) {
-      _clipboardReconnectAttempts++;
-    } else if (!_clipboardLost) {
+    if (_clipboardReconnectAttempts >= clipboardQuickRedials && !_clipboardLost) {
       _clipboardLost = true;
       notifyListeners();
     }
     _clipboardReconnectTimer = Timer(delay, () {
       _clipboardReconnectTimer = null;
-      if (resuming) {
-        // The stream went away during the delay: the attempt is not spent.
-        if (_clipboardReconnectAttempts > 0) _clipboardReconnectAttempts--;
-        return;
-      }
       unawaited(_replaceClipboard(previous));
     });
   }
@@ -4696,7 +4697,16 @@ class RemoteSession extends ChangeNotifier {
     try {
       // Never overlap native owners. A timed-out old cleanup stays retired;
       // its outstanding Windows work cannot be made safe by a new handshake.
-      await previous.close().timeout(const Duration(seconds: 6));
+      try {
+        await previous.close().timeout(const Duration(seconds: 6));
+      } finally {
+        // A cleanup timeout still backs off. A resize or an outage during
+        // either wait has not spent a dial, so keep its current delay.
+        if (_canReplaceClipboard(previous) &&
+            _clipboardReconnectAttempts < clipboardQuickRedials) {
+          _clipboardReconnectAttempts++;
+        }
+      }
       if (!_canReplaceClipboard(previous)) return;
       previous.removeListener(_clipboardChanged);
       final fresh =
@@ -4779,6 +4789,7 @@ class RemoteSession extends ChangeNotifier {
         return false;
       } finally {
         _capacityPending = false;
+        if (limits == null) _clipboardAfterResize();
         notifyListeners();
       }
       if (isCurrent?.call() == false ||
@@ -4786,6 +4797,7 @@ class RemoteSession extends ChangeNotifier {
           _closed ||
           resizing ||
           _socket == null) {
+        _clipboardAfterResize();
         return false;
       }
     } else if (!legacyOwnedOutputSize(
@@ -4869,6 +4881,7 @@ class RemoteSession extends ChangeNotifier {
         return false;
       } finally {
         _capacityPending = false;
+        if (limits == null) _clipboardAfterResize();
         notifyListeners();
       }
       if (_clipboardTransferBlocked ||
@@ -4876,6 +4889,7 @@ class RemoteSession extends ChangeNotifier {
           resizing ||
           _socket == null ||
           !outputs.ready) {
+        _clipboardAfterResize();
         return false;
       }
     } else if (!requested.legacyCompatible) {

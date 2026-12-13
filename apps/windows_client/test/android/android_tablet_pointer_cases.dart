@@ -211,6 +211,118 @@ void _tabletPointerCases() {
       }
     });
 
+    for (final kind in [PointerDeviceKind.mouse, PointerDeviceKind.stylus]) {
+      testWidgets(
+        'Flutter cancels only the owning ${kind.name} drag and permits the next click',
+        (tester) async {
+          final h = await open(tester);
+          try {
+            if (kind == PointerDeviceKind.stylus) {
+              await _penSignal(tester, const {
+                'type': 'ready',
+                'protocol': 'pen-signals-v1',
+              });
+            }
+            final rect = tester.getRect(_penPicture);
+            final end = rect.center + Offset(rect.width * .25, 0);
+            Future<void> down(int pointer, int ms) => tester.sendEventToBinding(
+              PointerDownEvent(
+                kind: kind,
+                device: 71,
+                pointer: pointer,
+                buttons: kPrimaryButton,
+                position: rect.center,
+                timeStamp: Duration(milliseconds: ms),
+              ),
+            );
+            await down(813, 10);
+            await tester.sendEventToBinding(
+              PointerMoveEvent(
+                kind: kind,
+                device: 71,
+                pointer: 813,
+                buttons: kPrimaryButton,
+                position: end,
+                timeStamp: const Duration(milliseconds: 20),
+              ),
+            );
+            await _penDrain(tester);
+            expect(h.sequence, ['L↓']);
+            checkPosition(tester, h, const Offset(.75, .5));
+
+            // A real second hit-test path, so its cancel reaches the listener.
+            await tester.sendEventToBinding(
+              PointerDownEvent(
+                device: 9,
+                pointer: 814,
+                position: rect.center,
+                timeStamp: const Duration(milliseconds: 21),
+              ),
+            );
+            tester.binding.cancelPointer(814);
+            await _penDrain(tester);
+            expect(h.sequence, ['L↓']);
+            tester.binding.cancelPointer(813);
+            await _penDrain(tester);
+            expect(h.sequence, ['L↓', 'L↑']);
+            checkPosition(tester, h, const Offset(.75, .5));
+
+            await down(815, 30);
+            await tester.sendEventToBinding(
+              PointerUpEvent(
+                kind: kind,
+                device: 71,
+                pointer: 815,
+                position: rect.center,
+                timeStamp: const Duration(milliseconds: 40),
+              ),
+            );
+            await _penDrain(tester);
+            expect(h.sequence, ['L↓', 'L↑', 'L↓', 'L↑']);
+            checkPosition(tester, h, const Offset(.5, .5));
+          } finally {
+            await _close(tester);
+          }
+        },
+      );
+    }
+
+    testWidgets('Flutter can cancel a mouse retired by a pen without lifting the pen', (
+      tester,
+    ) async {
+      final h = await open(tester);
+      try {
+        final at = tester.getCenter(_penPicture);
+        final mouse = await tester.createGesture(
+          kind: PointerDeviceKind.mouse,
+          pointer: 816,
+        );
+        await mouse.down(at, timeStamp: const Duration(milliseconds: 1));
+        await _penDrain(tester);
+        final pen = await tester.createGesture(
+          kind: PointerDeviceKind.stylus,
+          pointer: 817,
+        );
+        await pen.down(at, timeStamp: const Duration(milliseconds: 2));
+        await _penDrain(tester);
+        expect(h.sequence, ['L↓', 'L↑', 'L↓']);
+        tester.binding.cancelPointer(816);
+        await _penDrain(tester);
+        expect(h.sequence, ['L↓', 'L↑', 'L↓']);
+        await pen.up(timeStamp: const Duration(milliseconds: 3));
+        final next = await tester.createGesture(
+          kind: PointerDeviceKind.mouse,
+          pointer: 818,
+        );
+        await next.down(at, timeStamp: const Duration(milliseconds: 4));
+        await next.up(timeStamp: const Duration(milliseconds: 5));
+        await _penDrain(tester);
+        expect(h.sequence, ['L↓', 'L↑', 'L↓', 'L↑', 'L↓', 'L↑']);
+      } finally {
+        await _close(tester);
+      }
+    });
+
     testWidgets('A drag follows the picture edge through the letterbox', (
       tester,
     ) async {

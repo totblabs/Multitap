@@ -1,5 +1,6 @@
 // The common media/session owner only. Clipboard bytes and native APIs are fake.
 import 'dart:async';
+import 'dart:convert';
 import 'dart:io';
 
 import 'package:flutter_test/flutter_test.dart';
@@ -7,11 +8,17 @@ import 'package:multitap_client/data/broker_api.dart';
 import 'package:multitap_client/data/clipboard_policy.dart';
 import 'package:multitap_client/data/clipboard_session.dart';
 import 'package:multitap_client/data/remote_session.dart';
+import 'package:multitap_client/data/stream_capacity.dart';
+import 'package:multitap_client/data/stream_size.dart';
+import 'package:multitap_client/models/stream_options.dart';
 import 'package:multitap_client/ui/clipboard_notices.dart';
 
-import 'remote_session_test.dart' show SessionSocket, packet;
+import 'profile_track_resize_test.dart' as resize;
+import 'profile_track_session_test.dart' as profile;
+import 'remote_session_test.dart' show SessionMedia, SessionSocket, packet;
 import 'session_recovery_test.dart' show RecoveryMedia, connected;
 import 'session_resume_test.dart' show message, tokenA;
+import 'track_stream_test.dart' as outputs;
 
 class _Clipboard extends ClipboardSession {
   _Clipboard()
@@ -75,18 +82,34 @@ class _Clipboard extends ClipboardSession {
 }
 
 class _Fixture {
-  _Fixture({this.resume = false});
+  _Fixture({
+    this.resume = false,
+    this.viewport = false,
+    this.tracks = false,
+    this.probe,
+  });
+
+  final bool viewport, tracks;
+  final Completer<DecoderAdmission>? probe;
 
   /// session-resume-v1 granted: the stream can be away and come back.
   final bool resume;
 
   /// The client's own resume dial, held open until a test completes it.
   Completer<WebSocket>? redial;
-  final socket = SessionSocket(), media = RecoveryMedia();
+  final socket = SessionSocket();
+  late final SessionMedia media = tracks ? profile.Media() : RecoveryMedia();
   final created = <_Clipboard>[];
   late final current = RemoteSession(
     connection: BrokerConnection(
-      sessionId: 'qa-session',
+      sessionId: tracks ? 'track-session' : 'qa-session',
+      options: tracks ? outputs.options : const StreamOptions(),
+      epochMedia: viewport,
+      viewportProvisioning: viewport,
+      trackPlan: tracks ? outputs.plan() : null,
+      profileTracks: tracks,
+      streamSize: probe == null ? null : DecoderLimits.safeDefault,
+      streamSizeV2: probe != null,
       webSocketUrl: Uri.parse(
         'wss://fixture.invalid/api/v1/sessions/qa-session',
       ),
@@ -99,6 +122,8 @@ class _Fixture {
     ),
     token: 'fixture-only',
     media: media,
+    clock: viewport || tracks ? profile.Clock() : null,
+    capacity: probe == null ? null : (_, _) => probe!.future,
     dialer: (_, _) async => socket,
     resumeDialer: (_, _, _) => (redial = Completer<WebSocket>()).future,
     clipboardFactory: (_, _) {
@@ -108,10 +133,57 @@ class _Fixture {
     },
   );
   Future<void> start(WidgetTester t) async {
-    await connected(t, current, socket);
+    if (tracks) {
+      unawaited(current.start());
+      await t.pump();
+      socket.incoming.add(jsonEncode(resize.metadata(outputs.plan())));
+      await t.pump();
+      socket.incoming.add(outputs.packet(0));
+      socket.incoming.add(outputs.packet(1));
+      await t.pump();
+      await t.pump(const Duration(milliseconds: 1100));
+    } else {
+      await connected(t, current, socket);
+    }
     await t.pump();
     expect(current.frameReady, isTrue);
     expect(created, hasLength(1));
+  }
+
+  Future<bool> changeSize() => tracks
+      ? current.resizeTracks(resize.nextPlan())
+      : current.resizeViewport(1346, 812);
+
+  void refuseSize() {
+    final pending = probe;
+    if (pending != null) {
+      expect(socket.sent.any((e) => e['type'] == resizeType), isFalse);
+      pending.completeError(const StreamCapacityException('unsupported_size'));
+      return;
+    }
+    final command = socket.sent.singleWhere((e) => e['type'] == resizeType);
+    socket.incoming.add(jsonEncode({
+      'type': '$resizeType.failed',
+      'requestId': command['requestId'],
+      'unchanged': true,
+      'reason': tracks ? 'track_streaming_unavailable' : 'unsupported_display_mode',
+    }));
+  }
+
+  String get resizeType => tracks ? 'stream.tracks.resize' : 'stream.resize';
+
+  Future<void> expectRedial(WidgetTester t, int delayMs) async {
+    final previous = created.last;
+    final before = created.length;
+    expect(current.clipboardRecovering, isTrue);
+    await t.pump(Duration(milliseconds: delayMs - 1));
+    expect(created, hasLength(before));
+    await t.pump(const Duration(milliseconds: 1));
+    await t.pump();
+    expect(created, hasLength(before + 1));
+    expect(created.last.inheritedAtStart, same(previous));
+    expect(created.last.starts, 1);
+    expect(current.clipboardRecovering, isFalse);
   }
 
   Future<void> videoStillWorks(WidgetTester t) async {
@@ -141,6 +213,187 @@ class _Fixture {
 }
 
 void main() {
+  group('clipboard during resize', () {
+    for (final tracks in [false, true]) {
+      final mode = tracks ? 'tracks' : 'viewport';
+      for (final probing in [false, true]) {
+        final refusal = probing ? 'capacity refused' : 'unchanged';
+        testWidgets('$mode $refusal keeps the unspent first delay', (t) async {
+          final f = _Fixture(
+            tracks: tracks,
+            viewport: !tracks,
+            probe: probing ? Completer<DecoderAdmission>() : null,
+          );
+          try {
+            await f.start(t);
+            f.created.single.fail();
+            final changed = f.changeSize();
+            await t.pump();
+            expect(f.current.resizing, isTrue);
+            await t.pump(const Duration(seconds: 1));
+            expect(f.created, hasLength(1));
+            f.refuseSize();
+            await t.pump();
+            expect(await changed, isFalse);
+            expect(f.current.resizing, isFalse);
+            expect(f.current.frameReady, isTrue);
+            expect(f.media.stopped, isFalse);
+            await f.expectRedial(t, 1000);
+            f.created.last.fail();
+            await f.expectRedial(t, 2000);
+            expect(f.current.clipboardLost, isFalse);
+          } finally {
+            await f.close();
+          }
+        });
+      }
+    }
+
+    testWidgets('loss after dispatch still recovers when the picture stays', (
+      t,
+    ) async {
+      final f = _Fixture(viewport: true);
+      try {
+        await f.start(t);
+        final changed = f.changeSize();
+        await t.pump();
+        expect(f.current.resizing, isTrue);
+        f.created.single.fail();
+        await t.pump(const Duration(seconds: 2));
+        expect(f.created, hasLength(1));
+        f.refuseSize();
+        await t.pump();
+        expect(await changed, isFalse);
+        await f.expectRedial(t, 1000);
+      } finally {
+        await f.close();
+      }
+    });
+
+    testWidgets('a quick refusal leaves the existing timer alone', (t) async {
+      final f = _Fixture(viewport: true);
+      try {
+        await f.start(t);
+        f.created.single.fail();
+        final changed = f.changeSize();
+        await t.pump();
+        await t.pump(const Duration(milliseconds: 400));
+        f.refuseSize();
+        await t.pump();
+        expect(await changed, isFalse);
+        await f.expectRedial(t, 600);
+        await t.pump(const Duration(seconds: 3));
+        expect(f.created, hasLength(2));
+      } finally {
+        await f.close();
+      }
+    });
+
+    testWidgets('native cleanup interrupted by resize keeps the second delay', (
+      t,
+    ) async {
+      final f = _Fixture(viewport: true);
+      try {
+        await f.start(t);
+        f.created.single.fail();
+        await f.expectRedial(t, 1000);
+        final previous = f.created.last..cleanup = Completer<void>();
+        previous.fail();
+        await t.pump(const Duration(seconds: 2));
+        expect(f.current.clipboardRecovering, isTrue);
+        final changed = f.changeSize();
+        await t.pump();
+        expect(f.current.resizing, isTrue);
+        previous.cleanup!.complete();
+        await t.pump();
+        expect(f.created, hasLength(2));
+        f.refuseSize();
+        await t.pump();
+        expect(await changed, isFalse);
+        await f.expectRedial(t, 2000);
+        f.created.last.fail();
+        await f.expectRedial(t, 4000);
+      } finally {
+        await f.close();
+      }
+    });
+
+    testWidgets('a superseded viewport probe has no response to wait for', (
+      t,
+    ) async {
+      final probe = Completer<DecoderAdmission>();
+      final f = _Fixture(viewport: true, probe: probe);
+      try {
+        await f.start(t);
+        var wanted = true;
+        f.created.single.fail();
+        final changed = f.current.resizeViewport(1346, 812, isCurrent: () => wanted);
+        await t.pump();
+        expect(f.current.resizing, isTrue);
+        await t.pump(const Duration(seconds: 1));
+        wanted = false;
+        probe.complete(const DecoderAdmission(DecoderLimits.safeDefault, [
+          StreamSourceSize(1346, 812),
+        ]));
+        await t.pump();
+        expect(await changed, isFalse);
+        expect(f.socket.sent.any((e) => e['type'] == f.resizeType), isFalse);
+        await f.expectRedial(t, 1000);
+      } finally {
+        await f.close();
+      }
+    });
+
+    for (final cause in ['clipboard_policy_changed', 'clipboard_invalid_message']) {
+      testWidgets('$cause remains terminal after unchanged', (t) async {
+        final f = _Fixture(viewport: true);
+        try {
+          await f.start(t);
+          final old = f.created.single;
+          old.fail();
+          final changed = f.changeSize();
+          await t.pump();
+          old.fail(transient: false, code: cause);
+          await t.pump(const Duration(seconds: 1));
+          f.refuseSize();
+          await t.pump();
+          expect(await changed, isFalse);
+          await t.pump(const Duration(seconds: 16));
+          expect(f.current.clipboardRecovering, isFalse);
+          expect(f.current.clipboardLost, isFalse);
+          expect(f.created, [old]);
+          expect(old.error, cause);
+        } finally {
+          await f.close();
+        }
+      });
+    }
+
+    testWidgets('a probe returning after close cannot restart sharing', (
+      t,
+    ) async {
+      final f = _Fixture(viewport: true, probe: Completer<DecoderAdmission>());
+      try {
+        await f.start(t);
+        f.created.single.fail();
+        final changed = f.changeSize();
+        await t.pump();
+        expect(f.current.resizing, isTrue);
+        await t.pump(const Duration(seconds: 1));
+        await f.current.close();
+        f.refuseSize();
+        await t.pump();
+        expect(await changed, isFalse);
+        await t.pump(const Duration(seconds: 16));
+        expect(f.current.clipboardRecovering, isFalse);
+        expect(f.current.closed, isTrue);
+        expect(f.created, hasLength(1));
+      } finally {
+        await f.close();
+      }
+    });
+  });
+
   testWidgets('a queued clipboard notice belongs only to its live session', (
     t,
   ) async {

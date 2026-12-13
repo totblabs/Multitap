@@ -38,6 +38,8 @@ class AndroidMouseInput {
 
   bool get pressed => _press != null;
 
+  bool ownsPointer(int pointer) => _press?.pointer == pointer;
+
   bool otherDevice(PointerEvent event) =>
       pressed && _press!.device != event.device;
 
