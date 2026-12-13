@@ -3249,6 +3249,9 @@ class ClipboardSession extends ChangeNotifier {
   Future<void> _close(String reason) async {
     if (_closed) return;
     _closed = true;
+    // The relay may close its socket while native cleanup is still running.
+    // Record the cause that started this close together with its own status.
+    final closeKind = _closeKind, dialStatus = _dialStatus;
     ready = false;
     error ??= reason;
     status = _failureStatus(error!, errorDetail);
@@ -3318,14 +3321,14 @@ class ClipboardSession extends ChangeNotifier {
     if (reason == 'clipboard_session_closed') {
       ProductLog.instance.record(LogEvent.clipboard, {'action': 3, 'ok': true});
     } else {
-      _dialFailure = _closeKind == 5 ? '$reason ${_dialStatus ?? 0}' : null;
+      _dialFailure = closeKind == 5 ? '$reason ${dialStatus ?? 0}' : null;
       if (_dialFailure == null || _dialFailure != _dialFailureBefore) {
         // error: what ended the channel (see [_closeKind]); absent when it was an ordinary close.
         ProductLog.instance.recordFailure(LogEvent.clipboard, reason, {
           'action': 3,
           'ok': normalChannelEnds.contains(reason),
-          if (_closeKind != 0) 'error': _closeKind,
-          'stage': ?_dialStatus,
+          if (closeKind != 0) 'error': closeKind,
+          'stage': ?dialStatus,
         });
       }
     }

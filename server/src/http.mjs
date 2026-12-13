@@ -6,6 +6,7 @@ import { readFile } from 'node:fs/promises';
 import { readFileSync } from 'node:fs';
 import { hashPassword, verifyPassword, newToken, tokenHash, username, desktopId, requestAddress, trustedProxies } from './security.mjs';
 import { HttpError, fields } from './errors.mjs';
+import { responseChecks } from './response-checks.mjs';
 import { adminRoutes } from './admin-http.mjs';
 import { Proxmox } from './proxmox.mjs';
 import { validatePublicOrigin, validateDeploymentKind, readProtectedAccessFile } from './config.mjs';
@@ -392,21 +393,11 @@ export async function buildServer({ store, vault, proxmox = new Proxmox(), publi
     record: (event, actor, detail) => store.audit(event, actor, detail),
     // The saved switch for media over UDP, taken over without a restart: sessions that connect from now on get keys or not.
     udpMedia: on => { if (relay.udp) relay.udp.media = on === true; } });
-  // At most one re-check per event-loop turn, however many responses ask.
-  let revalidateQueued = false, notifyQueued = false;
-  const revalidateSoon = notify => {
-    notifyQueued ||= notify;
-    if (revalidateQueued) return;
-    revalidateQueued = true;
-    queueMicrotask(() => {
-      const wake = notifyQueued; revalidateQueued = false; notifyQueued = false;
-      try { relay.revalidate(); if (wake) desktopEvents.notify(); }
-      catch (error) { logger.error(JSON.stringify({ event: 'revalidate_error', type: error?.name })); }
-    });
-  };
+  const checks = responseChecks({ relay, desktopEvents, logger });
   const requestListener = async (req, res) => {
     const requestId = randomUUID();
     const preparationRead = browserConsole.isPreparationRead(req);
+    let ordinaryStreamGrant = false;
     // Why a browser's page request was refused, when the code alone does not say (http_disabled before the first setup).
     let refusalKind = null;
     let securityHeaders = browserConsole.isPath((req.url ?? '').split('?')[0]) ? { 'Referrer-Policy': 'no-referrer' } : {};
@@ -418,7 +409,10 @@ export async function buildServer({ store, vault, proxmox = new Proxmox(), publi
       // Host changes end what they revoke at once); reads, refusals and
       // unknown paths do not, so a flood of them costs nothing here. The
       // periodic checks in relay.mjs and desktop-events.mjs cover the rest.
-      if (!preparationRead && status >= 200 && status < 300 && !['GET', 'HEAD', 'OPTIONS'].includes(req.method)) revalidateSoon(notify);
+      if (!preparationRead && status >= 200 && status < 300 && !['GET', 'HEAD', 'OPTIONS'].includes(req.method)) {
+        if (ordinaryStreamGrant) checks.reserved();
+        else checks.changed(notify);
+      }
     };
     try {
       const url = new URL(req.url, 'http://localhost');
@@ -1111,6 +1105,7 @@ export async function buildServer({ store, vault, proxmox = new Proxmox(), publi
           fields(input, ['rdp', 'signinProtocol', 'signinAvailabilityId', 'mode', 'options', 'resizeProtocol', 'clipboardProtocol', 'mediaProtocol', 'tracks', 'streamProfileTracksProtocol', 'initialViewportProtocol', 'initialViewport', 'viewportEncoderLimitsProtocol', 'inputLatencyProtocol', 'observabilityProtocol', 'cursorProtocol', 'cursorTracksProtocol', 'textInputProtocol', 'displayScaleProtocol', 'displayScale', 'displayScaleOutputsProtocol', 'touchInputProtocol', 'relativeMouseProtocol', 'caretProtocol', 'cursorEchoProtocol', 'cursorComposeProtocol', 'backgroundVideoProtocol', 'gamepadProtocol','usbProtocol', 'streamSizeProtocol', 'decoderLimits', 'printProtocol', 'driveProtocol', 'driveFs', 'udpMediaProtocol', 'udpDirectProtocol', 'udpTracksProtocol', 'sessionResumeProtocol', 'audioCodecProtocol']);
           const granted = relay.connect(user, hash, id, input.mode === undefined ? 'stream' : input.mode, input.options, input.resizeProtocol, input.clipboardProtocol, {signinProtocol:input.signinProtocol,signinAvailabilityId:input.signinAvailabilityId,mediaProtocol:input.mediaProtocol,tracks:input.tracks,streamProfileTracksProtocol:input.streamProfileTracksProtocol,initialViewportProtocol:input.initialViewportProtocol,initialViewport:input.initialViewport,viewportEncoderLimitsProtocol:input.viewportEncoderLimitsProtocol,inputLatencyProtocol:input.inputLatencyProtocol,observabilityProtocol:input.observabilityProtocol,cursorProtocol:input.cursorProtocol,cursorTracksProtocol:input.cursorTracksProtocol,textInputProtocol:input.textInputProtocol,displayScaleProtocol:input.displayScaleProtocol,displayScale:input.displayScale,displayScaleOutputsProtocol:input.displayScaleOutputsProtocol,touchInputProtocol:input.touchInputProtocol,relativeMouseProtocol:input.relativeMouseProtocol,caretProtocol:input.caretProtocol,cursorEchoProtocol:input.cursorEchoProtocol,cursorComposeProtocol:input.cursorComposeProtocol,backgroundVideoProtocol:input.backgroundVideoProtocol,gamepadProtocol:input.gamepadProtocol,usbProtocol:input.usbProtocol,streamSizeProtocol:input.streamSizeProtocol,decoderLimits:input.decoderLimits,printProtocol:input.printProtocol,driveProtocol:input.driveProtocol,driveFs:input.driveFs,udpMediaProtocol:input.udpMediaProtocol,udpDirectProtocol:input.udpDirectProtocol,udpTracksProtocol:input.udpTracksProtocol,sessionResumeProtocol:input.sessionResumeProtocol,audioCodecProtocol:input.audioCodecProtocol}, requestOrigin, req.brokerTls, requestedSessionContext(req, 'x-multitap-takeover-context'));
           usage.requested(granted.sessionId, address);
+          ordinaryStreamGrant = granted.mode === 'stream' && input.signinProtocol === undefined && input.signinAvailabilityId === undefined;
           send(200, granted); return;
         }
       }
@@ -1161,6 +1156,7 @@ export async function buildServer({ store, vault, proxmox = new Proxmox(), publi
   };
   const close = server.close.bind(server);
   server.close = callback => {
+    checks.close();
     clearInterval(idleSweep);
     usage.close(); backup.close(); accessRuntime.close(); vmStates.close(); catalogWatch.close(); desktopEvents.close(); relay.hostUpdate.close(); pcPower.close(); retention.close(); certificateMonitor?.close();
     const others = [...additional]; let waiting = others.length + 1;
