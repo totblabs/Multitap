@@ -329,7 +329,7 @@ class _RemoteViewState extends State<RemoteView> with WidgetsBindingObserver {
     elapsed: widget.pointerElapsed,
   );
   RemoteSession? _pointerSession;
-  int? _pointerTexture;
+  int? _pointerSourceId;
   VoidCallback? _unbindPointerOrdering;
   final RemoteViewMode _viewMode = RemoteViewMode.fitNoUpscale;
   bool _reconnecting = false;
@@ -2919,7 +2919,7 @@ class _RemoteViewState extends State<RemoteView> with WidgetsBindingObserver {
     _pointerRevision++;
     _pointerMoves.discard();
     _pointerSession = null;
-    _pointerTexture = null;
+    _pointerSourceId = null;
     _buttons = 0;
   }
 
@@ -2936,10 +2936,10 @@ class _RemoteViewState extends State<RemoteView> with WidgetsBindingObserver {
       return;
     }
     if (!identical(session, _pointerSession) ||
-        session.textureId != _pointerTexture) {
+        session.pointerSourceId != _pointerSourceId) {
       if (_pointerSession != null) _discardPointerMoves();
       _pointerSession = session;
-      _pointerTexture = session.textureId;
+      _pointerSourceId = session.pointerSourceId;
     }
   }
 
@@ -2952,7 +2952,7 @@ class _RemoteViewState extends State<RemoteView> with WidgetsBindingObserver {
         session.closed ||
         session.resizing ||
         !session.captured ||
-        session.textureId != _pointerTexture ||
+        session.pointerSourceId != _pointerSourceId ||
         !_focus.hasFocus) {
       _discardPointerMoves();
       return;

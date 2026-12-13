@@ -356,3 +356,16 @@ test('Only the primary administrator (or this server itself) changes the primary
   f.store.changePassword('admin', 'cli-set-hash-only-for-test', 'server-admin');
   assert.equal(f.store.findUser('admin').password_hash, 'cli-set-hash-only-for-test');
 });
+
+test('Client requests skip administrator metadata and the admin API still checks its cookie', async t => {
+  let reads = 0;
+  const relayOptions = { get udp() { reads++; return undefined; } };
+  const f = await setup(t, { relayOptions });
+  reads = 0;
+  assert.equal((await f.call('/api/v1/desktops')).status, 401);
+  assert.equal((await f.call('/api/v1/auth/me')).status, 401);
+  const beforeAdmin = reads;
+  assert.equal((await f.call('/api/v1/admin/inventory')).status, 401);
+  assert.ok(reads > beforeAdmin);
+  assert.equal(beforeAdmin, 0);
+});

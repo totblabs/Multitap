@@ -1841,6 +1841,14 @@ class RemoteSession extends ChangeNotifier {
   /// picture changes and `stream.decoder` load reports.
   bool get streamSize => connection.streamSize != null && _tracks == null;
 
+  /// The pointer belongs to the source, even if a decoder restart replaces
+  /// its texture during a drag or pan. Other streams still follow the texture.
+  /// An actual viewport change also discards input before binding the source.
+  int? get pointerSourceId {
+    if (textureId == null || !streamSize || _epoch == 0) return textureId;
+    return _epoch;
+  }
+
   /// stream-size-v1: the Host's picture scale of the source (per mille) and
   /// why it is smaller; null without the grant or before the Host said.
   int? encodeScale;
@@ -4962,30 +4970,40 @@ class RemoteSession extends ChangeNotifier {
     return !_closed;
   }
 
+  void _releaseCapturedInput() {
+    _inputGate.reset();
+    unawaited(clipboard?.setSharingActive(false));
+    _discardPointerInput?.call();
+    captured = false;
+    _send({'type': 'input.reset'});
+  }
+
   Future<void> capture(bool enabled) async {
     if (enabled && _clipboardTransferBlocked) return;
     if ((_closed || resizing || !_inputReady) && enabled) return;
     final revision = ++_captureRevision;
     final clipboardAtRequest = clipboard;
     if (!enabled) {
-      _inputGate.reset();
-      unawaited(clipboard?.setSharingActive(false));
-      _discardPointerInput?.call();
-      captured = false;
-      _send({'type': 'input.reset'});
+      _releaseCapturedInput();
       if (!_closed) notifyListeners();
     }
+    var accepted = false;
     try {
-      final accepted = await _media
+      accepted = await _media
           .capture(enabled)
           .timeout(const Duration(seconds: 2));
-      if (_closed || revision != _captureRevision) return;
-      captured = accepted && enabled && !_closed;
     } catch (_) {
-      if (_closed || revision != _captureRevision) return;
-      captured = false;
+      // Native errors and timeouts also mean capture was not confirmed.
     }
-    unawaited(clipboard?.setSharingActive(captured));
+    if (_closed || revision != _captureRevision) return;
+    if (enabled && !accepted && captured) {
+      // A failed restoration loses ownership while keys or buttons may still
+      // be held on the Host. A first claim has no such ownership to release.
+      _releaseCapturedInput();
+    } else {
+      captured = enabled && accepted;
+      unawaited(clipboard?.setSharingActive(captured));
+    }
     if (captured && identical(clipboard, clipboardAtRequest)) {
       unawaited(clipboard?.retrySharingInitialization());
     }

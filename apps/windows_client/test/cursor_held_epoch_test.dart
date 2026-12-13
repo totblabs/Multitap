@@ -233,14 +233,17 @@ Future<void> runCase(
       'attemptsAfterHold': replayed,
     };
     if (resize) {
-      if (replayed.isNotEmpty)
+      if (replayed.isNotEmpty) {
         defects.add('retired held epoch reached new native texture');
-      if (!session.localCursorFallback)
+      }
+      if (!session.localCursorFallback) {
         defects.add(
           'retired held STATE established new texture readiness before current IDR',
         );
-      if (media.nativeEpoch != null)
+      }
+      if (media.nativeEpoch != null) {
         defects.add('new native texture adopted retired capture epoch');
+      }
     } else {
       expect(replayed.length, oldVisible ? 2 : 1);
       expect(session.localCursorFallback, isFalse);

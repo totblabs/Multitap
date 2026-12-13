@@ -182,6 +182,40 @@ class _DeferredCaptureSession extends RemoteSession {
   }
 }
 
+// Decide capture at the media boundary, before RemoteSession changes captured.
+// _DeferredCaptureSession instead waits after the native reply was accepted.
+class _CaptureReplies {
+  Future<bool>? answer;
+  int requests = 0;
+}
+
+class _CaptureReplyMedia implements RemoteMedia {
+  _CaptureReplyMedia(this.delegate, this.replies);
+  final RemoteMedia delegate;
+  final _CaptureReplies replies;
+
+  @override
+  Future<bool> capture(bool enabled) async {
+    if (enabled) {
+      replies.requests++;
+      final answer = replies.answer;
+      if (answer != null && !await answer) return false;
+    }
+    return delegate.capture(enabled);
+  }
+
+  @override
+  Future<int> start(int width, int height) => delegate.start(width, height);
+  @override
+  Future<void> push(Uint8List packet) => delegate.push(packet);
+  @override
+  Future<Map<String, dynamic>> stats() => delegate.stats();
+  @override
+  Stream<Map<String, dynamic>> get input => delegate.input;
+  @override
+  Future<void> stop() => delegate.stop();
+}
+
 Future<_Harness> _open(
   WidgetTester tester, {
   // 해상도 기기 화소: the device's own pixels (as the former 작게 did).
@@ -211,6 +245,7 @@ Future<_Harness> _open(
   bool? boldText,
   bool uncertainShortcut = false,
   bool deferredCapture = false,
+  _CaptureReplies? captureReplies,
   bool clipboardOutage = false,
   bool firstFrame = true,
   List<Object?> loadFailures = const [],
@@ -329,7 +364,9 @@ Future<_Harness> _open(
           : RemoteSession(
               connection: connection,
               token: 'not-persisted',
-              media: media,
+              media: captureReplies == null
+                  ? media
+                  : _CaptureReplyMedia(media, captureReplies),
               statsSink: statsSink,
               dialer: dial,
             );
@@ -592,6 +629,229 @@ Future<List<Map<String, dynamic>>> _workspaceWheelTrace(
   }
 }
 
+Future<void> _failOwnedCapture(_Harness h, _CaptureReplies replies) async {
+  expect(h.session.captured, isTrue);
+  expect(h.session.remoteInputHeld, isTrue);
+  h.socket.sent.clear();
+  replies.answer = Future.value(false);
+  await h.session.capture(true);
+  replies.answer = null;
+  expect(h.session.captured, isFalse);
+  expect(h.session.remoteInputHeld, isFalse);
+  expect(
+    h.socket.sent.where((message) => message['type'] == 'input.reset'),
+    hasLength(1),
+  );
+}
+
+// Cover buttons use the same Flutter mouse contact path as an external
+// mouse. PanZoom gestures are different and do not claim capture themselves.
+void _pointerReacquisitionCases() {
+  for (final tool in ['mouse', 'keyboard cover', 'S Pen']) {
+    for (final outcome in ['accepted', 'denied', 'cancelled']) {
+      testWidgets('Android pointer reacquisition $tool $outcome', (
+        tester,
+      ) async {
+        final replies = _CaptureReplies();
+        final gate = Completer<bool>();
+        final h = await _open(
+          tester,
+          captureReplies: replies,
+          physical: const Size(2400, 1500),
+          devicePixelRatio: 2,
+        );
+        try {
+          final pen = tool == 'S Pen', cover = tool == 'keyboard cover';
+          final kind = pen ? PointerDeviceKind.stylus : PointerDeviceKind.mouse;
+          final device = pen ? 73 : (cover ? 42 : 41);
+          final buttons = cover ? kSecondaryMouseButton : kPrimaryButton;
+          final pair = cover ? ['R↓', 'R↑'] : ['L↓', 'L↑'];
+          final point = tester.getCenter(_penPicture);
+          Future<void> down(int id, int ms) => tester.sendEventToBinding(
+            PointerDownEvent(
+              kind: kind,
+              device: device,
+              pointer: id,
+              position: point,
+              buttons: buttons,
+              timeStamp: Duration(milliseconds: ms),
+            ),
+          );
+          Future<void> up(int id, int ms) => tester.sendEventToBinding(
+            PointerUpEvent(
+              kind: kind,
+              device: device,
+              pointer: id,
+              position: point,
+              timeStamp: Duration(milliseconds: ms),
+            ),
+          );
+
+          // The previous gesture lost its ownership. Its lift must not
+          // recreate a press after the Host has cleared the old one.
+          await h.session.capture(true);
+          h.socket.sent.clear();
+          await down(931, 10);
+          await _penDrain(tester);
+          expect(h.sequence, [pair.first]);
+          await _failOwnedCapture(h, replies);
+          await up(931, 20);
+          expect(h.sequence, isEmpty);
+
+          final before = replies.requests;
+          replies.answer = gate.future;
+          await down(932, 30);
+          await tester.pump();
+          expect(replies.requests, before + 1);
+          expect(h.session.captured, isFalse);
+          expect(h.sequence, isEmpty);
+
+          // A stats or side-channel update can arrive while capture is
+          // still outstanding. It is not a second loss of ownership.
+          h.session.notifyListeners();
+          await tester.pump();
+          if (outcome == 'cancelled') {
+            tester.binding.cancelPointer(932);
+            await tester.pump();
+          } else if (cover) {
+            await up(932, 40); // both edges queued before native approval
+          }
+          expect(h.sequence, isEmpty);
+          gate.complete(outcome != 'denied');
+          await _penDrain(tester);
+          replies.answer = null;
+          if (outcome == 'accepted') {
+            expect(h.session.captured, isTrue);
+            if (!cover) await up(932, 50);
+            await _penDrain(tester);
+            expect(h.sequence, pair);
+          } else {
+            if (outcome == 'denied') {
+              expect(h.session.captured, isFalse);
+              if (!cover) await up(932, 50);
+              await _penDrain(tester);
+            }
+            expect(
+              h.sequence,
+              isEmpty,
+              reason: 'No orphan release after $outcome',
+            );
+            expect(
+              replies.requests,
+              before + 1,
+              reason: 'One claim per gesture',
+            );
+          }
+          expect(h.session.remoteInputHeld, isFalse);
+          h.socket.sent.clear();
+          await down(933, 60);
+          await up(933, 70);
+          await _penDrain(tester);
+          expect(h.sequence, pair, reason: 'The next explicit click is usable');
+          expect(h.session.remoteInputHeld, isFalse);
+        } finally {
+          if (!gate.isCompleted) gate.complete(false);
+          await _close(tester);
+        }
+      });
+    }
+  }
+
+  testWidgets('Android pointer reacquisition discards a refused touch hold', (
+    tester,
+  ) async {
+    final replies = _CaptureReplies();
+    final gate = Completer<bool>();
+    final h = await _open(
+      tester,
+      captureReplies: replies,
+      settings: const AndroidSessionSettings(
+        touch: AndroidTouchMode.direct,
+        helpSeen: true,
+      ),
+    );
+    try {
+      final point = tester.getCenter(_penPicture);
+      await h.session.capture(false);
+      h.socket.sent.clear();
+      final before = replies.requests;
+      replies.answer = gate.future;
+      final finger = await tester.startGesture(point);
+      await _penDrain(tester);
+      expect(replies.requests, before + 1);
+      gate.complete(false);
+      await _penDrain(tester);
+      replies.answer = null;
+      expect(h.session.captured, isFalse);
+      await finger.up();
+      await tester.pump(const Duration(seconds: 1));
+      await _penDrain(tester);
+      expect(h.sequence, isEmpty, reason: 'No right click after the lift');
+      await tester.tapAt(point);
+      await tester.pump(const Duration(milliseconds: 450));
+      await _penDrain(tester);
+      expect(h.sequence, ['L↓', 'L↑']);
+    } finally {
+      if (!gate.isCompleted) gate.complete(false);
+      await _close(tester);
+    }
+  });
+
+  testWidgets('Android hover barrel reacquisition waits for a fresh press', (
+    tester,
+  ) async {
+    final replies = _CaptureReplies();
+    final h = await _open(tester, captureReplies: replies);
+    try {
+      await _penSignal(tester, const {
+        'type': 'ready',
+        'protocol': 'pen-signals-v1',
+      });
+      final point = tester.getCenter(_penPicture);
+      Future<void> hover(int ms, int buttons) async {
+        await tester.sendEventToBinding(
+          PointerHoverEvent(
+            kind: PointerDeviceKind.stylus,
+            device: 75,
+            position: point,
+            buttons: buttons,
+            timeStamp: Duration(milliseconds: ms),
+          ),
+        );
+        await _penDrain(tester);
+      }
+
+      await h.session.capture(true);
+      h.socket.sent.clear();
+      await hover(10, kPrimaryStylusButton);
+      expect(h.sequence, ['R↓']);
+      await _failOwnedCapture(h, replies);
+      await hover(9, 0); // A late, older sample cannot release this press.
+      await h.session.capture(true);
+      await hover(20, kPrimaryStylusButton);
+      await hover(30, 0);
+      expect(h.sequence, isEmpty, reason: 'Same barrel button stayed held');
+      await hover(40, kPrimaryStylusButton);
+      await hover(50, 0);
+      expect(h.sequence, ['R↓', 'R↑']);
+      expect(h.session.remoteInputHeld, isFalse);
+
+      await hover(60, kPrimaryStylusButton);
+      await _failOwnedCapture(h, replies);
+      final before = replies.requests;
+      await hover(70, 0);
+      expect(replies.requests, before);
+      expect(h.sequence, isEmpty);
+      await h.session.capture(true);
+      await hover(80, kPrimaryStylusButton);
+      await hover(90, 0);
+      expect(h.sequence, ['R↓', 'R↑'], reason: 'Lift seen before recapture');
+    } finally {
+      await _close(tester);
+    }
+  });
+}
+
 void main() {
   _tabletPointerCases();
   TestWidgetsFlutterBinding.ensureInitialized();
@@ -616,6 +876,8 @@ void main() {
     TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger
         .setMockMethodCallHandler(_penChannel, null);
   });
+
+  _pointerReacquisitionCases();
 
   for (final granted in [true, false]) {
     testWidgets(

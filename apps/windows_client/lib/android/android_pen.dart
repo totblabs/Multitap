@@ -25,6 +25,10 @@ class AndroidPenInput {
   PointerDeviceKind? _kind;
   int _time = -1, _retiredAt = -1, _buttons = 0;
   int _revision = 0;
+  // On capture loss a held side button must not become a fresh click just
+  // because Android reports another hover sample for the same pen.
+  ({int device, PointerDeviceKind kind})? _blockedPen;
+  int _blockedBarrel = 0;
   int? _retiredDevice;
   PointerDeviceKind? _retiredKind;
   Offset? _anchor;
@@ -185,6 +189,26 @@ class AndroidPenInput {
     }
   }
 
+  /// A button can be lifted while the app has no input capture. Observe
+  /// only that release, without taking ownership or moving the remote cursor.
+  void observeBlockedHover(PointerHoverEvent event) {
+    final at = event.timeStamp.inMicroseconds;
+    if (_blockedPen == null ||
+        _blockedPen != (device: event.device, kind: event.kind) ||
+        active ||
+        at <= _time) {
+      return;
+    }
+    _time = at;
+    if (event.buttons & kPrimaryStylusButton == 0) {
+      _blockedBarrel &= ~kSecondaryMouseButton;
+    }
+    if (event.buttons & kSecondaryStylusButton == 0) {
+      _blockedBarrel &= ~kMiddleMouseButton;
+    }
+    if (_blockedBarrel == 0) _blockedPen = null;
+  }
+
   void _handlePen(PointerEvent event) {
     final at = event.timeStamp.inMicroseconds;
     if (at < 0 || at < _time) return;
@@ -272,6 +296,13 @@ class AndroidPenInput {
     if (primary) desired |= kSecondaryMouseButton;
     if (secondary) desired |= kMiddleMouseButton;
     if (!_nativeReady && !_contacting) desired = 0;
+    if (_blockedPen == (device: event.device, kind: event.kind)) {
+      // A new tip contact is explicit. Hover must first show a release for
+      // each held button, without suppressing an independent button.
+      _blockedBarrel &= down ? 0 : desired;
+      desired &= ~_blockedBarrel;
+      if (_blockedBarrel == 0) _blockedPen = null;
+    }
     _update(desired);
     // Missing native exit support uses contact-only ownership/suppression.
     if (!_nativeReady && !_contacting) _retire();
@@ -349,6 +380,13 @@ class AndroidPenInput {
   /// Capability stays valid while the same native subscription is alive.
   /// A retired held mouse still needs its own observed release before reuse.
   void reset() {
+    final barrel = _buttons & (kSecondaryMouseButton | kMiddleMouseButton);
+    if (active && barrel != 0) {
+      final pen = (device: _device!, kind: _kind!);
+      if (_blockedPen != pen) _blockedBarrel = 0;
+      _blockedPen = pen;
+      _blockedBarrel |= barrel;
+    }
     _retire();
     _forwardedFingers.clear();
     _ignoredFingers.clear();

@@ -264,6 +264,60 @@ void main() {
     },
   );
 
+  test(
+    'Hover cannot press the same barrel button again after capture loss',
+    () {
+      final rig = _Rig();
+      rig.input.signal(_ready);
+      void hover(int time, int buttons) {
+        rig.input.handle(
+          _event('hover', pointer: 0, time: time, buttons: buttons),
+        );
+      }
+
+      const primary = kPrimaryStylusButton;
+      const secondary = kSecondaryStylusButton;
+      hover(10, primary);
+      expect(rig.buttons, [('right', true)]);
+      rig.input.reset();
+      rig.input.reset();
+      hover(20, primary);
+      hover(30, primary | secondary);
+      hover(40, primary);
+      expect(rig.buttons, [
+        ('right', true),
+        ('middle', true),
+        ('middle', false),
+      ]);
+      hover(50, 0);
+      hover(60, primary);
+      hover(70, 0);
+      expect(rig.buttons, [
+        ('right', true),
+        ('middle', true),
+        ('middle', false),
+        ('right', true),
+        ('right', false),
+      ]);
+      expect(rig.input.buttons, 0);
+    },
+  );
+
+  test('A retired barrel button does not block another pen or a fresh tip', () {
+    final rig = _Rig();
+    rig.input.signal(_ready);
+    const barrel = kSecondaryStylusButton;
+    rig.input.handle(_event('hover', time: 10, buttons: barrel));
+    rig.input.reset();
+    rig.input.handle(_event('hover', device: 8, time: 20, buttons: barrel));
+    expect(rig.buttons, [('middle', true), ('middle', true)]);
+    rig.input.reset();
+    rig.input.handle(_event('down', device: 8, time: 30, buttons: barrel));
+    expect(rig.input.buttons, kPrimaryMouseButton | kMiddleMouseButton);
+    rig.input.handle(_event('up', device: 8, time: 40));
+    expect(rig.input.buttons, 0);
+  });
+
   test('barrel buttons change during move and hover; right overrides left', () {
     final rig = _Rig();
     rig.input.signal(_ready);

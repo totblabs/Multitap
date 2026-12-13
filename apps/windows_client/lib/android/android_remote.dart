@@ -295,6 +295,8 @@ class AndroidRemoteView extends StatefulWidget {
 // Queued captures and inputs belong to a single stream. Even when the old
 // native request completes late it can drain only its own queue.
 class _StreamInputQueue {
+  // Only a Down delivered on this connection can have a matching Up.
+  final sentButtons = <String>{};
   Future<void> tail = Future<void>.value();
   int pending = 0;
   bool captureQueued = false;
@@ -1138,7 +1140,15 @@ class _AndroidRemoteViewState extends State<AndroidRemoteView>
       _trackpad.reset();
     }
     if (!captured) {
-      _hardwareMouse.reset();
+      _inputQueue.sentButtons.clear();
+      // A status notification while a new press awaits capture must not
+      // erase its owner. Its Up or Cancel can arrive before the reply.
+      if (_wasCaptured ||
+          session == null ||
+          session.closed ||
+          session.resizing) {
+        _hardwareMouse.reset();
+      }
       // Capture ended elsewhere (focus loss, a resize): the host already
       // released everything; forget a gesture in progress.
       if (_wasCaptured) {
@@ -1607,7 +1617,26 @@ class _AndroidRemoteViewState extends State<AndroidRemoteView>
             onDiscarded?.call();
             return;
           }
-          if (!session.captured) await session.capture(true);
+          if (!session.captured) {
+            // A past claim may have failed while this release was queued.
+            // Do not try to acquire input just to lift an unsent button.
+            if (pointerBatch &&
+                events.every(
+                  (e) => e['event'] == 'button' && e['down'] == false,
+                )) {
+              return;
+            }
+            await session.capture(true);
+            if (pointerBatch && current() && !session.captured) {
+              // Pen moves and their button changes are queued separately.
+              // Reject the remainder of this gesture with the failed claim.
+              _penPointerEpoch++;
+              _moves.discard();
+              _hardwareMouse.reset();
+              _touch.reset();
+              _pen.reset();
+            }
+          }
           if (!current() || !session.captured) {
             onDiscarded?.call();
             return;
@@ -1623,6 +1652,14 @@ class _AndroidRemoteViewState extends State<AndroidRemoteView>
   }
 
   void _sendToOutput(RemoteSession session, Map<String, dynamic> event) {
+    if (event['event'] == 'button') {
+      final button = event['button'] as String;
+      if (event['down'] == true) {
+        _inputQueue.sentButtons.add(button);
+      } else if (!_inputQueue.sentButtons.remove(button)) {
+        return;
+      }
+    }
     final selected = _selectedOutput;
     session.input(
       selected != null && event.containsKey('x') && event.containsKey('y')
@@ -2062,6 +2099,7 @@ class _AndroidRemoteViewState extends State<AndroidRemoteView>
         _menuOpen) {
       _trackpad.reset();
       _pen.reset();
+      if (event is PointerHoverEvent) _pen.observeBlockedHover(event);
       if (event is PointerUpEvent || event is PointerCancelEvent) {
         _pen.observeBlockedEnd(event);
         _touch.cancel(event.pointer);
@@ -2121,6 +2159,7 @@ class _AndroidRemoteViewState extends State<AndroidRemoteView>
         (event.kind == PointerDeviceKind.stylus ||
             event.kind == PointerDeviceKind.invertedStylus) &&
         (_captureHold || !session.captured || _relativeMouse.capturing)) {
+      _pen.observeBlockedHover(event);
       return;
     }
     if (_pen.handle(event)) {
