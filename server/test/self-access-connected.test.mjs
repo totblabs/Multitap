@@ -4,10 +4,12 @@
 // open and its live channel (both come back by themselves), and the
 // administrator's requests over HTTP as the console page sends them. The
 // restart itself is counted, not made; what an address answers at 연결 테스트
-// is asked of this listener or of a closed loopback port, never the network.
+// is asked of this listener or of a loopback listener that resets connections.
 // The HTTPS address the server cannot reach from inside is reached "from
 // outside" as a reverse proxy on this machine would pass a browser's request on.
 import test from 'node:test';
+import { once } from 'node:events';
+import { createServer as tcpServer } from 'node:net';
 import assert from 'node:assert/strict';
 import { mkdtemp, rm, readdir } from 'node:fs/promises';
 import { readFileSync } from 'node:fs';
@@ -26,16 +28,30 @@ import { hashPassword, newToken, tokenHash } from '../src/security.mjs';
 
 const secure = 'https://vdi.example.com';
 const readAccessFile = path => { try { return readFileSync(path, 'utf8'); } catch (error) { if (error.code === 'ENOENT') return null; throw error; } };
-const freePort = () => new Promise(resolve => { const probe = createServer(); probe.listen(0, '127.0.0.1', () => { const port = probe.address().port; probe.close(() => resolve(port)); }); });
+// Two consecutive free-port probes can return the same port. Keep the
+// unreachable endpoint bound so it cannot reach this broker (or another test).
+async function testPorts(t) {
+  const blocked = tcpServer(socket => socket.resetAndDestroy());
+  blocked.listen(0, '127.0.0.1');
+  await once(blocked, 'listening');
+  t.after(() => new Promise(resolve => blocked.close(resolve)));
+  const probe = createServer();
+  probe.listen(0, '127.0.0.1');
+  await once(probe, 'listening');
+  const port = probe.address().port, closedPort = blocked.address().port;
+  await new Promise(resolve => probe.close(resolve));
+  assert.notEqual(port, closedPort);
+  return { port, closedPort };
+}
 const streamInfo = { type: 'stream.info', codec: 'h264', width: 1280, height: 720, sourceWidth: 1920, sourceHeight: 1080, fpsTarget: 60, audio: { sampleRate: 48000, channels: 2, format: 's16le', available: false } };
 async function until(predicate, ms = 4000, what = 'fixture_timeout') { const end = Date.now() + ms; while (!predicate()) { assert.ok(Date.now() < end, what); await delay(5); } }
 
 async function connected(t) {
-  const directory = await mkdtemp(join(tmpdir(), 'multitap-access-connected-')), port = await freePort(), closedPort = await freePort(), here = '192.0.2.10:' + port, origin = 'http://' + here;
+  const directory = await mkdtemp(join(tmpdir(), 'multitap-access-connected-')), { port, closedPort } = await testPorts(t), here = '192.0.2.10:' + port, origin = 'http://' + here;
   const settings = { MULTITAP_HOST: '127.0.0.1', MULTITAP_PORT: String(port), MULTITAP_DEPLOYMENT_KIND: 'docker', MULTITAP_DATA_DIR: directory, MULTITAP_PUBLISHED_PORT: '0.0.0.0:' + port, MULTITAP_SERVER_ADDRESS: '192.0.2.10', MULTITAP_HTTP_ORIGIN: origin, MULTITAP_ALLOW_INSECURE_HTTP: '1' };
   const config = configuration(settings, { readAccessFile });
   const f = { directory, port, origin, exits: 0, events: [], hostConnects: 0, live: 0, sessionsOpened: 0, host: null, skew: 0 };
-  // An HTTP address is asked of this listener; an HTTPS one of a port nothing listens on.
+  // An HTTP address is asked of this listener; an HTTPS one of the listener that resets the connection.
   const probeRequest = (address, nonce) => { const ask = (options, callback) => request({ ...options, protocol: 'http:', hostname: '127.0.0.1', port: address.startsWith('https://') ? closedPort : port, rejectUnauthorized: undefined }, callback); return probeAddress(address, nonce, { http: ask, https: ask }); };
   const access = SelfAccess.from(config, { exit: () => { f.exits++; f.exitAt = Date.now(); }, load: () => configuration(settings, { readAccessFile }), probeRequest, now: () => Date.now() + f.skew });
   await access.initialize();
@@ -236,7 +252,7 @@ test('the proof does not come: when the five minutes are over nobody has been to
 
 // A fresh install: no policy yet, the console open at the server's own address for its first setup.
 test('the first policy of a fresh install, with an HTTPS address this server cannot reach: the same proof from outside, and the first-setup address stays the way in meanwhile', { timeout: 60000 }, async t => {
-  const directory = await mkdtemp(join(tmpdir(), 'multitap-access-fresh-')), port = await freePort(), closedPort = await freePort(), here = '192.0.2.10:' + port, origin = 'http://' + here;
+  const directory = await mkdtemp(join(tmpdir(), 'multitap-access-fresh-')), { port, closedPort } = await testPorts(t), here = '192.0.2.10:' + port, origin = 'http://' + here;
   const settings = { MULTITAP_HOST: '127.0.0.1', MULTITAP_PORT: String(port), MULTITAP_DEPLOYMENT_KIND: 'docker', MULTITAP_DATA_DIR: directory, MULTITAP_PUBLISHED_PORT: '0.0.0.0:' + port, MULTITAP_SERVER_ADDRESS: '192.0.2.10', NODE_ENV: 'production', MULTITAP_HTTP_ORIGIN: '', MULTITAP_ALLOW_INSECURE_HTTP: '0' };
   const config = configuration(settings, { readAccessFile });
   assert.equal(config.bootstrapOnly, true); assert.equal(config.setupOrigin, origin); assert.equal(config.accessConfig ?? null, null);
@@ -265,8 +281,12 @@ test('the first policy of a fresh install, with an HTTPS address this server can
   const next = { protocol: 'server-access-v1', primaryOrigin: secure, trustedProxies: ['127.0.0.1'], https: { enabled: true, origin: secure, mode: 'proxy', listenHost: '0.0.0.0', listenPort: port },
     http: { enabled: true, origin, listenHost: '0.0.0.0', listenPort: port } };
   const tested = await call('/api/v1/admin/server-access/test', { method: 'POST', data: { config: next, baseRevision: first.revision }, headers: admin });
-  assert.equal(tested.status, 200, JSON.stringify(tested.body)); assert.equal(tested.body.confirmation, 'outside');
-  assert.deepEqual(tested.body.checks.filter(check => check.name === 'address').map(check => [check.origin, check.status]), [[secure, 'failed'], [origin, 'passed']]);
+  assert.equal(tested.status, 200, JSON.stringify(tested.body));
+  assert.deepEqual(tested.body.checks.filter(check => check.name === 'address'), [
+    { name: 'address', origin: secure, status: 'failed', code: 'server_access_address_closed' },
+    { name: 'address', origin, status: 'passed', code: 'server_access_address_reached' },
+  ]);
+  assert.equal(tested.body.confirmation, 'outside');
   assert.equal((await call('/admin/', { headers: outsideAt })).status, 403);
   const accepted = await call('/api/v1/admin/server-access/save', { method: 'POST', data: { config: next, testId: tested.body.testId, baseRevision: first.revision, confirm: true, outside: true }, headers: admin });
   assert.equal(accepted.status, 202, JSON.stringify(accepted.body));
