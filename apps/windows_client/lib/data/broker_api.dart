@@ -56,6 +56,7 @@ import 'stream_stats_report.dart';
 import 'stream_observability.dart';
 import 'desktop_previews.dart';
 import 'notices.dart';
+import 'windows_roots.dart';
 
 import 'dart:convert';
 import 'dart:io';
@@ -2156,8 +2157,8 @@ class HttpBrokerApi
     this.requestSessionResume = false,
     this.requestPcLoginReplacement = false,
     this.requestStreamTakeoverContext = false,
-  }) : _http = client ?? HttpClient(),
-       _cleanupClientFactory = cleanupClientFactory ?? HttpClient.new,
+  }) : _http = client ?? brokerHttpClient(),
+       _cleanupClientFactory = cleanupClientFactory ?? brokerHttpClient,
        decoderLimits = decoderLimits ?? nativeDecoderLimits,
        streamAdmission =
            streamAdmission ??

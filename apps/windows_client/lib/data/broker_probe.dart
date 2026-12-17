@@ -4,6 +4,7 @@ import 'dart:io';
 
 import 'client_settings.dart';
 import 'broker_transport.dart';
+import 'windows_roots.dart';
 import '../l10n/l10n.dart';
 
 class BrokerProbeResult {
@@ -69,7 +70,7 @@ Future<BrokerProbeResult> probeBroker(
   final priorToken = validOrigin.scheme == 'http' && httpConsentOrigin == null
       ? BrokerTransport.token(validOrigin)
       : null;
-  final client = clientFactory?.call() ?? HttpClient();
+  final client = clientFactory?.call() ?? brokerHttpClient();
   client.connectionTimeout = timeout;
   final clock = Stopwatch()..start();
   var observing = true;

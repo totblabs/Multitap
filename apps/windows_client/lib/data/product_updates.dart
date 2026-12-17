@@ -1,5 +1,6 @@
 import 'broker_transport.dart';
 import 'broker_probe.dart';
+import 'windows_roots.dart';
 
 import 'dart:async';
 import 'dart:convert';
@@ -251,7 +252,8 @@ abstract class RangeUpdateTransport implements UpdateTransport {
 }
 
 class HttpsUpdateTransport implements RangeUpdateTransport {
-  final _client = HttpClient()..connectionTimeout = const Duration(seconds: 12);
+  final _client = brokerHttpClient()
+    ..connectionTimeout = const Duration(seconds: 12);
   @override
   Future<UpdateResponse> get(Uri uri) => _get(uri);
   @override

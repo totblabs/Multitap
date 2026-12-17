@@ -1,12 +1,14 @@
 import 'broker_transport.dart';
 import 'broker_probe.dart';
+import 'windows_roots.dart';
 
 import 'dart:io';
 
 // A broker session URL is validated before this call. Refuse redirects too:
 // an HTTP redirect must never move its Authorization header to another target.
 class _NoRedirectClient implements HttpClient {
-  final _client = HttpClient()..connectionTimeout = const Duration(seconds: 12);
+  final _client = brokerHttpClient()
+    ..connectionTimeout = const Duration(seconds: 12);
   @override
   Future<HttpClientRequest> openUrl(String method, Uri url) async {
     final request = await _client.openUrl(method, url);

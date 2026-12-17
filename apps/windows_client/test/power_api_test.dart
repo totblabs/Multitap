@@ -85,6 +85,11 @@ class ApiRequest extends Fake implements HttpClientRequest {
 }
 
 class ApiClient extends Fake implements HttpClient {
+  // brokerHttpClient sets it on Windows (windows_roots.dart); no socket here.
+  @override
+  set connectionFactory(
+    Future<ConnectionTask<Socket>> Function(Uri, String?, int?)? factory,
+  ) {}
   final responses = <(int, Map<String, dynamic>)>[];
   final requests = <ApiRequest>[];
   @override
