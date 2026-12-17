@@ -177,4 +177,64 @@ void main() {
     expect(attempts.roots, [null]);
     expect(attempts.cancelled, 1);
   });
+
+  // Every channel of a session is a WebSocket, and its address has no port.
+  // 1.1.67 opened port 0 for it: sign-in worked and no desktop connected.
+  group('a WebSocket through the broker client', () {
+    late HttpServer server;
+    final opened = <String>[];
+
+    setUp(() async {
+      opened.clear();
+      server = await HttpServer.bind(InternetAddress.loopbackIPv4, 0);
+      server.listen((request) async {
+        final socket = await WebSocketTransformer.upgrade(request);
+        socket.listen(socket.add, onDone: socket.close);
+      });
+    });
+    tearDown(() => server.close(force: true));
+
+    Future<ConnectionTask<Socket>> local(String address) {
+      opened.add(address);
+      return Socket.startConnect(server.address, server.port);
+    }
+
+    Future<void> echo(String address) async {
+      final client = brokerHttpClient(
+        roots: WindowsRoots(
+          ask: (_, _) => fail('Windows was asked'),
+          connect: (uri, _) => local('tls ${uri.host}:${uri.port}'),
+        ),
+      );
+      addTearDown(() => client.close(force: true));
+      final socket = await WebSocket.connect(address, customClient: client);
+      socket.add('picture');
+      expect(await socket.first, 'picture');
+      await socket.close();
+    }
+
+    test('opens port 443 for a wss address without a port', () async {
+      await echo('wss://server.example/relay?session=1');
+      expect(opened, ['tls server.example:443']);
+    });
+
+    test('keeps the port a wss address has', () async {
+      await echo('wss://server.example:8443/relay');
+      expect(opened, ['tls server.example:8443']);
+    });
+
+    test('opens port 80 for a ws address without a port', () async {
+      final real = server;
+      await IOOverrides.runZoned(
+        () => echo('ws://server.example/relay'),
+        socketStartConnect: (host, port, {sourceAddress, sourcePort = 0}) {
+          opened.add('tcp $host:$port');
+          return Zone.root.run(
+            () => Socket.startConnect(real.address, real.port),
+          );
+        },
+      );
+      expect(opened, ['tcp server.example:80']);
+    });
+  }, skip: Platform.isWindows ? false : 'Only Windows uses its own connection');
 }

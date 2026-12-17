@@ -103,16 +103,26 @@ class WindowsRoots {
 }
 
 /// The client for every connection to a Multitap server.
-HttpClient brokerHttpClient() {
+HttpClient brokerHttpClient({WindowsRoots? roots}) {
   final client = HttpClient();
   if (Platform.isWindows) {
     client.connectionFactory = (uri, proxyHost, proxyPort) {
       if (proxyHost != null && proxyPort != null) {
         return Socket.startConnect(proxyHost, proxyPort);
       }
-      return uri.isScheme('https')
-          ? WindowsRoots.instance.connect(uri)
-          : Socket.startConnect(uri.host, uri.port);
+      // WebSocket.connect hands over a ws or wss address without a port as
+      // port 0. HttpClient corrects that only for connections it opens itself.
+      final secure = uri.isScheme('https');
+      final target = uri.port == 0
+          ? uri.replace(
+              port: secure
+                  ? HttpClient.defaultHttpsPort
+                  : HttpClient.defaultHttpPort,
+            )
+          : uri;
+      return secure
+          ? (roots ?? WindowsRoots.instance).connect(target)
+          : Socket.startConnect(target.host, target.port);
     };
   }
   return client;
