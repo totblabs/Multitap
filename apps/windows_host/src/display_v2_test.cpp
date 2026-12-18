@@ -457,6 +457,41 @@ int restoreFailureCases(){
     require(session.restore().outcome==DisplayV2Outcome::failed&&m.bytes&&w.applies==applies,"Ineligible restore changed Windows or dropped the state");
     w.eligible=true;DisplaySessionV2 later(access(w,m,false));require(later.restore().ok()&&!m.bytes,"Unlocked recovery did not restore");requireOriginal(w,false,"Unlocked recovery did not restore");++passed;
   }
+  // A state that could not be read at the stop (another program held the file that moment) is not damaged content: it stays,
+  // unchanged, and the next attempt restores it. Repeated attempts give it up (discardStale), as for a saved adapter that stayed gone.
+  {World w;Memory m;DisplaySessionV2 session(access(w,m));
+    require(session.start("s",2560,1440,true,deadline(w)).ok,"Fixture start failed");
+    m.throwLoad=true;const auto applies=w.applies;const auto kept=m.bytes;
+    const auto failed=session.restore();
+    require(failed.outcome==DisplayV2Outcome::failed&&failed.stage==displayV2Stage::state&&m.bytes==kept&&!m.discards&&w.applies==applies,"A state that could not be read was discarded or changed displays");
+    require(!session.savedStatePresentEvidence(),"A state that could not be read was reported present or absent");
+    m.throwLoad=false;DisplaySessionV2 later(access(w,m,false));require(later.restore().ok()&&!m.bytes,"The next attempt did not restore the state that could not be read");
+    requireOriginal(w,false,"The next attempt did not restore the original");++passed;
+  }
+  {World w;Memory m;DisplaySessionV2 session(access(w,m));
+    require(session.start("s",2560,1440,true,deadline(w)).ok,"Fixture start failed");
+    m.throwLoad=true;auto a=access(w,m,false);a.discardStale=[]{return true;};DisplaySessionV2 later(a);
+    const auto given=later.restore();
+    require(m.discards==1&&!m.bytes&&given.outcome!=DisplayV2Outcome::failed,"Repeated attempts did not give up a state that stayed unreadable");++passed;
+  }
+  // The restore's own SDK size change makes Windows switch on a display that was off before the stream (a vGPU head beside the
+  // console, the count case of 2026-11-19 at a stop): the reading at the restore's start listed it, so it goes back off and the
+  // original comes back, not a refusal of a display the plan could not identify.
+  {World w(true);Memory m;w.extra().active=false;DisplaySessionV2 session(access(w,m));
+    require(session.start("s",2560,1440,true,deadline(w)).ok,"Fixture start failed");
+    w.afterResize=[](World& world){auto& e=world.extra();e.active=true;e.x=1024;e.y=0;e.width=e.dbWidth;e.height=e.dbHeight;};
+    const auto restored=session.restore();
+    require(restored.outcome==DisplayV2Outcome::restored&&!m.bytes,"A display Windows switched on during the restore failed the restore");
+    require(!w.extra().active,"A display Windows switched on during the restore was left on");
+    requireOriginal(w,false,"The original did not come back beside a display Windows switched on");++passed;
+  }
+  // One that was not listed at the restore's start (connected meanwhile) is still not switched off: the restore refuses as before.
+  {World w;Memory m;DisplaySessionV2 session(access(w,m));
+    require(session.start("s",2560,1440,true,deadline(w)).ok,"Fixture start failed");
+    w.afterResize=[](World& world){world.displays.push_back({extraAdapter,0,extraTarget,false,true,1024,0,800,600,75,1,DISPLAYCONFIG_ROTATION_IDENTITY,800,600});};
+    const auto refused=session.restore();
+    require(refused.outcome==DisplayV2Outcome::failed&&m.bytes&&w.extra().active,"A display connected during the restore was switched off or the state dropped");++passed;
+  }
   return passed;
 }
 int noLatchCases(){
@@ -1441,6 +1476,38 @@ int restCases(){
     require(!result.ok&&result.applyAttempted&&result.reason=="native_topology_apply_failed"&&w.owned().active&&!w.applies,"A refused rest reported success or changed the displays");++passed;}
   return passed;
 }
+// resize-accept-v1 (docs/remote-session-protocol.md): a resize asked while
+// this session cannot change the display (a UAC prompt on the secure desktop,
+// a lock) or at a mode the provider refuses changes nothing: no SDK call, no
+// Windows change, no restore, and the session stays active, so its stream
+// goes on. The worker asks resizeRefusal() before it stops the stream;
+// resize() answers the same when the desktop goes away in between.
+int secureDesktopResizeCases(){
+  int passed=0;
+  {World w;Memory m;auto a=access(w,m);a.modeSupported=[](DWORD width,DWORD){return width!=1602;};DisplaySessionV2 session(std::move(a));
+    require(session.start("s",2560,1440,true,deadline(w)).ok,"Fixture start failed");
+    const auto applies=w.applies,resizes=w.resizes,saves=m.saves;const auto bytes=m.bytes;
+    w.eligible=false;
+    const auto refusal=session.resizeRefusal(1600,900);
+    require(refusal&&!refusal->ok&&refusal->stage==displayV2Stage::ineligible&&refusal->unchanged&&!refusal->restore,"The secure desktop did not refuse the resize unchanged");
+    const auto refused=session.resize(1600,900,deadline(w));
+    require(!refused.ok&&refused.stage==displayV2Stage::ineligible&&refused.unchanged&&!refused.restore&&session.active(),"A resize on the secure desktop restored or ended the display session");
+    require(w.applies==applies&&w.resizes==resizes&&m.saves==saves&&m.bytes==bytes,"A refused resize changed Windows or the saved state");
+    requireStreaming(w,2560,1440,true,"A refused resize changed the streamed output");++passed;
+    w.eligible=true;
+    const auto mode=session.resizeRefusal(1602,900);
+    require(mode&&mode->modeUnsupported&&mode->unchanged&&!mode->restore&&session.active()&&w.resizes==resizes,"A mode the provider refuses was not refused unchanged");++passed;
+    require(!session.resizeRefusal(1600,900),"An eligible resize was refused");
+    require(session.resize(1600,900,deadline(w)).ok,"The resize after the secure desktop closed failed");
+    requireStreaming(w,1600,900,true,"The resize after the secure desktop closed left a wrong layout");
+    require(session.restore().outcome==DisplayV2Outcome::restored&&!m.bytes,"The stop after a refused resize did not restore");
+    requireOriginal(w,false,"The stop after a refused resize did not put the original back");++passed;
+  }
+  {World w;Memory m;DisplaySessionV2 session(access(w,m));
+    const auto inactive=session.resizeRefusal(1600,900);
+    require(inactive&&!inactive->ok&&!inactive->unchanged&&inactive->reason=="display_v2_inactive","An inactive session's resize was not refused as a failure");++passed;}
+  return passed;
+}
 int main(int argc,char** argv){
   try{
     if(argc==2&&std::string(argv[1])=="--sdk-ccd-mismatch"){sdkCcdMismatchCases();return 0;}
@@ -1453,6 +1520,7 @@ int main(int argc,char** argv){
     passed+=sdkCcdMismatchCases();
     passed+=stageTimingCases();
     passed+=happyPathCases();
+    passed+=secureDesktopResizeCases();
     passed+=positionToleranceCases();
     passed+=foreignChangeCases();
     passed+=inactiveConsoleCases();

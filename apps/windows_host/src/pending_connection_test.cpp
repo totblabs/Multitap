@@ -56,6 +56,65 @@ void verificationCodeMatchesBroker(){
   Fixture rejected;rejected.begin();rejected.transport=[](const auto&,const auto&){return response("rejected",true);};tickConnectionRequest(rejected.access);
   require(std::holds_alternative<std::nullptr_t>(JsonParser::parse(publicConnectionRequest(rejected.state)).get("verificationCode").value),"A rejected request still shows a code");
 }
+// A refusal before the server holds the request says why and shows no
+// verification code (the console has nothing to compare it with); the Host
+// keeps its key and sends the same request again.
+void refusedCreateSaysWhy(){
+  struct Refusal{DWORD status;const char* code;const char* error;};
+  for(const auto& refusal:{Refusal{428,"proxmox_setup_required","server_setup_required"},Refusal{429,"host_request_capacity","server_busy"},Refusal{429,"too_many_host_requests","server_busy"},Refusal{409,"host_request_pending","requests_pending"},Refusal{409,"host_request_conflict","request_refused"},Refusal{400,"invalid_host_metadata","request_refused"},Refusal{403,"origin_not_allowed","request_refused"},Refusal{503,"admin_unavailable","network_unavailable"},Refusal{502,"","network_unavailable"}}){
+    Fixture f;f.begin();f.transport=[&](const auto&,const auto&)->Json{throw BrokerHttpError(refusal.status,refusal.code);};
+    tickConnectionRequest(f.access);
+    const auto shown=JsonParser::parse(publicConnectionRequest(f.state));
+    require(f.state->status=="pending"&&f.state->id.empty()&&f.state->key==key&&f.state->error==refusal.error,"A refused request lost its key or its reason");
+    require(shown.get("error").string()==refusal.error&&std::holds_alternative<std::nullptr_t>(shown.get("verificationCode").value),"A request the server did not take shows a code, or no reason");
+    require(shown.get("cancelProtocol").string()=="cancel-request-v1"&&shown.get("cancelRevision").string()==connectionCancellationRevision(*f.state),"A refused request cannot be cancelled");
+    f.advance();f.transport=[](const auto&,const auto&){return response("pending",true);};tickConnectionRequest(f.access);
+    const auto taken=JsonParser::parse(publicConnectionRequest(f.state));
+    require(f.bodies.size()==2&&f.bodies[0]==f.bodies[1]&&f.state->id==requestId&&f.state->error.empty()&&taken.get("verificationCode").string()=="49J2-HQP1","The request the server took later is another one, or shows no code");
+  }
+  // A status check the server refuses keeps the code: the server holds the request.
+  Fixture f;f.begin();tickConnectionRequest(f.access);f.advance();f.transport=[](const auto&,const auto&)->Json{throw BrokerHttpError(429,"too_many_host_request_polls");};tickConnectionRequest(f.access);
+  require(f.state->error=="network_unavailable"&&JsonParser::parse(publicConnectionRequest(f.state)).get("verificationCode").string()=="49J2-HQP1","A request the server holds lost its code on a refused status check");
+}
+// The request's life is counted on this Windows' clock from the server's
+// answers; the server's own time is not compared with it. A clock an hour
+// ahead of the server's, or two days behind it, still asks and registers.
+void clockOffsetStillRegisters(){
+  for(const int64_t offset:{int64_t(60*60*1000),-int64_t(2*24*60*60*1000)}){
+    Fixture f;f.now=uint64_t(int64_t(f.now)+offset);f.begin();tickConnectionRequest(f.access);const auto taken=f.now;
+    require(f.state->id==requestId&&f.state->error.empty(),"An answer was refused for the clock's offset");
+    f.advance();tickConnectionRequest(f.access);
+    require(f.sends==2&&f.state->status=="pending"&&f.state->key==key,"A clock off the server's ended the request at once");
+    // Shown on this Windows' clock: ten minutes from the server taking it.
+    require(connectionExpiry(JsonParser::parse(publicConnectionRequest(f.state)).get("expiresAt").string())==taken+10*60*1000,"The request's deadline is not shown on this Windows' clock");
+    // One answer lost: the Host asks again (ten minutes from the last answer).
+    f.transport=[](const auto&,const auto&)->Json{throw std::runtime_error("Fixture dropped status response");};f.advance();tickConnectionRequest(f.access);
+    require(f.sends==3&&f.state->status=="pending"&&f.state->key==key&&f.state->failures==1,"A lost answer was not counted");
+    f.advance();f.transport=[](const auto&,const auto&){return response("approved",false,true);};
+    require(tickConnectionRequest(f.access)&&f.state->committed,"A clock off the server's ended the request at a lost answer, or never completed the approval");
+  }
+  // Windows setting its clock hours forward during the request: the server
+  // still answers, so the Host still asks.
+  Fixture f;f.begin();tickConnectionRequest(f.access);f.now+=9*60*60*1000ULL;tickConnectionRequest(f.access);
+  require(f.sends==2&&f.state->status=="pending"&&f.state->key==key,"A clock set forward during the request ended it");
+}
+// The Host stops asking ten minutes after the server last answered, and only
+// while it gets no answer: a request the server took late (after refusals) is
+// not ended by the time the refusals began.
+void deadlineFollowsTheServer(){
+  {Fixture f;f.begin();const auto begun=f.now;f.transport=[](const auto&,const auto&)->Json{throw BrokerHttpError(428,"proxmox_setup_required");};
+    while(f.now<begun+5*60*1000){tickConnectionRequest(f.access);f.now+=30000;}
+    f.transport=[](const auto&,const auto&){return response("pending",true);};tickConnectionRequest(f.access);require(f.state->id==requestId,"The late answer was not taken");
+    f.now=begun+10*60*1000+1;const int sends=f.sends;tickConnectionRequest(f.access);
+    require(f.sends==sends+1&&f.state->status=="pending"&&f.state->key==key,"A request the server took late ended ten minutes after the first refusal");}
+  {Fixture f;f.begin();tickConnectionRequest(f.access);const auto answered=f.now;f.transport=[](const auto&,const auto&)->Json{throw std::runtime_error("Fixture network down");};
+    f.advance();tickConnectionRequest(f.access);require(f.state->status=="pending"&&f.state->failures==1,"A lost answer was not counted");
+    f.now=answered+10*60*1000;tickConnectionRequest(f.access);
+    require(f.state->status=="expired"&&f.state->key.empty()&&!f.state->active(),"A request the server stopped answering never ended");}
+  {Fixture f;f.begin();f.transport=[](const auto&,const auto&)->Json{throw BrokerHttpError(428,"proxmox_setup_required");};tickConnectionRequest(f.access);
+    f.now+=10*60*1000;const int sends=f.sends;tickConnectionRequest(f.access);
+    require(f.sends==sends&&f.state->status=="expired"&&f.state->error=="server_setup_required"&&f.state->key.empty(),"A request refused for ten minutes did not end with its reason");}
+}
 bool actualKernelMutex(){if(!elevated())return false;const auto name=L"Global\\MultitapHost.QA.Pending."+randomName();auto owner=nativeConnectionLock(name.c_str(),0);require(bool(owner),"Owned QA kernel mutex could not be acquired");bool excluded=false;std::thread contender([&]{try{excluded=!nativeConnectionLock(name.c_str(),0);}catch(...){}});contender.join();require(excluded,"Second thread entered the same pending network mutex");owner.reset();bool released=false;std::thread successor([&]{try{released=bool(nativeConnectionLock(name.c_str(),100));}catch(...){}});successor.join();require(released,"QA kernel mutex did not release");return true;}
 int targetedCancellation(){
   int passed=0;
@@ -91,4 +150,4 @@ int targetedCancellation(){
   return passed;
 }
 }
-int main(){try{pendingPreservesRegistration();createApprovedNeedsStatus();lostCreateKeepsKey();failedCommitResumesSealedApproval();terminalSaveFailureStillSignalsReload();lateApprovalAfterCancelIsDiscarded();lateOldOriginCannotReplaceNewRequest();cancellationRecoversUnknownId();approvedCancellationContinuesRegistration();invalidApprovalDoesNotCommit();expiredRejectedAndWrongMachineStop();actualDesktopIdContract();networkLeaseAndReplacementGuards();parsingAndEntropy();actualMachineDpapiDummy();aclPolicy();verificationCodeMatchesBroker();const auto cancellationCases=targetedCancellation();const bool kernelMutex=actualKernelMutex();std::cout<<"{\"kind\":\"pending-host-connection-components\",\"approvedPve149Fixture\":true,\"injectedStateTransportCases\":14,\"targetedCancellationCases\":"<<cancellationCases<<",\"osCryptoRandomKeys\":3,\"privateAclDescriptorCases\":3,\"actualOwnedKernelMutexExclusion\":"<<(kernelMutex?"true":"false")<<",\"machineDpapiDummyRoundtrip\":true,\"actualBrokerRequest\":false,\"programDataWritten\":false,\"installedServiceChanged\":false,\"driverChanged\":false}\n";return 0;}catch(const std::exception& error){std::cerr<<error.what()<<'\n';return 1;}}
+int main(){try{pendingPreservesRegistration();createApprovedNeedsStatus();lostCreateKeepsKey();failedCommitResumesSealedApproval();terminalSaveFailureStillSignalsReload();lateApprovalAfterCancelIsDiscarded();lateOldOriginCannotReplaceNewRequest();cancellationRecoversUnknownId();approvedCancellationContinuesRegistration();invalidApprovalDoesNotCommit();expiredRejectedAndWrongMachineStop();actualDesktopIdContract();networkLeaseAndReplacementGuards();parsingAndEntropy();actualMachineDpapiDummy();aclPolicy();verificationCodeMatchesBroker();refusedCreateSaysWhy();clockOffsetStillRegisters();deadlineFollowsTheServer();const auto cancellationCases=targetedCancellation();const bool kernelMutex=actualKernelMutex();std::cout<<"{\"kind\":\"pending-host-connection-components\",\"approvedPve149Fixture\":true,\"injectedStateTransportCases\":17,\"targetedCancellationCases\":"<<cancellationCases<<",\"osCryptoRandomKeys\":3,\"privateAclDescriptorCases\":3,\"actualOwnedKernelMutexExclusion\":"<<(kernelMutex?"true":"false")<<",\"machineDpapiDummyRoundtrip\":true,\"actualBrokerRequest\":false,\"programDataWritten\":false,\"installedServiceChanged\":false,\"driverChanged\":false}\n";return 0;}catch(const std::exception& error){std::cerr<<error.what()<<'\n';return 1;}}

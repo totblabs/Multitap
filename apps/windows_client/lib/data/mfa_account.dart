@@ -18,37 +18,46 @@ class MfaAccountStatus {
 }
 
 class MfaEnrollment {
-  MfaEnrollment._(this._token, this._secret, this._uri, this.expiresAt, this._received)
+  MfaEnrollment._(this._token, this._secret, this._uri, this.expiresAt, this._received, this._lifetime)
       : _age = Stopwatch()..start();
   String? _token, _secret;
   Uri? _uri;
   final DateTime expiresAt, _received;
   final Stopwatch _age;
+  /// The server's lifetime, sent when the app asks (X-Multitap-Mfa-Lifetime):
+  /// counted from receipt, as the PC clock can be minutes off the server's.
+  final Duration? _lifetime;
   String get token => _token ?? '';
   String get secret => _secret ?? '';
   Uri? get uri => _uri;
   Duration get remaining {
     if (_token == null) { return Duration.zero; }
+    final lifetime = _lifetime;
+    if (lifetime != null) { final left = lifetime - _age.elapsed; return left.isNegative ? Duration.zero : left; }
     final initial = Duration(milliseconds: expiresAt.difference(_received).inMilliseconds.clamp(0, 120000).toInt());
     final monotonic = initial - _age.elapsed, wall = expiresAt.difference(DateTime.now());
     final left = monotonic < wall ? monotonic : wall;
     return left.isNegative ? Duration.zero : left;
   }
   factory MfaEnrollment.parse(Object? value, {DateTime? receivedAt}) {
-    if (!_shape(value, {'protocol', 'setupToken', 'expiresAt', 'secret', 'uri'})) { _invalid(); }
-    final map = value as Map;
+    const keys = {'protocol', 'setupToken', 'expiresAt', 'secret', 'uri'};
+    final timed = value is Map && value.containsKey('expiresInMs');
+    if (!_shape(value, timed ? {...keys, 'expiresInMs'} : keys)) { _invalid(); }
+    final map = value as Map, lifetime = map['expiresInMs'];
+    if (timed && (lifetime is! int || lifetime < 1 || lifetime > 120000)) { _invalid(); }
     final received = receivedAt ?? DateTime.now();
     final expiry = map['expiresAt'] is String ? DateTime.tryParse(map['expiresAt'] as String) : null;
     final uri = map['uri'] is String ? Uri.tryParse(map['uri'] as String) : null;
     if (map['protocol'] != 'mfa-v1' || map['setupToken'] is! String ||
         !RegExp(r'^[A-Za-z0-9_-]{43}$').hasMatch(map['setupToken'] as String) ||
         map['secret'] is! String || !RegExp(r'^[A-Z2-7]{32}$').hasMatch(map['secret'] as String) ||
-        expiry == null || !expiry.isAfter(received) ||
+        expiry == null || (!timed && !expiry.isAfter(received)) ||
         uri == null || uri.scheme != 'otpauth' || uri.host != 'totp' || uri.userInfo.isNotEmpty || uri.hasFragment ||
         uri.queryParametersAll.length != 5 || uri.queryParametersAll.values.any((values) => values.length != 1) ||
         uri.queryParameters['secret'] != map['secret'] || uri.queryParameters['issuer'] != 'Multitap' ||
         uri.queryParameters['algorithm'] != 'SHA1' || uri.queryParameters['digits'] != '6' || uri.queryParameters['period'] != '30') { _invalid(); }
-    return MfaEnrollment._(map['setupToken'] as String, map['secret'] as String, uri, expiry, received);
+    return MfaEnrollment._(map['setupToken'] as String, map['secret'] as String, uri, expiry, received,
+        timed ? Duration(milliseconds: lifetime as int) : null);
   }
   void forget() { _token = null; _secret = null; _uri = null; _age.stop(); }
   @override

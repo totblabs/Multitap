@@ -65,7 +65,13 @@ bool InstallerPresent(const std::wstring& directory) {
 }
 }  // namespace
 
-std::string InstallUsbDk(const std::wstring& directory) {
+bool WaitForInstaller(HANDLE process, HANDLE stop, DWORD milliseconds, DWORD& code) {
+  const HANDLE handles[2] = {process, stop};
+  if (WaitForMultipleObjects(stop ? 2 : 1, handles, FALSE, milliseconds) != WAIT_OBJECT_0) return false;
+  return GetExitCodeProcess(process, &code) != FALSE;
+}
+
+std::string InstallUsbDk(const std::wstring& directory, HANDLE stop) {
   const std::wstring path = directory + L"\\usbdk\\" + UsbDkInstaller::file;
   // Held without write sharing from the check to the end of the installation.
   HANDLE raw = CreateFileW(path.c_str(), GENERIC_READ, FILE_SHARE_READ, nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL | FILE_FLAG_OPEN_REPARSE_POINT, nullptr);
@@ -89,12 +95,11 @@ std::string InstallUsbDk(const std::wstring& directory) {
   execute.fMask = SEE_MASK_NOCLOSEPROCESS | SEE_MASK_NOASYNC; execute.lpVerb = L"runas";
   execute.lpFile = msiexec.c_str(); execute.lpParameters = arguments.c_str(); execute.lpDirectory = system; execute.nShow = SW_HIDE;
   if (!ShellExecuteExW(&execute) || !execute.hProcess) return GetLastError() == ERROR_CANCELLED ? "usbdk_elevation_cancelled" : "usbdk_install_failed";
-  PROCESS_INFORMATION process{}; process.hProcess = execute.hProcess;
-  const DWORD wait = WaitForSingleObject(process.hProcess, 5 * 60 * 1000);
+  // A window that closes meanwhile stops waiting; msiexec goes on by itself.
   DWORD code = 1;
-  if (wait == WAIT_OBJECT_0) GetExitCodeProcess(process.hProcess, &code);
-  CloseHandle(process.hProcess);
-  if (wait != WAIT_OBJECT_0) return "usbdk_install_failed";
+  const bool ended = WaitForInstaller(execute.hProcess, stop, 5 * 60 * 1000, code);
+  CloseHandle(execute.hProcess);
+  if (!ended) return "usbdk_install_failed";
   if (code == 3010 || code == 1641) return "usbdk_restart_required";
   return code == 0 ? "" : "usbdk_install_failed";
 }
@@ -102,8 +107,11 @@ std::string InstallUsbDk(const std::wstring& directory) {
 struct UsbCaptureChannel::State : std::enable_shared_from_this<UsbCaptureChannel::State> {
   struct Job { std::string method; M arguments; std::unique_ptr<flutter::MethodResult<V>> result; std::shared_ptr<std::atomic<bool>> cancelled; std::pair<std::string, int64_t> prepareKey; };
   struct Completion { std::unique_ptr<flutter::MethodResult<V>> result; V value; std::string error; DWORD nativeError = 0; };
-  explicit State(HWND window) : window(window) {}
+  explicit State(HWND window) : window(window), stopEvent(CreateEventW(nullptr, TRUE, FALSE, nullptr)) {}
+  ~State() { if (stopEvent) CloseHandle(stopEvent); }
   HWND window;
+  // Set when the window closes: a long wait in a job ends at once.
+  HANDLE stopEvent;
   // Every window's channel in this process. Each remote window has its own
   // engine, so "held by another window" is asked of the other engines
   // themselves: no copy that a closed window could leave behind. Never freed
@@ -157,7 +165,9 @@ struct UsbCaptureChannel::State : std::enable_shared_from_this<UsbCaptureChannel
   usb::Captures* Engine(usb::UsbDkApi::Failure* why = nullptr) {
     std::lock_guard engineGuard(engineMutex);   // both lanes may ask at once
     if (auto* existing = Current()) return existing;
-    auto api = usb::UsbDkApi::Load(why);
+    std::unique_ptr<usb::Api> api;
+    if (UsbCaptureChannel::test_api) api = UsbCaptureChannel::test_api();
+    else api = usb::UsbDkApi::Load(why);
     if (!api) return nullptr;
     auto made = std::make_unique<usb::Captures>(std::move(api), [weak = weak_from_this()](int64_t handle) {
       if (auto state = weak.lock()) {
@@ -286,12 +296,12 @@ struct UsbCaptureChannel::State : std::enable_shared_from_this<UsbCaptureChannel
       const auto* wantChild = storage ? std::get_if<bool>(storage) : nullptr;
       auto* engine = Current();
       uint32_t why = 0;
-      const int state = text && engine ? engine->WaitReturned(*text, wantChild && *wantChild, 10000, &why) : 0;
+      const int state = text && engine ? engine->WaitReturned(*text, wantChild && *wantChild, 10000, &why, stopEvent) : 0;
       Finish(std::move(job.result), V(M{{V("state"), V(int32_t(state))}, {V("why"), V(int64_t(why))}}));
     } else if (method == "install") {
       // msiexec succeeded: UsbDk must also answer, else it is installed but not
       // running (until Windows restarts, or Windows keeps it from starting).
-      const auto code = InstallUsbDk(ExecutableDirectory());
+      const auto code = InstallUsbDk(ExecutableDirectory(), stopEvent);
       std::string reason;
       if (code.empty() && Driver(reason) != "ready") Fail(std::move(job.result), "usbdk_not_running");
       else if (code.empty()) Finish(std::move(job.result), V());
@@ -429,13 +439,20 @@ void UsbCaptureChannel::Complete() {
 
 void UsbCaptureChannel::Shutdown() {
   if (!state_) return;
+  std::deque<State::Job> unrun;
   {
     std::lock_guard lock(state_->mutex);
     if (state_->stopped && !state_->query.worker.joinable() && !state_->deviceLane.worker.joinable()) return;
     state_->stopped = true;
+    unrun.swap(state_->query.jobs);
+    for (auto& job : state_->deviceLane.jobs) unrun.push_back(std::move(job));
+    state_->deviceLane.jobs.clear();
   }
+  if (state_->stopEvent) SetEvent(state_->stopEvent);
   state_->query.wake.notify_all();
   state_->deviceLane.wake.notify_all();
+  // The window that asked is closing: what has not started never runs.
+  for (auto& job : unrun) if (job.result) job.result->Error("usb_capture_failed", "The window was closed.");
   if (state_->query.worker.joinable()) state_->query.worker.join();
   if (state_->deviceLane.worker.joinable()) state_->deviceLane.worker.join();
   state_->watcher.reset();

@@ -185,6 +185,15 @@ inline DWORD attributesOf(HANDLE handle){
   if(!GetFileInformationByHandleEx(handle,FileAttributeTagInfo,&info,sizeof(info)))throw Failure{"payload_identity_unavailable"};
   return info.FileAttributes;
 }
+// A reparse point that names another place: a junction or a symbolic link (a
+// name surrogate). A folder or file OneDrive backs up (a cloud placeholder) or
+// a deduplicated file is a reparse point that only stands in for data kept
+// where it is.
+inline bool redirecting(HANDLE handle){
+  FILE_ATTRIBUTE_TAG_INFO info{};
+  if(!GetFileInformationByHandleEx(handle,FileAttributeTagInfo,&info,sizeof(info)))throw Failure{"payload_identity_unavailable"};
+  return (info.FileAttributes&FILE_ATTRIBUTE_REPARSE_POINT)&&IsReparseTagNameSurrogate(info.ReparseTag);
+}
 struct Identity {unsigned long long volume=0;std::array<unsigned char,16> id{};};
 inline bool sameIdentity(const Identity& a,const Identity& b){return a.volume==b.volume&&a.id==b.id;}
 inline Identity identityOf(HANDLE handle){
@@ -212,6 +221,21 @@ inline void plainChain(std::wstring path,const std::wstring& top){
     if(attributes==INVALID_FILE_ATTRIBUTES||!(attributes&FILE_ATTRIBUTE_DIRECTORY))throw Failure{"payload_destination_missing"};
     if(attributes&FILE_ATTRIBUTE_REPARSE_POINT)throw Failure{"payload_link_refused"};
     if(path.size()<=3||(!top.empty()&&sameText(path,top)))return;
+    const size_t slash=path.find_last_of(L'\\');
+    if(slash==std::wstring::npos)return;
+    path.resize(slash<3?3:slash);
+  }
+}
+// The user's desktop and every ancestor up to the drive root: no junction or
+// symbolic link anywhere, as in plainChain, while the folders OneDrive backs
+// up (cloud placeholders, which redirect nothing) are plain here. Program
+// Files keeps plainChain.
+inline void desktopChain(std::wstring path){
+  for(;;){
+    Handle folder(CreateFileW(path.c_str(),FILE_READ_ATTRIBUTES,FILE_SHARE_READ|FILE_SHARE_WRITE|FILE_SHARE_DELETE,nullptr,OPEN_EXISTING,FILE_FLAG_BACKUP_SEMANTICS|FILE_FLAG_OPEN_REPARSE_POINT,nullptr));
+    if(!folder||!(attributesOf(folder.get())&FILE_ATTRIBUTE_DIRECTORY))throw Failure{"payload_destination_missing"};
+    if(redirecting(folder.get()))throw Failure{"payload_link_refused"};
+    if(path.size()<=3)return;
     const size_t slash=path.find_last_of(L'\\');
     if(slash==std::wstring::npos)return;
     path.resize(slash<3?3:slash);
@@ -516,7 +540,7 @@ inline void replaceFile(const std::wstring& path,const std::vector<char>& bytes)
 inline std::optional<std::vector<char>> shortcutBytes(const std::wstring& path){
   Handle file(CreateFileW(path.c_str(),GENERIC_READ,FILE_SHARE_READ,nullptr,OPEN_EXISTING,FILE_FLAG_OPEN_REPARSE_POINT|FILE_FLAG_BACKUP_SEMANTICS,nullptr));
   if(!file){if(GetLastError()==ERROR_FILE_NOT_FOUND)return std::nullopt;throw Failure{"shortcut_unsafe"};}
-  if(attributesOf(file.get())&(FILE_ATTRIBUTE_DIRECTORY|FILE_ATTRIBUTE_REPARSE_POINT))throw Failure{"shortcut_unsafe"};
+  if((attributesOf(file.get())&FILE_ATTRIBUTE_DIRECTORY)||redirecting(file.get()))throw Failure{"shortcut_unsafe"};
   BY_HANDLE_FILE_INFORMATION info{};
   if(!GetFileInformationByHandle(file.get(),&info)||info.nNumberOfLinks!=1||!sameText(finalPath(file.get()),expectedFinal(path)))throw Failure{"shortcut_unsafe"};
   LARGE_INTEGER size{};
@@ -554,9 +578,11 @@ inline ShortcutResult WriteShortcut(const Shortcut& shortcut){
     Apartment apartment;
     const size_t slash=shortcut.path.find_last_of(L'\\');
     if(!canonicalPath(shortcut.path)||!canonicalPath(shortcut.boundary)||slash==std::wstring::npos)throw Failure{"shortcut_unavailable"};
-    const DWORD folder=GetFileAttributesW(shortcut.path.substr(0,slash<3?3:slash).c_str());
-    if(folder==INVALID_FILE_ATTRIBUTES||!(folder&FILE_ATTRIBUTE_DIRECTORY))throw Failure{"shortcut_folder_missing"};
-    if(folder&FILE_ATTRIBUTE_REPARSE_POINT)throw Failure{"shortcut_unsafe"};
+    // The folder itself, never what it names: a junction is refused, a folder
+    // OneDrive backs up is plain (redirecting).
+    Handle folder(CreateFileW(shortcut.path.substr(0,slash<3?3:slash).c_str(),FILE_READ_ATTRIBUTES,FILE_SHARE_READ|FILE_SHARE_WRITE|FILE_SHARE_DELETE,nullptr,OPEN_EXISTING,FILE_FLAG_BACKUP_SEMANTICS|FILE_FLAG_OPEN_REPARSE_POINT,nullptr));
+    if(!folder||!(attributesOf(folder.get())&FILE_ATTRIBUTE_DIRECTORY))throw Failure{"shortcut_folder_missing"};
+    if(redirecting(folder.get()))throw Failure{"shortcut_unsafe"};
     if(!plainFile(shortcut.target)||!plainFile(shortcut.icon))throw Failure{"shortcut_target_missing"};
     Com<IShellLinkW> link;
     if(FAILED(CoCreateInstance(CLSID_ShellLink,nullptr,CLSCTX_INPROC_SERVER,IID_PPV_ARGS(link.put()))))throw Failure{"shortcut_unavailable"};
@@ -866,7 +892,7 @@ inline std::vector<ClientShortcutRoot> clientShortcutRoots(const Roots& roots){
 inline std::string clientShortcutPreflight(const Roots& roots){
   try{
     if(!canonicalPath(roots.desktop))return "shortcut_unavailable";
-    plainChain(roots.desktop,{});
+    desktopChain(roots.desktop);
     if(const auto bytes=shortcutBytes(roots.desktop+L"\\Multitap.lnk"))
       if(!ownedClientTarget(shortcutTarget(*bytes),clientShortcutRoots(roots)))return "shortcut_foreign";
     return {};

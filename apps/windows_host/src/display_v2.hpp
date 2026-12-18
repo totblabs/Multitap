@@ -817,6 +817,11 @@ struct DisplayV2Result {
   // service's ordinary automatic recovery.
   bool countAttempted=false,displaysReturned=false,stateKept=false;
   bool modeUnsupported=false;
+  // Nothing was changed (no SDK call, no Windows change, no restore) and the
+  // session stays active: a mode the provider refuses, or a desktop this
+  // session cannot change now (a UAC prompt on the secure desktop, a lock).
+  // resize-accept-v1: the stream continues at its current size.
+  bool unchanged=false;
   // Diagnostics only: SDK size calls asked again after a refused or lost
   // reply, and confirmation rounds (capture binding) that needed a re-plan.
   uint32_t sdkRetries=0,confirmRetries=0;
@@ -936,18 +941,35 @@ class DisplaySessionV2 {
     if(!result.ok&&active_)result.restore=restore();
     result.owned=owned_;return result;
   }
-  // SDK size -> owned primary at the new size (console kept off) -> verify.
-  DisplayV2Result resize(DWORD width,DWORD height,uint64_t deadline,const Confirm& confirm={}){
+  // What refuses a single-output resize before anything changes (no SDK
+  // call, no Windows read, no restore): an inactive session (a failure), a
+  // mode the provider refuses or a desktop this session cannot change now
+  // (both `unchanged`, the session stays active). The worker asks before it
+  // stops the stream (resize-accept-v1), so a UAC prompt on the secure desktop
+  // keeps the stream it shows. Empty: resize() may go on.
+  std::optional<DisplayV2Result> resizeRefusal(DWORD width,DWORD height){
     DisplayV2Result result;
     try{
-      if(!active_)return fail(result,displayV2Stage::ineligible,"display_v2_inactive");
-      if(!modeSupported(width,height)){result.modeUnsupported=true;result.error=ERROR_NOT_SUPPORTED;return fail(result,displayV2Stage::sdk,"unsupported_display_mode");}
-      if(!eligible()){fail(result,displayV2Stage::ineligible,"display_v2_ineligible");}
-      else{
-        NativeCcdData before;
-        try{before=access_.query();}catch(const NativeTopologyWindowsError& error){result.error=error.code;fail(result,displayV2Stage::query,"display_v2_query_failed");}
-        if(!result.stage){const auto previous=owned_;settleConfirmed(result,confirm,deadline,[&]{change(result,before,width,height,deadline,true,&previous);});}
-      }
+      if(!active_)fail(result,displayV2Stage::ineligible,"display_v2_inactive");
+      else if(!modeSupported(width,height)){result.modeUnsupported=result.unchanged=true;result.error=ERROR_NOT_SUPPORTED;fail(result,displayV2Stage::sdk,"unsupported_display_mode");}
+      else if(!eligible()){result.unchanged=true;fail(result,displayV2Stage::ineligible,"display_v2_ineligible");}
+      else return std::nullopt;
+    }catch(...){result=DisplayV2Result{};fail(result,displayV2Stage::internal,"display_v2_internal");}
+    result.owned=owned_;return result;
+  }
+  // SDK size -> owned primary at the new size (console kept off) -> verify.
+  // A refusal (above) changes nothing and restores nothing; an internal error
+  // there restores, as every failed change does.
+  DisplayV2Result resize(DWORD width,DWORD height,uint64_t deadline,const Confirm& confirm={}){
+    if(auto refused=resizeRefusal(width,height)){
+      if(!refused->unchanged&&active_){refused->restore=restore();refused->owned=owned_;}
+      return std::move(*refused);
+    }
+    DisplayV2Result result;
+    try{
+      NativeCcdData before;
+      try{before=access_.query();}catch(const NativeTopologyWindowsError& error){result.error=error.code;fail(result,displayV2Stage::query,"display_v2_query_failed");}
+      if(!result.stage){const auto previous=owned_;settleConfirmed(result,confirm,deadline,[&]{change(result,before,width,height,deadline,true,&previous);});}
     }catch(...){if(!result.stage)result.stage=displayV2Stage::internal;result.ok=false;if(result.reason.empty())result.reason="display_v2_internal";}
     if(!result.ok)result.restore=restore();
     result.owned=owned_;return result;
@@ -1043,7 +1065,12 @@ class DisplaySessionV2 {
     DisplayV2RestoreResult out;active_=false;restoreStatePresence_.reset();
     const auto deadline=access_.now()+budgetMs;
     std::optional<DisplayV2State> saved;
-    try{const auto bytes=access_.store.load();restoreStatePresence_=bytes.has_value();if(!bytes)return out;saved=parseDisplayV2State(*bytes);}
+    // A read that failed (another program holding the file, its rights not readable that once) is not damaged content: the state
+    // stays for the service's next automatic attempt, as a stale adapter's does, until repeated attempts give it up (discardStale).
+    bool unread=false;std::optional<std::string> bytes;
+    try{bytes=access_.store.load();}catch(...){unread=true;}
+    if(unread&&!(access_.discardStale&&access_.discardStale())){out.outcome=DisplayV2Outcome::failed;out.stage=displayV2Stage::state;return out;}
+    try{if(unread)throw std::runtime_error("display_v2_state_unreadable");restoreStatePresence_=bytes.has_value();if(!bytes)return out;saved=parseDisplayV2State(*bytes);}
     catch(...){
       // Unusable state cannot block anything. Without it, only the identified
       // console of this live session can still be brought back.
@@ -1058,9 +1085,9 @@ class DisplaySessionV2 {
     const auto console=saved->console?saved->console:console_;
     const bool consoleExpected=console&&displayV2ConsoleActive(saved->ccd,*console);
     out.consoleExpected=consoleExpected;
-    std::vector<NativeDisplayTarget> current;
+    std::vector<NativeDisplayTarget> current;NativeCcdData atStart;
     try{
-      current=access_.restoreOwned?access_.restoreOwned():access_.owned();const auto fresh=access_.query();
+      current=access_.restoreOwned?access_.restoreOwned():access_.owned();const auto fresh=access_.query();atStart=fresh;
       out.consoleActive=console&&displayV2ConsoleActive(fresh,*console);
       const auto identity=preflightDisplayV2Restore(*saved,fresh,current,access_.retired);
       out.stale=identity.stale;
@@ -1106,7 +1133,13 @@ class DisplaySessionV2 {
     std::vector<DisplayV2Expected> expected;
     try{
       bool ownedOff=false;
-      const auto plan=planDisplayV2Restore(*saved,access_.query(),current,&expected,access_.retired,&ownedOff);
+      // The reading at the start lists every path of this boot: a display Windows switched on in reaction to the SDK size change above
+      // goes back off, not taken for one the plan cannot identify (as for a count at rest), but only beside a recorded display that
+      // stays on (the console, a monitor). Without one it may be the only display a person sees: the strict check refuses it as
+      // before (without proof of the console). One active and unrecorded at the start was refused by the check before it.
+      const auto now=access_.query();
+      auto plan=planDisplayV2Restore(*saved,now,current,&expected,access_.retired,&ownedOff,&atStart);
+      if(displayV2Foreign(plan,current,std::nullopt).empty())plan=planDisplayV2Restore(*saved,now,current,&expected,access_.retired,&ownedOff);
       const auto foreign=displayV2Foreign(plan,current,std::nullopt);
       // Owned outputs left off beside another display: Windows also remembers
       // that layout (as '1에만 표시' does), else it extends onto them again the

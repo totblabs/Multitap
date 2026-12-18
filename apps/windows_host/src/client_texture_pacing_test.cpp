@@ -415,7 +415,9 @@ std::string stalls(const multitap::RemoteEngine::Options& options) {
   const auto list = records();
   require(list.size() == before + 1, "A 300 ms publication gap did not leave one stall record");
   const auto& stall = std::get<flutter::EncodableList>(list.back());
-  require(stall.size() == 14 && std::get<int64_t>(stall[0]) == 1 && std::get<int64_t>(stall[2]) >= 300, "The stall record is not kind 1 with the gap");
+  require(stall.size() == 15 && std::get<int64_t>(stall[0]) == 1 && std::get<int64_t>(stall[2]) >= 300, "The stall record is not kind 1 with the gap");
+  // ptsGapMs (the 15th field, read by stream_stall.dart): the Host stamped the two frames one frame apart.
+  require(std::get<int64_t>(stall[14]) == 1000 / kFps, "The stall record does not carry the frames' PTS gap");
   engine.Stop();
   return "{\"case\":\"stall\",\"gapMs\":" + std::to_string(std::get<int64_t>(stall[2])) + "}";
 }
@@ -428,7 +430,13 @@ int main() {
     gpu.hardware_decode = true; gpu.gpu_present = true; gpu.allow_software_render = true; gpu.warp_render = true;
     // First: the pacing cases below are timing-sensitive on a loaded machine.
     const std::string s = stalls(cpu);
-    const std::string a = pacing(cpu, false), b = pacing(gpu, true);
+    const std::string a = pacing(cpu, false);
+    // gpu-pipeline publishes a GPU picture when the GPU has finished it and counts it
+    // (textureNotifyCalls, which this case waits for) with the next decode call, so the
+    // GPU case keeps the order before it. lossless_engine_smoke.cpp covers the pipeline.
+    multitap::RemoteEngine::test_no_gpu_pipeline = true;
+    const std::string b = pacing(gpu, true);
+    multitap::RemoteEngine::test_no_gpu_pipeline = false;
     const auto recording = record();
     const std::string c = lossless(recording, cpu, false), d = lossless(recording, gpu, true);
     const std::string e = fallback(), f = selection(gpu), g = environment();

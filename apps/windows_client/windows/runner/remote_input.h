@@ -42,6 +42,9 @@ class RemoteInput {
   HWND window_ = nullptr;
   HHOOK hook_ = nullptr;
   std::array<bool, 256> pressed_{};
+  // Down for Windows here when capture began: the press went to Windows, so
+  // the first release goes there too, or Windows keeps the key down.
+  std::array<bool, 256> outside_{};
   uint64_t capture_generation_ = 0;
   uintptr_t relative_toggle_generation_ = 0;
   bool relative_toggle_ = false, toggle_held_ = false;

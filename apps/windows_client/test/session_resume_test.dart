@@ -26,7 +26,11 @@ class Dials {
   final calls = <String>[];
   final sockets = <SessionSocket>[];
   Object? failure;
+
+  /// Holds the next dial until completed: the socket is being replaced.
+  Completer<void>? gate;
   Future<WebSocket> call(Uri url, String token, String resumeToken) async {
+    await gate?.future;
     // No expect() here: it runs inside the tester's pump.
     if (url.path != '/api/v1/sessions/$sessionId' ||
         token != 'fixture-only-token') {
@@ -46,6 +50,8 @@ RemoteSession resumable(
   Dials dials, {
   bool granted = true,
   Stopwatch? clock,
+  bool cursor = false,
+  bool scale = false,
 }) => RemoteSession(
   connection: BrokerConnection(
     sessionId: sessionId,
@@ -55,6 +61,12 @@ RemoteSession resumable(
     options: selectedOptions,
     sessionResume: granted,
     resumeGraceMs: 15000,
+    cursor: cursor,
+    relativeMouse: cursor,
+    cursorCompose: cursor,
+    cursorEcho: cursor,
+    caret: cursor,
+    displayScaleControl: scale,
   ),
   token: 'fixture-only-token',
   media: RecoveryMedia(),
@@ -207,6 +219,7 @@ void main() {
       await settle(t);
       expect(session.receivedBytes, greaterThan(bytes));
       expect(session.resuming, isFalse);
+      expect(session.transportResumes, 1);
       // The watchdog's ping goes out on the new socket.
       await t.pump(const Duration(seconds: 1));
       await settle(t);
@@ -216,6 +229,90 @@ void main() {
       await settle(t);
       expect(dials.calls, [tokenA, tokenB]);
       expect(session.closed, isFalse);
+      expect(session.transportResumes, 2);
+      await session.close();
+      await settle(t);
+    },
+  );
+
+  testWidgets(
+    'Cursor and caret requests the outage swallowed go again once it is back',
+    (t) async {
+      final first = SessionSocket(), dials = Dials();
+      final session = resumable(first, dials, cursor: true);
+      await streaming(t, session, first, token: tokenA);
+      List<Object?> sent(SessionSocket socket, String type) => [
+        for (final event in socket.sent)
+          if (event['type'] == type) event['on'],
+      ];
+      // Nothing used yet: a return sends none of them.
+      first.incoming.add(message('session.resuming'));
+      await settle(t);
+      first.incoming.add(message('session.resumed'));
+      await settle(t);
+      for (final type in ['cursor.compose', 'cursor.echo', 'caret.watch']) {
+        expect(sent(first, type), isEmpty, reason: type);
+      }
+      expect(session.composeCursor(true), isTrue);
+      expect(session.echoCursor(true), isTrue);
+      expect(session.watchCaret(true), isTrue);
+      expect(sent(first, 'cursor.compose'), [true]);
+      // The socket is lost; while it is replaced nothing can be sent, and
+      // the lock and the caret are let go.
+      final gate = dials.gate = Completer<void>();
+      unawaited(first.incoming.close());
+      await settle(t);
+      expect(session.resuming, isTrue);
+      expect(session.composeCursor(false), isTrue);
+      expect(session.watchCaret(false), isTrue);
+      gate.complete();
+      await settle(t);
+      final second = dials.sockets.single;
+      second.incoming.add(message('session.resumed', tokenB));
+      second.incoming.add(packet());
+      await settle(t);
+      expect(session.resuming, isFalse);
+      expect(sent(second, 'cursor.compose'), [false]);
+      expect(sent(second, 'cursor.echo'), [true]);
+      expect(sent(second, 'caret.watch'), [false]);
+      // The Host is away: the broker drops what it is sent meanwhile.
+      second.incoming.add(message('session.resuming'));
+      await settle(t);
+      expect(session.composeCursor(true), isTrue);
+      second.incoming.add(message('session.resumed'));
+      await settle(t);
+      expect(sent(second, 'cursor.compose'), [false, true, true]);
+      expect(session.closed, isFalse, reason: session.diagnosticCode);
+      await session.close();
+      await settle(t);
+    },
+  );
+
+  testWidgets(
+    'A scale chosen while the socket is replaced goes on the new one',
+    (t) async {
+      final first = SessionSocket(), dials = Dials();
+      final session = resumable(first, dials, scale: true);
+      await streaming(t, session, first, token: tokenA);
+      List<Object?> scales(SessionSocket socket) => [
+        for (final event in socket.sent)
+          if (event['type'] == 'display.scale') event['scale'],
+      ];
+      final gate = dials.gate = Completer<void>();
+      unawaited(first.incoming.close());
+      await settle(t);
+      expect(session.resuming, isTrue);
+      expect(session.requestDisplayScale(150), isTrue);
+      expect(scales(first), isEmpty);
+      gate.complete();
+      await settle(t);
+      final second = dials.sockets.single;
+      second.incoming.add(message('session.resumed', tokenB));
+      second.incoming.add(packet());
+      await settle(t);
+      expect(session.resuming, isFalse);
+      expect(scales(second), [150]);
+      expect(session.closed, isFalse, reason: session.diagnosticCode);
       await session.close();
       await settle(t);
     },

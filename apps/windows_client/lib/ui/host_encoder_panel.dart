@@ -65,6 +65,14 @@ class _HostEncoderPanelState extends State<HostEncoderPanel> {
       for (final a in _settings.adapters)
         if (a.candidate) a,
   ];
+  // The saved GPU is not in Windows' list now (another identity after a
+  // restart or a driver change): the Host cannot use it, so it is chosen
+  // again from the list, which shows even for one GPU.
+  bool get _savedGpuMissing =>
+      _settings.backend == 'gpu' &&
+      _settings.adapterId != null &&
+      _settings.inventoryKnown &&
+      !_settings.adapters.any((a) => a.id == _settings.adapterId);
 
   void _setDraft(bool value) {
     if (_gpuDraft == value) return;
@@ -199,13 +207,23 @@ class _HostEncoderPanelState extends State<HostEncoderPanel> {
       if (mounted) {
         final code = error.toString();
         conflict = _conflicts.any(code.contains);
-        final rejected = const [
-          ..._conflicts,
-          'encoder_settings_busy',
-          'encoder_settings_invalid_request',
-          'confirmation_required',
-          'encoder_settings_untrusted',
-        ].any(code.contains);
+        // Answers after which the Host has changed nothing end the operation
+        // (a lost or unclear reply keeps it until a status shows it). The
+        // Host writes a temporary file and moves it into place; a failure to
+        // make, write or move it is save_failed, and a settings read that
+        // fails before that is unavailable.
+        final rejected =
+            const [
+              ..._conflicts,
+              'encoder_settings_busy',
+              'encoder_settings_invalid_request',
+              'confirmation_required',
+              'encoder_settings_untrusted',
+              'encoder_settings_save_failed',
+              'encoder_settings_unavailable',
+            ].any(code.contains) ||
+            (error is HostSettingsException &&
+                error.code == hostSettingsNotStarted);
         setState(() {
           if (rejected) {
             _pendingId = null;
@@ -233,9 +251,16 @@ class _HostEncoderPanelState extends State<HostEncoderPanel> {
       crossAxisAlignment: CrossAxisAlignment.stretch,
       children: [
         KeepAllText(
-          _gpuDraft ? l10n.encoderPickGpu : l10n.encoderWhichGpu,
+          _gpuDraft
+              ? l10n.encoderPickGpu
+              : _savedGpuMissing && _pendingId == null
+              ? l10n.encoderSavedGpuMissing
+              : l10n.encoderWhichGpu,
           key: const Key('host-encoder-adapter-label'),
-          style: TextStyle(color: _gpuDraft ? p.ink : p.muted, fontSize: 13),
+          style: TextStyle(
+            color: _gpuDraft || _savedGpuMissing ? p.ink : p.muted,
+            fontSize: 13,
+          ),
         ),
         RadioGroup<String>(
           groupValue: shownAdapter,
@@ -352,7 +377,8 @@ class _HostEncoderPanelState extends State<HostEncoderPanel> {
                     on: candidates.isNotEmpty,
                   ),
                   // Which GPU, right under GPU, when the Host has several.
-                  if (shown == 'gpu' && _settings.adapters.length > 1)
+                  if (shown == 'gpu' &&
+                      (_settings.adapters.length > 1 || _savedGpuMissing))
                     _adapters(p, canEdit, shownAdapter),
                   option('x264', l10n.encoderX264),
                   option('mft', l10n.encoderMft),

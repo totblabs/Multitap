@@ -304,18 +304,36 @@ class ProductLog extends ChangeNotifier {
   Future<List<File>> _files() async {
     final directory = _directory;
     if (directory == null) return [];
-    final result = <File>[];
+    final result = <(File, List<String>)>[];
     await for (final entity in directory.list(followLinks: false)) {
+      final name = _segmentName.firstMatch(entity.uri.pathSegments.last);
       if (entity is File &&
-          RegExp(r'^events\.\d+\.\d+\.\d+\.jsonl$')
-              .hasMatch(entity.uri.pathSegments.last) &&
+          name != null &&
           await FileSystemEntity.type(entity.path, followLinks: false) ==
               FileSystemEntityType.file) {
-        result.add(entity);
+        result.add((entity, [name[1]!, name[2]!, name[3]!]));
       }
     }
-    result.sort((a, b) => b.path.compareTo(a.path));
-    return result;
+    // Newest first: by run start, process and segment as numbers. Compared
+    // as text, segment 10 came before 9 and the newest segment was deleted
+    // the moment it was made.
+    result.sort((a, b) {
+      for (var i = 0; i < 3; i++) {
+        final order = _numberOrder(b.$2[i], a.$2[i]);
+        if (order != 0) return order;
+      }
+      return 0;
+    });
+    return [for (final (file, _) in result) file];
+  }
+
+  static final _segmentName = RegExp(r'^events\.(\d+)\.(\d+)\.(\d+)\.jsonl$');
+
+  /// Two runs of digits compared by value, at any length.
+  static int _numberOrder(String a, String b) {
+    a = a.replaceFirst(RegExp(r'^0+(?=\d)'), '');
+    b = b.replaceFirst(RegExp(r'^0+(?=\d)'), '');
+    return a.length != b.length ? a.length.compareTo(b.length) : a.compareTo(b);
   }
 
   Future<void> _rotate() async {

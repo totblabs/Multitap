@@ -162,8 +162,8 @@ Future<BrokerProbeResult> probeBroker(
     rethrow;
   } on TimeoutException {
     throw const BrokerProbeException('timeout');
-  } on HandshakeException {
-    throw const BrokerProbeException('tls');
+  } on HandshakeException catch (error) {
+    throw BrokerProbeException(brokerHandshakeFailureCode(error));
   } on SocketException catch (error) {
     throw BrokerProbeException(brokerSocketFailureCode(error));
   } on FormatException {
@@ -200,6 +200,14 @@ Future<void> ensureBrokerTransport(
   }
   BrokerTransport.requireCurrent(origin, token);
 }
+
+/// A TLS handshake the server's side ended without a word (a broker
+/// restarting, a proxy reloading, the path switching) is a reset connection;
+/// any other handshake failure (a certificate, the protocol) is 'tls'.
+String brokerHandshakeFailureCode(HandshakeException error) =>
+    error.message.startsWith('Connection terminated during handshake')
+    ? 'connection_reset'
+    : 'tls';
 
 // Platform-native numeric refusal/timeout values only; no arbitrary text is shown.
 String brokerSocketFailureCode(SocketException error) {

@@ -209,6 +209,33 @@ void main() {
     expect(f.posted.length, 1);
   });
 
+  // Each notice that arrives while the app is not in front is said in a
+  // notification, not only the oldest banner (which waits for the app); one
+  // that arrived in front has its banner on screen and no notification.
+  noticeTest('not in front: every notice that arrives is posted, and not one that arrived in front', (
+    t,
+  ) async {
+    final api = FakeNotices()..list = [notice(1)];
+    final center = await started(t, api);
+    final f = await layer(t, center, streaming: true);
+    expect(find.byKey(const Key('notice-banner')), findsOneWidget);
+    expect(center.banner?.id, hex(1));
+    t.binding.handleAppLifecycleStateChanged(AppLifecycleState.paused);
+    api.list = [notice(2), ...api.list];
+    center.signal();
+    await t.pump();
+    expect(f.posted.map((n) => n.id), [hex(2)], reason: 'not the banner shown in front');
+    api.list = [notice(3), ...api.list];
+    center.signal();
+    await t.pump();
+    expect(f.posted.map((n) => n.id), [hex(2), hex(3)]);
+    // Read again: nothing twice.
+    center.signal();
+    await t.pump();
+    expect(f.posted.length, 2);
+    expect(center.banner?.id, hex(1), reason: 'the banners wait in order');
+  });
+
   testWidgets('the notification goes through the existing native channel and never fails the app', (
     t,
   ) async {

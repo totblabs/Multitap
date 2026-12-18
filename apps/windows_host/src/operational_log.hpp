@@ -6,6 +6,7 @@
 #include <iomanip>
 #include <sstream>
 #include <mutex>
+#include <vector>
 namespace host {
 inline bool operationalLogEnabled=false;
 inline bool hostLogEvent(const std::string& name) {
@@ -128,18 +129,29 @@ inline void recordHostEvent(const char* event,std::initializer_list<std::pair<co
     if(appendHostLogRecordLocked(record))last[event]=fields;
   }catch(...){ }
 }
-inline std::string hostLogSnapshot() {
-  requireAdmin();std::deque<std::string> records;
+// The newest records, at most 192 in 60,000 bytes: when they do not all fit,
+// the oldest go. Host settings' log view does not show stream observations
+// (observations=false), so a long stream's rows cannot push its events out.
+inline std::string hostLogSnapshotOf(const std::vector<std::string>& lines,bool observations=true) {
+  std::deque<std::string> records;
+  for(const auto& line:lines) {
+    if(line.size()>2048)continue;
+    try{const auto value=JsonParser::parse(line);if(!observations&&value.get("event").string()=="streamObservation")continue;
+      const auto record=safeHostLogRecord(value);if(!record.empty()){records.push_back(record);if(records.size()>192)records.pop_front();}}catch(...){ }
+  }
+  size_t size=2;for(const auto& row:records)size+=row.size()+1;
+  while(size>60000&&!records.empty()){size-=records.front().size()+1;records.pop_front();}
+  std::string result="[";for(const auto& row:records){if(result.size()>1)result+=',';result+=row;}return result+']';
+}
+inline std::string hostLogSnapshot(bool observations=true) {
+  requireAdmin();std::vector<std::string> lines;
   const auto directory=machineDirectory();if(!trustedMachineFile(directory))return "[]";
   for(const auto* name:{L"events.previous.jsonl",L"events.jsonl"}) {
     const auto path=directory/name;if(!std::filesystem::exists(path))continue;
     if(!trustedMachineFile(path)||std::filesystem::file_size(path)>65536)continue;
     std::ifstream file(path,std::ios::binary);std::string line;
-    while(std::getline(file,line)) {
-      if(line.size()>2048)continue;
-      try{const auto record=safeHostLogRecord(JsonParser::parse(line));if(!record.empty()){records.push_back(record);if(records.size()>192)records.pop_front();}}catch(...){ }
-    }
+    while(std::getline(file,line))lines.push_back(line);
   }
-  std::string result="[";for(const auto& row:records){if(result.size()+row.size()>60000)break;if(result.size()>1)result+=',';result+=row;}return result+']';
+  return hostLogSnapshotOf(lines,observations);
 }
 }

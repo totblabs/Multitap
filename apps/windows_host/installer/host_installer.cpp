@@ -24,6 +24,8 @@
 #include <sddl.h>
 #include <wtsapi32.h>
 #include <userenv.h>
+#include <msi.h>
+#include <msiquery.h>
 #include <algorithm>
 #include <filesystem>
 #include <functional>
@@ -238,18 +240,46 @@ bool hasVisibleWindow(DWORD process) {
   return search.found;
 }
 
+// This package's ProductCode (its Property table); empty when it cannot be read.
+std::wstring packageProductCode(const fs::path& package) {
+  MSIHANDLE database = 0;
+  if (MsiOpenDatabaseW(package.c_str(), MSIDBOPEN_READONLY, &database) != ERROR_SUCCESS) return {};
+  std::wstring code; MSIHANDLE view = 0, record = 0;
+  if (MsiDatabaseOpenViewW(database, L"SELECT `Value` FROM `Property` WHERE `Property`='ProductCode'", &view) == ERROR_SUCCESS &&
+      MsiViewExecute(view, 0) == ERROR_SUCCESS && MsiViewFetch(view, &record) == ERROR_SUCCESS) {
+    wchar_t value[64]{}; DWORD length = 64;
+    if (MsiRecordGetStringW(record, 1, value, &length) == ERROR_SUCCESS && length == 38) code.assign(value, length);
+  }
+  if (record) MsiCloseHandle(record);
+  if (view) { MsiViewClose(view); MsiCloseHandle(view); }
+  MsiCloseHandle(database);
+  return code;
+}
+// This very version is installed for the machine already.
+bool installedProduct(const std::wstring& productCode) {
+  return !productCode.empty() && MsiQueryProductStateW(productCode.c_str()) == INSTALLSTATE_DEFAULT;
+}
+// msiexec's arguments. [repair]: this version is installed already. A plain /i of an
+// installed product is a maintenance run that puts back only a missing file; a file with
+// other bytes and a removed service entry stay as they are (measured on Host 1.1.80,
+// 2026-12-17). The repair writes every file again and installs the service again; the
+// package has no registry values, and the Host's data is not in it.
+std::wstring msiexecArguments(const fs::path& package, const fs::path& log, bool quiet, bool repair) {
+  return L"/i \"" + package.wstring() + L"\" " + (quiet ? L"/qn" : L"/qb") + (repair ? L" REINSTALL=ALL REINSTALLMODE=amus" : L"") +
+         L" /norestart REBOOT=ReallySuppress /l*v \"" + log.wstring() + L"\"";
+}
+
 // How long msiexec gets to put its progress window on screen before the status window says
 // "installing" itself (it then keeps looking for that window).
 constexpr ULONGLONG kMsiexecWindowWaitMs = 15000;
 // [window] is told once with true when msiexec's own progress window is on screen, and once
 // with false when it still is not after kMsiexecWindowWaitMs (never in quiet mode, where it
 // has none).
-DWORD runMsiexec(const fs::path& package, const fs::path& log, bool quiet, const std::function<void(bool shown)>& window = {}) {
+DWORD runMsiexec(const fs::path& package, const fs::path& log, bool quiet, bool repair, const std::function<void(bool shown)>& window = {}) {
   wchar_t system[MAX_PATH + 1]{};
   if (!GetSystemDirectoryW(system, MAX_PATH)) return ERROR_FILE_NOT_FOUND;
   const fs::path msiexec = fs::path(system) / L"msiexec.exe";
-  std::wstring command = L"\"" + msiexec.wstring() + L"\" /i \"" + package.wstring() + L"\" " + (quiet ? L"/qn" : L"/qb") +
-                         L" /norestart REBOOT=ReallySuppress /l*v \"" + log.wstring() + L"\"";
+  std::wstring command = L"\"" + msiexec.wstring() + L"\" " + msiexecArguments(package, log, quiet, repair);
   STARTUPINFOW startup{}; startup.cb = sizeof(startup); PROCESS_INFORMATION process{};
   if (!CreateProcessW(msiexec.c_str(), command.data(), nullptr, nullptr, FALSE, 0, nullptr, nullptr, &startup, &process)) return GetLastError();
   CloseHandle(process.hThread);
@@ -762,6 +792,10 @@ int installPackage(bool quiet, bool foreignLock) {
     return ERROR_WRITE_FAULT;
   }
   const fs::path log = folder / L"install.log";
+  // Running the installer of the installed version again repairs it.
+  const std::wstring productCode = packageProductCode(package);
+  const bool repair = installedProduct(productCode);
+  note(folder, productCode.empty() ? "package: ProductCode not read, installed as a new version" : repair ? "this version is installed: repaired" : "this version is not installed: installed");
   if (foreignLock) note(folder, "Global\\MultitapHostInstaller exists but is not owned by SYSTEM or Administrators (or cannot be opened): not ours, ignored");
   status.stage(Text::StatusClosing);
   // The service first, then the session programs: nothing of the Host runs when msiexec starts.
@@ -775,7 +809,7 @@ int installPackage(bool quiet, bool foreignLock) {
   // aside (one progress window at a time) and comes back when msiexec has ended.
   status.stage(Text::StatusStarting);
   const ULONGLONG msiexecBegan = GetTickCount64();
-  const DWORD code = runMsiexec(package, log, quiet, [&](bool shown) { if (shown) status.hide(); else status.stage(Text::StatusInstalling); });
+  const DWORD code = runMsiexec(package, log, quiet, repair, [&](bool shown) { if (shown) status.hide(); else status.stage(Text::StatusInstalling); });
   note(folder, ("msiexec: exit " + std::to_string(code) + ", " + std::to_string(GetTickCount64() - msiexecBegan) + " ms").c_str());
   // The service stopped above runs again whatever msiexec did: started by the package, or here.
   if (serviceStop == ServiceStop::stopped) {

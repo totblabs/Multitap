@@ -430,6 +430,22 @@ test('a file from a newer server, a hostile database and a helper that takes too
   assert.deepEqual([...b.logs, ...slow.logs, ...timed.logs], []);
 });
 
+test('an upload cancelled while its file is being checked leaves no decrypted database or key behind', { skip: rootStorage }, async t => {
+  const a = await site(t, { seed: 'a' }), b = await site(t, { seed: 'b' });
+  await a.login('ownera', password.a); await b.login('ownerb', password.b);
+  const file = await exported(t, a), begun = await b.upload(file.bytes);
+  const service = b.server.backup, helper = service.helper.bind(service);
+  let release, entered; const reached = new Promise(resolve => { entered = resolve; });
+  service.helper = async input => { entered(); await new Promise(resolve => { release = resolve; }); return helper(input); };
+  const checking = b.call('/backup/restore/inspect', 'POST', { uploadId: begun.body.uploadId, passphrase });
+  await reached;
+  // Another tab, or a reload, cancels the upload while the server reads it.
+  assert.equal((await b.call('/backup/restore/upload/' + begun.body.uploadId, 'DELETE')).status, 200);
+  release();
+  assert.equal((await checking).code, 'backup_upload_not_found');
+  assert.deepEqual(readdirSync(join(b.data, 'backup-work', 'restore')), [], 'the rebuilt database and the vault key are gone at once');
+});
+
 test('certificate file paths never come from a backup: a server that serves TLS itself keeps its own files', async t => {
   const direct = (host, cert, key) => normalizeServerAccess({ protocol: 'server-access-v1', primaryOrigin: `https://${host}`, https: { enabled: true, origin: `https://${host}`, mode: 'direct', listenHost: '0.0.0.0', listenPort: 18443, certFile: cert, keyFile: key }, http: { enabled: false, origin: null, listenHost: '0.0.0.0', listenPort: 18481 }, trustedProxies: [] });
   const fromBackup = direct('vdi-a.fixture.example', '/etc/shadow-like/cert.pem', '/root/private/key.pem');

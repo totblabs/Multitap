@@ -1362,11 +1362,23 @@ class DriveSession extends ChangeNotifier {
       for (final share in List.of(_shares)) {
         final root = share._root;
         if (!_ownsRoot(share, root)) continue;
+        // The query takes a native worker like any call of the folder, and on
+        // a network share that stopped answering it hangs too: it is one of
+        // the folder's turns. A folder whose calls hold every turn is asked
+        // on a later round, once they end.
+        final id = share.id;
+        if (_shares.length > 1 &&
+            (_running[id] ?? 0) >= drivePerFolderRunning) {
+          continue;
+        }
+        _running[id] = (_running[id] ?? 0) + 1;
         final DriveRootStatus status;
         try {
-          status = await files.status(share.id);
+          status = await files.status(id);
         } catch (_) {
           continue;
+        } finally {
+          _leave(id);
         }
         if (closed) return;
         if (!_ownsRoot(share, root)) continue;

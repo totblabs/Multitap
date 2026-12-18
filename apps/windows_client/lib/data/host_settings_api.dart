@@ -248,6 +248,10 @@ String newWindowsAutologonOperationId() {
   return '${hex.substring(0, 8)}-${hex.substring(8, 12)}-${hex.substring(12, 16)}-${hex.substring(16, 20)}-${hex.substring(20)}';
 }
 
+/// [HostSettingsException.code] of a request whose helper never started:
+/// nothing reached the Host.
+const hostSettingsNotStarted = 'host_settings_not_started';
+
 class HostSettingsException implements Exception {
   const HostSettingsException(this.message, {this.code});
   final String message;
@@ -431,7 +435,16 @@ class NativeHostSettingsApi
   ) async {
     Process? child;
     try {
-      final process = await _startProcess(executable);
+      final Process process;
+      try {
+        process = await _startProcess(executable);
+      } on ProcessException {
+        // The helper never ran: nothing reached the Host.
+        throw HostSettingsException(
+          l10n.couldntFindHostConfigurationFile,
+          code: hostSettingsNotStarted,
+        );
+      }
       child = process;
       // Line by line: a progress line goes to the window at once, every
       // other line is the reply (one line; kept whole whatever it holds).

@@ -11,6 +11,15 @@
 namespace {
 using namespace multitap::close;
 
+// The app's own work while Windows ends the session: a timer on this thread
+// stands for the app's messages (its answer arrives as one of them).
+bool g_answered = false;
+void CALLBACK Answer(HWND window, UINT, UINT_PTR id, DWORD) {
+  KillTimer(window, id);
+  g_answered = true;
+}
+ULONGLONG Elapsed(ULONGLONG since) { return GetTickCount64() - since; }
+
 void requireAt(bool ok, int line) {
   if (!ok) throw std::runtime_error("Main window close QA failed at line " + std::to_string(line));
 }
@@ -45,15 +54,22 @@ int main() {
     require(Decide(Origin::kQuitRequest, Main(true, true, true)) == Action::kPass);        // the app already confirmed
     require(Decide(Origin::kQuitRequest, Main(true, true, false)) == Action::kPass);
 
+    // The installer or the uninstaller (setup-close-v1): its page already said that connections end.
+    require(Decide(Origin::kSetupClose, Main(true)) == Action::kExit);                     // nothing open: at once
+    require(Decide(Origin::kSetupClose, Main(false)) == Action::kExit);
+    require(Decide(Origin::kSetupClose, Main(true, false, true)) == Action::kCloseSessions);  // never the question
+    require(Decide(Origin::kSetupClose, Main(false, false, true)) == Action::kCloseSessions);
+    require(Decide(Origin::kSetupClose, Main(true, true, true)) == Action::kCloseSessions);   // a confirmed quit: the same
+
     // Logoff and shutdown: never a question, never a tray detour.
-    for (const auto origin : {Origin::kUserClose, Origin::kQuitRequest})
+    for (const auto origin : {Origin::kUserClose, Origin::kQuitRequest, Origin::kSetupClose})
       for (const bool sessions : {false, true})
         for (const bool tray : {false, true})
           require(Decide(origin, Main(tray, false, sessions, true)) == Action::kPass);
 
     // Windows that are not the tray-enabled main window keep their own handling.
     State session_window;   // remote session windows, Host settings, QA fixtures
-    for (const auto origin : {Origin::kUserClose, Origin::kQuitRequest}) {
+    for (const auto origin : {Origin::kUserClose, Origin::kQuitRequest, Origin::kSetupClose}) {
       require(Decide(origin, session_window) == Action::kPass);
       session_window.tray_ready = true;
       session_window.sessions = true;
@@ -74,7 +90,54 @@ int main() {
     require(!HandleSessionEnd(WM_SYSCOMMAND, SC_CLOSE, ending, result, cleanup));
     require(HandleSessionEnd(WM_ENDSESSION, TRUE, ending, result, nullptr) && ending);     // no cleanup callback is fine
 
-    std::cout << "{\"passed\":true,\"closeToTray\":true,\"quitRequest\":true,\"shutdownNotBlocked\":true}\n";
+    // Before answering WM_ENDSESSION the app finishes what must reach the
+    // server, on this thread's messages, for at most the limit, once.
+    const HWND window = CreateWindowExW(0, L"STATIC", L"", 0, 0, 0, 0, 0, HWND_MESSAGE, nullptr, nullptr, nullptr);
+    require(window != nullptr);
+    {
+      bool started = false, waited = false;
+      int asks = 0;
+      const auto ask = [&] { ++asks; g_answered = false; return SetTimer(window, 1, 300, Answer) != 0; };
+      const auto done = [] { return g_answered; };
+      ULONGLONG since = GetTickCount64();
+      require(HandleSessionEnd(WM_ENDSESSION, TRUE, ending, result,
+                               [&] { waited = WaitBeforeSessionEnds(started, ask, done, 2000); }) && ending);
+      const ULONGLONG answered_after = Elapsed(since);
+      require(waited && asks == 1 && g_answered);
+      require(answered_after >= 250 && answered_after < 1900);   // waited for the answer, not for the limit
+      // Another window of the app hears it too: it answers at once.
+      since = GetTickCount64();
+      require(!WaitBeforeSessionEnds(started, ask, done, 2000) && asks == 1 && Elapsed(since) < 100);
+      // Cancelled (another program said no): nothing to wait for.
+      bool fresh = false;
+      require(HandleSessionEnd(WM_ENDSESSION, FALSE, ending, result,
+                               [&] { WaitBeforeSessionEnds(fresh, ask, done, 2000); }) && !fresh && asks == 1);
+    }
+    {
+      // The app never answers: Windows is not held past the limit.
+      bool started = false;
+      const ULONGLONG since = GetTickCount64();
+      require(!WaitBeforeSessionEnds(started, [] { return true; }, [] { return false; }, 400));
+      const ULONGLONG after = Elapsed(since);
+      require(after >= 380 && after < 1500);
+    }
+    {
+      // The app is not listening (not signed in, Host settings): no wait.
+      bool started = false;
+      const ULONGLONG since = GetTickCount64();
+      require(!WaitBeforeSessionEnds(started, [] { return false; }, [] { return false; }, 2000) && started);
+      require(Elapsed(since) < 100);
+    }
+    {
+      // A WM_QUIT met while waiting is put back for the program's own loop.
+      bool started = false;
+      require(!WaitBeforeSessionEnds(started, [] { PostQuitMessage(7); return true; }, [] { return false; }, 2000));
+      MSG quit{};
+      require(PeekMessageW(&quit, nullptr, WM_QUIT, WM_QUIT, PM_REMOVE) && quit.message == WM_QUIT && quit.wParam == 7);
+    }
+    DestroyWindow(window);
+
+    std::cout << "{\"passed\":true,\"closeToTray\":true,\"quitRequest\":true,\"shutdownNotBlocked\":true,\"shutdownSignsOut\":true}\n";
     return 0;
   } catch (const std::exception& error) {
     std::cerr << error.what() << '\n';

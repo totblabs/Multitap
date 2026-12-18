@@ -1998,13 +1998,15 @@ class BrokerConsoleWebViewGrant {
     required this.expiresAt,
   });
   final String path, code;
+
+  /// The server's own time. Only the server judges it: it spends the code
+  /// once and refuses it late, and the PC clock can be minutes off.
   final DateTime expiresAt;
 
   static bool desktopIdValid(String value) =>
       RegExp(r'^[a-zA-Z0-9][a-zA-Z0-9_-]{0,79}$').hasMatch(value);
 
-  bool validFor(Uri origin, String desktopId, {DateTime? now}) {
-    final clock = now ?? DateTime.now();
+  bool validFor(Uri origin, String desktopId) {
     return origin.scheme == 'https' &&
         origin.host.isNotEmpty &&
         origin.userInfo.isEmpty &&
@@ -2015,17 +2017,14 @@ class BrokerConsoleWebViewGrant {
         origin.port <= 65535 &&
         desktopIdValid(desktopId) &&
         path == '/console/$desktopId/attach' &&
-        RegExp(r'^[A-Za-z0-9_-]{43}$').hasMatch(code) &&
-        expiresAt.isAfter(clock) &&
-        !expiresAt.isAfter(clock.add(const Duration(minutes: 2)));
+        RegExp(r'^[A-Za-z0-9_-]{43}$').hasMatch(code);
   }
 
   factory BrokerConsoleWebViewGrant.fromJson(
     Map<String, dynamic> value,
     Uri origin,
-    String desktopId, {
-    DateTime? now,
-  }) {
+    String desktopId,
+  ) {
     final expiry = value['expiresAt'];
     if (value.length != 4 ||
         value['protocol'] != 'console-webview-v1' ||
@@ -2041,7 +2040,7 @@ class BrokerConsoleWebViewGrant {
       code: value['code'] as String,
       expiresAt: parsed,
     );
-    if (!grant.validFor(origin, desktopId, now: now)) {
+    if (!grant.validFor(origin, desktopId)) {
       throw const BrokerException('invalid_response');
     }
     return grant;
@@ -2157,7 +2156,10 @@ class HttpBrokerApi
     this.requestSessionResume = false,
     this.requestPcLoginReplacement = false,
     this.requestStreamTakeoverContext = false,
-  }) : _http = client ?? brokerHttpClient(),
+    String? clientPlatform,
+  }) : clientPlatform =
+           clientPlatform ?? (Platform.isAndroid ? 'android' : 'windows'),
+       _http = client ?? brokerHttpClient(),
        _cleanupClientFactory = cleanupClientFactory ?? brokerHttpClient,
        decoderLimits = decoderLimits ?? nativeDecoderLimits,
        streamAdmission =
@@ -2185,6 +2187,8 @@ class HttpBrokerApi
   final Uri origin;
   final bool requestPcLoginReplacement;
   final bool requestStreamTakeoverContext;
+  // Named at sign-in (clientPlatformHeader); tests pass the other platform.
+  final String clientPlatform;
   late final Object? _transportToken;
   bool _transportReady = false;
   @override
@@ -2410,8 +2414,14 @@ class HttpBrokerApi
               ? DiagnosticDelivery.accepted
               : DiagnosticDelivery.retry;
         } on BrokerException catch (error) {
+          // A row about a desktop this account does not have (any more: an
+          // administrator took it away while the launcher still showed it)
+          // refuses its batch. Like a schema refusal, the rows are then sent
+          // one by one and only that row is dropped; a 404 without this code
+          // is a server without the route.
           if ((error.status == 400 &&
                   error.code == 'invalid_client_diagnostics') ||
+              (error.status == 404 && error.code == 'desktop_not_found') ||
               error.status == 413) {
             return DiagnosticDelivery.rejected;
           }
@@ -2933,6 +2943,18 @@ class HttpBrokerApi
       request.headers.set(brokerWireHeader, brokerWireVersion);
       // The server's few human sentences come in the app's language.
       request.headers.set(HttpHeaders.acceptLanguageHeader, acceptLanguage);
+      if (const {
+        '/api/v1/auth/login',
+        '/api/v1/auth/login/confirm',
+        '/api/v1/auth/mfa/verify',
+      }.contains(path)) {
+        request.headers.set(clientPlatformHeader, clientPlatform);
+      }
+      if (path == '/api/v1/auth/mfa/setup') {
+        // The answer then carries its lifetime; without this header a server
+        // keeps the five keys that installed apps read.
+        request.headers.set('X-Multitap-Mfa-Lifetime', 'v1');
+      }
       if (path == '/api/v1/auth/login') {
         request.headers.set('X-Multitap-Auth-Protocol', 'mfa-v1');
         if (requestPcLoginReplacement &&
@@ -3092,22 +3114,31 @@ class HttpBrokerApi
     } on TimeoutException {
       request?.abort();
       throw const BrokerException('network_error', 0, 'timeout');
-    } on HandshakeException {
+    } on HandshakeException catch (error) {
       request?.abort();
-      throw const BrokerException('network_error', 0, 'tls');
+      throw BrokerException(
+        'network_error',
+        0,
+        brokerHandshakeFailureCode(error),
+      );
     } on SocketException catch (error) {
       request?.abort();
       throw BrokerException('network_error', 0, brokerSocketFailureCode(error));
     } on IOException catch (error) {
       request?.abort();
       // The broker went away mid-request ("Connection closed before full
-      // header was received"): a restart, like a reset socket.
+      // header was received"): a restart, like a reset socket. Any other
+      // failure the HTTP client reports while the answer is awaited holds
+      // only the system's sentence (a reset on Android, for one): the
+      // network's.
       throw BrokerException(
         'network_error',
         0,
-        error is HttpException && error.message.startsWith('Connection closed')
+        error is! HttpException
+            ? null
+            : error.message.startsWith('Connection closed')
             ? 'connection_reset'
-            : null,
+            : 'network',
       );
     } on FormatException {
       try {

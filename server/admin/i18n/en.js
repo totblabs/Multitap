@@ -3037,6 +3037,7 @@ export default {
   "usage.117": " Before {date}, only sign-in times and connections reported by clients are recorded.",
   "usage.119": "Connection time is the time connected to a desktop, including time away.",
   "usage.120": "Sign-in and connection logs are kept for 2 years. The address is the IP address the connection came from. {zone}{before}",
+  "usage.121": "App disconnected after an error",
   "users.1": "Confirm password",
   "users.2": "Main administrator",
   "users.roleUser": "User",

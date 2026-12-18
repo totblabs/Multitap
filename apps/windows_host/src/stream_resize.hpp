@@ -83,6 +83,19 @@ inline StreamResize streamResizeRequest(const Json& value) {
   request.fps=int(fps);request.epoch=uint16_t(epoch);return request;
 }
 inline std::string streamResizeFields(const StreamResize& request) { return "\"sessionId\":"+jsonQuote(request.sessionId)+",\"requestId\":"+jsonQuote(request.requestId)+",\"resizeId\":"+jsonQuote(request.resizeId)+",\"epoch\":"+std::to_string(request.epoch); }
+// resize-accept-v1 (docs/remote-session-protocol.md): a broker that sets this
+// on stream.resize tells the client a change is under way only after the
+// worker's stream.resize.accepted. A refusal that changes nothing comes before
+// it as stream.resize.failed with unchanged:true, before anything stops, so
+// the stream (and a UAC prompt it shows from the secure desktop) goes on.
+inline constexpr const char* resizeAcceptProtocol = "resize-accept-v1";
+inline bool streamResizeAcceptAsked(const Json& command) { return command.get("resizeAcceptProtocol").string() == resizeAcceptProtocol; }
+inline std::string streamResizeAccepted(const StreamResize& request) { return "{\"type\":\"stream.resize.accepted\","+streamResizeFields(request)+'}'; }
+inline std::string streamResizeUnchanged(const StreamResize& request, const std::string& reason) { return "{\"type\":\"stream.resize.failed\","+streamResizeFields(request)+",\"reason\":"+jsonQuote(reason)+",\"unchanged\":true}"; }
+// The service's reading of its worker's correlated stream.resize.failed: a
+// refusal that changed nothing keeps the stream (0, forwarded), any other
+// failure ends it after forwarding (2).
+inline int streamResizeFailureAction(const Json& failed) { return failed.get("unchanged").boolean() ? 0 : 2; }
 inline int64_t streamMonotonicMillis() { return std::chrono::duration_cast<std::chrono::milliseconds>(Clock::now().time_since_epoch()).count(); }
 inline constexpr DWORD streamResizeTimeoutMs = 90000;
 inline constexpr DWORD streamResizeProbeTimeoutMs = 10000;

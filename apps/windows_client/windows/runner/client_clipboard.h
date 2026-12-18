@@ -67,13 +67,16 @@ class ClientClipboardState {
   // (the user cancelled: blocked renders and the streams of the paste end), pullSupersede (a newer copy: blocked renders end) and pullRetire
   // (the peer withdrew an offer: its readers fail); any thread.
   void Pull(const std::string& method, const flutter::EncodableMap& arguments);
-  // pullOpen / pullRead / pullDigest / pullClose: reading an offered file for the peer's paste; any thread, one at a time.
-  flutter::EncodableValue Serve(const std::string& method, const flutter::EncodableMap& arguments);
+  // manifestWalk / pullOpen / pullRead / pullDigest / pullClose: reading an offered file for the peer's paste; any thread, one at a time.
+  // readWindow: a window of the calling thread, to read what the clipboard names now (the copy pasted must still be the copy selected).
+  flutter::EncodableValue Serve(const std::string& method, const flutter::EncodableMap& arguments, HWND readWindow);
   std::vector<PullEvent> TakePullEvents();
   void SetPullNotify(std::function<void()> notify);
   void SetOwnSequenceSink(std::atomic<DWORD>* sink);
   // Whether the application window is in front: a small file offer of the peer refuses CF_HDROP meanwhile (PullOptions::refuseHdrop).
   void SetInFront(std::function<bool()> inFront);
+  // Asked while a capture stages virtual files (a zip folder, a phone, mail attachments): true ends the staging (the window closing).
+  void SetStageStop(std::function<bool()> stop);
   void AttachPending(HWND writer);
   void SetPendingRenderQueue(std::function<bool(std::function<void()>)> queue);
   void DetachPending();

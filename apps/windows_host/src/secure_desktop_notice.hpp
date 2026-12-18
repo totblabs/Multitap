@@ -82,6 +82,13 @@ class SecureDesktopNotice {
   uint32_t lastSeconds_ = 0, endedBy_ = 0;
 };
 
+// A capture that cannot be made, or cannot follow its output, while the secure desktop of this unlocked session
+// shows (a UAC prompt during a display mode change): the notice from this tick on, not the end of the stream.
+// false: the stream ends as before (the desktop is there, the session is locked, or the notice ran out).
+inline bool secureDesktopInsteadOfEnd(SecureDesktopNotice& notice, bool desktopAvailable, bool unlocked, SecureDesktopNotice::Clock::time_point now) {
+  return !desktopAvailable && unlocked && notice.step(false, true, now) == SecureDesktopStep::notice;
+}
+
 // The notice picture, BGRA top-down, width x height: the client launcher's charcoal with one panel, an amber mark,
 // a title and two short lines in the signed-in person's language (host_text.hpp; this runs in the stream's worker,
 // with that person's token). Grayscale antialiasing only: ClearType's colour

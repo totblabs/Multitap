@@ -1205,7 +1205,7 @@ $('#login-form').addEventListener('submit', async event => {
     if (!authenticationCurrent(ticket)) return;
     form.reset();
     if (result.kind === 'challenge') {
-      adminMfaChallenge = { ...result.challenge, ticket, deadline: createMfaDeadline(result.challenge.expiresAt) };
+      adminMfaChallenge = { ...result.challenge, ticket, deadline: createMfaDeadline(result.challenge.expiresInMs) };
       const pending = adminMfaChallenge;
       adminMfaTimer = setTimeout(() => { if (adminMfaChallenge === pending && authenticationCurrent(ticket)) { showLogin(); $('#login-error').textContent = t('common.26'); } }, pending.deadline.remaining());
       $('#login').hidden = true; $('#admin-mfa').hidden = false; $('#admin-mfa-form').elements.code.focus?.();

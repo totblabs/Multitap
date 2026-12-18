@@ -164,12 +164,14 @@ export function createAccountSecurityController({ document, createView, request,
         const password = { currentPassword: input.currentPassword };
         try {
           if (model.intent === 'setup') {
-            const candidate = await send(paths.setup, 'POST', password, (body, status) => readMfaSetup(body, status, now()), ticket);
+            const candidate = await send(paths.setup, 'POST', password, readMfaSetup, ticket);
             if (!current(ticket)) return;
-            setup = { ...candidate, deadline: createMfaDeadline(candidate.expiresAt, { now, monotonic }) };
+            // The end shown by this PC's clock, which can be minutes off the server's.
+            const { wall } = privacyClock(), ends = wall + candidate.expiresInMs;
+            setup = { ...candidate, deadline: createMfaDeadline(candidate.expiresInMs, { monotonic }) };
             const admitted = setup;
             setupTimer = setTimeout(() => expireSetup(admitted), admitted.deadline.remaining());
-            model = { ...model, stage: 'setup', busy: false, secret: candidate.secret, expiresAt: candidate.expiresAt, message: '' }; render();
+            model = { ...model, stage: 'setup', busy: false, secret: candidate.secret, expiresAt: Number.isFinite(ends) ? new Date(ends).toISOString() : '', message: '' }; render();
           } else {
             await send(paths[model.intent], 'POST', password, (body, status) => readMfaChanged(body, status, model.intent), ticket, value => handoff(value, ticket));
           }

@@ -35,11 +35,17 @@ class ThemedApp extends StatefulWidget {
     this.trayMemory,
     this.sessionAccess,
     this.mfaHost,
+    this.beforeExit,
   });
   final AppAppearance appearance;
   final Widget home;
   final SessionActivity? sessionAccess;
   final MfaAccountHost? mfaHost;
+
+  /// Runs before the program exits, every way it exits by request: the
+  /// client ends its sign-in at the server (it bounds its own wait). A
+  /// failure does not stop the exit.
+  final Future<void> Function({bool windowsEnding})? beforeExit;
   final String title;
 
   /// Ask before the window closes (the client's main window).
@@ -145,13 +151,20 @@ class _ThemedAppState extends State<ThemedApp> {
   /// and it is answered with the dialog even when no session is open.
   Future<void> _confirmExit({bool? sessions, bool asked = true}) async {
     final context = _routes, guard = _exit;
-    if (context == null || guard == null || _exitAsking) return;
+    if (guard == null || _exitAsking) return;
+    // A quit with nothing open, from the native side: no question.
+    final quiet =
+        asked && guard is NativeWindowCloseGuard && guard.requestedQuietly;
+    // Windows is ending the session (logoff, shutdown): no question either,
+    // and the sign-out knows it has little time.
+    final windowsEnding = quiet && guard.requestedWindowsEnding;
+    if (context == null && !quiet) return;
     _exitAsking = true;
     try {
       sessions ??=
           guard is NativeWindowCloseGuard && guard.requestedWithSessions;
-      if (!asked && !sessions) {
-        await guard.close();
+      if (quiet || (!asked && !sessions) || context == null) {
+        await _exitNow(guard, windowsEnding: windowsEnding);
         return;
       }
       final ok = await showAppConfirm(
@@ -167,10 +180,22 @@ class _ThemedAppState extends State<ThemedApp> {
         confirmKey: const Key('exit-confirm'),
         cancelKey: const Key('exit-cancel'),
       );
-      if (ok) await guard.close();
+      if (ok) await _exitNow(guard);
     } finally {
       _exitAsking = false;
     }
+  }
+
+  Future<void> _exitNow(
+    WindowCloseGuard guard, {
+    bool windowsEnding = false,
+  }) async {
+    try {
+      await widget.beforeExit?.call(windowsEnding: windowsEnding);
+    } catch (_) {
+      // The program ends anyway; the server ends the sign-in on its own later.
+    }
+    await guard.close();
   }
 
   // "언어 / Language": the new language applies at once. Text read through

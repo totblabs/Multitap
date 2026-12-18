@@ -212,6 +212,16 @@ test('short links redirect to the newest published file and answer "not publishe
   assert.equal((await fetch(f.base + '/get/client', { method: 'POST', redirect: 'manual' })).status, 404);
 });
 
+test('HEAD answers like GET without a body: an uptime monitor that uses it sees a healthy server', async t => {
+  const f = await fixture(t, catalog);
+  for (const path of ['/', '/healthz', '/admin/', '/admin/app.js']) for (const accept of [undefined, browser]) {
+    const get = await f.get(path, accept), head = await f.get(path, accept, { method: 'HEAD' });
+    assert.equal(get.status, 200, path); assert.equal(head.status, 200, 'HEAD ' + path);
+    assert.equal(head.headers.get('content-type'), get.headers.get('content-type')); assert.equal(head.bytes.length, 0);
+  }
+  assert.equal((await f.get('/no-such-page', undefined, { method: 'HEAD' })).status, 404);
+});
+
 test('/download is the download page; /downloads and the JSON catalog stay unchanged for API callers', async t => {
   const f = await fixture(t, catalog);
   for (const path of ['/download', '/Download/']) {

@@ -84,11 +84,11 @@ const _hostRefreshMs = 1000;
 const _lateMs = 100;
 
 /// Any of these during the stall means video was lost, refused or replaced
-/// by a key frame on its way: the gap is no idle one.
+/// by a key frame on its way: the gap is no idle one. The Host's key frame
+/// requests count only where video came back at a key frame ([StallWatch.idle]).
 const _lossFields = [
   'stallFull', 'stallUdpLost', 'stallUdpKeys', 'stallUdpSkips',
-  'stallUdpFallbacks', 'hostKeyRequests', 'hostUdpBacklogKeys',
-  'hostUdpClientKeys',
+  'stallUdpFallbacks', 'hostUdpBacklogKeys', 'hostUdpClientKeys',
 ];
 const _hostSum = ['keyFrames', 'keyRequests', 'bitrateSteps', ...hostLoopSummed];
 const _hostCounters = {
@@ -256,11 +256,21 @@ class StallWatch {
   /// stall apart, nothing was lost, and the way added less than a late
   /// arrival ([_lateMs]) to that spacing. The gap is then as long as it is
   /// because the picture changes that slowly.
+  ///
+  /// A key frame the Host was asked for in a covering window replaced lost
+  /// video only where video came back at a key frame: video the relay skipped
+  /// for a client that fell behind, a decoder that lost its references and a
+  /// resumed socket all go on only at one. A gap that an ordinary frame ended
+  /// lost nothing; the request belongs to another moment of the window (a UDP
+  /// route that opened, a view shown again: 33 of 85 field rows, 12-17).
   static bool idle(Map<String, int> values) {
     final spacing = values['stallPtsGapMs'], gap = values['stallMs'];
     if (values['stallKind'] != 1 || spacing == null || gap == null) return false;
     if (spacing * 4 > _hostRefreshMs * 5) return false;
     if (_lossFields.any((key) => (values[key] ?? 0) > 0)) return false;
+    if ((values['hostKeyRequests'] ?? 0) > 0 && values['stallKey'] != 0) {
+      return false;
+    }
     if (spacing < _stallMs) return gap - spacing < _lateMs;
     if (gap - spacing >= _stallMs) return false;
     // shortcut: a window reports only its longest wait, so a typing pause as

@@ -316,6 +316,13 @@ std::shared_ptr<StagedSource> stageVirtualFiles(IDataObject* source, const Virtu
   while (!job->finished) {
     job->cv.wait_for(lock, std::chrono::milliseconds(100));
     if (job->finished) break;
+    if (options.stop) {
+      bool stopNow = true;  // a stop check that fails stops
+      lock.unlock();
+      try { stopNow = options.stop(); } catch (...) {}
+      lock.lock();
+      if (stopNow) { job->cancelled.store(true); throw std::runtime_error("clipboard_cancelled"); }
+    }
     const uint64_t ticks = job->ticks.load();
     if (ticks != lastTicks) { lastTicks = ticks; lastChange = Clock::now(); }
     else if (Clock::now() - lastChange > options.idle) { job->cancelled.store(true); throw std::runtime_error("clipboard_busy"); }

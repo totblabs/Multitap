@@ -1,6 +1,7 @@
 // 마우스 잠금 (formerly 게임 마우스) over USB on the Dart side: the virtual mouse is offered through
-// the session's usb-v1 channel exactly while the option is on and the VM can
-// take USB, with the descriptors the Host and the broker know (the shared
+// the session's usb-v1 channel once the option is on and the VM can take USB,
+// and kept until the view or the channel ends, with the descriptors the Host
+// and the broker know (the shared
 // vector); its frames go to the runner and the runner's answers to the relay;
 // an older Host, a refusal, a detach or the channel's end leave the injected
 // path. Fake relay socket and fake runner: no device, VM or real input.
@@ -50,6 +51,16 @@ class _Native implements UsbGameMouseNative {
 
   @override
   void dispose() => disposed = true;
+}
+
+/// Another made-up device of the same channel.
+class _Other implements UsbVirtualDevice {
+  @override
+  void attached() {}
+  @override
+  void ended(String reason) {}
+  @override
+  void frame(Uint8List bytes) {}
 }
 
 UsbFrame _read(int device, int seq) => UsbFrame(
@@ -162,36 +173,101 @@ void main() {
     },
   );
 
+  // Every attach counts against the channel's 64 (the relay and the Host
+  // count them too, and a detach gives none back): taking the device back
+  // each time the option went off used one per lock, and each lock waited for
+  // the VM to take a new one.
   test(
-    'Turning the option off takes the device back; on again offers a new one',
+    'Turning the option off keeps the device for the next lock',
     () async {
       final (usb, socket, mouse, native) = await _attached();
       final first = int.parse(native.calls.single.split(':').last);
       native.confirmed!();
       mouse.enabled = false;
-      final detach = await socket.text('usb.detach');
-      expect(detach, {
-        'type': 'usb.detach',
-        'device': first,
-        'reason': 'usb_user_stopped',
-      });
-      expect(native.calls.last, 'detached');
-      expect(mouse.active, isFalse);
-      // A late frame for it is not the runner's any more.
+      await settle();
+      expect(socket.texts.where((t) => t['type'] == 'usb.detach'), isEmpty);
+      // The runner keeps answering the VM; nothing feeds the device while the
+      // window does not hold the mouse.
+      expect(native.calls, ['attached:$first']);
+      expect(mouse.attaching, isFalse);
       socket.incoming.add(_read(first, 7).encode());
       await settle();
-      expect(native.frames, isEmpty);
+      expect(native.frames, hasLength(1));
       mouse.enabled = true;
-      final again = await socket.text('usb.attach');
-      expect(
-        again['device'],
-        isNot(first),
-        reason: 'device numbers are never reused',
-      );
+      await settle();
+      expect(socket.texts.where((t) => t['type'] == 'usb.attach'), isEmpty);
+      expect(mouse.active, isTrue, reason: 'no wait for the VM to take another');
+      // The view going away takes it back.
       mouse.dispose();
+      expect((await socket.text('usb.detach'))['device'], first);
+      expect(native.calls.last, 'detached');
       await usb.close();
     },
   );
+
+  test('64 locks spend one attach of the channel', () async {
+    final (usb, socket, mouse, native) = await _attached();
+    addTearDown(() async {
+      mouse.dispose();
+      await usb.close();
+    });
+    final id = int.parse(native.calls.single.split(':').last);
+    native.confirmed!();
+    for (var lock = 0; lock < usbMaxAttaches; lock++) {
+      mouse.enabled = false;
+      mouse.enabled = true;
+    }
+    await settle();
+    expect(socket.texts.where((t) => t['type'] == 'usb.attach'), isEmpty);
+    expect(socket.texts.where((t) => t['type'] == 'usb.detach'), isEmpty);
+    expect(mouse.active, isTrue);
+    expect(native.calls, ['attached:$id']);
+    // A device of this PC can still be lent.
+    expect(usb.attachVirtual(_Other(), gameMouseDescriptors), isNotNull);
+  });
+
+  test('A desktop whose USB is unavailable does not keep the lock waiting', () async {
+    final (usb, socket, _) = await started(hostReady: false);
+    addTearDown(usb.close);
+    final mouse = UsbGameMouse(usb: usb, native: _Native())..enabled = true;
+    addTearDown(mouse.dispose);
+    await settle();
+    expect(mouse.attaching, isTrue, reason: 'the VM is still preparing');
+    socket.emit({
+      'type': 'usb.status',
+      'state': 'unavailable',
+      'reason': 'usb_driver_missing',
+    });
+    await settle();
+    expect(usb.unavailableReason, 'usb_driver_missing');
+    expect(
+      mouse.attaching,
+      isFalse,
+      reason: 'the hand-over does not wait 4 s for a device the VM cannot take',
+    );
+    expect(mouse.reason, 'usb_driver_missing');
+    expect(socket.texts.where((t) => t['type'] == 'usb.attach'), isEmpty);
+  });
+
+  test('With no attach left on the channel the lock does not wait for one', () async {
+    final (usb, socket, _) = await started();
+    addTearDown(usb.close);
+    for (var i = 0; i < usbMaxAttaches; i++) {
+      expect(usb.attachVirtual(_Other(), gameMouseDescriptors), isNotNull);
+    }
+    socket.texts.clear();
+    final native = _Native();
+    final mouse = UsbGameMouse(usb: usb, native: native)..enabled = true;
+    addTearDown(mouse.dispose);
+    await settle();
+    expect(socket.texts.where((t) => t['type'] == 'usb.attach'), isEmpty);
+    expect(
+      mouse.attaching,
+      isFalse,
+      reason: 'the hand-over does not wait 4 s for an attach that cannot come',
+    );
+    expect(mouse.reason, 'usb_limit_session');
+  });
 
   test('An older Host gives the device up for the session', () async {
     final (usb, socket, mouse, native) = await _attached();
@@ -237,8 +313,14 @@ void main() {
         await settle();
         expect(native.frames, hasLength(1));
 
+        // The Host takes it back; switching the option offers another.
+        socket.emit({
+          'type': 'usb.detach',
+          'device': first,
+          'reason': 'usb_vm_detached',
+        });
+        await settle();
         mouse.enabled = false;
-        expect((await socket.text('usb.detach'))['device'], first);
         mouse.enabled = true;
         final replacement = await socket.text('usb.attach');
         final second = replacement['device'] as int;
@@ -269,9 +351,14 @@ void main() {
         expect(socket.texts.where((t) => t['type'] == 'usb.detach'), isEmpty);
 
         // In particular, a stale "older" result must not poison this session's
-        // ability to offer another mouse after a later intentional toggle.
+        // ability to offer another mouse after the next one is gone.
+        socket.emit({
+          'type': 'usb.detach',
+          'device': second,
+          'reason': 'usb_vm_detached',
+        });
+        await settle();
         mouse.enabled = false;
-        expect((await socket.text('usb.detach'))['device'], second);
         mouse.enabled = true;
         final third = await socket.text('usb.attach');
         expect(third['device'], isNot(second));

@@ -107,6 +107,15 @@ abstract interface class ClipboardSourceBridge {
   Future<String> sourceDigestScoped(ClipboardSourceReceipt source, int index);
 }
 
+/// Ends the capture [owner] has under way on this PC (the contents of a zip
+/// folder, a phone's photos or mail attachments being copied out): it fails
+/// with clipboard_cancelled within about 100 ms and what it copied is deleted.
+/// A capture that already ended, and one asked for later, are not touched.
+/// Answered at once, beside the capture it stops.
+abstract interface class ClipboardCaptureStopBridge {
+  Future<void> stopCapture(String owner);
+}
+
 class ClipboardChange {
   const ClipboardChange(this.owner, this.sequence);
   final String owner;
@@ -454,6 +463,7 @@ class NativeClipboardBridge
     implements
         ClipboardBridge,
         ClipboardSourceBridge,
+        ClipboardCaptureStopBridge,
         ClipboardObservationBridge,
         ClipboardPublishDiagnostics,
         ClipboardPublicationBridge,
@@ -1428,4 +1438,8 @@ class NativeClipboardBridge
   @override
   Future<void> release(String owner) =>
       _channel.invokeMethod<void>('release', {'owner': owner});
+
+  @override
+  Future<void> stopCapture(String owner) =>
+      _channel.invokeMethod<void>('stopCapture', {'owner': owner});
 }

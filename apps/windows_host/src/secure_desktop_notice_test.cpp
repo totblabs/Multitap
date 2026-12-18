@@ -57,6 +57,18 @@ void decisions() {
     expect(back.step(true, true, t0 + std::chrono::seconds(50)) == Step::resume && back.resumedRecord() == (2u | (50u << 8)), "the resumed record counts from the first sight of the secure desktop");
     expect(back.step(false, false, t0 + std::chrono::seconds(60)) == Step::end && back.endedRecord() == 3, "a lock still ends at once");
   }
+  {
+    // A capture that cannot follow its output while the secure desktop of this unlocked session shows (a UAC
+    // prompt during a display mode change): the notice, not the end of the stream (agent.hpp followOrSecure).
+    host::SecureDesktopNotice n;
+    expect(!host::secureDesktopInsteadOfEnd(n, true, true, t0) && !n.active(), "a follow that fails with the desktop there ends the stream");
+    expect(!host::secureDesktopInsteadOfEnd(n, false, false, t0) && !n.active(), "a follow that fails on a locked session ends the stream");
+    expect(host::secureDesktopInsteadOfEnd(n, false, true, t0) && n.active(), "a follow that fails under a UAC prompt shows the notice");
+    expect(n.step(true, true, t0 + std::chrono::seconds(3)) == Step::resume, "the stream resumes when the desktop returns");
+    host::SecureDesktopNotice late;
+    (void)late.step(false, true, t0);
+    expect(!host::secureDesktopInsteadOfEnd(late, false, true, t0 + host::secureDesktopNoticeLimit) && late.endedRecord() == 4, "a notice past its limit still ends the stream");
+  }
   expect(host::streamObservationOk(44, 1) && host::streamObservationOk(44, 2 | (30u << 8)), "shown/resumed are observations");
   for (uint32_t kept : {5u, 6u, 7u, 8u}) expect(host::streamObservationOk(44, kept), "helper records 5..8 are observations (the stream continues)");
   expect(!host::streamObservationOk(44, 0) && !host::streamObservationOk(44, 9), "unknown 244 values are not ok records");

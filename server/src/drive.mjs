@@ -177,6 +177,7 @@ export class DriveRelay {
     ws.on('close', () => this.closePair(pair, 'drive_transport_closed'));
     ws.on('message', (data, binary) => {
       if (!this.current(pair, role, ws)) return;
+      pair[role + 'Traffic'] = true;
       if (!this.available(session, pair.signinOwner)) return this.closePair(pair, this.unavailableReason(session));
       const now = Date.now();
       if (now - rate.at >= 1000) { rate.at = now; rate.messages = 0; rate.bytes = 0; }
@@ -345,6 +346,10 @@ export class DriveRelay {
     for (const pair of this.pairs) for (const role of ['client', 'host']) {
       const ws = pair[role]; if (ws?.readyState !== WebSocket.OPEN) continue;
       if (pair[role + 'Paused']) continue; // a throttled socket cannot answer pings until it is read again
+      // A peer that sent anything since the last check is alive and is not
+      // pinged: an installed Host's WinHTTP writes its pong from its receiving
+      // thread, inside a large message it is sending (relay.mjs checkHeartbeat).
+      if (pair[role + 'Traffic']) { pair[role + 'Traffic'] = false; pair[role + 'Alive'] = true; continue; }
       if (pair[role + 'Alive'] === false) { this.closePair(pair, 'drive_transport_closed'); break; }
       pair[role + 'Alive'] = false; ws.ping();
     }

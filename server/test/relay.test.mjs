@@ -570,6 +570,81 @@ test('Resize host failure, timeout and assignment revocation terminate the affec
   host.json({ type: 'host.heartbeat' });await host.take(value => value.type === 'host.heartbeat.ack');
 });
 
+// resize-accept-v1: a UAC prompt on the secure desktop (or a mode the provider
+// refuses) is refused by the Host before anything stops. The client hears of a
+// change only on the Host's acceptance, so a refusal before it keeps the
+// session, its picture and its input, even for a released client.
+test('resize-accept-v1: a Host refusal that changed nothing keeps the session; the client hears of a change only once the Host accepts it', async t => {
+  const f = await fixture(t), { host } = await serviceHost(f, { ...resizeCapabilities, resizeAcceptProtocol: 'resize-accept-v1', keyFrameProtocol: 'keyframe-v1' });
+  const { client } = await epochController(f, host);
+  const seen = [];client.on('message', (data, binary) => { if (!binary) seen.push(JSON.parse(data.toString())); });
+  const inputs = [];host.on('message', (data, binary) => { if (!binary) { const value = JSON.parse(data.toString());if (value.type === 'input') inputs.push(value); } });
+  client.json({ type: 'stream.resize', width: 1280, height: 720, fps: 30, monitor: '0', requestId: 'secure-desktop' });
+  const refused = await host.take(value => value.type === 'stream.resize');
+  assert.equal(refused.resizeAcceptProtocol, 'resize-accept-v1');
+  // The old picture goes on while the Host decides.
+  const before = epochFrame(0, 30);host.send(before);assert.deepEqual(await client.take(Buffer.isBuffer), before);
+  host.json({ type: 'stream.resize.failed', sessionId: refused.sessionId, requestId: refused.requestId, resizeId: refused.resizeId, epoch: refused.epoch, reason: 'desktop_unavailable', unchanged: true });
+  assert.deepEqual(await client.take(value => value.type === 'stream.resize.failed'), { type: 'stream.resize.failed', requestId: 'secure-desktop', reason: 'desktop_unavailable', unchanged: true });
+  assert.equal(seen.some(value => value.type === 'stream.resizing' || value.type === 'session.ended'), false);
+  // The client skipped what came while it waited: the Host is asked for an IDR.
+  assert.deepEqual(await host.take(value => value.type === 'stream.keyframe'), { type: 'stream.keyframe', sessionId: refused.sessionId });
+  const after = epochFrame(0, 31);host.send(after);assert.deepEqual(await client.take(Buffer.isBuffer), after);
+  // These synthetic input events reach only this isolated fixture WebSocket.
+  client.json({ type: 'input', event: 'key', vk: 65, scan: 0, down: true, extended: false });
+  client.json({ type: 'ping', id: 'input-barrier' });await host.take(value => value.type === 'ping' && value.id === 'input-barrier');
+  assert.equal(inputs.length, 1);
+  // The next change is announced only on the Host's acceptance.
+  client.json({ type: 'stream.resize', width: 1280, height: 720, fps: 30, monitor: '0', requestId: 'accepted' });
+  const request = await host.take(value => value.type === 'stream.resize');
+  host.json({ type: 'pong', id: 'before-acceptance' });await client.take(value => value.type === 'pong' && value.id === 'before-acceptance');
+  assert.equal(seen.some(value => value.type === 'stream.resizing'), false);
+  host.json({ type: 'stream.resize.accepted', sessionId: request.sessionId, requestId: request.requestId, resizeId: 'f'.repeat(8) + request.resizeId.slice(8), epoch: request.epoch });
+  host.json({ type: 'stream.resize.accepted', sessionId: request.sessionId, requestId: request.requestId, resizeId: request.resizeId, epoch: request.epoch });
+  const resizing = await client.take(value => value.type === 'stream.resizing');
+  assert.equal(seen.filter(value => value.type === 'stream.resizing').length, 1);
+  assert.deepEqual({ ...resizing, timeoutMs: undefined }, { type: 'stream.resizing', requestId: 'accepted', resizeId: request.resizeId, epoch: request.epoch, width: 1280, height: 720, fps: 30, monitor: '0', timeoutMs: undefined });
+  assert.ok(Number.isInteger(resizing.timeoutMs) && resizing.timeoutMs >= 1 && resizing.timeoutMs <= 15000);
+  const stale = epochFrame(0, 32);host.send(stale);
+  host.json(resizedInfo(request));assert.equal((await client.take(value => value.type === 'stream.info')).epoch, request.epoch);
+  const fresh = epochFrame(request.epoch, 33);host.send(fresh);assert.deepEqual(await client.take(Buffer.isBuffer), fresh);
+  // After the acceptance the client has let its picture go: any failure ends
+  // the session. (Past the two-changes-a-second limit first.)
+  await delay(1000);
+  client.json({ type: 'stream.resize', width: 1920, height: 1080, fps: 30, monitor: '0', requestId: 'late-refusal' });
+  const late = await host.take(value => value.type === 'stream.resize');
+  host.json({ type: 'stream.resize.accepted', sessionId: late.sessionId, requestId: late.requestId, resizeId: late.resizeId, epoch: late.epoch });
+  await client.take(value => value.type === 'stream.resizing' && value.requestId === 'late-refusal');
+  host.json({ type: 'stream.resize.failed', sessionId: late.sessionId, requestId: late.requestId, resizeId: late.resizeId, epoch: late.epoch, reason: 'desktop_unavailable', unchanged: true });
+  const failure = await client.take(value => value.type === 'stream.resize.failed' && value.requestId === 'late-refusal');assert.equal(failure.unchanged, false);
+  assert.equal((await client.take(value => value.type === 'session.ended')).reason, 'resize_failed');
+});
+
+test('resize-accept-v1: a picture before the acceptance and a refusal that may have changed something end the session; a Host without it keeps the old order', async t => {
+  const f = await fixture(t), { host } = await serviceHost(f, { ...resizeCapabilities, resizeAcceptProtocol: 'resize-accept-v1' });
+  const early = await epochController(f, host);
+  early.client.json({ type: 'stream.resize', width: 1280, height: 720, fps: 30, monitor: '0', requestId: 'early-picture' });
+  const request = await host.take(value => value.type === 'stream.resize');
+  host.json(resizedInfo(request));
+  assert.equal((await early.client.take(value => value.type === 'stream.resize.failed')).reason, 'invalid_resize_info');
+  assert.equal((await early.client.take(value => value.type === 'session.ended')).reason, 'resize_failed');
+  await host.take(value => value.type === 'session.stop');
+  const changed = await epochController(f, host);
+  changed.client.json({ type: 'stream.resize', width: 1280, height: 720, fps: 30, monitor: '0', requestId: 'changed' });
+  const second = await host.take(value => value.type === 'stream.resize');
+  host.json({ type: 'stream.resize.failed', sessionId: second.sessionId, requestId: second.requestId, resizeId: second.resizeId, epoch: second.epoch, reason: 'display_change_failed', rollbackAttempted: true, rollbackSucceeded: true });
+  assert.equal((await changed.client.take(value => value.type === 'stream.resize.failed')).unchanged, false);
+  assert.equal((await changed.client.take(value => value.type === 'session.ended')).reason, 'resize_failed');
+  await host.take(value => value.type === 'session.stop');
+  // A Host without the capability: the client hears of the change at once,
+  // the Host is not asked for an acceptance, and a refusal ends the session.
+  host.json({ type: 'host.capabilities', capabilities: resizeCapabilities });await host.take(value => value.type === 'host.capabilities.ack');
+  const old = await epochController(f, host), legacy = await requestResize(old.client, host, 'legacy-host');
+  assert.equal(Object.hasOwn(legacy, 'resizeAcceptProtocol'), false);
+  host.json({ type: 'stream.resize.failed', sessionId: legacy.sessionId, requestId: legacy.requestId, resizeId: legacy.resizeId, epoch: legacy.epoch, reason: 'unsupported_display_mode', unchanged: true });
+  assert.equal((await old.client.take(value => value.type === 'session.ended')).reason, 'resize_failed');
+});
+
 test('Explicit capability-protocol hosts stay unavailable until a valid advertisement while headerless legacy hosts retain stream compatibility', async t => {
   const f = await fixture(t), enrolled = await f.enroll();
   const host = await socket(f.wsUrl('/api/v1/hosts/channel'), 'Host ' + enrolled.body.hostToken, { headers: { Authorization: 'Host ' + enrolled.body.hostToken, 'X-Multitap-Host-Protocol': 'capabilities-v1' } });

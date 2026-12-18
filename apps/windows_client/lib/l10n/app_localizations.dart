@@ -1616,6 +1616,12 @@ abstract class AppLocalizations {
   /// **'화면 크기를 맞추지 못했어요. 메뉴 맨 위 연결 품질에서 ‘화면 크기 다시 적용’을 누르세요.'**
   String get couldntFitScreenSizeTap;
 
+  /// No description provided for @couldntPrepareNewScreenSize.
+  ///
+  /// In ko, this message translates to:
+  /// **'새 화면 크기를 준비하지 못했어요.\n연결 품질에서 다시 적용할 수 있어요.'**
+  String get couldntPrepareNewScreenSize;
+
   /// No description provided for @deviceCantReceiveSharperPicture.
   ///
   /// In ko, this message translates to:
@@ -4823,6 +4829,12 @@ abstract class AppLocalizations {
   /// **'관리자가 허용하지 않은 클립보드 전송이에요.'**
   String get administratorDoesntAllowClipboardTransfer;
 
+  /// No description provided for @protectedCopySentWhenPasted.
+  ///
+  /// In ko, this message translates to:
+  /// **'비밀번호 관리자 같은 프로그램이 보호한 복사는 붙여넣을 때만 보내요. 다시 붙여넣어 보세요.'**
+  String get protectedCopySentWhenPasted;
+
   /// No description provided for @nothingCopiedNoTextImage.
   ///
   /// In ko, this message translates to:
@@ -5943,11 +5955,11 @@ abstract class AppLocalizations {
   /// **'인코더 설정 파일을 읽지 못했어요. 상태를 새로고침하세요.'**
   String get couldntReadEncoderSettingsFile;
 
-  /// No description provided for @couldntConfirmSaveResultCheck.
+  /// No description provided for @encoderSettingsNotSaved.
   ///
   /// In ko, this message translates to:
-  /// **'저장 결과를 확인하지 못했어요. 다시 적용하기 전에 상태를 확인하세요.'**
-  String get couldntConfirmSaveResultCheck;
+  /// **'인코더 설정을 저장하지 못했어요. 설정은 그대로예요.'**
+  String get encoderSettingsNotSaved;
 
   /// No description provided for @saveResponseDoesntMatchCurrent.
   ///
@@ -10840,6 +10852,12 @@ abstract class AppLocalizations {
   /// **'쓸 GPU를 고르세요.'**
   String get encoderPickGpu;
 
+  /// No description provided for @encoderSavedGpuMissing.
+  ///
+  /// In ko, this message translates to:
+  /// **'저장한 GPU를 찾지 못했어요. 쓸 GPU를 다시 고르세요.'**
+  String get encoderSavedGpuMissing;
+
   /// No description provided for @encoderAdminOnly.
   ///
   /// In ko, this message translates to:
@@ -13083,6 +13101,48 @@ abstract class AppLocalizations {
   /// In ko, this message translates to:
   /// **'이미 승인된 요청이에요. 서버 등록 결과를 확인하고 있어요.'**
   String get requestAlreadyApprovedCheckingServer;
+
+  /// No description provided for @hostRequestNotTaken.
+  ///
+  /// In ko, this message translates to:
+  /// **'서버가 요청을 받지 않았어요'**
+  String get hostRequestNotTaken;
+
+  /// No description provided for @hostRequestServerSetup.
+  ///
+  /// In ko, this message translates to:
+  /// **'서버 설정이 끝나지 않았어요. 관리자 웹에서 Proxmox 연결을 먼저 마쳐 주세요.'**
+  String get hostRequestServerSetup;
+
+  /// No description provided for @hostRequestServerBusy.
+  ///
+  /// In ko, this message translates to:
+  /// **'서버가 지금은 연결 요청을 더 받지 않아요.'**
+  String get hostRequestServerBusy;
+
+  /// No description provided for @hostRequestTooMany.
+  ///
+  /// In ko, this message translates to:
+  /// **'이 데스크톱의 연결 요청이 서버에 이미 여럿 있어요. 관리자 웹의 승인 대기에서 필요 없는 요청을 거절해 주세요.'**
+  String get hostRequestTooMany;
+
+  /// No description provided for @hostRequestRefused.
+  ///
+  /// In ko, this message translates to:
+  /// **'서버가 이 요청을 거절했어요. 서버와 Host의 버전을 확인해 주세요.'**
+  String get hostRequestRefused;
+
+  /// No description provided for @hostRequestUnreadable.
+  ///
+  /// In ko, this message translates to:
+  /// **'서버의 답을 알아보지 못했어요. 서버와 Host의 버전을 확인해 주세요.'**
+  String get hostRequestUnreadable;
+
+  /// No description provided for @hostRequestResends.
+  ///
+  /// In ko, this message translates to:
+  /// **'창을 닫아도 Windows 서비스가 요청을 계속 다시 보내요.'**
+  String get hostRequestResends;
 
   /// No description provided for @editServer.
   ///
@@ -16434,6 +16494,12 @@ abstract class AppLocalizations {
   /// In ko, this message translates to:
   /// **'다시 연결하면서 폴더 공유를 끝냈어요. 폴더·USB에서 다시 추가하세요.'**
   String get sharedFoldersEndedByReconnect;
+
+  /// No description provided for @folderSharingEndedAddAgain.
+  ///
+  /// In ko, this message translates to:
+  /// **'다시 연결하면서 폴더 공유를 끝냈어요.\n공유 폴더에서 다시 추가하세요.'**
+  String get folderSharingEndedAddAgain;
 
   /// No description provided for @movedUsbDeviceAnotherWindow.
   ///

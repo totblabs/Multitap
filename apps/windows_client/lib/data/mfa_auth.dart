@@ -11,6 +11,7 @@ class MfaChallenge {
     this.expiresAt,
     this.methods,
     this.pcLoginIntent,
+    this._lifetime,
   ) : _token = token,
       _received = DateTime.now(),
       _age = Stopwatch()..start();
@@ -26,6 +27,9 @@ class MfaChallenge {
   final DateTime _received;
   final Stopwatch _age;
 
+  /// The server's lifetime of the challenge; null from an older server.
+  final Duration? _lifetime;
+
   factory MfaChallenge.fromJson(
     Object? value, {
     required Uri origin,
@@ -36,6 +40,7 @@ class MfaChallenge {
     }
     final token = value['challengeToken'], expiry = value['expiresAt'];
     final methods = value['methods'];
+    final lifetime = value['expiresInMs'];
     final expiresAt = expiry is String ? DateTime.tryParse(expiry) : null;
     if (value['protocol'] != 'mfa-v1' ||
         token is! String ||
@@ -44,7 +49,9 @@ class MfaChallenge {
         methods is! List ||
         methods.isEmpty ||
         methods.length > 8 ||
-        methods.any((v) => v is! String)) {
+        methods.any((v) => v is! String) ||
+        (value.containsKey('expiresInMs') &&
+            (lifetime is! int || lifetime < 1 || lifetime > 120000))) {
       throw const FormatException('Invalid MFA challenge');
     }
     final supported = methods
@@ -60,12 +67,20 @@ class MfaChallenge {
       expiresAt.toUtc(),
       Set.unmodifiable(supported),
       pcLoginIntent,
+      lifetime is int ? Duration(milliseconds: lifetime) : null,
     );
   }
 
-  /// The server is authoritative. Local wall-clock rollback cannot extend120s.
+  /// The server is authoritative. Its lifetime is counted from receipt on the
+  /// monotonic clock, as the PC clock can be minutes off the server's. From an
+  /// older server (expiresAt only) a wall-clock rollback cannot extend 120 s.
   Duration get remaining {
     if (_token == null) return Duration.zero;
+    final lifetime = _lifetime;
+    if (lifetime != null) {
+      final left = lifetime - _age.elapsed;
+      return left.isNegative ? Duration.zero : left;
+    }
     final absolute = expiresAt.difference(DateTime.now());
     final initial = expiresAt
         .difference(_received)

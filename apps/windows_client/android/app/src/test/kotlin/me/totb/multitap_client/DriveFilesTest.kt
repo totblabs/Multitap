@@ -376,6 +376,98 @@ class DriveFilesTest {
         assertEquals(1L, files.stat("new/a.txt").size)
     }
 
+    @Test fun aFolderRenamedHereLeavesNothingOfItUnderItsOldName() {
+        val tree = FakeTree()
+        tree.put("proj/src/a.txt", bytes("a"))
+        tree.put("proj/x", bytes("old file"))
+        val files = share(tree)
+        assertEquals(listOf("src", "x"), files.list("proj").map { it.name })
+        assertArrayEquals(bytes("old file"), files.read("proj/x", 0, 100))
+        // ren proj proj-old, mkdir proj, mkdir proj\src: the ids are paths again.
+        files.rename("proj", "proj-old", replace = false)
+        files.create("proj", dir = true, truncate = false)
+        files.create("proj/src", dir = true, truncate = false)
+        assertEquals(listOf("src"), tree.names("proj"))
+        assertEquals(emptyList<String>(), files.list("proj/src").map { it.name })
+        // A new proj/x made on the device is read, not the moved one.
+        tree.put("proj/x", bytes("new"))
+        time += DriveShare.negativeTrustMs + 1
+        assertArrayEquals(bytes("new"), files.read("proj/x", 0, 100))
+        assertArrayEquals(bytes("old file"), files.read("proj-old/x", 0, 100))
+        assertArrayEquals(bytes("a"), files.read("proj-old/src/a.txt", 0, 100))
+    }
+
+    @Test fun aFolderMadeWhereAnotherWasRememberedStartsEmpty() {
+        val tree = FakeTree()
+        tree.put("proj/src/a.txt", bytes("a"))
+        val files = share(tree)
+        assertEquals(listOf("src"), files.list("proj").map { it.name })
+        // Renamed on the device; the desktop looks, then makes the folder anew.
+        tree.find("proj")!!.name = "proj-old"
+        assertEquals("drive_not_found", code { files.stat("proj") })
+        files.create("proj", dir = true, truncate = false)
+        files.create("proj/src", dir = true, truncate = false)
+        assertEquals(listOf("src"), tree.names("proj"))
+        assertEquals(listOf("a.txt"), tree.names("proj-old/src"))
+    }
+
+    @Test fun aFileReplacedOnTheDeviceIsReadAnewOnceItsStatShowsTheChange() {
+        val tree = FakeTree()
+        tree.put("notes.txt", bytes("old notes"))
+        val files = share(tree)
+        assertEquals(9L, files.stat("notes.txt").size)
+        assertArrayEquals(bytes("old notes"), files.read("notes.txt", 0, 100))
+        val opens = tree.opens
+        // Unchanged: the open file is used again.
+        assertEquals(9L, files.stat("notes.txt").size)
+        assertArrayEquals(bytes("old notes"), files.read("notes.txt", 0, 100))
+        assertEquals(opens, tree.opens)
+        // A phone app saves the safe way: a new file in place of the old one, same path.
+        tree.delete(tree.id(tree.find("notes.txt")!!))
+        tree.clock = 7000
+        tree.put("notes.txt", bytes("new notes, longer")).modified = 7000
+        assertEquals(17L, files.stat("notes.txt").size)
+        assertArrayEquals(bytes("new notes, longer"), files.read("notes.txt", 0, 100))
+        assertEquals(opens + 1, tree.opens)
+        // Written here: its own changes do not close the file's read channel.
+        tree.clock = 8000
+        files.write("notes.txt", 0, bytes("NEW"), truncate = false)
+        assertEquals(8000L, files.stat("notes.txt").modified)
+        files.flush("notes.txt")
+        val written = tree.opens
+        assertArrayEquals(bytes("NEW notes, longer"), files.read("notes.txt", 0, 100))
+        assertEquals(written, tree.opens)
+    }
+
+    @Test fun aFolderRenamedHereAndMadeAgainOnTheDeviceIsListedAnew() {
+        val tree = FakeTree()
+        tree.put("proj/src/a.txt", bytes("a"))
+        val files = share(tree)
+        assertEquals(listOf("a.txt"), files.list("proj/src").map { it.name })
+        files.rename("proj", "proj-old", replace = false)
+        // Made again on the device, without a.txt.
+        tree.put("proj/src/b.txt", bytes("b"))
+        time += DriveShare.negativeTrustMs + 1
+        files.create("proj/src/a.txt", dir = false, truncate = false)
+        assertEquals(listOf("b.txt", "a.txt"), tree.names("proj/src"))
+        assertEquals(listOf("a.txt"), tree.names("proj-old/src"))
+    }
+
+    @Test fun aFileMadeWhereAnotherWasOpenGetsItsOwnChannel() {
+        val tree = FakeTree()
+        tree.put("a.txt", bytes("old"))
+        val files = share(tree)
+        files.write("a.txt", 0, bytes("OLD"), truncate = false)
+        // Renamed on the device; the desktop makes a.txt anew and writes it.
+        tree.find("a.txt")!!.name = "kept.txt"
+        assertEquals("drive_not_found", code { files.stat("a.txt") })
+        files.create("a.txt", dir = false, truncate = false)
+        files.write("a.txt", 0, bytes("new"), truncate = false)
+        files.flush("a.txt")
+        assertArrayEquals(bytes("new"), tree.find("a.txt")!!.data)
+        assertArrayEquals(bytes("OLD"), tree.find("kept.txt")!!.data)
+    }
+
     @Test fun listingLeavesOutWhatTheDesktopCannotOpenAndShowsANameOnce() {
         val tree = FakeTree(caseBlind = false)
         tree.put("a.txt", bytes("1"))

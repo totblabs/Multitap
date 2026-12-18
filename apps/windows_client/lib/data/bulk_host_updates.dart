@@ -584,6 +584,12 @@ class BulkHostUpdateController extends ChangeNotifier {
           // Refused before any operation was stored: nothing to duplicate.
           disconnect = false;
           row.otherUser = true;
+          // Nothing is pending for this row until the next request leaves:
+          // it waits like a queued one, so a stop meanwhile ends it (it
+          // stayed "requesting" for ever) and it can be chosen again.
+          row.attempted = false;
+          row._submission = _Submission.queued;
+          _notify();
           continue;
         } else if (error.status == 401 || error.status == 403) {
           row._submission = _Submission.failed;

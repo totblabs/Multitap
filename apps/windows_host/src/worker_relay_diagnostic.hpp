@@ -8,8 +8,10 @@
 #include <utility>
 
 namespace host {
-// Private observation only. Neither the relay nor worker lifetime decisions
-// consume these values. Keep the numeric vocabulary in the accompanying doc.
+// Private observation, with one use: the end report reads whether the
+// worker's pipe failed (workerPipeFailed, worker_session_end.hpp) before it
+// looks at the worker's exit code. Keep the numeric vocabulary in the
+// accompanying doc.
 enum class WorkerRelayCause : unsigned {
   unknown=0,stopRequested=1,pipeReadFailed=2,resizeExpired=3,controlTooLarge=4,
   controlDispatchFailed=5,workerStopAck=6,trackPacketInvalid=7,

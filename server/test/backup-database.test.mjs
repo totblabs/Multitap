@@ -9,6 +9,7 @@ import { Store } from '../src/store.mjs';
 import { Vault } from '../src/vault.mjs';
 import { snapshotDatabase, sanitizeSnapshot, rebuildFromBackup, backupIncludedTables, backupExcludedTables, backupExcludedSettings, restorePendingSetting } from '../src/backup-database.mjs';
 import { BackupError } from '../src/backup-format.mjs';
+import { spawnBackupHelper } from '../src/backup.mjs';
 import { seedServer, temporaryDirectory, travellingRows, tableCount, fixtureProxmox, fixtureTotp, ids } from './backup-fixture.mjs';
 
 const code = expected => error => error instanceof BackupError && error.code === expected;
@@ -172,6 +173,28 @@ test('an older schema is brought up to date by the normal migration code on a sc
   assert.deepEqual(actual, expected);
   const fresh = join(state.directory, 'fresh.sqlite'); new Store(fresh).close();
   assert.deepEqual(schema(output), schema(fresh));
+});
+
+// VACUUM writes a copy of the database to SQLite's temp folder once it outgrows
+// the page cache. In Docker that folder is a 16 MB /tmp (the root is read-only),
+// so the helper is pointed at the work folder on the data volume.
+test('the helper is given the work folder beside its files as its temp folder', async t => {
+  const directory = temporaryDirectory(t), probe = join(directory, 'probe-helper.mjs'), work = join(directory, 'work-1');
+  writeFileSync(probe, "process.stdout.write(JSON.stringify({ ok: true, result: { env: process.env } }) + '\\n');");
+  const seen = async input => (await spawnBackupHelper(input, { helperPath: probe })).env;
+  for (const env of [await seen({ mode: 'sanitize', path: join(work, 'snapshot.sqlite') }), await seen({ mode: 'rebuild', source: join(work, 'uploaded.sqlite'), work: join(work, 'migrate.sqlite'), output: join(directory, 'out.sqlite') })]) {
+    for (const name of ['SQLITE_TMPDIR', 'TMPDIR', 'TMP', 'TEMP']) assert.equal(env[name], work, name);
+    // Windows itself adds the variables every process needs (PATH, USERPROFILE and others).
+    if (process.platform !== 'win32') assert.deepEqual(Object.keys(env).sort(), ['SQLITE_TMPDIR', 'TEMP', 'TMP', 'TMPDIR'], 'nothing of the broker\'s environment');
+  }
+});
+
+test('a database larger than the page cache is cleaned through the helper', async t => {
+  const directory = temporaryDirectory(t), path = join(directory, 'snapshot.sqlite'), store = new Store(path);
+  store.db.exec('BEGIN'); for (let i = 0; i < 6000; i++) store.audit('fixture_event', 'fixture', 'x'.repeat(2000) + i); store.db.exec('COMMIT'); store.close();
+  assert.ok(statSync(path).size > 12e6);
+  const result = await spawnBackupHelper({ mode: 'sanitize', path, now: Date.now() });
+  assert.equal(typeof result.schemaVersion, 'number'); assert.equal(typeof result.counts, 'object');
 });
 
 test('the helper process answers one JSON line with a fixed code and nothing of the content', async t => {

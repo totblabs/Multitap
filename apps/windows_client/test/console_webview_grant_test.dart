@@ -12,6 +12,7 @@ class WebViewBroker implements ConsoleWebViewBrokerApi {
   Completer<BrokerConsoleWebViewGrant>? pending;
   Completer<void>? closeGate;
   String code = 'c' * 43;
+  Duration lifetime = const Duration(seconds: 30);
   @override
   Future<BrokerConsoleWebViewGrant> createConsoleWebView(
     String token,
@@ -22,7 +23,7 @@ class WebViewBroker implements ConsoleWebViewBrokerApi {
         BrokerConsoleWebViewGrant(
           path: '/console/$desktopId/attach',
           code: code,
-          expiresAt: DateTime.now().add(const Duration(seconds: 30)),
+          expiresAt: DateTime.now().add(lifetime),
         );
   }
 
@@ -63,10 +64,9 @@ void main() {
         grant(),
         origin,
         'pve-149',
-        now: now,
       );
-      expect(value.validFor(origin, 'pve-149', now: now), isTrue);
-      expect(value.validFor(origin, 'pve-150', now: now), isFalse);
+      expect(value.validFor(origin, 'pve-149'), isTrue);
+      expect(value.validFor(origin, 'pve-150'), isFalse);
       for (final changes in <Map<String, dynamic>>[
         {'protocol': 'console-browser-v1'},
         {'path': 'https://outside.invalid/console/pve-149/attach'},
@@ -75,8 +75,6 @@ void main() {
         {'path': '/console/pve-149/%61ttach'},
         {'code': 'c' * 42},
         {'code': '!' * 43},
-        {'expiresAt': now.toIso8601String()},
-        {'expiresAt': now.add(const Duration(minutes: 3)).toIso8601String()},
         {'expiresAt': 'invalid'},
         {'token': 'parent-secret'},
       ]) {
@@ -85,7 +83,6 @@ void main() {
             {...grant(), ...changes},
             origin,
             'pve-149',
-            now: now,
           ),
           throwsA(isA<BrokerException>()),
         );
@@ -101,7 +98,6 @@ void main() {
             grant(),
             Uri.parse(bad),
             'pve-149',
-            now: now,
           ),
           throwsA(isA<BrokerException>()),
         );
@@ -152,6 +148,41 @@ void main() {
         broker.calls.where((call) => call.startsWith('close:')),
         hasLength(1),
       );
+    },
+  );
+  test(
+    'a grant opens whatever the PC clock says of its server-time expiry',
+    () async {
+      // The server spends the 30-second code itself. A PC clock 40 s ahead
+      // sees a fresh grant 10 s in the past, one 150 s behind 3 min ahead.
+      for (final lifetime in const [
+        Duration(seconds: -10),
+        Duration(minutes: 3),
+      ]) {
+        final value = BrokerConsoleWebViewGrant.fromJson(
+          {
+            ...grant(),
+            'expiresAt': DateTime.now().add(lifetime).toUtc().toIso8601String(),
+          },
+          origin,
+          'pve-149',
+        );
+        expect(value.validFor(origin, 'pve-149'), isTrue);
+      }
+      final broker = WebViewBroker()..lifetime = const Duration(seconds: -10);
+      final methods = <String>[];
+      messenger.setMockMethodCallHandler(console.channel, (call) async {
+        methods.add(call.method);
+        return true;
+      });
+      await console.open(
+        origin,
+        'pve-149',
+        api: broker,
+        token: 'parent',
+        current: () => true,
+      );
+      expect(methods, ['openConsoleWebView']);
     },
   );
   test('late attachment after logout cannot open a native console', () async {

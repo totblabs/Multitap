@@ -57,6 +57,7 @@ import '../data/usb_game_mouse.dart';
 import '../data/remote_cursor.dart';
 import '../data/paste_target.dart';
 import '../data/transfer_notice_window.dart';
+import '../data/windows_wheel.dart';
 import 'clipboard_transfer_card.dart';
 import 'session_guide_dialog.dart';
 
@@ -316,7 +317,9 @@ class _RemoteViewState extends State<RemoteView> with WidgetsBindingObserver {
   String? _error;
   int _buttons = 0;
   int _pointerRevision = 0;
-  final _trackpad = TrackpadScroll();
+  late final _trackpad = TrackpadScroll(
+    wheelMultiplier: WindowsWheel.multiplier,
+  );
   _PendingRemotePress? _pendingPress;
   RemoteSession? _initialKeyboardFor;
   ({RemoteSession session, int revision})? _initialKeyboardQueued;
@@ -621,8 +624,9 @@ class _RemoteViewState extends State<RemoteView> with WidgetsBindingObserver {
     _relativeMouse?.handOver();
   }
 
-  // 마우스 잠금 over USB: while the option is on, the session's usb-v1 channel
-  // lends the VM the virtual mouse a capture can then feed (usb_game_mouse.dart).
+  // 마우스 잠금 over USB: from the first time the option is on, the session's
+  // usb-v1 channel lends the VM the virtual mouse a capture can then feed
+  // (usb_game_mouse.dart).
   UsbGameMouse? _gameMouseUsb;
   void _syncGameMouseUsb(bool available) {
     final usb = _pointerControl ? _session?.usb : null;
@@ -1269,6 +1273,10 @@ class _RemoteViewState extends State<RemoteView> with WidgetsBindingObserver {
         session.textureId == null ||
         !session.canResizeViewport ||
         session.resizing ||
+        // The connection is being resumed: the session refuses every size
+        // until it is back. Its return notifies, and the size is asked for
+        // then; a refusal now would spend both attempts and release input.
+        session.resuming ||
         _viewportChanging ||
         target == null ||
         target == _attemptedViewport) {
@@ -1393,6 +1401,7 @@ class _RemoteViewState extends State<RemoteView> with WidgetsBindingObserver {
     _viewportDebounce?.cancel();
     _release();
     _session?.removeListener(_changed);
+    await _dropPrintOffer();
     await _session?.close();
     if (mounted) {
       await widget.windowActions!.closeWindow();
@@ -1435,6 +1444,7 @@ class _RemoteViewState extends State<RemoteView> with WidgetsBindingObserver {
         await clipboard?.close(reason: 'authorization_revoked');
       });
       final sessionDrain = Future<void>.sync(() async {
+        await _dropPrintOffer();
         await owner.session?.close();
       });
       _terminalDrain = Future.wait([clipboardDrain, sessionDrain])
@@ -1680,6 +1690,11 @@ class _RemoteViewState extends State<RemoteView> with WidgetsBindingObserver {
       _printQueueNoticed = false,
       _printStopNoticed = false;
 
+  /// The document the next dialog shows, held and announced (the taskbar
+  /// flashes) as soon as it arrives: minimized, no frame comes to do it, and
+  /// a channel that ends meanwhile then takes nothing the person has not seen.
+  (PrintSession, PrintDocument)? _printOffer;
+
   /// The "문서를 받는 중" bar of a document that is still arriving; like the
   /// clipboard notice it appears only after ~1.2 s, so small documents never
   /// flash one.
@@ -1850,33 +1865,60 @@ class _RemoteViewState extends State<RemoteView> with WidgetsBindingObserver {
         );
       }
     }
-    if (!_transferBlocked &&
-        !_manualGuideOpen &&
-        !_printDialogOpen &&
+    if (_printOffer == null &&
         printer.pending.isNotEmpty &&
         _currentPrinter(printer)) {
+      final document = printer.pending.first;
+      // Kept on disk even if the channel ends before the person chooses.
+      printer.hold(document);
+      // Behind another window or minimized: the taskbar button flashes, so a
+      // document does not wait unseen.
+      unawaited(_presentation.flash());
+      _printOffer = (printer, document);
+    }
+    final offer = _printOffer;
+    if (offer != null &&
+        !_transferBlocked &&
+        !_manualGuideOpen &&
+        !_printDialogOpen) {
       _printDialogOpen = true;
       WidgetsBinding.instance.addPostFrameCallback(
-        (_) => unawaited(_offerPrint(printer)),
+        (_) => unawaited(_offerPrint(offer.$1, offer.$2)),
       );
       WidgetsBinding.instance.ensureVisualUpdate();
     }
   }
 
-  Future<void> _offerPrint(PrintSession printer) async {
+  /// The window is going: the document held for a dialog (minimized, it may
+  /// never have come up) is finished as not printed, not left on disk.
+  Future<void> _dropPrintOffer() async {
+    final offer = _printOffer;
+    _printOffer = null;
+    if (offer == null) return;
     try {
-      if (!_currentPrinter(printer) ||
-          _transferBlocked ||
-          _manualGuideOpen ||
-          printer.pending.isEmpty) {
+      await offer.$1.finish(offer.$2, PrintOutcome.cancelled);
+    } catch (_) {}
+  }
+
+  Future<void> _offerPrint(PrintSession printer, PrintDocument document) async {
+    var settled = true;
+    try {
+      // Settled meanwhile (the view went away).
+      if (!identical(_printOffer?.$2, document)) return;
+      // Held when it arrived, so shown even if its channel has ended since;
+      // not once printing was turned off, or the stream or window is ending.
+      if (!mounted ||
+          _closingWindow ||
+          _session?.closed != false ||
+          printer.error == 'print_policy_changed') {
+        await printer.finish(document, PrintOutcome.cancelled);
         return;
       }
-      final document = printer.pending.first;
-      // Kept on disk even if the channel ends while the person is choosing.
-      printer.hold(document);
-      // Behind another window or minimized: the taskbar button flashes, so a
-      // document does not wait unseen.
-      unawaited(_presentation.flash());
+      if (_transferBlocked || _manualGuideOpen) {
+        // Offered again once they are done (each calls _printChanged).
+        settled = false;
+        return;
+      }
       _release();
       _holdPointer();
       PrintMemory? memory;
@@ -1912,6 +1954,7 @@ class _RemoteViewState extends State<RemoteView> with WidgetsBindingObserver {
         );
       }
     } finally {
+      if (settled && identical(_printOffer?.$2, document)) _printOffer = null;
       _printDialogOpen = false;
       // The next document may already be waiting on a replacement channel.
       if (mounted) _printChanged();
@@ -3534,6 +3577,9 @@ class _RemoteViewState extends State<RemoteView> with WidgetsBindingObserver {
         _machine.id == desktopId &&
         widget.machine.id == desktopId;
     final previous = _session;
+    // Until its release gets through (see below), kept for the next attempt.
+    final stale = previous?.connection ?? _unreleased;
+    _unreleased = stale;
     _clearInitialViewportEntry();
     final waitForPreviousDisplay =
         previous != null &&
@@ -3598,20 +3644,40 @@ class _RemoteViewState extends State<RemoteView> with WidgetsBindingObserver {
         _driveEndedByReconnect = true;
       }
       if (!current()) return;
-      if (reconnect && previous != null) {
+      if (reconnect && stale != null) {
         // EOF can leave its exact old reservation alive until the relay
         // notices the lost network. Never terminate a different session.
+        // One that cannot get through yet is sent again at every later
+        // attempt, also one the person starts, until it does.
         try {
-          await previous.connection.releaseAgain();
+          await stale.releaseAgain();
+          if (identical(_unreleased, stale)) _unreleased = null;
         } on BrokerException catch (error) {
-          if (error.status == 401 || error.status == 403) rethrow;
+          if (error.status == 401 || error.status == 403) {
+            if (identical(_unreleased, stale)) _unreleased = null;
+            rethrow;
+          }
         } catch (_) {}
         if (!current()) return;
       }
       stage('retireMs');
       final checkTakeover = widget.onCheckTakeover;
       if (checkTakeover != null) {
-        await checkTakeover().timeout(const Duration(seconds: 20));
+        // The network can still be away after the lost stream: this
+        // read-only question is asked again within the recovery's time, like
+        // the wait's own list reads below.
+        final recoveryUntil = _hostLossRecovery
+            ? _hostLossRecoveryUntil
+            : null;
+        if (recoveryUntil == null) {
+          await checkTakeover().timeout(const Duration(seconds: 20));
+        } else {
+          await askWhileRecovering(
+            checkTakeover,
+            current: current,
+            within: recoveryUntil.difference(DateTime.now()),
+          );
+        }
         if (!current()) return;
       }
       final refresh = widget.onRefreshDesktop;
@@ -3862,8 +3928,13 @@ class _RemoteViewState extends State<RemoteView> with WidgetsBindingObserver {
         if (widget.onConnectViewport == null) {
           throw const BrokerException('initial_viewport_unavailable');
         }
-        await WidgetsBinding.instance.endOfFrame;
-        if (!current()) return;
+        // One frame lays out the window's current size first. A minimized
+        // window draws none until it is restored: its last laid-out size is
+        // the one it returns to, so that is asked for.
+        if (WidgetsBinding.instance.framesEnabled) {
+          await WidgetsBinding.instance.endOfFrame;
+          if (!current()) return;
+        }
         final viewport = _viewportKey.currentContext;
         final box = viewport?.findRenderObject();
         final automaticPixels =
@@ -4048,6 +4119,10 @@ class _RemoteViewState extends State<RemoteView> with WidgetsBindingObserver {
   RemoteSession? _hostLossHandled;
   DateTime? _hostLossReconnectAt, _hostLossRecoveryUntil;
 
+  /// The connection of an ended session whose release has not got through
+  /// yet (see [_load]).
+  BrokerConnection? _unreleased;
+
   /// Within 30 s of losing the Host's connection a (re)connection waits
   /// quietly while the Host returns and restores its display.
   bool get _hostLossRecovery =>
@@ -4094,6 +4169,18 @@ class _RemoteViewState extends State<RemoteView> with WidgetsBindingObserver {
     });
   }
 
+  /// After the frame that shows this change, as each reconnect below starts.
+  /// A minimized window draws no frame until it is restored: then at once, so
+  /// a reconnect the card promises does not wait for the person to come back.
+  void _afterThisFrame(VoidCallback callback) {
+    final binding = WidgetsBinding.instance;
+    if (binding.framesEnabled) {
+      binding.addPostFrameCallback((_) => callback());
+    } else {
+      Timer.run(callback);
+    }
+  }
+
   /// A dropped transport or an explicitly lost Host reconnects once and uses
   /// the same fresh readiness/cleanup gates. Only an explicit Host loss says
   /// that the Host disconnected. This avoids a failure card and a retry that
@@ -4119,7 +4206,7 @@ class _RemoteViewState extends State<RemoteView> with WidgetsBindingObserver {
         () => _stopHostUpdateWait(cancelled: false),
       );
       _hostLossRecoveryUntil = DateTime.now().add(hostUpdateWait);
-      WidgetsBinding.instance.addPostFrameCallback((_) {
+      _afterThisFrame(() {
         if (!mounted || _closingWindow || !identical(session, _session)) return;
         unawaited(_load(reconnect: true));
       });
@@ -4138,7 +4225,7 @@ class _RemoteViewState extends State<RemoteView> with WidgetsBindingObserver {
         !SessionFailure.blocksAutomaticReconnect(session.diagnosticCode)) {
       _hostLossHandled = session;
       _hostLossRecoveryUntil = _plannedRestartUntil;
-      WidgetsBinding.instance.addPostFrameCallback((_) {
+      _afterThisFrame(() {
         if (!mounted || _closingWindow || !identical(session, _session)) return;
         unawaited(_load(reconnect: true));
       });
@@ -4165,7 +4252,7 @@ class _RemoteViewState extends State<RemoteView> with WidgetsBindingObserver {
     // A broker update: the wait below says the server is restarting until a
     // new stream starts (restart recovery).
     if (session.diagnosticCode == 'server_stopping') _serverRestart.begin();
-    WidgetsBinding.instance.addPostFrameCallback((_) {
+    _afterThisFrame(() {
       if (!mounted || _closingWindow || !identical(session, _session)) return;
       _showToast(
         session.endedByHostLoss
@@ -4302,7 +4389,8 @@ class _RemoteViewState extends State<RemoteView> with WidgetsBindingObserver {
         _groupLayoutDebounce?.isActive != true &&
         !_groupLayoutChanging &&
         _session?.frameReady == true &&
-        _session?.resizing != true) {
+        _session?.resizing != true &&
+        _session?.resuming != true) {
       _scheduleGroupLayout();
     }
     if (mounted) {
@@ -4475,6 +4563,9 @@ class _RemoteViewState extends State<RemoteView> with WidgetsBindingObserver {
         !session.independentOutputs ||
         !session.frameReady ||
         session.resizing ||
+        // Nothing reaches the Host while the connection is resumed; the
+        // layout stays needed and its return (a session change) asks again.
+        session.resuming ||
         _groupLayoutChanging) {
       return;
     }
@@ -4499,7 +4590,10 @@ class _RemoteViewState extends State<RemoteView> with WidgetsBindingObserver {
           ? await session.resizeTracks(layout.plan)
           : layout.matchesSources(session.tracks);
       if (!mounted || _closingWindow || !identical(session, _session)) return;
-      if (observation != _localLayoutObservation) {
+      // Changed again meanwhile, or the connection went away before the
+      // change could leave: read and ask again (once it is back).
+      if (observation != _localLayoutObservation ||
+          (!applied && session.resuming)) {
         _groupLayoutNeeded = true;
         return;
       }
@@ -4538,10 +4632,15 @@ class _RemoteViewState extends State<RemoteView> with WidgetsBindingObserver {
       // and an unpinned bar folds (a pinned one stays). Closed here, not in
       // the next build: a minimized window builds again only once restored.
       // Except while the shared-folder panel's native folder picker or
-      // confirmation is up: the picker itself takes the focus, and removing
-      // the panel then lost the folder the person had just chosen.
-      // (_focusLosses closes them again through the toolbar's layout key.)
-      if (_session?.drive?.adding == true) return;
+      // confirmation is up, or the USB driver installs: the picker and
+      // Windows' approval prompt take the focus, and removing the panel then
+      // lost the folder the person had just chosen, or why the installation
+      // did not happen. (_focusLosses closes them again through the
+      // toolbar's layout key.)
+      if (_session?.drive?.adding == true ||
+          _session?.usb?.installing == true) {
+        return;
+      }
       _popups.closeAll();
       if (mounted && state != AppLifecycleState.detached) {
         setState(() => _focusLosses++);
@@ -4661,7 +4760,12 @@ class _RemoteViewState extends State<RemoteView> with WidgetsBindingObserver {
     }
     final step = switch (event) {
       PointerPanZoomUpdateEvent e => _trackpad.update(e),
-      PointerScrollEvent e => _trackpad.wheel(e),
+      PointerScrollEvent e => _trackpad.wheel(
+        e,
+        devicePixelRatio: WidgetsBinding.instance.platformDispatcher
+            .view(id: e.viewId)
+            ?.devicePixelRatio,
+      ),
       _ => null,
     };
     if (step == null) return;
@@ -4800,6 +4904,7 @@ class _RemoteViewState extends State<RemoteView> with WidgetsBindingObserver {
     final notice = _noticeWindow;
     if (notice is NativeTransferNoticeWindow) notice.dispose();
     _forgetPrinter(disposing: true);
+    unawaited(_dropPrintOffer());
     _forgetGamepads();
     _relativeMouse?.dispose();
     _gameMouseUsb

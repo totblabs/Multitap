@@ -101,7 +101,7 @@ void callSites() {
   const auto shared = at("shareCaptureDevice(warmDevice.get());");
   require(shared != std::string::npos && take < shared && shared < begin && count(agent, "shareCaptureDevice(") == 1,
     "The handed-over device is not made safe for two threads before the encoder's open begins on it");
-  const auto retried = at("retryWgcStart(source);"), settled = at("earlyEncoder.settled(capture.adapterLuid(),capture.gpuDevice())");
+  const auto retried = at("retryWgcStart(source,std::move(startDevice));"), settled = at("earlyEncoder.settled(capture.adapterLuid(),capture.gpuDevice())");
   require(retried != std::string::npos && settled != std::string::npos && retried < settled && count(agent, "earlyEncoder.settled(") == 1,
     "The early open is not judged against the capture as it is after its WGC retries");
   // What does not stand is dropped and opened as before, with the capture's own values.

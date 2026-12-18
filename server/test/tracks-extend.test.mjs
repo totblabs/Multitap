@@ -434,6 +434,151 @@ for (const refresh of [false, true]) {
   });
 }
 
+// Freeze the broker clock after the first pictures, keeping real WebSockets.
+// The authorization timer must not hide an admission bug by expiring a hold first.
+async function establishedTracks(t) {
+  const f = await fixture(t, { authorizationMs: 60000, heartbeatMs: 60000 });
+  const hostWs = await host(f, resumeHost);
+  // TrackStream captures its clock at construction.
+  t.mock.timers.enable({ apis: ['Date'], now: Date.now() });
+  const s = await tracks(f, hostWs, resume);
+  await ready(s);
+  const { token } = await s.client.take(type('session.resume.token'));
+  const relay = f.server.relay, session = relay.sessions.get(s.id);
+  async function reconnect() {
+    s.tunnel = await socket(s.tunnelUrl, 'Host ' + f.hostToken);
+    await s.tunnel.take(type('stream.keyframe'));
+    await s.client.take(type('session.resumed'));
+  }
+  return { f, s, session, hostWs, relay, token, reconnect };
+}
+
+async function partialRestart(t) {
+  const context = await establishedTracks(t);
+  const { s, session, reconnect } = context;
+  s.tunnel.terminate();
+  await s.client.take(type('session.resuming'));
+  await reconnect();
+  s.tunnel.send(video('0', 3));
+  assert.equal((await s.client.take(binary))[6], 0);
+  assert.ok(session.trackState.awaitingKeys);
+  return context;
+}
+
+for (const complete of [true, false]) {
+  test('Track hold: a second outage before both IDRs gets its own deadline, complete=' + complete, async t => {
+    const { f, s, session, relay, hostWs, reconnect } = await partialRestart(t);
+    const state = session.trackState, firstDeadline = state.deadline;
+    assert.ok(firstDeadline > Date.now());
+    s.tunnel.terminate();
+    await s.client.take(type('session.resuming'));
+    t.mock.timers.setTime(session.trackHeld.until - 1);
+    assert.ok(Date.now() > firstDeadline, 'The first IDR deadline should now be in the past');
+    relay.revalidate();
+    assert.ok(relay.sessions.get(s.id) === session);
+    await reconnect();
+    assert.equal(state.deadline, Date.now() + state.readyMs);
+    assert.equal(hostWs.messages.filter(type('session.start')).length, 1);
+    assert.equal(audits(f, 'session_resumed').filter(r => r.side === 'tracks').length, 2);
+    s.client.json(keyboard());
+    await inputBarrier(s.client, s.tunnel, 'still-missing');
+    assert.equal(s.tunnel.messages.filter(type('input')).length, 0);
+    if (complete) {
+      await restartsAtIdr(s.tunnel, s.client, 10);
+      assert.equal(state.deadline, null);
+      s.client.json(keyboard());
+      await s.tunnel.take(type('input'));
+      assert.ok(relay.sessions.get(s.id) === session);
+    } else {
+      s.tunnel.send(video('0', 10));
+      await s.client.take(binary);
+      t.mock.timers.setTime(state.deadline + 1);
+      relay.revalidate();
+      assert.equal((await s.client.take(type('session.ended'))).reason, 'tracks_ready_timeout');
+      assert.equal(relay.sessions.has(s.id), false);
+    }
+  });
+}
+
+test('Track hold: a live tunnel cannot replace itself past the IDR deadline', async t => {
+  const { f, s, session, relay } = await partialRestart(t);
+  t.mock.timers.setTime(session.trackState.deadline + 1);
+  await assert.rejects(socket(s.tunnelUrl, 'Host ' + f.hostToken), { status: 409 });
+  relay.revalidate();
+  assert.equal((await s.client.take(type('session.ended'))).reason, 'tracks_ready_timeout');
+});
+
+test('Track hold: a silent output still gets a fresh keyframe request while the other keeps sending', async t => {
+  const { s, relay } = await partialRestart(t);
+  async function check(at, pts, count) {
+    t.mock.timers.setTime(at);
+    s.tunnel.send(video('0', pts, false));
+    assert.equal((await s.client.take(binary))[6], 0);
+    relay.revalidate();
+    await inputBarrier(s.client, s.tunnel, 'frame-' + pts);
+    assert.equal(s.tunnel.messages.filter(type('stream.keyframe')).length, count);
+  }
+  const start = Date.now();
+  await check(start + 499, 4, 1);
+  await check(start + 500, 5, 2);
+  await check(start + 501, 6, 2);
+  s.tunnel.send(video('1', 7));
+  await s.client.take(binary);
+  await check(start + 1100, 8, 2);
+});
+
+for (const side of ['tracks', 'client', 'host']) {
+  test('Track hold: ' + side + ' returning exactly at expiry before revalidation cannot revive the session', async t => {
+    const { f, s, session, hostWs, relay, token } = await establishedTracks(t);
+    if (side === 'tracks') {
+      s.tunnel.terminate();
+      await s.client.take(type('session.resuming'));
+      t.mock.timers.setTime(session.trackHeld.until);
+      await assert.rejects(socket(s.tunnelUrl, 'Host ' + f.hostToken), { status: 409 });
+    } else if (side === 'client') {
+      s.client.terminate();
+      await s.tunnel.take(type('input.reset'));
+      t.mock.timers.setTime(session.detached.until);
+      await assert.rejects(socket(s.url, 'Bearer ' + f.alice, { 'X-Multitap-Resume': token }), { status: 401 });
+    } else {
+      hostWs.terminate();
+      await s.client.take(type('session.resuming'));
+      const back = await host(f, resumeHost);
+      t.mock.timers.setTime(session.hostHeld.until);
+      back.json({ type: 'host.session.resume', sessions: [s.id] });
+      const response = await back.take(v => ['session.stop', 'host.session.resumed'].includes(v.type));
+      assert.equal(response.type, 'session.stop');
+    }
+    assert.equal(relay.sessions.has(s.id), false);
+    assert.deepEqual(audits(f, 'session_resume_expired').map(row => row.side), [side]);
+    assert.equal(audits(f, 'session_resumed').length, 0);
+  });
+}
+
+test('Track hold: a tunnel lost after its deadline cannot start a new hold', async t => {
+  const { s, session, relay } = await partialRestart(t);
+  t.mock.timers.setTime(session.trackState.deadline + 1);
+  s.tunnel.terminate();
+  const result = await s.client.take(v => ['session.ended', 'session.resuming'].includes(v.type));
+  assert.equal(result.type, 'session.ended');
+  assert.equal(relay.sessions.has(s.id), false);
+});
+
+test('Track hold: an overlapping client absence has its own shorter grace', async t => {
+  const { f, s, session, relay } = await partialRestart(t);
+  s.client.terminate();
+  await s.tunnel.take(type('input.reset'));
+  const closed = once(session.trackTunnel, 'close');
+  s.tunnel.terminate();
+  await closed;
+  assert.ok(session.trackHeld);
+  t.mock.timers.setTime(session.detached.until);
+  assert.ok(Date.now() < session.trackHeld.until);
+  await assert.rejects(socket(s.tunnelUrl, 'Host ' + f.hostToken), { status: 409 });
+  assert.equal(relay.sessions.has(s.id), false);
+  assert.deepEqual(audits(f, 'session_resume_expired').map(row => row.side), ['client']);
+});
+
 const extendedTracks = process.env.MULTITAP_RESUME_STRESS === '1';
 test('Repeated stream recovery on loopback: track tunnel', { timeout: extendedTracks ? 110000 : 15000 }, async t => {
   const rounds = extendedTracks ? 20 : 2;

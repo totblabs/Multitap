@@ -29,6 +29,7 @@ class ClipboardSync {
     required this.bridge,
     required this.policy,
     required this.sendLocal,
+    this.sendLocalByUser,
     required this.receiveRemote,
     required this.watchRemote,
     required this.waitIdle,
@@ -160,6 +161,7 @@ class ClipboardSync {
             if (!_sequence(found.sequence)) throw StateError('clipboard_watch_sequence');
             // Recovery observes a baseline; it NEVER replays current contents.
             _localBaseline = _sentLocal = found.sequence;
+            _sentLocalEnd = null;
             _localBaselineReady = true;
             _local = null; _localDuringBaseline = null;
             if (found.own) appliedLocal(found.sequence);
@@ -257,6 +259,16 @@ class ClipboardSync {
   final ClipboardObservationBridge bridge;
   final ClipboardPolicy policy;
   final Future<void> Function() sendLocal, receiveRemote, waitIdle;
+
+  /// The user asks for this PC's current copy (a paste in the desktop): it is
+  /// sent even where automatic sharing skips it, a copy a password manager
+  /// marked for no monitoring ([protectedCopyEnd]). Absent: it stays here.
+  final Future<void> Function()? sendLocalByUser;
+
+  /// How an automatic send ended when the copy was marked for no monitoring
+  /// (the session's name for clipboard_policy_denied with the detail
+  /// "protected"); never sent to the relay.
+  static const protectedCopyEnd = 'clipboard_protected_copy';
   final Future<void> Function(ClipboardRemoteCandidate)? waitRemoteIdle;
   final Future<void> Function(int expectedSequence)? receiveSettledRemote;
   final Future<void> Function(int expectedSequence, bool settled)?
@@ -282,6 +294,18 @@ class ClipboardSync {
   bool _quietReady = false;
   int _generation = 0;
   int _intent = 0;
+  // How the automatic send of [_sentLocal] ended when it did not arrive, and
+  // how many copies the desktop had announced by then (see [preparePaste]).
+  String? _sentLocalEnd;
+  int _sentLocalAnnounced = 0, _remoteAnnounced = 0;
+  // Sends that can never succeed for the same copy: nothing to send, a format
+  // that is not shared, content the policy does not allow.
+  static const _finalSendEnds = {
+    'clipboard_empty',
+    'unsupported_clipboard_format',
+    'clipboard_policy_denied',
+    protectedCopyEnd,
+  };
   int? _local,
       _remote,
       _sentLocal,
@@ -362,6 +386,7 @@ class ClipboardSync {
               return;
             }
             _localBaseline = _sentLocal = sequence;
+            _sentLocalEnd = null;
             _localBaselineReady = true;
             final changed = _localDuringBaseline;
             _localDuringBaseline = null;
@@ -447,6 +472,8 @@ class ClipboardSync {
 
   void remoteChanged(int sequence, {bool settled = false}) {
     if (!_sequence(sequence) || _closed) return;
+    // Counted whatever happens to it below: the desktop copied something.
+    if (sequence != _receivedRemote) _remoteAnnounced++;
     if (!policy.toLocal) {
       onIgnored?.call(ClipboardIgnored.denied, true);
       return;
@@ -478,9 +505,9 @@ class ClipboardSync {
   /// A negotiated copy intent invalidates older automatic work without reading
   /// source data or starting a transfer before its settled notification.
   void remoteIntent(int sequence) {
-    if (!_sequence(sequence) || _closed || !policy.toLocal || !_receiving) {
-      return;
-    }
+    if (!_sequence(sequence) || _closed) return;
+    _remoteAnnounced++;
+    if (!policy.toLocal || !_receiving) return;
     _intent++;
     _remote = null;
     _remoteSettled = _remoteFast = false;
@@ -492,7 +519,19 @@ class ClipboardSync {
   }
 
   void capturedLocal(int? sequence) {
-    if (sequence != null && _sequence(sequence)) _sentLocal = sequence;
+    if (sequence == null || !_sequence(sequence)) return;
+    if (sequence != _sentLocal) _sentLocalEnd = null;
+    _sentLocal = sequence;
+  }
+
+  /// The send of [sequence] ended without arriving, with [code]. Null: an
+  /// automatic send that failed before it learned the sequence (the capture
+  /// itself), which is the one this sync asked for.
+  void sentLocalEnded(int? sequence, String code) {
+    final sent = _sentLocal;
+    if (sent == null || (sequence != null && sequence != sent)) return;
+    _sentLocalEnd = code;
+    _sentLocalAnnounced = _remoteAnnounced;
   }
 
   void confirmedLocal(int? sequence) {
@@ -561,7 +600,15 @@ class ClipboardSync {
         _local = null;
         if (local == _appliedLocal || local == _sentLocal) return;
         _sentLocal = local;
-        await sendLocal();
+        _sentLocalEnd = null;
+        try {
+          await sendLocal();
+        } on ClipboardNotStarted {
+          // Refused before anything was read (another transfer was running):
+          // a paste sends it again.
+          sentLocalEnded(local, 'clipboard_not_started');
+          rethrow;
+        }
       } else if (_remote != null) {
         final remote = _remote!;
         final settled = _remoteSettled;
@@ -629,6 +676,7 @@ class ClipboardSync {
   Future<bool> preparePaste() async {
     if (!active || !policy.toRemote) return true;
     final generation = _generation;
+    var resent = false, asked = false;
     for (var n = 0; n < 4; n++) {
       await waitIdle();
       if (!active || generation != _generation) return false;
@@ -643,7 +691,41 @@ class ClipboardSync {
         appliedLocal(sequence);
         return true;
       }
-      if (sequence == _sentLocal && _draining == null) return false;
+      if (sequence == _sentLocal && _draining == null) {
+        final end = _sentLocalEnd;
+        if (end == null) return false;
+        // Nothing on this PC to send, or the desktop copied something itself
+        // after this PC's copy was refused for good: the paste is the
+        // desktop's own, and holding the key back would only swallow it.
+        if (end == 'clipboard_empty' ||
+            (_finalSendEnds.contains(end) &&
+                _remoteAnnounced != _sentLocalAnnounced)) {
+          return true;
+        }
+        // A copy a password manager marked for no monitoring is not shared
+        // when it is copied; this paste is the user asking for it, so it goes
+        // now as a transfer the user started (once for each paste).
+        final byUser = sendLocalByUser;
+        if (end == protectedCopyEnd && !asked && byUser != null) {
+          asked = true;
+          _debounce?.cancel();
+          try {
+            await byUser();
+          } catch (_) {
+            // A failure before the copy was read leaves it marked: the next
+            // paste asks again.
+            return false;
+          }
+          if (!active || generation != _generation) return false;
+          continue;
+        }
+        // A send that ended for a passing reason (busy, cancelled, the
+        // network) goes once more for this paste; a refusal stays withheld.
+        if (_finalSendEnds.contains(end) || resent) return false;
+        resent = true;
+        _sentLocal = null;
+        _sentLocalEnd = null;
+      }
       _changedLocal(sequence, via: 3);
       _debounce?.cancel();
       await _drain();

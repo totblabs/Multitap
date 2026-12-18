@@ -195,6 +195,9 @@ class NoticeCenter extends ChangeNotifier {
   /// How many arrived banners wait behind [banner].
   int get waiting => _raised.isEmpty ? 0 : _raised.length - 1;
 
+  /// The arrived banners, [banner] first and those waiting behind it.
+  List<BrokerNotice> get raised => List.unmodifiable(_raised);
+
   void start() {
     if (_started || _closed) return;
     _started = true;

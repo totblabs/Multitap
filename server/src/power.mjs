@@ -21,6 +21,12 @@ const safeError = error => error instanceof HttpError && /^proxmox_[a-z_]+$/.tes
 // The state a finished, successful action leaves the VM in (a reboot leaves it running).
 const resultState = { start: 'running', shutdown: 'stopped', stop: 'stopped' };
 const maxUptimeSeconds = 100 * 366 * 86400;
+// Waits for the work, but no longer than ms; the work goes on after that.
+export async function atMost(ms, work) {
+  let timer;
+  const limit = new Promise(resolve => { timer = setTimeout(resolve, ms); timer.unref?.(); });
+  try { await Promise.race([work, limit]); } finally { clearTimeout(timer); }
+}
 export class PowerControl {
   // settleMs: Proxmox's cluster resource list (pvestatd, ~10 s cycle) shows a
   // VM's new state only some seconds after its start/shutdown task finished.
@@ -28,9 +34,12 @@ export class PowerControl {
   // registered is looked up by its UUID. The refresh waits relocationWaitMs
   // for that (a move to another node is one listing and one config read); a
   // longer lookup still updates the row and the next refresh reads it.
-  constructor({ store, vault, proxmox, cacheMs = 2000, settleMs = 20000, now = Date.now, mutationGuard = () => {}, relocation = null, relocationWaitMs = 3000 }) {
+  // answerMs: how long an answer that only shows the power state waits for a
+  // read (refreshSoon); submitMs: how long a power action does, which needs one.
+  constructor({ store, vault, proxmox, cacheMs = 2000, settleMs = 20000, now = Date.now, mutationGuard = () => {}, relocation = null, relocationWaitMs = 3000, answerMs = 3000, submitMs = 10000 }) {
     this.store = store; this.vault = vault; this.proxmox = proxmox; this.cacheMs = cacheMs; this.settleMs = settleMs; this.now = now; this.mutationGuard = mutationGuard;
-    this.relocation = relocation; this.relocationWaitMs = relocationWaitMs;
+    this.relocation = relocation; this.relocationWaitMs = relocationWaitMs; this.answerMs = answerMs; this.submitMs = submitMs;
+    this.outdated = 0; this.pendingSince = 0;
     this.attemptAt = null; this.snapshotRevision = null; this.snapshotTargets = null; this.snapshotError = null; this.pendingSnapshot = null;
     this.polls = new Map(); this.mutations = 0; this.probed = new Map();
     this.resources = new Map(); this.resourcesRevision = null;
@@ -49,8 +58,10 @@ export class PowerControl {
     let targets = this.store.registeredVmTargets(), targetStamp = JSON.stringify(targets);
     if (this.pendingSnapshot) { await this.pendingSnapshot; return this.refresh({ maxAgeMs }); }
     if (this.snapshotRevision === revision && this.snapshotTargets === targetStamp && this.attemptAt !== null && this.now() - this.attemptAt < maxAgeMs) return;
+    this.pendingSince = performance.now();
     this.pendingSnapshot = (async () => {
-      this.attemptAt = this.now(); this.snapshotRevision = revision; this.snapshotTargets = targetStamp;
+      const outdated = this.outdated;
+      this.snapshotRevision = revision; this.snapshotTargets = targetStamp;
       try {
         const config = this.config();
         const read = await readRegisteredInventory({ proxmox: this.proxmox, relocation: this.relocation, store: this.store, config: config.value, revision: config.revision, targets, enrich: false, waitMs: this.relocationWaitMs });
@@ -99,8 +110,24 @@ export class PowerControl {
         this.resourcesRevision = config.revision;
         this.snapshotError = null;
       } catch (error) { this.snapshotError = safeError(error); }
+      // Counted from its end: a read that took longer than the cache time still
+      // answers everyone who waited for it. One that began before a power task
+      // ended does not show that task's result (poll).
+      this.attemptAt = this.outdated === outdated ? this.now() : null;
     })();
     try { await this.pendingSnapshot; } finally { this.pendingSnapshot = null; }
+  }
+  // A Proxmox that does not answer holds a read for 8 s and more per four VMs.
+  // Connecting and streaming need none of it, so an answer that only shows the
+  // power state waits this long, counted from the start of the read: later
+  // readers of the same read are not held again. The read goes on behind it,
+  // and the state it has not replaced yet is shown as stale.
+  async refreshSoon({ waitMs = this.answerMs, ...options } = {}) {
+    const read = this.refresh(options);
+    if (!this.pendingSnapshot) return read;
+    const left = waitMs - (performance.now() - this.pendingSince);
+    if (left <= 0) { read.catch(() => {}); return; }
+    await atMost(left, read);
   }
   taskPublic(row) {
     return row ? { id: row.id, desktopId: row.desktop_id, action: row.action, status: row.status,
@@ -192,13 +219,25 @@ export class PowerControl {
         if (stamp(config.revision) !== row.config_stamp) {
           this.store.db.prepare("UPDATE power_tasks SET status='unknown',active=?,checked_at=? WHERE id=? AND active=1").run(this.now() < row.guard_until ? 1 : 0, this.now(), row.id);
         } else {
-          const result = await this.proxmox.task(config.value, row.pve_node, row.pve_task);
+          let result;
+          try { result = await this.proxmox.task(config.value, row.pve_node, row.pve_task); }
+          catch (error) {
+            // The node that ran the task does not answer, and the desktop has
+            // since followed its VM to another node (high availability after
+            // that node failed): the task can no longer change this VM. It
+            // ends unknown instead of holding the desktop until the old node
+            // returns. While the VM is still registered there, it holds.
+            const node = this.store.db.prepare("SELECT pve_node FROM desktops WHERE id=? AND kind='vm'").get(row.desktop_id)?.pve_node;
+            if (node === row.pve_node) throw error;
+            this.store.db.prepare("UPDATE power_tasks SET status='unknown',active=0,checked_at=? WHERE id=? AND active=1").run(this.now(), row.id);
+            return this.store.db.prepare('SELECT * FROM power_tasks WHERE id=?').get(row.id);
+          }
           this.current(config.revision);
           if (!result || !['running','stopped'].includes(result.status) || (result.status === 'stopped' && typeof result.exitStatus !== 'string')) throw new HttpError(502, 'proxmox_invalid_response');
           // A late poll must not reactivate a shutdown after an atomic stop
           // reservation moved its guard to the replacement task.
           this.store.db.prepare('UPDATE power_tasks SET status=?,active=?,exit_status=?,checked_at=? WHERE id=? AND active=1').run(result.status, result.status === 'stopped' ? 0 : 1, result.status === 'stopped' ? result.exitStatus.slice(0,200) : null, this.now(), row.id);
-          if (result.status === 'stopped') this.attemptAt = null;
+          if (result.status === 'stopped') { this.attemptAt = null; this.outdated++; }
         }
       }
       return this.store.db.prepare('SELECT * FROM power_tasks WHERE id=?').get(row.id);
@@ -212,10 +251,10 @@ export class PowerControl {
       if (!/^[0-9a-f-]{36}$/.test(taskId)) throw new HttpError(404, 'power_task_not_found');
       const task = this.store.db.prepare('SELECT * FROM power_tasks WHERE id=? AND desktop_id=? AND user_id=?').get(taskId, desktop.id, actor);
       if (!task) throw new HttpError(404, 'power_task_not_found');
-      const result = await this.poll(task); authorize(); await this.refresh(); authorize();
+      const result = await this.poll(task); authorize(); await this.refreshSoon(); authorize();
       return { ...this.view(desktop.id, actor), powerTask: this.taskPublic(result) };
     }
-    await this.poll(this.active(desktop.id)); authorize(); await this.refresh(); authorize();
+    await this.poll(this.active(desktop.id)); authorize(); await this.refreshSoon(); authorize();
     return this.view(desktop.id, actor);
   }
   async submit(authorize, actor, action, { legacyAdmin = false } = {}) {
@@ -232,7 +271,7 @@ export class PowerControl {
       await this.poll(this.active(desktop.id)); desktop = authorize();
       const pending = this.active(desktop.id);
       if (pending && !(action === 'stop' && this.supersedable(pending, desktop, actor))) throw new HttpError(409, 'power_in_progress');
-      await this.refresh(); desktop = authorize();
+      await this.refreshSoon({ waitMs: this.submitMs }); desktop = authorize();
       const before = this.view(desktop.id, actor).power;
       if (before.stale || before.error || before.state === 'unknown') throw new HttpError(503, 'power_status_unavailable');
       if (this.settling(desktop.id, before)) throw new HttpError(409, 'power_in_progress');

@@ -21,6 +21,7 @@ import 'data/session_windows.dart';
 import 'data/same_pc.dart';
 import 'data/update_handoff.dart';
 import 'data/window_close_guard.dart';
+import 'data/windows_wheel.dart';
 import 'ui/session_status_panel.dart';
 import 'ui/session_window.dart';
 import 'l10n/l10n.dart';
@@ -42,6 +43,9 @@ Future<String?> _renderAdapter() async {
 
 Future<void> main(List<String> arguments) async {
   WidgetsFlutterBinding.ensureInitialized();
+  // The wheel setting this process's Flutter window read when it was made:
+  // a remote view gives the desktop each wheel message at its own size.
+  if (Platform.isWindows) WindowsWheel.load();
   final executableName = File(Platform.resolvedExecutable).uri.pathSegments.last
       .toLowerCase();
   final hostMode =

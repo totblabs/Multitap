@@ -64,6 +64,10 @@ class _StartFlow {
 
   /// Waits only for the previous connection's cleanup (no power request).
   bool settle = false;
+
+  /// Made by 'Console 끊고 연결': waits for the Console to end, then for a
+  /// state that streams.
+  bool console = false;
 }
 
 /// What this client is doing for one desktop right now: its tile says so
@@ -77,6 +81,7 @@ class WorkspaceShell extends StatefulWidget {
     super.key,
     required this.onSignOut,
     required this.onRefresh,
+    this.onRecheck,
     required this.machines,
     this.isDemo = false,
     required this.displayName,
@@ -184,6 +189,11 @@ class WorkspaceShell extends StatefulWidget {
   })?
   onHostUpdate;
   final VoidCallback onRefresh;
+
+  /// A list read the launcher starts by itself to look at a state again
+  /// (자세히, a wait for cleanup or for a Console to end). Unlike [onRefresh]
+  /// nobody asked for the list: its failure keeps the list. Null: [onRefresh].
+  final VoidCallback? onRecheck;
   final List<DesktopMachine> machines;
   final bool isDemo, busy;
 
@@ -1475,10 +1485,12 @@ class _WorkspaceShellState extends State<WorkspaceShell> {
     }
     if (!mounted) return;
     setState(
-      () => _flows[machine.id] = _StartFlow(_modeFor(machine))..powered = true,
+      () => _flows[machine.id] = _StartFlow(_modeFor(machine))
+        ..powered = true
+        ..console = true,
     );
     _syncTicker();
-    widget.onRefresh();
+    (widget.onRecheck ?? widget.onRefresh)();
   }
 
   /// Connects as soon as the previous connection's cleanup clears.
@@ -1513,7 +1525,13 @@ class _WorkspaceShellState extends State<WorkspaceShell> {
       final readiness = _readiness(machine);
       // The cleanup stopped or failed: the tile now explains it instead.
       // (Also called from didUpdateWidget, so the rebuild is scheduled.)
-      if (flow.settle && !readiness.settling && !readiness.canStream) {
+      // After 'Console 끊고 연결', once the list no longer shows the
+      // Console: a state that needs the user (Windows locked or signed out,
+      // a definite failure) is not waited out either.
+      if ((flow.settle && !readiness.settling && !readiness.canStream) ||
+          (flow.console &&
+              !machine.consoleInUse &&
+              readiness.phase == TilePhase.attention)) {
         _flows.remove(entry.key);
         _syncTicker();
         WidgetsBinding.instance.addPostFrameCallback((_) {
@@ -2100,7 +2118,7 @@ class _WorkspaceShellState extends State<WorkspaceShell> {
 
   void _check() {
     if (widget.isDemo || widget.busy) return;
-    widget.onRefresh();
+    (widget.onRecheck ?? widget.onRefresh)();
   }
 
   DesktopActions _actionsFor(DesktopMachine m, DesktopReadiness r) {

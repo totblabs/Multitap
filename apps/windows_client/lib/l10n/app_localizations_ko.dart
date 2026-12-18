@@ -882,6 +882,10 @@ class AppLocalizationsKo extends AppLocalizations {
       '화면 크기를 맞추지 못했어요. 메뉴 맨 위 연결 품질에서 ‘화면 크기 다시 적용’을 누르세요.';
 
   @override
+  String get couldntPrepareNewScreenSize =>
+      '새 화면 크기를 준비하지 못했어요.\n연결 품질에서 다시 적용할 수 있어요.';
+
+  @override
   String get deviceCantReceiveSharperPicture => '기기가 더 받지 못해 자동 크기로 보여요';
 
   @override
@@ -2760,6 +2764,10 @@ class AppLocalizationsKo extends AppLocalizations {
       '관리자가 허용하지 않은 클립보드 전송이에요.';
 
   @override
+  String get protectedCopySentWhenPasted =>
+      '비밀번호 관리자 같은 프로그램이 보호한 복사는 붙여넣을 때만 보내요. 다시 붙여넣어 보세요.';
+
+  @override
   String get nothingCopiedNoTextImage => '복사한 텍스트, 이미지, 파일이 없어요.';
 
   @override
@@ -3439,8 +3447,7 @@ class AppLocalizationsKo extends AppLocalizations {
       '인코더 설정 파일을 읽지 못했어요. 상태를 새로고침하세요.';
 
   @override
-  String get couldntConfirmSaveResultCheck =>
-      '저장 결과를 확인하지 못했어요. 다시 적용하기 전에 상태를 확인하세요.';
+  String get encoderSettingsNotSaved => '인코더 설정을 저장하지 못했어요. 설정은 그대로예요.';
 
   @override
   String get saveResponseDoesntMatchCurrent =>
@@ -6292,6 +6299,9 @@ class AppLocalizationsKo extends AppLocalizations {
   String get encoderPickGpu => '쓸 GPU를 고르세요.';
 
   @override
+  String get encoderSavedGpuMissing => '저장한 GPU를 찾지 못했어요. 쓸 GPU를 다시 고르세요.';
+
+  @override
   String get encoderAdminOnly => '관리자 권한으로 Host 설정을 열면 바꿀 수 있어요.';
 
   @override
@@ -7592,6 +7602,30 @@ class AppLocalizationsKo extends AppLocalizations {
   @override
   String get requestAlreadyApprovedCheckingServer =>
       '이미 승인된 요청이에요. 서버 등록 결과를 확인하고 있어요.';
+
+  @override
+  String get hostRequestNotTaken => '서버가 요청을 받지 않았어요';
+
+  @override
+  String get hostRequestServerSetup =>
+      '서버 설정이 끝나지 않았어요. 관리자 웹에서 Proxmox 연결을 먼저 마쳐 주세요.';
+
+  @override
+  String get hostRequestServerBusy => '서버가 지금은 연결 요청을 더 받지 않아요.';
+
+  @override
+  String get hostRequestTooMany =>
+      '이 데스크톱의 연결 요청이 서버에 이미 여럿 있어요. 관리자 웹의 승인 대기에서 필요 없는 요청을 거절해 주세요.';
+
+  @override
+  String get hostRequestRefused => '서버가 이 요청을 거절했어요. 서버와 Host의 버전을 확인해 주세요.';
+
+  @override
+  String get hostRequestUnreadable =>
+      '서버의 답을 알아보지 못했어요. 서버와 Host의 버전을 확인해 주세요.';
+
+  @override
+  String get hostRequestResends => '창을 닫아도 Windows 서비스가 요청을 계속 다시 보내요.';
 
   @override
   String get editServer => '서버 수정';
@@ -9485,6 +9519,10 @@ class AppLocalizationsKo extends AppLocalizations {
   @override
   String get sharedFoldersEndedByReconnect =>
       '다시 연결하면서 폴더 공유를 끝냈어요. 폴더·USB에서 다시 추가하세요.';
+
+  @override
+  String get folderSharingEndedAddAgain =>
+      '다시 연결하면서 폴더 공유를 끝냈어요.\n공유 폴더에서 다시 추가하세요.';
 
   @override
   String get movedUsbDeviceAnotherWindow => 'USB 장치를 다른 창으로 옮겼어요';

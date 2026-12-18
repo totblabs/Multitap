@@ -111,6 +111,28 @@ void serviceChecks() {
 }
 }
 
+// The installed version's installer run again repairs it: a plain /i of an installed product
+// is an empty maintenance run. A package's own ProductCode is read from a database made here;
+// no product is installed or asked about but one that does not exist.
+void repairChecks(const fs::path& root) {
+  const fs::path package = L"C:\\p\\package.msi", log = L"C:\\p\\install.log";
+  check(msiexecArguments(package, log, false, false) == L"/i \"C:\\p\\package.msi\" /qb /norestart REBOOT=ReallySuppress /l*v \"C:\\p\\install.log\"", "a new install's msiexec line changed");
+  check(msiexecArguments(package, log, true, true) == L"/i \"C:\\p\\package.msi\" /qn REINSTALL=ALL REINSTALLMODE=amus /norestart REBOOT=ReallySuppress /l*v \"C:\\p\\install.log\"",
+    "a repair does not write every file again and put back the registry, the service and the shortcuts");
+  const fs::path made = root / L"product.msi";
+  MSIHANDLE database = 0;
+  check(MsiOpenDatabaseW(made.c_str(), MSIDBOPEN_CREATE, &database) == ERROR_SUCCESS, "fixture database");
+  const auto run = [&](const wchar_t* sql) { MSIHANDLE view = 0; const bool ok = MsiDatabaseOpenViewW(database, sql, &view) == ERROR_SUCCESS && MsiViewExecute(view, 0) == ERROR_SUCCESS;
+    if (view) { MsiViewClose(view); MsiCloseHandle(view); } return ok; };
+  check(run(L"CREATE TABLE `Property` (`Property` CHAR(72) NOT NULL, `Value` CHAR(0) NOT NULL LOCALIZABLE PRIMARY KEY `Property`)") &&
+        run(L"INSERT INTO `Property` (`Property`, `Value`) VALUES ('ProductCode', '{6D756C74-6974-6170-5141-726570616972}')") && MsiDatabaseCommit(database) == ERROR_SUCCESS, "fixture ProductCode");
+  if (database) MsiCloseHandle(database);
+  check(packageProductCode(made) == L"{6D756C74-6974-6170-5141-726570616972}", "a package's ProductCode was not read");
+  const fs::path other = root / L"other.msi"; { std::ofstream file(other); file << "no package"; }
+  check(packageProductCode(other).empty() && packageProductCode(root / L"missing.msi").empty(), "a file that is no package gave a ProductCode");
+  check(!installedProduct(L"{6D756C74-6974-6170-5141-726570616972}") && !installedProduct(L""), "a product that is not installed counted as installed");
+}
+
 int wmain() {
   // The real lock name, held for a moment (an installer started meanwhile would see a foreign owner and go on).
   {
@@ -192,6 +214,7 @@ int wmain() {
     none.show(Text::StatusOpening);
     check(none.view().stage == Text::StatusOpening && !none.view().measured, "a new step kept the previous step's measure");
   }
+  repairChecks(root);
   std::error_code ignored; fs::remove_all(root, ignored);
   serviceChecks();
   // --render <folder>: the status window's picture of every step, in both languages, drawn off

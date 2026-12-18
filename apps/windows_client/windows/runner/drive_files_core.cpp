@@ -244,10 +244,12 @@ bool IsDirectory(DWORD attributes) { return (attributes & FILE_ATTRIBUTE_DIRECTO
 // Creation and rename must not re-resolve a replaceable parent after checking
 // it. Keep the validated directory open without delete sharing until mutation
 // completes, which also pins its ancestors against a move out of the share.
+// Write is shared: a program on the PC may still add or rename files in that
+// folder meanwhile (a rename opens its target folder to add a file).
 std::unique_ptr<Handle> PinParent(const std::wstring& root, const std::wstring& prefix, const std::vector<std::wstring>& segments, bool rename = false) {
   const auto parent = segments.size() <= 1 ? root : prefix + Join(std::vector<std::wstring>(segments.begin(), segments.end() - 1));
   auto handle = std::make_unique<Handle>(CreateFileW(parent.c_str(), FILE_READ_ATTRIBUTES | FILE_TRAVERSE | (rename ? FILE_ADD_FILE | FILE_ADD_SUBDIRECTORY : 0),
-      rename ? FILE_SHARE_READ | FILE_SHARE_WRITE : FILE_SHARE_READ, nullptr, OPEN_EXISTING, FILE_FLAG_OPEN_REPARSE_POINT | FILE_FLAG_BACKUP_SEMANTICS, nullptr));
+      FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr, OPEN_EXISTING, FILE_FLAG_OPEN_REPARSE_POINT | FILE_FLAG_BACKUP_SEMANTICS, nullptr));
   if (!handle->valid()) FailLast();
   FILE_ATTRIBUTE_TAG_INFO tag{};
   if (!GetFileInformationByHandleEx(handle->value, FileAttributeTagInfo, &tag, sizeof(tag))) FailLast();
@@ -329,6 +331,15 @@ static bool DeviceGone(DWORD error) {
   }
 }
 
+// Root::id without a 128-bit file ID (FAT, exFAT): the volume serial and the
+// 64-bit file index of GetFileInformationByHandle.
+static void NarrowId(const BY_HANDLE_FILE_INFORMATION& info, FILE_ID_INFO& id) {
+  id = {};
+  id.VolumeSerialNumber = info.dwVolumeSerialNumber;
+  const uint64_t index = (uint64_t(info.nFileIndexHigh) << 32) | info.nFileIndexLow;
+  std::memcpy(id.FileId.Identifier, &index, sizeof(index));
+}
+
 // Re-reads where the root folder is now through the handle kept since Open.
 // Called WITHOUT the mutex (it may wait for a network share's timeout).
 void Files::Refresh(Root& root) {
@@ -350,8 +361,13 @@ void Files::Refresh(Root& root) {
     root.deleted = true;
     return;
   }
+  // The same kind of identity as at Open.
   FILE_ID_INFO id{};
-  if (GetFileInformationByHandleEx(handle, FileIdInfo, &id, sizeof(id)) &&
+  BY_HANDLE_FILE_INFORMATION info{};
+  const bool known = root.wideId ? GetFileInformationByHandleEx(handle, FileIdInfo, &id, sizeof(id)) != FALSE
+                                 : GetFileInformationByHandle(handle, &info) != FALSE;
+  if (known && !root.wideId) NarrowId(info, id);
+  if (known &&
       (id.VolumeSerialNumber != root.id.VolumeSerialNumber || std::memcmp(&id.FileId, &root.id.FileId, sizeof(id.FileId)) != 0)) {
     root.deleted = true;
     return;
@@ -441,7 +457,10 @@ std::wstring Files::Open(const std::string& share, const std::wstring& path, boo
   BY_HANDLE_FILE_INFORMATION info{};
   if (!GetFileInformationByHandle(opened, &info)) FailLast();
   if (!IsDirectory(info.dwFileAttributes)) Fail("drive_not_directory");
-  if (!GetFileInformationByHandleEx(opened, FileIdInfo, &root.id, sizeof(root.id))) FailLast();
+  // FAT and exFAT keep no 128-bit file ID (FileIdInfo fails there): the
+  // volume serial and file index read above identify the folder instead.
+  root.wideId = wideIdOf_ ? wideIdOf_(opened, root.id) : GetFileInformationByHandleEx(opened, FileIdInfo, &root.id, sizeof(root.id)) != FALSE;
+  if (!root.wideId) NarrowId(info, root.id);
   root.final = FinalPath(opened);
   root.prefix = root.final.back() == L'\\' ? root.final : root.final + L'\\';
   root.readOnly = readOnly;
@@ -566,6 +585,7 @@ void Files::Write(const std::string& share, const std::wstring& path, uint64_t o
   if (walk.existing == segments.size() && IsDirectory(walk.attributes)) Fail("drive_is_directory");
   if (!truncate && walk.existing < segments.size()) Fail("drive_not_found");
   const auto parent = PinParent(root.final, root.prefix, segments);
+  if (parentPinned_) parentPinned_();
   const auto full = root.prefix + Join(segments);
   RequireCurrent(share, root);
   Handle handle(CreateFileW(full.c_str(), GENERIC_WRITE | FILE_READ_ATTRIBUTES, kShareAll, nullptr,
@@ -632,6 +652,7 @@ void Files::Create(const std::string& share, const std::wstring& path, bool dir,
   if (walk.existing + 1 < segments.size()) Fail("drive_not_found");
   const bool exists = walk.existing == segments.size();
   const auto parent = PinParent(root.final, root.prefix, segments);
+  if (parentPinned_) parentPinned_();
   const auto full = root.prefix + Join(segments);
   if (dir) {
     if (exists) Fail("drive_exists");

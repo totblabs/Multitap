@@ -595,6 +595,8 @@ class Channel {
   // the client's pointer already is over the output it drives.
   Channel(const std::vector<RECT>& outputs, Allocate allocate, Extract extractor = extractShown)
       : Channel(outputs, false, std::move(allocate), std::move(extractor)) {}
+  // Tests: whether shapes are read at the size Windows shows them (extractShown).
+  bool readsShownSize() const { const auto* read = extract_.target<std::optional<Shape>(*)(HCURSOR)>(); return read && *read == &extractShown; }
   // The epoch's first video key frame was queued: records may follow it.
   void keyFrame() { ready_ = true; }
   bool ready() const { return ready_; }

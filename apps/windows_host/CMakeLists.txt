@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.20)
-project(MultitapHost VERSION 1.1.80 LANGUAGES CXX)
+project(MultitapHost VERSION 1.1.81 LANGUAGES CXX)
 # No build-machine folder in the programs (__FILE__, std::source_location); before any target.
 include(../../native/cmake/msvc-source-paths.cmake)
 option(MULTITAP_SIGNIN_BACKEND "Compile the broker-admitted signin backend (machine preference defaults ON)" OFF)
@@ -229,6 +229,8 @@ target_compile_options(MultitapHostSessionStopTest PRIVATE /W4 /WX /permissive- 
 target_link_libraries(MultitapHostSessionStopTest PRIVATE host_engine host_clipboard winhttp crypt32 advapi32 shell32 imm32 wtsapi32 userenv bcrypt ws2_32 iphlpapi setupapi cfgmgr32)
 add_executable(MultitapHostWorkerExitFenceTest EXCLUDE_FROM_ALL src/worker_exit_fence_test.cpp)
 target_compile_options(MultitapHostWorkerExitFenceTest PRIVATE /W4 /WX /permissive- /EHsc /utf-8)
+add_executable(MultitapHostWorkerSessionEndTest EXCLUDE_FROM_ALL src/worker_session_end_test.cpp)
+target_compile_options(MultitapHostWorkerSessionEndTest PRIVATE /W4 /WX /permissive- /EHsc /utf-8)
 add_executable(MultitapHostTrackSourceTest EXCLUDE_FROM_ALL src/track_source_test.cpp
   ../windows_client/windows/runner/remote_track_decoder.cpp
   ../windows_client/windows/runner/remote_decoder.cpp)
@@ -268,6 +270,10 @@ target_compile_options(MultitapHostSendQueueTest PRIVATE /W4 /WX /permissive- /E
 add_executable(MultitapHostWebSocketSendTest EXCLUDE_FROM_ALL src/websocket_send_test.cpp)
 target_link_libraries(MultitapHostWebSocketSendTest PRIVATE winhttp crypt32 bcrypt ws2_32)
 target_compile_options(MultitapHostWebSocketSendTest PRIVATE /W4 /WX /permissive- /EHsc /utf-8)
+# The drive and print channels through actual WinHTTP while a fake broker pings every millisecond: fragments only.
+add_executable(MultitapHostSideChannelFragmentsTest EXCLUDE_FROM_ALL src/side_channel_fragments_test.cpp)
+target_link_libraries(MultitapHostSideChannelFragmentsTest PRIVATE host_engine winhttp crypt32 advapi32 shell32 wtsapi32 userenv bcrypt ws2_32 iphlpapi winspool mpr normaliz)
+target_compile_options(MultitapHostSideChannelFragmentsTest PRIVATE /W4 /WX /permissive- /EHsc /utf-8)
 # host-resume-v1: which lost channels keep the stream and what the next channel offers.
 add_executable(MultitapHostResumeTest EXCLUDE_FROM_ALL src/host_resume_test.cpp)
 target_compile_options(MultitapHostResumeTest PRIVATE /W4 /WX /permissive- /EHsc /utf-8)
@@ -640,6 +646,7 @@ target_link_libraries(MultitapHostFastStartTest PRIVATE host_engine)
 target_compile_definitions(MultitapHostFastStartTest PRIVATE "MULTITAP_AGENT_SOURCE=\"${CMAKE_CURRENT_SOURCE_DIR}/src/agent.hpp\"" "MULTITAP_SERVICE_SOURCE=\"${CMAKE_CURRENT_SOURCE_DIR}/src/service.hpp\"" "MULTITAP_MEDIA_SOURCE=\"${CMAKE_CURRENT_SOURCE_DIR}/src/media.cpp\"")
 target_compile_options(MultitapHostFastStartTest PRIVATE /W4 /WX /permissive- /EHsc /utf-8)
 add_executable(MultitapHostRenderObservationTest EXCLUDE_FROM_ALL src/render_observation_test.cpp)
+target_compile_definitions(MultitapHostRenderObservationTest PRIVATE "MULTITAP_SERVICE_SOURCE=\"${CMAKE_CURRENT_SOURCE_DIR}/src/service.hpp\"")
 target_compile_options(MultitapHostRenderObservationTest PRIVATE /W4 /WX /permissive- /EHsc /utf-8)
 # udp-media-v1 Phase 2: the probe's rules without sockets, then its real socket leg against a local peer.
 add_executable(MultitapHostUdpProbeTest EXCLUDE_FROM_ALL src/udp_probe_test.cpp)
@@ -923,7 +930,7 @@ target_compile_options(MultitapHostServiceControlSecurityTest PRIVATE /W4 /WX /p
 # stopped before msiexec and put back after it (a stand-in service; no real service is asked to stop or start).
 add_executable(MultitapHostInstallerTest EXCLUDE_FROM_ALL src/host_installer_test.cpp)
 target_compile_definitions(MultitapHostInstallerTest PRIVATE UNICODE _UNICODE "MULTITAP_HOST_VERSION=\"9.9.9\"" "MULTITAP_INSTALLER_SOURCE=\"${CMAKE_CURRENT_SOURCE_DIR}/installer/host_installer.cpp\"")
-target_link_libraries(MultitapHostInstallerTest PRIVATE shell32 ole32 advapi32 user32 gdi32 wtsapi32 userenv)
+target_link_libraries(MultitapHostInstallerTest PRIVATE shell32 ole32 advapi32 user32 gdi32 wtsapi32 userenv msi)
 target_compile_options(MultitapHostInstallerTest PRIVATE /W4 /WX /permissive- /EHsc /utf-8)
 add_executable(MultitapHostResizeTest src/resize_test.cpp ../windows_client/windows/runner/remote_decoder.cpp)
 add_executable(MultitapCodecBenchmark EXCLUDE_FROM_ALL src/codec_benchmark.cpp ../windows_client/windows/runner/remote_decoder.cpp)
@@ -975,6 +982,18 @@ target_include_directories(MultitapClientInputFrameTest PRIVATE
   ../windows_client/windows/flutter/ephemeral/cpp_client_wrapper/include)
 target_link_libraries(MultitapClientInputFrameTest PRIVATE host_engine pdh)
 target_compile_options(MultitapClientInputFrameTest PRIVATE /W4 /WX /permissive- /EHsc /utf-8)
+# The actual legacy client engine when its decoding cannot get memory for a picture:
+# the stream ends with an error and the app lives on.
+add_executable(MultitapClientEngineFailureTest EXCLUDE_FROM_ALL src/client_engine_failure_test.cpp
+  ../windows_client/windows/runner/remote_engine.cpp
+  ../windows_client/windows/runner/remote_decoder.cpp
+  ../windows_client/windows/runner/remote_audio.cpp)
+target_include_directories(MultitapClientEngineFailureTest PRIVATE
+  ../windows_client/windows/runner
+  ../windows_client/windows/flutter/ephemeral
+  ../windows_client/windows/flutter/ephemeral/cpp_client_wrapper/include)
+target_link_libraries(MultitapClientEngineFailureTest PRIVATE host_engine pdh)
+target_compile_options(MultitapClientEngineFailureTest PRIVATE /W4 /WX /permissive- /EHsc /utf-8)
 # cursor-v1 client presenter: strict records, shape cache, the WM_SETCURSOR rule
 # on a hidden window with faked cursor calls, scaling, warps and restoration.
 add_executable(MultitapClientCursorPresenterTest EXCLUDE_FROM_ALL src/client_cursor_presenter_test.cpp
@@ -1088,7 +1107,15 @@ target_compile_options(MultitapSetupUninstallReasonTest PRIVATE /W4 /WX /permiss
 add_executable(MultitapClientInstallationTest EXCLUDE_FROM_ALL src/setup_client_installation_test.cpp)
 target_compile_definitions(MultitapClientInstallationTest PRIVATE UNICODE _UNICODE NOMINMAX WIN32_LEAN_AND_MEAN _WIN32_WINNT=0x0A00)
 target_compile_options(MultitapClientInstallationTest PRIVATE /W4 /WX /permissive- /EHsc /utf-8)
-target_link_libraries(MultitapClientInstallationTest PRIVATE bcrypt ole32 shell32 shlwapi advapi32 version user32)
+target_link_libraries(MultitapClientInstallationTest PRIVATE bcrypt ole32 shell32 shlwapi advapi32 version user32 cldapi)
+# A stand-in client for the setup's process stop (setup-close-v1), copied as
+# Multitap.exe into the test's throwaway install folder. Never packaged.
+add_executable(MultitapSetupCloseQaClient EXCLUDE_FROM_ALL src/setup_close_qa_client.cpp)
+target_compile_definitions(MultitapSetupCloseQaClient PRIVATE UNICODE _UNICODE NOMINMAX WIN32_LEAN_AND_MEAN _WIN32_WINNT=0x0A00)
+target_compile_options(MultitapSetupCloseQaClient PRIVATE /W4 /WX /permissive- /EHsc /utf-8)
+target_link_libraries(MultitapSetupCloseQaClient PRIVATE user32)
+add_dependencies(MultitapClientInstallationTest MultitapSetupCloseQaClient)
+target_compile_definitions(MultitapClientInstallationTest PRIVATE "MULTITAP_SETUP_CLOSE_QA_CLIENT=L\"$<TARGET_FILE:MultitapSetupCloseQaClient>\"")
 
 # Shared production policy/metadata decisions, synthetic data only.
 # Explicit qualification targets: never linked into Host or packaged.

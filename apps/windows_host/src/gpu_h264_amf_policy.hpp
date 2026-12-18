@@ -1,4 +1,5 @@
 #pragma once
+#include <algorithm>
 #include <cstddef>
 #include <cstdint>
 #include <limits>
@@ -53,6 +54,14 @@ inline constexpr std::optional<Level> selectLevel(uint32_t width, uint32_t heigh
         bitrate <= level.bitrate && vbv <= level.cpb) return level;
   }
   return {};
+}
+// The rate a target runs at on an encoder opened at `level` (chosen from the opening rate): the level's limit
+// (Annex A MaxBR; the one-frame VBV stays far under its CPB) and the GPU's reported maximum bound it. A target
+// above them runs at that bound on this GPU. Refusing it moved the stream to the CPU encoder for the rest of the
+// session: an automatic rate opens at 20 Mbps, which at 1920x1080 60 fps is level 4.2 with a 50 Mbps limit and
+// at 1280x720 60 fps level 3.2 with 20 Mbps.
+inline constexpr uint64_t levelBoundedRate(uint64_t target, const Level& level, uint64_t gpuMaximum) {
+  return std::min(target, std::min(level.bitrate, gpuMaximum));
 }
 struct PlaneLayout { size_t pitch = 0, rows = 0, bytes = 0; };
 inline constexpr std::optional<PlaneLayout> planeLayout(uint32_t pixels, uint32_t rows, uint32_t pixelBytes,

@@ -15,7 +15,7 @@ import { spawn } from 'node:child_process';
 import { randomUUID, randomBytes, createHash } from 'node:crypto';
 import { DatabaseSync } from 'node:sqlite';
 import { mkdir, rm, open, statfs, readdir, writeFile } from 'node:fs/promises';
-import { join } from 'node:path';
+import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { HttpError } from './errors.mjs';
 import { BackupError, writeBackup, readBackup, readBackupHeader, backupMaxFileBytes, backupMaxDatabaseBytes, backupPassphrase, backupPassphraseMinimum, backupKdf } from './backup-format.mjs';
@@ -56,8 +56,13 @@ export const dockerRestoreCommand = 'sudo multitap restore';
 // broker and by restore-cli.mjs (the Docker restore), so both read a backup
 // file the same way.
 export function spawnBackupHelper(input, { helperPath = defaultBackupHelperPath, timeoutMs = 120000 } = {}) {
+  // VACUUM writes a copy of the database to SQLite's temp folder, which in
+  // Docker is a 16 MB /tmp (the root is read-only). The helper uses the work
+  // folder beside its files instead, on the data volume.
+  const near = input?.mode === 'sanitize' ? input.path : input?.work, temp = typeof near === 'string' && near ? dirname(near) : null;
+  const env = { ...(process.env.SystemRoot ? { SystemRoot: process.env.SystemRoot } : {}), ...(temp ? { SQLITE_TMPDIR: temp, TMPDIR: temp, TMP: temp, TEMP: temp } : {}) };
   return new Promise((resolve, reject) => {
-    const child = spawn(process.execPath, ['--max-old-space-size=256', helperPath], { stdio: ['pipe', 'pipe', 'ignore'], env: process.env.SystemRoot ? { SystemRoot: process.env.SystemRoot } : {}, windowsHide: true });
+    const child = spawn(process.execPath, ['--max-old-space-size=256', helperPath], { stdio: ['pipe', 'pipe', 'ignore'], env, windowsHide: true });
     let size = 0, settled = false; const chunks = [];
     const finish = (error, value) => { if (settled) return; settled = true; clearTimeout(timer); error ? reject(error) : resolve(value); };
     const timer = setTimeout(() => { child.kill('SIGKILL'); finish(new BackupError('backup_helper_timeout')); }, timeoutMs);
@@ -226,6 +231,9 @@ export class BackupService {
       const preview = { createdAt: header.createdAt, serverVersion: header.serverVersion, origin: manifest.origin, counts: result.counts, proxmox: result.proxmox, unreadableSecrets: result.unreadableSecrets,
         schemaVersion: result.schemaVersion, migrated: result.migrated === true, ignoredObjects: result.ignoredObjects, access: { available: access !== null, differs, primaryOrigin: access?.primaryOrigin ?? null }, expiresAt: new Date(expires).toISOString() };
       await this.discard(upload.path);
+      // Cancelled or expired while it was being read: nothing refers to the
+      // staging folder any more, so it goes now (below), not at the next start.
+      if (this.upload !== upload) throw new HttpError(404, 'backup_upload_not_found');
       Object.assign(upload, { state: 'inspected', expires, path: null, staging: { operationId, directory: staging, schemaVersion: result.currentSchemaVersion, preview, access: differs ? access : null, backup: { createdAt: header.createdAt, serverVersion: header.serverVersion, origin: manifest.origin } } });
       keep = true;
       this.store.audit('backup_inspected', actor, header.createdAt);

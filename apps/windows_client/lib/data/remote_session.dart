@@ -1079,6 +1079,11 @@ class RemoteSession extends ChangeNotifier {
 
   /// The socket or the Host is coming back; the last picture stays.
   bool get resuming => _resumingTransport || _hostResuming;
+
+  /// session-resume-v1 sockets that replaced a lost one (the Android app
+  /// marks the network a resumed socket runs on).
+  int get transportResumes => _transportResumes;
+  int _transportResumes = 0;
   // Independent outputs (tracks-resume-v1): once every output was shown and
   // while none is changing.
   bool get _resumeEligible =>
@@ -1622,6 +1627,7 @@ class RemoteSession extends ChangeNotifier {
     if (!cursorEcho || _closed || _socket == null) return false;
     if (on == _cursorEchoing) return true;
     _cursorEchoing = on;
+    _cursorEchoUsed = true;
     _send(cursorEchoMessage(on));
     return true;
   }
@@ -1641,6 +1647,7 @@ class RemoteSession extends ChangeNotifier {
     if (!cursorCompose || _closed || _socket == null) return false;
     if (on == _cursorComposing) return true;
     _cursorComposing = on;
+    _cursorComposeUsed = true;
     _send(cursorComposeMessage(on));
     if (on) {
       _endComposeHold();
@@ -1717,6 +1724,26 @@ class RemoteSession extends ChangeNotifier {
   void _backgroundAfterResume() {
     if (backgroundVideo && _backgroundHidOnce && !_closed) {
       _send(backgroundVideoMessage(_background));
+    }
+  }
+
+  /// The Host keeps a composed cursor, an echo or caret reports until told
+  /// otherwise, and a change made while the socket was replaced or the Host
+  /// was away never reached it: once back, each one this session ever
+  /// changed goes again as it stands now (a repeat changes nothing there).
+  bool _cursorComposeUsed = false,
+      _cursorEchoUsed = false,
+      _caretWatchUsed = false;
+  void _cursorAfterResume() {
+    if (_closed) return;
+    if (cursorCompose && _cursorComposeUsed) {
+      _send(cursorComposeMessage(_cursorComposing));
+    }
+    if (cursorEcho && _cursorEchoUsed) {
+      _send(cursorEchoMessage(_cursorEchoing));
+    }
+    if (caretSupported && _caretWatchUsed) {
+      _send(caretWatchMessage(_caretWatching));
     }
   }
 
@@ -1816,6 +1843,7 @@ class RemoteSession extends ChangeNotifier {
     if (!caretSupported || _closed || _socket == null) return false;
     if (on == _caretWatching) return true;
     _caretWatching = on;
+    _caretWatchUsed = true;
     if (!on) caretUpdates.value = null;
     _send(caretWatchMessage(on));
     return true;
@@ -1961,9 +1989,27 @@ class RemoteSession extends ChangeNotifier {
       return false;
     }
     displayScaleWanted = percent;
+    _displayScaleAsked = true;
     _send({'type': 'display.scale', 'scale': percent});
     notifyListeners();
     return true;
+  }
+
+  /// A scale chosen while the socket was replaced or the Host was away never
+  /// reached it, and choosing it again sends nothing (it is already the
+  /// wanted one): once back, the scale chosen in this session goes again
+  /// unless the Host's last report already shows it.
+  bool _displayScaleAsked = false;
+  void _displayScaleAfterResume() {
+    final wanted = displayScaleWanted;
+    if (_closed ||
+        !_displayScaleAsked ||
+        !displayScaleSupported ||
+        wanted == null ||
+        displayScaleApplied?.scale == wanted) {
+      return;
+    }
+    _send({'type': 'display.scale', 'scale': wanted});
   }
 
   CursorView? _cursorView;
@@ -2656,9 +2702,14 @@ class RemoteSession extends ChangeNotifier {
         }
       }
       if (!_closed) {
-        _transportRetryBlocked = !SessionFailure.transientCloseCode(
-          _socket?.closeCode,
-        );
+        // Only a close the relay sent refuses the transport: its frame always
+        // brings a reason ('' when none). A socket failure or a frame Dart
+        // could not read ends with Dart's own 1002/1007 and no reason; that
+        // is a lost connection, not the relay's refusal.
+        final socket = _socket;
+        _transportRetryBlocked =
+            socket?.closeReason != null &&
+            !SessionFailure.transientCloseCode(socket?.closeCode);
         final reason = SessionFailure.transportCloseReason(
           _socket?.closeReason,
         );
@@ -2783,6 +2834,7 @@ class RemoteSession extends ChangeNotifier {
           if (old != null) unawaited(old.close().catchError((Object _) {}));
           _resumeClocks();
           replaced = true;
+          _transportResumes++;
           return true;
         } on WebSocketException catch (error) {
           // The broker answered (spent token, ended session): never again.
@@ -2800,6 +2852,8 @@ class RemoteSession extends ChangeNotifier {
         if (replaced) {
           _channelsAfterResume();
           _backgroundAfterResume();
+          _cursorAfterResume();
+          _displayScaleAfterResume();
           _resyncGamepads();
         }
         notifyListeners();
@@ -3498,6 +3552,8 @@ class RemoteSession extends ChangeNotifier {
           _channelsAfterResume();
           // The broker dropped what was sent while the Host was away.
           _backgroundAfterResume();
+          _cursorAfterResume();
+          _displayScaleAfterResume();
           _resyncGamepads();
           notifyListeners();
         }
@@ -4131,14 +4187,25 @@ class RemoteSession extends ChangeNotifier {
     // The whole hardware path or the whole CPU path; a mix is neither record's.
     final hardwarePath = path == 1 && (tier == 1 || tier == 2);
     if (!hardwarePath && !(path == 0 && tier == 0)) return;
-    if (fps < DecodePathRule.fastFps || !frameReady || resizing) return;
+    if (!frameReady || resizing) return;
     final busy = decoderBusy;
+    final decoderBusyNow =
+        busy != null && busy >= DecodePathRule.busyShare * 1000;
+    // A CPU trial on a PC whose CPU cannot hold a fast stream: the Host slows
+    // a busy decoder to 45 or 30 a second, so no reading would be fast and
+    // the trial would never end. Its slow seconds with the decoder busy count
+    // (as busy), and the rule goes back to the hardware path.
+    final overloadedTrial =
+        !hardwarePath &&
+        decoderBusyNow &&
+        DecodeSettings.reason == DecodePathReason.cpuMeasuring;
+    if (fps < DecodePathRule.fastFps && !overloadedTrial) return;
     DecodeSettings.observe(
       hardwarePath: hardwarePath,
       seconds: seconds,
       delayMs: delay,
       frameMs: 1000 / fps,
-      decoderBusy: busy != null && busy >= DecodePathRule.busyShare * 1000,
+      decoderBusy: decoderBusyNow,
     );
   }
 
@@ -4758,6 +4825,9 @@ class RemoteSession extends ChangeNotifier {
     int targetHeight, {
     bool Function()? isCurrent,
     void Function()? onDispatched,
+    // This PC or device itself cannot take the size, or the Host and server
+    // are too old for it ([resizeError] says which): nothing was sent.
+    void Function()? onRefused,
   }) async {
     if (isCurrent?.call() == false ||
         _clipboardTransferBlocked ||
@@ -4794,6 +4864,7 @@ class RemoteSession extends ChangeNotifier {
         ], connection.options.fps);
       } on StreamCapacityException catch (error) {
         resizeError = streamCapacityMessage(error.reason);
+        onRefused?.call();
         return false;
       } finally {
         _capacityPending = false;
@@ -4814,6 +4885,7 @@ class RemoteSession extends ChangeNotifier {
       portrait: streamSize,
     )) {
       resizeError = l10n.largerResolutionsNeedHostServer;
+      onRefused?.call();
       notifyListeners();
       return false;
     }
@@ -4871,8 +4943,17 @@ class RemoteSession extends ChangeNotifier {
     if (outputs.plan.matches(requested.toJson()) && targetFps == outputs.fps) {
       return true;
     }
+    // While the connection is resumed nothing reaches the Host (the socket
+    // takes nothing, a held Host's relay drops it): a change recorded now
+    // would wait 90 s for an answer that cannot come, input blocked. The
+    // caller asks again once it is back.
+    if (resuming) return false;
     await capture(false);
-    if (_clipboardTransferBlocked || _closed || resizing || !outputs.ready) {
+    if (_clipboardTransferBlocked ||
+        _closed ||
+        resizing ||
+        resuming ||
+        !outputs.ready) {
       return false;
     }
     DecoderLimits? limits;
@@ -4895,6 +4976,7 @@ class RemoteSession extends ChangeNotifier {
       if (_clipboardTransferBlocked ||
           _closed ||
           resizing ||
+          resuming ||
           _socket == null ||
           !outputs.ready) {
         _clipboardAfterResize();
@@ -5073,7 +5155,17 @@ class RemoteSession extends ChangeNotifier {
     _pointerOrderingOwner = null;
     _beforeKeyInput = _discardPointerInput = null;
     _send({'type': 'input.reset'});
-    if (notifyHost) _send({'type': 'session.stop'});
+    // The server's connection history keeps why the stream ended: an end this
+    // app records as a failure (a stalled decoder, no picture, a silent Host)
+    // is not the user's own disconnect. Older servers ignore the field.
+    if (notifyHost) {
+      _send({
+        'type': 'session.stop',
+        if (diagnosticCode != null &&
+            !normalStreamEnds.contains(diagnosticCode))
+          'reason': 'client_failed',
+      });
+    }
     _closed = true;
     unawaited(_gamepadRumble.close());
     unawaited(_gamepadResync.close());

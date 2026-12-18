@@ -46,6 +46,41 @@ import 'l10n/l10n.dart';
 /// How often the list is read while the live channel is not connected.
 const windowsFallbackListRead = Duration(seconds: 10);
 
+/// The longest wait for the server to end the sign-in when the program exits
+/// (the same limit as the Android app's 완전 종료).
+const exitSignOutLimit = Duration(seconds: 3);
+
+/// Windows ending the session (logoff, shutdown) gives the program 2 s
+/// (kSessionEndWaitMs in the runner) before it ends it. Each remote window is
+/// asked to close and sends the end of its connection at once; the sign-out
+/// does not wait past [windowsEndingCloseLimit] for one still closing, and the
+/// server has [windowsEndingSignOutLimit] to answer it.
+const windowsEndingCloseLimit = Duration(milliseconds: 1000);
+const windowsEndingSignOutLimit = Duration(milliseconds: 800);
+
+/// Before the program ends (완전 종료, the app's own update, Windows ending
+/// the session): the remote windows close through their own cleanup first,
+/// as for 로그아웃, so none of them ends as signed out; then the sign-in ends
+/// at the server. A server that does not answer does not keep the program
+/// open.
+Future<void> endSignInBeforeExit({
+  Future<void> Function()? closeWindows,
+  required Future<void> Function() signOut,
+  bool windowsEnding = false,
+}) async {
+  if (closeWindows != null) {
+    try {
+      final closing = closeWindows();
+      await (windowsEnding ? closing.timeout(windowsEndingCloseLimit) : closing);
+    } catch (_) {
+      // The native exit closes what is left.
+    }
+  }
+  await signOut().timeout(
+    windowsEnding ? windowsEndingSignOutLimit : exitSignOutLimit,
+  );
+}
+
 class MultitapApp extends StatefulWidget {
   const MultitapApp({
     super.key,
@@ -150,6 +185,10 @@ class _MultitapAppState extends State<MultitapApp> with WidgetsBindingObserver {
     requestStreamTakeoverContext: true,
   );
   BrokerSession? _session;
+
+  /// The sign-in whose password change is out: it keeps no live channel and
+  /// reads no list until the answer (see [_changePassword]).
+  BrokerSession? _changingPassword;
   late final _mfa = MfaAccountHost(clock: widget.clock);
   late final _sessionAccess = SessionActivity(clock: widget.clock);
   String? _authenticationOwner;
@@ -296,7 +335,7 @@ class _MultitapAppState extends State<MultitapApp> with WidgetsBindingObserver {
     DesktopMachine machine,
   ) async {
     final api = _api, login = _session, origin = _origin;
-    await _authenticationBound;
+    await _authenticationReady();
     if (!_sessionAccess.check() || _session != login) {
       throw const BrokerException('session_expired', 401);
     }
@@ -354,7 +393,7 @@ class _MultitapAppState extends State<MultitapApp> with WidgetsBindingObserver {
     StreamOptions options,
   ) async {
     final session = _session, origin = _origin;
-    await _authenticationBound;
+    await _authenticationReady();
     if (!_sessionAccess.check() || _session != session) {
       throw const BrokerException('session_expired', 401);
     }
@@ -463,9 +502,36 @@ class _MultitapAppState extends State<MultitapApp> with WidgetsBindingObserver {
 
   void _retireWindows() {
     if (_detachedWindows) {
-      unawaited(
-        SessionWindows.closeAll('session_expired').catchError((Object _) {}),
+      final closing = SessionWindows.closeAll(
+        'session_expired',
+      ).catchError((Object _) {});
+      // The next sign-in waits for these windows as after a forced sign-out:
+      // the native side refuses a new owner while they close.
+      _authenticationRetirement = Future.wait([
+        _authenticationRetirement,
+        closing,
+      ]).then((_) {});
+    }
+  }
+
+  /// This sign-in's native binding. One refused while an earlier sign-in's
+  /// windows were still closing (they can outlast the 15-second close limit)
+  /// is asked again here, so desktops open and the idle deadline reaches them.
+  Future<void> _authenticationReady() async {
+    final bound = _authenticationBound;
+    try {
+      await bound;
+    } catch (_) {
+      if (!identical(bound, _authenticationBound)) return _authenticationBound;
+      final owner = _authenticationOwner, session = _session;
+      if (!_detachedWindows || owner == null || session == null) rethrow;
+      final again = SessionWindows.bindAuthentication(
+        owner,
+        _sessionAccess.policy ?? session.sessionAccess,
       );
+      _authenticationBound = again;
+      unawaited(again.catchError((Object _) {}));
+      await again;
     }
   }
 
@@ -475,6 +541,7 @@ class _MultitapAppState extends State<MultitapApp> with WidgetsBindingObserver {
     if (resetSession) {
       _manualRefreshOwner = null;
       _desktopRevision = _appliedDesktopRevision = 0;
+      _listFailure = null;
       _quietRetryAt = null;
       _quietFailures = 0;
       _restartRetry?.cancel();
@@ -516,7 +583,10 @@ class _MultitapAppState extends State<MultitapApp> with WidgetsBindingObserver {
         // the channel is down the list is read gently, never every 2 s.
         if (_desktopUpdates?.connected == true) {
           _fallbackTicks = 0;
-          if (_desktopRevision != _appliedDesktopRevision) {
+          // A failed read is read again too, after the wait it set: the
+          // channel has nothing new to say about it.
+          if (_desktopRevision != _appliedDesktopRevision ||
+              _listFailure != null) {
             unawaited(_refresh(quiet: true));
           }
         } else if (++_fallbackTicks >= windowsFallbackListRead.inSeconds ~/ 2) {
@@ -599,6 +669,7 @@ class _MultitapAppState extends State<MultitapApp> with WidgetsBindingObserver {
         session == null ||
         origin == null ||
         _desktopUpdates != null ||
+        _changingPassword == session ||
         (widget.desktopWatchFactory == null && _api is! HttpBrokerApi)) {
       return;
     }
@@ -719,10 +790,13 @@ class _MultitapAppState extends State<MultitapApp> with WidgetsBindingObserver {
   @override
   void didChangeAppLifecycleState(AppLifecycleState state) {
     _mfa.checkPrivacyIdle();
-    if (!_sessionAccess.check()) return;
     // An unfocused but visible window (state inactive on Windows) keeps the
     // live channel: its list must follow power and Host changes by itself.
+    // Set before the sign-in check: a window shown again while a sign-out
+    // waits for 확인 is on screen, or the next sign-in's list never updates
+    // by itself.
     _foreground = _visible(state);
+    if (!_sessionAccess.check()) return;
     if (_foreground) {
       _startDesktopUpdates();
       _readLocalDisplays();
@@ -1018,6 +1092,7 @@ class _MultitapAppState extends State<MultitapApp> with WidgetsBindingObserver {
           throw const BrokerException('session_expired', 401);
         }
         if (_detachedWindows) {
+          await _authenticationReady();
           await SessionWindows.broadcastDeadline(owner, policy);
         }
       },
@@ -1460,20 +1535,26 @@ class _MultitapAppState extends State<MultitapApp> with WidgetsBindingObserver {
         : null,
   );
 
-  /// [again]: the retry of a read that met a server restart.
+  /// [again]: the retry of a read that met a server restart. [check]: a read
+  /// the launcher starts by itself (자세히, a wait for cleanup or for a
+  /// Console to end). It shows as one the user pressed does, but nobody asked
+  /// for the list again: a failure keeps the list, as a quiet read's does.
   Future<void> _refresh({
     bool quiet = false,
     bool force = false,
     bool again = false,
+    bool check = false,
   }) async {
     final session = _session;
-    if (session == null) return;
+    // The server may have ended a sign-in whose password change is out, and
+    // a refused read would end it as some other sign-out. Its answer decides.
+    if (session == null || _changingPassword == session) return;
     if (force) _invalidateListReads();
     if (quiet && _quietRefreshing) return;
     if (quiet &&
         !force &&
         !again &&
-        _quietRetryAt?.isAfter(DateTime.now()) == true) {
+        _quietRetryAt?.isAfter(widget.clock()) == true) {
       return;
     }
     // A refresh the user pressed waits through a restart afresh.
@@ -1542,7 +1623,7 @@ class _MultitapAppState extends State<MultitapApp> with WidgetsBindingObserver {
               }
               _listFailure = error.message;
             }
-            _desktops = quiet || restartWait != null
+            _desktops = quiet || check || restartWait != null
                 ? [
                     for (final vm in _desktops)
                       vm.withResources(vm.resources.asStale()),
@@ -1560,7 +1641,7 @@ class _MultitapAppState extends State<MultitapApp> with WidgetsBindingObserver {
             _error = desktopListFailureText;
           }
           _listFailure = desktopListFailureText;
-          _desktops = quiet
+          _desktops = quiet || check
               ? [
                   for (final vm in _desktops)
                     vm.withResources(vm.resources.asStale()),
@@ -1575,7 +1656,7 @@ class _MultitapAppState extends State<MultitapApp> with WidgetsBindingObserver {
           _listSequence == request) {
         final wait = restartWait;
         if (wait != null) {
-          _quietRetryAt = DateTime.now().add(wait);
+          _quietRetryAt = widget.clock().add(wait);
           _restartRetry = Timer(wait, () {
             if (mounted && _session == session) {
               unawaited(_refresh(quiet: true, again: true));
@@ -1587,7 +1668,7 @@ class _MultitapAppState extends State<MultitapApp> with WidgetsBindingObserver {
               ? _quietFailures
               : delays.length - 1;
           _quietFailures++;
-          _quietRetryAt = DateTime.now().add(Duration(seconds: delays[index]));
+          _quietRetryAt = widget.clock().add(Duration(seconds: delays[index]));
         }
       }
       if (_quietRefreshOwner == request) _quietRefreshOwner = null;
@@ -1626,6 +1707,26 @@ class _MultitapAppState extends State<MultitapApp> with WidgetsBindingObserver {
   /// [_busy] is the sign-out (closing the remote windows, then the server's
   /// answer), not a list read: the launcher says which.
   bool _signingOut = false;
+
+  /// 완전 종료 (the account menu, the sign-in screen, the tray menu) and the
+  /// app's own update end the sign-in at the server too, as on Android: left
+  /// alive there, the next sign-in on this PC would ask to sign out "another
+  /// place", and the history would say it was replaced. Remote windows close
+  /// through their own cleanup first, as for 로그아웃, so none of them ends
+  /// as signed out. A server that does not answer within
+  /// [exitSignOutLimit] does not keep the program open.
+  Future<void> _endSignInBeforeExit({bool windowsEnding = false}) async {
+    final session = _session, api = _api;
+    if (session == null || api == null) return;
+    _mfa.retire();
+    await endSignInBeforeExit(
+      closeWindows: _detachedWindows
+          ? () => SessionWindows.closeAll('application_close')
+          : null,
+      signOut: () => api.logout(session.token),
+      windowsEnding: windowsEnding,
+    );
+  }
 
   Future<void> _logout() async {
     _mfa.retire();
@@ -1734,32 +1835,57 @@ class _MultitapAppState extends State<MultitapApp> with WidgetsBindingObserver {
     if (session == null || origin == null) {
       throw const BrokerException('session_expired', 401);
     }
-    await _api!.changePassword(session.token, current, password, confirmation);
+    // On commit the server ends every sign-in of the account and closes
+    // this one's live channel a moment later, maybe before its answer
+    // arrives. Read as a sign-out, that close would keep the old password
+    // and never say it changed. The channel stays down and no list is read
+    // while the request is out; the channel comes back if it fails.
+    _changingPassword = session;
+    _stopDesktopUpdates();
+    try {
+      await _api!.changePassword(
+        session.token,
+        current,
+        password,
+        confirmation,
+      );
+    } catch (_) {
+      if (_changingPassword == session) _changingPassword = null;
+      if (mounted && _session == session) _startDesktopUpdates();
+      rethrow;
+    }
+    if (_changingPassword == session) _changingPassword = null;
+    // The remembered password is the old one now, whatever happened
+    // meanwhile. A sign-in made since keeps what it saved. A store that
+    // fails changes nothing more: the server ended the sign-ins anyway.
+    Future<void>? forgotten;
+    if (mounted &&
+        _origin == origin &&
+        (_session == session || _session == null)) {
+      final memory = widget.loginMemory;
+      forgotten = Future<void>.sync(
+        () => memory.forgetPassword(origin),
+      ).catchError((Object _) {});
+    }
     if (!mounted || _session != session) return;
     // The sign-in ends here: its idle sign-out must not fire on the sign-in
     // screen afterwards.
     _sessionAccess.stop();
     _retireWindows();
     _stopDesktopUpdates();
-    try {
-      await widget.loginMemory.forgetPassword(origin);
-    } catch (_) {
-      /* The server revoked all existing sessions regardless of local storage. */
-    }
+    await forgotten;
     if (!mounted || _session != session) return;
     _invalidateListReads(resetSession: true);
     _stopKeeping();
-    if (mounted) {
-      setState(() {
-        _session = null;
-        _releaseThumbnails(delete: false);
-        _powerRequests.clear();
-        _powerStarted = const {};
-        _displayRequests.clear();
-        _desktops = [];
-        _error = l10n.passwordWasChangedSignAgain;
-      });
-    }
+    setState(() {
+      _session = null;
+      _releaseThumbnails(delete: false);
+      _powerRequests.clear();
+      _powerStarted = const {};
+      _displayRequests.clear();
+      _desktops = [];
+      _error = l10n.passwordWasChangedSignAgain;
+    });
   }
 
   void _checkConnection(BrokerConnection connection, BrokerSession session) {
@@ -2643,12 +2769,14 @@ class _MultitapAppState extends State<MultitapApp> with WidgetsBindingObserver {
     trayMemory: _launcherMemory,
     sessionAccess: _sessionAccess,
     mfaHost: _mfa,
+    beforeExit: _endSignInBeforeExit,
     home: _previewOpen || _session != null
         ? WorkspaceShell(
             sessionAccess: _previewOpen ? null : _sessionAccess,
             onSignOut: _logout,
             signOutError: _previewOpen ? null : _signOutError,
             onRefresh: _refresh,
+            onRecheck: () => unawaited(_refresh(check: true)),
             onChangePassword: _previewOpen ? null : _changePassword,
             onManageMfa: !_previewOpen && _canManageMfa ? _manageMfa : null,
             onConnect: _previewOpen ? null : _connect,

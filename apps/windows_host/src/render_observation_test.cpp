@@ -1,7 +1,14 @@
 // Pure render-adapter observation checks. Nothing here reads this PC's counters.
 #include "render_observation.hpp"
+#include <atomic>
+#include <chrono>
+#include <condition_variable>
+#include <fstream>
+#include <future>
 #include <iostream>
+#include <mutex>
 #include <stdexcept>
+#include <string>
 #include <string_view>
 using namespace host;
 namespace {
@@ -70,6 +77,36 @@ int run(){
     require(!observation.tick(0),"Idle time was recorded");
     phase=1;observation.streaming(true);require(!observation.tick(1),"The stream's baseline was a reading");
     phase=2;const auto first=observation.tick(2);require(first&&first->compositor==nvidia,"Pre-stream work decided the stream's compositor");++passed;}
+  // The service loop only hands over (field 12-17: one sample and its record held that loop for 5781 ms during a
+  // stream). A sample that blocks runs on the thread, one at a time, while the loop goes on; a stream that ended and
+  // started again meanwhile still takes its own baseline; a reading is recorded on that thread.
+  {std::mutex gate;std::condition_variable opened;bool open=false;std::atomic<int> samples=0,inside=0,most=0;std::atomic<uint64_t> work=100;
+    std::mutex records;std::vector<RenderReading> recorded;
+    RenderObservationThread thread(RenderObservation([&]{
+        const int now=++inside;for(int seen=most;now>seen&&!most.compare_exchange_weak(seen,now);){}
+        ++samples;{std::unique_lock lock(gate);opened.wait(lock,[&]{return open;});}--inside;work+=10;
+        return std::vector<GpuEngineSample>{{dwm,nvidia,0,0,work.load()}};},[]{return dwm;},1),
+      [&](const RenderReading& reading){std::lock_guard lock(records);recorded.push_back(reading);});
+    const auto release=[&]{{std::lock_guard lock(gate);open=true;}opened.notify_all();};
+    auto loop=std::async(std::launch::async,[&]{
+      thread.post(true,0);while(samples==0)std::this_thread::sleep_for(std::chrono::milliseconds(1));
+      for(uint64_t now=1;now<=200;++now)thread.post(true,now);
+      thread.post(false,201);thread.post(true,202);});
+    const bool loopWent=loop.wait_for(std::chrono::seconds(5))==std::future_status::ready;
+    const int whileBlocked=samples;
+    release();loop.wait();thread.settle();
+    require(loopWent,"The loop waited for a sample");
+    require(whileBlocked==1,"Another sample started while one ran");
+    {std::lock_guard lock(records);require(samples==2&&recorded.empty(),"A stream that ended and started again while a sample ran did not take its own baseline");}
+    thread.post(true,203);thread.settle();
+    {std::lock_guard lock(records);require(recorded.size()==1&&recorded[0].compositor==nvidia&&samples==3&&most==1,"The new stream's reading was not recorded, or samples overlapped");}
+    ++passed;}
+  // The service's loop hands its step to that thread and reads no counters itself.
+  {std::ifstream file(MULTITAP_SERVICE_SOURCE);std::string service((std::istreambuf_iterator<char>(file)),std::istreambuf_iterator<char>());
+    const auto count=[&](std::string_view needle){size_t n=0;for(auto at=service.find(needle);at!=std::string::npos;at=service.find(needle,at+1))++n;return n;};
+    require(!service.empty()&&count("RenderObservationThread renderObservation(RenderObservation(queryGpuEngineSamples,consoleCompositorPid),recordRenderObservation);")==1
+      &&count("renderObservation.post(bridge&&bridge->streaming(),GetTickCount64());")==1&&count("renderObservation.tick(")==0,"The service loop still samples GPU counters itself");
+    ++passed;}
   return passed;
 }
 }

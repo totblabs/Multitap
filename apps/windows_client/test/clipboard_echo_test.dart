@@ -196,12 +196,19 @@ class FakeWindowsClipboard
   }
 
   /// A genuine copy in a local application replaces the content and owner.
-  void userCopy(Content value) {
+  /// [marked]: the program marked it for no monitoring (a password manager).
+  void userCopy(Content value, {bool marked = false}) {
     content = value;
     ownedBy = null;
+    protectedCopy = marked;
     sequence++;
     _notify();
   }
+
+  /// Like the native adapter: an automatic capture refuses a copy marked for
+  /// no monitoring with the fixed detail 'protected'; one the user started
+  /// reads it.
+  bool protectedCopy = false;
 
   @override
   Future<ClipboardCapture> capture(String owner, {bool skipOwn = false}) async {
@@ -215,6 +222,12 @@ class FakeWindowsClipboard
         items: const [],
         sequence: sequence,
         own: true,
+      );
+    }
+    if (skipOwn && protectedCopy) {
+      throw PlatformException(
+        code: 'clipboard_policy_denied',
+        message: 'protected',
       );
     }
     _capture = content;
@@ -874,6 +887,48 @@ void main() {
     final begin = await f.acceptOutgoing();
     await sending;
     expect(begin['format'], 'text');
+  });
+
+  test('a copy a password manager marked protected is not shared when it is '
+      'copied, but goes when the desktop pastes it', () async {
+    f = Fixture(Content.text('local'));
+    await f.connect();
+    await f.acceptOutgoing();
+    f.bridge.userCopy(Content.text('marked copy'), marked: true);
+    await f.quiet();
+    expect(f.socket.ofType('clipboard.begin'), isEmpty);
+    expect(f.session.failureQuiet, isTrue);
+    // Ctrl+V in the session: the user asks for this copy now.
+    final pasting = f.session.preparePaste();
+    final begin = await f.acceptOutgoing();
+    expect(begin['format'], 'text');
+    expect(begin['size'], utf8.encode('marked copy').length);
+    expect(await pasting.timeout(const Duration(seconds: 2)), isTrue);
+    expect(f.session.pasteNotice, isNull);
+    // The desktop has it now: the next paste goes at once.
+    expect(
+      await f.session.preparePaste().timeout(const Duration(seconds: 2)),
+      isTrue,
+    );
+    await f.quiet();
+    expect(f.socket.ofType('clipboard.begin'), isEmpty);
+    // A new marked copy is again not shared until it is pasted.
+    f.bridge.userCopy(Content.text('another marked copy'), marked: true);
+    await f.quiet();
+    expect(f.socket.ofType('clipboard.begin'), isEmpty);
+  });
+
+  test('a paste that cannot take a marked copy never blames the administrator', () async {
+    f = Fixture(Content.text('local'));
+    await f.connect();
+    await f.acceptOutgoing();
+    f.bridge.userCopy(Content.text('marked copy'), marked: true);
+    await f.quiet();
+    f.session.pasteBlocked();
+    final notice = f.session.takePasteNotice();
+    expect(notice, isNotNull);
+    expect(notice, isNot(contains('관리자가 허용하지 않은')));
+    expect(notice, contains('붙여넣을 때만 보내요'));
   });
 
   late List<ProductLogEntry> records;

@@ -205,6 +205,8 @@ class _AndroidVdiAppState extends State<AndroidVdiApp>
           call.arguments is bool) {
         _navigationSourceSeen = true;
         AndroidApplication.hardwareNavigation = call.arguments == true;
+      } else if (call.method == 'mouseSideButton') {
+        AndroidApplication.mouseSideButton(call.arguments);
       }
     });
     unawaited(_load());
@@ -503,6 +505,10 @@ class _AndroidHomeState extends State<AndroidHome> with WidgetsBindingObserver {
   Uri? _origin;
   BrokerApi? _api;
   BrokerSession? _session;
+
+  /// The sign-in whose password change is out: it keeps no live channel and
+  /// reads no list until the answer (see [_changePassword]).
+  BrokerSession? _changingPassword;
   List<BrokerDesktop> _desktops = [];
   DateTime? _checkedAt;
   bool _loading = true, _busy = false, _remember = false;
@@ -1049,6 +1055,7 @@ class _AndroidHomeState extends State<AndroidHome> with WidgetsBindingObserver {
         session == null ||
         origin == null ||
         _watch != null ||
+        _changingPassword == session ||
         (widget.desktopWatchFactory == null && _api is! HttpBrokerApi)) {
       _syncFallback();
       return;
@@ -1631,7 +1638,9 @@ class _AndroidHomeState extends State<AndroidHome> with WidgetsBindingObserver {
 
   Future<void> _refresh({bool quiet = false}) async {
     final api = _api, session = _session;
-    if (api == null || session == null) return;
+    // The server may have ended a sign-in whose password change is out, and
+    // a refused read would end it as some other sign-out. Its answer decides.
+    if (api == null || session == null || _changingPassword == session) return;
     if (_refreshing) {
       // A change pushed while a read is running is read right after it.
       if (quiet) _refreshAgain = true;
@@ -3733,29 +3742,59 @@ class _AndroidHomeState extends State<AndroidHome> with WidgetsBindingObserver {
         _origin == origin &&
         _serverRevision == server &&
         _loginRequestRevision == request;
-    final done = await showDialog<bool>(
+    Future<void>? forgotten;
+    Future<void> change(String old, String next, String confirmation) async {
+      // On commit the server ends every sign-in of the account and closes
+      // this one's live channel a moment later, maybe before its answer
+      // arrives. Read as a sign-out, that close would keep the old password
+      // and never say it changed. The channel stays down and no list is read
+      // while the request is out; the channel comes back if it fails.
+      if (current()) {
+        _changingPassword = session;
+        _stopWatch();
+      }
+      try {
+        await api.changePassword(session.token, old, next, confirmation);
+      } catch (_) {
+        if (_changingPassword == session) _changingPassword = null;
+        if (current()) _startWatch();
+        rethrow;
+      }
+      if (_changingPassword == session) _changingPassword = null;
+      // The remembered password is the old one now, whatever becomes of
+      // this dialog. A sign-in made since keeps what it saved. A store that
+      // fails changes nothing more: the server ended the sign-ins anyway.
+      if (mounted &&
+          _origin == origin &&
+          _serverRevision == server &&
+          (_session == session || _session == null)) {
+        forgotten = Future<void>.sync(
+          () => _store.forgetPassword(origin),
+        ).catchError((Object _) {});
+      }
+    }
+
+    await showDialog<void>(
       context: context,
       barrierDismissible: false,
-      builder: (_) => AndroidPasswordDialog(api: api, token: session.token),
+      builder: (_) => AndroidPasswordDialog(change: change),
     );
-    if (done == true && current()) {
-      try {
-        await _store.forgetPassword(origin);
-      } catch (_) {}
-      if (!current()) return;
-      _endSessionAccess();
-      setState(() {
-        _session = null;
-        _desktops = [];
-        _flows.clear();
-        _password.clear();
-        _remember = false;
-        _error = _passwordChanged;
-      });
-      _syncTicker();
-      _stopUpdateChecks();
-      _stopKeeping();
-    }
+    final forgetting = forgotten;
+    if (forgetting == null || !current()) return;
+    await forgetting;
+    if (!current()) return;
+    _endSessionAccess();
+    setState(() {
+      _session = null;
+      _desktops = [];
+      _flows.clear();
+      _password.clear();
+      _remember = false;
+      _error = _passwordChanged;
+    });
+    _syncTicker();
+    _stopUpdateChecks();
+    _stopKeeping();
   }
 
   /// The tile's actions, as the Windows launcher gives its [DesktopTile]
@@ -5324,13 +5363,17 @@ class _AndroidStreamDialogState extends State<AndroidStreamDialog> {
 }
 
 class AndroidPasswordDialog extends StatefulWidget {
-  const AndroidPasswordDialog({
-    super.key,
-    required this.api,
-    required this.token,
-  });
-  final BrokerApi api;
-  final String token;
+  const AndroidPasswordDialog({super.key, required this.change});
+
+  /// Sends the change. The sign-in that owns it runs the request, as on
+  /// Windows: it keeps its live channel down meanwhile and forgets the
+  /// remembered password once it succeeds.
+  final Future<void> Function(
+    String current,
+    String password,
+    String confirmation,
+  )
+  change;
   @override
   State<AndroidPasswordDialog> createState() => _AndroidPasswordDialogState();
 }
@@ -5362,13 +5405,8 @@ class _AndroidPasswordDialogState extends State<AndroidPasswordDialog> {
       _error = null;
     });
     try {
-      await widget.api.changePassword(
-        widget.token,
-        _old.text,
-        _next.text,
-        _confirm.text,
-      );
-      if (mounted) Navigator.pop(context, true);
+      await widget.change(_old.text, _next.text, _confirm.text);
+      if (mounted) Navigator.pop(context);
     } catch (error) {
       if (mounted) {
         setState(

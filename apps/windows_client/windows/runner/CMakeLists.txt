@@ -115,7 +115,9 @@ include("webview2.cmake")
 add_executable(multitap_console_webview_policy_test EXCLUDE_FROM_ALL "tests/console_webview_policy_test.cpp" "console_webview.cpp")
 target_include_directories(multitap_console_webview_policy_test PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}" "${multitap_webview2_SOURCE_DIR}/build/native/include")
 target_compile_features(multitap_console_webview_policy_test PRIVATE cxx_std_17)
-target_compile_definitions(multitap_console_webview_policy_test PRIVATE NOMINMAX _WIN32_WINNT=0x0A00)
+# The source path: the build maps __FILE__ (/pathmap), and the test reads the window's handler.
+target_compile_definitions(multitap_console_webview_policy_test PRIVATE NOMINMAX _WIN32_WINNT=0x0A00
+  "MULTITAP_CONSOLE_WEBVIEW_SOURCE=\"${CMAKE_CURRENT_SOURCE_DIR}/console_webview.cpp\"")
 target_compile_options(multitap_console_webview_policy_test PRIVATE /W4 /WX /permissive- /EHsc /utf-8)
 target_link_libraries(multitap_console_webview_policy_test PRIVATE "${multitap_webview2_SOURCE_DIR}/build/native/x64/WebView2LoaderStatic.lib" "dwmapi.lib" "shlwapi.lib" "shell32.lib" "ole32.lib" "oleaut32.lib" "user32.lib" "gdi32.lib" "version.lib" "bcrypt.lib")
 add_executable(multitap_console_webview_probe EXCLUDE_FROM_ALL "tests/console_webview_probe.cpp" "console_webview.cpp")
@@ -151,6 +153,17 @@ target_compile_definitions(multitap_usb_capture_smoke PRIVATE NOMINMAX)
 target_compile_options(multitap_usb_capture_smoke PRIVATE /W4 /WX /permissive- /EHsc /utf-8)
 target_link_libraries(multitap_usb_capture_smoke PRIVATE "user32.lib" "advapi32.lib" "shell32.lib" "ole32.lib" "wintrust.lib" "crypt32.lib")
 set_target_properties(multitap_usb_capture_smoke PROPERTIES RUNTIME_OUTPUT_DIRECTORY_RELEASE "${CMAKE_BINARY_DIR}/qa")
+# The USB channel of a closing window (usb_capture.cpp) with a fake device API:
+# closing never waits for a long USB job, and the UsbDk installer wait ends
+# when the window closes.
+add_executable(multitap_usb_channel_smoke EXCLUDE_FROM_ALL "../../test/native/usb_channel_smoke.cpp" "usb_capture.cpp" "usb_topology.cpp")
+target_include_directories(multitap_usb_channel_smoke PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}" "${FLUTTER_MANAGED_DIR}/ephemeral" "${FLUTTER_MANAGED_DIR}/ephemeral/cpp_client_wrapper/include")
+target_compile_definitions(multitap_usb_channel_smoke PRIVATE NOMINMAX)
+target_compile_features(multitap_usb_channel_smoke PRIVATE cxx_std_17)
+target_compile_options(multitap_usb_channel_smoke PRIVATE /W4 /WX /EHsc /utf-8)
+target_link_libraries(multitap_usb_channel_smoke PRIVATE "user32.lib" "advapi32.lib" "shell32.lib" "ole32.lib" "wintrust.lib" "crypt32.lib" "setupapi.lib" "bcrypt.lib" "cfgmgr32.lib" "cabinet.lib")
+set_target_properties(multitap_usb_channel_smoke PROPERTIES RUNTIME_OUTPUT_DIRECTORY_RELEASE "${CMAKE_BINARY_DIR}/qa")
+
 # USB picker naming/classification, the vendor table and the hand-over check over
 # fake device trees (usb_describe_core.h). No device or disk is touched.
 add_executable(multitap_usb_describe_smoke EXCLUDE_FROM_ALL "../../test/native/usb_describe_core_test.cpp")
@@ -262,6 +275,17 @@ target_compile_features(multitap_resize_hold_smoke PRIVATE cxx_std_17)
 target_compile_options(multitap_resize_hold_smoke PRIVATE /W4 /WX /permissive- /EHsc /utf-8)
 target_link_libraries(multitap_resize_hold_smoke PRIVATE "mfplat.lib" "mf.lib" "mfuuid.lib" "wmcodecdspuuid.lib" "ole32.lib" "oleaut32.lib" "user32.lib" "pdh.lib")
 set_target_properties(multitap_resize_hold_smoke PROPERTIES RUNTIME_OUTPUT_DIRECTORY_RELEASE "${CMAKE_BINARY_DIR}/qa")
+
+# An idle decode worker and Stop (disconnect, resize hold, window close): a
+# stop between the worker's idle check and its wait still ends it.
+add_executable(multitap_engine_quiesce_smoke EXCLUDE_FROM_ALL "../../test/native/engine_quiesce_smoke.cpp"
+  "remote_engine.cpp" "remote_track_engine.cpp" "remote_track_decoder.cpp" "remote_decoder.cpp" "remote_audio.cpp")
+target_include_directories(multitap_engine_quiesce_smoke PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}" "${FLUTTER_MANAGED_DIR}/ephemeral" "${FLUTTER_MANAGED_DIR}/ephemeral/cpp_client_wrapper/include")
+target_compile_definitions(multitap_engine_quiesce_smoke PRIVATE NOMINMAX MULTITAP_ENGINE_WAIT_HOOK)
+target_compile_features(multitap_engine_quiesce_smoke PRIVATE cxx_std_17)
+target_compile_options(multitap_engine_quiesce_smoke PRIVATE /W4 /WX /permissive- /EHsc /utf-8)
+target_link_libraries(multitap_engine_quiesce_smoke PRIVATE "mfplat.lib" "mf.lib" "mfuuid.lib" "wmcodecdspuuid.lib" "ole32.lib" "oleaut32.lib" "user32.lib" "pdh.lib")
+set_target_properties(multitap_engine_quiesce_smoke PROPERTIES RUNTIME_OUTPUT_DIRECTORY_RELEASE "${CMAKE_BINARY_DIR}/qa")
 
 # decoder-prestart-v1: prestarted CPU decoders give a new decoder's pictures
 # (decoder, legacy/held/track sessions, WARP GPU textures); `--benchmark`

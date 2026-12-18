@@ -104,16 +104,22 @@ class _AndroidNoticeLayerState extends State<AndroidNoticeLayer>
       _center = next;
       _posted.clear();
       next?.addListener(_noticesChanged);
+      // Those it already raised: known in front, said if not.
+      _noticesChanged();
     }
     if (mounted) setState(() {});
   }
 
-  /// Not in front: the notice is said in a notification (once); its banner
-  /// waits for the app to come back.
+  /// Not in front: each notice that arrives is said in a notification
+  /// (once); its banner waits for the app to come back. One that arrived in
+  /// front has its banner on screen, or waiting behind one, and needs none.
   void _noticesChanged() {
-    final banner = _center?.banner;
-    if (banner == null || _front || !_posted.add(banner.id)) return;
-    unawaited(widget.post(banner).catchError((Object _) => false));
+    final center = _center;
+    if (center == null) return;
+    for (final notice in center.raised) {
+      if (!_posted.add(notice.id) || _front) continue;
+      unawaited(widget.post(notice).catchError((Object _) => false));
+    }
   }
 
   @override

@@ -163,6 +163,36 @@ void main() {
     );
   }
 
+  // The relay's own close always brings a reason ('' when it gave none); a
+  // socket failure or a frame Dart could not read ends with Dart's own code
+  // and no reason (websocket_local_close_test.dart). Only the relay's refusal
+  // stops the automatic reconnect.
+  for (final code in [1002, 1007]) {
+    for (final relaySent in [false, true]) {
+      testWidgets(
+        relaySent
+            ? 'A $code close frame the relay sent without a reason cannot automatically reconnect'
+            : 'A $code Dart set itself after a socket failure can automatically reconnect',
+        (t) async {
+          final socket = SessionSocket()
+            ..closeCode = code
+            ..closeReason = relaySent ? '' : null;
+          final media = RecoveryMedia();
+          final current = session(socket, media);
+          await connected(t, current, socket);
+          unawaited(socket.incoming.close());
+          await t.pump();
+          await t.pump();
+          expect(current.diagnosticCode, 'relay_closed');
+          expect(current.endedByHostLoss, isFalse);
+          expect(current.canAutomaticallyReconnect, !relaySent);
+          await current.close();
+          await media.events.close();
+        },
+      );
+    }
+  }
+
   for (final reason in [
     'authorization_revoked',
     'clipboard_policy_changed',
@@ -313,4 +343,235 @@ void main() {
       },
     );
   }
+
+  // After a network loss that outlasted the session's own watchdog, the
+  // network can still be away when the window reconnects. Its takeover check
+  // (a read-only question before the wait) is asked again within the
+  // recovery's time, like the wait's own list reads; a refusal still stands.
+  for (final kind in ['outwaits', 'refused', 'deadline']) {
+    testWidgets(switch (kind) {
+      'outwaits' =>
+        'A Windows reconnect asks its takeover check again while the network is still away',
+      'refused' =>
+        'A refusal in a Windows reconnect takeover check ends the reconnect at once',
+      _ =>
+        'A Windows reconnect takeover check stops asking when the recovery time ends',
+    }, (t) async {
+      t.view.physicalSize = const Size(800, 600);
+      t.view.devicePixelRatio = 1;
+      addTearDown(t.view.reset);
+      await mockWindow(t);
+      final fixtures = <ViewFixture>[], released = <String>[];
+      ViewFixture create() {
+        final socket = SessionSocket(), media = ResizeMedia();
+        final id = 'takeover-check-${fixtures.length}';
+        final current = RemoteSession(
+          connection: BrokerConnection(
+            sessionId: id,
+            webSocketUrl: Uri.parse('wss://fixture.invalid/sessions/$id'),
+            reservation: BrokerSessionReservation(() async => released.add(id)),
+            epochMedia: true,
+            viewportProvisioning: true,
+            options: const StreamOptions(),
+          ),
+          token: 'fixture-only',
+          media: media,
+          dialer: (_, _) async => socket,
+        );
+        final fixture = ViewFixture(socket, media, current);
+        fixtures.add(fixture);
+        return fixture;
+      }
+
+      final first = create();
+      var reconnects = 0, checks = 0;
+      await t.pumpWidget(
+        MaterialApp(
+          home: RemoteView(
+            machine: machine(1),
+            load: () async => first.session,
+            onRefreshDesktop: () async => machine(1),
+            onCheckTakeover: () async {
+              final check = ++checks;
+              if (check == 1) return;
+              if (kind == 'refused') {
+                throw const BrokerException('desktop_busy', 409);
+              }
+              if (kind == 'deadline' || check <= 3) {
+                throw const BrokerException('network_error', 0, 'dns');
+              }
+            },
+            onReconnect: (_) async {
+              reconnects++;
+              return create().session;
+            },
+          ),
+        ),
+      );
+      await t.pump();
+      await t.pump();
+      final retry = find.byKey(const Key('retry-remote-connection'));
+      try {
+        await first.initialFrame(t);
+        expect(checks, 1);
+        first.socket.incoming.addError(const SocketException('PRIVATE_TEXT'));
+        switch (kind) {
+          case 'outwaits':
+            for (var pass = 0; pass < 40 && reconnects == 0; pass++) {
+              await t.pump(const Duration(milliseconds: 100));
+            }
+            expect(checks, 4);
+            expect(reconnects, 1);
+            await t.pump();
+            expect(retry, findsNothing);
+            await t.pump();
+            await fixtures.last.initialFrame(t);
+          case 'refused':
+            for (var pass = 0; pass < 30; pass++) {
+              await t.pump(const Duration(milliseconds: 100));
+            }
+            expect(checks, 2, reason: 'A refusal is not asked again.');
+            expect(reconnects, 0);
+          default:
+            for (var pass = 0; pass < 50; pass++) {
+              await t.pump(const Duration(milliseconds: 100));
+            }
+            expect(reconnects, 0);
+            expect(checks, greaterThan(3));
+            expect(retry, findsNothing, reason: 'Still within its time.');
+            for (var pass = 0; pass < 30; pass++) {
+              await t.pump(const Duration(seconds: 1));
+            }
+            expect(retry, findsOneWidget);
+            final asked = checks;
+            await t.pump(const Duration(seconds: 5));
+            expect(checks, asked, reason: 'Nothing is asked after its time.');
+            expect(reconnects, 0);
+        }
+      } finally {
+        await t.pumpWidget(const SizedBox());
+        for (final fixture in fixtures) {
+          unawaited(fixture.session.close());
+        }
+        await t.pump(const Duration(seconds: 3));
+        for (final fixture in fixtures) {
+          await fixture.media.events.close();
+        }
+      }
+    });
+  }
+
+  // A dropped stream's release (the broker's session cancel) may not get
+  // through while the network is away. The relay then keeps the old session
+  // until it notices the lost client, and the takeover check can see the
+  // person's own dead session as one in use. It is sent again at every later
+  // attempt, also one the person starts, until it gets through.
+  testWidgets(
+    'A dropped Windows stream whose release cannot get through is released again at every try until it does',
+    (t) async {
+      t.view.physicalSize = const Size(800, 600);
+      t.view.devicePixelRatio = 1;
+      addTearDown(t.view.reset);
+      await mockWindow(t);
+      final fixtures = <ViewFixture>[], steps = <String>[];
+      var releaseFailures = 0, reconnects = 0;
+      ViewFixture create() {
+        final socket = SessionSocket(), media = ResizeMedia();
+        final id = 'unreleased-${fixtures.length}';
+        final current = RemoteSession(
+          connection: BrokerConnection(
+            sessionId: id,
+            webSocketUrl: Uri.parse('wss://fixture.invalid/sessions/$id'),
+            reservation: BrokerSessionReservation(() async {
+              if (releaseFailures > 0) {
+                releaseFailures--;
+                steps.add('release failed $id');
+                throw const BrokerException('network_error');
+              }
+              steps.add('released $id');
+            }),
+            epochMedia: true,
+            viewportProvisioning: true,
+            options: const StreamOptions(),
+          ),
+          token: 'fixture-only',
+          media: media,
+          dialer: (_, _) async => socket,
+        );
+        final fixture = ViewFixture(socket, media, current);
+        fixtures.add(fixture);
+        return fixture;
+      }
+
+      final first = create();
+      await t.pumpWidget(
+        MaterialApp(
+          home: RemoteView(
+            machine: machine(1),
+            load: () async => first.session,
+            onRefreshDesktop: () async => machine(1),
+            onCheckTakeover: () async => steps.add('takeover check'),
+            onReconnect: (_) async {
+              if (++reconnects == 1) {
+                steps.add('reconnect failed');
+                throw const BrokerException('network_error');
+              }
+              steps.add('reconnect');
+              return create().session;
+            },
+          ),
+        ),
+      );
+      await t.pump();
+      await t.pump();
+      final retry = find.byKey(const Key('retry-remote-connection'));
+      try {
+        await first.initialFrame(t);
+        expect(steps, ['takeover check']);
+        steps.clear();
+        // Its own close and the first try's release both fail.
+        releaseFailures = 2;
+        first.socket.incoming.addError(const SocketException('PRIVATE_TEXT'));
+        for (var pass = 0; pass < 40 && reconnects == 0; pass++) {
+          await t.pump(const Duration(milliseconds: 100));
+        }
+        await t.pump();
+        await t.pump();
+        expect(steps, [
+          'release failed unreleased-0',
+          'release failed unreleased-0',
+          'takeover check',
+          'reconnect failed',
+        ]);
+        expect(retry, findsOneWidget);
+        steps.clear();
+        await t.tap(retry);
+        for (var pass = 0; pass < 40 && reconnects == 1; pass++) {
+          await t.pump(const Duration(milliseconds: 100));
+        }
+        expect(steps, [
+          'released unreleased-0',
+          'takeover check',
+          'reconnect',
+        ], reason: 'Released before the takeover check asks.');
+        await t.pump();
+        await fixtures.last.initialFrame(t);
+        steps.clear();
+        // A release that got through is not sent again.
+        final retried = fixtures.first.session.connection.releaseAgain();
+        await t.pump();
+        await retried;
+        expect(steps, isEmpty);
+      } finally {
+        await t.pumpWidget(const SizedBox());
+        for (final fixture in fixtures) {
+          unawaited(fixture.session.close());
+        }
+        await t.pump(const Duration(seconds: 3));
+        for (final fixture in fixtures) {
+          await fixture.media.events.close();
+        }
+      }
+    },
+  );
 }

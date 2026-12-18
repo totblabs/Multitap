@@ -326,6 +326,85 @@ void main() {
   );
 
   testWidgets(
+    'pointer moves while a paste waits keep one place each between buttons and keys, so the paste survives',
+    (tester) async {
+      final f = InputFixture();
+      f.beginPaste();
+      final before = f.sent.length;
+      // Moves arrive up to every 4 ms: 300 are a little over a second.
+      for (var i = 0; i < 300; i++) {
+        f.gate.add({'type': 'input', 'event': 'move', 'x': i / 1000, 'y': 0.5});
+      }
+      final press = {
+        'type': 'input',
+        'event': 'button',
+        'button': 'left',
+        'down': true,
+      };
+      f.gate.add(press);
+      for (var i = 0; i < 300; i++) {
+        f.gate.add({'type': 'input', 'event': 'move', 'x': 0.5, 'y': i / 1000});
+      }
+      expect(f.blocked, 0);
+      f.finish();
+      await tester.pump();
+      expect(f.blocked, 0);
+      expect(f.sent.sublist(before), [
+        key(0x11, true),
+        key(0x56, true),
+        {'type': 'input', 'event': 'move', 'x': 299 / 1000, 'y': 0.5},
+        press,
+        {'type': 'input', 'event': 'move', 'x': 0.5, 'y': 299 / 1000},
+      ]);
+    },
+  );
+
+  testWidgets(
+    'relative moves while a paste waits add up within the relay bound, a move that cancels out is not sent, and tracks stay apart',
+    (tester) async {
+      Map<String, dynamic> relative(int dx, int dy) => {
+        'type': 'input',
+        'event': 'moveRelative',
+        'dx': dx,
+        'dy': dy,
+      };
+      Map<String, dynamic> onTrack(double x, String track) => {
+        'type': 'input',
+        'event': 'move',
+        'x': x,
+        'y': 0.5,
+        'track': track,
+      };
+      final f = InputFixture();
+      f.beginPaste();
+      final before = f.sent.length;
+      for (var i = 0; i < 200; i++) {
+        f.gate.add(relative(3, -2));
+      }
+      f.gate.add(onTrack(0.1, 'a'));
+      f.gate.add(onTrack(0.2, 'b'));
+      f.gate.add(onTrack(0.3, 'b'));
+      f.gate.add(relative(16000, 0));
+      // Over the relay's 16384: kept apart. Then back again: nothing to send.
+      f.gate.add(relative(1000, 0));
+      f.gate.add(relative(-1000, 0));
+      f.gate.add(key(0x41, true));
+      expect(f.blocked, 0);
+      f.finish();
+      await tester.pump();
+      expect(f.sent.sublist(before), [
+        key(0x11, true),
+        key(0x56, true),
+        relative(600, -400),
+        onTrack(0.1, 'a'),
+        onTrack(0.3, 'b'),
+        relative(16000, 0),
+        key(0x41, true),
+      ]);
+    },
+  );
+
+  testWidgets(
     'a new paste generation is never flushed by the old preparation result',
     (tester) async {
       final completions = [Completer<bool>(), Completer<bool>()],

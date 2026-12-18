@@ -119,6 +119,7 @@ export class QemuConsolePreparation {
     if (!this.owns(operation.grant, operation) || !['pending', 'held'].includes(operation.status)) return;
     // A repeat for an open console (resume) that was never held ends alone: the console was open without it.
     const unansweredRepeat = !!operation.repeat && operation.status === 'pending';
+    operation.neverHeld = operation.status === 'pending';
     operation.status = 'releasing'; operation.error = reason === 'display_timeout' ? 'console_timeout' : reason;
     operation.checkedAt = this.now(); operation.nextPoll = this.now();
     this.invalidate(operation); this.settle(operation, operation.error);
@@ -147,7 +148,10 @@ export class QemuConsolePreparation {
     if (operation.status === 'releasing') {
       // A late prepare success proves worker exit, not hold release. Polling
       // repeats the exact release result until its worker is truly quiet.
-      if (!value.ok && value.workerQuiescent && released.has(value.reason)) this.finish(operation);
+      // A request cancelled before its first answer can meet the Host's
+      // immediate refusal instead: nothing attempted, no worker, and no
+      // record on the Host to answer the cancel or a poll with.
+      if (!value.ok && value.workerQuiescent && (released.has(value.reason) || (operation.neverHeld && !value.attempted))) this.finish(operation);
       return;
     }
     if (operation.status === 'held') {

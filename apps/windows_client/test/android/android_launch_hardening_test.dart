@@ -63,4 +63,27 @@ void main() {
       expect(activity, contains(line));
     }
   });
+
+  // A keyboard, a TV remote or another input device with a D-pad changes
+  // `navigation` when it comes or goes, a touch digitizer `touchscreen`.
+  // Android restarts an activity for a change it does not list, and the
+  // restart ends the desktop session (the engine goes with the activity).
+  test('an input device that comes or goes never restarts an activity', () {
+    for (final name in ['.MainActivity', '.ConsoleWebViewActivity']) {
+      final element = RegExp(
+        '<activity\\b[^>]*android:name="${RegExp.escape(name)}"[^>]*>',
+      ).firstMatch(manifest)!.group(0)!;
+      final changes = RegExp(r'android:configChanges="([^"]*)"')
+          .firstMatch(element)!
+          .group(1)!
+          .split('|');
+      for (final change in [
+        'keyboard', 'keyboardHidden', 'navigation', 'touchscreen',
+        'orientation', 'screenSize', 'smallestScreenSize', 'screenLayout',
+        'density', 'uiMode', 'locale', 'layoutDirection', 'fontScale',
+      ]) {
+        expect(changes, contains(change), reason: '$name $change');
+      }
+    }
+  });
 }

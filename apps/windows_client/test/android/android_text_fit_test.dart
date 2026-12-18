@@ -107,6 +107,10 @@ void main() {
     // clipboard-redial-v1: the two notices over the picture.
     _Fit('reconnectingClipboard', 13, 296),
     _Fit('clipboardConnectedAgain', 13, 296),
+    // A session this view replaced had folders shared (two lines at most).
+    _Fit('folderSharingEndedAddAgain', 13, 296),
+    // This device refused a new picture size (two lines at most).
+    _Fit('couldntPrepareNewScreenSize', 13, 296),
     _Fit('shareFolderDesktopAsDrive', 17, 240, bold: true, sample: 'Documents'),
     _Fit('signOutElsewhereSignHere', 17, 240, bold: true, sample: 'Documents'),
     _Fit('disconnectConsoleConnect', 17, 240, bold: true, sample: 'Documents'),

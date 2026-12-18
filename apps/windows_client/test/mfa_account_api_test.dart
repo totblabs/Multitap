@@ -36,11 +36,36 @@ void main() {
       expect(request.headers.values['authorization'], 'Bearer synthetic-bearer');
     }
     expect(client.requests.first.body.toString(), isEmpty);
+    // Only the set-up asks for its lifetime: installed apps read five keys.
+    expect(client.requests.map((r) => r.headers.values['X-Multitap-Mfa-Lifetime']), [null, 'v1', null, null, null, null]);
     expect(jsonDecode(client.requests[1].body.toString()), {'currentPassword': 'synthetic-password'});
     expect(jsonDecode(client.requests[2].body.toString()), {'setupToken': candidate.token, 'code': '123456'});
     expect(jsonDecode(client.requests[3].body.toString()), {'currentPassword': 'synthetic-password', 'recoveryCode': 'abcdef0123456789abcdef0123456789'});
     expect(jsonDecode(client.requests[4].body.toString()), {'currentPassword': 'synthetic-password'});
     expect(jsonDecode(client.requests[5].body.toString()), {'currentPassword': 'synthetic-password'});
+  });
+  // A PC clock 125 s ahead of the server sees a fresh set-up 5 s in the past.
+  test('a set-up counts the server lifetime whatever the PC clock says', () async {
+    final setup = mfaEnrollment();
+    addTearDown(setup.forget);
+    Map<String, Object?> answer(Object? lifetime) => {'protocol': 'mfa-v1', 'setupToken': setup.token, 'secret': setup.secret, 'uri': setup.uri.toString(),
+      'expiresAt': DateTime.now().toUtc().subtract(const Duration(seconds: 5)).toIso8601String(), 'expiresInMs': lifetime};
+    final client = AckClient()..queue.addAll([
+      (200, answer(120000), null),
+      (200, {'enabled': true, 'requiresLogin': true, 'recoveryCodes': mfaCodes}, null),
+      for (final lifetime in [0, 120001, '120000', null]) (200, answer(lifetime), null),
+    ]);
+    final api = HttpBrokerApi(origin: Uri.parse('https://synthetic.invalid'), client: client);
+    addTearDown(api.close);
+    final candidate = await api.setupMfaAccount('synthetic-bearer', 'synthetic-password');
+    addTearDown(candidate.forget);
+    expect(candidate.remaining, greaterThan(const Duration(seconds: 119)));
+    expect(candidate.remaining, lessThanOrEqualTo(const Duration(seconds: 120)));
+    expect((await api.enableMfaAccount('synthetic-bearer', candidate, '123456')).enabled, isTrue);
+    for (var i = 0; i < 4; i++) {
+      await expectLater(api.setupMfaAccount('synthetic-bearer', 'synthetic-password'),
+          throwsA(isA<BrokerException>().having((e) => e.code, 'code', 'invalid_response')));
+    }
   });
   test('HTTP is refused before ANY network request or supplied current password', () async {
     final client = AckClient(), origin = Uri.parse('http://127.0.0.1:19999');

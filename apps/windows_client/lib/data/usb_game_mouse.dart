@@ -8,7 +8,8 @@ import 'usb_redirection.dart';
 
 /// 마우스 잠금 over USB (docs/usb-redirection.md). With the option on
 /// and USB granted, this session lends the VM Multitap's own virtual USB HID
-/// mouse; while the window holds the mouse, this PC's Raw Input feeds it
+/// mouse (until the view or the channel ends, the option going off included);
+/// while the window holds the mouse, this PC's Raw Input feeds it
 /// (ToTB Link's smooth mode), so a game reads a USB mouse instead of injected
 /// input. The runner builds the reports (windows/runner/game_mouse_usb.h);
 /// this side attaches the device over the session's usb-v1 channel and passes
@@ -117,9 +118,16 @@ class UsbGameMouse extends ChangeNotifier implements UsbVirtualDevice {
   bool get active => _attached && _readAhead && !_older && !usb.closed;
 
   /// Still on its way: wanted, nothing ruled it out, the VM has not confirmed
-  /// it yet (the channel may still be connecting).
+  /// it yet (the channel may still be connecting). A Host that said the VM
+  /// cannot take USB (no driver, a restart required) rules it out.
   bool get attaching =>
-      _wanted && !_older && !_refused && !_disposed && !usb.closed && !active;
+      _wanted &&
+      !_older &&
+      !_refused &&
+      !_disposed &&
+      !usb.closed &&
+      usb.unavailableReason == null &&
+      !active;
 
   /// Why it is not used, for the log only (a fixed code), or null.
   String? reason;
@@ -131,26 +139,36 @@ class UsbGameMouse extends ChangeNotifier implements UsbVirtualDevice {
     _sync();
   }
 
+  // Turning the option off keeps the device: every attach counts against the
+  // channel's 64 (the relay and the Host count them too, and a detach gives
+  // none back), so taking it back at each toggle used one per lock, and each
+  // lock waited for the VM to take a new one. Nothing feeds it while the
+  // window does not hold the mouse; the view or the channel ending takes it
+  // back.
   void _sync() {
     if (_disposed) return;
     final id = _id;
+    final unavailable = usb.unavailableReason;
+    if (id == null && unavailable != null) reason = unavailable;
     if (_wanted && id == null && !_older && !_refused && usb.ready) {
-      _id = usb.attachVirtual(this, gameMouseDescriptors);
-      if (_id != null) {
-        _generation++;
-        ProductLog.instance.record(LogEvent.usb, {
-          'stage': 7,
-          'ok': true,
-          'usbClass': 3,
-        });
+      final attached = usb.attachVirtual(this, gameMouseDescriptors);
+      if (attached == null) {
+        // No attach or device number left on this channel: injected movement
+        // at once, not after the hand-over's wait for the VM.
+        reason = 'usb_limit_session';
+        _refused = true;
+        return;
       }
-    } else if (id != null && (!_wanted || usb.closed)) {
+      _id = attached;
+      _generation++;
+      ProductLog.instance.record(LogEvent.usb, {
+        'stage': 7,
+        'ok': true,
+        'usbClass': 3,
+      });
+    } else if (id != null && usb.closed) {
       // A closing channel says goodbye for every device itself.
-      if (usb.closed) {
-        reason = usb.error ?? 'usb_session_closed';
-      } else {
-        usb.detachVirtual(id);
-      }
+      reason = usb.error ?? 'usb_session_closed';
       _gone();
     }
   }

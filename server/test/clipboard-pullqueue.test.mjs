@@ -148,3 +148,45 @@ test('withdrawing an offer ends every queued pull of it',async t=>{
   assert.deepEqual([...ended].sort(),['pullc-1','pullc-2','pullc-3']);
   assert.equal(p.relay.clipboard.activeTransfers,0);
 });
+
+// The Host serves one transfer at a time (clipboard_worker.hpp): a copy of the PC that reaches it while it serves a paste of the PC
+// waits its turn there, unanswered. The paste's progress counts for that copy; once the paste stops moving, the copy ends alone.
+test('a copy waits its turn behind a paste the Host serves; a paste that stops moving lets it end',async t=>{
+  const idleMs=400,size=46080,pause=ms=>new Promise(resolve=>setTimeout(resolve,ms));
+  const copy=async p=>{
+    p.client.json({type:'clipboard.begin',requestId:'copy',format:'text',size:1});
+    p.client.json({type:'clipboard.chunk',requestId:'copy',index:0,offset:0,data:'YQ=='});
+    p.client.json({type:'clipboard.item.end',requestId:'copy',index:0,sha256:digest(Buffer.from('a'))});
+    for(const type of ['clipboard.begin','clipboard.chunk','clipboard.item.end'])await p.host.take(v=>v.type===type&&v.requestId==='copy');
+  };
+  const p=await ready(t,{relayOptions:{clipboardOptions:{idleMs}}});await hostOffer(p,'o1',[12*size]);
+  p.client.json(pullOf('pullc-1','o1',0));await p.host.take(v=>v.type==='clipboard.pull');
+  await copy(p);
+  // The paste goes on for three idle bounds, a chunk every 100 ms: the copy that waits behind it does not end.
+  const data=Buffer.alloc(12*size,7);
+  for(let at=0;at<data.length;at+=size){
+    await pause(100);
+    p.host.json({type:'clipboard.chunk',requestId:'pullc-1',index:0,offset:at,data:data.subarray(at,at+size).toString('base64')});
+    await p.client.take(v=>v.type==='clipboard.chunk'&&v.requestId==='pullc-1');
+  }
+  assert.deepEqual(p.client.queue.filter(v=>v.type==='clipboard.error'),[]);assert.deepEqual(p.host.queue.filter(v=>v.type==='clipboard.error'),[]);
+  p.host.json({type:'clipboard.item.end',requestId:'pullc-1',index:0,sha256:digest(data)});await p.client.take(v=>v.type==='clipboard.item.end'&&v.requestId==='pullc-1');
+  // The paste is over: the Host turns to the copy, which has its whole idle bound from there.
+  await pause(idleMs/2);
+  p.host.json({type:'clipboard.chunk.ack',requestId:'copy',index:0,offset:1});await p.client.take(v=>v.type==='clipboard.chunk.ack');
+  p.host.json({type:'clipboard.item.ack',requestId:'copy',index:0});await p.client.take(v=>v.type==='clipboard.item.ack');
+  p.client.json({type:'clipboard.commit',requestId:'copy'});await p.host.take(v=>v.type==='clipboard.commit');
+  p.host.json({type:'clipboard.applied',requestId:'copy'});
+  await p.client.take(v=>v.type==='clipboard.complete'&&v.requestId==='copy');await p.host.take(v=>v.type==='clipboard.complete'&&v.requestId==='copy');
+  // A paste that stops moving (a paused Explorer dialog may hold it for minutes) no longer covers the copy: it ends after the idle bound.
+  const q=await ready(t,{relayOptions:{clipboardOptions:{idleMs}}});await hostOffer(q,'o1',[12*size]);
+  q.client.json(pullOf('pullc-1','o1',0));await q.host.take(v=>v.type==='clipboard.pull');
+  await copy(q);
+  q.host.json({type:'clipboard.chunk',requestId:'pullc-1',index:0,offset:0,data:data.subarray(0,size).toString('base64')});
+  await q.client.take(v=>v.type==='clipboard.chunk'&&v.requestId==='pullc-1');
+  const stopped=Date.now(),error=await q.client.take(v=>v.type==='clipboard.error',5000);
+  assert.equal(error.requestId,'copy');assert.equal(error.reason,'clipboard_timeout');assert.ok(Date.now()-stopped>=idleMs-50,'ended '+(Date.now()-stopped)+' ms after the paste stopped');
+  // The paste itself goes on (its own bound is the long pull bound).
+  q.host.json({type:'clipboard.chunk',requestId:'pullc-1',index:0,offset:size,data:data.subarray(size,2*size).toString('base64')});
+  await q.client.take(v=>v.type==='clipboard.chunk'&&v.requestId==='pullc-1');
+});

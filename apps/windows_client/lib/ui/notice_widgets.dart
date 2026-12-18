@@ -277,7 +277,10 @@ class _NoticeBannerState extends State<NoticeBanner>
     with WidgetsBindingObserver {
   String? _shown;
   Timer? _lower, _minute;
-  bool _hovered = false;
+
+  /// The banner the pointer is on, by id: one taken away under the pointer
+  /// (clicked closed) gets no exit, and its mark must not hold up the next.
+  String? _hovered;
 
   @override
   void initState() {
@@ -345,7 +348,7 @@ class _NoticeBannerState extends State<NoticeBanner>
       return;
     }
     // Being read: look again shortly.
-    if (_hovered) {
+    if (_hovered == id) {
       _lower = Timer(const Duration(seconds: 2), () => _timeUp(id));
       return;
     }
@@ -388,8 +391,10 @@ class _NoticeBannerState extends State<NoticeBanner>
                 constraints: BoxConstraints(maxWidth: widget.maxWidth),
                 child: MouseRegion(
                   cursor: SystemMouseCursors.click,
-                  onEnter: (_) => _hovered = true,
-                  onExit: (_) => _hovered = false,
+                  onEnter: (_) => _hovered = banner.id,
+                  onExit: (_) {
+                    if (_hovered == banner.id) _hovered = null;
+                  },
                   child: Semantics(
                     container: true,
                     liveRegion: true,

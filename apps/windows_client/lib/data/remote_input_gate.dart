@@ -127,6 +127,7 @@ class RemoteInputGate {
       }
     }
     if (_waiting) {
+      if (_mergeMove(event)) return;
       if (_queue.length >= 128) {
         reset();
         send({'type': 'input.reset'});
@@ -168,6 +169,43 @@ class RemoteInputGate {
     } else {
       send(event);
     }
+  }
+
+  /// The relay's bound on one relative move (relativeMouseMaxDelta in
+  /// server/src/relative-mouse.mjs).
+  static const _relativeMaxDelta = 16384;
+
+  /// While a paste waits, a pointer move right after another takes its place
+  /// (a position on the same track) or is added to it (a relative move).
+  /// Moves come up to every 4 ms and would fill the queue, and drop the
+  /// paste, within a second. Only moves next to each other merge, so their
+  /// order against buttons and keys stays. A relative move that cancels out
+  /// is not sent at all: the relay refuses one of zero.
+  bool _mergeMove(Map<String, dynamic> event) {
+    if (_queue.isEmpty || event['type'] != 'input') return false;
+    final last = _queue.last;
+    if (last['type'] != 'input' || last['event'] != event['event']) {
+      return false;
+    }
+    if (event['event'] == 'move') {
+      if (last['track'] != event['track']) return false;
+      _queue[_queue.length - 1] = Map.from(event);
+      return true;
+    }
+    if (event['event'] != 'moveRelative') return false;
+    final lastX = last['dx'], lastY = last['dy'];
+    final x = event['dx'], y = event['dy'];
+    if (lastX is! int || lastY is! int || x is! int || y is! int) return false;
+    final sumX = lastX + x, sumY = lastY + y;
+    if (sumX.abs() > _relativeMaxDelta || sumY.abs() > _relativeMaxDelta) {
+      return false;
+    }
+    if (sumX == 0 && sumY == 0) {
+      _queue.removeLast();
+    } else {
+      _queue[_queue.length - 1] = {...event, 'dx': sumX, 'dy': sumY};
+    }
+    return true;
   }
 
   Future<void> _finishPaste(int generation) async {

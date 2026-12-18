@@ -23,6 +23,20 @@ bool streamPreparationTransient(StreamPreparation? value) =>
     value == StreamPreparation.display ||
     value == StreamPreparation.recovery;
 
+/// A failure a stream's recovery may outwait in a read-only request: a
+/// gateway answer, a restarting broker's refused or reset port, or this PC
+/// without a network path (no DNS answer, a timeout). Parsed authorization,
+/// policy and protocol answers stay final.
+bool recoveryMayOutwait(BrokerException error) =>
+    (const {502, 503, 504}.contains(error.status) &&
+        const {
+          'server_restarting',
+          'invalid_response',
+          'request_failed',
+        }.contains(error.code)) ||
+    error.serverRestarting ||
+    error.networkUnavailable;
+
 /// Used after retiring this view's stream or observing another window's pending
 /// cleanup. Local closure is not proof that Host restored its display profile.
 /// Observe fresh capabilities; never retry a count/connection mutation here.
@@ -188,17 +202,10 @@ Future<DesktopMachine> waitForStreamDisplayControl(
         // Only an existing transport recovery may outwait a gateway response
         // or a restarting broker's refused/reset port. Parsed authorization/
         // policy/protocol decisions remain authoritative.
-        final gateway =
-            const {502, 503, 504}.contains(error.status) &&
-            const {
-              'server_restarting',
-              'invalid_response',
-              'request_failed',
-            }.contains(error.code);
         if (!retryGatewayErrors ||
             !recovering ||
             initialPreparation ||
-            !(gateway || error.serverRestarting || error.networkUnavailable)) {
+            !recoveryMayOutwait(error)) {
           rethrow;
         }
         gatewayFailure = error;
@@ -314,6 +321,44 @@ Future<DesktopMachine> waitForStreamDisplayControl(
     // A deadline cannot cancel an outstanding HTTP read. Its late result
     // must not schedule further reads or reach the caller's count mutation.
     retired = true;
+  }
+}
+
+/// A read-only question a recovering stream asks before its wait (the
+/// takeover check). A failure [recoveryMayOutwait] allows, or no answer
+/// within [limit], is asked again every [restartPollInterval] until [within]
+/// has passed; then the last failure stands. Any other failure stands at
+/// once, and a retired caller ([current] false) ends it as
+/// operation_cancelled.
+Future<void> askWhileRecovering(
+  Future<void> Function() request, {
+  required bool Function() current,
+  required Duration within,
+  Duration limit = const Duration(seconds: 20),
+}) async {
+  var over = within <= Duration.zero;
+  final deadline = over ? null : Timer(within, () => over = true);
+  void check() {
+    if (!current()) throw const BrokerException('operation_cancelled');
+  }
+
+  try {
+    while (true) {
+      try {
+        await request().timeout(limit);
+        return;
+      } on BrokerException catch (error) {
+        check();
+        if (over || !recoveryMayOutwait(error)) rethrow;
+      } on TimeoutException {
+        check();
+        if (over) rethrow;
+      }
+      await Future<void>.delayed(restartPollInterval);
+      check();
+    }
+  } finally {
+    deadline?.cancel();
   }
 }
 

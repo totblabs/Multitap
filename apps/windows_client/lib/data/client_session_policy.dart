@@ -5,6 +5,12 @@ const pcSessionPolicyHeader = 'X-Multitap-Session-Policy';
 const pcLoginIntentHeader = 'X-Multitap-Login-Intent';
 const windowsPcSessionPolicy = 'windows-pc-v1';
 
+/// The app names its platform ('android' or 'windows') when it signs in, for
+/// the server's sign-in history. The Android app signs in under the Windows
+/// app's rule above, so the server cannot tell them apart otherwise. A label,
+/// not device identity.
+const clientPlatformHeader = 'X-Multitap-Client-Platform';
+
 enum PcLoginIntent {
   interactive('interactive-v1'),
   confirmable('confirmable-v1'),

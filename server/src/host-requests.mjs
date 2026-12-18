@@ -180,7 +180,7 @@ export class HostRequests {
     if(matches.length>1)throw new HttpError(409,'desktop_changed');
     const desktop=matches[0]??null;
     if(known&&!desktop)throw new HttpError(404,'desktop_not_found');
-    const targetId=desktop?.id??`pve-${input.vmid}`,vmid=desktop?.pve_vmid??input.vmid,node=known?desktop.pve_node:input.node;
+    const targetId=desktop?.id??this.freeVmDesktopId(input.vmid),vmid=desktop?.pve_vmid??input.vmid,node=known?desktop.pve_node:input.node;
     const vmRows=this.store.db.prepare("SELECT id FROM desktops WHERE kind='vm' AND pve_vmid=? ORDER BY id").all(vmid).map(value=>value.id);
     if(vmRows.length>1)throw new HttpError(409,'desktop_changed');
     if(typeof node!=='string'||!/^[A-Za-z0-9_.-]{1,128}$/.test(node))throw new HttpError(409,'host_vm_mapping_required');
@@ -233,6 +233,15 @@ export class HostRequests {
   assertServerMatch(row,input,revision=this.store.setting('proxmox')){
     const view=this.lookup.view(revision,row.machine_uuid,row.created_at);
     if(view.state!=='matched'||view.vm.node!==input.node||view.vm.vmid!==input.vmid)throw new HttpError(409,'host_request_match_changed');
+  }
+  // The id of a desktop this approval creates for a VM no row has. A desktop
+  // keeps its id when its VM moves to another number (vm-relocate.mjs), so
+  // pve-<vmid> can belong to a desktop on another VM; the new one then takes an
+  // id no VM number can have (Proxmox numbers have at most nine digits).
+  // Released apps accept pve- with at most twelve digits.
+  freeVmDesktopId(vmid){
+    for(let k=0;k<100;k++){const id=`pve-${k*1e10+vmid}`;if(!this.store.db.prepare('SELECT 1 FROM desktops WHERE id=?').get(id))return id;}
+    throw new HttpError(409,'desktop_changed');
   }
   // Proxmox's name of the matched VM, for a desktop row this approval creates.
   matchedName(row,revision){

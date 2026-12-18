@@ -92,10 +92,14 @@ class FakeFiles implements DriveFileSystem {
   /// native picker is up (the real one takes the window's focus).
   final win32 = <String, int>{};
   void Function()? whilePicking;
+
+  /// Holds the picker open until completed.
+  Completer<void>? pickGate;
   DriveFileException? pickFailure;
   @override
   Future<DrivePick?> pickFolder() async {
     whilePicking?.call();
+    await pickGate?.future;
     if (pickFailure != null) throw pickFailure!;
     return pick;
   }
@@ -122,8 +126,14 @@ class FakeFiles implements DriveFileSystem {
   /// renamed or moved there.
   final deleted = <String>{};
   final movedTo = <String, String>{};
+  /// Folder queries in order, and a hold for one share's query (the root
+  /// handle of a network share that stopped answering).
+  final statusCalls = <String>[];
+  final statusGates = <String, Completer<void>>{};
   @override
   Future<DriveRootStatus> status(String share) async {
+    statusCalls.add(share);
+    await statusGates[share]?.future;
     final path = movedTo[share] ?? opened[share]?.path;
     if (path == null) throw const DriveFileException('drive_share_unknown');
     return DriveRootStatus(
@@ -546,6 +556,79 @@ void main() {
     for (var id = 1; id <= 6; id++) {
       expect(socket.sent.where((value) => value['id'] == id), hasLength(1), reason: 'call $id');
     }
+  });
+
+  // The PC serves every folder from three native workers. The folder query
+  // is one of them, and on a hung network share it hangs too: it counts as
+  // one of the folder's turns, so the other folders keep the third worker.
+  test('the folder check does not take a hung folder\'s third worker', () async {
+    final drive = await started(
+      remembered: const [
+        DriveFolder(path: r'\\nas\share', label: 'NAS'),
+        DriveFolder(path: r'C:\Data', label: 'Data'),
+      ],
+    );
+    final hung = drive.shares[0].id, healthy = drive.shares[1].id;
+    final gate = files.gates[hung] = Completer<void>();
+    final held = files.statusGates[hung] = Completer<void>();
+    addTearDown(() {
+      if (!gate.isCompleted) gate.complete();
+      if (!held.isCompleted) held.complete();
+    });
+    request(1, 'stat', hung, 'f1');
+    request(2, 'stat', hung, 'f2');
+    await flush();
+    files.statusCalls.clear();
+    unawaited(drive.checkFolders());
+    await flush();
+    expect(
+      files.statusCalls,
+      isNot(contains(hung)),
+      reason: 'its two calls hold both of its turns',
+    );
+    expect(files.statusCalls, contains(healthy), reason: 'not behind the hung folder');
+    // The folder answers again: the next check asks it.
+    gate.complete();
+    held.complete();
+    await flush();
+    files.statusCalls.clear();
+    await drive.checkFolders();
+    expect(files.statusCalls, [hung, healthy]);
+  });
+
+  test('a folder query in progress is one of the folder\'s two turns', () async {
+    final drive = await started(
+      remembered: const [
+        DriveFolder(path: r'\\nas\share', label: 'NAS'),
+        DriveFolder(path: r'C:\Data', label: 'Data'),
+      ],
+    );
+    final hung = drive.shares[0].id, healthy = drive.shares[1].id;
+    final gate = files.gates[hung] = Completer<void>();
+    final held = files.statusGates[hung] = Completer<void>();
+    addTearDown(() {
+      if (!gate.isCompleted) gate.complete();
+      if (!held.isCompleted) held.complete();
+    });
+    request(1, 'stat', hung, 'f1');
+    await flush();
+    final check = drive.checkFolders();
+    await flush();
+    expect(files.statusCalls, [hung]);
+    request(2, 'stat', hung, 'f2');
+    request(3, 'stat', healthy, 'ok');
+    await flush();
+    List<String> begun(String share) =>
+        files.calls.where((call) => call.startsWith('stat $share ')).toList();
+    expect(begun(hung), ['stat $hung f1'], reason: 'the query holds the second turn');
+    expect(socket.response(3)['ok'], isTrue);
+    held.complete();
+    await check;
+    await flush();
+    expect(begun(hung), ['stat $hung f1', 'stat $hung f2']);
+    gate.complete();
+    await flush();
+    expect(drive.active, 0);
   });
 
   test('a single shared folder keeps every admitted call running at once', () async {

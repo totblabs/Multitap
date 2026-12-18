@@ -384,6 +384,41 @@ void main() {
   );
 
   testWidgets(
+    'A first status read that fails still ends in the finish offer once a read works',
+    (t) async {
+      final api = FreshHost()..failStatus = true;
+      await open(t, api);
+      // Nothing is known yet: nothing is read or offered.
+      expect(dialog, findsNothing);
+      expect(api.of('prerequisiteStatus'), isEmpty);
+      expect(find.textContaining('상태 조회 실패'), findsOneWidget);
+      // The next automatic read works.
+      api.failStatus = false;
+      await t.pump(const Duration(seconds: 3));
+      await t.pumpAndSettle();
+      expect(api.of('prerequisiteStatus'), hasLength(1));
+      expect(dialog, findsOneWidget);
+      expect(find.text('가상 화면 드라이버의 서명을 신뢰할까요?'), findsOneWidget);
+      await t.tap(find.text('취소'));
+      await t.pumpAndSettle();
+      // The failed read's notice is gone, and the virtual screen page offers
+      // the finish, not the older driver.
+      expect(find.textContaining('상태 조회 실패'), findsNothing);
+      await t.tap(find.byKey(const Key('host-nav-2')));
+      await t.pumpAndSettle();
+      expect(find.byKey(const Key('host-display-finish')), findsOneWidget);
+      expect(find.byKey(const Key('host-display-setup')), findsNothing);
+      expect(api.requests.every(isReadOnlyHostRequest), isTrue);
+      // Asked once: later reads do not ask again.
+      await t.pump(const Duration(seconds: 7));
+      await t.pumpAndSettle();
+      expect(dialog, findsNothing);
+      expect(api.of('prerequisiteStatus'), hasLength(1));
+      expect(t.takeException(), isNull);
+    },
+  );
+
+  testWidgets(
     'A certificate trusted earlier is not asked for again or re-confirmed',
     (t) async {
       final api = FreshHost(winfsp: true)

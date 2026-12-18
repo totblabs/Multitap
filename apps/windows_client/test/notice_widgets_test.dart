@@ -422,6 +422,8 @@ void main() {
     addTearDown(mouse.removePointer);
     await mouse.moveTo(t.getCenter(find.byKey(const Key('notice-banner'))));
     await t.pump(const Duration(seconds: 30));
+    // Past any fade: one lowered meanwhile would be gone by now.
+    await settle(t);
     expect(find.byKey(const Key('notice-banner')), findsOneWidget);
     await mouse.moveTo(const Offset(40, 700));
     await t.pump(const Duration(seconds: 3));
@@ -438,6 +440,36 @@ void main() {
     expect(find.text('받은 공지가 없어요.'), findsOneWidget);
     await t.tapAt(const Offset(40, 700));
     await t.pump(const Duration(milliseconds: 300));
+  });
+
+  noticeTest('launcher: a banner clicked closed under the pointer holds up no later one', (
+    t,
+  ) async {
+    final api = FakeNotices()..list = [live(1)];
+    final center = await started(t, api);
+    await launcher(t, center);
+    await settle(t);
+    final mouse = await t.createGesture(kind: PointerDeviceKind.mouse);
+    await mouse.addPointer(location: Offset.zero);
+    addTearDown(mouse.removePointer);
+    final spot = t.getCenter(find.byKey(const Key('notice-banner')));
+    await mouse.moveTo(spot);
+    await t.pump();
+    // Clicked closed: it goes away under the pointer, which gets no exit.
+    await mouse.down(spot);
+    await mouse.up();
+    await settle(t);
+    expect(find.byKey(const Key('notice-banner')), findsNothing);
+    await mouse.moveTo(const Offset(40, 700));
+    await t.pump();
+    api.list = [live(2, title: '둘째 공지'), live(1)];
+    center.signal();
+    await settle(t);
+    expect(find.text('둘째 공지'), findsOneWidget);
+    // Nobody is on it: it goes down in its own time.
+    await t.pump(const Duration(seconds: 30));
+    await settle(t);
+    expect(find.byKey(const Key('notice-banner')), findsNothing);
   });
 
   noticeTest('launcher: 점검 예고 shows its time and stays longer; in the tray the banner waits', (

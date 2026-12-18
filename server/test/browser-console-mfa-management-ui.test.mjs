@@ -5,7 +5,7 @@ const csrf=session.body.csrfToken;
 const status={status:200,body:{protocol:'mfa-v1',enabled:false,recoveryCodesRemaining:0}};
 const codes=Array.from({length:10},(_,i)=>i.toString(16).padStart(32,'0'));
 const enabled={status:200,body:{enabled:true,recoveryCodes:codes,requiresLogin:true}};
-const candidate=()=>({status:201,body:{protocol:'mfa-v1',setupToken:'E'.repeat(43),expiresAt:new Date(Date.now()+120000).toISOString(),secret:'A'.repeat(32),uri:'otpauth://totp/Multitap:fixture-user?secret='+('A'.repeat(32))+'&issuer=Multitap&algorithm=SHA1&digits=6&period=30'}});
+const candidate=()=>({status:201,body:{protocol:'mfa-v1',setupToken:'E'.repeat(43),expiresAt:new Date(Date.now()+120000).toISOString(),expiresInMs:120000,secret:'A'.repeat(32),uri:'otpauth://totp/Multitap:fixture-user?secret='+('A'.repeat(32))+'&issuer=Multitap&algorithm=SHA1&digits=6&period=30'}});
 function app(t,responses){
   const f=fixture(responses),previous=globalThis.document;
   globalThis.document=f.document;

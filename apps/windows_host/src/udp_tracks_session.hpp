@@ -75,6 +75,10 @@ class UdpTracksSession {
     const auto type=message.get("type").string();const bool ours=type.starts_with("udp.tracks.")||type=="input.direct";
     try{
       if(closed_)return ours;
+      // The client's ping, once a second whatever arrives: its network works (udp_path_pause.hpp). The broker's
+      // lease below says only that the broker is there, so without the ping an output whose UDP stopped under a
+      // working broker channel was held on it until the client's watchdog ended the session (15 s).
+      if(type=="ping"&&message.get("sessionId").string()==session_){std::lock_guard lock(mutex_);for(auto& [id,row]:legs_)if(row.leg)row.leg->pingHeard();return false;}
       if(!ours){if(type=="stream.tracks.resize")suspend();else if(type=="input"||type=="input.reset"||type=="cursor.compose"||type=="cursor.echo"||type=="caret.watch"||type=="display.scale"){std::lock_guard operation(operation_);input_.pause();}return false;}
       if(message.get("sessionId").string()!=session_)return true;
       std::lock_guard operation(operation_);if(closed_)return true;

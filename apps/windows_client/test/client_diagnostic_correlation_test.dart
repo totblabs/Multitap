@@ -4,6 +4,8 @@ import 'dart:convert';
 import 'dart:io';
 
 import 'package:flutter_test/flutter_test.dart';
+import 'package:multitap_client/android/android_app.dart'
+    show androidBrokerApi;
 import 'package:multitap_client/data/broker_api.dart';
 import 'package:multitap_client/data/product_log.dart';
 
@@ -181,6 +183,34 @@ void main() {
       },
     );
   }
+
+  // The Android app's one reporter has no fixed desktop (12-13 and 12-15:
+  // every failed phone stream end named none, so a desktop's records left
+  // them out). Its stream rows take the desktop the connection opened.
+  test('A phone stream that fails names the desktop and session its connection opened', () async {
+    final client = _Client()
+      ..replies.add(const _Reply(sessionId: _oldSession, requestId: _oldRequest));
+    final api = androidBrokerApi(
+      Uri.parse('https://configured.invalid'),
+      diagnosticsVersion: () => null,
+      client: client,
+    );
+    addTearDown(api.close);
+    await api.connect(_token, 'phone-desktop');
+    ProductLog.instance.recordFailure(LogEvent.streamEnd, 'decoder_stalled', {
+      'ok': false,
+    });
+    ProductLog.instance.record(LogEvent.signIn, {'ok': true});
+    await api.flushDiagnostics();
+    final end = client.events.singleWhere((row) => row['event'] == 'streamEnd');
+    expect(end['desktopId'], 'phone-desktop');
+    expect(end['sessionId'], _oldSession);
+    expect(end['code'], 'decoder_stalled');
+    final signIn = client.events.singleWhere((row) => row['event'] == 'signIn');
+    expect(signIn.containsKey('desktopId'), isFalse);
+    expect(signIn.containsKey('sessionId'), isFalse);
+    expect(jsonEncode(client.reports), isNot(contains(_token)));
+  });
 
   test(
     'A failed different-VM admission never inherits another desktop session',

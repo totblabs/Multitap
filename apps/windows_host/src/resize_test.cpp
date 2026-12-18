@@ -16,6 +16,23 @@ void requestGuards(){
    fields["width"].value=3840.0;fields["height"].value=2162.0;require(streamResizeRequest(portrait).height==2162,"Representable geometry above4K rejected");}
   auto invalid=valid;std::get<Json::Object>(invalid.value)["monitor"].value=std::string("all");bool refused=false;try{streamResizeRequest(invalid);}catch(...){refused=true;}require(refused,"Combined monitor resize was accepted");
 }
+// resize-accept-v1 (stream_resize.hpp): the acceptance only when the broker
+// asked for it; the worker's refusal that changed nothing keeps the stream at
+// the service, any other failure (or a malformed flag) still ends it.
+void acceptGuards(){
+  const auto plain=requestJson();const auto request=streamResizeRequest(plain);
+  require(!streamResizeAcceptAsked(plain),"A broker that asked nothing would get an acceptance it does not know");
+  auto asked=plain;streamField(asked,"resizeAcceptProtocol",std::string("resize-accept-v1"));require(streamResizeAcceptAsked(asked)&&streamResizeRequest(asked).matches(plain),"resize-accept-v1 was not seen or changed the request");
+  auto other=plain;streamField(other,"resizeAcceptProtocol",std::string("resize-accept-v2"));require(!streamResizeAcceptAsked(other),"An unknown acceptance protocol was answered");
+  const auto accepted=JsonParser::parse(streamResizeAccepted(request));
+  require(accepted.get("type").string()=="stream.resize.accepted"&&request.matches(accepted)&&std::get<Json::Object>(accepted.value).size()==5,"The acceptance is not the exact correlated message");
+  const auto refused=JsonParser::parse(streamResizeUnchanged(request,"desktop_unavailable"));
+  require(refused.get("type").string()=="stream.resize.failed"&&request.matches(refused)&&refused.get("reason").string()=="desktop_unavailable"&&refused.get("unchanged").boolean()&&std::get<Json::Object>(refused.value).size()==7,"The unchanged refusal is not the exact correlated message");
+  require(streamResizeFailureAction(refused)==0,"A refusal that changed nothing ended the stream");
+  for(int scenario=0;scenario<3;++scenario){auto failed=refused;auto& fields=std::get<Json::Object>(failed.value);
+    if(scenario==0)fields["unchanged"].value=false;else if(scenario==1)fields.erase("unchanged");else fields["unchanged"].value=std::string("true");
+    require(streamResizeFailureAction(failed)==2,"A failure that may have changed the display kept the stream");}
+}
 void capabilityGuards(){
   const auto probe=JsonParser::parse(R"({"viewportProvisioningSupported":true,"minWidth":320,"maxWidth":3840,"minHeight":180,"maxHeight":2160,"widthAlignment":2,"heightAlignment":2,"maxRefreshRate":60})");
   DisplayState display;display.installed=display.deviceReady=display.active=display.owned=true;display.foreign=0;display.width=1920;display.height=1080;display.name=L"\\\\.\\DISPLAY2";display.monitors={{"1",display.name,0,0,1920,1080,false}};
@@ -197,4 +214,4 @@ void codecEpoch(){
   }
 }
 }
-int wmain(){try{requestGuards();capabilityGuards();applyPolicy();dualExpansionRoundTrip();resizeBudgetGuards();sharedBudgetApply();boundedReadOnlyProbe();nativeReadOnlyProbe();pipeDeadline();pipeWake();encodeSizePolicy();codecEpoch();std::cout<<"{\"kind\":\"native-resize-components\",\"requestGuardCases\":10,\"capabilityGuardCases\":7,\"connector1OnlyAllowed\":true,\"pendingRecoveryNotReady\":true,\"fakeOsTopologyCases\":14,\"sharedBudgetCases\":13,\"boundedReadOnlyProbeCases\":12,\"nativeReadOnlyProbeCases\":4,\"totalResizeBudgetMs\":90000,\"timeoutCancelNeverPass\":true,\"fake3188PixelDualOwnedLayoutRoundtrip\":true,\"ownedPrimaryAndForeignGeometryPreserved\":true,\"realPendingPipeDeadlineExtension\":true,\"boundedDeadlineAndStop\":true,\"encodeSizePolicy\":true,\"actualH264Epochs\":7,\"actualSyntheticEncodedDecodedFrames\":42,\"portraitEncodedDecoded\":true,\"freshEncoderFirstKeyFrame\":true,\"sourceResolutionChanged\":false,\"realDesktopCaptured\":false,\"vmAccessed\":false,\"driverChanged\":false}\n";return 0;}catch(const std::exception& error){std::cerr<<error.what()<<'\n';return 1;}}
+int wmain(){try{requestGuards();acceptGuards();capabilityGuards();applyPolicy();dualExpansionRoundTrip();resizeBudgetGuards();sharedBudgetApply();boundedReadOnlyProbe();nativeReadOnlyProbe();pipeDeadline();pipeWake();encodeSizePolicy();codecEpoch();std::cout<<"{\"kind\":\"native-resize-components\",\"requestGuardCases\":10,\"capabilityGuardCases\":7,\"connector1OnlyAllowed\":true,\"pendingRecoveryNotReady\":true,\"fakeOsTopologyCases\":14,\"sharedBudgetCases\":13,\"boundedReadOnlyProbeCases\":12,\"nativeReadOnlyProbeCases\":4,\"totalResizeBudgetMs\":90000,\"timeoutCancelNeverPass\":true,\"fake3188PixelDualOwnedLayoutRoundtrip\":true,\"ownedPrimaryAndForeignGeometryPreserved\":true,\"realPendingPipeDeadlineExtension\":true,\"boundedDeadlineAndStop\":true,\"encodeSizePolicy\":true,\"actualH264Epochs\":7,\"actualSyntheticEncodedDecodedFrames\":42,\"portraitEncodedDecoded\":true,\"freshEncoderFirstKeyFrame\":true,\"sourceResolutionChanged\":false,\"realDesktopCaptured\":false,\"vmAccessed\":false,\"driverChanged\":false}\n";return 0;}catch(const std::exception& error){std::cerr<<error.what()<<'\n';return 1;}}

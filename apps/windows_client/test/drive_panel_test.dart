@@ -10,10 +10,13 @@ import 'package:multitap_client/data/drive_memory.dart';
 import 'package:multitap_client/data/drive_rules.dart';
 import 'package:multitap_client/data/drive_session.dart';
 import 'package:multitap_client/data/product_log.dart';
+import 'package:multitap_client/ui/app_menu.dart' show MenuDismissObserver;
 import 'package:multitap_client/ui/app_progress.dart';
 import 'package:multitap_client/ui/app_theme.dart';
 import 'package:multitap_client/ui/drive_panel.dart';
 import 'package:multitap_client/ui/session_menu.dart' show SessionPopups;
+import 'package:multitap_client/ui/session_panels.dart'
+    show SessionSharePanel, showSessionPanel;
 
 import 'drive_session_test.dart'
     show DriveSocket, FakeFiles, driveUrl, flush, ready, sessionId;
@@ -417,6 +420,121 @@ void main() {
         'Data',
       );
       expect(await memory.load('https://fixture.invalid', 'pve-149'), isEmpty);
+    },
+  );
+
+  testWidgets(
+    'a panel closed and gone while the picker is up: the question still '
+    'comes on its own and the folder is shared',
+    (tester) async {
+      final drive = await open(tester, const []);
+      final popups = SessionPopups();
+      late BuildContext host;
+      await tester.pumpWidget(
+        MaterialApp(
+          theme: buildAppTheme(brightness: Brightness.dark),
+          navigatorObservers: [MenuDismissObserver()],
+          home: Scaffold(
+            body: Builder(
+              builder: (context) {
+                host = context;
+                return const SizedBox.expand();
+              },
+            ),
+          ),
+        ),
+      );
+      final dialogContext = Navigator.of(host).overlay!.context;
+      unawaited(
+        showSessionPanel<void>(
+          host,
+          anchor: const Rect.fromLTWH(300, 0, 40, 30),
+          width: SessionSharePanel.width,
+          minHeight: SessionSharePanel.minHeight,
+          label: 'share',
+          popups: popups,
+          keepOpenForDialog: true,
+          builder: (_) =>
+              SessionSharePanel(drive: drive, dialogContext: dialogContext),
+        ),
+      );
+      await tester.pumpAndSettle();
+      final panel = tester.element(find.byKey(const Key('drive-panel')));
+      files.pick = const DrivePick(r'D:\', 'Data');
+      final picker = files.pickGate = Completer<void>();
+      await tester.tap(find.byKey(const Key('drive-add')));
+      await tester.pump();
+      // The panel goes while the picker is up, and frames go on.
+      popups.closeAll();
+      await tester.pumpAndSettle();
+      expect(panel.mounted, isFalse);
+      picker.complete();
+      await tester.runAsync(flush);
+      await tester.pumpAndSettle();
+      expect(tester.takeException(), isNull);
+      expect(find.byKey(const Key('drive-add-confirm')), findsOneWidget);
+      await tester.tap(find.byKey(const Key('drive-add-confirm-yes')));
+      await tester.runAsync(flush);
+      await tester.pumpAndSettle();
+      expect(drive.shares.single.path, r'D:\');
+      expect(files.opened, hasLength(1));
+    },
+  );
+
+  testWidgets(
+    'the bar panel stays behind a risky folder question, so a share that '
+    'then fails says why',
+    (tester) async {
+      final drive = await open(tester, const []);
+      late BuildContext host;
+      // As the app runs: every route push passes the menu observer.
+      await tester.pumpWidget(
+        MaterialApp(
+          theme: buildAppTheme(brightness: Brightness.dark),
+          navigatorObservers: [MenuDismissObserver()],
+          home: Scaffold(
+            body: Builder(
+              builder: (context) {
+                host = context;
+                return const SizedBox.expand();
+              },
+            ),
+          ),
+        ),
+      );
+      final dialogContext = Navigator.of(host).overlay!.context;
+      unawaited(
+        showSessionPanel<void>(
+          host,
+          anchor: const Rect.fromLTWH(300, 0, 40, 30),
+          width: SessionSharePanel.width,
+          minHeight: SessionSharePanel.minHeight,
+          label: 'share',
+          keepOpenForDialog: true,
+          builder: (_) =>
+              SessionSharePanel(drive: drive, dialogContext: dialogContext),
+        ),
+      );
+      await tester.pumpAndSettle();
+      expect(find.byKey(const Key('drive-panel')), findsOneWidget);
+      files.pick = const DrivePick(r'D:\', 'Data');
+      files.failOpen[r'D:\'] = 'drive_denied';
+      await tester.tap(find.byKey(const Key('drive-add')));
+      await tester.runAsync(flush);
+      await tester.pumpAndSettle();
+      expect(find.byKey(const Key('drive-add-confirm')), findsOneWidget);
+      expect(
+        find.byKey(const Key('drive-panel')),
+        findsOneWidget,
+        reason: 'the question belongs to the panel',
+      );
+      await tester.tap(find.byKey(const Key('drive-add-confirm-yes')));
+      await tester.runAsync(flush);
+      await tester.pumpAndSettle();
+      expect(tester.takeException(), isNull);
+      expect(drive.shares, isEmpty);
+      expect(find.byKey(const Key('drive-notice')), findsOneWidget);
+      expect(find.text(driveMessage('drive_denied')), findsOneWidget);
     },
   );
 

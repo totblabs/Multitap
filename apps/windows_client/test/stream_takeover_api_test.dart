@@ -379,6 +379,52 @@ void main() {
     });
   }
 
+  for (final platform in [null, 'android']) {
+    test(
+      'every sign-in request names the app platform, nothing else does: ${platform ?? 'default'}',
+      () async {
+        final client = ApiClient()
+          ..responses.add((
+            409,
+            {
+              'error': {
+                'code': 'login_confirmation_required',
+                'details': loginChallengeFixture(),
+              },
+            },
+          ))
+          ..responses.add((200, signedIn()))
+          ..responses.add((200, {'desktops': <Object?>[]}));
+        final api = HttpBrokerApi(
+          origin: origin,
+          client: client,
+          requestPcLoginReplacement: true,
+          clientPlatform: platform,
+        );
+        addTearDown(api.close);
+        LoginConfirmation? challenge;
+        try {
+          await api.loginInteractively('alice', 'synthetic-password');
+          fail('Explicit duplicate login must require confirmation');
+        } on LoginConfirmationRequired catch (pending) {
+          challenge = pending.challenge;
+        }
+        final session = await api.confirmLogin(challenge);
+        try {
+          await api.desktops(session.token);
+        } catch (_) {
+          // Only the request matters here.
+        }
+        expect(
+          client.requests
+              .map((request) => request.headers.values[clientPlatformHeader])
+              .toList(),
+          [platform ?? 'windows', platform ?? 'windows', isNull],
+        );
+      },
+    );
+  }
+
   test('manual409 context parses and confirm sends exactly token/consent without a context header', () async {
     final client = ApiClient()
       ..responses.add((

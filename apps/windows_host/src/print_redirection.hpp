@@ -37,6 +37,7 @@
 #include "operational_log.hpp"
 #include "print_default.hpp"
 #include "channel_redial.hpp"
+#include "websocket_send.hpp"
 #include <winspool.h>
 #include <tcpxcv.h>
 #include <iphlpapi.h>
@@ -939,8 +940,10 @@ class PrintChannel {
             while (!stopped_) {
               std::string json;
               { std::unique_lock lock(mutex_); condition_.wait(lock, [this] { return stopped_ || !queue_.empty(); }); if (stopped_) break; json = std::move(queue_.front()); queue_.pop_front(); bytes_ -= json.size(); }
+              // Fragments of at most 8 KiB (websocket_send.hpp): a print chunk of up to 200 KB would otherwise take
+              // WinHTTP's answer to the relay's ping inside it, and the relay would drop the pair.
               const auto socket = socket_.load();
-              if (!socket || WinHttpWebSocketSend(socket, WINHTTP_WEB_SOCKET_UTF8_MESSAGE_BUFFER_TYPE, json.data(), DWORD(json.size())) != NO_ERROR) break;
+              if (!socket || sendWebSocketMessageOn(socket, true, json.data(), json.size()) != NO_ERROR) break;
             }
           } catch (...) { }
           close();

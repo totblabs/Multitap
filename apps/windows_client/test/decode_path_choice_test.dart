@@ -1,9 +1,30 @@
+import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
 
 import 'package:flutter_test/flutter_test.dart';
 import 'package:multitap_client/data/decode_path_choice.dart';
 import 'package:multitap_client/data/decode_settings.dart';
+
+/// A store whose switch write waits, and whose switch read is held after it
+/// read: the order of a choice saved as a session's records are written.
+class _GatedStore extends DecodeSettings {
+  _GatedStore(super.file);
+  final saving = Completer<void>(), reading = Completer<void>();
+  bool holding = false;
+  @override
+  Future<void> save(bool value) async {
+    await saving.future;
+    return super.save(value);
+  }
+
+  @override
+  Future<bool> load() async {
+    final value = await super.load();
+    if (holding) await reading.future;
+    return value;
+  }
+}
 
 DecodePathRecord _record(
   double seconds,
@@ -307,6 +328,58 @@ void main() {
       await DecodeSettings.choose(true);
       await DecodeSettings.init(store, adapter: amd);
       expect(DecodeSettings.reason, DecodePathReason.cpuSooner);
+    });
+
+    test('a switch another window changed is read again with the records', () async {
+      expect(DecodeSettings.hardwareDecode, isTrue);
+      // Another window turns hardware decoding off.
+      await DecodeSettings(store.file).save(false);
+      expect(DecodeSettings.hardwareDecode, isTrue, reason: 'not read again yet');
+      await DecodeSettings.refresh();
+      expect(DecodeSettings.hardwareDecode, isFalse);
+      expect(DecodeSettings.reason, DecodePathReason.cpuOnly);
+      // A file that cannot be read now (half written) keeps the switch.
+      await store.file.writeAsString('{"hardwareDecode": tr');
+      await DecodeSettings.refresh();
+      expect(DecodeSettings.hardwareDecode, isFalse);
+      await DecodeSettings.choose(true);
+    });
+
+    test('a choice made while the file is read again is kept', () async {
+      final reading = DecodeSettings.refresh();
+      final chosen = DecodeSettings.choose(false);
+      await reading;
+      expect(DecodeSettings.hardwareDecode, isFalse);
+      await chosen;
+      expect(await store.load(), isFalse);
+      await DecodeSettings.refresh();
+      expect(DecodeSettings.hardwareDecode, isFalse);
+      await DecodeSettings.choose(true);
+    });
+
+    test('a choice saved as a session ends is not written over by its records', () async {
+      final gated = _GatedStore(store.file);
+      await DecodeSettings.init(gated, adapter: amd);
+      gated.holding = true;
+      watch(true, 5, 13);
+      final chosen = DecodeSettings.choose(false);
+      final remembered = DecodeSettings.remember();
+      // The records may read the switch while the choice waits to be written.
+      await Future<void>.delayed(const Duration(milliseconds: 50));
+      expect(
+        (await store.loadPaths())[amd]!.hardware.seconds,
+        0,
+        reason: 'the records are written after the choice, not before',
+      );
+      gated.saving.complete();
+      await chosen;
+      gated.reading.complete();
+      await remembered;
+      expect(await store.load(), isFalse);
+      expect((await store.loadPaths())[amd]!.hardware.seconds, 5);
+      expect(DecodeSettings.hardwareDecode, isFalse);
+      await DecodeSettings.init(store, adapter: amd);
+      await DecodeSettings.choose(true);
     });
 
     test('readings are written every half minute of them, and at most eight adapters', () async {

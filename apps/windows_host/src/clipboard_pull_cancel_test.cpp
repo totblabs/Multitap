@@ -216,6 +216,89 @@ void watchStartChecks(const std::filesystem::path& root) {
   }
   std::cout << "{\"watchStartChecks\":10,\"clipboardTouched\":false}\n";
 }
+// The desktop away while the watch is wanted (a UAC prompt, Ctrl+Alt+Del, the lock screen): the listener closes
+// and comes back with the desktop. A copy made before it is back is announced then, and later copies as before.
+// It used to stay closed until the client asked again, so a copy in the desktop after a UAC prompt never reached
+// the PC. Only metadata is used.
+void desktopAwayChecks(const std::filesystem::path& root) {
+  Peer peer;
+  auto access = standIn(root / L"unused");
+  std::atomic<DWORD> sequence{71};
+  std::atomic<HWND> window{nullptr};
+  std::atomic<bool> allowed{true};
+  std::atomic<unsigned> registrations{0}, removals{0}, reads{0};
+  access.readFormats = [&](HWND, const clip::ReadOptions&) -> clip::Snapshot { ++reads; throw std::runtime_error("watch must not read clipboard data"); };
+  access.watch.sequence = [&] { return sequence.load(); };
+  access.watch.owner = []() -> HWND { return nullptr; };
+  access.watch.add = [&](HWND w) { std::lock_guard lock(peer.m); window = w; ++registrations; peer.cv.notify_all(); return true; };
+  access.watch.remove = [&](HWND) { std::lock_guard lock(peer.m); ++removals; peer.cv.notify_all(); };
+  ClipboardWorker worker("qa-away", [&](const std::string& text) { peer.output(text); }, [&] { return allowed.load(); }, root / L"watch-away", access);
+  const auto send = [&](const std::string& json) { worker.message(JsonParser::parse(json), 1); };
+  const auto changed = [&](double value) { size_t n = 0; for (const auto& p : peer.packets) n += p.get("type").string() == "clipboard.changed" && p.get("sequence").number(-1) == value; return n; };
+  send(readyJson("qa-away", false));
+  send(R"({"type":"clipboard.watch","sessionId":"qa-away","enabled":true})");
+  require(peer.waitFor([&] { return registrations == 1; }), "away: the listener did not start");
+  allowed = false;
+  require(peer.waitFor([&] { return removals >= 1; }), "away: the listener stayed open on another desktop");
+  // The desktop is back, and the user copies before the listener is.
+  sequence = 72; allowed = true;
+  require(peer.waitFor([&] { return registrations == 2; }, std::chrono::seconds(3)), "away: the listener did not come back with the desktop");
+  require(peer.waitFor([&] { return changed(72) == 1; }), "away: a copy made before the listener came back was not announced");
+  sequence = 73; require(PostMessageW(window.load(), WM_CLIPBOARDUPDATE, 0, 0) != FALSE, "away: post a change");
+  require(peer.waitFor([&] { return changed(73) == 1; }), "away: a copy after the desktop came back was not announced");
+  require(!peer.waitFor([&] { return peer.count("clipboard.changed", "") > 2; }, std::chrono::milliseconds(300)), "away: a change was announced twice");
+  worker.stop();
+  require(reads == 0, "away: the watch read the clipboard");
+  std::cout << "{\"desktopAwayChecks\":1,\"clipboardTouched\":false}\n";
+}
+// The desktop goes away at the moment the listener's own check runs (the listener registering, a change being re-read), not at the worker's
+// check before it: the sequence the listener saw last is still the baseline when the desktop is back, so a copy made meanwhile is announced.
+// Both used to lose it; the first is what made the check above fail now and then (its registration wakes the test, which takes the desktop).
+void desktopAwayRaceChecks(const std::filesystem::path& root) {
+  for (const bool registering : {true, false}) {
+    Peer peer;
+    auto access = standIn(root / L"unused");
+    std::atomic<DWORD> sequence{71};
+    std::atomic<HWND> window{nullptr};
+    std::atomic<bool> allowed{true}, armOnFormats{false};
+    std::atomic<int> flipAfterReads{0};
+    std::atomic<unsigned> registrations{0}, removals{0}, readsSinceAdd{0};
+    // Registering: the desktop is gone by the time the listener checks its baseline, twice (the second time with a copy made meanwhile,
+    // whose older baseline must outlive the second registration).
+    access.watch.add = [&](HWND w) { std::lock_guard lock(peer.m); window = w; readsSinceAdd = 0; if (++registrations <= 2 && registering) allowed = false; peer.cv.notify_all(); return true; };
+    access.watch.remove = [&](HWND) { std::lock_guard lock(peer.m); ++removals; peer.cv.notify_all(); };
+    // A change: once the copy is seen, the second sequence read after it (the re-read before it is announced) finds a newer copy and the desktop gone.
+    access.formats = [&] { if (armOnFormats.exchange(false)) flipAfterReads = 2; return uint32_t(1); };
+    access.watch.sequence = [&] {
+      if (flipAfterReads.load() > 0 && --flipAfterReads == 0) { sequence = 74; allowed = false; }
+      std::lock_guard lock(peer.m); ++readsSinceAdd; peer.cv.notify_all(); return sequence.load();
+    };
+    ClipboardWorker worker("qa-away-race", [&](const std::string& text) { peer.output(text); }, [&] { return allowed.load(); }, root / (registering ? L"watch-race-register" : L"watch-race-change"), access);
+    const auto send = [&](const std::string& json) { worker.message(JsonParser::parse(json), 1); };
+    const auto changed = [&](double value) { size_t n = 0; for (const auto& p : peer.packets) n += p.get("type").string() == "clipboard.changed" && p.get("sequence").number(-1) == value; return n; };
+    send(readyJson("qa-away-race", false));
+    send(R"({"type":"clipboard.watch","sessionId":"qa-away-race","enabled":true})");
+    require(peer.waitFor([&] { return registrations == 1; }), "away race: the listener did not start");
+    DWORD expected = 72;
+    if (registering) {
+      require(peer.waitFor([&] { return removals >= 1; }), "away race: the listener stayed open on another desktop");
+      sequence = 72; allowed = true;
+      require(peer.waitFor([&] { return registrations == 2 && removals >= 2; }, std::chrono::seconds(3)), "away race: the listener did not try again with the desktop");
+    } else {
+      // The copy comes after the listener has taken its baseline (the read after registering), not into it.
+      require(peer.waitFor([&] { return readsSinceAdd >= 1; }), "away race: the listener took no baseline");
+      expected = 74;
+      armOnFormats = true; sequence = 73; require(PostMessageW(window.load(), WM_CLIPBOARDUPDATE, 0, 0) != FALSE, "away race: post a change");
+      require(peer.waitFor([&] { return removals >= 1; }), "away race: the listener stayed open after the desktop went away during a change");
+    }
+    allowed = true;
+    require(peer.waitFor([&] { return registrations == (registering ? 3u : 2u); }, std::chrono::seconds(3)), "away race: the listener did not come back with the desktop");
+    require(peer.waitFor([&] { return changed(expected) == 1; }), registering ? "away race: a copy made while the desktop went away during registration was not announced" : "away race: a copy made while the desktop went away during a change was not announced");
+    require(!peer.waitFor([&] { return peer.count("clipboard.changed", "") > 1; }, std::chrono::milliseconds(300)), "away race: a change was announced twice");
+    worker.stop();
+  }
+  std::cout << "{\"desktopAwayRaceChecks\":2}\n";
+}
 // The relay's pull queue: four pulls of the PC at once, served in order with a 4 MiB window; one the PC cancels before its turn is skipped.
 void pullQueueChecks(const std::filesystem::path& root) {
   const auto file = root / L"src" / L"queued.bin";
@@ -261,6 +344,45 @@ void pullQueueChecks(const std::filesystem::path& root) {
   require(endPeer.waitFor([&] { return endPeer.count("clipboard.item.end", "pullc-1") == 1; }), "end: a 40-chunk queued pull waited for acknowledgements before its item end");
   endWorker.stop();
 }
+// A paste that meets a UAC prompt or the lock screen while the PC pulls a file: the pull ends with the reason the PC shows for a
+// secure desktop (no_interactive_session), not as a failed transfer, and the record carries the same reason.
+void pullAwayChecks(const std::filesystem::path& root) {
+  const auto file = root / L"src" / L"away.bin";
+  { std::vector<char> bytes(6 * 1024 * 1024); for (size_t i = 0; i < bytes.size(); ++i) bytes[i] = char(i * 11 % 241); std::ofstream out(file, std::ios::binary); out.write(bytes.data(), std::streamsize(bytes.size())); }
+  for (const bool queue : {true, false}) {
+    Peer peer;
+    std::atomic<bool> allowed{true};
+    ClipboardWorker worker("qa-pull-away", [&](const std::string& text) { peer.output(text); }, [&] { return allowed.load(); }, root / (queue ? L"transfers-away-queue" : L"transfers-away"), standIn(file));
+    const auto send = [&](const std::string& json) { worker.message(JsonParser::parse(json)); };
+    send(readyJson("qa-pull-away", queue));
+    const std::string read = "0123456789abcdef0123456789abcdef-0000000000000001";
+    send("{\"type\":\"clipboard.read\",\"requestId\":\"" + read + "\"}");
+    require(peer.waitFor([&] { return peer.count("clipboard.entries", read) == 1; }), "pull away: the copy was not offered");
+    send("{\"type\":\"clipboard.complete\",\"requestId\":\"" + read + "\"}");
+    send("{\"type\":\"clipboard.pull\",\"requestId\":\"pullc-1\",\"offerId\":\"" + read + "\",\"index\":0,\"offset\":0}");
+    // The file is larger than the window, so the pull waits for acknowledgements that do not come; then the secure desktop.
+    require(peer.waitFor([&] { return peer.count("clipboard.chunk", "pullc-1") >= 1; }), "pull away: the pull did not start");
+    allowed = false;
+    require(peer.waitFor([&] { return peer.count("clipboard.error", "pullc-1") == 1; }), "pull away: the pull did not end on a secure desktop");
+    {
+      std::lock_guard lock(peer.m);
+      std::string reason;
+      for (const auto& p : peer.packets) if (p.get("type").string() == "clipboard.error" && p.get("requestId").string() == "pullc-1") reason = p.get("reason").string();
+      require(reason == "no_interactive_session", ("pull away: the PC was told " + reason + " for a secure desktop").c_str());
+      require(peer.count("clipboard.item.end", "pullc-1") == 0, "pull away: the pull ended as complete");
+      size_t failed = 0;
+      for (const auto& d : peer.diagnostics)
+        if (d.get("stage").number(-1) == double(ClipboardDiagnostic::pullFailed)) {
+          ++failed;
+          require(d.get("error").number(-1) == double(clipboardReasonCode("no_interactive_session")), "pull away: the record names another reason");
+          require(d.get("cause").number(-1) == double(clipboardCauseCode("clipboard_desktop_unavailable")), "pull away: the record names another cause");
+        }
+      require(failed == 1, "pull away: the pull's failure was not recorded once");
+    }
+    worker.stop();
+  }
+  std::cout << "{\"pullAwayChecks\":2}\n";
+}
 }
 
 int wmain(int argc, wchar_t** argv) {
@@ -271,6 +393,8 @@ int wmain(int argc, wchar_t** argv) {
     require(!std::filesystem::exists(root) && root.filename().wstring().rfind(L"run-", 0) == 0, "Unsafe QA directory");
     std::filesystem::create_directories(root / L"src");
     watchStartChecks(root);
+    desktopAwayRaceChecks(root);
+    desktopAwayChecks(root);
     fastPathChecks();
     readAheadChecks(root);
     const auto file = root / L"src" / L"copied.bin";
@@ -351,6 +475,7 @@ int wmain(int argc, wchar_t** argv) {
     }
     worker.stop();
     pullQueueChecks(root);
+    pullAwayChecks(root);
     std::filesystem::remove_all(root);
     std::cout << "{\"passed\":true,\"clipboardTouched\":false}\n";
     return 0;

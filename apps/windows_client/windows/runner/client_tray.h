@@ -157,7 +157,14 @@ class Icon {
       shell_.Notify(NIM_DELETE, &stale);
       if (TryAdd(true)) return true;
     }
-    if (!TryAdd(false)) return false;
+    if (!TryAdd(false)) {
+      // The id is still there (TaskbarCreated without a new Explorer: the main
+      // display's scale changed). The shell does not add it twice: remove it
+      // first, as with the stable identity above.
+      NOTIFYICONDATAW stale = Base(false);
+      shell_.Notify(NIM_DELETE, &stale);
+      if (!TryAdd(false)) return false;
+    }
     // The shell works but will not take the stable identity: stay with the id.
     use_guid_ = false;
     return true;
@@ -190,7 +197,8 @@ class Icon {
     shell_.Notify(NIM_DELETE, &data);
   }
 
-  // Explorer restarted: its notification area is empty again.
+  // TaskbarCreated: Explorer restarted (its notification area is empty), or the
+  // main display's scale changed (the icon is still there).
   bool Readd() { return Add(tip_); }
 
   bool added() const { return added_; }

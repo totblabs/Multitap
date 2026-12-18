@@ -24,10 +24,7 @@ Widget _dialog(String kind) => switch (kind) {
     probe: (_) async =>
         const BrokerProbeResult(version: 'fixture', elapsedMs: 5),
   ),
-  'password' => AndroidPasswordDialog(
-    api: FakeBroker([]),
-    token: 'fixture-only',
-  ),
+  'password' => AndroidPasswordDialog(change: (_, _, _) async {}),
   _ => AndroidStreamDialog(desktop: vm(name: _vmName)),
 };
 

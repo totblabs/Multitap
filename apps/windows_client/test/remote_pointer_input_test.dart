@@ -10,6 +10,7 @@ import 'package:flutter_test/flutter_test.dart';
 import 'package:multitap_client/data/broker_api.dart';
 import 'package:multitap_client/data/remote_session.dart';
 import 'package:multitap_client/data/session_windows.dart';
+import 'package:multitap_client/data/windows_wheel.dart';
 import 'package:multitap_client/ui/remote_view.dart';
 
 import 'display_remote_test.dart' show machine;
@@ -105,8 +106,9 @@ class _PointerFixture {
     bool claim = true,
     bool childWindow = false,
     bool batchedFirstFrame = false,
+    double ratio = 1,
   }) async {
-    tester.view.devicePixelRatio = 1;
+    tester.view.devicePixelRatio = ratio;
     tester.view.physicalSize = const Size(1280, 720);
     addTearDown(tester.view.resetPhysicalSize);
     addTearDown(tester.view.resetDevicePixelRatio);
@@ -239,6 +241,38 @@ void main() {
       );
       await wheel(4, -40);
       expect(fixture.inputs.where((e) => e['event'] == 'wheel').map((e) => e['delta']), [-120, 120]);
+    } finally {
+      await fixture.close(tester);
+    }
+  });
+
+  testWidgets('A fine wheel reaches the desktop at its own size, not a notch a message', (tester) async {
+    WindowsWheel.multiplier = 100;
+    addTearDown(() => WindowsWheel.multiplier = null);
+    final fixture = _PointerFixture(horizontalWheel: true);
+    await fixture.mount(tester, ratio: 1.5);
+    try {
+      final point = fixture.point(tester, .4, .6);
+      // What Flutter's Windows engine makes of a message of `units`: units /
+      // 120 notches of 100 pixels, over the view's pixel ratio of 1.5.
+      Future<void> wheel(int units, {bool horizontal = false}) {
+        final pixels = units / 120 * 100 / 1.5;
+        return tester.sendEventToBinding(
+          PointerScrollEvent(
+            position: point,
+            scrollDelta: horizontal ? Offset(pixels, 0) : Offset(0, -pixels),
+          ),
+        );
+      }
+
+      for (var i = 0; i < 4; i++) {
+        await wheel(30);
+      }
+      await wheel(-120);
+      await wheel(-15, horizontal: true);
+      final wheels = fixture.inputs.where((e) => e['event'] == 'wheel').toList();
+      expect(wheels.map((e) => e['delta']), [30, 30, 30, 30, -120, -15]);
+      expect(wheels.map((e) => e['horizontal']), [null, null, null, null, null, true]);
     } finally {
       await fixture.close(tester);
     }

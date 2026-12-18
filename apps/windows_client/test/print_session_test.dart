@@ -680,8 +680,12 @@ void main() {
       await _until(() => session.closed);
       expect(session.pending, isEmpty);
       expect(session.lostDocuments, 1, reason: 'only the one not on screen');
+      // `closed` is set before the shutdown closes the socket and deletes
+      // the files, so wait for the deletion itself (a busy PC failed the
+      // immediate check, 2026-12-18), then look at the held file: it must
+      // outlive the whole shutdown, not only its first step.
+      await _until(() => !queued.file.existsSync());
       expect(await shown.file.exists(), isTrue, reason: 'still printable');
-      expect(await queued.file.exists(), isFalse);
       // Printing it afterwards deletes the file and its folder; the Host
       // is gone, so nothing is sent.
       await session.finish(shown, PrintOutcome.printed);

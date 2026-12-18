@@ -287,6 +287,33 @@ test('Membership follows the assignment; groups follow the account and stay when
   assert.equal(f.store.desktopGroups(f.user('bobby')).length, 0);
 });
 
+test('An administrator keeps its own favourite, group and last use when an assignment to it is removed', async t => {
+  const f = await fixture(t);
+  const admin = f.user('admin');
+  const [a] = (await f.putGroups([{ name: 'A' }], { as: 'admin' })).body.groups;
+  const row = () => f.store.db.prepare("SELECT via_admin,favorite,group_id,last_used_at,clipboard_permissions,rdp_redirections,sound_card_add FROM assignments WHERE user_id=? AND desktop_id='pve-712'").get(admin);
+  const removals = [['revoke', () => f.store.revoke('admin', 'pve-712')], ['an assignment list without it', () => f.store.replaceVmAssignments('admin', [])]];
+  for (const [name, remove] of removals) {
+    f.store.replaceVmAssignments('admin', ['pve-712']);
+    f.store.updateAssignmentPolicy('admin', 'pve-712', { clipboardPolicy: { textToRemote: false, textToLocal: true, filesToRemote: false, filesToLocal: false }, devicePolicy: { drives: true, printers: false, usbDevices: false, smartCards: false, serialPorts: false }, soundCardAdd: true }, 'test');
+    assert.equal((await f.putGroup('pve-712', a.id, { as: 'admin' })).status, 200);
+    assert.equal((await f.call('/desktops/pve-712/favorite', { as: 'admin', method: 'PUT', data: { favorite: true } })).status, 200);
+    assert.equal(f.store.markUsed(admin, 'pve-712', 1234), true);
+    remove();
+    // 관리자는 모든 데스크톱 (2026-11-16): the desktop stays in its list by role, so its own marks stay too.
+    assert.deepEqual({ ...row() }, { via_admin: 1, favorite: 1, group_id: a.id, last_used_at: 1234, clipboard_permissions: 0, rdp_redirections: 0, sound_card_add: 0 }, name);
+    assert.deepEqual(f.store.userAssignments(admin), [], name + ': nothing assigned remains');
+    const listed = (await f.list('admin')).desktops.find(desktop => desktop.id === 'pve-712');
+    assert.deepEqual([listed.favorite, listed.group], [true, a.id], name);
+    // Assigning again starts from the ordinary permissions, not the removed ones.
+    f.store.assign('admin', 'pve-712');
+    assert.deepEqual({ ...row() }, { via_admin: 0, favorite: 1, group_id: a.id, last_used_at: 1234, clipboard_permissions: 0, rdp_redirections: 0, sound_card_add: 0 }, name);
+  }
+  // A standard account loses the row with the assignment, as before.
+  f.store.revoke('bobby', 'pve-712');
+  assert.equal(f.store.db.prepare("SELECT count(*) AS n FROM assignments WHERE user_id=? AND desktop_id='pve-712'").get(f.user('bobby')).n, 0);
+});
+
 test('Group changes reach every live connection of the account only', async t => {
   const f = await fixture(t);
   const phone = await f.open('alice'), tablet = await f.open('aliceTablet'), other = await f.open('bobby');

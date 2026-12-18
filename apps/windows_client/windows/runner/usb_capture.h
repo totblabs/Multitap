@@ -13,6 +13,7 @@
 #include <string>
 
 namespace multitap {
+namespace usb { class Api; }
 // The UsbDk installer that ships with every client (usbdk\UsbDk_1.0.22_x64.msi
 // beside the executable), pinned: Red Hat, Inc., Apache-2.0. The same pin as
 // third_party/usbdk/upstream.json, which the build reads
@@ -25,8 +26,12 @@ struct UsbDkInstaller {
 // Verifies the pinned installer (size, SHA-256, Red Hat, Inc. signature) and
 // runs it silently through msiexec; a fixed code on failure
 // (usbdk_installer_missing when it is not there), "" on success.
-// [directory] is where `usbdk\UsbDk_1.0.22_x64.msi` lives.
-std::string InstallUsbDk(const std::wstring& directory);
+// [directory] is where `usbdk\UsbDk_1.0.22_x64.msi` lives. Once [stop] (may be
+// null) is set it no longer waits for msiexec, which goes on by itself.
+std::string InstallUsbDk(const std::wstring& directory, HANDLE stop = nullptr);
+// Waits up to [milliseconds] for [process] to end, or until [stop] (may be
+// null) is set: true with its exit [code] when it ended.
+bool WaitForInstaller(HANDLE process, HANDLE stop, DWORD milliseconds, DWORD& code);
 
 class UsbCaptureChannel {
  public:
@@ -46,8 +51,13 @@ class UsbCaptureChannel {
   // Called on the UI thread when another window of this client asks for a
   // device this one holds (its 이 창으로 옮기기): the device id and that window's VM name.
   void SetHandOver(std::function<void(const std::string& id, const std::string& window)> handOver);
-  // Gives every captured device back (window closing).
+  // Gives every captured device back (window closing). Every window of the
+  // app runs on one thread: jobs that have not started are answered as failed
+  // and never run, and a long wait in the running one (the return check, the
+  // installer) ends at once.
   void Shutdown();
+  // Tests only: the device API each new engine gets in place of UsbDk's.
+  static inline std::function<std::unique_ptr<usb::Api>()> test_api;
  private:
   struct State; std::shared_ptr<State> state_;
 };

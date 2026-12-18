@@ -6,8 +6,8 @@
 #include <cstdint>
 
 namespace host {
-// Every Host WebSocket (broker channel, track tunnel, clipboard)
-// sends from one thread while another waits in WinHttpWebSocketReceive.
+// Every Host WebSocket (broker channel, track tunnel, clipboard, drive, print,
+// USB) sends from one thread while another waits in WinHttpWebSocketReceive.
 // WinHTTP answers the relay's PING from that receive and writes the PONG
 // without waiting for a WinHttpWebSocketSend in progress on the sending
 // thread. A frame larger than about 24-32 KiB is written in several socket

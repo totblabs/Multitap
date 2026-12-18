@@ -39,6 +39,11 @@ protected ones) read an ordinary USB mouse:
 - It needs only `usbDevices`. Without the grant, without a usable controller in
   the VM or with an older Host, 마우스 잠금 uses injected relative movement
   (`relative-mouse-v1`) instead.
+- Once lent, the device stays attached when the option goes off (nothing feeds
+  it then) until the session window or the USB channel ends. Every attach counts
+  against the channel's 64 attach attempts, so one per lock would use them up
+  and leave no attach for the PC's own devices; a lock again also needs no wait
+  for the VM. With no attach left, 마우스 잠금 uses injected movement at once.
 
 ## The Host's own pointer device (a desktop with no mouse)
 
@@ -292,14 +297,22 @@ Code: `lib/data/usb_redirection.dart`, `lib/data/usb_picker.dart`,
   desktop. While UsbDk is being installed nothing read of it counts: the
   installation reads it once it is over.
 - **Transfers.** `usb_capture_core.h` runs each request with UsbDk's overlapped
-  read/write, translates `SET_INTERFACE`, `SET_CONFIGURATION` and
-  `CLEAR_FEATURE(ENDPOINT_HALT)` into UsbDk calls and maps Windows/USBD errors to
-  the wire's fixed statuses (a stall to `-EPIPE`). A cancelled request answers
-  `-ECONNRESET`; UsbDk aborts a whole pipe, so other requests on that endpoint
-  end the same way. A control request unanswered for 5 s is aborted with
-  `-ETIMEDOUT`. Capture is bounded by 20 s; a stuck cancellation gets one reset
-  after 3 s and its late result is dropped. Enumeration runs on a separate lane
-  from capture and transfers, so listing never blocks I/O. A cancelled or
+  read/write, translates `SET_INTERFACE` and `CLEAR_FEATURE(ENDPOINT_HALT)` into
+  UsbDk calls and maps Windows/USBD errors to the wire's fixed statuses (a stall
+  to `-EPIPE`). `SET_CONFIGURATION` is answered by the app: only the device's
+  first configuration, the one UsbDk starts it in, by its own number from the
+  descriptors (read before the capture; a device whose configuration cannot be
+  read is not captured). The requests of one endpoint
+  (endpoint 0 for every control transfer) run one at a time, in the order they
+  came, and are answered in that order, as usbip keeps an endpoint's order;
+  different endpoints do not wait for each other. A cancelled request answers
+  `-ECONNRESET`. UsbDk aborts a whole pipe, so the next request of that
+  endpoint waits until the abort has been made; one still waiting for its turn
+  is answered without being sent, and the pipe is left alone. A control request
+  unanswered for 5 s after it reached the device is aborted with `-ETIMEDOUT`.
+  Capture is bounded by 20 s; a stuck cancellation gets one reset after 3 s and
+  its late result is dropped. Enumeration runs on a separate lane from capture
+  and transfers, so listing never blocks I/O. A cancelled or
   timed-out capture stays owned by cleanup until its handle is released exactly
   once, so a retry cannot capture the same device concurrently.
 - **Giving back.** Releasing a capture (연결 끊기, `usb.detach` from the Host or
@@ -308,7 +321,10 @@ Code: `lib/data/usb_redirection.dart`, `lib/data/usb_picker.dart`,
   read-only check then records whether Windows restarted it. If it did not, the
   panel offers **PC로 되돌리기** (UsbDk takes the device once more and gives it
   straight back) and otherwise suggests replugging; a new capture of that device
-  waits until its return is confirmed.
+  waits until its return is confirmed. Closing a window gives its devices back
+  before it is gone but never waits for a long job (every window runs on one
+  thread): jobs not yet started are dropped, and the return check and the wait
+  for the UsbDk installer end at once (msiexec goes on by itself).
 - **Reconnect.** Devices that were shared when a stream was replaced by a
   reconnect are offered again in the new session through the same checks as a
   click, with one notice either way.
@@ -371,8 +387,6 @@ they are held in memory and not kept.
   half a round trip of extra delay.
 - A USB disk can be corrupted when the session drops mid-write; the panel warns,
   and storage also needs `drives`.
-- UsbDk aborts a whole pipe to cancel one request, so neighbouring requests on
-  that endpoint can fail.
 - A keyboard without a boot interface is denied only by the client's own
   listing, not by the broker or the Host.
 - The 다른 세션에서 사용 중 state is a heuristic: a device Windows has no name

@@ -139,6 +139,38 @@ void main() {
     },
   );
 
+  testWidgets("A mouse's side button call reaches the session", (
+    tester,
+  ) async {
+    MemoryStore(origin: 'https://vdi.example', username: '').install();
+    await tester.pumpWidget(
+      const AndroidVdiApp(television: false, hardwareKeyboard: false),
+    );
+    await tester.pumpAndSettle();
+    final got = <({String button, bool down})>[];
+    final subscription = AndroidApplication.mouseSideButtons.stream.listen(
+      got.add,
+    );
+    addTearDown(subscription.cancel);
+    Future<void> call(Object? arguments) {
+      final done = Completer<void>();
+      tester.binding.defaultBinaryMessenger.handlePlatformMessage(
+        AndroidApplication.channel.name,
+        const StandardMethodCodec().encodeMethodCall(
+          MethodCall('mouseSideButton', arguments),
+        ),
+        (_) => done.complete(),
+      );
+      return done.future;
+    }
+
+    await call({'button': 'x2', 'down': true});
+    await call({'button': 'x2', 'down': false});
+    await call({'button': 'x3', 'down': true});
+    await call(null);
+    expect(got, [(button: 'x2', down: true), (button: 'x2', down: false)]);
+  });
+
   testWidgets('TV starts on a visible control and OK opens server settings', (
     tester,
   ) async {

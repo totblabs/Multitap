@@ -171,6 +171,30 @@ test('a connection is timed from the attached socket to the moment the relay let
   assert.doesNotThrow(() => { usage.attached(five); usage.ended(four, 'x'); usage.tick(); restarted.recover(); });
 });
 
+test('an Android sign-in is recorded as Android: named by the app, or told by its first touch connection', () => {
+  const f = fixture(), { store } = f, relay = fakeRelay();
+  const usage = new UsageRecorder({ store, relay, now: () => at('2026-11-10', '09:00') });
+  const platform = n => store.db.prepare('SELECT platform FROM usage_logins WHERE token_hash=?').get(hash(n))?.platform;
+  // A released Android app signs in under the Windows app's one-sign-in rule and names nothing.
+  for (const [n, name] of [[1, 'alice'], [2, 'bob'], [3, 'admin']]) store.createSession(store.findUser(name), hash(n), at('2026-11-10', '08:00'), DAY, 'client', { issuer: 'windows-pc-v1', loginIntent: 'interactive-v1' });
+  store.createSession(store.findUser('alice'), hash(4), at('2026-11-10', '08:00'), DAY, 'client', { issuer: 'browser-console' });
+  assert.deepEqual([1, 2, 3, 4].map(platform), ['windows', 'windows', 'windows', 'web']);
+  // Its touch connection tells; a mouse connection changes nothing.
+  const touch = relaySession(f, 1, 'alice', 'pve-149', { touchInput: true });
+  const mouse = relaySession(f, 2, 'bob', 'pve-150');
+  for (const session of [touch, mouse]) { relay.sessions.set(session.id, session); usage.attached(session); }
+  assert.deepEqual([1, 2].map(platform), ['android', 'windows']);
+  assert.deepEqual(store.db.prepare('SELECT platform FROM usage_connections ORDER BY id').all().map(row => row.platform), ['android', 'windows']);
+  // An app that names its platform at sign-in is recorded as it says; nothing else is taken.
+  noteLogin(store, hash(3), { platform: 'android' }); assert.equal(platform(3), 'android');
+  noteLogin(store, hash(3), { platform: 'windows' }); assert.equal(platform(3), 'windows');
+  for (const value of ['linux', 'Android', ['android'], '', undefined]) noteLogin(store, hash(3), { platform: value });
+  assert.equal(platform(3), 'windows');
+  // A browser sign-in stays web whatever it says.
+  noteLogin(store, hash(4), { platform: 'android' }); assert.equal(platform(4), 'web');
+  store.close();
+});
+
 test('summary: connected time per account and desktop in local days, split at midnight, running ones up to now', async () => {
   const f = fixture(), { store } = f, alice = f.id('alice'), bob = f.id('bob'), relay = fakeRelay();
   connection(store, 1, alice, 'pve-149', at('2026-11-08', '09:00'), at('2026-11-08', '12:30'), { name: '옛 이름' });

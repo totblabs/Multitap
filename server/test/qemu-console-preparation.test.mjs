@@ -177,6 +177,26 @@ test('Browser abort removes its grant but retains mutation ownership until worke
   f.reply({ ok: false, reason: 'qemu_console_cancelled' }); assert.equal(f.relay.displayBusy.size, 0);
 });
 
+// The Host refuses some requests at once and keeps no record of them (busy,
+// or nobody to act for it in Windows), so it never answers their cancel or a
+// status poll. A request cancelled before that refusal arrived waited for a
+// release answer that never came: streams, Console and power stayed refused
+// until the Host reconnected.
+test('A request cancelled before the Host refused it at once is released by that refusal', async t => {
+  for (const reason of ['qemu_console_busy', 'qemu_console_unavailable']) {
+    const f = fixture(t), abort = new AbortController(), pending = f.grant({ signal: abort.signal }), rejected = assert.rejects(pending, error => error.code === 'console_cancelled');
+    await settle(); const operation = f.relay.displayBusy.get('pve-149'); abort.abort(); await rejected;
+    assert.equal(operation.status, 'releasing');
+    f.reply({ ok: false, reason, workerQuiescent: false }); assert.equal(f.relay.displayBusy.get('pve-149'), operation, 'a worker still running is no release');
+    f.reply({ ok: false, reason, attempted: true }); assert.equal(f.relay.displayBusy.get('pve-149'), operation, 'a Host that tried a change keeps a record and answers the cancel');
+    f.reply({ ok: false, reason });
+    assert.equal(f.relay.displayBusy.size, 0); assert.equal(f.relay.qemuConsole.operations.size, 0);
+    assert.doesNotThrow(() => f.relay.assertPowerAllowed('pve-149'));
+    f.wire.packet({ type: 'host.heartbeat', capabilities: f.capabilities });
+    assert.equal(f.host.capabilitiesPending, false, 'the next capability report is taken again');
+  }
+});
+
 test('Assignment revocation cancels; exact Host loss clears the independent cleanup owner', async t => {
   const f = fixture(t), pending = f.grant(), rejected = assert.rejects(pending); await settle(); const operation = f.relay.displayBusy.get('pve-149');
   f.store.revoke('alice', 'pve-149'); f.relay.revalidate(); await rejected; assert.equal(f.relay.displayBusy.get('pve-149'), operation);

@@ -34,7 +34,9 @@ function expectedAccountId(input) {
   return value;
 }
 
-export function adminRoutes({ store, vault, proxmox, relay, hostRoute = null, power, hostRequests, notices = null, resources = null, login, mfaRoutes = null, passwordJob, body, backup = null, stream = () => { throw new HttpError(503, 'backup_unavailable'); }, publicOrigin, setupScriptSha256 = () => null, cookieScope = null, legacyCookieOrigin = null, accessRuntime = null, accessAdmitted = null, hostRemovalActivity = null, serverInfo, serverUpdate, restartServer = null, initialSetup, certificates = null, agentAccess = { denied: () => false, reset: () => {} }, audioInventory = null, consoleAccess = { state: () => null, record: () => {} }, relocation = null }) {
+// proxmoxReadMs: the longest a page waits for Proxmox. A connection is closed
+// after 20 s without traffic (http.mjs), and the page then blames this server.
+export function adminRoutes({ store, vault, proxmox, proxmoxReadMs = 15000, relay, hostRoute = null, power, hostRequests, notices = null, resources = null, login, mfaRoutes = null, passwordJob, body, backup = null, stream = () => { throw new HttpError(503, 'backup_unavailable'); }, publicOrigin, setupScriptSha256 = () => null, cookieScope = null, legacyCookieOrigin = null, accessRuntime = null, accessAdmitted = null, hostRemovalActivity = null, serverInfo, serverUpdate, restartServer = null, initialSetup, certificates = null, agentAccess = { denied: () => false, reset: () => {} }, audioInventory = null, consoleAccess = { state: () => null, record: () => {} }, relocation = null }) {
   // The public installation scheme owns cookie policy, never the backend hop.
   const secureCookie = publicOrigin === undefined || new URL(publicOrigin).protocol === 'https:';
   const legacyCookieName = secureCookie ? '__Secure-multitap-admin' : 'multitap-admin-http';
@@ -118,7 +120,7 @@ export function adminRoutes({ store, vault, proxmox, relay, hostRoute = null, po
       if (!mfaRoutes) throw new HttpError(503, 'mfa_unavailable');
       const action = mfaMatch[1] ?? 'status';
       if (req.method !== (action === 'status' ? 'GET' : 'POST')) throw new HttpError(405, 'method_not_allowed');
-      send(action === 'setup' ? 201 : 200, await mfaRoutes.manage(action, action === 'status' ? {} : await body(req, 1024), { user, hash: tokenHash(token), purpose: 'admin', admin: true })); return true;
+      send(action === 'setup' ? 201 : 200, await mfaRoutes.manage(action, action === 'status' ? {} : await body(req, 1024), { user, hash: tokenHash(token), purpose: 'admin', admin: true, lifetime: true })); return true;
     }
     // Body parsing, password jobs and upstream calls yield to other requests.
     // A request's original principal is not authority to mutate after that gap.
@@ -651,7 +653,7 @@ export function adminRoutes({ store, vault, proxmox, relay, hostRoute = null, po
       if (path === '/api/v1/admin/proxmox/vms' && req.method === 'GET') {
         currentAdmin(); const revision = store.setting('proxmox'), current = requireConfig();
         // A registered VM that moved (migration, HA, restore to a new VM ID) is looked up by its UUID first (vm-relocate.mjs).
-        const { targets, vms } = await readRegisteredInventory({ proxmox, relocation, store, config: current, revision, targets: store.registeredVmTargets(), waitMs: 8000 });
+        const { targets, vms } = await readRegisteredInventory({ proxmox, relocation, store, config: current, revision, targets: store.registeredVmTargets(), waitMs: 8000, signal: AbortSignal.timeout(proxmoxReadMs) });
         currentAdmin();
         if (store.setting('proxmox') !== revision) throw new HttpError(409, 'proxmox_settings_changed');
         if (JSON.stringify(store.registeredVmTargets()) !== JSON.stringify(targets)) throw new HttpError(409, 'host_registration_changed');
@@ -677,8 +679,12 @@ export function adminRoutes({ store, vault, proxmox, relay, hostRoute = null, po
             if (!permissions || typeof permissions !== 'object' || Array.isArray(permissions)) throw new HttpError(502, 'proxmox_invalid_response');
             vms = [];
           } else {
-            ({ targets, vms, relocations } = await readRegisteredInventory({ proxmox, relocation, store, config: current, revision, targets, force: true, waitMs: 8000 }));
-            try { permissions = await proxmox.call(current, '/access/permissions?path=%2Fvms'); } catch { /* Existing scoped observations remain useful without optional privilege metadata. */ }
+            const signal = AbortSignal.timeout(proxmoxReadMs);
+            [{ targets, vms, relocations }, permissions] = await Promise.all([
+              readRegisteredInventory({ proxmox, relocation, store, config: current, revision, targets, force: true, waitMs: 8000, signal }),
+              // Existing scoped observations remain useful without optional privilege metadata.
+              Promise.resolve().then(() => proxmox.call(current, '/access/permissions?path=%2Fvms', 'GET', '', { signal })).catch(() => undefined),
+            ]);
           }
           currentAdmin();
           if (store.setting('proxmox') !== revision) throw new HttpError(409, 'proxmox_settings_changed');

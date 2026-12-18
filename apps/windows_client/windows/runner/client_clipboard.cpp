@@ -80,13 +80,24 @@ std::string Digest(const std::vector<uint8_t>& bytes) {
 // ("text", "count", "file", "total") instead of a generic read failure.
 // The files on the clipboard now, for the receive checks; a clipboard this cannot read as files (virtual files, shell-only items) has none.
 static std::vector<std::filesystem::path> CurrentFiles(const ClientClipboardAccess& access,HWND owner) { try { return access.read(owner,false,true).files; } catch(...) { return {}; } }
+// What the clipboard names now, read on the file-serving thread with its own window: content this process published is left unread
+// (ReadOptions::foreignOnly; it is never the copy offered), and anything unreadable names nothing.
+static std::vector<std::filesystem::path> ServedSelection(const ClientClipboardAccess& access,HWND window) {
+  clip::ReadOptions options; options.text=false; options.files=true; options.foreignOnly=true;
+  try { return access.readFormats(window,options).files; } catch(...) { return {}; }
+}
 static std::string FailureCode(const std::string& reason, bool capture, std::string& detail, bool pull = false) {
   // A pull tells the peer (and the user) that the file changed since the copy or that the offer is gone.
   if (pull&&(reason=="clipboard_selected_file_changed"||reason=="clipboard_offer_expired")) return reason;
+  // A capture whose staging of virtual files was stopped (SetStageStop) is cancelled, not a failed read.
+  if (capture&&reason=="clipboard_cancelled") return reason;
   // Two causes of a busy pending observation keep the busy code; the reason travels as the message.
   if (reason=="clipboard_sequence_unavailable"||reason=="clipboard_owners_full") return "clipboard_busy";
   if (reason=="clipboard_empty"||reason=="unsupported_clipboard_format"||reason=="clipboard_busy"||reason=="clipboard_changed"||
       reason=="clipboard_policy_denied"||reason=="clipboard_disk_full"||reason=="clipboard_file_locked") return reason;
+  // A copy marked for no monitoring (a password manager's): the quiet refusal of automatic sharing, told apart from the
+  // administrator's policy by its fixed detail, so a paste in the desktop sends it as a transfer the user started.
+  if (reason=="clipboard_protected_copy") { detail="protected"; return "clipboard_policy_denied"; }
   if (reason=="clipboard_text_too_large") { detail="text"; return "clipboard_limits_exceeded"; }
   if (reason=="clipboard_file_count_limit") { detail="count"; return "clipboard_limits_exceeded"; }
   if (reason=="clipboard_file_name_or_size_limit") { detail="file"; return "clipboard_limits_exceeded"; }
@@ -195,6 +206,7 @@ struct ClientClipboardState::State {
   std::atomic<DWORD>* ownSequence = nullptr;
   // The application window is in front (PullOptions::refuseHdrop of the peer's small file offers).
   std::function<bool()> inFront;
+  std::function<bool()> stageStop;  // SetStageStop
   void Post(PullEvent event) { std::lock_guard lock(eventMutex); events.push_back(std::move(event)); if (notify) notify(); }
   void CloseOffers(bool withdraw,const std::string& scope={}) {
     std::vector<std::shared_ptr<clip::PullOffer>> old;std::shared_ptr<clip::PullOffer> current;bool haveCurrent=false;
@@ -418,10 +430,10 @@ V ClientClipboardState::Run(const std::string& method, const M& args, HWND owner
     // Virtual files (zip contents, mail attachments) are staged under the private transfer parent, for pairs with the formats profile.
     // The pair's own limits are enforced by the Dart session (it knows the negotiated profile); the native walk uses the open ceilings, so a
     // limit is always reported by the session with its precise reason and, for a path, the length of the longest one.
-    if(formats) { clip::VirtualStageOptions stage; stage.parent=s.Parent(); stage.bounds=clip::Bounds::scale(); readOptions.virtualFiles=std::move(stage); }
+    if(formats) { clip::VirtualStageOptions stage; stage.parent=s.Parent(); stage.bounds=clip::Bounds::scale(); stage.stop=s.stageStop; readOptions.virtualFiles=std::move(stage); }
     // A password manager's copy (marked for no monitoring) is not shared automatically; our own offers carry the same mark
-    // and were recognised above.
-    if(skipOwn&&!clip::ownDelayedContentIsCurrent()&&clip::sensitiveContentIsCurrent()) throw std::runtime_error("clipboard_policy_denied");
+    // and were recognised above. A paste in the desktop asks for it again without skipOwn.
+    if(skipOwn&&!clip::ownDelayedContentIsCurrent()&&clip::sensitiveContentIsCurrent()) throw std::runtime_error("clipboard_protected_copy");
     const auto snapshot=formats?s.access.readFormats(owner,readOptions):s.access.read(owner,allowedText,allowedFiles); flutter::EncodableList items;
     s.staged=snapshot.staged;
     // Automatic sharing: content this scope received and published is still
@@ -703,7 +715,7 @@ void ClientClipboardState::Pull(const std::string& method, const M& args) {
   } else throw std::runtime_error("clipboard_transfer_failed");
 }
 // Serving the peer's pull of an offer this client kept: one file at a time, from an offset, hashed as it is read.
-V ClientClipboardState::Serve(const std::string& method, const M& args) {
+V ClientClipboardState::Serve(const std::string& method, const M& args, HWND readWindow) {
   auto& s=*state_; Require(Identifier(String(args,"owner")));
   // The VM pastes a deferred copy of this client: it must still be the copy selected (the same clipboard sequence, or the clipboard
   // naming the same paths), then it is walked now, progress every second (a "manifestProgress" pull event), and the walked offer takes
@@ -715,8 +727,15 @@ V ClientClipboardState::Serve(const std::string& method, const M& args) {
     const auto stub=s.offers.deferred(offerId);
     if (!stub) throw std::runtime_error("clipboard_offer_expired");
     std::shared_ptr<clip::SourceOffer> offer=stub->listed;
-    if (!offer||!(s.offers.pasting(offerId)||s.access.sequence()==stub->sequence||clip::sameSelection(CurrentFiles(s.access,nullptr),stub->selection))) {
-      if (s.access.sequence()!=stub->sequence&&!clip::sameSelection(CurrentFiles(s.access,nullptr),stub->selection)) throw std::runtime_error("clipboard_offer_expired");
+    // Still the copy selected: the same clipboard sequence, or the clipboard naming the same paths (read at most once).
+    std::optional<bool> sameNow;
+    const auto selected=[&]{
+      if (s.access.sequence()==stub->sequence) return true;
+      if (!sameNow) sameNow=clip::sameSelection(ServedSelection(s.access,readWindow),stub->selection);
+      return *sameNow;
+    };
+    if (!offer||!(s.offers.pasting(offerId)||selected())) {
+      if (!selected()) throw std::runtime_error("clipboard_offer_expired");
       if (!s.offers.listing(offerId)) throw std::runtime_error("clipboard_offer_expired");
       auto last=std::chrono::steady_clock::now();
       const auto alive=[&](size_t entries) {
@@ -749,7 +768,7 @@ V ClientClipboardState::Serve(const std::string& method, const M& args) {
     // Still the copy selected: the same clipboard sequence, or the clipboard naming the same paths (Windows renumbers it for more than a
     // new copy).
     auto reader=s.offers.openCurrent(offer->id(),static_cast<size_t>(Number(args,"index")),Number(args,"offset"),s.access.sequence,
-                                     [&s]{ return CurrentFiles(s.access,nullptr); });
+                                     [&s,readWindow]{ return ServedSelection(s.access,readWindow); });
     s.reader=std::move(reader); s.readerOffer=offer->id();
     return V(static_cast<int64_t>(s.reader->size()));
   }
@@ -778,6 +797,7 @@ std::vector<PullEvent> ClientClipboardState::TakePullEvents() {
 }
 void ClientClipboardState::SetPullNotify(std::function<void()> notify) { std::lock_guard lock(state_->eventMutex); state_->notify=std::move(notify); }
 void ClientClipboardState::SetInFront(std::function<bool()> inFront) { state_->inFront=std::move(inFront); }
+void ClientClipboardState::SetStageStop(std::function<bool()> stop) { state_->stageStop=std::move(stop); }
 void ClientClipboardState::SetOwnSequenceSink(std::atomic<DWORD>* sink) { state_->ownSequence=sink;state_->pending.SetOwnSequenceSink([sink](DWORD sequence){if(sink)sink->store(sequence);}); }
 void ClientClipboardState::AttachPending(HWND writer){state_->pending.Attach(writer);}
 void ClientClipboardState::SetPendingRenderQueue(std::function<bool(std::function<void()>)> queue){state_->pending.SetRenderQueue(std::move(queue));}
@@ -816,7 +836,8 @@ V ClientClipboardState::PendingTransfer(const std::string& method,const M& args)
 }
 
 struct ClientClipboardChannel::State {
-  struct Job { std::string method; M args; std::unique_ptr<flutter::MethodResult<V>> result; V value; std::string error; std::string detail; std::function<void()> work; };
+  struct Job { std::string method; M args; std::unique_ptr<flutter::MethodResult<V>> result; V value; std::string error; std::string detail; std::function<void()> work; bool stopCapture=false; };
+  static std::string JobOwner(const M& args){const auto found=args.find(V("owner"));const auto* owner=found==args.end()?nullptr:std::get_if<std::string>(&found->second);return owner?*owner:std::string();}
   HWND window;
   explicit State(HWND window,clip::ChangeWatchAccess access,std::function<bool()> foreground,ClientClipboardAccess state_access,std::filesystem::path state_parent): window(window), watch(
       [this,foreground]{return !stopped&&this->window&&(foreground?foreground():GetAncestor(GetForegroundWindow(),GA_ROOT)==GetAncestor(this->window,GA_ROOT));},
@@ -826,6 +847,9 @@ struct ClientClipboardChannel::State {
     core.SetOwnSequenceSink(&ownSequence);
     // Set before any offer exists (offers are made on the worker thread, which starts with the first job).
     core.SetInFront([this,foreground]{return this->window&&(foreground?foreground():GetAncestor(GetForegroundWindow(),GA_ROOT)==GetAncestor(this->window,GA_ROOT));});
+    // A capture staging virtual files ends when the window closes (the destructor waits for the clipboard thread), or when its session
+    // stops it (stopCapture).
+    core.SetStageStop([this]{return stopped.load()||captureStop.load();});
     core.SetPendingRenderQueue([this](std::function<void()> work){
       {std::lock_guard lock(mutex);if(stopped||pendingJobs.size()>=8)return false;Job job;job.work=std::move(work);pendingJobs.push_back(std::move(job));}
       pendingChanged.notify_one();return true;
@@ -840,6 +864,9 @@ struct ClientClipboardChannel::State {
   HANDLE wake=CreateEventW(nullptr,FALSE,FALSE,nullptr);
   std::condition_variable serveChanged,pendingChanged;
   std::atomic<DWORD> ownSequence{0};
+  // The session (owner) whose capture the clipboard thread runs now, and whether that session stopped it (stopCapture). Under mutex,
+  // but captureStop is also read by the staging wait.
+  std::string runningCapture; std::atomic<bool> captureStop{false};
   ClientClipboardState core;
   std::thread thread, serveThread,pendingThread;
   ~State() { if(wake)CloseHandle(wake); }
@@ -857,7 +884,8 @@ struct ClientClipboardChannel::State {
     watch.writer(owner);
     for(;;) {
       Job job; bool have=false;
-      {std::lock_guard lock(mutex); if(stopped&&jobs.empty()&&controlJobs.empty())break; if(!controlJobs.empty()){job=std::move(controlJobs.front());controlJobs.pop_front();have=true;}else if(!jobs.empty()){job=std::move(jobs.front()); jobs.pop_front(); have=true;}}
+      {std::lock_guard lock(mutex); if(stopped&&jobs.empty()&&controlJobs.empty())break; if(!controlJobs.empty()){job=std::move(controlJobs.front());controlJobs.pop_front();have=true;}else if(!jobs.empty()){job=std::move(jobs.front()); jobs.pop_front(); have=true;}
+        if(have&&job.method=="capture"){runningCapture=JobOwner(job.args);captureStop=job.stopCapture;}}
       if(!have) { const HANDLE handles[]={wake}; MsgWaitForMultipleObjectsEx(1,handles,INFINITE,QS_ALLINPUT,MWMO_INPUTAVAILABLE); Pump(); continue; }
       clip::clearWriteFailure();
       try {
@@ -866,6 +894,8 @@ struct ClientClipboardChannel::State {
           if(!detail::IsClipboardSourceJob(job.method)&&job.method!="observePendingSequence"){try{core.Run("release",job.args,owner);}catch(...){}}
           throw std::runtime_error("clipboard_transfer_failed");
         }
+        // Its session stopped this capture before it began: nothing is read.
+        if(job.method=="capture"&&captureStop)throw std::runtime_error("clipboard_cancelled");
         // An observation changes no transfer: a failed one releases nothing (RunJob would).
         job.value=job.method=="observePendingSequence"?core.Run(job.method,job.args,owner):core.RunJob(job.method,job.args,owner);
       }
@@ -878,6 +908,7 @@ struct ClientClipboardChannel::State {
         // A path above what can be pasted names its length: "path:<characters>".
         if(job.detail=="path") if(const auto* longPath=dynamic_cast<const clip::PathTooLongError*>(&e)) job.detail="path:"+std::to_string(longPath->chars);
       }
+      if(job.method=="capture"){std::lock_guard lock(mutex);runningCapture.clear();captureStop=false;}
       Finish(job); Pump();
     }
     core.CloseAllOffers();
@@ -899,15 +930,19 @@ struct ClientClipboardChannel::State {
   // Reads of the files this client offered, for the peer's paste. A separate thread: the clipboard thread may be
   // inside a read that waits for the peer, and a pull in the other direction must not wait for it.
   void Serve() {
+    // A window of this thread, to read what the clipboard names now (opening the clipboard needs one; it never owns the clipboard, so
+    // nothing is ever sent to it).
+    const HWND reader=CreateWindowExW(0,L"STATIC",L"Multitap Clipboard Reader",0,0,0,0,0,HWND_MESSAGE,nullptr,GetModuleHandleW(nullptr),nullptr);
     for(;;) {
       Job job; {std::unique_lock lock(mutex); serveChanged.wait(lock,[this]{return stopped||!serveJobs.empty();}); if(stopped&&serveJobs.empty())break; job=std::move(serveJobs.front()); serveJobs.pop_front();}
-      try { if(stopped)throw std::runtime_error("clipboard_transfer_failed"); job.value=core.Serve(job.method,job.args); }
+      try { if(stopped)throw std::runtime_error("clipboard_transfer_failed"); job.value=core.Serve(job.method,job.args,reader); }
       catch(const std::exception& e) { job.error=FailureCode(e.what(),false,job.detail,true);
         // A walk that met a path above what can be pasted names its length: "path:<characters>".
         if(job.detail=="path") if(const auto* longPath=dynamic_cast<const clip::PathTooLongError*>(&e)) job.detail="path:"+std::to_string(longPath->chars);
         if(std::string(e.what())=="clipboard_cancelled") job.error="clipboard_cancelled"; }
       Finish(job);
     }
+    if(reader)DestroyWindow(reader);
   }
 };
 ClientClipboardChannel::ClientClipboardChannel(HWND window,clip::ChangeWatchAccess access,std::function<bool()> foreground,ClientClipboardAccess state_access,std::filesystem::path state_parent):state_(std::make_unique<State>(window,std::move(access),std::move(foreground),std::move(state_access),std::move(state_parent))){}
@@ -945,6 +980,17 @@ void ClientClipboardChannel::Enqueue(const flutter::MethodCall<V>& call,std::uni
       else result->Error("clipboard_transfer_failed","Windows clipboard operation failed.");
     }
     return;
+  }
+  // The capture this session (owner) has queued or running ends now, answering clipboard_cancelled: staging virtual files stops within
+  // about 100 ms and what it copied is deleted; one still queued reads nothing. A capture that already ended, or one asked for after
+  // this, is not touched. Out of line: the capture it stops holds the clipboard thread.
+  if(method=="stopCapture"){
+    const auto owner=State::JobOwner(*args);
+    if(args->size()!=1||!Identifier(owner)){result->Error("clipboard_transfer_failed","Invalid clipboard message.");return;}
+    {std::lock_guard lock(state_->mutex);
+      for(auto& job:state_->jobs)if(job.method=="capture"&&State::JobOwner(job.args)==owner)job.stopCapture=true;
+      if(state_->runningCapture==owner)state_->captureStop=true;}
+    result->Success();return;
   }
   if(method=="observePendingSequence"){
     // Read on the clipboard thread, in order after a queued cancellation barrier (see Run).

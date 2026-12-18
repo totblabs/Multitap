@@ -142,9 +142,16 @@ export function backfillUsage(store, now = Date.now()) {
 }
 
 // A sign-in's annotations, where the broker learns them: the address of the
-// request that signed in, and the version a client names in its own reports.
-export function noteLogin(store, hash, { address } = {}) {
-  try { if (hashPattern.test(hash ?? '') && safeAddress(address)) store.db.prepare('UPDATE usage_logins SET address=? WHERE token_hash=?').run(safeAddress(address), hash); } catch { /* History never blocks a sign-in. */ }
+// request that signed in, the platform the app names there (the Android app
+// signs in under the Windows app's one-sign-in rule, so the issuer alone says
+// "windows"; a browser sign-in stays "web"), and the version a client names in
+// its own reports.
+export function noteLogin(store, hash, { address, platform } = {}) {
+  try {
+    if (!hashPattern.test(hash ?? '')) return;
+    if (safeAddress(address)) store.db.prepare('UPDATE usage_logins SET address=? WHERE token_hash=?').run(safeAddress(address), hash);
+    if (platform === 'android' || platform === 'windows') store.db.prepare("UPDATE usage_logins SET platform=? WHERE token_hash=? AND issuer IS NOT 'browser-console'").run(platform, hash);
+  } catch { /* History never blocks a sign-in. */ }
 }
 export function noteLoginEnd(store, hash, reason) {
   try {
@@ -216,6 +223,9 @@ export class UsageRecorder {
       db.prepare(`INSERT OR IGNORE INTO usage_connections(session_id,user_id,desktop_id,desktop_name,mode,started_at,last_seen_at,platform,client_version,address)
         VALUES(?,?,?,?,?,?,?,?,?,?)`).run(session.id, session.userId, session.desktopId, String(name).slice(0, 200), 'stream', at, at,
         session.touchInput ? 'android' : login?.platform ?? null, login?.client_version ?? null, address);
+      // Only the Android app connects with touch input. A released one names no
+      // platform at sign-in, so its sign-in said "windows" until now.
+      if (session.touchInput && login?.platform === 'windows') db.prepare("UPDATE usage_logins SET platform='android' WHERE token_hash=? AND platform='windows'").run(session.tokenHash);
       this.open.set(session.id, session);
     } catch { /* History never blocks a connection. */ }
   }

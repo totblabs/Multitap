@@ -80,7 +80,9 @@ export class MfaProvider {
       ...this.#snapshot(actual.user, actual.generation), ...time, at: time.wall, until: time.wall + ttl,
       origin: context.origin, purpose: context.purpose, policy: structuredClone(policy), loginContextRequested, attempts: 0,
     });
-    return { mfa: { protocol: 'mfa-v1', challengeToken, expiresAt: new Date(time.wall + ttl).toISOString(), methods: ['totp', 'recovery'] } };
+    // expiresInMs: clients count from receipt, as their clocks can be minutes
+    // off this one. Every client reads the challenge's keys by name.
+    return { mfa: { protocol: 'mfa-v1', challengeToken, expiresAt: new Date(time.wall + ttl).toISOString(), expiresInMs: ttl, methods: ['totp', 'recovery'] } };
   }
   #budget(userId) {
     const now = this.#time().wall, old = this.#store.db.prepare('SELECT * FROM mfa_failure_budgets WHERE user_id=?').get(userId);
@@ -134,7 +136,10 @@ export class MfaProvider {
     if (input.code !== undefined) {
       const secret = openFactor(this.#vault, actual.user.id, actual.generation, actual.factor.factor_ciphertext);
       try {
-        const step = matchingStep(secret, input.code, budget.at, actual.factor.last_accepted_step);
+        // The code is the phone's code for now. budget.at never goes back (the
+        // failure window and blocks must not end early when the clock is set
+        // back), so after a clock that ran ahead it is in the future.
+        const step = matchingStep(secret, input.code, this.#time().wall, actual.factor.last_accepted_step);
         if (step !== null) accepted = this.#store.db.prepare('UPDATE account_mfa SET last_accepted_step=? WHERE user_id=? AND generation=? AND last_accepted_step=?')
           .run(step, actual.user.id, actual.generation, actual.factor.last_accepted_step).changes === 1;
       } finally { secret.fill(0); }
@@ -250,7 +255,9 @@ export class MfaProvider {
           ciphertext: sealFactor(this.#vault, actual.user.id, generation, secret), attempts: 0 };
         const setupToken = this.#allocate(this.#setups, value), encoded = base32(secret);
         const label = encodeURIComponent('Multitap:' + actual.user.username);
-        return { protocol: 'mfa-v1', setupToken, expiresAt: new Date(value.until).toISOString(), secret: encoded,
+        // Installed apps read exactly five keys here, so the lifetime goes
+        // only to a client that asked for it (principal.lifetime).
+        return { protocol: 'mfa-v1', setupToken, expiresAt: new Date(value.until).toISOString(), ...(principal.lifetime ? { expiresInMs: ttl } : {}), secret: encoded,
           uri: `otpauth://totp/${label}?secret=${encoded}&issuer=Multitap&algorithm=SHA1&digits=6&period=30` };
       } finally { secret.fill(0); }
     }
@@ -269,7 +276,7 @@ export class MfaProvider {
         const budget = this.#budget(current.user.id);
         if (budget.blocked > budget.at) { this.#saveBudget(budget); return { error: new HttpError(429, 'too_many_attempts') }; }
         const secret = openFactor(this.#vault, current.user.id, setup.nextGeneration, setup.ciphertext);
-        let step; try { step = matchingStep(secret, input.code, budget.at); } finally { secret.fill(0); }
+        let step; try { step = matchingStep(secret, input.code, this.#time().wall); } finally { secret.fill(0); }
         if (step === null) {
           const blocked = this.#fail(budget, 'setup');
           this.#saveBudget(budget); return { error: new HttpError(blocked ? 429 : 400, blocked ? 'too_many_attempts' : 'mfa_invalid_code') };

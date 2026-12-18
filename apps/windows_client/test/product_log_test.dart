@@ -66,6 +66,45 @@ void main(){
     log.dispose();restored.dispose();
     // Preserve the bounded, synthetic QA history as an artifact.
   });
+  test('a run that wrote more than ten segments keeps its newest records', () async {
+    final directory = await Directory.systemTemp.createTemp('multitap-log-');
+    addTearDown(() => directory.delete(recursive: true));
+    // An earlier run (its start in microseconds, and its process) that wrote
+    // segments 0 to 12, each holding a record that names it.
+    const run = '1700000000000000.4242';
+    for (var segment = 0; segment <= 12; segment++) {
+      final entry = ProductLogEntry(
+        DateTime.utc(2026, 12, 1, 0, segment),
+        LogEvent.viewportResult,
+        {'ok': false, 'width': segment},
+      );
+      await File(
+        '${directory.path}${Platform.pathSeparator}events.$run.$segment.jsonl',
+      ).writeAsString('${jsonEncode(entry.toJson())}\n');
+    }
+    final log = ProductLog();
+    await log.initialize(directory);
+    expect(log.storageAvailable, isTrue);
+    // The eight newest segments are read, the newest last (compared as text,
+    // 10 to 12 sorted below 2 and were neither read nor kept).
+    expect([for (final entry in log.entries) entry.values['width']], [
+      for (var segment = 5; segment <= 12; segment++) segment,
+    ]);
+    final names = [
+      for (final entity in await directory.list().toList())
+        entity.uri.pathSegments.last,
+    ];
+    expect(names, hasLength(ProductLog.maximumFiles));
+    // The new run's first segment and the earlier run's seven newest.
+    expect(
+      [
+        for (final name in names)
+          if (name.startsWith('events.$run.')) int.parse(name.split('.')[3]),
+      ]..sort(),
+      [for (var segment = 6; segment <= 12; segment++) segment],
+    );
+    log.dispose();
+  });
   testWidgets('log viewer displays host restart evidence and filters attention', (tester)async{
     await tester.pumpWidget(MaterialApp(home:Builder(builder:(context)=>TextButton(
       onPressed:()=>showProductLog(context,loadHost:()async=>[

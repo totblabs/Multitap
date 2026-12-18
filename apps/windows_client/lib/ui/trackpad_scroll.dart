@@ -6,6 +6,12 @@ typedef WheelStep = ({int delta, bool horizontal});
 /// total before differencing, keeping fractional motion across tiny updates.
 /// A Windows wheel detent is 120 units, about three 16-dip lines of text.
 class TrackpadScroll {
+  TrackpadScroll({this.wheelMultiplier});
+
+  /// The Windows engine's pixels per wheel notch (WindowsWheel.multiplier).
+  /// Null: every wheel message is one notch.
+  final int? wheelMultiplier;
+
   int? _pointer;
   int? _device;
   bool? _horizontal;
@@ -70,14 +76,29 @@ class TrackpadScroll {
     return delta == 0 ? null : (delta: delta, horizontal: horizontal);
   }
 
-  /// Physical wheel messages remain one detent. Do not consume a separate
-  /// mouse while a precision touchpad is active.
-  WheelStep? wheel(PointerScrollEvent event) {
+  /// A wheel message goes on at its own size: a fine wheel's 30-unit step is
+  /// 30 units on the desktop, not a whole notch. The Windows engine made it
+  /// units / 120 * [wheelMultiplier] pixels and Flutter divided those by the
+  /// view's [devicePixelRatio]; both are undone. Without either, each message
+  /// is one notch. Do not consume a separate mouse while a precision touchpad
+  /// is active.
+  WheelStep? wheel(PointerScrollEvent event, {double? devicePixelRatio}) {
     if (_device == event.device) return null;
     final offset = event.scrollDelta;
     if (!offset.isFinite || offset == Offset.zero) return null;
     final horizontal = offset.dx.abs() > offset.dy.abs();
     final direction = horizontal ? offset.dx : -offset.dy;
-    return (delta: direction > 0 ? 120 : -120, horizontal: horizontal);
+    final multiplier = wheelMultiplier;
+    final ratio = devicePixelRatio;
+    if (multiplier == null ||
+        multiplier < 1 ||
+        ratio == null ||
+        !ratio.isFinite ||
+        ratio <= 0) {
+      return (delta: direction > 0 ? 120 : -120, horizontal: horizontal);
+    }
+    final units = direction * ratio * 120 / multiplier;
+    final delta = units.clamp(-12000.0, 12000.0).round();
+    return delta == 0 ? null : (delta: delta, horizontal: horizontal);
   }
 }

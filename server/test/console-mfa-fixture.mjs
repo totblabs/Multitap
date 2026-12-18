@@ -37,7 +37,7 @@ function fixture(responses){
     password(){ $('username').value='fixture-user';$('password').value='synthetic-password';$('login-form').dispatchEvent(new dom.Event('submit',{cancelable:true})); },
     submit(code,{recovery=false}={}){ $('mfa-recovery').checked=recovery;$('mfa-code').value=code;$('mfa-form').dispatchEvent(new dom.Event('submit',{cancelable:true})); },
     click(id){$(id).dispatchEvent(new dom.Event('click',{cancelable:true}));},
-    challenge(extra={}){return {status:202,body:{mfa:{protocol:'mfa-v1',challengeToken,expiresAt:new Date(wall+120000).toISOString(),methods:['totp','recovery'],...extra},csrfToken:mfaCsrf}};},
+    challenge(extra={}){return {status:202,body:{mfa:{protocol:'mfa-v1',challengeToken,expiresAt:new Date(wall+120000).toISOString(),expiresInMs:120000,methods:['totp','recovery'],...extra},csrfToken:mfaCsrf}};},
     advance(ms){wall+=ms;mono+=ms;},
     cleanup(){window.dispatchEvent(new Event('pagehide'));}
   };

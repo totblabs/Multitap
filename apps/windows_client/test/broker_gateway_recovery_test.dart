@@ -1,10 +1,15 @@
-// Real loopback HTTP parsing only; no proxy/TLS or production outage claim.
+// Real loopback HTTP and a TLS port that closes; no proxy or production outage
+// claim. One fake client stands for what the HTTP client reports in the
+// system's words.
+import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
+import 'dart:typed_data';
 
 import 'package:flutter/material.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:multitap_client/data/broker_api.dart';
+import 'package:multitap_client/data/broker_probe.dart';
 import 'package:multitap_client/data/broker_transport.dart';
 import 'package:multitap_client/data/stream_display_entry.dart';
 import 'package:multitap_client/models/desktop_machine.dart';
@@ -77,6 +82,50 @@ _loopback(Future<void> Function(HttpRequest request) list) async {
   );
 }
 
+class _Headers extends Fake implements HttpHeaders {
+  @override
+  void set(String name, Object value, {bool preserveHeaderCase = false}) {}
+}
+
+class _CutRequest extends Fake implements HttpClientRequest {
+  _CutRequest(this.error);
+  final Object error;
+  @override
+  final HttpHeaders headers = _Headers();
+  @override
+  bool followRedirects = true;
+  @override
+  Future<HttpClientResponse> close() => Future.error(error);
+  @override
+  void abort([Object? exception, StackTrace? stackTrace]) {}
+}
+
+/// Every request fails with [error] while its answer is awaited.
+class _CutClient extends Fake implements HttpClient {
+  _CutClient(this.error);
+  final Object error;
+  @override
+  Duration? connectionTimeout;
+  @override
+  Future<HttpClientRequest> openUrl(String method, Uri url) async =>
+      _CutRequest(error);
+  @override
+  void close({bool force = false}) {}
+}
+
+/// SO_LINGER on with no time: closing the socket resets the connection.
+RawSocketOption _resetOnClose() => Platform.isWindows
+    ? RawSocketOption(
+        RawSocketOption.levelSocket,
+        0x0080,
+        Uint8List.fromList([1, 0, 0, 0]),
+      )
+    : RawSocketOption(
+        RawSocketOption.levelSocket,
+        Platform.isLinux || Platform.isAndroid ? 13 : 0x0080,
+        Uint8List(8)..buffer.asByteData().setInt32(0, 1, Endian.host),
+      );
+
 void main() {
   setUp(BrokerTransport.clear);
   tearDown(BrokerTransport.clear);
@@ -131,6 +180,110 @@ void main() {
       );
     } finally {
       await broker.close();
+    }
+  });
+
+  test('A reset while the answer is awaited is waited out like a lost network', () async {
+    // A real reset on this Windows reads as connection_reset; whatever
+    // form it takes, it stays one the recovery waits out.
+    final broker = await _loopback((request) async {
+      final socket = await request.response.detachSocket(writeHeaders: false);
+      socket.setRawOption(_resetOnClose());
+      socket.destroy();
+    });
+    try {
+      await expectLater(
+        broker.api.desktops('fixture-only'),
+        throwsA(
+          isA<BrokerException>()
+              .having((e) => e.code, 'code', 'network_error')
+              .having((e) => e.reason, 'reason', isNotNull)
+              .having(
+                (e) => e.serverRestarting || e.networkUnavailable,
+                'waited out',
+                isTrue,
+              ),
+        ),
+      );
+    } finally {
+      await broker.close();
+    }
+  });
+
+  test('A cut the HTTP client reports only in the system\'s words is the network\'s', () async {
+    // A socket or TLS failure while the answer is awaited reaches the app
+    // as an HttpException holding the system's sentence and no code (a
+    // reset on Android: "Connection reset by peer").
+    final origin = Uri.parse('https://broker.example.test');
+    for (final (error, reason) in [
+      (const HttpException('Connection reset by peer'), 'network'),
+      (
+        const HttpException(
+          'An existing connection was forcibly closed by the remote host.',
+        ),
+        'network',
+      ),
+      (
+        const HttpException('Connection closed before full header was received'),
+        'connection_reset',
+      ),
+    ]) {
+      final api = HttpBrokerApi(origin: origin, client: _CutClient(error));
+      try {
+        await expectLater(
+          api.desktops('fixture-only'),
+          throwsA(
+            isA<BrokerException>()
+                .having((e) => e.code, 'code', 'network_error')
+                .having((e) => e.status, 'status', 0)
+                .having((e) => e.reason, 'reason', reason)
+                .having(
+                  (e) => e.serverRestarting || e.networkUnavailable,
+                  'waited out',
+                  isTrue,
+                ),
+          ),
+          reason: error.message,
+        );
+      } finally {
+        api.close();
+      }
+    }
+  });
+
+  test('A TLS handshake the server ends without a word is a restart, not a TLS fault', () async {
+    // A broker restarting or a proxy reloading takes the hello and closes.
+    final server = await ServerSocket.bind(InternetAddress.loopbackIPv4, 0);
+    final accepted = server.listen((socket) {
+      socket.listen((_) {}, onError: (Object _) {}, cancelOnError: true);
+      Timer(const Duration(milliseconds: 50), socket.destroy);
+    });
+    final origin = Uri.parse('https://127.0.0.1:${server.port}');
+    final api = HttpBrokerApi(origin: origin);
+    try {
+      await expectLater(
+        api.desktops('fixture-only'),
+        throwsA(
+          isA<BrokerException>()
+              .having((e) => e.code, 'code', 'network_error')
+              .having((e) => e.reason, 'reason', 'connection_reset')
+              .having((e) => e.serverRestarting, 'restarting', isTrue),
+        ),
+      );
+      await expectLater(
+        probeBroker(origin),
+        throwsA(
+          isA<BrokerProbeException>().having(
+            (e) => e.code,
+            'code',
+            'connection_reset',
+          ),
+        ),
+      );
+    } finally {
+      api.close();
+      await accepted.cancel();
+      await server.close();
     }
   });
 

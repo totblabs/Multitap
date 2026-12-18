@@ -57,6 +57,13 @@ void Pump() {
     TranslateMessage(&message); DispatchMessageW(&message);
   }
 }
+// Marked QA input passes every capture hook: F24 is never left down here.
+void ReleaseF24() {
+  INPUT up{}; up.type = INPUT_KEYBOARD; up.ki.wVk = VK_F24;
+  up.ki.dwFlags = KEYEVENTF_KEYUP; up.ki.dwExtraInfo = 0x54425141;
+  SendInput(1, &up, sizeof(INPUT));
+  Pump();
+}
 template <class Predicate> bool Wait(Predicate predicate, int milliseconds = 2500) {
   const auto until = std::chrono::steady_clock::now() + std::chrono::milliseconds(milliseconds);
   do { Pump(); if (predicate()) return true; Sleep(5); } while (std::chrono::steady_clock::now() < until);
@@ -128,6 +135,25 @@ int wmain(int argc, wchar_t** argv) {
     Check(events.empty(), "Injected F24 incorrectly re-entered remote stream");
     UnhookWindowsHookEx(observer); observer = nullptr;
 
+    // F24 down in Windows when capture begins: its press went to Windows, so
+    // its release must reach Windows too, or Windows keeps it down.
+    input.Capture(nullptr, false);
+    INPUT held{}; held.type = INPUT_KEYBOARD; held.ki.wVk = VK_F24; held.ki.dwExtraInfo = 0x54425141;
+    const int before_held = received_f24;
+    Check(GetForegroundWindow() == window, "Refusing SendInput outside QA foreground");
+    Check(SendInput(1, &held, sizeof(INPUT)) == 1, "QA F24 press failed");
+    Check(Wait([&] { return received_f24 == before_held + 1; }), "Held F24 did not reach own QA window");
+    capture();
+    held.ki.dwFlags = KEYEVENTF_KEYUP; held.ki.dwExtraInfo = 0;  // Through production dispatch.
+    const size_t before_release = events.size();
+    Check(SendInput(1, &held, sizeof(INPUT)) == 1, "QA F24 release failed");
+    const bool reached = Wait([&] { return received_f24 == before_held + 2; }, 1000);
+    const bool still_down = (GetAsyncKeyState(VK_F24) & 0x8000) != 0;
+    ReleaseF24();
+    Check(events.size() == before_release + 1 && !FieldBool(events.back(), "down") &&
+          FieldInt(events.back(), "vk") == VK_F24, "Held F24 release was not sent to the remote");
+    Check(reached && !still_down, "Held F24 release was kept from Windows (left down)");
+
     // The following vectors call production dispatch, not an OS physical keyboard.
     for (auto vector : std::vector<std::pair<UINT, UINT>>{
       {VK_HANGUL, 0xF2}, {VK_HANJA, 0xF1}, {VK_HANGUL, 0x38},
@@ -192,13 +218,15 @@ int wmain(int argc, wchar_t** argv) {
     current = nullptr;
     std::cout << "PASS actualHookRegistration=1 injectedF24PassThrough=2 actualOwnProcessFocusRelease=1 "
                  "idempotentUnhook=1 simulatedKoreanVkScan=3 simulatedWinAltTabCtrlShiftEsc=1 "
-                 "simulatedRepeat=4 simulatedTrackedModifierRelease=1 simulatedLoneCtrlAltKept=1"
+                 "simulatedRepeat=4 simulatedTrackedModifierRelease=1 simulatedLoneCtrlAltKept=1 "
+                 "heldF24ReleaseToWindows=1 "
                  "physicalKeysTested=0\n";
     CloseHandle(child.hThread); CloseHandle(child.hProcess);
     DestroyWindow(window); return 0;
   } catch (const std::exception& failure) {
     current = nullptr;
     if (observer) UnhookWindowsHookEx(observer);
+    ReleaseF24();
     if (peer_window) PostMessageW(peer_window, WM_CLOSE, 0, 0);
     if (child.hThread) CloseHandle(child.hThread);
     if (child.hProcess) CloseHandle(child.hProcess);

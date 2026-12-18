@@ -25,7 +25,7 @@ const descriptions = {
 };
 
 export function createConsoleAuthentication({document,request,begin,current,setBusy,confirmExisting,
-  onSession,onPassword,onError,discardLateSession=()=>{},origin,now=Date.now,
+  onSession,onPassword,onError,discardLateSession=()=>{},origin,
   monotonic=()=>globalThis.performance?.now?.() ?? Date.now(),schedule=setTimeout,cancel=clearTimeout}) {
   const $=id=>document.getElementById(id);
   let pending=null,timer=null,closed=false;
@@ -47,7 +47,9 @@ export function createConsoleAuthentication({document,request,begin,current,setB
   }
   function retire(){clearPending();passwordView();}
   function returnToPassword(message){retire();onPassword(message);}
-  function remaining(value){const wall=now(),mono=monotonic();if(wall<value.at||mono<value.mono)return 0;return Math.max(0,Math.min(value.until-wall,value.monoUntil-mono));}
+  // The server's lifetime counted on the monotonic clock only: the PC's wall
+  // clock can be minutes off the server's and neither ends nor extends it.
+  function remaining(value){const mono=monotonic();if(!Number.isFinite(mono)||mono<value.mono)return 0;return Math.max(0,value.monoUntil-mono);}
   function updateClock(){
     const value=pending;if(!value||!own(value.generation))return;
     const left=remaining(value);
@@ -67,14 +69,14 @@ export function createConsoleAuthentication({document,request,begin,current,setB
     $('mfa-code').placeholder=recovery?'': t('console.console-auth.16');
   }
   function receiveChallenge(data,generation){
-    if(!keys(data,['mfa','csrfToken'])||!keys(data.mfa,['protocol','challengeToken','expiresAt','methods'])||
+    if(!keys(data,['mfa','csrfToken'])||!keys(data.mfa,['protocol','challengeToken','expiresAt','expiresInMs','methods'])||
        data.mfa.protocol!=='mfa-v1'||!token(data.mfa.challengeToken)||!token(data.csrfToken)||
        typeof data.mfa.expiresAt!=='string'||!Array.isArray(data.mfa.methods)||data.mfa.methods.length<1||data.mfa.methods.length>2||
        new Set(data.mfa.methods).size!==data.mfa.methods.length||data.mfa.methods.some(value=>!['totp','recovery'].includes(value))) throw {code:'invalid_response'};
     if(new URL(origin).protocol!=='https:')throw {code:'mfa_requires_https'};
-    const at=now(),mono=monotonic(),until=Date.parse(data.mfa.expiresAt),left=until-at;
-    if(!Number.isFinite(until)||left<=0||left>120000)throw {code:'invalid_response'};
-    clearPending();pending={challengeToken:data.mfa.challengeToken,csrfToken:data.csrfToken,generation,at,mono,until,monoUntil:mono+left};
+    const mono=monotonic(),left=data.mfa.expiresInMs;
+    if(!Number.isFinite(Date.parse(data.mfa.expiresAt))||!Number.isSafeInteger(left)||left<1||left>120000||!Number.isFinite(mono))throw {code:'invalid_response'};
+    clearPending();pending={challengeToken:data.mfa.challengeToken,csrfToken:data.csrfToken,generation,mono,monoUntil:mono+left};
     $('password').value='';$('login-message').hidden=true;
     $('login-form').hidden=true;$('mfa-form').hidden=false;
     $('login-heading').textContent=t('console.console-auth.17');$('login-intro').textContent=t('console.console-auth.18');

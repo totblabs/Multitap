@@ -723,13 +723,20 @@ void main() {
     expect(h.capture.engages, 1);
     expect(find.byKey(waiting), findsNothing);
     expect(find.textContaining('롤 같은 일부 게임에서는'), findsNothing);
-    // Off: the VM's mouse goes away again.
+    // Off: the VM keeps the idle mouse for the next lock (each attach
+    // counts against the channel's 64); nothing feeds it without capture.
     await _back(tester);
     await _tapTile(tester);
+    expect(h.usbSocket.texts.where((t) => t['type'] == 'usb.detach'), isEmpty);
+    expect(h.usbNative.devices, [attach['device']]);
+    // On again: the same device, with no wait for the VM to take another.
+    await _turnOn(tester, h);
     expect(
-      h.usbSocket.texts.where((t) => t['type'] == 'usb.detach'),
+      h.usbSocket.texts.where((t) => t['type'] == 'usb.attach'),
       hasLength(1),
     );
+    expect(h.capture.engages, 2);
+    expect(find.byKey(waiting), findsNothing);
     await _close(tester);
   });
 

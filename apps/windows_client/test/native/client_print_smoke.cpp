@@ -4,6 +4,7 @@
 // printer with the job output written to a file (print to file), and the
 // result is opened again and counted. Also the save path's link refusal and
 // the printers listing. Prints nothing; installs and changes no printer.
+// The print channel of a closing remote window with a stand-in print job.
 #include "client_print.h"
 #include <winspool.h>
 #include "client_print_fit.h"
@@ -14,6 +15,7 @@
 #include <winrt/Windows.Storage.Streams.h>
 #include <shcore.h>
 
+#include <atomic>
 #include <chrono>
 #include <cmath>
 #include <regex>
@@ -107,9 +109,63 @@ void CheckStatus() {
   for (const auto& printer : multitap::LocalPrinters()) if (printer.name == L"Microsoft Print to PDF") Require(multitap::LocalPrinterStatus(printer.name).empty(), "the in-box PDF printer is ready");
 }
 
+// A remote window closing while its print still renders pages: the window
+// thread (every window of the app) does not wait for it. The print goes on by
+// itself, at the latest until the app ends (FinishClosed); the request queued
+// behind it is answered without being run, and the print as still in progress.
+// Its wait for the spooler's report is told to end (the job is the spooler's).
+struct Answer { bool answered = false, error = false; flutter::EncodableValue value; };
+class Recorder final : public flutter::MethodResult<flutter::EncodableValue> {
+ public:
+  explicit Recorder(Answer* answer) : answer_(answer) {}
+ protected:
+  void SuccessInternal(const flutter::EncodableValue* result) override { answer_->answered = true; if (result) answer_->value = *result; }
+  void ErrorInternal(const std::string&, const std::string&, const flutter::EncodableValue*) override { answer_->answered = answer_->error = true; }
+  void NotImplementedInternal() override { answer_->answered = answer_->error = true; }
+ private:
+  Answer* answer_;
+};
+void CheckClosingWindow() {
+  using V = flutter::EncodableValue; using M = flutter::EncodableMap;
+  const HANDLE started = CreateEventW(nullptr, TRUE, FALSE, nullptr), release = CreateEventW(nullptr, TRUE, FALSE, nullptr);
+  std::atomic<bool> finished{false}, stopSeen{false};
+  multitap::ClientPrintChannel::test_print = [&](const std::wstring&, const std::wstring&, int, const std::wstring&, const multitap::PrintProgressFn&, HANDLE stop) {
+    SetEvent(started);
+    WaitForSingleObject(release, 10000);  // pages still rendering, at most 10 s
+    stopSeen = stop && WaitForSingleObject(stop, 0) == WAIT_OBJECT_0;
+    finished = true;
+    return multitap::LocalPrintOutcome{true, "", 1};
+  };
+  const HWND window = CreateWindowExW(0, L"STATIC", L"", 0, 0, 0, 0, 0, HWND_MESSAGE, nullptr, nullptr, nullptr);
+  Answer print, printers;
+  auto channel = std::make_unique<multitap::ClientPrintChannel>(window);
+  channel->Handle(flutter::MethodCall<V>("print", std::make_unique<V>(M{{V("path"), V(std::string("document.pdf"))}, {V("printer"), V(std::string("Multitap test printer"))},
+                                                                     {V("copies"), V(1)}, {V("title"), V(std::string("closing"))}})),
+                  std::make_unique<Recorder>(&print));
+  Require(WaitForSingleObject(started, 10000) == WAIT_OBJECT_0, "the stand-in print started");
+  channel->Handle(flutter::MethodCall<V>("printers", nullptr), std::make_unique<Recorder>(&printers));
+  const auto began = std::chrono::steady_clock::now();
+  channel.reset();
+  const auto waited = std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - began).count();
+  Require(waited < 500, "closing the window did not wait for the running print");
+  Require(!finished, "the print was still running when the window had closed");
+  const auto* outcome = std::get_if<M>(&print.value);
+  Require(print.answered && !print.error && outcome && outcome->at(V("ok")) == V(true) && outcome->at(V("code")) == V(std::string("print_in_progress")),
+          "the running print was answered as still in progress");
+  Require(printers.answered && !printers.error && printers.value.IsNull(), "the request queued behind it was answered without being run");
+  SetEvent(release);
+  multitap::ClientPrintChannel::FinishClosed();
+  Require(finished, "the print went on to its end after the window closed");
+  Require(stopSeen, "the print was told to stop waiting for the spooler");
+  multitap::ClientPrintChannel::test_print = nullptr;
+  DestroyWindow(window); CloseHandle(started); CloseHandle(release);
+  std::cout << "{\"closingWindowWaitedMs\":" << waited << "}\n";
+}
+
 int main() {
   CheckFit();
   CheckStatus();
+  CheckClosingWindow();
   winrt::init_apartment(winrt::apartment_type::multi_threaded);
   const auto root = std::filesystem::temp_directory_path() / (L"multitap-client-print-" + std::to_wstring(GetCurrentProcessId()));
   std::error_code ignored; std::filesystem::remove_all(root, ignored); std::filesystem::create_directories(root);

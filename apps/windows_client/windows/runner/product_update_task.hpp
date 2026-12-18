@@ -83,24 +83,16 @@ class ProductUpdateTask {
     // The handle is the elevated update instance (the installed client EXE
     // started through UAC) for the unelevated client, or the installer itself
     // for Host settings. The instance's fixed exit codes name why it ended.
+    const bool ended=signal==WAIT_OBJECT_0+1;
     DWORD exitCode=STILL_ACTIVE;
-    const std::string helperFailure=signal==WAIT_OBJECT_0+1&&GetExitCodeProcess(installer,&exitCode)?StagedUpdateExitFailure(exitCode):std::string();
+    if(ended&&!GetExitCodeProcess(installer,&exitCode))exitCode=STILL_ACTIVE;
     CloseHandle(installer);CloseHandle(ready);
-    if(!helperFailure.empty()){store.Clear(product);return helperFailure;}
     const auto answer=store.Read(product);
-    const std::string outcome=answer&&answer->token==handoff->token?answer->outcome:std::string();
-    if(outcome=="failed"||outcome=="blocked"){
-      const std::string code=answer->code.empty()?"install_failed":answer->code;
-      store.Clear(product);
-      return code;
-    }
-    if(signal==WAIT_OBJECT_0+1&&outcome!="ready"){
-      // The installer ended without accepting the update: nothing changed.
-      store.Clear(product);
-      return "installer_exited";
-    }
-    // Ready, or still running after the bounded wait: the installer owns it.
-    state.closeApp=true;
+    const bool ours=answer&&answer->token==handoff->token;
+    const auto decision=DecideHandoff(ended,exitCode,ours?answer->outcome:std::string(),ours?answer->code:std::string());
+    // The record is the installer's only while it can use it.
+    if(!decision.failure.empty()){store.Clear(product);return decision.failure;}
+    state.closeApp=decision.close;
     return {};
   }
   HWND window_;std::shared_ptr<State> state_;

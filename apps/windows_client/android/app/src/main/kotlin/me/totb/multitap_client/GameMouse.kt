@@ -313,6 +313,11 @@ internal class GameMouseCapture(
     val usb get() = device != null
 
     fun input(buttonState: Int, dx: Float, dy: Float, wheel: Float, pan: Float, nowUs: Long) {
+        // Captured input never passes the Activity's dispatch (Android hands it
+        // to the focused view): it counts here as a person's input for the idle
+        // sign-out, and goes no further once the sign-in ended.
+        ClientAuthActivity.human(ClientAuthActivity.owner)
+        if (!ClientAuthActivity.check()) return
         val reports = state.input(buttonState, dx, dy, wheel, pan)
         val device = device
         if (device != null) {

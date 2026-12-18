@@ -147,14 +147,26 @@ test('immutable catalog content and release-note conflicts preserve the exact ol
     assert.deepEqual(await readFile(join(f.target,'releases.json')),manifest);assert.deepEqual(await readdir(f.target),['releases.json']);
   }
 });
-test('1024-entry raw cap never silently evicts old Windows or Android entries',async t=>{
-  const f=await fixture(t);await prepare(f);await oldCatalog(f,Array.from({length:1020},(_,i)=>entry('client',i+10)));
-  const manifest=await readFile(join(f.target,'releases.json'));
-  await assert.rejects(seedDownloadBundle(f.bundle,f.target),/catalog is full/);
-  assert.deepEqual(await readFile(join(f.target,'releases.json')),manifest);assert.deepEqual(await readdir(f.target),['releases.json']);
-  await writeFile(join(f.target,'releases.json'),JSON.stringify(Array.from({length:1019},(_,i)=>entry('client',i+10))));
+test('a full 1024-entry list makes room for a new release: the oldest of the longest series leaves, its notes stay',async t=>{
+  const f=await fixture(t);await prepare(f);
+  const hosts=Array.from({length:4},(_,i)=>entry('host',i+10)),clients=Array.from({length:1018},(_,i)=>({...entry('client',i+10),...(i===0?{changelog:'notes of the oldest'}:{})}));
+  await oldCatalog(f,[...hosts,...clients]);
+  for(const e of [hosts[0],clients[0],clients[2],clients[3]]) await writeFile(join(f.target,e.filename),bytes);
+  // Another file under a listed name is not the release the list named.
+  await writeFile(join(f.target,clients[1].filename),'another file');
   const result=await seedDownloadBundle(f.bundle,f.target);
-  assert.equal(result.catalogEntries,1024);assert.equal(result.history.recorded,1022);
+  assert.equal(result.seeded,5);assert.equal(result.catalogEntries,1024);
+  assert.deepEqual(result.droppedReleases,clients.slice(0,3).map(e=>e.filename),'the log names what left');
+  const names=JSON.parse(await readFile(join(f.target,'releases.json'))).map(e=>e.filename);
+  assert.deepEqual(names,[...hosts,...clients.slice(3),...f.entries].map(e=>e.filename),'nothing else changes or moves');
+  const files=await readdir(f.target);
+  assert.equal(files.includes(clients[0].filename),false);assert.equal(files.includes(clients[2].filename),false);
+  assert.equal(files.includes(clients[1].filename),true);assert.equal(files.includes(clients[3].filename),true);assert.equal(files.includes(hosts[0].filename),true);
+  assert.equal(result.history.recorded,1+4+1018+1+1,'Host 0.9.1 and 0.9.10-13, the clients, client 0.9.1 and Android 0.9.1');
+  const again=await seedDownloadBundle(f.bundle,f.target);
+  assert.equal(again.catalogChanged,false);assert.equal(again.droppedReleases,undefined,'the next start drops nothing more');
+  await writeFile(join(f.target,'releases.json'),JSON.stringify(Array.from({length:1019},(_,i)=>entry('client',i+10))));
+  assert.equal((await seedDownloadBundle(f.bundle,f.target)).droppedReleases,undefined,'1024 entries fit');
 });
 test('Docker bundle seed grows a 32-entry installation without changing existing history, payloads or vault bytes',async t=>{
   const f=await fixture(t);await prepare(f);

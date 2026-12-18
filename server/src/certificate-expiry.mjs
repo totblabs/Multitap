@@ -34,12 +34,18 @@ export function probeCertificate(origin, timeoutMs = 10000) {
   });
 }
 
+// The https:// address to look at: the main address, or the HTTPS one beside a
+// main address that is plain HTTP.
+export const monitoredOrigin = ({ publicOrigin, accessConfig }) => /^https:/.test(publicOrigin ?? '') || !accessConfig?.https?.enabled ? publicOrigin : accessConfig.https.origin;
+
 // A broker with its own TLS listener presents that certificate (the earliest
-// expiry of them); otherwise an https:// public origin is checked through the
-// network. Checked shortly after start and then every 6 hours.
+// expiry of them); otherwise an https:// origin is checked through the
+// network. Checked shortly after start and then every 6 hours; the files of an
+// own listener every 10 minutes, after `refresh` has read them again
+// (tls-listener.mjs), so a renewed certificate is in use soon.
 export class CertificateMonitor {
-  constructor({ store, listeners = [], origin = null, probe = probeCertificate, now = Date.now, intervalMs = 6 * 3600000, firstDelayMs = 30000 }) {
-    Object.assign(this, { store, listeners, origin, probe, now, intervalMs, firstDelayMs, timer: null, closed: false, current: null, recorded: null });
+  constructor({ store, listeners = [], origin = null, refresh = null, probe = probeCertificate, now = Date.now, intervalMs = 6 * 3600000, listenerIntervalMs = 600000, firstDelayMs = 30000 }) {
+    Object.assign(this, { store, listeners, origin, refresh, probe, now, intervalMs, listenerIntervalMs, firstDelayMs, timer: null, closed: false, current: null, recorded: null });
   }
   source() { return this.listeners.length ? 'listener' : /^https:/.test(this.origin ?? '') ? 'origin' : null; }
   status() {
@@ -50,6 +56,7 @@ export class CertificateMonitor {
     const source = this.source(), checkedAt = new Date(this.now()).toISOString();
     if (!source) return this.status();
     let certificate;
+    if (source === 'listener') await this.refresh?.(this.listeners);
     try { certificate = source === 'listener' ? this.listeners.reduce((a, b) => (b.expiresAt < a.expiresAt ? b : a)) : await this.probe(this.origin); }
     catch { this.current = { state: 'unknown', source, checkedAt, errorCode: 'tls_check_failed' }; return this.current; }
     if (this.closed) return this.status();
@@ -68,7 +75,7 @@ export class CertificateMonitor {
   start() { this.schedule(this.firstDelayMs); return this; }
   schedule(delay) {
     if (this.closed) return;
-    this.timer = setTimeout(async () => { try { await this.check(); } catch { /* The next check tries again. */ } this.schedule(this.intervalMs); }, delay);
+    this.timer = setTimeout(async () => { try { await this.check(); } catch { /* The next check tries again. */ } this.schedule(this.source() === 'listener' ? this.listenerIntervalMs : this.intervalMs); }, delay);
     this.timer.unref?.();
   }
   close() { this.closed = true; clearTimeout(this.timer); }

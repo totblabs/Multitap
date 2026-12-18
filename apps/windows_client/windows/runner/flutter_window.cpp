@@ -18,6 +18,7 @@
 #include <cmath>
 #include "local_monitor_layout.h"
 #include "product_update.hpp"
+#include "../../../../native/windows_admin/setup_close.hpp"
 #include "resource.h"
 #include "window_geometry.hpp"
 #include "flutter/generated_plugin_registrant.h"
@@ -38,6 +39,14 @@ constexpr UINT_PTR kAuthenticationIdleTimer = 19042;
 // so a crash or forced exit still leaves a recent one.
 constexpr UINT_PTR kThumbnailTimer = 19041;
 constexpr UINT kThumbnailInterval = 60000;
+// A quit with nothing open (the tray menu's 완전 종료, the installer, Task
+// Manager, the app's own update) lets the app end its sign-in at the server
+// first (QuietExit); the window closes anyway after this long.
+constexpr UINT_PTR kQuietExitTimer = 19046;
+constexpr UINT kQuietExitMs = 4000;
+// Windows ending the session waits this long at most for the app's quiet exit
+// (the ends of the open connections and of the sign-in).
+constexpr DWORD kSessionEndWaitMs = 2000;
 
 using NoticeValue=flutter::EncodableValue;
 using NoticeMap=flutter::EncodableMap;
@@ -330,7 +339,13 @@ void FlutterWindow::CheckSessionWindowsClosed() {
     if (close_for_update_) {
       // The update asked this app to close: every remote window has finished its cleanup.
       close_for_update_ = false;
-      if (!session_owner_ && update_worker_ && update_worker_->Busy()) { ShowWindow(GetHandle(), SW_HIDE); DestroyWindow(GetHandle()); return; }
+      if (!session_owner_ && update_worker_ && update_worker_->Busy()) { ShowWindow(GetHandle(), SW_HIDE); if (!QuietExit()) DestroyWindow(GetHandle()); return; }
+    }
+    if (close_for_setup_) {
+      // The installer or the uninstaller asked this app to close: every remote window has finished its cleanup.
+      close_for_setup_ = false;
+      if (!quiet_exit_pending_) { ShowWindow(GetHandle(), SW_HIDE); if (!QuietExit()) DestroyWindow(GetHandle()); }
+      return;
     }
     if (close_parent && close_guard_.RequestClose()) PostMessageW(GetHandle(), WM_CLOSE, 0, 0);
   } else if (sessions_close_deadline_ && GetTickCount64() >= sessions_close_deadline_) {
@@ -1189,6 +1204,9 @@ bool FlutterWindow::OnCreate() {
       result->Success(V(true)); return;
     }
     if (call.method_name() == "close") {
+      // Windows is ending the session: the quiet exit is done. Nothing closes
+      // inside its message; Windows ends the process after the answer.
+      if (session_end_waiting_) { session_end_answered_ = true; result->Success(V(true)); return; }
       const bool allowed = close_guard_.RequestClose();
       if (allowed) PostMessageW(GetHandle(), WM_CLOSE, 0, 0);
       result->Success(V(allowed)); return;
@@ -1642,17 +1660,22 @@ FlutterWindow::MessageHandler(HWND hwnd, UINT const message,
                               LPARAM const lparam) noexcept {
   if(!GetHandle()&&session_destroyed_)return 0;
   if(message==WM_TIMER && wparam==kAuthenticationIdleTimer){CheckAuthenticationDeadline();return 0;}
+  if(message==WM_TIMER && wparam==kQuietExitTimer){KillTimer(hwnd,kQuietExitTimer);if(close_guard_.RequestClose())PostMessageW(hwnd,WM_CLOSE,0,0);return 0;}
   if(message==WM_ACTIVATE || message==WM_ACTIVATEAPP || message==WM_SHOWWINDOW)
     (session_owner_?session_owner_:this)->CheckAuthenticationDeadline();
   // Also drain completion on the next window message if PostMessage hit a full
   // queue. No worker thread calls Flutter or keeps a window/engine pointer.
   if(update_worker_)update_worker_->Complete();
   // Logoff and shutdown are never blocked and never ask anything; the tray
-  // icon goes quietly (Windows ends the process itself).
+  // icon goes quietly, the connections and the sign-in end at the server
+  // within kSessionEndWaitMs (Windows ends the process itself).
   {
     LRESULT end_result = 0;
     if (multitap::close::HandleSessionEnd(message, wparam, session_ending_, end_result,
-        [this] { if (tray_) tray_->RemoveIcon(); })) return end_result;
+        [this] {
+          if (tray_) tray_->RemoveIcon();
+          (session_owner_ ? session_owner_ : this)->FinishBeforeSessionEnds();
+        })) return end_result;
     // A close that arrives while Windows ends the session passes every question.
     if (message == WM_CLOSE && session_ending_) close_guard_.RequestClose();
   }
@@ -1690,7 +1713,7 @@ FlutterWindow::MessageHandler(HWND hwnd, UINT const message,
     // Manager. Nothing open: exit now. Connections that would end: confirm.
     if (message == WM_CLOSE && !session_owner_) {
       switch (multitap::close::Decide(multitap::close::Origin::kQuitRequest, CloseState())) {
-        case multitap::close::Action::kExit: close_guard_.RequestClose(); break;
+        case multitap::close::Action::kExit: if (QuietExit()) return 0; close_guard_.RequestClose(); break;
         case multitap::close::Action::kAskApp: AskToExit(); return 0;
         default: break;
       }
@@ -1811,9 +1834,25 @@ FlutterWindow::MessageHandler(HWND hwnd, UINT const message,
       // window closes through its normal cleanup first; the dashboard
       // closes when the last one is gone (CheckSessionWindowsClosed).
       if(HasSessionWindows()){close_for_update_=true;if(!sessions_closing_)RequestSessionWindowsClose("application_close",false);}
-      else{ShowWindow(hwnd,SW_HIDE);DestroyWindow(hwnd);}
+      else{ShowWindow(hwnd,SW_HIDE);if(!QuietExit())DestroyWindow(hwnd);}
     }
     return 0;
+  }
+  // setup-close-v1: the installer or the uninstaller closes the app; its own
+  // page already said that open windows close and connections end. Like the
+  // app's own update, every remote window ends through its normal cleanup first
+  // and nothing is asked; the answer tells the setup to wait for that.
+  if (const UINT setup_close = multitap::setup_close::Message(); setup_close && message == setup_close) {
+    switch (multitap::close::Decide(multitap::close::Origin::kSetupClose, CloseState())) {
+      case multitap::close::Action::kCloseSessions:
+        close_for_setup_ = true;
+        if (!sessions_closing_) RequestSessionWindowsClose("application_close", false);
+        return multitap::setup_close::kAccepted;
+      case multitap::close::Action::kExit:
+        if (!quiet_exit_pending_) { ShowWindow(hwnd, SW_HIDE); if (!QuietExit()) DestroyWindow(hwnd); }
+        return multitap::setup_close::kAccepted;
+      default: return 0;
+    }
   }
   if ((message == WM_HOTKEY && wparam == 4312) || message == WM_APP + 180) {
     if (remote_input_) remote_input_->Capture(nullptr, false);
@@ -1963,6 +2002,44 @@ void FlutterWindow::AskToExit() {
   RestoreFromTray();
   flutter::EncodableMap request{{flutter::EncodableValue("sessions"), flutter::EncodableValue(HasSessionWindows())}};
   close_channel_->InvokeMethod("requested", std::make_unique<flutter::EncodableValue>(std::move(request)));
+}
+
+// A quit with nothing open: the app ends its sign-in at the server first
+// (left alive, the next sign-in on this PC would ask to sign out "another
+// place"), without a question, and then closes through the close channel.
+// Only while the app listens (it set the guard dirty), once per quit, and
+// never longer than kQuietExitMs. False: close as before.
+bool FlutterWindow::QuietExit() {
+  const HWND window = GetHandle();
+  if (!window || quiet_exit_pending_ || !close_guard_.Dirty() || !close_channel_) return false;
+  quiet_exit_pending_ = true;
+  flutter::EncodableMap request{{flutter::EncodableValue("sessions"), flutter::EncodableValue(false)},
+                                {flutter::EncodableValue("quiet"), flutter::EncodableValue(true)}};
+  close_channel_->InvokeMethod("requested", std::make_unique<flutter::EncodableValue>(std::move(request)));
+  SetTimer(window, kQuietExitTimer, kQuietExitMs, nullptr);
+  return true;
+}
+
+// Windows is logging off or shutting down, and whichever of this app's windows
+// hears it first runs this for the main window: the app's quiet exit (each
+// remote window ends its connection, then the sign-in ends) while this
+// thread's messages are pumped, for at most kSessionEndWaitMs. Child objects
+// are only collected by the outer loop, so a window that closes meanwhile
+// stays valid; this window is not closed here.
+void FlutterWindow::FinishBeforeSessionEnds() {
+  multitap::close::WaitBeforeSessionEnds(
+      session_end_started_,
+      [this] {
+        if (!GetHandle() || !close_channel_ || !close_guard_.Dirty()) return false;
+        session_end_waiting_ = true;
+        flutter::EncodableMap request{{flutter::EncodableValue("sessions"), flutter::EncodableValue(HasSessionWindows())},
+                                      {flutter::EncodableValue("quiet"), flutter::EncodableValue(true)},
+                                      {flutter::EncodableValue("ending"), flutter::EncodableValue(true)}};
+        close_channel_->InvokeMethod("requested", std::make_unique<flutter::EncodableValue>(std::move(request)));
+        return true;
+      },
+      [this] { return session_end_answered_; }, kSessionEndWaitMs);
+  session_end_waiting_ = false;
 }
 
 void FlutterWindow::TrayToggle() {

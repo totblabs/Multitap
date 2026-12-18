@@ -54,7 +54,7 @@ DesktopMachine _vm(SessionCleanupState cleanup, {String id = 'pve-149'}) =>
     );
 
 class _Calls {
-  int opens = 0, refreshes = 0;
+  int opens = 0, refreshes = 0, rechecks = 0;
 
   // A list refresh keeps the same authenticated parent's callbacks, as the
   // real App does. Replacing callbacks models a different connection owner.
@@ -91,6 +91,7 @@ Future<void> _shell(WidgetTester t, DesktopMachine machine, _Calls calls) =>
         home: WorkspaceShell(
           onSignOut: () {},
           onRefresh: () => calls.refreshes++,
+          onRecheck: () => calls.rechecks++,
           machines: [machine],
           displayName: 'tester',
           serverOrigin: 'https://cloud.example.com',
@@ -199,7 +200,9 @@ void main() {
       expect(calls.opens, 0);
       expect(find.textContaining('연결하는 중'), findsWidgets);
       await t.pump(const Duration(seconds: 2));
-      expect(calls.refreshes, greaterThan(0));
+      // Its own look, not a refresh anybody pressed: a failure keeps the list.
+      expect(calls.rechecks, greaterThan(0));
+      expect(calls.refreshes, 0);
       expect(calls.opens, 0);
       // The broker reports the cleanup done: the connection opens once.
       await _shell(t, _vm(const SessionCleanupState()), calls);

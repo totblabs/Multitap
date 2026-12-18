@@ -1,7 +1,8 @@
 import { open, lstat } from 'node:fs/promises';
 import { constants } from 'node:fs';
-import { createPrivateKey, X509Certificate } from 'node:crypto';
+import { createHash, createPrivateKey, X509Certificate } from 'node:crypto';
 import { createSecureContext } from 'node:tls';
+import { pemCertificate } from './certificate-expiry.mjs';
 
 async function protectedPem(path, maximum) {
   const before = await lstat(path);
@@ -30,7 +31,7 @@ async function protectedPem(path, maximum) {
 }
 
 // Explicit startup only. Importing this module never reads a certificate/key.
-// No self-signed certificate generation, automatic renewal or trust changes.
+// No self-signed certificate generation, requesting a certificate or trust changes.
 export async function loadTlsListener(files) {
   if (files === null) return null;
   let key, transferred = false;
@@ -47,4 +48,29 @@ export async function loadTlsListener(files) {
     return options;
   } catch { throw Error('invalid_tls_credentials'); }
   finally { if (!transferred) key?.fill(0); }
+}
+
+const pemHash = pem => createHash('sha256').update(pem).digest('hex');
+// One listener's certificate as the expiry check sees it (certificate-expiry.mjs).
+export const servedCertificate = (tls, files) => ({ ...pemCertificate(tls.cert), files, pem: pemHash(tls.cert), listener: null, unreadable: false });
+
+// The operator renews the files; the listener read them when it started. They
+// are read again at every expiry check, and a changed certificate is presented
+// to new connections from then on, without a restart. Files that do not load (being
+// replaced right now, or not matching) leave the one in use; the log says so once.
+export async function refreshServedCertificates(served, { load = loadTlsListener, report = () => {} } = {}) {
+  for (const entry of served) {
+    if (!entry.listener || !entry.files) continue;
+    let tls;
+    try { tls = await load(entry.files); }
+    catch { if (!entry.unreadable) { entry.unreadable = true; report({ event: 'tls_certificate_unreadable', message: 'The certificate files could not be read. The server keeps using the certificate it already has, but would not start again with these files.' }); } continue; }
+    try {
+      entry.unreadable = false;
+      const pem = pemHash(tls.cert);
+      if (pem === entry.pem) continue;
+      entry.listener.setSecureContext(tls);
+      Object.assign(entry, pemCertificate(tls.cert), { pem });
+      report({ event: 'tls_certificate_replaced', expiresAt: new Date(entry.expiresAt).toISOString() });
+    } finally { tls.key.fill(0); }
+  }
 }

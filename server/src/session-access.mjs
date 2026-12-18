@@ -60,7 +60,13 @@ export class SessionAccess {
         !integer(p.challengesPerAccount, 1, p.maximumChallenges) || !integer(p.maximumActivityEntries, 1, 100000) || !integer(p.sweepBatch, 1, 10000)) fail('invalid_session_access_policy');
     this.#authority = authority; this.#now = now; this.#random = randomBytes; this.#policy = Object.freeze(p);
   }
-  #time() { const now = this.#now(); if (!integer(now)) fail('session_access_clock_unavailable'); return now; }
+  // Time synchronisation can set the server's clock back (after a paused VM,
+  // for one). A sign-in or input stored a moment ago would then lie in the
+  // future, and the checks below refuse such a row as damaged: people who were
+  // typing lost their stream and were signed out. This clock never goes back;
+  // it waits until the wall clock is past the latest time it has used.
+  #latest = 0;
+  #time() { const now = this.#now(); if (!integer(now)) fail('session_access_clock_unavailable'); return this.#latest = Math.max(this.#latest, now); }
   #prune(now) { for (const [key, value] of this.#challenges) if (now >= value.expiresAt || now < value.issuedAt) this.#challenges.delete(key); }
   #currentBound(bound, now) {
     const current = accountFingerprint(sync(this.#authority.account(bound.accountId, now)));

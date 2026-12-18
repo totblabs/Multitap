@@ -27,7 +27,7 @@ Native provider(`drivers/display_bridge/`의 libvirtualdisplay SDK와 서명된 
 
 ## Windows 활성화 확인
 
-SDK가 target을 만든 것만으로는 준비가 아니다. 콘솔 세션의 worker가 새 generation의 target을 실제 Windows 구성에서 활성화하고 크기와 캡처를 확인해야 한다. 서비스가 같은 generation에 대해 `stable`을 저장하고 보호된 snapshot을 게시한 뒤에야 Host가 스트리밍 가능을 알린다. 그 전에는 `native_display_activation_pending`으로 보고한다. 이전 generation의 응답, 취소, 세션 변경, 게시 실패는 완료가 아니다.
+SDK가 target을 만든 것만으로는 준비가 아니다. 콘솔 세션의 worker가 새 generation의 target을 실제 Windows 구성에서 활성화하고 크기와 캡처를 확인해야 한다. 서비스가 같은 generation에 대해 `stable`을 저장하고 보호된 snapshot을 게시한 뒤에야 Host가 스트리밍 가능을 알린다. 그 전에는 `native_display_activation_pending`으로 보고한다. 이전 generation의 응답, 취소, 세션 변경, 게시 실패는 완료가 아니다. worker가 확인한 활성화를 `stable`로 저장하기 전에 확인이 멈추거나 세션이 바뀌거나 잠기면, 다음 확인이 같은 활성화를 다시 한다. 이미 켜진 구성이면 확인만 한다.
 
 ## controller가 살아 있을 때: 활성화만 다시 확인
 

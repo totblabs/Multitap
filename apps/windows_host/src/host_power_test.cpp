@@ -39,9 +39,13 @@ int main() {
     f.power.request(request("reboot"));
     require(f.calls == std::vector<bool>{true}, "다시 시작 asks Windows to restart once");
     require(f.sent == std::vector<std::string>{result("accepted", "")}, "accepted is reported");
-    f.power.request(request("shutdown"));
-    require(f.calls.size() == 1, "after an accepted request Windows is not asked again");
-    require(f.sent.back() == result("refused", "shutdown_in_progress"), "a second request is refused as in progress");
+    // While Windows shuts down it answers a second request itself.
+    f.answer = ERROR_SHUTDOWN_IN_PROGRESS; f.power.request(request("shutdown"));
+    require(f.calls == std::vector<bool>{true, false}, "a request after an accepted one asks Windows again");
+    require(f.sent.back() == result("refused", "shutdown_in_progress"), "a second request during the shutdown is refused as in progress");
+    // An application refused to close and Windows cancelled the restart: the PC runs on, and Windows answers the next request.
+    f.answer = ERROR_SUCCESS; f.power.request(request("reboot"));
+    require(f.calls.size() == 3 && f.sent.back() == result("accepted", ""), "a request after a cancelled restart is accepted");
   }
   {
     Fixture f;

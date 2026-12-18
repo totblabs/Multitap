@@ -48,6 +48,12 @@ void main() {
     final manual = layout.options(const StreamOptions(bitrate: 12000000));
     expect(manual.automaticBitrate, isFalse);
     expect(manual.bitrate, 12000000);
+    // So does the frame-rate limit the person chose.
+    for (final cap in [60, 90, 120]) {
+      final limited = layout.options(StreamOptions(rateCap: cap));
+      expect(limited.rateCap, cap);
+      expect(limited.rateChoice, cap);
+    }
   });
   test('mixed DPI physical monitors retain independent requested pixels and relative placement', () {
     final layout = LocalDisplayLayout.fromMap(physicalLayout());

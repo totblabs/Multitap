@@ -404,9 +404,14 @@ class ClipboardSession extends ChangeNotifier {
     final native = _nativeTail, delivery = _pendingDeliveryTail;
     final owned = _ownedWork.toList();
     try {
-      await Future.wait<void>([
-        native, delivery, ...owned,
-        if (transfer != null) transfer.done.future.catchError((Object _) {}),
+      // A close ends the wait: this retry runs in the watch queue, which the
+      // close drains before it finishes the running transfer.
+      await Future.any<void>([
+        Future.wait<void>([
+          native, delivery, ...owned,
+          if (transfer != null) transfer.done.future.catchError((Object _) {}),
+        ]),
+        _closeStarted.future,
       ]);
     } catch (_) { return false; }
     if (_closed || !ready || !_sharingRequested || !identical(sync, _sync) ||
@@ -691,6 +696,10 @@ class ClipboardSession extends ChangeNotifier {
   /// record's code); 0 not attributed.
   int _closeKind = 0;
 
+  /// The relay's reason for ending this pair, noted the moment it arrives
+  /// (see [_socketEnded]).
+  String? _endReason;
+
   /// The HTTP status of a refused dial ([_closeKind] 5).
   int? _dialStatus;
 
@@ -831,6 +840,14 @@ class ClipboardSession extends ChangeNotifier {
           // has just been published stalls behind its own
           // clipboard.complete until the user cancels it).
           final decoded = _decode(message), id = decoded?['requestId'];
+          // The relay sends its reason for ending the pair and closes at once:
+          // noted now, so a close that overtakes a busy lane still ends with it.
+          if (decoded != null &&
+              decoded.length == 2 &&
+              decoded['type'] == 'clipboard.error' &&
+              decoded['reason'] is String) {
+            _endReason = decoded['reason'] as String;
+          }
           // The end of a list this side is walking stops the walk now: the walk itself holds the pull lane.
           if (_pulls?.endWalk(decoded) == true) return;
           if (_pulls != null &&
@@ -858,14 +875,8 @@ class ClipboardSession extends ChangeNotifier {
               });
           _controlLane = work.catchError((Object _) {});
         },
-        onError: (_) {
-          _closeKind = 4;
-          unawaited(_transportFailed('clipboard_transport_closed'));
-        },
-        onDone: () {
-          _closeKind = 4;
-          unawaited(_transportFailed('clipboard_transport_closed'));
-        },
+        onError: (_) => _socketEnded(),
+        onDone: _socketEnded,
         cancelOnError: true,
       );
       await _ready.future.timeout(readyTimeout);
@@ -874,7 +885,20 @@ class ClipboardSession extends ChangeNotifier {
           final transfer = _transfer;
           if (transfer == null) return;
           final now = DateTime.now();
-          if (now.difference(transfer.at) > idleTimeout ||
+          // A copy waits its turn at the desktop while the desktop serves a
+          // paste on this PC: that paste's progress is the copy's own.
+          final served = _pulls?.servedAt;
+          final at = served != null && served.isAfter(transfer.at)
+              ? served
+              : transfer.at;
+          // The native capture bounds itself: a virtual source (the contents
+          // of a zip folder, mail attachments, a phone's photos) gives up
+          // after a minute without progress, and one that keeps delivering is
+          // read to its end. No idle limit while it reads; what follows counts
+          // its idle time from the answer (_captureSettled).
+          final reading = transfer.stage == 'capture' &&
+              transfer.capturePhase == _CapturePhase.invoked;
+          if ((!reading && now.difference(at) > idleTimeout) ||
               now.difference(transfer.started) > totalTimeout) {
             unawaited(_expireTransfer(transfer));
           }
@@ -943,6 +967,9 @@ class ClipboardSession extends ChangeNotifier {
       final outcome = transfer.capturePhase == _CapturePhase.preparing
           ? const _CaptureOutcome.notStarted()
           : _CaptureOutcome.returned(capture);
+      if (transfer.capturePhase == _CapturePhase.invoked) {
+        transfer.at = DateTime.now();
+      }
       transfer.capturePhase = _CapturePhase.settled;
       transfer.captureOutcome.complete(outcome);
     }
@@ -1215,10 +1242,13 @@ class ClipboardSession extends ChangeNotifier {
           final bridge = _bridge;
           // The clipboard of this PC changed: the offers made for the older copy are no longer served, whatever this one turns out to be.
           await _withdrawOwnOffers();
-          if (!_current(transfer) ||
-              !canSend ||
-              (transfer.automatic && !_sharingRequested)) {
-            return;
+          if (!_current(transfer)) return;
+          // Sharing was turned off (the user went back to a window of this PC)
+          // while the older offers were withdrawn: the copy ends now, as it
+          // does before, not when the idle limit takes it for the desktop not
+          // answering.
+          if (!canSend || (transfer.automatic && !_sharingRequested)) {
+            throw PlatformException(code: 'clipboard_cancelled');
           }
           // With the paste-pull profile a large copy of files and folders is
           // offered (kept natively under this transfer's id) instead of pushed.
@@ -1942,6 +1972,7 @@ class ClipboardSession extends ChangeNotifier {
                 ? _initializationReady : null,
             receivedRemoteSequence: _inheritedRemoteSequence,
             sendLocal: () => sendLocal(automatic: true),
+            sendLocalByUser: () => sendLocal(),
             receiveRemote: () => receiveRemote(automatic: true),
             // Such a Host announces a copy only after 250 ms of quiet; another
             // 300 ms here only delayed a file copy.
@@ -2818,8 +2849,12 @@ class ClipboardSession extends ChangeNotifier {
         }.contains(peerCode)
         ? peerCode
         : 'clipboard_transfer_failed';
-    final detail =
-        code == 'clipboard_limits_exceeded' && failure is PlatformException
+    // The limit that was met, or "protected": a copy marked for no
+    // monitoring (fixed values from the native adapter, never free text).
+    final detail = failure is PlatformException &&
+            (code == 'clipboard_limits_exceeded' ||
+                (code == 'clipboard_policy_denied' &&
+                    failure.message == 'protected'))
         ? failure.message
         : null;
     // Where it came from: the native adapter (1) or this session's own check or send (2, 6).
@@ -3002,6 +3037,19 @@ class ClipboardSession extends ChangeNotifier {
     if (transfer.sending && transfer.capturePhase == _CapturePhase.preparing) {
       _captureSettled(transfer, null);
     }
+    // A copy this PC is still reading (the contents of a zip folder, a phone's
+    // photos, mail attachments) stops now instead of being read to its end for
+    // nothing; its answer, clipboard_cancelled, settles the capture. Sent
+    // beside the native lane, which the capture holds.
+    if (transfer.sending &&
+        transfer.capturePhase == _CapturePhase.invoked &&
+        _bridge is ClipboardCaptureStopBridge) {
+      unawaited(
+        (_bridge as ClipboardCaptureStopBridge)
+            .stopCapture(_owner)
+            .then<void>((_) {}, onError: (Object _, StackTrace _) {}),
+      );
+    }
     final work = _finishOnce(
       transfer,
       code,
@@ -3168,8 +3216,22 @@ class ClipboardSession extends ChangeNotifier {
       if (transfer.sending) _sync?.confirmedLocal(transfer.sourceSequence);
       transferredBytes = totalBytes;
       if (!transfer.done.isCompleted) transfer.done.complete();
-    } else if (!transfer.done.isCompleted) {
-      transfer.done.completeError(ClipboardTransferException(code));
+    } else {
+      // A paste in the VM decides from this whether to send again, to let
+      // the desktop's own copy through, or to keep the key back.
+      if (transfer.sending &&
+          !echo &&
+          (transfer.automatic || transfer.sourceSequence != null)) {
+        _sync?.sentLocalEnded(
+          transfer.sourceSequence,
+          code == 'clipboard_policy_denied' && detail == 'protected'
+              ? ClipboardSync.protectedCopyEnd
+              : code,
+        );
+      }
+      if (!transfer.done.isCompleted) {
+        transfer.done.completeError(ClipboardTransferException(code));
+      }
     }
     notifyListeners();
   }
@@ -3199,6 +3261,21 @@ class ClipboardSession extends ChangeNotifier {
         }).catchError((Object _) {}),
       );
     });
+  }
+
+  /// The socket ended: with the relay's own reason when it sent one just
+  /// before (its message may still wait in the ordered lane), else as a lost
+  /// transport.
+  void _socketEnded() {
+    final reason = _endReason;
+    if (reason == null) {
+      _closeKind = 4;
+      unawaited(_transportFailed('clipboard_transport_closed'));
+      return;
+    }
+    final (code, detail) = specificLimit(_safeReason(reason));
+    _closeKind = 6;
+    unawaited(_transportFailed(code, detail: detail));
   }
 
   Future<void> _transportFailed(
@@ -3246,9 +3323,13 @@ class ClipboardSession extends ChangeNotifier {
 
   Future<void> close({String reason = 'clipboard_transport_closed'}) =>
       _closing ??= _close(reason);
+
+  /// Completed when the close begins (see [_retryRemoteInitialization]).
+  final _closeStarted = Completer<void>();
   Future<void> _close(String reason) async {
     if (_closed) return;
     _closed = true;
+    _closeStarted.complete();
     // The relay may close its socket while native cleanup is still running.
     // Record the cause that started this close together with its own status.
     final closeKind = _closeKind, dialStatus = _dialStatus;
@@ -3258,6 +3339,16 @@ class ClipboardSession extends ChangeNotifier {
     // The coordinator must observe closure even while an old native operation
     // is finishing. It still waits for close() before creating a new owner.
     notifyListeners();
+    // Pulls end with the channel: an Explorer paste in progress fails, offers
+    // are retired. They start ending now, beside the pending close: the
+    // clipboard thread acknowledges the pending owner's cancel only after it
+    // leaves a paste's stream read, which pullShutdown (answered at once)
+    // wakes. Awaited one after the other, the close waited for that read's
+    // own 30 s limit.
+    final pulls = _pulls;
+    final pullsClosed = pulls == null
+        ? Future<void>.value()
+        : Future<void>.sync(() => pulls.close(reason)).catchError((Object _) {});
     // Straight to native epoch invalidation; never wait behind a blocked STA.
     try {
       await _pendingClipboard?.close();
@@ -3267,10 +3358,7 @@ class ClipboardSession extends ChangeNotifier {
     } catch (_) {}
     _deadline?.cancel();
     _publishCheck?.cancel();
-    // Pulls end with the channel: an Explorer paste in progress fails, offers are retired.
-    try {
-      await _pulls?.close(reason);
-    } catch (_) {}
+    await pullsClosed;
     if (!_ready.isCompleted) {
       _ready.completeError(ClipboardTransferException(reason));
     }
@@ -3343,7 +3431,10 @@ class ClipboardSession extends ChangeNotifier {
     'clipboard_selected_file_changed' => l10n.originalFileChangedCopyAgain,
     'clipboard_offer_expired' => l10n.whatYouCopiedNoLonger,
     'clipboard_changed' => l10n.somethingNewWasCopiedSo,
-    'clipboard_policy_denied' => l10n.administratorDoesntAllowClipboardTransfer,
+    'clipboard_policy_denied' =>
+      detail == 'protected'
+          ? l10n.protectedCopySentWhenPasted
+          : l10n.administratorDoesntAllowClipboardTransfer,
     'clipboard_empty' =>
       _limits.formats ? l10n.nothingCopiedNoTextImage : l10n.nothingCopiedNoTextFile,
     // A pair without the formats profile (an older Host or client) moves only

@@ -19,9 +19,9 @@ import { requestLanguage } from './i18n.mjs';
 import { prefersHtml, renderLanding, renderDownloadPage, renderMissingRelease, latestFile } from './landing.mjs';
 import { serverUpdateDownloads } from './server-update-downloads.mjs';
 import { BackupService } from './backup.mjs';
-import { createReadStream } from 'node:fs';
+import { sendFile } from './send-file.mjs';
 import { activitySnapshot, localActivityRequest, localDesktopActivityTarget, desktopActivitySnapshot, connectionCounts, endConnections } from './activity.mjs';
-import { PowerControl } from './power.mjs';
+import { PowerControl, atMost } from './power.mjs';
 import { VmRelocation } from './vm-relocate.mjs';
 import { PcPower, dockerWakeBlock } from './pc-power.mjs';
 import { VmAudioControl, vmAudioProtocol } from './vm-audio.mjs';
@@ -39,7 +39,7 @@ import { serverAccessHash, endpointOrigins } from '../update/server-access-polic
 import { BrowserConsole, consoleHttpsPage, consoleHttpsPagePolicy, refusalPage } from './browser-console.mjs';
 import { RetentionSweeper } from './retention.mjs';
 import { UsageRecorder, noteLogin, noteClientReport } from './usage.mjs';
-import { clientSessionPolicy, pcSessionPolicy } from './client-session-policy.mjs';
+import { clientPlatform, clientSessionPolicy, pcSessionPolicy } from './client-session-policy.mjs';
 import { requestedSessionContext, existingLoginView } from './session-context.mjs';
 import { SessionAccess, SessionAccessError, sessionAccessProtocol } from './session-access.mjs';
 import { createSessionAccessStore } from './session-access-store.mjs';
@@ -135,7 +135,7 @@ function accessFailure(error) {
   return new HttpError(503, 'session_access_unavailable');
 }
 
-export async function buildServer({ store, vault, proxmox = new Proxmox(), publicOrigin, allowInsecureHttp = false, tls = null, accessConfig = undefined, accessRevision = null, accessInstallationId = null, accessIdentityFile = null, accessIdentityRead = null, accessOperationId = null, legacyAdminOrigin = null, bootstrap = false, setupOrigin = null, accessClient = null, restoreClient = null, backupDir = null, backupOptions = {}, deploymentKind = 'unknown', serverAddress = null, dataDir = null, downloadDir, serverUpdate = null, restartServer = null, sessionTtlMs = 8 * 60 * 60 * 1000, sessionMaxLifetimeMs = 7 * 24 * 60 * 60 * 1000, loginLimit = 8, addressLimit = 60, trustedProxies: proxies, initialSetupOptions = {}, relayOptions = {}, browserConsoleOptions = {}, powerOptions = {}, relocationOptions = {}, resourceOptions = {}, pcPowerOptions = {}, desktopEventOptions = {}, vmStateOptions = {}, catalogWatchOptions = {}, hostRequestOptions = {}, hostUpdateOptions = {}, sessionAccessOptions = {}, mfaOptions = {}, certificateMonitor = null, logger = console }) {
+export async function buildServer({ store, vault, proxmox = new Proxmox(), publicOrigin, allowInsecureHttp = false, tls = null, accessConfig = undefined, accessRevision = null, accessInstallationId = null, accessIdentityFile = null, accessIdentityRead = null, accessOperationId = null, legacyAdminOrigin = null, bootstrap = false, setupOrigin = null, accessClient = null, restoreClient = null, backupDir = null, backupOptions = {}, deploymentKind = 'unknown', serverAddress = null, dataDir = null, downloadDir, serverUpdate = null, restartServer = null, sessionTtlMs = 8 * 60 * 60 * 1000, sessionMaxLifetimeMs = 7 * 24 * 60 * 60 * 1000, loginLimit = 8, addressLimit = 60, trustedProxies: proxies, initialSetupOptions = {}, relayOptions = {}, browserConsoleOptions = {}, powerOptions = {}, relocationOptions = {}, resourceOptions = {}, pcPowerOptions = {}, desktopEventOptions = {}, vmStateOptions = {}, catalogWatchOptions = {}, hostRequestOptions = {}, hostUpdateOptions = {}, sessionAccessOptions = {}, mfaOptions = {}, proxmoxReadMs = undefined, certificateMonitor = null, logger = console }) {
   const strictAccess = accessConfig !== undefined || bootstrap;
   // A fresh installation has only its management listener, not a fabricated
   // public domain. Legacy direct API callers retain their negotiated profile.
@@ -283,7 +283,7 @@ export async function buildServer({ store, vault, proxmox = new Proxmox(), publi
   // their sound-card dialog (vm-audio.mjs).
   function withAudio(id, viewer) { const audio = vmAudio.listView(id, viewer); return audio ? { audio } : {}; }
   async function desktopSnapshot(hash, { refresh = true, origin = publicOrigin, signinProtocol } = {}) {
-    if (refresh) { await power.refresh(); void vmAudio.refreshStale(); }
+    if (refresh) { await power.refreshSoon(); void vmAudio.refreshStale(); }
     const current = store.authenticate(hash);
     if (!current) throw new HttpError(401, 'session_expired');
     if (current.must_change_credentials) throw new HttpError(428, 'credentials_change_required');
@@ -300,7 +300,7 @@ export async function buildServer({ store, vault, proxmox = new Proxmox(), publi
   async function refreshDesktopObservations(userIds) {
     // Slow background sync for changes made outside Multitap; watched power
     // changes arrive per VM (vm-state.mjs) and Host events instantly.
-    await power.refresh({ maxAgeMs: desktopEvents.watching ? Math.min(resourceMs, desktopSyncMs) : desktopSyncMs });
+    await power.refreshSoon({ maxAgeMs: desktopEvents.watching ? Math.min(resourceMs, desktopSyncMs) : desktopSyncMs });
     // Sound-card states refresh beside it, never inside the watchers' time limit.
     void vmAudio.refreshStale();
     if (!userIds.length) return;
@@ -310,7 +310,7 @@ export async function buildServer({ store, vault, proxmox = new Proxmox(), publi
     if (!rows.length) { powerTaskCursor = 0; return; }
     const batch = Array.from({ length: Math.min(16, rows.length) }, (_, index) => rows[(powerTaskCursor + index) % rows.length]);
     powerTaskCursor = (powerTaskCursor + batch.length) % rows.length;
-    await Promise.allSettled(batch.map(row => power.poll(row)));
+    await atMost(power.answerMs, Promise.allSettled(batch.map(row => power.poll(row))));
   }
   desktopEvents = new DesktopEvents({ store, publicOrigin, refresh: refreshDesktopObservations, snapshot: hash => desktopSnapshot(hash, { refresh: false }), ...desktopEventOptions });
   // A published/replaced release shows at once: the Host update view forgets
@@ -493,12 +493,12 @@ export async function buildServer({ store, vault, proxmox = new Proxmox(), publi
       if (await serveServerUpdate(req, res, path) || await servePublicPage(req, res, path, requestId, requestOrigin) || await serveDownload(req, res, path)) return;
       if (await serveReleaseHistory(req, res, url)) return;
       if (await browserConsole.serve(req, res, path, { origin: requestOrigin, headers: { ...securityHeaders, 'Cache-Control': 'no-store', 'X-Content-Type-Options': 'nosniff', 'Referrer-Policy': 'no-referrer', 'X-Request-Id': requestId } })) return;
-      if (req.method === 'GET' && assets.has(path)) {
+      if (['GET', 'HEAD'].includes(req.method) && assets.has(path)) {
         const asset = assets.get(path);
         res.writeHead(200, { 'Content-Type': asset.mime + (asset.mime.startsWith('text/') ? '; charset=utf-8' : ''), 'Cache-Control': 'no-store', 'X-Content-Type-Options': 'nosniff', 'Referrer-Policy': 'no-referrer', 'Content-Security-Policy': pagePolicy, ...securityHeaders });
         res.end(asset.bytes); return;
       }
-      if (req.method === 'GET' && (path === '/' || path === '/healthz')) {
+      if (['GET', 'HEAD'].includes(req.method) && (path === '/' || path === '/healthz')) {
         store.db.prepare('SELECT 1').get();
         // /healthz is always JSON. / answers JSON too unless the request
         // explicitly prefers text/html (a browser navigation); see landing.mjs.
@@ -563,7 +563,7 @@ export async function buildServer({ store, vault, proxmox = new Proxmox(), publi
               throw new HttpError(409, 'login_confirmation_required', 'login_confirmation_required', details);
             }
             sessionAccess.commitDirect(admission.admission, { tokenHash: tokenHash(token), ttlMs: sessionTtlMs, issuer: sessionPolicy.issuer ?? 'legacy' });
-            noteLogin(store, tokenHash(token), { address });
+            noteLogin(store, tokenHash(token), { address, platform: clientPlatform(req) });
             return { token, user, issuedAt, ttl: sessionTtlMs, issuer: sessionPolicy.issuer, sessionAccess: sessionAccess.describe(tokenHash(token)) };
           } catch (error) { throw accessFailure(error); }
         }
@@ -622,7 +622,7 @@ export async function buildServer({ store, vault, proxmox = new Proxmox(), publi
         const token = newToken();
         try { sessionAccess.confirm(input.challengeToken, { tokenHash: tokenHash(token), ttlMs: sessionTtlMs, issuer: context.issuer }); }
         catch (error) { throw accessFailure(error); }
-        noteLogin(store, tokenHash(token), { address });
+        noteLogin(store, tokenHash(token), { address, platform: clientPlatform(req) });
         const user = store.db.prepare('SELECT * FROM users WHERE id=?').get(context.userId);
         const currentSession = store.authenticate(tokenHash(token));
         if (!user || !currentSession) throw new HttpError(503, 'session_access_unavailable');
@@ -645,7 +645,7 @@ export async function buildServer({ store, vault, proxmox = new Proxmox(), publi
       // The standalone viewer shares password admission/session issuance. A
       // future MFA provider is passed here before any cookie can be issued.
       if (await browserConsole.handle(req, res, path, { origin: requestOrigin, body, send, login, confirmLogin, mfaRoutes })) return;
-      if (path.startsWith('/api/v1/admin/') && await adminRoutes({ store, vault, proxmox, relay, hostRoute, power, hostRequests, notices, resources: adminResources, login, mfaRoutes, passwordJob, body, backup, stream: entry => { res.writeHead(200, { 'Content-Type': 'application/octet-stream', 'Content-Length': entry.size, 'Content-Disposition': 'attachment; filename="' + entry.filename + '"', 'Cache-Control': 'no-store', 'X-Content-Type-Options': 'nosniff', 'Referrer-Policy': 'no-referrer', 'Content-Security-Policy': "default-src 'none'; frame-ancestors 'none'", ...securityHeaders, 'X-Request-Id': requestId }); const file = createReadStream(entry.path); file.once('error', () => res.destroy()); file.pipe(res); }, publicOrigin: requestOrigin, setupScriptSha256: () => proxmoxSetupSha256(requestOrigin), cookieScope: strictAccess ? requestOrigin : null, legacyCookieOrigin: legacyAdminOrigin, accessRuntime, accessAdmitted: config => { try { return resolveRequestAccess(req, config).origin; } catch { return null; } }, restartServer, hostRemovalActivity: id => desktopActivitySnapshot({ relay, vmAudio, store }, id), serverUpdate, initialSetup, certificates: certificateMonitor, agentAccess: { denied: () => vmStates.agentRefused(), reset: () => vmStates.resetAgentDenial() }, audioInventory: (config, vms) => vmAudio.observeInventory(config, vms), consoleAccess: { state: () => consolePrivilege, record: granted => { consolePrivilege = typeof granted === 'boolean' ? granted : null; } }, relocation: vmRelocation, serverInfo: { service: 'multitap-broker', version: VERSION, transport: strictAccess ? currentTransport : transport, listener: req.socket.localPort ? { address: req.socket.localAddress, port: req.socket.localPort } : null, deployment: { kind: deploymentKind, configured: deploymentKind !== 'unknown' }, udpPort: relayOptions.udp?.port ?? null, startedAt: new Date(brokerStartedAt).toISOString(), restart: { supported: typeof restartServer === 'function' }, update: { state: 'not_configured', feedConfigured: false, applySupported: false } } })(req, res, path, send)) return;
+      if (path.startsWith('/api/v1/admin/') && await adminRoutes({ store, vault, proxmox, proxmoxReadMs, relay, hostRoute, power, hostRequests, notices, resources: adminResources, login, mfaRoutes, passwordJob, body, backup, stream: entry => { res.writeHead(200, { 'Content-Type': 'application/octet-stream', 'Content-Length': entry.size, 'Content-Disposition': 'attachment; filename="' + entry.filename + '"', 'Cache-Control': 'no-store', 'X-Content-Type-Options': 'nosniff', 'Referrer-Policy': 'no-referrer', 'Content-Security-Policy': "default-src 'none'; frame-ancestors 'none'", ...securityHeaders, 'X-Request-Id': requestId }); sendFile(res, entry.path); }, publicOrigin: requestOrigin, setupScriptSha256: () => proxmoxSetupSha256(requestOrigin), cookieScope: strictAccess ? requestOrigin : null, legacyCookieOrigin: legacyAdminOrigin, accessRuntime, accessAdmitted: config => { try { return resolveRequestAccess(req, config).origin; } catch { return null; } }, restartServer, hostRemovalActivity: id => desktopActivitySnapshot({ relay, vmAudio, store }, id), serverUpdate, initialSetup, certificates: certificateMonitor, agentAccess: { denied: () => vmStates.agentRefused(), reset: () => vmStates.resetAgentDenial() }, audioInventory: (config, vms) => vmAudio.observeInventory(config, vms), consoleAccess: { state: () => consolePrivilege, record: granted => { consolePrivilege = typeof granted === 'boolean' ? granted : null; } }, relocation: vmRelocation, serverInfo: { service: 'multitap-broker', version: VERSION, transport: strictAccess ? currentTransport : transport, listener: req.socket.localPort ? { address: req.socket.localAddress, port: req.socket.localPort } : null, deployment: { kind: deploymentKind, configured: deploymentKind !== 'unknown' }, udpPort: relayOptions.udp?.port ?? null, startedAt: new Date(brokerStartedAt).toISOString(), restart: { supported: typeof restartServer === 'function' }, update: { state: 'not_configured', feedConfigured: false, applySupported: false } } })(req, res, path, send)) return;
       if (path === '/api/v1/hosts/requests' || path === '/api/v1/hosts/requests/status' || path === '/api/v1/hosts/requests/cancel') {
         if (req.method !== 'POST') throw new HttpError(405, 'method_not_allowed');
         const input = await body(req, path === '/api/v1/hosts/requests' ? 2048 : 512);
@@ -729,7 +729,8 @@ export async function buildServer({ store, vault, proxmox = new Proxmox(), publi
       if (mfaMatch) {
         const action = mfaMatch[1] ?? 'status';
         if (req.method !== (action === 'status' ? 'GET' : 'POST')) throw new HttpError(405, 'method_not_allowed');
-        send(action === 'setup' ? 201 : 200, await mfaRoutes.manage(action, action === 'status' ? {} : await body(req, 1024), { user, hash, purpose: 'client', admin: false })); return;
+        const lifetime = requestedSessionContext(req, 'x-multitap-mfa-lifetime');
+        send(action === 'setup' ? 201 : 200, await mfaRoutes.manage(action, action === 'status' ? {} : await body(req, 1024), { user, hash, purpose: 'client', admin: false, lifetime })); return;
       }
       if (path === '/api/v1/auth/idle' && req.method === 'PUT') {
         const input = await body(req, 1024); fields(input, ['enabled']);
@@ -1092,7 +1093,7 @@ export async function buildServer({ store, vault, proxmox = new Proxmox(), publi
       if (desktopMatch && (req.method === 'GET' || req.method === 'POST')) {
         let id; try { id = desktopId(decodeURIComponent(desktopMatch[1])); } catch { throw new HttpError(404, 'desktop_not_found'); }
         if (!store.hasListedDesktop(user.id, id)) throw new HttpError(404, 'desktop_not_found');
-        if (req.method === 'GET' && !desktopMatch[2]) { await power.refresh(); const viewer = store.authenticate(hash); if (!viewer) throw new HttpError(401, 'session_expired'); const current = store.listDesktops(user.id).find(value => value.id === id); if (!current) throw new HttpError(404, 'desktop_not_found'); const views = await withHostUpdates(vmStates.decorate(power.decorate(relay.decorate([current], user.id, requestOrigin), user.id)), viewer); const available = req.headers['x-multitap-signin-protocol'] === 'signin-stream-v1' ? relay.withSigninAvailability(views, hash, user.id) : views; if (!available[0]) throw new HttpError(404, 'desktop_not_found'); send(200, { desktop: available[0] }); return; }
+        if (req.method === 'GET' && !desktopMatch[2]) { await power.refreshSoon(); const viewer = store.authenticate(hash); if (!viewer) throw new HttpError(401, 'session_expired'); const current = store.listDesktops(user.id).find(value => value.id === id); if (!current) throw new HttpError(404, 'desktop_not_found'); const views = await withHostUpdates(vmStates.decorate(power.decorate(relay.decorate([current], user.id, requestOrigin), user.id)), viewer); const available = req.headers['x-multitap-signin-protocol'] === 'signin-stream-v1' ? relay.withSigninAvailability(views, hash, user.id) : views; if (!available[0]) throw new HttpError(404, 'desktop_not_found'); send(200, { desktop: available[0] }); return; }
         if (req.method === 'POST' && desktopMatch[2]) {
           // Older stream clients send an empty POST. New clients select a
           // connection mode only; no destination, port or Windows credentials.

@@ -15,6 +15,11 @@
 #include "gpu_video.h"
 #include "../../../../native/windows_video/lossless_tiles.hpp"
 namespace multitap {
+#ifdef MULTITAP_ENGINE_WAIT_HOOK
+// Tests only (engine_quiesce_smoke): run by the decode worker when it found
+// nothing to do, under the engine's lock, right before it waits.
+extern void (*engine_wait_hook)();
+#endif
 class RemoteEngine {
  public:
   // How this engine decodes and presents. The defaults are the CPU path (the

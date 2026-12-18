@@ -10,6 +10,7 @@ bool RemoteInput::Capture(HWND window, bool enabled) {
     ++capture_generation_;
     ++relative_toggle_generation_;
     pressed_.fill(false);
+    outside_.fill(false);
     toggle_held_ = false;
     text_input_enabled_ = false;
     text_high_surrogate_ = 0;
@@ -31,6 +32,11 @@ bool RemoteInput::Capture(HWND window, bool enabled) {
   window_ = window; active_ = this;
   hook_ = SetWindowsHookExW(WH_KEYBOARD_LL, Hook, GetModuleHandleW(nullptr), 0);
   if (!hook_) { active_ = nullptr; return false; }
+  // Read once the hook is in: from here every key event waits for it, so
+  // what Windows has down now is exactly what went down before capture.
+  for (size_t vk = 1; vk < outside_.size(); ++vk) {
+    outside_[vk] = (GetAsyncKeyState(static_cast<int>(vk)) & 0x8000) != 0;
+  }
   return true;
 }
 LRESULT CALLBACK RemoteInput::Hook(int code, WPARAM message, LPARAM data) {
@@ -69,10 +75,32 @@ bool RemoteInput::HandleKey(WPARAM message, const KBDLLHOOKSTRUCT& key, bool for
     // never send the remaining release through a successor input owner.
     if (capture_generation_ != generation) return true;
   }
+  // Shift, Ctrl and Alt down before capture went to Windows, not the desktop.
+  // A key pressed with them tells the desktop first: Ctrl held in a PC
+  // program, then V here, pastes there. Alone they are never pressed there.
+  if (down) {
+    struct Held { UINT vk; int32_t scan; bool extended; };
+    static constexpr Held kHeld[] = {
+        {VK_LSHIFT, 0x2a, false}, {VK_RSHIFT, 0x36, false},
+        {VK_LCONTROL, 0x1d, false}, {VK_RCONTROL, 0x1d, true},
+        {VK_LMENU, 0x38, false}, {VK_RMENU, 0x38, true}};
+    for (const auto& held : kHeld) {
+      if (held.vk == key.vkCode || !outside_[held.vk] || pressed_[held.vk]) continue;
+      pressed_[held.vk] = true;
+      const auto generation = capture_generation_;
+      callback_({
+          {V("type"), V("input")}, {V("event"), V("key")}, {V("vk"), V(static_cast<int32_t>(held.vk))},
+          {V("scan"), V(held.scan)}, {V("down"), V(true)}, {V("extended"), V(held.extended)}});
+      if (capture_generation_ != generation) return true;
+    }
+  }
   // WH_KEYBOARD_LL runs before Windows updates GetAsyncKeyState. Track the
   // captured stream itself, including left/right modifier release and repeats.
   const bool was_down = pressed_[key.vkCode];
   pressed_[key.vkCode] = down;
+  // Pressed before capture: the release is sent and also passed on.
+  const bool to_windows = !down && outside_[key.vkCode];
+  if (!down) outside_[key.vkCode] = false;
   const bool ctrl = pressed_[VK_CONTROL] || pressed_[VK_LCONTROL] || pressed_[VK_RCONTROL];
   const bool alt = pressed_[VK_MENU] || pressed_[VK_LMENU] || pressed_[VK_RMENU];
   const bool shift = pressed_[VK_SHIFT] || pressed_[VK_LSHIFT] || pressed_[VK_RSHIFT];
@@ -84,7 +112,7 @@ bool RemoteInput::HandleKey(WPARAM message, const KBDLLHOOKSTRUCT& key, bool for
       PostMessageW(GetAncestor(window_, GA_ROOT), kRelativeMouseToggleMessage,
                    relative_toggle_generation_, 0);
     }
-    return true;
+    return !to_windows;
   }
   if (down && ctrl && alt && ((shift && key.vkCode == VK_F12) || key.vkCode == VK_DELETE)) {
     const bool release_key = key.vkCode == VK_F12;
@@ -119,7 +147,7 @@ bool RemoteInput::HandleKey(WPARAM message, const KBDLLHOOKSTRUCT& key, bool for
       {V("type"), V("input")}, {V("event"), V("key")}, {V("vk"), V(static_cast<int32_t>(key.vkCode))},
       {V("scan"), V(scan)}, {V("down"), V(down)},
       {V("extended"), V(extended)}});
-  return key.vkCode != VK_NUMLOCK;
+  return key.vkCode != VK_NUMLOCK && !to_windows;
 }
 bool RemoteInput::HandleTextPacket(const KBDLLHOOKSTRUCT& key, bool down) {
   // VK_PACKET scanCode is a UTF-16 unit, never a hardware scan. Do not relay

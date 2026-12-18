@@ -88,9 +88,15 @@ class _PendingNative extends Fake implements NativeClipboardBridge {
 
   @override
   Future<void> pullAbort(String owner) async {}
+  /// A paste on this PC holds the clipboard thread in its stream read: that
+  /// thread acknowledges the pending owner's cancel only after pullShutdown
+  /// (answered at once, on the platform thread) wakes the read.
+  Completer<void>? heldRead;
   @override
   Future<void> pullShutdown(String owner, String reason) async {
     _noteClosing('pullShutdown.begin');
+    final held = heldRead;
+    if (held != null && !held.isCompleted) held.complete();
     _noteClosing('pullShutdown.bodyEnd');
   }
 
@@ -171,11 +177,29 @@ class _PendingNative extends Fake implements NativeClipboardBridge {
   }
 
   final captures = <bool>[];
+
+  /// Text on this PC's clipboard, sent from [source]; nothing when null.
+  ClipboardCapture? captured;
+  Uint8List source = Uint8List(0);
   @override
-  Future<ClipboardCapture> capture(String owner, {bool skipOwn = false}) {
+  Future<ClipboardCapture> capture(String owner, {bool skipOwn = false}) async {
     captures.add(skipOwn);
-    throw PlatformException(code: 'clipboard_empty');
+    final text = captured;
+    if (text == null) throw PlatformException(code: 'clipboard_empty');
+    return text;
   }
+
+  @override
+  Future<Uint8List> sourceChunk(
+    String owner,
+    int index,
+    int offset,
+    int length,
+  ) async => Uint8List.sublistView(source, offset, offset + length);
+
+  @override
+  Future<String> sourceDigest(String owner, int index) async =>
+      sha256.convert(source).toString();
 
   @override
   Future<ClipboardCapture> captureWithOffer(
@@ -184,9 +208,15 @@ class _PendingNative extends Fake implements NativeClipboardBridge {
     bool skipOwn = false,
   }) => capture(owner, skipOwn: skipOwn);
 
+  /// Remote arms that fail before one succeeds.
+  int armFailures = 0;
   @override
   Future<int> observePendingSequence(String owner, {required int epoch}) async {
     this.owner = owner;
+    if (armFailures > 0) {
+      armFailures--;
+      throw PlatformException(code: 'clipboard_busy');
+    }
     return sequence;
   }
 
@@ -243,6 +273,7 @@ class _PendingNative extends Fake implements NativeClipboardBridge {
     _noteClosing('cancelPendingOwner.begin');
     closedEpochs.add(epoch);
     if (lease?.epoch == epoch && !consumerCompleted) failConsumer();
+    await heldRead?.future;
     _noteClosing('cancelPendingOwner.bodyEnd');
   }
 
@@ -452,8 +483,10 @@ void main() {
     bool intent = true,
     bool toRemote = false,
     Duration idleTimeout = const Duration(seconds: 30),
+    int armFailures = 0,
   }) async {
-    final socket = base.ClipboardSocket(), bridge = _PendingNative();
+    final socket = base.ClipboardSocket(), bridge = _PendingNative()
+      ..armFailures = armFailures;
     final session = ClipboardSession(
       policy: toRemote ? _bothWays : _policy,
       url: Uri.parse(
@@ -515,12 +548,15 @@ void main() {
       Error.throwWithStackTrace(failure, startStack!);
     }
     await session.setSharingActive(true);
-    await until(tester, () => sent(socket, 'clipboard.watch').isNotEmpty);
+    // A failed remote arm sends no watch until a retry arms it.
+    if (armFailures == 0) {
+      await until(tester, () => sent(socket, 'clipboard.watch').isNotEmpty);
+    }
     return (
       session: session,
       socket: socket,
       bridge: bridge,
-      epoch: intent
+      epoch: intent && armFailures == 0
           ? sent(socket, 'clipboard.watch').last['watchEpoch'] as int
           : 0,
     );
@@ -1134,6 +1170,58 @@ void main() {
         isEmpty,
       );
       expect(f.bridge.manual, [bId]);
+    },
+    variant: TargetPlatformVariant.only(TargetPlatform.windows),
+  );
+  pendingTestWidgets(
+    'a lost channel does not wait for a paste on this PC to time out',
+    (tester) async {
+      final f = await connect(tester);
+      expect(f.epoch, greaterThan(0));
+      final held = f.bridge.heldRead = Completer<void>();
+      try {
+        await drainClose(
+          tester,
+          f.session.close,
+          () => 'busy=${f.session.busy} closed=${f.session.closed}',
+        );
+      } finally {
+        if (!held.isCompleted) held.complete();
+      }
+      expect(held.isCompleted, isTrue);
+      expect(f.bridge.closedEpochs, contains(f.epoch));
+    },
+    variant: TargetPlatformVariant.only(TargetPlatform.windows),
+  );
+  pendingTestWidgets(
+    'a lost channel does not wait for a watch retry that waits for the running transfer',
+    (tester) async {
+      // A new copy on this PC when the desktop's window became active, and
+      // the remote arm fails once: its retry comes 100 ms later, the
+      // automatic send of that copy 80 ms later.
+      final f = await connect(tester, toRemote: true, armFailures: 1);
+      f.bridge
+        ..source = Uint8List.fromList(utf8.encode('abc'))
+        ..captured = const ClipboardCapture(
+          format: 'text',
+          items: [ClipboardItem(size: 3)],
+        );
+      expect(
+        sent(f.socket, 'clipboard.watch').where((v) => v['enabled'] == true),
+        isEmpty,
+      );
+      // The desktop does not answer the send; the retry waits for it.
+      await until(tester, () => sent(f.socket, 'clipboard.begin').isNotEmpty);
+      await tester.pump(const Duration(milliseconds: 150));
+      await tester.runAsync(() async {});
+      expect(f.session.busy, isTrue);
+      await drainClose(
+        tester,
+        f.session.close,
+        () => 'busy=${f.session.busy} closed=${f.session.closed}',
+      );
+      expect(f.session.closed, isTrue);
+      expect(f.session.busy, isFalse);
     },
     variant: TargetPlatformVariant.only(TargetPlatform.windows),
   );

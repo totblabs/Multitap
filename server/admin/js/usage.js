@@ -33,7 +33,7 @@ export function connectedText(ms) {
 const niceDuration = ms => ([10, 20, 30, 60, 120, 180, 240, 360, 480, 720, 960, 1440].find(minutes => minutes * 60000 >= ms) ?? Math.ceil(ms / 21600000) * 360) * 60000;
 const platforms = { windows: 'Windows', android: 'Android', web: t('common.133') };
 const clientText = row => [platforms[row.platform] ?? null, row.version ? row.version.replace(/\+\d+$/, '') : null].filter(Boolean).join(' · ') || t('common.121');
-const endReasons = { logout: t('usage.6'), session_idle_timeout: t('usage.7'), pc_login_replaced: t('usage.8'), expired: t('usage.9'), ended: t('usage.10'), client_stopped: t('common.125'),
+const endReasons = { logout: t('usage.6'), session_idle_timeout: t('usage.7'), pc_login_replaced: t('usage.8'), expired: t('usage.9'), ended: t('usage.10'), client_stopped: t('common.125'), client_failed: t('usage.121'),
   client_disconnected: t('usage.11'), client_timeout: t('usage.12'), client_error: t('usage.13'), taken_over: t('usage.14'), server_stopping: t('usage.15'), server_restart: t('usage.16'),
   authorization_revoked: t('usage.17'), host_disconnected: t('usage.18'), host_revoked: t('usage.19'), host_maintenance: t('usage.20'), unknown: t('common.121') };
 const reasonText = event => event.live ? t('usage.21') : event.endReason ? endReasons[event.endReason] ?? t('usage.22') : event.endedAt ? t('usage.23') : t('usage.24');

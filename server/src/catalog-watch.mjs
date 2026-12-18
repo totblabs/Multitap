@@ -1,6 +1,7 @@
 import { createHash } from 'node:crypto';
 import { readFile, stat } from 'node:fs/promises';
 import { resolve } from 'node:path';
+import { maxReleaseManifestBytes } from './downloads.mjs';
 
 // Notices a change of the public download catalog (releases.json) so the
 // broker can tell connected clients at once instead of each client asking on a
@@ -9,7 +10,7 @@ import { resolve } from 'node:path';
 // the SHA-256 of its content; a touch without a content change pushes nothing.
 // The first check only records the baseline.
 export class CatalogWatch {
-  constructor({ directory, onChange, intervalMs = 2000, maxBytes = 4 * 1024 * 1024 }) {
+  constructor({ directory, onChange, intervalMs = 2000, maxBytes = maxReleaseManifestBytes }) {
     Object.assign(this, { directory, onChange, maxBytes });
     this.identity = undefined; this.digest = undefined; this.checking = null; this.closed = false;
     if (!directory) return;

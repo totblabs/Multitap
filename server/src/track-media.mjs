@@ -88,6 +88,9 @@ export class TrackStream {
   // (a single output's streamReady). Stays true while restart() waits for IDRs.
   get established(){return !!this.info && !this.pending && this.clientReady;}
   get awaitingKeys(){return this.established && [...this.video.values()].some(t=>!t.key);}
+  // Only an established stream can be held. During the hold each missing
+  // connection has its own grace. The last one back starts a new IDR wait.
+  suspend(){this.deadline=null;}
   // A resumed session: no video (nor input or audio) until a fresh IDR on
   // every output, which must come within readyMs.
   restart(){for(const t of this.video.values())t.key=false;this.deadline=this.now()+this.readyMs;}

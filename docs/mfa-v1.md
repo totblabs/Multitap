@@ -19,7 +19,7 @@ New clients send `X-Multitap-Auth-Protocol: mfa-v1`. Old brokers ignore that hea
 - MFA OFF: the existing HTTP200 response is unchanged, including admin cookie.
 - MFA ON without support header: HTTP428 `mfa_client_update_required`, no session.
 - MFA ON with header: HTTP202
-  `{mfa:{protocol:"mfa-v1",challengeToken,expiresAt,methods:["totp","recovery"]}}`.
+  `{mfa:{protocol:"mfa-v1",challengeToken,expiresAt,expiresInMs,methods:["totp","recovery"]}}`.
   This response has no session token, administrator cookie or CSRF grant.
 - `POST /auth/mfa/verify` (client) or `/admin/mfa/verify` (admin):
   `{challengeToken,code}` OR `{challengeToken,recoveryCode}`, mutually exclusive.
@@ -41,7 +41,9 @@ failure limits survive new challenges and broker restarts: 5 failures per 60s,
 then a 60s cooldown. Existing address/password limits also remain in force.
 An invalid code returns HTTP400 `mfa_invalid_code`; expired/used challenges are
 HTTP410 `mfa_challenge_expired`; throttling is HTTP429 `too_many_attempts`.
-A monotonic deadline prevents wall-clock rollback extending a live challenge.
+Clients count `expiresInMs` from receipt on a monotonic clock: a PC clock can
+be minutes off the server's, and a wall-clock change neither ends nor extends a
+live challenge or set-up.
 Account authorization versions also invalidate challenges after temporary
 disable/enable or demote/promote cycles; password/factor changes remain bound.
 
@@ -57,11 +59,15 @@ opens self-service without a VM assignment and never creates a console grant.
 | Method and suffix | Body | Success |
 | --- | --- | --- |
 | GET root | none | `{protocol:"mfa-v1",enabled,recoveryCodesRemaining}` |
-| POST `/setup` | `{currentPassword}` | HTTP201 `{protocol:"mfa-v1",setupToken,expiresAt,secret,uri}` |
+| POST `/setup` | `{currentPassword}` | HTTP201 `{protocol:"mfa-v1",setupToken,expiresAt,expiresInMs,secret,uri}` |
 | POST `/enable` | `{setupToken,code}` | `{enabled:true,recoveryCodes,requiresLogin:true}` |
 | POST `/reauth` | `{currentPassword,code}` OR `{currentPassword,recoveryCode}` | `{ok:true}` |
 | POST `/disable` | `{currentPassword}` | `{enabled:false,requiresLogin:true}` |
 | POST `/recovery` | `{currentPassword}` | `{enabled:true,recoveryCodes,requiresLogin:true}` |
+
+The client route adds `expiresInMs` to the set-up answer only for a request
+with `X-Multitap-Mfa-Lifetime: v1`: installed apps accept only the five keys
+without it. The admin and Console pages are served by the same server and always get it.
 
 Setup requires password reauthentication. Replacing an enabled factor,
 disabling it or regenerating recovery codes also requires a successful MFA

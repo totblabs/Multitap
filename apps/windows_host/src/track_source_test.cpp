@@ -435,6 +435,17 @@ struct Pointer final:host::TrackCapture {
   void composeCursor(bool enabled)override{fixture.composed[pixels.id]=enabled;}
   host::cursor::Observation cursorSample()override{return fixture.seen;}
 };
+// Without an extractor of its own the outputs' cursor channel reads the shape
+// at the size Windows shows it, as one output's channel does: a session signed
+// in at 100 % and shown at 150 % keeps 32-pixel bitmaps for a 48-pixel pointer.
+void cursorShownSize(){
+  const auto plan=host::bindOwnedTrackSources(command(),display(),observed());CursorFixture fixture;uint64_t now=0;
+  host::TrackSourcePipeline source(plan,false,[&]{return now;},[]{return observed();},[&](const auto& output){return std::make_unique<Pointer>(output,fixture);});
+  host::cursor::SessionShapeIds ids;source.enableCursor([&]{return ids.next(plan.sessionId);});
+  require(source.cursorChannel()&&source.cursorChannel()->readsShownSize(),"Independent outputs read the cursor at its bitmap size, not at the size Windows shows");
+  const host::cursor::Channel one(RECT{0,0,1920,1080},[]{return 1u;});
+  require(one.readsShownSize(),"One output reads the cursor at its bitmap size, not at the size Windows shows");
+}
 void cursorRecords(){
   const auto plan=host::bindOwnedTrackSources(command(),display(),observed());
   host::cursor::Shape shape;shape.format=host::cursor::Format::monochrome;shape.width=shape.height=8;shape.hotspotX=1;shape.hotspotY=2;
@@ -637,7 +648,7 @@ int wmain(int argc,wchar_t** argv){
   try{host::Runtime runtime;
     if(argc==2&&std::wstring(argv[1])==L"--benchmark"){benchmark();return 0;}
     if(argc==2&&std::wstring(argv[1])==L"--follow-only"){followsOutputs();std::cout<<"{\"kind\":\"track-follow\",\"checks\":"<<checks<<"}\n";return 0;}
-    contracts();relativeInput();tunnelContracts();liveTunnelResume();opusAndKeyFrames();retrySecondaryCapture();concurrentOutputs();cursorRecords();followsOutputs();restartsTiles();const std::array<Phase,2> phases{pipeline(1),pipeline(2)};
+    contracts();relativeInput();tunnelContracts();liveTunnelResume();opusAndKeyFrames();retrySecondaryCapture();concurrentOutputs();cursorShownSize();cursorRecords();followsOutputs();restartsTiles();const std::array<Phase,2> phases{pipeline(1),pipeline(2)};
     if(argc==3&&std::wstring(argv[1])==L"--fixture-output")exportPhases(argv[2],phases);else if(argc==3&&std::wstring(argv[1])==L"--broker")liveRejectedTunnel(argv[2]);else require(argc==1,"Unknown source QA arguments");
     std::cout<<"{\"checks\":"<<checks<<",\"actualSourceEncoders\":4,\"actualClientDecoders\":4,\"gpuPathIdenticalPixels\":true,\"nativeSourcePackets\":32,\"sourceCapture\":\"synthetic owned-output fixture\",\"inputInjection\":\"recorded callback only\",\"actualWindowsCapture\":false,\"actualPhysicalPresentation\":false,\"windowsDisplayChanges\":0}\n";return 0;
   }catch(const std::exception& error){std::cerr<<error.what()<<'\n';return 1;}

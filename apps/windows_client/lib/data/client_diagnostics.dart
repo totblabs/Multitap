@@ -36,6 +36,22 @@ const diagnosticEvents = {
   'streamStall',
 };
 
+/// Rows only a stream session records (RemoteSession and its clipboard, drive
+/// and USB parts). A reporter without a fixed desktop serves a whole app (the
+/// Android app, the Windows launcher): there these rows belong to the session
+/// the broker bound when its connection opened, and the app's other rows
+/// name no desktop.
+const sessionEvents = {
+  'streamStart',
+  'streamReady',
+  'streamEnd',
+  'viewportRequest',
+  'viewportResult',
+  'clipboard',
+  'drive',
+  'usb',
+};
+
 /// Memory-only, session-scoped diagnostics. No token, machine name, arbitrary
 /// exception, clipboard or account text is accepted into the wire schema.
 /// A failed acknowledgement retains exactly the same batch ID for retry.
@@ -130,7 +146,12 @@ class ClientDiagnostics {
     String? code,
   }) {
     if (_closed || !diagnosticEvents.contains(event)) return;
-    final target = desktop ?? desktopId;
+    final target =
+        desktop ??
+        desktopId ??
+        (inheritSession && sessionEvents.contains(event)
+            ? _sessionDesktop
+            : null);
     final selectedMode = connectionMode ?? mode;
     final row = <String, Object?>{
       'event': event,

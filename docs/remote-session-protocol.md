@@ -51,6 +51,17 @@ side `apps/windows_client/lib/data/` and `apps/windows_client/windows/runner/`.
 - The Host service polls `POST /api/v1/hosts/requests/status`
   `{requestId, requestKey}` and may withdraw with `.../cancel`. A request
   expires after 10 minutes. A pending request never receives a credential.
+- The server may refuse to take a request: 428 `proxmox_setup_required`,
+  429 (`too_many_host_requests`, `host_request_capacity`), 409
+  `host_request_pending` (four live requests already claim the machine) or
+  another 4xx. Host settings say why and show no verification code (the
+  console has nothing to compare it with); the Host sends the same request
+  again until the server takes it or ten minutes pass.
+- The Host never compares the server's `expiresAt` with its own clock (a new
+  Windows may be hours off until it synchronises): the server ends a request
+  (`expired`, or 404), and the Host stops asking only after ten minutes
+  without an answer. Host settings show the deadline on the Windows clock, ten
+  minutes from the server taking the request.
 - The administrator sees each pending request with a verification code
   derived from the request key (the same code Host settings show) and the
   Proxmox VM whose SMBIOS UUID matches the claimed `machineUuid`. Approval
@@ -202,7 +213,15 @@ composite. A Host that cannot stream sends
 `encoder_failed`, `host_maintenance`) and keeps its channel.
 A Host whose streaming process stops without having been asked to says so
 too (`worker_failed`), also while a resize is pending: the Broker does not
-wait out that resize.
+wait out that resize, and also when a client's control on independent outputs
+is the first to find the process gone. When Windows ended that process with
+the user's session (exit code `DBG_TERMINATE_PROCESS`: a restart, a shut
+down or a sign-out), the Host waits up to 10 s first. A restart or a shut down stops the Host
+service, and its channel's close ends the session as a Host loss
+(`host_disconnected`), so the client waits for the desktop and connects
+again. A sign-out leaves the service running; the Host then says
+`no_interactive_session` (or `worker_failed` when someone is signed in
+again). A stop of the session meanwhile is not answered.
 
 Host -> client once per second:
 `{"type":"stream.stats","capturedFps":0,"encodedFps":0,"bitrateKbps":0}`, with
@@ -290,6 +309,7 @@ request and the grant. Sections below give the details.
 | Marker | Host capability | Connect field | What it adds |
 |---|---|---|---|
 | `epoch-v1` | `resizeProtocol`, `dynamicResolution`, `viewportProvisioning` | `resizeProtocol` | the owned output follows the client's viewport ([display size](#display-size-and-resize)) |
+| `resize-accept-v1` | `resizeAcceptProtocol` | - (the broker adds `resizeAcceptProtocol` to `stream.resize`) | a change the Host cannot make now (a UAC prompt on the secure desktop) is refused before anything stops, and the session goes on ([display size](#display-size-and-resize)) |
 | `epoch-v1` (initial) | `initialViewportProtocol` | `initialViewportProtocol`, `initialViewport` | the output is prepared at the window's size before the first frame |
 | `separate-v1` | `viewportEncoderLimitsProtocol` | same | encoding ceilings independent of the source size |
 | `stream-size-v1`, `stream-size-v2` | `streamSizeProtocol`, `streamSizeProtocols` | `streamSizeProtocol`, `decoderLimits` | source-size pictures within the decoder's limits ([stream sizes](#stream-sizes)) |
@@ -340,18 +360,31 @@ keeps only its latest wish, with one change in flight.
    epoch (1-65535), sends the Host `input.reset` and `stream.resize`, and tells
    the client `stream.resizing` with `timeoutMs` (90 s when provisioning, 15 s
    otherwise). Input is blocked; heartbeat and stop stay available; media of
-   the old epoch is dropped.
-3. The Host applies the real display mode, restarts capture and encoder and
+   the old epoch is dropped. With a Host that advertises
+   `resizeAcceptProtocol:'resize-accept-v1'` the broker marks `stream.resize`
+   with it and sends `stream.resizing` (with the time left) only when the
+   Host answers `stream.resize.accepted` with the same IDs; until then the
+   old epoch's media goes on (input stays blocked).
+3. Such a Host first checks what refuses the change without changing
+   anything: a desktop it cannot change now (a UAC prompt on the secure
+   desktop, a lock) or a size the virtual display refuses. It answers those
+   with `stream.resize.failed`, `unchanged:true` and the reason
+   `desktop_unavailable` or `unsupported_display_mode` before its capture
+   stops; anything else it accepts.
+4. The Host applies the real display mode, restarts capture and encoder and
    answers with a fresh `stream.info` that echoes the session, request and
    resize IDs, the epoch, the FPS and the exact source and encoded geometry. A
    scaled picture of another source cannot satisfy a resize.
-4. The broker forwards new media only from the new epoch's key frame; the
+5. The broker forwards new media only from the new epoch's key frame; the
    client restarts its decoder at the new size and keeps mapping input against
    the real source.
 
-A rejection before dispatch is `stream.resize.failed` with `unchanged:true`
-(the old decoder continues). A failure after dispatch reports
-`unchanged:false` and ends the session; the Host's display transaction
+A rejection before dispatch, and a Host refusal with `unchanged:true` before
+its acceptance, reach the client as `stream.resize.failed` with
+`unchanged:true` and no `resizeId` (the old decoder continues; after a
+Host refusal the broker asks a `keyframe-v1` Host for an IDR, since the
+client skipped the pictures that came while it waited). Any other failure
+reports `unchanged:false` and ends the session; the Host's display transaction
 restores the saved configuration or reports that recovery is needed. A stream
 that cannot start at the new size after the display has changed is such a
 failure, reported at once. A
@@ -1735,8 +1768,11 @@ echoes `clipboardProtocol` and `clipboardSync`, and both peers'
   sent by the client.
 - The Host announces its copies with `{type:'clipboard.changed', sessionId,
   sequence}` (with `settled:'text-image-250-v1'` and `watchEpoch` in those
-  profiles), only while watched. The relay forwards at most one announcement
-  per 100 ms, the latest; the client then fetches the content with
+  profiles), only while watched. While another desktop is in front (a UAC
+  prompt, Ctrl+Alt+Del) the Host stops listening and looks again every
+  500 ms; a copy made before it listens again is announced then. The relay
+  forwards at most one announcement per 100 ms, the latest; the client then
+  fetches the content with
   `clipboard.read`, which in the settled profile may carry `expectedSequence`
   and `textImageOnly` (and `watchEpoch` with intent) to bind the read to the
   announced copy.
@@ -1920,6 +1956,12 @@ rejected because a source may release it (or exit) while the peer pulls.
 - The OLE calls run on a dedicated STA thread, not on the clipboard worker,
   and the Win32 clipboard is released before the object is read. With no
   progress (bytes or items) for 60 s the copy gives up with `clipboard_busy`.
+  It stops at once (within about 100 ms) when the clipboard changes
+  (`clipboard_changed`) or its caller stops it (`VirtualStageOptions::stop`,
+  `clipboard_cancelled`: the Windows app's window closing, or the transfer
+  ending while its capture still reads: cancelled, expired, replaced by a
+  newer copy, or the clipboard session closing); the part already copied is
+  deleted.
 - Names are relative paths with `\` or `/`; a trailing separator or a
   directory attribute marks a folder; parents are implied. The whole copy is
   refused when any name is hostile (`..`, drive letters, devices, control
@@ -2006,7 +2048,11 @@ anything else is `clipboard_read_failed`, `clipboard_write_failed` or
 `clipboard_transfer_failed`, never a limit.
 
 **Durations and rates.** A scale pair has no total duration: a transfer ends
-only after 30 s without a message, a pull after 15 minutes. Above the per-pair
+only after 30 s without a message, a pull after 15 minutes. The Host serves one
+transfer at a time, so a copy that reaches it while it serves a paste of the PC
+waits there unanswered: the relay and the app count that paste's messages as the
+copy's own until the paste ends, and a paste that stops moving no longer covers
+it. Above the per-pair
 rate (2,048 messages and 64 MiB per second; 96 MiB per second across the
 relay) a scale pair is paused until the second is over, so the sender's
 window stops it, instead of being ended.
@@ -2031,6 +2077,10 @@ A copy is silent: no file byte crosses the relay until a consumer pastes.
   that copy for up to ten minutes. Rendering runs off the OLE thread while its
   message loop keeps dispatching; cancellation, a newer copy and permission
   or session loss abort waiting renders and active streams.
+- On the Windows PC the desktop's text, rich text or image is a placeholder
+  until its data has come. A paste waits for data still on its way at most
+  5 s and then gets nothing, but the copy stays: its data keeps coming and the
+  next paste gets it at once. Pastes in between do not wait again.
 - A changed source clipboard retires its offers and sends
   `clipboard.offer.withdraw {requestId:<offerId>}`. The relay accepts only an
   offer owned by that peer; the consumer aborts its reads and empties its
@@ -2088,7 +2138,9 @@ announced without walking it, and its list is walked when a paste asks for it.
   offer) is answered while the clipboard sequence is unchanged *or the clipboard
   names exactly the copied paths*: Windows renumbers the clipboard for more than
   a new copy (another program adding a format, a delayed render), and copying the
-  same items again is the same copy. Anything else is `clipboard_offer_expired`.
+  same items again is the same copy. Content the offering app put on the clipboard
+  itself is never read for this check (it is never the copy offered). Anything
+  else is `clipboard_offer_expired`.
   The copy is pasting from the moment its walk starts (a list request is a
   paste): a newer copy does not end a paste under way (OfferRegistry::pasteHold),
   and neither does the pasting side's own next copy, which waits its turn.
@@ -2283,6 +2335,10 @@ closes the pair with `{"type":"print.error","reason"}` (`print_invalid_message`,
 progress or 30 min per document, `print_rate_limit`, `print_backpressure`,
 `print_transport_closed`, `print_pair_timeout`, `authorization_revoked`,
 `session_ended`, `server_stopping`). A print failure never ends the stream.
+A side that sends more than 24 MiB or 512 messages in a second, or all print
+pairs together more than 64 MiB, is not read until that second is over; only
+twice those bytes or eight times those messages close the pair with
+`print_rate_limit`.
 
 **Host** (`apps/windows_host/src/print_redirection.hpp`). Only a stream
 `session.start` with the marker and its own `printUrl` starts anything. When

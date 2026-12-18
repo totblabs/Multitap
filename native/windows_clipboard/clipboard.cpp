@@ -445,6 +445,12 @@ Snapshot read(HWND owner, const ReadOptions& options) {
   bool stageVirtual = false;
   {
   Clipboard clipboard(owner);
+  if (options.foreignOnly) {
+    // Nobody can empty the clipboard while this read holds it open: its owner is settled here.
+    DWORD process = 0; const HWND current = GetClipboardOwner();
+    if (current) GetWindowThreadProcessId(current, &process);
+    require(!current || process != GetCurrentProcessId(), "unsupported_clipboard_format");
+  }
   if (options.expectedSequence) require(*options.expectedSequence == GetClipboardSequenceNumber(), "clipboard_changed");
   if (options.textImageOnly) {
     require(options.expectedSequence.has_value() && !options.virtualFiles, "clipboard_invalid_message");
@@ -574,8 +580,17 @@ Snapshot read(HWND owner, const ReadOptions& options) {
   if (options.textImageOnly) validateSettledSelection(*options.expectedSequence, result.sequence, availableFormats());
   }
   if (stageVirtual) {
-    // The OLE object is read with the Win32 clipboard released (OleGetClipboard opens it itself).
-    auto staged = stageVirtualFiles(nullptr, *options.virtualFiles);
+    // The OLE object is read with the Win32 clipboard released (OleGetClipboard opens it itself). A copy replaced while it is staged is
+    // not this read's any more (the check below refuses it): the staging stops as soon as the clipboard changes.
+    VirtualStageOptions stage = *options.virtualFiles;
+    const DWORD readAt = result.sequence; const auto callerStop = stage.stop;
+    stage.stop = [readAt, callerStop] { return GetClipboardSequenceNumber() != readAt || (callerStop && callerStop()); };
+    std::shared_ptr<StagedSource> staged;
+    try { staged = stageVirtualFiles(nullptr, stage); }
+    catch (const std::runtime_error& error) {
+      if (std::string(error.what()) == "clipboard_cancelled" && GetClipboardSequenceNumber() != readAt) throw std::runtime_error("clipboard_changed");
+      throw;
+    }
     require(staged != nullptr, "unsupported_clipboard_format");
     require(GetClipboardSequenceNumber() == result.sequence, "clipboard_changed");
     result.files = staged->tops; result.staged = std::move(staged);

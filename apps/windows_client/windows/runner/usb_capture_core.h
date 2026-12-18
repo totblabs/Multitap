@@ -9,9 +9,14 @@
 //   Release(), by closing the handle (UsbDk returns it when the handle closes,
 //   also when this process dies) or when it is unplugged.
 // - Requests run on worker threads; the answer is delivered through a callback.
+//   The requests of one endpoint run one at a time, in the order they came,
+//   and are answered in that order (usbip keeps an endpoint's order: two reads
+//   in flight could otherwise be filled and answered the other way round).
+//   Different endpoints do not wait for each other.
 //   Cancel() aborts the request's pipe (endpoint 0 for a control transfer: the
 //   direction bit of its setup is not an endpoint address) and cancels the one
-//   pending I/O. A request being cancelled answers with -ECONNRESET, never data.
+//   pending I/O. A request being cancelled answers with -ECONNRESET, never data;
+//   one still waiting for its turn is not sent at all and the pipe is left alone.
 // - A control transfer the device has not answered within the USB limit (5 s)
 //   is aborted and answers -ETIMEDOUT, so the VM never waits for it for ever.
 // - SET_INTERFACE, SET_CONFIGURATION and CLEAR_FEATURE(ENDPOINT_HALT) are not
@@ -252,6 +257,9 @@ class Captures {
         std::lock_guard lock(mutex_);
         for (const auto& [handle, capture] : captures_) if (capture->id == id) { code = "usb_device_busy"; return 0; }
       }
+      // Never taken from Windows without the configuration the desktop will select.
+      const unsigned configuration = FirstConfiguration(id, device);
+      if (!configuration) { code = "usb_capture_failed"; return 0; }
       DWORD error = 0;
       void* native = api_->Start(device, error);
       if (!native) {
@@ -264,7 +272,7 @@ class Captures {
       }
       auto capture = std::make_shared<Active>();
       capture->id = id; capture->native = native; capture->device = device;
-      capture->configuration = ConfigurationValue(device);
+      capture->configuration = configuration;
       std::lock_guard lock(mutex_);
       const int64_t handle = ++nextHandle_;
       captures_[handle] = capture;
@@ -284,16 +292,41 @@ class Captures {
       if (found != captures_.end()) capture = found->second;
     }
     if (!capture || capture->closing) { done({kNoDevice, {}}); return; }
+    // Its place on its endpoint (endpoint 0 for every control transfer), taken
+    // in the order the requests came.
+    const bool control = request.type == 0;
+    const uint8_t lane = control ? uint8_t(0) : request.endpoint;
+    uint64_t ticket = 0;
     {
       std::lock_guard lock(capture->mutex);
       ++capture->active;
-      const bool control = request.type == 0;
-      capture->tokens[request.token] = Flight{control ? uint8_t(0) : request.endpoint, control, RequestClass(request), std::chrono::steady_clock::now()};
+      ticket = capture->lanes[lane].next++;
+      capture->tokens[request.token] = Flight{lane, control, RequestClass(request), std::chrono::steady_clock::now(), true};
     }
     // A driver may ignore abort/Stop past the release deadline. The worker
     // owns the API (and its loaded DLL) and capture until its real completion.
     // It never dereferences Captures after being detached.
-    std::thread([api = api_, completion = completion_, handle, capture, request = std::move(request), done = std::move(done)]() mutable {
+    std::thread([api = api_, completion = completion_, handle, capture, lane, ticket, request = std::move(request), done = std::move(done)]() mutable {
+      {
+        // Its turn: the requests before it on this endpoint have been answered,
+        // and no abort meant for one of them is still being made on the pipe.
+        std::unique_lock lock(capture->mutex);
+        capture->turn.wait(lock, [&] { const auto& order = capture->lanes[lane]; return order.serving == ticket && order.aborting == 0; });
+        const auto flight = capture->tokens.find(request.token);
+        if (flight != capture->tokens.end()) { flight->second.queued = false; flight->second.start = std::chrono::steady_clock::now(); }
+      }
+      // The next request of this endpoint goes once this one has been answered
+      // (also when the answer is not delivered any more).
+      struct Next {
+        Active& capture; uint8_t lane; bool given = false;
+        void operator()() {
+          if (given) return;
+          given = true;
+          { std::lock_guard lock(capture.mutex); ++capture.lanes[lane].serving; }
+          capture.turn.notify_all();
+        }
+        ~Next() { (*this)(); }
+      } next{*capture, lane};
       Result result = Run(*api, *capture, request);
       bool gone = false;
       {
@@ -309,6 +342,7 @@ class Captures {
       }
       capture->idle.notify_all();
       if (completion->open) done(std::move(result));
+      next();
       if (gone && completion->open && completion->gone) completion->gone(handle);
     }).detach();
   }
@@ -328,10 +362,16 @@ class Captures {
       if (found == capture->tokens.end()) return;
       capture->cancelled.insert(token);
       address = found->second.abortAddress;
+      // Still waiting for its turn: it is answered -ECONNRESET then, without
+      // being sent; the request on the pipe goes on.
+      if (found->second.queued) return;
+      ++capture->lanes[address].aborting;
     }
-    // UsbDk aborts a whole pipe: other requests on it end the same way. The one
-    // pending I/O is cancelled as well, for a pipe whose abort does not reach it.
+    // UsbDk aborts a whole pipe: the next request of the endpoint waits until
+    // the abort has been made, also if this one ends meanwhile. The one pending
+    // I/O is cancelled as well, for a pipe whose abort does not reach it.
     AbortRequest(*capture, address, token);
+    Aborted(*capture, address);
   }
 
   // Gives the device back to Windows and waits (bounded) for requests to end.
@@ -373,8 +413,9 @@ class Captures {
 
   // After Release(): did Windows take the device back? Polls (bounded) until it
   // is started again. 1 yes, 2 not within [milliseconds], 0 cannot be told;
-  // for 2, [why] is the last thing missing (kBack*).
-  int WaitReturned(const std::string& id, bool wantChild, unsigned milliseconds, uint32_t* why = nullptr) {
+  // for 2, [why] is the last thing missing (kBack*). Once [stop] (may be null)
+  // is set it answers 0 at once: a closing window does not wait for the answer.
+  int WaitReturned(const std::string& id, bool wantChild, unsigned milliseconds, uint32_t* why = nullptr, HANDLE stop = nullptr) {
     if (why) *why = 0;
     DeviceInfo device;
     {
@@ -390,15 +431,21 @@ class Captures {
       if (state < 0) return 0;
       if (state > 0) return 1;
       if (std::chrono::steady_clock::now() >= end) { if (why) *why = missing; return 2; }
-      std::this_thread::sleep_for(std::chrono::milliseconds(200));
+      if (!stop) std::this_thread::sleep_for(std::chrono::milliseconds(200));
+      else if (WaitForSingleObject(stop, 200) == WAIT_OBJECT_0) return 0;
     }
   }
 
  private:
-  struct Flight { uint8_t abortAddress = 0; bool control = false; uint32_t cls = 0; std::chrono::steady_clock::time_point start; };
+  // [start]: when it reached the device ([queued] until then, waiting behind an earlier request of its endpoint).
+  struct Flight { uint8_t abortAddress = 0; bool control = false; uint32_t cls = 0; std::chrono::steady_clock::time_point start; bool queued = false; };
+  // One endpoint's order: [next] is given to each request as it comes, [serving] is the one whose turn it is,
+  // [aborting] the aborts of its pipe being made.
+  struct Lane { uint64_t next = 0, serving = 0; unsigned aborting = 0; };
   struct Active {
     std::string id; void* native = nullptr; DeviceInfo device; unsigned configuration = 1;
     std::mutex mutex; std::condition_variable idle; unsigned active = 0; std::atomic<bool> closing{false};
+    std::map<uint8_t, Lane> lanes; std::condition_variable turn;
     std::map<int64_t, Flight> tokens;   // requests in flight
     std::set<int64_t> cancelled, timedOut;
     bool goneReported = false;
@@ -420,7 +467,24 @@ class Captures {
   std::atomic<unsigned> releaseWaitMs_{5000};
   std::thread watchdog_; std::mutex watchMutex_; std::condition_variable watchWake_; bool watchStop_ = false;
 
-  static unsigned ConfigurationValue(const DeviceInfo&) { return 1; }
+  // The configuration the desktop selects: the device's first one, whose
+  // bConfigurationValue SET_CONFIGURATION brings (UsbDk starts the device in it
+  // too). From the descriptors the listing read (the ones the Host is shown), or
+  // read while the device is still Windows'; 0 when it cannot be read.
+  unsigned FirstConfiguration(const std::string& id, const DeviceInfo& device) {
+    const auto valueAt = [](const std::vector<uint8_t>& bytes, size_t at) -> unsigned {
+      return bytes.size() >= at + 9 && bytes[at] == 9 && bytes[at + 1] == 2 ? bytes[at + 5] : 0;
+    };
+    unsigned value = 0;
+    {
+      std::lock_guard lock(mutex_);
+      const auto known = descriptorCache_.find(id);
+      if (known != descriptorCache_.end()) value = valueAt(known->second, 18);
+    }
+    std::vector<uint8_t> first;
+    if (!value && api_->ConfigDescriptor(device, 0, first)) value = valueAt(first, 0);
+    return value;
+  }
 
   static void Tally(Stats& stats, const Request& request, const Result& result, long long elapsedMs) {
     ++stats.urbs;
@@ -431,6 +495,12 @@ class Captures {
     else if (result.status == kTimeout) ++stats.timeouts;
     else ++stats.failed;
     if (stats.firstStatus == 0) { stats.firstStatus = uint32_t(-result.status); stats.firstClass = RequestClass(request); stats.firstUsbd = result.usbd; }
+  }
+
+  // An abort on [address] counted in its lane has been made.
+  static void Aborted(Active& capture, uint8_t address) {
+    { std::lock_guard lock(capture.mutex); --capture.lanes[address].aborting; }
+    capture.turn.notify_all();
   }
 
   void AbortRequest(Active& capture, uint8_t address, int64_t token) {
@@ -478,10 +548,10 @@ class Captures {
         {
           std::lock_guard guard(capture->mutex);
           for (const auto& [token, flight] : capture->tokens)
-            if (flight.control && now - flight.start > limit && !capture->timedOut.count(token) && !capture->cancelled.count(token)) late.push_back(token);
-          for (const auto token : late) capture->timedOut.insert(token);
+            if (flight.control && !flight.queued && now - flight.start > limit && !capture->timedOut.count(token) && !capture->cancelled.count(token)) late.push_back(token);
+          for (const auto token : late) { capture->timedOut.insert(token); ++capture->lanes[0].aborting; }
         }
-        for (const auto token : late) AbortRequest(*capture, 0, token);
+        for (const auto token : late) { AbortRequest(*capture, 0, token); Aborted(*capture, 0); }
       }
       lock.lock();
     }
@@ -495,6 +565,8 @@ class Captures {
   static Result Run(Api& api, Active& capture, Request& request) {
     Result result;
     if (capture.closing) { result.status = kShutdown; return result; }
+    // Cancelled before it reached the device (while it waited for its turn).
+    if (Marked(capture, request.token, false)) { result.status = kReset; return result; }
     const bool control = request.type == 0;
     if (control) {
       if (!request.hasSetup) { result.status = kProtocol; return result; }

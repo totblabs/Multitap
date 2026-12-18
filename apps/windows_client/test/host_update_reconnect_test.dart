@@ -8,6 +8,7 @@ import 'dart:convert';
 import 'package:flutter/material.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:multitap_client/data/broker_api.dart';
+import 'package:multitap_client/data/initial_viewport.dart';
 import 'package:multitap_client/data/session_failure.dart';
 import 'package:multitap_client/data/stream_display_entry.dart';
 import 'package:multitap_client/models/desktop_machine.dart';
@@ -53,8 +54,33 @@ DesktopMachine _updating(
   hostMissingAfterUpdate: missing,
 );
 
+/// [machine] with the initial viewport (the window's size asked for at
+/// connect).
+DesktopMachine _viewportMachine() => DesktopMachine(
+  id: 'qa-vm',
+  name: 'QA VM',
+  description: '',
+  kind: MachineKind.vm,
+  status: MachineStatus.ready,
+  specification: 'Windows',
+  accent: Colors.blue,
+  hostOnline: true,
+  virtualMonitorControl: true,
+  initialViewport: true,
+  display: VirtualDisplayState(
+    supported: true,
+    activeCount: 1,
+    stale: false,
+    checkedAt: DateTime.utc(2026, 10, 22),
+  ),
+  monitors: const [RemoteMonitor(id: '0', width: 1920, height: 1080)],
+);
+
 /// Back on the new version.
-DesktopMachine _updated() => machine(1).withHostUpdate(_update('completed'));
+DesktopMachine _updated({bool initialViewport = false}) =>
+    (initialViewport ? _viewportMachine() : machine(1)).withHostUpdate(
+      _update('completed'),
+    );
 
 const _manual = 'Host 업데이트 때문에 연결이 끊겼어요. 업데이트가 끝나면 다시 연결하세요.';
 
@@ -66,6 +92,9 @@ class _Run {
   final refusals = <Object>[];
   Completer<bool?>? reported;
   int reads = 0, asks = 0, reconnects = 0;
+
+  /// The sizes asked for, with the initial viewport.
+  final viewports = <InitialViewport>[];
 
   ViewFixture create() {
     final socket = SessionSocket(), media = ResizeMedia();
@@ -80,23 +109,27 @@ class _Run {
 }
 
 /// A stream, then the relay's end [reason]; from then on the list answers
-/// [during].
+/// [during]. [minimized]: the window is minimized before the end (no frame
+/// until it is restored).
 Future<_Run> _ended(
   WidgetTester t, {
   required DesktopMachine Function() during,
   String reason = 'host_update',
   List<Object> refusals = const [],
+  bool initialViewport = false,
+  bool minimized = false,
 }) async {
   t.view.devicePixelRatio = 1;
   t.view.physicalSize = const Size(800, 600);
   addTearDown(t.view.reset);
   await mockWindow(t);
-  final run = _Run()..list = () => machine(1);
+  final start = initialViewport ? _viewportMachine() : machine(1);
+  final run = _Run()..list = () => start;
   final first = run.create();
   await t.pumpWidget(
     MaterialApp(
       home: RemoteView(
-        machine: machine(1),
+        machine: start,
         initialOptions: const StreamOptions(),
         initialDisplayMode: SessionDisplayMode.windowed,
         load: () async => first.session,
@@ -113,6 +146,14 @@ Future<_Run> _ended(
           if (run.refusals.isNotEmpty) throw run.refusals.removeAt(0);
           return run.create().session;
         },
+        onConnectViewport: initialViewport
+            ? (viewport, _) async {
+                run.viewports.add(viewport);
+                if (run.viewports.length == 1) return first.session;
+                run.reconnects++;
+                return run.create().session;
+              }
+            : null,
       ),
     ),
   );
@@ -121,6 +162,13 @@ Future<_Run> _ended(
   await first.initialFrame(t);
   run.list = during;
   run.refusals.addAll(refusals);
+  if (minimized) {
+    t.binding.handleAppLifecycleStateChanged(AppLifecycleState.inactive);
+    t.binding.handleAppLifecycleStateChanged(AppLifecycleState.hidden);
+    // Minimized for a while: the frame asked for before is drawn, then none.
+    await t.pump();
+    await t.pump(const Duration(seconds: 1));
+  }
   first.socket.incoming.add(
     jsonEncode({'type': 'session.ended', 'reason': reason}),
   );
@@ -293,6 +341,60 @@ void main() {
       }
     },
   );
+
+  // A window minimized during the wait draws no frame until it is restored;
+  // the reconnect the card promises still happens by itself.
+  for (final initialViewport in [false, true]) {
+    testWidgets(
+      'a minimized window reconnects by itself once the updated Host is back${initialViewport ? ', asking for its last size' : ''}',
+      (t) async {
+        addTearDown(
+          () => t.binding.handleAppLifecycleStateChanged(
+            AppLifecycleState.resumed,
+          ),
+        );
+        final run = await _ended(
+          t,
+          during: () => _updating('downloading'),
+          initialViewport: initialViewport,
+          minimized: true,
+        );
+        try {
+          expect(t.binding.framesEnabled, isFalse);
+          for (var n = 0; n < 10; n++) {
+            await t.pump(const Duration(seconds: 1));
+          }
+          expect(run.reconnects, 0, reason: 'the update still runs');
+          expect(run.reads, greaterThan(1), reason: 'it waits, minimized');
+          run.list = () => _updated(initialViewport: initialViewport);
+          for (var n = 0; n < 10 && run.reconnects == 0; n++) {
+            await t.pump(const Duration(seconds: 1));
+          }
+          expect(run.reconnects, 1, reason: 'reconnected while minimized');
+          if (initialViewport) {
+            expect(run.viewports, hasLength(2));
+            expect(
+              (run.viewports.last.width, run.viewports.last.height),
+              (run.viewports.first.width, run.viewports.first.height),
+            );
+          }
+          t.binding.handleAppLifecycleStateChanged(AppLifecycleState.inactive);
+          t.binding.handleAppLifecycleStateChanged(AppLifecycleState.resumed);
+          await t.pump();
+          await run.fixtures.last.initialFrame(t);
+          expect(_wait, findsNothing);
+          expect(_retry, findsNothing);
+          expect(find.text(_manual), findsNothing);
+          await t.pump(const Duration(minutes: 11));
+          expect(find.text(_manual), findsNothing, reason: 'no late card');
+          expect(run.reconnects, 1);
+          expect(t.takeException(), isNull);
+        } finally {
+          await _dispose(t, run);
+        }
+      },
+    );
+  }
 
   testWidgets(
     'host_update_in_progress refusals during the wait are tried again quietly (a broker without the update view)',

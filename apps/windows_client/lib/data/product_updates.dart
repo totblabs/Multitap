@@ -9,6 +9,7 @@ import 'dart:io';
 import 'session_windows.dart';
 
 import 'package:crypto/crypto.dart';
+import 'package:flutter/foundation.dart';
 import 'package:flutter/services.dart';
 
 import 'client_settings.dart';
@@ -322,6 +323,53 @@ class DownloadedUpdate {
   }
 }
 
+/// Removes the `Multitap-update-*` folders directly under [root] that hold
+/// only plain files, all last written more than
+/// [ProductUpdates.staleDownloadAge] before [now] (an empty folder counts by
+/// its own time). Never recursive: a link, a subfolder or any other entry
+/// keeps its folder whole, and a file Windows still holds stays.
+Future<void> _removeStaleDownloads(Directory root, DateTime now) async {
+  final folders = <Directory>[];
+  try {
+    await for (final entry in root.list(followLinks: false)) {
+      if (entry is Directory &&
+          entry.path
+              .split(RegExp(r'[\\/]'))
+              .last
+              .startsWith('Multitap-update-')) {
+        folders.add(entry);
+      }
+    }
+  } catch (_) {
+    return; // A root that cannot be read keeps everything.
+  }
+  for (final folder in folders) {
+    try {
+      final files = <File>[];
+      DateTime? written;
+      var plain = true;
+      await for (final entry in folder.list(followLinks: false)) {
+        if (entry is! File) {
+          plain = false;
+          break;
+        }
+        files.add(entry);
+        final modified = (await entry.stat()).modified;
+        if (written == null || modified.isAfter(written)) written = modified;
+      }
+      if (!plain) continue;
+      written ??= (await folder.stat()).modified;
+      if (now.difference(written) <= ProductUpdates.staleDownloadAge) continue;
+      for (final file in files) {
+        await file.delete();
+      }
+      await folder.delete();
+    } catch (_) {
+      /* Held, changed meanwhile or unreadable: kept as it is. */
+    }
+  }
+}
+
 /// The newer [product] version in [server]'s public catalog, or null when
 /// [currentVersion] is the latest or unknown. A catalog that cannot be read
 /// (no network, a server error, an unreadable answer) throws instead: that
@@ -383,6 +431,16 @@ class ProductUpdates {
   /// The whole download, retries included. A stall ends an attempt sooner
   /// (15 s without bytes).
   static const downloadDeadline = Duration(minutes: 30);
+
+  /// A `Multitap-update-*` folder whose files were last written longer ago
+  /// than this is a leftover: the next download removes it.
+  static const staleDownloadAge = Duration(hours: 24);
+  Future<void>? _sweeping;
+
+  /// The removal of older download folders that the latest [download]
+  /// started beside its own work; tests wait for it.
+  @visibleForTesting
+  Future<void> get sweepingStaleDownloads => _sweeping ?? Future<void>.value();
   bool _closed = false;
   void close() {
     if (_closed) return;
@@ -603,11 +661,14 @@ class ProductUpdates {
     if (release.signature == null) {
       throw const UpdateFailure('signature_invalid');
     }
+    final root = temporaryRoot ?? Directory.systemTemp;
+    // An accepted update closes the app before it can discard its installer
+    // (the installer runs from its own protected copy), and an app ended
+    // mid-download leaves the partial file: such older folders go now.
+    _sweeping = _removeStaleDownloads(root, DateTime.now());
     final Directory directory;
     try {
-      directory = await (temporaryRoot ?? Directory.systemTemp).createTemp(
-        'Multitap-update-',
-      );
+      directory = await root.createTemp('Multitap-update-');
     } catch (error) {
       throw UpdateFailure(_downloadFailure(error));
     }

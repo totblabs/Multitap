@@ -212,7 +212,7 @@ String encoderSettingsFailure(Object error) {
     'encoder_settings_untrusted':
         l10n.couldntVerifyEncoderSettingsProtection,
     'encoder_settings_invalid': l10n.couldntReadEncoderSettingsFile,
-    'encoder_settings_save_failed': l10n.couldntConfirmSaveResultCheck,
+    'encoder_settings_save_failed': l10n.encoderSettingsNotSaved,
     'encoder_settings_result_unknown': l10n.saveResponseDoesntMatchCurrent,
     'encoder_inventory_unavailable': l10n.couldntReadGpuListCpu,
   }.entries) {

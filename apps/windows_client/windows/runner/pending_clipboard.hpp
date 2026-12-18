@@ -38,6 +38,7 @@ struct PendingClipboardAccess {
 };
 class PendingClipboard {
  public:
+  // renderTimeout (at most 5 s): how long a paste waits for data still on its way before it goes without (Render). The copy stays.
   explicit PendingClipboard(PendingClipboardAccess access = {},
       std::chrono::milliseconds renderTimeout = std::chrono::seconds(5));
   ~PendingClipboard();

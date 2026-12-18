@@ -25,11 +25,15 @@ import 'package:multitap_client/android/android_tv.dart';
 import 'package:multitap_client/data/broker_api.dart';
 import 'package:multitap_client/data/clipboard_session.dart';
 import 'package:multitap_client/data/desktop_mapping.dart';
+import 'package:multitap_client/data/drive_session.dart';
 import 'package:multitap_client/data/remote_session.dart';
 import 'package:multitap_client/data/initial_viewport.dart';
+import 'package:multitap_client/data/stream_capacity.dart';
+import 'package:multitap_client/data/stream_size.dart';
 import 'package:multitap_client/models/stream_options.dart';
 import 'package:multitap_client/ui/app_theme.dart';
 
+import '../drive_session_test.dart' show FakeFiles;
 import '../remote_session_test.dart' show SessionSocket;
 import 'android_session_contract_test.dart' show AndroidNativeFake;
 import 'android_session_keepalive_test.dart' show deliverNotificationStop;
@@ -55,6 +59,9 @@ class _Harness {
   final requested = <StreamOptions>[];
   final requestedScales = <int?>[];
   final released = <String>[];
+
+  /// Releases that fail next (no network), before [released] counts one.
+  int releaseFailures = 0;
 
   /// Broker answers for the next connects (null = connected).
   final loadFailures = <Object?>[];
@@ -120,6 +127,38 @@ class _NoticeClipboard extends ClipboardSession {
 
   @override
   Future<void> close({String reason = 'clipboard_transport_closed'}) async {}
+}
+
+/// Shared folders whose channel is a memory fake: [folders] of them were
+/// shared when it ends.
+class _MemoryDrive extends DriveSession {
+  _MemoryDrive(String sessionId, this.folders)
+    : super(
+        url: Uri.parse(
+          'wss://fixture.invalid/api/v1/sessions/android-session/drive',
+        ),
+        token: 'not-persisted',
+        sessionId: sessionId,
+        files: FakeFiles(),
+      );
+  final int folders;
+
+  @override
+  Future<void> start() async {
+    ready = true;
+    notifyListeners();
+  }
+
+  @override
+  Future<void> close({String reason = 'drive_session_closed'}) async {
+    sharesAtEnd = [
+      for (var i = 0; i < folders; i++)
+        DriveShare(id: 'share-$i', path: '/storage/emulated/0/F$i', label: 'F$i'),
+    ];
+    closed = true;
+    error ??= reason;
+    notifyListeners();
+  }
 }
 
 /// A granted clipboard whose sharing the relay can end ([stopped]): for
@@ -245,12 +284,20 @@ Future<_Harness> _open(
   bool? boldText,
   bool uncertainShortcut = false,
   bool deferredCapture = false,
+  // session-resume-v1: a lost socket is dialled again (h.sockets grows).
+  bool resume = false,
   _CaptureReplies? captureReplies,
   bool clipboardOutage = false,
   bool firstFrame = true,
   List<Object?> loadFailures = const [],
   bool initialViewport = false,
   ClipboardSession? clipboard,
+  // drive-v1 granted: each session's folders channel is a memory fake that
+  // ends with this many folders shared.
+  int? sharedFolders,
+  // stream-size-v2, with this device's answer to a new picture size.
+  bool streamSizeV2 = false,
+  StreamAdmissionQuery? capacity,
   bool television = false,
   bool tvNavigation = false,
   // Reconnect waits at their full step unless a test asks for jitter.
@@ -300,9 +347,13 @@ Future<_Harness> _open(
           ? '00000000-0000-0000-0000-${attempt.toString().padLeft(12, '0')}'
           : 'android-session';
       return BrokerConnection(
-        reservation: BrokerSessionReservation(
-          () async => h.released.add('android-session-$attempt'),
-        ),
+        reservation: BrokerSessionReservation(() async {
+          if (h.releaseFailures > 0) {
+            h.releaseFailures--;
+            throw const BrokerException('network_error');
+          }
+          h.released.add('android-session-$attempt');
+        }),
         sessionId: sessionId,
         webSocketUrl: Uri.parse(
           'wss://fixture.invalid/api/v1/sessions/android-session',
@@ -328,9 +379,16 @@ Future<_Harness> _open(
               )
             : null,
         viewportProvisioning: resizable,
+        driveWebSocketUrl: sharedFolders == null
+            ? null
+            : Uri.parse(
+                'wss://fixture.invalid/api/v1/sessions/android-session/drive',
+              ),
         textInput: textInput,
         inputLatency: inputLatency,
+        streamSizeV2: streamSizeV2,
         displayScale: grantedScale == null ? null : scale,
+        sessionResume: resume,
       );
     },
     sessionFactory: (connection, media, statsSink) {
@@ -369,6 +427,12 @@ Future<_Harness> _open(
                   : _CaptureReplyMedia(media, captureReplies),
               statsSink: statsSink,
               dialer: dial,
+              resumeDialer: (url, token, _) => dial(url, token),
+              driveFactory: sharedFolders == null
+                  ? null
+                  : (connection, _) =>
+                        _MemoryDrive(connection.sessionId, sharedFolders),
+              capacity: capacity,
             );
       h.session.clipboard = clipboard;
       return h.session;
@@ -1057,6 +1121,185 @@ void main() {
         await pad.panZoomUpdate(at, pan: const Offset(0, 48));
         await pad.panZoomEnd();
         expect(h.inputs, isEmpty);
+      } finally {
+        await _close(tester);
+      }
+    },
+  );
+
+  testWidgets(
+    "A mouse's side buttons go back and forward on the desktop where the "
+    'pointer is, never to the disconnect question',
+    (tester) async {
+      final h = await _open(tester);
+      try {
+        final mouse = await tester.createGesture(kind: PointerDeviceKind.mouse);
+        await mouse.down(tester.getCenter(_penPicture) + const Offset(40, 20));
+        await mouse.up();
+        await tester.pump();
+        final click = h.inputs.firstWhere((m) => m['event'] == 'button');
+        h.socket.sent.clear();
+        List<String> sides() => [
+          for (final m in h.inputs)
+            if (m['event'] == 'button')
+              '${m['button']}${m['down'] == true ? '↓' : '↑'}',
+        ];
+        Future<void> side(String button, bool down) async {
+          // MainActivity's call, as AndroidVdiApp hands it on.
+          AndroidApplication.mouseSideButton({'button': button, 'down': down});
+          await tester.pump();
+        }
+
+        // A release the desktop never had the press of is not sent:
+        // Windows takes a lone one as a whole Back.
+        await side('x1', false);
+        expect(sides(), isEmpty);
+        await side('x1', true);
+        await side('x1', false);
+        await side('x2', true);
+        await side('x2', false);
+        expect(sides(), ['x1↓', 'x1↑', 'x2↓', 'x2↑']);
+        for (final m in h.inputs) {
+          expect((m['x'], m['y']), (click['x'], click['y']));
+        }
+        await tester.pumpAndSettle();
+        expect(find.text('연결을 끊을까요?'), findsNothing);
+
+        // A dialog over the session keeps the presses, as it keeps clicks.
+        h.socket.sent.clear();
+        final context = tester.element(_penPicture);
+        unawaited(
+          showDialog<void>(context: context, builder: (_) => const Text('over')),
+        );
+        await tester.pumpAndSettle();
+        await side('x2', true);
+        await side('x2', false);
+        expect(sides(), isEmpty);
+        Navigator.of(context).pop();
+        await tester.pumpAndSettle();
+
+        // The input went back to this device while x1 was held: the
+        // session let every button go, and its release is not sent.
+        await side('x1', true);
+        await tester.binding.handlePopRoute();
+        await tester.pumpAndSettle();
+        expect(find.text('연결을 끊을까요?'), findsOneWidget);
+        h.socket.sent.clear();
+        await side('x1', false);
+        expect(sides(), isEmpty);
+        await tester.tap(find.widgetWithText(TextButton, '취소'));
+        await tester.pumpAndSettle();
+        // Malformed calls are dropped.
+        AndroidApplication.mouseSideButton({'button': 'left', 'down': true});
+        AndroidApplication.mouseSideButton({'button': 'x1', 'down': 1});
+        AndroidApplication.mouseSideButton('x1');
+        await tester.pump();
+        expect(sides(), isEmpty);
+      } finally {
+        await _close(tester);
+      }
+    },
+  );
+
+  testWidgets(
+    'A hardware key goes after a tap still waiting for a second tap: '
+    'Ctrl+tap keeps its Ctrl, typed letters reach the tapped field',
+    (tester) async {
+      final h = await _open(tester);
+      try {
+        await h.session.capture(true);
+        await tester.pump();
+        Future<void> key(int vk, bool down) async {
+          // AndroidMedia.key: a keyboard cover's key, straight from the activity.
+          tester.binding.channelBuffers.push(
+            'multitap/remote/input',
+            const StandardMethodCodec().encodeSuccessEnvelope({
+              'lease': h.native.lease,
+              'type': 'input',
+              'event': 'key',
+              'vk': vk,
+              'scan': 0,
+              'down': down,
+              'extended': false,
+            }),
+            (_) {},
+          );
+          await tester.pump();
+        }
+
+        final at = tester.getCenter(_penPicture);
+        await key(0xA2, true);
+        await tester.tapAt(at);
+        await tester.pump(const Duration(milliseconds: 150));
+        await key(0xA2, false);
+        await tester.pump(const Duration(milliseconds: 400));
+        expect(h.sequence, ['a2↓', 'L↓', 'L↑', 'a2↑']);
+        h.socket.sent.clear();
+        await tester.tapAt(at + const Offset(30, 0));
+        await tester.pump(const Duration(milliseconds: 50));
+        await key(0x41, true);
+        await key(0x41, false);
+        await tester.pump(const Duration(milliseconds: 400));
+        expect(h.sequence, ['L↓', 'L↑', '41↓', '41↑']);
+        // A mouse move still being gathered goes before the key too.
+        h.socket.sent.clear();
+        final mouse = await tester.createGesture(kind: PointerDeviceKind.mouse);
+        await mouse.addPointer(location: at);
+        await mouse.moveTo(at + const Offset(10, 10));
+        await mouse.moveTo(at + const Offset(20, 20));
+        await key(0x42, true);
+        await key(0x42, false);
+        await tester.pump(const Duration(milliseconds: 50));
+        final events = [for (final m in h.inputs) m['event']];
+        expect(events, contains('move'));
+        expect(events.lastIndexOf('move'), lessThan(events.indexOf('key')));
+        await mouse.removePointer();
+      } finally {
+        await _close(tester);
+      }
+    },
+  );
+
+  testWidgets(
+    'With the session menu or a panel open a keyboard cover stays with the '
+    'app (Esc closes the menu); the desktop has it again once it is closed',
+    (tester) async {
+      final h = await _open(tester);
+      try {
+        await h.session.capture(true);
+        await tester.pump();
+        expect(h.session.captured, isTrue);
+        final card = find.byKey(const Key('session-command-bar'));
+        Future<void> settle() async {
+          for (var n = 0; n < 4; n++) {
+            await tester.pump(const Duration(seconds: 1));
+          }
+        }
+
+        // Input is taken again at most every 2 s of wall-clock time.
+        Future<void> idle() => tester.runAsync(
+          () => Future<void>.delayed(const Duration(milliseconds: 2100)),
+        );
+
+        await idle();
+        await tester.tap(find.byKey(const Key('expand-session-toolbar')));
+        await settle();
+        expect(card, findsOneWidget);
+        expect(h.session.captured, isFalse);
+        // MainActivity hands the key to Flutter while the app has the input.
+        await tester.sendKeyEvent(LogicalKeyboardKey.escape);
+        await settle();
+        expect(card, findsNothing);
+        expect(h.session.captured, isTrue);
+        // A panel (연결 품질) from the menu keeps it too.
+        await idle();
+        await tester.tap(find.byKey(const Key('expand-session-toolbar')));
+        await settle();
+        await idle();
+        await tester.tap(find.byKey(const Key('session-quality')));
+        await settle();
+        expect(find.byKey(const Key('android-connection-panel')), findsOneWidget);
+        expect(h.session.captured, isFalse);
       } finally {
         await _close(tester);
       }
@@ -2240,6 +2483,41 @@ void main() {
         hasLength(1),
         reason: 'an explicit stop never reconnects',
       );
+      await _close(tester);
+    },
+  );
+
+  // Android hands the answer to the notification question (asked before the
+  // first connection on Android 13 and later) to the app before it has the
+  // app in front again: the view can open, and lay out, while the app is
+  // still inactive. The first connection waits for its first layout in
+  // front instead of asking without a size.
+  testWidgets(
+    'A view opened while the app is not yet back in front connects once it is, with its own size',
+    (tester) async {
+      final binding = tester.binding;
+      binding.handleAppLifecycleStateChanged(AppLifecycleState.inactive);
+      addTearDown(() {
+        if (binding.lifecycleState == AppLifecycleState.inactive) {
+          binding.handleAppLifecycleStateChanged(AppLifecycleState.resumed);
+        }
+      });
+      final h = await _open(tester, firstFrame: false);
+      await tester.pump(const Duration(milliseconds: 200));
+      expect(h.requested, isEmpty);
+      expect(find.byKey(const Key('android-retry')), findsNothing);
+      binding.handleAppLifecycleStateChanged(AppLifecycleState.resumed);
+      for (var i = 0; i < 60 && h.requested.isEmpty; i++) {
+        await tester.pump(const Duration(milliseconds: 20));
+      }
+      expect(find.byKey(const Key('android-retry')), findsNothing);
+      // What a view opened in front asks for on this screen.
+      expect(
+        (h.requested.single.maxWidth, h.requested.single.maxHeight),
+        (540, 1200),
+      );
+      await _frame(tester, h, const Size(540, 1200));
+      expect(h.sockets, hasLength(1));
       await _close(tester);
     },
   );
@@ -4192,6 +4470,168 @@ void main() {
     await _close(tester);
   });
 
+  testWidgets('a resumed socket marks the network it runs on: the loss of '
+      'the first network leaves the stream alone', (tester) async {
+    final network = _FakeNetwork();
+    final h = await _open(tester, network: network, resume: true);
+    await tester.pump(const Duration(milliseconds: 100));
+    expect(network.marks, 1, reason: 'Wi-Fi, where the stream began');
+    String message(String type, String token) => jsonEncode({
+      'type': type,
+      'sessionId': 'android-session',
+      'token': token,
+      'graceMs': 15000,
+    });
+    final first = h.socket;
+    first.incoming.add(message('session.resume.token', 'A' * 43));
+    await tester.pump(const Duration(milliseconds: 20));
+    // Wi-Fi went silent; the socket is dialled again over mobile data.
+    unawaited(first.incoming.close());
+    for (var n = 0; n < 20; n++) {
+      await tester.pump(const Duration(milliseconds: 5));
+    }
+    expect(h.sockets, hasLength(2));
+    h.socket.incoming.add(message('session.resumed', 'B' * 43));
+    h.socket.incoming.add(_video(33333, key: true));
+    for (var n = 0; n < 6; n++) {
+      await tester.pump(const Duration(milliseconds: 20));
+    }
+    expect(h.session.resuming, isFalse);
+    expect(h.session.closed, isFalse);
+    expect(network.marks, 2, reason: 'mobile data, where the stream goes on');
+    expect(h.requested, hasLength(1));
+    await network.events.close();
+    await _close(tester);
+  });
+
+  testWidgets('a connection lost while the disconnect question is open '
+      'reconnects by itself once the user chooses to stay', (tester) async {
+    final h = await _open(tester);
+    await tester.binding.handlePopRoute();
+    await tester.pumpAndSettle();
+    expect(find.text('연결을 끊을까요?'), findsOneWidget);
+    unawaited(h.session.networkLost());
+    for (var n = 0; n < 5; n++) {
+      await tester.pump(const Duration(milliseconds: 20));
+    }
+    expect(h.session.closed, isTrue);
+    await tester.tap(find.widgetWithText(TextButton, '취소'));
+    for (var n = 0; n < 5; n++) {
+      await tester.pump(const Duration(milliseconds: 100));
+    }
+    expect(find.text('연결을 끊을까요?'), findsNothing);
+    expect(find.byKey(const Key('android-reconnecting')), findsOneWidget);
+    await tester.pump(const Duration(seconds: 1));
+    await tester.pump(const Duration(milliseconds: 100));
+    expect(h.requested, hasLength(2), reason: 'without a tap');
+    await _frame(tester, h);
+    expect(find.byKey(const Key('android-reconnecting')), findsNothing);
+    await _close(tester);
+  });
+
+  // A new session never shares a folder by itself (a resumed stream keeps
+  // them: DriveSession.inherit), so folders shared in a session this view
+  // replaced are said to be no longer shared, once, when the picture is
+  // back, as on Windows; with the name of the menu row they are added in.
+  testWidgets('folders shared before an automatic reconnect are said once to '
+      'be no longer shared when the picture is back', (tester) async {
+    const ended = '다시 연결하면서 폴더 공유를 끝냈어요.\n공유 폴더에서 다시 추가하세요.';
+    final h = await _open(tester, sharedFolders: 1);
+    expect(h.session.drive, isA<_MemoryDrive>());
+    unawaited(h.session.networkLost());
+    await tester.pump(const Duration(milliseconds: 50));
+    expect(find.byKey(const Key('android-reconnecting')), findsOneWidget);
+    expect(find.text(ended), findsNothing);
+    await tester.pump(const Duration(seconds: 1));
+    await tester.pump(const Duration(milliseconds: 100));
+    expect(h.requested, hasLength(2));
+    expect(find.text(ended), findsNothing, reason: 'not before the picture');
+    await _frame(tester, h);
+    expect(find.text(ended), findsOneWidget);
+    // Said once: later pictures of the new session say nothing more.
+    await tester.pump(const Duration(seconds: 8));
+    expect(find.text(ended), findsNothing);
+    h.socket.incoming.add(_video(50001, key: true));
+    for (var i = 0; i < 6; i++) {
+      await tester.pump(const Duration(milliseconds: 40));
+    }
+    expect(find.text(ended), findsNothing);
+    await _close(tester);
+  });
+
+  // The device itself can refuse a new picture size (its memory budget, its
+  // decoder): nothing reaches the Host. That size is not asked again at
+  // every change of the session (each try released held buttons and keys)
+  // until the screen changes shape again or 화면 크기 다시 적용 is pressed,
+  // and it is said once.
+  testWidgets('a picture size this device refuses is not asked again at '
+      'every session change, and is said once', (tester) async {
+    const refused = '새 화면 크기를 준비하지 못했어요.\n연결 품질에서 다시 적용할 수 있어요.';
+    var refuse = false, probes = 0;
+    // stream-size-v2 plans the device's own pixels: the first picture has them.
+    final h = await _open(
+      tester,
+      resizable: true,
+      streamSizeV2: true,
+      picture: const Size(1080, 2400),
+      capacity: (sources, fps) async {
+        probes++;
+        if (refuse) throw const StreamCapacityException('memory_budget');
+        return DecoderAdmission(DecoderLimits.safeDefault, sources);
+      },
+    );
+    Future<void> streaming(Duration time) async {
+      for (var t = Duration.zero; t < time; t += const Duration(milliseconds: 250)) {
+        h.socket.incoming.add(_video(1000000 + t.inMicroseconds, key: true));
+        await tester.pump(const Duration(milliseconds: 250));
+      }
+    }
+
+    await streaming(const Duration(seconds: 1));
+    probes = 0;
+    refuse = true;
+    // Turned sideways: a new size is wanted, and this device refuses it.
+    tester.view.physicalSize = const Size(2400, 1080);
+    await streaming(const Duration(seconds: 2));
+    expect(probes, 1);
+    expect(find.text(refused), findsOneWidget);
+    expect(h.socket.sent.where((m) => m['type'] == 'stream.resize'), isEmpty);
+    // Ten seconds of a running session (its statistics every second).
+    await streaming(const Duration(seconds: 10));
+    expect(probes, 1, reason: 'the same size is not asked again');
+    expect(find.text(refused), findsNothing, reason: 'said once');
+    // Another shape (unfolded) asks again.
+    tester.view.physicalSize = const Size(2000, 1800);
+    await streaming(const Duration(seconds: 2));
+    expect(probes, 2);
+    await _close(tester);
+  });
+
+  testWidgets('a dropped connection whose release cannot get through is '
+      'released again at every try until it does', (tester) async {
+    final h = await _open(tester);
+    // Offline: the release at the end and the one of the first try fail.
+    h.releaseFailures = 2;
+    h.loadFailures.add(const BrokerException('network_error'));
+    unawaited(h.session.networkLost());
+    await tester.pump(const Duration(milliseconds: 50));
+    expect(find.byKey(const Key('android-reconnecting')), findsOneWidget);
+    // The first try: its release and its request both fail (still offline).
+    await tester.pump(const Duration(seconds: 1));
+    await tester.pump(const Duration(milliseconds: 100));
+    expect(h.requested, hasLength(2));
+    expect(h.released, isEmpty);
+    // The next one, with the network back, releases the dropped session
+    // first: the broker would otherwise find the desktop still in use.
+    await tester.pump(const Duration(seconds: 2));
+    await tester.pump(const Duration(milliseconds: 100));
+    expect(h.released, ['android-session-1']);
+    expect(h.requested, hasLength(3));
+    await _frame(tester, h);
+    expect(find.byKey(const Key('android-reconnecting')), findsNothing);
+    await _close(tester);
+  });
+
   testWidgets('reconnecting gives up after its tries with a clear action and '
       'never loops', (tester) async {
     final h = await _open(tester);
@@ -4215,6 +4655,143 @@ void main() {
     await tester.pump(const Duration(milliseconds: 100));
     expect(h.requested, hasLength(tries + 1));
     await _frame(tester, h);
+    await _close(tester);
+  });
+
+  // Away from the app (another app, the screen off) nothing connects; back
+  // in front a dropped connection is reconnected quietly as a drop in front,
+  // with its own budget from the return.
+  void leaveApp(WidgetTester tester) {
+    final binding = tester.binding;
+    binding.handleAppLifecycleStateChanged(AppLifecycleState.inactive);
+    binding.handleAppLifecycleStateChanged(AppLifecycleState.hidden);
+    binding.handleAppLifecycleStateChanged(AppLifecycleState.paused);
+  }
+
+  void backToApp(WidgetTester tester) {
+    final binding = tester.binding;
+    binding.handleAppLifecycleStateChanged(AppLifecycleState.hidden);
+    binding.handleAppLifecycleStateChanged(AppLifecycleState.inactive);
+    binding.handleAppLifecycleStateChanged(AppLifecycleState.resumed);
+  }
+
+  void restoreLifecycle(WidgetTester tester) {
+    final binding = tester.binding;
+    addTearDown(() {
+      for (final state in const [
+        AppLifecycleState.hidden,
+        AppLifecycleState.inactive,
+        AppLifecycleState.resumed,
+      ]) {
+        if (binding.lifecycleState != AppLifecycleState.resumed) {
+          binding.handleAppLifecycleStateChanged(state);
+        }
+      }
+    });
+  }
+
+  testWidgets('a connection that drops while away reconnects quietly on '
+      'return, also when the network needs a few more seconds', (
+    tester,
+  ) async {
+    final h = await _open(tester);
+    restoreLifecycle(tester);
+    leaveApp(tester);
+    await tester.pump();
+    // The screen is off and the network goes: the connection ends.
+    unawaited(h.socket.incoming.close());
+    await tester.pump(const Duration(milliseconds: 100));
+    await tester.pump(const Duration(seconds: 30));
+    expect(h.requested, hasLength(1), reason: 'nothing connects while away');
+    // Back in front before the network is: the first try fails.
+    h.loadFailures.add(const BrokerException('network_error'));
+    backToApp(tester);
+    await tester.pump();
+    await tester.pump(const Duration(seconds: 1));
+    await tester.pump(const Duration(milliseconds: 100));
+    expect(h.requested, hasLength(2), reason: 'a try right after the return');
+    expect(find.byKey(const Key('android-retry')), findsNothing);
+    expect(find.byKey(const Key('android-reconnecting')), findsOneWidget);
+    // The next try follows by itself and connects.
+    await tester.pump(const Duration(seconds: 2));
+    await tester.pump(const Duration(milliseconds: 100));
+    expect(h.requested, hasLength(3));
+    await _frame(tester, h);
+    expect(find.byKey(const Key('android-reconnecting')), findsNothing);
+    expect(find.byKey(const Key('android-session-panel')), findsNothing);
+    await _close(tester);
+  });
+
+  testWidgets('a quiet reconnect interrupted by a visit to another app goes '
+      'on on return with its own budget', (tester) async {
+    final h = await _open(tester);
+    restoreLifecycle(tester);
+    h.loadFailures.addAll(
+      List.filled(11, const BrokerException('network_error')),
+    );
+    unawaited(h.socket.incoming.close());
+    // In front: tries at 1, 3, 7, 15, 23, 31, 39, 47 and 55 s, all failing.
+    for (var i = 0; i < 60; i++) {
+      await tester.pump(const Duration(seconds: 1));
+    }
+    expect(h.requested, hasLength(10));
+    expect(find.byKey(const Key('android-reconnecting')), findsOneWidget);
+    // Waiting for the tenth try, the user opens another app for 5 minutes.
+    leaveApp(tester);
+    await tester.pump(const Duration(minutes: 5));
+    expect(h.requested, hasLength(10), reason: 'nothing connects while away');
+    // Back: the tries go on (the old budget long spent) and never stop at a
+    // single failed try.
+    backToApp(tester);
+    await tester.pump();
+    await tester.pump(const Duration(seconds: 1));
+    await tester.pump(const Duration(milliseconds: 100));
+    expect(h.requested, hasLength(11));
+    expect(find.byKey(const Key('android-retry')), findsNothing);
+    expect(find.byKey(const Key('android-reconnecting')), findsOneWidget);
+    await tester.pump(const Duration(seconds: 2));
+    await tester.pump(const Duration(milliseconds: 100));
+    expect(h.requested, hasLength(12));
+    expect(find.byKey(const Key('android-retry')), findsNothing);
+    await tester.pump(const Duration(seconds: 4));
+    await tester.pump(const Duration(milliseconds: 100));
+    expect(h.requested, hasLength(13));
+    await _frame(tester, h);
+    expect(find.byKey(const Key('android-reconnecting')), findsNothing);
+    expect(find.byKey(const Key('android-session-panel')), findsNothing);
+    await _close(tester);
+  });
+
+  testWidgets('a connection the user asked for, stopped while away, is made '
+      'once on return and a failure is shown', (tester) async {
+    final h = await _open(
+      tester,
+      loadFailures: const [BrokerException('network_error')],
+      firstFrame: false,
+    );
+    restoreLifecycle(tester);
+    await tester.pump(const Duration(milliseconds: 100));
+    expect(find.byKey(const Key('android-retry')), findsOneWidget);
+    // The user presses 다시 연결 and leaves while it is being made.
+    final gate = h.loadGate = Completer<BrokerConnection>();
+    await tester.tap(find.byKey(const Key('android-retry')));
+    await tester.pump(const Duration(milliseconds: 100));
+    expect(h.requested, hasLength(2));
+    leaveApp(tester);
+    await tester.pump(const Duration(seconds: 10));
+    h.loadGate = null;
+    h.loadFailures.add(const BrokerException('network_error'));
+    backToApp(tester);
+    await tester.pump();
+    await tester.pump(const Duration(seconds: 1));
+    await tester.pump(const Duration(milliseconds: 100));
+    expect(h.requested, hasLength(3), reason: 'made again once on return');
+    expect(find.byKey(const Key('android-retry')), findsOneWidget);
+    expect(find.byKey(const Key('android-reconnecting')), findsNothing);
+    await tester.pump(const Duration(seconds: 30));
+    expect(h.requested, hasLength(3), reason: 'no quiet tries for it');
+    gate.completeError(const BrokerException('network_error'));
+    await tester.pump(const Duration(milliseconds: 100));
     await _close(tester);
   });
 
@@ -4612,6 +5189,48 @@ void main() {
     expect(find.textContaining('데스크톱 다시 시작 대기'), findsOneWidget);
     expect(find.byKey(const Key('android-retry')), findsNothing);
     expect(h.requested, hasLength(1), reason: 'no connect while it is away');
+    broker.list = () => _restartDesktop(host: true);
+    broker.report();
+    for (var i = 0; i < 10; i++) {
+      await tester.pump(const Duration(milliseconds: 100));
+    }
+    expect(h.requested, hasLength(2));
+    await _frame(tester, h);
+    expect(find.byKey(const Key('android-planned-restart')), findsNothing);
+    expect(find.byKey(const Key('android-retry')), findsNothing);
+    await _close(tester);
+  });
+
+  testWidgets('a visit to another app while Windows restarts in the '
+      'desktop: the wait for the Host goes on on return', (tester) async {
+    final broker = _HostReadyBroker()
+      ..list = () => _restartDesktop(host: false);
+    final h = await _open(tester, awaitHostReturn: _returnWait(broker));
+    restoreLifecycle(tester);
+    h.socket.incoming.add(
+      jsonEncode({
+        'type': 'session.ended',
+        'reason': 'host_disconnected',
+        'detail': 'host_service_stopping',
+      }),
+    );
+    await tester.pump(const Duration(milliseconds: 50));
+    for (var i = 0; i < 40; i++) {
+      await tester.pump(const Duration(seconds: 1));
+    }
+    expect(find.byKey(const Key('android-planned-restart')), findsOneWidget);
+    // 20 s in another app while Windows is still starting.
+    leaveApp(tester);
+    await tester.pump(const Duration(seconds: 20));
+    backToApp(tester);
+    await tester.pump();
+    for (var i = 0; i < 20; i++) {
+      await tester.pump(const Duration(seconds: 1));
+    }
+    expect(find.byKey(const Key('android-planned-restart')), findsOneWidget);
+    expect(find.byKey(const Key('android-retry')), findsNothing);
+    expect(h.requested, hasLength(1), reason: 'no connect while it is away');
+    // Windows is back: the Host reports and the view connects by itself.
     broker.list = () => _restartDesktop(host: true);
     broker.report();
     for (var i = 0; i < 10; i++) {
@@ -5366,6 +5985,64 @@ void main() {
     await tester.pumpAndSettle();
     expect(h.sequence, ['a2↓', '43↓', '43↑', 'a2↑']);
     expect(h.texts, isEmpty);
+    await _close(tester);
+  });
+
+  // Ctrl, Alt or Win from the key row while the phone keyboard composes a
+  // syllable: the syllable is already on the remote, so its composition ends
+  // there (the field starts over, and the keyboard with it). The next jamo
+  // alone is the shortcut's key, and its letter is not composed further.
+  TextEditingValue fieldValue(WidgetTester tester) => tester
+      .widget<TextField>(find.byKey(const Key('android-remote-keyboard-field')))
+      .controller!
+      .value;
+
+  testWidgets('Ctrl from the key row during a Korean composition sends only '
+      'the shortcut, never a rewrite of the syllable', (tester) async {
+    final h = await _open(tester, textInput: true);
+    await openKeyboard(tester);
+    tester.testTextInput.updateEditingValue(typed('합니다', composeFrom: 2));
+    await tester.pumpAndSettle();
+    expect(h.sequence, ['«합니다»']);
+    await tester.tap(find.byKey(const Key('android-key-ctrl')));
+    await tester.pump();
+    expect(
+      fieldValue(tester),
+      AndroidTypingBridge.initial,
+      reason: 'the composition ends with the field',
+    );
+    // The keyboard starts over: ㄴ (the S key) alone.
+    tester.testTextInput.updateEditingValue(typed('ㄴ', composeFrom: 0));
+    await tester.pumpAndSettle();
+    expect(h.sequence, ['«합니다»', 'a2↓', '53↓', '53↑', 'a2↑']);
+    expect(
+      fieldValue(tester),
+      AndroidTypingBridge.initial,
+      reason: 'the shortcut letter is not composed further',
+    );
+    tester.testTextInput.updateEditingValue(typed('ㅏ', composeFrom: 0));
+    await tester.pumpAndSettle();
+    expect(h.sequence, ['«합니다»', 'a2↓', '53↓', '53↑', 'a2↑', '«ㅏ»']);
+    await _close(tester);
+  });
+
+  testWidgets('an older Host: after Ctrl from the key row the next jamo is '
+      'the shortcut alone and is not composed further', (tester) async {
+    final h = await _open(tester);
+    await openKeyboard(tester);
+    tester.testTextInput.updateEditingValue(typed('다', composeFrom: 0));
+    await tester.pumpAndSettle();
+    expect(h.keys, ['45↓', '45↑', '4b↓', '4b↑']);
+    await tester.tap(find.byKey(const Key('android-key-ctrl')));
+    await tester.pump();
+    expect(fieldValue(tester), AndroidTypingBridge.initial);
+    tester.testTextInput.updateEditingValue(typed('ㄴ', composeFrom: 0));
+    await tester.pumpAndSettle();
+    expect(h.keys.skip(4), ['a2↓', '53↓', '53↑', 'a2↑']);
+    expect(fieldValue(tester), AndroidTypingBridge.initial);
+    tester.testTextInput.updateEditingValue(typed('ㅏ', composeFrom: 0));
+    await tester.pumpAndSettle();
+    expect(h.keys.skip(8), ['4b↓', '4b↑']);
     await _close(tester);
   });
 

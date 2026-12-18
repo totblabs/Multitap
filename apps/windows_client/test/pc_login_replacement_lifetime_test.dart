@@ -9,6 +9,7 @@ import 'package:multitap_client/data/desktop_watch.dart';
 import 'package:multitap_client/data/session_failure.dart';
 import 'package:multitap_client/data/session_renewal.dart';
 import 'package:multitap_client/data/session_windows.dart';
+import 'package:multitap_client/ui/workspace_shell.dart';
 
 import 'auth_flow_test.dart' show TestLoginMemory, fixtureOrigin;
 import 'remote_session_test.dart' show SessionSocket;
@@ -42,6 +43,38 @@ class PolicyBroker extends ReplacedBroker implements InteractiveLoginBrokerApi {
       throw const BrokerException('pc_login_requires_interaction', 409);
     }
     return super.login(name, password);
+  }
+}
+
+class HeldPasswordBroker extends PolicyBroker {
+  HeldPasswordBroker(super.clock);
+  final passwordAnswer = Completer<void>();
+
+  /// The server committed the change: it ended every sign-in, so a list read
+  /// is refused.
+  bool committed = false;
+  @override
+  Future<List<BrokerDesktop>> desktops(String token) {
+    if (committed) {
+      return Future.error(const BrokerException('session_expired', 401));
+    }
+    return super.desktops(token);
+  }
+
+  @override
+  Future<void> changePassword(
+    String token,
+    String currentPassword,
+    String newPassword,
+    String confirmation,
+  ) async {
+    await super.changePassword(
+      token,
+      currentPassword,
+      newPassword,
+      confirmation,
+    );
+    await passwordAnswer.future;
   }
 }
 
@@ -141,6 +174,132 @@ Future<void> startApp(
 }
 
 void main() {
+  for (final refused in [false, true]) {
+    testWidgets(
+      refused
+          ? 'a refused password change brings the live channel back and keeps the remembered password'
+          : 'a password change whose live channel closes before its answer still forgets the password and says it changed',
+      (t) async {
+        final clock = VirtualClock();
+        final api = HeldPasswordBroker(clock);
+        final memory = TestLoginMemory();
+        final watches = <AuthWatch>[];
+        await startApp(
+          t,
+          api,
+          clock,
+          memory,
+          watchFactory: (_, _) {
+            final watch = AuthWatch();
+            watches.add(watch);
+            return watch;
+          },
+        );
+        expect(memory.entries[fixtureOrigin.origin]?.password, 'secret-pass');
+        Object? failure;
+        unawaited(
+          t
+              .widget<WorkspaceShell>(find.byType(WorkspaceShell))
+              .onChangePassword!(
+                'secret-pass',
+                'new-fixture-password',
+                'new-fixture-password',
+              )
+              .then((_) {}, onError: (Object error) => failure = error),
+        );
+        await t.pump();
+        if (refused) {
+          // The live channel is down only while the request is out.
+          expect(watches, hasLength(1));
+          expect(watches.single.terminal.isClosed, true);
+          api.passwordAnswer.completeError(
+            const BrokerException('invalid_credentials', 403),
+          );
+          await t.pumpAndSettle();
+          expect(failure, isA<BrokerException>());
+          expect(memory.entries[fixtureOrigin.origin]?.password, 'secret-pass');
+          expect(watches, hasLength(2));
+          expect(watches.last.terminal.isClosed, false);
+          expect(find.byKey(const Key('workspace-account')), findsOneWidget);
+        } else {
+          // On commit the server ends every sign-in of the account and
+          // closes its live channel, which can be handled before the answer.
+          // The window loses and regains focus meanwhile.
+          api.committed = true;
+          t.binding.handleAppLifecycleStateChanged(AppLifecycleState.inactive);
+          t.binding.handleAppLifecycleStateChanged(AppLifecycleState.resumed);
+          await t.pump();
+          for (final watch in watches) {
+            if (!watch.terminal.isClosed) {
+              watch.terminal.add('session_reauthentication_required');
+            }
+          }
+          await t.pumpAndSettle();
+          api.passwordAnswer.complete();
+          await t.pumpAndSettle();
+          expect(failure, isNull);
+          expect(memory.entries[fixtureOrigin.origin]?.password, isNull);
+          expect(find.textContaining('비밀번호가 변경됐어요'), findsOneWidget);
+          expect(find.byKey(const Key('login-submit')), findsOneWidget);
+        }
+        await t.pumpWidget(const SizedBox.shrink());
+      },
+    );
+  }
+
+  testWidgets(
+    'a sign-in that ends while the window is in the tray leaves a live list for the next sign-in',
+    (t) async {
+      final clock = VirtualClock();
+      final api = PolicyBroker(clock);
+      final memory = TestLoginMemory();
+      final watches = <AuthWatch>[];
+      await startApp(
+        t,
+        api,
+        clock,
+        memory,
+        watchFactory: (_, _) {
+          final watch = AuthWatch();
+          watches.add(watch);
+          return watch;
+        },
+      );
+      expect(watches, hasLength(1));
+      // The window goes to the tray, and the sign-in ends there.
+      t.binding.handleAppLifecycleStateChanged(AppLifecycleState.inactive);
+      t.binding.handleAppLifecycleStateChanged(AppLifecycleState.hidden);
+      await t.pump();
+      api.replaced = true;
+      await clock.advance(t, const Duration(minutes: 5, seconds: 1));
+      // The person opens the window, presses 확인 and signs in again.
+      t.binding.handleAppLifecycleStateChanged(AppLifecycleState.inactive);
+      t.binding.handleAppLifecycleStateChanged(AppLifecycleState.resumed);
+      await t.pumpAndSettle();
+      final retry = find.byKey(const ValueKey('session-end-retry'));
+      if (retry.evaluate().isNotEmpty) {
+        await t.tap(retry);
+        await t.pumpAndSettle();
+      }
+      await t.tap(find.byKey(const ValueKey('session-end-ack')));
+      await t.pumpAndSettle();
+      api.replaced = false;
+      await t.enterText(
+        find.byKey(const Key('sign-in-password')),
+        'secret-pass',
+      );
+      await t.tap(find.byKey(const Key('login-submit')));
+      await t.pumpAndSettle();
+      expect(find.byKey(const Key('workspace-account')), findsOneWidget);
+      expect(
+        watches,
+        hasLength(2),
+        reason: 'The window is on screen: the new sign-in keeps its list live.',
+      );
+      await t.pumpWidget(const SizedBox.shrink());
+    },
+  );
+
   testWidgets(
     'fixed live-watch terminal notification retires only its current launcher owner',
     (t) async {

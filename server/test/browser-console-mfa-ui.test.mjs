@@ -33,8 +33,9 @@ function fixture(responses){
     password(){ $('username').value='fixture-user';$('password').value='synthetic-password';$('login-form').dispatchEvent(new dom.Event('submit',{cancelable:true})); },
     submit(code,{recovery=false}={}){ $('mfa-recovery').checked=recovery;$('mfa-code').value=code;$('mfa-form').dispatchEvent(new dom.Event('submit',{cancelable:true})); },
     click(id){$(id).dispatchEvent(new dom.Event('click',{cancelable:true}));},
-    challenge(extra={}){return {status:202,body:{mfa:{protocol:'mfa-v1',challengeToken,expiresAt:new Date(wall+120000).toISOString(),methods:['totp','recovery'],...extra},csrfToken:mfaCsrf}};},
+    challenge(extra={}){return {status:202,body:{mfa:{protocol:'mfa-v1',challengeToken,expiresAt:new Date(wall+120000).toISOString(),expiresInMs:120000,methods:['totp','recovery'],...extra},csrfToken:mfaCsrf}};},
     advance(ms){wall+=ms;mono+=ms;},
+    rewind(ms){wall-=ms;},
     cleanup(){window.dispatchEvent(new Event('pagehide'));}
   };
 }
@@ -94,6 +95,15 @@ test('expired pending challenge returns to fresh login without sending proof',as
 test('strict recovery helper accepts only the two negotiated presentation shapes',()=>{
   assert.equal(normalizeConsoleRecoveryCode('A'.repeat(32)),'a'.repeat(32));assert.equal(normalizeConsoleRecoveryCode('ABCD-ABCD-ABCD-ABCD-ABCD-ABCD-ABCD-ABCD'),'abcd'.repeat(8));
   for(const value of [null,32,' a'.repeat(16),'-'.repeat(32),'a'.repeat(32)+'-'])assert.equal(normalizeConsoleRecoveryCode(value),null);
+});
+// The PC clock can be minutes off the server's: the challenge counts the
+// server's lifetime on the monotonic clock only.
+test('a server clock ahead and a PC clock set back keep the challenge; its own lifetime ends it',async t=>{
+  const responses=[],f=fixture(responses);t.after(()=>f.cleanup());
+  const ahead=f.challenge();ahead.body.mfa.expiresAt=new Date(Date.parse(ahead.body.mfa.expiresAt)+5000).toISOString();
+  responses.push(ahead);f.password();await tick();assert.equal(f.$('mfa-form').hidden,false);
+  f.rewind(600000);f.advance(119999);for(const run of [...f.timers.values()])run();assert.equal(f.$('mfa-form').hidden,false);
+  f.advance(1);for(const run of [...f.timers.values()])run();assert.equal(f.$('mfa-form').hidden,true);assert.match(f.$('login-message').textContent,/인증 시간이 끝났어요/);
 });
 test('local clock rollback retires pending proof instead of extending its lifetime',async t=>{
   const f=await begin(t);f.advance(-1);f.submit('123456');await tick();assert.equal(f.requests.length,1);assert.equal(f.$('mfa-form').hidden,true);

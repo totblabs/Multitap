@@ -47,6 +47,7 @@ import '../ui/session_stats_dialog.dart';
 import '../ui/session_tools.dart';
 import '../ui/stream_observation_overlay.dart';
 import '../ui/stream_session_stats.dart' show appCpuLabel;
+import 'android_application.dart';
 import 'android_cursor.dart';
 import 'android_drive.dart';
 import 'android_folder_chooser.dart';
@@ -455,6 +456,9 @@ class _AndroidRemoteViewState extends State<AndroidRemoteView>
   Size? _physical;
   double _dpr = 1;
   AndroidViewportPlan? _plan;
+
+  /// A first connection waiting for the first plan (see [_connect]).
+  Completer<void>? _planned;
   final _continuity = AndroidPictureContinuity();
 
   /// This device's decoder limits for a stream-size-v1 plan before a
@@ -505,6 +509,12 @@ class _AndroidRemoteViewState extends State<AndroidRemoteView>
   int? _gameMousePress;
   UsbGameMouse? _gameMouseUsb;
   RemoteSession? _injectedNoticed;
+  StreamSubscription<({String button, bool down})>? _sideButtonEvents;
+
+  /// A mouse's side buttons held on the desktop: the session, where, and
+  /// which press (a discarded press forgets only itself).
+  final _sideButtons =
+      <String, ({RemoteSession session, Offset at, Object press})>{};
 
   @override
   void initState() {
@@ -521,6 +531,9 @@ class _AndroidRemoteViewState extends State<AndroidRemoteView>
     );
     _gameMouseNative.onMouse = _mouseChanged;
     unawaited(_gameMouseNative.mousePresent().then(_mouseChanged));
+    _sideButtonEvents = AndroidApplication.mouseSideButtons.stream.listen(
+      _mouseSideButton,
+    );
     WidgetsBinding.instance.addObserver(this);
     // Where Android's folder picker cannot open: this app's own folder list.
     _driveFiles.chooser = _chooseFolder;
@@ -575,9 +588,15 @@ class _AndroidRemoteViewState extends State<AndroidRemoteView>
         _release();
         _suspendViewport();
         if (_reconnecting && _reconnectTimer != null) {
-          // A reconnect waiting for its next try: connect again on return.
-          _stopReconnecting();
-          _resumeConnect = true;
+          if (_preparingAgain || _hostUpdate) {
+            // A preparation or Host update wait: connect again on return.
+            _stopReconnecting();
+            _resumeConnect = true;
+          } else {
+            // A dropped connection waiting for its next try: the tries go
+            // on on return.
+            _pauseReconnect();
+          }
         }
         if (_serverRestartRetry?.isActive == true) {
           // A connect waiting through a server restart: the same.
@@ -591,6 +610,10 @@ class _AndroidRemoteViewState extends State<AndroidRemoteView>
           ++_generation;
           _backgroundKeeper.stop();
           _resumeConnect = true;
+          // A try of a dropped connection: the tries go on on return.
+          if (_reconnecting && !_preparingAgain && !_hostUpdate) {
+            _pauseReconnect();
+          }
           setState(() {
             _loading = false;
             _error = _backgroundMessage;
@@ -635,9 +658,21 @@ class _AndroidRemoteViewState extends State<AndroidRemoteView>
       _viewportSettling = false;
       if (_resumeConnect && _hostUpdate) {
         // Back while a Host update's wait still runs: it goes on.
-        _resumeConnect = false;
+        _resumeConnect = _reconnectPaused = false;
         setState(() => _error = null);
         _scheduleReconnect();
+      } else if (_resumeConnect && _reconnectPaused) {
+        // A connection that dropped while away, or whose quiet reconnect
+        // was waiting: the tries go on as after a drop in front, with their
+        // own budget from now (the network may need a few seconds after a
+        // return), the first one at once. The wait's clock still counts from
+        // the drop.
+        _resumeConnect = _reconnectPaused = false;
+        _reconnectSince = DateTime.now();
+        _reconnectAttempts = 1;
+        _earlyRetry = true;
+        setState(() => _error = null);
+        unawaited(_connect(auto: true));
       } else if (_resumeConnect) {
         _resumeConnect = false;
         unawaited(_connect());
@@ -786,8 +821,12 @@ class _AndroidRemoteViewState extends State<AndroidRemoteView>
     _printOffers.watch(null);
     _backgroundKeeper.stop();
     final previous = _session, previousMedia = _media;
+    final stale = previous?.connection ?? _unreleased;
+    _unreleased = null;
     previous?.removeListener(_changed);
     previous?.caretUpdates.removeListener(_caretChanged);
+    _unbindPointerOrdering?.call();
+    _unbindPointerOrdering = null;
     _forgetGamepads();
     _release();
     _retireTyping();
@@ -807,20 +846,28 @@ class _AndroidRemoteViewState extends State<AndroidRemoteView>
       _attemptedViewport = null;
       ++_viewportRevision;
       _viewportInFlight = null;
-      _resumeConnect = false;
+      _resumeConnect = _reconnectPaused = false;
       // Every connection starts with 마우스 잠금 off, a reconnect included.
       _gameMouse = false;
     });
     _syncRelativeMouse();
     await previous?.close();
+    // Its shared folders ended with it (said when the picture is back).
+    if (previous?.drive?.sharesAtEnd.isNotEmpty ?? false) {
+      _driveEndedByReconnect = true;
+    }
     _retireMedia(previousMedia, previous);
-    if (auto && previous != null) {
+    if (stale != null) {
       // The dropped connection may still hold this VM at the broker (its
       // release could not get through while the network was down): end
-      // exactly that own session again before asking for a new one.
+      // exactly that own session again before asking for a new one, at
+      // every try until it gets through, or the broker answers that the
+      // desktop is in use (by this very account).
       try {
-        await previous.connection.releaseAgain();
-      } catch (_) {}
+        await stale.releaseAgain();
+      } catch (_) {
+        _unreleased ??= stale;
+      }
       if (!mounted || generation != _generation) return;
     }
     try {
@@ -844,17 +891,22 @@ class _AndroidRemoteViewState extends State<AndroidRemoteView>
         // is waited through like this view's own restart.
         _hostLossWait = false;
         final previousSession = _session;
-        await widget.awaitHostReturn!(
-          () => mounted && generation == _generation && !_allowPop,
-          restartWaitLimit,
-          () {
-            if (!mounted || generation != _generation) return;
-            setState(() {
-              _startPlannedRestart(previousSession);
-              _hostAwayRestart = true;
-            });
-          },
-        );
+        _awaitingHost = true;
+        try {
+          await widget.awaitHostReturn!(
+            () => mounted && generation == _generation && !_allowPop,
+            restartWaitLimit,
+            () {
+              if (!mounted || generation != _generation) return;
+              setState(() {
+                _startPlannedRestart(previousSession);
+                _hostAwayRestart = true;
+              });
+            },
+          );
+        } finally {
+          if (generation == _generation) _awaitingHost = false;
+        }
         if (!mounted || generation != _generation) return;
       } else if (auto && restartWait != null && _restartRecovery) {
         // The broker restarts: wait on it and then on the Host (host-ready)
@@ -892,6 +944,17 @@ class _AndroidRemoteViewState extends State<AndroidRemoteView>
         if (!mounted || generation != _generation) return;
       }
       // 선명하게: the engine's plan decides the size this request asks for.
+      // A view opened before Android has the app in front again (the
+      // answer to the notification question comes before Android resumes
+      // the app) has measured nothing yet: the first connection waits for
+      // its first layout in front instead of asking without a size.
+      if (_plan == null) {
+        await (_planned ??= Completer<void>()).future.timeout(
+          const Duration(seconds: 10),
+          onTimeout: () {},
+        );
+        if (!mounted || generation != _generation) return;
+      }
       final physicalNow = _physical;
       if (physicalNow != null) {
         _prepareSharp(physicalNow);
@@ -995,6 +1058,16 @@ class _AndroidRemoteViewState extends State<AndroidRemoteView>
         acquired: () => session.captured,
         capture: session.capture,
         send: (event) => _sendToOutput(session, event),
+      );
+      // A hardware key (AndroidMedia.key) goes after a tap's waiting click
+      // and the moves before it, as typing on the phone keyboard does.
+      _unbindPointerOrdering?.call();
+      _unbindPointerOrdering = session.bindPointerOrdering(
+        beforeKey: () {
+          _touch.flushPendingClick();
+          _moves.flush();
+        },
+        discard: _moves.discard,
       );
       session.addListener(_changed);
       session.caretUpdates.addListener(_caretChanged);
@@ -1201,9 +1274,13 @@ class _AndroidRemoteViewState extends State<AndroidRemoteView>
       }
       if (!session.closed &&
           session.frameReady &&
-          !identical(session, _markedSession)) {
-        // This connection runs on the current default network.
+          !session.resuming &&
+          (!identical(session, _markedSession) ||
+              session.transportResumes != _markedResumes)) {
+        // This connection runs on the current default network (a resumed
+        // socket on the one it was dialled on, maybe no longer the first).
         _markedSession = session;
+        _markedResumes = session.transportResumes;
         unawaited(widget.network?.mark());
       }
     }
@@ -1212,7 +1289,12 @@ class _AndroidRemoteViewState extends State<AndroidRemoteView>
   StreamSubscription<String>? _networkWatch;
   RemoteSession? _markedSession;
 
-  /// The network the connection was on is gone: end it now and reconnect
+  /// The connection of an ended session whose release has not got through
+  /// yet (see [_connect]).
+  BrokerConnection? _unreleased;
+  int _markedResumes = 0;
+
+  /// The network the connection is on is gone: end it now and reconnect
   /// quietly instead of waiting for a timeout; a new network: retry now,
   /// once per wait for the network. The engine repeats `available` while
   /// another network than the marked one stays the default (each change of
@@ -1254,6 +1336,9 @@ class _AndroidRemoteViewState extends State<AndroidRemoteView>
   Timer? _preparationTimer;
   bool _reconnecting = false;
   DateTime? _reconnectSince;
+
+  /// The quiet reconnect waits for the return to the app ([_pauseReconnect]).
+  bool _reconnectPaused = false;
 
   /// How long this wait has lasted: from the connection the user asked for,
   /// or from the moment a running connection dropped, through every
@@ -1328,9 +1413,11 @@ class _AndroidRemoteViewState extends State<AndroidRemoteView>
     // Also in the background: the wait goes on when the user comes back.
     if (updating) _beginHostUpdate();
     final lifecycle = WidgetsBinding.instance.lifecycleState;
-    if (lifecycle == AppLifecycleState.hidden ||
+    final away =
+        lifecycle == AppLifecycleState.hidden ||
         lifecycle == AppLifecycleState.paused ||
-        lifecycle == AppLifecycleState.detached) {
+        lifecycle == AppLifecycleState.detached;
+    if (away && (preparing || updating)) {
       // Not in front: connect again when the user comes back.
       _stopReconnecting();
       _resumeConnect = true;
@@ -1355,7 +1442,32 @@ class _AndroidRemoteViewState extends State<AndroidRemoteView>
         ..start();
     }
     _reconnectSince ??= DateTime.now();
+    if (away) {
+      // Not in front: nothing connects while away; the tries start when the
+      // user comes back.
+      _pauseReconnect();
+      return;
+    }
     _scheduleReconnect(restart: serverRestart);
+  }
+
+  /// Away from the app the quiet reconnect waits: no try while away (no
+  /// stream nobody sees holds the VM), and back in front ([_settleViewport])
+  /// the tries go on with their own budget from then; a wait for the Host
+  /// starts again.
+  void _pauseReconnect() {
+    _reconnectTimer?.cancel();
+    _reconnectTimer = null;
+    if (_plannedRestart || _awaitingHost) {
+      // Waiting for the Host (Windows restarting in the desktop): back in
+      // front the first try waits for it again, its bound from then, and
+      // nothing ends the wait while away.
+      _endPlannedRestart();
+      _awaitingHost = false;
+      _hostLossWait = true;
+    }
+    _resumeConnect = _reconnectPaused = true;
+    if (!_reconnecting) setState(() => _reconnecting = true);
   }
 
   // A Host may finish the previous worker between a fresh inventory read
@@ -1445,6 +1557,8 @@ class _AndroidRemoteViewState extends State<AndroidRemoteView>
     _preparationTimer?.cancel();
     _preparationTimer = null;
     _reconnecting = false;
+    _reconnectPaused = false;
+    _awaitingHost = false;
     _preparingAgain = false;
     _reconnectSince = null;
     _reconnectAttempts = 0;
@@ -1510,6 +1624,7 @@ class _AndroidRemoteViewState extends State<AndroidRemoteView>
   }
 
   StreamSubscription<Map<String, dynamic>>? _engineInput;
+  VoidCallback? _unbindPointerOrdering;
   bool _captureHold = false;
 
   /// The app is in front (no state reported yet counts as in front).
@@ -1526,13 +1641,7 @@ class _AndroidRemoteViewState extends State<AndroidRemoteView>
   /// ([_captureHold]) is respected.
   void _captureWhenIdle() {
     final session = _session;
-    if (AndroidTvScope.of(context) &&
-        (_tvMenuOpen ||
-            _keyboard ||
-            _toolPanel != null ||
-            _barKey.currentState?.isOpen == true)) {
-      return;
-    }
+    if (_barHoldsInput) return;
     final queue = _inputQueue;
     if (queue.captureQueued ||
         _captureHold ||
@@ -1559,13 +1668,21 @@ class _AndroidRemoteViewState extends State<AndroidRemoteView>
           !identical(session, _session) ||
           session.closed ||
           session.captured ||
-          _menuOpen) {
+          _menuOpen ||
+          _barHoldsInput) {
         return;
       }
       queue.lastCaptureAttempt = DateTime.now();
       _deliver(const []);
     });
   }
+
+  /// The bar's menu or a panel has the keyboard (Esc closes it, the keys
+  /// move in it); on a television its own keyboard and menu too.
+  bool get _barHoldsInput =>
+      _toolPanel != null ||
+      _barKey.currentState?.isOpen == true ||
+      AndroidTvScope.of(context) && (_tvMenuOpen || _keyboard);
 
   bool _current(RemoteSession session, int revision) =>
       mounted &&
@@ -1804,11 +1921,7 @@ class _AndroidRemoteViewState extends State<AndroidRemoteView>
     // A tap's click still waiting out the double-tap window lands first.
     _touch.flushPendingClick();
     _moves.flush();
-    final shortcut = [
-      AndroidModifier.ctrl,
-      AndroidModifier.alt,
-      AndroidModifier.win,
-    ].any((m) => _latched.contains(m) || _locked.contains(m));
+    final shortcut = _shortcutHeld;
     final events = <Map<String, dynamic>>[];
     for (final action in actions) {
       if (action is AndroidKeyStroke) {
@@ -1853,14 +1966,40 @@ class _AndroidRemoteViewState extends State<AndroidRemoteView>
   /// pending text goes first, the remote composition ends and the field
   /// starts over.
   void _key(AndroidKeyStroke stroke) {
-    _flushPending();
-    _typing.commitRemote();
-    _resetField();
+    _endComposition();
     _counters.keyPresses++;
     _sendTyped([stroke]);
   }
 
+  void _endComposition() {
+    _flushPending();
+    _typing.commitRemote();
+    _resetField();
+  }
+
+  /// Held from the key row, these make typed letters shortcuts (Ctrl+C).
+  static const _shortcutModifiers = {
+    AndroidModifier.ctrl,
+    AndroidModifier.alt,
+    AndroidModifier.win,
+  };
+
+  bool get _shortcutHeld => _shortcutModifiers.any(
+    (m) => _latched.contains(m) || _locked.contains(m),
+  );
+
   void _modifier(AndroidModifier modifier, {required bool lock}) {
+    final composing = _field.value.composing;
+    if (_shortcutModifiers.contains(modifier) &&
+        !_latched.contains(modifier) &&
+        !_locked.contains(modifier) &&
+        composing.isValid &&
+        !composing.isCollapsed) {
+      // The syllable the phone keyboard composes is already on the remote:
+      // its composition ends here. Otherwise the next jamo rewrites it under
+      // the modifier (다 + ㄴ: Ctrl+Backspace, Ctrl+E, Ctrl+K, Ctrl+S).
+      _endComposition();
+    }
     setState(() {
       if (lock) {
         _latched.remove(modifier);
@@ -1915,6 +2054,7 @@ class _AndroidRemoteViewState extends State<AndroidRemoteView>
     }
     final owner = _session;
     final typingEpoch = _typingEpoch;
+    final shortcut = _shortcutHeld;
     final update = _typing.update(_field.value);
     if (!_typing.text) {
       _counters.textKeyChars += update.strokes
@@ -1937,6 +2077,12 @@ class _AndroidRemoteViewState extends State<AndroidRemoteView>
       },
     );
     if (typingEpoch != _typingEpoch || !_keyboard) return;
+    if (shortcut && update.actions.isNotEmpty) {
+      // Its letter went as a shortcut (Ctrl+S), not as text: the field starts
+      // over, so the keyboard composes nothing further onto it.
+      _resetField();
+      return;
+    }
     final reset = update.reset;
     if (reset != null && _field.value != reset) {
       _applying = true;
@@ -2269,6 +2415,53 @@ class _AndroidRemoteViewState extends State<AndroidRemoteView>
     _deliver(changes);
   }
 
+  /// A mouse's side Back or Forward (MainActivity sends them only while the
+  /// desktop has the input): the desktop's x1 or x2 where the pointer is. A
+  /// release goes only after its own press: Windows takes a lone release of
+  /// a side button as a whole Back or Forward.
+  void _mouseSideButton(({String button, bool down}) side) {
+    final session = _session;
+    if (!mounted || session == null) return;
+    final Offset at;
+    final Object press;
+    if (side.down) {
+      final position = _media?.cursorState.position;
+      // A dialog over the session keeps its presses, like its clicks. MainActivity
+      // sends each press once: one still here lost its release.
+      if (position == null || ModalRoute.of(context)?.isCurrent == false) return;
+      at = position;
+      press = Object();
+      _sideButtons[side.button] = (session: session, at: at, press: press);
+      _touch.flushPendingClick();
+      _flushPending();
+    } else {
+      final held = _sideButtons.remove(side.button);
+      if (held == null || !identical(held.session, session)) return;
+      at = _media?.cursorState.position ?? held.at;
+      press = held.press;
+    }
+    _typing.commitRemote();
+    _counters.mouseButtons++;
+    _moves.flush();
+    _deliver(
+      [
+        {
+          'type': 'input',
+          'event': 'button',
+          'button': side.button,
+          'down': side.down,
+          'x': at.dx,
+          'y': at.dy,
+        },
+      ],
+      onDiscarded: () {
+        if (identical(_sideButtons[side.button]?.press, press)) {
+          _sideButtons.remove(side.button);
+        }
+      },
+    );
+  }
+
   // --- 마우스 잠금 (formerly 게임 마우스) -----------------------------------------
 
   /// Said when 마우스 잠금 is turned on, in a dialog with one 확인 (as on
@@ -2528,7 +2721,7 @@ class _AndroidRemoteViewState extends State<AndroidRemoteView>
           !_menuOpen) {
         final revision = _viewportRevision;
         final flight = Object();
-        var dispatched = false;
+        var dispatched = false, refused = false;
         var deferredByMenu = false;
         _viewportInFlight = flight;
         _release();
@@ -2554,8 +2747,28 @@ class _AndroidRemoteViewState extends State<AndroidRemoteView>
                   dispatched = true;
                   _attemptedViewport = key;
                 },
+                // Refused here (this device's memory or decoder, or a Host
+                // and server too old for the size): not asked again at
+                // every change of the session, as each try releases held
+                // input, until the screen changes shape or 화면 크기 다시
+                // 적용 is pressed.
+                onRefused: () {
+                  refused = true;
+                  _attemptedViewport = key;
+                },
               )
               .then((applied) {
+                if (!applied &&
+                    refused &&
+                    mounted &&
+                    identical(session, _session) &&
+                    !session.closed) {
+                  _notice(
+                    l10n.couldntPrepareNewScreenSize,
+                    duration: const Duration(seconds: 6),
+                  );
+                  return;
+                }
                 if (!applied &&
                     dispatched &&
                     mounted &&
@@ -2711,6 +2924,8 @@ class _AndroidRemoteViewState extends State<AndroidRemoteView>
     );
     _orient(policy.choice.orientation);
     _plan = plan;
+    _planned?.complete();
+    _planned = null;
     if (_viewport != plan.size) {
       ++_viewportRevision;
       _viewport = plan.size;
@@ -2969,6 +3184,9 @@ class _AndroidRemoteViewState extends State<AndroidRemoteView>
   /// The stream ended because the Host went away: the next automatic try
   /// first waits for it ([AndroidRemoteView.awaitHostReturn]), once.
   bool _hostLossWait = false;
+
+  /// The current try is in that wait for the Host.
+  bool _awaitingHost = false;
 
   void _startPlannedRestart(RemoteSession? from) {
     _endPlannedRestart();
@@ -3767,12 +3985,29 @@ class _AndroidRemoteViewState extends State<AndroidRemoteView>
   DriveSession? _watchedDrive;
   bool _driveEndNoticed = false;
   int _driveGoneNoticed = 0;
+
+  /// Folders were shared in a session this view replaced (a reconnect, a
+  /// new quality). A new session never shares a folder by itself (a resumed
+  /// stream keeps them), so their sharing ended there: said once when the
+  /// picture is back, as on Windows.
+  bool _driveEndedByReconnect = false;
   void _watchDrive(RemoteSession? session) {
     final drive = session?.drive;
     if (!identical(drive, _watchedDrive)) {
       _watchedDrive = drive;
       _driveEndNoticed = false;
       _driveGoneNoticed = drive?.goneCount ?? 0;
+    }
+    if (_driveEndedByReconnect &&
+        mounted &&
+        session != null &&
+        !session.closed &&
+        session.frameReady) {
+      _driveEndedByReconnect = false;
+      _notice(
+        l10n.folderSharingEndedAddAgain,
+        duration: const Duration(seconds: 6),
+      );
     }
     // Only while the stream goes on; an ended session says why itself.
     if (!mounted || drive == null || session == null || session.closed) return;
@@ -4341,6 +4576,13 @@ class _AndroidRemoteViewState extends State<AndroidRemoteView>
     _closing = false;
     if (!mounted) return;
     if (!approved) {
+      final ended = _session;
+      if (ended != null && ended.closed && identical(ended, _endedSession)) {
+        // It ended while the question was open, which held its end back:
+        // what that end calls for (a quiet reconnect) happens now.
+        _sessionEnded(ended);
+        return;
+      }
       if (_viewportSettling || _resumeConnect) {
         _settleViewport();
       } else {
@@ -4487,6 +4729,8 @@ class _AndroidRemoteViewState extends State<AndroidRemoteView>
 
   @override
   void dispose() {
+    _planned?.complete();
+    _planned = null;
     _sharpReductionTimer?.cancel();
     _poorLatency.dispose();
     _tvInput.currentState?.cancel();
@@ -4503,6 +4747,7 @@ class _AndroidRemoteViewState extends State<AndroidRemoteView>
     _endHostUpdate();
     unawaited(_networkWatch?.cancel());
     unawaited(_engineInput?.cancel());
+    unawaited(_sideButtonEvents?.cancel());
     unawaited(_penSignals?.cancel());
     _pen.reset();
     _pen.signal(const {'type': 'unavailable'});
@@ -4510,6 +4755,8 @@ class _AndroidRemoteViewState extends State<AndroidRemoteView>
     if (_driveFiles.chooser == _chooseFolder) _driveFiles.chooser = null;
     _session?.removeListener(_changed);
     _session?.caretUpdates.removeListener(_caretChanged);
+    _unbindPointerOrdering?.call();
+    _unbindPointerOrdering = null;
     _gameMouseNative.onMouse = null;
     _relativeMouse.dispose();
     _gameMouseUsb

@@ -42,6 +42,10 @@ class _NotStarted implements Exception, ClipboardNotStarted {
   const _NotStarted();
 }
 
+/// Only what a refused PC copy is about: text to the desktop and back.
+const _textOnly = ClipboardPolicy(textToRemote: true, textToLocal: true);
+const _toDesktopOnly = ClipboardPolicy(textToRemote: true, filesToRemote: true);
+
 class SyncFixture {
   // Earlier fixtures assumed one 80 ms debounce for both directions.
   SyncFixture({
@@ -49,6 +53,7 @@ class SyncFixture {
     Duration remoteQuiet = const Duration(milliseconds: 80),
     bool observeInitialLocalOnly = false,
     int? receivedRemoteSequence,
+    bool sendsByUser = false,
   }) {
     sync = ClipboardSync(
       owner: 'owned-session',
@@ -56,11 +61,30 @@ class SyncFixture {
       policy: policy,
       observeInitialLocalOnly: observeInitialLocalOnly,
       receivedRemoteSequence: receivedRemoteSequence,
+      // A transfer the user started: it reads the copy whatever its mark.
+      sendLocalByUser: sendsByUser
+          ? () async {
+              final captured = bridge.sequence;
+              userSends.add(captured);
+              if (userSendFailure case final Object error) throw error;
+              sync.capturedLocal(captured);
+              sync.confirmedLocal(captured);
+            }
+          : null,
       sendLocal: () async {
         final captured = bridge.sequence;
         if (!sync.allowsAutomaticLocal(captured)) return;
         captures.add(captured);
+        // The capture itself failed: the sequence was never learned.
+        if (captureEnds.isNotEmpty) {
+          sync.sentLocalEnded(null, captureEnds.removeAt(0));
+          return;
+        }
         sync.capturedLocal(captured);
+        if (sendEnds.isNotEmpty) {
+          sync.sentLocalEnded(captured, sendEnds.removeAt(0));
+          return;
+        }
         final pending = copyGate;
         if (pending != null) await pending.future;
         if (copyFailure case final Object error) throw error;
@@ -88,7 +112,11 @@ class SyncFixture {
   final bridge = NativeObservationFake();
   late final ClipboardSync sync;
   final captures = <int>[], completedCopies = <int>[], remoteWatches = <bool>[];
+  final userSends = <int>[];
+  Object? userSendFailure;
   final ignored = <(int, bool)>[];
+  // How the next automatic sends end without arriving, in order.
+  final sendEnds = <String>[], captureEnds = <String>[];
   int receiveFailures = 0;
   Completer<void>? copyGate, idleGate;
   Object? copyFailure;
@@ -433,6 +461,143 @@ void main() {
       await f.close(tester);
     },
   );
+
+  testWidgets(
+    'a PC copy refused for good holds the paste back until the desktop copies '
+    'something itself; then its own copy pastes',
+    (tester) async {
+      for (final policy in [_textOnly, _toDesktopOnly]) {
+        final f = SyncFixture(policy: policy)
+          ..sendEnds.add('clipboard_policy_denied');
+        await f.sync.setActive(true);
+        await debounce(tester);
+        expect(f.captures, [1]);
+        expect(await f.sync.preparePaste(), isFalse);
+        expect(f.captures, [1], reason: 'a refusal is not sent again');
+        // A copy made inside the desktop (announced even when it may not
+        // come to this PC).
+        f.sync.remoteChanged(7);
+        expect(await f.sync.preparePaste(), isTrue);
+        expect(f.captures, [1]);
+        await f.close(tester);
+      }
+    },
+  );
+
+  testWidgets(
+    'a capture that failed for good counts too, and a desktop copy intent is a '
+    'newer copy',
+    (tester) async {
+      final f = SyncFixture(policy: _textOnly)
+        ..captureEnds.add('unsupported_clipboard_format');
+      await f.sync.setActive(true);
+      await debounce(tester);
+      expect(await f.sync.preparePaste(), isFalse);
+      f.sync.remoteIntent(9);
+      expect(await f.sync.preparePaste(), isTrue);
+      expect(f.captures, [1]);
+      await f.close(tester);
+    },
+  );
+
+  testWidgets(
+    'a copy marked protected goes when the desktop pastes it, once for each '
+    'paste, as a transfer the user started',
+    (tester) async {
+      final f = SyncFixture(sendsByUser: true)
+        ..captureEnds.add(ClipboardSync.protectedCopyEnd);
+      await f.sync.setActive(true);
+      await debounce(tester);
+      expect(f.captures, [1]);
+      expect(f.userSends, isEmpty, reason: 'copying it sends nothing');
+      expect(await f.sync.preparePaste(), isTrue);
+      expect(f.userSends, [1]);
+      // The desktop has it: the next paste goes at once.
+      expect(await f.sync.preparePaste(), isTrue);
+      expect(f.userSends, [1]);
+      expect(f.captures, [1], reason: 'never sent again automatically');
+      // A new marked copy whose send fails: this paste is held back, the
+      // next one asks again.
+      f.bridge.change(2);
+      f.captureEnds.add(ClipboardSync.protectedCopyEnd);
+      await debounce(tester);
+      expect(f.captures, [1, 2]);
+      f.userSendFailure = StateError('send failed');
+      expect(await f.sync.preparePaste(), isFalse);
+      expect(f.userSends, [1, 2]);
+      f.userSendFailure = null;
+      expect(await f.sync.preparePaste(), isTrue);
+      expect(f.userSends, [1, 2, 2]);
+      await f.close(tester);
+    },
+  );
+
+  testWidgets(
+    'a copy marked protected stays back without a way to send it, and the '
+    "desktop's own later copy still pastes",
+    (tester) async {
+      final f = SyncFixture()..captureEnds.add(ClipboardSync.protectedCopyEnd);
+      await f.sync.setActive(true);
+      await debounce(tester);
+      expect(await f.sync.preparePaste(), isFalse);
+      expect(f.captures, [1]);
+      f.sync.remoteChanged(7);
+      expect(await f.sync.preparePaste(), isTrue);
+      final g = SyncFixture(sendsByUser: true)
+        ..captureEnds.add(ClipboardSync.protectedCopyEnd);
+      await g.sync.setActive(true);
+      await debounce(tester);
+      g.sync.remoteChanged(8);
+      expect(await g.sync.preparePaste(), isTrue);
+      expect(g.userSends, isEmpty, reason: "the paste is the desktop's own");
+      await f.close(tester);
+      await g.close(tester);
+    },
+  );
+
+  testWidgets('nothing on this PC to send never holds a paste back', (
+    tester,
+  ) async {
+    final f = SyncFixture()..sendEnds.add('clipboard_empty');
+    await f.sync.setActive(true);
+    await debounce(tester);
+    expect(await f.sync.preparePaste(), isTrue);
+    expect(f.captures, [1]);
+    await f.close(tester);
+  });
+
+  testWidgets(
+    'a send that ended for a passing reason goes once more for the paste',
+    (tester) async {
+      final f = SyncFixture()..sendEnds.add('clipboard_busy');
+      await f.sync.setActive(true);
+      await debounce(tester);
+      expect(f.captures, [1]);
+      expect(await f.sync.preparePaste(), isTrue);
+      expect(f.captures, [1, 1]);
+      // Failing again: one more send per paste, then the key stays back.
+      f.bridge.change(2);
+      f.sendEnds.addAll(['clipboard_cancelled', 'clipboard_cancelled']);
+      await debounce(tester);
+      expect(f.captures, [1, 1, 2]);
+      expect(await f.sync.preparePaste(), isFalse);
+      expect(f.captures, [1, 1, 2, 2]);
+      await f.close(tester);
+    },
+  );
+
+  testWidgets('a send refused before it started goes once more for the paste', (
+    tester,
+  ) async {
+    final f = SyncFixture()..copyFailure = const _NotStarted();
+    await f.sync.setActive(true);
+    await debounce(tester);
+    expect(f.captures, [1]);
+    f.copyFailure = null;
+    expect(await f.sync.preparePaste(), isTrue);
+    expect(f.captures, [1, 1]);
+    await f.close(tester);
+  });
 
   testWidgets(
     'capturing without a confirmed server completion can never authorize paste',

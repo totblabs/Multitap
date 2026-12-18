@@ -325,6 +325,28 @@ test('A waiting update older than what the Host now runs is closed as not newer,
   viewer.close();
 });
 
+test('A desktop that shuts down while a disconnecting update waits can be turned on again, and the update goes when its Host returns', async t => {
+  // A user pressed shut down, the administrator pressed update all in the
+  // seconds Windows took to close, and the VM went off: turning it on (and
+  // its Console) was refused for the 24 hours the request kept waiting.
+  const f = await fixture(t), relay = f.server.relay, host = await f.host();
+  const powerBusy = relay.powerBusy; let shuttingDown = true;
+  relay.powerBusy = id => (id === 'pve-149' && shuttingDown) || powerBusy(id);
+  assert.equal((await f.admin('POST', '/host-updates/all', { version: '0.2.60' })).status, 202);
+  assert.equal((await f.view()).operation.status, 'waiting');
+  const held = error => error.code === 'host_update_in_progress';
+  assert.throws(() => relay.assertPowerAllowed('pve-149'), held, 'held while its Host is there to take it');
+  assert.throws(() => relay.assertDisplayIdle('pve-149'), held);
+  host.close(); await f.until(v => v.connected === false, 'Host gone');
+  shuttingDown = false;
+  relay.assertPowerAllowed('pve-149'); relay.assertDisplayIdle('pve-149');
+  assert.equal((await f.view()).operation.status, 'waiting', 'the request still stands');
+  const returned = await f.host();
+  const start = await returned.take(v => v.type === 'host.update.start');
+  assert.equal(start.version, '0.2.60'); assert.equal(start.disconnectSessions, true);
+  assert.throws(() => relay.assertPowerAllowed('pve-149'), held, 'an update under way still holds power');
+});
+
 test('Silence and lost hosts become an honest unknown state, and a return without a result is judged by its version', async t => {
   const f = await fixture(t, { hostUpdateOptions: { dispatchMs: 80 } }), host = await f.host();
   await f.admin('POST', '/desktops/pve-149/host-update', { version: '0.2.60' }); await host.take(v => v.type === 'host.update.start');

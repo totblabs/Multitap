@@ -46,6 +46,9 @@ struct Test {
   std::array<std::atomic<uint64_t>,2> video{},udpVideo{},audio{},wssOffered{},consumed{};
   std::array<bool,2> keyed{},peered{};
   std::array<std::string,2> publicKeys{};
+  // 0: a lease on every tick, and no ping. The service's cadence: the broker's lease at 1000 ms or more
+  // (relay.mjs), the client's ping once a second (remote_session.dart), on the track tunnel.
+  uint64_t leaseEveryMs=0,pingEveryMs=0,leasedAt=0,pingedAt=0;
   ~Test(){host.close();for(auto& client:clients)client.reset();for(auto& gate:gates)if(gate)gate->Attach({});}
   std::string scope(size_t n,uint32_t gen=0)const{return "\"sessionId\":\"dual-loopback\",\"track\":"+jsonQuote(std::to_string(n))+",\"topologyEpoch\":"+std::to_string(bindings[n].topology)+",\"epoch\":"+std::to_string(bindings[n].epoch)+",\"generation\":"+std::to_string(gen?gen:generation);}
   void control(const std::string& text){require(host.control(JsonParser::parse(text)),"track control not consumed");}
@@ -83,7 +86,10 @@ struct Test {
         clients[n]->Peer({{"127.0.0.1",relays[n]->peerPort(0)}});peered[n]=true;
       }
     }
-    if(leased)lease();
+    const auto now=GetTickCount64();
+    if(leased&&(!leaseEveryMs||now-leasedAt>=leaseEveryMs)){leasedAt=now;lease();}
+    // Not a UDP control: the worker answers it.
+    if(pingEveryMs&&now-pingedAt>=pingEveryMs){pingedAt=now;require(!host.control(JsonParser::parse(R"({"type":"ping","id":"loopback","sessionId":"dual-loopback"})")),"the client's ping was kept from the worker");}
     std::vector<Json> pending;{std::lock_guard lock(mutex);pending.swap(controls);}
     for(const auto& message:pending)if(message.get("type").string()=="udp.tracks.key"){
       const size_t n=message.get("track").string()=="0"?0:1;
@@ -125,9 +131,13 @@ int main(){try{
   test.clients[1]->Input(2,12,{move.begin(),move.end()});test.until([&]{return test.inputCount()==1;},"direct secondary input did not arrive");
   test.wssInput(2,move);test.wssInput(3,R"({"type":"input","event":"key","vk":65,"scan":30,"down":false,"extended":false,"topologyEpoch":7})");
   test.until([&]{return test.inputCount()==2;},"ordered reliable key release missing");
-  // One stopped output cannot stop or steal the other output's UDP path.
+  // One stopped output cannot stop or steal the other output's UDP path. At the service's cadence only the
+  // client's ping tells the Host that its network works and UDP does not (udp_path_pause.hpp): heard on the
+  // lease alone, the stopped output stayed on UDP until the client's 15 s watchdog ended the session.
+  test.leaseEveryMs=test.pingEveryMs=1000;
   test.clients[1]->Stop();test.clients[1].reset();const auto stillDirect=test.udpVideo[0].load();
-  test.until([&]{return test.gates[1]->view().active==0&&test.wssOffered[1]>10&&test.udpVideo[0]>stillDirect+40;},"independent WSS fallback failed");
+  test.until([&]{return test.gates[1]->view().active==0&&test.wssOffered[1]>10&&test.udpVideo[0]>stillDirect+40;},"independent WSS fallback failed at one lease and one ping a second",5000);
+  test.leaseEveryMs=test.pingEveryMs=0;
   require(test.gates[0]->view().active==1,"secondary failure changed primary path");
   test.host.suspend();test.key=true;for(unsigned n=0;n<5;++n)test.tick();require(test.gates[0]->view().active==0&&test.gates[1]->view().active==0,"full WSS fallback failed");
   // A new generation with identical topology/epochs must reject old keys and

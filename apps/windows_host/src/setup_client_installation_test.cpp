@@ -2,6 +2,8 @@
 // stops or removes a real product, service, driver, account or user profile.
 #include "setup_payload_selftest.hpp"
 #include "setup_uninstall.hpp"
+#include <atomic>
+#include <cfapi.h>
 #include <iostream>
 using namespace multitap::payload;
 namespace qa=multitap::payload::qa;
@@ -11,6 +13,81 @@ static void marker(const std::wstring& directory,const std::wstring& file,const 
   const auto text="{\"product\":\""+product+"\",\"version\":\""+version+"\"}";check(qa::writeBytes(directory+L"\\"+file,{text.begin(),text.end()}),"write marker");
 }
 template<class F> static void refused(F run,const char* why){bool failed=false;try{run();}catch(const Failure&){failed=true;}check(failed,why);}
+// OneDrive's backed-up Desktop: its folders and files are cloud placeholders, reparse points that stand in for data and name no
+// other place. They are made here by the same Windows filter (cldflt) under a throwaway sync root that this process serves, so a
+// shortcut synced from another PC (a placeholder whose data is still online) is fetched from this test when it is read.
+static std::vector<char> cloudData;static std::atomic<int> cloudFetches{0};
+static void CALLBACK fetchCloudData(const CF_CALLBACK_INFO* info,const CF_CALLBACK_PARAMETERS*){
+  ++cloudFetches;CF_OPERATION_INFO operation{};operation.StructSize=sizeof(operation);operation.Type=CF_OPERATION_TYPE_TRANSFER_DATA;
+  operation.ConnectionKey=info->ConnectionKey;operation.TransferKey=info->TransferKey;operation.RequestKey=info->RequestKey;
+  CF_OPERATION_PARAMETERS transfer{};transfer.ParamSize=ULONG(FIELD_OFFSET(CF_OPERATION_PARAMETERS,TransferData)+sizeof(transfer.TransferData));
+  transfer.TransferData.Buffer=cloudData.data();transfer.TransferData.Length.QuadPart=LONGLONG(cloudData.size());
+  (void)CfExecute(&operation,&transfer);
+}
+static const char cloudIdentity[]="multitap-qa";
+static bool cloudPlaceholder(const std::wstring& path,bool directory){
+  Handle item(CreateFileW(path.c_str(),GENERIC_READ|GENERIC_WRITE,FILE_SHARE_READ|FILE_SHARE_WRITE|FILE_SHARE_DELETE,nullptr,OPEN_EXISTING,directory?FILE_FLAG_BACKUP_SEMANTICS:0,nullptr));
+  return item&&SUCCEEDED(CfConvertToPlaceholder(item.get(),cloudIdentity,sizeof(cloudIdentity),CF_CONVERT_FLAG_MARK_IN_SYNC,nullptr,nullptr));
+}
+static bool reparseAttribute(const std::wstring& path){const DWORD a=GetFileAttributesW(path.c_str());return a!=INVALID_FILE_ATTRIBUTES&&(a&FILE_ATTRIBUTE_REPARSE_POINT);}
+static void cloudDesktop(const Roots& base,const qa::Tree& tree,unsigned& checks){
+  const auto sync=tree/L"OneDrive",desktop=sync+L"\\Desktop",link=desktop+L"\\Multitap.lnk";check(qa::makeDirectory(desktop),"cloud desktop folder");
+  CF_SYNC_REGISTRATION registration{};registration.StructSize=sizeof(registration);registration.ProviderName=L"MultitapSetupQA";registration.ProviderVersion=L"1.0";
+  registration.ProviderId={0x6d756c74,0x6974,0x6170,{0x51,0x41,0x63,0x6c,0x6f,0x75,0x64,0x31}};
+  CF_SYNC_POLICIES policies{};policies.StructSize=sizeof(policies);policies.Hydration.Primary=CF_HYDRATION_POLICY_FULL;policies.Population.Primary=CF_POPULATION_POLICY_ALWAYS_FULL;
+  policies.InSync=CF_INSYNC_POLICY_NONE;policies.HardLink=CF_HARDLINK_POLICY_NONE;policies.PlaceholderManagement=CF_PLACEHOLDER_MANAGEMENT_POLICY_DEFAULT;
+  const HRESULT registered=CfRegisterSyncRoot(sync.c_str(),&registration,&policies,CF_REGISTER_FLAG_NONE);
+  if(FAILED(registered)){std::cerr<<"CfRegisterSyncRoot 0x"<<std::hex<<unsigned(registered)<<std::dec<<'\n';check(false,"register the throwaway sync root");}
+  // Plain folders again before the sync root goes, so that the test tree can be removed.
+  struct Root{std::wstring path,desktop;CF_CONNECTION_KEY key{};bool connected=false;
+    ~Root(){Handle folder(CreateFileW(desktop.c_str(),GENERIC_READ|GENERIC_WRITE,FILE_SHARE_READ|FILE_SHARE_WRITE|FILE_SHARE_DELETE,nullptr,OPEN_EXISTING,FILE_FLAG_BACKUP_SEMANTICS,nullptr));if(folder)(void)CfRevertPlaceholder(folder.get(),CF_REVERT_FLAG_NONE,nullptr);
+      if(connected)(void)CfDisconnectSyncRoot(key);(void)CfUnregisterSyncRoot(path.c_str());}}root{sync,desktop};
+  const CF_CALLBACK_REGISTRATION table[]={{CF_CALLBACK_TYPE_FETCH_DATA,fetchCloudData},CF_CALLBACK_REGISTRATION_END};
+  check(SUCCEEDED(CfConnectSyncRoot(sync.c_str(),table,nullptr,CF_CONNECT_FLAG_NONE,&root.key)),"connect the throwaway provider");root.connected=true;
+  check(cloudPlaceholder(desktop,true)&&reparseAttribute(desktop),"the desktop is a cloud placeholder (a reparse point)");
+  Roots cloud=base;cloud.desktop=desktop;Server server(cloud,"1.0.6");const std::vector<std::string> ok{"payload-v1|ok\n"};
+  check(clientShortcutPreflight(cloud).empty(),"a backed-up desktop passes the preflight");++checks;
+  check(qa::feed(server,"-6|shortcut-v1|client|1.0.6\n")==ok&&plainFile(link),"the shortcut is written on a backed-up desktop");++checks;
+  // The shortcut OneDrive took over (in sync, its data here): an update reads and replaces it.
+  check(cloudPlaceholder(link,false)&&reparseAttribute(link),"the shortcut is a cloud placeholder");
+  check(clientShortcutPreflight(cloud).empty()&&qa::feed(server,"-6|shortcut-v1|client|1.0.6\n")==ok,"a synced shortcut is updated");++checks;
+  // A shortcut synced from another PC, its data still online: reading it brings the data, the uninstaller removes it.
+  cloudData=*qa::readBytes(link);check(DeleteFileW(link.c_str()),"remove the written shortcut");
+  CF_PLACEHOLDER_CREATE_INFO online{};online.RelativeFileName=L"Multitap.lnk";online.FsMetadata.FileSize.QuadPart=LONGLONG(cloudData.size());online.FsMetadata.BasicInfo.FileAttributes=FILE_ATTRIBUTE_NORMAL;
+  online.FileIdentity=cloudIdentity;online.FileIdentityLength=sizeof(cloudIdentity);online.Flags=CF_PLACEHOLDER_CREATE_FLAG_MARK_IN_SYNC;DWORD made=0;
+  check(SUCCEEDED(CfCreatePlaceholders(desktop.c_str(),&online,1,CF_CREATE_FLAG_NONE,&made))&&made==1&&SUCCEEDED(online.Result)&&reparseAttribute(link),"an online-only shortcut placeholder");
+  check(clientShortcutPreflight(cloud).empty()&&cloudFetches>=1,"an online-only shortcut is read, its data fetched from the provider");++checks;
+  install::removeShortcut(link,[&](const auto& target,const auto&){return ownedClientTarget(target,clientShortcutRoots(cloud));});
+  check(GetFileAttributesW(link.c_str())==INVALID_FILE_ATTRIBUTES,"the uninstaller removes a synced shortcut");++checks;
+  // A junction is not a backed-up folder: a desktop, or a folder above it, that names another place is still refused.
+  const auto real=tree/L"RealDesktop",above=tree/L"Above";check(qa::makeDirectory(real)&&qa::makeJunction(tree/L"LinkedDesktop",real)&&qa::makeJunction(above,tree.root()),"junction fixtures");
+  Roots linked=base;linked.desktop=tree/L"LinkedDesktop";check(clientShortcutPreflight(linked)=="payload_link_refused","a junction desktop refused");
+  linked.desktop=above+L"\\RealDesktop";check(clientShortcutPreflight(linked)=="payload_link_refused","a junction above the desktop refused");++checks;
+}
+// setup-close-v1: the installer and the uninstaller ask a running client to close the way its own update does and wait
+// for it (its remote windows end through their cleanup); an earlier client, which cannot answer, gets the plain WM_CLOSE
+// at once, and one that only asks is ended after that, as before. Real processes: a stand-in copied as Multitap.exe.
+static void politeClose(unsigned& checks){
+  qa::Tree tree;check(tree.ready(),"close tree");Roots roots;roots.qa=true;roots.programFiles=tree/L"ProgramFiles";roots.localAppData=tree/L"LocalAppData";roots.desktop=tree/L"Desktop";roots.source=tree/L"Source";
+  for(const auto& path:{roots.programFiles,roots.localAppData,roots.desktop,roots.source})check(qa::makeDirectory(path),"close root");
+  const auto folder=install::rootPath(roots),client=folder+L"\\Multitap.exe";
+  check(qa::makeDirectory(folder)&&CopyFileW(MULTITAP_SETUP_CLOSE_QA_CLIENT,client.c_str(),TRUE),"stand-in client");marker(folder,L"multitap-client.json","Multitap","1.0.6");
+  const auto run=[&](const std::wstring& arguments,DWORD& code,ULONGLONG& waited){
+    const auto name=L"Local\\MultitapSetupCloseQa-"+std::to_wstring(GetCurrentProcessId());Handle ready(CreateEventW(nullptr,TRUE,FALSE,name.c_str()));check(bool(ready),"ready event");
+    std::wstring command=L"\""+client+L"\" "+arguments+L" "+name;STARTUPINFOW startup{};startup.cb=sizeof(startup);PROCESS_INFORMATION process{};
+    check(CreateProcessW(client.c_str(),command.data(),nullptr,nullptr,FALSE,0,nullptr,nullptr,&startup,&process)!=FALSE,"start the stand-in client");
+    Handle child(process.hProcess);CloseHandle(process.hThread);
+    // Never left running by a failed check (the throwaway tree is removed after).
+    struct Reap{HANDLE value;~Reap(){if(WaitForSingleObject(value,0)==WAIT_TIMEOUT){TerminateProcess(value,1);WaitForSingleObject(value,5000);}}}reap{child.get()};
+    check(WaitForSingleObject(ready.get(),10000)==WAIT_OBJECT_0,"the stand-in client is ready");
+    const auto start=GetTickCount64();install::stopClientProcesses(roots);waited=GetTickCount64()-start;
+    check(WaitForSingleObject(child.get(),0)==WAIT_OBJECT_0&&GetExitCodeProcess(child.get(),&code),"the stand-in client ended");
+  };
+  DWORD code=0;ULONGLONG waited=0;
+  run(L"new 6500",code,waited);check(code==7&&waited>=6000,"a client ending its remote windows was terminated");++checks;
+  run(L"old 0",code,waited);check(code==8&&waited<3000,"an earlier client was not sent the plain WM_CLOSE at once");++checks;
+  run(L"asks 0",code,waited);check(code==0&&waited>=4500&&waited<10000,"a client that only asks was not ended after the WM_CLOSE grace");++checks;
+}
 int main(){unsigned checks=0;try{
   // The payload-v1 placement, shortcut and request rules (throwaway trees under %TEMP%).
   check(qa::Run(),"payload contract");++checks;
@@ -37,6 +114,7 @@ int main(){unsigned checks=0;try{
   const auto perUser=roots.localAppData+L"\\Multitap\\Client",outside=tree/L"Outside",linked=perUser+L"\\1.0.4";check(qa::makeDirectory(perUser)&&qa::makeDirectory(outside)&&qa::writeBytes(outside+L"\\Multitap.exe",qa::pattern(100,3)),"outside");marker(outside,L"multitap-client.json","Multitap","1.0.4");check(qa::makeJunction(linked,outside),"junction");check(!ownedClientTarget(linked+L"\\Multitap.exe",clientShortcutRoots(roots)),"junction target refused");++checks;
   const auto alias=roots.desktop+L"\\alias.lnk";check(CreateHardLinkW(alias.c_str(),old.path.c_str(),nullptr),"link hardlink");check(!clientShortcutPreflight(roots).empty(),"hardlinked shortcut refused");check(DeleteFileW(alias.c_str()),"remove link hardlink");++checks;
   check(DeleteFileW(old.path.c_str()),"remove fixture shortcut");
+  cloudDesktop(roots,tree,checks);
   const auto setup=roots.source+L"\\Setup.exe";check(qa::writeBytes(setup,qa::pattern(200,7)),"setup");
   {auto actual=install::verifiedFile(install::modulePath(),false);install::verifyMappedModule(actual.get());auto fake=install::verifiedFile(setup,false);refused([&]{install::verifyMappedModule(fake.get());},"on-disk replacement cannot become the native uninstaller");++checks;}
   refused([&]{install::verifyRemovalWorker(roots,GetCurrentProcess(),nullptr);},"untrusted child path/parent cannot trigger removal");++checks;
@@ -55,5 +133,6 @@ int main(){unsigned checks=0;try{
   install::removeInstalled(roots,reg,plan);check(!plainFile(current+L"\\Multitap.exe")&&!plainFile(current+L"\\multitap-client.json")&&!plainFile(leftover+L"\\Multitap.exe")&&*qa::readBytes(personal)==profile&&plainFile(unknown+L"\\keep.txt"),"only the owned Client removed; profile and unknown folders preserved");++checks;
   install::Key absent;check(RegOpenKeyExW(reg.hive,reg.key.c_str(),0,KEY_READ,&absent.value)==ERROR_FILE_NOT_FOUND,"ARP removed");++checks;
   {const auto directory=install::rootPath(roots);check(qa::writeBytes(directory+L"\\Multitap.exe",qa::pattern(100,83)),"unregister failure fixture");marker(directory,L"multitap-client.json","Multitap","1.0.7");install::registerInstalled(roots,"1.0.7",setup,reg);const auto retryPlan=install::preflight(roots,reg,"1.0.7");refused([&]{install::removeInstalled(roots,reg,retryPlan,[]{throw Failure{"injected_registry_delete_failure"};});},"unregister failure is explicit partial removal");check(install::fileDigest(install::rootPath(roots)+L"\\Uninstall.exe",false)==retryPlan.uninstaller,"failed unregister restores exact verified native remover");install::checkRegistration(reg,roots,true);check(*qa::readBytes(personal)==profile,"unregister failure preserves profile");++checks;}
+  politeClose(checks);
   std::cout<<"{\"kind\":\"native-client-installation\",\"checks\":"<<checks<<",\"realProductPathsTouched\":false,\"realServicesTouched\":false,\"isolatedHKCUOnly\":true}\n";return 0;
 }catch(const Failure& f){std::cerr<<f.code<<'\n';return 1;}catch(const std::exception& e){std::cerr<<e.what()<<'\n';return 1;}}

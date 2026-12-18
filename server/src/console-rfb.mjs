@@ -37,7 +37,7 @@ export class ConsoleRfb {
     this.password = password; this.up = upstream; this.down = downstream; this.ready = ready;
     this.acceptedInput = acceptedInput;
     this.u = Buffer.alloc(0); this.d = Buffer.alloc(0); this.us = 'version'; this.ds = 'waiting';
-    this.width = 0; this.height = 0; this.rects = 0; this.raw = 0; this.discard = 0;
+    this.width = 0; this.height = 0; this.widest = 0; this.tallest = 0; this.rects = 0; this.raw = 0; this.discard = 0;
     this.clientReady = false; this.closed = false; this.rect = false;
     this.qemuKeyboard = qemuKeyboard === true;
     this.qemuRequested = false; this.ledRequested = false; this.qemuAcknowledged = false; this.ledAcknowledged = false;
@@ -79,6 +79,7 @@ export class ConsoleRfb {
         if (this.u.length < 24 + length) return;
         const init = this.take('u', 24 + length);
         this.width = init.readUInt16BE(0); this.height = init.readUInt16BE(2); geometry(this.width, this.height);
+        this.widest = this.width; this.tallest = this.height;
         // Always request 32-bit true-colour little-endian before any update.
         this.up(Buffer.concat([Buffer.from([0, 0, 0, 0]), this.format]));
         this.init = Buffer.alloc(24 + NAME.length);
@@ -109,7 +110,10 @@ export class ConsoleRfb {
             if (this.u[12] > 7) fail();
             this.ledAcknowledged = true;
             this.down(this.take('u', 13)); this.rect = --this.rects > 0; continue;
-          } else if (encoding === -223) { geometry(w, h); if (x || y) fail(); this.width = w; this.height = h; }
+          } else if (encoding === -223) {
+            geometry(w, h); if (x || y) fail(); this.width = w; this.height = h;
+            this.widest = Math.max(this.widest, w); this.tallest = Math.max(this.tallest, h);
+          }
           else if (encoding === -239) { if (w > 256 || h > 256 || (w && x >= w) || (h && y >= h)) fail(); }
           else if (encoding !== 0 && encoding !== 1) fail('console_rfb_unsupported');
           else if (!w || !h || x + w > this.width || y + h > this.height) fail();
@@ -138,6 +142,22 @@ export class ConsoleRfb {
         } else fail('console_rfb_unsupported');
       }
     }
+  }
+  // A copy, never the caller's bytes, with the position (and an update
+  // request's area) moved inside the current screen; undefined if it fits.
+  inside(type, message) {
+    const x = message.readUInt16BE(2), y = message.readUInt16BE(4);
+    const right = type === 5 ? x + 1 : x + message.readUInt16BE(6), bottom = type === 5 ? y + 1 : y + message.readUInt16BE(8);
+    if (right <= this.width && bottom <= this.height) return undefined;
+    const held = Buffer.from(message);
+    if (type === 5) {
+      held.writeUInt16BE(Math.min(x, this.width - 1), 2); held.writeUInt16BE(Math.min(y, this.height - 1), 4);
+    } else {
+      const left = Math.min(x, this.width), top = Math.min(y, this.height);
+      held.writeUInt16BE(left, 2); held.writeUInt16BE(top, 4);
+      held.writeUInt16BE(Math.min(right, this.width) - left, 6); held.writeUInt16BE(Math.min(bottom, this.height) - top, 8);
+    }
+    return held;
   }
   readDownstream() {
     while (!this.closed) {
@@ -190,9 +210,15 @@ export class ConsoleRfb {
         if (this.d.length < count) return;
         const message = this.take('d', count);
         if (type === 0 && !message.subarray(4).equals(this.format)) fail('console_rfb_unsupported');
-        if (type === 3 && (message[1] > 1 || message.readUInt16BE(2) + message.readUInt16BE(6) > this.width || message.readUInt16BE(4) + message.readUInt16BE(8) > this.height)) fail();
+        // QEMU announces a smaller screen the moment the guest changes it (a
+        // restart's boot screens) while the browser's update request and mouse
+        // moves for the old size are still on their way. Anything inside a size
+        // this connection showed is held inside the current screen; what no
+        // size ever reached still ends the Console.
+        if (type === 3 && (message[1] > 1 || message.readUInt16BE(2) + message.readUInt16BE(6) > this.widest || message.readUInt16BE(4) + message.readUInt16BE(8) > this.tallest)) fail();
         if (type === 4 && message[1] > 1) fail();
-        if (type === 5 && (message[1] > 127 || message.readUInt16BE(2) >= this.width || message.readUInt16BE(4) >= this.height)) fail();
+        if (type === 5 && (message[1] > 127 || message.readUInt16BE(2) >= this.widest || message.readUInt16BE(4) >= this.tallest)) fail();
+        if (type === 3 || type === 5) replacement = this.inside(type, message);
         if (type === 255) {
           const keycode = message.readUInt32BE(8);
           if (message[1] !== 0 || message.readUInt16BE(2) > 1 ||

@@ -5,6 +5,7 @@
 // button, 폴더·USB (key remote-share), lit with a green dot while anything
 // is connected; each side is a tab of its panel (keys remote-drives and
 // remote-usb) with its own count.
+import 'dart:async';
 import 'dart:convert';
 
 import 'package:flutter/material.dart';
@@ -382,6 +383,56 @@ void main() {
       await _closeShare(tester);
       expect(tester.takeException(), isNull);
     } finally {
+      await view.close(tester);
+    }
+  });
+
+  testWidgets('The USB panel stays while the approval prompt of its driver '
+      'installation has the focus, and says why the installation did not '
+      'happen', (tester) async {
+    tester.view.devicePixelRatio = 1;
+    tester.view.physicalSize = const Size(1366, 768);
+    addTearDown(tester.view.resetPhysicalSize);
+    addTearDown(tester.view.resetDevicePixelRatio);
+    final view = _View();
+    final backend = view.usb.backend as FakeBackend
+      ..driver = UsbDriverState.missing
+      ..installFailure = const UsbBackendException(usbdkElevationCancelled);
+    final approval = backend.installGate = Completer<void>();
+    try {
+      await view.mount(tester);
+      await _openShare(tester);
+      await tester.tap(find.byKey(_usb));
+      await _popup(tester);
+      await tester.ensureVisible(find.byKey(const Key('usb-install')));
+      await tester.tap(find.byKey(const Key('usb-install')));
+      await _popup(tester);
+      await tester.tap(find.byKey(const Key('usb-install-confirm')));
+      await _popup(tester);
+      expect(view.usb.installing, isTrue);
+      // Windows' approval prompt takes the focus from the window.
+      tester.binding.handleAppLifecycleStateChanged(
+        AppLifecycleState.inactive,
+      );
+      await _popup(tester);
+      expect(find.byKey(const Key('usb-panel')), findsOneWidget);
+      // Declined.
+      approval.complete();
+      await _popup(tester);
+      tester.binding.handleAppLifecycleStateChanged(AppLifecycleState.resumed);
+      await _popup(tester);
+      expect(view.usb.installing, isFalse);
+      expect(find.byKey(const Key('usb-notice')), findsOneWidget);
+      expect(find.text(usbMessage(usbdkElevationCancelled)), findsOneWidget);
+      // Over: a focus loss closes the panel again, as with any other.
+      tester.binding.handleAppLifecycleStateChanged(
+        AppLifecycleState.inactive,
+      );
+      await _popup(tester);
+      expect(find.byKey(const Key('usb-panel')), findsNothing);
+      expect(tester.takeException(), isNull);
+    } finally {
+      tester.binding.handleAppLifecycleStateChanged(AppLifecycleState.resumed);
       await view.close(tester);
     }
   });

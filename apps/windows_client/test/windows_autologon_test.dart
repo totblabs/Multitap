@@ -276,6 +276,48 @@ bool says(String text) => find
     .evaluate()
     .isNotEmpty;
 
+// Back from minimized the way Windows reports it (through inactive).
+void showWindow(WidgetTester t) {
+  if (t.binding.lifecycleState == AppLifecycleState.hidden) {
+    t.binding.handleAppLifecycleStateChanged(AppLifecycleState.inactive);
+  }
+  if (t.binding.lifecycleState != AppLifecycleState.resumed) {
+    t.binding.handleAppLifecycleStateChanged(AppLifecycleState.resumed);
+  }
+}
+
+// The account save answers, then the window is minimized while the changed
+// status is read, so that read is not applied. The answer is the result: the
+// chain goes on to auto-login, whose answer comes once the window is back.
+Future<void> _saveWhileMinimized(WidgetTester t, _Host api) async {
+  final earlier = await api.base.request('status');
+  for (var i = 0; i < 8 && _saves(api) == 0; i++) {
+    await t.pump(const Duration(milliseconds: 50));
+  }
+  expect(_saves(api), 1);
+  final status = Completer<Map<String, dynamic>>();
+  api.base.nextStatus = status;
+  api.base.credentialPending!.complete();
+  await t.pump();
+  await t.pump();
+  t.binding.handleAppLifecycleStateChanged(AppLifecycleState.inactive);
+  t.binding.handleAppLifecycleStateChanged(AppLifecycleState.hidden);
+  status.complete(earlier);
+  await t.pump();
+  await t.pump(const Duration(milliseconds: 400));
+  expect(api.applies, 1);
+  showWindow(t);
+  api.held!.complete({
+    'ok': true,
+    'autologon': loginState(
+      state: 'configured',
+      operationId: api.lastId,
+      operationState: 'configured',
+    ),
+  });
+  await t.pumpAndSettle();
+}
+
 Future<void> confirm(WidgetTester t) async {
   await tap(t, 'host-save-account');
   for (
@@ -983,6 +1025,50 @@ void main() {
     expect(says('Windows 비밀번호: 만들지 않았어요.'), isTrue);
     await t.pumpWidget(const SizedBox());
   });
+  testWidgets(
+    'An account save answered while the window is minimized still turns auto-login on',
+    (t) async {
+      final api = _Host()..held = Completer<Map<String, dynamic>>();
+      api.base.credentialPending = Completer<void>();
+      addTearDown(() => showWindow(t));
+      await _open(t, api);
+      await draft(t);
+      await confirm(t);
+      await _saveWhileMinimized(t, api);
+      expect(says('Windows 계정: 저장했어요.'), isTrue);
+      expect(says('자동 로그인: 켰어요.'), isTrue);
+      expect(says('저장하지 못했어요'), isFalse);
+      expect(says('작업 응답은 받았지만'), isFalse);
+      await closeResult(t);
+      await t.pumpWidget(const SizedBox());
+    },
+  );
+  testWidgets(
+    'A new password and an account save answered while minimized are reported as done',
+    (t) async {
+      final api = _Host()..held = Completer<Map<String, dynamic>>();
+      api.base.credentialPending = Completer<void>();
+      addTearDown(() => showWindow(t));
+      await _openNewPassword(t, api);
+      await t.enterText(
+        find.byKey(const Key('host-account-password')),
+        'synthetic-password',
+      );
+      await t.enterText(
+        find.byKey(const Key('host-account-password-confirmation')),
+        'synthetic-password',
+      );
+      await confirm(t);
+      await _saveWhileMinimized(t, api);
+      expect(api.passwordSets, hasLength(1));
+      expect(says('Windows 비밀번호: 만들었어요. 다음 로그인부터 필요해요.'), isTrue);
+      expect(says('Windows 계정: 저장했어요.'), isTrue);
+      expect(says('자동 로그인: 켰어요.'), isTrue);
+      expect(says('저장하지 못했어요'), isFalse);
+      await closeResult(t);
+      await t.pumpWidget(const SizedBox());
+    },
+  );
   testWidgets(
     'Password made but the account not saved is reported, never as success',
     (t) async {

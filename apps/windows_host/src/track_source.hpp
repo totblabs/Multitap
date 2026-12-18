@@ -347,11 +347,16 @@ class TrackSourcePipeline {
   // cursor-tracks-v1 (a granted session.start): no output's video composes the
   // cursor from the next tick on; step() describes it in kind-3 records after
   // every output's first key frame. Call before the first step (idempotent).
-  void enableCursor(cursor::Channel::Allocate allocate,cursor::Channel::Extract extractor=cursor::extract){
+  // Without an extractor the channel's own, as for one output: the shape at
+  // the size Windows shows it (the bitmap stays 32 pixels at 150 % when the
+  // session signed in at 100 %, and the pointer was drawn two thirds its size).
+  void enableCursor(cursor::Channel::Allocate allocate,cursor::Channel::Extract extractor={}){
     if(cursor_)return;std::vector<RECT> areas;for(const auto& output:plan_.outputs)areas.push_back(output.capture.bounds);
-    cursor_.emplace(areas,std::move(allocate),std::move(extractor));
+    if(extractor)cursor_.emplace(areas,std::move(allocate),std::move(extractor));else cursor_.emplace(areas,std::move(allocate));
     for(auto& state:states_)state->capture->composeCursor(false);
   }
+  // Tests: the cursor channel, once enabled.
+  const cursor::Channel* cursorChannel()const{return cursor_?&*cursor_:nullptr;}
   // One tick of every output. The outputs capture and encode at the same time:
   // the first on this thread, each other one on its own TrackOutputThread. In
   // one thread a tick cost the sum of both outputs' capture (WGC readback, NV12

@@ -101,7 +101,7 @@ void main() {
     expect(second.sent, hasLength(2));
   });
 
-  for (final action in ['remove', 'read only', 'offline', 'keep']) {
+  for (final action in ['remove', 'read only', 'keep']) {
     test('recheck a queued write when its folder changes ($action)', () async {
       final fs = _DelayedRoots();
       files = fs;
@@ -146,9 +146,6 @@ void main() {
         removing = session.remove(id);
       } else if (action == 'read only') {
         await session.setReadOnly(id, true);
-      } else if (action == 'offline') {
-        fs.offline.add(id);
-        await session.checkFolders();
       }
       blocked.complete();
       await flush();
@@ -162,12 +159,72 @@ void main() {
         const {
           'remove': 'drive_share_unknown',
           'read only': 'drive_read_only',
-          'offline': 'drive_not_found',
         }[action],
       );
       expect(session.active, 0);
     });
   }
+
+  // The folder check is one of the folder's two turns: a folder whose calls
+  // hold both is asked on a later round, and a call queued behind them then
+  // meets the native root check (RootOf), which answers "not found" for a
+  // device that is gone. Here the check holds the second turn when the write
+  // queues and finds the folder offline: the write never reaches the files.
+  test('recheck a queued write when the folder check finds it offline', () async {
+    final fs = _DelayedRoots();
+    files = fs;
+    final socket = DriveSocket();
+    final session = drive(() async => socket);
+    addTearDown(session.close);
+    await session.start();
+    socket.emit(ready);
+    await flush();
+    await share(session, r'C:\Folder', 'Folder');
+    await share(session, r'C:\Other', 'Other');
+    final id = session.shares.first.id;
+    final blocked = fs.gates[id] = Completer<void>();
+    final asked = fs.statusGates[id] = Completer<void>();
+    socket.emit({
+      'type': 'drive.request',
+      'id': 1,
+      'op': 'stat',
+      'share': id,
+      'path': 'busy',
+    });
+    await flush();
+    final queried = fs.statusCalls.length;
+    final checking = session.checkFolders();
+    await flush();
+    expect(fs.statusCalls.skip(queried), [id]);
+    socket.incoming.add(
+      writeFrame(
+        3,
+        {
+          'op': 'write',
+          'share': id,
+          'path': 'example.bin',
+          'offset': 0,
+          'truncate': true,
+        },
+        [7],
+      ),
+    );
+    await flush();
+    expect(fs.calls, hasLength(1));
+    expect(session.active, 2);
+    fs.offline.add(id);
+    asked.complete();
+    await checking;
+    await flush();
+    expect(session.shares.first.offline, isTrue);
+    expect(fs.writes, isEmpty);
+    expect(socket.sent.where((m) => m['id'] == 3), hasLength(1));
+    expect(socket.response(3)['ok'], isFalse);
+    expect(socket.response(3)['error'], 'drive_not_found');
+    blocked.complete();
+    await flush();
+    expect(session.active, 0);
+  });
 
   for (final code in [401, 409]) {
     test('a refused replacement cannot pass folders on ($code)', () async {

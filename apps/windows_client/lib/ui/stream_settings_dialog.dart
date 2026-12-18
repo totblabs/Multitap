@@ -1,3 +1,5 @@
+import 'dart:async';
+
 import 'package:flutter/material.dart';
 
 import '../data/decode_settings.dart';
@@ -150,6 +152,15 @@ class _StreamSettingsBodyState extends State<StreamSettingsBody> {
   void _update(VoidCallback change) {
     setState(change);
     widget.onChanged(_request);
+  }
+
+  @override
+  void didUpdateWidget(covariant StreamSettingsBody oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    // The form read the switch again (another window may have changed it).
+    if (widget.hardwareDecode != oldWidget.hardwareDecode) {
+      _hardware = widget.hardwareDecode;
+    }
   }
 
   // A mode sets the frame rate and the rate below; changing either of them
@@ -420,14 +431,39 @@ class StreamSettingsDialog extends StatefulWidget {
   State<StreamSettingsDialog> createState() => _StreamSettingsDialogState();
 }
 
-class _StreamSettingsDialogState extends State<StreamSettingsDialog> {
+/// The hardware decoding switch of a settings form: shown as this window
+/// last read it, then as the file has it once read again (another window may
+/// have changed it), unless the person moved it meanwhile.
+mixin _HardwareDecodeChoice<T extends StatefulWidget> on State<T> {
+  late bool _initialHardware = DecodeSettings.hardwareDecode;
+  late bool _hardware = _initialHardware;
+  bool _hardwareMoved = false;
+
+  @override
+  void initState() {
+    super.initState();
+    unawaited(_readHardware());
+  }
+
+  Future<void> _readHardware() async {
+    await DecodeSettings.refresh();
+    if (!mounted || _hardwareMoved) return;
+    setState(() => _initialHardware = _hardware = DecodeSettings.hardwareDecode);
+  }
+
+  void _hardwareChanged(bool value) => setState(() {
+    _hardwareMoved = true;
+    _hardware = value;
+  });
+}
+
+class _StreamSettingsDialogState extends State<StreamSettingsDialog>
+    with _HardwareDecodeChoice<StreamSettingsDialog> {
   late final StreamOptions _initial = StreamSettingsBody.initialRequest(
     widget.machine,
     widget.initialOptions,
   );
   late StreamOptions _options = _initial;
-  final bool _initialHardware = DecodeSettings.hardwareDecode;
-  late bool _hardware = _initialHardware;
 
   bool get _changed =>
       !StreamSettingsBody.sameChoices(_options, _initial) ||
@@ -448,7 +484,7 @@ class _StreamSettingsDialogState extends State<StreamSettingsDialog> {
           connected: widget.reconnect,
           audioDeviceMissing: widget.audioDeviceMissing,
           hardwareDecode: _hardware,
-          onHardwareDecodeChanged: (value) => _hardware = value,
+          onHardwareDecodeChanged: _hardwareChanged,
           onChanged: (options) => setState(() => _options = options),
         ),
       ],
@@ -564,14 +600,13 @@ class _StreamSettingsPanel extends StatefulWidget {
   State<_StreamSettingsPanel> createState() => _StreamSettingsPanelState();
 }
 
-class _StreamSettingsPanelState extends State<_StreamSettingsPanel> {
+class _StreamSettingsPanelState extends State<_StreamSettingsPanel>
+    with _HardwareDecodeChoice<_StreamSettingsPanel> {
   late final StreamOptions _initial = StreamSettingsBody.initialRequest(
     widget.machine,
     widget.initialOptions,
   );
   late StreamOptions _options = _initial;
-  final bool _initialHardware = DecodeSettings.hardwareDecode;
-  late bool _hardware = _initialHardware;
 
   bool get _changed =>
       !StreamSettingsBody.sameChoices(_options, _initial) ||
@@ -632,8 +667,7 @@ class _StreamSettingsPanelState extends State<_StreamSettingsPanel> {
               connected: true,
               audioDeviceMissing: widget.audioDeviceMissing,
               hardwareDecode: _hardware,
-              onHardwareDecodeChanged: (value) =>
-                  setState(() => _hardware = value),
+              onHardwareDecodeChanged: _hardwareChanged,
               onChanged: (options) => setState(() => _options = options),
             ),
           ),

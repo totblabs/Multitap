@@ -87,7 +87,7 @@ class ClipboardWorker {
  public:
   using Send=std::function<void(const std::string&)>;
   using Check=std::function<bool()>;
-  ClipboardWorker(std::string sessionId,Send send,Check check=clipboardDesktopReady,std::filesystem::path transferParent={},ClipboardWorkerAccess access={}):sessionId_(std::move(sessionId)),send_(std::move(send)),check_(std::move(check)),transferParent_(std::move(transferParent)),access_(std::move(access)),watch_([this]{return !stopped_&&ready_&&watchWanted_&&(textToLocal_||filesToLocal_)&&check_();},[this](const std::string&,DWORD sequence){observedChange(sequence);},access_.watch){winCheck(wake_.value!=nullptr,"Clipboard wake event");
+  ClipboardWorker(std::string sessionId,Send send,Check check=clipboardDesktopReady,std::filesystem::path transferParent={},ClipboardWorkerAccess access={}):sessionId_(std::move(sessionId)),send_(std::move(send)),check_(std::move(check)),transferParent_(std::move(transferParent)),access_(std::move(access)),watch_([this]{return watchCheck();},[this](const std::string&,DWORD sequence){observedChange(sequence);},access_.watch){winCheck(wake_.value!=nullptr,"Clipboard wake event");
     // A published offer is an OLE data object: no window of ours owns the clipboard, so its sequence marks our own write.
     watch_.ownContent([this](DWORD sequence){const DWORD own=ownSequence_.load();return own!=0&&own==sequence;});
     // A change that was seen and not announced is recorded with its fixed reason (hostAction 253, stage changeSkipped).
@@ -332,8 +332,10 @@ class ClipboardWorker {
     if(what=="clipboard_selected_file_unavailable"||what=="clipboard_selected_file_changed")return "clipboard_file_unavailable";
     return "clipboard_read_failed";
   }
-  // The reasons a pull may end with (the relay accepts the changed-file and expired-offer reasons for pull ids only).
+  // The reasons a pull may end with (the relay accepts the changed-file and expired-offer reasons for pull ids only). A UAC prompt or
+  // the lock screen during a paste is the secure-desktop reason the PC shows as such, as for every other transfer.
   static const char* pullReason(const std::string& what){
+    if(what=="clipboard_desktop_unavailable")return "no_interactive_session";
     if(what=="clipboard_selected_file_changed")return "clipboard_selected_file_changed";
     if(what=="clipboard_offer_expired")return "clipboard_offer_expired";
     if(what=="clipboard_file_locked")return "clipboard_file_locked";
@@ -973,6 +975,7 @@ class ClipboardWorker {
   static constexpr UINT fileQuietMillis=80;
   static UINT quietFor(uint32_t formats){return (formats&7u)?fileQuietMillis:changeQuietMillis;}
   std::optional<DWORD> pendingChange_;
+  DWORD awaySequence_=0;  // syncWatch: the last sequence the watch saw before the desktop went away
   uint64_t pendingChangeAt_=0;
   std::string copyKind(uint32_t formats){
     if(formats&7u)return "other";
@@ -1012,17 +1015,32 @@ class ClipboardWorker {
       else note(ClipboardDiagnostic::changeDropped,ClipboardNote::notActive);
     }
   }
+  // The listener's own check (validate, a change, registration): whichever call first finds the desktop away while the listener is
+  // open keeps the sequence it saw last as the baseline (an older one that still waits is kept), so a copy made meanwhile is announced
+  // when the listener comes back. Only syncWatch's own check kept it: a desktop that went away just after that check lost it.
+  bool watchCheck(){
+    if(stopped_||!ready_||!watchWanted_||!(textToLocal_||filesToLocal_))return false;
+    if(check_())return true;
+    if(watch_.active()&&!awaySequence_)awaySequence_=watch_.lastSequence();
+    return false;
+  }
   void syncWatch(DWORD before=0) {
     try {
-      const bool allowed=!stopped_&&ready_&&watchWanted_&&(textToLocal_||filesToLocal_)&&check_();
+      const bool wanted=!stopped_&&ready_&&watchWanted_&&(textToLocal_||filesToLocal_),allowed=wanted&&check_();
       if(!allowed){
         // An announcement that was waiting for the copy to settle is lost with the listener: say why.
         if(pendingChange_&&!stopped_)note(ClipboardDiagnostic::changeDropped,(ready_&&!watchWanted_)?ClipboardNote::watchDisabled:ClipboardNote::notAllowed);
-        watch_.close();pendingChange_.reset();if(owner_){KillTimer(owner_,1);KillTimer(owner_,2);}return;}
+        // Only the desktop away (a UAC prompt, Ctrl+Alt+Del, the lock screen) while the watch is wanted: timer 1
+        // keeps asking every 500 ms, so the listener comes back with the desktop, and a copy made before it does
+        // is announced then (the sequence at closing is its baseline). It used to stay closed until the client
+        // asked again, and a copy in the desktop after a UAC prompt never reached the PC.
+        if(!wanted)awaySequence_=0;else if(watch_.active())awaySequence_=watch_.lastSequence();
+        watch_.close();pendingChange_.reset();if(owner_){KillTimer(owner_,2);if(wanted)SetTimer(owner_,1,500,nullptr);else KillTimer(owner_,1);}return;}
       if(!watch_.active()) {
         const bool listening=watch_.enable(owner_,sessionId_).has_value();
-        if(!listening||!SetTimer(owner_,1,100,nullptr)){note(ClipboardDiagnostic::watchFailed,listening?ClipboardNote::timerFailed:ClipboardNote::listenerRejected);watch_.close();watchWanted_=false;return;}
-        watch_.changedDuringRegistration(before);
+        if(!listening||!SetTimer(owner_,1,100,nullptr)){note(ClipboardDiagnostic::watchFailed,listening?ClipboardNote::timerFailed:ClipboardNote::listenerRejected);watch_.close();watchWanted_=false;awaySequence_=0;return;}
+        // The baseline stays until the listener has checked it: a desktop that goes away again while it registers keeps it.
+        awaySequence_=before?before:awaySequence_;watch_.changedDuringRegistration(awaySequence_);if(watch_.active())awaySequence_=0;
       }
       watch_.validate();
     } catch (...) {note(ClipboardDiagnostic::watchFailed,ClipboardNote::watchException);watch_.close();watchWanted_=false;if(owner_)KillTimer(owner_,1);}

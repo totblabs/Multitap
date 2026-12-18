@@ -25,7 +25,7 @@ const SECOND = '11111111-2222-4333-8444-555555555555';
 // asked node is an HTTP error (500 "does not exist", or 595 from the proxy of
 // a node that is down), both proxmox_request_failed in proxmox.mjs.
 function cluster() {
-  const vms = new Map(), calls = [], down = new Set();
+  const vms = new Map(), calls = [], down = new Set(), tasks = new Map();
   let listing = null, held = null;
   const call = async (_config, path, method = 'GET') => {
     calls.push(path);
@@ -35,6 +35,19 @@ function cluster() {
       return [...vms].map(([vmid, vm]) => ({ type: 'qemu', vmid, node: vm.node, name: vm.name, template: vm.template ? 1 : 0 }));
     }
     if (path.startsWith('/access/permissions')) { const scope = decodeURIComponent(path.split('path=')[1]); return { [scope]: { 'VM.Console': 1 } }; }
+    // Power actions and their tasks live on the node that ran them.
+    const action = /^\/nodes\/([^/]+)\/qemu\/(\d+)\/status\/(start|shutdown|reboot|stop)$/.exec(path);
+    if (action && method === 'POST') {
+      if (down.has(action[1])) throw new HttpError(502, 'proxmox_request_failed');
+      const task = `UPID:${action[1]}:0000A1B2:0000C3D4:6756F000:qm${action[3]}:${action[2]}:fixture@pve!test:`;
+      tasks.set(task, { status: 'running' }); return task;
+    }
+    const task = /^\/nodes\/([^/]+)\/tasks\/([^/]+)\/status$/.exec(path);
+    if (task && method === 'GET') {
+      const value = tasks.get(decodeURIComponent(task[2]));
+      if (down.has(task[1]) || !value || decodeURIComponent(task[2]).split(':')[1] !== task[1]) throw new HttpError(502, 'proxmox_request_failed');
+      return value;
+    }
     const match = /^\/nodes\/([^/]+)\/qemu\/(\d+)\/(config\?current=1|status\/current)$/.exec(path);
     if (!match || method !== 'GET') assert.fail('unexpected Proxmox call ' + method + ' ' + path);
     const [, node, id, what] = match, vm = vms.get(Number(id));
@@ -42,7 +55,7 @@ function cluster() {
     if (what === 'status/current') return { status: 'running', uptime: 5, cpus: 2, maxmem: 1024, mem: 512, cpu: 0.1 };
     return { name: vm.name, smbios1: 'uuid=' + vm.uuid, ostype: 'win11', vga: 'std', ...(vm.template ? { template: 1 } : {}) };
   };
-  return { vms, calls, down, call, failListing: code => { listing = code; }, holdListing: value => { held = value; },
+  return { vms, calls, down, tasks, call, failListing: code => { listing = code; }, holdListing: value => { held = value; },
     reads: (vmid, node) => calls.filter(path => path === `/nodes/${node}/qemu/${vmid}/config?current=1`).length,
     listings: () => calls.filter(path => path.startsWith('/cluster/resources')).length };
 }
@@ -109,6 +122,30 @@ test('HA-like move from a node that is down, through the administrator refresh',
   assert.equal(f.row().pve_node, 'node-c'); assert.equal(f.row().pve_power_status, 'running'); assert.equal(f.row().pve_power_error, null);
   assertKept(f, before);
   assert.deepEqual(f.relocations(), [{ actor: 'server', subject: 'pve-710:node-a:710:node-c:710' }]);
+});
+
+test('a power task on a node that went down stops holding the desktop once it follows its VM to another node', async t => {
+  // High availability recovered the VM on another node while a shutdown ran
+  // on the node that failed. Every question about that task goes to the dead
+  // node and fails, so the desktop stayed busy with power (no stream, Console
+  // or power button) until that node came back, which can be days.
+  const f = fixture(t), desktop = () => f.store.db.prepare("SELECT * FROM desktops WHERE id='pve-710'").get();
+  await f.refresh();
+  await f.power.submit(desktop, f.user, 'shutdown');
+  assert.equal(f.power.active('pve-710')?.pve_node, 'node-a');
+  f.advance(31000); await f.power.status(desktop, f.user);
+  assert.ok(f.power.active('pve-710'), 'a task its node still reports running holds the desktop');
+  f.pve.down.add('node-a'); f.advance(2000);
+  await assert.rejects(f.power.status(desktop, f.user), error => error.code === 'proxmox_request_failed');
+  assert.ok(f.power.active('pve-710'), 'a node that does not answer proves nothing while the VM is still there');
+  f.pve.vms.get(710).node = 'node-c'; await f.adminSync(); assert.equal(f.row().pve_node, 'node-c');
+  f.advance(2000);
+  const view = await f.power.status(desktop, f.user);
+  assert.equal(f.power.active('pve-710'), undefined);
+  assert.equal(view.powerBusy, false); assert.equal(view.powerTask.status, 'unknown'); assert.equal(view.power.state, 'running');
+  // Power works at the new place.
+  const next = await f.power.submit(desktop, f.user, 'shutdown');
+  assert.equal(f.power.active('pve-710')?.pve_node, 'node-c'); assert.equal(next.powerBusy, true);
 });
 
 test('backup restored to a new VM ID: same row, assignments and Host; texts the server wrote follow the number', async t => {

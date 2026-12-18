@@ -4,7 +4,7 @@ import { constants } from 'node:fs';
 import { createHash, randomUUID } from 'node:crypto';
 import { resolve, join, dirname } from 'node:path';
 import { pathToFileURL } from 'node:url';
-import { publishedRelease, maxCatalogEntries, maxReleaseManifestBytes, maxDownloadSize } from './downloads.mjs';
+import { publishedRelease, compareReleaseVersions, maxCatalogEntries, maxReleaseManifestBytes, maxDownloadSize } from './downloads.mjs';
 import { releaseHistoryMerge, releaseHistoryWrite, releaseHistoryRecord, releaseHistoryFileName, releaseHistoryReadRecord } from './release-history-core.mjs';
 
 const hash = bytes => createHash('sha256').update(bytes).digest('hex');
@@ -217,10 +217,38 @@ export function mergeDownloadCatalog(existing, incoming) {
       }
     } else { next.push(entry); byName.set(entry.filename, entry); }
   }
-  if (next.length > maxCatalogEntries) throw Error('Release catalog is full; existing releases will not be removed');
-  const bytes = jsonBytes(next);
-  if (bytes.length > maxReleaseManifestBytes) throw Error('Release manifest exceeds limit');
-  return { entries: next, bytes, changed: next.length !== existing.length || signed };
+  const { entries, bytes, dropped } = makeRoom(next, incoming);
+  return { entries, bytes, dropped, changed: next.length !== existing.length || signed };
+}
+
+// A full list must not stop the server from starting with a new release: the
+// oldest version of the product that has the most of them leaves it, never one
+// of the release being added. Its notes stay in the release history, and the
+// seed removes its file.
+function makeRoom(entries, incoming) {
+  const added = new Set(incoming.map(entry => entry.filename)), series = new Map(), dropped = new Set();
+  for (const entry of entries) {
+    if (added.has(entry.filename)) continue;
+    const key = `${entry.product}:${entry.abi ?? ''}`;
+    if (!series.has(key)) series.set(key, []);
+    series.get(key).push(entry);
+  }
+  for (const list of series.values()) list.sort((a, b) => compareReleaseVersions(b.version, a.version));
+  const drop = count => {
+    for (; count > 0; count--) {
+      const longest = [...series.values()].reduce((a, b) => b.length > a.length ? b : a, []);
+      if (!longest.length) return false;
+      dropped.add(longest.pop());
+    }
+    return true;
+  };
+  if (!drop(entries.length - maxCatalogEntries)) throw Error('Release catalog is full');
+  for (;;) {
+    const kept = dropped.size ? entries.filter(entry => !dropped.has(entry)) : entries, bytes = jsonBytes(kept);
+    const over = bytes.length - maxReleaseManifestBytes;
+    if (over <= 0) return { entries: kept, bytes, dropped: [...dropped] };
+    if (!drop(Math.ceil(over / (bytes.length / kept.length)))) throw Error('Release manifest exceeds limit');
+  }
 }
 
 // Every catalog entry of the volume also gets its notes-only history record
@@ -312,6 +340,16 @@ async function releaseSeedLock({ lockPath, nonce }) {
   if ((await seedLockOf(lockPath))?.nonce === nonce) await unlink(lockPath);
 }
 
+// The files of releases that left the full list (makeRoom), once the new list
+// is in place. Only the exact file the list named is removed.
+async function removeDropped(target, dropped) {
+  for (const entry of dropped) {
+    const path = join(target, entry.filename);
+    try { await fileIntegrity(path, entry); await unlink(path); } catch { /* Already gone, or another file: it is left alone. */ }
+  }
+  return dropped.map(entry => entry.filename);
+}
+
 export async function seedDownloadBundle(bundleDirectory, downloadDirectory, { allowEmpty = false } = {}) {
   // Validate the entire image bundle before touching the installation volume.
   const bundle = await validateDownloadBundle(bundleDirectory, { allowEmpty });
@@ -358,8 +396,9 @@ export async function seedDownloadBundle(bundleDirectory, downloadDirectory, { a
       const directory = await open(target, constants.O_RDONLY | constants.O_DIRECTORY);
       try { await directory.sync(); } finally { await directory.close(); }
     }
+    const history = await recordSeededHistory(target, [...plan.dropped, ...plan.entries]);
     // recoveredLeftovers: lock/temporary files of an interrupted earlier start that this seed cleared.
-    return { seeded: created.length, catalogChanged: plan.changed, catalogEntries: plan.entries.length, empty: false, history: await recordSeededHistory(target, plan.entries), ...(lock.recovered ? { recoveredLeftovers: lock.recovered } : {}) };
+    return { seeded: created.length, catalogChanged: plan.changed, catalogEntries: plan.entries.length, empty: false, history, ...(plan.dropped.length ? { droppedReleases: await removeDropped(target, plan.dropped) } : {}), ...(lock.recovered ? { recoveredLeftovers: lock.recovered } : {}) };
   } finally {
     try {
       if (!committed) for (const entry of created) {

@@ -94,6 +94,15 @@ object AndroidUpdatePolicyCheck {
         verify(!AndroidUpdatePolicy.signersAcceptable(setOf("a"), emptySet()), "unreadable archive rejected")
         verify(!AndroidUpdatePolicy.signersAcceptable(emptySet(), setOf("a")), "unknown installed signer")
         verify(!AndroidUpdatePolicy.signersAcceptable(emptySet(), emptySet()), "both signers unknown")
+        // Certificate flags: an archive on Android 9 and 10 gets its certificates
+        // collected only for GET_SIGNATURES, so it asks for both from API 28.
+        val flags = AndroidUpdatePolicy::signerFlags
+        verify(flags(26, false) == AndroidUpdatePolicy.SignerFlags(false, true), "api 26 installed")
+        verify(flags(26, true) == AndroidUpdatePolicy.SignerFlags(false, true), "api 26 archive")
+        verify(flags(28, false) == AndroidUpdatePolicy.SignerFlags(true, false), "api 28 installed")
+        verify(flags(28, true) == AndroidUpdatePolicy.SignerFlags(true, true), "api 28 archive")
+        verify(flags(29, true) == AndroidUpdatePolicy.SignerFlags(true, true), "api 29 archive")
+        verify(flags(36, true).signingCertificates && flags(36, false) == AndroidUpdatePolicy.SignerFlags(true, false), "api 36")
 
         // PackageInstaller.STATUS_* values from android.jar 36.
         verify(AndroidUpdatePolicy.statusCode(0) == "installed", "success")

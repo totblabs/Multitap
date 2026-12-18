@@ -85,13 +85,12 @@ class HostPower {
     if (!restart && action != "shutdown") code = "invalid_request";
     else {
       std::lock_guard lock(mutex_);
-      // Windows already accepted one: a second request changes nothing.
-      if (accepted_) code = "shutdown_in_progress";
-      else {
-        DWORD error = ERROR_GEN_FAILURE;
-        try { if (environment_.shutdown) error = environment_.shutdown(restart); } catch (...) { error = ERROR_GEN_FAILURE; }
-        code = hostPowerRefusal(error); accepted_ = code.empty();
-      }
+      // Windows answers every request: ERROR_SHUTDOWN_IN_PROGRESS while it shuts down. An accepted request can
+      // still end without a shutdown (an application refused to close, and Windows cancelled the restart after
+      // a minute), so nothing here remembers one: that refused every later request until the service restarted.
+      DWORD error = ERROR_GEN_FAILURE;
+      try { if (environment_.shutdown) error = environment_.shutdown(restart); } catch (...) { error = ERROR_GEN_FAILURE; }
+      code = hostPowerRefusal(error);
     }
     uint32_t index = 0;
     for (size_t i = 0; i < hostPowerCodes.size(); ++i) if (code == hostPowerCodes[i]) index = uint32_t(i);
@@ -100,7 +99,7 @@ class HostPower {
   }
 
  private:
-  HostPowerEnvironment environment_; Send send_; std::mutex mutex_; bool accepted_ = false;
+  HostPowerEnvironment environment_; Send send_; std::mutex mutex_;
 };
 
 // Read only: wired adapters on a hardware bus (PCI or USB), their MAC, whether

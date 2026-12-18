@@ -118,6 +118,9 @@ class FakeHostSettings implements HostSettingsApi {
   bool consoleCompleted = true, rejectConsole = false;
   Completer<void>? consolePending;
   Map<String, dynamic> connectionRequest = {};
+  // Why the server does not take the next request (pending_connection.hpp
+  // connectionRefusal), as the Host answers it: no ID, no code yet.
+  String requestRefusal = '';
   int connectionRequests = 0;
   final requests = <Map<String, dynamic>>[];
   Map<String, dynamic> statusOverrides = {};
@@ -265,14 +268,22 @@ class FakeHostSettings implements HostSettingsApi {
     }
     if (action == 'requestConnection') {
       connectionRequests++;
-      connectionRequest = {
-        'status': 'pending',
-        'origin': fields['origin'],
-        'requestId': 'fixture-$connectionRequests',
-        'expiresAt': DateTime.now()
-            .add(const Duration(minutes: 10))
-            .toIso8601String(),
-      };
+      connectionRequest = requestRefusal.isEmpty
+          ? {
+              'status': 'pending',
+              'origin': fields['origin'],
+              'requestId': 'fixture-$connectionRequests',
+              'expiresAt': DateTime.now()
+                  .add(const Duration(minutes: 10))
+                  .toIso8601String(),
+            }
+          : {
+              'status': 'pending',
+              'origin': fields['origin'],
+              'requestId': '',
+              'expiresAt': '',
+              'error': requestRefusal,
+            };
     }
     if (action == 'cancelConnectionV1') {
       connectionRequest = {
@@ -320,6 +331,13 @@ class FakeHostSettings implements HostSettingsApi {
     }
     return {
       'ok': true,
+      // The request as the Host holds it after asking (settings_rpc.hpp).
+      if (action == 'requestConnection')
+        'connectionRequest': {
+          ...connectionRequest,
+          'cancelProtocol': 'cancel-request-v1',
+          'cancelRevision': 'a' * 64,
+        },
       'status': {
         'version': '0.2.6',
         'administrator': administrator,
@@ -1516,6 +1534,105 @@ void main() {
       await nav(t, 0);
       expect(find.byKey(const Key('host-overview-code')), findsNothing);
       expect(find.textContaining('49J2'), findsNothing);
+      expect(t.takeException(), isNull);
+    },
+  );
+
+  testWidgets(
+    'A request the server did not take says why, without a code or a waiting line, until the server takes it',
+    (t) async {
+      const setup =
+          '서버 설정이 끝나지 않았어요. 관리자 웹에서 Proxmox 연결을 먼저 마쳐 주세요.';
+      String text(String key) => t.widget<Text>(find.byKey(Key(key))).data!;
+      final api = FakeHostSettings()..requestRefusal = 'server_setup_required';
+      await open(t, api);
+      await tap(t, 'host-open-server');
+      await t.enterText(
+        find.byKey(const Key('host-server-origin')),
+        'https://cloud.example.com',
+      );
+      await tap(t, 'host-test-server');
+      await tap(t, 'host-request-connection');
+      // The answer says why, not that it was sent.
+      expect(find.text('결과 확인이 필요해요'), findsOneWidget);
+      expect(find.text(setup), findsWidgets);
+      expect(find.textContaining('연결 요청을 보냈어요'), findsNothing);
+      await tap(t, 'host-result-close');
+      expect(text('host-approval-heading'), '서버가 요청을 받지 않았어요');
+      expect(text('host-request-refusal'), setup);
+      expect(find.byKey(const Key('host-verification-code')), findsNothing);
+      expect(find.byKey(const Key('host-approval-waiting')), findsNothing);
+      expect(find.textContaining('승인 유효 시간'), findsNothing);
+      expect(
+        find.text('창을 닫아도 Windows 서비스가 요청을 계속 다시 보내요.'),
+        findsOneWidget,
+      );
+      expect(find.byKey(const Key('host-feedback')), findsNothing);
+      expect(find.byKey(const Key('host-cancel-connection')), findsOneWidget);
+      // The overview says the same, for each reason the Host gives.
+      await nav(t, 0);
+      expect(text('host-approval-summary'), setup);
+      expect(find.byKey(const Key('host-overview-code')), findsNothing);
+      for (final (code, message) in [
+        ('server_busy', '서버가 지금은 연결 요청을 더 받지 않아요.'),
+        (
+          'requests_pending',
+          '이 데스크톱의 연결 요청이 서버에 이미 여럿 있어요. 관리자 웹의 승인 대기에서 필요 없는 요청을 거절해 주세요.',
+        ),
+        ('request_refused', '서버가 이 요청을 거절했어요. 서버와 Host의 버전을 확인해 주세요.'),
+        ('invalid_response', '서버의 답을 알아보지 못했어요. 서버와 Host의 버전을 확인해 주세요.'),
+        ('network_unavailable', '서버에 연결하지 못했어요. Windows의 네트워크와 서버 주소를 확인하세요.'),
+      ]) {
+        api.connectionRequest = {...api.connectionRequest, 'error': code};
+        await approvalTick(t);
+        expect(text('host-approval-summary'), message, reason: code);
+      }
+      // The server takes it: the code to compare, and the waiting line.
+      api.connectionRequest = {
+        ...approvalRequest(),
+        'verificationCode': '49J2-HQP1',
+      };
+      await approvalTick(t);
+      expect(find.byKey(const Key('host-overview-code')), findsOneWidget);
+      await nav(t, 1);
+      expect(text('host-approval-heading'), '관리자 승인 대기');
+      expect(find.byKey(const Key('host-request-refusal')), findsNothing);
+      expect(find.byKey(const Key('host-verification-code')), findsOneWidget);
+      expect(find.byKey(const Key('host-approval-waiting')), findsOneWidget);
+      expect(t.takeException(), isNull);
+    },
+  );
+
+  testWidgets(
+    'A request that ended without the server taking it says why, and the request is offered again',
+    (t) async {
+      final api = FakeHostSettings()
+        ..connectionRequest = {
+          'status': 'expired',
+          'origin': 'https://cloud.example.com',
+          'requestId': '',
+          'expiresAt': '',
+          'error': 'server_setup_required',
+          'cancelAcknowledged': true,
+        };
+      await open(t, api);
+      expect(
+        t.widget<Text>(find.byKey(const Key('host-connection-result'))).data,
+        '서버 설정이 끝나지 않았어요. 관리자 웹에서 Proxmox 연결을 먼저 마쳐 주세요.',
+      );
+      expect(find.byKey(const Key('host-connect')), findsOneWidget);
+      // Ended by the network, or by the server after taking it: as before.
+      for (final request in [
+        {'requestId': '', 'error': 'network_unavailable'},
+        {'requestId': 'fixture-taken', 'error': ''},
+      ]) {
+        api.connectionRequest = {...api.connectionRequest, ...request};
+        await tap(t, 'host-refresh');
+        expect(
+          t.widget<Text>(find.byKey(const Key('host-connection-result'))).data,
+          '연결 요청이 만료됐어요. 서버를 확인한 뒤 다시 요청하세요.',
+        );
+      }
       expect(t.takeException(), isNull);
     },
   );

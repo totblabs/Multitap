@@ -31,6 +31,16 @@ class NativeActivationGate {
     if(key.empty()||attempted_!=key||blocked_)return false;
     attempted_.clear();return true;
   }
+  // probeDisplay: the worker verified this activation and the probe found the desktop eligible, but the probe was
+  // stopped, or the session changed or locked, before the commit (activationReady), which alone moves the display
+  // from starting to stable. With the key kept no later probe would activate, and the desktop would stay pending
+  // until a sign-out, a Host restart or a Console hold. The next probe begins it again; its check finds the
+  // topology already active. Uncertain work (blocked) is kept, as after a console.
+  bool rearmUncommitted(const std::string& key){
+    std::lock_guard lock(mutex_);
+    if(key.empty()||attempted_!=key||blocked_)return false;
+    attempted_.clear();return true;
+  }
  private:mutable std::mutex mutex_;std::string attempted_;bool blocked_=false;
 };
 inline bool nativeActivationPublished(const Json& snapshot){

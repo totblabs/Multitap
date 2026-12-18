@@ -194,7 +194,9 @@ negotiated ceiling.
   second.
 
 The worker applies a target through `Encoder::setBitrate` (x264: VBV maxrate,
-buffer and CRF; Microsoft MFT: CBR mean bitrate) and
+buffer and CRF; Microsoft MFT: CBR mean bitrate; AMD AMF: CBR within the
+H.264 level chosen at the encoder's start, so a higher target runs at that
+level's limit, for example 50 Mbps at 1920x1080 60 fps) and
 `FrameEncodePolicy::retarget(FrameRefinement::forCbr(…))`. Lossless tiles of
 an automatic session use the part of the target that video leaves unused
 (target − video of the last 0.5 s, at least 0.5 Mbps), so tiles and video
@@ -374,7 +376,9 @@ that is away by the client's `ping` (`path-pause-v3`, `udp_path_pause.hpp`).
 Simulated (the "UDP dead" rows, ten phases of the client's second): a Host
 that did not read the ping stayed on the dead path for the whole outage in
 every run; now the stream is on WebSocket 1.4–2.3 s after UDP stops, and an
-outage of 1.2 s stays on UDP.
+outage of 1.2 s stays on UDP. Independent outputs read the same ping on the
+track tunnel for each output's leg; the broker's `udp.tracks.lease` says only
+that the broker is there.
 
 ### UDP changes under test (2026-12-12)
 

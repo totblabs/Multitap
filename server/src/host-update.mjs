@@ -81,10 +81,14 @@ export class HostUpdates {
   sessionActive(desktopId) { for (const session of this.relay.sessions.values()) if (session.desktopId === desktopId) return true; return false; }
   busy(desktopId) { const r = this.relay; return r.accessPending?.() === true || this.sessionActive(desktopId) || r.vmConfigBusy?.(desktopId) === true || r.displayBusy.has(desktopId) || !!r.powerBusy(desktopId) || r.sessionStop.blocked(desktopId); }
   // Sessions, display/console changes and power actions wait for a dispatched
-  // update; a disconnecting request also holds them while it waits.
+  // update; a disconnecting request also holds them while it waits for its
+  // connected Host. With the Host gone (the desktop shut down) nothing can be
+  // sent, and holding power would keep the desktop off until the request
+  // expired; it is sent when the Host returns.
   guard(desktopId) {
     const operation = this.operations.get(desktopId);
-    if (operation && (inFlight.has(operation.status) || (operation.status === 'waiting' && operation.disconnectSessions))) throw new HttpError(409, 'host_update_in_progress');
+    if (operation && (inFlight.has(operation.status) || (operation.status === 'waiting' && operation.disconnectSessions &&
+      this.relay.hosts.get(desktopId)?.ws.readyState === WebSocket.OPEN))) throw new HttpError(409, 'host_update_in_progress');
   }
   public(operation) {
     if (!operation) return null;

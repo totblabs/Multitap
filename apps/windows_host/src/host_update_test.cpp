@@ -114,6 +114,23 @@ void parsingAndDecisions() {
   require(decision(std::nullopt, false, false) == "rejected:invalid_request", "invalid request");
 }
 
+// A seamless client update's wait (DecideHandoff in product_update.hpp, used by ProductUpdateTask).
+void handoffDecisions() {
+  using multitap::DecideHandoff;
+  const auto is = [](const multitap::HandoffDecision& value, const std::string& failure, bool close) { return value.failure == failure && value.close == close; };
+  require(is(DecideHandoff(false, STILL_ACTIVE, "", ""), "", true), "still running after the wait: the installer owns it");
+  require(is(DecideHandoff(false, STILL_ACTIVE, "ready", ""), "", true), "accepted: the app closes");
+  require(is(DecideHandoff(true, 0, "ready", ""), "", true), "accepted, then the instance ended");
+  require(is(DecideHandoff(true, 0, "", ""), "installer_exited", false), "ended without accepting: nothing changed");
+  require(is(DecideHandoff(true, multitap::kStagedInstallerExited, "", ""), "installer_exited", false), "the installer ended first");
+  require(is(DecideHandoff(true, multitap::kStagedSignatureInvalid, "ready", ""), "signature_invalid", false), "the instance's own failure comes first");
+  require(is(DecideHandoff(true, multitap::kStagedStartFailed, "", ""), "installer_start_failed", false), "the installer did not start");
+  require(is(DecideHandoff(false, STILL_ACTIVE, "failed", "rollback_failed"), "rollback_failed", false), "the installer's own failure code");
+  require(is(DecideHandoff(true, 0, "blocked", ""), "install_failed", false), "a blocked install without a code");
+  // Another account's administrator approved it: the installer runs with its own window and closes this app itself.
+  require(is(DecideHandoff(true, multitap::kStagedNoHandoff, "", ""), "", true), "an update approved by another account is not reported as not started");
+}
+
 void verifier() {
   std::vector<uint8_t> bytes{'M', 'Z', 1, 2, 3};
   const auto sha = digestOf(bytes);
@@ -456,7 +473,7 @@ int wmain(int argc, wchar_t** argv) {
     wchar_t temporary[MAX_PATH + 1]{}; GetTempPathW(MAX_PATH, temporary);
     const std::filesystem::path base = argc > 1 ? std::filesystem::path(argv[1]) : std::filesystem::path(temporary);
     std::filesystem::create_directories(base);
-    parsingAndDecisions(); verifier(); signatures(); installerEnvironment(base); foreignUpdateRoot(base); signedUpdates(base); endToEnd(base); failures_(base); reporting(base);
+    parsingAndDecisions(); handoffDecisions(); verifier(); signatures(); installerEnvironment(base); foreignUpdateRoot(base); signedUpdates(base); endToEnd(base); failures_(base); reporting(base);
     if (SUCCEEDED(initialized)) CoUninitialize();
   } catch (const std::exception& error) { std::cout << "FAILED: exception " << error.what() << '\n'; ++failures; }
   std::cout << "{\"kind\":\"host-remote-update\",\"checks\":" << checks << ",\"failures\":" << failures << ",\"releaseSignature\":true,\"network\":false,\"installerExecuted\":false,\"programDataChanged\":false}\n";

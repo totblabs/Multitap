@@ -12,7 +12,9 @@ import 'package:multitap_client/data/broker_api.dart';
 import 'package:multitap_client/data/native_print.dart' show printCodeMessage;
 import 'package:multitap_client/data/print_session.dart';
 import 'package:multitap_client/data/remote_session.dart';
+import 'package:multitap_client/data/session_windows.dart';
 import 'package:multitap_client/l10n/l10n.dart';
+import 'package:multitap_client/models/session_display_mode.dart';
 import 'package:multitap_client/ui/app_theme.dart';
 import 'package:multitap_client/ui/print_dialog.dart';
 import 'package:multitap_client/ui/remote_view.dart';
@@ -99,6 +101,17 @@ class _Android implements AndroidPrintBridge {
   }
 }
 
+/// Minimized: no frame comes until the window is back.
+void _minimize(WidgetTester t) {
+  t.binding.handleAppLifecycleStateChanged(AppLifecycleState.inactive);
+  t.binding.handleAppLifecycleStateChanged(AppLifecycleState.hidden);
+}
+
+void _restore(WidgetTester t) {
+  t.binding.handleAppLifecycleStateChanged(AppLifecycleState.inactive);
+  t.binding.handleAppLifecycleStateChanged(AppLifecycleState.resumed);
+}
+
 Future<void> _frames(WidgetTester t) async {
   await t.pump();
   await t.pump();
@@ -110,6 +123,8 @@ class _Windows {
   final socket = SessionSocket(), media = SessionMedia();
   final printers = <_Printer>[];
   final saves = <Completer<bool>>[];
+  SessionWindowActions? actions;
+  int closes = 0;
   late final session = RemoteSession(
     connection: BrokerConnection(
       sessionId: _id,
@@ -155,6 +170,10 @@ class _Windows {
           machine: entryMachine(1),
           load: () async => session,
           sessionGuideEnabled: false,
+          windowActions: actions,
+          initialDisplayMode: actions == null
+              ? SessionDisplayMode.fullscreen
+              : SessionDisplayMode.windowed,
         ),
       ),
     );
@@ -204,15 +223,22 @@ class _Windows {
 
 void _windowsTest(
   String name,
-  Future<void> Function(WidgetTester, _Windows) run,
-) {
+  Future<void> Function(WidgetTester, _Windows) run, {
+  bool windowed = false,
+}) {
   testWidgets(name, (t) async {
     await IOOverrides.runZoned(() async {
       final window = _Windows();
+      if (windowed) {
+        window.actions = SessionWindowActions(
+          closeWindow: () async => window.closes++,
+        );
+      }
       await window.show(t);
       try {
         await run(t, window);
       } finally {
+        if (t.binding.lifecycleState != AppLifecycleState.resumed) _restore(t);
         await window.close(t);
       }
     }, createFile: _File.new);
@@ -262,6 +288,137 @@ void main() {
         expect(window.saves, hasLength(1));
         expect(find.byType(PrintDialog), findsNothing);
       });
+
+      _windowsTest(
+        'Windows holds and flashes a document that arrives minimized, and offers it once back',
+        (t, window) async {
+          final calls = <String>[];
+          TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger
+              .setMockMethodCallHandler(const MethodChannel('multitap/window'), (
+                call,
+              ) async {
+                calls.add(call.method);
+                return false;
+              });
+          _minimize(t);
+          await t.pump();
+          final a = window.printers.single;
+          final first = a.receive('A');
+          await t.pump();
+          await t.pump(const Duration(seconds: 1));
+          expect(a.held, [first]);
+          expect(calls.where((method) => method == 'flash'), hasLength(1));
+          expect(find.byType(PrintDialog), findsNothing);
+          // The channel falls and comes back meanwhile: the document stays.
+          final b = await window.replace(t);
+          expect(a.lostDocuments, 0);
+          expect(b.held, isEmpty);
+          // Back on screen: offered once, then finished on its own channel.
+          _restore(t);
+          await _frames(t);
+          expect(t.widget<PrintDialog>(find.byType(PrintDialog)).document, first);
+          expect(a.held, [first]);
+          await t.tap(find.byKey(const Key('print-cancel')));
+          await _frames(t);
+          expect(a.finished, [(first, PrintOutcome.cancelled)]);
+          expect(b.finished, isEmpty);
+          expect(find.byType(PrintDialog), findsNothing);
+          expect(calls.where((method) => method == 'flash'), hasLength(1));
+        },
+      );
+
+      _windowsTest(
+        'Windows deletes a held document unseen when printing is turned off before the window is back',
+        (t, window) async {
+          _minimize(t);
+          await t.pump();
+          final a = window.printers.single;
+          final first = a.receive('A');
+          await t.pump();
+          expect(a.held, [first]);
+          a.end(_revoked);
+          await t.pump();
+          _restore(t);
+          await _frames(t);
+          expect(find.byType(PrintDialog), findsNothing);
+          expect(a.finished, [(first, PrintOutcome.cancelled)]);
+          expect(find.text(printCodeMessage(_revoked)), findsOneWidget);
+          expect(window.printers, hasLength(1));
+        },
+      );
+
+      _windowsTest(
+        'Windows deletes a held document unseen when the stream ends before the window is back',
+        (t, window) async {
+          _minimize(t);
+          await t.pump();
+          final a = window.printers.single;
+          final first = a.receive('A');
+          await t.pump();
+          await window.session.close();
+          await t.pump();
+          _restore(t);
+          await _frames(t);
+          expect(find.byType(PrintDialog), findsNothing);
+          expect(a.finished, [(first, PrintOutcome.cancelled)]);
+        },
+      );
+
+      _windowsTest(
+        'Windows deletes a held document unseen when access ends while minimized',
+        (t, window) async {
+          _minimize(t);
+          await t.pump();
+          final a = window.printers.single;
+          final first = a.receive('A');
+          await t.pump();
+          expect(a.held, [first]);
+          // Retired without a frame: nothing would come to do it later.
+          await window.actions!.retire();
+          await t.pump();
+          expect(a.finished, [(first, PrintOutcome.cancelled)]);
+          expect(window.closes, 1);
+          // A frame afterwards does not settle it a second time.
+          _restore(t);
+          await _frames(t);
+          expect(a.finished, hasLength(1));
+          expect(find.byType(PrintDialog), findsNothing);
+        },
+        windowed: true,
+      );
+
+      _windowsTest('Windows deletes the document of a dialog that goes with its view', (
+        t,
+        window,
+      ) async {
+        final a = window.printers.single;
+        final first = a.receive('A');
+        await _frames(t);
+        expect(t.widget<PrintDialog>(find.byType(PrintDialog)).document, first);
+        await t.pumpWidget(const SizedBox.shrink());
+        await t.pump();
+        expect(a.finished, [(first, PrintOutcome.cancelled)]);
+      });
+
+      _windowsTest(
+        'Windows deletes a held document unseen when its ended window is closed while minimized',
+        (t, window) async {
+          _minimize(t);
+          await t.pump();
+          final a = window.printers.single;
+          final first = a.receive('A');
+          await t.pump();
+          await window.session.close();
+          await t.pump();
+          expect(a.finished, isEmpty);
+          // Nothing live: closed without asking, and without a frame.
+          await window.actions!.requestClose();
+          await t.pump();
+          expect(a.finished, [(first, PrintOutcome.cancelled)]);
+          expect(window.closes, 1);
+        },
+        windowed: true,
+      );
 
       _windowsTest('Windows successful redial does not ask to reconnect', (
         t,

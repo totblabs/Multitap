@@ -15,7 +15,7 @@ import { profileTracksProtocol, requestedProfileTracks, profileTracksCapability,
 import { validHostResources, freshHostResources, hostResourcesProtocol } from './host-resources.mjs';
 import { validThumbnailPrivacy, observeThumbnailPrivacy, freshThumbnailPrivacy } from './thumbnail-privacy.mjs';
 import { diagnosticsProtocol, safeDiagnosticReport, recordHostEventHistory, hostEventHistory, hostEventHistoryLimit, hostEventHistoryMs } from './host-diagnostics.mjs';
-import { SessionStop, sessionStopProtocol } from './session-stop.mjs';
+import { SessionStop, sessionStopProtocol, clientStopReason } from './session-stop.mjs';
 import { ConsolePreparation, consoleReasons } from './console-preparation.mjs';
 import { QemuConsolePreparation, qemuConsoleProtocol, legacyQemuConsoleProtocol } from './qemu-console-preparation.mjs';
 import { consoleWebViewProtocol } from './console-webviews.mjs';
@@ -100,6 +100,15 @@ export const hostClosingProtocol = 'host-closing-v1';
 // IDR instead of being disconnected as client_backpressure; released Hosts
 // keep the released behaviour.
 export const keyFrameProtocol = 'keyframe-v1';
+// resize-accept-v1 (Host capability resizeAcceptProtocol, set on stream.resize):
+// the Host refuses a change it cannot make, with nothing changed (a UAC prompt
+// on the secure desktop), before anything stops, and accepts the others with
+// stream.resize.accepted. The client hears stream.resizing only then, so a
+// refusal before it keeps the session and its picture, for a released client
+// too. After the acceptance every failure ends the session, as before.
+export const resizeAcceptProtocol = 'resize-accept-v1';
+// The Host's fixed stream.resize.failed reasons the client is told.
+const hostResizeFailures = ['unsupported_display_mode', 'display_change_failed', 'virtual_display_required', 'monitor_not_available', 'resize_failed', 'desktop_unavailable'];
 const MEDIA_SKIP = MAX_QUEUE / 2;
 const hostClosingDetails = { service_stopping: 'host_service_stopping', protocol_rejected: 'host_protocol_rejected' };
 const signinId = value => typeof value === 'string' && /^[a-f0-9]{32}$/.test(value);
@@ -437,6 +446,10 @@ export class Relay {
     const user = this.store.authenticate(session.tokenHash);
     return !!user && user.id === session.userId && !user.must_change_credentials && !!this.store.assignedDesktop(user.id, session.desktopId, { existsOnly: true });
   }
+  // Why a session that is no longer authorized ends: how its sign-in ended (idle
+  // sign-out, replaced sign-in), else the changed permission. Whatever notices
+  // first (a message, input, a media packet, the sweep) records the same reason.
+  revokedReason(session) { return this.store.sessionRevocationReason(session.tokenHash, Date.now(), session.userId) ?? 'authorization_revoked'; }
   // Permissions belong to one assignment (user x VM). Each live session is
   // compared with its own VM's current grant, so a change ends only the
   // restricted sessions; omit desktopId to recheck all of the user's sessions.
@@ -762,14 +775,14 @@ export class Relay {
     } catch { reject(); }
   }
   async signinClientControl(session, value) {
-    if (value.type === 'input.phase') { if (!session.signinPolicy.input(value)) return; if (value.input?.type === 'input' && this.sessionInputAccepted?.(session) === false) return this.stop(session, 'authorization_revoked'); if (!this.send(session.host.ws, value)) this.dropHost(session.host, 'host_backpressure'); return; }
+    if (value.type === 'input.phase') { if (!session.signinPolicy.input(value)) return; if (value.input?.type === 'input' && this.sessionInputAccepted?.(session) === false) return this.stop(session, this.revokedReason(session)); if (!this.send(session.host.ws, value)) this.dropHost(session.host, 'host_backpressure'); return; }
     if (value.type === 'stream.phase.decoded') {
       const binding = session.signinPolicy.binding, ws = session.ws;
       if (!await this.signinChallenge(session, 'decoded', () => session.ws === ws && isDeepStrictEqual(session.signinPolicy.binding, binding)) || !this.signinCurrent(session)) return this.signinInvalidate(session);
       if (!session.signinPolicy.decoded(value)) return this.signinInvalidate(session, 'invalid_signin_ack');
       if (!this.send(session.host.ws, value)) this.dropHost(session.host, 'host_backpressure'); return;
     }
-    if (value.type === 'session.stop') return this.stop(session, 'client_stopped');
+    if (value.type === 'session.stop') return this.stop(session, clientStopReason(value));
     if (value.type === 'ping' && validClientControl(value)) { hostPingSent(session, value.id); this.send(session.host.ws, { ...value, sessionId: session.id }); return; }
     if (value.type === 'stream.feedback') return; // no alternate input/permission path
     if (value.type === 'stream.resize') return this.signinResize(session, value);
@@ -1135,7 +1148,7 @@ export class Relay {
     for (const session of this.sessions.values()) {
       if(session.udpTracks&&this.resume.held(session))this.retireUdpTracks(session);
       if (this.resume.expire(session)) continue;
-      if (!this.authorized(session) || (!session.ws && !this.resume.held(session) && session.expiresAt < Date.now())) { this.stop(session, this.store.sessionRevocationReason(session.tokenHash, Date.now(), session.userId) ?? 'authorization_revoked'); continue; }
+      if (!this.authorized(session) || (!session.ws && !this.resume.held(session) && session.expiresAt < Date.now())) { this.stop(session, this.revokedReason(session)); continue; }
       // A narrower clipboard grant closes only the clipboard; the stream's other checks still run.
       if (session.mode === 'stream' && session.clipboardPair && clipboardPolicyRestricted(session.clipboardPolicy, this.store.clipboardPolicy(session.userId, session.desktopId))) this.clipboard.closeSession(session, 'clipboard_policy_changed');
       else if (session.clipboardWiden) this.clipboardWidened(session);
@@ -1147,6 +1160,9 @@ export class Relay {
       // away; the restart after it has its own deadline (TrackStream.restart).
       else if (this.resume.held(session)) continue;
       else if (session.trackState?.expired) this.unavailable(session,session.trackState.pending?'tracks_prepare_timeout':'tracks_ready_timeout');
+      // An output that is completely silent cannot trigger the packet path.
+      // Use the same rate limit and deadline as for a late delta.
+      else if (session.trackState?.awaitingKeys) this.resume.trackKeyFrame(session);
       else if (session.trackState?.stalled) this.unavailable(session,'tracks_source_stalled');
       // group-v1 binds the current session to exact prepared outputs and live
       // media/decoder epochs. Generic Host readiness can change during SDK work
@@ -1257,6 +1273,7 @@ export class Relay {
           if(!session || !identity || identity.id!==session.host.identity.id || hash!==session.host.tokenHash ||
              !this.current(session) || !this.authorized(session))return reject(401,'Unauthorized');
           // tracks-resume-v1: the Host's next tunnel of a session that waits for it.
+          if (this.resume.expire(session)) return reject(409, 'Conflict');
           const returning=!!session.trackState && this.resume.trackReturning(session);
           if(!session.trackState || (!returning && (!session.ws || session.trackTunnel)) || session.trackState.expired)return reject(409,'Conflict');
           this.wss.handleUpgrade(req,socket,head,ws=>this.attachTrackTunnel(ws,session,returning));return;
@@ -1478,6 +1495,8 @@ export class Relay {
           const resize = session.resize;
           if (resize.initial && resize.deadline <= Date.now()) return this.resizeFailed(session, resize, 'resize_timeout');
           if (value.sessionId !== session.id || value.resizeId !== resize.resizeId || value.requestId !== resize.requestId || value.epoch !== resize.epoch) return;
+          // resize-accept-v1: the new picture never comes before the acceptance.
+          if (resize.accepting) return this.resizeFailed(session, resize, 'invalid_resize_info');
           const nextOptions=resize.decoderLimits ? {...session.options,maxWidth:resize.decoderLimits.maxWidth,maxHeight:resize.decoderLimits.maxHeight} : session.options;
           if (resize.initial ? !initialViewportInfoMatches(value,session.initialViewport,session.options) : (session.viewportEncoderLimits ? !viewportInfoWithinLimits(value,resize,nextOptions) : (value.width !== resize.width || value.height !== resize.height || value.sourceWidth !== resize.width || value.sourceHeight !== resize.height || value.fpsTarget !== resize.fps))) return this.resizeFailed(session, resize, 'invalid_resize_info');
           // stream-size-v1: never above what the client's decoder declared.
@@ -1497,11 +1516,31 @@ export class Relay {
         this.resume.info(session, info);
         session.streamReady = true; this.send(session.ws, info); this.grantUdpMedia(session); return;
       }
+      // resize-accept-v1: only now does the client let its picture go.
+      if (value.type === 'stream.resize.accepted') {
+        const resize = session.resize;
+        if (!resize?.accepting || value.sessionId !== session.id || value.resizeId !== resize.resizeId || value.epoch !== resize.epoch || value.requestId !== resize.requestId) return;
+        resize.accepting = false; session.streamReady = false;
+        const { decoderLimits: _limits, deadline, accepting: _accepting, ...announced } = resize;
+        this.send(session.ws, { type: 'stream.resizing', ...announced, timeoutMs: Math.max(1, Math.min(90000, Math.ceil(deadline - Date.now()))) });
+        return;
+      }
       if (value.type === 'stream.resize.failed') {
         const resize = session.resize;
         if (!resize || value.sessionId !== session.id || value.resizeId !== resize.resizeId || value.epoch !== resize.epoch || value.requestId !== resize.requestId) return;
-        const reasons = ['unsupported_display_mode', 'display_change_failed', 'virtual_display_required', 'monitor_not_available', 'resize_failed'];
-        this.resizeFailed(session, resize, reasons.includes(value.reason) ? value.reason : 'resize_failed'); return;
+        const reason = hostResizeFailures.includes(value.reason) ? value.reason : 'resize_failed';
+        // resize-accept-v1: refused before the acceptance with nothing changed;
+        // the client still shows the stream, which goes on. It skipped the
+        // pictures that came while it waited, so the Host sends an IDR (on
+        // whichever path its media takes; no relay-side wait, which a UDP
+        // stream would never clear).
+        if (resize.accepting && value.unchanged === true) {
+          session.resize = null;
+          this.send(session.ws, { type: 'stream.resize.failed', requestId: resize.requestId, reason, unchanged: true });
+          if (session.host.capabilities?.keyFrameProtocol === keyFrameProtocol) this.requestKeyFrame(session);
+          return;
+        }
+        this.resizeFailed(session, resize, reason); return;
       }
       if (value.type === 'stream.stats' && ['capturedFps', 'encodedFps', 'bitrateKbps'].every(key => Number.isFinite(value[key]) && value[key] >= 0 && value[key] <= (key === 'bitrateKbps' ? adaptiveMaxBitrate / 100 : 100000))) {
         // input-latency-v1 sessions: the relay's own share of recent tagged packets.
@@ -1535,7 +1574,7 @@ export class Relay {
       // a newer controller's stream on the same reusable host channel.
       if (session.ws !== ws || this.sessions.get(session.id) !== session) return;
       if (!this.current(session)) return this.resume.heldClientMessage(session, data, binary);
-      if (!this.authorized(session)) return this.stop(session, 'authorization_revoked');
+      if (!this.authorized(session)) return this.stop(session, this.revokedReason(session));
       if (Date.now() - windowStart >= 1000) { windowStart = Date.now(); count = 0; bytes = 0; }
       if (++count > 2000 || (bytes += data.length) > MAX_CLIENT_BYTES_PER_SECOND) return this.stop(session, 'invalid_input');
       if (binary || data.length > 8192) return this.stop(session, 'invalid_input');
@@ -1557,7 +1596,7 @@ export class Relay {
         return this.stop(session, 'invalid_input');
       }
       const forwardControl=control=>{
-        if (control.type === 'input' && this.sessionInputAccepted?.(session) === false) { this.stop(session, 'authorization_revoked'); return true; }
+        if (control.type === 'input' && this.sessionInputAccepted?.(session) === false) { this.stop(session, this.revokedReason(session)); return true; }
         const result=this.send(session.trackState?session.trackTunnel:session.host.ws,direct?{type:'input.direct',protocol:udpDirectProtocol,sequence:direct.sequence,epoch:direct.epoch,sessionId:session.id,input:control}:control);
         if(result&&control.sample)for(const report of takeEarlyDirectInputReports(session,control.sample))if(!this.send(session.ws,report))this.stop(session,'client_backpressure');
         return result;
@@ -1570,7 +1609,7 @@ export class Relay {
         if(session.trackState ? session.trackHeld||!session.trackTunnel : session.profilePreparing||session.resize||!session.streamReady)return;
         if(!forwardControl(value))this.dropHost(session.host,'host_backpressure');return;
       }
-      if (value.type === 'session.stop') return this.stop(session, 'client_stopped');
+      if (value.type === 'session.stop') return this.stop(session, clientStopReason(value));
       if(value.type==='udp.tracks.feedback'){udpTrackFeedback(session,value);return;}
       if(value.type==='udp.tracks.local'){const local=udpTrackLocal(session,value);if(local&&session.udpDirect&&udpPeerDirectAllowed(this.udp))this.udp.local(session.id,'client',local);return;}
       if(value.type==='udp.tracks.key'){const key=udpTrackKey(session,value);if(key&&session.trackTunnel&&!session.trackHeld)this.send(session.trackTunnel,{...value,publicKey:key.publicKey});return;}
@@ -1614,7 +1653,7 @@ export class Relay {
         }else if(!validClientControl(value) || !['ping','input.reset'].includes(value.type) ||
                  Object.keys(value).some(k=>!['type',...(value.type==='ping'?['id']:[])].includes(k)))return this.stop(session,'invalid_input');
         const target=session.trackTunnel??session.host.ws;
-        if (!direct && value.type === 'input' && this.sessionInputAccepted?.(session) === false) return this.stop(session, 'authorization_revoked');
+        if (!direct && value.type === 'input' && this.sessionInputAccepted?.(session) === false) return this.stop(session, this.revokedReason(session));
         if(!(direct?forwardControl(value):this.send(target,{...value,sessionId:session.id})))this.stop(session,'tracks_host_backpressure');return;
       }
       // Arrival feedback exists only in a session that negotiated the adaptive rate.
@@ -1851,7 +1890,7 @@ export class Relay {
     // the exact controller and current Host before every start dispatch.
     if (this.sessions.get(session.id) !== session) return false;
     if (!this.current(session)) { this.stop(session, 'host_disconnected'); return false; }
-    if (!this.authorized(session)) { this.stop(session, 'authorization_revoked'); return false; }
+    if (!this.authorized(session)) { this.stop(session, this.revokedReason(session)); return false; }
     try { this.assertDisplayIdle(session.desktopId, session.mode); }
     catch { this.unavailable(session, 'host_maintenance'); return false; }
     if (session.signinPolicy) return this.signinEnabled && session.host.signinNegotiated && session.host.signinServiceInstance === session.signinServiceInstance;
@@ -1972,10 +2011,13 @@ export class Relay {
     if (session.nextEpoch >= 65535) return reject('resize_limit_reached');
     const resize = { requestId: input.requestId, resizeId: randomUUID(), epoch: ++session.nextEpoch, width: input.width, height: input.height, fps: input.fps, monitor: input.monitor };
     const timeoutMs = provisioning ? this.viewportReadyMs : this.resizeReadyMs;
-    session.resize = { ...resize, ...(input.decoderLimits ? {decoderLimits:{...input.decoderLimits}} : {}), deadline: now + timeoutMs }; session.streamReady = false;
+    // resize-accept-v1: the old picture goes on until the Host accepts.
+    const accepting = session.host.capabilities?.resizeAcceptProtocol === resizeAcceptProtocol;
+    session.resize = { ...resize, ...(input.decoderLimits ? {decoderLimits:{...input.decoderLimits}} : {}), deadline: now + timeoutMs, ...(accepting ? { accepting: true } : {}) };
+    if (!accepting) session.streamReady = false;
     this.send(session.host.ws, { type: 'input.reset' });
-    this.send(session.ws, { type: 'stream.resizing', ...resize, timeoutMs });
-    if (!this.send(session.host.ws, { type: 'stream.resize', sessionId: session.id, ...resize, ...(input.decoderLimits ? {decoderLimits:{...input.decoderLimits}} : {}) })) this.dropHost(session.host, 'host_backpressure');
+    if (!accepting) this.send(session.ws, { type: 'stream.resizing', ...resize, timeoutMs });
+    if (!this.send(session.host.ws, { type: 'stream.resize', sessionId: session.id, ...resize, ...(input.decoderLimits ? {decoderLimits:{...input.decoderLimits}} : {}), ...(accepting ? { resizeAcceptProtocol } : {}) })) this.dropHost(session.host, 'host_backpressure');
   }
   resizeFailed(session, resize, reason) {
     if (!this.current(session) || session.resize?.resizeId !== resize.resizeId) return;
@@ -2009,7 +2051,7 @@ export class Relay {
     ws.on('message',(data,binary)=>{
       if(!this.current(session) || session.trackTunnel!==ws)return;
       session.trackTraffic=true;
-      if(!this.authorized(session))return this.stop(session,'authorization_revoked');
+      if(!this.authorized(session))return this.stop(session,this.revokedReason(session));
       const identity=this.store.authenticateHost(session.host.tokenHash);
       if(!identity || identity.id!==session.host.identity.id)return this.stop(session,'host_revoked');
       if(Date.now()-windowStart>=1000){windowStart=Date.now();count=0;bytes=0;}
@@ -2146,7 +2188,7 @@ function validCapabilities(value) {
   if (value.initialViewportProtocol !== undefined && (value.initialViewportProtocol !== initialViewportProtocol || value.viewportProvisioning !== true || (!combinedProfile && (value.virtualMonitorControl !== true || value.streamProfileProtocol !== undefined)) || !monitors?.some(m => m.id === '0' && (combinedProfile || m.primary)))) return null;
   if (value.viewportEncoderLimitsProtocol !== undefined && (value.viewportEncoderLimitsProtocol !== viewportEncoderLimitsProtocol || value.initialViewportProtocol !== initialViewportProtocol || value.viewportProvisioning !== true || value.dynamicResolution !== true || value.resizeProtocol !== 'epoch-v1' || monitors?.length !== 1 || monitors[0].id !== '0')) return null;
   const bitrate = bitrateCapability(value);
-  return Object.fromEntries([...(thumbnailPrivacy ? [['thumbnailPrivacy', thumbnailPrivacy]] : []), ...(thumbnailCaptureCapability(value) ? [['thumbnailCaptureProtocol', thumbnailCaptureProtocol]] : []), ...([qemuConsoleProtocol, legacyQemuConsoleProtocol].includes(value.qemuConsoleProtocol) ? [['qemuConsoleProtocol', value.qemuConsoleProtocol]] : []), ...(value.sessionStopProtocol === sessionStopProtocol ? [["sessionStopProtocol", sessionStopProtocol]] : []), ...(value.keyFrameProtocol === keyFrameProtocol ? [['keyFrameProtocol', keyFrameProtocol]] : []), ...(hostResumeCapability(value) ? [['hostResumeProtocol', hostResumeProtocol]] : []), ...(hostChannelResumeCapability(value) ? [['hostChannelResumeProtocol', channelResumeProtocol]] : []), ...(bitrate ? Object.entries(bitrate) : []), ...(inputLatencyCapability(value) ? [['inputLatencyProtocol', inputLatencyProtocol]] : []), ...(observabilityCapability(value) ? [['observabilityProtocol', observabilityProtocol]] : []), ...(cursorCapability(value) ? [['cursorProtocol', cursorProtocol]] : []), ...(cursorTracksCapability(value) ? [['cursorTracksProtocol', cursorTracksProtocol]] : []), ...(cursorEchoCapability(value) ? [['cursorEchoProtocol', cursorEchoProtocol]] : []), ...(cursorComposeCapability(value) ? [['cursorComposeProtocol', cursorComposeProtocol]] : []), ...(backgroundVideoCapability(value) ? [['backgroundVideoProtocol', backgroundVideoProtocol]] : []), ...(gamepadCapability(value) ? [['gamepadProtocol', gamepadProtocol]] : []),...(textInputCapability(value) ? [['textInputProtocol', textInputProtocol]] : []), ...(displayScaleCapability(value) ? [['displayScaleProtocol', displayScaleProtocol]] : []), ...(displayScaleOutputsCapability(value) ? [['displayScaleOutputsProtocol', displayScaleOutputsProtocol]] : []), ...(touchInputCapability(value) ? [['touchInputProtocol', touchInputProtocol]] : []), ...(value.horizontalWheelProtocol === horizontalWheelProtocol ? [['horizontalWheelProtocol', horizontalWheelProtocol]] : []), ...(relativeMouseCapability(value) ? [['relativeMouseProtocol', relativeMouseProtocol]] : []), ...(relativeMouseTracksCapability(value) ? [['relativeMouseTracksProtocol', relativeMouseTracksProtocol]] : []), ...(caretCapability(value) ? [['caretProtocol', caretProtocol]] : []), ...(speakerMuteCapability(value) ? [['speakerMuteProtocol', speakerMuteProtocol]] : []), ...(value.startPrimaryProtocol === startPrimaryProtocol ? [['startPrimaryProtocol', startPrimaryProtocol]] : []), ...(usbCapability(value) ? [['usbProtocol', usbProtocol]] : []), ...(udpMediaCapability(value) ? [['udpMediaProtocol', udpMediaProtocol]] : []), ...(directCapability(value) ? [['udpDirectHostProtocol', udpDirectProtocol]] : []), ...(udpTracksCapability(value) ? [['udpTracksHostProtocol', udpTracksProtocol]] : []), ...(audioOpusCapability(value) ? [['audioCodecProtocol', audioOpusProtocol]] : []), ...(audioOpusTracksCapability(value) ? [['audioCodecTracksProtocol', audioOpusTracksProtocol]] : []), ...(trackResumeCapability(value) ? [['trackResumeProtocol', trackResumeProtocol]] : []), ...(driveCapability(value) ? [['driveProtocol', driveProtocol]] : []), ...(driveFsCapability(value) ? [['driveFs', true]] : []), ...(driveUnavailableCapability(value) ? [['driveUnavailableReason', value.driveUnavailableReason]] : []), ...(streamSizeCapability(value,streamSizeProtocolV2) && boundedInteger(value.maxStreamFps,61,240) ? [['maxStreamFps',value.maxStreamFps]] : []), ...(streamSizeCapability(value) ? [['streamSizeProtocol', value.streamSizeProtocol]] : []), ...(streamSizeCapability(value,streamSizeProtocolV2) ? [['streamSizeProtocols',[streamSizeProtocol,streamSizeProtocolV2]]] : []), ...(printCapability(value) ? [['printProtocol', printProtocol]] : []), ...(printUnavailableCapability(value) ? [['printUnavailableReason', value.printUnavailableReason]] : []), ...(combinedTracks?[["streamProfileTracksProtocol",profileTracksProtocol]]:[]), ...(value.viewportEncoderLimitsProtocol === undefined ? [] : [['viewportEncoderLimitsProtocol', viewportEncoderLimitsProtocol]]), ...(combinedProfile ? [['streamProfileViewportProtocol', streamProfileViewportProtocol]] : []), ...(value.initialViewportProtocol === undefined ? [] : [['initialViewportProtocol', initialViewportProtocol]]), ...(value.streamProfileProtocol === undefined ? [] : [['streamProfileProtocol', value.streamProfileProtocol]]), ...(consoleDeclared ? consoleFields.map(key => [key, value[key]]) : []), ...(value.diagnosticsSupported === undefined ? [] : [['diagnosticsSupported', value.diagnosticsSupported]]), ...(imeStateCapability(value) ? [['imeStateProtocol', imeStateProtocol]] : []), ...(value.service === true && value.signinServiceProtocol === signinServiceProtocol ? [['signinServiceProtocol', signinServiceProtocol]] : []), ...flags.map(key => [key, value[key]]), ...(value.secureDesktop === true && value.service === true && value.interactiveSession === true ? [['secureDesktop', true]] : []), ...(monitors === undefined ? [] : [['monitors', monitors], ['displayCount', monitors.length]]), ...(value.dynamicResolution === undefined ? [] : [['dynamicResolution', value.dynamicResolution]]), ...(value.viewportProvisioning === undefined ? [] : [['viewportProvisioning', value.viewportProvisioning]]), ...(typeof value.viewportFailureReason === 'string' && viewportFailures.has(value.viewportFailureReason) ? [['viewportFailureReason', value.viewportFailureReason]] : []), ...(value.resizeProtocol === undefined ? [] : [['resizeProtocol', value.resizeProtocol]]), ...(value.virtualMonitorControl === undefined ? [] : [['virtualMonitorControl', value.virtualMonitorControl]]), ...(value.clipboard === undefined ? [] : [['clipboard', value.clipboard]]), ...(value.clipboardSync === undefined ? [] : [['clipboardSync', value.clipboardSync]]), ...(value.videoTrackProtocol === undefined ? [] : [['videoTrackProtocol', value.videoTrackProtocol]]), ...(value.trackViewportProvisioning === undefined ? [] : [['trackViewportProvisioning', value.trackViewportProvisioning]])]);
+  return Object.fromEntries([...(thumbnailPrivacy ? [['thumbnailPrivacy', thumbnailPrivacy]] : []), ...(thumbnailCaptureCapability(value) ? [['thumbnailCaptureProtocol', thumbnailCaptureProtocol]] : []), ...([qemuConsoleProtocol, legacyQemuConsoleProtocol].includes(value.qemuConsoleProtocol) ? [['qemuConsoleProtocol', value.qemuConsoleProtocol]] : []), ...(value.sessionStopProtocol === sessionStopProtocol ? [["sessionStopProtocol", sessionStopProtocol]] : []), ...(value.keyFrameProtocol === keyFrameProtocol ? [['keyFrameProtocol', keyFrameProtocol]] : []), ...(value.resizeAcceptProtocol === resizeAcceptProtocol && value.resizeProtocol === 'epoch-v1' ? [['resizeAcceptProtocol', resizeAcceptProtocol]] : []), ...(hostResumeCapability(value) ? [['hostResumeProtocol', hostResumeProtocol]] : []), ...(hostChannelResumeCapability(value) ? [['hostChannelResumeProtocol', channelResumeProtocol]] : []), ...(bitrate ? Object.entries(bitrate) : []), ...(inputLatencyCapability(value) ? [['inputLatencyProtocol', inputLatencyProtocol]] : []), ...(observabilityCapability(value) ? [['observabilityProtocol', observabilityProtocol]] : []), ...(cursorCapability(value) ? [['cursorProtocol', cursorProtocol]] : []), ...(cursorTracksCapability(value) ? [['cursorTracksProtocol', cursorTracksProtocol]] : []), ...(cursorEchoCapability(value) ? [['cursorEchoProtocol', cursorEchoProtocol]] : []), ...(cursorComposeCapability(value) ? [['cursorComposeProtocol', cursorComposeProtocol]] : []), ...(backgroundVideoCapability(value) ? [['backgroundVideoProtocol', backgroundVideoProtocol]] : []), ...(gamepadCapability(value) ? [['gamepadProtocol', gamepadProtocol]] : []),...(textInputCapability(value) ? [['textInputProtocol', textInputProtocol]] : []), ...(displayScaleCapability(value) ? [['displayScaleProtocol', displayScaleProtocol]] : []), ...(displayScaleOutputsCapability(value) ? [['displayScaleOutputsProtocol', displayScaleOutputsProtocol]] : []), ...(touchInputCapability(value) ? [['touchInputProtocol', touchInputProtocol]] : []), ...(value.horizontalWheelProtocol === horizontalWheelProtocol ? [['horizontalWheelProtocol', horizontalWheelProtocol]] : []), ...(relativeMouseCapability(value) ? [['relativeMouseProtocol', relativeMouseProtocol]] : []), ...(relativeMouseTracksCapability(value) ? [['relativeMouseTracksProtocol', relativeMouseTracksProtocol]] : []), ...(caretCapability(value) ? [['caretProtocol', caretProtocol]] : []), ...(speakerMuteCapability(value) ? [['speakerMuteProtocol', speakerMuteProtocol]] : []), ...(value.startPrimaryProtocol === startPrimaryProtocol ? [['startPrimaryProtocol', startPrimaryProtocol]] : []), ...(usbCapability(value) ? [['usbProtocol', usbProtocol]] : []), ...(udpMediaCapability(value) ? [['udpMediaProtocol', udpMediaProtocol]] : []), ...(directCapability(value) ? [['udpDirectHostProtocol', udpDirectProtocol]] : []), ...(udpTracksCapability(value) ? [['udpTracksHostProtocol', udpTracksProtocol]] : []), ...(audioOpusCapability(value) ? [['audioCodecProtocol', audioOpusProtocol]] : []), ...(audioOpusTracksCapability(value) ? [['audioCodecTracksProtocol', audioOpusTracksProtocol]] : []), ...(trackResumeCapability(value) ? [['trackResumeProtocol', trackResumeProtocol]] : []), ...(driveCapability(value) ? [['driveProtocol', driveProtocol]] : []), ...(driveFsCapability(value) ? [['driveFs', true]] : []), ...(driveUnavailableCapability(value) ? [['driveUnavailableReason', value.driveUnavailableReason]] : []), ...(streamSizeCapability(value,streamSizeProtocolV2) && boundedInteger(value.maxStreamFps,61,240) ? [['maxStreamFps',value.maxStreamFps]] : []), ...(streamSizeCapability(value) ? [['streamSizeProtocol', value.streamSizeProtocol]] : []), ...(streamSizeCapability(value,streamSizeProtocolV2) ? [['streamSizeProtocols',[streamSizeProtocol,streamSizeProtocolV2]]] : []), ...(printCapability(value) ? [['printProtocol', printProtocol]] : []), ...(printUnavailableCapability(value) ? [['printUnavailableReason', value.printUnavailableReason]] : []), ...(combinedTracks?[["streamProfileTracksProtocol",profileTracksProtocol]]:[]), ...(value.viewportEncoderLimitsProtocol === undefined ? [] : [['viewportEncoderLimitsProtocol', viewportEncoderLimitsProtocol]]), ...(combinedProfile ? [['streamProfileViewportProtocol', streamProfileViewportProtocol]] : []), ...(value.initialViewportProtocol === undefined ? [] : [['initialViewportProtocol', initialViewportProtocol]]), ...(value.streamProfileProtocol === undefined ? [] : [['streamProfileProtocol', value.streamProfileProtocol]]), ...(consoleDeclared ? consoleFields.map(key => [key, value[key]]) : []), ...(value.diagnosticsSupported === undefined ? [] : [['diagnosticsSupported', value.diagnosticsSupported]]), ...(imeStateCapability(value) ? [['imeStateProtocol', imeStateProtocol]] : []), ...(value.service === true && value.signinServiceProtocol === signinServiceProtocol ? [['signinServiceProtocol', signinServiceProtocol]] : []), ...flags.map(key => [key, value[key]]), ...(value.secureDesktop === true && value.service === true && value.interactiveSession === true ? [['secureDesktop', true]] : []), ...(monitors === undefined ? [] : [['monitors', monitors], ['displayCount', monitors.length]]), ...(value.dynamicResolution === undefined ? [] : [['dynamicResolution', value.dynamicResolution]]), ...(value.viewportProvisioning === undefined ? [] : [['viewportProvisioning', value.viewportProvisioning]]), ...(typeof value.viewportFailureReason === 'string' && viewportFailures.has(value.viewportFailureReason) ? [['viewportFailureReason', value.viewportFailureReason]] : []), ...(value.resizeProtocol === undefined ? [] : [['resizeProtocol', value.resizeProtocol]]), ...(value.virtualMonitorControl === undefined ? [] : [['virtualMonitorControl', value.virtualMonitorControl]]), ...(value.clipboard === undefined ? [] : [['clipboard', value.clipboard]]), ...(value.clipboardSync === undefined ? [] : [['clipboardSync', value.clipboardSync]]), ...(value.videoTrackProtocol === undefined ? [] : [['videoTrackProtocol', value.videoTrackProtocol]]), ...(value.trackViewportProvisioning === undefined ? [] : [['trackViewportProvisioning', value.trackViewportProvisioning]])]);
 }
 
 // `portrait` (stream-size-v1 asked): the box is two independent per-side

@@ -15,6 +15,8 @@ import 'package:multitap_client/models/desktop_machine.dart';
 import 'package:multitap_client/models/host_update.dart';
 import 'package:multitap_client/models/session_display_mode.dart';
 import 'package:multitap_client/models/stream_options.dart';
+import 'package:multitap_client/models/stream_preparation.dart';
+import 'package:multitap_client/models/virtual_display.dart';
 import 'package:multitap_client/ui/app_progress.dart';
 import 'package:multitap_client/ui/app_theme.dart';
 import 'package:multitap_client/ui/desktop_menu.dart';
@@ -36,14 +38,20 @@ DesktopMachine _vm(
   String? vmStateReason,
   HostUpdateState hostUpdate = HostUpdateState.absent,
   String? consoleProtocol,
+  bool consoleInUse = false,
+  StreamPreparation? preparation,
+  VirtualDisplayState? display,
 }) => DesktopMachine(
   id: id,
   name: id.toUpperCase(),
   description: '',
   kind: MachineKind.vm,
+  consoleInUse: consoleInUse,
+  streamPreparation: preparation,
+  display: display ?? const VirtualDisplayState(),
   status: state == 'stopped'
       ? MachineStatus.poweredOff
-      : hostOnline == true && vmState == null && !busy
+      : hostOnline == true && vmState == null && !busy && preparation == null
       ? MachineStatus.ready
       : MachineStatus.awaitingHost,
   specification: 'Windows 11 Pro',
@@ -89,6 +97,7 @@ class _Shell {
   _Shell(this.machines);
   List<DesktopMachine> machines;
   bool busy = false, signingOut = false;
+  int refreshes = 0, rechecks = 0;
   String? error;
   Map<String, DateTime> powerStarted = const {};
   LauncherMemory memory = SessionLauncherMemory();
@@ -101,12 +110,26 @@ class _Shell {
   onOpenWindow;
   Future<void> Function(String, String, {required bool disconnectSessions})?
   onHostUpdate;
+  Future<void> Function(String)? onEndConsoles;
+
+  // The same functions on every build, as the app's own methods are: the
+  // shell drops its start flows when these change between builds.
+  static Future<Never> _noConnect(
+    String _, {
+    StreamOptions options = const StreamOptions(),
+  }) async => throw StateError('detached windows only');
+  static Future<SessionWindowOpenResult?> _opened(
+    DesktopMachine _,
+    SessionDisplayMode _,
+    StreamOptions _,
+  ) async => const SessionWindowOpenResult(opened: true);
 
   Widget build() => MaterialApp(
     theme: buildAppTheme(),
     home: WorkspaceShell(
       onSignOut: () {},
-      onRefresh: () {},
+      onRefresh: () => refreshes++,
+      onRecheck: () => rechecks++,
       displayName: 'alice',
       serverOrigin: _origin,
       localMonitors: 1,
@@ -116,14 +139,12 @@ class _Shell {
       error: error,
       powerStarted: powerStarted,
       launcherMemory: memory,
-      onConnect: (_, {options = const StreamOptions()}) async =>
-          throw StateError('detached windows only'),
+      onConnect: _noConnect,
       onPower: (_, _) async {},
       onOpenConsole: onOpenConsole,
-      onOpenWindow:
-          onOpenWindow ??
-          (_, _, _) async => const SessionWindowOpenResult(opened: true),
+      onOpenWindow: onOpenWindow ?? _opened,
       onHostUpdate: onHostUpdate,
+      onEndConsoles: onEndConsoles,
       loadHostRelease: (current) async => ProductRelease(
         product: 'host',
         version: '1.1.2',
@@ -166,6 +187,80 @@ Finder _lineMark(Key textKey) => find.descendant(
 );
 
 void main() {
+  testWidgets(
+    'Console 끊고 연결 on a locked Windows stops waiting and says it is locked',
+    (tester) async {
+      final ended = <String>[];
+      final shell = _Shell([_vm('held', consoleInUse: true)])
+        ..onEndConsoles = (id) async => ended.add(id);
+      await _show(tester, shell);
+      await tester.tap(find.byKey(const Key('attention-held')));
+      await tester.pump();
+      await tester.pump(const Duration(milliseconds: 300));
+      await tester.tap(find.byKey(const Key('confirm-end-console-held')));
+      await tester.pump();
+      await tester.pump(const Duration(milliseconds: 300));
+      expect(ended, ['held']);
+      expect(find.byKey(const Key('cancel-start-held')), findsOneWidget);
+      // The state is looked at again; a failed look keeps the waiting card.
+      expect([shell.rechecks, shell.refreshes], [1, 0]);
+      // A list from before the Console ended: the wait goes on.
+      await _again(tester, shell);
+      expect(find.byKey(const Key('cancel-start-held')), findsOneWidget);
+      // The Console has ended and Windows is locked: nothing to wait for.
+      shell.machines = [_vm('held', preparation: StreamPreparation.locked)];
+      await _again(tester, shell);
+      expect(find.byKey(const Key('cancel-start-held')), findsNothing);
+      expect(find.text('Windows가 잠겨 있어요'), findsOneWidget);
+      expect(find.byKey(const Key('attention-held')), findsOneWidget);
+      expect(find.text('Console 끊고 연결'), findsNothing);
+      expect(tester.takeException(), isNull);
+    },
+  );
+
+  testWidgets(
+    'Console 끊고 연결 on a signed-in Windows connects once the Console has ended',
+    (tester) async {
+      final opened = <String>[];
+      final shell = _Shell([_vm('held', consoleInUse: true)])
+        ..onEndConsoles = ((_) async {})
+        ..onOpenWindow = (machine, mode, options) async {
+          opened.add(machine.id);
+          return const SessionWindowOpenResult(opened: true);
+        };
+      await _show(tester, shell);
+      await tester.tap(find.byKey(const Key('attention-held')));
+      await tester.pump();
+      await tester.pump(const Duration(milliseconds: 300));
+      await tester.tap(find.byKey(const Key('confirm-end-console-held')));
+      await tester.pump();
+      await tester.pump(const Duration(milliseconds: 300));
+      // The Console has ended and the virtual display is being set up: a
+      // wait, not a reason to stop.
+      shell.machines = [
+        _vm(
+          'held',
+          display: VirtualDisplayState(
+            supported: true,
+            activeCount: 1,
+            checkedAt: DateTime.utc(2026, 12, 18),
+            stale: true,
+            busy: true,
+          ),
+        ),
+      ];
+      await _again(tester, shell);
+      expect(find.byKey(const Key('cancel-start-held')), findsOneWidget);
+      expect(opened, isEmpty);
+      shell.machines = [_vm('held')];
+      await _again(tester, shell);
+      // Its question was the Console one: no second question.
+      await tester.pump();
+      expect(find.byKey(const Key('connect-confirm-dialog')), findsNothing);
+      expect(opened, ['held']);
+    },
+  );
+
   testWidgets(
     'A desktop that is starting moves on its tile; a ready, off or attention tile stands still',
     (tester) async {

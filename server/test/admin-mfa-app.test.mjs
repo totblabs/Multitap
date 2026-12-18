@@ -9,7 +9,7 @@ const csrf='c'.repeat(43),lateCsrf='l'.repeat(43),challenge='t'.repeat(43),secre
 const codes=Array.from({length:10},(_,i)=>i.toString(16).padStart(32,'0'));
 const user={id:'admin-fixture',username:'fixture-admin',role:'admin',mustChangeCredentials:false};
 const inventory={users:[],desktops:[],assignments:[],audit:[],proxmox:{configured:false},onboarding:{complete:true,proxmoxRequired:false}};
-const candidate=()=>({protocol:'mfa-v1',setupToken:challenge,secret,expiresAt:new Date(Date.now()+60000).toISOString(),uri:`otpauth://totp/Multitap%3Afixture?secret=${secret}&issuer=Multitap&algorithm=SHA1&digits=6&period=30`});
+const candidate=()=>({protocol:'mfa-v1',setupToken:challenge,secret,expiresAt:new Date(Date.now()+60000).toISOString(),expiresInMs:60000,uri:`otpauth://totp/Multitap%3Afixture?secret=${secret}&issuer=Multitap&algorithm=SHA1&digits=6&period=30`});
 let serial=0;
 async function fixture(t,{authenticated=true}={}){
   const window=parseHTML(await readFile(new URL('../admin/index.html',import.meta.url),'utf8'));
@@ -60,20 +60,26 @@ test('actual anonymous login replacement keeps its own submit lock after an olde
   second.resolve(response({error:{code:'invalid_credentials'}},401));await f.settle();assert.equal(submit.disabled,false);
 });
 
-test('actual challenge rejects wall rollback locally and wipes the pending authentication form',async t=>{
-  const f=await fixture(t,{authenticated:false}),realNow=Date.now;let wall=realNow();
+// The PC clock can be minutes off the server's: the challenge counts the
+// server's lifetime on the monotonic clock, and its end wipes the form.
+test('actual challenge survives a server clock ahead and a PC clock set back, and ends on its own lifetime',async t=>{
+  const f=await fixture(t,{authenticated:false}),realNow=Date.now,realPerformance=globalThis.performance;let wall=realNow(),mono=0;
   try{
-    Date.now=()=>wall;
-    f.queue('/login',response({mfa:{protocol:'mfa-v1',challengeToken:challenge,expiresAt:new Date(wall+60000).toISOString(),methods:['totp','recovery']}},202));
+    Date.now=()=>wall;globalThis.performance={now:()=>mono};
+    f.queue('/login',response({mfa:{protocol:'mfa-v1',challengeToken:challenge,expiresAt:new Date(wall+125000).toISOString(),expiresInMs:120000,methods:['totp','recovery']}},202));
     const form=f.node('#login-form');form.elements.username.value='fixture-admin';form.elements.password.value='Synthetic-browser-password!';form.dispatchEvent(new f.window.Event('submit',{cancelable:true}));await f.settle();
-    wall-=600000;const mfa=f.node('#admin-mfa-form');mfa.elements.code.value='123456';mfa.dispatchEvent(new f.window.Event('submit',{cancelable:true}));
-  }finally{Date.now=realNow;}
-  await f.settle();assert.equal(f.requests.some(row=>row.path==='/mfa/verify'),false);assert.equal(f.node('#admin-mfa').hidden,true);assert.equal(f.qa.state.user,null);assert.equal(f.node('#admin-mfa-form').elements.code.value,'');
+    assert.equal(f.node('#admin-mfa').hidden,false);
+    wall-=600000;mono+=119999;const mfa=f.node('#admin-mfa-form');mfa.elements.code.value='123456';
+    f.queue('/mfa/verify',response({error:{code:'mfa_invalid_code'}},400));mfa.dispatchEvent(new f.window.Event('submit',{cancelable:true}));await f.settle();
+    assert.equal(f.requests.filter(row=>row.path==='/mfa/verify').length,1);assert.equal(f.node('#admin-mfa').hidden,false);
+    mono+=1;mfa.elements.code.value='654321';mfa.dispatchEvent(new f.window.Event('submit',{cancelable:true}));await f.settle();
+  }finally{Date.now=realNow;globalThis.performance=realPerformance;}
+  assert.equal(f.requests.filter(row=>row.path==='/mfa/verify').length,1);assert.equal(f.node('#admin-mfa').hidden,true);assert.equal(f.qa.state.user,null);assert.equal(f.node('#admin-mfa-form').elements.code.value,'');
 });
 
 test('actual admin form negotiates MFA202 without authenticated state then submits normalized grouped recovery',async t=>{
   const f=await fixture(t,{authenticated:false});
-  f.queue('/login',response({mfa:{protocol:'mfa-v1',challengeToken:challenge,expiresAt:new Date(Date.now()+60000).toISOString(),methods:['totp','recovery']}},202));
+  f.queue('/login',response({mfa:{protocol:'mfa-v1',challengeToken:challenge,expiresAt:new Date(Date.now()+60000).toISOString(),expiresInMs:60000,methods:['totp','recovery']}},202));
   const form=f.node('#login-form');form.elements.username.value='fixture-admin';form.elements.password.value='Synthetic-browser-password!';form.dispatchEvent(new f.window.Event('submit',{cancelable:true}));await f.settle();
   assert.equal(f.qa.state.user,null);assert.equal(f.qa.state.csrf,'');assert.equal(f.node('#admin-mfa').hidden,false);assert.equal(form.elements.password.value,'');
   assert.equal(f.requests.find(row=>row.path==='/login').headers['X-Multitap-Auth-Protocol'],'mfa-v1');
@@ -82,7 +88,7 @@ test('actual admin form negotiates MFA202 without authenticated state then submi
   const verify=f.requests.find(row=>row.path==='/mfa/verify');assert.deepEqual(verify.data,{challengeToken:challenge,recoveryCode:raw.toLowerCase()});assert.equal(f.qa.state.user.id,user.id);assert.equal(f.node('#console').hidden,false);
 });
 test('cancel during actual MFA verification cannot restore UI and cleanup uses only the late response CSRF',async t=>{
-  const f=await fixture(t,{authenticated:false});f.queue('/login',response({mfa:{protocol:'mfa-v1',challengeToken:challenge,expiresAt:new Date(Date.now()+60000).toISOString(),methods:['totp','recovery']}},202));
+  const f=await fixture(t,{authenticated:false});f.queue('/login',response({mfa:{protocol:'mfa-v1',challengeToken:challenge,expiresAt:new Date(Date.now()+60000).toISOString(),expiresInMs:60000,methods:['totp','recovery']}},202));
   const login=f.node('#login-form');login.elements.username.value='fixture-admin';login.elements.password.value='Synthetic-browser-password!';login.dispatchEvent(new f.window.Event('submit',{cancelable:true}));await f.settle();
   const held=deferred();f.queue('/mfa/verify',held.promise);const mfa=f.node('#admin-mfa-form');mfa.elements.code.value='123456';mfa.dispatchEvent(new f.window.Event('submit',{cancelable:true}));await f.settle();assert.equal(f.node('#admin-mfa-cancel').disabled,false);
   f.node('#admin-mfa-cancel').dispatchEvent(new f.window.Event('click'));held.resolve(response({user,csrfToken:lateCsrf}));await f.settle();

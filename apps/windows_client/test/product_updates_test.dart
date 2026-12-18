@@ -340,6 +340,88 @@ void main() {
       api.close();
     },
   );
+  test(
+    'a download removes the older folders a started installer or an ended app left',
+    () async {
+      final old = DateTime.now().subtract(const Duration(days: 2));
+      Directory folder(String name) =>
+          Directory('${downloads.path}/$name')..createSync();
+      File file(Directory parent, String name, DateTime written) =>
+          File('${parent.path}/$name')
+            ..writeAsBytesSync([1, 2, 3])
+            ..setLastModifiedSync(written);
+      // An accepted update closes the app before it can discard its
+      // installer; an app ended mid-download leaves the partial file.
+      final installed = folder('Multitap-update-installed');
+      file(installed, 'Multitap-Setup-0.4.15.exe', old);
+      final partial = folder('Multitap-update-partial');
+      file(partial, 'Multitap-Setup-0.4.14.exe', old);
+      file(partial, 'notes.txt', old);
+      // Kept: a recent download another window may still install, a folder
+      // holding anything but plain files, another program's folder, a link
+      // and a plain file of the same name.
+      final recent = folder('Multitap-update-recent');
+      file(recent, 'Multitap-Setup-0.4.16.exe', old);
+      file(
+        recent,
+        'Multitap-Setup-0.4.17.exe',
+        DateTime.now().subtract(const Duration(hours: 1)),
+      );
+      final nested = folder('Multitap-update-nested');
+      file(nested, 'Multitap-Setup-0.4.13.exe', old);
+      Directory('${nested.path}/unpacked').createSync();
+      final other = folder('Other-update-old');
+      file(other, 'setup.exe', old);
+      final target = folder('link-target');
+      file(target, 'Multitap-Setup-0.4.12.exe', old);
+      final link = Link('${downloads.path}/Multitap-update-link');
+      if (Platform.isWindows) {
+        // A junction: a symbolic link needs a privilege tests do not have.
+        final made = Process.runSync('cmd', [
+          '/c',
+          'mklink',
+          '/J',
+          link.path.replaceAll('/', r'\'),
+          target.path.replaceAll('/', r'\'),
+        ]);
+        expect(made.exitCode, 0, reason: '${made.stdout}${made.stderr}');
+      } else {
+        link.createSync(target.path);
+      }
+      final named = File('${downloads.path}/Multitap-update-file.exe')
+        ..writeAsBytesSync([1])
+        ..setLastModifiedSync(old);
+
+      final api = apiFor([entry()]);
+      final release = (await api.check('client', '0.4.15'))!;
+      final downloaded = await api.download(release, (_, _) {});
+      await api.sweepingStaleDownloads;
+      expect(installed.existsSync(), isFalse);
+      expect(partial.existsSync(), isFalse);
+      for (final kept in [
+        '${recent.path}/Multitap-Setup-0.4.16.exe',
+        '${recent.path}/Multitap-Setup-0.4.17.exe',
+        '${nested.path}/Multitap-Setup-0.4.13.exe',
+        '${other.path}/setup.exe',
+        '${target.path}/Multitap-Setup-0.4.12.exe',
+      ]) {
+        expect(File(kept).existsSync(), isTrue, reason: kept);
+      }
+      expect(Directory('${nested.path}/unpacked').existsSync(), isTrue);
+      expect(link.existsSync(), isTrue);
+      expect(named.existsSync(), isTrue);
+      // The new download itself is untouched.
+      expect(await downloaded.file.readAsBytes(), executable);
+      await downloaded.discard();
+      api.close();
+      // This test's own fixtures: the tearDown expects an empty root.
+      link.deleteSync();
+      named.deleteSync();
+      for (final fixture in [recent, nested, other, target]) {
+        fixture.deleteSync(recursive: true);
+      }
+    },
+  );
   for (final (failure, code) in [
     ('hash', 'hash_mismatch'),
     ('truncated', 'download_network'),

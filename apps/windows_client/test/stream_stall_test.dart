@@ -101,8 +101,8 @@ void main() {
 
   group('Idle screen (stall-v2)', () {
     // The engine's record with the Host's spacing of the two frames (15 fields).
-    List<int> shown(int serial, {required int gapMs, required int ptsGapMs}) => [
-      1, serial, gapMs, 0, 0, 0, 1, 1, 0, 1, 4000, 1, 0, 0, ptsGapMs,
+    List<int> shown(int serial, {required int gapMs, required int ptsGapMs, int key = 0}) => [
+      1, serial, gapMs, 0, key, 0, 1, 1, 0, 1, 4000, 1, 0, 0, ptsGapMs,
     ];
     Map<String, dynamic> hostWindow({int changeLateMs = 0, int keyRequests = 0}) => {
       'stall': {'encodeGapMs': 1004, 'captureGapMs': 0, 'changeLateMs': changeLateMs, 'keyRequests': keyRequests},
@@ -187,6 +187,34 @@ void main() {
       // The Host missed its own refresh (stamped 1.6 s apart).
       final (missed, _) = run(StallWatch(), at: 60, extra: (serial) => shown(serial, gapMs: 1610, ptsGapMs: 1600));
       expect(missed, hasLength(1));
+    });
+
+    test('A key frame asked for near a refresh is no stall unless video came back at a key frame', () {
+      // Field (12-15): a UDP route that opened 3.2 s after a resize made the
+      // Host ask itself for a key frame; the window covering an ordinary
+      // refresh (1007 ms shown, 1006 ms stamped) carried that request.
+      final (rows, stalls) = run(StallWatch(), at: 30, extraHost: hostWindow(keyRequests: 1));
+      expect(rows, isEmpty);
+      expect(stalls, 0);
+      expect(StallWatch.idle({'stallKind': 1, 'stallMs': 1007, 'stallPtsGapMs': 1006, 'stallKey': 0, 'hostKeyRequests': 1}), isTrue);
+      // Video the relay skipped for a client that fell behind comes back only
+      // at a key frame: that gap still counts.
+      final (skipped, skippedStalls) = run(
+        StallWatch(),
+        at: 40,
+        extra: (serial) => shown(serial, gapMs: 640, ptsGapMs: 620, key: 1),
+        extraHost: hostWindow(keyRequests: 1),
+      );
+      expect(skipped, hasLength(1));
+      expect(skipped.single['stallKey'], 1);
+      expect(skipped.single['hostKeyRequests'], 1);
+      expect(skippedStalls, 1);
+      expect(StallWatch.idle({'stallKind': 1, 'stallMs': 1007, 'stallPtsGapMs': 1006, 'stallKey': 1, 'hostKeyRequests': 1}), isFalse);
+      // A record without the key field is taken as one.
+      expect(StallWatch.idle({'stallKind': 1, 'stallMs': 1007, 'stallPtsGapMs': 1006, 'hostKeyRequests': 1}), isFalse);
+      // The same key frame with no request around it is an ordinary refresh.
+      final (plain, _) = run(StallWatch(), at: 40, extra: (serial) => shown(serial, gapMs: 640, ptsGapMs: 620, key: 1));
+      expect(plain, isEmpty);
     });
 
     test('A picture that changes four times a second is its own pace, not a stall', () {

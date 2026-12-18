@@ -20,6 +20,7 @@
 //    exactly as before, WARP fallback included.
 // A failed or late warm-up only means the start is as cold as before.
 // lastTake() says which it was (the start record's "warm", media_start_stages.hpp).
+#include "capture_wgc_retry.hpp"
 #include "media.hpp"
 #include <atomic>
 #include <chrono>
@@ -123,6 +124,24 @@ class CaptureDevices {
   uint64_t generation_ = 0;
   std::thread thread_;
 };
+// A stream start's or a resize's tries before its encoder opens (wgcStartRetries, capture_wgc_retry.hpp). Each
+// builds the capture again on the device its first build was given, handed on by keep() and take(): a removed
+// device, or one no longer on the adapter a new device would be made on, is not (the capture makes its own then,
+// as before). WGC fails in making the monitor's item while Windows still applies a mode, not in the device, and on
+// the same device the encoder opened beside the first build (encoder_early.hpp) stands. Field 12-17: each try made
+// a new device (take() had nothing left), so that encoder was dropped and opened again (311 ms after 2091 ms of
+// tries). A capture left on GDI keeps no device of its own (sharedDevice()), so the caller holds this one.
+template <class OnGdi, class Stop, class Sleep, class Build, class Note>
+void retryWgcOnDevice(CaptureDevices& devices, CaptureDevices::Device device, OnGdi onGdi, Stop stop, Sleep sleep, Build build, Note note) {
+  note();
+  for (const auto wait : wgcStartRetries) {
+    if (!onGdi() || stop()) break;
+    sleep(wait);
+    devices.keep(std::move(device)); device = devices.take();
+    build(device);
+    note();
+  }
+}
 // The worker's devices: media.cpp's own capture device creation and checks.
 inline CaptureDeviceAccess windowsCaptureDeviceAccess() {
   return {createWarmCaptureDevice, captureDeviceAdapter, defaultCaptureAdapter, captureDeviceRemoved, warmCaptureRuntime, warmLoopbackAudio};

@@ -5,6 +5,7 @@
 // Callbacks run on the channel's receive thread; send never calls back.
 #include "machine.hpp"
 #include "channel_redial.hpp"
+#include "websocket_send.hpp"
 #include <condition_variable>
 #include <deque>
 #include <functional>
@@ -50,8 +51,10 @@ class Channel {
             while (!stopped_) {
               Message message;
               { std::unique_lock lock(mutex_); condition_.wait(lock, [this] { return stopped_ || !queue_.empty(); }); if (stopped_) break; message = std::move(queue_.front()); queue_.pop_front(); bytes_ -= message.bytes.size(); }
+              // Fragments of at most 8 KiB (websocket_send.hpp): WinHTTP's answer to the relay's ping, written by
+              // the receiving thread, would otherwise land inside a 256 KiB write and the relay would drop the pair.
               const auto socket = socket_.load();
-              if (!socket || WinHttpWebSocketSend(socket, message.binary ? WINHTTP_WEB_SOCKET_BINARY_MESSAGE_BUFFER_TYPE : WINHTTP_WEB_SOCKET_UTF8_MESSAGE_BUFFER_TYPE, message.bytes.data(), DWORD(message.bytes.size())) != NO_ERROR) break;
+              if (!socket || sendWebSocketMessageOn(socket, !message.binary, message.bytes.data(), message.bytes.size()) != NO_ERROR) break;
             }
           } catch (...) { }
           close();

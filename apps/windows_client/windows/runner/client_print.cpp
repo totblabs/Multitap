@@ -123,9 +123,10 @@ class JobCompletion final : public IPrintDocumentPackageStatusEvent {
     }
     return S_OK;
   }
-  // The completion, or InProgress when it did not end within [milliseconds].
-  PrintDocumentPackageCompletion Wait(DWORD milliseconds) const {
-    return done_ && WaitForSingleObject(done_, milliseconds) == WAIT_OBJECT_0 ? completion_.load() : PrintDocumentPackageCompletion_InProgress;
+  // The completion, or InProgress when it did not end within [milliseconds] or [stop] was set first.
+  PrintDocumentPackageCompletion Wait(DWORD milliseconds, HANDLE stop) const {
+    const HANDLE both[2] = {done_, stop};
+    return done_ && WaitForMultipleObjects(stop ? 2 : 1, both, FALSE, milliseconds) == WAIT_OBJECT_0 ? completion_.load() : PrintDocumentPackageCompletion_InProgress;
   }
  private:
   std::atomic<ULONG> references_{1};
@@ -253,11 +254,11 @@ LocalPdfPreview PreviewLocalPdf(const std::wstring& path, int index) {
   return preview;
 }
 
-LocalPrintOutcome PrintLocalPdf(const std::wstring& path, const std::wstring& printer, int copies, const std::wstring& title, const PrintProgressFn& progress) {
-  return PrintLocalPdfToStream(path, printer, copies, title, nullptr, progress);
+LocalPrintOutcome PrintLocalPdf(const std::wstring& path, const std::wstring& printer, int copies, const std::wstring& title, const PrintProgressFn& progress, HANDLE stop) {
+  return PrintLocalPdfToStream(path, printer, copies, title, nullptr, progress, stop);
 }
 
-LocalPrintOutcome PrintLocalPdfToStream(const std::wstring& path, const std::wstring& printer, int copies, const std::wstring& title, IStream* output, const PrintProgressFn& progress) {
+LocalPrintOutcome PrintLocalPdfToStream(const std::wstring& path, const std::wstring& printer, int copies, const std::wstring& title, IStream* output, const PrintProgressFn& progress, HANDLE stop) {
   if (copies < 1 || copies > kMaximumCopies || printer.empty() || printer.size() > 512) return {false, "print_failed"};
   const auto printers = LocalPrinters();
   if (std::none_of(printers.begin(), printers.end(), [&](const LocalPrinterInfo& value) { return value.name == printer; })) return {false, "print_printer_unavailable"};
@@ -341,8 +342,9 @@ LocalPrintOutcome PrintLocalPdfToStream(const std::wstring& path, const std::wst
     }
   }
   if (FAILED(control->Close())) { target->Cancel(); return {false, "print_failed"}; }
-  // Still in progress after two minutes: the job is the spooler's now.
-  const auto finished = cookie ? completion->Wait(120000) : PrintDocumentPackageCompletion_InProgress;
+  // Still in progress after two minutes, or the window that asked has closed:
+  // the job is the spooler's now.
+  const auto finished = cookie ? completion->Wait(120000, stop) : PrintDocumentPackageCompletion_InProgress;
   // A printer that asks for its own dialog (Microsoft Print to PDF asks where
   // to save) and is closed by the person: a cancel, not a failure.
   if (finished == PrintDocumentPackageCompletion_Canceled) return {false, "print_cancelled"};
@@ -402,13 +404,19 @@ LocalPrintOutcome SaveLocalPdf(HWND owner, const std::wstring& path, const std::
 }
 
 struct ClientPrintChannel::State {
-  struct Job { std::string method; M args; std::unique_ptr<flutter::MethodResult<V>> result; V value; };
-  explicit State(HWND window) : window(window), thread([this] { Work(); }) {}
-  HWND window;
-  std::mutex mutex; std::condition_variable changed; std::deque<Job> jobs, complete; std::atomic<bool> stopped{false};
+  // A request for the worker; its answer stays with the channel on the UI thread.
+  struct Job { uint64_t id = 0; std::string method; M args; V value; };
+  explicit State(HWND window) : window(window), stop(CreateEventW(nullptr, TRUE, FALSE, nullptr)) {}
+  ~State() { if (stop) CloseHandle(stop); }
+  State(const State&) = delete; State& operator=(const State&) = delete;
+  const HWND window;
+  // Set when the window closes: a print no longer waits for the spooler's report.
+  const HANDLE stop;
+  std::mutex mutex; std::condition_variable changed; std::deque<Job> jobs, complete;
+  // stopped: the window closed (no next job, no message to it). running: the job being done (0: none).
+  bool stopped = false, finished = false; uint64_t running = 0;
   // Pages of the running print job, read by the "progress" poll on the UI thread.
   std::atomic<int> pagesDone{0}, pagesTotal{0};
-  std::thread thread;
   void Work() {
     try { winrt::init_apartment(winrt::apartment_type::multi_threaded); } catch (...) {}
     for (;;) {
@@ -416,8 +424,9 @@ struct ClientPrintChannel::State {
       {
         std::unique_lock lock(mutex);
         changed.wait(lock, [this] { return stopped || !jobs.empty(); });
-        if (stopped && jobs.empty()) break;
-        job = std::move(jobs.front()); jobs.pop_front();
+        // A closed window's queued requests were answered when it closed.
+        if (stopped) break;
+        job = std::move(jobs.front()); jobs.pop_front(); running = job.id;
       }
       try {
         if (job.method == "printers") {
@@ -441,28 +450,84 @@ struct ClientPrintChannel::State {
           const auto* printer = StringArgument(job.args, "printer");
           const auto* title = StringArgument(job.args, "title");
           pagesDone = 0; pagesTotal = 0;
-          const auto outcome = path && printer ? PrintLocalPdf(Wide(*path), Wide(*printer), IntArgument(job.args, "copies", 0), title ? Wide(*title) : std::wstring(),
-                                                               [this](int done, int total) { pagesTotal = total; pagesDone = done; })
-                                               : LocalPrintOutcome{false, "print_failed"};
+          const PrintProgressFn progress = [this](int done, int total) { pagesTotal = total; pagesDone = done; };
+          const auto outcome = !path || !printer ? LocalPrintOutcome{false, "print_failed"}
+                               : test_print ? test_print(Wide(*path), Wide(*printer), IntArgument(job.args, "copies", 0), title ? Wide(*title) : std::wstring(), progress, stop)
+                               : PrintLocalPdf(Wide(*path), Wide(*printer), IntArgument(job.args, "copies", 0), title ? Wide(*title) : std::wstring(), progress, stop);
           pagesDone = 0; pagesTotal = 0;
           job.value = V(M{{V("ok"), V(outcome.ok)}, {V("code"), V(outcome.code)}, {V("pages"), V(static_cast<int32_t>(outcome.pages))}});
         }
       } catch (...) {
         job.value = job.method == "print" ? V(M{{V("ok"), V(false)}, {V("code"), V(std::string("print_failed"))}, {V("pages"), V(0)}}) : V();
       }
-      { std::lock_guard lock(mutex); complete.push_back(std::move(job)); }
+      std::lock_guard lock(mutex);
+      running = 0;
+      // Closed meanwhile: answered then ("print_in_progress"), and the window is gone.
+      if (stopped) break;
+      complete.push_back(std::move(job));
       PostMessageW(window, completed_message, 0, 0);
     }
     winrt::uninit_apartment();
+    std::lock_guard lock(mutex);
+    finished = true;
   }
 };
 
-ClientPrintChannel::ClientPrintChannel(HWND window) : state_(std::make_unique<State>(window)) {}
+namespace {
+// The workers of closed windows (a print still sending its pages), joined once
+// they have ended or at the app's end. Never destroyed: a worker still running
+// when the process ends otherwise is not joined by the C++ runtime at exit.
+struct ClosedPrintWorker { std::thread thread; std::function<bool()> ended; };
+std::mutex& ClosedPrintMutex() { static auto* value = new std::mutex; return *value; }
+std::vector<ClosedPrintWorker>& ClosedPrintWorkers() { static auto* value = new std::vector<ClosedPrintWorker>; return *value; }
+}  // namespace
+
+ClientPrintChannel::ClientPrintChannel(HWND window) : state_(std::make_shared<State>(window)), thread_([state = state_] { state->Work(); }) {}
+// The window thread runs every window of the app: it never waits here for a
+// print that is still sending its pages, which goes on by itself instead.
 ClientPrintChannel::~ClientPrintChannel() {
-  { std::lock_guard lock(state_->mutex); state_->stopped = true; }
+  std::deque<State::Job> done, unrun;
+  {
+    std::lock_guard lock(state_->mutex);
+    state_->stopped = true;
+    done.swap(state_->complete); unrun.swap(state_->jobs);
+  }
   state_->changed.notify_all();
-  if (state_->thread.joinable()) state_->thread.join();
-  Complete();
+  if (state_->stop) SetEvent(state_->stop);
+  // Every answer on this thread, as before: what finished with its value, what
+  // never ran as failed, the job still running (a print sending its pages) as
+  // in progress.
+  const auto answer = [this](uint64_t id, const V& value) {
+    const auto found = waiting_.find(id);
+    if (found == waiting_.end()) return;
+    auto result = std::move(found->second.second);
+    waiting_.erase(found);
+    if (result) result->Success(value);
+  };
+  const auto printed = [](bool ok, const char* code) { return V(M{{V("ok"), V(ok)}, {V("code"), V(std::string(code))}, {V("pages"), V(0)}}); };
+  for (const auto& job : done) answer(job.id, job.value);
+  for (const auto& job : unrun) answer(job.id, job.method == "print" ? printed(false, "print_failed") : V());
+  while (!waiting_.empty()) {
+    const uint64_t id = waiting_.begin()->first;
+    const bool print = waiting_.begin()->second.first == "print";
+    answer(id, print ? printed(true, "print_in_progress") : V());
+  }
+  std::vector<ClosedPrintWorker> ended;
+  {
+    std::lock_guard lock(ClosedPrintMutex());
+    auto& workers = ClosedPrintWorkers();
+    for (auto it = workers.begin(); it != workers.end();) {
+      if (it->ended()) { ended.push_back(std::move(*it)); it = workers.erase(it); } else ++it;
+    }
+    workers.push_back({std::move(thread_), [state = state_] { std::lock_guard held(state->mutex); return state->finished; }});
+  }
+  // Workers that have ended return at once.
+  for (auto& worker : ended) worker.thread.join();
+}
+void ClientPrintChannel::FinishClosed() {
+  std::vector<ClosedPrintWorker> workers;
+  { std::lock_guard lock(ClosedPrintMutex()); workers.swap(ClosedPrintWorkers()); }
+  for (auto& worker : workers) if (worker.thread.joinable()) worker.thread.join();
 }
 void ClientPrintChannel::Handle(const flutter::MethodCall<V>& call, std::unique_ptr<flutter::MethodResult<V>> result) {
   const auto& method = call.method_name();
@@ -486,7 +551,9 @@ void ClientPrintChannel::Handle(const flutter::MethodCall<V>& call, std::unique_
   {
     std::lock_guard lock(state_->mutex);
     if (state_->stopped || state_->jobs.size() >= 8) { result->Error("print_busy", "The printing worker is busy."); return; }
-    state_->jobs.push_back({method, args ? *args : M{}, std::move(result), V()});
+    const uint64_t id = ++next_job_;
+    state_->jobs.push_back({id, method, args ? *args : M{}, V()});
+    waiting_.emplace(id, std::make_pair(method, std::move(result)));
   }
   state_->changed.notify_one();
 }
@@ -497,6 +564,12 @@ void ClientPrintChannel::Progress(int& done, int& total) const {
 void ClientPrintChannel::Complete() {
   std::deque<State::Job> done;
   { std::lock_guard lock(state_->mutex); done.swap(state_->complete); }
-  for (auto& job : done) if (job.result) job.result->Success(job.value);
+  for (const auto& job : done) {
+    const auto found = waiting_.find(job.id);
+    if (found == waiting_.end()) continue;
+    auto result = std::move(found->second.second);
+    waiting_.erase(found);
+    if (result) result->Success(job.value);
+  }
 }
 }  // namespace multitap

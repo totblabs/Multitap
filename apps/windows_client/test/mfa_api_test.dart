@@ -98,6 +98,8 @@ void main() {
         },
       ),
       pending(patch: {'expiresAt': 'bad'}),
+      for (final lifetime in [0, 120001, '120000', 1.5])
+        pending(patch: {'expiresInMs': lifetime}),
       {...pending(), ...signedIn()},
     ]) {
       final client = ApiClient()..responses.add((202, body));
@@ -115,6 +117,37 @@ void main() {
       api.close();
     }
   });
+  // A PC clock 125 s ahead of the server sees a fresh challenge 5 s in the
+  // past, one 10 minutes behind sees it 12 minutes ahead. The server's own
+  // lifetime is counted from receipt instead.
+  for (final skew in const [Duration(seconds: -125), Duration(minutes: 10)]) {
+    test('a challenge counts the server lifetime whatever the PC clock says ($skew)', () async {
+      final client = ApiClient()
+        ..responses.add((
+          202,
+          pending(
+            patch: {
+              'expiresAt': DateTime.now()
+                  .toUtc()
+                  .add(const Duration(seconds: 120) + skew)
+                  .toIso8601String(),
+              'expiresInMs': 120000,
+            },
+          ),
+        ))
+        ..responses.add((200, signedIn()));
+      final api = HttpBrokerApi(origin: origin, client: client);
+      addTearDown(api.close);
+      final challenge = await begin(api);
+      expect(challenge.remaining, greaterThan(const Duration(seconds: 119)));
+      expect(
+        challenge.remaining,
+        lessThanOrEqualTo(const Duration(seconds: 120)),
+      );
+      expect((await api.verifyMfa(challenge, code: '123456')).token, 'final-session');
+      expect(client.requests.last.uri.path, '/api/v1/auth/mfa/verify');
+    });
+  }
   test('expired/cancelled/cross-origin challenge and mutually exclusive proof fail before network', () async {
     final client = ApiClient();
     final api = HttpBrokerApi(origin: origin, client: client);

@@ -43,6 +43,20 @@ class DecodeSettings {
   static double _unsaved = 0;
   static Future<void>? _saving;
 
+  /// This process's reads and writes of the file, one after another. A
+  /// choice saved just as a session ends was otherwise written over by that
+  /// session's records, which carried the switch as read before it.
+  static Future<void> _fileWork = Future.value();
+
+  /// Choices made in this process (see [refresh]).
+  static int _choices = 0;
+
+  static Future<T> _inTurn<T>(Future<T> Function() work) {
+    final result = _fileWork.then((_) => work());
+    _fileWork = result.then<void>((_) {}, onError: (Object _) {});
+    return result;
+  }
+
   /// At most this many adapters are remembered (a PC has one or two).
   static const _adapters = 8;
 
@@ -53,6 +67,8 @@ class DecodeSettings {
   /// Loads the saved choice and records; a missing or unreadable file means
   /// the default (on) and no records.
   static Future<void> init(DecodeSettings store, {String? adapter}) async {
+    // A new start: nothing of an earlier store is waited for.
+    _fileWork = Future.value();
     _store = store;
     DecodeSettings.adapter = adapter;
     _measured.clear();
@@ -75,15 +91,24 @@ class DecodeSettings {
     }
   }
 
-  /// Reads the records again: another window may have added to them.
-  static Future<void> refresh() async {
+  /// Reads the file again: another window may have added records or
+  /// changed the switch. A switch the file does not hold now (missing, or
+  /// half written by another window) stays as it was, and so does one this
+  /// process chose while the read ran.
+  static Future<void> refresh() {
     final store = _store;
-    if (store == null) return;
-    try {
-      _paths = await store.loadPaths();
-    } catch (_) {
-      // The records of the last read stay.
-    }
+    if (store == null) return Future.value();
+    final choices = _choices;
+    return _inTurn(() async {
+      try {
+        final value = await store._read();
+        _paths = _pathsOf(value);
+        final stored = _switchOf(value);
+        if (stored != null && choices == _choices) hardwareDecode = stored;
+      } catch (_) {
+        // What was read last stays.
+      }
+    });
   }
 
   /// Why a new connection decodes the way it will.
@@ -130,9 +155,12 @@ class DecodeSettings {
   /// Adds what this process measured to the file's records (best effort).
   static Future<void> remember() {
     final running = _saving;
-    // What was measured while that write ran is written after it.
+    // What was measured while that write ran is written after it. When
+    // another call already took it, its write is waited for too.
     if (running != null) {
-      return running.then((_) => _measured.isEmpty ? null : remember());
+      return running.then(
+        (_) => _measured.isEmpty ? _saving ?? Future<void>.value() : remember(),
+      );
     }
     final store = _store;
     if (store == null || _measured.isEmpty) return Future.value();
@@ -140,9 +168,10 @@ class DecodeSettings {
     final taken = Map<String, DecodePathMemory>.of(_measured);
     _measured.clear();
     _writing = taken;
-    return _saving = () async {
+    return _saving = _inTurn(() async {
       try {
-        final paths = await store.loadPaths();
+        final value = await store._read();
+        final paths = _pathsOf(value);
         taken.forEach((key, mine) {
           final stored = paths.remove(key) ?? DecodePathMemory();
           paths[key] = _both(stored, mine);
@@ -150,7 +179,9 @@ class DecodeSettings {
         while (paths.length > _adapters) {
           paths.remove(paths.keys.first);
         }
-        await store._write(await store.load(), paths);
+        // The switch as the file has it (another window may have chosen),
+        // or as this process has it when the file cannot be read now.
+        await store._write(_switchOf(value) ?? hardwareDecode, paths);
         _paths = paths;
       } catch (_) {
         // What was measured stays for the next save.
@@ -162,7 +193,7 @@ class DecodeSettings {
         _writing = const {};
         _saving = null;
       }
-    }();
+    });
   }
 
   static DecodePathRecord _sum(DecodePathRecord a, DecodePathRecord b) {
@@ -181,14 +212,20 @@ class DecodeSettings {
     return sum;
   }
 
-  /// Applies [value] to later connections and remembers it (best effort).
-  static Future<void> choose(bool value) async {
+  /// Applies [value] to later connections and remembers it (best effort),
+  /// in turn with this process's other reads and writes of the file.
+  static Future<void> choose(bool value) {
+    _choices++;
     hardwareDecode = value;
-    try {
-      await _store?.save(value);
-    } catch (_) {
-      // The choice still applies to this run.
-    }
+    final store = _store;
+    if (store == null) return Future.value();
+    return _inTurn(() async {
+      try {
+        await store.save(value);
+      } catch (_) {
+        // The choice still applies to this run.
+      }
+    });
   }
 
   Future<Object?> _read() async {
@@ -207,8 +244,17 @@ class DecodeSettings {
   }
 
   /// The records by adapter, oldest written first.
-  Future<Map<String, DecodePathMemory>> loadPaths() async {
-    final value = await _read();
+  Future<Map<String, DecodePathMemory>> loadPaths() async =>
+      _pathsOf(await _read());
+
+  /// The switch a read file holds; null when it holds none (missing or
+  /// unreadable).
+  static bool? _switchOf(Object? value) {
+    final stored = value is Map ? value['hardwareDecode'] : null;
+    return stored is bool ? stored : null;
+  }
+
+  static Map<String, DecodePathMemory> _pathsOf(Object? value) {
     final stored = value is Map ? value['paths'] : null;
     final paths = <String, DecodePathMemory>{};
     if (stored is! Map) return paths;

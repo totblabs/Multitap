@@ -28,6 +28,8 @@ struct RemoteInputTestPeer {
     return input.HandleKey(WM_CHAR, key, true);
   }
   static bool Held(const RemoteInput& input, UINT vk) { return input.pressed_[vk]; }
+  // What Capture(true) reads from Windows: the key went down before capture.
+  static void DownBeforeCapture(RemoteInput& input, UINT vk) { input.outside_[vk] = true; }
   static bool Installed(const RemoteInput& input) { return input.hook_ != nullptr; }
   static WPARAM ToggleGeneration(const RemoteInput& input) {
     return input.relative_toggle_generation_;
@@ -368,6 +370,93 @@ void ReentrantCaptureReturn() {
 }
 }
 
+// Keys Windows had down when capture began: their press went to Windows.
+void KeysDownBeforeCapture() {
+  std::vector<Event> events;
+  RemoteInput input([&](auto event) { events.push_back(std::move(event)); });
+  // Ctrl+C in a PC program, Ctrl still down, then V here: the desktop is told
+  // of Ctrl first, so it pastes.
+  Peer::DownBeforeCapture(input, VK_LCONTROL);
+  Check(Peer::Dispatch(input, 'V', 0x2f, true), "V was not captured");
+  Check(events.size() == 2, "Ctrl down before capture was not told before V");
+  WireKey(events[0], VK_LCONTROL, 0x1d, true, false);
+  WireKey(events[1], 'V', 0x2f, true, false);
+  Check(Peer::Dispatch(input, 'V', 0x2f, false), "V release was not captured");
+  // Its release reaches the desktop, and Windows here, which had its press.
+  events.clear();
+  Check(!Peer::Dispatch(input, VK_LCONTROL, 0x1d, false), "Ctrl release was kept from Windows");
+  Check(events.size() == 1, "Ctrl release was not told to the desktop");
+  WireKey(events[0], VK_LCONTROL, 0x1d, false, false);
+  Check(!Peer::Held(input, VK_LCONTROL), "Ctrl stayed down");
+  // Pressed again here, it is an ordinary captured key.
+  Check(Peer::Dispatch(input, VK_LCONTROL, 0x1d, true) &&
+        Peer::Dispatch(input, VK_LCONTROL, 0x1d, false), "A later Ctrl reached Windows");
+
+  // Each side is told with its own scan code and extended mark.
+  struct Side { UINT vk, scan; bool extended; };
+  for (const Side side : {Side{VK_RCONTROL, 0x1d, true}, Side{VK_RMENU, 0x38, true},
+                          Side{VK_RSHIFT, 0x36, false}, Side{VK_LSHIFT, 0x2a, false},
+                          Side{VK_LMENU, 0x38, false}}) {
+    events.clear();
+    Peer::DownBeforeCapture(input, side.vk);
+    Check(Peer::Dispatch(input, 'X', 0x2d, true), "X was not captured");
+    Check(events.size() == 2, "A modifier down before capture was not told before X");
+    WireKey(events[0], side.vk, side.scan, true, side.extended);
+    Peer::Dispatch(input, 'X', 0x2d, false);
+    Check(!Peer::Dispatch(input, side.vk, side.scan, false, side.extended ? LLKHF_EXTENDED : 0),
+          "A modifier release was kept from Windows");
+    Check(!Peer::Held(input, side.vk), "A modifier stayed down");
+  }
+
+  // Alone, Alt is never pressed on the desktop (its menu would open there);
+  // its release still reaches Windows here.
+  events.clear();
+  Peer::DownBeforeCapture(input, VK_LMENU);
+  Check(!Peer::Dispatch(input, VK_LMENU, 0x38, false, 0, true, true), "Lone Alt release was kept from Windows");
+  Check(events.size() == 1 && !Down(events[0]), "Lone Alt was pressed on the desktop");
+
+  // Other keys down before capture are not told; their release reaches Windows.
+  events.clear();
+  Peer::DownBeforeCapture(input, VK_LWIN);
+  Peer::DownBeforeCapture(input, 'A');
+  Check(Peer::Dispatch(input, 'X', 0x2d, true) && events.size() == 1,
+        "A key other than Shift, Ctrl or Alt was told to the desktop");
+  Peer::Dispatch(input, 'X', 0x2d, false);
+  Check(!Peer::Dispatch(input, 'A', 0x1e, false) &&
+        !Peer::Dispatch(input, VK_LWIN, 0x5b, false, LLKHF_EXTENDED),
+        "A key release was kept from Windows");
+
+  // Its own repeat tells the desktop once, as an ordinary press.
+  events.clear();
+  Peer::DownBeforeCapture(input, VK_LSHIFT);
+  Check(Peer::Dispatch(input, VK_LSHIFT, 0x2a, true) && events.size() == 1, "Shift repeat was told twice");
+  Check(!Peer::Dispatch(input, VK_LSHIFT, 0x2a, false), "Shift release after its repeat was kept from Windows");
+
+  // Z down before capture whose repeat makes the mouse-lock chord: the chord
+  // keeps the key, but its release still reaches Windows.
+  input.SetRelativeToggle(true);
+  Peer::Dispatch(input, VK_LCONTROL, 0x1d, true);
+  Peer::Dispatch(input, VK_LMENU, 0x38, true, 0, true, true);
+  Peer::Dispatch(input, VK_LSHIFT, 0x2a, true);
+  Peer::DownBeforeCapture(input, 'Z');
+  events.clear();
+  Check(Peer::Dispatch(input, 'Z', 0x2c, true) && events.empty(), "Mouse-lock chord Z reached the desktop");
+  Check(!Peer::Dispatch(input, 'Z', 0x2c, false) && events.empty(),
+        "Z release after the chord was kept from Windows");
+  Check(ToggleMessages() == 1, "Mouse-lock chord did not toggle once");
+  input.SetRelativeToggle(false);
+  Peer::Dispatch(input, VK_LSHIFT, 0x2a, false);
+  Peer::Dispatch(input, VK_LMENU, 0x38, false, 0, true, true);
+  Peer::Dispatch(input, VK_LCONTROL, 0x1d, false);
+
+  // Capture ends: what was down before it is forgotten.
+  Peer::DownBeforeCapture(input, VK_LCONTROL);
+  input.Capture(nullptr, false); // No installed hook: state-only reset.
+  events.clear();
+  Check(Peer::Dispatch(input, 'V', 0x2f, true) && events.size() == 1, "A key down before capture outlived it");
+  Check(Peer::Dispatch(input, VK_LCONTROL, 0x1d, false), "A release after capture ended was passed on");
+}
+
 int main() {
   try {
     DedicatedLanguageKeys();
@@ -376,6 +465,7 @@ int main() {
     RelativeToggle();
     RelativeToggleQueueOwnership();
     ReentrantCaptureReturn();
+    KeysDownBeforeCapture();
     std::cout << "{\"kind\":\"substituted-keyboard-dispatch\",\"checks\":" << checks
               << ",\"osHookInstalled\":false,\"osInputInjected\":false,"
                  "\"physicalKeyboardVerified\":false,\"guestImeVerified\":false}\n";

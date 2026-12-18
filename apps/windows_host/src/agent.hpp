@@ -1252,7 +1252,9 @@ class Agent {
         // media_start_stages.hpp: an initial start's own steps, for the service's first-video record.
         MediaStartStages mediaStages;mediaStages.preMs=resizeStageMs(startBegan,stageBegan);
         failureReason="capture_failed";captureStage=2;validateCaptureSelection(selectedCapture,currentCaptureMonitors());captureStage=3;
-        {auto warmDevice=captureDevices_.take();mediaStages.warm=captureDevices_.lastTake();auto step=std::chrono::steady_clock::now();mediaStages.deviceMs=resizeStageMs(stageBegan,step);
+        // media_warmup.hpp retryWgcOnDevice: the WGC tries below build again on the device this build is given.
+        std::shared_ptr<ID3D11Device> startDevice;
+        {auto warmDevice=captureDevices_.take();mediaStages.warm=captureDevices_.lastTake();startDevice=warmDevice;auto step=std::chrono::steady_clock::now();mediaStages.deviceMs=resizeStageMs(stageBegan,step);
          // encoder_early.hpp: with a device handed over, the encoder opens on it beside the capture's build, on a thread
          // of the worker's multithreaded apartment like this one. The values are this start's own, copied.
          // Two threads use the device from here on, so its context is serialized first (shareCaptureDevice).
@@ -1273,17 +1275,15 @@ class Agent {
           if(wgcRetry.built(onGdi(),Clock::now()))record(wgcFailedStage,wgcFailureCode(capture.backendError()));
           if(const auto lasted=wgcRetry.takeRecovered())record(wgcRecoveredStage,uint32_t(std::clamp<int64_t>(std::chrono::duration_cast<std::chrono::milliseconds>(*lasted).count(),0,INT32_MAX)));
         };
-        // A try that throws gets the capture back as it was made the first time (it throws as before when that fails too).
-        const auto retryWgcStart=[&](RECT rect){
-          noteCapture();
-          for(const auto wait:wgcStartRetries){
-            if(!onGdi()||streamStop_||stopped_)break;
-            std::this_thread::sleep_for(wait);
-            try{captureSlot.reset();captureSlot.emplace(width,height,rect,captureDevices_.take());}catch(...){captureSlot.reset();captureSlot.emplace(width,height,rect,std::shared_ptr<ID3D11Device>{});}
-            noteCapture();
-          }
+        // Each try is built on the device the capture before it was given (media_warmup.hpp retryWgcOnDevice), so an
+        // encoder opened on it stands. A try that throws gets the capture back as it was made the first time (it
+        // throws as before when that fails too).
+        const auto retryWgcStart=[&](RECT rect,std::shared_ptr<ID3D11Device> first){
+          retryWgcOnDevice(captureDevices_,std::move(first),onGdi,[&]{return streamStop_||stopped_;},[](std::chrono::milliseconds wait){std::this_thread::sleep_for(wait);},
+            [&](const std::shared_ptr<ID3D11Device>& given){try{captureSlot.reset();captureSlot.emplace(width,height,rect,given);}catch(...){captureSlot.reset();captureSlot.emplace(width,height,rect,std::shared_ptr<ID3D11Device>{});}},
+            noteCapture);
         };
-        {const auto retryBegan=std::chrono::steady_clock::now();retryWgcStart(source);mediaStages.wgcMs=resizeStageMs(retryBegan,std::chrono::steady_clock::now());}
+        {const auto retryBegan=std::chrono::steady_clock::now();retryWgcStart(source,std::move(startDevice));mediaStages.wgcMs=resizeStageMs(retryBegan,std::chrono::steady_clock::now());}
         stages.captureMs=resizeStageMs(stageBegan,std::chrono::steady_clock::now());stageBegan=std::chrono::steady_clock::now();
         // The early open stands only for the capture as it is now (after its WGC retries). Anything else is dropped
         // and opened as a start always did, where a failure is this start's encoder failure.
@@ -1457,7 +1457,10 @@ class Agent {
               if(wgc&&std::string_view(capture.backend())=="gdi"&&Clock::now()+captureFollowStep<deadline)throw std::runtime_error("capture_backend_changed");
               (void)capture.frame();  // the new mode's first frame; throws while it still changes
               rebuilt=true;noteCapture();
-            }catch(const std::exception&){if(Clock::now()+captureFollowStep>=deadline)throw std::runtime_error(reason);}
+            }catch(const std::exception&){
+              // A UAC prompt of this unlocked session: its notice now (followOrSecure), not 8 s of a frozen picture.
+              if(!interactiveDesktopAvailable()&&ownSessionUnlocked())throw std::runtime_error(secureDesktopUnavailable);
+              if(Clock::now()+captureFollowStep>=deadline)throw std::runtime_error(reason);}
             if(!rebuilt){std::this_thread::sleep_for(captureFollowStep);continue;}
             current=*settled;selection.bounds=current;selection.monitors.front().bounds=current;
             armGpu();
@@ -1594,6 +1597,15 @@ class Agent {
           keyFrameRequested_=true;captured=encoded=bytes=0;metrics.reset();measured=Clock::now();scaleWindow={};
           return true;
         };
+        // The secure desktop also shows as an output that cannot be followed (no capture can be made while it is
+        // away): its notice, never the end of the stream while this unlocked session's desktop is away (as for
+        // independent outputs, track_source.hpp followOrSecure). The desktop's return rebuilds the capture
+        // (resumeCapture) and a changed output is followed then. false: stopping.
+        const auto followOrSecure=[&](const std::string& reason,bool captureChanged)->bool{
+          try{return follow(reason,captureChanged);}
+          catch(const std::exception&){if(!secureDesktopInsteadOfEnd(secureDesktop,interactiveDesktopAvailable(),ownSessionUnlocked(),Clock::now()))throw;}
+          return true;
+        };
         while (!streamStop_ && !stopped_) {
           const auto iteration = Clock::now();
           stall.tickWait=stall.waitBegan==Clock::time_point{}?0:std::chrono::duration<double,std::milli>(iteration-stall.waitBegan).count();
@@ -1607,7 +1619,7 @@ class Agent {
             if(step!=SecureDesktopStep::notice&&!resumeCapture())(void)secureDesktop.step(false,true,iteration);
             if(secureDesktop.active()){if(const auto wait=secureFill(iteration);wait.count()>0)std::this_thread::sleep_for(wait);loopStats.skipped(secureTickKind,Clock::now()-iteration);continue;}
           }
-          try{topology->verify();}catch(const std::exception& error){if(!follow(error.what(),false))break;continue;}
+          try{topology->verify();}catch(const std::exception& error){if(!followOrSecure(error.what(),false))break;continue;}
           // background-video-v1 (background_video.hpp): while the client's view is hidden, one tick a second
           // captures and encodes, at an idle screen's pace; the others only wait, so a return is seen at once.
           if(!backgroundPace.due(streamBackground_.load(),Clock::now())){std::this_thread::sleep_for(BackgroundPace::idleWait);loopStats.skipped(CaptureLoopStats::Skip::background,Clock::now()-iteration);continue;}
@@ -1634,13 +1646,13 @@ class Agent {
           captureStage=7;const std::vector<uint8_t>* read=nullptr;
           // A frame of another size, or a WGC error (its item may close while the mode changes): rebuild on the output as it is now.
           try{read=&capture.frame();}
-          catch(const CaptureGeometryChanged& error){if(!follow(error.what(),true))break;continue;}
+          catch(const CaptureGeometryChanged& error){if(!followOrSecure(error.what(),true))break;continue;}
           catch(const std::runtime_error& error){
             // A secure desktop of this unlocked session (a UAC prompt; a WGC error of the same switch counts):
             // the notice instead of the end of the stream (secure_desktop_notice.hpp).
             if((std::string_view(error.what())==secureDesktopUnavailable||!interactiveDesktopAvailable())&&ownSessionUnlocked()&&secureDesktop.step(false,true,Clock::now())==SecureDesktopStep::notice){
               if(const auto wait=secureFill(Clock::now());wait.count()>0)std::this_thread::sleep_for(wait);loopStats.skipped(secureTickKind,Clock::now()-iteration);continue;}
-            if(!followable||std::string_view(error.what()).rfind("Windows capture failed (0x",0)!=0)throw;if(!follow(error.what(),true))break;continue;}
+            if(!followable||std::string_view(error.what()).rfind("Windows capture failed (0x",0)!=0)throw;if(!followOrSecure(error.what(),true))break;continue;}
           // input-latency-v1: the arrival of the newest WGC frame this tick took (guest vs loop split).
           inputLatency_.arrived(capture.lastArrivedUs());
           if(const auto gpuFailure=capture.takeGpuFailure())gpuPath.failed(*gpuFailure);
@@ -1792,7 +1804,7 @@ class Agent {
                 // no guessed reclaimed bytes are added to the system budget.
                 if(memoryAdmitted){
                 encoderSlot.reset();captureDevices_.keep(captureSlot->sharedDevice());captureSlot.reset();width=picture.first;height=picture.second;
-                failureReason="capture_failed";captureStage=3;captureSlot.emplace(width,height,current,captureDevices_.take());retryWgcStart(current);if(cursorSeparated)capture.composeCursor(false);capture.observeReadback(observability_.enabled());raiseCaptureGpu();
+                failureReason="capture_failed";captureStage=3;{auto kept=captureDevices_.take();captureSlot.emplace(width,height,current,kept);retryWgcStart(current,std::move(kept));}if(cursorSeparated)capture.composeCursor(false);capture.observeReadback(observability_.enabled());raiseCaptureGpu();
                 floorBitrate=std::min(adaptiveBitrateFloor(width,height,pathRate?pathRate->lowest():fps),rate.maximum);if(rate.adaptive){applied=std::clamp(applied,floorBitrate,rate.maximum);autoBitrate_=applied;}
                 failureReason="encoder_failed";captureStage=4;encoderSlot.emplace(width,height,fps,applied,EncoderTuning{},EncoderBackend::automatic,capture.adapterLuid(),capture.gpuDevice());
                 if(local_)try{encoder.setOutputObserver(observeEncoderOutput);encoder.setGpuRetryObserver(observeGpuRetry);}catch(...){ }

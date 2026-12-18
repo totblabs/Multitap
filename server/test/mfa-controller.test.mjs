@@ -9,7 +9,7 @@ const codes=Array.from({length:10},(_,i)=>i.toString(16).padStart(32,'0'));
 const grouped=value=>value.match(/.{4}/g).join('-');
 const deferred=()=>{let resolve,reject;const promise=new Promise((a,b)=>{resolve=a;reject=b;});return{promise,resolve,reject};};
 const response=(body,status=200)=>({status,ok:status>=200&&status<300,json:async()=>body});
-const setup=()=>({protocol:'mfa-v1',setupToken:proofToken,expiresAt:new Date(Date.now()+60000).toISOString(),secret,uri:`otpauth://totp/Multitap%3Afixture?secret=${secret}&issuer=Multitap&algorithm=SHA1&digits=6&period=30`});
+const setup=()=>({protocol:'mfa-v1',setupToken:proofToken,expiresAt:new Date(Date.now()+60000).toISOString(),expiresInMs:60000,secret,uri:`otpauth://totp/Multitap%3Afixture?secret=${secret}&issuer=Multitap&algorithm=SHA1&digits=6&period=30`});
 function fixture(t,{enabled=false,timeoutMs,now,monotonic}={}){
   const {document}=parseHTML('<html><body></body></html>'),oldDocument=globalThis.document;globalThis.document=document;
   let auth=true,revision=1,scope='https://admin.fixture.invalid',views=[],reply=null;
@@ -90,7 +90,7 @@ test('late canceled auth200 cleanup uses its response CSRF;202/409 never trigger
   }
 });
 test('current202 is anonymous challenge and malformed typed error does not expose server text',async()=>{
-  const challenge={mfa:{protocol:'mfa-v1',challengeToken:proofToken,expiresAt:new Date(Date.now()+60000).toISOString(),methods:['totp','recovery']}};
+  const challenge={mfa:{protocol:'mfa-v1',challengeToken:proofToken,expiresAt:new Date(Date.now()+60000).toISOString(),expiresInMs:60000,methods:['totp','recovery']}};
   const result=await requestMfaAuthentication({path:'/api/v1/admin/login',data:{},owner:{},isCurrent:()=>true,origin:()=> 'https://admin.fixture.invalid',fetcher:async()=>response(challenge,202)});
   assert.equal(result.kind,'challenge');assert.equal(result.session,undefined);
   await assert.rejects(requestMfaAuthentication({path:'/api/v1/admin/login',data:{},owner:{},isCurrent:()=>true,origin:()=> 'https://admin.fixture.invalid',fetcher:async()=>response({error:{code:'mfa_invalid_code',message:'Synthetic-private-server-text'}},400)}),e=>e.status===400&&e.code==='mfa_invalid_code'&&!e.message.includes('Synthetic-private'));
@@ -123,14 +123,28 @@ test('malformed exclusive factor proof is rejected locally without an authorizat
   assert.equal(f.requests.length,1);assert.equal(f.model().stage,'proof');assert.equal(f.authenticated(),true);
 });
 
-test('local deadline uses both clocks, exact expiry, rollback rejection and a bounded lifetime',()=>{
+test('local deadline counts the server lifetime on the monotonic clock only, exactly and bounded',()=>{
   let wall=1000000,mono=200;const options={now:()=>wall,monotonic:()=>mono};
-  const deadline=createMfaDeadline(new Date(wall+60000).toISOString(),options);
+  const deadline=createMfaDeadline(60000,options);
   assert.equal(deadline.remaining(),60000);mono+=59999;assert.equal(deadline.valid(),true);mono++;assert.equal(deadline.valid(),false);
-  wall=1000000;mono=200;const rollback=createMfaDeadline(new Date(wall+60000).toISOString(),options);wall--;assert.equal(rollback.valid(),false);
-  wall=1000000;mono=200;const backwardMono=createMfaDeadline(new Date(wall+60000).toISOString(),options);mono--;assert.equal(backwardMono.valid(),false);
-  wall=1000000;mono=200;assert.equal(createMfaDeadline(new Date(wall+999999).toISOString(),options).remaining(),120000);
-  assert.equal(createMfaDeadline('malformed',options).valid(),false);
+  // The PC's wall clock can be minutes off the server's: it neither ends nor extends the deadline.
+  mono=200;const moved=createMfaDeadline(60000,options);wall-=600000;assert.equal(moved.remaining(),60000);wall+=1200000;assert.equal(moved.remaining(),60000);
+  mono=200;const backwardMono=createMfaDeadline(60000,options);mono--;assert.equal(backwardMono.valid(),false);
+  mono=200;assert.equal(createMfaDeadline(999999,options).remaining(),120000);
+  for(const bad of [undefined,'60000',0,-1,1.5,NaN])assert.equal(createMfaDeadline(bad,options).valid(),false);
+});
+test('set-up and challenge are read by their lifetime with a PC clock minutes off the server',async()=>{
+  const request=body=>requestMfaAuthentication({path:'/api/v1/admin/login',data:{},owner:{},isCurrent:()=>true,origin:()=> 'https://admin.fixture.invalid',fetcher:async()=>response(body,202)});
+  for(const offset of [-300000,300000]){
+    assert.equal(readMfaSetup({...setup(),expiresAt:new Date(Date.now()+offset).toISOString()},201).expiresInMs,60000);
+    const result=await request({mfa:{protocol:'mfa-v1',challengeToken:proofToken,expiresAt:new Date(Date.now()+offset).toISOString(),expiresInMs:120000,methods:['totp','recovery']}});
+    assert.equal(result.kind,'challenge');assert.equal(result.challenge.expiresInMs,120000);
+  }
+  const {expiresInMs,...withoutLifetime}=setup();assert.equal(expiresInMs,60000);
+  for(const body of [withoutLifetime,{...setup(),expiresInMs:0},{...setup(),expiresInMs:120001},{...setup(),expiresInMs:'60000'},{...setup(),expiresAt:'malformed'}])assert.throws(()=>readMfaSetup(body,201),e=>e.code==='mfa_response_invalid');
+  const challenge={protocol:'mfa-v1',challengeToken:proofToken,expiresAt:new Date().toISOString(),expiresInMs:120000,methods:['totp','recovery']};
+  const {expiresInMs:_,...oldChallenge}=challenge;
+  for(const mfa of [oldChallenge,{...challenge,expiresInMs:0},{...challenge,expiresInMs:120001},{...challenge,expiresAt:'malformed'}])await assert.rejects(request({mfa}),e=>e.code==='mfa_response_invalid');
 });
 test('expired setup clears provisional secret and token instead of making an enable request',async t=>{
   let wall=Date.now(),mono=200;const f=fixture(t,{now:()=>wall,monotonic:()=>mono});

@@ -502,8 +502,12 @@ runs it against a fake provider). A documents provider knows documents by
 opaque id, so every folder on a path is listed once and remembered (64
 folders, 60,000 names); a name a listing lacks is "not found" for 2 s before
 the provider is asked again, and a remembered document the provider no longer
-has is looked up again. Provider calls run on a pool of 8 threads, pieces of
-one file in the order they came; a listing or an open is cancelled after 35 s.
+has is looked up again. In shared storage the ids are paths: after a folder is
+renamed or moved through the share nothing remembered under its old ids is
+kept, and a file replaced on the device (an app's safe save) is opened anew
+once a stat shows its new size or time. Provider calls run on a pool of 8
+threads, pieces of one file in the order they came; a listing or an open is
+cancelled after 35 s.
 
 | What a provider cannot do | What the desktop gets |
 |---|---|

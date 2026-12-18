@@ -2,6 +2,7 @@ import { timingSafeEqual } from 'node:crypto';
 import { newToken, tokenHash } from './security.mjs';
 import { channelResumeProtocol } from './channel-resume.mjs';
 import { neutralGamepadState } from './gamepad.mjs';
+import { clientStopReason } from './session-stop.mjs';
 
 // Transparent resume (tuning backlog #32). A short loss of the client's or the
 // Host's transport no longer ends a stream: the broker keeps the session (its
@@ -77,7 +78,7 @@ export function trackResumeCapability(value) {
 }
 // A granted stream that already shows pictures and is not changing.
 export function resumable(session) {
-  return session.resume === true && session.mode === 'stream' && (session.trackState ? session.trackState.established : session.streamReady === true) &&
+  return session.resume === true && session.mode === 'stream' && (session.trackState ? session.trackState.established && !session.trackState.expired : session.streamReady === true) &&
     !session.resize && !session.profilePreparing && !session.initialFrameDeadline;
 }
 export function issueResumeToken(session) {
@@ -106,6 +107,7 @@ export class SessionResume {
     if (!ws || session.detached || r.sessions.get(session.id) !== session || !resumable(session)) return false;
     const now = Date.now();
     session.ws = null;
+    session.trackState?.suspend();
     session.detached = { reason, at: now, until: now + this.clientGraceMs, info: null, shapes: [], shapeBytes: 0, state: null };
     try { ws.terminate(); } catch { /* already closed */ }
     this.resetInput(session);
@@ -132,6 +134,9 @@ export class SessionResume {
   // The bearer was already checked against the session by the caller.
   upgrade(req, socket, head, session, token, reject) {
     const r = this.relay;
+    // A return may race the periodic authorization check. Every missing
+    // side must still be within grace, including at upgrade completion.
+    if (this.expire(session)) return reject(401, 'Unauthorized');
     if (session.resume !== true || !spendResumeToken(session, token) || !resumable(session)) {
       // A client that cannot resume starts over: release the session now
       // instead of making its next connection wait for the grace window.
@@ -143,6 +148,7 @@ export class SessionResume {
   // attachClient(resumed): a socket the broker still had is replaced. Its close
   // callback no longer owns the session, so release its input here, exactly once.
   replace(session) {
+    if (this.expire(session)) return false;
     const old = session.ws;
     if (!old) return true; // detachClient already released this controller.
     session.ws = null;
@@ -181,7 +187,7 @@ export class SessionResume {
   // tracks-resume-v1: an IDR on every output, on the track tunnel, at most every 500 ms.
   trackKeyFrame(session) {
     const now = Date.now();
-    if (!session.trackTunnel || now - (session.keyFrameRequestedAt ?? 0) < 500) return;
+    if (!session.trackTunnel || this.held(session) || now - (session.keyFrameRequestedAt ?? 0) < 500) return;
     session.keyFrameRequestedAt = now;
     if (!this.relay.send(session.trackTunnel, { type: 'stream.keyframe', sessionId: session.id })) this.relay.stop(session, 'tracks_host_backpressure');
   }
@@ -200,7 +206,7 @@ export class SessionResume {
   // While the Host is away only the client's own stop counts.
   heldClientMessage(session, data, binary) {
     if (!session.hostHeld || binary || data.length > 8192) return;
-    try { if (JSON.parse(data.toString('utf8'))?.type === 'session.stop') this.relay.stop(session, 'client_stopped'); } catch { /* ignored */ }
+    try { const value = JSON.parse(data.toString('utf8')); if (value?.type === 'session.stop') this.relay.stop(session, clientStopReason(value)); } catch { /* ignored */ }
   }
   // dropHost: keep the session for a Host that comes back. Deliberate closes,
   // protocol errors, revocation and VM power actions end it as before.
@@ -211,6 +217,7 @@ export class SessionResume {
     const transport = hostLosses.has(reason) || (reason === 'host_disconnected' && detail === undefined) || (reason === 'host_error' && detail === 'host_transport_error');
     if (!transport || !resumable(session) || !hostResumeCapability(session.host.capabilities) || (session.trackState && !trackResumeCapability(session.host.capabilities)) || r.powerBusy(session.desktopId)) return false;
     const now = Date.now();
+    session.trackState?.suspend();
     session.hostHeld = { reason, detail, at: now, until: now + this.hostGraceMs };
     // gamepad-v1: a rumble the game changes while the Host is away never reaches the broker, so the levels kept
     // are no longer known to be current (the Host sends its own again once back; the client stops its motors).
@@ -229,6 +236,7 @@ export class SessionResume {
     for (const session of [...r.sessions.values()]) {
       const held = session.hostHeld;
       if (!held || session.desktopId !== host.identity.desktop_id) continue;
+      if (this.expire(session)) continue;
       if (!ids.includes(session.id) || session.host.identity.id !== host.identity.id || session.host.tokenHash !== host.tokenHash || !r.authorized(session)) {
         this.record('session_resume_expired', session, 'host', held);
         r.stop(session, held.reason, held.detail); continue;
@@ -262,6 +270,7 @@ export class SessionResume {
     if (!transport || !resumable(session) || !trackResumeCapability(session.host.capabilities) || r.powerBusy(session.desktopId)) return false;
     const now = Date.now();
     session.trackTunnel = null;
+    session.trackState.suspend();
     session.trackHeld = { reason, detail, at: now, until: now + this.hostGraceMs };
     try { ws.terminate(); } catch { /* already closed */ }
     if (session.ws && !session.hostHeld) r.send(session.ws, { type: 'session.resuming', sessionId: session.id });
@@ -276,7 +285,7 @@ export class SessionResume {
   // record (or null: the session cannot take it, the tunnel was closed).
   trackReturned(session, ws) {
     const r = this.relay;
-    if (r.sessions.get(session.id) !== session || !r.current(session) || !r.authorized(session) || !this.trackReturning(session)) {
+    if (r.sessions.get(session.id) !== session || !r.current(session) || !r.authorized(session) || this.expire(session) || !this.trackReturning(session)) {
       try { ws.close(1008, 'resume_refused'); } catch { /* already closed */ }
       return null;
     }

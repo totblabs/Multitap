@@ -294,8 +294,32 @@ class _ViewRig {
     ),
   );
 
+  /// The Host says the VM cannot take USB; the channel stays up.
+  Future<void> usbUnavailable(WidgetTester tester, String reason) async {
+    _usbReady();
+    usbSocket.emit({
+      'type': 'usb.status',
+      'state': 'unavailable',
+      'reason': reason,
+    });
+    await settle(tester);
+  }
+
   /// The VM took the virtual USB mouse through a Host that reads ahead.
   Future<void> usbMouse(WidgetTester tester) async {
+    _usbReady();
+    usbSocket.emit({'type': 'usb.status', 'state': 'ready'});
+    await settle(tester);
+    final attach = usbSocket.texts.singleWhere(
+      (text) => text['type'] == 'usb.attach',
+    );
+    usbSocket.emit({'type': 'usb.attached', 'device': attach['device']});
+    await settle(tester);
+    usbNative.confirmed!();
+    await settle(tester);
+  }
+
+  void _usbReady() {
     usbSocket.emit({
       'type': 'usb.ready',
       'sessionId': 'relative-session',
@@ -309,15 +333,6 @@ class _ViewRig {
         'descriptorBytes': 4096,
       },
     });
-    usbSocket.emit({'type': 'usb.status', 'state': 'ready'});
-    await settle(tester);
-    final attach = usbSocket.texts.singleWhere(
-      (text) => text['type'] == 'usb.attach',
-    );
-    usbSocket.emit({'type': 'usb.attached', 'device': attach['device']});
-    await settle(tester);
-    usbNative.confirmed!();
-    await settle(tester);
   }
 
   late TestGesture mouse;
@@ -1933,6 +1948,26 @@ void main() {
           reason: 'never left without the hand-over',
         );
         await slow.close(tester);
+      },
+    );
+
+    testWidgets(
+      '확인 on a desktop whose USB is unavailable hands over at once',
+      (tester) async {
+        final rig = _ViewRig(gameMouse: false, usb: true);
+        rig.native.usb = true;
+        await rig.mount(tester);
+        await rig.usbUnavailable(tester, 'usb_restart_required');
+        await toggle(tester, rig);
+        await tester.tap(find.byKey(const Key('game-mouse-dialog-ok')));
+        await rig.settle(tester);
+        await rig.wait(tester, const Duration(milliseconds: 500));
+        expect(
+          rig.native.engages,
+          1,
+          reason: 'no 4 s wait for a USB mouse the VM cannot take',
+        );
+        await rig.close(tester);
       },
     );
 

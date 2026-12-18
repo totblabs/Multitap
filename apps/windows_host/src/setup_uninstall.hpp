@@ -3,6 +3,7 @@
 // script executes deletions, and no user profile, credential, dependency or
 // trust store is changed here.
 #include "setup_payload.hpp"
+#include "../../../native/windows_admin/setup_close.hpp"
 #include <tlhelp32.h>
 #include <psapi.h>
 #include <filesystem>
@@ -159,15 +160,39 @@ inline void removeShortcut(const std::wstring& path,const std::function<bool(con
     std::wstring target(32768,L'\0'),arguments(32768,L'\0');ensure(SUCCEEDED(link->GetPath(target.data(),int(target.size()),nullptr,0))&&SUCCEEDED(link->GetArguments(arguments.data(),int(arguments.size()))),"uninstall_shortcut_unreadable");
     target.resize(std::wcslen(target.c_str()));arguments.resize(std::wcslen(arguments.c_str()));if(!owned(target,arguments))return;
     Handle file(CreateFileW(path.c_str(),GENERIC_READ|DELETE,FILE_SHARE_READ,nullptr,OPEN_EXISTING,FILE_FLAG_OPEN_REPARSE_POINT,nullptr));ensure(bool(file),"uninstall_shortcut_busy");
-    BY_HANDLE_FILE_INFORMATION info{};ensure(GetFileInformationByHandle(file.get(),&info)&&info.nNumberOfLinks==1&&!(attributesOf(file.get())&FILE_ATTRIBUTE_REPARSE_POINT)&&sameText(finalPath(file.get()),expectedFinal(path)),"uninstall_shortcut_unsafe");
+    BY_HANDLE_FILE_INFORMATION info{};ensure(GetFileInformationByHandle(file.get(),&info)&&info.nNumberOfLinks==1&&!redirecting(file.get())&&sameText(finalPath(file.get()),expectedFinal(path)),"uninstall_shortcut_unsafe");
     const auto current=readFile(file.get(),1<<20);ensure(current==*bytes&&deleteByHandle(file.get()),"uninstall_shortcut_changed");SHChangeNotify(SHCNE_DELETE,SHCNF_PATHW,path.c_str(),nullptr);
   }catch(const Failure&){throw;}
+}
+// setup-close-v1 (native/windows_admin/setup_close.hpp): every running client of these roots is
+// asked to close the way its own update closes it. True when one accepted: it is ending its
+// remote windows through their normal cleanup. At most about 5 s for the asking itself.
+inline bool askClientsToClose(const Roots& roots){
+  const UINT message=setup_close::Message();if(!message)return false;
+  struct Ask{DWORD pid;UINT message;ULONGLONG until;bool accepted;}ask{0,message,GetTickCount64()+5000,false};bool accepted=false;
+  Handle list(CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS,0));PROCESSENTRY32W e{};e.dwSize=sizeof(e);
+  for(BOOL next=list?Process32FirstW(list.get(),&e):FALSE;next;next=Process32NextW(list.get(),&e)){
+    if(!sameText(e.szExeFile,L"Multitap.exe"))continue;
+    Handle process(OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION,FALSE,e.th32ProcessID));if(!process)continue;
+    std::wstring image(32768,L'\0');DWORD size=DWORD(image.size());if(!QueryFullProcessImageNameW(process.get(),0,image.data(),&size))continue;image.resize(size);
+    if(!ownedClientTarget(image,clientShortcutRoots(roots)))continue;
+    ask.pid=e.th32ProcessID;ask.accepted=false;
+    const auto each=[](HWND window,LPARAM raw)->BOOL{
+      auto& ask=*reinterpret_cast<Ask*>(raw);DWORD pid=0;GetWindowThreadProcessId(window,&pid);if(pid!=ask.pid)return TRUE;if(GetTickCount64()>=ask.until)return FALSE;
+      DWORD_PTR answer=0;if(SendMessageTimeoutW(window,ask.message,0,0,SMTO_ABORTIFHUNG|SMTO_BLOCK,2000,&answer)&&LRESULT(answer)==setup_close::kAccepted){ask.accepted=true;return FALSE;}
+      return TRUE;};
+    EnumWindows(each,LPARAM(&ask));accepted=accepted||ask.accepted;
+  }
+  return accepted;
 }
 // [graceMs]: during a seamless update the app was already asked to close and is ending its remote
 // windows through their normal cleanup (mouse lock, cursor, pending clipboard, Host display);
 // wait for that before any WM_CLOSE or termination (a 5 s kill mid-stream leaves the
-// relaunched version with a broken cursor and clipboard).
+// relaunched version with a broken cursor and clipboard). A manual install and the uninstaller
+// ask the app the same way first (setup-close-v1; their page said that connections end) and,
+// when it accepts, wait as long.
 inline void stopClientProcesses(const Roots& roots,DWORD graceMs=0){
+  if(askClientsToClose(roots)&&graceMs<setup_close::kGraceMs)graceMs=setup_close::kGraceMs;
   if(graceMs){
     const auto until=GetTickCount64()+graceMs;
     for(;;){

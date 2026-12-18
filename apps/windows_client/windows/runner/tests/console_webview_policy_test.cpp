@@ -1,6 +1,9 @@
 #include "console_webview.h"
 #include "console_webview_close.h"
+#include "console_process_failure.h"
+#include <fstream>
 #include <iostream>
+#include <sstream>
 #include <stdexcept>
 
 namespace {
@@ -63,5 +66,24 @@ int main(){try{
    require(flow.Message(ConsolePageMessage::Confirm)==Step::None,"A late page confirm closed after the native question took over");}
   {multitap::ConsoleCloseFlow flow;flow.Message(ConsolePageMessage::Ready);flow.Navigated();require(flow.Request()==Step::AskNative,"A new document inherited readiness");}
   {multitap::ConsoleCloseFlow flow;require(flow.Unanswered()==Step::None,"A stray timer asked without a request");}
+  // ProcessFailed (WebView2.idl): only the browser process or the page's own renderer
+  // ending ends the window; WebView2 recreates GPU, utility and sandbox helpers itself,
+  // a frame renderer serves only subframes, and an unresponsive renderer is reported
+  // every few seconds until it answers again. The page and its console go on.
+  require(multitap::ConsoleProcessFailureFatal(COREWEBVIEW2_PROCESS_FAILED_KIND_BROWSER_PROCESS_EXITED),"An ended browser process kept the window");
+  require(multitap::ConsoleProcessFailureFatal(COREWEBVIEW2_PROCESS_FAILED_KIND_RENDER_PROCESS_EXITED),"An ended page renderer kept the window");
+  for(const auto kind:{COREWEBVIEW2_PROCESS_FAILED_KIND_RENDER_PROCESS_UNRESPONSIVE,COREWEBVIEW2_PROCESS_FAILED_KIND_FRAME_RENDER_PROCESS_EXITED,
+                      COREWEBVIEW2_PROCESS_FAILED_KIND_UTILITY_PROCESS_EXITED,COREWEBVIEW2_PROCESS_FAILED_KIND_SANDBOX_HELPER_PROCESS_EXITED,
+                      COREWEBVIEW2_PROCESS_FAILED_KIND_GPU_PROCESS_EXITED,COREWEBVIEW2_PROCESS_FAILED_KIND_PPAPI_PLUGIN_PROCESS_EXITED,
+                      COREWEBVIEW2_PROCESS_FAILED_KIND_PPAPI_BROKER_PROCESS_EXITED,COREWEBVIEW2_PROCESS_FAILED_KIND_UNKNOWN_PROCESS_EXITED})
+    require(!multitap::ConsoleProcessFailureFatal(kind),"A process WebView2 recovers from (or a hang it reports again) ended the window");
+  {
+    // The window's handler reads the kind and asks this rule before it ends anything.
+    std::ifstream file(MULTITAP_CONSOLE_WEBVIEW_SOURCE);std::stringstream all;all<<file.rdbuf();const auto text=all.str();
+    const auto at=text.find("add_ProcessFailed(");require(at!=std::string::npos,"The ProcessFailed handler was not found");
+    const auto handler=text.substr(at,text.find("}).Get(),&token));",at)-at);
+    const auto rule=handler.find("if(!ConsoleProcessFailureFatal(kind))return S_OK;"),ends=handler.find("->fail(");
+    require(handler.find("get_ProcessFailedKind(&kind)")!=std::string::npos&&rule!=std::string::npos&&ends!=std::string::npos&&rule<ends,"The handler ends the window without asking the rule");
+  }
   std::cout<<"{\"checks\":"<<checks<<",\"scope\":\"pure console WebView bootstrap/navigation and close-question policy; no browser, UI, network or input\"}\n";return 0;
 }catch(const std::exception& error){std::cerr<<error.what()<<'\n';return 1;}}

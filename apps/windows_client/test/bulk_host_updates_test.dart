@@ -268,6 +268,59 @@ void main() {
     other.dispose();
   });
 
+  test('A stop while another account\'s desktop waits to be asked again ends that row, which can be chosen again', () async {
+    // Stopped while the refusal is on its way, or in the pause before the
+    // request without disconnecting: no update was accepted for that row.
+    for (final during in ['answer', 'pause']) {
+      final answer = Completer<void>(), waiting = Completer<void>();
+      var elapsed = Duration.zero;
+      final api = FakeBulkApi()
+        ..handler = (_, _) async {
+          if (during == 'answer') await answer.future;
+          throw const BrokerException('desktop_busy', 409, 'other_user', false);
+        };
+      final c = BulkHostUpdateController(
+        api: api,
+        token: 'in-memory-token',
+        release: bulkRelease,
+        assignedMachines: [
+          bulkMachine('pve-149', state: bulkState(sessionActive: true)),
+          bulkMachine('pve-170'),
+        ],
+        elapsed: () => elapsed,
+        pause: (_) => waiting.future,
+      );
+      c.selectAll(true);
+      final pending = c.submitSelected();
+      for (var i = 0; i < 10 && api.calls.isEmpty; i++) {
+        await bulkTick();
+      }
+      expect(api.calls.length, 1, reason: during);
+      if (during == 'answer') {
+        c.stopPending();
+        answer.complete();
+      } else {
+        for (var i = 0; i < 10 && !c.pacing; i++) {
+          await bulkTick();
+        }
+        expect(c.pacing, isTrue);
+        c.stopPending();
+      }
+      await pending;
+      expect(api.calls.length, 1, reason: during);
+      final row = c.rows.first;
+      expect(row.phase, BulkHostPhase.stopped, reason: during);
+      expect(row.otherUser, isTrue, reason: during);
+      expect(row.eligible, isTrue, reason: during);
+      expect(c.rows.last.phase, BulkHostPhase.stopped, reason: during);
+      expect(c.finished, isTrue, reason: during);
+      if (!waiting.isCompleted) waiting.complete();
+      elapsed += const Duration(minutes: 1);
+      await bulkTick();
+      c.dispose();
+    }
+  });
+
   test('Each requested Host shows a short stage and the batch ends with a result summary', () async {
     final api = FakeBulkApi();
     final c = bulkController(api, [

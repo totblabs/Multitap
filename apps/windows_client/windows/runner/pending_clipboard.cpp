@@ -120,7 +120,7 @@ void PendingClipboard::Attach(HWND writer) {
 void PendingClipboard::Detach(){auto& s=*state_;RenderAll();if(s.writer&&s.previous){SetWindowLongPtrW(s.writer,GWLP_WNDPROC,reinterpret_cast<LONG_PTR>(s.previous));RemovePropW(s.writer,pendingProperty);}s.previous=nullptr;s.writer=nullptr;}
 void PendingClipboard::SetOwnSequenceSink(std::function<void(DWORD)> sink){std::lock_guard lock(state_->mutex);state_->ownSequence=std::move(sink);}
 void PendingClipboard::SetRenderQueue(std::function<bool(std::function<void()>)> queue){std::lock_guard lock(state_->mutex);state_->queue=std::move(queue);}
-clipboard::PullRenderPolicy PendingClipboard::DelegatePolicy(const PendingClipboardLease& lease){std::weak_ptr<State> weak=state_;return {true,[weak,lease]{const auto s=weak.lock();if(!s)return false;std::lock_guard lock(s->mutex);return s->Same(lease)&&s->Live(lease)&&s->current->phase!=State::Phase::failed&&s->Current(*s->current)&&(!s->current->waitStarted||std::chrono::steady_clock::now()<s->current->deadline);}};}
+clipboard::PullRenderPolicy PendingClipboard::DelegatePolicy(const PendingClipboardLease& lease){std::weak_ptr<State> weak=state_;return {true,[weak,lease]{const auto s=weak.lock();if(!s)return false;std::lock_guard lock(s->mutex);return s->Same(lease)&&s->Live(lease)&&s->current->phase!=State::Phase::failed&&s->Current(*s->current);}};}
 void PendingClipboard::BindDelegate(const PendingClipboardLease& lease,const std::string& request,std::shared_ptr<clipboard::PullOffer> offer){auto& s=*state_;std::lock_guard lock(s.mutex);auto r=s.RequireRecord(lease,request);pendingRequire(offer&&offer->id()==request&&offer->format()==lease.kind&&r->phase==State::Phase::bound&&s.Current(*r)&&bool(s.queue),"clipboard_changed");r->delegate=std::move(offer);r->phase=State::Phase::delegated;s.changed.notify_all();}
 DWORD PendingClipboard::Observe(const std::string& owner,uint64_t epoch) {
   pendingRequire(pendingId(owner)&&pendingEpoch(epoch));auto& s=*state_;std::unique_lock lock(s.mutex);pendingRequire(!s.stopped,"clipboard_changed");
@@ -179,7 +179,7 @@ DWORD PendingClipboard::Commit(const PendingClipboardLease& lease,const std::str
     // Both permitted production Incoming callbacks are replaced. Tree/files
     // were refused before construction: no default clipboard/file publisher.
     (void)incoming->commit(nullptr,std::nullopt,&publishers);pendingRequire(!prepared.empty());for(const auto& value:prepared)pendingRequire(value.second!=nullptr,"clipboard_allocation_failed");
-    std::lock_guard lock(s.mutex);pendingRequire(s.Same(lease)&&s.Live(lease)&&s.current==r&&r->phase==State::Phase::preparing&&s.Current(*r)&&(!r->waitStarted||std::chrono::steady_clock::now()<r->deadline),"clipboard_changed");r->media=std::move(prepared);r->incoming.reset();r->phase=State::Phase::ready;s.changed.notify_all();return r->latest;
+    std::lock_guard lock(s.mutex);pendingRequire(s.Same(lease)&&s.Live(lease)&&s.current==r&&r->phase==State::Phase::preparing&&s.Current(*r),"clipboard_changed");r->media=std::move(prepared);r->incoming.reset();r->phase=State::Phase::ready;s.changed.notify_all();return r->latest;
   }catch(...){std::lock_guard lock(s.mutex);s.Fail(r);throw;}
 }
 void PendingClipboard::Cancel(const PendingClipboardLease& lease){auto& s=*state_;std::lock_guard lock(s.mutex);if(s.Same(lease)&&s.current->phase!=State::Phase::ready)s.Fail(s.current);}
@@ -189,27 +189,30 @@ void PendingClipboard::LostOwnership(){auto& s=*state_;std::lock_guard lock(s.mu
 bool PendingClipboard::Unrenderable(){auto& s=*state_;std::lock_guard lock(s.mutex);const auto r=s.current;return r&&s.Current(*r)&&(r->phase==State::Phase::failed||(!s.Live(r->lease)&&r->phase!=State::Phase::ready));}
 bool PendingClipboard::Render(UINT format){auto s=state_;std::unique_lock lock(s->mutex);auto r=s->current;if(!r||(!s->Live(r->lease)&&r->phase!=State::Phase::ready)||!s->Current(*r)||r->phase==State::Phase::failed)return false;
   const bool offered=r->lease.kind=="image"?(format==s->png||format==CF_DIBV5||format==CF_DIB):(format==CF_UNICODETEXT||(r->lease.kind=="richtext"&&format==s->html));if(!offered)return false;
+  // A paste waits for data still on its way at most the render timeout, counted from the first request (a paste can ask for several
+  // formats), and then goes without: the copy stays, its data keeps coming (pushed, or pulled for this request) and a later paste gets
+  // it at once. Requests after the timeout do not wait again while the data is on its way; a delegated copy's next format after one
+  // was published waits afresh.
   if(!r->waitStarted&&r->phase!=State::Phase::ready){r->waitStarted=true;r->deadline=std::chrono::steady_clock::now()+s->timeout;}
-  if(r->phase!=State::Phase::ready&&std::chrono::steady_clock::now()>=r->deadline){s->Fail(r);return false;}
   for(;;){
   if(r->phase==State::Phase::delegated&&!r->media.count(format)&&!r->requested.count(format)){
     r->requested.insert(format);
     auto queue=s->queue;
     auto work=[s,r,format]{
-      {std::lock_guard guard(s->mutex);if(s->current!=r||!s->Live(r->lease)||r->phase==State::Phase::failed||!s->Current(*r)||std::chrono::steady_clock::now()>=r->deadline){s->Fail(r);return;}}
+      {std::lock_guard guard(s->mutex);if(s->current!=r||!s->Live(r->lease)||r->phase==State::Phase::failed||!s->Current(*r)){s->Fail(r);return;}}
       STGMEDIUM medium{};IDataObject* data=r->delegate->dataObject();
       try {FORMATETC requested{CLIPFORMAT(format),nullptr,DVASPECT_CONTENT,-1,TYMED_HGLOBAL};const HRESULT result=data->GetData(&requested,&medium);data->Release();data=nullptr;
         pendingRequire(SUCCEEDED(result)&&medium.tymed==TYMED_HGLOBAL&&medium.hGlobal&&!medium.pUnkForRelease,"clipboard_transfer_failed");auto ready=s->access.adopt(medium.hGlobal);pendingRequire(ready!=nullptr,"clipboard_allocation_failed");medium.hGlobal=nullptr;medium.tymed=TYMED_NULL;
-        std::lock_guard guard(s->mutex);pendingRequire(s->current==r&&s->Live(r->lease)&&r->phase==State::Phase::delegated&&s->Current(*r)&&std::chrono::steady_clock::now()<r->deadline,"clipboard_changed");r->media.emplace(format,std::move(ready));s->changed.notify_all();
+        std::lock_guard guard(s->mutex);pendingRequire(s->current==r&&s->Live(r->lease)&&r->phase==State::Phase::delegated&&s->Current(*r),"clipboard_changed");r->media.emplace(format,std::move(ready));s->changed.notify_all();
       }catch(...){if(data)data->Release();if(medium.tymed!=TYMED_NULL)ReleaseStgMedium(&medium);std::lock_guard guard(s->mutex);s->Fail(r);}
     };
     lock.unlock();const bool queued=queue&&queue(std::move(work));lock.lock();if(!queued){s->Fail(r);return false;}
   }
-  if(!s->changed.wait_until(lock,r->deadline,[&]{return r->phase==State::Phase::ready||r->media.count(format)||(r->phase==State::Phase::delegated&&!r->requested.count(format))||r->phase==State::Phase::failed||!s->Live(r->lease)||s->current!=r;})){s->Fail(r);return false;}
+  if(!s->changed.wait_until(lock,r->deadline,[&]{return r->phase==State::Phase::ready||r->media.count(format)||(r->phase==State::Phase::delegated&&!r->requested.count(format))||r->phase==State::Phase::failed||!s->Live(r->lease)||s->current!=r;}))return false;
   if(r->phase==State::Phase::delegated&&!r->media.count(format)&&!r->requested.count(format))continue;
   break;
   }
-  if(s->current!=r||(r->phase!=State::Phase::ready&&r->phase!=State::Phase::delegated)||(!s->Live(r->lease)&&r->phase!=State::Phase::ready)||!s->Current(*r)||(r->phase!=State::Phase::ready&&std::chrono::steady_clock::now()>=r->deadline)){s->Fail(r);return false;}
+  if(s->current!=r||(r->phase!=State::Phase::ready&&r->phase!=State::Phase::delegated)||(!s->Live(r->lease)&&r->phase!=State::Phase::ready)||!s->Current(*r)){s->Fail(r);return false;}
   const auto found=r->media.find(format);if(found==r->media.end())return false;
   // The delivery worker prepared/adopted this HGLOBAL before waking us. No
   // allocation, decoding, COM pumping, OpenClipboard or network work here.

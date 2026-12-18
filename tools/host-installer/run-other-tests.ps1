@@ -3,6 +3,9 @@
 # Until Host 1.1.58 no step ran them. The first runs (2026-12-07, 116 programs) found seven failing
 # unseen: six on expectations gone stale or on the test's own file paths (one since the release
 # before) and one compiler name clash. All seven have since been fixed.
+# Until 2026-12-18 only the MultitapHost* names were picked, so the nine Windows-app and setup tests
+# built here (MultitapClient*, MultitapStreamMetricsTest, ...) never ran; one had failed since before
+# 2026-11-08 on a stale expectation. Every Multitap*Test name is picked now.
 #   powershell -ExecutionPolicy Bypass -File tools\host-installer\run-other-tests.ps1 -Build .artifacts\h<NN>-native
 # Run it from Bash as `powershell.exe -NoProfile -ExecutionPolicy Bypass -File ... > log 2>&1`.
 # Only test targets are built, so MultitapHost.exe keeps its hash (compared at the end).
@@ -37,8 +40,8 @@ $notRun = [ordered]@{
 $arguments = @{}
 if ($GpuBackend) { $arguments['MultitapHostGpuH264InteropTest'] = @('--backend', $GpuBackend) }
 else { $notRun['MultitapHostGpuH264InteropTest'] = 'needs -GpuBackend (the hardware encoder of this PC: nvenc, amf or qsv-mft)' }
-$all = [regex]::Matches((Get-Content -LiteralPath (Join-Path $Source 'CMakeLists.txt') -Raw), 'add_executable\((MultitapHost[A-Za-z0-9]*Test)\b') | ForEach-Object { $_.Groups[1].Value } | Sort-Object -Unique
-$listed = [regex]::Matches((Get-Content -LiteralPath (Join-Path $PSScriptRoot 'build-native.ps1') -Raw), "'(MultitapHost[A-Za-z0-9]*Test)'") | ForEach-Object { $_.Groups[1].Value } | Sort-Object -Unique
+$all = [regex]::Matches((Get-Content -LiteralPath (Join-Path $Source 'CMakeLists.txt') -Raw), 'add_executable\((Multitap[A-Za-z0-9]*Test)\b') | ForEach-Object { $_.Groups[1].Value } | Sort-Object -Unique
+$listed = [regex]::Matches((Get-Content -LiteralPath (Join-Path $PSScriptRoot 'build-native.ps1') -Raw), "'(Multitap[A-Za-z0-9]*Test)'") | ForEach-Object { $_.Groups[1].Value } | Sort-Object -Unique
 $names = @($all | Where-Object { $listed -notcontains $_ -and -not $notRun.Contains($_) })
 if (-not $names.Count) { throw 'no test target found' }
 $hostExe = Join-Path $tree 'MultitapHost.exe'

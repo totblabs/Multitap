@@ -702,10 +702,14 @@ export class ClipboardRelay{
   // A pull is over (complete, failed or cancelled); the next one in the queue is the oldest now, and its idle clock starts.
   releasePull(pair,pull){
     const at=pair.pulls.indexOf(pull);if(at<0)return;
+    if(at===0)this.carryServed(pair,pull);
     pair.pulls.splice(at,1);this.activeTransfers--;
     if(at===0&&pair.pulls.length)pair.pulls[0].at=Date.now();
   }
   releasePulls(pair){this.activeTransfers-=pair.pulls.length;pair.pulls=[];}
+  // The Host serves one transfer at a time (clipboard_worker.hpp): a copy that reaches it while it serves a paste of the PC waits
+  // its turn there, unanswered. The progress of that paste (the oldest pull) is the waiting copy's own, up to the paste's end.
+  carryServed(pair,pull){if(pair.transfer&&pull?.from==='host'&&pull.at>pair.transfer.at)pair.transfer.at=pull.at;}
   // Acknowledgements are cumulative: each names the exact end of a sent chunk (index, offset) or item end and
   // releases that unit and every earlier one.
   acknowledgeUnits(transfer,kind,index,offset){
@@ -865,7 +869,7 @@ export class ClipboardRelay{
         // Login expiry can cross its deadline after Relay's main media check
         // earlier in this sweep. Retire this same controller now; do not leave
         // an apparently live stream after both clipboard peers have closed.
-        if(reason==='authorization_revoked'&&this.relay.sessions.get(pair.session.id)===pair.session&&!this.relay.resume?.held(pair.session))this.relay.stop(pair.session,reason);
+        if(reason==='authorization_revoked'&&this.relay.sessions.get(pair.session.id)===pair.session&&!this.relay.resume?.held(pair.session))this.relay.stop(pair.session,this.relay.revokedReason(pair.session));
         else this.closePair(pair,reason);
         continue;
       }
@@ -878,7 +882,9 @@ export class ClipboardRelay{
         this.remember(pair,pull.requestId,{status:'cancelled',to:pull.to,manifest:pull.manifest===true});this.releasePull(pair,pull);this.send(pair,'client',cancel);this.send(pair,'host',cancel);
       }
             // A transfer ends when it stops making progress (idle). A scale pair has no total duration: a 64 MiB text or a slow link is not an error
-      // while bytes keep moving (every message refreshes transfer.at); older pairs keep their total.
+      // while bytes keep moving (every message refreshes transfer.at, and a paste the Host serves meanwhile: carryServed); older
+      // pairs keep their total.
+      this.carryServed(pair,pair.pulls[0]);
       const transfer=pair.transfer;
       if(transfer&&(now-transfer.at>this.idleMs||(pair.scaleProfile!==true&&now-transfer.startedAt>(pair.extended?this.extendedTotalMs:this.totalMs)))){
         // An abandoned copy ends alone, just like an expired pull above. Keep

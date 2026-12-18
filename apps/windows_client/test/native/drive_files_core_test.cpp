@@ -435,6 +435,30 @@ int main() {
     reparse.Close("guard");
   }
 
+  // A write or a creation holds its parent folder (no delete sharing) until it
+  // is done. A program on the PC may still rename another file in that folder
+  // (a download finishing, a save through a temporary file: Windows opens the
+  // target folder to add a file), and the folder itself still cannot be moved.
+  {
+    const auto folder = share + L"\\busy", moved = share + L"\\busy-moved";
+    Check(CreateDirectoryW(folder.c_str(), nullptr) && WriteFileText(folder + L"\\download.tmp", "d") && WriteFileText(folder + L"\\save.tmp", "s"), "fixture busy folder");
+    int renamed = 0, moves = 0;
+    DWORD refused = 0;
+    Files pinned({}, {}, [&] {
+      const auto from = folder + (renamed ? L"\\save.tmp" : L"\\download.tmp"), to = folder + (renamed ? L"\\save.docx" : L"\\download.zip");
+      if (MoveFileExW(from.c_str(), to.c_str(), 0)) ++renamed; else refused = GetLastError();
+      if (MoveFileExW(folder.c_str(), moved.c_str(), 0)) ++moves;
+    });
+    Expect("open busy share", [&] { pinned.Open("busy", share, false); }, "ok");
+    const uint8_t chunk[4] = {1, 2, 3, 4};
+    Expect("write while a program renames another file of the folder", [&] { pinned.Write("busy", L"busy/copy.bin", 0, chunk, sizeof(chunk), true); }, "ok");
+    Expect("create while a program renames another file of the folder", [&] { pinned.Create("busy", L"busy/newdir", true, false); }, "ok");
+    if (refused) std::printf("  rename in the held folder refused: error %lu\n", refused);
+    Check(renamed == 2, "a program on the PC renamed files in a folder a write or a creation held");
+    Check(moves == 0, "the held folder itself could not be moved");
+    pinned.Close("busy");
+  }
+
   // The source and destination parent are already pinned, but no rename has
   // been issued yet. Ending the share now must retire this operation even if
   // a replacement channel immediately reopens the same id and directory.
@@ -675,6 +699,36 @@ int main() {
     for (auto& thread : threads) thread.join();
     Check(bad == 0, "parallel status polls and operations on two shares");
     files.Close("s2");
+  }
+
+  // A file system without 128-bit file IDs (FAT, exFAT: most USB sticks and
+  // SD cards answer FileIdInfo with ERROR_INVALID_PARAMETER): the share still
+  // opens, works and follows its folder like any other.
+  {
+    Files narrow({}, [](HANDLE, FILE_ID_INFO&) {
+      SetLastError(ERROR_INVALID_PARAMETER);
+      return false;
+    });
+    const std::wstring stick = base + L"\\stick", renamed = base + L"\\stick-renamed";
+    CreateDirectoryW(stick.c_str(), nullptr);
+    Check(WriteFileText(stick + L"\\n.txt", "narrow"), "fixture stick n.txt");
+    Expect("open a folder whose file system has no 128-bit file ID", [&] { narrow.Open("fat", stick, false); }, "ok");
+    Files::Status status;
+    Expect("status without a 128-bit file ID", [&] { status = narrow.StatusOf("fat"); }, "ok");
+    Check(!status.deleted && !status.offline && status.label == L"stick", "a FAT folder is shared, not deleted");
+    std::vector<uint8_t> read;
+    Expect("read without a 128-bit file ID", [&] { read = narrow.Read("fat", L"n.txt", 0, 100); }, "ok");
+    Check(std::string(read.begin(), read.end()) == "narrow", "content read from a FAT folder");
+    Expect("write without a 128-bit file ID", [&] { narrow.Write("fat", L"w.txt", 0, reinterpret_cast<const uint8_t*>("w"), 1, true); }, "ok");
+    Check(ReadFileText(stick + L"\\w.txt") == "w", "written into a FAT folder");
+    Check(MoveFileW(stick.c_str(), renamed.c_str()) != FALSE, "rename the FAT folder on the PC");
+    Expect("status after the FAT folder was renamed", [&] { status = narrow.StatusOf("fat"); }, "ok");
+    Check(!status.deleted && status.label == L"stick-renamed", "the FAT share follows its folder");
+    Check(DeleteFileW((renamed + L"\\n.txt").c_str()) && DeleteFileW((renamed + L"\\w.txt").c_str()), "empty the FAT folder");
+    Check(RemoveDirectoryW(renamed.c_str()) != FALSE, "delete the FAT folder on the PC");
+    Expect("status after the FAT folder was deleted", [&] { status = narrow.StatusOf("fat"); }, "ok");
+    Check(status.deleted, "a deleted FAT folder is reported");
+    narrow.Close("fat");
   }
 
   RemoveTree(L"\\\\?\\" + base + L"\\wide");  // deeper than MAX_PATH: long form

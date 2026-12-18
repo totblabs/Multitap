@@ -109,6 +109,7 @@ class AndroidMedia internal constructor(private val activity: MainActivity, priv
     private var sizeStartPending = false // admitted metadata owner, not released by observer cancellation
     private val lease get() = ownership.current
     @Volatile private var captured = false
+    private var captures = 0L // every capture and release (main thread)
     private val keyMap = AndroidKeyMap() // main thread
     @Volatile private var disposed = false
     // AndroidAudioFocus.kt: the VM sound's audio focus (main thread); its volume goes to the track (any thread).
@@ -419,6 +420,7 @@ class AndroidMedia internal constructor(private val activity: MainActivity, priv
                 val current = call.argument<Number>("lease")?.toLong() ?: 0
                 if (!ownership.owns(current)) { result.error("session_replaced", null, null); return }
                 captured = call.argument<Boolean>("enabled") == true && lease > 0
+                captures++
                 // Either way the remote starts with no key held (Dart sends input.reset).
                 keyMap.release()
                 result.success(captured)
@@ -1419,8 +1421,12 @@ class AndroidMedia internal constructor(private val activity: MainActivity, priv
         if (!captured) return
         sendKeys(keyMap.release())
         captured = false
+        captures++
         sink?.success(mapOf("type" to "capture.released", "lease" to lease))
     }
+
+    /** The capture that gives the desktop this device's keys and mouse now, or null (MainActivity: a mouse's side buttons). */
+    val inputCapture: Long? get() = if (captured && lease > 0) captures else null
 
     /** 게임 마우스's moveRelative path (AndroidGameMouse): one position-less input, in order with the keys, while input is captured. */
     fun pointerInput(event: Map<String, Any>) {

@@ -881,7 +881,7 @@ export class Store {
   revoke(name, id, actor = 'server-admin', expectedId) {
     this.transaction(() => {
       const user = this.expectedUser(name, expectedId);
-      this.db.prepare('DELETE FROM assignments WHERE user_id=? AND desktop_id=?').run(user.id, desktopId(id));
+      this.dropAssignment(user, desktopId(id));
       this.audit('assignment_revoked', actor, `${user.id}:${id}`);
     });
   }
@@ -903,7 +903,7 @@ export class Store {
       let added = 0, removed = 0, policiesChanged = 0;
       for (const id of current) {
         if (available.has(id) && (!registered || registered.has(id)) && !selected.has(id)) {
-          this.db.prepare('DELETE FROM assignments WHERE user_id=? AND desktop_id=?').run(user.id, id); removed++;
+          this.dropAssignment(user, id); removed++;
         }
       }
       for (const [id, entry] of selected) {
@@ -1011,6 +1011,14 @@ export class Store {
       this.adminMarkRow(userId, id);
       return reusable(this.db, 'UPDATE assignments SET last_used_at=? WHERE user_id=? AND desktop_id=?').run(now, userId, id).changes > 0;
     });
+  }
+  // Inside a transaction: an assignment ends. An administrator still sees the
+  // desktop by role, so its row stays as its own via_admin row with the
+  // favorite, group and last use, and the permissions go with the assignment
+  // (assigning again starts from the defaults, as for anyone).
+  dropAssignment(user, id) {
+    if (user.role === 'admin') reusable(this.db, 'UPDATE assignments SET via_admin=1,clipboard_permissions=0,rdp_redirections=0,sound_card_add=0 WHERE user_id=? AND desktop_id=?').run(user.id, id);
+    else reusable(this.db, 'DELETE FROM assignments WHERE user_id=? AND desktop_id=?').run(user.id, id);
   }
   // Inside a transaction: an administrator keeps its own favorite, group and
   // last use of a desktop nobody assigned to it on a via_admin row (it grants

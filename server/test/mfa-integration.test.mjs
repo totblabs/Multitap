@@ -111,6 +111,26 @@ test('real proxy enrollment is opt-in, secret is encrypted, activation revokes s
   f.next(); const accepted = await f.verify(c, totpAt(e.secret, Math.floor(f.now() / 30000))); assert.equal(accepted.status, 200);
   assert.equal((await f.call('/api/v1/auth/mfa', { token: accepted.body.sessionToken })).body.enabled, true);
 });
+// A PC clock can be minutes off the server's: clients count these lifetimes
+// from receipt. Installed apps read exactly five keys of the set-up answer, so
+// it carries its lifetime only when the app asks; the browser pages always.
+test('challenge and set-up carry their lifetime; an app set-up only when it asks', async t => {
+  const f = await fixture(t), first = await f.login(); assert.equal(first.status, 200);
+  const setup = extra => f.call('/api/v1/auth/mfa/setup', { token: first.body.sessionToken, data: { currentPassword: password }, extra });
+  const plain = await setup({}); assert.equal(plain.status, 201);
+  assert.deepEqual(Object.keys(plain.body).sort(), ['expiresAt', 'protocol', 'secret', 'setupToken', 'uri']);
+  const asked = await setup({ 'X-Multitap-Mfa-Lifetime': 'v1' }); assert.equal(asked.status, 201);
+  assert.equal(asked.body.expiresInMs, 120000); assert.equal(Date.parse(asked.body.expiresAt), f.now() + 120000);
+  assert.equal((await setup({ 'X-Multitap-Mfa-Lifetime': 'v2' })).status, 400);
+  assert.equal((await f.call('/api/v1/auth/logout', { token: first.body.sessionToken, method: 'POST' })).status, 200);
+  const admin = await f.login(true); assert.equal(admin.status, 200);
+  const adminSetup = await f.call('/api/v1/admin/mfa/setup', { cookie: admin.cookie, extra: { 'X-CSRF-Token': admin.body.csrfToken }, data: { currentPassword: password } });
+  assert.equal(adminSetup.status, 201); assert.equal(adminSetup.body.expiresInMs, 120000);
+  const e = await f.enroll(); f.next();
+  const pending = await f.login(); assert.equal(pending.status, 202);
+  assert.equal(pending.body.mfa.expiresInMs, 120000); assert.equal(Date.parse(pending.body.mfa.expiresAt), f.now() + 120000);
+  assert.equal((await f.verify(pending.body.mfa.challengeToken, totpAt(e.secret, Math.floor(f.now() / 30000)))).status, 200);
+});
 test('MFA success reaches the exact existing replacement question without early revocation or OTP replay', async t => {
   const f = await fixture(t), e = await f.enroll(); f.next();
   const first = await f.verify(challenge(await f.login()), totpAt(e.secret, Math.floor(f.now() / 30000))); assert.equal(first.status, 200);
@@ -143,6 +163,16 @@ test('durable MFA limiter survives fresh challenges/restart and cannot expire th
   assert.equal((await f.verify(c, e.codes[0], { recovery: true })).status, 410, 'wall rollback expires the live challenge');
   const next = challenge(await f.login()); assert.equal((await f.verify(next, e.codes[0], { recovery: true })).status, 429);
   f.next(62000); assert.equal((await f.verify(next, e.codes[0], { recovery: true })).status, 200);
+});
+test('after the server clock ran ahead and was corrected, the code for the real time is accepted', async t => {
+  const f = await fixture(t), e = await f.enroll(); f.next();
+  const code = () => totpAt(e.secret, Math.floor(f.now() / 30000)), wrong = () => String((Number(code()) + 1) % 1000000).padStart(6, '0');
+  // The clock is an hour ahead (a resumed VM, a wrong hardware clock): one wrong code stores that time.
+  f.next(3600000);
+  assert.equal((await f.verify(challenge(await f.login()), wrong())).status, 400);
+  // Time synchronisation corrects it; the phone shows the code for the real time.
+  f.rollback(3600000 - 60000);
+  assert.equal((await f.verify(challenge(await f.login()), code())).status, 200);
 });
 test('admin has no cookie/CSRF before MFA, challenge audiences do not cross', async t => {
   const f = await fixture(t), e = await f.enroll(true); f.next();

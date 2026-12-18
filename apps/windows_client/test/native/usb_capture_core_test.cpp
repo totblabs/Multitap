@@ -36,6 +36,12 @@ struct Shared {
   std::atomic<bool> ignoreAbort{false}, ignoreCancel{false}, forceReturn{false}, holdConfig{false}; std::atomic<int64_t> cancelledToken{-1}; int64_t lastToken = -1;
   std::atomic<int> apiDestroyed{0};
   std::vector<int> returnedAnswers; size_t returnedAt = 0; uint32_t returnWhy = 0;
+  // Requests that wait in the device until they are let go (by token), and the order requests reached the device.
+  std::set<int64_t> held; std::vector<int64_t> entered;
+  // A pipe abort that takes a while to be made (it is made once [holdAbort] is cleared).
+  std::atomic<bool> holdAbort{false}, abortEntered{false};
+  // A configuration read after UsbDk took the device.
+  std::atomic<bool> configAfterStart{false};
   void note(const std::string& text) { std::lock_guard lock(mutex); log.push_back(text); }
   bool has(const std::string& text) { std::lock_guard lock(mutex); return std::find(log.begin(), log.end(), text) != log.end(); }
 };
@@ -47,6 +53,7 @@ class FakeApi final : public Api {
   bool Devices(std::vector<DeviceInfo>& out) override { if (s->refuseDevices) return false; out = s->devices; return true; }
   bool ConfigDescriptor(const DeviceInfo& device, unsigned index, std::vector<uint8_t>& out) override {
     ++s->configCalls;
+    if (s->has("start")) s->configAfterStart = true;
     while (s->holdConfig) Sleep(2);
     const auto found = s->configurations.find(device.deviceId + L"#" + std::to_wstring(index));
     if (found == s->configurations.end()) return false;
@@ -56,7 +63,12 @@ class FakeApi final : public Api {
   void Stop(void*) override { ++s->stops; s->note("stop"); }
   DWORD Transfer(void*, uint8_t address, int type, std::vector<uint8_t>& buffer, uint32_t& usbd, size_t& actual, int64_t token) override {
     ++s->transfers;
-    { std::lock_guard lock(s->mutex); s->lastBuffer = buffer; s->lastAddress = address; s->lastType = type; s->lastToken = token; }
+    { std::lock_guard lock(s->mutex); s->lastBuffer = buffer; s->lastAddress = address; s->lastType = type; s->lastToken = token; s->entered.push_back(token); }
+    for (;;) {
+      { std::lock_guard lock(s->mutex); if (!s->held.count(token)) break; }
+      if (s->aborted && !s->ignoreAbort) return ERROR_OPERATION_ABORTED;
+      Sleep(2);
+    }
     if (s->block) {
       ++s->blocking;
       while (!s->forceReturn && !(s->aborted && !s->ignoreAbort) && (s->ignoreCancel || s->cancelledToken != token)) Sleep(2);
@@ -68,7 +80,11 @@ class FakeApi final : public Api {
     usbd = s->usbd; actual = s->actual;
     return s->error;
   }
-  bool Abort(void*, uint8_t address) override { s->abortAddress = address; s->aborted = true; s->note("abort"); return true; }
+  bool Abort(void*, uint8_t address) override {
+    s->abortEntered = true;
+    while (s->holdAbort) Sleep(2);
+    s->abortAddress = address; s->aborted = true; s->note("abort"); return true;
+  }
   bool CancelRequest(void*, int64_t token) override { s->cancelledToken = token; s->note("cancel-io"); return true; }
   int Returned(const DeviceInfo&, bool, uint32_t& why) override { std::lock_guard lock(s->mutex); why = s->returnWhy; if (s->returnedAnswers.empty()) return -1; const int answer = s->returnedAnswers[std::min(s->returnedAt, s->returnedAnswers.size() - 1)]; ++s->returnedAt; return answer; }
   bool Reset(void*, uint8_t address) override { s->resetAddress = address; s->note("reset"); return s->resetResult; }
@@ -289,6 +305,45 @@ void translated() {
   require(rig.run(handle, control(8, {0x00, 0x01, 1, 0, 0, 0, 0, 0}, 0)).status == kOk && s.transfers == before + 1, "Another CLEAR_FEATURE was not forwarded");
 }
 
+// The desktop selects the device's first configuration, whatever its number: SET_CONFIGURATION brings
+// that configuration's bConfigurationValue. It is taken from the descriptors the listing read (the ones the
+// Host is shown), or read before UsbDk takes the device when the listing did not keep them. A device whose
+// configuration cannot be read stays with Windows.
+void firstConfiguration() {
+  {
+    Rig rig; rig.shared->configurations[L"USB\\VID_0781&PID_5567#0"] = config(2);
+    const auto handle = rig.capture();
+    require(rig.run(handle, control(1, {0x00, 0x09, 2, 0, 0, 0, 0, 0}, 0)).status == kOk, "SET_CONFIGURATION to the device's first configuration (2) was refused");
+    require(rig.run(handle, control(2, {0x00, 0x09, 1, 0, 0, 0, 0, 0}, 0)).status == kStall, "SET_CONFIGURATION to a configuration the device is not in was allowed");
+  }
+  {
+    Rig rig; auto& s = *rig.shared; std::string code;
+    s.configurations[L"USB\\VID_0781&PID_5567#0"] = config(3);
+    const std::string id = rig.captures->List().at(0).id;
+    s.configurations.clear();
+    const int asked = s.configCalls;
+    const auto handle = rig.captures->Capture(id, code);
+    require(handle > 0 && s.configCalls == asked, "A listed device's configuration was asked again at capture");
+    require(rig.run(handle, control(1, {0x00, 0x09, 3, 0, 0, 0, 0, 0}, 0)).status == kOk, "The listed configuration value was not the one accepted");
+  }
+  {
+    Rig rig; auto& s = *rig.shared; std::string code;
+    s.configurations[L"USB\\VID_0781&PID_5567#0"] = config(4);
+    const auto handle = rig.captures->Capture("USB\\VID_0781&PID_5567|A1B2", code);
+    require(handle > 0 && s.configCalls == 1 && !s.configAfterStart, "An unlisted device's configuration was not read before UsbDk took it");
+    require(rig.run(handle, control(1, {0x00, 0x09, 4, 0, 0, 0, 0, 0}, 0)).status == kOk, "The read configuration value was not the one accepted");
+  }
+  {
+    Rig rig; auto& s = *rig.shared; std::string code;
+    s.configurations.clear();
+    require(rig.captures->Capture("USB\\VID_0781&PID_5567|A1B2", code) == 0 && code == "usb_capture_failed" && !s.has("start"), "A device whose configuration could not be read was taken from Windows");
+    s.configurations[L"USB\\VID_0781&PID_5567#0"] = config(0);
+    require(rig.captures->Capture("USB\\VID_0781&PID_5567|A1B2", code) == 0 && code == "usb_capture_failed" && !s.has("start"), "A device whose first configuration has no number was taken from Windows");
+    s.configurations[L"USB\\VID_0781&PID_5567#0"] = {9, 4, 18, 0, 1, 2, 0, 0x80, 50, 9, 4, 0, 0, 0, 8, 6, 0x50, 0};
+    require(rig.captures->Capture("USB\\VID_0781&PID_5567|A1B2", code) == 0 && code == "usb_capture_failed" && !s.has("start"), "Something other than a configuration descriptor gave the configuration");
+  }
+}
+
 void statuses() {
   // The constants are the SDK's own values (they were not: 0x80000400 is ERROR_BUSY, 0x80000300 INVALID_PARAMETER).
   require(kUsbdStall == uint32_t(USBD_STATUS_STALL_PID) && kUsbdHalted == uint32_t(USBD_STATUS_ENDPOINT_HALTED) && kUsbdOverrun == uint32_t(USBD_STATUS_DATA_OVERRUN) &&
@@ -446,6 +501,16 @@ void countersAndReturn() {
   require(rig.captures->WaitReturned(id, true, 300, &why) == 2 && why == 143, "Why a device is not back was lost");
   s.returnedAnswers = {1}; s.returnedAt = 0;
   require(rig.captures->WaitReturned(id, true, 300, &why) == 1 && why == 0, "A device that is back carried a reason");
+  // A closing window does not wait for the answer: 0 at once when [stop] is set; unset, it changes nothing.
+  HANDLE stop = CreateEventW(nullptr, TRUE, FALSE, nullptr);
+  s.returnedAnswers = {0}; s.returnedAt = 0; s.returnWhy = 0;
+  require(rig.captures->WaitReturned(id, true, 300, nullptr, stop) == 2, "A stop that was not set changed the answer");
+  std::thread closing([stop] { Sleep(150); SetEvent(stop); });
+  const auto asked = std::chrono::steady_clock::now();
+  const int stopped = rig.captures->WaitReturned(id, true, 10000, nullptr, stop);
+  const auto waited = std::chrono::steady_clock::now() - asked;
+  closing.join(); CloseHandle(stop);
+  require(stopped == 0 && waited < std::chrono::seconds(2), "The return wait went on after the window closed");
   s.returnedAnswers = {0}; s.returnWhy = 0;
   s.returnedAnswers.clear();
   require(rig.captures->WaitReturned(id, true, 300) == 0 && rig.captures->WaitReturned("USB\\VID_9999&PID_9999|X", false, 300) == 0, "An unknowable state was claimed");
@@ -599,6 +664,116 @@ void lateReleasedCaptureCannotStopItsReplacement() {
   require(shared->stops == 2 && rig.captures->Count() == 0, "The replacement lost its own release ownership");
 }
 
+// usbip keeps the order of one endpoint's requests. Two reads in flight on one pipe (a serial adapter's driver keeps
+// two) must reach the device and come back in the order the VM sent them, or its data is scrambled. Other endpoints do
+// not wait for that pipe.
+void oneEndpointKeepsItsOrder() {
+  Rig rig; const auto handle = rig.capture();
+  auto& s = *rig.shared;
+  s.actual = 2; s.response = {1, 2};
+  std::mutex lock; std::vector<int64_t> answered; std::map<int64_t, int> statuses;
+  const auto record = [&](int64_t token) { return [&, token](Result value) { std::lock_guard guard(lock); answered.push_back(token); statuses[token] = value.status; }; };
+  const auto entered = [&] { std::lock_guard guard(s.mutex); return s.entered; };
+  const auto let = [&](int64_t token) { std::lock_guard guard(s.mutex); s.held.erase(token); };
+  { std::lock_guard guard(s.mutex); s.held = {31, 32}; }
+  rig.captures->Transfer(handle, bulk(31, 0x81, 64), record(31));
+  rig.captures->Transfer(handle, bulk(32, 0x81, 64), record(32));
+  require(waitFor([&] { return !entered().empty(); }), "The first read never reached the device");
+  require(rig.run(handle, bulk(33, 0x02, 2, {7, 8})).status == kOk, "A write on another endpoint waited for a read");
+  Sleep(50);
+  require(entered() == std::vector<int64_t>({31, 33}), "The second read reached the device before the first one ended");
+  // The second one is let go first: it is still answered second.
+  let(32);
+  Sleep(50);
+  { std::lock_guard guard(lock); require(answered.empty(), "An answer overtook the first read of its endpoint"); }
+  let(31);
+  require(waitFor([&] { std::lock_guard guard(lock); return answered.size() == 2; }), "The reads did not both answer");
+  { std::lock_guard guard(lock); require(answered == std::vector<int64_t>({31, 32}) && statuses[31] == kOk && statuses[32] == kOk, "The reads were answered out of order"); }
+  require(entered() == std::vector<int64_t>({31, 33, 32}), "The reads reached the device out of order");
+
+  // A queued request the VM cancels is never sent, and the request on the pipe is not aborted for it.
+  { std::lock_guard guard(lock); answered.clear(); statuses.clear(); }
+  { std::lock_guard guard(s.mutex); s.entered.clear(); s.held = {41}; }
+  s.aborted = false;
+  rig.captures->Transfer(handle, bulk(41, 0x81, 64), record(41));
+  rig.captures->Transfer(handle, bulk(42, 0x81, 64), record(42));
+  require(waitFor([&] { return entered().size() == 1; }), "The read never reached the device");
+  rig.captures->Cancel(handle, 42);
+  Sleep(30);
+  require(!s.aborted, "Cancelling a queued request aborted the pipe of the request before it");
+  let(41);
+  require(waitFor([&] { std::lock_guard guard(lock); return answered.size() == 2; }), "The cancelled queued request never answered");
+  { std::lock_guard guard(lock); require(answered == std::vector<int64_t>({41, 42}) && statuses[41] == kOk && statuses[42] == kReset, "A cancelled queued request did not answer -ECONNRESET after the one before it"); }
+  require(entered() == std::vector<int64_t>({41}), "A cancelled queued request was sent to the device");
+
+  // The control limit counts from when a request reached the device, not from when it began to wait for the one before.
+  rig.captures->SetControlTimeout(250);
+  { std::lock_guard guard(lock); answered.clear(); statuses.clear(); }
+  { std::lock_guard guard(s.mutex); s.entered.clear(); s.held = {51, 52}; }
+  const std::array<uint8_t, 8> status = {0x80, 0x00, 0, 0, 0, 0, 2, 0};   // GET_STATUS
+  rig.captures->Transfer(handle, control(51, status, 2), record(51));
+  rig.captures->Transfer(handle, control(52, status, 2), record(52));
+  require(waitFor([&] { return entered().size() == 1; }), "The first control request never reached the device");
+  Sleep(170); let(51);
+  require(waitFor([&] { return entered().size() == 2; }), "The second control request never reached the device");
+  Sleep(170); let(52);
+  require(waitFor([&] { std::lock_guard guard(lock); return answered.size() == 2; }), "The control requests did not both answer");
+  { std::lock_guard guard(lock); require(answered == std::vector<int64_t>({51, 52}) && statuses[51] == kOk && statuses[52] == kOk, "A control request was timed out for its wait behind another"); }
+  rig.captures->SetControlTimeout(Captures::defaultControlTimeoutMs);
+
+  // UsbDk aborts a whole pipe. The next request of the endpoint reaches it only once the abort for the one before has
+  // been made, also when that one ended meanwhile: the abort would end the next one instead.
+  { std::lock_guard guard(lock); answered.clear(); statuses.clear(); }
+  { std::lock_guard guard(s.mutex); s.entered.clear(); s.held = {81}; }
+  s.aborted = false; s.abortEntered = false; s.holdAbort = true;
+  rig.captures->Transfer(handle, bulk(81, 0x81, 64), record(81));
+  rig.captures->Transfer(handle, bulk(82, 0x81, 64), record(82));
+  require(waitFor([&] { return entered().size() == 1; }), "The read never reached the device");
+  std::thread canceller([&] { rig.captures->Cancel(handle, 81); });
+  require(waitFor([&] { return s.abortEntered.load(); }), "Cancelling a read did not abort its pipe");
+  let(81);
+  require(waitFor([&] { std::lock_guard guard(lock); return !answered.empty(); }), "The cancelled read never answered");
+  Sleep(50);
+  const auto duringCancel = entered();
+  s.holdAbort = false; canceller.join();
+  require(duringCancel == std::vector<int64_t>({81}), "The next read reached the pipe while the abort for the cancelled one was still being made");
+  require(waitFor([&] { std::lock_guard guard(lock); return answered.size() == 2; }), "The read after a cancelled one never answered");
+  { std::lock_guard guard(lock); require(answered == std::vector<int64_t>({81, 82}) && statuses[81] == kReset && statuses[82] == kOk, "The read after a cancelled one did not answer in order with its data"); }
+  require(entered() == std::vector<int64_t>({81, 82}), "The read after a cancelled one never reached the device");
+
+  // The same for the abort of a control request past its limit.
+  rig.captures->SetControlTimeout(100);
+  { std::lock_guard guard(lock); answered.clear(); statuses.clear(); }
+  { std::lock_guard guard(s.mutex); s.entered.clear(); s.held = {91}; }
+  s.aborted = false; s.abortEntered = false; s.holdAbort = true;
+  rig.captures->Transfer(handle, control(91, status, 2), record(91));
+  rig.captures->Transfer(handle, control(92, status, 2), record(92));
+  require(waitFor([&] { return entered().size() == 1; }), "The control request never reached the device");
+  require(waitFor([&] { return s.abortEntered.load(); }), "A control request past its limit was not aborted");
+  let(91);
+  require(waitFor([&] { std::lock_guard guard(lock); return !answered.empty(); }), "The late control request never answered");
+  Sleep(50);
+  const auto duringTimeout = entered();
+  s.holdAbort = false;
+  require(duringTimeout == std::vector<int64_t>({91}), "The next control request reached the device while the abort for the late one was still being made");
+  require(waitFor([&] { std::lock_guard guard(lock); return answered.size() == 2; }), "The control request after a late one never answered");
+  { std::lock_guard guard(lock); require(answered == std::vector<int64_t>({91, 92}) && statuses[92] == kOk, "The control request after a late one did not answer in order"); }
+  rig.captures->SetControlTimeout(Captures::defaultControlTimeoutMs);
+  s.aborted = false;
+
+  // Release ends the request on the pipe and the one waiting behind it, in order; the waiting one is not sent.
+  { std::lock_guard guard(lock); answered.clear(); statuses.clear(); }
+  { std::lock_guard guard(s.mutex); s.entered.clear(); s.held = {61}; }
+  s.aborted = false;
+  rig.captures->Transfer(handle, bulk(61, 0x81, 64), record(61));
+  rig.captures->Transfer(handle, bulk(62, 0x81, 64), record(62));
+  require(waitFor([&] { return entered().size() == 1; }), "The read never reached the device");
+  rig.captures->Release(handle);
+  require(waitFor([&] { std::lock_guard guard(lock); return answered.size() == 2; }), "A release left a queued request unanswered");
+  { std::lock_guard guard(lock); require(answered == std::vector<int64_t>({61, 62}) && statuses[61] == kShutdown && statuses[62] == kShutdown, "A release answered out of order or not as a shutdown"); }
+  require(entered() == std::vector<int64_t>({61}), "A release sent the queued request to the device");
+}
+
 void completionCanDestroyItsEngine() {
   Rig rig;
   const auto handle = rig.capture();
@@ -616,7 +791,7 @@ void completionCanDestroyItsEngine() {
 
 int main() {
   try {
-    listing(); answering(); startedAfterInstallation(); creationTimes(); capturing(); heldUntilUsbDkLetsGo(); requests(); translated(); statuses(); cancelling(); unplugging(); everythingGivenBack(); controlCancelAndTimeout(); listingNeverBlocksTheVm(); countersAndReturn(); fieldStallAndRawStatus(); pendingRequestsBelongToTheirCapture(); lateCompletionDoesNotUseTheDestroyedEngine(); restartedRedirectorRejectsOldIdentity(); independentApiNamespacesKeepLateCleanupLocal(); lateReleasedCaptureCannotStopItsReplacement(); completionCanDestroyItsEngine();
+    listing(); answering(); startedAfterInstallation(); creationTimes(); capturing(); heldUntilUsbDkLetsGo(); requests(); translated(); firstConfiguration(); statuses(); cancelling(); unplugging(); everythingGivenBack(); controlCancelAndTimeout(); listingNeverBlocksTheVm(); countersAndReturn(); fieldStallAndRawStatus(); pendingRequestsBelongToTheirCapture(); lateCompletionDoesNotUseTheDestroyedEngine(); restartedRedirectorRejectsOldIdentity(); independentApiNamespacesKeepLateCleanupLocal(); lateReleasedCaptureCannotStopItsReplacement(); completionCanDestroyItsEngine(); oneEndpointKeepsItsOrder();
     std::cout << "Multitap client USB capture regression passed (" << checks << " checks)\n";
     return 0;
   } catch (const std::exception& error) {

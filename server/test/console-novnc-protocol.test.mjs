@@ -31,15 +31,15 @@ function socket() {
     flush() { frames.push(Buffer.from(pending)); pending = []; },
   };
 }
-function init() {
-  const bytes = Buffer.alloc(24); bytes.writeUInt16BE(2, 0); bytes.writeUInt16BE(2, 2); nativeFormat.copy(bytes, 4); return bytes;
+function init(width = 2, height = 2) {
+  const bytes = Buffer.alloc(24); bytes.writeUInt16BE(width, 0); bytes.writeUInt16BE(height, 2); nativeFormat.copy(bytes, 4); return bytes;
 }
-function fixture({ profile = 'novnc', fragmented = false, clipboardPolicy } = {}) {
+function fixture({ profile = 'novnc', fragmented = false, clipboardPolicy, size = [2, 2] } = {}) {
   const up = [], down = [];
   const rfb = new ConsoleRfb({ password: 'server-only', profile, clipboardPolicy, qemuKeyboard: true,
     upstream: b => up.push(Buffer.from(b)), downstream: b => down.push(Buffer.from(b)), ready() {} });
   const feed = (side, bytes) => { if (fragmented) for (const byte of bytes) rfb[side](Buffer.from([byte])); else rfb[side](bytes); };
-  feed('upstream', Buffer.concat([banner, Buffer.from([1,1]), Buffer.alloc(4), init()]));
+  feed('upstream', Buffer.concat([banner, Buffer.from([1,1]), Buffer.alloc(4), init(...size)]));
   feed('downstream', Buffer.concat([banner, Buffer.from([1,1])]));
   return { rfb, up, down, feed };
 }
@@ -121,6 +121,61 @@ test('official ordinary Unicode keys and pointer press/releases preserve bytes w
   api.messages.pointerEvent(wire, 1, 1, 1); api.messages.pointerEvent(wire, 1, 1, 0);
   for (const frame of wire.frames) { f.feed('downstream', frame); assert.deepEqual(f.up.at(-1), frame); }
   f.rfb.close();
+});
+
+// QEMU announces a new size the moment the guest changes it (a restart's
+// boot screens), while the browser's last update request and mouse moves for
+// the old size are still on their way.
+for (const fragmented of [false, true]) test(`a screen that becomes smaller keeps the Console: what was sent for the old size reaches QEMU inside the new one (${fragmented ? 'bytewise' : 'coalesced'})`, () => {
+  for (const profile of ['novnc', 'native']) {
+    const f = fixture({ profile, fragmented, size: [1920, 1080] }), wire = socket(), api = official();
+    f.feed('upstream', update(-223, 720, 400));
+    assert.deepEqual([f.rfb.width, f.rfb.height], [720, 400]);
+    api.messages.pointerEvent(wire, 1000, 500, 1);
+    api.messages.fbUpdateRequest(wire, true, 0, 0, 1920, 1080);
+    api.messages.fbUpdateRequest(wire, false, 600, 300, 400, 200);
+    api.messages.fbUpdateRequest(wire, false, 800, 450, 100, 100);
+    api.messages.pointerEvent(wire, 719, 399, 0);
+    const sent = wire.frames.map(frame => Buffer.from(frame)), before = f.up.length;
+    for (const frame of wire.frames) f.feed('downstream', frame);
+    assert.deepEqual(wire.frames, sent, 'the browser\'s own bytes are not written over');
+    const reached = f.up.slice(before), at = (bytes, ...offsets) => offsets.map(offset => offset === 1 ? bytes[1] : bytes.readUInt16BE(offset));
+    assert.equal(reached.length, 5);
+    assert.deepEqual(reached.map(bytes => bytes[0]), [5, 3, 3, 3, 5]);
+    assert.deepEqual(at(reached[0], 1, 2, 4), [1, 719, 399], 'the press stays, at the nearest point of the new screen');
+    assert.deepEqual(at(reached[1], 1, 2, 4, 6, 8), [1, 0, 0, 720, 400]);
+    assert.deepEqual(at(reached[2], 1, 2, 4, 6, 8), [0, 600, 300, 120, 100]);
+    assert.deepEqual(at(reached[3], 1, 2, 4, 6, 8), [0, 720, 400, 0, 0]);
+    assert.deepEqual(reached[4], sent[4], 'what already fits passes unchanged');
+    // Nothing this connection ever showed reaches that far: still refused.
+    for (const bad of [[5, 1920, 0], [5, 0, 1080]]) {
+      const g = fixture({ profile, fragmented, size: [1920, 1080] }), wrong = socket();
+      g.feed('upstream', update(-223, 720, 400));
+      api.messages.pointerEvent(wrong, bad[1], bad[2], 0);
+      assert.throws(() => g.feed('downstream', wrong.frames[0]), e => e.code === 'console_protocol_error'); g.rfb.close();
+    }
+    for (const bad of [[1, 0, 1920, 1080], [0, 1, 1920, 1080]]) {
+      const g = fixture({ profile, fragmented, size: [1920, 1080] }), wrong = socket();
+      g.feed('upstream', update(-223, 720, 400));
+      api.messages.fbUpdateRequest(wrong, true, bad[0], bad[1], bad[2], bad[3]);
+      assert.throws(() => g.feed('downstream', wrong.frames[0]), e => e.code === 'console_protocol_error'); g.rfb.close();
+    }
+    // QEMU itself is still held to the size it announced.
+    assert.throws(() => f.feed('upstream', update(0, 1920, 1080)), e => e.code === 'console_protocol_error');
+    f.rfb.close();
+    // Back at the old size, the same bytes pass unchanged again.
+    const h = fixture({ profile, fragmented, size: [1920, 1080] }), again = socket();
+    h.feed('upstream', Buffer.concat([update(-223, 720, 400), update(-223, 1920, 1080)]));
+    api.messages.pointerEvent(again, 1919, 1079, 0); api.messages.fbUpdateRequest(again, true, 0, 0, 1920, 1080);
+    const start = h.up.length; for (const frame of again.frames) h.feed('downstream', frame);
+    assert.deepEqual(h.up.slice(start), again.frames); h.rfb.close();
+    // A connection that began on the small boot screen, grew, then shrank again.
+    const k = fixture({ profile, fragmented, size: [720, 400] }), late = socket();
+    k.feed('upstream', Buffer.concat([update(-223, 1920, 1080), update(-223, 720, 400)]));
+    for (const [x, y] of [[1000, 500], [720, 0], [0, 400]]) api.messages.pointerEvent(late, x, y, 0);
+    const from = k.up.length; for (const frame of late.frames) k.feed('downstream', frame);
+    assert.deepEqual(k.up.slice(from).map(bytes => at(bytes, 2, 4)), [[719, 399], [719, 0], [0, 399]]); k.rfb.close();
+  }
 });
 
 for (const fragmented of [false,true]) test(`browser clipboard direction grants stay separate and text stays bounded (${fragmented ? 'bytewise' : 'coalesced'})`, () => {

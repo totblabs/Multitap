@@ -117,7 +117,7 @@ server {
 
 원격 화면과 Host 연결은 WebSocket을 쓰므로 `Upgrade`/`Connection` 전달과 긴 읽기 시간이 필요합니다.
 
-프록시 없이 브로커가 직접 TLS를 쓰려면 `.env`에 `COMPOSE_FILE=compose.direct-https.yaml`, `MULTITAP_VERSION`, `MULTITAP_TLS_DIRECTORY`(cert.pem, key.pem; `1000:1000`이 읽을 수 있고 다른 사용자가 쓸 수 없게)를 넣습니다. 인증서는 운영자가 준비합니다. 컨테이너 헬스체크가 공인 CA로 인증서를 확인하므로 자체 서명 인증서는 `unhealthy`로 표시됩니다.
+프록시 없이 브로커가 직접 TLS를 쓰려면 `.env`에 `COMPOSE_FILE=compose.direct-https.yaml`, `MULTITAP_VERSION`, `MULTITAP_TLS_DIRECTORY`(cert.pem, key.pem; `1000:1000`이 읽을 수 있고 다른 사용자가 쓸 수 없게)를 넣습니다. 인증서는 운영자가 준비합니다. 두 파일을 새 인증서로 바꾸면 10분 안에 다시 시작하지 않고 쓰기 시작합니다. 컨테이너 헬스체크가 공인 CA로 인증서를 확인하므로 자체 서명 인증서는 `unhealthy`로 표시됩니다.
 
 ## UDP 미디어
 
@@ -242,7 +242,8 @@ node tools/release/github-release-bundle.mjs bundle <모은 폴더> server/relea
 
 ### 시작할 때 볼륨에 더하는 규칙
 
-- 볼륨의 `downloads/`에 없는 릴리스만 더하고, 기존 파일과 목록 항목은 바꾸지 않습니다. 같은 이름에 다른 내용이 있거나 목록이 가득 차면(1024개) 계정 준비 전에 시작을 멈춥니다.
+- 볼륨의 `downloads/`에 없는 릴리스만 더하고, 기존 파일과 목록 항목은 바꾸지 않습니다. 같은 이름에 다른 내용이 있으면 계정 준비 전에 시작을 멈춥니다.
+- 목록은 1024개까지입니다. 가득 차면 버전이 가장 많은 제품의 가장 오래된 설치 파일부터 목록과 볼륨에서 빠지고(로그의 `droppedReleases`), 그 버전의 변경 내용은 남습니다.
 - 공용 `downloads/.publish.lock`으로 다른 배포 도구와 겹치지 않게 합니다. 시작 중 컨테이너가 멈춰 남은 자기 잠금과 임시 파일은 다음 시작이 정리합니다(로그의 `recoveredLeftovers`).
 - 다른 도구가 남긴 잠금은 지우지 않고 "Another release publication holds downloads/.publish.lock" 오류로 멈춥니다. 실행 중인 배포 도구가 없다면 지우고 다시 시작합니다.
 

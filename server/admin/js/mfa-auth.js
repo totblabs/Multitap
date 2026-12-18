@@ -3,6 +3,8 @@ import { t } from './i18n.js';
 const token = /^[A-Za-z0-9_-]{43}$/;
 const record = value => value !== null && typeof value === 'object' && !Array.isArray(value);
 const shape = (value, keys) => record(value) && Object.keys(value).length === keys.length && keys.every(key => Object.hasOwn(value, key));
+// The server's lifetime of a challenge or set-up, in ms: the PC clock can be minutes off the server's.
+const lifetime = value => Number.isSafeInteger(value) && value >= 1 && value <= 120000;
 const safeCode = value => typeof value === 'string' && /^[a-z][a-z0-9_]{0,79}$/.test(value) ? value : 'mfa_request_failed';
 const texts = {
   invalid_credentials: t('mfa-auth.1'),
@@ -33,13 +35,15 @@ export class MfaClientError extends Error {
 }
 export const mfaClientError = (status, code, options) => new MfaClientError(status, code, options);
 // Local privacy deadline only; the server independently enforces its expiry.
-export function createMfaDeadline(expiresAt, { now = Date.now, monotonic = () => performance.now() } = {}) {
-  const wallAt = now(), monoAt = monotonic(), expiry = Date.parse(expiresAt);
-  const duration = Math.min(120000, expiry - wallAt);
+// It counts the server's lifetime from receipt on the monotonic clock: the PC's
+// wall clock can be minutes off the server's, and setting it neither ends nor
+// extends the deadline.
+export function createMfaDeadline(lifetimeMs, { monotonic = () => performance.now() } = {}) {
+  const monoAt = monotonic(), duration = Number.isSafeInteger(lifetimeMs) && lifetimeMs > 0 ? Math.min(120000, lifetimeMs) : 0;
   const remaining = () => {
-    const wall = now(), mono = monotonic();
-    if (![wallAt, monoAt, expiry, duration, wall, mono].every(Number.isFinite) || duration <= 0 || wall < wallAt || mono < monoAt) return 0;
-    return Math.max(0, Math.min(expiry - wall, duration - (mono - monoAt)));
+    const mono = monotonic();
+    if (![monoAt, mono].every(Number.isFinite) || duration <= 0 || mono < monoAt) return 0;
+    return Math.max(0, duration - (mono - monoAt));
   };
   return Object.freeze({ remaining, valid: () => remaining() > 0 });
 }
@@ -65,13 +69,12 @@ export function readMfaStatus(body, status) {
   if (status !== 200 || !shape(body, ['protocol', 'enabled', 'recoveryCodesRemaining']) || body.protocol !== 'mfa-v1' || typeof body.enabled !== 'boolean' || !Number.isSafeInteger(body.recoveryCodesRemaining) || body.recoveryCodesRemaining < 0 || body.recoveryCodesRemaining > 10) invalid();
   return { enabled: body.enabled, recoveryCodesRemaining: body.recoveryCodesRemaining };
 }
-export function readMfaSetup(body, status, now = Date.now()) {
-  if (status !== 201 || !shape(body, ['protocol', 'setupToken', 'expiresAt', 'secret', 'uri']) || body.protocol !== 'mfa-v1' || !token.test(body.setupToken) || typeof body.secret !== 'string' || !/^[A-Z2-7]{32}$/.test(body.secret) || typeof body.expiresAt !== 'string') invalid();
-  const expiry = Date.parse(body.expiresAt);
-  if (!Number.isFinite(expiry) || expiry <= now || expiry > now + 120000) invalid();
+export function readMfaSetup(body, status) {
+  if (status !== 201 || !shape(body, ['protocol', 'setupToken', 'expiresAt', 'expiresInMs', 'secret', 'uri']) || body.protocol !== 'mfa-v1' || !token.test(body.setupToken) || typeof body.secret !== 'string' || !/^[A-Z2-7]{32}$/.test(body.secret) || typeof body.expiresAt !== 'string') invalid();
+  if (!Number.isFinite(Date.parse(body.expiresAt)) || !lifetime(body.expiresInMs)) invalid();
   let uri; try { uri = new URL(body.uri); } catch { invalid(); }
   if (uri.protocol !== 'otpauth:' || uri.host !== 'totp' || uri.searchParams.get('secret') !== body.secret || uri.searchParams.get('issuer') !== 'Multitap' || uri.searchParams.get('algorithm') !== 'SHA1' || uri.searchParams.get('digits') !== '6' || uri.searchParams.get('period') !== '30') invalid();
-  return { setupToken: body.setupToken, expiresAt: body.expiresAt, secret: body.secret };
+  return { setupToken: body.setupToken, expiresInMs: body.expiresInMs, secret: body.secret };
 }
 export function readMfaReauth(body, status) { if (status !== 200 || !shape(body, ['ok']) || body.ok !== true) invalid(); return true; }
 export function readMfaChanged(body, status, intent) {
@@ -81,11 +84,10 @@ export function readMfaChanged(body, status, intent) {
   if (codesRequired && (!Array.isArray(codes) || codes.length !== 10 || !codes.every(value => typeof value === 'string' && /^[a-f0-9]{32}$/.test(value)) || new Set(codes).size !== 10)) invalid();
   return { enabled: body.enabled, codes: [...codes], requiresLogin: true };
 }
-export function readAdminMfaChallenge(body, status, now = Date.now()) {
-  if (status !== 202 || !shape(body, ['mfa']) || !shape(body.mfa, ['protocol', 'challengeToken', 'expiresAt', 'methods']) || body.mfa.protocol !== 'mfa-v1' || !token.test(body.mfa.challengeToken) || typeof body.mfa.expiresAt !== 'string' || !Array.isArray(body.mfa.methods) || body.mfa.methods.join(',') !== 'totp,recovery') invalid();
-  const until = Date.parse(body.mfa.expiresAt);
-  if (!Number.isFinite(until) || until <= now || until > now + 120000) invalid();
-  return { challengeToken: body.mfa.challengeToken, expiresAt: body.mfa.expiresAt };
+export function readAdminMfaChallenge(body, status) {
+  if (status !== 202 || !shape(body, ['mfa']) || !shape(body.mfa, ['protocol', 'challengeToken', 'expiresAt', 'expiresInMs', 'methods']) || body.mfa.protocol !== 'mfa-v1' || !token.test(body.mfa.challengeToken) || typeof body.mfa.expiresAt !== 'string' || !Array.isArray(body.mfa.methods) || body.mfa.methods.join(',') !== 'totp,recovery') invalid();
+  if (!Number.isFinite(Date.parse(body.mfa.expiresAt)) || !lifetime(body.mfa.expiresInMs)) invalid();
+  return { challengeToken: body.mfa.challengeToken, expiresInMs: body.mfa.expiresInMs };
 }
 export function readAdminSession(body, status) {
   if (status !== 200 || !record(body) || body.mfa !== undefined || body.sessionToken !== undefined || !record(body.user) || body.user.role !== 'admin' || typeof body.user.id !== 'string' || !body.user.id || typeof body.user.username !== 'string' || !body.user.username || typeof body.csrfToken !== 'string' || !/^[A-Za-z0-9_-]{1,256}$/.test(body.csrfToken)) invalid();

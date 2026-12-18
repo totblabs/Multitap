@@ -230,7 +230,8 @@ struct PullTimeouts {
 };
 // Optional only for a pending-clipboard delegate. Its GetData runs on the
 // caller's owned delivery worker, with no detached render worker. allowed()
-// binds one whole-render deadline plus the exact source/token/epoch lifetime.
+// binds the exact source/token/epoch lifetime; a paste that stopped waiting
+// does not end the pull (its data serves the next paste).
 // Defaults preserve every released OLE/file-offer behavior.
 struct PullRenderPolicy {
   bool synchronous = false;

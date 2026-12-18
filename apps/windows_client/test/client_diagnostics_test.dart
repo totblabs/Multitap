@@ -33,6 +33,17 @@ class DiagnosticRequest extends ApiRequest {
     if (uri.path == '/api/v1/client/diagnostics') {
       final report = jsonDecode(body.toString()) as Map<String, dynamic>;
       owner.reports.add(report);
+      // As the broker does: a batch with a row about a desktop the account
+      // does not have (any more) is refused whole.
+      final gone = owner.unassigned;
+      if (gone != null &&
+          (report['events'] as List).any(
+            (dynamic row) => row['desktopId'] == gone,
+          )) {
+        return DiagnosticResponse(404, {
+          'error': {'code': 'desktop_not_found'},
+        });
+      }
       if (owner.uploadStatus != 202) {
         return DiagnosticResponse(owner.uploadStatus, {
           'error': {'code': owner.uploadCode},
@@ -64,6 +75,7 @@ class DiagnosticClient extends ApiClient {
   final reports = <Map<String, dynamic>>[];
   int uploadStatus = 202;
   String uploadCode = 'not_found';
+  String? unassigned;
   bool ackStreamStats = false, ackStall = false;
   @override
   Future<HttpClientRequest> openUrl(String method, Uri uri) async {
@@ -109,6 +121,63 @@ void main() {
     expect(stage(4)['sessionId'], oldSession, reason: 'Omitting one row does not erase an established binding.');
     expect(stage(5)['sessionId'], newSession);
     expect(rows.every((row) => !row.containsKey('inheritSession')), isTrue);
+  });
+
+  // One reporter serves the whole Android app (and the Windows launcher):
+  // a stream's own rows belong to the session the broker bound when its
+  // connection opened; the app's other rows name no desktop.
+  test('Without a fixed desktop, stream rows follow the bound session and app rows name none', () async {
+    const first = 'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa';
+    const second = 'bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb';
+    final log = ProductLog(), sent = <Map<String, Object?>>[];
+    final reporter = ClientDiagnostics(
+      log: log,
+      interval: const Duration(hours: 1),
+      send: (report) async {
+        sent.add(jsonDecode(jsonEncode(report)) as Map<String, Object?>);
+        return DiagnosticDelivery.accepted;
+      },
+    );
+    addTearDown(() {
+      reporter.close();
+      log.dispose();
+    });
+    log.recordFailure(LogEvent.streamEnd, 'decoder_stalled', {'ok': false, 'stage': 1});
+    reporter.bindSession(first, desktop: 'phone-a');
+    log.recordFailure(LogEvent.streamEnd, 'decoder_stalled', {'ok': false, 'stage': 2});
+    log.recordFailure(LogEvent.clipboard, 'clipboard_transport_closed', {'ok': false, 'stage': 3});
+    log.recordFailure(LogEvent.drive, 'drive_unavailable', {'ok': false, 'stage': 4});
+    log.recordFailure(LogEvent.usb, 'usb_unavailable', {'ok': false, 'stage': 5});
+    log.record(LogEvent.streamStart, {'ok': true, 'stage': 6});
+    log.record(LogEvent.streamReady, {'ok': true, 'stage': 7});
+    log.record(LogEvent.viewportRequest, {'ok': true, 'stage': 8});
+    log.record(LogEvent.viewportResult, {'ok': true, 'stage': 9});
+    log.record(LogEvent.signIn, {'ok': true, 'stage': 10});
+    log.record(LogEvent.inventory, {'ok': true, 'stage': 11});
+    log.record(LogEvent.updateCheck, {'ok': true, 'stage': 12});
+    log.recordPreparationFailure(LogEvent.streamEnd, 'display_control_unavailable', {'ok': false, 'stage': 13});
+    reporter.bindSession(second, desktop: 'phone-b');
+    log.record(LogEvent.streamReady, {'ok': true, 'stage': 14});
+    while (reporter.pending) {
+      await reporter.flush();
+    }
+    final rows = [
+      for (final report in sent) ...(report['events'] as List).cast<Map>(),
+    ];
+    Map stage(int value) => rows.singleWhere((row) => (row['values'] as Map)['stage'] == value);
+    for (final value in [1, 10, 11, 12, 13]) {
+      expect(stage(value).containsKey('desktopId'), isFalse, reason: 'stage $value');
+      expect(stage(value).containsKey('sessionId'), isFalse, reason: 'stage $value');
+    }
+    for (var value = 2; value <= 9; value++) {
+      expect(stage(value)['desktopId'], 'phone-a', reason: 'stage $value');
+      expect(stage(value)['sessionId'], first, reason: 'stage $value');
+    }
+    expect(stage(2)['code'], 'decoder_stalled');
+    expect(stage(14)['desktopId'], 'phone-b');
+    expect(stage(14)['sessionId'], second);
+    final started = rows.singleWhere((row) => row['event'] == 'appStarted');
+    expect(started.containsKey('desktopId'), isFalse);
   });
 
   test('late acknowledgement after reporter close cannot enter its successor', () async {
@@ -694,6 +763,42 @@ void main() {
       expect(stats, [600, 601, 602, 603], reason: 'bounded to 4 held windows');
     },
   );
+  // An administrator took the desktop away while the launcher still showed
+  // it: its row is refused, not the whole reporter.
+  test('A row about a desktop the account lost drops alone; later rows still go', () async {
+    final client = DiagnosticClient()..unassigned = 'pve-gone';
+    final api = HttpBrokerApi(
+      origin: Uri.parse('https://configured.invalid'),
+      client: client,
+      enableDiagnostics: true,
+    );
+    addTearDown(api.close);
+    await api.desktops('token');
+    await api.configureDisplays('token', 'pve-gone', 1);
+    for (var i = 0; i < 20; i++) {
+      await api.flushDiagnostics();
+    }
+    List<dynamic> accepted() => [
+      for (final report in client.reports)
+        if (!(report['events'] as List).any(
+          (dynamic row) => row['desktopId'] == 'pve-gone',
+        ))
+          ...report['events'] as List,
+    ];
+    expect(
+      accepted().any((dynamic row) => row['event'] == 'inventory'),
+      isTrue,
+      reason: 'the other row of that batch',
+    );
+    ProductLog.instance.record(LogEvent.clipboard, {'ok': true});
+    await api.flushDiagnostics();
+    expect(
+      accepted().any((dynamic row) => row['event'] == 'clipboard'),
+      isTrue,
+      reason: 'the reporter is still running',
+    );
+  });
+
   test('Old-server rejection disables uploads and a new login gets a fresh isolated reporter', () async {
     final client = DiagnosticClient()..uploadStatus = 404;
     final api = HttpBrokerApi(

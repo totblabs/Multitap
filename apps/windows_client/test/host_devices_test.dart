@@ -713,6 +713,49 @@ void main() {
   });
 
   testWidgets(
+    'A WinFsp result stands when the status after it cannot be read',
+    (t) async {
+      for (final (result, ok, text) in [
+        (
+          {'action': 'installed', 'restart': true, 'error': ''},
+          true,
+          '자동으로 다시 시작하지 않아요',
+        ),
+        (
+          {
+            'action': 'skipped',
+            'restart': false,
+            'error': 'winfsp_install_failed',
+          },
+          false,
+          'winfsp_install_failed',
+        ),
+      ]) {
+        final api = FakeHostSettings(registered: true)
+          ..displays = 1
+          ..devices = devices(winfsp: false)
+          ..winfspResult = result
+          ..devicePending = Completer<void>();
+        await openDevices(t, api);
+        await t.tap(find.byKey(const Key('host-device-drives-action')));
+        await t.pumpAndSettle();
+        await t.tap(find.byKey(const Key('host-confirm')));
+        await t.pump();
+        api.failStatus = true;
+        api.devicePending!.complete();
+        await t.pumpAndSettle();
+        final dialog = find.byKey(const Key('host-result-dialog'));
+        Finder said(String text) =>
+            find.descendant(of: dialog, matching: find.textContaining(text));
+        expect(said(text), findsOneWidget, reason: text);
+        expect(said(ok ? '작업 완료' : '결과 확인이 필요해요'), findsOneWidget);
+        expect(said('작업 응답은 받았지만'), findsNothing);
+        await t.pumpWidget(const SizedBox.shrink());
+      }
+    },
+  );
+
+  testWidgets(
     'A stopped spooler starts from its row; Disabled offers nothing',
     (t) async {
       final api = FakeHostSettings(registered: true)

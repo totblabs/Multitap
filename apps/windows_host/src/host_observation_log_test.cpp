@@ -10,6 +10,14 @@ Json snapshot(unsigned epoch=1,const std::string& id=session,bool tracks=false){
   return host::JsonParser::parse("{\"type\":\""+std::string(tracks?"stream.tracks.stats":"stream.stats")+"\",\"sessionId\":"+host::jsonQuote(id)+
     (tracks?",\"topologyEpoch\":":",\"epoch\":")+std::to_string(epoch)+R"(,"observability":{"protocol":"stream-observability-v1","metrics":{"hostQueuePackets":2,"hostQueueBytes":1024,"hostQueueOldestUs":3000,"serviceCpuPct10":10,"workerCpuPct10":50,"readbackUs":100,"readbackMaxUs":200,"password":"PRIVATE_SENTINEL","relayQueueBytes":999}}})");
 }
+// A stream start's stage row with every timing filled: about 600 bytes, so
+// 192 of them pass the snapshot's 60,000 bytes. items carries the order.
+std::string stageRow(unsigned order){
+  std::string values="{\"ok\":true,\"action\":200,\"stage\":10,\"items\":"+std::to_string(order);
+  for(const auto* key:{"admitMs","workerMs","displayMs","mediaMs","frameMs","mediaPreMs","mediaDeviceMs","mediaCaptureMs","mediaWgcMs","mediaEncoderMs","mediaSetupMs","mediaAudioMs","mediaWorkerMs","mediaCapGdiMs","mediaCapDeviceMs","mediaCapItemMs","mediaCapPoolMs","mediaCapSessionMs","mediaCapStartMs","mediaEncoderOpenMs"})
+    values+=",\""+std::string(key)+"\":4000000000";
+  return "{\"time\":\"2026-12-18T10:00:00.000Z\",\"event\":\"hostAction\",\"values\":"+values+"}}";
+}
 std::vector<Json> drain(host::HostObservationLogBuffer& buffer){std::vector<Json> rows;while(buffer.pending())buffer.drain([&](const std::string& row){require(row.find("PRIVATE_SENTINEL")==std::string::npos,"Log retained private payload");rows.push_back(host::JsonParser::parse(row));});return rows;}
 }
 int main(){try{
@@ -31,5 +39,26 @@ int main(){try{
   {host::HostObservationLogBuffer buffer;const std::string next="12345678-1234-4234-8234-000000000002";buffer.observe(snapshot(),0);buffer.finish(session,1);buffer.drain([&](const std::string&){buffer.observe(snapshot(2,next),2);throw std::runtime_error("injected disk sink failure");});buffer.finish(next,3);require(drain(buffer).size()==2,"Writer failure held producer lock or broke next session");++checks;}
   {host::HostObservationLogBuffer buffer;buffer.observe(snapshot(2),0);buffer.observe(snapshot(1),1);buffer.finish(session,2);buffer.observe(snapshot(3),3);const auto rows=drain(buffer);require(rows.size()==2&&rows.front().get("epoch").number()==2&&rows.front().get("samples").number()==1,"Late epoch or retired session polluted diagnostics");++checks;}
   {const auto source=host::JsonParser::parse(R"({"time":"2026-10-30T10:00:00.000Z","event":"displayObserved","values":{"reboot":true,"monitors":2,"password":"PRIVATE_SENTINEL"},"token":"PRIVATE_SENTINEL"})");const auto raw=host::safeHostLogRecord(source);require(raw==R"({"time":"2026-10-30T10:00:00.000Z","event":"displayObserved","values":{"monitors":2,"reboot":true}})","Legacy safe log shape changed");++checks;}
+  // The snapshot keeps the newest rows when they do not all fit (Host
+  // settings' log view, the diagnostic report and the encoder panel read it).
+  {std::vector<std::string> lines;for(unsigned n=0;n<200;++n)lines.push_back(stageRow(n));
+    lines.push_back(R"({"time":"2026-12-18T11:00:00.000Z","event":"serviceState","values":{"running":true}})");
+    const auto text=host::hostLogSnapshotOf(lines);const auto rows=std::get<Json::Array>(host::JsonParser::parse(text).value);
+    require(text.size()<=60000,"Snapshot passed its 60,000 bytes");
+    require(rows.size()>=2&&rows.size()<192,"Fixture rows did not reach the byte bound");
+    require(rows.back().get("event").string()=="serviceState","Snapshot cut the newest record");
+    for(size_t i=0;i+1<rows.size();++i)require(rows[i].get("values").get("items").number()==double(200-(rows.size()-1)+i),"Snapshot is not the newest rows in order");
+    ++checks;}
+  // A long stream writes far more observation rows than 192; the log view,
+  // which does not show them, still gets the events before them.
+  {host::HostObservationLogBuffer buffer;buffer.observe(snapshot(),0);buffer.observe(snapshot(),30000);std::string observation;
+    buffer.drain([&](const std::string& row){observation=row;});require(!host::safeHostLogRecord(host::JsonParser::parse(observation)).empty(),"Fixture observation row is not valid");
+    std::vector<std::string> lines;for(unsigned n=0;n<20;++n)lines.push_back(stageRow(n));for(unsigned n=0;n<300;++n)lines.push_back(observation);
+    const auto all=std::get<Json::Array>(host::JsonParser::parse(host::hostLogSnapshotOf(lines)).value);
+    for(const auto& row:all)require(row.get("event").string()=="streamObservation","Fixture did not crowd the events out of the full snapshot");
+    const auto shown=std::get<Json::Array>(host::JsonParser::parse(host::hostLogSnapshotOf(lines,false)).value);
+    require(shown.size()==20,"Observation rows pushed events out of the log view");
+    for(size_t i=0;i<shown.size();++i)require(shown[i].get("event").string()=="hostAction"&&shown[i].get("values").get("items").number()==double(i),"Log view rows are not the events in order");
+    ++checks;}
   std::cout<<"Host observation log: "<<checks<<" cases passed; memory-only fixture, real journal disabled\n";return 0;
 }catch(const std::exception& error){std::cerr<<error.what()<<'\n';return 1;}}

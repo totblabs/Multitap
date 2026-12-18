@@ -18,6 +18,9 @@ import java.util.concurrent.atomic.AtomicBoolean
 //  * no path lookup: every folder on the way is listed once and remembered (bounded); a name the
 //    listing does not have is "not found" for at most [DriveShare.negativeTrustMs] before the
 //    provider is asked again; a remembered document the provider no longer has is looked up again.
+//  * ids that are paths (shared storage): after a folder is renamed or moved here nothing
+//    remembered under its old ids is kept, and a file replaced on the device under the same path
+//    is opened anew once a stat shows its new size or time.
 //  * names: an exact match first, else the only one that differs in capitalisation; two such
 //    names are both listed and only an exact name opens either.
 //  * a provider that renames what it creates or renames ("name (1)") is undone and refused
@@ -182,6 +185,9 @@ internal class DriveShare(
         var busy = 0
         var dead = false
         val gate = Any()
+        /** A read channel's document as it was when opened (see [dropReplaced]). */
+        var size = -1L
+        var modified = -1L
     }
 
     private class Found(val parent: DriveDoc, val doc: DriveDoc?)
@@ -274,6 +280,7 @@ internal class DriveShare(
             val doc = store.stat(listed.id)
             if (driveFold(doc.name) != driveFold(listed.name) || doc.dir != listed.dir) throw DriveFailure("drive_not_found")
             relist(found.parent.id) { it.remove(listed); it.add(doc) }
+            dropReplaced(doc)
             entry(doc)
         }
     }
@@ -499,7 +506,9 @@ internal class DriveShare(
         }
         if (across && !moving.movable) throw DriveFailure("drive_denied")
         if (moving.name != leaf && !moving.renamable) throw DriveFailure("drive_denied")
-        letGo(moving.id)
+        // Ids are paths in shared storage: a folder takes every id below it along, and a folder
+        // made later at its old place gets them again. Nothing under them is kept.
+        if (moving.dir) letGoAll() else letGo(moving.id)
         if (existing != null && !same) letGo(existing.id)
         forget(source.parent.id)
         forget(destination.parent.id)
@@ -560,6 +569,7 @@ internal class DriveShare(
         } finally {
             forget(source.parent.id)
             forget(destination.parent.id)
+            if (moving.dir) forgetAll()
         }
     }
 
@@ -631,6 +641,8 @@ internal class DriveShare(
 
     private fun forget(parent: String) = synchronized(lock) { changes++; listings.remove(parent)?.let { listedDocs -= it.size } }
 
+    private fun forgetAll() = synchronized(lock) { changes++; listings.clear(); listedDocs = 0 }
+
     /** This share's own change, applied to the remembered listing of [parent] (if any). */
     private inline fun relist(parent: String, change: (Listing) -> Unit) = synchronized(lock) {
         changes++
@@ -692,6 +704,9 @@ internal class DriveShare(
             throw DriveFailure(if (child(parent, name, fresh = true) != null) "drive_exists" else "drive_invalid_path")
         }
         relist(parent.id) { it.add(made) }
+        // A path names it now. What was remembered under that id (a folder's listing, an open
+        // file) is of a document renamed or deleted outside this share.
+        if (made.dir) forget(made.id) else letGo(made.id)
         return made
     }
 
@@ -725,7 +740,26 @@ internal class DriveShare(
         synchronized(lock) {
             (writes[doc.id]?.takeIf { it.channel.seekable } ?: reads[doc.id])?.let { it.busy++; return it }
         }
-        return admit(reads, Open(doc.id, store.open(doc.id, DriveOpenMode.read), write = false))
+        return admit(reads, Open(doc.id, store.open(doc.id, DriveOpenMode.read), write = false).also {
+            it.size = doc.size
+            it.modified = doc.modified
+        })
+    }
+
+    /**
+     * A read channel opened on what [doc]'s id named before: a file replaced on the device (an
+     * app's safe save puts a new file under the same path) has another size or time now, and
+     * the channel would go on reading the old one. What is written here keeps its channels.
+     */
+    private fun dropReplaced(doc: DriveDoc) {
+        if (doc.dir) return
+        val stale = synchronized(lock) {
+            val open = reads[doc.id] ?: return
+            if (writes.containsKey(doc.id) || (open.size == doc.size && open.modified == doc.modified)) return
+            reads.remove(doc.id)
+            open
+        }
+        retire(stale, wait = false)
     }
 
     /**
@@ -770,6 +804,11 @@ internal class DriveShare(
 
     private fun letGo(id: String) {
         val open = synchronized(lock) { listOfNotNull(reads.remove(id), writes.remove(id)) }
+        for (item in open) retire(item, wait = true, sync = item.write)
+    }
+
+    private fun letGoAll() {
+        val open = synchronized(lock) { (reads.values + writes.values).also { reads.clear(); writes.clear() } }
         for (item in open) retire(item, wait = true, sync = item.write)
     }
 

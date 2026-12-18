@@ -233,6 +233,26 @@ test('another machine found under a VM number that had a Host needs the explicit
   assert.equal(f.store.db.prepare('SELECT count(*) AS n FROM hosts WHERE id=?').get(old.hostId).n, 0);
 });
 
+test('a new VM under the number a moved desktop had gets its own desktop; the moved one keeps its id, Host and VM', async t => {
+  const f = fixture(t, { machines: new Map([[uuidNew, [{ node: 'pve-node-a', vmid: 175, name: 'FIRST' }]]]) }), input = { node: 'pve-node-a', vmid: 175, serverMatch: true, acknowledgeCode: true }, first = f.create();
+  await f.listed(first.id);
+  assert.equal((await f.requests.approve(first.id, input, f.authorize)).desktopId, 'pve-175');
+  // Its backup was restored as VM 200 and VM 175 deleted: the desktop followed it (vm-relocate.mjs).
+  assert.equal(f.store.relocateRegisteredVm(f.store.registeredVmTargets().find(value => value.desktopId === 'pve-175'), { node: 'pve-node-a', vmid: 200 }), 'moved');
+  // Proxmox gives the freed number to the next new Windows VM.
+  f.machines.clear(); f.machines.set(uuidNew, [{ node: 'pve-node-a', vmid: 200, name: 'FIRST' }]); f.machines.set(uuidOther, [{ node: 'pve-node-a', vmid: 175, name: 'SECOND' }]);
+  f.advance(3600000);
+  const second = f.create(metadata(uuidOther));
+  assert.deepEqual((await f.listed(second.id)).vmLookup.vm, { node: 'pve-node-a', vmid: 175, name: 'SECOND', desktopId: null, hasExistingHost: false });
+  const approved = await f.requests.approve(second.id, input, f.authorize);
+  assert.match(approved.desktopId, /^pve-[0-9]{1,12}$/, 'the only form released apps accept for a VM');
+  const row = id => ({ ...f.store.db.prepare('SELECT name,pve_vmid,pve_machine_uuid FROM desktops WHERE id=?').get(id) });
+  assert.deepEqual(row(approved.desktopId), { name: 'SECOND', pve_vmid: 175, pve_machine_uuid: uuidOther });
+  assert.deepEqual(row('pve-175'), { name: 'FIRST', pve_vmid: 200, pve_machine_uuid: uuidNew });
+  assert.equal(f.store.db.prepare('SELECT count(*) AS n FROM hosts').get().n, 2);
+  assert.equal((await f.requests.approve(second.id, input, f.authorize)).desktopId, approved.desktopId, 'a repeated approval answers the same');
+});
+
 test('a machine Proxmox lists as a VM cannot be registered as a local PC', async t => {
   const f = fixture(t), request = f.create(); await f.listed(request.id);
   await assert.rejects(f.requests.approveLocalPc(request.id, { name: 'Not a PC', acknowledgeCode: true, acknowledgeUnlinked: true }, f.authorize), error('host_request_matches_vm'));

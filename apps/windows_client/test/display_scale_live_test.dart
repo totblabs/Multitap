@@ -254,4 +254,111 @@ void main() {
     ]);
     await session.close();
   });
+
+  test('A scale chosen while the Host is away goes again once it is back', () async {
+    final socket = SessionSocket();
+    final session = RemoteSession(
+      connection: BrokerConnection.fromJson(
+        {
+          ..._connected(),
+          'sessionResumeProtocol': 'session-resume-v1',
+          'resumeGraceMs': 15000,
+        },
+        Uri.parse(_origin),
+        requestedDisplayScaleControl: true,
+        requestedSessionResume: true,
+      ),
+      token: 'fixture-only',
+      media: SessionMedia(),
+      dialer: (_, _) async => socket,
+    );
+    unawaited(session.start());
+    await flush();
+    List<Object?> scales() => [
+      for (final m in socket.sent)
+        if (m['type'] == 'display.scale') m['scale'],
+    ];
+    String event(String type) =>
+        jsonEncode({'type': type, 'sessionId': _sessionId});
+    String applied(int scale) => jsonEncode({
+      'type': 'display.scale.applied',
+      'sessionId': _sessionId,
+      'protocol': 'display-scale-v1',
+      'ok': true,
+      'scale': scale,
+      'maximum': 200,
+      'code': 0,
+    });
+    // Nothing chosen: a return sends nothing.
+    socket.incoming.add(event('session.resuming'));
+    await flush();
+    socket.incoming.add(event('session.resumed'));
+    await flush();
+    expect(scales(), isEmpty);
+    // Chosen while away: the relay drops it, and choosing it again sends
+    // nothing; the return sends it, though the Host reported the old one.
+    socket.incoming.add(event('session.resuming'));
+    await flush();
+    expect(session.resuming, isTrue);
+    expect(session.requestDisplayScale(150), isTrue);
+    expect(session.requestDisplayScale(150), isFalse);
+    socket.incoming.add(applied(100));
+    await flush();
+    socket.incoming.add(event('session.resumed'));
+    await flush();
+    expect(scales(), [150, 150]);
+    // Applied: a later return repeats nothing.
+    socket.incoming.add(applied(150));
+    await flush();
+    socket.incoming.add(event('session.resuming'));
+    await flush();
+    socket.incoming.add(event('session.resumed'));
+    await flush();
+    expect(scales(), [150, 150]);
+    expect(session.closed, isFalse);
+    await session.close();
+  });
+
+  test('The scale the connection asked for is not asked for again after a return', () async {
+    final socket = SessionSocket();
+    final session = RemoteSession(
+      connection: BrokerConnection.fromJson(
+        {
+          ..._connected(),
+          'displayScale': 150,
+          'sessionResumeProtocol': 'session-resume-v1',
+          'resumeGraceMs': 15000,
+        },
+        Uri.parse(_origin),
+        requestedDisplayScaleControl: true,
+        requestedDisplayScale: 150,
+        requestedSessionResume: true,
+      ),
+      token: 'fixture-only',
+      media: SessionMedia(),
+      dialer: (_, _) async => socket,
+    );
+    unawaited(session.start());
+    await flush();
+    expect(session.displayScaleWanted, 150);
+    // The Host reached 125 only (its own limit): the connect request was
+    // answered, and a return does not ask for it again.
+    socket.incoming.add(jsonEncode({
+      'type': 'display.scale.applied',
+      'sessionId': _sessionId,
+      'protocol': 'display-scale-v1',
+      'ok': true,
+      'scale': 125,
+      'maximum': 125,
+      'code': 0,
+    }));
+    await flush();
+    for (final type in ['session.resuming', 'session.resumed']) {
+      socket.incoming.add(jsonEncode({'type': type, 'sessionId': _sessionId}));
+      await flush();
+    }
+    expect(socket.sent.where((m) => m['type'] == 'display.scale'), isEmpty);
+    expect(session.closed, isFalse);
+    await session.close();
+  });
 }

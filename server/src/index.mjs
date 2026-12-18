@@ -4,14 +4,14 @@ import { Store } from './store.mjs';
 import { buildServer, VERSION } from './http.mjs';
 import { Vault } from './vault.mjs';
 import { selectServerUpdate } from './docker-update-check.mjs';
-import { loadTlsListener } from './tls-listener.mjs';
+import { loadTlsListener, servedCertificate, refreshServedCertificates } from './tls-listener.mjs';
 import { ServerAccessClient } from './server-access-client.mjs';
 import { ServerRestoreClient } from './server-restore-client.mjs';
 import { SelfAccess, selfAccessRestartCode } from './self-access.mjs';
 import { serverAccessListeners } from '../update/server-access-policy.mjs';
 import { startupSecurityWarnings } from './startup-security.mjs';
 import { setupGuide, containerRun } from './initial-setup.mjs';
-import { CertificateMonitor, pemCertificate } from './certificate-expiry.mjs';
+import { CertificateMonitor, monitoredOrigin } from './certificate-expiry.mjs';
 
 process.umask(0o077);
 let config;
@@ -53,10 +53,12 @@ try {
   store = new Store(join(config.dataDir, 'broker.sqlite'));
   const vault = Vault.open(join(config.dataDir, 'vault.key'));
   // tls-expiry-v1: the listeners' own certificates, filled in as they load below.
-  const presented = [], certificates = new CertificateMonitor({ store, listeners: presented, origin: config.publicOrigin });
+  const presented = [], certificates = new CertificateMonitor({ store, listeners: presented, origin: monitoredOrigin(config),
+    refresh: served => refreshServedCertificates(served, { report: value => console.log(JSON.stringify({ service: 'multitap-broker', ...value })) }) });
   for (let index = 0; index < listeners.length; index++) {
     const listener = listeners[index], tls = await loadTlsListener(listener.tlsFiles);
-    if (tls) presented.push(pemCertificate(tls.cert));
+    const served = tls ? servedCertificate(tls, listener.tlsFiles) : null;
+    if (served) presented.push(served);
     let current;
     try {
       if (index === 0) {
@@ -71,6 +73,7 @@ try {
           deploymentKind: config.deploymentKind, serverAddress: config.serverAddress, trustedProxies: config.trustedProxies, dataDir: config.dataDir, downloadDir: join(config.dataDir, 'downloads'), serverUpdate, relayOptions: { udp: config.udp, hostRoute: config.hostRoute, hostChannelRoute: config.hostChannelRoute, signinOptions: { enabled: false, qualifiedService: true } /* signed out -> Console, no in-stream sign-in */ } });
         current = server;
       } else current = server.createAdditionalListener(tls);
+      if (served) served.listener = current;
     } finally { tls?.key.fill(0); }
     await new Promise((resolve, reject) => { current.once('error', reject); current.listen(listener.port, listener.host, resolve); });
   }

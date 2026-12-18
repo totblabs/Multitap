@@ -107,6 +107,10 @@ class _NativeQueues {
       case 'pullSupersede':
       case 'pullRetire':
         return Future.value();
+      case 'stopCapture':
+        // Answered at once beside the STA. It stops only a capture still
+        // running there; this model's captures finish as they reach the STA.
+        return Future.value();
     }
     if (args.containsKey('pendingToken')) {
       pending.add(job);

@@ -62,10 +62,12 @@ class OnPasteClipboard extends scale.ScaleClipboard
 
   List<String> offersToDrop = const [];
   int drops = 0;
+  Completer<void>? dropGate;
   @override
   Future<List<String>> dropOffers(String owner) async {
     events.add('dropOffers');
     drops++;
+    await dropGate?.future;
     final ids = offersToDrop;
     offersToDrop = const [];
     return ids;
@@ -108,6 +110,7 @@ void main() {
     ClipboardBridge? with_,
     Duration linger = Duration.zero,
     Duration between = const Duration(seconds: 5),
+    Duration idle = const Duration(seconds: 30),
   }) => ClipboardSession(
     policy: const ClipboardPolicy.all(),
     url: Uri.parse(
@@ -119,6 +122,7 @@ void main() {
     dialer: (url, token) async => socket,
     pullLinger: linger,
     pullBetweenFiles: between,
+    idleTimeout: idle,
   );
   Future<void> connect([Map<String, dynamic>? ready]) async {
     final starting = session.start();
@@ -1195,6 +1199,73 @@ void main() {
       socket.emit(pullRequest('pullh-2', id));
       await base.settle();
       expect(sentOf('clipboard.chunk'), isNotEmpty);
+    });
+  });
+
+  group('a copy this PC is still reading', () {
+    Future<String?> outcome(Future<void> sending) => sending.then<String?>(
+      (_) => null,
+      onError: (Object failure) =>
+          failure is ClipboardTransferException ? failure.code : '$failure',
+    );
+
+    test('leaving the remote window while older offers are withdrawn ends the copy at once', () async {
+      final records = <ProductLogEntry>[];
+      final recording = ProductLog.instance.localRecords.listen(records.add);
+      addTearDown(recording.cancel);
+      await connect();
+      bridge.offerCapture = offerOf('tree', [pull.tree('a.txt', 3)], tops: 1);
+      final gate = bridge.dropGate = Completer<void>();
+      await session.setSharingActive(true);
+      final ended = outcome(session.sendLocal(automatic: true));
+      for (var i = 0; i < 100 && !bridge.events.contains('dropOffers'); i++) {
+        await base.settle();
+      }
+      expect(bridge.events, contains('dropOffers'));
+      // The user went back to another window of the PC.
+      await session.setSharingActive(false);
+      gate.complete();
+      await base.settle();
+      expect(
+        session.busy,
+        isFalse,
+        reason: 'not held until the idle limit ends it as the desktop not answering',
+      );
+      expect(await ended, 'clipboard_cancelled');
+      expect(bridge.events, isNot(contains('captureWithOffer')));
+      expect(sentOf('clipboard.offer'), isEmpty);
+      expect(session.failureQuiet, isTrue);
+      final end = records.lastWhere(
+        (entry) =>
+            entry.event == LogEvent.clipboard && entry.values['action'] == 2,
+      );
+      expect(end.code, 'clipboard_cancelled');
+    });
+
+    // The contents of a zip folder, mail attachments or a phone's photos are
+    // read into a private folder before the capture answers. The native reader
+    // gives up only after a minute without progress.
+    test('a slow read of virtual files is not ended by the idle limit', () async {
+      session = make(idle: const Duration(milliseconds: 1500));
+      await connect();
+      bridge.offerCapture = null;
+      bridge.captured = offerOf('tree', [pull.tree('a.txt', 3)], tops: 1);
+      final gate = bridge.captureGate = Completer<void>();
+      await session.setSharingActive(true);
+      final ended = outcome(session.sendLocal(automatic: true));
+      await Future<void>.delayed(const Duration(seconds: 3));
+      gate.complete();
+      final offer = await socket.nextMessage('clipboard.offer');
+      await socket.nextMessage('clipboard.entries');
+      // The deadline looks once a second: it looks at least once before the
+      // desktop's answer.
+      await Future<void>.delayed(const Duration(milliseconds: 1050));
+      socket.emit({
+        'type': 'clipboard.complete',
+        'requestId': offer['requestId'],
+      });
+      expect(await ended, isNull, reason: 'the idle time counts from the answer, not from before the read');
+      expect(session.error, isNull);
     });
   });
 }

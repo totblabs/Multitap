@@ -36,6 +36,21 @@ class LiveBroker extends TestBroker {
   }
 }
 
+/// A live broker whose next [failures] list reads fail with [failure].
+class FlakyLiveBroker extends LiveBroker {
+  int failures = 0;
+  Object failure = TimeoutException('list read');
+  @override
+  Future<List<BrokerDesktop>> desktops(String token) async {
+    if (failures > 0) {
+      failures--;
+      reads++;
+      throw failure;
+    }
+    return super.desktops(token);
+  }
+}
+
 class LiveUpdates extends ChangeNotifier implements DesktopUpdates {
   final controller = StreamController<void>.broadcast();
   int starts = 0;
@@ -72,6 +87,7 @@ void main() {
     WidgetTester t,
     LiveBroker api, {
     DesktopWatchFactory? watch,
+    DateTime Function() clock = DateTime.now,
   }) async {
     t.view.physicalSize = const Size(1440, 900);
     t.view.devicePixelRatio = 1;
@@ -82,6 +98,7 @@ void main() {
         api: api,
         desktopWatchFactory: watch,
         serverOrigin: Uri.parse('https://cloud.example.com'),
+        clock: clock,
       ),
     );
     await t.pumpAndSettle();
@@ -93,6 +110,51 @@ void main() {
 
   WorkspaceShell workspace(WidgetTester t) =>
       t.widget<WorkspaceShell>(find.byType(WorkspaceShell));
+
+  for (final (name, failure) in <(String, Object)>[
+    ('a timeout', TimeoutException('list read')),
+    ('a server error', const BrokerException('internal_error', 500)),
+  ]) {
+    testWidgets(
+      'A check the launcher makes itself keeps the list after $name and reads it again soon',
+      (t) async {
+        var now = DateTime.now();
+        final api = FlakyLiveBroker()
+          ..assigned = [liveDesktop('running', host: true)]
+          ..failure = failure;
+        final updates = LiveUpdates();
+        await login(t, api, watch: (_, _) => updates, clock: () => now);
+        updates.ready();
+        for (var i = 0; i < 4; i++) {
+          await t.pump();
+        }
+        expect(workspace(t).machines, hasLength(1));
+        // 자세히 asks the broker again, and that one read fails.
+        api.failures = 1;
+        final reads = api.reads;
+        await t.tap(find.byKey(const Key('desktop-more-live-vm')));
+        await t.pumpAndSettle();
+        await t.tap(find.byKey(const Key('details-live-vm')));
+        for (var i = 0; i < 4; i++) {
+          await t.pump(const Duration(milliseconds: 100));
+        }
+        expect(api.reads, reads + 1);
+        expect(workspace(t).machines, hasLength(1));
+        expect(workspace(t).error, isNotNull);
+        // The channel stays up with nothing new to say: the list is read
+        // again by itself, after the wait a failure sets.
+        now = now.add(const Duration(seconds: 3));
+        await t.pump(const Duration(seconds: 2));
+        for (var i = 0; i < 4; i++) {
+          await t.pump();
+        }
+        expect(api.reads, reads + 2);
+        expect(workspace(t).machines, hasLength(1));
+        expect(workspace(t).error, isNull);
+        await t.pumpWidget(const SizedBox.shrink());
+      },
+    );
+  }
 
   testWidgets(
     'Authenticated desktop events refresh immediately, drain a newer change and close on confirmed logout',

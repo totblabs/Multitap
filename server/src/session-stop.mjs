@@ -2,6 +2,11 @@ import {randomUUID} from 'node:crypto';
 import {HttpError} from './errors.mjs';
 
 export const sessionStopProtocol='stop-v1';
+// Why the client ended its stream ({type:'session.stop'}): client_failed when
+// the app ends it after its own failure (a stalled decoder, no picture, a
+// silent Host), so the connection history does not show a failure as the
+// user's own disconnect. Anything else, older apps included, is the user's stop.
+export const clientStopReason=value=>value?.reason==='client_failed'?'client_failed':'client_stopped';
 const uuid=/^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/i;
 const resultFields=['type','sessionId','sessionStopProtocol','stopRequestId','workerQuiescent','profileRequired','profileRestored'];
 // The Host's own report that a secure desktop (a UAC prompt, Ctrl+Alt+Del) of

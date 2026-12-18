@@ -12,7 +12,7 @@ import 'package:multitap_client/ui/sign_in_screen.dart';
 import 'package:multitap_client/ui/themed_app.dart';
 import 'package:multitap_client/ui/workspace_header.dart';
 
-import 'auth_flow_test.dart' show TestLoginMemory, fixtureOrigin;
+import 'auth_flow_test.dart' show TestBroker, TestLoginMemory, fixtureOrigin;
 import 'session_renewal_test.dart' show RenewingBroker, VirtualClock;
 
 class _Guard implements WindowCloseGuard {
@@ -395,13 +395,17 @@ void main() {
       return completer.future;
     }
 
-    Future<void> pumpClient(WidgetTester t) async {
+    Future<void> pumpClient(
+      WidgetTester t, {
+      Future<void> Function({bool windowsEnding})? beforeExit,
+    }) async {
       final appearance = AppAppearance();
       addTearDown(appearance.dispose);
       await t.pumpWidget(
         ThemedApp(
           appearance: appearance,
           confirmExit: true,
+          beforeExit: beforeExit,
           trayMemory: SessionLauncherMemory(),
           home: Scaffold(
             body: WorkspaceHeader(
@@ -477,6 +481,122 @@ void main() {
       );
     });
 
+    testWidgets('a quiet native quit (tray menu, installer, update) asks '
+        'nothing: the sign-in ends first, then the window closes', (t) async {
+      final ending = Completer<void>();
+      var asked = 0;
+      await pumpClient(
+        t,
+        beforeExit: ({bool windowsEnding = false}) {
+          asked++;
+          return ending.future;
+        },
+      );
+      late Future<void> request;
+      await t.runAsync(() async {
+        request = nativeSays('multitap/window/close', 'requested', {
+          'sessions': false,
+          'quiet': true,
+        });
+      });
+      await t.pump();
+      expect(find.byKey(const Key('exit-confirm-dialog')), findsNothing);
+      expect(asked, 1);
+      expect(
+        calls['multitap/window/close']!.where((c) => c.method == 'close'),
+        isEmpty,
+        reason: 'the window waits for the sign-in to end',
+      );
+      ending.complete();
+      await t.pumpAndSettle();
+      await t.runAsync(() => request);
+      expect(
+        calls['multitap/window/close']!.where((c) => c.method == 'close'),
+        hasLength(1),
+      );
+    });
+
+    testWidgets('Windows ending the session (logoff, shutdown) asks nothing '
+        'and tells the sign-out that there is little time', (t) async {
+      final endings = <bool>[];
+      await pumpClient(
+        t,
+        beforeExit: ({bool windowsEnding = false}) async {
+          endings.add(windowsEnding);
+        },
+      );
+      for (final ending in [true, false]) {
+        late Future<void> request;
+        await t.runAsync(() async {
+          request = nativeSays('multitap/window/close', 'requested', {
+            'sessions': true,
+            'quiet': true,
+            if (ending) 'ending': true,
+          });
+        });
+        await t.pumpAndSettle();
+        await t.runAsync(() => request);
+        expect(find.byKey(const Key('exit-confirm-dialog')), findsNothing);
+      }
+      expect(endings, [true, false]);
+      expect(
+        calls['multitap/window/close']!.where((c) => c.method == 'close'),
+        hasLength(2),
+      );
+    });
+
+    testWidgets('a confirmed quit ends the sign-in before the window closes; '
+        '취소 ends nothing; a failed sign-out still exits', (t) async {
+      final order = <String>[];
+      var fail = false;
+      await pumpClient(
+        t,
+        beforeExit: ({bool windowsEnding = false}) async {
+          order.add('sign-out');
+          if (fail) throw StateError('server unreachable');
+        },
+      );
+      final messenger =
+          TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger;
+      messenger.setMockMethodCallHandler(
+        const MethodChannel('multitap/window/close'),
+        (call) async {
+          order.add(call.method);
+          return true;
+        },
+      );
+      Future<void> ask() async {
+        late Future<void> request;
+        await t.runAsync(() async {
+          request = nativeSays('multitap/window/close', 'requested', {
+            'sessions': true,
+          });
+        });
+        await t.pumpAndSettle();
+        expect(find.byKey(const Key('exit-confirm-dialog')), findsOneWidget);
+        await t.tap(find.byKey(const Key('exit-cancel')));
+        await t.pumpAndSettle();
+        await t.runAsync(() => request);
+        expect(order, isEmpty);
+        await t.runAsync(() async {
+          request = nativeSays('multitap/window/close', 'requested', {
+            'sessions': true,
+          });
+        });
+        await t.pumpAndSettle();
+        await t.tap(find.byKey(const Key('exit-confirm')));
+        await t.pumpAndSettle();
+        await t.runAsync(() => request);
+      }
+
+      await ask();
+      expect(order, ['sign-out', 'close']);
+      order.clear();
+      fail = true;
+      await ask();
+      expect(order, ['sign-out', 'close']);
+    });
+
     testWidgets('the account menu asks the window whether sessions are open', (
       t,
     ) async {
@@ -504,6 +624,212 @@ void main() {
         calls['multitap/window/close']!.where((c) => c.method == 'close'),
         hasLength(1),
       );
+    });
+  });
+
+  group('완전 종료 ends the sign-in at the server', () {
+    final closes = <MethodCall>[];
+    setUp(() {
+      closes.clear();
+      final messenger =
+          TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger;
+      messenger.setMockMethodCallHandler(
+        const MethodChannel('multitap/window/close'),
+        (call) async {
+          if (call.method == 'close') closes.add(call);
+          return true;
+        },
+      );
+      messenger.setMockMethodCallHandler(
+        const MethodChannel('multitap/window'),
+        (call) async => call.method == 'hasSessionWindows' ? false : null,
+      );
+      addTearDown(() {
+        messenger.setMockMethodCallHandler(
+          const MethodChannel('multitap/window/close'),
+          null,
+        );
+        messenger.setMockMethodCallHandler(
+          const MethodChannel('multitap/window'),
+          null,
+        );
+      });
+    });
+
+    Future<TestBroker> start(WidgetTester t, {bool signIn = true}) async {
+      final api = TestBroker();
+      t.view.physicalSize = const Size(1440, 900);
+      t.view.devicePixelRatio = 1;
+      addTearDown(t.view.resetPhysicalSize);
+      addTearDown(t.view.resetDevicePixelRatio);
+      await t.pumpWidget(
+        MultitapApp(
+          api: api,
+          serverOrigin: fixtureOrigin,
+          loginMemory: TestLoginMemory(),
+          confirmExit: true,
+          tray: _Tray(),
+        ),
+      );
+      await t.pumpAndSettle();
+      if (!signIn) return api;
+      await t.enterText(find.byKey(const Key('sign-in-id')), 'alice');
+      await t.enterText(find.byKey(const Key('sign-in-password')), 'secret-pass');
+      await t.tap(find.byKey(const Key('login-submit')));
+      await t.pumpAndSettle();
+      expect(find.byKey(const Key('workspace-account')), findsOneWidget);
+      return api;
+    }
+
+    Future<void> quitFromMenu(WidgetTester t) async {
+      await _openMenu(t);
+      await t.tap(find.byKey(const Key('quit-app')));
+      await t.pump();
+    }
+
+    testWidgets('from the account menu: one sign-out, then the window closes', (
+      t,
+    ) async {
+      final api = await start(t);
+      await quitFromMenu(t);
+      await t.pumpAndSettle();
+      expect(api.logouts, 1);
+      expect(closes, hasLength(1));
+      expect(find.byKey(const Key('exit-confirm-dialog')), findsNothing);
+    });
+
+    testWidgets('a server that does not answer holds the exit at most 3 s', (
+      t,
+    ) async {
+      final api = await start(t)..logoutAnswer = Completer<void>();
+      await quitFromMenu(t);
+      expect(api.logouts, 1);
+      await t.pump(const Duration(milliseconds: 2900));
+      expect(closes, isEmpty);
+      await t.pump(const Duration(milliseconds: 200));
+      await t.pump();
+      expect(closes, hasLength(1));
+    });
+
+    testWidgets('the native quiet quit signs out too, without a question', (
+      t,
+    ) async {
+      final api = await start(t);
+      await t.runAsync(
+        () => TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger
+            .handlePlatformMessage(
+              'multitap/window/close',
+              const StandardMethodCodec().encodeMethodCall(
+                const MethodCall('requested', {'sessions': false, 'quiet': true}),
+              ),
+              (_) {},
+            ),
+      );
+      await t.pumpAndSettle();
+      expect(find.byKey(const Key('exit-confirm-dialog')), findsNothing);
+      expect(api.logouts, 1);
+      expect(closes, hasLength(1));
+    });
+
+    testWidgets('Windows ending the session signs out too and holds Windows '
+        'at most 0.8 s for a server that does not answer', (t) async {
+      final api = await start(t)..logoutAnswer = Completer<void>();
+      unawaited(
+        TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger
+            .handlePlatformMessage(
+              'multitap/window/close',
+              const StandardMethodCodec().encodeMethodCall(
+                const MethodCall('requested', {
+                  'sessions': false,
+                  'quiet': true,
+                  'ending': true,
+                }),
+              ),
+              (_) {},
+            ),
+      );
+      await t.pump();
+      expect(find.byKey(const Key('exit-confirm-dialog')), findsNothing);
+      expect(api.logouts, 1);
+      await t.pump(const Duration(milliseconds: 700));
+      expect(closes, isEmpty);
+      await t.pump(const Duration(milliseconds: 200));
+      await t.pump();
+      expect(closes, hasLength(1));
+    });
+
+    testWidgets('from the sign-in screen nothing is sent to the server', (
+      t,
+    ) async {
+      final api = await start(t, signIn: false);
+      await t.tap(find.byKey(const Key('login-quit-app')));
+      await t.pumpAndSettle();
+      expect(api.logouts, 0);
+      expect(closes, hasLength(1));
+    });
+  });
+
+  group('the remote windows and the sign-out before an exit', () {
+    testWidgets('a quit waits for the remote windows to close, then signs out', (
+      t,
+    ) async {
+      final order = <String>[];
+      final closing = Completer<void>();
+      var done = false;
+      unawaited(
+        endSignInBeforeExit(
+          closeWindows: () {
+            order.add('close windows');
+            return closing.future;
+          },
+          signOut: () async => order.add('sign out'),
+        ).then((_) => done = true),
+      );
+      await t.pump(const Duration(seconds: 10));
+      expect(order, ['close windows'], reason: 'none of them ends as signed out');
+      closing.complete();
+      await t.pump();
+      expect(order, ['close windows', 'sign out']);
+      expect(done, isTrue);
+    });
+
+    testWidgets('Windows ending the session: each window was asked (it sends its '
+        'end at once); the sign-out does not wait for one still closing', (
+      t,
+    ) async {
+      final order = <String>[];
+      var done = false;
+      unawaited(
+        endSignInBeforeExit(
+          closeWindows: () {
+            order.add('close windows');
+            return Completer<void>().future;
+          },
+          signOut: () async => order.add('sign out'),
+          windowsEnding: true,
+        ).then((_) => done = true),
+      );
+      await t.pump(const Duration(milliseconds: 900));
+      expect(order, ['close windows']);
+      await t.pump(const Duration(milliseconds: 150));
+      expect(order, ['close windows', 'sign out']);
+      expect(done, isTrue);
+      expect(
+        windowsEndingCloseLimit + windowsEndingSignOutLimit,
+        lessThan(const Duration(seconds: 2)),
+        reason: 'inside the wait the window gives Windows',
+      );
+    });
+
+    testWidgets('a window that fails to close does not stop the sign-out', (
+      t,
+    ) async {
+      var signedOut = false;
+      await endSignInBeforeExit(
+        closeWindows: () async => throw StateError('native close failed'),
+        signOut: () async => signedOut = true,
+      );
+      expect(signedOut, isTrue);
     });
   });
 

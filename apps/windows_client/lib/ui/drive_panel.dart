@@ -255,6 +255,12 @@ class _DrivePanelState extends State<DrivePanel> {
           dialogKey: const Key('drive-add-confirm'),
           confirmKey: const Key('drive-add-confirm-yes'),
           cancelKey: const Key('drive-add-confirm-no'),
+          // The panel's own question keeps the bar's panel open behind it,
+          // so a share that then fails can say why there. A panel already
+          // gone (closed during the picker) still gets the question.
+          routeSettings: mounted
+              ? AnchoredPanelRoute.ownedDialogSettings(context)
+              : null,
         );
       },
     );

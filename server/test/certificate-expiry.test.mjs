@@ -6,7 +6,12 @@ import { Store } from '../src/store.mjs';
 import { Vault } from '../src/vault.mjs';
 import { buildServer } from '../src/http.mjs';
 import { newToken, tokenHash } from '../src/security.mjs';
-import { CertificateMonitor, probeCertificate, pemCertificate, certificateAuditEvent } from '../src/certificate-expiry.mjs';
+import { mkdtemp, rm, writeFile } from 'node:fs/promises';
+import { createServer as createHttpsServer } from 'node:https';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { CertificateMonitor, probeCertificate, pemCertificate, certificateAuditEvent, monitoredOrigin } from '../src/certificate-expiry.mjs';
+import { loadTlsListener, servedCertificate, refreshServedCertificates } from '../src/tls-listener.mjs';
 
 const DAY = 86400000;
 // A self-signed P-256 certificate built here, so the test needs no OpenSSL.
@@ -79,6 +84,39 @@ test('The probe reads the certificate a TLS server presents, and a PEM listener 
   const closed = createTlsServer({ cert, key }); await new Promise(resolve => closed.listen(0, '127.0.0.1', resolve));
   const port = closed.address().port; await new Promise(resolve => closed.close(resolve));
   await assert.rejects(probeCertificate(`https://127.0.0.1:${port}`, 2000));
+});
+
+test('A renewed certificate file is presented without a restart; files that do not load leave the one in use', async t => {
+  const directory = await mkdtemp(join(tmpdir(), 'multitap-cert-')), files = { certFile: join(directory, 'cert.pem'), keyFile: join(directory, 'key.pem') };
+  const until = days => new Date(Math.floor((Date.now() + days * DAY) / 1000) * 1000);
+  const write = async pair => { await writeFile(files.certFile, pair.cert, { mode: 0o600 }); await writeFile(files.keyFile, pair.key, { mode: 0o600 }); };
+  const first = selfSigned(until(10)), second = selfSigned(until(90)); await write(first);
+  const tls = await loadTlsListener(files), listener = createHttpsServer(tls, (_req, res) => res.end()), served = servedCertificate(tls, files); tls.key.fill(0);
+  served.listener = listener;
+  await new Promise(resolve => listener.listen(0, '127.0.0.1', resolve));
+  const store = new Store(':memory:'), logged = [];
+  t.after(async () => { await new Promise(resolve => listener.close(resolve)); store.close(); await rm(directory, { recursive: true, force: true }); });
+  const monitor = new CertificateMonitor({ store, listeners: [served], refresh: list => refreshServedCertificates(list, { report: value => logged.push(value.event) }) });
+  const presented = async () => (await probeCertificate(`https://127.0.0.1:${listener.address().port}`)).fingerprint;
+  assert.equal((await monitor.check()).state, 'warning'); assert.equal(await presented(), pemCertificate(first.cert).fingerprint); assert.deepEqual(logged, []);
+  // The renewal has written one of the two files: they do not match.
+  await writeFile(files.certFile, second.cert, { mode: 0o600 });
+  assert.equal((await monitor.check()).state, 'warning'); await monitor.check();
+  assert.equal(await presented(), pemCertificate(first.cert).fingerprint); assert.deepEqual(logged, ['tls_certificate_unreadable'], 'said once');
+  await write(second);
+  const status = await monitor.check();
+  assert.equal(status.state, 'ok'); assert.equal(status.expiresAt, until(90).toISOString().replace(/T.*/, status.expiresAt.slice(10)));
+  assert.equal(await presented(), pemCertificate(second.cert).fingerprint); assert.deepEqual(logged, ['tls_certificate_unreadable', 'tls_certificate_replaced']);
+  await monitor.check(); assert.equal(logged.length, 2);
+});
+
+test('With plain HTTP as the main address the HTTPS address beside it is the one checked', () => {
+  const access = (enabled, origin) => ({ https: { enabled, origin } });
+  assert.equal(monitoredOrigin({ publicOrigin: 'https://vdi.fixture.invalid', accessConfig: access(true, 'https://vdi.fixture.invalid') }), 'https://vdi.fixture.invalid');
+  assert.equal(monitoredOrigin({ publicOrigin: 'http://10.0.0.5:18480', accessConfig: access(true, 'https://vdi.fixture.invalid') }), 'https://vdi.fixture.invalid');
+  assert.equal(monitoredOrigin({ publicOrigin: 'http://10.0.0.5:18480', accessConfig: access(false, null) }), 'http://10.0.0.5:18480');
+  assert.equal(monitoredOrigin({ publicOrigin: 'https://vdi.fixture.invalid' }), 'https://vdi.fixture.invalid');
+  assert.equal(monitoredOrigin({ publicOrigin: null }), null);
 });
 
 test('server-info carries the certificate status to the administrator console', async t => {

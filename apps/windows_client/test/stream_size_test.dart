@@ -942,6 +942,75 @@ void main() {
     );
 
     test(
+      'decode-path-v1: a CPU trial the Host had to slow still ends, back on the hardware path',
+      () async {
+        final dir = Directory.systemTemp.createTempSync('decode-path-trial');
+        final store = DecodeSettings(File('${dir.path}/decoding.json'));
+        await DecodeSettings.init(store, adapter: '1002:164e');
+        // On record: the hardware path late in every fast second, and a CPU
+        // trial one second short of a decision, its decoder busy throughout.
+        DecodeSettings.observe(
+          hardwarePath: true,
+          seconds: 61,
+          delayMs: 30,
+          frameMs: 1000 / 60,
+          decoderBusy: false,
+        );
+        DecodeSettings.observe(
+          hardwarePath: false,
+          seconds: 59,
+          delayMs: 9,
+          frameMs: 1000 / 60,
+          decoderBusy: true,
+        );
+        expect(DecodeSettings.reason, DecodePathReason.cpuMeasuring);
+        final (session, _, media, running) = await open(
+          _connection(1080, 2400),
+          _info(1080, 2400, 1080, 2400),
+        );
+        // The CPU path at 45 pictures a second (the Host slowed it), first
+        // with the decoder at ease, then busy 90 % of the time.
+        var pictures = 0, ticks = 0, busyMs = 0.0, share = 0.2;
+        final feed = Timer.periodic(const Duration(milliseconds: 100), (_) {
+          pictures += ++ticks % 2 == 0 ? 5 : 4;
+          busyMs += 100 * share;
+          media.extra = {
+            'publishDelayTotalMs': pictures * 9.0,
+            'publishDelayFrames': pictures,
+            'texturePath': 0,
+            'decodeTier': 0,
+            'decodeBusyMs': busyMs,
+          };
+        });
+        await Future<void>.delayed(const Duration(milliseconds: 2300));
+        expect(
+          DecodeSettings.reason,
+          DecodePathReason.cpuMeasuring,
+          reason: 'a slow stream at ease is no measure of a path',
+        );
+        share = 0.9;
+        // Statistics are read once a second: up to two readings to be busy.
+        await Future<void>.delayed(const Duration(milliseconds: 4300));
+        expect(DecodeSettings.reason, DecodePathReason.hardwareStill);
+        // The trial is over: slow seconds count for nothing again.
+        await DecodeSettings.remember();
+        final decided = (await store.loadPaths())['1002:164e']!.cpu.seconds;
+        await Future<void>.delayed(const Duration(milliseconds: 2300));
+        await DecodeSettings.remember();
+        expect(
+          (await store.loadPaths())['1002:164e']!.cpu.seconds,
+          decided,
+        );
+        feed.cancel();
+        await session.close();
+        await running;
+        await media.events.close();
+        await DecodeSettings.init(DecodeSettings(File('${dir.path}/none.json')));
+        dir.deleteSync(recursive: true);
+      },
+    );
+
+    test(
       'a picture above the declared decoder limits ends the stream',
       () async {
         final (session, socket, media, running) = await open(

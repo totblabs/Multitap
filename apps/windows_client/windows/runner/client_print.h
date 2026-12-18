@@ -5,8 +5,11 @@
 #include <objidl.h>
 #include <functional>
 #include <cstdint>
+#include <map>
 #include <memory>
 #include <string>
+#include <thread>
+#include <utility>
 #include <vector>
 
 namespace multitap {
@@ -38,10 +41,13 @@ LocalPdfPreview PreviewLocalPdf(const std::wstring& path, int page);
 // [progress] (optional) is told after every page handed to the print control:
 // (pages done, pages in all, copies included); called on the printing thread.
 using PrintProgressFn = std::function<void(int done, int total)>;
-LocalPrintOutcome PrintLocalPdf(const std::wstring& path, const std::wstring& printer, int copies, const std::wstring& title, const PrintProgressFn& progress = nullptr);
+// [stop], when set, ends the wait for the spooler's report (the job is the spooler's by then).
+LocalPrintOutcome PrintLocalPdf(const std::wstring& path, const std::wstring& printer, int copies, const std::wstring& title, const PrintProgressFn& progress = nullptr,
+                                HANDLE stop = nullptr);
 // The same, with the printer driver's output written to [output] (print to
 // file) instead of the printer's port; for the native smoke test.
-LocalPrintOutcome PrintLocalPdfToStream(const std::wstring& path, const std::wstring& printer, int copies, const std::wstring& title, IStream* output, const PrintProgressFn& progress = nullptr);
+LocalPrintOutcome PrintLocalPdfToStream(const std::wstring& path, const std::wstring& printer, int copies, const std::wstring& title, IStream* output, const PrintProgressFn& progress = nullptr,
+                                        HANDLE stop = nullptr);
 // Asks where to save (Windows' save dialog over [owner]) and writes a copy
 // there, never through a link or into a file with other names (hard links).
 LocalPrintOutcome SaveLocalPdf(HWND owner, const std::wstring& path, const std::wstring& suggestedName);
@@ -50,6 +56,8 @@ class ClientPrintChannel {
  public:
   static constexpr UINT completed_message = WM_APP + 191;
   explicit ClientPrintChannel(HWND reply_window);
+  // Answers every request on this (the UI) thread and does not wait for the
+  // worker: a print still sending its pages goes on by itself (FinishClosed).
   ~ClientPrintChannel();
   // printers / pages / preview / print run on a worker thread (MTA); save shows its
   // dialog on the calling (UI) thread.
@@ -58,7 +66,18 @@ class ClientPrintChannel {
   void Complete();
   // The running print job's progress (pages done / in all), or 0/0 when none.
   void Progress(int& done, int& total) const;
+  // Tests only: stands in for PrintLocalPdf in "print" ([stop] is set when the window closes).
+  static inline std::function<LocalPrintOutcome(const std::wstring& path, const std::wstring& printer, int copies, const std::wstring& title,
+                                                const PrintProgressFn& progress, HANDLE stop)> test_print;
+  // At the app's end: waits for the workers of closed windows (a print still
+  // sending its pages; none waits for the spooler's report any longer).
+  static void FinishClosed();
  private:
-  struct State; std::unique_ptr<State> state_;
+  struct State;
+  std::shared_ptr<State> state_;
+  std::thread thread_;
+  // Requests waiting for their answer, by job number: the method and its result.
+  std::map<uint64_t, std::pair<std::string, std::unique_ptr<flutter::MethodResult<flutter::EncodableValue>>>> waiting_;
+  uint64_t next_job_ = 0;
 };
 }

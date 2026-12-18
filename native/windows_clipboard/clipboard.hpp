@@ -120,6 +120,9 @@ struct VirtualStageOptions {
   std::chrono::milliseconds idle{60000};
   // Called on the waiting thread about every 100 ms while progress changes: bytes staged so far, items done, items in all.
   std::function<void(uint64_t bytes, size_t done, size_t total)> progress;
+  // Asked on the waiting thread about every 100 ms: true ends the wait at once (clipboard_cancelled), and the copy is dropped when
+  // its current source call returns. The caller's way out: its window closing, the copy no longer wanted.
+  std::function<bool()> stop;
 };
 // The materialised copy. Destroying the last reference deletes the folder, so whoever still reads the files (an offer, a send)
 // keeps it alive through Snapshot::staged.
@@ -156,6 +159,11 @@ struct ReadOptions {
   // Negotiated settled text/image read, bound to the actual observed source.
   std::optional<DWORD> expectedSequence;
   bool textImageOnly = false;
+  // Read by a thread other than the one that published this process's clipboard content (the Windows client's file-serving thread):
+  // what a window of this process owns reads as unsupported_clipboard_format, decided while the clipboard is held open, so none of our
+  // delayed formats is rendered for this read (the publishing thread may be busy or waiting for the peer, and the peer's offer would be
+  // pulled without a paste).
+  bool foreignOnly = false;
 };
 
 // Content operations are explicit and policy filtered. The separate change_watch
@@ -179,7 +187,8 @@ Snapshot read(HWND owner, bool allowText, bool allowFiles);
 Snapshot read(HWND owner, const ReadOptions& options);
 // The current clipboard content asks not to be read by clipboard monitors: password managers mark a copied password with
 // "ExcludeClipboardContentFromMonitorProcessing" (or the older "Clipboard Viewer Ignore"). Automatic sharing skips such a copy
-// as clipboard_policy_denied, a code every peer and broker treats as quiet; a transfer the user starts still sends it. Needs no open clipboard.
+// as clipboard_policy_denied, a code every peer and broker treats as quiet; a transfer the user starts still sends it (on the
+// client: a paste in the desktop, told by the detail "protected"). Needs no open clipboard.
 bool sensitiveContentIsCurrent();
 // Which kinds of content are on the clipboard now, from IsClipboardFormatAvailable alone (nothing is opened or read, so a
 // delayed-rendering owner is never asked for data): 1 CF_HDROP, 2 "Shell IDList Array", 4 FileGroupDescriptorW (virtual

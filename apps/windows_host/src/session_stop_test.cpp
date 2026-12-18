@@ -13,6 +13,14 @@ struct SessionStopTestAccess {
     bridge.trackTunnelClosed();
     return bridge.stopped_;
   }
+  // A track control sent while the stream's worker pipe is `pipe` (the tunnel's receiving thread).
+  static void trackControl(ServiceBridge& bridge,HANDLE pipe,const std::string& id){
+    bridge.id_=id;bridge.stopped_=false;bridge.stopping_=false;bridge.pipe_=pipe;
+    bridge.trackControl("{\"type\":\"input.reset\",\"sessionId\":"+jsonQuote(id)+'}',id,true);
+    bridge.pipe_=nullptr;
+  }
+  static bool stopped(ServiceBridge& bridge){return bridge.stopped_;}
+  static HANDLE relayWake(ServiceBridge& bridge){return bridge.relayWake_.value;}
   static void state(ServiceBridge& bridge,const std::string& id,bool quiescent){
     bridge.id_=id;bridge.sessionModeIsStream_=true;bridge.workerQuiescent_=quiescent;
     bridge.nativeStopGuard_=false;bridge.profileSession_=false;
@@ -127,6 +135,28 @@ void serviceCases(){
   ServiceBridge service(Credentials{});
   stopCheck(!SessionStopTestAccess::closedTrackTunnelStopsWorker(service,true),"A track socket closing during stop cancelled the worker's restore");
   stopCheck(SessionStopTestAccess::closedTrackTunnelStopsWorker(service,false),"A track socket closing unexpectedly left the worker running");
+  // A track control the worker's pipe refuses (its worker ended). The relay's end decides what the broker hears
+  // (worker_session_end.hpp): this write wakes it and marks nothing stopped. It used to set the stream stopped
+  // and drop the track socket, so the relay's end told the broker nothing and the broker held the dropped
+  // socket as a network loss (30 s) before ending with the wrong reason.
+  {ServiceBridge bridge(Credentials{});
+    const auto pipePair=[](const wchar_t* name,WinHandle& server,WinHandle& client){
+      server=WinHandle(CreateNamedPipeW(name,PIPE_ACCESS_DUPLEX|FILE_FLAG_OVERLAPPED,PIPE_TYPE_BYTE|PIPE_READMODE_BYTE|PIPE_WAIT,1,65536,65536,0,nullptr));
+      if(server.value==INVALID_HANDLE_VALUE)server.value=nullptr;
+      client=WinHandle(CreateFileW(name,GENERIC_READ|GENERIC_WRITE,0,nullptr,OPEN_EXISTING,FILE_FLAG_OVERLAPPED,nullptr));
+      if(client.value==INVALID_HANDLE_VALUE)client.value=nullptr;
+      return server.value&&client.value;};
+    const std::wstring base=L"\\\\.\\pipe\\multitap-track-control-"+std::to_wstring(GetCurrentProcessId());
+    WinHandle ended,endedPeer,later,laterPeer;
+    stopCheck(pipePair((base+L"-ended").c_str(),ended,endedPeer)&&pipePair((base+L"-later").c_str(),later,laterPeer),"Own track control pipes unavailable");
+    endedPeer=WinHandle();
+    stopCheck(WaitForSingleObject(SessionStopTestAccess::relayWake(bridge),0)==WAIT_TIMEOUT,"The relay's wake was set before any track control");
+    SessionStopTestAccess::trackControl(bridge,ended.value,stopSessionId);
+    stopCheck(!SessionStopTestAccess::stopped(bridge),"A refused track control marked the stream stopped: the relay's end would tell the broker nothing");
+    stopCheck(WaitForSingleObject(SessionStopTestAccess::relayWake(bridge),0)==WAIT_OBJECT_0,"A refused track control left the relay waiting for its next packet");
+    SessionStopTestAccess::trackControl(bridge,later.value,stopSessionId);DWORD queued=0;
+    stopCheck(PeekNamedPipe(laterPeer.value,nullptr,0,nullptr,&queued,nullptr)&&queued==0,"A track control after a refused one was written to the ended worker's pipe");
+  }
   SessionStopTestAccess::state(service,stopSessionId,false);
   stopCheck(!service.stopSession(stopSessionId).workerQuiescent,"Nonjoinable thread was mistaken for verified worker-process exit");
   SessionStopTestAccess::state(service,stopSessionId,true);

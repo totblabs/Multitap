@@ -324,6 +324,40 @@ void main() {
     expect(find.textContaining('아직 확인하지 못했어요'), findsOneWidget);
   });
 
+  // The Host could not make the temporary file, write it or move it into
+  // place, could not read its settings first, or the helper never started:
+  // nothing changed, so the operation ends (it used to hold the window).
+  for (final code in [
+    'encoder_settings_save_failed',
+    'encoder_settings_unavailable',
+    hostSettingsNotStarted,
+  ]) {
+    testWidgets('a save that changed nothing ($code) ends the operation', (
+      t,
+    ) async {
+      final api = _Api()..failWith = code;
+      final pending = <bool>[];
+      await _open(t, api, pending: pending.add);
+      await _choose(t, 'mft');
+      expect(api.saves, hasLength(1));
+      expect(pending, [true, false]);
+      expect(_enabled(t, 'mft'), isTrue);
+      expect(
+        t.widget<RadioGroup<String>>(find.byType(RadioGroup<String>).first)
+            .groupValue,
+        'x264',
+      );
+      if (code == 'encoder_settings_save_failed') {
+        expect(find.text(l10n.encoderSettingsNotSaved), findsOneWidget);
+      }
+      // The next choice is sent at once, against the unchanged revision.
+      await _choose(t, 'mft');
+      expect(api.saves, hasLength(2));
+      expect(api.saves.last['expectedRevision'], List.filled(64, 'a').join());
+      expect(pending, [true, false, true, false]);
+    });
+  }
+
   testWidgets(
     'a revision conflict reloads the saved choice and says so',
     (t) async {
@@ -370,6 +404,38 @@ void main() {
     expect(api.saves.single['adapterId'], 'fedcba98:76543210');
     expect(find.byKey(const Key('host-encoder-adapter-label')), findsNothing);
     expect(find.text('적용했어요'), findsOneWidget);
+  });
+
+  testWidgets(
+    'a saved GPU that Windows no longer lists is chosen again, even the only one',
+    (t) async {
+      // Saved before a restart; Windows gave the GPU another identity since.
+      final api = _Api()
+        ..settings = encoderFixture(backend: 'gpu', adapter: _second);
+      await _open(t, api);
+      const missing = '저장한 GPU를 찾지 못했어요. 쓸 GPU를 다시 고르세요.';
+      expect(find.text(missing), findsOneWidget);
+      // Choosing GPU again does nothing (it is chosen); the GPU row does.
+      await _choose(t, 'gpu');
+      expect(api.saves, isEmpty);
+      await t.tap(find.byKey(const Key('host-encoder-adapter-fedcba98:76543210')));
+      await t.pumpAndSettle();
+      expect(api.saves.single['backend'], 'gpu');
+      expect(api.saves.single['adapterId'], 'fedcba98:76543210');
+      expect(find.text(missing), findsNothing);
+      expect(find.byKey(const Key('host-encoder-adapter-label')), findsNothing);
+      expect(find.text('적용했어요'), findsOneWidget);
+    },
+  );
+
+  testWidgets('an unread GPU list never calls the saved GPU missing', (
+    t,
+  ) async {
+    final api = _Api()
+      ..settings = encoderFixture(backend: 'gpu', adapter: _second, known: false);
+    await _open(t, api);
+    expect(find.text('저장한 GPU를 찾지 못했어요. 쓸 GPU를 다시 고르세요.'), findsNothing);
+    expect(find.byKey(const Key('host-encoder-adapters')), findsNothing);
   });
 
   testWidgets(

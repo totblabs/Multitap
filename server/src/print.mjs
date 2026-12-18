@@ -63,8 +63,11 @@ export function validPrintTitle(value) {
 // Relay only: no file is kept here. One document is in transfer per session;
 // its bytes are hashed on the way and must match the Host's end digest.
 export class PrintRelay {
-  constructor(relay, { pairReadyMs = 15000, idleMs = 60000, totalMs = 1800000, maxQueue = 2 * 1024 * 1024 } = {}) {
-    Object.assign(this, { relay, pairReadyMs, idleMs, totalMs, maxQueue });
+  // A peer bounded only by the acknowledgement window can exceed any fixed
+  // rate on a fast path: above the soft rate its socket is not read until the
+  // second is over (DriveRelay.throttle); only far above it is the pair closed.
+  constructor(relay, { pairReadyMs = 15000, idleMs = 60000, totalMs = 1800000, maxQueue = 2 * 1024 * 1024, softMessages = 512, softBytes = 24 * 1024 * 1024, softTotalBytes = 64 * 1024 * 1024, hardMessageFactor = 8, hardByteFactor = 2 } = {}) {
+    Object.assign(this, { relay, pairReadyMs, idleMs, totalMs, maxQueue, softMessages, softBytes, softTotalBytes, hardMessageFactor, hardByteFactor });
     this.pairs = new Set(); this.windowAt = Date.now(); this.windowBytes = 0;
     this.wss = new WebSocketServer({ noServer: true, maxPayload: maxMessage, perMessageDeflate: false, maxFragments: 128, closeTimeout: 1000 });
   }
@@ -116,11 +119,14 @@ export class PrintRelay {
     ws.on('close', () => this.closePair(pair, 'print_transport_closed'));
     ws.on('message', (data, binary) => {
       if (!this.current(pair, role, ws)) return;
+      pair[role + 'Traffic'] = true;
       if (!this.available(session, pair.signinOwner)) return this.closePair(pair, this.unavailableReason(session));
       const now = Date.now();
       if (now - rate.at >= 1000) { rate.at = now; rate.messages = 0; rate.bytes = 0; }
       if (now - this.windowAt >= 1000) { this.windowAt = now; this.windowBytes = 0; }
-      if (++rate.messages > 512 || (rate.bytes += data.length) > 24 * 1024 * 1024 || (this.windowBytes += data.length) > 64 * 1024 * 1024) return this.closePair(pair, 'print_rate_limit');
+      rate.messages++; rate.bytes += data.length; this.windowBytes += data.length;
+      if (rate.messages > this.softMessages * this.hardMessageFactor || rate.bytes > this.softBytes * this.hardByteFactor) return this.closePair(pair, 'print_rate_limit');
+      if (rate.messages > this.softMessages || rate.bytes > this.softBytes || this.windowBytes > this.softTotalBytes) this.throttle(pair, role, ws, Math.max(1, Math.min(rate.at, this.windowAt) + 1000 - now));
       if (binary || data.length > maxMessage || !pair.ready) return this.closePair(pair, 'print_invalid_message');
       try {
         const value = JSON.parse(data.toString('utf8'));
@@ -133,6 +139,12 @@ export class PrintRelay {
       const ready = { type: 'print.ready', sessionId: session.id, protocol: printProtocol, limits: printLimits };
       this.send(pair, 'client', ready); this.send(pair, 'host', ready);
     }
+  }
+  // Stop reading this peer's socket for ms; the sender's TCP window fills and it waits.
+  throttle(pair, role, ws, ms) {
+    if (pair[role + 'Paused']) return;
+    pair[role + 'Paused'] = true; this.throttled = (this.throttled ?? 0) + 1; ws.pause();
+    setTimeout(() => { pair[role + 'Paused'] = false; if (this.current(pair, role, ws)) ws.resume(); }, ms).unref();
   }
   current(pair, role, ws) { return !pair.closed && pair.session.printPair === pair && pair[role] === ws; }
   send(pair, role, value) {
@@ -244,6 +256,11 @@ export class PrintRelay {
   heartbeat() {
     for (const pair of this.pairs) for (const role of ['client', 'host']) {
       const ws = pair[role]; if (ws?.readyState !== WebSocket.OPEN) continue;
+      if (pair[role + 'Paused']) continue; // a throttled socket cannot answer pings until it is read again
+      // A peer that sent anything since the last check is alive and is not
+      // pinged: an installed Host's WinHTTP writes its pong from its receiving
+      // thread, inside a large message it is sending (relay.mjs checkHeartbeat).
+      if (pair[role + 'Traffic']) { pair[role + 'Traffic'] = false; pair[role + 'Alive'] = true; continue; }
       if (pair[role + 'Alive'] === false) { this.closePair(pair, 'print_transport_closed'); break; }
       pair[role + 'Alive'] = false; ws.ping();
     }

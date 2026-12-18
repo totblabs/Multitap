@@ -191,6 +191,27 @@ class _HostSettingsScreenState extends State<HostSettingsScreen>
         : null;
   }
 
+  // A request the server has not taken (no ID yet) and why, as the Host says
+  // it (pending_connection.hpp connectionRefusal); the Host sends it again.
+  // [network] includes a server that could not be reached.
+  String? _requestRefusal(Map<String, dynamic> request, {bool network = true}) {
+    if ('${request['requestId'] ?? ''}'.isNotEmpty) return null;
+    return switch ('${request['error'] ?? ''}') {
+      'server_setup_required' => l10n.hostRequestServerSetup,
+      'server_busy' => l10n.hostRequestServerBusy,
+      'requests_pending' => l10n.hostRequestTooMany,
+      'request_refused' => l10n.hostRequestRefused,
+      'invalid_response' => l10n.hostRequestUnreadable,
+      'network_unavailable' when network => l10n.couldNotConnectServerCheck,
+      _ => null,
+    };
+  }
+
+  String? get _notTakenReason =>
+      _requestStatus == 'pending' && !_cancellingConnection
+      ? _requestRefusal(_connectionRequest)
+      : null;
+
   bool get _connectionWorkflow => _awaitingApproval || _cancellingConnection;
   // Registered or not, the status is read again while the window is seen.
   // Only a request still waiting well past its deadline stops it (then the
@@ -656,7 +677,10 @@ class _HostSettingsScreenState extends State<HostSettingsScreen>
     try {
       final response = await _readStatus(generation);
       if (mounted && _visible && generation == _statusGeneration && !_busy) {
-        _applyStatus(response, initial: _state.isEmpty);
+        final first = _state.isEmpty;
+        _applyStatus(response, initial: first);
+        // The window's first read failed: this is its first status.
+        if (first) unawaited(_afterFirstStatus());
       }
     } catch (_) {
       if (mounted && _visible && generation == _statusGeneration && !_busy) {
@@ -772,10 +796,41 @@ class _HostSettingsScreenState extends State<HostSettingsScreen>
         _scheduleApprovalPoll();
       }
     }
-    // A first install is finished here: asked once, as soon as the window
-    // knows the virtual display driver is missing. Declining leaves the banner.
-    if (initial &&
-        mounted &&
+    if (initial) await _offerFinish(owner);
+  }
+
+  // A first status that came from a later read: what the window's first read
+  // leads to in _refresh (the prerequisites under the panel, its failure's
+  // notice cleared, a first install's finish offered).
+  Future<void> _afterFirstStatus() async {
+    if (!mounted || _busy) return;
+    final owner = ++_operationGeneration;
+    _approvalTimer?.cancel();
+    setState(() {
+      _busy = true;
+      _operation = l10n.checkingHostStatus;
+      _phase = l10n.checkingWindowsServiceStatus;
+    });
+    try {
+      await _readPrerequisites();
+    } finally {
+      if (mounted && owner == _operationGeneration) {
+        setState(() {
+          _busy = false;
+          _notice = null;
+          _error = false;
+        });
+        unawaited(_syncClose());
+        _scheduleApprovalPoll();
+      }
+    }
+    await _offerFinish(owner);
+  }
+
+  // A first install is finished here: asked once, as soon as the window
+  // knows the virtual display driver is missing. Declining leaves the banner.
+  Future<void> _offerFinish(int owner) async {
+    if (mounted &&
         owner == _operationGeneration &&
         !_busy &&
         !_finishOffered &&
@@ -1022,7 +1077,10 @@ class _HostSettingsScreenState extends State<HostSettingsScreen>
     Map<String, dynamic> fields,
     String title,
     String success, {
-    ({bool ok, String message}) Function(Map<String, dynamic>)? outcome,
+    // The result read from the answer itself (what the Host did): it stands
+    // even when the status right after cannot be read. Without it, only the
+    // changed status confirms the request (also when it gives none).
+    ({bool ok, String message})? Function(Map<String, dynamic>)? outcome,
     bool notify = true,
     // The caller reports the result itself (the steps of saving the account).
     bool quiet = false,
@@ -1077,7 +1135,15 @@ class _HostSettingsScreenState extends State<HostSettingsScreen>
             _progressNow = null;
           });
         }
-        if (!await _load()) {
+        var read = false;
+        try {
+          read = await _load();
+        } catch (_) {
+          if (reported == null) rethrow;
+        }
+        // Minimized, or the read failed: an answer that is the result still
+        // stands; the page shows the next status read.
+        if (!read && reported == null) {
           throw HostSettingsException(l10n.statusCheckStoppedRefreshCurrent);
         }
       }
@@ -1280,14 +1346,23 @@ class _HostSettingsScreenState extends State<HostSettingsScreen>
       },
       l10n.requestingServerConnection,
       l10n.connectionRequestSentApproveAdmin,
+      // The server may not have taken it: why, instead of "sent".
+      outcome: (response) {
+        final request = response['connectionRequest'];
+        final refusal = request is Map && request['status'] == 'pending'
+            ? _requestRefusal(Map<String, dynamic>.from(request))
+            : null;
+        return refusal == null ? null : (ok: false, message: refusal);
+      },
     );
-    if (mounted && ok) {
-      // The server page now shows the request with its code; the overview
-      // says the same in one line.
+    if (mounted && (ok || _connectionWorkflow)) {
+      // The server page now shows the request with its code (or why the
+      // server has not taken it); the overview says the same in one line.
       setState(() {
         _editRegistration = false;
         _tested = null;
         _notice = null;
+        _error = false;
       });
       _resetScroll();
       unawaited(_syncClose());
@@ -1940,6 +2015,8 @@ class _HostSettingsScreenState extends State<HostSettingsScreen>
       },
       l10n.checkingSavingWindowsAccount,
       l10n.windowsAccountCheckedSaved,
+      // The Host answers only once the account is checked and stored.
+      outcome: (_) => (ok: true, message: l10n.windowsAccountCheckedSaved),
       notify: false,
       quiet: setup != null && !passwordless,
     );
@@ -3225,6 +3302,8 @@ class _HostSettingsScreenState extends State<HostSettingsScreen>
           run: () => open(1),
         );
       case HostProblem.serverApproval:
+        // The Host gives no code for a request the server has not taken.
+        final refusal = _notTakenReason;
         final code = _requestStatus == 'pending' && !_approvalDeadlineReached
             ? _verificationCode
             : null;
@@ -3233,11 +3312,12 @@ class _HostSettingsScreenState extends State<HostSettingsScreen>
               ? l10n.cancelingConnectionRequestWaitingServer
               : _approvalDeadlineReached
               ? l10n.requestExpiredRefreshStatusThen
-              : _requestStatus == 'approved'
-              ? l10n.checkingRegistrationResultApprovedConnection
-              : code != null
-              ? l10n.adminConsoleUnderPendingApprovals
-              : l10n.approveConnectionRequestAdminConsole,
+              : refusal ??
+                    (_requestStatus == 'approved'
+                        ? l10n.checkingRegistrationResultApprovedConnection
+                        : code != null
+                        ? l10n.adminConsoleUnderPendingApprovals
+                        : l10n.approveConnectionRequestAdminConsole),
           messageKey: 'host-approval-summary',
           code: _cancellingConnection ? null : code,
           action: l10n.viewRequest,
@@ -3398,7 +3478,9 @@ class _HostSettingsScreenState extends State<HostSettingsScreen>
 
   String? get _terminalRequestMessage => switch (_requestStatus) {
     'rejected' => l10n.administratorRejectedRequestCheckServer,
-    'expired' => l10n.connectionRequestExpiredCheckServer,
+    'expired' =>
+      _requestRefusal(_connectionRequest, network: false) ??
+          l10n.connectionRequestExpiredCheckServer,
     'cancelled' => l10n.connectionRequestCanceled,
     // host-machine-v1: the Host kept a registration copied with the disk
     // (full clone) aside; this Windows asks for its own.
@@ -3419,6 +3501,9 @@ class _HostSettingsScreenState extends State<HostSettingsScreen>
   Widget _approvalPanel() {
     final expiry = DateTime.tryParse('${_connectionRequest['expiresAt'] ?? ''}')
         ?.toLocal();
+    // Not taken by the server yet: why, in place of the wait (the Host gives
+    // no code for it).
+    final refusal = _approvalDeadlineReached ? null : _notTakenReason;
     // Only while the administrator still has to compare and approve it.
     final code =
         _cancellingConnection ||
@@ -3438,6 +3523,8 @@ class _HostSettingsScreenState extends State<HostSettingsScreen>
               ? l10n.cancelingConnectionRequest
               : _approvalDeadlineReached
               ? l10n.checkApprovalWaitTime
+              : refusal != null
+              ? l10n.hostRequestNotTaken
               : _requestStatus == 'approved'
               ? l10n.checkingServerRegistration
               : l10n.awaitingAdministratorApproval,
@@ -3502,11 +3589,13 @@ class _HostSettingsScreenState extends State<HostSettingsScreen>
               ? l10n.waitingServerConfirmCancellationAfter
               : _approvalDeadlineReached
               ? l10n.requestExpiredRefreshStatusThen
-              : _requestStatus == 'approved'
-              ? l10n.checkingRegistrationResultApprovedConnection
-              : code != null
-              ? l10n.adminConsoleGoDesktopsPending
-              : l10n.adminConsoleApproveConnectionRequest,
+              : refusal ??
+                    (_requestStatus == 'approved'
+                        ? l10n.checkingRegistrationResultApprovedConnection
+                        : code != null
+                        ? l10n.adminConsoleGoDesktopsPending
+                        : l10n.adminConsoleApproveConnectionRequest),
+          key: refusal != null ? const Key('host-request-refusal') : null,
           style: const TextStyle(fontSize: 13, height: 1.6),
         ),
         // The window asks the Host every three seconds while it waits: a mark
@@ -3514,6 +3603,7 @@ class _HostSettingsScreenState extends State<HostSettingsScreen>
         if (!_cancellingConnection &&
             !_approvalDeadlineReached &&
             _requestStatus == 'pending' &&
+            refusal == null &&
             !_approvalReadError &&
             _visible) ...[
           const SizedBox(height: 10),
@@ -3524,9 +3614,11 @@ class _HostSettingsScreenState extends State<HostSettingsScreen>
         ],
         const SizedBox(height: 8),
         KeepAllText(
-          _section('service')['running'] == true
-              ? l10n.evenIfYouCloseWindow
-              : l10n.startWindowsServiceKeepChecking,
+          _section('service')['running'] != true
+              ? l10n.startWindowsServiceKeepChecking
+              : refusal != null
+              ? l10n.hostRequestResends
+              : l10n.evenIfYouCloseWindow,
           style: TextStyle(fontSize: 12, color: _palette.muted, height: 1.5),
         ),
         if (expiryText != null && !_cancellingConnection) ...[

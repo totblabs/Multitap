@@ -91,6 +91,20 @@ test('accepted authenticated UI input moves the real persisted deadline; activit
   assert.equal(f.store.authenticate(tokenHash(token)), undefined);
 });
 
+test('a server clock set back a few seconds keeps working sign-ins and never moves an idle deadline back', async t => {
+  const f = await fixture(t, { shortIdle: true }), first = await f.login(), token = first.body.sessionToken;
+  // Time synchronisation steps the clock back right after the sign-in, and again after an input.
+  f.advance(-1000); assert.equal((await f.call('/auth/me', { token })).status, 200, 'a sign-in made a moment ago');
+  f.advance(6000);
+  const activity = await f.call('/auth/activity', { data: {}, token }); assert.equal(activity.status, 200);
+  f.advance(-2000);
+  assert.equal((await f.call('/auth/me', { token })).status, 200, 'a person who is typing stays signed in');
+  const again = await f.call('/auth/activity', { data: {}, token }); assert.equal(again.status, 200);
+  assert.ok(Date.parse(again.body.idleDeadline) >= Date.parse(activity.body.idleDeadline), 'the deadline does not move back');
+  // The idle sign-out still comes, a little later by the step back.
+  f.advance(62001); assert.equal((await f.call('/auth/activity', { data: {}, token })).body.error?.code, 'session_idle_timeout');
+});
+
 test('a saved-password recovery attempt cannot silently undo an idle logout', async t => {
   const f = await fixture(t, { shortIdle: true }), first = await f.login();
   f.advance(60001); assert.equal((await f.call('/auth/me', { token: first.body.sessionToken })).body.error.code, 'session_idle_timeout');

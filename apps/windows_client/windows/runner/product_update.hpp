@@ -201,6 +201,11 @@ inline bool InstallerVersionMatches(const std::wstring& path, const std::string&
 constexpr DWORD kStagedBadArguments = 0xE0000001, kStagedNotElevated = 0xE0000002, kStagedUntrustedHelper = 0xE0000003,
     kStagedSignatureInvalid = 0xE0000004, kStagedStartFailed = 0xE0000005, kStagedInstallerExited = 0xE0000006,
     kStagedDowngrade = 0xE0000007;
+// The installer started, but the hand-off of the app that asked was out of
+// reach: another account's administrator approved it, so the installer runs as
+// that account and neither the record (in the asking account's registry) nor its
+// event can be opened. The installer goes on with its own window.
+constexpr DWORD kStagedNoHandoff = 0xE0000008;
 constexpr wchar_t kApplyStagedUpdateFlag[] = L"--apply-staged-update";
 // The fixed update code for an elevated instance's exit code ("" for none/other).
 inline std::string StagedUpdateExitFailure(DWORD code) {
@@ -212,6 +217,27 @@ inline std::string StagedUpdateExitFailure(DWORD code) {
       return "installer_start_failed";
     default: return {};
   }
+}
+// What a seamless update's wait came to (ProductUpdateTask): [ended] the
+// elevated instance (or the installer) ended within the wait, with [exitCode];
+// [outcome] and [code] the installer's answer in this update's record. A
+// failure is a fixed code (the app stays open and shows it); otherwise
+// [close]: the installer owns the update and this app closes.
+struct HandoffDecision { std::string failure; bool close = false; };
+inline HandoffDecision DecideHandoff(bool ended, DWORD exitCode, const std::string& outcome, const std::string& code) {
+  // Started under another account: no failure, and this app closes as for an
+  // update without a record (the installer would close it anyway). The record
+  // stays: an app that later runs the new version says it was updated.
+  if (ended && exitCode == kStagedNoHandoff) return {{}, true};
+  if (ended) {
+    const auto failure = StagedUpdateExitFailure(exitCode);
+    if (!failure.empty()) return {failure, false};
+  }
+  if (outcome == "failed" || outcome == "blocked") return {code.empty() ? "install_failed" : code, false};
+  // The installer ended without accepting the update: nothing changed.
+  if (ended && outcome != "ready") return {"installer_exited", false};
+  // Ready, or still running after the bounded wait: the installer owns it.
+  return {{}, true};
 }
 // The fixed update code for a failed "runas" start: the user declining the
 // administrator approval is its own, harmless outcome.
@@ -487,7 +513,7 @@ inline bool LaunchVerifiedProductUpdate(const ProductUpdateSpec& spec,
 }
 // What the elevated instance does for --apply-staged-update. Returns the process
 // exit code (0: the installer started and, with a handoff token, accepted the
-// update). No window, no OLE, no single-instance mutex: the caller (wWinMain)
+// update; kStagedNoHandoff: it started, but the token's event was out of reach). No window, no OLE, no single-instance mutex: the caller (wWinMain)
 // dispatches here before any of them exists.
 inline int RunStagedUpdateHelper(int argc, wchar_t** argv) {
   using namespace update_detail;
@@ -514,7 +540,7 @@ inline int RunStagedUpdateHelper(int argc, wchar_t** argv) {
   // this process end exactly then; the installer closes verified client
   // processes (this one included) right after that.
   Handle ready{OpenEventW(SYNCHRONIZE, FALSE, relaunch::EventName(token).c_str())};
-  if (!ready.value) { ready.value = INVALID_HANDLE_VALUE; return 0; }
+  if (!ready.value) { ready.value = INVALID_HANDLE_VALUE; return int(kStagedNoHandoff); }
   HANDLE waits[]{ready.value, process.value};
   const DWORD signal = WaitForMultipleObjects(2, waits, FALSE, 15 * 60 * 1000);
   if (signal == WAIT_OBJECT_0 || signal == WAIT_TIMEOUT) return 0;

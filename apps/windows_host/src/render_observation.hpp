@@ -6,13 +6,16 @@
 #include <pdh.h>
 #include <pdhmsg.h>
 #include <wtsapi32.h>
+#include <condition_variable>
 #include <cstdint>
 #include <cwchar>
 #include <functional>
 #include <map>
+#include <mutex>
 #include <optional>
 #include <set>
 #include <span>
+#include <thread>
 #include <tuple>
 #include <utility>
 #include <vector>
@@ -79,6 +82,38 @@ class RenderObservation {
   Sampler sampler_;std::function<uint32_t()> compositor_;uint64_t interval_=0,next_=0;bool streaming_=false,rebase_=false;
   std::vector<GpuEngineSample> last_;RenderReading reported_;
   std::set<std::pair<std::optional<uint64_t>,std::optional<uint64_t>>> seen_;
+};
+// The service loop's render observation on a thread of its own. Field 12-17 (during a stream): one sample and
+// its record held the service loop for 5781 ms (hostAction 277, cause renderObservation); that loop refreshes the
+// display publication, whose readers accept 5 s, and feeds the display lease. The loop now only hands over the
+// stream state and the time. This thread samples, reads the adapters and records, one call at a time. What the
+// loop hands over while a call runs waits as one: the latest state and time, and whether a stream ended in
+// between, so a stream that started again still takes its own baseline.
+class RenderObservationThread {
+ public:
+  using Record=std::function<void(const RenderReading&)>;
+  RenderObservationThread(RenderObservation observation,Record record):observation_(std::move(observation)),record_(std::move(record)),thread_([this]{run();}){}
+  ~RenderObservationThread(){{std::lock_guard lock(mutex_);stop_=true;}wake_.notify_all();if(thread_.joinable())thread_.join();}
+  RenderObservationThread(const RenderObservationThread&)=delete;
+  RenderObservationThread& operator=(const RenderObservationThread&)=delete;
+  // The loop's step: never waits for a sample.
+  void post(bool streaming,uint64_t now){{std::lock_guard lock(mutex_);if(!streaming)ended_=true;streaming_=streaming;now_=now;++posted_;}wake_.notify_all();}
+  // Waits until what was posted so far was handled (tests).
+  void settle(){std::unique_lock lock(mutex_);done_.wait(lock,[&]{return stop_||handled_==posted_;});}
+ private:
+  void run(){
+    for(;;){
+      bool ended=false,streaming=false;uint64_t now=0,sequence=0;
+      {std::unique_lock lock(mutex_);wake_.wait(lock,[&]{return stop_||handled_!=posted_;});if(stop_)return;
+       ended=std::exchange(ended_,false);streaming=streaming_;now=now_;sequence=posted_;}
+      try{if(ended)observation_.streaming(false);observation_.streaming(streaming);if(const auto reading=observation_.tick(now))record_(*reading);}catch(...){ }
+      {std::lock_guard lock(mutex_);handled_=sequence;}done_.notify_all();
+    }
+  }
+  RenderObservation observation_;Record record_;
+  std::mutex mutex_;std::condition_variable wake_,done_;
+  bool stop_=false,ended_=false,streaming_=false;uint64_t now_=0,posted_=0,handled_=0;
+  std::thread thread_;  // last: it starts after every member it uses
 };
 inline std::vector<GpuEngineSample> queryGpuEngineSamples(){
   PDH_HQUERY query=nullptr;if(PdhOpenQueryW(nullptr,0,&query)!=ERROR_SUCCESS)return {};

@@ -476,8 +476,12 @@ class AndroidStreamPreparation {
       if (desktop.display.busy) {
         throw const BrokerException('display_busy');
       }
-      if (desktop.hostConnected != true ||
-          !desktop.virtualMonitorControl ||
+      // An offline Host says nothing about display support; report it as
+      // such (as prepareStreamDisplayCount does on Windows).
+      if (desktop.hostConnected != true) {
+        throw const BrokerException('host_offline', 409);
+      }
+      if (!desktop.virtualMonitorControl ||
           !desktop.display.supported ||
           desktop.display.stale) {
         throw const BrokerException('display_not_supported');

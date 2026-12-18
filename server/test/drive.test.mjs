@@ -9,6 +9,7 @@ import { hashPassword } from '../src/security.mjs';
 import { devicePolicyKeys } from '../src/device-policy.mjs';
 import { driveFsCapability, requestedDriveFs, driveCapability, requestedDrive, negotiateDrive, safeDriveName, safeDrivePath, driveLimits } from '../src/drive.mjs';
 import { safeClientDiagnosticReport } from '../src/client-diagnostics.mjs';
+import { watchPings } from './side-channel-pings.mjs';
 
 // Streaming drive redirection (drive-v1; docs/drive-redirection.md): exact
 // negotiation behind the per-assignment `drives` permission, a strictly checked
@@ -81,7 +82,7 @@ async function fixture(t, relayOptions = {}) {
     if (shares) { client.json({ type: 'drive.shares', shares }); await hostDrive.take(value => value.type === 'drive.shares'); }
     return { ...session, client, hostDrive, ready };
   }
-  return { store, call, alice, bob, host, allow, connect, stream, pair, socket, wsUrl, local, hostToken: () => hostToken };
+  return { store, call, alice, bob, host, allow, connect, stream, pair, socket, wsUrl, local, hostToken: () => hostToken, relay: () => server.relay };
 }
 async function socket(url, authorization, extra = {}) {
   return new Promise((resolve, reject) => {
@@ -345,6 +346,19 @@ test('Revoking drives closes only the drive pair; ending the session closes it t
 });
 
 function hostRequest(p, id) { p.hostDrive.json({ type: 'drive.request', id, op: 'stat', share: 'docs', path: '' }); }
+
+// The relay does not ping a Host that sent since the last heartbeat: an installed
+// Host's WinHTTP would write its pong inside the large message it is sending, and
+// the relay would drop the pair (websocket_send.hpp). A silent Host still is.
+test('A Host that sent since the last heartbeat is not pinged; a silent one is', async t => {
+  const f = await fixture(t); f.allow('alice'); const host = await f.host(driveHost);
+  const p = await f.pair(host, { shares: [{ id: 'docs', name: 'Documents', readOnly: false }] });
+  const watch = await watchPings(f.relay().drive);
+  hostRequest(p, 1); await p.client.take(value => value.id === 1);
+  assert.equal(watch.pair.hostTraffic, true, 'a Host message marks its traffic');
+  await watch.check(['client']);
+  await watch.check(['client', 'client', 'host']);
+});
 
 test('An unanswered request times out the pair', async t => {
   const f = await fixture(t, { driveOptions: { requestMs: 150 } }); f.allow('alice'); const host = await f.host(driveHost);

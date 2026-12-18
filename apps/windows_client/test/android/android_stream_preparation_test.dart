@@ -54,6 +54,7 @@ BrokerDesktop desktop({
   bool encoderLimits = false,
   bool scaled = false,
   bool profileTracks = false,
+  bool hostConnected = true,
 }) => BrokerDesktop(
   id: 'pve-149',
   name: 'TESTER',
@@ -63,7 +64,7 @@ BrokerDesktop desktop({
   status: 'online',
   canConnect: true,
   canStream: true,
-  hostConnected: true,
+  hostConnected: hostConnected,
   virtualMonitorControl: control,
   initialViewport: initialViewport,
   viewportEncoderLimits: encoderLimits,
@@ -507,6 +508,30 @@ void main() {
       }
     },
   );
+
+  // An offline Host says nothing about display support (as on Windows,
+  // prepareStreamDisplayCount): the card says the desktop does not answer.
+  test('an offline Host is reported as offline, not as a display without '
+      'count control', () async {
+    for (final target in [
+      desktop(hostConnected: false),
+      desktop(count: 2, hostConnected: false),
+    ]) {
+      final api = FakeApi()..inventory = () async => [target];
+      await expectLater(
+        AndroidStreamPreparation(
+          api: api,
+          authorized: () => true,
+        ).connect('token', 'pve-149', options),
+        throwsA(
+          isA<BrokerException>()
+              .having((e) => e.code, 'code', 'host_offline')
+              .having((e) => e.status, 'status', 409),
+        ),
+      );
+      expect(api.calls, ['inventory']);
+    }
+  });
 
   test(
     'missing assignment and failed count stop before relay ticket',

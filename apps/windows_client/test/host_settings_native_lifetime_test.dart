@@ -235,6 +235,23 @@ void main() {
     });
     expect(process.kills, 0);
   });
+  test('A helper that cannot start says so with its own code', () async {
+    final api = NativeHostSettingsApi(
+      processStarter: (_) async =>
+          throw ProcessException('MultitapHostTool.exe', const []),
+    );
+    await expectLater(
+      api.request('applyEncoderSettings', {'confirmed': true}),
+      throwsA(
+        isA<HostSettingsException>().having(
+          (e) => e.code,
+          'code',
+          hostSettingsNotStarted,
+        ),
+      ),
+    );
+  });
+
   testWidgets('A helper that tells nothing is read as before, and step lines never hide a failure', (
     t,
   ) async {

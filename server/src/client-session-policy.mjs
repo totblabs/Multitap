@@ -6,6 +6,13 @@ export const replacedSessionsPerUser = 32, replacedSessionsTotal = 4096;
 
 // Only the public client-login route calls this parser. Headers are an opt-in
 // protocol, not hardware attestation or authority over admin/console issuers.
+// The app's own platform for the sign-in history (모니터링): a label, never
+// authority, and only the two app names. A repeated header reaches here
+// joined with ", " and is not taken either.
+export function clientPlatform(req) {
+  const value = req.headers['x-multitap-client-platform'];
+  return value === 'android' || value === 'windows' ? value : undefined;
+}
 export function clientSessionPolicy(req) {
   const policy = req.headers['x-multitap-session-policy'];
   const intent = req.headers['x-multitap-login-intent'];

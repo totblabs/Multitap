@@ -6,6 +6,7 @@
 #include "client_tray.h"
 
 #include <iostream>
+#include <set>
 #include <stdexcept>
 #include <string>
 #include <thread>
@@ -200,6 +201,27 @@ void TestIcon(HWND window) {
     require(shell.calls.size() == 2 && shell.calls[0].message == NIM_ADD && !shell.calls[0].guid_flag());
     item.Remove();
     require(shell.calls.back().message == NIM_DELETE && !shell.calls.back().guid_flag());
+  }
+  // The main display's scale changed: Windows announces TaskbarCreated though
+  // the icon is still there, and refuses to add an identity it already holds.
+  // By id (the program moved) the entry is removed and added again, as with the
+  // stable identity; the icon stays added (X rests in the tray, notices show).
+  {
+    FakeShell shell;
+    std::set<UINT> present;  // ids the shell holds
+    shell.accept = [&](const Call& call) {
+      if (call.guid_flag()) return call.message == NIM_DELETE;
+      if (call.message == NIM_ADD) return present.insert(call.id).second;
+      if (call.message == NIM_DELETE) return present.erase(call.id) == 1;
+      return present.count(call.id) == 1;
+    };
+    Icon item(shell, window, icon);
+    require(item.Add(L"Multitap") && item.added() && !item.guid_in_use());
+    shell.calls.clear();
+    require(item.Readd() && item.added() && !item.guid_in_use());
+    require(shell.count(NIM_DELETE) == 1 && shell.count(NIM_ADD) == 2 && present.size() == 1);
+    item.Balloon(L"title", L"text");
+    require(shell.calls.back().message == NIM_MODIFY && !shell.calls.back().info.empty());
   }
   // The shell is not there (Explorer not running): not added, and a later
   // attempt (TaskbarCreated) succeeds and still uses the stable identity.

@@ -143,6 +143,7 @@ void main() {
   ClipboardSession make({
     ClipboardPolicy policy = const ClipboardPolicy.all(),
     ClipboardBridge? with_,
+    Duration idleTimeout = const Duration(seconds: 30),
   }) => ClipboardSession(
     policy: policy,
     url: Uri.parse(
@@ -153,6 +154,7 @@ void main() {
     bridge: with_ ?? bridge,
     dialer: (url, token) async => socket,
     pullLinger: Duration.zero,
+    idleTimeout: idleTimeout,
   );
   Future<void> connect([Map<String, dynamic>? ready]) async {
     final starting = session.start();
@@ -652,6 +654,56 @@ void main() {
       expect(session.pulling, isFalse);
       expect(session.error, isNull);
       expect(session.transferring, isFalse);
+    });
+
+    test('a copy of this PC waits behind a paste the desktop serves; a paste that stops lets it end', () async {
+      // The desktop serves one transfer at a time: the copy waits there, unanswered, while the paste goes on.
+      await session.close();
+      session = make(idleTimeout: const Duration(milliseconds: 600));
+      await connect();
+      final id = await published();
+      bridge.platform(ClipboardPullRequest(11, id, 0, 0));
+      await socket.nextMessage('clipboard.pull');
+      Object? first;
+      final copying = session.sendLocal().then<void>(
+        (_) => first = 'sent',
+        onError: (Object failure) => first = failure,
+      );
+      final copy = (await socket.nextMessage('clipboard.begin'))['requestId'];
+      final chunk = await socket.nextMessage('clipboard.chunk');
+      // About four idle bounds of paste, a few bytes every 100 ms (the session looks at its deadline every second).
+      for (var n = 0; n < 24; n++) {
+        await Future<void>.delayed(const Duration(milliseconds: 100));
+        socket.emit({'type': 'clipboard.chunk', 'requestId': 'pullc-1', 'index': 0, 'offset': n * 4000, 'data': base64Encode(Uint8List(4000))});
+      }
+      await base.settle();
+      expect(first, isNull);
+      expect(session.error, isNull);
+      socket.emit({'type': 'clipboard.chunk', 'requestId': 'pullc-1', 'index': 0, 'offset': 96000, 'data': base64Encode(Uint8List(4000))});
+      socket.emit({'type': 'clipboard.item.end', 'requestId': 'pullc-1', 'index': 0, 'sha256': 'c' * 64});
+      await base.settle();
+      expect(bridge.ended, [(11, 'c' * 64)]);
+      // The paste is over: the desktop answers the copy, which ends normally.
+      socket.emit({'type': 'clipboard.chunk.ack', 'requestId': copy, 'index': 0, 'offset': base64Decode(chunk['data'] as String).length});
+      await socket.nextMessage('clipboard.item.end');
+      socket.emit({'type': 'clipboard.item.ack', 'requestId': copy, 'index': 0});
+      await socket.nextMessage('clipboard.commit');
+      socket.emit({'type': 'clipboard.complete', 'requestId': copy});
+      await copying;
+      expect(first, 'sent');
+      // A paste that stops (a paused Explorer dialog) no longer covers a copy: it ends after the idle bound.
+      bridge.platform(ClipboardPullRequest(12, id, 1, 0));
+      await socket.nextMessage('clipboard.pull');
+      Object? second;
+      final again = session.sendLocal().then<void>(
+        (_) => second = 'sent',
+        onError: (Object failure) => second = failure,
+      );
+      await socket.nextMessage('clipboard.begin');
+      socket.emit({'type': 'clipboard.chunk', 'requestId': 'pullc-2', 'index': 1, 'offset': 0, 'data': base64Encode(Uint8List(4000))});
+      await again.timeout(const Duration(seconds: 5));
+      expect(second, isA<ClipboardTransferException>().having((e) => e.code, 'code', 'clipboard_timeout'));
+      expect(session.pulling, isTrue);
     });
 
     test('Explorer\'s asynchronous operation marks the progress as shown by Windows; a reader without one is ours to show', () async {

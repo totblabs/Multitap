@@ -54,11 +54,11 @@ try {
   & cl.exe /nologo /O2 /MT /EHsc /std:c++17 /utf-8 /W4 /DUNICODE /D_UNICODE /DWIN32_LEAN_AND_MEAN /experimental:deterministic @maps ("/FI" + (Join-Path $out 'version.h')) /c (Join-Path $src 'host_installer.cpp') /Fohost_installer.obj
   if ($LASTEXITCODE -ne 0) { throw 'cl failed' }
   $exe = "Multitap-Host-$Version-windows-x64.exe"
-  # DLL planting: the two libraries that are not KnownDLLs are delay-loaded
+  # DLL planting: the three libraries that are not KnownDLLs are delay-loaded
   # (resolved only after wWinMain's SetDefaultDllDirectories), and the loader resolves the static imports
   # from System32 only (/DEPENDENTLOADFLAG:0x800 = LOAD_LIBRARY_SEARCH_SYSTEM32).
-  & link.exe /nologo /SUBSYSTEM:WINDOWS /OUT:$exe host_installer.obj host_installer.res shell32.lib ole32.lib advapi32.lib user32.lib gdi32.lib wtsapi32.lib userenv.lib `
-    delayimp.lib /DELAYLOAD:wtsapi32.dll /DELAYLOAD:userenv.dll /DEPENDENTLOADFLAG:0x800 `
+  & link.exe /nologo /SUBSYSTEM:WINDOWS /OUT:$exe host_installer.obj host_installer.res shell32.lib ole32.lib advapi32.lib user32.lib gdi32.lib wtsapi32.lib userenv.lib msi.lib `
+    delayimp.lib /DELAYLOAD:wtsapi32.dll /DELAYLOAD:userenv.dll /DELAYLOAD:msi.dll /DEPENDENTLOADFLAG:0x800 `
     /MANIFEST:EMBED /MANIFESTUAC:NO ("/MANIFESTINPUT:" + (Join-Path $src 'host_installer.manifest'))
   if ($LASTEXITCODE -ne 0) { throw 'link failed' }
 } finally { Pop-Location }

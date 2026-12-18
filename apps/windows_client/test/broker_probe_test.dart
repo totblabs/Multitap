@@ -114,6 +114,11 @@ void main() {
         'dns',
       ),
       (const HandshakeException('certificate rejected'), 'tls'),
+      // A server restarting or a proxy reloading ends the handshake.
+      (
+        const HandshakeException('Connection terminated during handshake'),
+        'connection_reset',
+      ),
       (
         const SocketException(
           'connection refused',

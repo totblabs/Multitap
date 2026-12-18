@@ -512,4 +512,79 @@ void main() {
       }
     },
   );
+
+  testWidgets(
+    'A size chosen while the connection is resumed is asked for once it is back',
+    (tester) async {
+      tester.view.devicePixelRatio = 1;
+      tester.view.physicalSize = const Size(800, 600);
+      addTearDown(tester.view.resetPhysicalSize);
+      addTearDown(tester.view.resetDevicePixelRatio);
+      await mockWindow(tester);
+      const sessionId = 'display-change-fixture';
+      final socket = SessionSocket(), media = ResizeMedia();
+      final session = RemoteSession(
+        connection: BrokerConnection(
+          sessionId: sessionId,
+          webSocketUrl: Uri.parse(
+            'wss://fixture.invalid/api/v1/sessions/$sessionId',
+          ),
+          epochMedia: true,
+          viewportProvisioning: true,
+          sessionResume: true,
+          resumeGraceMs: 15000,
+          options: const StreamOptions(),
+        ),
+        token: 'fixture-only-not-a-real-token',
+        media: media,
+        dialer: (_, _) async => socket,
+      );
+      final fixture = ViewFixture(socket, media, session);
+      String event(String type) =>
+          jsonEncode({'type': type, 'sessionId': sessionId});
+      await tester.pumpWidget(
+        MaterialApp(
+          home: RemoteView(
+            machine: machine(1),
+            initialOptions: const StreamOptions(),
+            initialDisplayMode: SessionDisplayMode.windowed,
+            load: () async => session,
+          ),
+        ),
+      );
+      await tester.pump();
+      await tester.pump();
+      try {
+        await fixture.initialFrame(tester);
+        await fixture.waitFor(tester, 1);
+        final first = fixture.requests.single;
+        await fixture.apply(tester, await fixture.acknowledge(tester, first));
+        // The Host is away for a moment; the window is maximised meanwhile.
+        socket.incoming.add(event('session.resuming'));
+        await tester.pump();
+        expect(session.resuming, isTrue);
+        tester.view.physicalSize = const Size(1600, 900);
+        await tester.pump();
+        await tester.pump(const Duration(seconds: 2));
+        await tester.pump();
+        expect(fixture.requests, hasLength(1), reason: 'nothing while away');
+        socket.incoming.add(event('session.resumed'));
+        await tester.pump();
+        expect(session.resuming, isFalse);
+        await fixture.waitFor(tester, 2);
+        final second = fixture.requests.last;
+        expect(
+          (second['width'], second['height']),
+          isNot((first['width'], first['height'])),
+        );
+        expect(session.closed, isFalse, reason: session.diagnosticCode);
+        expect(tester.takeException(), isNull);
+      } finally {
+        await tester.pumpWidget(const SizedBox.shrink());
+        unawaited(session.close());
+        await tester.pump(const Duration(seconds: 3));
+        unawaited(media.events.close());
+      }
+    },
+  );
 }

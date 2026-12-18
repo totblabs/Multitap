@@ -4,6 +4,7 @@
 // compared only: no capture, display, audio stream or input) and the worker's
 // call sites.
 #include "media_warmup.hpp"
+#include "encoder_early.hpp"
 #include "render_adapter_choice.hpp"
 #include <d3d11.h>
 #include <atomic>
@@ -37,6 +38,53 @@ struct World {
     return value;
   }
 };
+
+// A start's or a resize's WGC tries (capture_wgc_retry.hpp) build again on the device the first build was
+// given. Field 12-17: each try made a new device, so the encoder opened beside the first build was dropped
+// and opened again (311 ms on top of 2091 ms of tries).
+void wgcTriesKeepTheDevice() {
+  const auto noSleep = [](std::chrono::milliseconds) {};
+  const auto running = [] { return false; };
+  {  // Every try is built on the start's device, and the encoder opened on it stands.
+    World w; CaptureDevices devices(w.access());
+    devices.keep(w.fakes.device(1));
+    auto device = devices.take();
+    EarlyEncoderOpen early; std::atomic<int> opens{0};
+    early.begin(uint64_t(7), device.get(), [&] { ++opens; });
+    std::vector<ID3D11Device*> built{device.get()};
+    bool gdi = true; int notes = 0;
+    retryWgcOnDevice(devices, device, [&] { return gdi; }, running, noSleep,
+      [&](const std::shared_ptr<ID3D11Device>& given) { built.push_back(given.get()); if (built.size() == 3) gdi = false; }, [&] { ++notes; });
+    require(built.size() == 3 && built[1] == device.get() && built[2] == device.get(), "A WGC try was not built on the start's device");
+    require(early.settled(uint64_t(7), built.back()) == earlyOpenUsed && opens == 1, "The encoder opened beside the first build does not stand after the tries");
+    require(w.created == 0 && !devices.holding() && notes == 3, "A try made a device, the keeper still holds one, or a build was not noted");
+  }
+  {  // At most the three waits, in order, while the capture stays on GDI.
+    World w; CaptureDevices devices(w.access());
+    std::vector<std::chrono::milliseconds> waits; int builds = 0;
+    retryWgcOnDevice(devices, w.fakes.device(1), [] { return true; }, running,
+      [&](std::chrono::milliseconds wait) { waits.push_back(wait); }, [&](const std::shared_ptr<ID3D11Device>& given) { builds += given.get() == w.fakes.device(1).get(); }, [] {});
+    require(waits == std::vector<std::chrono::milliseconds>(wgcStartRetries.begin(), wgcStartRetries.end()) && builds == 3, "The tries are not the start's three waits on the same device");
+  }
+  {  // A device removed meanwhile, or now on another adapter, is not built on again: the capture makes its own.
+    World w; CaptureDevices devices(w.access());
+    std::vector<ID3D11Device*> built;
+    w.removed[2] = true;
+    retryWgcOnDevice(devices, w.fakes.device(2), [&] { return built.empty(); }, running, noSleep,
+      [&](const std::shared_ptr<ID3D11Device>& given) { built.push_back(given.get()); }, [] {});
+    require(built.size() == 1 && built[0] == nullptr && devices.lastTake() == captureTakeRemoved, "A removed device was built on again");
+    w.current = 9; built.clear();
+    retryWgcOnDevice(devices, w.fakes.device(1), [&] { return built.empty(); }, running, noSleep,
+      [&](const std::shared_ptr<ID3D11Device>& given) { built.push_back(given.get()); }, [] {});
+    require(built.size() == 1 && built[0] == nullptr && devices.lastTake() == captureTakeOtherAdapter, "A device on another adapter was built on again");
+  }
+  {  // Nothing is tried on WGC, or once the stream stops.
+    World w; CaptureDevices devices(w.access()); int builds = 0;
+    retryWgcOnDevice(devices, w.fakes.device(1), [] { return false; }, running, noSleep, [&](const std::shared_ptr<ID3D11Device>&) { ++builds; }, [] {});
+    retryWgcOnDevice(devices, w.fakes.device(1), [] { return true; }, [] { return true; }, noSleep, [&](const std::shared_ptr<ID3D11Device>&) { ++builds; }, [] {});
+    require(builds == 0 && !devices.holding(), "A capture on WGC or a stopped stream was built again");
+  }
+}
 
 void handOver() {
   {  // A kept device is the next capture's, once.
@@ -173,14 +221,16 @@ void callSites() {
   require(count(media, "chooseNativeRenderAdapter(gpu::enumerateAdapters(),") == 1 && count(media, "D3D_DRIVER_TYPE_UNKNOWN") == 2 && count(agent, "mediaStages.warm=captureDevices_.lastTake();") == 1, "The warm device is not created by the display's render adapter rule, or the start record does not carry take()'s answer");
   require(count(agent, "auto warmDevice=captureDevices_.take();") == 1 && count(agent, "captureSlot.emplace(width, height, source, std::move(warmDevice));") == 1, "A stream's first capture does not start with the kept or warmed device");
   require(count(agent, "keepCaptureDevice{captureDevices_,captureSlot}") == 1 && count(agent, "devices.keep(capture->sharedDevice())") == 1, "A capture no longer leaves its device for the next one");
-  require(count(agent, "captureDevices_.keep(captureSlot->sharedDevice());captureSlot.reset();") == 1 && count(agent, "captureSlot.emplace(width,height,current,captureDevices_.take())") == 1, "An encode-scale rebuild no longer keeps its device");
+  require(count(agent, "startDevice=warmDevice;") == 1 && count(agent, "retryWgcStart(source,std::move(startDevice));") == 1 && count(agent, "retryWgcOnDevice(captureDevices_,std::move(first),") == 1,
+    "A start's WGC tries are not built on the device its first build was given");
+  require(count(agent, "captureDevices_.keep(captureSlot->sharedDevice());captureSlot.reset();") == 1 && count(agent, "{auto kept=captureDevices_.take();captureSlot.emplace(width,height,current,kept);retryWgcStart(current,std::move(kept));}") == 1, "An encode-scale rebuild no longer keeps its device");
   const auto start = service.find("\"worker.v2.start\""), warm = service.find("worker.warmMedia(", start), change = service.find("displayV2->start(", start);
   require(start != std::string::npos && warm != std::string::npos && change != std::string::npos && warm < change, "A single-output start no longer warms media before its display change");
 }
 }  // namespace
 int main() {
   try {
-    handOver(); warmUp(); supportCache(); realDevice(); callSites();
+    handOver(); wgcTriesKeepTheDevice(); warmUp(); supportCache(); realDevice(); callSites();
     std::cout << "{\"kind\":\"fast-start\",\"checks\":" << checks << ",\"captured\":false,\"displayChanged\":false}\n";
     return 0;
   } catch (const std::exception& error) { std::cerr << "Fast start: " << error.what() << '\n'; return 1; }

@@ -19,6 +19,15 @@ class NativeWindowCloseGuard implements WindowCloseGuard {
   /// Whether the last close request would also close remote windows.
   bool requestedWithSessions = false;
 
+  /// Whether the last close request was a quit with nothing open (the tray
+  /// menu's 완전 종료, the installer, Task Manager, the app's own update):
+  /// no question, the sign-in ends first and the window closes.
+  bool requestedQuietly = false;
+
+  /// Whether the last close request came from Windows ending the session
+  /// (logoff, shutdown): Windows ends the program soon whatever happens.
+  bool requestedWindowsEnding = false;
+
   @override
   void attach(Future<void> Function() onRequest) {
     _active = _lease;
@@ -26,6 +35,8 @@ class NativeWindowCloseGuard implements WindowCloseGuard {
       if (!_disposed && _active == _lease && call.method == 'requested') {
         final value = call.arguments;
         requestedWithSessions = value is Map && value['sessions'] == true;
+        requestedQuietly = value is Map && value['quiet'] == true;
+        requestedWindowsEnding = value is Map && value['ending'] == true;
         await onRequest();
       }
     });

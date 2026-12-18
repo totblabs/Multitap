@@ -168,6 +168,23 @@ class MemoryClipboard implements ClipboardBridge {
   Future<void> release(String owner) async => events.add('release');
 }
 
+/// A native clipboard that stops a capture under way when asked, as the
+/// Windows channel does: the held capture then fails as cancelled.
+class StoppableClipboard extends MemoryClipboard
+    implements ClipboardCaptureStopBridge {
+  final stops = <String>[];
+  Object? stopFailure;
+  @override
+  Future<void> stopCapture(String owner) async {
+    stops.add(owner);
+    events.add('stopCapture');
+    if (stopFailure != null) throw stopFailure!;
+    captureFailure = PlatformException(code: 'clipboard_cancelled');
+    final gate = captureGate;
+    if (gate != null && !gate.isCompleted) gate.complete();
+  }
+}
+
 /// A bridge that can claim the clipboard, recording when it did.
 class ClaimingClipboard extends MemoryClipboard
     implements ClipboardClaimBridge {
@@ -1114,6 +1131,44 @@ void main() {
     expect(session.closed, isFalse);
   });
 
+  // The relay sends its reason and closes at once. While the ordered lane
+  // still waits on an earlier message (here a native append), the reason
+  // waited behind it and the close ended the channel first as a lost
+  // transport: an administrator's permission change read as "reconnect".
+  for (final (ending, message, expected) in [
+    ('close', {'type': 'clipboard.error', 'reason': 'clipboard_policy_changed'}, 'clipboard_policy_changed'),
+    ('error', {'type': 'clipboard.error', 'reason': 'clipboard_policy_changed'}, 'clipboard_policy_changed'),
+    // Only the relay's exact end message carries its reason.
+    ('close', {'type': 'clipboard.error', 'reason': 'clipboard_policy_changed', 'extra': 1}, 'clipboard_transport_closed'),
+    ('close', {'type': 'clipboard.notice', 'reason': 'clipboard_policy_changed'}, 'clipboard_transport_closed'),
+  ]) {
+    test('The relay\'s reason for ending the pair wins over its close that comes with it, behind a busy lane ($ending, ${message.length} fields, ${message['type']})', () async {
+      final records = <ProductLogEntry>[];
+      final recording = ProductLog.instance.localRecords.listen(records.add);
+      addTearDown(recording.cancel);
+      await connect();
+      bridge.appendGate = Completer<void>();
+      final receiving = session.receiveRemote().then((_) {}, onError: (Object _) {});
+      final id = await receiveBegin();
+      socket.emit({'type': 'clipboard.chunk', 'requestId': id, 'index': 0, 'offset': 0, 'data': 'YWJj'});
+      await settle();
+      socket.emit(message);
+      if (ending == 'close') {
+        unawaited(socket.incoming.close());
+      } else {
+        socket.incoming.addError(const SocketException('reset'));
+      }
+      await settle();
+      bridge.appendGate!.complete();
+      await receiving;
+      await settle();
+      expect(session.closed, isTrue);
+      expect(session.error, expected);
+      expect(session.canReconnect, expected != 'clipboard_policy_changed');
+      expect(channelEnds(records).last['error'], expected == 'clipboard_policy_changed' ? 6 : 4);
+    });
+  }
+
   test('Cancellation during a pending native append waits for cleanup and never sends an ACK or commits', () async {
     await connect();
     bridge.appendGate = Completer<void>();
@@ -1161,6 +1216,100 @@ void main() {
     await sending;
     expect(socket.sent, isEmpty);
     expect(bridge.events, ['capture', 'release']);
+  });
+
+  Future<StoppableClipboard> connectStoppable() async {
+    await session.close();
+    final stoppable = StoppableClipboard();
+    bridge = stoppable;
+    socket = ClipboardSocket();
+    session = ClipboardSession(
+      policy: const ClipboardPolicy.all(),
+      url: Uri.parse(
+        'wss://cloud.example.com/api/v1/sessions/$sessionId/clipboard',
+      ),
+      token: 'test-token',
+      sessionId: sessionId,
+      bridge: stoppable,
+      dialer: (_, _) async => socket,
+    );
+    await connect();
+    // A capture still held when a test fails would hold the session's close
+    // in tearDown, and the run with it.
+    addTearDown(() {
+      final gate = stoppable.captureGate;
+      if (gate != null && !gate.isCompleted) gate.complete();
+    });
+    return stoppable;
+  }
+
+  // 2026-12-18 audit: a copy cancelled while this PC still read it (a zip
+  // folder's contents, a phone's photos) waited for the whole read, and so did
+  // the next copy behind it.
+  test('Cancel while the native capture still reads stops that capture instead of waiting for it', () async {
+    final stoppable = await connectStoppable();
+    stoppable.captureGate = Completer<void>();
+    final sending = expectLater(
+      session.sendLocal(),
+      throwsA(code('clipboard_cancelled')),
+    );
+    await settle();
+    await session.cancelTransfer().timeout(const Duration(seconds: 2));
+    await sending;
+    expect(stoppable.stops, hasLength(1));
+    expect(stoppable.stops.single, startsWith('clipboard-'));
+    expect(stoppable.events, ['capture', 'stopCapture', 'release']);
+    expect(socket.sent, isEmpty);
+    expect(session.ready, isTrue);
+  });
+
+  test('The session closing while the native capture still reads stops it too', () async {
+    final stoppable = await connectStoppable();
+    stoppable.captureGate = Completer<void>();
+    final sending = expectLater(
+      session.sendLocal(),
+      throwsA(code('clipboard_session_closed')),
+    );
+    await settle();
+    await session
+        .close(reason: 'clipboard_session_closed')
+        .timeout(const Duration(seconds: 2));
+    await sending;
+    expect(stoppable.events.take(2), ['capture', 'stopCapture']);
+  });
+
+  test('A stop the native clipboard refuses leaves the cancel waiting for the capture, as before', () async {
+    final stoppable = await connectStoppable();
+    stoppable
+      ..stopFailure = PlatformException(code: 'clipboard_transfer_failed')
+      ..captureGate = Completer<void>();
+    final sending = expectLater(
+      session.sendLocal(),
+      throwsA(code('clipboard_cancelled')),
+    );
+    await settle();
+    final cancelling = session.cancelTransfer();
+    await settle();
+    expect(session.busy, isTrue);
+    stoppable.captureGate!.complete();
+    await cancelling;
+    await sending;
+    expect(stoppable.events, ['capture', 'stopCapture', 'release']);
+    expect(session.ready, isTrue);
+  });
+
+  test('No stop is sent once the capture has answered', () async {
+    final stoppable = await connectStoppable();
+    final sending = expectLater(
+      session.sendLocal(),
+      throwsA(code('clipboard_cancelled')),
+    );
+    final id = (await socket.nextMessage('clipboard.begin'))['requestId'];
+    await session.cancelTransfer();
+    expect((await socket.nextMessage('clipboard.cancel'))['requestId'], id);
+    socket.emit({'type': 'clipboard.cancel', 'requestId': id});
+    await sending;
+    expect(stoppable.stops, isEmpty);
   });
 
   test('Transport loss during local commit reports uncertainty and does not revoke already published file paths', () async {

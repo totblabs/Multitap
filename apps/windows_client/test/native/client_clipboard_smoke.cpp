@@ -1,7 +1,14 @@
 #include "client_clipboard.h"
 #include "clipboard.hpp"
 #include <atomic>
+#include <condition_variable>
+#include <deque>
+#include <map>
 #include <thread>
+#include <mutex>
+#include <cstring>
+#include <flutter/method_result_functions.h>
+#include "../../../../tools/clipboard-e2e-qa/virtual_source.hpp"
 #include <shlobj.h>
 #include <fstream>
 #include <iostream>
@@ -14,7 +21,9 @@ using M=flutter::EncodableMap;
 namespace {
 void requireAt(bool ok,int line){if(!ok)throw std::runtime_error("Client clipboard adapter QA failed at line "+std::to_string(line));}
 #define require(ok) requireAt((ok),__LINE__)
-template<class F> void rejects(F operation){bool rejected=false;try{operation();}catch(...){rejected=true;}require(rejected);}
+// A failed rejection names the line of the check that expected it.
+template<class F> void rejectsAt(int line,F operation){bool rejected=false;try{operation();}catch(...){rejected=true;}requireAt(rejected,line);}
+#define rejects(...) rejectsAt(__LINE__,__VA_ARGS__)
 class Isolated {
  public:
   Isolated(){
@@ -42,7 +51,7 @@ void onPasteCapture(const fs::path& root){
   const HWND mine=reinterpret_cast<HWND>(static_cast<uintptr_t>(0x10));
   multitap::ClientClipboardState state(root/L"receive-onpaste",access);
   const auto call=[&](const char* method,M fields=M{}){fields[V("owner")]=V(std::string("qa-onpaste"));return state.Run(method,fields,mine);};
-  const auto serve=[&](const char* method,M fields=M{}){fields[V("owner")]=V(std::string("qa-onpaste"));return state.Serve(method,fields);};
+  const auto serve=[&](const char* method,M fields=M{}){fields[V("owner")]=V(std::string("qa-onpaste"));return state.Serve(method,fields,mine);};
   M fields{{V("formats"),V(true)},{V("pull"),V(true)},{V("offerId"),V(std::string("qa-small"))}};
   require(std::get<M>(call("capture",fields)).count(V("offer"))==0);call("release");
   fields[V("onPaste")]=V(true);
@@ -51,13 +60,15 @@ void onPasteCapture(const fs::path& root){
   require(state.TakePullEvents().empty());call("release");
   require(std::get<int64_t>(serve("pullOpen",M{{V("offerId"),V(std::string("qa-small"))},{V("index"),V(int64_t(0))},{V("offset"),V(int64_t(0))}}))==3);
   require(std::get<std::vector<uint8_t>>(serve("pullRead",M{{V("length"),V(int32_t(1))}}))==std::vector<uint8_t>({1}));
-  // Metadata changes before the watcher/debounce/new capture runs. A new paste
-  // cannot reopen the old offer; the already admitted range remains readable.
-  ++board.sequence;
-  rejects([&]{serve("pullOpen",M{{V("offerId"),V(std::string("qa-small"))},{V("index"),V(int64_t(0))},{V("offset"),V(int64_t(0))}});});
+  // Another copy before the watcher/debounce/new capture runs: the range already admitted remains readable,
+  ++board.sequence;board.files={root/L"empty.txt"};
   // One call reads up to a block of chunks (one platform round trip per ~1 MiB): the file's end bounds it, the block caps it.
   rejects([&]{serve("pullRead",M{{V("length"),V(int32_t(clip::formatsChunkBytes*clip::readAheadChunks+1))}});});
   require(std::get<std::vector<uint8_t>>(serve("pullRead",M{{V("length"),V(int32_t(3*clip::formatsChunkBytes))}}))==std::vector<uint8_t>({2,3}));serve("pullClose");
+  // and a paste already reading this offer goes on (OfferRegistry::pasteHold): its next file, its next offset. (servedSelection: a copy
+  // no paste is reading is expired.)
+  require(std::get<int64_t>(serve("pullOpen",M{{V("offerId"),V(std::string("qa-small"))},{V("index"),V(int64_t(0))},{V("offset"),V(int64_t(2))}}))==3);
+  require(std::get<std::vector<uint8_t>>(serve("pullRead",M{{V("length"),V(int32_t(1))}}))==std::vector<uint8_t>({3}));serve("pullClose");
   board.files.clear();board.text=L"small text";++board.sequence;
   require(std::get<M>(call("capture",fields)).count(V("offer"))==0);call("release");
   board.text=std::wstring(1024*1024+1,L'a');++board.sequence;fields[V("offerId")]=V(std::string("qa-text"));
@@ -266,6 +277,282 @@ void formatsRoundTrip(const fs::path& root){
   rejects([&]{call("begin",hostile);});call("release");
   fs::remove_all(root/L"receive-formats");fs::remove_all(source);
 }
+HWND messageWindow(const wchar_t* name){const HWND made=CreateWindowExW(0,L"STATIC",name,0,0,0,0,0,HWND_MESSAGE,nullptr,GetModuleHandleW(nullptr),nullptr);require(made!=nullptr);return made;}
+// The PC copy the desktop pastes must still be the copy selected. Windows moves the clipboard's number without a new copy (and the same
+// files can be copied again): then what the clipboard names now decides. The file-serving side reads it with a window of its own (the
+// real read refuses no window) and leaves content this process published unread (ReadOptions::foreignOnly). Another copy is expired.
+void servedSelection(const fs::path& root){
+  const auto source=root/L"served-source";fs::create_directories(source/L"Big");
+  // Above the 256 entries of an eager list: announced without its list (deferred) and walked when the desktop pastes.
+  for(int i=0;i<260;++i)write(source/L"Big"/(L"f"+std::to_wstring(i)+L".txt"),{uint8_t('a'+i%20)});
+  write(source/L"small.bin",{7,8,9});
+  struct Windows{HWND clipboard,serving;~Windows(){DestroyWindow(clipboard);DestroyWindow(serving);}} windows{messageWindow(L"QA clipboard thread"),messageWindow(L"QA file-serving thread")};
+  clip::Snapshot board;multitap::ClientClipboardAccess access;std::vector<bool> servingReads;  // ReadOptions::foreignOnly of each read the serving side made
+  // Like clipboard::read: no window, no clipboard.
+  const auto open=[](HWND owner){if(!owner||!IsWindow(owner))throw std::runtime_error("clipboard_owner_unavailable");};
+  access.read=[&](HWND owner,bool,bool){open(owner);if(owner==windows.serving)servingReads.push_back(false);return board;};
+  access.readFormats=[&](HWND owner,const clip::ReadOptions& options){open(owner);if(owner==windows.serving)servingReads.push_back(options.foreignOnly);return board;};
+  access.sequence=[&]{return board.sequence;};access.owner=[&]{return board.owner;};
+  multitap::ClientClipboardState state(root/L"served-state",access);const std::string scope="qa-served";
+  const auto call=[&](const char* method,M fields=M{}){fields[V("owner")]=V(scope);return state.Run(method,fields,windows.clipboard);};
+  const auto serve=[&](const char* method,M fields=M{}){fields[V("owner")]=V(scope);return state.Serve(method,fields,windows.serving);};
+  const auto capture=[&](const char* offerId,const std::vector<fs::path>& files){
+    board.owner=reinterpret_cast<HWND>(static_cast<uintptr_t>(0x20));board.files=files;++board.sequence;  // Explorer's copy
+    const auto captured=std::get<M>(call("capture",M{{V("formats"),V(true)},{V("pull"),V(true)},{V("onPaste"),V(true)},{V("deferred"),V(true)},{V("offerId"),V(std::string(offerId))}}));
+    call("release");return captured;
+  };
+  const auto walk=[&](const char* offerId){return std::get<M>(serve("manifestWalk",M{{V("offerId"),V(std::string(offerId))},{V("walk"),V(std::string("qa-walk"))}}));};
+  const auto openFirst=[&](const char* offerId){return std::get<int64_t>(serve("pullOpen",M{{V("offerId"),V(std::string(offerId))},{V("index"),V(int64_t(0))},{V("offset"),V(int64_t(0))}}));};
+  // A deferred copy renumbered with the same paths: the paste's walk goes on (the clipboard read once).
+  require(std::get<bool>(capture("qa-deferred",{source/L"Big"}).at(V("deferred"))));
+  ++board.sequence;
+  require(std::get<flutter::EncodableList>(walk("qa-deferred").at(V("items"))).size()==261&&servingReads.size()==1);
+  // A deferred copy after another copy: expired.
+  capture("qa-deferred-gone",{source/L"Big"});board.files={source/L"small.bin"};++board.sequence;
+  rejects([&]{walk("qa-deferred-gone");});
+  // A listed copy that no paste reads yet, renumbered with the same paths: its file opens.
+  require(capture("qa-listed",{source/L"small.bin"}).count(V("deferred"))==0);
+  ++board.sequence;
+  require(openFirst("qa-listed")==3&&std::get<std::vector<uint8_t>>(serve("pullRead",M{{V("length"),V(int32_t(3))}}))==std::vector<uint8_t>({7,8,9}));serve("pullClose");
+  // A listed copy after another copy: expired.
+  capture("qa-listed-gone",{source/L"small.bin"});board.files={source/L"Big"};++board.sequence;
+  rejects([&]{openFirst("qa-listed-gone");});
+  // Each of those reads was the serving side's, and asked to leave this process's own content unread.
+  require(servingReads.size()==4);for(const bool foreign:servingReads)require(foreign);
+  call("closeOffers");fs::remove_all(root/L"served-state");fs::remove_all(source);
+}
+// Through the channel as the application runs it: the capture on the clipboard thread, the paste's walk on the file-serving thread,
+// which reads what the clipboard names now with a window of its own thread.
+void channelServeWindow(const fs::path& root){
+  const auto source=root/L"channel-source";fs::create_directories(source/L"Big");
+  for(int i=0;i<260;++i)write(source/L"Big"/(L"f"+std::to_wstring(i)+L".txt"),{uint8_t('a')});
+  std::mutex lock;clip::Snapshot board;board.owner=reinterpret_cast<HWND>(static_cast<uintptr_t>(0x20));board.sequence=90;board.files={source/L"Big"};
+  // Each read: the reading thread, the thread of the window it read with (0: no window of this process), ReadOptions::foreignOnly.
+  struct Read{DWORD caller=0,window=0;bool foreignOnly=false;};std::vector<Read> reads;
+  const auto take=[&](HWND owner,bool foreignOnly){
+    std::lock_guard guard(lock);DWORD pid=0;DWORD thread=owner&&IsWindow(owner)?GetWindowThreadProcessId(owner,&pid):0;if(pid!=GetCurrentProcessId())thread=0;
+    reads.push_back({GetCurrentThreadId(),thread,foreignOnly});
+    if(!thread)throw std::runtime_error("clipboard_owner_unavailable");
+    return board;
+  };
+  multitap::ClientClipboardAccess access;
+  access.read=[&](HWND owner,bool,bool){return take(owner,false);};
+  access.readFormats=[&](HWND owner,const clip::ReadOptions& options){return take(owner,options.foreignOnly);};
+  access.sequence=[&]{std::lock_guard guard(lock);return board.sequence;};access.owner=[&]{std::lock_guard guard(lock);return board.owner;};
+  clip::ChangeWatchAccess quiet;quiet.add=[](HWND){return true;};quiet.remove=[](HWND){};quiet.sequence=[]{return DWORD(0);};quiet.owner=[]{return HWND(nullptr);};
+  const HWND reply=messageWindow(L"QA channel replies");
+  {
+    multitap::ClientClipboardChannel channel(reply,quiet,[]{return false;},access,root/L"channel-state");
+    const auto run=[&](const char* method,M fields){
+      fields[V("owner")]=V(std::string("qa-channel"));std::optional<std::pair<bool,V>> answer;
+      channel.Enqueue(flutter::MethodCall<V>(method,std::make_unique<V>(fields)),std::make_unique<flutter::MethodResultFunctions<V>>(
+          [&](const V* value){answer.emplace(true,value?*value:V());},
+          [&](const std::string& code,const std::string&,const V*){answer.emplace(false,V(code));},
+          [&]{answer.emplace(false,V(std::string("not_implemented")));}));
+      for(int i=0;i<2000&&!answer;++i){channel.Complete();if(!answer)Sleep(5);}
+      require(answer.has_value());return *answer;
+    };
+    const auto captured=run("capture",M{{V("formats"),V(true)},{V("pull"),V(true)},{V("onPaste"),V(true)},{V("deferred"),V(true)},{V("offerId"),V(std::string("qa-channel-copy"))}});
+    require(captured.first&&std::get<bool>(std::get<M>(captured.second).at(V("deferred"))));
+    require(run("release",M{}).first);
+    size_t before=0;{std::lock_guard guard(lock);require(!reads.empty());++board.sequence;before=reads.size();}  // renumbered, the same paths
+    const auto walked=run("manifestWalk",M{{V("offerId"),V(std::string("qa-channel-copy"))},{V("walk"),V(std::string("qa-channel-walk"))}});
+    require(walked.first&&std::get<flutter::EncodableList>(std::get<M>(walked.second).at(V("items"))).size()==261);
+    std::lock_guard guard(lock);require(reads.size()==before+1);
+    const auto& capture=reads.front();const auto& serving=reads.back();
+    require(serving.window==serving.caller&&serving.caller!=capture.caller&&serving.foreignOnly);
+  }
+  DestroyWindow(reply);fs::remove_all(root/L"channel-state");fs::remove_all(source);
+}
+void pumpFor(std::chrono::milliseconds span){
+  const auto end=std::chrono::steady_clock::now()+span;MSG message{};
+  while(std::chrono::steady_clock::now()<end){
+    while(PeekMessageW(&message,nullptr,0,0,PM_REMOVE)){TranslateMessage(&message);DispatchMessageW(&message);}
+    MsgWaitForMultipleObjects(0,nullptr,FALSE,10,QS_ALLINPUT);
+  }
+}
+// A slow virtual copy (a zip folder, a phone, mail attachments): about 3 s for 4 MiB in 64 KiB reads.
+vsrc::Source* slowVirtualCopy(){vsrc::Item item;item.name=L"big.bin";item.data.assign(4*1024*1024,7);item.slowMs=50;return new vsrc::Source({item});}
+// The staged copy a stop dropped is deleted once its current source read returns: no "source-" folder is left in the parent.
+bool stageDropped(const fs::path& parent,const std::function<void()>& wait=[]{Sleep(10);}){
+  for(int i=0;i<300;++i){
+    bool left=false;std::error_code error;
+    if(fs::exists(parent,error))for(const auto& entry:fs::directory_iterator(parent,error))if(entry.path().filename().wstring().rfind(L"source-",0)==0)left=true;
+    if(!left)return true;wait();
+  }
+  return false;
+}
+// Staging virtual files ends when its caller says stop (VirtualStageOptions::stop), not only when the source finishes or stalls for a
+// minute, and the copy is dropped.
+void stagingStops(const fs::path& root){
+  auto* source=slowVirtualCopy();
+  clip::VirtualStageOptions options;options.parent=root/L"stage-stop";options.bounds=clip::Bounds::scale();
+  std::atomic<bool> stop{false};options.stop=[&]{return stop.load();};
+  std::thread later([&]{Sleep(300);stop=true;});
+  const auto start=std::chrono::steady_clock::now();std::string failure;
+  try{clip::stageVirtualFiles(source,options);}catch(const std::exception& error){failure=error.what();}
+  const auto took=std::chrono::steady_clock::now()-start;later.join();
+  require(failure=="clipboard_cancelled"&&took<std::chrono::milliseconds(1000));
+  require(stageDropped(options.parent));source->Release();fs::remove_all(options.parent);
+}
+// The window closing ends a capture that stages virtual files: the channel's destructor (the platform thread every window shares)
+// does not wait for the copy.
+void channelCloseStopsStaging(const fs::path& root){
+  auto* source=slowVirtualCopy();std::atomic<bool> staging{false};
+  multitap::ClientClipboardAccess access;
+  // The PC clipboard holds virtual files: the read stages them with the options the capture passes, as clipboard::read does.
+  access.readFormats=[&](HWND,const clip::ReadOptions& options){
+    require(options.virtualFiles.has_value());staging=true;
+    clip::Snapshot board;board.sequence=7;board.owner=reinterpret_cast<HWND>(static_cast<uintptr_t>(0x20));
+    board.staged=clip::stageVirtualFiles(source,*options.virtualFiles);board.files=board.staged->tops;return board;
+  };
+  access.read=[](HWND,bool,bool)->clip::Snapshot{throw std::runtime_error("unsupported_clipboard_format");};
+  access.sequence=[]{return DWORD(7);};access.owner=[]{return HWND(nullptr);};
+  clip::ChangeWatchAccess quiet;quiet.add=[](HWND){return true;};quiet.remove=[](HWND){};quiet.sequence=[]{return DWORD(0);};quiet.owner=[]{return HWND(nullptr);};
+  const HWND reply=messageWindow(L"QA staging replies");
+  auto channel=std::make_unique<multitap::ClientClipboardChannel>(reply,quiet,[]{return false;},access,root/L"stage-channel");
+  bool answered=false;std::string code;
+  channel->Enqueue(flutter::MethodCall<V>("capture",std::make_unique<V>(M{{V("owner"),V(std::string("qa-stage"))},{V("formats"),V(true)}})),
+      std::make_unique<flutter::MethodResultFunctions<V>>([&](const V*){answered=true;},[&](const std::string& failure,const std::string&,const V*){answered=true;code=failure;},[&]{answered=true;}));
+  for(int i=0;i<400&&!staging;++i)Sleep(5);
+  require(staging);Sleep(300);  // the copy is under way
+  const auto start=std::chrono::steady_clock::now();channel.reset();const auto closing=std::chrono::steady_clock::now()-start;
+  require(closing<std::chrono::milliseconds(1000)&&answered&&code=="clipboard_cancelled");
+  DestroyWindow(reply);require(stageDropped(root/L"stage-channel"));source->Release();fs::remove_all(root/L"stage-channel");
+}
+// Its session stops a capture (stopCapture, answered at once on the platform thread): the one staging virtual files ends within a
+// second and its copy is deleted, one still queued reads nothing, another session's stop touches none of them (nor its queued
+// capture), and a capture asked for after a stop runs as usual.
+void channelStopCapture(const fs::path& root){
+  auto* source=slowVirtualCopy();std::atomic<int> reads{0};std::atomic<bool> staging{false};
+  write(root/L"stop-after.txt",{uint8_t('a')});
+  multitap::ClientClipboardAccess access;
+  // The first read finds a slow virtual copy (a zip folder), staged with the options the capture passes, as clipboard::read does;
+  // any later read finds one small file.
+  access.readFormats=[&](HWND,const clip::ReadOptions& options){
+    clip::Snapshot board;board.sequence=7;board.owner=reinterpret_cast<HWND>(static_cast<uintptr_t>(0x20));
+    if(reads++==0){require(options.virtualFiles.has_value());staging=true;board.staged=clip::stageVirtualFiles(source,*options.virtualFiles);board.files=board.staged->tops;}
+    else board.files={root/L"stop-after.txt"};
+    return board;
+  };
+  access.read=[](HWND,bool,bool)->clip::Snapshot{throw std::runtime_error("unsupported_clipboard_format");};
+  access.sequence=[]{return DWORD(7);};access.owner=[]{return HWND(nullptr);};
+  clip::ChangeWatchAccess quiet;quiet.add=[](HWND){return true;};quiet.remove=[](HWND){};quiet.sequence=[]{return DWORD(0);};quiet.owner=[]{return HWND(nullptr);};
+  const HWND reply=messageWindow(L"QA stop replies");
+  {
+    multitap::ClientClipboardChannel channel(reply,quiet,[]{return false;},access,root/L"stop-channel");
+    struct Answer{bool done=false,ok=false;std::string code;};
+    const auto send=[&](const char* method,const std::string& owner,M fields,Answer& answer){
+      fields[V("owner")]=V(owner);
+      channel.Enqueue(flutter::MethodCall<V>(method,std::make_unique<V>(fields)),std::make_unique<flutter::MethodResultFunctions<V>>(
+          [&answer](const V*){answer.done=true;answer.ok=true;},
+          [&answer](const std::string& code,const std::string&,const V*){answer.done=true;answer.code=code;},
+          [&answer]{answer.done=true;answer.code="not_implemented";}));
+    };
+    const auto settle=[&](Answer& answer,std::chrono::milliseconds limit){
+      const auto end=std::chrono::steady_clock::now()+limit;
+      while(!answer.done&&std::chrono::steady_clock::now()<end){channel.Complete();if(!answer.done)Sleep(5);}
+      return answer.done;
+    };
+    const M capture{{V("formats"),V(true)}};
+    Answer busy,queued,kept,other,stopQueued,stopBusy;
+    send("capture","qa-busy",capture,busy);
+    for(int i=0;i<400&&!staging;++i)Sleep(5);
+    require(staging);
+    send("capture","qa-stop",capture,queued);  // waits behind the copy under way
+    send("capture","qa-keep",capture,kept);  // and so does this one, which nobody stops
+    send("stopCapture","qa-other",M{},other);require(other.done&&other.ok);
+    require(!settle(busy,std::chrono::milliseconds(300)));  // another session's stop: the copy goes on
+    send("stopCapture","qa-stop",M{},stopQueued);require(stopQueued.done&&stopQueued.ok);
+    require(!settle(busy,std::chrono::milliseconds(300)));  // the queued capture's stop: the copy under way goes on
+    send("stopCapture","qa-busy",M{},stopBusy);require(stopBusy.done&&stopBusy.ok);
+    require(settle(busy,std::chrono::milliseconds(1000))&&busy.code=="clipboard_cancelled");
+    require(settle(queued,std::chrono::milliseconds(1000))&&queued.code=="clipboard_cancelled");
+    require(settle(kept,std::chrono::milliseconds(2000))&&kept.ok&&reads==2);
+    require(stageDropped(root/L"stop-channel"));
+    Answer released;send("release","qa-keep",M{},released);require(settle(released,std::chrono::milliseconds(2000))&&released.ok);
+    // A capture asked for after its stop runs as usual, and so does one after a stop that came when nothing ran.
+    Answer later,late,after;
+    send("capture","qa-stop",capture,later);require(settle(later,std::chrono::milliseconds(2000))&&later.ok&&reads==3);
+    send("stopCapture","qa-stop",M{},late);require(late.done&&late.ok);
+    send("capture","qa-stop",capture,after);require(settle(after,std::chrono::milliseconds(2000))&&after.ok&&reads==4);
+    // A stop names one session and nothing else.
+    Answer unnamed,extra;
+    send("stopCapture","",M{},unnamed);require(unnamed.done&&!unnamed.ok);
+    send("stopCapture","qa-stop",M{{V("formats"),V(true)}},extra);require(extra.done&&!extra.ok);
+  }
+  DestroyWindow(reply);source->Release();fs::remove_all(root/L"stop-channel");fs::remove(root/L"stop-after.txt");
+}
+// A memory clipboard for PendingClipboard (no window hook, no real clipboard): what a paste gets lands in `formats`.
+struct PendingBoard {
+  struct Medium final:multitap::PendingClipboardMedium{std::vector<uint8_t> bytes;explicit Medium(std::vector<uint8_t> value):bytes(std::move(value)){}};
+  std::mutex mutex;DWORD sequence=100;HWND owner=reinterpret_cast<HWND>(static_cast<uintptr_t>(2));const HWND mine=reinterpret_cast<HWND>(static_cast<uintptr_t>(1));
+  std::map<UINT,std::vector<uint8_t>> formats;int tokens=0;
+  std::vector<uint8_t> published(UINT format){std::lock_guard lock(mutex);const auto found=formats.find(format);return found==formats.end()?std::vector<uint8_t>{}:found->second;}
+  multitap::PendingClipboardAccess access(){
+    multitap::PendingClipboardAccess a;a.installWindowHook=false;
+    a.sequence=[this]{std::lock_guard lock(mutex);return sequence;};a.owner=[this]{std::lock_guard lock(mutex);return owner;};
+    a.open=[](HWND){return true;};a.close=[]{};a.count=[this]{std::lock_guard lock(mutex);return int(formats.size());};
+    a.empty=[this]{std::lock_guard lock(mutex);++sequence;owner=mine;formats.clear();return true;};
+    a.pngFormat=[]{return UINT(0xc001);};a.htmlFormat=[]{return UINT(0xc002);};
+    a.delayed=[this](UINT format){std::lock_guard lock(mutex);formats[format]={};return true;};
+    a.prepare=[](std::vector<uint8_t> bytes)->multitap::PendingClipboardMediumPtr{return std::make_shared<Medium>(std::move(bytes));};
+    a.publish=[this](UINT format,const multitap::PendingClipboardMediumPtr& value){const auto medium=std::dynamic_pointer_cast<Medium>(value);if(!medium)return false;std::lock_guard lock(mutex);++sequence;formats[format]=medium->bytes;return true;};
+    a.adopt=[](HGLOBAL memory)->multitap::PendingClipboardMediumPtr{const size_t size=GlobalSize(memory);const auto* raw=static_cast<const uint8_t*>(GlobalLock(memory));require(raw!=nullptr);std::vector<uint8_t> bytes(raw,raw+size);GlobalUnlock(memory);GlobalFree(memory);return std::make_shared<Medium>(std::move(bytes));};
+    a.decodeImage=[](const std::vector<uint8_t>&,uint32_t width,uint32_t height){return std::vector<uint8_t>(size_t(width)*height*4,128);};
+    a.token=[this]{std::lock_guard lock(mutex);return "qa-pending-"+std::to_string(++tokens);};
+    return a;
+  }
+};
+// The delivery worker a channel gives PendingClipboard (SetRenderQueue): one thread, jobs in order.
+struct PendingWorker {
+  std::mutex mutex;std::condition_variable changed;std::deque<std::function<void()>> jobs;bool stopped=false;std::thread thread;
+  PendingWorker():thread([this]{for(;;){std::function<void()> job;{std::unique_lock lock(mutex);changed.wait(lock,[this]{return stopped||!jobs.empty();});if(stopped&&jobs.empty())return;job=std::move(jobs.front());jobs.pop_front();}job();}}){}
+  bool add(std::function<void()> work){{std::lock_guard lock(mutex);if(stopped)return false;jobs.push_back(std::move(work));}changed.notify_one();return true;}
+  void stop(){{std::lock_guard lock(mutex);stopped=true;}changed.notify_all();if(thread.joinable())thread.join();}
+  ~PendingWorker(){stop();}
+};
+// The desktop's copy is a placeholder on the PC clipboard until its data comes (pending clipboard). A paste waits for data still on
+// its way at most the render timeout and then goes without, but only that paste: the copy stays, its data keeps coming (pushed since
+// the copy, or pulled for that paste, also when the delivery worker could start the pull only after the paste gave up) and the next
+// paste gets it at once. A paste after the timeout does not wait again while the data is on its way.
+void pendingPasteOutlivesTimeout(){
+  const std::vector<uint8_t> fresh{'f','r','e','s','h'},wide{'f',0,'r',0,'e',0,'s',0,'h',0,0,0};
+  const std::string digest="d098ab5e44b9aabb755f76d806598f43573c662b35e4a2eab1e312ec9ad195e2";  // SHA-256 of "fresh"
+  const auto item=[]{clip::Item out;out.kind="text";out.size=5;return out;};
+  const auto timed=[](multitap::PendingClipboard& pending,std::chrono::milliseconds& took){
+    const auto at=std::chrono::steady_clock::now();const bool rendered=pending.Render(CF_UNICODETEXT);
+    took=std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now()-at);return rendered;
+  };
+  for(const bool delegated:{false,true}){
+    PendingBoard board;PendingWorker worker;
+    multitap::PendingClipboard pending(board.access(),std::chrono::milliseconds(150));
+    pending.Attach(board.mine);pending.SetRenderQueue([&worker](std::function<void()> work){return worker.add(std::move(work));});
+    const auto lease=pending.Begin("qa-pending",1,pending.Observe("qa-pending",1),17,"text");require(lease.has_value());
+    require(pending.Bind(*lease,"qa-paste"));
+    std::mutex lock;std::vector<uint64_t> asked;std::shared_ptr<clip::PullOffer> offer;
+    if(delegated){
+      clip::PullHooks hooks;hooks.request=[&](uint64_t id,const std::string&,size_t,uint64_t){std::lock_guard guard(lock);asked.push_back(id);};
+      auto policy=pending.DelegatePolicy(*lease);auto current=policy.allowed;
+      offer=clip::PullOffer::createContent("qa-paste","text",{item()},std::move(hooks),{},std::move(policy));offer->setCurrentCheck(std::move(current));
+      pending.BindDelegate(*lease,"qa-paste",offer);
+      worker.add([]{Sleep(250);});  // the worker delivers another copy's data until after the paste gives up
+    } else pending.BeginData(*lease,"qa-paste","text",{item()});
+    std::chrono::milliseconds took{};
+    require(!timed(pending,took)&&took>=std::chrono::milliseconds(140)&&took<std::chrono::milliseconds(1000));
+    require(!pending.Unrenderable());
+    require(!timed(pending,took)&&took<std::chrono::milliseconds(100));  // no second wait
+    Sleep(300);  // the data comes well after the paste gave up
+    if(delegated){
+      uint64_t id=0;{std::lock_guard guard(lock);require(asked.size()==1);id=asked.front();}
+      offer->deliver(id,0,fresh);offer->finish(id,digest);
+    } else {pending.Append(*lease,"qa-paste",0,0,fresh);pending.Finish(*lease,"qa-paste",0,digest);(void)pending.Commit(*lease,"qa-paste");}
+    bool pasted=false;for(int i=0;i<200&&!pasted;++i){pasted=pending.Render(CF_UNICODETEXT);if(!pasted)Sleep(5);}
+    require(pasted&&board.published(CF_UNICODETEXT)==wide);
+    {std::lock_guard guard(lock);require(asked.size()==(delegated?1u:0u));}
+    pending.Shutdown();worker.stop();pending.Detach();
+  }
+}
 // The paste-pull profile through the production adapter: a large copy is captured as an offer (a small one is not),
 // the peer-side adapter publishes it as virtual files on the OLE clipboard of a private window station, and reading a
 // FileContents stream pulls the bytes through the adapters' pull API (the session's job, played here by a thread).
@@ -278,7 +565,7 @@ void offerRoundTrip(const fs::path& root){
   const HWND mine=reinterpret_cast<HWND>(static_cast<uintptr_t>(0x10)),explorer=reinterpret_cast<HWND>(static_cast<uintptr_t>(0x20));
   multitap::ClientClipboardState offering(root/L"offer-state",access);const std::string scope="qa-offer-scope";
   const auto offer=[&](const char* method,M fields=M{}){fields[V("owner")]=V(scope);return offering.Run(method,fields,mine);};
-  const auto serve=[&](const char* method,M fields=M{}){fields[V("owner")]=V(scope);return offering.Serve(method,fields);};
+  const auto serve=[&](const char* method,M fields=M{}){fields[V("owner")]=V(scope);return offering.Serve(method,fields,mine);};
   const M request{{V("formats"),V(true)},{V("pull"),V(true)},{V("offerId"),V(std::string("qa-offer"))}};
   // A small folder stays on the push model (CF_HDROP can be published for any application); a large one is offered.
   board=clip::Snapshot{};board.owner=explorer;board.sequence=5;board.files={source/L"Many"/L"a_first.bin",source/L"Many"/L"f0.txt"};
@@ -357,6 +644,12 @@ int wmain(int argc,wchar_t** argv){try{
   flatChunkSizes(root);
   claimBeforeCommit(root);
   onPasteCapture(root);
+  servedSelection(root);
+  channelServeWindow(root);
+  stagingStops(root);
+  channelCloseStopsStaging(root);
+  channelStopCapture(root);
+  pendingPasteOutlivesTimeout();
   // MULTITAP_CLIPBOARD_QA_SUBSTITUTED_ONLY=1: the scenarios above run on substituted clipboards, so a normal user (no window-station
   // privilege) can run them without touching the real clipboard.
   { wchar_t flag[8]{}; if (GetEnvironmentVariableW(L"MULTITAP_CLIPBOARD_QA_SUBSTITUTED_ONLY", flag, 8) && flag[0] == L'1') { for (const auto& entry : fs::directory_iterator(root)) if (entry.path().filename().wstring().rfind(L"receive", 0) == 0) fs::remove_all(entry.path()); fs::remove_all(root); std::cout << "{\"passed\":true,\"substitutedClipboardsOnly\":true,\"flatChunkSizes\":true}\n"; return 0; } }
@@ -399,6 +692,34 @@ int wmain(int argc,wchar_t** argv){try{
     append[V("offset")]=V(0);append[V("bytes")]=V(std::vector<uint8_t>{'a','b','c'});call("append",append);
     M finish=request;finish[V("index")]=V(0);finish[V("digest")]=V(std::string(64,'0'));rejects([&]{call("finish",finish);});call("cancel");require(clip::read(own.owner).files==received);
     begin[V("format")]=V("files");begin[V("items")]=V(flutter::EncodableList{V(M{{V("name"),V("../bad")},{V("size"),V(int64_t(1))}})});rejects([&]{call("begin",begin);});call("cancel");
+    // ReadOptions::foreignOnly (the file-serving thread's read) leaves what a window of this process owns unread, so none of its delayed
+    // formats is rendered for it; a copy no window of ours owns is read as always.
+    {clip::ReadOptions foreign;foreign.text=false;foreign.foreignOnly=true;std::string refused;
+      clip::putFiles(own.owner,received);
+      try{clip::read(own.owner,foreign);}catch(const std::exception& failure){refused=failure.what();}
+      require(refused=="unsupported_clipboard_format"&&clip::read(own.owner,clip::ReadOptions{false,true}).files==received);
+      const HWND gone=messageWindow(L"Closed clipboard owner");clip::putFiles(gone,received);DestroyWindow(gone);
+      require(GetClipboardOwner()==nullptr&&clip::read(own.owner,foreign).files==received);}  // the copy stays; no window owns it
+    // A virtual copy (a zip folder, a phone) replaced while it is staged: the read stops at once with clipboard_changed (the staging
+    // went on to the end of the copy before the check refused it). This thread serves the data object (its apartment) meanwhile.
+    {require(SUCCEEDED(OleInitialize(nullptr)));
+      auto* slow=slowVirtualCopy();require(SUCCEEDED(OleSetClipboard(slow)));slow->Release();
+      clip::ReadOptions staging;staging.virtualFiles=clip::VirtualStageOptions{};staging.virtualFiles->parent=root/L"stage-read";staging.virtualFiles->bounds=clip::Bounds::scale();
+      std::string failure;std::atomic<bool> done{false};std::chrono::steady_clock::duration took{};
+      std::thread reading([&]{const auto start=std::chrono::steady_clock::now();try{clip::read(own.owner,staging);}catch(const std::exception& error){failure=error.what();}took=std::chrono::steady_clock::now()-start;done=true;});
+      pumpFor(std::chrono::milliseconds(300));clip::putText(own.owner,L"newer");
+      for(int i=0;i<500&&!done;++i)pumpFor(std::chrono::milliseconds(20));
+      reading.join();require(failure=="clipboard_changed"&&took<std::chrono::milliseconds(1500));
+      require(stageDropped(root/L"stage-read",[]{pumpFor(std::chrono::milliseconds(10));}));
+      // The same read stopped by its caller (the window closing) while the copy stays: clipboard_cancelled at once.
+      slow=slowVirtualCopy();require(SUCCEEDED(OleSetClipboard(slow)));slow->Release();
+      std::atomic<bool> closing{false};staging.virtualFiles->stop=[&]{return closing.load();};failure.clear();done=false;
+      std::thread stopped([&]{const auto start=std::chrono::steady_clock::now();try{clip::read(own.owner,staging);}catch(const std::exception& error){failure=error.what();}took=std::chrono::steady_clock::now()-start;done=true;});
+      pumpFor(std::chrono::milliseconds(300));closing=true;
+      for(int i=0;i<500&&!done;++i)pumpFor(std::chrono::milliseconds(20));
+      stopped.join();require(failure=="clipboard_cancelled"&&took<std::chrono::milliseconds(1500));
+      require(stageDropped(root/L"stage-read",[]{pumpFor(std::chrono::milliseconds(10));}));
+      require(SUCCEEDED(OleSetClipboard(nullptr)));fs::remove_all(root/L"stage-read");OleUninitialize();}
     clip::putText(own.owner,L"done");
   }
   require(clip::expireFiles(root/L"receive",received));

@@ -39,6 +39,9 @@ class AndroidUpdate(private val activity: MainActivity, engine: FlutterEngine) {
     private val directory = File(activity.cacheDir, "updates/${UUID.randomUUID()}")
     private val ownership = AndroidUpdateOwnership.shared()
     @Volatile private var disposed = false
+    // A confirmation that arrives while the person is in another app opens when this
+    // activity is in front again (Android 10+ refuses a background start silently).
+    private val confirms = AndroidUpdateConfirmGate<Intent>()
 
     // Only this app (signature permission, and not exported on Android 13+)
     // can deliver a status: a forged one could otherwise launch any intent.
@@ -54,30 +57,43 @@ class AndroidUpdate(private val activity: MainActivity, engine: FlutterEngine) {
                 } else {
                     @Suppress("DEPRECATION") intent.getParcelableExtra(Intent.EXTRA_INTENT)
                 }
-                var opened = false
-                try {
-                    if (confirm == null) throw IllegalStateException()
-                    activity.startActivity(confirm)
-                    opened = true
-                } catch (_: Exception) {
-                    try {
-                        if (ownership.abort(id) { activity.packageManager.packageInstaller.abandonSession(id) }) {
-                            if (!disposed) channel.invokeMethod("installStatus", mapOf("status" to "installer_start_failed"))
-                        }
-                    } catch (_: Exception) {
-                        // OS state remains unverified: do not release another install into this session.
-                        if (!disposed && ownership.accepts(id)) {
-                            channel.invokeMethod("installStatus", mapOf("status" to "installer_state_unverified"))
-                        }
-                    }
-                }
-                // A step, not a result: Android's confirmation is open and waits for the person.
-                if (opened && !disposed) channel.invokeMethod("installStatus", mapOf("status" to "confirm_opened"))
+                if (confirm != null && !confirms.arrived(id, confirm)) return
+                openConfirm(id, confirm)
                 return
             }
             finish(id, AndroidUpdatePolicy.statusCode(status))
         }
     }
+
+    private fun openConfirm(id: Int, confirm: Intent?) {
+        var opened = false
+        try {
+            if (confirm == null) throw IllegalStateException()
+            activity.startActivity(confirm)
+            opened = true
+        } catch (_: Exception) {
+            try {
+                if (ownership.abort(id) { activity.packageManager.packageInstaller.abandonSession(id) }) {
+                    if (!disposed) channel.invokeMethod("installStatus", mapOf("status" to "installer_start_failed"))
+                }
+            } catch (_: Exception) {
+                // OS state remains unverified: do not release another install into this session.
+                if (!disposed && ownership.accepts(id)) {
+                    channel.invokeMethod("installStatus", mapOf("status" to "installer_state_unverified"))
+                }
+            }
+        }
+        // A step, not a result: Android's confirmation is open and waits for the person.
+        if (opened && !disposed) channel.invokeMethod("installStatus", mapOf("status" to "confirm_opened"))
+    }
+
+    /** The activity is in front: a confirmation kept while it was not opens now. */
+    fun resumed() {
+        val (id, confirm) = confirms.resumed() ?: return
+        if (!disposed && ownership.accepts(id)) openConfirm(id, confirm)
+    }
+
+    fun paused() = confirms.paused()
 
     init {
         val filter = IntentFilter(action)
@@ -109,8 +125,13 @@ class AndroidUpdate(private val activity: MainActivity, engine: FlutterEngine) {
         return signatures?.map { AndroidUpdatePolicy.hex(it.toByteArray()) }?.toSet() ?: emptySet()
     }
 
-    private fun flags(): Int =
-        if (Build.VERSION.SDK_INT >= 28) PackageManager.GET_SIGNING_CERTIFICATES else @Suppress("DEPRECATION") PackageManager.GET_SIGNATURES
+    // AndroidUpdatePolicy.signerFlags: an archive on Android 9 and 10 needs GET_SIGNATURES too.
+    @Suppress("DEPRECATION")
+    private fun flags(archive: Boolean = false): Int {
+        val wanted = AndroidUpdatePolicy.signerFlags(Build.VERSION.SDK_INT, archive)
+        return (if (wanted.signingCertificates) PackageManager.GET_SIGNING_CERTIFICATES else 0) or
+            (if (wanted.signatures) PackageManager.GET_SIGNATURES else 0)
+    }
 
     private fun installed(): PackageInfo = activity.packageManager.getPackageInfo(activity.packageName, flags())
 
@@ -173,7 +194,7 @@ class AndroidUpdate(private val activity: MainActivity, engine: FlutterEngine) {
                     val activeInstaller = activity.packageManager.packageInstaller
                     installer = activeInstaller
                     val current = installed()
-                    val archive = activity.packageManager.getPackageArchiveInfo(request.file.path, flags())
+                    val archive = activity.packageManager.getPackageArchiveInfo(request.file.path, flags(archive = true))
                         ?: throw UpdateError("package_mismatch")
                     if (archive.packageName != activity.packageName || archive.versionName != request.version) {
                         throw UpdateError("package_mismatch")
@@ -250,6 +271,7 @@ class AndroidUpdate(private val activity: MainActivity, engine: FlutterEngine) {
 
     fun dispose() {
         disposed = true
+        confirms.clear()
         val session = ownership.session()
         if (session >= 0) try {
             ownership.abort(session) { activity.packageManager.packageInstaller.abandonSession(session) }

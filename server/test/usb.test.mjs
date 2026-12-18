@@ -11,6 +11,7 @@ import { usbCapability, requestedUsb, negotiateUsb, usbLimits, parseUsbDescripto
 import { descriptors, vectorFile, vectors } from './usb-descriptors.mjs';
 import { safeClientDiagnosticReport } from '../src/client-diagnostics.mjs';
 import { requests as trackRequests, options as trackOptions } from './track-fixture.mjs';
+import { watchPings } from './side-channel-pings.mjs';
 
 // Streaming USB redirection (usb-v1): exact negotiation on the per-assignment
 // `usbDevices` permission, the descriptor policy (shared vectors with the Host
@@ -231,6 +232,20 @@ test('Only the session\'s own client and Host can open the channel, and only whe
   const ungranted = await fixture(t, {}); const ungrantedHost = await ungranted.host(usbHost);
   const second = await ungranted.stream(ungrantedHost, { usbProtocol: 'usb-v1' });
   assert.equal(await ungranted.refused(`/api/v1/sessions/${second.sessionId}/usb`, 'Bearer ' + ungranted.alice), 401);
+});
+
+// The relay does not ping a Host that sent since the last heartbeat: an installed
+// Host's WinHTTP would write its pong inside the large message it is sending, and
+// the relay would drop the pair (websocket_send.hpp). A silent Host still is.
+test('A Host that sent since the last heartbeat is not pinged; a silent one is', async t => {
+  const f = await fixture(t); const host = await f.host(usbHost);
+  const { sessionId } = await f.stream(host, { usbProtocol: 'usb-v1' });
+  const { usbHost: h, usbClient: c } = await f.usbPair(sessionId);
+  const watch = await watchPings(f.relay().usb);
+  h.json({ type: 'usb.status', state: 'ready' }); assert.deepEqual(await c.take(isText), { type: 'usb.status', state: 'ready' });
+  assert.equal(watch.pair.hostTraffic, true, 'a Host message marks its traffic');
+  await watch.check(['client']);
+  await watch.check(['client', 'client', 'host']);
 });
 
 test('A device attaches, requests cross with exact bounds, and returns release the window', async t => {

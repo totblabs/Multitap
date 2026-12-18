@@ -1,4 +1,5 @@
 #include "gpu_h264_policy.hpp"
+#include "gpu_h264_amf_policy.hpp"
 #include <array>
 #include <iostream>
 #include <stdexcept>
@@ -38,6 +39,15 @@ int main() {
     const std::vector<uint8_t> predicted{0,0,1,0x41,0x80};
     const auto next = inspectAnnexB(predicted, 1024);
     require(next.valid && !next.idr && !next.sps && !next.pps, "Ordinary predicted access unit misclassified");
+    // AMD: the level is chosen from the opening rate; a later higher target runs at the level's limit on the GPU.
+    {
+      namespace amf = host::gpu::amf_detail;
+      const auto full = amf::selectLevel(1920, 1080, 60, 20000000, 20000000 / 60, 52), small = amf::selectLevel(1280, 720, 60, 20000000, 20000000 / 60, 52);
+      require(full && full->value == 42 && full->bitrate == 50000000 && small && small->value == 32 && small->bitrate == 20000000, "The opening level of an automatic rate changed");
+      require(amf::levelBoundedRate(30000000, *full, 100000000) == 30000000, "A target within the level did not run as asked");
+      require(amf::levelBoundedRate(80000000, *full, 100000000) == 50000000 && amf::levelBoundedRate(25000000, *small, 100000000) == 20000000, "A target above the opening level left the GPU instead of running at the level's limit");
+      require(amf::levelBoundedRate(80000000, *full, 40000000) == 40000000, "A target above the GPU's reported maximum was not held at it");
+    }
     std::cout << "{\"kind\":\"gpu-h264-policy\",\"checks\":" << checks << ",\"actualGpu\":false,\"actualEncoder\":false,\"passed\":true}\n";
     return 0;
   } catch (const std::exception& error) { std::cerr << error.what() << '\n'; return 1; }

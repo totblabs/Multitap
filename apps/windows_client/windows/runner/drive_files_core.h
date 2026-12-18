@@ -71,9 +71,12 @@ std::string WideToUtf8(const std::wstring& text);
 
 class Files {
  public:
-  // Optional fixture interleaving after rename handles have been checked.
-  // The production channel uses the default (no callback).
-  explicit Files(std::function<void()> beforeRename = {}) : beforeRename_(std::move(beforeRename)) {}
+  // Optional fixture interleaving after rename handles have been checked, the
+  // 128-bit file ID query (FileIdInfo; false where the file system keeps
+  // none), and fixture interleaving while a write or a creation holds its
+  // parent folder. The production channel uses the defaults.
+  explicit Files(std::function<void()> beforeRename = {}, std::function<bool(HANDLE, FILE_ID_INFO&)> wideIdOf = {}, std::function<void()> parentPinned = {})
+      : beforeRename_(std::move(beforeRename)), wideIdOf_(std::move(wideIdOf)), parentPinned_(std::move(parentPinned)) {}
   // Registers (or replaces) a share: an existing, accessible directory.
   // Returns a default label for it (its leaf name, or the drive letter).
   std::wstring Open(const std::string& share, const std::wstring& path, bool readOnly);
@@ -129,7 +132,11 @@ class Files {
     bool offline = false;
     DWORD offlineError = 0;
     std::shared_ptr<void> handle;  // the root directory, open for the share's life
-    FILE_ID_INFO id{};             // its identity (volume serial + file ID)
+    // Its identity: the volume serial and the 128-bit file ID where the file
+    // system keeps one (NTFS, ReFS); FAT and exFAT keep none (wideId false),
+    // so there the 64-bit file index every file system gives.
+    FILE_ID_INFO id{};
+    bool wideId = true;
   };
   // Asks the root's handle where the folder is now. Called WITHOUT mutex_
   // held: a hung network share must stall only its own share's calls, never
@@ -143,6 +150,8 @@ class Files {
   mutable std::mutex mutex_;
   std::map<std::string, Root> roots_;
   std::function<void()> beforeRename_;
+  std::function<bool(HANDLE, FILE_ID_INFO&)> wideIdOf_;
+  std::function<void()> parentPinned_;
 };
 
 // Guarded by the channel's queue mutex. Bind at enqueue time, not when a

@@ -66,6 +66,25 @@ test('Real HTTP authentication stores only password and token hashes', async t =
   assert.equal((await f.call('/api/v1/desktops')).status, 401);
 });
 
+test('A sign-in records the platform the app names (X-Multitap-Client-Platform); a repeated or unknown value is not taken', async t => {
+  const f = await fixture(t);
+  const pc = { 'X-Multitap-Session-Policy': 'windows-pc-v1', 'X-Multitap-Login-Intent': 'interactive-v1' };
+  const signIn = async headers => {
+    const result = await f.call('/api/v1/auth/login', { method: 'POST', data: { username: 'bobby', password }, headers });
+    assert.equal(result.status, 200, JSON.stringify(result.body));
+    const { platform } = f.store.db.prepare('SELECT platform FROM usage_logins ORDER BY id DESC LIMIT 1').get();
+    assert.equal((await f.call('/api/v1/auth/logout', { method: 'POST', token: result.body.sessionToken, data: {} })).status, 200);
+    return platform;
+  };
+  assert.equal(await signIn({ ...pc, 'X-Multitap-Client-Platform': 'android' }), 'android', 'the Android app shares the Windows one-sign-in rule');
+  assert.equal(await signIn({ ...pc, 'X-Multitap-Client-Platform': 'windows' }), 'windows');
+  assert.equal(await signIn(pc), 'windows', 'a released app names nothing');
+  assert.equal(await signIn({ 'X-Multitap-Client-Platform': 'android' }), 'android');
+  assert.equal(await signIn({ ...pc, 'X-Multitap-Client-Platform': 'ios' }), 'windows');
+  // Node joins a repeated header into one value with ", ": not one of the two names.
+  assert.equal(await signIn({ ...pc, 'X-Multitap-Client-Platform': 'android, windows' }), 'windows');
+});
+
 test('A standard account sees only its assigned desktops; an administrator sees every registered desktop', async t => {
   const f = await fixture(t);
   const alice = (await f.login()).body.sessionToken;

@@ -165,9 +165,12 @@ schema `multitap-display-v2`, version 1:
 
 Writes go to a temporary file and replace the old one atomically. A file that
 cannot be parsed, or that does not re-encode to the same bytes, is moved aside
-as `display-v2.state.bad` and ignored. Outputs of an older Multitap virtual
-display driver that the Host has positively identified as retired are never
-saved or restored.
+as `display-v2.state.bad` and ignored. A restore whose read of the file fails
+(another program holding it at that moment) keeps the file and fails with
+stage 3; the next automatic attempt reads it again, and after six unsuccessful
+attempts it is moved aside like a stale state. Outputs of an older Multitap
+virtual display driver that the Host has positively identified as retired are
+never saved or restored.
 
 A new stream keeps an older unrestored state as the true original. A state
 from an earlier boot is the exception (see below): it is replaced by the
@@ -343,6 +346,10 @@ named adapters are all gone was saved before a Windows restart; it is never
 restored, and the next start replaces it. A state where only some adapters are
 gone is retried; after six unsuccessful attempts the worker is told to discard
 it.
+A display that was listed, off, when the restore began and that Windows
+switches on in reaction to the restore's own SDK size change is switched off
+again when a recorded display stays on beside it; without one (the console not
+identified) it is refused as an unrecorded display.
 
 **v1 leftovers.** On its first recovery pass the service moves the files of the
 older transaction model (`native-stream-profile.json`,
@@ -428,7 +435,7 @@ v2 reports fixed numbers only, as `hostAction` events in the Host diagnostics
 | Action | Meaning |
 |---|---|
 | 210 | stream start (`changed` = console switched off); the stream's preparation record (200) carries stage 100 + v2 stage |
-| 202 | resize; stage 100 + v2 stage on failure, 400 = console switched off again, 410/411/412 = queued packets, SDK retries, capture re-plans, 420 = group restored in place |
+| 202 | resize; stage 100 + v2 stage on failure, 400 = console switched off again, 410/411/412 = queued packets, SDK retries, capture re-plans, 420 = group restored in place, 430 = refused before anything stopped (resize-accept-v1; `error` 1 = desktop not available, such as a UAC prompt, 4 = display mode) |
 | 212 | output count change |
 | 214 | restore or background recovery (`changed` = console-only fallback; `stale` = saved adapters missing) |
 | 216 | v1 files archived |

@@ -215,6 +215,86 @@ void main() {
     expect(DecodeSettings.hardwareDecode, isFalse);
   });
 
+  testWidgets('In the reconnect dialog the switch alone enables 재연결 and applies on it', (
+    tester,
+  ) async {
+    tester.view.physicalSize = const Size(1200, 1800);
+    tester.view.devicePixelRatio = 1;
+    addTearDown(tester.view.reset);
+    StreamOptions? result;
+    await tester.pumpWidget(
+      MaterialApp(
+        home: Builder(
+          builder: (context) => TextButton(
+            onPressed: () async => result = await showDialog<StreamOptions>(
+              context: context,
+              builder: (_) =>
+                  StreamSettingsDialog(machine: _machine(), reconnect: true),
+            ),
+            child: const Text('open'),
+          ),
+        ),
+      ),
+    );
+    await tester.tap(find.text('open'));
+    await tester.pumpAndSettle();
+    final apply = find.byKey(const Key('apply-stream-settings'));
+    expect(tester.widget<FilledButton>(apply).onPressed, isNull);
+    await tester.tap(find.byKey(const Key('stream-advanced')));
+    await tester.pumpAndSettle();
+    await tester.tap(find.byKey(const Key('stream-hardware-decode')));
+    await tester.pumpAndSettle();
+    expect(tester.widget<FilledButton>(apply).onPressed, isNotNull);
+    await tester.tap(apply);
+    await tester.pumpAndSettle();
+    expect(result, isNotNull);
+    expect(DecodeSettings.hardwareDecode, isFalse);
+  });
+
+  testWidgets(
+    'A form opened after another window changed the switch shows the change',
+    (tester) async {
+      tester.view.physicalSize = const Size(1200, 1800);
+      tester.view.devicePixelRatio = 1;
+      addTearDown(tester.view.reset);
+      final store = DecodeSettings(File('${dir.path}/decoding.json'));
+      await tester.runAsync(() async {
+        await DecodeSettings.init(store);
+        // Another window turns hardware decoding off.
+        await DecodeSettings(store.file).save(false);
+      });
+      expect(DecodeSettings.hardwareDecode, isTrue);
+      await tester.pumpWidget(
+        MaterialApp(
+          home: Builder(
+            builder: (context) => TextButton(
+              onPressed: () => showDialog<StreamOptions>(
+                context: context,
+                builder: (_) => StreamSettingsDialog(machine: _machine()),
+              ),
+              child: const Text('open'),
+            ),
+          ),
+        ),
+      );
+      await tester.tap(find.text('open'));
+      await tester.pump();
+      // The form reads the file again as it opens.
+      for (var i = 0; i < 5; i++) {
+        await tester.runAsync(
+          () => Future<void>.delayed(const Duration(milliseconds: 20)),
+        );
+        await tester.pump();
+      }
+      await tester.pumpAndSettle();
+      await tester.tap(find.byKey(const Key('stream-advanced')));
+      await tester.pumpAndSettle();
+      final toggle = find.byKey(const Key('stream-hardware-decode'));
+      expect(tester.widget<Switch>(toggle).value, isFalse);
+      expect(DecodeSettings.hardwareDecode, isFalse);
+    },
+  );
+
   test('The statistics say whether this PC decodes on the GPU and how the picture reaches Flutter', () {
     Map<String, String> rows(RemoteSession? session) => {
       for (final section in streamMetricSections(

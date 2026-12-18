@@ -7,10 +7,13 @@ import 'package:flutter/gestures.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
+import 'package:multitap_client/data/broker_api.dart';
 import 'package:multitap_client/data/remote_session.dart';
+import 'package:multitap_client/data/track_stream.dart';
 import 'package:multitap_client/models/session_display_mode.dart';
 import 'package:multitap_client/ui/remote_view.dart';
 
+import 'profile_track_resize_test.dart' as resize_fixture;
 import 'remote_session_test.dart' show SessionSocket, packet;
 import 'stream_display_entry_test.dart' show entryMachine;
 import 'track_stream_test.dart' as track_fixture;
@@ -18,12 +21,13 @@ import 'viewport_session_test.dart' as viewport_fixture;
 
 const _changedLayout = '모니터 구성이 변경됐어요. 연결을 끊은 뒤 화면 모드를 다시 선택하세요.';
 
-/// The two local monitors the fixture's outputs pair with.
-Map<String, Object?> _monitors() => {
+/// The two local monitors the fixture's outputs pair with ([second]: the
+/// other monitor's size, beside the first).
+Map<String, Object?> _monitors({(int, int) second = (1280, 720)}) => {
   'x': 0,
   'y': 0,
-  'width': 1920,
-  'height': 720,
+  'width': 640 + second.$1,
+  'height': second.$2 > 360 ? second.$2 : 360,
   'monitors': [
     {
       'id': '0',
@@ -38,8 +42,8 @@ Map<String, Object?> _monitors() => {
       'id': '1',
       'x': 640,
       'y': 0,
-      'width': 1280,
-      'height': 720,
+      'width': second.$1,
+      'height': second.$2,
       'primary': false,
       'dpi': 144,
     },
@@ -67,8 +71,11 @@ String _hostStats() => jsonEncode({
 
 Future<void> _connected(
   WidgetTester t,
-  Future<void> Function(RemoteSession session, SessionSocket socket) body,
-) async {
+  Future<void> Function(RemoteSession session, SessionSocket socket) body, {
+  BrokerConnection? connection,
+  Map<String, Object?> Function() monitors = _monitors,
+  Map<String, dynamic> Function() info = track_fixture.info,
+}) async {
   t.view.devicePixelRatio = 1;
   t.view.physicalSize = const Size(1920, 720);
   addTearDown(t.view.resetDevicePixelRatio);
@@ -79,7 +86,7 @@ Future<void> _connected(
   const events = MethodChannel('multitap/window/events');
   messenger.setMockMethodCallHandler(events, (_) async => null);
   messenger.setMockMethodCallHandler(window, (call) async {
-    if (call.method == 'monitorLayout') return _monitors();
+    if (call.method == 'monitorLayout') return monitors();
     if (call.method == 'primaryRegion') return null;
     return call.method == 'allMonitors' || call.method == 'fullscreen';
   });
@@ -90,7 +97,7 @@ Future<void> _connected(
   final socket = SessionSocket();
   final media = track_fixture.TrackMedia();
   final session = RemoteSession(
-    connection: track_fixture.connection(),
+    connection: connection ?? track_fixture.connection(),
     token: 'fixture-only-token',
     media: media,
     dialer: (_, _) async => socket,
@@ -109,7 +116,7 @@ Future<void> _connected(
     for (var i = 0; i < 6; i++) {
       await t.pump();
     }
-    socket.incoming.add(jsonEncode(track_fixture.info()));
+    socket.incoming.add(jsonEncode(info()));
     await t.pump();
     await t.pump();
     socket.incoming.add(track_fixture.packet(0));
@@ -283,6 +290,57 @@ void main() {
         await t.pump();
         await mouse.removePointer();
       });
+    },
+  );
+
+  testWidgets(
+    'A monitor change made while the Host is away is applied once it is back',
+    (t) async {
+      var second = (1280, 720);
+      await _connected(
+        t,
+        (session, socket) async {
+          String event(String type) =>
+              jsonEncode({'type': type, 'sessionId': 'track-session'});
+          List<Map<String, dynamic>> changes() => socket.sent
+              .where((e) => e['type'] == 'stream.tracks.resize')
+              .toList();
+          socket.incoming.add(event('session.resuming'));
+          await t.pump();
+          expect(session.resuming, isTrue);
+          // The other monitor takes another resolution meanwhile.
+          second = (1600, 900);
+          t.view.physicalSize = const Size(2240, 900);
+          await t.pump();
+          for (var n = 0; n < 7; n++) {
+            await t.pump(const Duration(milliseconds: 300));
+          }
+          expect(changes(), isEmpty, reason: 'nothing reaches the Host now');
+          expect(session.resizing, isFalse);
+          // Back: the layout is read again and the change goes out.
+          socket.incoming.add(event('session.resumed'));
+          await t.pump();
+          expect(session.resuming, isFalse);
+          await _traffic(t, socket, const Duration(milliseconds: 1500));
+          expect(changes(), hasLength(1));
+        },
+        // Outputs that can change in place (group-v1), and session-resume-v1.
+        connection: BrokerConnection.fromJson(
+          {
+            ...track_fixture.response(),
+            'streamProfileTracksProtocol': profileTracksProtocol,
+            'sessionResumeProtocol': 'session-resume-v1',
+            'resumeGraceMs': 15000,
+          },
+          Uri.parse('https://cloud.example.com'),
+          requestedOptions: track_fixture.options,
+          requestedTracks: track_fixture.plan(),
+          requestedProfileTracks: true,
+          requestedSessionResume: true,
+        ),
+        info: () => resize_fixture.metadata(track_fixture.plan()),
+        monitors: () => _monitors(second: second),
+      );
     },
   );
 

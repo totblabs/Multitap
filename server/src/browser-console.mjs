@@ -208,7 +208,7 @@ export class BrowserConsole {
       if (!mfaRoutes || principal.derived) throw new HttpError(403, 'authentication_required');
       const action = mfaMatch[1] ?? 'status';
       if (req.method !== (action === 'status' ? 'GET' : 'POST')) throw new HttpError(405, 'method_not_allowed');
-      send(action === 'setup' ? 201 : 200, await mfaRoutes.manage(action, action === 'status' ? {} : await body(req, 1024), { user: principal.user, hash: principal.hash, purpose: 'console', admin: false })); return true;
+      send(action === 'setup' ? 201 : 200, await mfaRoutes.manage(action, action === 'status' ? {} : await body(req, 1024), { user: principal.user, hash: principal.hash, purpose: 'console', admin: false, lifetime: true })); return true;
     }
     if (path === '/console/api/session' && req.method === 'GET') {
       if (!principal.derived) this.store.renewSession(principal.hash, Date.now(), this.sessionTtlMs, this.sessionMaxLifetimeMs);

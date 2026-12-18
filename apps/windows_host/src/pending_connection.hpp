@@ -24,6 +24,15 @@ inline uint64_t connectionExpiry(const std::string& text) {
   FILETIME file{};SYSTEMTIME checked{};if(time.wYear<1970||!SystemTimeToFileTime(&time,&file)||!FileTimeToSystemTime(&file,&checked)||checked.wYear!=time.wYear||checked.wMonth!=time.wMonth||checked.wDay!=time.wDay||checked.wHour!=time.wHour||checked.wMinute!=time.wMinute||checked.wSecond!=time.wSecond)throw std::runtime_error("Invalid connection expiry");
   ULARGE_INTEGER value{};value.LowPart=file.dwLowDateTime;value.HighPart=file.dwHighDateTime;return (value.QuadPart-116444736000000000ULL)/10000;
 }
+// A time on this Windows' clock, written as the server writes one.
+inline std::string connectionTimeText(uint64_t milliseconds) {
+  if(milliseconds>(~0ULL-116444736000000000ULL)/10000)return {};
+  ULARGE_INTEGER value{};value.QuadPart=milliseconds*10000+116444736000000000ULL;FILETIME file{value.LowPart,value.HighPart};SYSTEMTIME time{};
+  if(!FileTimeToSystemTime(&file,&time))return {};
+  char text[32]{};std::snprintf(text,sizeof(text),"%04u-%02u-%02uT%02u:%02u:%02u.%03uZ",unsigned(time.wYear),unsigned(time.wMonth),unsigned(time.wDay),unsigned(time.wHour),unsigned(time.wMinute),unsigned(time.wSecond),unsigned(time.wMilliseconds));return text;
+}
+// How long the server keeps a request (server/src/host-requests.mjs ttlMs).
+constexpr uint64_t connectionRequestLifetimeMs=10*60*1000;
 inline std::string connectionRequestKey() {
   std::array<BYTE,32> bytes{};check(BCryptGenRandom(nullptr,bytes.data(),DWORD(bytes.size()),BCRYPT_USE_SYSTEM_PREFERRED_RNG),"Create connection request key");
   constexpr char alphabet[]="ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789_-";std::string key;unsigned bits=0;int count=0;
@@ -86,7 +95,7 @@ inline void beginConnectionRequest(ConnectionAccess& access,const std::wstring& 
     if(existing->status!="cancelled"&&existing->origin==origin.text&&existing->uuid==uuid)return;
     throw std::runtime_error(ui_text::utf8(ui_text::Id::PendingCancelWait));
   }
-  ConnectionRequest request;request.origin=origin.text;request.httpConsentOrigin=origin.httpConsentOrigin;request.key=key;request.hostname=hostname;request.uuid=uuid;request.version=version;request.createdAt=now;request.expires=now+10*60*1000;request.baseHostId=access.currentHostId();access.save(request);
+  ConnectionRequest request;request.origin=origin.text;request.httpConsentOrigin=origin.httpConsentOrigin;request.key=key;request.hostname=hostname;request.uuid=uuid;request.version=version;request.createdAt=now;request.expires=now+connectionRequestLifetimeMs;request.baseHostId=access.currentHostId();access.save(request);
 }
 inline void cancelConnectionRequest(ConnectionAccess& access) {
   auto lock=connectionStateLock(access);auto current=access.load();if(!current)return;
@@ -114,15 +123,31 @@ inline void cancelConnectionRequestV1(ConnectionAccess& access,const std::string
   if(current->status=="rejected"||current->status=="expired")current->cancelAcknowledged=true;
   current->status="cancelled";current->nextAttempt=0;current->error.clear();access.save(*current);
 }
+// Why the server did not take a new request (server/src/host-requests.mjs
+// create()), for Host settings to tell. Anything else is the network's.
+inline const char* connectionRefusal(const BrokerHttpError& failure) {
+  if(failure.status==428)return "server_setup_required";
+  if(failure.status==429)return "server_busy";
+  if(failure.status==409&&failure.code=="host_request_pending")return "requests_pending";
+  if(failure.status>=400&&failure.status<500&&failure.status!=404&&failure.status!=408)return "request_refused";
+  return "network_unavailable";
+}
 inline void connectionRetry(ConnectionRequest& request,uint64_t now,const char* error) {request.error=error;const unsigned shift=std::min(request.failures++,3u);request.nextAttempt=now+std::min<uint64_t>(3000ULL<<shift,30000);}
 inline void connectionResponse(ConnectionRequest& current,const Json& response,bool creating,uint64_t now) {
   const auto status=response.get("status").string(),expiry=response.get("expiresAt").string();
   if(status!="pending"&&status!="approved"&&status!="rejected"&&status!="expired")throw std::runtime_error("Invalid request state");
-  const auto until=connectionExpiry(expiry);const double retry=response.get("retryAfterSeconds").number(-1);
-  if(retry<3||retry>60||std::floor(retry)!=retry||until>now+24*60*60*1000ULL)throw std::runtime_error("Invalid request timing");
-  if(creating){const auto id=response.get("requestId").string();if(!connectionUuid(id))throw std::runtime_error("Invalid request identity");current.id=id;}
+  // The server's time is checked but never compared with this Windows' clock,
+  // which may be hours off before it is synchronised: a clock ahead expired
+  // every request at once, one a day behind refused every answer.
+  (void)connectionExpiry(expiry);const double retry=response.get("retryAfterSeconds").number(-1);
+  if(retry<3||retry>60||std::floor(retry)!=retry)throw std::runtime_error("Invalid request timing");
+  // Shown in Host settings, on this Windows' clock: the server keeps a request
+  // for its lifetime from taking it.
+  if(creating){const auto id=response.get("requestId").string();if(!connectionUuid(id))throw std::runtime_error("Invalid request identity");current.id=id;current.expiresAt=connectionTimeText(now+connectionRequestLifetimeMs);}
   else {const auto id=response.get("requestId").string();if(!id.empty()&&id!=current.id)throw std::runtime_error("Unexpected request identity");}
-  current.expiresAt=expiry;current.expires=until;current.nextAttempt=now+uint64_t(retry)*1000;current.failures=0;current.error.clear();
+  // The server ends the request (expired, or not found); without its answers
+  // the Host stops asking a lifetime after the last one (tickConnectionRequest).
+  current.expires=now+connectionRequestLifetimeMs;current.nextAttempt=now+uint64_t(retry)*1000;current.failures=0;current.error.clear();
   if(current.status=="cancelled"){
     if(status=="rejected"||status=="expired"){current.cancelAcknowledged=true;SecureZeroMemory(current.key.data(),current.key.size());current.key.clear();}
     else if(status=="approved"){current.status="pending";current.error="already_approved";}
@@ -152,14 +177,14 @@ inline bool tickConnectionRequest(ConnectionAccess& access) {
       try{access.commit(snapshot->approved,snapshot->baseHostId);}catch(...){connectionRetry(*snapshot,now,"registration_save_failed");access.save(*snapshot);return false;}
       auto completed=*snapshot;completed.committed=true;completed.error.clear();SecureZeroMemory(completed.key.data(),completed.key.size());completed.key.clear();SecureZeroMemory(completed.approved.token.data(),completed.approved.token.size());completed.approved.token.clear();try{access.save(completed);}catch(...){}return true;
     }
-    if(snapshot->expires<=now){snapshot->status=snapshot->status=="cancelled"?"cancelled":"expired";snapshot->cancelAcknowledged=true;SecureZeroMemory(snapshot->key.data(),snapshot->key.size());snapshot->key.clear();access.save(*snapshot);return false;}
+    if(snapshot->failures&&snapshot->expires<=now){snapshot->status=snapshot->status=="cancelled"?"cancelled":"expired";snapshot->cancelAcknowledged=true;SecureZeroMemory(snapshot->key.data(),snapshot->key.size());snapshot->key.clear();access.save(*snapshot);return false;}
     snapshot->nextAttempt=now+3000;access.save(*snapshot);
   }
   const bool creating=snapshot->id.empty(),cancelling=snapshot->status=="cancelled"&&!creating;
   const auto path=creating?L"/api/v1/hosts/requests":cancelling?L"/api/v1/hosts/requests/cancel":L"/api/v1/hosts/requests/status";
   std::string body=creating?"{\"requestKey\":"+jsonQuote(snapshot->key)+",\"hostname\":"+jsonQuote(snapshot->hostname)+",\"machineUuid\":"+jsonQuote(snapshot->uuid)+",\"version\":"+jsonQuote(snapshot->version)+'}':"{\"requestId\":"+jsonQuote(snapshot->id)+",\"requestKey\":"+jsonQuote(snapshot->key)+'}';ProtectedTextScrubber bodyScrubber{body};
   Json response;ConnectionJsonScrubber responseScrubber{response};std::string error;bool alreadyApproved=false,notFound=false;
-  try{response=access.send(Origin(snapshot->origin,snapshot->httpConsentOrigin),path,body);}catch(const BrokerHttpError& failure){alreadyApproved=cancelling&&failure.status==409&&failure.code=="host_request_already_approved";notFound=failure.status==404;error="network_unavailable";}catch(...){error="network_unavailable";}
+  try{response=access.send(Origin(snapshot->origin,snapshot->httpConsentOrigin),path,body);}catch(const BrokerHttpError& failure){alreadyApproved=cancelling&&failure.status==409&&failure.code=="host_request_already_approved";notFound=failure.status==404;error=creating?connectionRefusal(failure):"network_unavailable";}catch(...){error="network_unavailable";}
   auto lock=connectionStateLock(access);auto current=access.load();if(!current||!current->same(*snapshot)||current->status!=snapshot->status)return false;
   const auto now=access.now();
   if(alreadyApproved){current->status="pending";current->error="already_approved";current->nextAttempt=now+3000;access.save(*current);return false;}
@@ -179,9 +204,10 @@ inline std::string publicConnectionRequest(const std::optional<ConnectionRequest
   if(!value)return "{\"status\":\"none\"}";
   const auto& request=*value;const auto status=request.status=="approved"&&!request.committed?"pending":request.status;
   const auto error=request.status=="cancelled"&&!request.cancelAcknowledged?"cancel_pending":request.error;
-  // Only while the administrator still has to approve this request.
-  const bool awaiting=(request.status=="pending"||(request.status=="approved"&&!request.committed))&&validToken(request.key);
-  return "{\"status\":"+jsonQuote(status)+",\"origin\":"+jsonQuote(utf8(request.origin))+",\"expiresAt\":"+jsonQuote(request.expiresAt)+",\"requestId\":"+jsonQuote(request.id)+",\"error\":"+jsonQuote(error)+",\"cancelAcknowledged\":"+(request.cancelAcknowledged?"true":"false")+(awaiting?",\"verificationCode\":"+jsonQuote(connectionVerificationCode(request.key))+",\"cancelProtocol\":\"cancel-request-v1\",\"cancelRevision\":"+jsonQuote(connectionCancellationRevision(request)):"")+'}';
+  // Only while the administrator still has to approve this request. The code
+  // waits for the server to hold it: a request it refused has none to compare.
+  const bool awaiting=(request.status=="pending"||(request.status=="approved"&&!request.committed))&&validToken(request.key),shown=awaiting&&!(request.id.empty()&&!request.error.empty());
+  return "{\"status\":"+jsonQuote(status)+",\"origin\":"+jsonQuote(utf8(request.origin))+",\"expiresAt\":"+jsonQuote(request.expiresAt)+",\"requestId\":"+jsonQuote(request.id)+",\"error\":"+jsonQuote(error)+",\"cancelAcknowledged\":"+(request.cancelAcknowledged?"true":"false")+(shown?",\"verificationCode\":"+jsonQuote(connectionVerificationCode(request.key)):"")+(awaiting?",\"cancelProtocol\":\"cancel-request-v1\",\"cancelRevision\":"+jsonQuote(connectionCancellationRevision(request)):"")+'}';
 }
 // Production persistence is machine DPAPI in a protected private directory.
 // This file is never placed in stdout, command arguments or public settings.

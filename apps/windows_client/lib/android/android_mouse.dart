@@ -6,6 +6,9 @@ import 'android_touch.dart';
 /// together. An empty list means a plain move, eligible for coalescing.
 typedef AndroidMouseSample = ({Offset at, List<Map<String, dynamic>> changes});
 
+// The side buttons (8, 16) are not here: Android reports them as Back and
+// Forward keys (AndroidMouseButtons.kt), and to Flutter only while another
+// button is held, which would send them twice.
 const _buttonNames = [
   (kPrimaryMouseButton, 'left'),
   (kSecondaryMouseButton, 'right'),

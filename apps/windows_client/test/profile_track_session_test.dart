@@ -6,6 +6,8 @@ import 'dart:typed_data';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:multitap_client/data/broker_api.dart';
 import 'package:multitap_client/data/remote_session.dart';
+import 'package:multitap_client/data/stream_capacity.dart';
+import 'package:multitap_client/data/stream_size.dart';
 import 'package:multitap_client/data/track_stream.dart';
 
 import 'power_api_test.dart' show ApiClient;
@@ -13,12 +15,34 @@ import 'profile_track_resize_test.dart' as r;
 import 'remote_session_test.dart' show SessionSocket;
 import 'track_stream_test.dart' as f;
 
-BrokerConnection connection() => BrokerConnection.fromJson(
-  {...f.response(), 'streamProfileTracksProtocol': profileTracksProtocol},
+BrokerConnection connection({bool resume = false}) => BrokerConnection.fromJson(
+  {
+    ...f.response(),
+    'streamProfileTracksProtocol': profileTracksProtocol,
+    if (resume) 'sessionResumeProtocol': 'session-resume-v1',
+    if (resume) 'resumeGraceMs': 15000,
+  },
   Uri.parse('https://cloud.example.com'),
   requestedOptions: f.options,
   requestedTracks: f.plan(),
   requestedProfileTracks: true,
+  requestedSessionResume: resume,
+);
+
+/// The same outputs with stream-size-v2 and session-resume-v1: an output
+/// change first asks the PC's decoders ([Fixture.probe]).
+BrokerConnection sizedConnection() => BrokerConnection(
+  sessionId: 'track-session',
+  options: f.options,
+  trackPlan: f.plan(),
+  profileTracks: true,
+  streamSize: DecoderLimits.safeDefault,
+  streamSizeV2: true,
+  webSocketUrl: Uri.parse(
+    'wss://cloud.example.com/api/v1/sessions/track-session',
+  ),
+  sessionResume: true,
+  resumeGraceMs: 15000,
 );
 
 class Clock extends Stopwatch {
@@ -59,12 +83,21 @@ class Media extends f.TrackMedia {
 }
 
 class Fixture {
+  Fixture({this.resume = false, this.probe});
+
+  /// session-resume-v1 granted.
+  final bool resume;
+
+  /// The decoders' answer to an output change's size check (stream-size-v2,
+  /// [sizedConnection]), held until a test completes it.
+  final Completer<DecoderAdmission>? probe;
   final socket = LiveSocket(), media = Media(), clock = Clock();
   late final session = RemoteSession(
-    connection: connection(),
+    connection: probe == null ? connection(resume: resume) : sizedConnection(),
     token: 'qa-only-token',
     media: media,
     clock: clock,
+    capacity: probe == null ? null : (_, _) => probe!.future,
     dialer: (_, _) async => socket,
   );
   late Future<void> running;
@@ -104,6 +137,69 @@ class Fixture {
 }
 
 void main() {
+  test('An output change asked for while the Host is away is refused and nothing waits for it', () async {
+    final x = Fixture(resume: true);
+    await x.start();
+    List<Map<String, dynamic>> commands() => x.socket.sent
+        .where((e) => e['type'] == 'stream.tracks.resize')
+        .toList();
+    x.send({'type': 'session.resuming', 'sessionId': 'track-session'});
+    await f.flush();
+    expect(x.session.resuming, isTrue);
+    // The relay drops what is sent meanwhile: a change recorded now would
+    // block input for 90 s and then end the stream.
+    final refused = x.session.resizeTracks(r.nextPlan());
+    await f.flush();
+    expect(x.session.resizing, isFalse);
+    expect(commands(), isEmpty);
+    expect(
+      await refused.timeout(const Duration(seconds: 1), onTimeout: () => true),
+      isFalse,
+    );
+    // The same layout asks for nothing, away or not.
+    expect(await x.session.resizeTracks(f.plan()), isTrue);
+    // Back: the change goes out and is answered as ever.
+    x.send({'type': 'session.resumed', 'sessionId': 'track-session'});
+    await f.flush();
+    expect(x.session.resuming, isFalse);
+    final changed = x.session.resizeTracks(r.nextPlan());
+    await f.flush();
+    expect(commands(), hasLength(1));
+    x.send(x.resizeAck());
+    await f.flush();
+    x.send(x.info());
+    await Future<void>.delayed(const Duration(milliseconds: 15));
+    x.socket.incoming.add(fixturePacket(0, epoch: 2));
+    x.socket.incoming.add(fixturePacket(1));
+    expect(await changed.timeout(const Duration(seconds: 3)), isTrue);
+    expect(x.session.closed, isFalse, reason: x.session.diagnosticCode);
+    await x.close();
+  });
+
+  test('An output change whose size check ends while the Host is away is not sent', () async {
+    final probe = Completer<DecoderAdmission>();
+    final x = Fixture(probe: probe);
+    await x.start();
+    final changing = x.session.resizeTracks(r.nextPlan());
+    await f.flush();
+    x.send({'type': 'session.resuming', 'sessionId': 'track-session'});
+    await f.flush();
+    expect(x.session.resuming, isTrue);
+    probe.complete(DecoderAdmission(DecoderLimits.safeDefault, [
+      for (final t in r.nextPlan().outputs) StreamSourceSize(t.width, t.height),
+    ]));
+    expect(
+      await changing.timeout(const Duration(seconds: 1), onTimeout: () => true),
+      isFalse,
+    );
+    expect(x.session.resizing, isFalse);
+    expect(
+      x.socket.sent.where((e) => e['type'] == 'stream.tracks.resize'),
+      isEmpty,
+    );
+    await x.close();
+  });
+
   test('HTTP group negotiation is explicit and rejects downgrade, unsolicited upgrade and incomplete capability tuples', () async {
     final client = ApiClient()
       ..responses.add((

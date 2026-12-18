@@ -524,3 +524,16 @@ for (const side of ['client', 'host', 'both']) {
     }
   });
 }
+
+test('host-resume-v1: the client\'s own stop while the Host is away keeps its reason', async t => {
+  for (const [message, reason] of [[{ type: 'session.stop', reason: 'client_failed' }, 'client_failed'], [{ type: 'session.stop' }, 'client_stopped']]) {
+    const f = await fixture(t, { hostResumeGraceMs: 3000 });
+    const first = await host(f, resumeCapabilities), { id, client } = await streaming(f, first);
+    await client.take(type('session.resume.token'));
+    first.terminate();
+    await client.take(type('session.resuming'));
+    client.json(message);
+    assert.equal((await client.take(type('session.ended'))).reason, reason);
+    assert.equal(f.store.db.prepare('SELECT end_reason FROM usage_connections WHERE session_id=?').get(id)?.end_reason, reason);
+  }
+});

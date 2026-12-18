@@ -421,6 +421,37 @@ void main() {
     },
   );
 
+  test('A stream this app ends after its own failure tells the relay so; the user\'s own stop does not', () async {
+    final failing = SessionSocket(),
+        rejecting = SessionMedia()..rejectPackets = true;
+    final session = make(failing, rejecting);
+    unawaited(session.start());
+    await flush();
+    failing.incoming.add(jsonEncode(info));
+    await flush();
+    failing.incoming.add(packet());
+    await flush();
+    expect(session.closed, isTrue);
+    expect(
+      failing.sent.where((m) => m['type'] == 'session.stop').single['reason'],
+      'client_failed',
+    );
+    await rejecting.events.close();
+
+    final stopping = SessionSocket(), media = SessionMedia();
+    final own = make(stopping, media);
+    unawaited(own.start());
+    await flush();
+    stopping.incoming.add(jsonEncode(info));
+    await flush();
+    await own.close();
+    expect(
+      stopping.sent.where((m) => m['type'] == 'session.stop').single,
+      {'type': 'session.stop'},
+    );
+    await media.events.close();
+  });
+
   test(
     'Native bounded-queue failure terminates instead of accumulating frames',
     () async {

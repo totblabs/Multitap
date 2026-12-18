@@ -26,7 +26,12 @@ internal object ClientAuthActivity {
     private var uiReady = false
     private var last = 0L
     private var deadlineAt: Long? = null
-    private val deadlineHandler = Handler(android.os.Looper.getMainLooper())
+    // The clock and the deadline timer: elapsedRealtime and the main looper in
+    // the app, plain functions in the JVM tests (ClientAuthActivityTest).
+    internal var clock: () -> Long = { android.os.SystemClock.elapsedRealtime() }
+    private val deadlineHandler by lazy { Handler(android.os.Looper.getMainLooper()) }
+    internal var schedule: (Runnable, Long) -> Unit = { task, delay -> deadlineHandler.postDelayed(task, delay) }
+    internal var unschedule: (Runnable) -> Unit = { deadlineHandler.removeCallbacks(it) }
     private var deadlineTask: Runnable? = null
     private var listener: ((Map<String, String>) -> Unit)? = null
     fun bind(value: String, remaining: Any?, callback: (Map<String, String>) -> Unit): Boolean {
@@ -39,18 +44,18 @@ internal object ClientAuthActivity {
             integer(remaining)?.takeIf { it in 0L..86400000L } ?: return false
         }
         owner = value; retired = false; uiReady = false; last = 0; listener = callback
-        deadlineTask?.let { deadlineHandler.removeCallbacks(it) }
+        deadlineTask?.let(unschedule)
         deadlineTask = null; deadlineAt = null
         if (accepted != null) setDeadline(value, accepted)
         return true
     }
     fun integer(value: Any?): Long? = when (value) { is Long -> value; is Int -> value.toLong(); else -> null }
     private fun setDeadline(expected: String, remaining: Long) {
-        deadlineTask?.let { deadlineHandler.removeCallbacks(it) }
-        val elapsedDeadline = android.os.SystemClock.elapsedRealtime() + remaining
+        deadlineTask?.let(unschedule)
+        val elapsedDeadline = clock() + remaining
         deadlineAt = elapsedDeadline
         val task = Runnable { if (owner == expected && deadlineAt == elapsedDeadline) check() }
-        deadlineTask = task; deadlineHandler.postDelayed(task, remaining)
+        deadlineTask = task; schedule(task, remaining)
     }
     fun updateDeadline(expected: String, value: Any?): Boolean {
         if (expected != owner || retired || !check()) return false
@@ -58,14 +63,14 @@ internal object ClientAuthActivity {
             integer(value)?.takeIf { it in 0L..86400000L } ?: return false
         }
         if (remaining == null) {
-            deadlineTask?.let { deadlineHandler.removeCallbacks(it) }; deadlineTask = null; deadlineAt = null
+            deadlineTask?.let(unschedule); deadlineTask = null; deadlineAt = null
         } else setDeadline(expected, remaining)
         return true
     }
     fun check(): Boolean {
         if (retired) return false
         val deadline = deadlineAt
-        if (deadline != null && android.os.SystemClock.elapsedRealtime() >= deadline) {
+        if (deadline != null && clock() >= deadline) {
             val current = owner ?: return false
             retire(current)
             listener?.invoke(mapOf("owner" to current, "kind" to "terminal", "reason" to "session_idle_timeout"))
@@ -75,7 +80,7 @@ internal object ClientAuthActivity {
     }
     fun human(expected: String?) {
         if (expected == null || expected != owner || !check()) return
-        val now = android.os.SystemClock.elapsedRealtime()
+        val now = clock()
         if (last != 0L && now - last < 250) return
         last = now
         listener?.invoke(mapOf("owner" to expected, "kind" to "human"))
@@ -85,7 +90,7 @@ internal object ClientAuthActivity {
         if (retired) return true
         retired = true
         uiReady = false
-        deadlineTask?.let { deadlineHandler.removeCallbacks(it) }; deadlineTask = null
+        deadlineTask?.let(unschedule); deadlineTask = null
         ConsoleWebViews.hide(expected)
         return true
     }
@@ -94,7 +99,20 @@ internal object ClientAuthActivity {
         if (!isRetired(expected)) return false
         uiReady = true; return true
     }
-    fun needsShield() = retired && !uiReady
+    /** The shield is the Activity's whose engine bound [expected]: only that engine lifts it. */
+    fun needsShield(expected: String?) = expected != null && expected == owner && retired && !uiReady
+    fun shieldOnResume(bound: String?) = !check() && needsShield(bound)
+    /**
+     * The Activity that bound [expected] is destroyed, its engine with it: no
+     * UI of that sign-in is left. It ends here (its console hidden, its
+     * deadline dropped), and a later Activity of this process starts with
+     * nothing of it.
+     */
+    fun release(expected: String?) {
+        if (expected == null || expected != owner) return
+        retire(expected)
+        owner = null; retired = false; uiReady = false; last = 0; listener = null; deadlineAt = null
+    }
 }
 
 class MainActivity : FlutterActivity() {
@@ -118,6 +136,9 @@ class MainActivity : FlutterActivity() {
         if ((applicationInfo.flags and android.content.pm.ApplicationInfo.FLAG_DEBUGGABLE) != 0) super.getFlutterShellArgs()
         else io.flutter.embedding.engine.FlutterShellArgs(arrayOf<String>())
     private var authenticationShield: android.view.View? = null
+    // The sign-in this Activity's engine bound (bindAuthentication): its shield
+    // is this Activity's, and it ends with this Activity (onDestroy).
+    private var boundAuthentication: String? = null
     private fun shieldAuthentication() {
         if (authenticationShield == null) {
             authenticationShield = android.view.View(this).apply { setBackgroundColor(android.graphics.Color.BLACK); isClickable = true }
@@ -147,6 +168,7 @@ class MainActivity : FlutterActivity() {
     private var lastHardwareNavigation: Boolean? = null
     private var televisionMode = false
     private var lastImeVisibility: Boolean? = null
+    private val mouseButtons = AndroidMouseButtons()
     private val imeLayoutListener = ViewTreeObserver.OnGlobalLayoutListener { reportImeVisibility() }
     private val imeDrawListener = ViewTreeObserver.OnPreDrawListener { reportImeVisibility(); true }
     private fun imeVisible(): Boolean? = if (televisionMode && Build.VERSION.SDK_INT >= 30) {
@@ -191,7 +213,7 @@ class MainActivity : FlutterActivity() {
                     }
                 })
                     result.error("authentication_owner_changed", "Authentication owner changed.", null)
-                else result.success(null)
+                else { boundAuthentication = owner; result.success(null) }
             } else if (call.method == "authenticationDeadline") {
                 val args = call.arguments as? Map<*, *>
                 val owner = args?.get("owner") as? String
@@ -204,7 +226,7 @@ class MainActivity : FlutterActivity() {
                 val owner = args?.get("owner") as? String
                 if (args?.size != 1 || !ClientAuthActivity.retire(owner)) result.error("authentication_owner_changed", "Authentication owner changed.", null)
                 else {
-                    if (ClientAuthActivity.needsShield()) shieldAuthentication()
+                    if (ClientAuthActivity.needsShield(owner)) shieldAuthentication()
                     result.success(null)
                 }
             } else if (call.method == "authenticationShieldReady") {
@@ -352,6 +374,15 @@ class MainActivity : FlutterActivity() {
         if (!ClientAuthActivity.check()) return super.dispatchKeyEvent(event)
         // A game controller's keys go to the desktop's virtual controller, never the app's navigation.
         if (gamepad?.key(event) == true) return true
+        // A mouse's side buttons are the desktop's Back and Forward while it has the input (AndroidMouseButtons).
+        if (event.action == KeyEvent.ACTION_DOWN || event.action == KeyEvent.ACTION_UP) {
+            val side = mouseButtons.map(event.keyCode, event.source, event.action == KeyEvent.ACTION_DOWN,
+                event.repeatCount, media?.inputCapture)
+            if (side != null) {
+                for (button in side) applicationChannel?.invokeMethod("mouseSideButton", mapOf("button" to button.name, "down" to button.down))
+                return true
+            }
+        }
         reportImeVisibility()
         if (imeVisible() == true) return super.dispatchKeyEvent(event)
         if (event.action == KeyEvent.ACTION_DOWN && event.repeatCount == 0 && AndroidTv.isTelevision(this)) {
@@ -395,7 +426,7 @@ class MainActivity : FlutterActivity() {
     }
     override fun onResume() {
         super.onResume()
-        if (!ClientAuthActivity.check() && ClientAuthActivity.needsShield()) shieldAuthentication()
+        if (ClientAuthActivity.shieldOnResume(boundAuthentication)) shieldAuthentication()
         sessionForeground = true
         // Flutter counts the app as in front only with a focused window, from what this activity
         // told it. Where a pause and resume came without a focus change of their own (a result
@@ -405,6 +436,8 @@ class MainActivity : FlutterActivity() {
         reportImeVisibility()
         keyboardChanged()
         media?.refreshChanged()
+        // An install confirmation that arrived while the person was in another app.
+        update?.resumed()
     }
     // Visible or not (onPause alone is still visible: a dialog, split screen).
     override fun onStart() {
@@ -419,12 +452,19 @@ class MainActivity : FlutterActivity() {
         super.onPointerCaptureChanged(hasCapture)
         gameMouse?.captureChanged(hasCapture)
     }
+    // Back with nothing left to close (the desktop list, the sign-in screen): Flutter pops the
+    // system navigator, which finished this Activity on Android 15 and earlier, and the Flutter
+    // engine with it. The sign-in was gone without a sign-out, so the next sign-in on this phone
+    // asked to end "another" sign-in that was this one. The task goes to the background
+    // instead, as Android 16 and later do by themselves; 완전 종료 still ends the app (close).
+    override fun popSystemNavigator(): Boolean = moveTaskToBack(true)
     override fun onPause() {
         sessionForeground = false
         penInput?.clear()
         gameMouse?.background()
         media?.releaseInput()
         drive?.paused()
+        update?.paused()
         super.onPause()
     }
     override fun onDestroy() {
@@ -440,6 +480,11 @@ class MainActivity : FlutterActivity() {
         inputManager = null
         applicationChannel?.setMethodCallHandler(null)
         applicationChannel = null
+        // The engine goes with this Activity (shouldDestroyEngineWithHost): no
+        // UI of its sign-in is left, and a later Activity of this process
+        // (Back finishes it on Android 15 and earlier) must not inherit it.
+        ClientAuthActivity.release(boundAuthentication)
+        boundAuthentication = null
         printer?.dispose()
         printer = null
         drive?.dispose()

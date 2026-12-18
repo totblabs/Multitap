@@ -6,6 +6,7 @@
 
 #include <algorithm>
 
+#include "client_print.h"
 #include "flutter_window.h"
 #include "utils.h"
 #include "single_instance.hpp"
@@ -129,6 +130,8 @@ int APIENTRY wWinMain(_In_ HINSTANCE instance, _In_opt_ HINSTANCE prev,
 
   window.Destroy();
   window.CollectClosedSessionWindows();
+  // A print a closed window left sending its pages ends before the app does.
+  multitap::ClientPrintChannel::FinishClosed();
   ::OleUninitialize();
   return EXIT_SUCCESS;
 }

@@ -259,7 +259,7 @@ inline int settingsRpc() {
     for (char byte; std::cin.get(byte);) { if (bytes.size() >= 8192) throw std::runtime_error(ui_text::utf8(ui_text::Id::RpcTooLarge)); bytes += byte; }
     request = JsonParser::parse(bytes); SecureZeroMemory(bytes.data(), bytes.size());
     const auto action = request.get("action").string();
-    if(action=="logs"){std::cout<<"{\"ok\":true,\"events\":"<<hostLogSnapshot()<<"}\n";return 0;}
+    if(action=="logs"){std::cout<<"{\"ok\":true,\"events\":"<<hostLogSnapshot(false)<<"}\n";return 0;}
     if (action == "status") { const auto status=settingsStatus();std::cout << "{\"ok\":true,\"status\":" << status << "}\n"; return 0; }
     // host-prerequisites-v1 (host_prerequisites.hpp): what a first install still
     // needs. Read only: nothing is installed, trusted or written.
@@ -288,7 +288,11 @@ inline int settingsRpc() {
       if (!ShellExecuteExW(&info)) throw std::runtime_error(ui_text::utf8(ui_text::Id::RpcElevationCancelled)); if (info.hProcess) CloseHandle(info.hProcess);
     } else {
       if(!elevated())throw std::runtime_error(ui_text::utf8(ui_text::Id::RpcNeedsAdmin));
-      if (action == "requestConnection") {const bool applied=requestHostConnection(wide(request.get("origin").string()),wide(request.get("httpConsentOrigin").string()));if(applied){try{reloadHostService();}catch(...){}}}
+      if (action == "requestConnection") {
+        const bool applied=requestHostConnection(wide(request.get("origin").string()),wide(request.get("httpConsentOrigin").string()));if(applied){try{reloadHostService();}catch(...){}}
+        // What the server answered, so Host settings reports a refusal instead of "sent".
+        std::cout<<"{\"ok\":true,\"connectionRequest\":"<<connectionRequestStatus()<<"}\n";return 0;
+      }
       else if (action == "cancelConnection") {cancelHostConnection();}
       else if (action == "cancelConnectionV1") {
         // A new action makes old helpers refuse safely instead of silently

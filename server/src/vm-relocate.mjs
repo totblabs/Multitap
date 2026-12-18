@@ -106,14 +106,15 @@ export class VmRelocation {
 // the ones that failed as missing, and reads the moved ones again at their new
 // place. Returns the registered targets the result belongs to (they changed
 // when a desktop moved), the observations in that order, and the relocations.
-export async function readRegisteredInventory({ proxmox, relocation, store, config, revision, targets, enrich, waitMs = Infinity, force = false }) {
-  const read = list => list.length ? proxmox.inventory(config, { ...(enrich === undefined ? {} : { enrich }), targets: list.map(({ node, vmid, expectedUuid }) => ({ node, vmid, expectedUuid })) }) : Promise.resolve([]);
+// signal: the caller's deadline; what it leaves unread is reported unreachable.
+export async function readRegisteredInventory({ proxmox, relocation, store, config, revision, targets, enrich, waitMs = Infinity, force = false, signal }) {
+  const read = list => list.length ? proxmox.inventory(config, { ...(enrich === undefined ? {} : { enrich }), ...(signal ? { signal } : {}), targets: list.map(({ node, vmid, expectedUuid }) => ({ node, vmid, expectedUuid })) }) : Promise.resolve([]);
   const vms = await read(targets);
   if (!relocation || !Array.isArray(vms) || vms.length !== targets.length) return { targets, vms, relocations: [] };
   const failed = targets.map((target, index) => ({ ...target, error: vms[index]?.node === target.node && vms[index]?.vmid === target.vmid ? vms[index].powerError : undefined }))
     .filter(target => relocatableErrors.has(target.error));
   if (!failed.length) return { targets, vms, relocations: [] };
-  const relocations = await relocation.relocate(config, failed, { revision, waitMs, force });
+  const relocations = await relocation.relocate(config, failed, { revision, waitMs, force, ...(signal ? { signal } : {}) });
   if (!relocations.some(result => result.state === 'moved')) return { targets, vms, relocations };
   const key = target => JSON.stringify(target), previous = new Map(targets.map((target, index) => [key(target), vms[index]]));
   const next = store.registeredVmTargets(), reread = next.filter(target => !previous.has(key(target)));

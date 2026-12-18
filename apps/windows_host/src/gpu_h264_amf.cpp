@@ -301,10 +301,12 @@ class AmfEncoder final : public EncoderImplementation {
  public:
   void finish(std::vector<Frame>&) override { /* Each accepted input already produced exactly its own output. */ }
   bool setBitrate(int bitrate) override {
-    if (bitrate == bitrate_) return true;
-    if (!dynamicBitrate_ || bitrate < encoderMinimumBitrate || bitrate > encoderMaximumBitrate || bitrate > maximumBitrate_ ||
-        uint64_t(bitrate) > level_.bitrate || uint64_t(vbvBits(bitrate)) > level_.cpb) return false;
-    try { checkDevice(); setRate(bitrate, false); bitrate_ = bitrate; return true; }
+    if (bitrate < encoderMinimumBitrate || bitrate > encoderMaximumBitrate) return false;
+    // Above the opening level's limit or the GPU's maximum the stream runs at that bound (levelBoundedRate).
+    const int applied = int(amf_detail::levelBoundedRate(uint64_t(bitrate), level_, uint64_t(maximumBitrate_)));
+    if (applied == bitrate_) return true;
+    if (!dynamicBitrate_ || applied < encoderMinimumBitrate || uint64_t(vbvBits(applied)) > level_.cpb) return false;
+    try { checkDevice(); setRate(applied, false); bitrate_ = applied; return true; }
     catch (...) { return false; } // The facade discards this instance and retries on CPU.
   }
   int reportedBitrate() const override {

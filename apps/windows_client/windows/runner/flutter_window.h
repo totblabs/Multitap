@@ -85,6 +85,10 @@ class FlutterWindow : public Win32Window, private multitap::tray::Delegate {
   void HideToTray();
   void RestoreFromTray();
   void AskToExit();
+  bool QuietExit();
+  // Windows is ending the session: the app's quiet exit, bounded
+  // (main_window_close.h WaitBeforeSessionEnds).
+  void FinishBeforeSessionEnds();
   void UpdateTrayTooltip();
   int OpenSessionWindowCount() const;
   multitap::close::State CloseState() const;
@@ -133,6 +137,13 @@ class FlutterWindow : public Win32Window, private multitap::tray::Delegate {
   bool sessions_closing_ = false, close_parent_when_sessions_closed_ = false;
   // The update installer asked the dashboard to close while remote windows were open.
   bool close_for_update_ = false;
+  // The installer or the uninstaller asked this app to close (setup-close-v1).
+  bool close_for_setup_ = false;
+  // A quiet exit was handed to the app (QuietExit); a second quit request exits at once.
+  bool quiet_exit_pending_ = false;
+  // WM_ENDSESSION: the wait ran (once), and while it waits the app's "close"
+  // only ends the wait (Windows ends the process).
+  bool session_end_started_ = false, session_end_waiting_ = false, session_end_answered_ = false;
   bool session_window_opening_ = false;
   std::string sessions_close_reason_;
   ULONGLONG sessions_close_deadline_ = 0;

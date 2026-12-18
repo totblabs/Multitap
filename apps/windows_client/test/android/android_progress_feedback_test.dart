@@ -687,7 +687,10 @@ void main() {
         MaterialApp(
           theme: buildAppTheme(brightness: Brightness.dark),
           home: Scaffold(
-            body: AndroidPasswordDialog(api: broker, token: 'not-persisted'),
+            body: AndroidPasswordDialog(
+              change: (current, password, confirmation) => broker
+                  .changePassword('not-persisted', current, password, confirmation),
+            ),
           ),
         ),
       );

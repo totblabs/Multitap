@@ -113,6 +113,25 @@ class _Received {
   /// Bytes delivered by the pulls of the paste in progress, and the files it has finished.
   int pulled = 0, finished = 0;
 
+  /// The files a paste pulls, in file order: an empty file is never pulled
+  /// (the platform makes it from its size), so a copy whose first file is
+  /// empty starts at a later index and ends after fewer files.
+  late final List<int> pulledIndexes = List<int>.unmodifiable([
+    for (var i = 0; i < sizes.length; i++)
+      if (sizes[i] > 0) i,
+  ]);
+
+  /// The file a new paste of this copy starts with.
+  int get firstPulled => pulledIndexes.isEmpty ? 0 : pulledIndexes.first;
+
+  /// The files a whole paste pulls.
+  int get pulledFiles => pulledIndexes.length;
+
+  /// The file that ended last (files end in order), or the first one before any.
+  int get lastFinished => finished == 0 || pulledIndexes.isEmpty
+      ? firstPulled
+      : pulledIndexes[min(finished, pulledIndexes.length) - 1];
+
   /// The pasted items themselves: each file's first path segment, the first few distinct ones.
   late final List<String> topLevel = () {
     final seen = <String>{};
@@ -261,6 +280,12 @@ class ClipboardPulls {
   // notice. These local range IDs never enter diagnostics.
   final _rangeObservations = <int, int>{};
   _Pull? _active;
+
+  /// When the peer last sent something for a paste on this side (a file's
+  /// bytes, a list's progress or pages). The desktop serves one transfer at a
+  /// time, so a copy of this side waits its turn there until that paste is
+  /// over (the session's deadline counts this).
+  DateTime? servedAt;
   // One native terminal callback owns finalization until its Future settles.
   // Other lifecycle paths may retire _active, but cannot admit a new range yet.
   _Pull? _finishing;
@@ -399,7 +424,7 @@ class ClipboardPulls {
         _offers[_progressOfferId ?? ''];
     if (received == null) return null;
     final sending = _serving || (between?.served ?? false);
-    final index = pull?.index ?? serve?.index ?? max(0, received.finished - 1);
+    final index = pull?.index ?? serve?.index ?? received.lastFinished;
     return ClipboardProgress(
       sending: sending,
       format: received.format,
@@ -897,14 +922,14 @@ class ClipboardPulls {
     if (_active == null && _finishing == null && _queue.isNotEmpty) {
       final pull = _queue.removeAt(0);
       final offer = _offers[pull.offerId];
-      if (offer != null && pull.index == 0 && pull.offset == 0) {
-        // The first file of a paste: a new paste of the same offer counts from zero (also after one that was cancelled or failed:
-        // nothing of this offer ended moments ago and nothing else of it is queued).
+      if (offer != null && pull.index == offer.firstPulled && pull.offset == 0) {
+        // The first file of a paste (its first file that is not empty): a new paste of the same offer counts from zero (also after one
+        // that was cancelled or failed: nothing of this offer ended moments ago and nothing else of it is queued).
         final ended = _rangeEndedAt[pull.offerId];
         final idle = (ended == null ||
                 DateTime.now().difference(ended) >= const Duration(seconds: 5)) &&
             !_queue.any((queued) => queued.offerId == pull.offerId);
-        if (offer.finished >= offer.sizes.length || idle) {
+        if (offer.finished >= offer.pulledFiles || idle) {
           offer.pulled = 0;
           offer.finished = 0;
         }
@@ -948,7 +973,7 @@ class ClipboardPulls {
     // After the last file nothing more is expected. Otherwise the notice waits:
     // [betweenFiles] when a file just ended and the paste's next one is coming,
     // [linger] after anything else (a cancel, a failure).
-    final complete = offer != null && offer.finished >= offer.sizes.length;
+    final complete = offer != null && offer.finished >= offer.pulledFiles;
     if (complete || linger == Duration.zero) {
       _lingering = false;
       _lingerTimer?.cancel();
@@ -957,7 +982,7 @@ class ClipboardPulls {
       _lingerTimer?.cancel();
       // A file just ended and the paste still has bytes to move: its next file is coming.
       final between = ended != null &&
-          ended.finished < ended.sizes.length &&
+          ended.finished < ended.pulledFiles &&
           ended.pulled < ended.total &&
           betweenFiles > linger;
       if (between) _between = (offer: ended, served: served);
@@ -1069,6 +1094,7 @@ class ClipboardPulls {
     // Deferred manifest: the answer to this side's list request, or the peer ending the list this side walks.
     final asked = _manifestIn;
     if (asked != null && asked.requestId == id) {
+      servedAt = DateTime.now();
       await _manifestMessage(asked, value);
       return;
     }
@@ -1126,6 +1152,7 @@ class ClipboardPulls {
       if (_active?.requestId != id) throw const ClipboardPullViolation();
     }
     final pull = _active!;
+    servedAt = DateTime.now();
     // Two newer copies retire an older offer (only the latest two are kept) while a paste may still be pulling from it: that pull
     // ends as an expired offer, it must not take the whole clipboard channel down.
     if (_offers[pull.offerId] == null &&
@@ -1390,12 +1417,12 @@ class ClipboardPulls {
     );
     serve.observation = observation;
     final served = _offers[offerId];
-    // The first file of a new paste of this offer (the last one finished, or nothing of it was served moments ago): its progress
-    // counts from zero, as a paste here does.
+    // The first file of a new paste of this offer (its first file that is not empty; the last paste finished, or nothing of it was
+    // served moments ago): its progress counts from zero, as a paste here does.
     if (served != null &&
-        index == 0 &&
+        index == served.firstPulled &&
         offset == 0 &&
-        (served.finished >= served.sizes.length || !_servedNow(offerId))) {
+        (served.finished >= served.pulledFiles || !_servedNow(offerId))) {
       served.pulled = 0;
       served.finished = 0;
     }

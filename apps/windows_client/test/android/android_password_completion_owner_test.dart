@@ -7,6 +7,8 @@ import 'package:multitap_client/android/android_app.dart';
 import 'package:multitap_client/android/android_store.dart';
 import 'package:multitap_client/data/broker_api.dart';
 
+import '../pc_login_replacement_lifetime_test.dart' show AuthWatch;
+
 class _Clock {
   DateTime now = DateTime.utc(2026, 1, 1);
   DateTime call() => now;
@@ -107,6 +109,8 @@ void main() {
     'same-token-renewal',
     'cancel',
     'store-failure',
+    'live-close-first',
+    'refused',
   ]) {
     testWidgets('ST20 actual Android password completion keeps owner: $mode', (
       t,
@@ -158,12 +162,23 @@ void main() {
       addTearDown(t.view.reset);
       final clock = _Clock();
       final api = _PasswordBroker(clock);
-      if (mode == 'same-token-renewal') api.passwordWait = Completer<void>();
+      final watches = <AuthWatch>[];
+      final live = mode == 'live-close-first' || mode == 'refused';
+      if (mode == 'same-token-renewal' || live) {
+        api.passwordWait = Completer<void>();
+      }
       await t.pumpWidget(
         AndroidVdiApp(
           apiFactory: (_) => api,
           clock: clock.call,
           sessionRetryDelay: const Duration(seconds: 1),
+          desktopWatchFactory: live
+              ? (_, _) {
+                  final watch = AuthWatch();
+                  watches.add(watch);
+                  return watch;
+                }
+              : null,
         ),
       );
       await t.pumpAndSettle();
@@ -213,11 +228,50 @@ void main() {
       }
       await t.tap(find.widgetWithText(FilledButton, '변경'));
       await _tick(t);
+      if (mode == 'refused') {
+        // The live channel is down only while the request is out.
+        expect(watches, hasLength(1));
+        expect(watches.single.terminal.isClosed, true);
+        api.passwordWait!.completeError(
+          const BrokerException('invalid_credentials', 403),
+        );
+        await _tick(t);
+        expect(forgets, 0);
+        expect(savedPassword, 'secret-pass');
+        expect(find.byType(AndroidPasswordDialog), findsOneWidget);
+        expect(watches, hasLength(2));
+        expect(watches.last.terminal.isClosed, false);
+        await t.tap(find.widgetWithText(TextButton, '취소'));
+        await _tick(t);
+        expect(find.byKey(const Key('account-menu')), findsOneWidget);
+        await t.pumpWidget(const SizedBox.shrink());
+        await _tick(t);
+        return;
+      }
       if (mode == 'same-token-renewal') {
         // Renewal while the actual password POST is still pending keeps owner.
         await clock.advance(t, const Duration(minutes: 5, seconds: 1));
         expect(api.renewals, greaterThanOrEqualTo(1));
         expect(api.logins, hasLength(1));
+        api.passwordWait!.complete();
+        await _tick(t);
+      }
+      if (mode == 'live-close-first') {
+        // On commit the server ends every sign-in of the account and closes
+        // its live channel, which can be handled before the answer arrives.
+        // A list read is refused from then on; the app leaves the front and
+        // comes back meanwhile.
+        api.expired.add('token-1');
+        t.binding.handleAppLifecycleStateChanged(AppLifecycleState.inactive);
+        t.binding.handleAppLifecycleStateChanged(AppLifecycleState.resumed);
+        await _tick(t);
+        expect(watches, isNotEmpty);
+        for (final watch in watches) {
+          if (!watch.terminal.isClosed) {
+            watch.terminal.add('session_reauthentication_required');
+          }
+        }
+        await _tick(t);
         api.passwordWait!.complete();
         await _tick(t);
       }
@@ -249,8 +303,15 @@ void main() {
       gate.complete();
       await _tick(t);
       expect(t.takeException(), isNull);
-      if (['current', 'same-token-renewal', 'store-failure'].contains(mode)) {
+      if ([
+        'current',
+        'same-token-renewal',
+        'store-failure',
+        'live-close-first',
+      ].contains(mode)) {
         expect(find.byKey(const Key('login-submit')), findsOneWidget);
+        expect(find.textContaining('비밀번호를 바꿨어요'), findsOneWidget);
+        expect(savedPassword, isNull);
       }
       if (mode == 'successor-login') {
         expect(

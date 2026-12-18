@@ -91,6 +91,18 @@ internal object AndroidUpdatePolicy {
     fun signersAcceptable(installed: Set<String>, archive: Set<String>): Boolean =
         installed.isNotEmpty() && archive.isNotEmpty() && archive == installed
 
+    /**
+     * The certificate flags of a PackageManager read: GET_SIGNING_CERTIFICATES
+     * from API 28, GET_SIGNATURES before. An archive asks GET_SIGNATURES there
+     * as well: Android 9 and 10 collect an archive's certificates only for that
+     * flag (11 also for the other), so its signingInfo stayed empty and every
+     * genuine update was refused as package_mismatch.
+     */
+    data class SignerFlags(val signingCertificates: Boolean, val signatures: Boolean)
+
+    fun signerFlags(sdk: Int, archive: Boolean): SignerFlags =
+        SignerFlags(signingCertificates = sdk >= 28, signatures = sdk < 28 || archive)
+
     /** PackageInstaller.STATUS_* (android.jar 36) as fixed codes for Dart. */
     fun statusCode(status: Int): String = when (status) {
         0 -> "installed"

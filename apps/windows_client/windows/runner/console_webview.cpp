@@ -2,6 +2,7 @@
 #include "caption_theme.h"
 #include "console_webview_bootstrap.h"
 #include "console_webview_close.h"
+#include "console_process_failure.h"
 #include "resource.h"
 #include <WebView2.h>
 #include <WebView2EnvironmentOptions.h>
@@ -233,7 +234,12 @@ struct ConsoleWebViews::Impl:std::enable_shared_from_this<Impl> {
         const auto self=weak.lock();if(!self||self->closing)return S_OK;BOOL success=FALSE;args->get_IsSuccess(&success);
         if(!success)self->fail(multitap::Tr(L"Console 화면을 열지 못했어요.\n창을 닫고 다시 연결하세요.", L"Couldn't open the Console screen.\nClose the window and connect again."));else self->bootstrap=false;return S_OK;
       }).Get(),&token));
-      protect(view->add_ProcessFailed(Callback<ICoreWebView2ProcessFailedEventHandler>([weak](ICoreWebView2*,ICoreWebView2ProcessFailedEventArgs*)->HRESULT{if(const auto self=weak.lock())self->fail(multitap::Tr(L"Console 화면이 멈췄어요.\n창을 닫고 다시 연결하세요.", L"Console stopped responding.\nClose the window and connect again."));return S_OK;}).Get(),&token));
+      protect(view->add_ProcessFailed(Callback<ICoreWebView2ProcessFailedEventHandler>([weak](ICoreWebView2*,ICoreWebView2ProcessFailedEventArgs* args)->HRESULT{
+        // A kind that cannot be read ends the window, as every kind did before.
+        COREWEBVIEW2_PROCESS_FAILED_KIND kind=COREWEBVIEW2_PROCESS_FAILED_KIND_BROWSER_PROCESS_EXITED;
+        if(!args||FAILED(args->get_ProcessFailedKind(&kind)))kind=COREWEBVIEW2_PROCESS_FAILED_KIND_BROWSER_PROCESS_EXITED;
+        if(!ConsoleProcessFailureFatal(kind))return S_OK;
+        if(const auto self=weak.lock())self->fail(multitap::Tr(L"Console 화면이 멈췄어요.\n창을 닫고 다시 연결하세요.", L"Console stopped responding.\nClose the window and connect again."));return S_OK;}).Get(),&token));
       ComPtr<ICoreWebView2_4> downloads;protect(view.As(&downloads));if(downloads)protect(downloads->add_DownloadStarting(Callback<ICoreWebView2DownloadStartingEventHandler>([](ICoreWebView2*,ICoreWebView2DownloadStartingEventArgs* args)->HRESULT{args->put_Cancel(TRUE);return S_OK;}).Get(),&token));
       ComPtr<ICoreWebView2_14> certificates;if(SUCCEEDED(view.As(&certificates)))protect(certificates->add_ServerCertificateErrorDetected(Callback<ICoreWebView2ServerCertificateErrorDetectedEventHandler>([](ICoreWebView2*,ICoreWebView2ServerCertificateErrorDetectedEventArgs* args)->HRESULT{args->put_Action(COREWEBVIEW2_SERVER_CERTIFICATE_ERROR_ACTION_CANCEL);return S_OK;}).Get(),&token));
       protect(view->AddWebResourceRequestedFilter(L"*",COREWEBVIEW2_WEB_RESOURCE_CONTEXT_ALL));

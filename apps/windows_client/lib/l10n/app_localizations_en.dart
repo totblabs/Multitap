@@ -924,6 +924,10 @@ class AppLocalizationsEn extends AppLocalizations {
       'Couldn\'t fit the screen size. Tap ‘Reapply screen size’ under connection quality at the top of the menu.';
 
   @override
+  String get couldntPrepareNewScreenSize =>
+      'Couldn\'t prepare the new screen size.\nYou can reapply it in Connection quality.';
+
+  @override
   String get deviceCantReceiveSharperPicture =>
       'Auto size: this device can\'t take more';
 
@@ -2942,6 +2946,10 @@ class AppLocalizationsEn extends AppLocalizations {
       'Your administrator doesn\'t allow this clipboard transfer.';
 
   @override
+  String get protectedCopySentWhenPasted =>
+      'A copy protected by a program such as a password manager is sent only when you paste it. Try pasting again.';
+
+  @override
   String get nothingCopiedNoTextImage =>
       'Nothing copied: no text, image or file.';
 
@@ -3666,8 +3674,8 @@ class AppLocalizationsEn extends AppLocalizations {
       'Couldn\'t read the encoder settings file. Refresh the status.';
 
   @override
-  String get couldntConfirmSaveResultCheck =>
-      'Couldn\'t confirm the save result. Check the status before applying again.';
+  String get encoderSettingsNotSaved =>
+      'Couldn\'t save the encoder settings. Nothing changed.';
 
   @override
   String get saveResponseDoesntMatchCurrent =>
@@ -6720,6 +6728,10 @@ class AppLocalizationsEn extends AppLocalizations {
   String get encoderPickGpu => 'Choose the GPU to use.';
 
   @override
+  String get encoderSavedGpuMissing =>
+      'The saved GPU wasn\'t found. Choose the GPU again.';
+
+  @override
   String get encoderAdminOnly =>
       'Open Host settings as administrator to change this.';
 
@@ -8097,6 +8109,33 @@ class AppLocalizationsEn extends AppLocalizations {
   @override
   String get requestAlreadyApprovedCheckingServer =>
       'This request is already approved. Checking the server registration result.';
+
+  @override
+  String get hostRequestNotTaken => 'The server has not taken the request';
+
+  @override
+  String get hostRequestServerSetup =>
+      'The server\'s setup is not finished. Complete the Proxmox connection in the admin console first.';
+
+  @override
+  String get hostRequestServerBusy =>
+      'The server is not taking more connection requests right now.';
+
+  @override
+  String get hostRequestTooMany =>
+      'The server already holds several connection requests from this desktop. Reject the ones not needed under pending approvals in the admin console.';
+
+  @override
+  String get hostRequestRefused =>
+      'The server refused this request. Check the server and Host versions.';
+
+  @override
+  String get hostRequestUnreadable =>
+      'Could not read the server\'s answer. Check the server and Host versions.';
+
+  @override
+  String get hostRequestResends =>
+      'Even if you close this window, the Windows service keeps sending the request.';
 
   @override
   String get editServer => 'Edit server';
@@ -10180,6 +10219,10 @@ class AppLocalizationsEn extends AppLocalizations {
   @override
   String get sharedFoldersEndedByReconnect =>
       'Folder sharing ended with the reconnection. Add the folders again in Folders·USB.';
+
+  @override
+  String get folderSharingEndedAddAgain =>
+      'Folder sharing ended with the reconnection.\nAdd the folders again in Shared folder.';
 
   @override
   String get movedUsbDeviceAnotherWindow =>

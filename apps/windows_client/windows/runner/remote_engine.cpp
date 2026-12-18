@@ -11,6 +11,9 @@
 // The screen's refresh rate (CompositionRefreshHz) for the presentation depth.
 #pragma comment(lib, "dwmapi.lib")
 namespace multitap {
+#ifdef MULTITAP_ENGINE_WAIT_HOOK
+void (*engine_wait_hook)() = nullptr;
+#endif
 
 
 std::shared_ptr<DecodedFrame> RemoteEngine::TakeForFlutter(const std::shared_ptr<Frames>& frames, const std::shared_ptr<Signal>& signal, std::chrono::steady_clock::time_point& taken) {
@@ -165,7 +168,10 @@ int64_t RemoteEngine::Start(uint32_t width, uint32_t height, bool audio_enabled,
   return texture_id_;
 }
 void RemoteEngine::Quiesce() {
-  running_ = false; wake_.notify_all(); if (worker_.joinable()) worker_.join(); audio_.Stop();
+  // Under the lock: a worker between its idle check and its wait would miss
+  // a notification sent before it waits, and join would wait for ever.
+  { std::lock_guard<std::mutex> lock(mutex_); running_ = false; }
+  wake_.notify_all(); if (worker_.joinable()) worker_.join(); audio_.Stop();
   { std::lock_guard<std::mutex> lock(mutex_); queue_.clear(); queued_bytes_ = 0; }
 }
 void RemoteEngine::SetHidden(bool hidden) {
@@ -359,7 +365,11 @@ void RemoteEngine::Run(uint32_t width, uint32_t height) {
   if (FAILED(com)) { error_ = com; return; }
   HRESULT hr = MFStartup(MF_VERSION);
   if (SUCCEEDED(hr)) {
-    {
+    // A picture the decoding cannot get memory for (remote_decoder.cpp throws std::bad_alloc when
+    // the PC is short of it), or any other exception, ends this stream with an error like a failed
+    // call: leaving the thread with it would end the whole app (std::terminate). The decoder and
+    // everything else of the stream are released before Media Foundation is shut down.
+    try {
       const auto buffers = buffers_;
       RemoteDecoder decoder;
       // Watched video packets waiting for their first published frame.
@@ -500,7 +510,12 @@ void RemoteEngine::Run(uint32_t width, uint32_t height) {
       };
       while (SUCCEEDED(hr) && running_) {
         std::vector<uint8_t> packet; bool watch = false, video_next = false; std::chrono::steady_clock::time_point enqueued;
-        { std::unique_lock<std::mutex> lock(mutex_); wake_.wait(lock, [this] { return !running_ || !queue_.empty() || signal_->remark || signal_->reveal || signal_->completed; });
+        { std::unique_lock<std::mutex> lock(mutex_); wake_.wait(lock, [this] {
+            const bool ready = !running_ || !queue_.empty() || signal_->remark || signal_->reveal || signal_->completed;
+#ifdef MULTITAP_ENGINE_WAIT_HOOK
+            if (!ready && engine_wait_hook) engine_wait_hook();
+#endif
+            return ready; });
           if (!running_) break;
           if (signal_->completed) {
             // The GPU finished a picture held back: publish what is finished.
@@ -577,7 +592,7 @@ void RemoteEngine::Run(uint32_t width, uint32_t height) {
         // Publish what the GPU finished meanwhile, and ask to be woken for the next.
         if (SUCCEEDED(hr)) hr = settle(false);
       }
-    }
+    } catch (const std::bad_alloc&) { hr = E_OUTOFMEMORY; } catch (...) { hr = E_FAIL; }
     MFShutdown();
   }
   error_ = hr; CoUninitialize();
