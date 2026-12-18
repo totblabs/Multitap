@@ -114,7 +114,8 @@ export class DesktopPreviews {
   // othersSince: when another account's live session on this desktop began
   // (relay.othersSince), or null. While one lasts nothing new is captured for
   // this viewer and only a picture taken before it began may be shown, so one
-  // account never watches another's session through the launcher.
+  // account never watches another's session through the launcher. The route
+  // passes null for an administrator, who sees every desktop (2026-12-19).
   async view(desktopId, host, connected, heartbeatMs, { othersSince = null } = {}) {
     if (!this.offered(host, connected)) { this.forget(desktopId); return { protocol: desktopPreviewProtocol, state: 'unavailable' }; }
     const now = this.now();

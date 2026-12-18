@@ -29,11 +29,13 @@ async function fixture(t, { capture = true, previewOptions = {}, authorizationMs
   const admin = store.addUser({ name: 'preview-admin', role: 'admin', passwordHash: 'fixture-no-login' });
   store.addUser({ name: 'preview-user', role: 'user', passwordHash: 'fixture-no-login' });
   store.addUser({ name: 'preview-other', role: 'user', passwordHash: 'fixture-no-login' });
+  // An administrator signed in to the app (a client session, no assignment needed).
+  store.addUser({ name: 'preview-operator', role: 'admin', passwordHash: 'fixture-no-login' });
   const vms = [{ vmid: 149, node: 'fixture', name: 'VM', status: 'running', machineUuid }];
   store.syncProxmox(vms, admin);
   store.saveSetting('proxmox', vault.seal({ endpoint: 'https://fixture.invalid', tokenId: 'fixture@pve!preview', secret: 'fixture-not-real' }), admin);
   store.replaceVmAssignments('preview-user', ['pve-149'], admin);
-  const tokens = Object.fromEntries(['preview-admin', 'preview-user', 'preview-other'].map(name => {
+  const tokens = Object.fromEntries(['preview-admin', 'preview-user', 'preview-other', 'preview-operator'].map(name => {
     const token = newToken(); store.createSession(store.findUser(name), tokenHash(token), Date.now(), 3600000, name === 'preview-admin' ? 'admin' : 'client'); return [name, token];
   }));
   const code = newToken(), hostToken = newToken();
@@ -273,5 +275,32 @@ test('while another account\'s session runs on the desktop, nothing new is captu
     sessions.delete(id);
     const after = await preview(f);
     assert.ok(f.requests.length > counted); assert.equal(after.body.state, 'captured'); assert.notEqual(after.body.takenAt, kept.body.takenAt);
+  } finally { sessions.delete(id); }
+});
+
+// The owner 2026-12-19: "관리자는 다 볼 수 있어야지". An administrator sees the
+// current picture of a desktop another account is streaming, without
+// connecting (which would end that stream); an ordinary account still does not.
+test('an administrator keeps seeing new pictures while another account\'s session runs; an ordinary account still does not', async t => {
+  const f = await fixture(t, { previewOptions: { intervalMs: 50, retryMs: 50 }, authorizationMs: 3600000 });
+  const other = f.store.findUser('preview-other');
+  const sessions = f.server.relay.sessions, id = 'other-account-session';
+  const operator = () => f.call('/desktops/pve-149/preview', { name: 'preview-operator' });
+  try {
+    sessions.set(id, { id, desktopId: 'pve-149', userId: other.id, createdAt: Date.now() - 1000 });
+    const list = await f.call('/desktops', { name: 'preview-operator' });
+    assert.equal(list.body.desktops.find(desktop => desktop.id === 'pve-149')?.previewProtocol, desktopPreviewProtocol);
+    const first = await operator();
+    assert.equal(first.status, 200); assert.equal(first.body.state, 'captured');
+    assert.deepEqual(Buffer.from(first.body.image, 'base64'), jpeg);
+    assert.equal(f.requests.length, 1, 'the Host is asked for the administrator');
+    await sleep(60);
+    const second = await operator();
+    assert.equal(second.body.state, 'captured'); assert.equal(f.requests.length, 2, 'and asked again after the interval');
+    assert.notEqual(second.body.takenAt, first.body.takenAt);
+    // The assigned ordinary account: nothing taken during the other session is shown, nothing new is asked.
+    const user = await preview(f);
+    assert.deepEqual(user.body, { protocol: desktopPreviewProtocol, state: 'unavailable' });
+    assert.equal(f.requests.length, 2);
   } finally { sessions.delete(id); }
 });

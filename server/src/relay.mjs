@@ -242,8 +242,8 @@ export class Relay {
     return false;
   }
   // When the earliest live session of another account on this desktop began
-  // (null when there is none): previews of that desktop stop for everyone
-  // else while it lasts (desktop-previews.mjs).
+  // (null when there is none): previews of that desktop stop for every other
+  // account but an administrator while it lasts (desktop-previews.mjs).
   othersSince(desktopId, userId) {
     let since = null;
     for (const session of this.sessions.values()) {

@@ -912,13 +912,15 @@ export async function buildServer({ store, vault, proxmox = new Proxmox(), publi
           if (!current || current.id !== user.id || current.must_change_credentials) throw new HttpError(401, 'session_expired');
           const desktop = store.assignedDesktop(current.id, id);
           if (!desktop || (desktop.kind !== 'vm' && desktop.kind !== 'pc')) throw new HttpError(404, 'desktop_not_found');
+          return current;
         };
-        assigned();
+        const viewer = assigned();
         if (!previewAttempts.take(user.id, Date.now())) throw new HttpError(429, 'too_many_preview_requests');
         if (!relay.previews.enabled()) throw new HttpError(409, 'desktop_previews_disabled');
         const host = relay.hosts.get(id);
         // Another account's session on this desktop: no new picture for this viewer while it lasts.
-        const value = await relay.previews.view(id, host, relay.hostAuthenticated(host), relay.heartbeatMs, { othersSince: relay.othersSince(id, user.id) });
+        // An administrator sees every desktop's current picture (the owner, 2026-12-19).
+        const value = await relay.previews.view(id, host, relay.hostAuthenticated(host), relay.heartbeatMs, { othersSince: viewer.role === 'admin' ? null : relay.othersSince(id, user.id) });
         // The account, its assignment and the switch are checked again after the wait.
         assigned();
         if (!relay.previews.enabled()) throw new HttpError(409, 'desktop_previews_disabled');
