@@ -18,6 +18,7 @@
 #include "worker_exit_fence.hpp"
 #include "service_worker_drain.hpp"
 #include "process_exit_record.hpp"
+#include "windows_stop_record.hpp"
 #include "worker_relay_diagnostic.hpp"
 #include "worker_session_end.hpp"
 #include "worker_service_binding.hpp"
@@ -3589,6 +3590,12 @@ inline void WINAPI serviceMain(DWORD, LPWSTR*) {
   std::optional<ServiceRunMarker> runMarker;
   if(!qaService)try{const auto folder=machineDirectory()/L"private";if(trustedMachineFile(folder)){runMarker.emplace(folder/L"service-run.bin");
     if(runMarker->open()){if(runMarker->previous())recordProcessExit(*runMarker->previous());serviceRunMarker=&*runMarker;serviceRunPreviousFilter()=SetUnhandledExceptionFilter(serviceRunCrashFilter);}}}catch(...){ }
+  // hostAction 286 (windows_stop_record.hpp): what Windows itself recorded about that stop, on a thread of its own.
+  std::unique_ptr<WindowsStopReporter> windowsStop;
+  if(runMarker&&runMarker->previous()&&runMarker->previous()->process==ExitedProcess::service&&runMarker->previous()->cause==ProcessExitCause::windowsRestarted)try{
+    const uint64_t utc=serviceRunUtcNow(),bootUtc=utc-std::min<uint64_t>(utc,GetTickCount64()*10000),ran=runMarker->previous()->runSeconds;
+    windowsStop=std::make_unique<WindowsStopReporter>(bootUtc,[bootUtc]{return readWindowsStopEvents(bootUtc);},[ran](const WindowsStopReason& reason){
+      emitWindowsStop(reason,ran,readGraphicsCard(),[](auto values){recordHostEvent("hostAction",values);});});}catch(...){ }
   struct RunMarkerRelease{~RunMarkerRelease(){if(serviceRunMarker.exchange(nullptr))SetUnhandledExceptionFilter(serviceRunPreviousFilter());}}runMarkerRelease;
   // Host config `displayManager`: "v2" (default) or "v1". Read once per service
   // lifetime so the SDK owner and the bridge always agree.
@@ -3741,7 +3748,7 @@ inline void WINAPI serviceMain(DWORD, LPWSTR*) {
     resetServer.reset();
     closePrivateDiagnostics();
 #endif
-    if(catalogMaintenance)catalogMaintenance->shutdown();brokerStatus.stop();pendingConnection.reset();if (agent) agent->stop(); agent.reset();if(bridge)bridge->closeSchedulingAndJoin();if(signinRuntime)signinRuntime->closeSchedulingAndJoin();physicalWorkers.drain([](const service_workers::DrainFacts&){});bridge.reset();usb::servicePointerDevice()=nullptr;pointerDevice.reset();usb::serviceGamepads()=nullptr;gamepads.reset();signinRuntime.reset();profileCleanupHeartbeat.stop();catalogMaintenance.reset();brokerStatusServer.reset();nativeDisplay.shutdown(); WSACleanup(); if(runMarker)runMarker->stopped();stopHeartbeat->stop(); reportService(SERVICE_STOPPED);
+    if(catalogMaintenance)catalogMaintenance->shutdown();brokerStatus.stop();pendingConnection.reset();if (agent) agent->stop(); agent.reset();if(bridge)bridge->closeSchedulingAndJoin();if(signinRuntime)signinRuntime->closeSchedulingAndJoin();physicalWorkers.drain([](const service_workers::DrainFacts&){});bridge.reset();usb::servicePointerDevice()=nullptr;pointerDevice.reset();usb::serviceGamepads()=nullptr;gamepads.reset();signinRuntime.reset();profileCleanupHeartbeat.stop();catalogMaintenance.reset();brokerStatusServer.reset();nativeDisplay.shutdown(); WSACleanup(); windowsStop.reset();if(runMarker)runMarker->stopped();stopHeartbeat->stop(); reportService(SERVICE_STOPPED);
   } catch (...) {
     nativeDisplay.setRenderRearmIdle({});
     physicalWorkers.closeAdmission();serviceStopRequested=true;SetEvent(serviceStopEvent);
@@ -3750,7 +3757,7 @@ inline void WINAPI serviceMain(DWORD, LPWSTR*) {
     resetServer.reset();
     closePrivateDiagnostics();
 #endif
-    profileCleanupHeartbeat.start([&]{return nativeDisplay.refreshOwnedCleanupLease();});if(catalogMaintenance)catalogMaintenance->shutdown();brokerStatus.stop();pendingConnection.reset(); if(agent)agent->stop();agent.reset();if(bridge)bridge->closeSchedulingAndJoin();if(signinRuntime)signinRuntime->closeSchedulingAndJoin();physicalWorkers.drain([](const service_workers::DrainFacts&){});bridge.reset();usb::servicePointerDevice()=nullptr;pointerDevice.reset();usb::serviceGamepads()=nullptr;gamepads.reset();signinRuntime.reset();profileCleanupHeartbeat.stop();catalogMaintenance.reset();brokerStatusServer.reset();nativeDisplay.shutdown();if(runMarker)runMarker->failed(ERROR_SERVICE_SPECIFIC_ERROR);stopHeartbeat->stop();reportService(SERVICE_STOPPED, ERROR_SERVICE_SPECIFIC_ERROR); }
+    profileCleanupHeartbeat.start([&]{return nativeDisplay.refreshOwnedCleanupLease();});if(catalogMaintenance)catalogMaintenance->shutdown();brokerStatus.stop();pendingConnection.reset(); if(agent)agent->stop();agent.reset();if(bridge)bridge->closeSchedulingAndJoin();if(signinRuntime)signinRuntime->closeSchedulingAndJoin();physicalWorkers.drain([](const service_workers::DrainFacts&){});bridge.reset();usb::servicePointerDevice()=nullptr;pointerDevice.reset();usb::serviceGamepads()=nullptr;gamepads.reset();signinRuntime.reset();profileCleanupHeartbeat.stop();catalogMaintenance.reset();brokerStatusServer.reset();nativeDisplay.shutdown();windowsStop.reset();if(runMarker)runMarker->failed(ERROR_SERVICE_SPECIFIC_ERROR);stopHeartbeat->stop();reportService(SERVICE_STOPPED, ERROR_SERVICE_SPECIFIC_ERROR); }
   CloseHandle(serviceStopEvent); CloseHandle(serviceChangeEvent); serviceStopEvent = serviceChangeEvent = nullptr;
 }
 inline int runService(const std::wstring& name, bool qa) { if (name.empty() || name.size() > 64 || name.find_first_not_of(L"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789_") != std::wstring::npos) throw std::runtime_error("Invalid host service name"); serviceName = name; qaService = qa; SERVICE_TABLE_ENTRYW table[] = {{serviceName.data(), serviceMain}, {nullptr, nullptr}}; winCheck(StartServiceCtrlDispatcherW(table), "Start Windows service dispatcher"); return 0; }

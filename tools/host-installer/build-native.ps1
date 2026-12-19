@@ -88,6 +88,10 @@ if (-not $SkipTests) {
     'MultitapHostPathFrameRateTest',
     # The rate a desktop's changed pictures really come at, which the encoder is told (pure rules).
     'MultitapHostArrivalFrameRateTest',
+    # A desktop drawn again and again without changing is read less often (the rule, a model of the loop, the real wait).
+    'MultitapHostStillRepaintTest',
+    # Why Windows stopped without shutting down, from its own log (the rule, the record in a report, the wait).
+    'MultitapHostWindowsStopTest',
     # The highest frame rate the Host says its encoder takes: kept during a stream and across a service start (pure rules).
     'MultitapHostRefreshCeilingTest',
     # ... and the file a service start takes it from. Started as an administrator it writes and reads real private

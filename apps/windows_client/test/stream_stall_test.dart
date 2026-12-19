@@ -217,6 +217,35 @@ void main() {
       expect(plain, isEmpty);
     });
 
+    test('A key frame asked for on a still picture that came by UDP is no stall', () {
+      // Field (12-18): a window shown again after a while out of sight asked
+      // for a key frame; the Host had encoded one picture a second until then.
+      const shownAgain = {
+        'stallKind': 1, 'stallMs': 1000, 'stallPtsGapMs': 945, 'stallKey': 1, 'hostKeyRequests': 1,
+        'hostEncodeGapMs': 949, 'udpActivePath': 1,
+      };
+      expect(StallWatch.idle(shownAgain), isTrue);
+      // The Host did encode in between, or does not say: what came was lost.
+      expect(StallWatch.idle({...shownAgain, 'hostEncodeGapMs': 500}), isFalse);
+      expect(StallWatch.idle({...shownAgain}..remove('hostEncodeGapMs')), isFalse);
+      // On the WebSocket path the relay may have skipped video up to the key frame.
+      expect(StallWatch.idle({...shownAgain, 'udpActivePath': 0}), isFalse);
+      expect(StallWatch.idle({...shownAgain}..remove('udpActivePath')), isFalse);
+      // Lost datagrams, and a frame late on its way, count as before.
+      expect(StallWatch.idle({...shownAgain, 'stallUdpLost': 2}), isFalse);
+      expect(StallWatch.idle({...shownAgain, 'stallMs': 1200}), isFalse);
+
+      // The session's own order: the path is known before the gap is judged.
+      for (final path in [1, 0]) {
+        final watch = StallWatch();
+        watch.host(hostWindow(keyRequests: 1), 900000);
+        watch.engine([shown(1, gapMs: 1000, ptsGapMs: 1000, key: 1)], {'udpGaps': 0}, 1000000);
+        final rows = watch.take(2300000, udpActivePath: path);
+        expect(rows, hasLength(path == 1 ? 0 : 1));
+        if (path == 0) expect(rows.single['udpActivePath'], 0);
+      }
+    });
+
     test('A picture that changes four times a second is its own pace, not a stall', () {
       // Field rows of one working session: the Host stamped the two frames
       // 184-249 ms apart and the way added 1-76 ms.

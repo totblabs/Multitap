@@ -370,6 +370,10 @@ class Capture {
   // output since the last frame() read; null on the GDI fallback. A capture
   // loop may wait on it to start its next tick early (FramePacer).
   HANDLE frameEvent() const;
+  // A loop that skips ticks (still_repaint.hpp) calls this for every frameEvent(): the newest frame is kept for the
+  // next frame() without being read, and the pool stays free for the one after it. false: no such frames (GDI) or
+  // a failed capture, which the next frame() reports.
+  bool holdFrames() noexcept;
   // Actual WGC D3D device identity; GDI/WARP have no physical GPU hint.
   std::optional<uint64_t> adapterLuid() const;
   // GPU thread priority 7 for the WGC device's work (stream_gpu_priority.hpp;

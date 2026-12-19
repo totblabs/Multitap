@@ -103,6 +103,7 @@ After the status changes, click **Refresh** in the client.
 When Windows freezes or shows a blue screen, **Logs → Admin actions** in the admin console shows **Windows ended without shutting down** once it is back. A forced power-off in Proxmox is recorded here too.
 
 - Records are kept for 180 days. Search for `without shutting down` and compare which desktops stop often.
+- The record also shows the blue screen code, if there was one, and the version of the graphics driver. If the same code comes back, search for it on the web.
 - If only one desktop stops, check the drivers and programs of that Windows first.
 - If several stop, look for what only they have in common, such as the same graphics card or driver.
 

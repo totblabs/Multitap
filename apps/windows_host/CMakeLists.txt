@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.20)
-project(MultitapHost VERSION 1.1.85 LANGUAGES CXX)
+project(MultitapHost VERSION 1.1.86 LANGUAGES CXX)
 # No build-machine folder in the programs (__FILE__, std::source_location); before any target.
 include(../../native/cmake/msvc-source-paths.cmake)
 option(MULTITAP_SIGNIN_BACKEND "Compile the broker-admitted signin backend (machine preference defaults ON)" OFF)
@@ -870,6 +870,14 @@ add_executable(MultitapHostCapturePacingTest EXCLUDE_FROM_ALL src/capture_pacing
 target_compile_definitions(MultitapHostCapturePacingTest PRIVATE UNICODE _UNICODE NOMINMAX WIN32_LEAN_AND_MEAN _WIN32_WINNT=0x0A00)
 target_link_libraries(MultitapHostCapturePacingTest PRIVATE d3d11 dxgi windowsapp user32 gdi32)
 target_compile_options(MultitapHostCapturePacingTest PRIVATE /W4 /WX /permissive- /EHsc /utf-8)
+# still-repaint-v1: a desktop drawn again and again without changing is read less often (rule, loop model, real wait).
+add_executable(MultitapHostStillRepaintTest EXCLUDE_FROM_ALL src/still_repaint_test.cpp)
+target_compile_definitions(MultitapHostStillRepaintTest PRIVATE UNICODE _UNICODE NOMINMAX WIN32_LEAN_AND_MEAN _WIN32_WINNT=0x0A00)
+target_compile_options(MultitapHostStillRepaintTest PRIVATE /W4 /WX /permissive- /EHsc /utf-8)
+# windows-stop-v1: why Windows stopped without shutting down (the rule, the record, the wait, this PC's own log).
+add_executable(MultitapHostWindowsStopTest EXCLUDE_FROM_ALL src/windows_stop_test.cpp)
+target_link_libraries(MultitapHostWindowsStopTest PRIVATE host_engine)
+target_compile_options(MultitapHostWindowsStopTest PRIVATE /W4 /WX /permissive- /EHsc /utf-8)
 # The capture loop's window diagnostics (skipped ticks by reason, pacing lateness, tail, pipe write maximum).
 add_executable(MultitapHostLosslessMovesTest EXCLUDE_FROM_ALL src/lossless_moves_test.cpp)
 target_compile_features(MultitapHostLosslessMovesTest PRIVATE cxx_std_20)

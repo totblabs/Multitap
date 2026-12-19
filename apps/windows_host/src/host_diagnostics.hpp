@@ -108,6 +108,13 @@ inline bool hostDiagnosticProcessExitEvent(const Json& row){
  const auto* action=std::get_if<double>(&row.get("values").get("action").value);
  return action&&*action==275;
 }
+// hostAction 286 (windows_stop_record.hpp): why Windows stopped before this boot. It has a place of its own: the 275
+// record of the same stop comes first, and a later crash of a worker would take the place of both.
+inline bool hostDiagnosticWindowsStopEvent(const Json& row){
+ if(row.get("event").string()!="hostAction")return false;
+ const auto* action=std::get_if<double>(&row.get("values").get("action").value);
+ return action&&*action==286;
+}
 // Optional observation only: no device identity or readiness authority. An
 // invalid vector is omitted in full rather than presenting a partial topology.
 inline std::string hostDiagnosticMonitors(const DisplayState& display,bool observed){
@@ -260,10 +267,11 @@ inline std::string buildHostDiagnosticReport(const DisplayState& display,bool in
     }
     // Existing clipboard/admission priorities stay first. With one slot the
     // newer valid failure wins; with room for two retain both distinct kinds.
-    bool gpuFailure=false,relayFailure=false,udpProbe=false,brokerRoute=false,udpLeft=false,udpHeld=false,adapters=false,virtualMouse=false,boot=false,processExit=false;
+    bool gpuFailure=false,relayFailure=false,udpProbe=false,brokerRoute=false,udpLeft=false,udpHeld=false,adapters=false,virtualMouse=false,boot=false,processExit=false,windowsStop=false;
     for(size_t i=array->size();i>first&&kept.size()<8;--i){
       const auto& row=(*array)[i-1];
       if(!processExit&&hostDiagnosticProcessExitEvent(row)){if(admit(i-1))processExit=true;}
+      else if(!windowsStop&&hostDiagnosticWindowsStopEvent(row)){if(admit(i-1))windowsStop=true;}
       else if(!boot&&hostDiagnosticBootEvent(row)){if(admit(i-1))boot=true;}
       else if(!virtualMouse&&hostDiagnosticVirtualMouseEvent(row)){if(admit(i-1))virtualMouse=true;}
       else if(!gpuFailure&&hostDiagnosticGpuFailureEvent(row)){if(admit(i-1))gpuFailure=true;}
@@ -272,11 +280,11 @@ inline std::string buildHostDiagnosticReport(const DisplayState& display,bool in
       else if(!brokerRoute&&hostDiagnosticBrokerRouteEvent(row)){if(admit(i-1))brokerRoute=true;}
       else if(const int stage=hostDiagnosticUdpPathStage(row);stage&&!(stage==2?udpLeft:udpHeld)){if(admit(i-1))(stage==2?udpLeft:udpHeld)=true;}
       else if(!adapters&&hostDiagnosticDisplayAdapterEvent(row)){if(admit(i-1))adapters=true;}
-      if(gpuFailure&&relayFailure&&udpProbe&&brokerRoute&&udpLeft&&udpHeld&&adapters&&virtualMouse&&boot&&processExit)break;
+      if(gpuFailure&&relayFailure&&udpProbe&&brokerRoute&&udpLeft&&udpHeld&&adapters&&virtualMouse&&boot&&processExit&&windowsStop)break;
     }
     for(size_t i=array->size();i>first&&kept.size()<8;--i){
       const auto& row=(*array)[i-1];
-      if(hostDiagnosticProcessExitEvent(row)||hostDiagnosticBootEvent(row)||hostDiagnosticVirtualMouseEvent(row)||hostDiagnosticGpuFailureEvent(row)||hostDiagnosticWorkerRelayFailureEvent(row)||hostDiagnosticUdpProbeEvent(row)||hostDiagnosticBrokerRouteEvent(row)||hostDiagnosticUdpPathEvent(row)||hostDiagnosticDisplayAdapterEvent(row))continue;
+      if(hostDiagnosticProcessExitEvent(row)||hostDiagnosticWindowsStopEvent(row)||hostDiagnosticBootEvent(row)||hostDiagnosticVirtualMouseEvent(row)||hostDiagnosticGpuFailureEvent(row)||hostDiagnosticWorkerRelayFailureEvent(row)||hostDiagnosticUdpProbeEvent(row)||hostDiagnosticBrokerRouteEvent(row)||hostDiagnosticUdpPathEvent(row)||hostDiagnosticDisplayAdapterEvent(row))continue;
       admit(i-1);
     }
     };

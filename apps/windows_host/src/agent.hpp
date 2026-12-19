@@ -27,6 +27,7 @@
 #include "touch_input.hpp"
 #include "caret_follow.hpp"
 #include "frame_pacer.hpp"
+#include "still_repaint.hpp"
 #include "capture_loop_stats.hpp"
 #include "audio_capture_control.hpp"
 #include "speaker_mute_native.hpp"
@@ -688,7 +689,15 @@ class Agent {
   // Set after every successful injection: an idle capture loop starts its next tick at once
   // instead of at the next fixed tick (a capture without a new-frame event). The frame-rate cap still applies.
   struct WakeEvent { HANDLE handle = CreateEventW(nullptr, FALSE, FALSE, nullptr); ~WakeEvent() { if (handle) CloseHandle(handle); } } inputWake_;
-  void wakeCapture() { if (inputWake_.handle) SetEvent(inputWake_.handle); }
+  // Every injected input: the capture loop starts a tick at once, and counts it (still_repaint.hpp).
+  std::atomic<uint32_t> inputWakes_{0};
+  void wakeCapture() { inputWakes_.fetch_add(1, std::memory_order_relaxed); if (inputWake_.handle) SetEvent(inputWake_.handle); }
+  // The capture loop rests (still_repaint.hpp). What asks for a picture or ends the stream then wakes it, as an input
+  // does; a loop that does not rest sees it at its next tick. Call it after the request is stored: the loop says that
+  // it rests first and looks for a request then, so one of the two sees the other.
+  std::atomic<bool> captureResting_{false};
+  void endRest() { if (captureResting_) wakeCapture(); }
+  bool pictureAsked() const { return keyFrameRequested_ || recoverRequested_ || streamStop_ || stopped_; }
   // cursor-v1 (cursor_channel.hpp): the capture owner leaves the cursor out of
   // the video of a granted session and describes it in kind-3 records. Shape
   // ids increase across the resize restarts of one session; the control thread
@@ -1097,7 +1106,7 @@ class Agent {
   }
   void backgroundEnd(){streamBackground_=false;backgroundGranted_=false;backgroundSession_.clear();}
   void stopStream(bool stopBridge=true) {
-    resume_.clear();udpProbeEnd();active_ = false; streamStop_ = true;if(auto input=trackInput_.exchange({}))input->close();input_.reset();adaptive_.stop();inputLatency_.stop();observability_.reset();observedWriteKnown_=false;cursorSeparated_=false;cursorInput_.reset();
+    resume_.clear();udpProbeEnd();active_ = false; streamStop_ = true;endRest();if(auto input=trackInput_.exchange({}))input->close();input_.reset();adaptive_.stop();inputLatency_.stop();observability_.reset();observedWriteKnown_=false;cursorSeparated_=false;cursorInput_.reset();
     if (bridge_&&stopBridge) bridge_->stop();
     if (capture_.joinable()) capture_.join();
     finishHostObservationLog(sessionId_);
@@ -1496,6 +1505,7 @@ class Agent {
         catch(const std::exception& error){(void)follow(error.what(),false);}
         // Start of the last tick that captured a new frame or submitted one.
         Clock::time_point lastWork{};
+        StillRepaint stillRepaint;uint32_t inputWakesSeen=inputWakes_.load(std::memory_order_relaxed);
         BackgroundPace backgroundPace;
         // secure_desktop_notice.hpp: a UAC prompt of this unlocked session. The notice (NV12 at the encoded size,
         // made on first use and after a rescale) stands in for the capture; no statistics while it shows.
@@ -1705,7 +1715,7 @@ class Agent {
             settings.moves=losslessMoves(session);
             // The encoder's picture (width x height) anchors the tiles (lossless_tile_source.hpp).
             lossless=std::make_unique<LosslessTileSource>(uint32_t(sourceWidth),uint32_t(sourceHeight),settings,uint32_t(width),uint32_t(height),losslessAfter(session));losslessHelper=std::make_unique<ParallelWork>();losslessRetired=false;}
-          bool submitted=false,changedTick=false;
+          bool submitted=false,changedTick=false,sentMore=false;  // sentMore: more than an unchanged picture's once-a-second refresh
           // Tile packet (pts T-1) strictly before this tick's video (pts T). No
           // longer wanted: one packet drops every tile with this tick's video.
           std::vector<Frame> outputs;std::optional<LosslessTick> tiled;
@@ -1715,11 +1725,11 @@ class Agent {
           if(lossless&&!gpuPicture)tiled=losslessStreamTick(*lossless,losslessRetired,tilesWanted,*losslessHelper,composed,encodePolicy,frame,uint64_t(pts),collect,force);
           else if(lossless)tiled=losslessRetireTick(*lossless,losslessRetired,[&](bool forced){return encodePolicy.prepareChanged(capture.gpuPictureChanged(),uint64_t(pts),forced);},uint64_t(pts),collect,force);
           if(tiled){
-            losslessMs+=tiled->tileMs;submitted=tiled->decision.submit;changedTick=tiled->decision.contentChanged;
+            losslessMs+=tiled->tileMs;submitted=tiled->decision.submit;changedTick=tiled->decision.contentChanged;sentMore=tiled->payload.has_value()||(submitted&&(!tiled->decision.refresh||tiled->decision.forced));
             inputLatency_.submitted(uint64_t(pts),tiled->decision.contentChanged);
             if(tiled->payload){losslessBytes+=tiled->payload->size();++losslessPackets;enqueue({false,mediaPacket(1,uint64_t(pts)-1,*tiled->payload,false)});}
             for(auto& output:outputs)emit(std::move(output));
-          }else{const auto decision=gpuPicture?encodePolicy.prepareChanged(capture.gpuPictureChanged(),uint64_t(pts),force):encodePolicy.prepare(frame,uint64_t(pts),force);submitted=decision.submit;changedTick=decision.contentChanged;inputLatency_.submitted(uint64_t(pts),decision.contentChanged);if(decision.submit)encoder.encode(encoderInput, uint64_t(pts), emit);}
+          }else{const auto decision=gpuPicture?encodePolicy.prepareChanged(capture.gpuPictureChanged(),uint64_t(pts),force):encodePolicy.prepare(frame,uint64_t(pts),force);submitted=decision.submit;changedTick=decision.contentChanged;sentMore=submitted&&(!decision.refresh||decision.forced);inputLatency_.submitted(uint64_t(pts),decision.contentChanged);if(decision.submit)encoder.encode(encoderInput, uint64_t(pts), emit);}
           if(submitted||capture.frameUpdated())lastWork=iteration;
           if(submitted&&changedTick)arrival.changed(uint64_t(pts),pacedFps);
           // motion-rest-v1: this tick for the tiles' rest. The share is measured only where the tiles compared the
@@ -1747,6 +1757,10 @@ class Agent {
           if(observability_.enabled())readback.observe(capture.lastReadbackMs());
           metrics.observe({std::chrono::duration<double,std::milli>(captureBegan-iteration).count(),capture.lastCaptureMs(),capture.lastConvertMs(),encodeMs});
           if(stall.gapTick){stall.gapTick=false;stall.wait=stall.tickWait;stall.capture=capture.lastCaptureMs();stall.convert=capture.lastConvertMs();stall.encode=encodeMs;}
+          // still-repaint-v1: whether a desktop drawn again and again without changing may be read less often.
+          // Only a capture that says when a new frame came (the GDI fallback reads the screen on every tick).
+          if (gpuPicture || !capture.frameEvent()) stillRepaint.wake(iteration);
+          else stillRepaint.tick(iteration, capture.frameUpdated(), changedTick || sentMore, capture.lastCaptureMs() + capture.lastConvertMs() + encodeMs);
           // stream-size-v1: this tick's work; capture is source-sized, convert +
           // encode follow the picture's pixels.
           if (scaler) { scaleWindow.busyMs += capture.lastCaptureMs() + capture.lastConvertMs() + encodeMs; if (capture.frameUpdated()) ++scaleWindow.captured; if (submitted) { ++scaleWindow.frames; if (!gpuPicture) ++scaleWindow.cpuFrames; scaleWindow.fixedMs += capture.lastCaptureMs(); scaleWindow.scalableMs += capture.lastConvertMs() + encodeMs; } }
@@ -1852,7 +1866,18 @@ class Agent {
           stall.waitBegan = Clock::now(); loopStats.tail(stall.waitBegan - now);
           const HANDLE frameEvent = capture.frameEvent();
           HANDLE wakeEvents[2]; DWORD wakeCount = 0; if (frameEvent) wakeEvents[wakeCount++] = frameEvent; if (inputWake_.handle) wakeEvents[wakeCount++] = inputWake_.handle;
-          if (pacer.wait(next, std::span<const HANDLE>(wakeEvents, wakeCount), cap.earliest(lastWork, period))) next = Clock::now();
+          if (const auto inputs = inputWakes_.load(std::memory_order_relaxed); inputs != inputWakesSeen) { inputWakesSeen = inputs; stillRepaint.wake(iteration); }
+          // still-repaint-v1: resting, only an input or a request (endRest) starts the next tick before its time. A new
+          // frame is taken from the capture and kept unread.
+          if (stillRepaint.resting(iteration)) {
+            const auto until = StillRepaint::until(iteration, now); captureResting_ = true;
+            while (!pictureAsked() && pacer.wait(until, std::span<const HANDLE>(wakeEvents, wakeCount), Clock::now())) {
+              if (inputWakes_.load(std::memory_order_relaxed) != inputWakesSeen || !capture.holdFrames()) break;
+              if (Clock::now() >= until) break;
+            }
+            captureResting_ = false; next = Clock::now();
+          }
+          else if (pacer.wait(next, std::span<const HANDLE>(wakeEvents, wakeCount), cap.earliest(lastWork, period))) next = Clock::now();
           loopStats.overshoot(pacer.late());
         }
         // The notice leaves before this scope's capture, encoder and threads are torn down.
@@ -2009,7 +2034,7 @@ class Agent {
     else if (type == "stream.background") {
       if (bridge_) bridge_->control(message);
       else if (backgroundGranted_ && (message.get("sessionId").string().empty() || message.get("sessionId").string() == sessionId_))
-        if (const auto on = backgroundRequest(message)) { if (streamBackground_.exchange(*on) && !*on) keyFrameRequested_ = true; }
+        if (const auto on = backgroundRequest(message)) { if (streamBackground_.exchange(*on) && !*on) { keyFrameRequested_ = true; endRest(); } }
     }
     // stream-size-v1: the client's decoder load; the service hands it to the
     // worker, whose capture thread reads the latest report.
@@ -2034,14 +2059,14 @@ class Agent {
     }
     // The service's send queue dropped video of this session (service.hpp
     // forwards it to the worker): the capture loop codes its next frame as an IDR.
-    else if (type == "stream.keyframe") { if (bridge_) bridge_->keyFrame(); else { if (const auto* resend = std::get_if<bool>(&message.get("cursor").value); resend && *resend) cursorResend_ = true; keyFrameRequested_ = true; } }
+    else if (type == "stream.keyframe") { if (bridge_) bridge_->keyFrame(); else { if (const auto* resend = std::get_if<bool>(&message.get("cursor").value); resend && *resend) cursorResend_ = true; keyFrameRequested_ = true; endRest(); } }
     // udp-media-v1 LOSS, from the service (service.hpp) to the worker's capture loop only.
     else if (type == "stream.recover") {
       const double pts = message.get("pts").number(-1), tiles = message.get("tiles").number(0);
       if (!bridge_ && pts >= 0 && pts < 9007199254740991.0 && std::floor(pts) == pts) {
         // tiles-keep-v1: first, so the tick that answers the LOSS sees both.
         if (tiles >= 1 && tiles <= 4294967295.0 && std::floor(tiles) == tiles) requestTilesLost(uint32_t(tiles));
-        requestRecover(uint64_t(pts));
+        requestRecover(uint64_t(pts)); endRest();
       }
     }
     // udp-media-v1: for the current stream, on the same active and session checks.
