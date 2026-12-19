@@ -1,0 +1,38 @@
+// Looks at the pixels of the pictures client.mjs kept: the size, the four colours of screen.ps1 in their places, no
+// torn or grey picture, and the white square walking. Needs ffmpeg and ffprobe.
+//   node frames.mjs <folder with the .h264 files>
+import { spawnSync } from 'node:child_process';
+import { readdirSync, writeFileSync } from 'node:fs';
+import { join } from 'node:path';
+
+const folder = process.argv[2], expected = { 'first.h264': [1600, 900], 'size-1280.h264': [1280, 800], 'size-1920.h264': [1920, 1080] };
+const run = (program, args) => { const r = spawnSync(program, args, { maxBuffer: 2 ** 31 - 1 }); if (r.status !== 0) throw Error(`${program}: ${String(r.stderr).slice(-400)}`); return r; };
+const want = { red: [255, 0, 0], lime: [0, 255, 0], blue: [0, 0, 255], yellow: [255, 255, 0] }, off = (a, b) => Math.max(...a.map((v, n) => Math.abs(v - b[n])));
+const rows = [];
+for (const [name, [w, h]] of Object.entries(expected)) {
+  const row = { name, ok: false }; rows.push(row);
+  try {
+    if (!readdirSync(folder).includes(name)) throw Error('no such file');
+    const file = join(folder, name), stream = JSON.parse(run('ffprobe', ['-v', 'error', '-select_streams', 'v:0', '-show_entries', 'stream=width,height,profile,pix_fmt,color_range,color_space', '-of', 'json', file]).stdout).streams[0];
+    row.stream = stream; if (stream.width !== w || stream.height !== h) throw Error(`${stream.width}x${stream.height}, not ${w}x${h}`);
+    const { stdout: raw, stderr } = run('ffmpeg', ['-v', 'error', '-i', file, '-f', 'rawvideo', '-pix_fmt', 'rgb24', '-']), size = w * h * 3, count = raw.length / size;
+    if (String(stderr).trim()) throw Error('the decoder complained: ' + String(stderr).slice(0, 300));
+    if (!Number.isInteger(count) || count < 20) throw Error(`${count} pictures`);
+    const at = (n, x, y) => { const o = n * size + (y * w + x) * 3; return [raw[o], raw[o + 1], raw[o + 2]]; }, places = new Set(); let worst = 0;
+    for (let n = 0; n < count; n++) {
+      // Nine places in each quarter, away from the line the square walks on.
+      for (const [colour, left, top] of [['red', 0, 0], ['lime', 1, 0], ['blue', 0, 1], ['yellow', 1, 1]]) for (const a of [.1, .25, .4]) for (const b of [.05, .2, .38]) {
+        const x = Math.round(w * (left ? .5 + a : a)), y = Math.round(h * (top ? 1 - b : b)), d = off(at(n, x, y), want[colour]);
+        worst = Math.max(worst, d); if (d > 24) throw Error(`picture ${n}: ${at(n, x, y)} at ${x},${y}, not ${colour}`);
+      }
+      const white = []; for (let x = 0; x < w; x++) if (at(n, x, h >> 1).every(v => v > 225)) white.push(x);
+      if (white.length > 8) places.add(white[0]);
+    }
+    Object.assign(row, { pictures: count, worstColourError: worst, squarePlaces: places.size });
+    if (places.size < count / 4) throw Error(`the square was at ${places.size} places in ${count} pictures`);
+    row.ok = true;
+  } catch (error) { row.error = String(error.message ?? error); }
+  console.log(row.ok ? 'PASS' : 'FAIL', JSON.stringify(row));
+}
+writeFileSync(join(folder, 'frames.json'), JSON.stringify(rows, null, 1));
+process.exit(rows.every(r => r.ok) ? 0 : 1);

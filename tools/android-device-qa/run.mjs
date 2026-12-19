@@ -88,7 +88,8 @@ async function signIn() { await type(0, 'probe'); await closeKeyboard(); await t
 async function connect() {
   const before = await state();
   await press(/^Stream$/, 30_000); await see(/^Connect to Probe desktop/);
-  const buttons = nodes().filter(n => n.enabled && /^Connect$/.test(n.label)); const b = buttons.at(-1); if (!b) throw Error('no Connect button in the question'); tap(b.x, b.y);
+  // The question may be read before its buttons are there.
+  const { value: b } = await until('the Connect button in the question', 10_000, () => nodes().filter(n => n.enabled && /^Connect$/.test(n.label)).at(-1)); tap(b.x, b.y);
   await until('session.start at the Host', 20_000, async () => (await state()).starts > before.starts);
   // Android's own note about full screen, once for each app; it covers the picture until it is answered.
   for (const end = Date.now() + 8000; Date.now() < end;) { const note = nodes().find(n => /^got it$/i.test(n.label)); if (note) { tap(note.x, note.y); break; } if (picture()) break; await sleep(300); }

@@ -42,12 +42,12 @@ const hostToken = newToken(), enrollment = tokenHash(newToken());
 store.issueEnrollment('pve-60000', machineUuid, enrollment, 'synthetic');
 store.consumeEnrollment(enrollment, machineUuid, { hostname: 'Probe', version: '1.1.86', tokenHash: tokenHash(hostToken) });
 const server = await buildServer({ store, vault: new Vault(randomBytes(32)), proxmox: Object.freeze({}),
-  publicOrigin, allowInsecureHttp: true, relayOptions: { udp: { host: '0.0.0.0', port: Number(udpPort), media: true, logger: console,
+  publicOrigin, allowInsecureHttp: true, relayOptions: { udp: { host: '127.0.0.1', port: Number(udpPort), media: true, logger: console,
     relays: { host: [{ host: '127.0.0.1', port: Number(udpPort) }], client: [{ host: new URL(publicOrigin).hostname, port: Number(udpPort) }] } } }, logger: { error: (...a) => say('broker error', ...a) } });
 server.prependListener('request', q => say('http', q.method, q.url.split('?')[0]));
 let refuse = false;
 server.prependListener('upgrade', (q, socket) => { say('upgrade', q.url.split('?')[0]); if (refuse && q.url.includes('/sessions/')) socket.destroy(); });
-server.listen(Number(port), '0.0.0.0'); await once(server, 'listening');
+server.listen(Number(port), '127.0.0.1'); await once(server, 'listening');
 say('broker', VERSION, 'ready on', publicOrigin);
 
 // One virtual screen that takes any size, as the Host's does.
