@@ -98,7 +98,7 @@ function Type-Into([int]$nth, [string]$text) {
   [Windows.Forms.SendKeys]::SendWait('^a'); [Windows.Forms.SendKeys]::SendWait($text); Start-Sleep -Milliseconds 300
 }
 function Words { foreach ($id in App-Ids) { $of = New-Object Windows.Automation.PropertyCondition ([Windows.Automation.AutomationElement]::ProcessIdProperty), $id
-    foreach ($window in [Windows.Automation.AutomationElement]::RootElement.FindAll([Windows.Automation.TreeScope]::Children, $of)) { "[$($window.Current.Name)]"; $window.FindAll([Windows.Automation.TreeScope]::Descendants, [Windows.Automation.Condition]::TrueCondition) | ForEach-Object { $_.Current.Name } | Where-Object { $_ } } } }
+    foreach ($window in [Windows.Automation.AutomationElement]::RootElement.FindAll([Windows.Automation.TreeScope]::Children, $of)) { "[$($window.Current.Name)]"; $window.FindAll([Windows.Automation.TreeScope]::Descendants, [Windows.Automation.Condition]::TrueCondition) | Where-Object { $_.Current.Name } | ForEach-Object { "$($_.Current.Name) ($($_.Current.ControlType.ProgrammaticName -replace '^ControlType\.'))" } } } }
 # The desktop's own window: the app names it after the desktop.
 function Session-Window { foreach ($id in App-Ids) { foreach ($w in [ProbeView]::Windows($id)) { if ($w.Value -like 'Probe desktop*') { return $w.Key } } } }
 
@@ -106,7 +106,7 @@ function Session-Window { foreach ($id in App-Ids) { foreach ($w in [ProbeView]:
 function Run-Setup([string]$file) {
   $at = Get-Date; $setup = Start-Process $file -PassThru; $ids = { @($setup.Id) + @(Get-CimInstance Win32_Process -Filter "ParentProcessId=$($setup.Id)" | ForEach-Object { [int]$_.ProcessId }) }
   $null = Click-Words $ids '^Start install$' 60 -Button; $null = Click-Words $ids '^Install$' 10 -Button; $asked = Get-Date
-  $null = Wait-For 'the end of the installation' 180 { Find-Words $ids '^Close$|^Try again$' -Button }; $took = [int]((Get-Date) - $asked).TotalSeconds; Save-Screen 'setup-end'
+  $null = Wait-For 'the end of the installation' 180 { $b = Find-Words $ids '^Close$|^Try again$' -Button; if ($b -and $b.Current.IsEnabled) { $b } }; $took = [int]((Get-Date) - $asked).TotalSeconds; Save-Screen 'setup-end'
   if (Find-Words $ids '^Try again$' -Button) { throw "the setup could not install (its log: $(Get-Content (Join-Path $env:LOCALAPPDATA 'Multitap\Logs\Installer\install-client.log') -Tail 1 -ErrorAction SilentlyContinue))" }
   $null = Click-Words $ids '^Close$' 10 -Button; if (-not $setup.WaitForExit(30000)) { throw 'the setup window stays after Close' }
   $entry = Get-ItemProperty 'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall\MultitapClient'
@@ -140,7 +140,7 @@ try {
   } -Needed
   App-Step 'address' {
     if (-not @(Fields)) { $null = Click-Words $apps 'Server setup needed' 5 }; Type-Into 0 $origin; $null = Click-Words $apps '^Test connection$' 10; $null = Click-Words $apps '^Use HTTP for this address$' 15
-    $said = Wait-For 'the answer of the server' 20 { Find-Words $apps '^Connection OK' }; $words = $said.Current.Name; $null = Click-Words $apps '^Save$' 10; $words
+    $said = Wait-For 'the answer of the server' 20 { Find-Words $apps '^Connection (OK|confirmed)' }; $words = $said.Current.Name; $null = Click-Words $apps '^Save$' 10; $words
   } -Needed
   App-Step 'signIn' { Sign-In; $at = Get-Date; $null = Wait-For 'the desktop list' 30 { Find-Words $apps 'Probe desktop' }; [int]((Get-Date) - $at).TotalMilliseconds } -Needed
   App-Step 'connect' { Connect } -Needed
@@ -191,7 +191,7 @@ try {
     $entry = Get-ItemProperty 'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall\MultitapClient'; if ($entry.UninstallString -notmatch '^"([^"]+)"\s*(.*)$') { throw $entry.UninstallString }
     $at = Get-Date; $p = Start-Process $Matches[1] -ArgumentList $Matches[2] -PassThru
     $ids = { @(Get-CimInstance Win32_Process | Where-Object { $_.CommandLine -match '--uninstall' } | ForEach-Object { [int]$_.ProcessId }) + $p.Id }
-    $null = Click-Words $ids '^Remove$' 30 -Button; $null = Wait-For 'the end of the removal' 90 { Find-Words $ids '^Close$' -Button }; Save-Screen 'removed'; $null = Click-Words $ids '^Close$' 10 -Button; Start-Sleep 3
+    $null = Click-Words $ids '^Remove$' 30 -Button; $null = Wait-For 'the end of the removal' 90 { $b = Find-Words $ids '^Close$' -Button; if ($b -and $b.Current.IsEnabled) { $b } }; Save-Screen 'removed'; $null = Click-Words $ids '^Close$' 10 -Button; Start-Sleep 3
     $left = [ordered]@{}; $files = @(Get-ChildItem (Join-Path $env:ProgramFiles 'Multitap') -Recurse -File -ErrorAction SilentlyContinue); if ($files) { $left.files = @($files | Select-Object -First 5 -ExpandProperty FullName) }
     if (App-Ids) { $left.running = @(App-Ids).Count }; if (Test-Path 'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall\MultitapClient') { $left.entry = $true }
     $links = @([Environment]::GetFolderPath('Desktop'), [Environment]::GetFolderPath('CommonDesktopDirectory'), [Environment]::GetFolderPath('CommonPrograms'), [Environment]::GetFolderPath('Programs') | ForEach-Object { Get-ChildItem $_ -Recurse -Filter 'Multitap*.lnk' -ErrorAction SilentlyContinue }); if ($links) { $left.links = @($links.FullName) }
