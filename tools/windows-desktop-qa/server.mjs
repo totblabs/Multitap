@@ -2,7 +2,7 @@
 // machine's, an administrator who approves the Host's connection request, and an account the desktop is assigned to.
 // Memory database, throwaway accounts, loopback only.
 //   node server.mjs <public origin> <this machine's SMBIOS UUID> [control port]
-// The control port (loopback only) answers GET /state, POST /approve, POST /cut (every client socket) and POST /cut-host.
+// The control port (loopback only) answers GET /state, GET /events (what the app reported), POST /approve, POST /cut (every client socket) and POST /cut-host.
 import { randomBytes } from 'node:crypto';
 import { createServer } from 'node:http';
 import { once } from 'node:events';
@@ -55,10 +55,12 @@ const state = () => {
     events: store.db.prepare('SELECT event,subject,created_at FROM audit_events ORDER BY created_at').all(),
     hostRows: store.db.prepare("SELECT row FROM host_diagnostic_events ORDER BY received_at").all().map(r => JSON.parse(r.row)) };
 };
+const events = () => store.db.prepare('SELECT report FROM client_diagnostics ORDER BY received_at').all().flatMap(r => { try { return JSON.parse(r.report).events ?? []; } catch { return []; } });
 createServer(async (q, r) => {
   const answer = (status, value) => { r.writeHead(status, { 'Content-Type': 'application/json' }); r.end(JSON.stringify(value)); };
   try {
     if (q.method === 'GET' && q.url === '/state') return answer(200, state());
+    if (q.method === 'GET' && q.url === '/events') return answer(200, events());
     if (q.method === 'POST' && q.url === '/approve') return answer(200, await approve());
     if (q.method === 'POST' && q.url === '/cut') { let n = 0; for (const s of server.relay.sessions.values()) if (s.ws) { s.ws._socket?.destroy(); n++; } return answer(200, { cut: n }); }
     if (q.method === 'POST' && q.url === '/cut-host') { const h = server.relay.hosts.get('pve-60000'); h?.ws?._socket?.destroy(); return answer(200, { cut: h ? 1 : 0 }); }

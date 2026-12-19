@@ -1,13 +1,13 @@
 # The Host on a Windows that never had it (a machine made for this, thrown away afterwards): the installer a person
 # downloads, the finishing step of Host settings, the connection request and its approval, a real stream, an update
-# under a running stream (-From) and the removal.
-#   $env:MULTITAP_THROWAWAY_MACHINE = 'yes'; run.ps1 -Installer <MultitapHost-x.y.z.exe> -Out <folder> [-From <an earlier MultitapHost-x.y.z.exe>] [-SoakMinutes n] [-Seed n] [-RemoveAfter seconds]
+# under a running stream (-From), the Windows app against this Host (-App) and the removal.
+#   $env:MULTITAP_THROWAWAY_MACHINE = 'yes'; run.ps1 -Installer <MultitapHost-x.y.z.exe> -Out <folder> [-From <an earlier MultitapHost-x.y.z.exe>] [-App <Multitap-x.y.z.exe>] [-SoakMinutes n] [-Seed n] [-RemoveAfter seconds]
 # Writes <Out>\result.json (one row for each step) and pictures of the screen. Never run it on a machine somebody uses:
 # it installs a display driver and, with the Host's own consent step, the certificate that driver is signed with.
-param([Parameter(Mandatory)][string]$Installer, [Parameter(Mandatory)][string]$Out, [string]$From = '', [int]$SoakMinutes = 0, [int]$Seed = 1, [int]$RemoveAfter = 0)
+param([Parameter(Mandatory)][string]$Installer, [Parameter(Mandatory)][string]$Out, [string]$From = '', [string]$App = '', [int]$SoakMinutes = 0, [int]$Seed = 1, [int]$RemoveAfter = 0)
 $ErrorActionPreference = 'Stop'
 if ($env:MULTITAP_THROWAWAY_MACHINE -ne 'yes') { throw 'Set MULTITAP_THROWAWAY_MACHINE=yes on a machine made for this.' }
-$here = $PSScriptRoot; New-Item -ItemType Directory -Force $Out | Out-Null; $Out = (Resolve-Path $Out).Path; $Installer = (Resolve-Path $Installer).Path; if ($From) { $From = (Resolve-Path $From).Path }
+$here = $PSScriptRoot; New-Item -ItemType Directory -Force $Out | Out-Null; $Out = (Resolve-Path $Out).Path; $Installer = (Resolve-Path $Installer).Path; if ($From) { $From = (Resolve-Path $From).Path }; $appInstaller = if ($App) { (Resolve-Path $App).Path }
 $origin = 'http://127.0.0.1:8080'; $control = 'http://127.0.0.1:8181'
 $bin = Join-Path $env:ProgramFiles 'Multitap\Host\bin'
 . (Join-Path $here 'steps.ps1')
@@ -95,6 +95,12 @@ try {
       $null = Step 'updateStream' { $v = Get-Content (Join-Path $Out 'watch.json') -Raw | ConvertFrom-Json; if (-not $v.ok) { throw ($v | ConvertTo-Json -Compress -Depth 5) }; $v }
       $null = Step 'afterUpdate' { & node (Join-Path $here 'client.mjs') $origin $control $Out | Write-Host; if ($LASTEXITCODE) { throw "client exit $LASTEXITCODE" }; 'see client.json' }
     }
+    if ($appInstaller) {
+      # The test desktop's picture covers everything: a small one takes its place, the app needs the room.
+      Stop-Process -Id $screen.Id -Force
+      $screen = Start-Process powershell.exe -ArgumentList '-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', "`"$here\screen.ps1`"", '-Out', "`"$Out`"", '-Small' -PassThru -WindowStyle Hidden -RedirectStandardError (Join-Path $Out 'screen-errors.txt')
+      . (Join-Path $here '..\windows-app-qa\app.ps1'); . (Join-Path $here 'with-app.ps1')
+    }
     if ($SoakMinutes -gt 0) {
       $sampler = Start-Process powershell.exe -ArgumentList '-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', "`"$here\sampler.ps1`"", '-Out', "`"$Out`"", '-Broker', $broker.Id -PassThru -WindowStyle Hidden
       $null = Step 'soak' {
@@ -139,4 +145,4 @@ try {
   Get-ChildItem $env:TEMP -Directory -Filter 'MultitapHostSetup-*' -ErrorAction SilentlyContinue | ForEach-Object { Get-ChildItem $_.FullName -Filter *.log | Copy-Item -Destination $Out }
   Get-WinEvent -FilterHashtable @{ LogName = 'System', 'Application'; Level = 1, 2; StartTime = $began } -ErrorAction SilentlyContinue | Select-Object TimeCreated, ProviderName, Id, Message | ConvertTo-Json -Depth 3 | Set-Content (Join-Path $Out 'windows-errors.json') -Encoding UTF8
 }
-exit [int]$failed
+exit [int]([bool]($failed -or $stopped))
