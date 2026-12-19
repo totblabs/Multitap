@@ -16,6 +16,10 @@ on:
         description: Release whose Host is tested (vX.Y.Z); empty takes the latest
         type: string
         default: ''
+      draft:
+        description: Tag of a draft release whose Host is tested instead, before it is published
+        type: string
+        default: ''
       from:
         description: An earlier release (vX.Y.Z) installed first and updated under a running stream; empty skips the update
         type: string
@@ -38,12 +42,36 @@ on:
 permissions: {}
 
 concurrency:
-  group: windows-desktop-${{ github.ref }}-${{ inputs.soak || 0 }}-${{ inputs.seed || 1 }}-${{ inputs.from }}-${{ inputs.wait || 0 }}
+  group: windows-desktop-${{ github.ref }}-${{ inputs.draft }}-${{ inputs.soak || 0 }}-${{ inputs.seed || 1 }}-${{ inputs.from }}-${{ inputs.wait || 0 }}
   cancel-in-progress: true
 
 jobs:
+  # A draft can be read only with the right to write; the machine that runs the installer never has it.
+  candidate:
+    name: The draft's Host
+    if: inputs.draft
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions:
+      contents: write
+    steps:
+      - env:
+          GH_TOKEN: ${{ github.token }}
+          DRAFT: ${{ inputs.draft }}
+        run: |
+          [[ "$DRAFT" =~ ^[a-z0-9][a-z0-9.-]{0,60}$ ]]
+          gh release download "$DRAFT" --repo "$GITHUB_REPOSITORY" --pattern 'Multitap-Host-*.exe' --dir installer
+          ls -l installer; sha256sum installer/*
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: candidate
+          path: installer
+          retention-days: 1
+
   host:
     name: The Host
+    needs: candidate
+    if: ${{ !cancelled() && needs.candidate.result != 'failure' }}
     runs-on: windows-2025
     timeout-minutes: ${{ inputs.soak && 358 || 45 }}
     permissions:
@@ -52,17 +80,22 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        if: inputs.draft
+        with:
+          name: candidate
+          path: installer
       - name: The released Host
         shell: pwsh
         env:
           GH_TOKEN: ${{ github.token }}
           RELEASE: ${{ inputs.release }}
+          DRAFT: ${{ inputs.draft }}
           FROM: ${{ inputs.from }}
         run: |
           foreach ($v in $env:RELEASE, $env:FROM) { if ($v -and $v -notmatch '^v\d+\.\d+\.\d+$') { throw "A release is vX.Y.Z, not $v" } }
           $tag = if ($env:RELEASE) { @($env:RELEASE) } else { @() }
-          New-Item -ItemType Directory installer | Out-Null
-          gh release download @tag --repo $env:GITHUB_REPOSITORY --pattern 'Multitap-Host-*.exe' --dir installer
+          if (-not $env:DRAFT) { New-Item -ItemType Directory installer | Out-Null; gh release download @tag --repo $env:GITHUB_REPOSITORY --pattern 'Multitap-Host-*.exe' --dir installer }
           if ($env:FROM) { New-Item -ItemType Directory earlier | Out-Null; gh release download $env:FROM --repo $env:GITHUB_REPOSITORY --pattern 'Multitap-Host-*.exe' --dir earlier; Get-ChildItem earlier | Format-Table Name, Length }
           Get-ChildItem installer | Format-Table Name, Length
       - name: The server's packages
@@ -91,6 +124,7 @@ jobs:
   pictures:
     name: The pictures
     needs: host
+    if: ${{ !cancelled() && needs.host.result != 'skipped' }}
     runs-on: ubuntu-24.04
     timeout-minutes: 10
     permissions:
