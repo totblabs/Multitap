@@ -915,7 +915,7 @@ class PullStream final : public IStream {
   STDMETHODIMP Read(void* buffer, ULONG count, ULONG* done) override {
     if (done) *done = 0;
     if (!buffer && count) return E_POINTER;
-    struct Guard { PullStream* self; explicit Guard(PullStream* s) : self(s) { self->AddRef(); ++self->readers_; } ~Guard() { --self->readers_; self->Release(); } } guard(this);
+    Guard guard(this);
     if (!failure_.empty()) return hresultOfReason(failure_);
     auto* out = static_cast<uint8_t*>(buffer); ULONG total = 0;
     // The range this call waits on, kept by the call itself: the wait lets COM calls of this apartment in, and a Seek
@@ -980,6 +980,7 @@ class PullStream final : public IStream {
   STDMETHODIMP SetSize(ULARGE_INTEGER) override { return STG_E_ACCESSDENIED; }
   STDMETHODIMP CopyTo(IStream* target, ULARGE_INTEGER count, ULARGE_INTEGER* read, ULARGE_INTEGER* written) override {
     if (!target) return STG_E_INVALIDPOINTER;
+    Guard guard(this);  // the consumer may let go inside a Read here or inside the target's Write
     uint64_t moved = 0, wrote = 0; std::vector<uint8_t> block(64 * 1024);
     HRESULT result = S_OK;
     while (moved < count.QuadPart) {
@@ -1008,6 +1009,8 @@ class PullStream final : public IStream {
     auto* copy = new PullStream(impl_, ordinal_); copy->pos_ = pos_; *clone = copy; return S_OK;
   }
  private:
+  // Keeps the stream for the length of a call that lets other COM calls of this apartment in.
+  struct Guard { PullStream* self; explicit Guard(PullStream* s) : self(s) { self->AddRef(); ++self->readers_; } ~Guard() { --self->readers_; self->Release(); } };
   void setBusy(const std::shared_ptr<PullRange>& range, bool busy) { std::lock_guard lock(impl_->m); if (range) range->busy = busy; }
   // Gives the current range up (and tells the application why, for a local failure).
   void drop(const std::string& reason) { if (range_) { impl_->cancel(range_, reason); range_.reset(); } }
@@ -1510,6 +1513,7 @@ class LocalFileStream final : public IStream {
   STDMETHODIMP SetSize(ULARGE_INTEGER) override { return STG_E_ACCESSDENIED; }
   STDMETHODIMP CopyTo(IStream* target, ULARGE_INTEGER count, ULARGE_INTEGER* read, ULARGE_INTEGER* written) override {
     if (!target) return STG_E_INVALIDPOINTER;
+    struct Guard { LocalFileStream* self; explicit Guard(LocalFileStream* s) : self(s) { self->AddRef(); } ~Guard() { self->Release(); } } guard(this);  // the target's Write may let the last reference go
     uint64_t moved = 0, wrote = 0; std::vector<uint8_t> block(64 * 1024); HRESULT result = S_OK;
     while (moved < count.QuadPart) {
       ULONG got = 0; result = Read(block.data(), ULONG(std::min<uint64_t>(block.size(), count.QuadPart - moved)), &got);

@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.20)
-project(MultitapHost VERSION 1.1.84 LANGUAGES CXX)
+project(MultitapHost VERSION 1.1.85 LANGUAGES CXX)
 # No build-machine folder in the programs (__FILE__, std::source_location); before any target.
 include(../../native/cmake/msvc-source-paths.cmake)
 option(MULTITAP_SIGNIN_BACKEND "Compile the broker-admitted signin backend (machine preference defaults ON)" OFF)
@@ -286,6 +286,11 @@ target_compile_options(MultitapHostClipboardReconnectTest PRIVATE /W4 /WX /permi
 add_executable(MultitapHostHeldRecordTest EXCLUDE_FROM_ALL src/held_record_test.cpp)
 target_link_libraries(MultitapHostHeldRecordTest PRIVATE host_engine)
 target_compile_options(MultitapHostHeldRecordTest PRIVATE /W4 /WX /permissive- /EHsc /utf-8)
+# worker-commands-v1, scale-beside-v1: a session worker that takes no command for seconds holds neither the relay nor the
+# input, on the product's pipe and beside the way it was (which does). Takes about ten seconds.
+add_executable(MultitapHostWorkerCommandsTest EXCLUDE_FROM_ALL src/worker_commands_test.cpp)
+target_link_libraries(MultitapHostWorkerCommandsTest PRIVATE host_engine)
+target_compile_options(MultitapHostWorkerCommandsTest PRIVATE /W4 /WX /permissive- /EHsc /utf-8)
 # channel-resume-v1: which ends of a print, drive or USB channel are dialled again, whether the stream is away,
 # and the bounded redial after a resume or after a pair that lived.
 add_executable(MultitapHostChannelRedialTest EXCLUDE_FROM_ALL src/channel_redial_test.cpp)

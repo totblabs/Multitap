@@ -90,7 +90,7 @@ inline void recordCardGap(const CardGap& gap) noexcept {
 static_assert([] {
   constexpr uint32_t stages[]{streamStartCheckStage, workerLoopExceptionStage, 41, 42, gpucapture::gpuPathStage, secureDesktopNoticeStage, 45,
                               secure::inputRecordStage, audioCaptureRecordStage, cursor::cursorRecordStage, speakerMuteRecordStage,
-                              captureTopologyRecordStage, wgcFailedStage, wgcRecoveredStage, tileMotionRecordStage, arrivalRateRecordStage};
+                              captureTopologyRecordStage, wgcFailedStage, wgcRecoveredStage, tileMotionRecordStage, arrivalRateRecordStage, displayScaleSlowStage, slowCommandStage};
   for (size_t i = 0; i < std::size(stages); ++i) for (size_t j = i + 1; j < std::size(stages); ++j) if (stages[i] == stages[j]) return false;
   return true;
 }(), "two worker records share a stage");

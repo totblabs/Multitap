@@ -120,9 +120,19 @@ of them):
 | 2 | One pass of the service loop took 1.5 s or more | `cause` the slowest part of the pass (1 run marker, 2 automatic sign-in, 3 virtual display, 4 private diagnostics, 5 session change, 6 broker connection, 7 maintenance, 8 profile recovery, 9 display recovery, 10 display adapters, 11 render observation, 12 capabilities, 13 boot record), `expected` that part's milliseconds |
 | 3 | The service loop woke 1.5 s or more after the time it had asked for | |
 | 4 | Nothing came from the stream worker for 2 s or more while video was being relayed (a resize and the stream's end are not counted) | `expected` the milliseconds the service spent passing the packet before it on |
+| 5 | The stream worker left a command (input, a bitrate, a request for a whole picture) untaken for 1.5 s or more. The commands wait on a thread of their own, so the video goes on; after 15 s the stream ends | `expected` the commands that stood behind it |
+| 6 | One message of the client kept the session's lock for 1.5 s or more | `cause` 1 sign-in, 2 a resize, 3 input, 4 a game controller, 5 anything else |
 
 The UDP leg writes its own record (hostAction 271 stage 3 `error` 10, see
 [UDP media](#udp-media-udp-media-v1)).
+
+The stream worker takes its commands one after the other. What kept it for
+half a second or more is hostAction 200 with `ok:true`: stage 256 is one
+command (`error` = code << 24 | milliseconds; 1 input, 2 input reset,
+3 clipboard, 4 display scale, 5 lossless tiles, 6 bitrate, 7 a request for a
+picture, 8 text cursor, 9 pointer, 10 anything else), and stage 255 is a change
+of the Windows display scale (`error` = milliseconds), which runs beside them
+and holds none of them up.
 
 ## Connecting
 

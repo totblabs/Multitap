@@ -38,8 +38,8 @@ export function thumbnailCaptureCapability(value) {
 }
 
 export class DesktopPreviews {
-  constructor({ store, send, now = Date.now, intervalMs = 30000, retryMs = 10000, waitMs = 6000, answerMs = 15000, keepMs = 600000, allowed = () => true }) {
-    Object.assign(this, { store, send, now, intervalMs, retryMs, waitMs, answerMs, keepMs });
+  constructor({ store, send, now = Date.now, intervalMs = 30000, retryMs = 10000, waitMs = 6000, answerMs = 15000, keepMs = 600000, allowed = () => true, sessionUsers = () => [] }) {
+    Object.assign(this, { store, send, now, intervalMs, retryMs, waitMs, answerMs, keepMs, sessionUsers });
     this.entries = new Map();
     this.allowed = host => { try { return allowed(host) === true; } catch { return false; } };
   }
@@ -101,6 +101,7 @@ export class DesktopPreviews {
         Number.isInteger(value.width) && Number.isInteger(value.height) && value.width >= 1 && value.height >= 1 && value.width <= 480 && value.height <= 360;
       if (!valid) return this.settle(entry, 'failed');
       entry.image = pending.bytes; entry.takenAt = this.now(); entry.epoch = value.epoch;
+      entry.during = new Set([...pending.during, ...this.sessionUsers(host.identity.desktop_id)]);
     } else if (state === 'blank') {
       // The output is dark: the last picture stays, with its age, if it belongs to this epoch.
       if (!epochPattern.test(value.epoch ?? '') || value.epoch !== entry.epoch) { entry.image = null; entry.epoch = null; }
@@ -115,14 +116,16 @@ export class DesktopPreviews {
   // (relay.othersSince), or null. While one lasts nothing new is captured for
   // this viewer and only a picture taken before it began may be shown, so one
   // account never watches another's session through the launcher. The route
-  // passes null for an administrator, who sees every desktop (2026-12-19).
-  async view(desktopId, host, connected, heartbeatMs, { othersSince = null } = {}) {
+  // passes admin for an administrator, who sees every desktop (2026-12-19).
+  // A picture taken during somebody's session stays theirs (and an
+  // administrator's) after it ended: the next account gets a new one instead.
+  async view(desktopId, host, connected, heartbeatMs, { othersSince = null, viewer = null, admin = false } = {}) {
     if (!this.offered(host, connected)) { this.forget(desktopId); return { protocol: desktopPreviewProtocol, state: 'unavailable' }; }
     const now = this.now();
     let entry = this.entries.get(desktopId);
     if (!entry || entry.host !== host) {
       if (entry) this.forget(desktopId);
-      entry = { host, image: null, takenAt: 0, epoch: null, state: null, stateAt: 0, askedAt: 0, requestedAt: 0, requestedEpoch: null, pending: null };
+      entry = { host, image: null, takenAt: 0, epoch: null, state: null, stateAt: 0, askedAt: 0, requestedAt: 0, requestedEpoch: null, pending: null, during: new Set() };
       this.entries.set(desktopId, entry);
     }
     entry.askedAt = now;
@@ -130,10 +133,11 @@ export class DesktopPreviews {
     // A lock/sign-out/switch moved the epoch since the last ask: ask again
     // sooner than the ordinary interval, so the card says why at once.
     const moved = privacy && privacy.epoch !== entry.requestedEpoch;
-    if (othersSince !== null) return this.answer(desktopId, host, connected, heartbeatMs, { othersSince });
-    if (!entry.pending && (!entry.requestedAt || now - entry.requestedAt >= this.intervalMs || (moved && now - entry.requestedAt >= this.retryMs))) {
+    if (othersSince !== null) return this.answer(desktopId, host, connected, heartbeatMs, { othersSince, viewer });
+    const notTheirs = entry.image && !this.theirs(entry, viewer, admin);
+    if (!entry.pending && (!entry.requestedAt || now - entry.requestedAt >= this.intervalMs || ((moved || notTheirs) && now - entry.requestedAt >= this.retryMs))) {
       const id = randomBytes(16).toString('hex');
-      entry.pending = { id, at: now, bytes: null, waiters: new Set() };
+      entry.pending = { id, at: now, bytes: null, waiters: new Set(), during: this.sessionUsers(desktopId) };
       entry.requestedAt = now; entry.requestedEpoch = privacy?.epoch ?? null;
       if (!this.send(host, { type: 'host.thumbnail.request', requestId: id })) this.settle(entry, 'failed');
     }
@@ -145,9 +149,10 @@ export class DesktopPreviews {
         pending.waiters.add(done);
       });
     }
-    return this.answer(desktopId, host, connected, heartbeatMs);
+    return this.answer(desktopId, host, connected, heartbeatMs, { viewer, admin });
   }
-  answer(desktopId, host, connected, heartbeatMs, { othersSince = null } = {}) {
+  theirs(entry, viewer, admin) { return admin || [...entry.during].every(user => user === viewer); }
+  answer(desktopId, host, connected, heartbeatMs, { othersSince = null, viewer = null, admin = false } = {}) {
     const entry = this.entries.get(desktopId), now = this.now();
     const plain = state => ({ protocol: desktopPreviewProtocol, state });
     if (!entry || entry.host !== host || !this.offered(host, connected)) return plain('unavailable');
@@ -157,7 +162,7 @@ export class DesktopPreviews {
     // then the next ask captures it.
     if (entry.state === 'locked' || entry.state === 'signin') return plain(privacy?.allowed && privacy.epoch !== entry.requestedEpoch ? 'unavailable' : entry.state);
     if (privacy && !privacy.allowed) return plain('locked');
-    const image = entry.image && privacy?.allowed && privacy.epoch === entry.epoch && now - entry.takenAt <= this.keepMs && (othersSince === null || entry.takenAt < othersSince) ? entry.image : null;
+    const image = entry.image && privacy?.allowed && privacy.epoch === entry.epoch && now - entry.takenAt <= this.keepMs && (othersSince === null || entry.takenAt < othersSince) && this.theirs(entry, viewer, admin) ? entry.image : null;
     // ageMs: the client shows "N분 전" from this, not from its own clock.
     if (image) return { ...plain('captured'), takenAt: new Date(entry.takenAt).toISOString(), ageMs: Math.max(0, now - entry.takenAt), image: image.toString('base64') };
     return plain(entry.state === 'blank' ? 'asleep' : 'unavailable');

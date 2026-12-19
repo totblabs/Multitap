@@ -124,6 +124,11 @@ export function deriveVmState({ now, power, powerStale, powerError, task, uptime
   return { state: 'host_offline', reason: agent === 'up' ? 'agent_up_no_host' : 'host_not_connected' };
 }
 
+// The desktops whose Host fell silent, { desktop id: since }, kept across a
+// restart of this server: after an update, a frozen Windows would otherwise
+// read as an ordinary missing Host and lose the restart that may cut its power.
+export const awaySetting = 'vm_away';
+
 export class VmStates {
   constructor({ store, power, relay, onChange = () => {}, now = Date.now, schedule = SCHEDULE, watchMs = 180000, bootMs = 300000, preparingMs = 180000, maxWatches = 64, agentRetryMs = 600000, lostMs = 180000, restartMs = 1800000, followMs = 60000, followForMs = 86400000, sleep = ms => new Promise(resolve => setTimeout(resolve, ms)) }) {
     Object.assign(this, { store, power, relay, onChange, now, schedule, watchMs, bootMs, preparingMs, maxWatches, lostMs, restartMs, followMs, followForMs, sleep });
@@ -133,6 +138,32 @@ export class VmStates {
     this.watches = new Map();
     this.follows = new Map();
     this.closed = false;
+    this.saved = '{}';
+    this.restore();
+  }
+  restore() {
+    try {
+      const away = JSON.parse(this.saved = this.store.setting(awaySetting) ?? '{}'), vms = new Set(this.store.registeredVmTargets().map(value => value.desktopId)), now = this.now();
+      for (const [id, since] of Object.entries(away)) {
+        if (!vms.has(id) || !Number.isSafeInteger(since) || since > now || now - since >= this.followForMs) continue;
+        const memory = this.memory(id);
+        memory.dropKind = 'silent';
+        // A restart that was under way decides whether it is still away (run).
+        if (this.power.active(id)) memory.beforeReboot = { droppedAt: since, dropKind: 'silent' }; else memory.droppedAt = since;
+        void this.watch(id);
+      }
+    } catch { /* Without it the card says host_offline, as before. */ }
+  }
+  save() {
+    const away = {};
+    for (const [id, memory] of this.mem) {
+      const { droppedAt, dropKind } = memory.droppedAt !== null ? memory : memory.beforeReboot ?? {};
+      if (dropKind === 'silent' && Number.isSafeInteger(droppedAt)) away[id] = droppedAt;
+    }
+    const value = JSON.stringify(away);
+    if (value === this.saved) return;
+    this.saved = value;
+    try { this.store.db.prepare('INSERT INTO settings(key,value) VALUES(?,?) ON CONFLICT(key) DO UPDATE SET value=excluded.value').run(awaySetting, value); } catch { this.saved = null; /* The next change writes it. */ }
   }
   // The identity's refusal is remembered (no error spam) but retried after a
   // while, so an administrator who adds the privilege is picked up without a
@@ -153,9 +184,11 @@ export class VmStates {
     if (kind === 'disconnected' && detail?.unexpected && !this.power.active(id)) {
       memory.droppedAt = this.now();
       memory.dropKind = detail.reason === 'host_timeout' ? 'silent' : 'other';
+      this.save();
       this.onChange(id);
       return this.watch(id);
     }
+    this.save();
     this.onChange(id);
     return undefined;
   }
@@ -166,6 +199,7 @@ export class VmStates {
     // A restart that fails leaves the desktop as it was: see run().
     memory.beforeReboot = memory.droppedAt !== null && !this.relay.hostConnected(id) ? { droppedAt: memory.droppedAt, dropKind: memory.dropKind } : null;
     memory.droppedAt = null; memory.agent = null; memory.reconnected = false; memory.hostConnectedAt = null;
+    this.save();
     this.onChange(id);
     return this.watch(id);
   }
@@ -184,8 +218,9 @@ export class VmStates {
     let step = 0;
     // Proxmox gives a Windows that does not answer a minute to shut down (or the
     // VM's own "startup" time) before the restart fails or cuts the power
-    // (power-cycle-v1, power.mjs): that answer is waited for.
-    const open = () => this.now() < watch.until || (memory.beforeReboot !== null && !!this.power.active(id) && this.now() < watch.until + this.watchMs);
+    // (power-cycle-v1, power.mjs): that answer is waited for, and so is the rest
+    // of the power cycle (its cycleMs for the cut and again for the start).
+    const open = () => this.now() < watch.until || (memory.beforeReboot !== null && !!this.power.active(id) && this.now() < watch.until + 3 * this.watchMs);
     while (!this.closed && open()) {
       await this.sleep(this.schedule[Math.min(step++, this.schedule.length - 1)]);
       if (this.closed) return;
@@ -201,6 +236,7 @@ export class VmStates {
       if (memory.beforeReboot && !this.power.active(id)) {
         if (this.power.taskState(id).last?.exit_status !== 'OK' && !this.relay.hostConnected(id)) { Object.assign(memory, memory.beforeReboot); changed = true; }
         memory.beforeReboot = null;
+        this.save();
       }
       let probe = null;
       try { probe = await this.power.probe(id); } catch { /* The next step asks again; the slow sync is the backstop. */ }
@@ -233,7 +269,7 @@ export class VmStates {
         try { probe = await this.power.probe(id); } catch { /* The next step asks again. */ }
         if (!current()) return;
         if (probe) memory.probe = { uptimeSeconds: probe.uptimeSeconds, at: this.now() };
-        if (probe?.state === 'stopped') { memory.droppedAt = null; memory.agent = null; this.onChange(id); return; }
+        if (probe?.state === 'stopped') { memory.droppedAt = null; memory.agent = null; this.save(); this.onChange(id); return; }
         if (probe?.changed) changed = true;
         if (probe?.state === 'running') changed = await this.checkAgent(id, memory, probe) || changed;
         if (!current()) return;
@@ -268,6 +304,8 @@ export class VmStates {
     if (state === 'running' && host && this.relay.hostReady(id) && !(settling && (last.action === 'shutdown' || last.action === 'stop' || last.action === 'reboot'))) return true;
     return false;
   }
+  // Whether its guest agent answered last time (asked while its Host is away).
+  agentUp(id) { return this.mem.get(id)?.agent === 'up'; }
   // Whether a restart of this desktop may end in a power cut (power-cycle-v1,
   // power.mjs): exactly while its state is windows_not_responding.
   frozen(id) {
@@ -295,7 +333,7 @@ export class VmStates {
       });
       const key = `${verdict.state}:${verdict.reason}`;
       if (memory.key !== key) { memory.key = key; memory.revision = Math.max(memory.revision + 1, this.now()); }
-      if (desktop.powerState === 'stopped') { memory.droppedAt = null; memory.agent = null; memory.probe = null; }
+      if (desktop.powerState === 'stopped') { const away = memory.droppedAt !== null; memory.droppedAt = null; memory.agent = null; memory.probe = null; if (away) this.save(); }
       return { ...desktop, vmState: verdict.state, vmStateReason: verdict.reason, vmStateRevision: memory.revision, ...(verdict.reason === 'windows_not_responding' ? { powerCanCycle: true } : {}) };
     });
   }

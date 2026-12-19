@@ -248,6 +248,11 @@ export async function buildServer({ store, vault, proxmox = new Proxmox(), publi
   const vmStates = new VmStates({ store, power, relay, onChange: () => desktopEvents?.notify(), ...vmStateConfig });
   power.hostReport = id => relay.hostResources(id);
   power.hostBack = id => relay.hostConnected(id);
+  power.agentUp = id => vmStates.agentUp(id);
+  // A power action that was under way when this server went down is followed to
+  // its end without waiting for an app to ask: a restart between its power cut
+  // and the start (power-cycle-v1) would leave the VM off until then.
+  for (const { desktop_id } of store.db.prepare('SELECT desktop_id FROM power_tasks WHERE active=1 ORDER BY submitted_at DESC LIMIT 64').all()) void vmStates.watch(desktop_id);
   // 홈 자원 (admin-resources.mjs): the server, its process, container or service, its data directory and the running desktops, for administrators only.
   const adminResources = new AdminResources({ store, power, relay, server: new ServerResources({ dataDir, deploymentKind, ...resourceOptions }) });
   relay.onHostEvent = (id, kind, detail) => { pcPower.hostEvent(id, kind); vmStates.hostEvent(id, kind, detail); };
@@ -921,7 +926,7 @@ export async function buildServer({ store, vault, proxmox = new Proxmox(), publi
         const host = relay.hosts.get(id);
         // Another account's session on this desktop: no new picture for this viewer while it lasts.
         // An administrator sees every desktop's current picture (the owner, 2026-12-19).
-        const value = await relay.previews.view(id, host, relay.hostAuthenticated(host), relay.heartbeatMs, { othersSince: viewer.role === 'admin' ? null : relay.othersSince(id, user.id) });
+        const value = await relay.previews.view(id, host, relay.hostAuthenticated(host), relay.heartbeatMs, viewer.role === 'admin' ? { admin: true } : { viewer: user.id, othersSince: relay.othersSince(id, user.id) });
         // The account, its assignment and the switch are checked again after the wait.
         assigned();
         if (!relay.previews.enabled()) throw new HttpError(409, 'desktop_previews_disabled');

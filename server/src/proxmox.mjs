@@ -27,6 +27,8 @@ function measuredStatus(value) {
     vcpus: whole(value.cpus, 4096), memoryBytes,
     memoryUsedBytes: Number.isSafeInteger(value.mem) && value.mem >= 0 && (memoryBytes === null || value.mem <= memoryBytes) ? value.mem : null,
     cpuUsage: typeof value.cpu === 'number' && Number.isFinite(value.cpu) && value.cpu >= 0 && value.cpu <= 1 ? value.cpu : null,
+    // Written by the guest since the VM was started (power.mjs, before a power cut).
+    diskWriteBytes: Number.isSafeInteger(value.diskwrite) && value.diskwrite >= 0 ? value.diskwrite : null,
   };
 }
 const targetReadErrors = new Set(['proxmox_machine_uuid_mismatch', 'proxmox_machine_uuid_missing', 'proxmox_vm_not_found', 'proxmox_permission_denied', 'proxmox_certificate_error', 'proxmox_unreachable', 'proxmox_invalid_response', 'proxmox_request_failed']);

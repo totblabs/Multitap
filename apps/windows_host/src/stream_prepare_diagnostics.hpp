@@ -22,6 +22,7 @@ inline std::string streamPreparationPacket(const std::string& session,uint32_t s
   if(session.empty()||session.size()>80||session.find_first_not_of("abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_-")!=std::string::npos||!stage||stage>255)throw std::runtime_error("invalid_stream_diagnostic");
   return "{\"type\":\"worker.stream.failure\",\"sessionId\":"+jsonQuote(session)+",\"stage\":"+std::to_string(stage)+",\"error\":"+std::to_string(error)+'}';
 }
+inline constexpr uint32_t displayScaleSlowStage=55,slowCommandStage=56;
 // The worker sends observations through the same packet as failures: stage 41 (the capture followed a new
 // mode), 42 (the GPU priority that was applied) and 43 (the GPU path that was chosen, gpu_capture.hpp). Those
 // are ok records; only a GPU path that broke (reasons 5-8) and every other stage are failures. Recorded
@@ -46,6 +47,12 @@ inline bool streamObservationOk(uint32_t stage,uint32_t error)noexcept{
   // 54: the rate the stream's changed pictures really come at, which the encoder is told from then on
   // (arrival_frame_rate.hpp): an observation.
   if(stage==54)return true;
+  // 55: a change of the Windows display scale took half a second or more (error = ms). It runs beside the worker's
+  // command loop (worker_commands.hpp): an observation.
+  if(stage==displayScaleSlowStage)return true;
+  // 56: one command kept the worker's command loop for half a second or more (worker_commands.hpp slowCommandRecord):
+  // the commands behind it waited. An observation; the stream goes on.
+  if(stage==slowCommandStage)return true;
   // 47: the stream's sound capture (audio_capture_control.hpp): started, restarting and a changed default
   // device are observations; a failed capture is a failure, which the capture itself answers by opening again.
   if(stage==audioCaptureRecordStage)return audioCaptureRecordOk(error);

@@ -24,7 +24,7 @@ inline constexpr DWORD workerPipeOutboundBytes = 65536;
 // Work a reader serves while it waits: on a still screen no packet ends the wait.
 // false from run ends the read.
 struct PipeWake { HANDLE event = nullptr; std::function<bool()> run; };
-inline bool pipeBytes(HANDLE pipe, bool writing, void* buffer, DWORD size, const std::atomic<bool>& stopped, std::chrono::milliseconds timeout = std::chrono::milliseconds::zero(), const std::atomic<int64_t>* resizeDeadline = nullptr, const PipeWake* wake = nullptr) {
+inline bool pipeBytes(HANDLE pipe, bool writing, void* buffer, DWORD size, const std::atomic<bool>& stopped, std::chrono::milliseconds timeout = std::chrono::milliseconds::zero(), const std::atomic<int64_t>* resizeDeadline = nullptr, const PipeWake* wake = nullptr, std::chrono::milliseconds writePatience = std::chrono::seconds(5)) {
   auto* at = static_cast<BYTE*>(buffer);
   if (!size || stopped) return size == 0;
   // One event for every partial transfer of this call (it used to be created and
@@ -49,7 +49,7 @@ inline bool pipeBytes(HANDLE pipe, bool writing, void* buffer, DWORD size, const
         const auto deadline=resizeDeadline?resizeDeadline->load():0;
         const bool resizeExpired=deadline>0&&deadline<=streamMonotonicMillis();
         const bool idleExpired=timeout.count()>0&&Clock::now()-begun>=timeout&&deadline==0;
-        if (stopped || (writing && Clock::now() - begun > std::chrono::seconds(5)) || resizeExpired || idleExpired) { CancelIoEx(pipe, &operation); GetOverlappedResult(pipe, &operation, &transferred, TRUE); return false; }
+        if (stopped || (writing && Clock::now() - begun > writePatience) || resizeExpired || idleExpired) { CancelIoEx(pipe, &operation); GetOverlappedResult(pipe, &operation, &transferred, TRUE); return false; }
       }
       result = GetOverlappedResult(pipe, &operation, &transferred, FALSE);
     }
@@ -57,12 +57,12 @@ inline bool pipeBytes(HANDLE pipe, bool writing, void* buffer, DWORD size, const
   }
   return size == 0;
 }
-inline bool pipePacket(HANDLE pipe, bool text, std::vector<uint8_t> bytes, const std::atomic<bool>& stopped, std::mutex& mutex,const std::atomic<int64_t>* resizeDeadline=nullptr) {
+inline bool pipePacket(HANDLE pipe, bool text, std::vector<uint8_t> bytes, const std::atomic<bool>& stopped, std::mutex& mutex,const std::atomic<int64_t>* resizeDeadline=nullptr,std::chrono::milliseconds writePatience=std::chrono::seconds(5)) {
   if (bytes.empty() || bytes.size() > 4 * 1024 * 1024) return false;
   std::lock_guard lock(mutex);
   // Length and kind leave in one 5-byte write (the byte stream is unchanged).
   const uint32_t length = uint32_t(bytes.size() + 1); BYTE header[5] = {BYTE(length), BYTE(length >> 8), BYTE(length >> 16), BYTE(length >> 24), BYTE(text ? 0 : 1)};
-  return pipeBytes(pipe, true, header, 5, stopped,{},resizeDeadline) && pipeBytes(pipe, true, bytes.data(), DWORD(bytes.size()), stopped,{},resizeDeadline);
+  return pipeBytes(pipe, true, header, 5, stopped,{},resizeDeadline,nullptr,writePatience) && pipeBytes(pipe, true, bytes.data(), DWORD(bytes.size()), stopped,{},resizeDeadline,nullptr,writePatience);
 }
 inline bool readPipePacket(HANDLE pipe, bool& text, std::vector<uint8_t>& bytes, const std::atomic<bool>& stopped, std::chrono::milliseconds timeout = std::chrono::milliseconds::zero(), const std::atomic<int64_t>* resizeDeadline = nullptr, const PipeWake* wake = nullptr) {
   uint32_t length = 0; BYTE kind = 0;

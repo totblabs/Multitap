@@ -17,7 +17,13 @@ import { readRegisteredInventory } from './vm-relocate.mjs';
 // cut: the same reboot first, and only when Proxmox reports exactly that
 // failure, stop and then start. It stays one task of the action 'reboot' for
 // everyone who follows it; which step it is at is read from its Proxmox task,
-// so a VM this server stopped is started again also after a server restart.
+// so a VM this server stopped is started again also after a server restart
+// (http.mjs follows the tasks that were under way).
+//
+// The power is cut only while Windows shows no life: its Host and its guest
+// agent do not answer and it writes nothing to its disks. One that is only slow
+// to shut down, for instance while it installs updates, gets the rest of
+// cycleMs to turn itself off and is then started; after that the restart fails.
 const actions = new Set(['start', 'shutdown', 'reboot', 'stop']);
 const taskTypes = { start:['qmstart','hastart'], shutdown:['qmshutdown','hastop'], reboot:['qmreboot'], stop:['qmstop','hastop'] };
 const notShutDown = /^VM quit\/powerdown failed/;
@@ -48,12 +54,17 @@ export class PowerControl {
   // longer lookup still updates the row and the next refresh reads it.
   // answerMs: how long an answer that only shows the power state waits for a
   // read (refreshSoon); submitMs: how long a power action does, which needs one.
-  // cycleMs: how long a power cycle keeps trying its next step.
-  constructor({ store, vault, proxmox, cacheMs = 2000, settleMs = 20000, now = Date.now, mutationGuard = () => {}, relocation = null, relocationWaitMs = 3000, answerMs = 3000, submitMs = 10000, cycleMs = 300000 }) {
+  // cycleMs: how long a power cycle keeps trying its next step (a start counts
+  // from the power cut, so a late cut never leaves the VM off). quietMs,
+  // quietBytes: a Windows that wrote less than this in that time writes nothing.
+  // startMs: a VM this server stopped longer ago than this is left as it is.
+  constructor({ store, vault, proxmox, cacheMs = 2000, settleMs = 20000, now = Date.now, mutationGuard = () => {}, relocation = null, relocationWaitMs = 3000, answerMs = 3000, submitMs = 10000, cycleMs = 300000, quietMs = 20000, quietBytes = 1048576, startMs = 3600000 }) {
     this.store = store; this.vault = vault; this.proxmox = proxmox; this.cacheMs = cacheMs; this.settleMs = settleMs; this.now = now; this.mutationGuard = mutationGuard;
-    this.relocation = relocation; this.relocationWaitMs = relocationWaitMs; this.answerMs = answerMs; this.submitMs = submitMs; this.cycleMs = cycleMs;
+    this.relocation = relocation; this.relocationWaitMs = relocationWaitMs; this.answerMs = answerMs; this.submitMs = submitMs; this.cycleMs = cycleMs; this.quietMs = quietMs; this.quietBytes = quietBytes; this.startMs = startMs;
     this.cycles = new Set(); // ids of power tasks whose account agreed to a power cut
+    this.writes = new Map(); // id of such a task -> { at, bytes }: the last reading of what the guest wrote
     this.hostBack = () => false; // desktop id -> its Host is connected again (http.mjs wires the relay)
+    this.agentUp = () => false; // desktop id -> its guest agent answers (http.mjs wires the state machine)
     this.outdated = 0; this.pendingSince = 0;
     this.attemptAt = null; this.snapshotRevision = null; this.snapshotTargets = null; this.snapshotError = null; this.pendingSnapshot = null;
     this.polls = new Map(); this.mutations = 0; this.probed = new Map();
@@ -252,7 +263,7 @@ export class PowerControl {
           if (result.status === 'stopped') {
             const step = this.cycleStep(row, result.exitStatus);
             if (step && await this.cycleNext(row, step, config)) return this.store.db.prepare('SELECT * FROM power_tasks WHERE id=?').get(row.id);
-            this.cycles.delete(row.id);
+            this.cycles.delete(row.id); this.writes.delete(row.id);
           }
           // A late poll must not reactivate a shutdown after an atomic stop
           // reservation moved its guard to the replacement task.
@@ -278,11 +289,20 @@ export class PowerControl {
   async cycleNext(row, step, config) {
     const desktop = this.store.db.prepare("SELECT pve_node,pve_vmid,pve_machine_uuid FROM desktops WHERE id=? AND kind='vm'").get(row.desktop_id);
     if (!desktop?.pve_machine_uuid) return false;
+    const since = step === 'start' ? Math.max(row.submitted_at, row.guard_until - 30000) : row.submitted_at;
+    const wait = () => {
+      if (this.now() - since >= this.cycleMs) return false;
+      this.store.db.prepare("UPDATE power_tasks SET status='running',checked_at=? WHERE id=? AND active=1").run(this.now(), row.id);
+      return true;
+    };
+    if (step === 'stop' && !await this.lifeless(row, desktop, config)) return wait();
+    // Started hours later, it would turn on a VM somebody has since left off.
+    if (step === 'start' && this.now() - row.submitted_at >= this.startMs) { this.finishCycle(row, 'request_rejected'); return true; }
     let result;
     try {
       result = await this.proxmox.power(config.value, desktop.pve_vmid, step, { node: desktop.pve_node, expectedUuid: desktop.pve_machine_uuid, beforeSubmit: () => {
         this.current(config.revision);
-        if (step === 'stop') { if (this.hostBack(row.desktop_id)) throw new HttpError(409, 'desktop_changed'); this.mutationGuard(row.desktop_id); }
+        if (step === 'stop') { if (this.hostBack(row.desktop_id) || this.agentUp(row.desktop_id)) throw new HttpError(409, 'desktop_changed'); this.mutationGuard(row.desktop_id); }
       } });
       if (!result || !validTask(result.node, result.task, desktop.pve_vmid, step)) throw new HttpError(502, 'proxmox_invalid_response');
     } catch (error) {
@@ -293,11 +313,8 @@ export class PowerControl {
         // high-availability stop (hastop) ends before the VM is off: wait.
         if (row.pve_task.split(':')[5] !== 'hastop') { this.finishCycle(row, 'OK'); return true; }
       }
-      const later = step === 'start' || ['proxmox_unreachable', 'proxmox_invalid_response'].includes(error?.code);
-      if (later && this.now() - row.submitted_at < this.cycleMs) {
-        this.store.db.prepare("UPDATE power_tasks SET status='running',checked_at=? WHERE id=? AND active=1").run(this.now(), row.id);
-        return true;
-      }
+      const later = step === 'start' || ['proxmox_unreachable', 'proxmox_invalid_response'].includes(error?.code) || (error?.code === 'desktop_changed' && !this.hostBack(row.desktop_id));
+      if (later && wait()) return true;
       // The VM is off and was not started: not a successful restart.
       if (step === 'start') { this.finishCycle(row, 'request_rejected'); return true; }
       return false;
@@ -308,9 +325,27 @@ export class PowerControl {
     });
     return true;
   }
+  // Whether Windows shows no life: its guest agent does not answer and it writes
+  // nothing to its disks (two readings quietMs apart). A VM that is off needs
+  // no cut, and the step that follows finds that out. A Proxmox that does not
+  // tell the writes decides nothing; one that does not answer, or a first
+  // reading, is no.
+  async lifeless(row, desktop, config) {
+    if (typeof this.proxmox.vmStatus !== 'function') return !this.agentUp(row.desktop_id);
+    let live;
+    try { live = await this.proxmox.vmStatus(config.value, desktop.pve_node, desktop.pve_vmid); } catch { return false; }
+    this.current(config.revision);
+    if (live.status === 'stopped') return true;
+    if (this.agentUp(row.desktop_id)) return false;
+    if (!Number.isSafeInteger(live.diskWriteBytes)) return true;
+    const last = this.writes.get(row.id), now = this.now();
+    if (last && now - last.at < this.quietMs) return false;
+    this.writes.set(row.id, { at: now, bytes: live.diskWriteBytes });
+    return !!last && live.diskWriteBytes >= last.bytes && (live.diskWriteBytes - last.bytes) * this.quietMs < this.quietBytes * (now - last.at);
+  }
   finishCycle(row, exitStatus) {
     this.store.db.prepare("UPDATE power_tasks SET status='stopped',active=0,exit_status=?,checked_at=? WHERE id=? AND active=1").run(exitStatus, this.now(), row.id);
-    this.cycles.delete(row.id); this.attemptAt = null; this.outdated++;
+    this.cycles.delete(row.id); this.writes.delete(row.id); this.attemptAt = null; this.outdated++;
   }
   async status(authorize, actor, taskId) {
     const desktop = authorize();

@@ -4,7 +4,7 @@ import { randomBytes } from 'node:crypto';
 import { Store } from '../src/store.mjs';
 import { Vault } from '../src/vault.mjs';
 import { PowerControl } from '../src/power.mjs';
-import { VmStates, deriveVmState, classifyHostPreparation } from '../src/vm-state.mjs';
+import { VmStates, deriveVmState, classifyHostPreparation, awaySetting } from '../src/vm-state.mjs';
 import { buildServer } from '../src/http.mjs';
 import { newToken, tokenHash } from '../src/security.mjs';
 import { enrollFixtureHosts } from './fixtures/admin-assignment-input.mjs';
@@ -294,6 +294,90 @@ test('a restart Windows does not take (the task fails after 3 minutes) leaves th
   await m.power.refresh();
   assert.deepEqual([m.view().vmState, m.view().vmStateReason], ['host_lost', 'windows_not_responding']);
   m.states.close();
+});
+
+// What a restart of this server (an update) does to a desktop that was frozen.
+function restarted(w, first, { sleep } = {}) {
+  const power = new PowerControl({ store: first.store, vault: first.power.vault, proxmox: w.proxmox, now: () => w.clock });
+  const states = new VmStates({ store: first.store, power, relay: w.relay, now: () => w.clock, sleep: sleep ?? (async ms => { w.clock += ms; }) });
+  const view = () => states.decorate(power.decorate(first.store.listDesktops(first.uid).map(d => ({ ...d, host: { connected: w.host }, canConnect: w.host && w.ready })), first.uid))[0];
+  return { power, states, view };
+}
+const kept = m => JSON.parse(m.store.setting(awaySetting) ?? '{}');
+
+test('a frozen desktop stays named as frozen across a restart of the server, and can still be restarted with a power cut', async () => {
+  const w = world({ status: 'running', uptime: 99999, host: true, ready: true, agent: 'down' });
+  const m = machine(w, { sleep: async ms => { w.clock += ms; if (w.clock - dropped > 300000) m.states.close(); } });
+  await m.power.refresh();
+  assert.deepEqual(kept(m), {});
+  w.host = false; w.ready = false;
+  const dropped = w.clock;
+  await m.states.hostEvent(ID, 'disconnected', { reason: 'host_timeout', unexpected: true });
+  assert.deepEqual(kept(m), { [ID]: dropped });
+  m.states.close();
+  // The server is down for a minute.
+  w.clock += 60000;
+  let steps = 0;
+  const next = restarted(w, m, { sleep: async ms => { w.clock += ms; if (++steps > 60) next.states.close(); } });
+  await next.power.refresh();
+  const view = next.view();
+  assert.deepEqual([view.vmState, view.vmStateReason, view.powerCanCycle], ['host_lost', 'windows_not_responding', true]);
+  assert.equal(next.states.watches.size, 1, 'asked about again, so a Windows that answers is believed');
+  // Its Host comes back: forgotten, also by the next server.
+  w.host = true; w.ready = true; next.states.hostEvent(ID, 'connected');
+  assert.deepEqual(kept(m), {});
+  next.states.close();
+  w.host = false; w.ready = false;
+  const third = restarted(w, m); third.states.close();
+  await third.power.refresh();
+  assert.equal(third.view().vmStateReason, 'host_not_connected');
+});
+
+test('only a silent Host is kept: one that said goodbye, a VM that was turned off and one unknown to this server are not', async () => {
+  const w = world({ status: 'running', uptime: 99999, host: true, ready: true, agent: 'down' });
+  const m = machine(w, { sleep: async () => { m.states.close(); } });
+  await m.power.refresh();
+  w.host = false; w.ready = false;
+  await m.states.hostEvent(ID, 'disconnected', { reason: 'host_disconnected', unexpected: true });
+  assert.deepEqual(kept(m), {});
+  await m.states.hostEvent(ID, 'disconnected', { reason: 'host_timeout', unexpected: true });
+  assert.deepEqual(kept(m), { [ID]: w.clock });
+  w.status = 'stopped'; w.uptime = null; w.clock += 60000;
+  await m.power.refresh();
+  assert.equal(m.view().vmState, 'off');
+  assert.deepEqual(kept(m), {}, 'a VM that is off is not frozen');
+  for (const value of [{ 'pve-999': w.clock - 1000 }, { [ID]: w.clock + 1000 }, { [ID]: w.clock - 90000000 }, { [ID]: '1' }, null, [], 'x']) {
+    m.store.db.prepare('INSERT INTO settings(key,value) VALUES(?,?) ON CONFLICT(key) DO UPDATE SET value=excluded.value').run(awaySetting, value === 'x' ? '{' : JSON.stringify(value));
+    const next = restarted(w, m);
+    assert.deepEqual([next.states.watches.size, next.states.memory(ID).droppedAt], [0, null], JSON.stringify(value));
+    next.states.close();
+  }
+});
+
+test('a server restarted during the restart of a frozen desktop reads its outcome: frozen again if it failed, nothing left if it worked', async () => {
+  for (const exitStatus of ['VM quit/powerdown failed', 'OK']) {
+    const w = world({ status: 'running', uptime: 99999, host: true, ready: true, agent: 'down' });
+    const m = machine(w, { sleep: async ms => { w.clock += ms; if (w.clock - dropped > 300000) m.states.close(); } });
+    await m.power.refresh();
+    w.host = false; w.ready = false;
+    const dropped = w.clock;
+    await m.states.hostEvent(ID, 'disconnected', { reason: 'host_timeout', unexpected: true });
+    m.states.closed = false;
+    await m.power.refresh();
+    m.states.sleep = async () => { m.states.close(); };
+    const { done } = await m.submit('reboot');
+    assert.deepEqual(kept(m), { [ID]: dropped }, 'still kept while the restart runs');
+    await done;
+    w.clock += 20000;
+    let steps = 0;
+    const next = restarted(w, m, { sleep: async ms => { w.clock += ms; if (++steps === 5) w.task = { status: 'stopped', exitStatus }; if (steps > 20) next.states.close(); } });
+    await next.power.refresh();
+    assert.equal(next.view().vmState, 'rebooting');
+    await next.states.watches.get(ID).done;
+    await next.power.refresh();
+    if (exitStatus === 'OK') assert.deepEqual([kept(m), next.view().vmStateReason === 'windows_not_responding'], [{}, false]);
+    else assert.deepEqual([kept(m), next.view().vmStateReason], [{ [ID]: dropped }, 'windows_not_responding']);
+  }
 });
 
 test('the follow ends when the VM is turned off, when its Host returns and when the server closes', async () => {

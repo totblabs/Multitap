@@ -60,7 +60,7 @@ if (-not $SkipTests) {
     'MultitapHostSecureDesktopScopeTest','MultitapHostSecureDesktopBridgeTest',
     # Printing: queue lifecycle with a substituted spooler (a queue that cannot be deleted is quarantined), listener.
     'MultitapHostPrintRedirectionTest',
-    'MultitapHostResumeTest','MultitapHostChannelRedialTest','MultitapHostClipboardReconnectTest','MultitapHostHeldRecordTest','MultitapHostClipboardFilesTest','MultitapHostCursorTest','MultitapHostCursorShownSizeTest','MultitapHostStandardUserAccessTest','MultitapHostQemuConsoleTest',
+    'MultitapHostResumeTest','MultitapHostChannelRedialTest','MultitapHostClipboardReconnectTest','MultitapHostHeldRecordTest','MultitapHostWorkerCommandsTest','MultitapHostClipboardFilesTest','MultitapHostCursorTest','MultitapHostCursorShownSizeTest','MultitapHostStandardUserAccessTest','MultitapHostQemuConsoleTest',
     # The Console's 한/영: what the session's IME reading means, the wire, when the user's helper runs.
     'MultitapHostImeStateTest',
     # The stream's sound capture: opened again after any error or default device change, its journal record,

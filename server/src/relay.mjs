@@ -181,7 +181,7 @@ export class Relay {
     this.drive = new DriveRelay(this, driveOptions);
     this.usb = new UsbRelay(this, usbOptions);
     // desktop-preview-v1: launcher pictures on request, in memory only (desktop-previews.mjs).
-    this.previews = new DesktopPreviews({ store, send: (host, value) => this.send(host.ws, value), ...previewOptions, allowed: host => ![...this.sessions.values()].some(session => session.host === host && session.signinPolicy) });
+    this.previews = new DesktopPreviews({ store, send: (host, value) => this.send(host.ws, value), ...previewOptions, sessionUsers: id => [...this.sessions.values()].filter(session => session.desktopId === id).map(session => session.userId), allowed: host => ![...this.sessions.values()].some(session => session.host === host && session.signinPolicy) });
     // Null unless a UDP port is configured: no worker, socket or timer exists.
     // A session waiting for its Host (host-resume-v1) keeps its binding.
     this.udp = udp && new UdpRelay({ ...udp, hostRoute: udpHostRoute, live: id => { const session = this.sessions.get(id); return !!session && (this.current(session) || !!session.hostHeld) && this.authorized(session); } });

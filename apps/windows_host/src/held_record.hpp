@@ -17,6 +17,11 @@
 //   stage 4  the stream's relay heard nothing from the session worker for long; `stale`: the gap in ms,
 //            `expected`: how much of it the relay itself spent handing the packet before it on (all of the gap: the
 //            relay waited; none of it: nothing came, or the relay's thread did not run)
+//   stage 5  the session worker left a command of this stream untaken for long (worker_commands.hpp); `stale`: how
+//            long in ms, `expected`: the commands that stood behind it. The video goes on meanwhile
+//   stage 6  one message of the client kept the session's lock for long (ServiceBridge::control), which the
+//            service's loop waits for; `stale`: how long in ms, `cause`: 1 sign-in, 2 a resize, 3 input,
+//            4 a game controller, 5 anything else
 // `items`: waits of the same stage that got no row since the last one (a stage writes one row a minute at most;
 // `stale` is then the longest of them and of this one, with its own `cause` and `expected`).
 // The UDP leg's thread writes its own (hostAction 271 stage 3, udpPathLegLate: udp_media_path.hpp).
@@ -26,7 +31,7 @@
 
 namespace host {
 inline constexpr uint32_t heldAction=277;
-enum class HeldStage:uint32_t{leaseTick=1,loopPass=2,loopWake=3,relayGap=4};
+enum class HeldStage:uint32_t{leaseTick=1,loopPass=2,loopWake=3,relayGap=4,workerCommands=5,control=6};
 
 // Pure: the caller's clock. One row at most every window; what gets none is counted into the next.
 class HeldGate {

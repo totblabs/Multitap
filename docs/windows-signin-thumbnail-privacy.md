@@ -61,6 +61,11 @@ A recent picture on the card without connecting first:
   audit log, diagnostics or any administrator view
   (`server/src/desktop-previews.mjs`). A dark output answers `blank` and keeps
   the previous picture of the same epoch.
+- **Another account's session.** While one account streams a desktop, an ordinary
+  account gets no new picture of it and sees only one from before that session
+  began. A picture taken during a session stays with the account whose session it
+  was, also after it ended (since 1.2.76): the next account gets a new one. An
+  administrator sees every desktop's current picture.
 - **Off switch.** 미리보기 화면 끄기 in the admin console (System) turns
   previews off for the whole broker. It forgets every picture at once, and the
   list stops offering `previewProtocol`, so clients stop asking.

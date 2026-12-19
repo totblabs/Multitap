@@ -21,9 +21,10 @@ const TIMEOUT = 'VM quit/powerdown failed - got timeout';
 
 function pve(over = {}) {
   const w = { clock: 1_800_000_000_000, status: 'running', guest: 'frozen', ha: false, refuse: {}, log: [], tasks: new Map(), n: 0, ...over };
+  w.began = w.clock;
   w.proxmox = {
     async inventory(_c, { targets }) { return targets.map(t => ({ vmid: t.vmid, node: 'pve', name: 'VM', status: w.status, uptimeSeconds: 5000, machineUuid })); },
-    async vmStatus() { return { status: w.status, paused: false, uptimeSeconds: 5000 }; },
+    async vmStatus() { return { status: w.status, paused: false, uptimeSeconds: 5000, ...(w.written ? { diskWriteBytes: w.written((w.clock - w.began) / 1000) } : {}) }; },
     async power(_c, vmid, action, { node, expectedUuid, beforeSubmit } = {}) {
       assert.equal(node, 'pve'); assert.equal(expectedUuid, machineUuid);
       if (w.status !== (action === 'start' ? 'stopped' : 'running')) throw new HttpError(409, 'invalid_power_state');
@@ -54,7 +55,7 @@ function desktop(w, options = {}) {
   store.syncProxmox([{ vmid: 710, status: 'running', name: 'VM 710', node: 'pve', machineUuid }], 'fixture');
   enrollFixtureHosts(store, [ID]); store.assign('alice', ID, 'fixture'); store.saveSetting('proxmox', vault.seal(config), 'fixture');
   const make = () => new PowerControl({ store, vault, proxmox: w.proxmox, now: () => w.clock, ...options });
-  const d = { store, uid, power: make(), restartServer() { d.power = make(); } };
+  const d = { store, vault, uid, power: make(), restartServer() { d.power = make(); } };
   const authorize = () => store.db.prepare('SELECT * FROM desktops WHERE id=?').get(ID);
   d.submit = (action, options) => d.power.submit(authorize, uid, action, options);
   d.row = () => store.db.prepare('SELECT * FROM power_tasks ORDER BY submitted_at DESC,rowid DESC LIMIT 1').get();
@@ -147,8 +148,81 @@ test('a step that fails ends the task as failed, with what Proxmox said or after
   const refused = pve({ refuse: { start: Array(1000).fill('proxmox_request_failed') } }), c = desktop(refused);
   await c.submit('reboot', { cutPower: true });
   const seconds = await c.follow(400);
-  assert.ok(seconds >= 300 && seconds <= 302, `${seconds} s`);
+  // Five minutes from the power cut, which came a minute after the restart.
+  assert.ok(seconds >= 360 && seconds <= 364, `${seconds} s`);
   assert.deepEqual([c.row().status, c.row().exit_status, c.power.cycles.size], ['stopped', 'request_rejected', 0]);
+});
+
+// A Windows that is only slow to shut down, for instance while it installs
+// updates, also fails Proxmox's restart after a minute. Cutting its power then
+// could damage it.
+test('a Windows that still writes to its disks is not cut off: it may turn itself off and is then started', async () => {
+  const w = pve({ written: s => 5e9 + s * 400000 }), d = desktop(w);
+  await d.submit('reboot', { cutPower: true });
+  const seen = new Set();
+  const seconds = await d.follow(400, second => { seen.add(d.row().status); if (second === 170) w.status = 'stopped'; });
+  assert.deepEqual([w.log, w.status, d.row().exit_status], [['reboot', 'start'], 'running', 'OK']);
+  assert.ok(seconds >= 171 && seconds <= 178, `${seconds} s`);
+  assert.equal(d.store.auditLog().some(e => e.event === 'power_forced'), false);
+  assert.deepEqual([d.power.cycles.size, d.power.writes.size], [0, 0]);
+});
+
+test('a Windows that goes on writing for five minutes keeps running and the restart fails', async () => {
+  const w = pve({ written: s => 5e9 + s * 400000 }), d = desktop(w);
+  await d.submit('reboot', { cutPower: true });
+  const seconds = await d.follow(400);
+  assert.ok(seconds >= 300 && seconds <= 302, `${seconds} s`);
+  assert.deepEqual([w.log, w.status, d.row().status, d.row().exit_status], [['reboot'], 'running', 'stopped', TIMEOUT]);
+  assert.deepEqual([d.power.cycles.size, d.power.writes.size], [0, 0]);
+});
+
+test('a Windows that writes nothing is cut off 20 s after the restart failed, also one that stopped writing later', async () => {
+  const still = pve({ written: () => 5e9 }), a = desktop(still);
+  await a.submit('reboot', { cutPower: true });
+  let cut = null;
+  await a.follow(400, second => { if (cut === null && still.log.includes('stop')) cut = second; });
+  assert.deepEqual([still.log, a.row().exit_status], [['reboot', 'stop', 'start'], 'OK']);
+  assert.ok(cut >= 80 && cut <= 84, `cut after ${cut} s`);
+  const later = pve({ written: s => 5e9 + Math.min(s, 150) * 400000 }), b = desktop(later);
+  await b.submit('reboot', { cutPower: true });
+  cut = null;
+  await b.follow(400, second => { if (cut === null && later.log.includes('stop')) cut = second; });
+  assert.deepEqual([later.log, b.row().exit_status], [['reboot', 'stop', 'start'], 'OK']);
+  assert.ok(cut >= 170 && cut <= 196, `cut after ${cut} s`);
+});
+
+test('a Windows whose guest agent answers is not cut off, whatever it writes', async () => {
+  for (const written of [undefined, () => 5e9]) {
+    const w = pve({ written }), d = desktop(w); let up = true;
+    d.power.agentUp = id => { assert.equal(id, ID); return up; };
+    await d.submit('reboot', { cutPower: true });
+    await d.follow(400, second => { if (second === 120) w.status = 'stopped'; });
+    // Still "up" from the last time it was asked: a VM that is off is started all the same.
+    assert.deepEqual([w.log, w.status, d.row().exit_status], [['reboot', 'start'], 'running', 'OK']);
+    const again = pve({ written }), e = desktop(again);
+    e.power.agentUp = () => up;
+    await e.submit('reboot', { cutPower: true });
+    await e.follow(400, second => { if (second === 100) up = false; });
+    assert.deepEqual([again.log, e.row().exit_status], [['reboot', 'stop', 'start'], 'OK']);
+  }
+});
+
+test('a Proxmox that does not tell about the disks while it is asked is not taken for a frozen Windows', async () => {
+  const w = pve({ written: () => 5e9 }), d = desktop(w), read = w.proxmox.vmStatus;
+  let asked = 0;
+  w.proxmox.vmStatus = async () => { if (++asked < 30) throw new HttpError(502, 'proxmox_unreachable'); return read(); };
+  await d.submit('reboot', { cutPower: true });
+  await d.follow(400, () => { if (w.log.includes('stop')) assert.ok(asked >= 31); });
+  assert.deepEqual([w.log, d.row().exit_status], [['reboot', 'stop', 'start'], 'OK']);
+});
+
+test('a VM this server stopped more than an hour ago is left as it is', async () => {
+  for (const [minutes, log, exit] of [[50, ['reboot', 'stop', 'start'], 'OK'], [70, ['reboot', 'stop'], 'request_rejected']]) {
+    const w = pve(), d = desktop(w);
+    await d.submit('reboot', { cutPower: true });
+    await d.follow(400, () => { if (w.log.at(-1) === 'stop' && !d.again) { d.again = true; d.restartServer(); w.clock += minutes * 60000; } });
+    assert.deepEqual([w.log, d.row().exit_status, d.power.active(ID) ?? null], [log, exit, null], `${minutes} minutes`);
+  }
 });
 
 test('a high-availability stop ends before the VM is off: the start waits for it', async () => {
@@ -210,4 +284,20 @@ test('POST power-cycle: refused while the Host answers, offered and accepted onc
   await until(async () => (await listed()).host.connected, 'back');
   await refused();
   assert.equal(w.log.length, 3);
+});
+
+test('a server that went down between the power cut and the start turns the VM on by itself, with no app connected', async t => {
+  // Two minutes ago, so that the steps before the restart of the server are in the past.
+  const w = pve({ clock: Date.now() - 120000 }), d = desktop(w);
+  await d.submit('reboot', { cutPower: true });
+  while (w.log.at(-1) !== 'stop') { w.clock += 1000; await d.power.poll(d.power.active(ID)); }
+  assert.equal(d.power.active(ID).action, 'reboot');
+  // The new server reads the time itself, so the fake follows it.
+  Object.defineProperty(w, 'clock', { get: () => Date.now() + 3600000 });
+  const server = await buildServer({ store: d.store, vault: d.vault, proxmox: w.proxmox, publicOrigin: 'https://cycle.example', logger: { error: value => assert.fail(value) }, vmStateOptions: { schedule: [20] } });
+  t.after(async () => { await new Promise(resolve => server.close(resolve)); d.store.close(); });
+  for (let i = 0; i < 400 && w.log.length < 3; i++) await new Promise(resolve => setTimeout(resolve, 20));
+  assert.deepEqual(w.log, ['reboot', 'stop', 'start']);
+  for (let i = 0; i < 400 && d.power.active(ID); i++) await new Promise(resolve => setTimeout(resolve, 20));
+  assert.deepEqual([w.status, d.row().status, d.row().exit_status], ['running', 'stopped', 'OK']);
 });

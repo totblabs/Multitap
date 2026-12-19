@@ -304,3 +304,49 @@ test('an administrator keeps seeing new pictures while another account\'s sessio
     assert.equal(f.requests.length, 2);
   } finally { sessions.delete(id); }
 });
+
+// What was on the screen during somebody's session is not for the next account.
+test('a picture taken during another account\'s session is not shown after it ended: the next account gets a new one', async t => {
+  const f = await fixture(t, { previewOptions: { intervalMs: 3600000, retryMs: 50 }, authorizationMs: 3600000 });
+  f.store.replaceVmAssignments('preview-other', ['pve-149'], f.store.findUser('preview-admin').id);
+  const other = f.store.findUser('preview-other'), sessions = f.server.relay.sessions, id = 'other-account-session';
+  const as = name => f.call('/desktops/pve-149/preview', { name });
+  try {
+    sessions.set(id, { id, desktopId: 'pve-149', userId: other.id, createdAt: Date.now() - 1000 });
+    const during = await as('preview-operator');
+    assert.equal(during.body.state, 'captured'); assert.equal(f.requests.length, 1);
+    sessions.delete(id);
+    // At once: no picture rather than theirs, and the Host is not asked twice in a moment.
+    const next = await preview(f);
+    assert.deepEqual([next.body, f.requests.length], [{ protocol: desktopPreviewProtocol, state: 'unavailable' }, 1]);
+    // The account whose session it was and an administrator keep it.
+    assert.equal((await as('preview-other')).body.takenAt, during.body.takenAt);
+    assert.equal((await as('preview-operator')).body.takenAt, during.body.takenAt);
+    await sleep(60);
+    // Not after the ordinary interval (an hour here): as soon as the Host may be asked again.
+    const fresh = await preview(f);
+    assert.equal(fresh.body.state, 'captured'); assert.equal(f.requests.length, 2);
+    assert.notEqual(fresh.body.takenAt, during.body.takenAt);
+    await sleep(60);
+    assert.equal((await as('preview-other')).body.takenAt, fresh.body.takenAt, 'taken while nobody was connected: for everyone assigned');
+    assert.equal(f.requests.length, 2);
+  } finally { sessions.delete(id); }
+});
+
+test('a session that began or ended while the Host was taking the picture makes it theirs too', async t => {
+  for (const when of ['began', 'ended']) await t.test(when, async t => {
+    const f = await fixture(t, { previewOptions: { intervalMs: 3600000, retryMs: 3600000 }, authorizationMs: 3600000 });
+    const other = f.store.findUser('preview-other'), sessions = f.server.relay.sessions, id = 'other-account-session';
+    const session = { id, desktopId: 'pve-149', userId: other.id, createdAt: Date.now() - 1000 };
+    try {
+      if (when === 'ended') sessions.set(id, session);
+      f.setReply(requestId => {
+        if (when === 'ended') sessions.delete(id); else sessions.set(id, session);
+        return [packet(requestId), { type: 'host.thumbnail.result', requestId, state: 'captured', epoch: unlocked, bytes: jpeg.length, width: 480, height: 270 }];
+      });
+      assert.equal((await f.call('/desktops/pve-149/preview', { name: 'preview-operator' })).body.state, 'captured');
+      sessions.delete(id);
+      assert.deepEqual((await preview(f)).body, { protocol: desktopPreviewProtocol, state: 'unavailable' });
+    } finally { sessions.delete(id); }
+  });
+});

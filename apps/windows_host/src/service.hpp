@@ -40,6 +40,7 @@
 #include "operational_log.hpp"
 #include "service_loop_guard.hpp"
 #include "held_record.hpp"
+#include "worker_commands.hpp"
 #include "service_configuration_change.hpp"
 #include "host_diagnostics.hpp"
 #include "encoder_diagnostics.hpp"
@@ -1207,7 +1208,7 @@ class ServiceBridge final : public AgentBridge {
       try{const auto snapshot=nativeDisplayLeaseSnapshot();profileSnapshot=snapshot;profileLease=nativeDisplayLeaseKey(snapshot);nativeReady=nativeActivationPublished(snapshot)&&nativeActivationGate_.readinessAllowed(std::to_string(interactiveSession())+":"+profileLease);}catch(...){nativeReady=false;}
     }
     refreshProbe_.yieldToStream();
-    videoRelayed_=false;pendingBitrate_=0;pendingScale_=0;pendingCaret_=0;pendingCursorEcho_=0;pendingCursorCompose_=0;pendingBackground_=0;pendingKeyFrame_=false;trackWriteFailed_=false;pendingCursorResend_=false;pendingRecover_=0;pendingTilesLost_=0;send_ = std::move(send); id_ = request.get("sessionId").string(); streaming_ = true;sessionModeIsStream_=streaming_;rejectedStream_.reset();workerCreatedForSession_=false;sessionHadProfile_=false;v2Session_=false;nativeStopGuard_=sessionModeIsStream_&&nativeDisplaySelected();nativeStopInstance_=profileSnapshot.get("deviceInstanceId").string();if(sessionModeIsStream_)lastSessionStop_.reset();epochMedia_=request.get("resizeProtocol").string()=="epoch-v1";streamSizesV2_=streamSizeV2(request);streamMonitor_=request.get("monitor").string();currentEpoch_=0;
+    videoRelayed_=false;pendingBitrate_=0;pendingScale_=0;pendingCaret_=0;pendingCursorEcho_=0;pendingCursorCompose_=0;pendingBackground_=0;pendingKeyFrame_=false;commandRefused_=false;commands_.store(nullptr);pendingCursorResend_=false;pendingRecover_=0;pendingTilesLost_=0;send_ = std::move(send); id_ = request.get("sessionId").string(); streaming_ = true;sessionModeIsStream_=streaming_;rejectedStream_.reset();workerCreatedForSession_=false;sessionHadProfile_=false;v2Session_=false;nativeStopGuard_=sessionModeIsStream_&&nativeDisplaySelected();nativeStopInstance_=profileSnapshot.get("deviceInstanceId").string();if(sessionModeIsStream_)lastSessionStop_.reset();epochMedia_=request.get("resizeProtocol").string()=="epoch-v1";streamSizesV2_=streamSizeV2(request);streamMonitor_=request.get("monitor").string();currentEpoch_=0;
     sessionActivity_=std::move(activity);
     try{pendingEncoderLimits_.reset();encoderLimits_=viewportEncoderLimits(request);if(encoderLimits_&&!hasInitialViewport(request))throw std::runtime_error("initial_viewport_invalid");}catch(...){unavailable("virtual_display_required");return;}
     if(!nativeReady){unavailable("virtual_display_required");return;}
@@ -1430,11 +1431,16 @@ class ServiceBridge final : public AgentBridge {
           streamField(command,"profileOperation",profileOperation_);streamField(command,"profileLaunchSha256",*digest);
         }
         const auto commandText = jsonObject(command);prepareStage=7;startDispatched=true;stages.dispatched=ConnectStages::Clock::now();requireWorker(pipePacket(pipe, true, {commandText.begin(), commandText.end()}, stopped_, writeMutex_), "Cannot start worker session");
-        if(stopping_){const auto stop="{\"type\":\"session.stop\",\"sessionId\":"+jsonQuote(id_)+'}';requireWorker(pipePacket(pipe,true,{stop.begin(),stop.end()},stopped_,writeMutex_),"Cannot stop starting worker");}
+        // worker-commands-v1 (worker_commands.hpp): from here on every command of this stream goes through its queue,
+        // behind the start. Only the queue's thread waits for a worker that is busy; the relay and control() never do.
+        // It ends before the pipe it writes to (`child`).
+        struct CommandsEnd{ServiceBridge& bridge;~CommandsEnd(){bridge.commandsEnd();}}commandsEndGuard{*this};
+        commandsBegin(pipe,trackSession);
+        if(stopping_){const auto stop="{\"type\":\"session.stop\",\"sessionId\":"+jsonQuote(id_)+'}';requireWorker(workerCommand(pipe,stop),"Cannot stop starting worker");}
         // channel-resume-v1 (channel_redial.hpp): before the channels start, so no end of theirs is missed. Only a
         // session whose Broker named the protocol dials print, drives and USB again; the clipboard channel does by itself.
         channelRedials(!stopped_&&request.get("channelResumeProtocol").string()==channelResumeProtocol);
-        if(!stopped_&&!request.get("clipboardUrl").string().empty())try{clipboard_.start(credentials_,id_,request.get("clipboardUrl").string(),[this,expected=id_](const std::string& payload){const auto pipe=pipe_.load();if(!pipe||stopped_)return;const auto packet="{\"type\":\"clip.packet\",\"sessionId\":"+jsonQuote(expected)+",\"generation\":"+std::to_string(clipboard_.generation())+",\"payload\":"+payload+'}';pipePacket(pipe,true,{packet.begin(),packet.end()},stopped_,writeMutex_);});}catch(...){/* The clipboard channel did not start: record it (hostAction 253, stage watchFailed) instead of losing it. */recordHostEvent("hostAction",{{"action",clipboardDiagnosticAction},{"stage",ClipboardDiagnostic::watchFailed},{"ok",0}});}
+        if(!stopped_&&!request.get("clipboardUrl").string().empty())try{clipboard_.start(credentials_,id_,request.get("clipboardUrl").string(),[this,expected=id_](const std::string& payload){const auto pipe=pipe_.load();if(!pipe||stopped_)return;(void)clipboardCommand(pipe,"{\"type\":\"clip.packet\",\"sessionId\":"+jsonQuote(expected)+",\"generation\":"+std::to_string(clipboard_.generation())+",\"payload\":"+payload+'}');});}catch(...){/* The clipboard channel did not start: record it (hostAction 253, stage watchFailed) instead of losing it. */recordHostEvent("hostAction",{{"action",clipboardDiagnosticAction},{"stage",ClipboardDiagnostic::watchFailed},{"ok",0}});}
         // print-v1: the broker granted this session's printers permission.
         if(!stopped_){const auto printUrl=printSessionUrl(request,id_);if(!printUrl.empty())try{print_.start(credentials_,id_,printUrl,session_);}catch(...){recordPrintEvent(PrintStage::channelClosed,false);}}
         // drive-v1: only a session the broker granted it (its own channel; file data never uses this pipe).
@@ -1451,7 +1457,7 @@ class ServiceBridge final : public AgentBridge {
         secure::ServiceSecure::Env secureEnv;
         secureEnv.eligible=[&]{std::lock_guard lock(resizeMutex_);return !stopped_&&!stopping_&&streaming_&&!pendingResize_&&!pendingTrack_&&!initialCompletion_.pending()&&sameInteractiveConsole(session_)&&sessionUnlocked(session_)&&WaitForSingleObject(child.process.value,0)==WAIT_TIMEOUT;};
         secureEnv.launch=[&](const secure::HelperArgs& args)->std::optional<secure::HelperGrant>{const auto sid=secure::processUserSid(child.process.value);if(!sid)return {};return secure::launchSecureDesktopHelper(executablePath(),session_,child.process.value,*sid,args);};
-        secureEnv.toWorker=[&](const std::string& line){return pipePacket(pipe,true,{line.begin(),line.end()},stopped_,writeMutex_);};
+        secureEnv.toWorker=[&](const std::string& line){return workerCommand(pipe,line);};
         secureEnv.nowMs=[]{return uint64_t(GetTickCount64());};
         // hostAction 200 stage 246 (secure_desktop_scope.hpp, system_input.hpp): counts and levels only.
         const auto inputRecord=[](uint32_t kind,uint32_t value){recordHostEvent("hostAction",{{"action",uint32_t(200)},{"ok",true},{"stage",uint32_t(200)+secure::inputRecordStage},{"error",secure::input246(kind,value)}});};
@@ -1506,13 +1512,13 @@ class ServiceBridge final : public AgentBridge {
             else inputRecord(sysinput::record246StartFailed,detail);
           }
         }catch(...){ }
-        const auto sendCommand=[&](const std::string& line){if(pipePacket(pipe,true,{line.begin(),line.end()},stopped_,writeMutex_))return true;relayFacts.ended(WorkerRelayCause::commandWriteFailed);return false;};
+        const auto sendCommand=[&](const std::string& line){if(workerCommand(pipe,line))return true;relayFacts.ended(WorkerRelayCause::commandWriteFailed);return false;};
         // Commands for the worker leave after a packet and, on a still screen
         // where none comes, as soon as one waits. Only while no resize/initial
         // RPC reads this pipe (any other command aborts those).
         const auto deliverPending=[&]{
-          // A track control the worker's pipe refused (trackControl): the relay ends, and its end says why.
-          if(trackWriteFailed_.load()){relayFacts.ended(WorkerRelayCause::commandWriteFailed);return false;}
+          // A command the worker's pipe refused (the stream's queue, trackControl): the relay ends, and its end says why.
+          if(commandRefused_.load()){relayFacts.ended(WorkerRelayCause::commandWriteFailed);return false;}
           // Independent outputs take only a display-scale-outputs-v1 request,
           // once no track transaction reads the pipe.
           if(trackSession&&!terminal&&pendingScale_.load()){
@@ -1636,11 +1642,12 @@ class ServiceBridge final : public AgentBridge {
             {"mediaCapSessionMs",mediaStageLogged(mediaStages,&MediaStartStages::capSessionMs)},{"mediaCapStartMs",mediaStageLogged(mediaStages,&MediaStartStages::capStartMs)},
             {"mediaEncoderOpenMs",mediaStageLogged(mediaStages,&MediaStartStages::encoderOpenMs)},{"mediaEarly",mediaStageLogged(mediaStages,&MediaStartStages::early)}});}
           if(!deliverPending())break;
-          if(terminal){stopping_=true;resizeDeadline_=0;const auto stop="{\"type\":\"session.stop\",\"sessionId\":"+jsonQuote(id_)+'}';if(!pipePacket(pipe,true,{stop.begin(),stop.end()},stopped_,writeMutex_)){relayFacts.ended(WorkerRelayCause::commandWriteFailed);break;}terminal=false;}
+          if(terminal){stopping_=true;resizeDeadline_=0;const auto stop="{\"type\":\"session.stop\",\"sessionId\":"+jsonQuote(id_)+'}';if(!sendCommand(stop))break;terminal=false;}
         }
         relayFacts.readEnded(stopped_||stopping_,relayRead);
         relayProbe.capture();
         endChannelRedials();
+        commandsEnd();  // the clipboard's thread may wait in it
         clipboard_.stop();print_.stop();drives_.stop();usb_.stop();gamepadsEnd();
         // `terminal`: a packet that ends the stream went to the Broker in this pass, so it knows. A worker that
         // stopped with nobody having asked (its own stop packet, or its pipe ending) sent no such packet: the
@@ -1693,10 +1700,38 @@ class ServiceBridge final : public AgentBridge {
     uint32_t seen = pendingTilesLost_.load();
     while (from && (!seen || from < seen) && !pendingTilesLost_.compare_exchange_weak(seen, from)) {}
   }
+  // worker-commands-v1: one command of this stream for its worker, in the order of these calls. With the stream's
+  // queue (from its start command on) this never waits; before it, the command is written here. After its end it is
+  // refused: what the queue last wrote may be half a command, and the pipe is closing.
+  bool workerCommand(HANDLE pipe,const std::string& line){
+    if(const auto commands=commands_.load())return commands->send(line);
+    return pipePacket(pipe,true,{line.begin(),line.end()},stopped_,writeMutex_);
+  }
+  // The same for the clipboard's packets: its own thread waits while the worker has not taken the earlier ones.
+  bool clipboardCommand(HANDLE pipe,const std::string& line){
+    if(const auto commands=commands_.load())return commands->sendPaced(line,[this]{return stopping_||stopped_;});
+    return pipePacket(pipe,true,{line.begin(),line.end()},stopped_,writeMutex_);
+  }
+  void commandsBegin(HANDLE pipe,bool trackSession){
+    try{
+      const auto heldCommands=std::make_shared<HeldGate>();
+      commands_.store(std::make_shared<WorkerCommandQueue>(WorkerCommandQueue::Hooks{
+        [this,pipe](const std::string& line,const std::atomic<bool>& ended){return pipePacket(pipe,true,{line.begin(),line.end()},ended,writeMutex_,nullptr,WorkerCommandQueue::patience);},
+        [heldCommands](uint64_t ms,size_t waiting){if(const auto row=heldCommands->held(ms,GetTickCount64(),waiting))recordHeld(HeldStage::workerCommands,*row);},
+        // A worker that ended says so itself: what it still wrote is read to the end (its own reason is in there).
+        // One that lives and takes nothing ends the relay, and so does any refusal of independent outputs, as before.
+        [this,trackSession](bool expired){if(expired||trackSession){commandRefused_=true;SetEvent(relayWake_.value);}}}));
+    }catch(...){/* No thread for it: the commands are written by whoever sends them, as before. */}
+  }
+  // The closed queue stays until the next start of a session, so nothing is written past it.
+  void commandsEnd(){if(const auto commands=commands_.load())commands->close();}
   void control(const Json& value) override {
-    std::lock_guard lifecycle(lifecycleMutex_);if(signinRuntime_&&signinRuntime_->control(value))return;const auto pipe=pipe_.load();if(!pipe||stopped_||stopping_)return;
+    std::lock_guard lifecycle(lifecycleMutex_);
+    // host-held-v1 stage 6: the service's loop and the session's stop wait for this lock.
+    struct HeldControl{HeldGate& gate;uint64_t began=GetTickCount64();uint32_t part=1;~HeldControl(){const auto now=GetTickCount64();if(now-began>=WorkerCommandQueue::heldMs)if(const auto row=gate.held(now-began,now,0,part))recordHeld(HeldStage::control,*row);}}held{heldControl_};
+    if(signinRuntime_&&signinRuntime_->control(value))return;const auto pipe=pipe_.load();if(!pipe||stopped_||stopping_)return;
     auto command=value;
-    const auto type=value.get("type").string();
+    const auto type=value.get("type").string();held.part=type=="stream.resize"?2:type=="input"||type=="input.reset"?3:type.rfind("gamepad.",0)==0?4:5;
     // display-scale-v1: only the latest request is kept and handed to the
     // worker by the pipe thread when no resize/initial RPC reads the pipe.
     if(type=="display.scale"){if(const auto percent=displayScaleMessage(value);percent&&streaming_&&value.get("sessionId").string()==id_){pendingScale_.store(*percent);SetEvent(relayWake_.value);}return;}
@@ -1727,7 +1762,7 @@ class ServiceBridge final : public AgentBridge {
     // System input: an input this service writes to its SYSTEM injector goes on to the worker marked, so the
     // worker does not inject it again; a marker of the client's own never passes.
     if(type=="input"||type=="input.reset"){if(auto* fields=std::get_if<Json::Object>(&command.value)){fields->erase(sysinput::workerMarker);fields->erase(sysinput::workerSeq);}if(const auto system=systemInput_.load())(void)system->route(command);}
-    const auto text=jsonObject(command);pipePacket(pipe,true,{text.begin(),text.end()},stopped_,writeMutex_);
+    (void)workerCommand(pipe,jsonObject(command));
   }
   void stop() override {
     std::lock_guard lifecycle(lifecycleMutex_);if(ownsSignin_&&signinRuntime_)signinRuntime_->stop(signinOwnedSession_);stopping_=true;encoderDiagnostics_.retire();
@@ -1736,7 +1771,7 @@ class ServiceBridge final : public AgentBridge {
     {std::lock_guard lock(consoleMutex_);if(consoleOperation_){consoleOperation_->cancelled=true;consoleOperation_->hold.release();consoleOperation_->result.ok=false;consoleOperation_->result.reason="qemu_console_cancelled";}}if(consoleWorker_.joinable())consoleWorker_.join();consoleRunning_=!qemuConsoleQuiescent();
     {std::lock_guard lock(resizeMutex_);encoderDiagnosticEpoch_=0;pendingResize_.reset();pendingEncoderLimits_.reset();pendingTrack_.reset();currentTrack_.reset();initialCompletion_={};initialGroupCompletion_={};resizeVerified_=false;trackMedia_=trackMetadataReady_=trackResizeVerified_=initialTrack_=false;resizeDeadline_=0;}
     {std::lock_guard lock(displayOperationMutex_);if(displayOperation_)displayOperation_->cancelled=true;}if(displayOperationWorker_.joinable())displayOperationWorker_.join();endChannelRedials();clipboard_.stop();print_.stop();drives_.stop();usb_.stop();
-    if(const auto pipe=pipe_.load();pipe&&!stopped_){const auto command="{\"type\":\"session.stop\",\"sessionId\":"+jsonQuote(id_)+'}';(void)pipePacket(pipe,true,{command.begin(),command.end()},stopped_,writeMutex_);}
+    if(const auto pipe=pipe_.load();pipe&&!stopped_){const auto command="{\"type\":\"session.stop\",\"sessionId\":"+jsonQuote(id_)+'}';(void)workerCommand(pipe,command);}
     // No pipe-reader mutex is held here. Keep reads alive until the capture has
     // stopped and the worker has durably restored its exact profile, or timed out.
     if(worker_.joinable()&&!stopped_)stopFence_.wait(std::chrono::seconds(15));
@@ -1901,7 +1936,7 @@ class ServiceBridge final : public AgentBridge {
     unavailable("worker_failed");
   }
   void trackControl(const std::string& message,const std::string& expected,bool ordered=false){
-    const auto value=JsonParser::parse(message);const auto pipe=pipe_.load();if(value.get("sessionId").string()!=expected||!pipe||stopped_||stopping_||trackWriteFailed_)return;auto command=value;const auto type=value.get("type").string();
+    const auto value=JsonParser::parse(message);const auto pipe=pipe_.load();if(value.get("sessionId").string()!=expected||!pipe||stopped_||stopping_||commandRefused_)return;auto command=value;const auto type=value.get("type").string();
     // Role::secure: worker.secure.* exists only between this service and its worker. A client's tunnel never
     // carries one to the worker (its worker.secure.ready names handles the worker would adopt).
     if(secure::secureControlConsumed(type)||type.rfind(sysinput::controlPrefix,0)==0||type=="worker.tracks.repair")return;
@@ -1930,7 +1965,9 @@ class ServiceBridge final : public AgentBridge {
     // Marking the stream stopped here or dropping the track socket left the broker without a reason: it held
     // the dropped socket as a network loss for 30 s. The wake ends the relay's read; the cancel ends a read
     // before the relay's loop (the stream's preparation), which has no wake.
-    const auto bytes=jsonObject(command);if(!pipePacket(pipe,true,{bytes.begin(),bytes.end()},stopped_,writeMutex_)){trackWriteFailed_=true;SetEvent(relayWake_.value);CancelIoEx(pipe,nullptr);}
+    // With the stream's queue its own refusal does the same (commandsBegin): there is a relay then, and its wake.
+    const auto line=jsonObject(command);if(const auto commands=commands_.load())(void)commands->send(line);
+    else if(!pipePacket(pipe,true,{line.begin(),line.end()},stopped_,writeMutex_)){commandRefused_=true;SetEvent(relayWake_.value);CancelIoEx(pipe,nullptr);}
   }
   NativeViewportDispatch nativeTrackViewportPacket(const Json& value){
     NativeTrackViewportContext context;
@@ -2101,7 +2138,9 @@ class ServiceBridge final : public AgentBridge {
   }
   std::atomic<int> pendingScale_{0};  // display-scale-v1 request for the worker (0 = none)
   std::atomic<bool> pendingKeyFrame_{false};  // an IDR for the worker (dropped video)
-  std::atomic<bool> trackWriteFailed_{false};  // a track control the worker's pipe refused: the relay ends
+  std::atomic<bool> commandRefused_{false};  // a command the worker's pipe refused: the relay ends
+  std::atomic<std::shared_ptr<WorkerCommandQueue>> commands_;  // worker-commands-v1: the running stream's
+  HeldGate heldControl_;  // under lifecycleMutex_
   std::atomic<bool> pendingCursorResend_{false};  // the worker sends its cursor shapes and state again with that IDR (host-resume-v1)
   std::atomic<std::shared_ptr<secure::ServiceSecure>> secure_;  // Role::secure of the running relay (none between streams)
   // ime-state-v1: the console session's 한/영 mode, read by the session user's helper only when the Broker asks.
@@ -2799,10 +2838,6 @@ inline int interactiveWorker(const std::wstring& pipeName, DWORD servicePid) {
     if(!result||streamSession.empty())return;
     try{const auto packet=displayScaleAppliedPacket(streamSession,*result);(void)pipePacket(pipe.value,true,{packet.begin(),packet.end()},stopped,writeMutex);}catch(...){ }
   };
-  const auto applyScale=[&](const Json& command){
-    if(command.get("mediaProtocol").string()=="tracks-v1")return;
-    try{publishScale(displayScale.stream(command));}catch(...){ }
-  };
   // Independent outputs: with display-scale-outputs-v1 the same scale on each
   // owned output at every start/restart; without it they are never scaled and
   // a leftover record of a monitor they stream (a crashed earlier session's)
@@ -2812,7 +2847,16 @@ inline int interactiveWorker(const std::wstring& pipeName, DWORD servicePid) {
     if(!result||streamSession.empty())return;
     try{const auto packet=displayScaleOutputsAppliedPacket(streamSession,*result);(void)pipePacket(pipe.value,true,{packet.begin(),packet.end()},stopped,writeMutex);}catch(...){ }
   };
+  // scale-beside-v1 (worker_commands.hpp): a scale may take Windows seconds, and this loop carries the input, the
+  // bitrate and the answers to lost video. Only `scaling` touches the two keepers between settle() calls; declared
+  // after them, it ends first.
+  BesideLoop scaling([&](uint32_t ms){preparationFailure(displayScaleSlowStage,ms);});
+  const auto applyScale=[&](const Json& command){
+    if(command.get("mediaProtocol").string()=="tracks-v1")return;
+    scaling.run([&,command]{publishScale(displayScale.stream(command));});
+  };
   const auto applyTrackScale=[&](const Json& start,const TrackSourcePlan& plan){
+    scaling.settle();  // the outputs start at this scale
     try{std::vector<DisplayScaleOutput> outputs;for(const auto& output:plan.outputs)outputs.push_back({std::to_string(output.media.id),output.capture.monitors.size()==1?output.capture.monitors.front().name:std::wstring()});publishTrackScale(trackScale.stream(start,outputs));}catch(...){ }
   };
   const auto v2Interleave=[&](const Json& value){
@@ -3001,6 +3045,8 @@ inline int interactiveWorker(const std::wstring& pipeName, DWORD servicePid) {
     if(auto kept=backlog.next())command=std::move(*kept);
     else{if(!readPipePacket(pipe.value, text, data, stopped)||!text||data.size()>65536)break;command=JsonParser::parse(std::string(data.begin(),data.end()));}
     if(!nativeStreamProfileWorkerCommandAllowed(cleanupOnly,command.get("type").string()))break;
+    struct SlowCommand{const decltype(preparationFailure)& record;uint32_t code;uint64_t began=GetTickCount64();~SlowCommand(){const auto ms=GetTickCount64()-began;if(code&&ms>=slowCommandMs)record(slowCommandStage,slowCommandRecord(code,ms));}}
+      slowCommand{preparationFailure,streamSession.empty()?0u:slowCommandCode(command.get("type").string())};
     if(command.get("type").string()=="worker.profile.expired.restore"){
       if(!streamSession.empty()||streamProfile||initialAttempted||cleanupOnly)break;
 #ifdef MULTITAP_NATIVE_DISPLAY
@@ -3207,6 +3253,7 @@ inline int interactiveWorker(const std::wstring& pipeName, DWORD servicePid) {
 #endif
     }
     if(command.get("type").string()=="stream.resize") {
+      scaling.settle();
       const auto request=streamResizeRequest(command);
       // resize-accept-v1 (stream_resize.hpp): a refusal that changes nothing
       // is answered before anything stops, so the stream (and a UAC prompt it
@@ -3374,6 +3421,7 @@ inline int interactiveWorker(const std::wstring& pipeName, DWORD servicePid) {
       streamCommand=command;logicalMonitor=command.get("monitor").string();
     }
     if(command.get("type").string()=="stream.tracks.resize"){
+      scaling.settle();
       if(displayV2){
         // v2 group resize: SDK sizes + the group at the client's new places,
         // console kept off. Other displays may move; their active state/mode/
@@ -3456,7 +3504,7 @@ inline int interactiveWorker(const std::wstring& pipeName, DWORD servicePid) {
     }
     if(command.get("type").string()=="session.stop"||command.get("type").string()=="session.ended"){if(command.get("sessionId").string()==streamSession||(streamSession.empty()&&command.get("sessionId").string()==initialSession))break;continue;}
     // display-scale-v1: a runtime request of this worker's session.
-    if(command.get("type").string()=="display.scale"){if(const auto percent=displayScaleMessage(command);percent&&!streamSession.empty()&&command.get("sessionId").string()==streamSession)try{if(trackScale.granted())publishTrackScale(trackScale.request(*percent));else publishScale(displayScale.request(*percent));}catch(...){ }continue;}
+    if(command.get("type").string()=="display.scale"){if(const auto percent=displayScaleMessage(command);percent&&!streamSession.empty()&&command.get("sessionId").string()==streamSession)scaling.run([&,scale=*percent]{if(trackScale.granted())publishTrackScale(trackScale.request(scale));else publishScale(displayScale.request(scale));});continue;}
     worker.localControl(jsonObject(command));
     if(command.get("type").string()=="session.start")applyScale(streamCommand);
   }
@@ -3466,7 +3514,8 @@ inline int interactiveWorker(const std::wstring& pipeName, DWORD servicePid) {
   catch(...){preparationFailure(workerLoopExceptionStage,0);}
   // speaker_mute.hpp: the session is over, so the PC's speakers get their sound back before the stop is reported.
   // Its records go out like the stop packet below, also when a stop seen during an RPC already set `stopped`.
-  clipboard.reset();worker.suspendStreaming();{std::atomic<bool> speakerStopped{false};diagnosticStop=&speakerStopped;worker.speakerMuteEnd();diagnosticStop=&stopped;}try{(void)displayScale.restore();}catch(...){ }try{(void)trackScale.restore();}catch(...){ }bool restored=cleanupHandled?cleanupResult:(streamProfile?streamProfile->finish():!profileRequired);
+  // The scale's thread settles first: its own record reads diagnosticStop too.
+  clipboard.reset();worker.suspendStreaming();scaling.settle();{std::atomic<bool> speakerStopped{false};diagnosticStop=&speakerStopped;worker.speakerMuteEnd();diagnosticStop=&stopped;}try{(void)displayScale.restore();}catch(...){ }try{(void)trackScale.restore();}catch(...){ }bool restored=cleanupHandled?cleanupResult:(streamProfile?streamProfile->finish():!profileRequired);
   // v2 stop/failure: restore the saved configuration (idempotent; no state
   // file means nothing to do). A failure leaves the file for the service's
   // automatic recovery; it never blocks a later stream.

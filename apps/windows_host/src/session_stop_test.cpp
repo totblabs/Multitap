@@ -19,6 +19,16 @@ struct SessionStopTestAccess {
     bridge.trackControl("{\"type\":\"input.reset\",\"sessionId\":"+jsonQuote(id)+'}',id,true);
     bridge.pipe_=nullptr;
   }
+  // A running stream whose worker's pipe is `pipe`, with the stream's own command queue or without one.
+  static void commandsBegin(ServiceBridge& bridge,HANDLE pipe,const std::string& id,bool queued){
+    bridge.id_=id;bridge.stopped_=false;bridge.stopping_=false;bridge.streaming_=true;bridge.pipe_=pipe;if(queued)bridge.commandsBegin(pipe,false);
+  }
+  static void commandsEnd(ServiceBridge& bridge){bridge.commandsEnd();bridge.pipe_=nullptr;bridge.streaming_=false;bridge.stopped_=true;}
+  static bool relayCommand(ServiceBridge& bridge,HANDLE pipe,const std::string& line){return bridge.workerCommand(pipe,line);}
+  static bool clipboardCommand(ServiceBridge& bridge,HANDLE pipe,const std::string& line){return bridge.clipboardCommand(pipe,line);}
+  static void stopping(ServiceBridge& bridge){bridge.stopping_=true;}
+  // What the service's loop waits for on every pass (recoverDisplayV2).
+  static void lifecycle(ServiceBridge& bridge){std::lock_guard lock(bridge.lifecycleMutex_);}
   static bool stopped(ServiceBridge& bridge){return bridge.stopped_;}
   static HANDLE relayWake(ServiceBridge& bridge){return bridge.relayWake_.value;}
   static void state(ServiceBridge& bridge,const std::string& id,bool quiescent){
@@ -198,6 +208,54 @@ void serviceCases(){
     const auto later=v2.stoppedSession(stopSessionId);stopCheck(later.workerQuiescent==quiescent&&later.profileRestored==quiescent,"v2 stop status differs from the stop evidence");
     stopCheck(!v2.stoppedSession(otherId).workerQuiescent,"Another session inherited v2 stop evidence");
   }
+}
+// worker-commands-v1: the stream's worker takes no command for 2.5 s while its client sends input (field 2026-12-19,
+// after a window was made larger: 2.8 s without a picture, and 6.2 s in which the service's loop stood still). The
+// relay's own command and the session's lock must be had meanwhile, and every input must still arrive, in order.
+void busyWorkerCases(){
+  struct Seen{int64_t relayMs=0,loopMs=0,inputMs=0;int read=0;bool ordered=true;};
+  const auto run=[](bool queued){
+    ServiceBridge bridge(Credentials{});Seen seen;WinHandle pipe,peer;constexpr int inputs=1500;
+    const auto name=L"\\\\.\\pipe\\multitap-busy-worker-"+std::to_wstring(GetCurrentProcessId())+(queued?L"-queued":L"-direct");
+    pipe=WinHandle(CreateNamedPipeW(name.c_str(),PIPE_ACCESS_DUPLEX|FILE_FLAG_OVERLAPPED,PIPE_TYPE_BYTE|PIPE_READMODE_BYTE|PIPE_WAIT,1,workerPipeOutboundBytes,workerPipeInboundBytes,0,nullptr));
+    peer=WinHandle(CreateFileW(name.c_str(),GENERIC_READ|GENERIC_WRITE,0,nullptr,OPEN_EXISTING,FILE_FLAG_OVERLAPPED,nullptr));
+    stopCheck(pipe.value!=INVALID_HANDLE_VALUE&&peer.value!=INVALID_HANDLE_VALUE,"Own busy worker pipe unavailable");
+    SessionStopTestAccess::commandsBegin(bridge,pipe.value,stopSessionId,queued);
+    const auto since=[](auto began){return int64_t(std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now()-began).count());};
+    const auto timed=[&](int64_t& longest,auto&& body){const auto began=std::chrono::steady_clock::now();body();longest=std::max(longest,since(began));};
+    const auto began=std::chrono::steady_clock::now();
+    std::thread hands([&]{const std::string pad(200,'x');for(int n=0;n<inputs;++n){const auto message=JsonParser::parse("{\"type\":\"input\",\"sessionId\":"+jsonQuote(stopSessionId)+",\"n\":"+std::to_string(n)+",\"pad\":\""+pad+"\"}");timed(seen.inputMs,[&]{bridge.control(message);});}});
+    std::thread worker([&]{Sleep(2500);int last=-1;std::atomic<bool> never{false};bool text=false;std::vector<uint8_t> bytes;
+      while(seen.read<inputs&&readPipePacket(peer.value,text,bytes,never,std::chrono::seconds(3))){const auto value=JsonParser::parse(std::string(bytes.begin(),bytes.end()));if(value.get("type").string()!="input")continue;++seen.read;const int n=int(value.get("n").number(-1));if(n!=last+1)seen.ordered=false;last=n;}});
+    std::thread loop([&]{while(since(began)<2500){timed(seen.loopMs,[&]{SessionStopTestAccess::lifecycle(bridge);});Sleep(5);}});
+    bool refused=false;while(since(began)<2500){timed(seen.relayMs,[&]{refused|=!SessionStopTestAccess::relayCommand(bridge,pipe.value,"{\"type\":\"stream.bitrate\"}");});Sleep(5);}
+    hands.join();worker.join();loop.join();SessionStopTestAccess::commandsEnd(bridge);
+    stopCheck(!refused&&seen.read==inputs&&seen.ordered,"A busy worker lost input, or got it in another order");return seen;
+  };
+  const auto before=run(false),now=run(true);
+  std::cout<<"busy worker, longest waits in ms (relay, service loop, input): "<<before.relayMs<<' '<<before.loopMs<<' '<<before.inputMs<<" without the queue, "<<now.relayMs<<' '<<now.loopMs<<' '<<now.inputMs<<" with it\n";
+  stopCheck(before.relayMs>=1000&&before.inputMs>=1000,"Without the queue nothing waited: this does not see the fault");
+  stopCheck(now.relayMs<300&&now.loopMs<300&&now.inputMs<300,"A busy worker still holds the relay, the service's loop or the input");
+}
+// The session's stop joins the clipboard's thread under the session's lock, and that thread always has one more packet
+// for the worker. Neither may wait for a worker that takes nothing, and nothing is written past the queue's end.
+void busyWorkerClipboardCases(){
+  ServiceBridge bridge(Credentials{});
+  const auto name=L"\\\\.\\pipe\\multitap-busy-clipboard-"+std::to_wstring(GetCurrentProcessId());
+  WinHandle pipe(CreateNamedPipeW(name.c_str(),PIPE_ACCESS_DUPLEX|FILE_FLAG_OVERLAPPED,PIPE_TYPE_BYTE|PIPE_READMODE_BYTE|PIPE_WAIT,1,workerPipeOutboundBytes,workerPipeInboundBytes,0,nullptr));
+  WinHandle peer(CreateFileW(name.c_str(),GENERIC_READ|GENERIC_WRITE,0,nullptr,OPEN_EXISTING,FILE_FLAG_OVERLAPPED,nullptr));
+  stopCheck(pipe.value!=INVALID_HANDLE_VALUE&&peer.value!=INVALID_HANDLE_VALUE,"Own busy clipboard pipe unavailable");
+  SessionStopTestAccess::commandsBegin(bridge,pipe.value,stopSessionId,true);
+  const std::string piece(60000,'y');std::atomic<int> put{0};
+  std::thread clipboard([&]{for(int n=0;n<6;++n)if(SessionStopTestAccess::clipboardCommand(bridge,pipe.value,piece))++put;});
+  Sleep(400);stopCheck(put<=3,"The clipboard's pieces did not wait for a busy worker");
+  const auto since=[](auto began){return std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now()-began).count();};
+  auto began=std::chrono::steady_clock::now();SessionStopTestAccess::stopping(bridge);clipboard.join();
+  stopCheck(since(began)<400&&put==6,"The session's stop waited for the clipboard and its busy worker");
+  began=std::chrono::steady_clock::now();SessionStopTestAccess::commandsEnd(bridge);stopCheck(since(began)<400,"The end of the commands waited for a busy worker");
+  DWORD before=0,after=0;stopCheck(PeekNamedPipe(peer.value,nullptr,0,nullptr,&before,nullptr)!=FALSE,"The test pipe cannot be read");
+  stopCheck(!SessionStopTestAccess::relayCommand(bridge,pipe.value,"{}")&&!SessionStopTestAccess::clipboardCommand(bridge,pipe.value,"{}"),"A command was taken after the end of the queue");
+  stopCheck(PeekNamedPipe(peer.value,nullptr,0,nullptr,&after,nullptr)!=FALSE&&before==after,"Something was written behind what may be half a command");
 }
 // An own child process standing in for a stream worker that outlived the
 // 8 s + 5 s exit bounds (stuck in a driver call, a starved VM).
@@ -500,7 +558,7 @@ void stateRpcBridgeCases(){
 int main(int argc,char** argv){if(argc==2&&std::string(argv[1])=="--qemu-hold-model"){try{qemuHoldModelCases();std::cout<<stopChecks<<" QEMU service hold model checks passed; no worker/device/input operation\n";return 0;}catch(const std::exception& error){std::cerr<<error.what()<<'\n';return 1;}}
  if(argc==2&&std::string(argv[1])=="--linger"){Sleep(120000);return 0;}
  if(argc==2&&std::string(argv[1])=="--capability-cost")return capabilityCost();
- try{protocolCases();agentCases();serviceCases();unexitedWorkerCases();qemuWorkerCases();capabilityInputCases();
+ try{protocolCases();agentCases();serviceCases();busyWorkerCases();busyWorkerClipboardCases();unexitedWorkerCases();qemuWorkerCases();capabilityInputCases();
 #ifdef MULTITAP_NATIVE_DISPLAY
  nativeCases();qemuParkCases();stateRpcBridgeCases();
 #endif
