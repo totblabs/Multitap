@@ -100,7 +100,7 @@ jobs:
           APP: ${{ inputs.app }}
         run: |
           foreach ($v in $env:RELEASE, $env:FROM) { if ($v -and $v -notmatch '^v\d+\.\d+\.\d+$') { throw "A release is vX.Y.Z, not $v" } }
-          $tag = if ($env:RELEASE) { @($env:RELEASE) } else { @() }
+          $tag = @(if ($env:RELEASE) { $env:RELEASE })
           if (-not $env:DRAFT) { New-Item -ItemType Directory installer | Out-Null; gh release download @tag --repo $env:GITHUB_REPOSITORY --pattern 'Multitap-Host-*.exe' --dir installer }
           if ($env:FROM) { New-Item -ItemType Directory earlier | Out-Null; gh release download $env:FROM --repo $env:GITHUB_REPOSITORY --pattern 'Multitap-Host-*.exe' --dir earlier; Get-ChildItem earlier | Format-Table Name, Length }
           if (-not $env:DRAFT -and $env:APP -eq 'true') { gh release download @tag --repo $env:GITHUB_REPOSITORY --pattern 'Multitap-[0-9]*-windows-x64.exe' --dir installer/app }
