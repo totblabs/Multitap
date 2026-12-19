@@ -19,6 +19,7 @@ import 'display_remote_test.dart' show machine;
 import 'profile_track_resize_test.dart' as r;
 import 'profile_track_session_test.dart' show Fixture, fixturePacket;
 import 'remote_session_test.dart' show SessionSocket, packet;
+import 'session_recovery_test.dart' show ManualClock;
 import 'viewport_session_test.dart'
     show ResizeMedia, startInfo, connection, resizeAck, applied;
 
@@ -44,21 +45,25 @@ class ViewFixture {
   final RemoteSession session;
   int epoch = 0;
 
-  static RemoteSession build(SessionSocket socket, ResizeMedia media) =>
-      RemoteSession(
-        connection: BrokerConnection(
-          sessionId: 'display-change-fixture',
-          webSocketUrl: Uri.parse(
-            'wss://fixture.invalid/api/v1/sessions/display-change-fixture',
-          ),
-          epochMedia: true,
-          viewportProvisioning: true,
-          options: const StreamOptions(),
-        ),
-        token: 'fixture-only-not-a-real-token',
-        media: media,
-        dialer: (_, _) async => socket,
-      );
+  static RemoteSession build(
+    SessionSocket socket,
+    ResizeMedia media, {
+    Stopwatch? clock,
+  }) => RemoteSession(
+    connection: BrokerConnection(
+      sessionId: 'display-change-fixture',
+      webSocketUrl: Uri.parse(
+        'wss://fixture.invalid/api/v1/sessions/display-change-fixture',
+      ),
+      epochMedia: true,
+      viewportProvisioning: true,
+      options: const StreamOptions(),
+    ),
+    token: 'fixture-only-not-a-real-token',
+    media: media,
+    dialer: (_, _) async => socket,
+    clock: clock,
+  );
 
   List<Map<String, dynamic>> get requests =>
       socket.sent.where((event) => event['type'] == 'stream.resize').toList();
@@ -157,45 +162,50 @@ Future<void> mockWindow(WidgetTester tester) async {
 }
 
 void main() {
-  test('No ping is sent while the remote display changes (single output)', () async {
-    final socket = PongSocket(), media = ResizeMedia();
-    final session = RemoteSession(
-      connection: connection,
-      token: 'fixture-only',
-      media: media,
-      dialer: (_, _) async => socket,
-    );
-    final running = session.start();
-    socket.incoming.add(jsonEncode(startInfo));
-    await Future<void>.delayed(const Duration(milliseconds: 5));
-    socket.incoming.add(packet());
-    // Ordinary pings keep their one-second cadence before the change.
-    await Future<void>.delayed(const Duration(milliseconds: 2100));
-    expect(pingsAfter(socket, 0), greaterThanOrEqualTo(2));
-    final result = session.resizeViewport(1346, 812);
-    await Future<void>.delayed(const Duration(milliseconds: 5));
-    final requestAt = socket.sent.indexWhere((e) => e['type'] == 'stream.resize');
-    final id = socket.sent[requestAt]['requestId'] as String;
-    socket.incoming.add(jsonEncode(resizeAck(id)));
-    // The Host's SDK/topology change takes a while; every ping in it used to
-    // reach the Host's RPC wait.
-    await Future<void>.delayed(const Duration(milliseconds: 2200));
-    expect(session.resizing, isTrue);
-    expect(pingsAfter(socket, requestAt), 0);
-    socket.incoming.add(jsonEncode(applied(id)));
-    await Future<void>.delayed(const Duration(milliseconds: 5));
-    final fresh = packet();
-    fresh[2] = 1;
-    socket.incoming.add(fresh);
-    expect(await result.timeout(const Duration(seconds: 3)), isTrue);
-    final doneAt = socket.sent.length;
-    await Future<void>.delayed(const Duration(milliseconds: 1100));
-    expect(pingsAfter(socket, doneAt), greaterThanOrEqualTo(1));
-    expect(session.closed, isFalse);
-    await session.close();
-    await running;
-    await media.events.close();
-  });
+  test(
+    'No ping is sent while the remote display changes (single output)',
+    () async {
+      final socket = PongSocket(), media = ResizeMedia();
+      final session = RemoteSession(
+        connection: connection,
+        token: 'fixture-only',
+        media: media,
+        dialer: (_, _) async => socket,
+      );
+      final running = session.start();
+      socket.incoming.add(jsonEncode(startInfo));
+      await Future<void>.delayed(const Duration(milliseconds: 5));
+      socket.incoming.add(packet());
+      // Ordinary pings keep their one-second cadence before the change.
+      await Future<void>.delayed(const Duration(milliseconds: 2100));
+      expect(pingsAfter(socket, 0), greaterThanOrEqualTo(2));
+      final result = session.resizeViewport(1346, 812);
+      await Future<void>.delayed(const Duration(milliseconds: 5));
+      final requestAt = socket.sent.indexWhere(
+        (e) => e['type'] == 'stream.resize',
+      );
+      final id = socket.sent[requestAt]['requestId'] as String;
+      socket.incoming.add(jsonEncode(resizeAck(id)));
+      // The Host's SDK/topology change takes a while; every ping in it used to
+      // reach the Host's RPC wait.
+      await Future<void>.delayed(const Duration(milliseconds: 2200));
+      expect(session.resizing, isTrue);
+      expect(pingsAfter(socket, requestAt), 0);
+      socket.incoming.add(jsonEncode(applied(id)));
+      await Future<void>.delayed(const Duration(milliseconds: 5));
+      final fresh = packet();
+      fresh[2] = 1;
+      socket.incoming.add(fresh);
+      expect(await result.timeout(const Duration(seconds: 3)), isTrue);
+      final doneAt = socket.sent.length;
+      await Future<void>.delayed(const Duration(milliseconds: 1100));
+      expect(pingsAfter(socket, doneAt), greaterThanOrEqualTo(1));
+      expect(session.closed, isFalse);
+      await session.close();
+      await running;
+      await media.events.close();
+    },
+  );
 
   test('No ping reaches the Host while independent outputs change', () async {
     final f = Fixture();
@@ -235,7 +245,9 @@ void main() {
       final result = session.resizeViewport(1346, 812);
       await Future<void>.delayed(const Duration(milliseconds: 5));
       final id =
-          socket.sent.lastWhere((v) => v['type'] == 'stream.resize')['requestId']
+          socket.sent.lastWhere(
+                (v) => v['type'] == 'stream.resize',
+              )['requestId']
               as String;
       if (dispatched) {
         socket.incoming.add(jsonEncode(resizeAck(id)));
@@ -247,7 +259,9 @@ void main() {
           'requestId': id,
           if (dispatched) 'resizeId': 'matching-resize-id',
           if (dispatched) 'epoch': 1,
-          'reason': dispatched ? 'display_change_failed' : 'resize_rate_limited',
+          'reason': dispatched
+              ? 'display_change_failed'
+              : 'resize_rate_limited',
           'unchanged': !dispatched,
         }),
       );
@@ -279,7 +293,9 @@ void main() {
       final fixture = ViewFixture(
         socket,
         media,
-        ViewFixture.build(socket, media),
+        // No frame arrives here, and the session ends after 15 s of real time
+        // without one: a busy PC needed 18 s for the 200 changes.
+        ViewFixture.build(socket, media, clock: ManualClock()),
       );
       await tester.pumpWidget(
         MaterialApp(
@@ -324,10 +340,7 @@ void main() {
           // Never two outstanding requests.
           expect(fixture.requests.length - answered, lessThanOrEqualTo(1));
           if (fixture.requests.length > answered && inFlight == null) {
-            inFlight = await fixture.acknowledge(
-              tester,
-              fixture.requests.last,
-            );
+            inFlight = await fixture.acknowledge(tester, fixture.requests.last);
           } else if (inFlight != null && change.isOdd) {
             await fixture.apply(tester, inFlight);
             inFlight = null;
@@ -381,57 +394,56 @@ void main() {
     },
   );
 
-  testWidgets(
-    'A refused change keeps streaming and says so once',
-    (tester) async {
-      tester.view.devicePixelRatio = 1;
-      tester.view.physicalSize = const Size(800, 600);
-      addTearDown(tester.view.resetPhysicalSize);
-      addTearDown(tester.view.resetDevicePixelRatio);
-      await mockWindow(tester);
-      final socket = SessionSocket(), media = ResizeMedia();
-      final fixture = ViewFixture(
-        socket,
-        media,
-        ViewFixture.build(socket, media),
-      );
-      await tester.pumpWidget(
-        MaterialApp(
-          home: RemoteView(
-            machine: machine(1),
-            initialOptions: const StreamOptions(),
-            initialDisplayMode: SessionDisplayMode.windowed,
-            load: () async => fixture.session,
-          ),
+  testWidgets('A refused change keeps streaming and says so once', (
+    tester,
+  ) async {
+    tester.view.devicePixelRatio = 1;
+    tester.view.physicalSize = const Size(800, 600);
+    addTearDown(tester.view.resetPhysicalSize);
+    addTearDown(tester.view.resetDevicePixelRatio);
+    await mockWindow(tester);
+    final socket = SessionSocket(), media = ResizeMedia();
+    final fixture = ViewFixture(
+      socket,
+      media,
+      ViewFixture.build(socket, media),
+    );
+    await tester.pumpWidget(
+      MaterialApp(
+        home: RemoteView(
+          machine: machine(1),
+          initialOptions: const StreamOptions(),
+          initialDisplayMode: SessionDisplayMode.windowed,
+          load: () async => fixture.session,
         ),
+      ),
+    );
+    await tester.pump();
+    await tester.pump();
+    try {
+      await fixture.initialFrame(tester);
+      await fixture.waitFor(tester, 1);
+      socket.incoming.add(
+        jsonEncode({
+          'type': 'stream.resize.failed',
+          'requestId': fixture.requests.single['requestId'],
+          'unchanged': true,
+          'reason': 'resize_rate_limited',
+        }),
       );
       await tester.pump();
       await tester.pump();
-      try {
-        await fixture.initialFrame(tester);
-        await fixture.waitFor(tester, 1);
-        socket.incoming.add(
-          jsonEncode({
-            'type': 'stream.resize.failed',
-            'requestId': fixture.requests.single['requestId'],
-            'unchanged': true,
-            'reason': 'resize_rate_limited',
-          }),
-        );
-        await tester.pump();
-        await tester.pump();
-        await tester.pump();
-        expect(find.text(RemoteSession.keptSizeMessage), findsOneWidget);
-        expect(fixture.session.closed, isFalse);
-        expect(fixture.session.textureId, isNotNull);
-      } finally {
-        await tester.pumpWidget(const SizedBox.shrink());
-        unawaited(fixture.session.close());
-        await tester.pump(const Duration(seconds: 3));
-        unawaited(media.events.close());
-      }
-    },
-  );
+      await tester.pump();
+      expect(find.text(RemoteSession.keptSizeMessage), findsOneWidget);
+      expect(fixture.session.closed, isFalse);
+      expect(fixture.session.textureId, isNotNull);
+    } finally {
+      await tester.pumpWidget(const SizedBox.shrink());
+      unawaited(fixture.session.close());
+      await tester.pump(const Duration(seconds: 3));
+      unawaited(media.events.close());
+    }
+  });
 
   testWidgets(
     'A Host-side change failure that ends the stream reconnects once by itself; a second one in a row leaves the card',
@@ -498,7 +510,10 @@ void main() {
         await tester.pump(const Duration(seconds: 2));
         await tester.pump();
         expect(reconnects, 1);
-        expect(find.byKey(const Key('retry-remote-connection')), findsOneWidget);
+        expect(
+          find.byKey(const Key('retry-remote-connection')),
+          findsOneWidget,
+        );
         expect(tester.takeException(), isNull);
       } finally {
         await tester.pumpWidget(const SizedBox.shrink());
@@ -573,10 +588,10 @@ void main() {
         expect(session.resuming, isFalse);
         await fixture.waitFor(tester, 2);
         final second = fixture.requests.last;
-        expect(
-          (second['width'], second['height']),
-          isNot((first['width'], first['height'])),
-        );
+        expect((
+          second['width'],
+          second['height'],
+        ), isNot((first['width'], first['height'])));
         expect(session.closed, isFalse, reason: session.diagnosticCode);
         expect(tester.takeException(), isNull);
       } finally {
