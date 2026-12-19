@@ -12,7 +12,7 @@ public class ProbeScreen : Form {
   public ProbeScreen(string file) {
     this.file = file; Text = "Multitap probe screen"; FormBorderStyle = FormBorderStyle.None; TopMost = true; KeyPreview = true;
     StartPosition = FormStartPosition.Manual; DoubleBuffered = true; Fit();
-    timer.Interval = 16; timer.Tick += (s, e) => { step++; if (step % 30 == 0) Fit(); Invalidate(new Rectangle(0, Height / 2 - Side, Width, Side * 2)); }; timer.Start();
+    timer.Interval = 16; timer.Tick += (s, e) => { step++; if (step % 3 == 0) Fit(); Invalidate(new Rectangle(0, Height / 2 - Side, Width, Side * 2)); }; timer.Start();
     KeyDown += (s, e) => Write("key", (int)e.KeyCode, true); KeyUp += (s, e) => Write("key", (int)e.KeyCode, false);
     MouseDown += (s, e) => Press(e, true); MouseUp += (s, e) => Press(e, false);
   }
