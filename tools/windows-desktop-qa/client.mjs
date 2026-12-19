@@ -14,7 +14,7 @@ const api = async (path, options = {}) => {
 };
 const state = async () => (await fetch(control + '/state')).json();
 const seen = () => existsSync(join(out, 'screen-events.txt')) ? readFileSync(join(out, 'screen-events.txt'), 'utf8').trim().split('\n').filter(Boolean).map(v => JSON.parse(v)) : [];
-async function until(what, ms, test) { const end = now() + ms, began = now(); for (;;) { const value = await test(); if (value) return { value, ms: Math.round(now() - began) }; if (now() > end) throw Error(`${what}: not within ${ms} ms`); await sleep(20); } }
+async function until(what, ms, test, every = 20) { const end = now() + ms, began = now(); for (;;) { const value = await test(); if (value) return { value, ms: Math.round(now() - began) }; if (now() > end) throw Error(`${what}: not within ${ms} ms`); await sleep(every); } }
 
 let token = null;
 // One stream. `file`: where the pictures of the present size go.
@@ -58,6 +58,13 @@ async function step(name, run) {
 const pictures = async (more, ms) => { const before = stream.frames; return (await until(`${more} more pictures`, ms, () => stream.frames >= before + more)).ms; };
 
 await step('signIn', async () => { const answer = await api('/api/v1/auth/login', { method: 'POST', body: JSON.stringify({ username: 'probe', password: 'Probe-desk-1280' }) }); token = answer.sessionToken; const { desktops } = await api('/api/v1/desktops'); result.desktop = desktops[0]; return { name: desktops[0].name, streaming: desktops[0].host?.capabilities?.streaming, monitors: desktops[0].host?.capabilities?.monitors }; });
+// A new Host has two virtual monitors; the apps ask for one before a single-window connection (prepareStreamDisplayCount).
+const single = d => d.display?.activeCount === 1 && !d.display.stale && !d.display.busy && d.host?.capabilities?.monitors?.length === 1 && d.host.capabilities.monitors[0].id === '0';
+await step('oneDisplay', async () => {
+  const before = result.desktop.host.capabilities.monitors.length; if (!single(result.desktop)) await api(`/api/v1/desktops/${result.desktop.id}/display`, { method: 'POST', body: JSON.stringify({ count: 1 }) });
+  let last; try { const done = await until('one virtual monitor', 32_000, async () => { last = (await api('/api/v1/desktops')).desktops[0]; return single(last) && last; }, 250); result.desktop = done.value; return { before, ms: done.ms }; }
+  catch (error) { throw Error(`${error.message} ${JSON.stringify({ display: last?.display, monitors: last?.host?.capabilities?.monitors, reason: last?.host?.capabilities?.viewportFailureReason })}`); }
+});
 const connected = await step('connect', async () => {
   const caps = result.desktop.host.capabilities, began = now();
   const answer = await api(`/api/v1/desktops/${result.desktop.id}/connect`, { method: 'POST', body: JSON.stringify({ mode: 'stream', options: { maxWidth: 3840, maxHeight: 2160, fps: 60, bitrate: 12_000_000, audio: true, monitor: caps.monitors[0].id },
