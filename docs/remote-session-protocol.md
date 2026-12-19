@@ -861,9 +861,16 @@ stream that already shows pictures (`server/src/session-resume.mjs`).
   that ends without a close frame (or by a transport error, the heartbeat or
   the send bound) leaves the session waiting; the client returns by opening
   the same session URL with its Bearer token and `X-Multitap-Resume: <token>`
-  and receives `{type:'session.resumed', token, graceMs}`. Tokens are single
-  use, bound to the account, the desktop and the session; only their hash is
-  kept. A close frame is a deliberate end.
+  and receives `{type:'session.resumed', token, graceMs}`. Tokens are bound to
+  the account, the desktop and the session; only their hash is kept. A close
+  frame is a deliberate end.
+- `resume-retry-v1` (server 1.2.80): a token is spent once the broker heard
+  the client on the socket that token opened. An answer lost on the way (the
+  path failed again) leaves the session waiting, and the same token is taken
+  again. A late copy of a spent token is refused without touching the
+  connected client; before, it ended the session, as any second use did.
+  `retry: true` beside the token tells the client so: it then waits at most
+  4 s for the answer once the connection stands, where it waited 12.
 - `host-resume-v1`: a Host that keeps its worker through a lost channel
   advertises `hostResumeProtocol`; its first message on the new channel is
   `{type:'host.session.resume', sessions:[id]}`, answered with

@@ -17,8 +17,16 @@ import { clientStopReason } from './session-stop.mjs';
 //     grant is `sessionResumeProtocol` + `resumeGraceMs` in the response.
 //   * On every attach the client gets {type:'session.resume.token', token,
 //     graceMs}, on a resumed attach {type:'session.resumed', token, graceMs}.
-//     The token is single-use: an attempt spends it, a resumed attach issues
-//     the next one. Only its SHA-256 is kept, it is never logged or audited.
+//     Only a token's SHA-256 is kept, it is never logged or audited.
+//   * Every attach issues the next token. The earlier one is spent when the
+//     client speaks on the new socket: until then nothing says that the answer
+//     reached it. On a path that fails again at that moment the client comes
+//     back with the token it has, and the session goes on (resume-retry-v1;
+//     both messages carry `retry: true`, so a client may ask again soon
+//     instead of waiting for an answer that was lost).
+//   * A copy of a spent token that arrives late (the attempt's bytes were still
+//     on their way while the next attempt was through) is refused and changes
+//     nothing for the client that is connected.
 //   * A socket that ends without a close frame (or with a transport error,
 //     the heartbeat or the send bound) leaves the session waiting. A close
 //     frame is a deliberate end, as before.
@@ -81,18 +89,31 @@ export function resumable(session) {
   return session.resume === true && session.mode === 'stream' && (session.trackState ? session.trackState.established && !session.trackState.expired : session.streamReady === true) &&
     !session.resize && !session.profilePreparing && !session.initialFrameDeadline;
 }
+// resume-retry-v1: `open` are the tokens the client may hold, the one it is known
+// to have had first and the newest last; `spent` are the last ones before them.
+const maxTokens = 32;
 export function issueResumeToken(session) {
-  const token = newToken();
-  session.resumeHash = tokenHash(token);
+  const token = newToken(), tokens = session.resumeTokens ??= { open: [], spent: [] };
+  tokens.open.push(tokenHash(token));
+  if (tokens.open.length > maxTokens) tokens.open.splice(1, 1);
   return token;
 }
-// Spent by any attempt, matching or not.
-export function spendResumeToken(session, token) {
-  const expected = session.resumeHash;
-  session.resumeHash = null;
-  if (typeof expected !== 'string' || typeof token !== 'string' || !tokenPattern.test(token)) return false;
-  return timingSafeEqual(Buffer.from(expected, 'hex'), Buffer.from(tokenHash(token), 'hex'));
+// The client spoke on its socket: it has the newest token, the others are spent.
+export function provenResumeToken(session) {
+  const tokens = session.resumeTokens;
+  if (!tokens || tokens.open.length < 2) return;
+  tokens.spent.push(...tokens.open.splice(0, tokens.open.length - 1));
+  tokens.spent.splice(0, tokens.spent.length - maxTokens);
 }
+const holds = (hashes, token) => {
+  if (typeof token !== 'string' || !tokenPattern.test(token)) return false;
+  const asked = Buffer.from(tokenHash(token), 'hex');
+  let found = false;
+  for (const hash of hashes ?? []) if (timingSafeEqual(Buffer.from(hash, 'hex'), asked)) found = true;
+  return found;
+};
+export const resumeTokenOpen = (session, token) => holds(session.resumeTokens?.open, token);
+export const resumeTokenSpent = (session, token) => holds(session.resumeTokens?.spent, token);
 
 export class SessionResume {
   constructor(relay, { clientGraceMs = 15000, hostGraceMs = 30000 } = {}) {
@@ -137,7 +158,9 @@ export class SessionResume {
     // A return may race the periodic authorization check. Every missing
     // side must still be within grace, including at upgrade completion.
     if (this.expire(session)) return reject(401, 'Unauthorized');
-    if (session.resume !== true || !spendResumeToken(session, token) || !resumable(session)) {
+    // A late copy of an attempt the client has long gone on from.
+    if (session.ws && resumeTokenSpent(session, token)) return reject(401, 'Unauthorized');
+    if (session.resume !== true || !resumeTokenOpen(session, token) || !resumable(session)) {
       // A client that cannot resume starts over: release the session now
       // instead of making its next connection wait for the grace window.
       r.stop(session, session.detached?.reason ?? 'client_disconnected');
@@ -161,7 +184,7 @@ export class SessionResume {
   attached(session, resumed) {
     const r = this.relay, detached = session.detached;
     session.detached = null;
-    r.send(session.ws, { type: resumed ? 'session.resumed' : 'session.resume.token', sessionId: session.id, token: issueResumeToken(session), graceMs: this.clientGraceMs, ...(session.channelResume === true ? { channelResumeProtocol } : {}) });
+    r.send(session.ws, { type: resumed ? 'session.resumed' : 'session.resume.token', sessionId: session.id, token: issueResumeToken(session), graceMs: this.clientGraceMs, retry: true, ...(session.channelResume === true ? { channelResumeProtocol } : {}) });
     if (!resumed) return;
     // channel-resume-v1: the Host may dial this session's side channels again.
     if (detached) r.channels?.clientBack(session);

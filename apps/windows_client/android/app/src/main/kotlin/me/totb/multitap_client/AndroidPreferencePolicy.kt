@@ -6,7 +6,7 @@ internal object AndroidPreferencePolicy {
         account.codePointCount(0, account.length) in 2..64
     private val fixed = setOf("appearance.theme", "appearance.scene", "appearance.language", "launcher.view", "launcher.previews", "launcher.cards", "stream.quality",
         "session.input", "session.pointer", "session.toolbar", "session.toolbar.edge", "session.help",
-        "session.screen.phone", "session.screen.fold", "session.screen.tablet", "session.screen.television")
+        "session.screen.phone", "session.screen.fold", "session.screen.tablet", "session.screen.television", "signin.own")
 
     fun allows(key: String, values: Map<String, *> = emptyMap<String, Any>()): Boolean {
         if (key in fixed) return true

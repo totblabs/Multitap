@@ -1,12 +1,15 @@
-// The real broker code with one made-up desktop and a stand-in Host that streams a small test clip,
-// for the Android app on an emulator (run.mjs). Memory database and a throwaway account.
-//   node host.mjs <clip.h264> <public origin> [port] [control port] [UDP port]
+// The real broker code with one made-up desktop and a stand-in Host that streams a test picture in the size the
+// app asks for, for the Android app on an emulator (run.mjs). Memory database and a throwaway account.
+//   node host.mjs <folder for the clips> <public origin> [port] [control port] [UDP port]
 // The control port (loopback only) answers GET /state, /events and POST /do/<cut|refuse|accept|udpoff|udpon>.
 import { randomUUID, randomBytes } from 'node:crypto';
 import { createServer } from 'node:http';
 import { createRequire } from 'node:module';
 import { once } from 'node:events';
+import { execFile } from 'node:child_process';
 import { readFileSync } from 'node:fs';
+import { join } from 'node:path';
+import { fileURLToPath } from 'node:url';
 import { Vault } from '../../server/src/vault.mjs';
 import { Store } from '../../server/src/store.mjs';
 import { buildServer, VERSION } from '../../server/src/http.mjs';
@@ -15,13 +18,21 @@ import { accessUnits } from './clip.mjs';
 import { UdpHost } from './udp-host.mjs';
 const { WebSocket } = createRequire(new URL('../../server/package.json', import.meta.url))('ws');
 
-const [clipPath, publicOrigin, port = '8080', controlPort = '8081', udpPort = '8082'] = process.argv.slice(2);
+const [folder, publicOrigin, port = '8080', controlPort = '8081', udpPort = '8082'] = process.argv.slice(2);
 const say = (...a) => console.log(new Date().toISOString().slice(11, 23), ...a);
 setTimeout(() => { say('time is up'); process.exit(3); }, 40 * 60_000).unref();
 
-const clip = accessUnits(readFileSync(clipPath)), FPS = 30;
-if (!clip.length || !clip[0].key) throw Error('the clip must start with a key frame');
-const state = { version: VERSION, frames: 0, keyRequests: 0, starts: 0, stops: 0, resets: 0, inputs: {}, taps: [], text: [], lastInputAt: null, streaming: false, sessions: 0, cuts: 0, path: 'websocket', udp: null };
+// The picture in one size, made when it is first asked for.
+const FPS = 30, clips = new Map();
+function clipOf(width, height) {
+  const key = `${width}x${height}`, path = join(folder, `clip-${key}.h264`);
+  if (!clips.has(key)) clips.set(key, new Promise((done, fail) => execFile(process.env.MAKE_CLIP ?? 'bash', [fileURLToPath(new URL('make-clip.sh', import.meta.url)), path, String(width), String(height)], error => {
+    if (error) return fail(error);
+    const units = accessUnits(readFileSync(path)); units[0]?.key ? done(units) : fail(Error('the clip must start with a key frame'));
+  })));
+  return clips.get(key);
+}
+const state = { version: VERSION, frames: 0, keyRequests: 0, starts: 0, stops: 0, resets: 0, inputs: {}, taps: [], text: [], lastInputAt: null, streaming: false, source: null, encoded: null, resizes: [], sessions: 0, cuts: 0, path: 'websocket', udp: null };
 
 const store = new Store(':memory:'), machineUuid = randomUUID();
 store.syncProxmox([{ node: 'synthetic', vmid: 60000, name: 'Probe desktop', status: 'running', machineUuid }], 'synthetic');
@@ -39,8 +50,12 @@ server.prependListener('upgrade', (q, socket) => { say('upgrade', q.url.split('?
 server.listen(Number(port), '0.0.0.0'); await once(server, 'listening');
 say('broker', VERSION, 'ready on', publicOrigin);
 
-const capabilities = { service: true, interactiveSession: true, streaming: true, virtualDisplayReady: true,
-  keyFrameProtocol: 'keyframe-v1', hostResumeProtocol: 'host-resume-v1', udpMediaProtocol: 'udp-media-v1' };
+// One virtual screen that takes any size, as the Host's does.
+const capabilities = { service: true, interactiveSession: true, streaming: true, virtualDisplayReady: true, virtualMonitorControl: true,
+  dynamicResolution: true, viewportProvisioning: true, resizeProtocol: 'epoch-v1', initialViewportProtocol: 'epoch-v1', viewportEncoderLimitsProtocol: 'separate-v1',
+  streamSizeProtocol: 'stream-size-v2', resizeAcceptProtocol: 'resize-accept-v1',
+  keyFrameProtocol: 'keyframe-v1', hostResumeProtocol: 'host-resume-v1', udpMediaProtocol: 'udp-media-v1', bitrateProtocol: 'bitrate-adaptive-v1', maxBitrate: 100000000,
+  monitors: [{ id: '0', width: 1920, height: 1080, primary: true, modes: [{ width: 1920, height: 1080, refreshRate: 60 }] }] };
 const host = new WebSocket(`ws://127.0.0.1:${port}/api/v1/hosts/channel`, { perMessageDeflate: false, headers: {
   Authorization: 'Host ' + hostToken, 'X-Multitap-Host-Protocol': 'capabilities-v1', 'X-Multitap-Host-Machine': machineUuid } });
 const send = m => host.send(JSON.stringify(m));
@@ -49,19 +64,32 @@ host.on('error', e => say('host error', e.message));
 host.on('close', c => { say('host closed', c); process.exit(4); });
 setInterval(() => send({ type: 'host.heartbeat', capabilities }), 10_000);
 
-let timer = null, at = 0, sent = 0, wantKey = true, began = 0, udp = null, udpReady = false, udpOff = false, sessionId = '';
+let clip = null, epoch = 0, turn = 0, box = null, timer = null, at = 0, sent = 0, opening = true, wantKey = true, began = 0, udp = null, udpReady = false, udpOff = false, sessionId = '';
 function picture() {
   const due = Math.floor((performance.now() - began) * FPS / 1000);
   while (sent <= due) {
-    // The path changes with a key frame, as the Host's does.
-    if (wantKey) { while (!clip[at].key) at = (at + 1) % clip.length; wantKey = false; state.path = udpReady && !udpOff ? 'udp' : 'websocket'; }
+    // The path changes with a key frame, as the Host's does; the first picture of a size is the WebSocket's.
+    if (wantKey) { while (!clip[at].key) at = (at + 1) % clip.length; wantKey = opening && udpReady; state.path = udpReady && !udpOff && !opening ? 'udp' : 'websocket'; opening = false; }
     const { data, key } = clip[at], b = Buffer.alloc(12 + data.length);
-    b[0] = 1; b[1] = key ? 1 : 0; b.writeBigUInt64LE(BigInt(Math.round(sent * 1e6 / FPS)), 4); data.copy(b, 12);
+    b[0] = 1; b[1] = key ? 1 : 0; b.writeUInt16LE(epoch, 2); b.writeBigUInt64LE(BigInt(Math.round(sent * 1e6 / FPS)), 4); data.copy(b, 12);
     if (state.path === 'udp') udp.media(b); else host.send(b);
     at = (at + 1) % clip.length; sent++; state.frames++;
   }
 }
-function stop() { clearInterval(timer); timer = null; udp?.close(); udp = null; udpReady = false; state.streaming = false; state.path = 'websocket'; }
+// What is asked for (a start's first size, or a later one) as a picture within the app's limits; then its frames.
+async function show(wanted, limits) {
+  const mine = ++turn, from = performance.now(); clearInterval(timer); timer = null;
+  const { width: w, height: h } = wanted, scale = Math.min(1, limits.maxWidth / w, limits.maxHeight / h, Math.sqrt((limits.maxPixels ?? Infinity) / (w * h)));
+  const width = Math.floor(w * scale / 2) * 2, height = Math.floor(h * scale / 2) * 2, units = await clipOf(width, height);
+  if (mine !== turn) return;
+  const { requestId, resizeId } = wanted; clip = units; epoch = wanted.epoch ?? 0; at = 0; sent = 0; began = performance.now(); opening = wantKey = true;
+  state.source = [w, h]; state.encoded = [width, height]; capabilities.monitors[0] = { id: '0', width: w, height: h, primary: true, modes: [{ width: w, height: h, refreshRate: 60 }] };
+  state.resizes = [...state.resizes.slice(-19), { w, h, width, height, ms: Math.round(performance.now() - from) }];
+  send({ type: 'stream.info', sessionId, ...(resizeId ? { requestId, resizeId, epoch } : {}), codec: 'h264', width, height, sourceWidth: w, sourceHeight: h, fpsTarget: wanted.fps ?? FPS,
+    audio: { sampleRate: 48000, channels: 2, format: 's16le', available: false } });
+  timer = setInterval(picture, 10);
+}
+function stop() { turn++; clearInterval(timer); timer = null; udp?.close(); udp = null; udpReady = false; state.streaming = false; state.path = 'websocket'; }
 host.on('message', (d, binary) => {
   if (binary) return;
   const m = JSON.parse(d.toString());
@@ -72,12 +100,17 @@ host.on('message', (d, binary) => {
     if (e === 'text' || e === 'key') state.text = [...state.text.slice(-19), { ...m, type: undefined }];
     return;
   }
-  say('HOST GOT', m.type);
+  // The app ends a stream whose Host answers nothing for 15 seconds.
+  if (m.type === 'ping') { send({ type: 'pong', id: m.id }); return; }
+  if (m.type === 'stream.decoder' || m.type === 'stream.feedback') return;
+  say('HOST GOT', m.type, ...(m.type === 'session.start' || m.type === 'stream.resize' ? [JSON.stringify({ ...m, sessionId: undefined })] : []));
   if (m.type === 'session.start') {
     stop(); state.starts++; state.streaming = true; sessionId = m.sessionId;
-    send({ type: 'stream.info', codec: 'h264', width: 1280, height: 720, sourceWidth: 1280, sourceHeight: 720, fpsTarget: FPS,
-      audio: { sampleRate: 48000, channels: 2, format: 's16le', available: false } });
-    began = performance.now(); sent = 0; wantKey = true; timer = setInterval(picture, 10);
+    const own = m.decoderLimits ?? {}; box = { ...own, maxWidth: Math.min(m.width, own.maxWidth ?? Infinity), maxHeight: Math.min(m.height, own.maxHeight ?? Infinity) };
+    void show(m.initialViewport ?? { width: 1280, height: 720, fps: m.fps }, box);
+  } else if (m.type === 'stream.resize') {
+    if (m.resizeAcceptProtocol) send({ type: 'stream.resize.accepted', sessionId, requestId: m.requestId, resizeId: m.resizeId, epoch: m.epoch });
+    void show(m, m.decoderLimits ?? box);
   } else if (m.type === 'stream.keyframe') { state.keyRequests++; wantKey = true; }
   else if (m.type === 'session.stop') { state.stops++; stop(); }
   else if (m.type === 'udp.grant') {
@@ -103,4 +136,5 @@ createServer((q, res) => {
   if (q.url === '/state') { state.sessions = server.relay.sessions.size; state.attached = [...server.relay.sessions.values()].filter(s => s.ws).length; res.end(JSON.stringify(state)); return; }
   if (q.url === '/events') { res.end(JSON.stringify(events())); return; }
   res.statusCode = 404; res.end();
-}).listen(Number(controlPort), '127.0.0.1');
+// The test looks at the screen for seconds between two questions: the connection stays open meanwhile.
+}).listen(Number(controlPort), '127.0.0.1').keepAliveTimeout = 600_000;

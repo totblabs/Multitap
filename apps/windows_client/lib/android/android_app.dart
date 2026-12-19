@@ -7,6 +7,7 @@ import 'package:flutter/services.dart';
 import '../data/appearance_settings.dart';
 import '../data/broker_api.dart';
 import '../data/notices.dart';
+import '../data/own_sign_in.dart';
 import 'android_notices.dart';
 import '../data/broker_probe.dart';
 import '../data/broker_transport.dart';
@@ -382,6 +383,7 @@ final _earlierEnds = EarlierEnds.android();
 HttpBrokerApi androidBrokerApi(
   Uri origin, {
   required String? Function() diagnosticsVersion,
+  OwnSignIn? ownSignIn,
   @visibleForTesting HttpClient? client,
 }) => HttpBrokerApi(
   origin: origin,
@@ -390,6 +392,9 @@ HttpBrokerApi androidBrokerApi(
   diagnosticsVersion: diagnosticsVersion,
   // android-ends-v1: why an earlier run of the app ended, told once per run.
   earlierEnds: _earlierEnds,
+  // own-sign-in-v1: the sign-in an ended run of this app left behind is
+  // replaced without asking.
+  ownSignIn: ownSignIn,
   // Committed text input where the Host offers it.
   requestTextInput: true,
   requestPcLoginReplacement: true,
@@ -1405,6 +1410,7 @@ class _AndroidHomeState extends State<AndroidHome> with WidgetsBindingObserver {
         androidBrokerApi(
           origin,
           diagnosticsVersion: () => androidDiagnosticVersion(_version),
+          ownSignIn: _store.ownSignIn,
         );
     if (!mounted || request != _loginRequestRevision) {
       nextApi.close();

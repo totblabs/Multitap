@@ -3,6 +3,7 @@ import 'broker_probe.dart';
 import 'connect_race.dart';
 import 'windows_roots.dart';
 
+import 'dart:async';
 import 'dart:io';
 
 // A broker session URL is validated before this call. Refuse redirects too:
@@ -25,6 +26,8 @@ class _NoRedirectClient implements HttpClient {
   dynamic noSuchMethod(Invocation invocation) => super.noSuchMethod(invocation);
 }
 
+/// [answerWithin]: how long the server's answer may take once the connection
+/// stands (12 s in all otherwise); only for a request that may be repeated.
 Future<WebSocket> connectRelaySocket(
   Uri uri,
   String token, {
@@ -32,6 +35,7 @@ Future<WebSocket> connectRelaySocket(
   Uri? origin,
   Map<String, String> headers = const {},
   void Function(ConnectRaceResult result)? onConnected,
+  Duration? answerWithin,
 }) async {
   final configured = origin ?? brokerOriginForRelay(uri);
   if (!brokerRelayMatches(uri, configured)) {
@@ -44,10 +48,21 @@ Future<WebSocket> connectRelaySocket(
     await ensureBrokerTransport(configured, force: true);
   }
   BrokerTransport.requireCurrent(configured, admission);
-  final client = _NoRedirectClient(onConnected);
+  final unanswered = Completer<WebSocket>();
+  Timer? answer;
+  final client = _NoRedirectClient((result) {
+    onConnected?.call(result);
+    if (answerWithin == null || unanswered.isCompleted) return;
+    answer = Timer(
+      answerWithin,
+      () => unanswered.completeError(
+        TimeoutException('No answer to the upgrade', answerWithin),
+      ),
+    );
+  });
   var connected = false;
   try {
-    final socket = await WebSocket.connect(
+    final dial = WebSocket.connect(
       uri.toString(),
       customClient: client,
       headers: {
@@ -61,9 +76,11 @@ Future<WebSocket> connectRelaySocket(
       compression: CompressionOptions.compressionOff,
       maxPayloadLength: maxPayloadLength,
     ).timeout(const Duration(seconds: 12));
+    final socket = await Future.any([dial, unanswered.future]);
     connected = true;
     return socket;
   } finally {
+    answer?.cancel();
     client.close(force: !connected);
   }
 }

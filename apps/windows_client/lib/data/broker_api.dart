@@ -50,6 +50,7 @@ import 'usb_redirection.dart' show usbProtocol, usbTracksProtocol;
 import 'print_session.dart';
 import 'drive_rules.dart';
 import 'earlier_ends.dart';
+import 'own_sign_in.dart';
 import 'client_diagnostics.dart';
 import 'client_diagnostic_codes.dart';
 import 'stream_stall.dart';
@@ -2200,6 +2201,7 @@ class HttpBrokerApi
     this.requestPcLoginReplacement = false,
     this.requestStreamTakeoverContext = false,
     this.earlierEnds,
+    this.ownSignIn,
     String? clientPlatform,
   }) : clientPlatform =
            clientPlatform ?? (Platform.isAndroid ? 'android' : 'windows'),
@@ -2404,6 +2406,9 @@ class HttpBrokerApi
   /// What earlier runs of the app could not say themselves (the Windows
   /// launcher): told once the server has accepted this run's first records.
   final EarlierEnds? earlierEnds;
+
+  /// own-sign-in-v1: this device's own last sign-in is replaced without asking.
+  final OwnSignIn? ownSignIn;
   ClientDiagnostics? _diagnostics;
   String? _diagnosticToken;
   bool _closed = false;
@@ -3781,8 +3786,42 @@ class HttpBrokerApi
   @override
   Future<BrokerSession> loginInteractively(String username, String password) =>
       requestPcLoginReplacement
-      ? _loginWithIntent(username, password, PcLoginIntent.confirmable)
+      ? _replacingOwn(
+          () => _loginWithIntent(username, password, PcLoginIntent.confirmable),
+        )
       : login(username, password);
+
+  /// Only for a sign-in the person asked for: the password (and the second
+  /// factor) are verified, and what the server would end is the sign-in this
+  /// device left behind (own_sign_in.dart).
+  Future<BrokerSession> _replacingOwn(
+    Future<BrokerSession> Function() attempt,
+  ) async {
+    try {
+      return await attempt();
+    } on LoginConfirmationRequired catch (required) {
+      final own = ownSignIn, challenge = required.challenge;
+      if (own == null || !await own.covers(origin, challenge.existingLogin)) {
+        rethrow;
+      }
+      return confirmLogin(challenge);
+    }
+  }
+
+  /// Every sign-in of this app, the silent ones too: the next start may find it.
+  BrokerSession _signedIn(BrokerSession session) {
+    final own = ownSignIn;
+    if (own != null) {
+      unawaited(
+        own.remember(
+          origin,
+          session.username,
+          session.sessionAccess?.serverTime,
+        ),
+      );
+    }
+    return session;
+  }
 
   @override
   Future<BrokerSession> confirmLogin(LoginConfirmation challenge) async {
@@ -3805,10 +3844,12 @@ class HttpBrokerApi
       loginIntent: PcLoginIntent.confirmable,
       onPcPolicy: (policy) => accepted = policy,
     );
-    return BrokerSession.fromJson(
-      value,
-      responseElapsed: elapsed.elapsed,
-    ).withPcSessionPolicy(accepted);
+    return _signedIn(
+      BrokerSession.fromJson(
+        value,
+        responseElapsed: elapsed.elapsed,
+      ).withPcSessionPolicy(accepted),
+    );
   }
 
   @override
@@ -3857,14 +3898,24 @@ class HttpBrokerApi
       loginIntent: intent,
       onPcPolicy: (policy) => accepted = policy,
     );
-    return BrokerSession.fromJson(
-      value,
-      responseElapsed: elapsed.elapsed,
-    ).withPcSessionPolicy(accepted);
+    return _signedIn(
+      BrokerSession.fromJson(
+        value,
+        responseElapsed: elapsed.elapsed,
+      ).withPcSessionPolicy(accepted),
+    );
   }
 
   @override
   Future<BrokerSession> verifyMfa(
+    MfaChallenge challenge, {
+    String? code,
+    String? recoveryCode,
+  }) => _replacingOwn(
+    () => _verifyMfa(challenge, code: code, recoveryCode: recoveryCode),
+  );
+
+  Future<BrokerSession> _verifyMfa(
     MfaChallenge challenge, {
     String? code,
     String? recoveryCode,
@@ -3897,7 +3948,7 @@ class HttpBrokerApi
         ),
       );
       challenge.forget();
-      return session.withPcSessionPolicy(accepted);
+      return _signedIn(session.withPcSessionPolicy(accepted));
     } on BrokerException catch (error) {
       if (error is MfaChallengeRetiredException ||
           error.code == 'mfa_challenge_expired' ||

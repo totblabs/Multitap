@@ -75,10 +75,11 @@ RemoteSession resumable(
   resumeDialer: dials.call,
 );
 
-String message(String type, [String? token]) => jsonEncode({
+String message(String type, [String? token, bool retry = false]) => jsonEncode({
   'type': type,
   'sessionId': sessionId,
   'token': ?token,
+  if (retry) 'retry': true,
   if (token != null) 'graceMs': 15000,
 });
 
@@ -264,6 +265,63 @@ void main() {
       await settle(t);
     },
   );
+
+  testWidgets(
+    'resume-retry-v1: a new socket lost before it brought anything is asked for again with the same token',
+    (t) async {
+      final first = SessionSocket(), dials = Dials(), clock = ManualClock();
+      final session = resumable(first, dials, clock: clock);
+      await streaming(t, session, first);
+      first.incoming.add(message('session.resume.token', tokenA, true));
+      await settle(t);
+      unawaited(first.incoming.close());
+      await settle(t);
+      expect(dials.calls, [tokenA]);
+      // The new socket is gone before session.resumed arrived on it.
+      unawaited(dials.sockets.last.incoming.close());
+      await settle(t);
+      expect(dials.calls, [tokenA], reason: 'Not at once again');
+      expect(session.resuming, isTrue);
+      await t.pump(const Duration(milliseconds: 250));
+      await settle(t);
+      expect(dials.calls, [tokenA, tokenA]);
+      expect(session.closed, isFalse, reason: session.diagnosticCode);
+      // This one is heard: the next token, and this client is heard at once.
+      final heard = dials.sockets.last;
+      heard.incoming.add(message('session.resumed', tokenB, true));
+      heard.incoming.add(packet());
+      await settle(t);
+      expect(heard.sent.where((event) => event['type'] == 'ping'), hasLength(1));
+      unawaited(heard.incoming.close());
+      await settle(t);
+      expect(dials.calls, [tokenA, tokenA, tokenB]);
+      // A path that takes every socket and brings nothing ends with the
+      // window that began with the first of them.
+      for (var n = 0; n < 20 && !session.closed; n++) {
+        unawaited(dials.sockets.last.incoming.close());
+        clock.now += 1000000;
+        await t.pump(const Duration(seconds: 1));
+        await settle(t);
+      }
+      expect(session.closed, isTrue);
+      expect(dials.calls.length, lessThan(22));
+      expect(dials.calls.skip(2).toSet(), {tokenB});
+    },
+  );
+
+  test('resume-retry-v1: only the broker says that a session is gone', () {
+    Object answered(int status) =>
+        WebSocketException('not upgraded', status);
+    for (final status in [401, 403, 404, 409]) {
+      expect(resumeRefused(answered(status)), isTrue, reason: '$status');
+    }
+    for (final status in [500, 502, 503, 504]) {
+      expect(resumeRefused(answered(status)), isFalse, reason: '$status');
+    }
+    expect(resumeRefused(const WebSocketException('cut off')), isFalse);
+    expect(resumeRefused(const SocketException('no network')), isFalse);
+    expect(resumeRefused(TimeoutException('no answer')), isFalse);
+  });
 
   testWidgets(
     'Cursor and caret requests the outage swallowed go again once it is back',

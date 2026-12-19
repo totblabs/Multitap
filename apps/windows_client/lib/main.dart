@@ -7,6 +7,7 @@ import 'package:flutter/services.dart';
 import 'app.dart';
 import 'data/client_settings.dart';
 import 'data/login_memory.dart';
+import 'data/own_sign_in.dart';
 import 'data/launcher_memory.dart';
 import 'data/desktop_thumbnails.dart';
 import 'data/appearance_settings.dart';
@@ -169,6 +170,7 @@ Future<void> main(List<String> arguments) async {
       serverOrigin: origin,
       onServerChanged: settings.save,
       loginMemory: loginMemory,
+      ownSignIn: OwnSignIn.windows(),
       launcherMemory: FileLauncherMemory.windows(),
       thumbnails: DesktopThumbnails.windows(),
       updateCheck: (server) =>

@@ -154,7 +154,7 @@ test('An abrupt client loss keeps the stream; the same client resumes with its t
   assert.equal(everything.includes(first.token) || everything.includes(resumed.token), false, 'A resume token reached the audit log');
 });
 
-test('A resume token is single-use and bound to the account; a refused resume ends the session at once', async t => {
+test('A resume token is spent once the client spoke on its new socket, and bound to the account; a refused resume ends the session at once', async t => {
   const f = await fixture(t, { resumeGraceMs: 3000 });
   const hostWs = await host(f), { id, url, client } = await streaming(f, hostWs);
   const first = (await client.take(type('session.resume.token'))).token;
@@ -164,11 +164,78 @@ test('A resume token is single-use and bound to the account; a refused resume en
   client.terminate(); await hostWs.take(type('input.reset'));
   const back = await socket(url, 'Bearer ' + f.alice, { 'X-Multitap-Resume': first });
   await back.take(type('session.resumed'));
+  back.json({ type: 'ping', id: 'here' }); await hostWs.take(type('ping'));
   back.terminate(); await hostWs.take(type('input.reset'));
-  // The first token was spent by the resume that used it.
+  // The client was heard on the socket that brought it the next token.
   await assert.rejects(socket(url, 'Bearer ' + f.alice, { 'X-Multitap-Resume': first }), error => error.status === 401);
   assert.equal((await hostWs.take(type('session.stop'))).reason, 'client_disconnected');
   assert.equal(f.server.relay.sessions.has(id), false);
+});
+
+test('resume-retry-v1: a resume whose answer never reached the client can be asked again with the same token', async t => {
+  const f = await fixture(t, { resumeGraceMs: 3000 });
+  const hostWs = await host(f), { id, url, client } = await streaming(f, hostWs);
+  const first = await client.take(type('session.resume.token'));
+  assert.equal(first.retry, true);
+  const ask = token => socket(url, 'Bearer ' + f.alice, { 'X-Multitap-Resume': token });
+  client.terminate(); await hostWs.take(type('input.reset'));
+  // The path fails again right after each answer: the client never speaks.
+  const unheard = [];
+  for (let n = 0; n < 3; n++) {
+    const lost = await ask(first.token);
+    unheard.push((await lost.take(type('session.resumed'))).token);
+    lost.terminate(); await hostWs.take(type('input.reset'));
+  }
+  // It may have received one of those answers after all.
+  const middle = await ask(unheard[1]);
+  await middle.take(type('session.resumed'));
+  // And the answer may be lost without the broker noticing: the old socket still looks open.
+  const gone = once(middle, 'close');
+  const back = await ask(first.token), newest = await back.take(type('session.resumed'));
+  await gone;
+  back.json({ type: 'ping', id: 'heard' }); await hostWs.take(type('ping'));
+  const markers = received(back, []);
+  hostWs.send(frame(true, 30));
+  assert.deepEqual(await arrived(markers, 1), [30]);
+  assert.equal(hostWs.messages.some(type('session.stop')), false);
+  // Heard: every earlier token is spent. A late copy of an attempt (its bytes
+  // were still on their way) is refused and the connected client stays.
+  for (const late of [first.token, ...unheard]) await assert.rejects(ask(late), error => error.status === 401);
+  assert.equal(back.readyState, WebSocket.OPEN); assert.equal(f.server.relay.sessions.has(id), true);
+  hostWs.send(frame(false, 31));
+  assert.deepEqual(await arrived(markers, 2), [30, 31]);
+  await hostWs.none(type('session.stop'));
+  // The newest one still resumes; a token the broker never gave ends the session, as before.
+  back.terminate(); await hostWs.take(type('input.reset'));
+  const again = await ask(newest.token); await again.take(type('session.resumed'));
+  await assert.rejects(ask(randomBytes(32).toString('base64url')), error => error.status === 401);
+  assert.equal((await hostWs.take(type('session.stop'))).reason, 'client_disconnected');
+  assert.equal(f.server.relay.sessions.has(id), false);
+});
+
+test('resume-retry-v1: a request that dies before the answer leaves the session waiting, and the kept tokens are bounded', async t => {
+  const f = await fixture(t, { resumeGraceMs: 3000 });
+  const hostWs = await host(f), { id, url, client } = await streaming(f, hostWs);
+  const token = (await client.take(type('session.resume.token'))).token;
+  client.terminate(); await hostWs.take(type('input.reset'));
+  // The request reaches the broker and its connection is gone before the upgrade.
+  let cut = 0; const kill = (_req, peer) => { cut++; peer.destroy(); };
+  f.server.prependListener('upgrade', kill);
+  for (let n = 0; n < 2; n++) await assert.rejects(socket(url, 'Bearer ' + f.alice, { 'X-Multitap-Resume': token }));
+  f.server.off('upgrade', kill);
+  assert.equal(cut, 2);
+  await hostWs.none(type('session.stop'));
+  for (let n = 0; n < 40; n++) {
+    const back = await socket(url, 'Bearer ' + f.alice, { 'X-Multitap-Resume': token });
+    back.terminate(); await hostWs.take(type('input.reset'));
+  }
+  const { open, spent } = f.server.relay.sessions.get(id).resumeTokens;
+  assert.equal(open.length, 32); assert.equal(spent.length, 0);
+  const back = await socket(url, 'Bearer ' + f.alice, { 'X-Multitap-Resume': token });
+  await back.take(type('session.resumed'));
+  back.json({ type: 'ping', id: 'heard' }); await hostWs.take(type('ping'));
+  const after = f.server.relay.sessions.get(id).resumeTokens;
+  assert.equal(after.open.length, 1); assert.equal(after.spent.length, 31);
 });
 
 test('An unresumed client ends with its own reason after the grace window', async t => {

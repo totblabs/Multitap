@@ -1,3 +1,5 @@
+import 'dart:io';
+
 import 'connect_race.dart';
 
 /// session-resume-v1 (Broker server/src/session-resume.mjs): a short loss of
@@ -5,7 +7,23 @@ import 'connect_race.dart';
 /// grace window and this client continues it on a new socket with the
 /// single-use token the broker gave the previous one; the picture restarts at
 /// an IDR. The token is never logged or stored.
+///
+/// resume-retry-v1: a token counts as spent once the broker heard this client
+/// on the new socket. A path that fails again before that (a phone between two
+/// networks) loses the answer, not the session: the same token is asked with
+/// again. A broker that can says so with `retry` beside the token; its answer
+/// is then waited for no longer than [resumeAnswerWithin].
 const sessionResumeProtocol = 'session-resume-v1';
+
+/// From the moment the connection stands: the broker answers in one round trip.
+const resumeAnswerWithin = Duration(seconds: 4);
+
+/// Whether [error] is the broker's word that the session is gone. A proxy
+/// without its server (502, 503, 504) says nothing about it.
+bool resumeRefused(Object error) =>
+    error is WebSocketException &&
+    error.httpStatusCode != null &&
+    error.httpStatusCode! < HttpStatus.internalServerError;
 
 /// The request header that carries the resume token.
 const sessionResumeHeader = 'X-Multitap-Resume';

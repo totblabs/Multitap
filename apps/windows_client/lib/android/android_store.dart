@@ -8,6 +8,7 @@ import 'package:flutter/services.dart';
 import '../data/appearance_settings.dart';
 import '../data/launcher_memory.dart' show OrganizePreference;
 import '../data/login_memory.dart' show passwordMemoryAllowed;
+import '../data/own_sign_in.dart';
 import '../models/stream_options.dart';
 import 'android_screen.dart';
 import 'android_touch.dart';
@@ -264,6 +265,12 @@ class AndroidStore {
         if (entry.value is String) entry.key: entry.value as String,
     };
   }
+
+  /// When this device last signed in, per server and account (hashed).
+  late final ownSignIn = OwnSignIn(
+    read: () async => (await _preferences())['signin.own'],
+    write: (value) => _save('signin.own', value),
+  );
 
   Future<void> _save(String key, String value) => channel.invokeMethod<void>(
     'savePreference',

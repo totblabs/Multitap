@@ -29,7 +29,7 @@ function nodes() {
   return [...xml.matchAll(/<node ([^>]*?)\/?>/g)].map(([, a]) => {
     const at = Object.fromEntries([...a.matchAll(/([\w-]+)="([^"]*)"/g)].map(m => [m[1], plain(m[2])]));
     const b = at.bounds?.match(/-?\d+/g)?.map(Number) ?? [0, 0, 0, 0];
-    return { label: [at.text, at['content-desc'], at.hint].filter(Boolean).join(' | '), kind: at.class, enabled: at.enabled === 'true', x: (b[0] + b[2]) >> 1, y: (b[1] + b[3]) >> 1, w: b[2] - b[0], h: b[3] - b[1] };
+    return { label: [at.text, at['content-desc'], at.hint].filter(Boolean).join(' | '), kind: at.class, text: at.text, enabled: at.enabled === 'true', x: (b[0] + b[2]) >> 1, y: (b[1] + b[3]) >> 1, w: b[2] - b[0], h: b[3] - b[1] };
   }).filter(n => n.w > 0 && n.h > 0);
 }
 const see = (what, ms = 20_000) => until(`"${what}" on the screen`, ms, () => nodes().filter(n => n.enabled && what.test(n.label)).sort((a, b) => a.w * a.h - b.w * b.h)[0]);
@@ -38,7 +38,9 @@ async function press(what, ms) { const { value: n } = await see(what, ms); tap(n
 // A text field has no name in the dump before Android 15 (its name is a hint there): the nth one from the top.
 async function type(nth, text) {
   const { value: n } = await until(`text field ${nth + 1}`, 20_000, () => nodes().filter(v => v.enabled && v.kind === 'android.widget.EditText').sort((a, b) => a.y - b.y)[nth]);
+  if (n.text === text) return;
   tap(n.x, n.y); await sleep(900);
+  if (n.text) sh('input', 'keyevent', '123', ...Array(n.text.length).fill('67'));
   sh('input', 'text', text.replace(/[&|;<>()$`\\"' ]/g, c => (c === ' ' ? '%s' : '\\' + c)));
 }
 const keyboardShown = () => /mInputShown=true/.test(sh('dumpsys', 'input_method'));
@@ -50,38 +52,47 @@ function pixels() {
   if (head < 12 || head > 16) throw Error(`screencap ${w}x${h} with ${raw.length} bytes`);
   return { w, h, at: (x, y) => { const o = head + (y * w + x) * 4; return [raw[o], raw[o + 1], raw[o + 2]]; } };
 }
-const colour = ([r, g, b]) => (r > 150 && g < 80 && b < 80 ? 'red' : g > 120 && r < 80 && b < 110 ? 'green' : b > 150 && r < 80 && g < 110 ? 'blue' : r > 170 && g > 150 && b < 90 ? 'yellow' : r > 225 && g > 225 && b > 225 ? 'white' : '');
-// The test clip: red, green / blue, yellow quarters. Where they are and where the walking white square is.
+// Yellow is the clip's, not the app's amber.
+const colour = ([r, g, b]) => (r > 150 && g < 80 && b < 80 ? 'red' : g > 120 && r < 80 && b < 110 ? 'green' : b > 150 && r < 80 && g < 110 ? 'blue' : r > 170 && g > r * 0.85 && b < 90 ? 'yellow' : '');
+// The test clip: red, green / blue, yellow quarters. Where they are, and how far (0 to 1000) the white square on the middle line has walked.
 function picture() {
-  const s = pixels(), box = {}, step = 4; let square = null;
+  const s = pixels(), box = {}, step = 4;
   for (let y = 0; y < s.h; y += step) for (let x = 0; x < s.w; x += step) {
     const c = colour(s.at(x, y)); if (!c) continue;
-    const b = (box[c] ??= { x0: x, y0: y, x1: x, y1: y, n: 0 });
-    b.x0 = Math.min(b.x0, x); b.x1 = Math.max(b.x1, x); b.y0 = Math.min(b.y0, y); b.y1 = Math.max(b.y1, y); b.n++;
+    const b = (box[c] ??= { x0: x, y0: y, x1: x, y1: y });
+    b.x0 = Math.min(b.x0, x); b.x1 = Math.max(b.x1, x); b.y0 = Math.min(b.y0, y); b.y1 = Math.max(b.y1, y);
   }
-  const { red, green, blue, yellow, white } = box;
+  const { red, green, blue, yellow } = box;
   if (!red || !green || !blue || !yellow) return null;
-  const width = green.x1 - red.x0, height = blue.y1 - red.y0;
-  const good = red.x1 <= green.x0 + step && blue.x1 <= yellow.x0 + step && red.y1 <= blue.y0 + step && green.y1 <= yellow.y0 + step;
-  if (white) square = Math.round(((white.x0 + white.x1) / 2 - red.x0) * 1280 / width);
-  return good ? { x: red.x0, y: red.y0, width, height, aspect: +(width / height).toFixed(2), square, screen: [s.w, s.h] } : null;
+  const width = green.x1 - red.x0, height = blue.y1 - red.y0, middle = red.y0 + (height >> 1), white = [];
+  if (!(red.x1 <= green.x0 + step && blue.x1 <= yellow.x0 + step && red.y1 <= blue.y0 + step && green.y1 <= yellow.y0 + step)) return null;
+  for (let x = red.x0; x <= green.x1; x++) if (s.at(x, middle).every(v => v > 225)) white.push(x);
+  const square = white.length ? Math.round(((white[0] + white.at(-1)) / 2 - red.x0) * 1000 / width) : null;
+  return { x: red.x0, y: red.y0, width, height, aspect: +(width / height).toFixed(2), square, screen: [s.w, s.h] };
 }
-async function moving(what, ms) {
-  const first = await until(what + ': the picture', ms, picture);
-  const next = await until(what + ': the picture moves', 5000, () => { const p = picture(); return p && p.square !== first.value.square ? p : null; });
-  return { ms: first.ms, ...first.value, movedTo: next.value.square };
+// `still`: how long a picture may stay as it was before the interruption.
+async function moving(what, ms, fits = () => true, still = 8000) {
+  const first = await until(what + ': the picture', ms, () => { const p = picture(); return p && fits(p) ? p : null; });
+  const next = await until(what + ': the picture moves', still, () => { const p = picture(); return p && p.square !== first.value.square ? p : null; });
+  return { ms: first.ms, ...first.value, movedTo: next.value.square, movedMs: next.ms };
 }
 const front = () => /mCurrentFocus=.*me\.totb\.multitap_client/.test(sh('dumpsys', 'window')) ;
 const running = () => { try { return sh('pidof', app).trim(); } catch { return ''; } };
 const start = () => sh('am', 'start', '-W', '-n', app + '/.MainActivity').match(/TotalTime: (\d+)/)?.[1];
 
+// From 1.1.51 the app says why its earlier run ended (Android 11 and later keep the reason), and does not ask
+// about the sign-in that run left behind.
+let version = '';
+const since = v => version.localeCompare(v, 'en', { numeric: true }) >= 0;
 async function signIn() { await type(0, 'probe'); await closeKeyboard(); await type(1, 'Probe-desk-1280'); await closeKeyboard(); await press(/^Sign in$/); }
 async function connect() {
   const before = await state();
-  await press(/^Connect\b/, 30_000); await see(/^Connect to Probe desktop/); 
+  await press(/^Stream$/, 30_000); await see(/^Connect to Probe desktop/);
   const buttons = nodes().filter(n => n.enabled && /^Connect$/.test(n.label)); const b = buttons.at(-1); if (!b) throw Error('no Connect button in the question'); tap(b.x, b.y);
   await until('session.start at the Host', 20_000, async () => (await state()).starts > before.starts);
-  return moving('connect', 20_000);
+  // Android's own note about full screen, once for each app; it covers the picture until it is answered.
+  for (const end = Date.now() + 8000; Date.now() < end;) { const note = nodes().find(n => /^got it$/i.test(n.label)); if (note) { tap(note.x, note.y); break; } if (picture()) break; await sleep(300); }
+  return { ...await moving('connect', 20_000), source: (await state()).source, encoded: (await state()).encoded };
 }
 
 // The path of the video's datagrams (UDP port 8082) on this machine only; everything else stays untouched.
@@ -103,7 +114,7 @@ async function watch(ms) {
 }
 
 const steps = {
-  async install() { adb('install', '-r', apk); try { sh('pm', 'grant', app, 'android.permission.POST_NOTIFICATIONS'); } catch { /* before Android 13 */ } return sh('dumpsys', 'package', app).match(/versionName=(\S+)/)?.[1]; },
+  async install() { adb('install', '-r', apk); try { sh('pm', 'grant', app, 'android.permission.POST_NOTIFICATIONS'); } catch { /* before Android 13 */ } return version = sh('dumpsys', 'package', app).match(/versionName=(\S+)/)?.[1] ?? ''; },
   async open() { const ms = start(); await see(/Server setup needed/, 40_000); return { startMs: Number(ms) }; },
   async server() {
     await press(/Server setup needed/); await type(0, 'http://10.0.2.2:8080'); await closeKeyboard();
@@ -119,7 +130,8 @@ const steps = {
   async loss() {
     const before = (await state()).udp; path('loss', '2%', 'delay', '4ms', '1ms'); const seen = await watch(15_000); path('delay', '0ms'); const after = (await state()).udp;
     const used = Object.fromEntries(['messages', 'datagrams', 'nacks', 'repairs', 'keyframes'].map(k => [k, after[k] - before[k]])); if (!used.nacks) throw Error('nothing was asked again: ' + JSON.stringify(used));
-    if (seen.longestStillMs > 2500) throw Error('the picture stood still: ' + JSON.stringify(seen)); return { ...seen, ...used };
+    // One look takes up to three seconds on a small machine: a picture that had moved at every look stood still nowhere.
+    if (seen.longestStillMs > 2500 && seen.looks - seen.changes > 1) throw Error('the picture stood still: ' + JSON.stringify(seen)); return { ...seen, ...used };
   },
   async blackout() { path('loss', '100%'); await sleep(2500); path('delay', '0ms'); const at = Date.now(); const p = await moving('after a blackout of 2.5 s', 10_000); return { ...p, backAfterMs: Date.now() - at, udp: (await state()).udp }; },
   async home() {
@@ -129,15 +141,25 @@ const steps = {
   async long() { sh('input', 'keyevent', '3'); await sleep(75_000); const away = await state(); start(); const p = await moving('back after 75 s', 25_000); return { ...p, attachedWhileAway: away.attached }; },
   async rotate() {
     sh('settings', 'put', 'system', 'accelerometer_rotation', '0'); const seen = [];
-    for (const r of ['1', '0']) { sh('settings', 'put', 'system', 'user_rotation', r); await sleep(1500); seen.push(await moving('rotation ' + r, 10_000)); }
+    for (const r of ['1', '0']) { sh('settings', 'put', 'system', 'user_rotation', r); const wide = r === '1';
+      // The whole picture in the new direction, as large as the screen lets it be.
+      seen.push({ ...await moving('rotation ' + r, 15_000, p => (p.width > p.height) === wide && (p.screen[0] > p.screen[1]) === wide && Math.max(p.width, p.height) > Math.max(...p.screen) * 0.85), source: (await state()).source }); }
     return seen;
   },
   async screenOff() { sh('input', 'keyevent', '223'); await sleep(8000); sh('input', 'keyevent', '224'); await sleep(500); sh('wm', 'dismiss-keyguard'); return moving('screen on again', 15_000); },
-  async cut() { await act('cut'); await sleep(300); return moving('after a cut', 15_000); },
-  async outage() { await act('refuse'); await act('cut'); await sleep(6000); await act('accept'); return moving('after 6 s without a server', 25_000); },
+  // The session goes on after both: no second session.start at the Host.
+  async cut() { const { starts } = await state(); await act('cut'); await sleep(300); const p = await moving('after a cut', 15_000); if ((await state()).starts !== starts) throw Error('a new session instead of the same one'); return p; },
+  async outage() {
+    const { starts, frames } = await state(); await act('refuse'); await act('cut'); await sleep(6000); await act('accept'); const at = Date.now();
+    const p = await moving('after 6 s without a server', 25_000, () => true, 25_000); const after = await state();
+    if (after.starts !== starts && since('1.1.51')) throw Error('a new session instead of the same one'); return { ...p, backAfterMs: Date.now() - at, sameSession: after.starts === starts, frames: after.frames - frames };
+  },
   async crash() {
-    sh('am', 'crash', app); await until('the app to end', 10_000, () => !running()); await sleep(1500); start(); await see(/^Sign in$/, 40_000); await signIn(); await see(/Probe desktop/, 30_000);
-    const { value } = await until('the reason of the earlier end', 30_000, async () => (await (await fetch(control + '/events')).json()).find(e => e.event === 'appStarted' && e.values?.endReason !== undefined)); return value.values;
+    sh('am', 'crash', app); await until('the app to end', 10_000, () => !running()); await sleep(1500); start(); await see(/^Sign in$/, 40_000); await signIn();
+    const { value: next } = await see(/Probe desktop|^Sign out and sign in$/, 30_000), asked = /^Sign out/.test(next.label); if (asked) { tap(next.x, next.y); await see(/Probe desktop/, 30_000); }
+    if (asked && since('1.1.51')) throw Error('asked about the sign-in of its own earlier run');
+    if (!since('1.1.51') || Number(device.api) < 30) return { asked };
+    const { value } = await until('the reason of the earlier end', 30_000, async () => (await (await fetch(control + '/events')).json()).find(e => e.event === 'appStarted' && e.values?.endReason !== undefined)); return { asked, ...value.values };
   },
   async again() { return connect(); },
 };

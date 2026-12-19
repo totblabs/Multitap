@@ -44,7 +44,7 @@ import { udpDirectProtocol, directCapability, udpPeerDirectAllowed } from './udp
 import { udpTracksProtocol, udpTracksCapability, requestedUdpTracks, negotiateUdpTracks, udpTrackScope, udpTrackKey, udpTrackLocal, udpTrackSignature, udpTrackFeedback } from './udp-tracks.mjs';
 import { udpMediaProtocol, udpMediaCapability, requestedUdpMedia, negotiateUdpMedia, udpMediaAllowed, udpGrantMessage, udpKeyMessage } from './udp-media.mjs';
 import { DesktopPreviews, desktopPreviewProtocol, thumbnailCaptureProtocol, thumbnailCaptureCapability } from './desktop-previews.mjs';
-import { SessionResume, sessionResumeProtocol, hostResumeProtocol, trackResumeProtocol, resumeHeader, sessionResumeCapability, requestedSessionResume, negotiateSessionResume, hostResumeCapability, trackResumeCapability } from './session-resume.mjs';
+import { SessionResume, sessionResumeProtocol, hostResumeProtocol, trackResumeProtocol, resumeHeader, sessionResumeCapability, requestedSessionResume, negotiateSessionResume, hostResumeCapability, trackResumeCapability, provenResumeToken } from './session-resume.mjs';
 import { ChannelResume, channelResumeProtocol, channelResumeHeader, hostChannelResumeCapability } from './channel-resume.mjs';
 import { HostReadyWaits, hostReadyProtocol } from './host-ready-wait.mjs';
 import { ImeState, imeStateProtocol, imeStateCapability } from './ime-state.mjs';
@@ -1579,6 +1579,7 @@ export class Relay {
       // Never let a retired controller inject input after reset/stop or into
       // a newer controller's stream on the same reusable host channel.
       if (session.ws !== ws || this.sessions.get(session.id) !== session) return;
+      provenResumeToken(session);
       if (!this.current(session)) return this.resume.heldClientMessage(session, data, binary);
       if (!this.authorized(session)) return this.stop(session, this.revokedReason(session));
       if (Date.now() - windowStart >= 1000) { windowStart = Date.now(); count = 0; bytes = 0; }

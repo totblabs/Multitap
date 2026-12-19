@@ -668,12 +668,14 @@ Future<WebSocket> _dialResume(
   Uri uri,
   String token,
   String resumeToken,
+  Duration? answerWithin,
   void Function(ConnectRaceResult result) onConnected,
 ) => connectRelaySocket(
   uri,
   token,
   headers: {..._dialHeaders, sessionResumeHeader: resumeToken},
   onConnected: onConnected,
+  answerWithin: answerWithin,
 );
 
 /// Creates the print-v1 session of a connection the broker granted it
@@ -1081,6 +1083,13 @@ class RemoteSession extends ChangeNotifier {
   // session-resume-v1 (session_resume.dart). The token is the broker's
   // single-use one for the next resume; never logged or stored.
   String? _resumeToken;
+
+  /// resume-retry-v1: this broker takes the same token again until it has
+  /// heard from this client.
+  bool _resumeRetry = false;
+
+  /// The end of the window the resumes share until a socket brings something.
+  int? _resumeDeadlineUs;
   Completer<void>? _abandonSocket;
   bool _resumingTransport = false,
       _hostResuming = false,
@@ -2780,6 +2789,7 @@ class RemoteSession extends ChangeNotifier {
         )) {
           _lastArrivalUs = _clock.elapsedMicroseconds;
           _silenceResumed = false;
+          _resumeDeadlineUs = null;
           yield message;
         }
       } on WebSocketException catch (error) {
@@ -2814,12 +2824,13 @@ class RemoteSession extends ChangeNotifier {
         (!abandoned && !failed && (old?.closeReason ?? '').isNotEmpty)) {
       return false;
     }
-    // Spent by the attempt; the new socket's session.resumed brings the next.
-    _resumeToken = null;
     _resumingTransport = true;
     _ping = null;
     notifyListeners();
-    final deadline =
+    // The last new socket was lost before it brought anything: not at once
+    // again, and within the window that began then.
+    final unheard = _resumeDeadlineUs != null;
+    final deadline = _resumeDeadlineUs ??=
         _clock.elapsedMicroseconds + connection.resumeGraceMs * 1000;
     final silentSince = _lastArrivalUs;
     var wait = const Duration(milliseconds: 250);
@@ -2827,6 +2838,7 @@ class RemoteSession extends ChangeNotifier {
     var dials = 0;
     ConnectRaceResult? connected;
     try {
+      if (unheard) await Future<void>.delayed(wait);
       while (!_closed && _clock.elapsedMicroseconds < deadline) {
         try {
           dials++;
@@ -2840,6 +2852,7 @@ class RemoteSession extends ChangeNotifier {
                     connection.webSocketUrl,
                     _token,
                     token,
+                    _resumeRetry ? resumeAnswerWithin : null,
                     (result) => connected = result,
                   ));
           if (_closed) {
@@ -2859,10 +2872,9 @@ class RemoteSession extends ChangeNotifier {
           replaced = true;
           _transportResumes++;
           return true;
-        } on WebSocketException catch (error) {
+        } catch (error) {
           // The broker answered (spent token, ended session): never again.
-          if (error.httpStatusCode != null) return false;
-        } catch (_) {
+          if (resumeRefused(error)) return false;
           // No network yet: try again within the window.
         }
         await Future<void>.delayed(wait);
@@ -3567,7 +3579,16 @@ class RemoteSession extends ChangeNotifier {
             event['sessionId'] != connection.sessionId) {
           return;
         }
-        _resumeToken = resumeToken(event['token']) ?? _resumeToken;
+        final next = resumeToken(event['token']);
+        if (next != null) {
+          _resumeToken = next;
+          _resumeRetry = event['retry'] == true;
+          // Heard on this socket: the earlier token is spent, and nothing
+          // still on its way from a failed attempt can take the session.
+          if (event['type'] == 'session.resumed' && _ping == null) {
+            _sendPing(_clock.elapsedMicroseconds);
+          }
+        }
         // channel-resume-v1: granted with the first token, for the session.
         if (channelResumeGranted(event)) _channelResume = true;
         if (event['type'] == 'session.resumed' && _hostResuming) {
