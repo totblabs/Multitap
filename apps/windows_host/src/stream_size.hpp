@@ -141,7 +141,12 @@ inline double streamSafeScale(const StreamSizeBounds& b) {
 // every tick; frames: ticks that submitted a picture to the encoder, with the
 // capture share (source-sized, not reduced by scaling) and the convert +
 // encode share (proportional to the picture's pixels) of those ticks.
-struct EncodeHostWindow { double seconds = 0, busyMs = 0, fixedMs = 0, scalableMs = 0; uint32_t frames = 0; };
+// captured: ticks that took a new frame of the desktop, submitted or not (a
+// program can report the whole screen as drawn again while nothing changed:
+// such a tick is read and compared, and submits nothing). cpuFrames: submitted
+// frames whose picture was made by the CPU (read back and converted there) and
+// not by the GPU. A picture smaller than its source is always made by the CPU.
+struct EncodeHostWindow { double seconds = 0, busyMs = 0, fixedMs = 0, scalableMs = 0; uint32_t frames = 0, captured = 0, cpuFrames = 0; };
 // The client's latest decoder report (within the last few seconds).
 struct ClientDecodeReport { int busy = -1, backlogMs = 0; };
 // stream.decoder (client -> relay -> service -> worker): exactly type,
@@ -180,6 +185,19 @@ struct EncodeScaleMemory { uint64_t pixels = 0; EncodeLimit reason = EncodeLimit
 // still cannot be held, never below 0.5. Calm restores the size first, then the
 // rate. The rate change needs no new encoder: x264 and the MFT budget per
 // submitted frame, and the stream announces the requested rate as before.
+//
+// A desktop whose full-size picture the CPU makes (a software encoder, or a
+// hardware one that the CPU feeds) never gets a smaller picture for the Host's
+// own overload, because that does not relieve it: shrinking reads the whole
+// source and is CPU work too. Field, 2688x1340 on a desktop without a GPU: 25 ms
+// a tick at full size, 39 at 0.75 and 33 at 0.5, so the picture went 1 -> 0.75 ->
+// 0.5 -> 1 once a minute, each step a new encoder, a stall of 0.3 to 0.6 s and
+// text that blurred and came back (copy, shrink and convert alone, measured:
+// 1.8 ms at full size, 9.1 at 0.75, 4.8 at 0.5). Such a desktop gives up frames,
+// not sharpness. Who makes the full-size picture is learned at full size only: a
+// smaller one is always the CPU's, also where the GPU makes the whole one.
+// A size that is taken back soon after it was tried is tried again later each
+// time, like a rate (rateTrial, rateRetryMaximum).
 class EncodeScaleController {
  public:
   using Clock = std::chrono::steady_clock;
@@ -217,7 +235,7 @@ class EncodeScaleController {
   // The Host's work per frame changed by itself (motion-rest-v1: lossless tiles began to rest, so no frame is read
   // back to the CPU any more). A rate step up that failed under the old work says nothing about the new one: the
   // next rung is tried after the usual wait again, not after the doubled one.
-  void freshWork() { rateRetry_ = upAfterDown; rateUp_.reset(); }
+  void freshWork() { rateRetry_ = sizeRetry_ = upAfterDown; rateUp_.reset(); sizeUp_.reset(); }
 
   // One window; true when the picture size changed (restart the encoder).
   // software: the encoder is x264 or the MFT, so a frame rate step relieves it.
@@ -229,11 +247,17 @@ class EncodeScaleController {
     const double fixed = measured ? host.fixedMs / host.frames : 0, scalable = measured ? host.scalableMs / host.frames : 0;
     const double busy = host.seconds > 0 ? host.busyMs / (host.seconds * 1000) : 0;
     const double encodedFps = host.seconds > 0 ? host.frames / host.seconds : 0;
-    // Saturated capture thread that still misses the frame rate it is asked for.
-    const bool hostOverloaded = measured && busy >= overloadBusy && encodedFps < 0.92 * fps_ && fixed + scalable >= overloadWork * period;
+    // Saturated capture thread that still misses the frame rate it is asked for. A tick whose new frame turned out
+    // to be the same picture kept up as well: 30 frames taken a second with 11 of them changed is not a miss.
+    const double keptFps = host.seconds > 0 ? std::max(host.frames, host.captured) / host.seconds : 0;
+    const bool hostOverloaded = measured && busy >= overloadBusy && keptFps < 0.92 * fps_ && fixed + scalable >= overloadWork * period;
+    // The CPU makes the full-size picture: a smaller one is no relief for the Host (see above).
+    if (measured && atSource()) cpuAtSource_ = host.cpuFrames * 2 > host.frames;
+    const bool cpuMade = software || cpuAtSource_.value_or(false);
     const bool clientKnown = client && client->busy >= 0;
     const bool clientOverloaded = client && (client->busy >= overloadClientBusy || client->backlogMs >= std::max(100.0, 4 * period));
     if (hostOverloaded || clientOverloaded) { ++overloaded_; calm_ = 0; } else { overloaded_ = 0; ++calm_; }
+    if (clientOverloaded) { ++clientBehind_; clientCalm_ = 0; } else { clientBehind_ = 0; ++clientCalm_; }
 
     // Any overload: the rate first (60 -> 45 -> 30), the size only after it (a
     // desktop is read, so sharp text matters more than its rate, for every encoder and for the client's
@@ -262,15 +286,19 @@ class EncodeScaleController {
     // Capture alone over the budget (it reads the source at its own size, whatever the picture's): a smaller
     // picture cannot relieve it and only blurs text, so the size stays (field case: a VM composed on
     // Microsoft Basic Render captured in 20-33 ms, the picture went to a quarter and stopped at 0.76).
-    const bool captureBound = hostOverloaded && !clientOverloaded && fixed >= targetWork * period;
-    if (overloaded_ >= 2 && now - lastChange_ >= downInterval && target_ > floorScale + 1e-9 && !captureBound) {
-      double factor = 1; EncodeLimit why = EncodeLimit::none;
+    const bool captureBound = hostOverloaded && !clientOverloaded && (cpuMade || fixed >= targetWork * period);
+    // Where the size is not the Host's to give, the client alone must have been behind for both windows: the Host's own
+    // overload can be there all the time, and one late report of the client is none.
+    if ((cpuMade ? clientBehind_ : overloaded_) >= 2 && now - lastChange_ >= downInterval && target_ > floorScale + 1e-9 && !captureBound) {
+      double factor = 1; EncodeLimit why = clientOverloaded ? EncodeLimit::decoderLoad : EncodeLimit::none;
       const auto consider = [&](double value, EncodeLimit reason) { if (value < factor) { factor = value; why = reason; } };
-      if (hostOverloaded) { const double room = targetWork * period - fixed; consider(room > 0 && scalable > 0 ? std::sqrt(room / scalable) : 0.5, EncodeLimit::hostCpu); }
+      if (hostOverloaded && !cpuMade) { const double room = targetWork * period - fixed; consider(room > 0 && scalable > 0 ? std::sqrt(room / scalable) : 0.5, EncodeLimit::hostCpu); }
       if (clientOverloaded) consider(clientKnown && client->busy > 0 ? std::sqrt(double(targetClientBusy) / client->busy) : 0.8, EncodeLimit::decoderLoad);
       factor = std::clamp(factor, 0.5, 0.9);
       const double next = std::max(floorScale, target_ * factor);
       if (apply(next, now)) {
+        if (sizeUp_ && now - *sizeUp_ <= rateTrial) sizeRetry_ = std::min<Clock::duration>(sizeRetry_ * 2, rateRetryMaximum);
+        sizeUp_.reset();
         lastDown_ = now; downReason_ = why; reason_ = why;
         memory_ = {uint64_t(size_.first) * uint64_t(size_.second), why, fps_ < bounds_.fps ? fps_ : 0};
         overloaded_ = 0;
@@ -278,12 +306,20 @@ class EncodeScaleController {
       }
       return false;
     }
+    // Only the Host is behind now, whoever was when the rate went down: the reason says so.
+    if (hostOverloaded && !clientOverloaded && overloaded_ >= 2 && fps_ < bounds_.fps && atSource()) { downReason_ = reason_ = EncodeLimit::hostCpu; if (memory_.fps) memory_.reason = reason_; }
     // Without a declared decoder rate the safe budget is exceeded only while
     // the client measures its own decoding.
     const double cap = clientKnown ? ceiling_.scale : std::min(ceiling_.scale, safe_);
-    if (calm_ >= 2 && target_ < cap - 1e-9 && now - lastChange_ >= upInterval && (!lastDown_ || now - *lastDown_ >= upAfterDown)) {
-      double candidate = cap;
-      if (measured && scalable > 0) {
+    // Where the CPU makes the whole picture and a step down made it smaller, the way back asks the client alone: the
+    // smaller picture costs the Host more, so its calm may never come. Without that calm it ends where a stream of this
+    // source starts (the safe budget of a client that declared no rate).
+    const bool hostAside = cpuAtSource_.value_or(false) || (software && memory_.pixels);
+    const double wayBack = hostAside && calm_ < 2 ? std::min(cap, safe_) : cap;
+    if (sizeUp_ && now - *sizeUp_ > rateHeld) { sizeUp_.reset(); sizeRetry_ = upAfterDown; }
+    if ((hostAside ? clientCalm_ : calm_) >= 2 && target_ < wayBack - 1e-9 && now - lastChange_ >= upInterval && (!lastDown_ || now - *lastDown_ >= std::max<Clock::duration>(upAfterDown, sizeRetry_))) {
+      double candidate = wayBack;
+      if (measured && scalable > 0 && !hostAside) {
         const double room = upWork * period - fixed;
         double factor = room > 0 ? std::sqrt(room / scalable) : 1;
         // Below the requested rate (the picture changes less often, or capture paces it) no frame has to fit a
@@ -296,11 +332,12 @@ class EncodeScaleController {
         candidate = std::min(candidate, target_ * factor);
       }
       if (clientKnown && client->busy > 0) candidate = std::min(candidate, target_ * std::sqrt(double(upClientBusy) / client->busy));
-      if (candidate >= cap * 0.98) candidate = cap;
-      if (candidate > target_ * 1.05 || (candidate == cap && cap > target_)) {
+      if (candidate >= wayBack * 0.98) candidate = wayBack;
+      if (candidate > target_ * 1.05 || (candidate == wayBack && wayBack > target_)) {
         const auto before = size_;
         if (apply(candidate, now)) {
-          if (target_ >= cap - 1e-9) memory_ = {0, EncodeLimit::none, fps_ < bounds_.fps ? fps_ : 0};
+          sizeUp_ = now;
+          if (target_ >= wayBack - 1e-9) memory_ = {0, EncodeLimit::none, fps_ < bounds_.fps ? fps_ : 0};
           settleReason();
           return size_ != before;
         }
@@ -341,9 +378,10 @@ class EncodeScaleController {
     if (size == size_) return false;
     size_ = size; lastChange_ = now; return true;
   }
+  bool atSource() const { return size_.first >= (bounds_.sourceWidth & ~1) && size_.second >= (bounds_.sourceHeight & ~1); }
   int lowestRate() const { return std::min(30, std::clamp(bounds_.fps, 1, 240)); }
   void settleReason() {
-    if (size_.first >= (bounds_.sourceWidth & ~1) && size_.second >= (bounds_.sourceHeight & ~1)) { reason_ = fps_ < bounds_.fps ? (downReason_ != EncodeLimit::none ? downReason_ : EncodeLimit::hostCpu) : EncodeLimit::none; return; }
+    if (atSource()) { reason_ = fps_ < bounds_.fps ? (downReason_ != EncodeLimit::none ? downReason_ : EncodeLimit::hostCpu) : EncodeLimit::none; return; }
     if (target_ >= ceiling_.scale - 1e-9) reason_ = ceiling_.reason == EncodeLimit::none ? EncodeLimit::decoderSize : ceiling_.reason;
     else if (target_ >= safe_ - 1e-9 && safe_ < ceiling_.scale) reason_ = EncodeLimit::decoderRate;
     else if (downReason_ != EncodeLimit::none) reason_ = downReason_;
@@ -355,9 +393,10 @@ class EncodeScaleController {
   EncodeLimit reason_ = EncodeLimit::none, downReason_ = EncodeLimit::none;
   EncodeScaleMemory memory_;
   Clock::time_point lastChange_;
-  std::optional<Clock::time_point> lastDown_, rateUp_;  // rateUp_: the last rate step up, while it is on trial
-  Clock::duration rateRetry_ = upAfterDown;             // the wait after a step down before the next rate is tried
-  uint32_t overloaded_ = 0, calm_ = 0;
+  std::optional<Clock::time_point> lastDown_, rateUp_, sizeUp_;  // rateUp_, sizeUp_: the last step up, while it is on trial
+  Clock::duration rateRetry_ = upAfterDown, sizeRetry_ = upAfterDown;  // the wait after a step down before the next one up
+  uint32_t overloaded_ = 0, calm_ = 0, clientBehind_ = 0, clientCalm_ = 0;
+  std::optional<bool> cpuAtSource_;  // whether the CPU made the pictures when they had the source's size; empty: not seen
   int fps_ = 60;
 };
 }

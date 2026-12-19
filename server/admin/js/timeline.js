@@ -3,7 +3,7 @@
 // diagnostics events. Each entry keeps its source; times are as reported by
 // that source (client/Host PCs use their own clocks).
 import { el, button, stateDot, facts, board, detailWindow, clock, day, date, emptyState, fixed, integer, ms } from './dom.js';
-import { own, clientEvents, clientCodes, hostEvents, hostActions, hostClipboardWin32Text, hostUpdateEventStates, hostUpdateEventCodes, hostUpdateStateText, valueNames, endModules, eventLabel, auditFailures, hostUpdateCodeText, hostMediaDropText, hostPrintText, hostPrintDefaultReasonText, hostDriveText, hostDriveErrorText, hostChannelCloseCodes, hostChannelCloseText, hostUsbText, usbControllerCodes, usbControllerText, hostDisplayInventoryText, hostUsbReasons, usbRequestClassText, usbErrnoLabel, clientUsbText, clientUsbBack, hostClipboardStageText, hostClipboardFormatText, hostClipboardNoteText, hostClipboardFormatBits, hostClipboardReasons, hostClipboardCauses, hostClipboardCauseText, hostConsoleParkText, hostConsoleParkRefusalText, hostConsoleParkCauseText, hostInputKindText, hostInputLevelText, hostInputInjectorReasonText, hostFinishStepText, hostFinishDisplayCodes, hostFinishWinfspCodes, hostFinishCodeText, hostRemovalReasons, hostRemovalReasonText, hostRemovalCertificates, hostRemovalCertificateText, hostUdpProbeText, hostUdpPathText, hostUdpPathReasonText, hostHeldText, hostHeldPartText, hostSpeakerMuteText, hostSpeakerMuteCauseText, hostSpeakerMuteStepText, hostThumbnailText, hostBootStages, failureAdvice, consoleProofCodeText } from './labels.js';
+import { own, clientEvents, clientCodes, hostEvents, hostActions, hostClipboardWin32Text, hostUpdateEventStates, hostUpdateEventCodes, hostUpdateStateText, valueNames, endModules, eventLabel, auditFailures, hostUpdateCodeText, hostMediaDropText, hostPrintText, hostPrintDefaultReasonText, hostDriveText, hostDriveErrorText, hostChannelCloseCodes, hostChannelCloseText, hostUsbText, usbControllerCodes, usbControllerText, hostDisplayInventoryText, hostUsbReasons, usbRequestClassText, usbErrnoLabel, clientUsbText, clientUsbBack, hostClipboardStageText, hostClipboardFormatText, hostClipboardNoteText, hostClipboardFormatBits, hostClipboardReasons, hostClipboardCauses, hostClipboardCauseText, hostConsoleParkText, hostConsoleParkRefusalText, hostConsoleParkCauseText, hostInputKindText, hostInputLevelText, hostInputInjectorReasonText, hostFinishStepText, hostFinishDisplayCodes, hostFinishWinfspCodes, hostFinishCodeText, hostRemovalReasons, hostRemovalReasonText, hostRemovalCertificates, hostRemovalCertificateText, hostUdpProbeText, hostUdpPathText, hostUdpPathReasonText, hostHeldText, hostHeldPartText, hostHeldRequestText, hostSlowCommandText, hostSpeakerMuteText, hostSpeakerMuteCauseText, hostSpeakerMuteStepText, hostThumbnailText, hostBootStages, failureAdvice, consoleProofCodeText } from './labels.js';
 import { t } from './i18n.js';
 
 const uuid = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
@@ -416,6 +416,8 @@ export function hostEntries(hostList) {
       : v.action === 277 ? [hostHeldText[v.stage] ?? t('timeline.20', { stage: v.stage }), Number.isInteger(v.stale) ? t('timeline.220', { value: (v.stale / 1000).toFixed(1) }) : null,
         v.stage === 2 && v.cause ? t('timeline.221', { part: hostHeldPartText[v.cause] ?? v.cause, value: ((v.expected ?? 0) / 1000).toFixed(1) }) : null,
         v.stage === 4 && Number.isInteger(v.expected) ? t('timeline.222', { value: (v.expected / 1000).toFixed(1) }) : null,
+        v.stage === 5 && v.expected ? t('timeline.246', { count: v.expected }) : null,
+        v.stage === 6 && v.cause ? t('timeline.247', { request: hostHeldRequestText[v.cause] ?? v.cause }) : null,
         v.items ? t('timeline.223', { count: v.items }) : null]
       // The rate stepped back from the edge of its path (hostAction 278, apps/windows_host/src/path_edge_record.hpp):
       // the rate it left in kbit/s, the queue that stood then in ms, and the steps since the last row that got none.
@@ -429,6 +431,9 @@ export function hostEntries(hostList) {
       : v.action === 279 ? refreshCeilingDetail(v)
       // The desktop's own frame rate, as the encoder is told it.
       : v.action === 200 && v.stage === 254 && Number.isInteger(v.error) && v.error > 0 ? arrivalRateDetail(v.error)
+      // What kept the stream worker: a change of the Windows scale (ms), or one command (code << 24 | ms).
+      : v.action === 200 && v.stage === 255 && Number.isInteger(v.error) && v.error > 0 ? [t('timeline.248', { value: (v.error / 1000).toFixed(1) })]
+      : v.action === 200 && v.stage === 256 && Number.isInteger(v.error) && v.error > 0 ? [t('timeline.249', { value: ((v.error & 0xffffff) / 1000).toFixed(1), command: hostSlowCommandText[v.error >>> 24] ?? v.error >>> 24 })]
       // A launcher picture (hostAction 280): what the Host answered and the picture's size, never the picture.
       : displayTrace ? displayTrace.detail : null;
     // 282 waits and skips are recorded ok:false; only an unorderly re-arm or a re-arm that cannot happen is a problem.

@@ -24,6 +24,45 @@ EncodeHostWindow motion(uint32_t frames, double fixed, double scalable, double b
   return {1.0, busy * 1000, fixed * frames, scalable * frames, frames};
 }
 EncodeHostWindow still() { return {1.0, 20, 0, 0, 0}; }
+// Who makes a picture, as the Host does: on a desktop without a GPU always the CPU; with one the GPU, but only a
+// picture of the source's own size (a smaller one is read back and shrunk by the CPU there too).
+EncodeHostWindow onCpu(EncodeHostWindow window) { window.captured = std::max(window.captured, window.frames); window.cpuFrames = window.frames; return window; }
+EncodeHostWindow onGpu(const EncodeScaleController& controller, EncodeHostWindow window) {
+  window.captured = std::max(window.captured, window.frames); window.cpuFrames = controller.scalePermille() < 999 ? window.frames : 0; return window;
+}
+
+// A desktop without a GPU at 2688x1340 (field 2026-12-19, ms a tick): a program reports the whole screen as drawn
+// again 40 times a second and 37 % of those ticks really change it. 25 ms a tick on average at full size, and
+// shrinking costs the CPU more than the smaller picture saves: 39 ms at 0.75 and 33 at 0.5 while another program
+// wants the same CPU, which happens for twelve seconds of every minute here (`strength` times the cost); for five
+// others the screen rests. taken: the loop says which ticks took a new frame. cpu: the rule knows that the CPU makes
+// the pictures. Neither is the rule as released.
+struct Swing { int sizes = 0, smaller = 0, lowestPermille = 1000; double frames = 0, frozenMs = 0; };
+Swing textDesktop(bool taken, bool cpu, double strength, int seconds) {
+  const auto start = Clock::now();
+  EncodeScaleController c(bounds(2688, 1340, fast), {}, start);
+  Swing seen; double stall = 0;
+  for (int second = 1; second <= seconds; ++second) {
+    const double load = second % 60 >= 20 && second % 60 < 32 ? strength : 1.0, updates = second % 60 >= 45 && second % 60 < 50 ? 10 : 40;
+    const double scale = c.scalePermille() / 1000.0;
+    const double capture = (scale > 0.99 ? 10.5 : scale > 0.6 ? 19.0 : 16.5) * load;
+    // Convert and compare on every tick, the encoder only on a changed one.
+    const double same = (3.0 * scale * scale + 5.0) * load, changed = same + (8.0 + 8.0 * scale * scale) * load;
+    const double average = capture + 0.63 * same + 0.37 * changed, room = 1000 - stall;
+    const double ticks = std::min({updates, double(c.fps()), room / average}) * (room / 1000);
+    EncodeHostWindow window{1.0, std::min(room, ticks * average), 0, 0, uint32_t(ticks * 0.37)};
+    window.fixedMs = capture * window.frames; window.scalableMs = changed * window.frames;
+    if (taken) window.captured = uint32_t(ticks);
+    if (cpu) window.cpuFrames = window.frames;
+    seen.frames += window.frames; stall = 0;
+    const auto before = c.size();
+    if (c.observe(window, std::nullopt, start + std::chrono::seconds(second), cpu)) { ++seen.sizes; stall = 400; seen.frozenMs += stall; }
+    require((c.size() != before) == (stall > 0), "A size change was not reported");
+    if (c.scalePermille() < 1000) ++seen.smaller;
+    seen.lowestPermille = std::min(seen.lowestPermille, c.scalePermille());
+  }
+  return seen;
+}
 }
 
 int main() {
@@ -253,11 +292,13 @@ int main() {
     }
     ++checks;
 
-    // A software encoder's own overload lowers the capture rate first (60 -> 30
-    // here: the measured 30 ms fits neither 45 nor 30 fps at 75 %), then the
-    // size to 0.75, below that only while 30 fps still cannot be held, never
-    // below 0.5. Calm restores the size first, then the rate. (Size first took a
-    // field stream to a quarter of 5120x1440 under x264.)
+    // A software encoder's own overload lowers the capture rate only (60 -> 30
+    // here: the measured 30 ms fits neither 45 nor 30 fps at 75 %), never the
+    // size: its pictures are the CPU's, and a smaller one costs the CPU more
+    // (field 2026-12-19). A hardware encoder with GPU pictures still gets a
+    // smaller one, to 0.75, below that only while 30 fps still cannot be held,
+    // never below 0.5. Calm restores the size first, then the rate. (Size first
+    // took a field stream to a quarter of 5120x1440 under x264.)
     {
       const auto start = Clock::now();
       EncodeScaleController c(bounds(5120, 1440, fast), {}, start);
@@ -269,29 +310,173 @@ int main() {
       require(!x.observe(heavy, std::nullopt, start + std::chrono::seconds(3), true), "A rate step restarted the encoder");
       require(x.fps() == 30 && x.size() == std::pair{5120, 1440} && x.scalePermille() == 1000, "The rate did not go first");
       require(x.reason() == EncodeLimit::hostCpu && x.memory().fps == 30, "The rate step was not reported or remembered");
-      // At 30 fps the same frames are 30 of 33 ms: still overloaded, so the size, to 0.75.
+      // 30 fps not held either: the size stays.
       const auto still30 = motion(26, 3, 60);
-      require(!x.observe(still30, std::nullopt, start + std::chrono::seconds(5), true), "One window");
-      require(x.observe(still30, std::nullopt, start + std::chrono::seconds(6), true), "30 fps not held did not step the size");
-      require(x.fps() == 30 && std::abs(x.size().first - 5120 * 0.75) <= 8, "The size went below 0.75 while one step could hold 30 fps");
-      // Still not held: below 0.75, never below 0.5.
-      auto at = start + std::chrono::seconds(6);
-      for (int i = 0; i < 20; ++i) { at += std::chrono::seconds(2); (void)x.observe(still30, std::nullopt, at, true); }
-      require(x.size().first >= 2560 - 8 && x.size().first < 3840 - 8 && x.fps() == 30, "Software floor is half the source");
-      // Calm: the size back first, then the rate one rung at a time.
+      auto at = start + std::chrono::seconds(3);
+      for (int i = 0; i < 20; ++i) { at += std::chrono::seconds(2); require(!x.observe(still30, std::nullopt, at, true), "x264 got a smaller picture for the Host's overload"); }
+      require(x.size() == std::pair{5120, 1440} && x.fps() == 30 && x.reason() == EncodeLimit::hostCpu && x.memory().pixels == 0, "x264 at a rate it cannot hold");
+      // Calm: the rate back, one rung at a time.
       const auto light = motion(30, 1, 4, 0.2);
       at += std::chrono::seconds(10);
       (void)x.observe(light, std::nullopt, at, true); at += std::chrono::seconds(2);
-      require(x.observe(light, std::nullopt, at, true) && x.size() == std::pair{5120, 1440} && x.fps() == 30, "Calm did not restore the size before the rate");
-      at += std::chrono::seconds(2); require(!x.observe(light, std::nullopt, at, true) && x.fps() == 45, "Calm did not raise the rate to 45");
+      require(!x.observe(light, std::nullopt, at, true) && x.fps() == 45, "Calm did not raise the rate to 45");
       at += std::chrono::seconds(2); (void)x.observe(light, std::nullopt, at, true);
       require(x.fps() == 60 && x.reason() == EncodeLimit::none && x.memory().pixels == 0 && x.memory().fps == 0, "Calm did not restore 60 fps");
+      // A hardware encoder with GPU pictures: the size steps, to 0.75 first, then never below 0.5.
+      EncodeScaleController g(StreamSizeBounds{5120, 1440, 60, 5120, 5120, DecoderLimits{5120, 5120, 7372800, 7372800ull * 60}, {}}, {}, start);
+      (void)g.observe(onGpu(g, heavy), std::nullopt, start + std::chrono::seconds(2));
+      require(!g.observe(onGpu(g, heavy), std::nullopt, start + std::chrono::seconds(3)) && g.fps() == 30 && g.size() == std::pair{5120, 1440}, "The GPU's rate did not go first");
+      require(!g.observe(onGpu(g, still30), std::nullopt, start + std::chrono::seconds(5)), "One window");
+      require(g.observe(onGpu(g, still30), std::nullopt, start + std::chrono::seconds(6)) && g.fps() == 30 && std::abs(g.size().first - 5120 * 0.75) <= 8, "30 fps not held did not step the size to 0.75");
+      at = start + std::chrono::seconds(6);
+      for (int i = 0; i < 20; ++i) { at += std::chrono::seconds(2); (void)g.observe(onGpu(g, still30), std::nullopt, at); }
+      require(g.size().first >= 2560 - 8 && g.size().first < 3840 - 8 && g.fps() == 30, "The Host's floor is half the source");
+      at += std::chrono::seconds(10);
+      (void)g.observe(onGpu(g, light), std::nullopt, at); at += std::chrono::seconds(2);
+      require(g.observe(onGpu(g, light), std::nullopt, at) && g.size() == std::pair{5120, 1440} && g.fps() == 30, "Calm did not restore the size before the rate");
       // A resize restart keeps the rate it learned; a hardware encoder follows the same rate-first rule.
       EncodeScaleController carried(StreamSizeBounds{2560, 1440, 60, 5120, 5120, DecoderLimits{5120, 5120, 7372800, 7372800ull * 60}, {}}, {0, EncodeLimit::hostCpu, 30}, start);
       require(carried.fps() == 30 && carried.size() == std::pair{2560, 1440} && carried.reason() == EncodeLimit::hostCpu, "A remembered rate was not applied");
       EncodeScaleController gpu(StreamSizeBounds{5120, 1440, 60, 5120, 5120, DecoderLimits{5120, 5120, 7372800, 7372800ull * 60}, {}}, {}, start);
       (void)gpu.observe(heavy, std::nullopt, start + std::chrono::seconds(2));
       require(!gpu.observe(heavy, std::nullopt, start + std::chrono::seconds(3)) && gpu.fps() == 30 && gpu.size().first == 5120, "A hardware encoder's overload did not lower the rate first");
+    }
+    ++checks;
+
+    // A picture the CPU makes is never made smaller for the Host's own overload (field 2026-12-19: shrinking took the
+    // CPU longer than the whole full-size tick, and the picture blurred and came back once a minute). The rate still
+    // gives way first.
+    {
+      const auto start = Clock::now();
+      const auto hopeless = onCpu(motion(16, 12, 50));  // 62 ms a frame: 16 fps, whatever the rate asked for
+      EncodeScaleController c(bounds(2688, 1340, fast), {}, start);
+      auto at = start;
+      for (int i = 0; i < 60; ++i) { at += std::chrono::seconds(1); require(!c.observe(hopeless, std::nullopt, at, true), "A CPU picture was made smaller for the Host's overload"); }
+      require(c.size() == std::pair{2688, 1340} && c.fps() == 30 && c.reason() == EncodeLimit::hostCpu && c.memory().pixels == 0 && c.memory().fps == 30, "A CPU picture's overload did not keep the size and lower the rate");
+      // The same for an encoder in the GPU that is fed by the CPU.
+      EncodeScaleController fed(bounds(2688, 1340, fast), {}, start); at = start;
+      for (int i = 0; i < 20; ++i) { at += std::chrono::seconds(1); require(!fed.observe(hopeless, std::nullopt, at), "A GPU encoder fed by the CPU got a smaller picture"); }
+      require(fed.fps() == 30 && fed.size() == std::pair{2688, 1340}, "A GPU encoder fed by the CPU");
+      // The client's decoder still gets a smaller picture, by its own measure alone.
+      EncodeScaleController both(bounds(2688, 1340, fast), {}, start); at = start;
+      for (int i = 0; i < 8; ++i) { at += std::chrono::seconds(1); (void)both.observe(hopeless, ClientDecodeReport{950, 0}, at, true); }
+      require(both.fps() == 30 && both.reason() == EncodeLimit::decoderLoad && std::abs(both.scalePermille() - int(std::lround(1000 * std::sqrt(750.0 / 950)))) <= 2, "The client's overload did not size a CPU picture by its own measure");
+      // The client has room again while the Host still has none: whole again, once, by the client's word alone.
+      int changes = 0;
+      for (int i = 0; i < 60; ++i) { at += std::chrono::seconds(1); changes += both.observe(hopeless, ClientDecodeReport{300, 0}, at, true); }
+      require(changes == 1 && both.size() == std::pair{2688, 1340} && both.fps() == 30 && both.reason() == EncodeLimit::hostCpu, "A CPU picture stayed small after its client recovered");
+    }
+    ++checks;
+
+    // A desktop whose GPU makes the whole picture, starved so that even 30 fps cannot be held (a game): the size goes
+    // down once. The smaller picture is the CPU's, which must not be read as "the CPU makes this desktop's pictures"
+    // and send it back up, or the encoder restarts every three seconds.
+    {
+      const auto start = Clock::now();
+      EncodeScaleController c(bounds(2560, 1440, fast), {}, start); auto at = start; int changes = 0;
+      for (int second = 0; second < 300; ++second) {
+        at += std::chrono::seconds(1);
+        const bool whole = c.scalePermille() >= 999; const double cost = whole ? 38 : 31;  // ms a tick: the GPU's, or the CPU's smaller one
+        const uint32_t frames = uint32_t(std::min<double>(c.fps(), 1000 / cost));
+        changes += c.observe(onGpu(c, motion(frames, whole ? 8 : 14, cost - (whole ? 8 : 14), std::min(0.99, frames * cost / 1000))), std::nullopt, at);
+      }
+      require(changes >= 1 && changes <= 2 && c.size().first < 2560, "A starved GPU changed the picture's size again and again");
+      // The GPU has time again: whole, and it stays.
+      changes = 0;
+      for (int i = 0; i < 60; ++i) { at += std::chrono::seconds(1); changes += c.observe(onGpu(c, motion(uint32_t(c.fps()), 1, 3, 0.2)), std::nullopt, at); }
+      require(changes == 1 && c.size() == std::pair{2560, 1440} && c.fps() == 60, "A GPU with room did not get its whole picture back");
+      // A window of CPU pictures at full size (lossless tiles read the picture) and then the GPU's again: as before.
+      EncodeScaleController tiles(bounds(2560, 1440, fast), {}, start); at = start; changes = 0;
+      for (int i = 0; i < 6; ++i) { at += std::chrono::seconds(1); changes += tiles.observe(onCpu(motion(15, 12, 50)), std::nullopt, at); }
+      require(!changes && tiles.fps() == 30, "Read-back pictures of a GPU desktop were made smaller");
+      for (int i = 0; i < 3; ++i) { at += std::chrono::seconds(1); changes += tiles.observe(onGpu(tiles, motion(26, 8, 30)), std::nullopt, at); }
+      require(changes == 1 && tiles.size().first < 2560, "The GPU's own pictures lost their size steps after a read-back");
+    }
+    ++checks;
+
+    // A source beyond the safe budget of a client that declared no rate starts smaller; the Host's own overload
+    // lowers its rate and must not take it above that budget.
+    {
+      const auto start = Clock::now();
+      EncodeScaleController c(bounds(3840, 2160, windows), {}, start); auto at = start; const auto first = c.size();
+      require(first.first < 3840, "Safe start");
+      for (int i = 0; i < 60; ++i) { at += std::chrono::seconds(1); require(!c.observe(onCpu(motion(12, 20, 60)), ClientDecodeReport{300, 0}, at, true), "The Host's overload changed the size of a safe start"); }
+      require(c.size() == first && c.fps() == 30, "Safe start under the Host's overload");
+      // Carried over a resize restart the same.
+      EncodeScaleController again(bounds(3840, 2160, windows), {0, EncodeLimit::hostCpu, 30}, start); at = start;
+      for (int i = 0; i < 20; ++i) { at += std::chrono::seconds(1); require(!again.observe(onCpu(motion(12, 20, 60)), ClientDecodeReport{300, 0}, at, true), "A carried rate changed the size of a safe start"); }
+      require(again.size() == first && again.fps() == 30, "A carried rate at a safe start");
+      // Made smaller still for the client, which then has room: back to where it started and not above, the Host has none.
+      for (int i = 0; i < 4; ++i) { at += std::chrono::seconds(1); (void)c.observe(onCpu(motion(12, 20, 60)), ClientDecodeReport{960, 0}, at, true); }
+      require(c.size().first < first.first, "The client's overload at a safe start");
+      int changes = 0;
+      for (int i = 0; i < 60; ++i) { at += std::chrono::seconds(1); changes += c.observe(onCpu(motion(12, 20, 60)), ClientDecodeReport{300, 0}, at, true); }
+      require(changes == 1 && c.size() == first && c.memory().pixels == 0, "A safe start did not get its own size back, or went above it");
+    }
+    ++checks;
+
+    // The client's side of a CPU Host that is behind all the time (62 ms a picture).
+    {
+      const auto start = Clock::now(); const auto hopeless = onCpu(motion(16, 12, 50));
+      // One late report now and then is no overload of the client's.
+      EncodeScaleController blip(bounds(2688, 1340, fast), {}, start); auto at = start; int changes = 0;
+      for (int i = 1; i <= 300; ++i) { at += std::chrono::seconds(1); changes += blip.observe(hopeless, i % 20 == 0 ? ClientDecodeReport{950, 140} : ClientDecodeReport{300, 0}, at, true); }
+      require(changes == 0 && blip.size() == std::pair{2688, 1340}, "One late report of the client changed the size");
+      // A client that falls behind at full size only, and says so by its backlog alone: the size is tried again later
+      // each time (10, 20, 40, 80, 160, 320 s), and what a late report calls an overload has its name.
+      EncodeScaleController only(bounds(2688, 1340, fast), {}, start); at = start; changes = 0; int late = 0;
+      for (int i = 1; i <= 900; ++i) {
+        at += std::chrono::seconds(1);
+        const bool changed = only.observe(hopeless, only.scalePermille() >= 999 ? ClientDecodeReport{300, 400} : ClientDecodeReport{200, 0}, at, true);
+        changes += changed; if (i > 450) late += changed;
+        require(only.scalePermille() >= 999 || only.reason() == EncodeLimit::decoderLoad, "A smaller picture without its reason");
+      }
+      require(changes >= 3 && changes <= 13 && late <= 4, "A client behind at full size only was sent up and down");
+      // The same on a GPU Host with room.
+      EncodeScaleController room(bounds(2688, 1340, fast), {}, start); at = start; changes = 0;
+      for (int i = 1; i <= 900; ++i) { at += std::chrono::seconds(1); changes += room.observe(onGpu(room, motion(uint32_t(room.fps()), 1, 3, 0.2)), room.scalePermille() >= 999 ? ClientDecodeReport{300, 400} : ClientDecodeReport{200, 0}, at); }
+      require(changes >= 3 && changes <= 13, "A GPU Host sent such a client up and down");
+      // Small from the start, and only the Host is behind: after a resize that carried what the client had asked for,
+      // and after a GPU encoder gave way to x264 while the picture was small.
+      for (const auto reason : {EncodeLimit::decoderLoad, EncodeLimit::hostCpu}) {
+        EncodeScaleController carried(bounds(2688, 1340, fast), {2016ull * 1004, reason, 30}, start); at = start; changes = 0;
+        require(carried.size().first < 2688, "Carried small size");
+        for (int i = 0; i < 60; ++i) { at += std::chrono::seconds(1); changes += carried.observe(hopeless, ClientDecodeReport{300, 0}, at, true); }
+        require(changes == 1 && carried.size() == std::pair{2688, 1340} && carried.fps() == 30 && carried.memory().pixels == 0 && carried.reason() == EncodeLimit::hostCpu, "A CPU picture that started small stayed small");
+      }
+      // A source the client cannot take whole: back to its limit, not to the half it once asked for.
+      EncodeScaleController limited(bounds(5120, 1440, fast), {}, start); at = start; const auto whole = limited.size();
+      for (int i = 0; i < 8; ++i) { at += std::chrono::seconds(1); (void)limited.observe(hopeless, ClientDecodeReport{990, 0}, at, true); }
+      require(limited.size().first < whole.first, "The client's overload at its limit");
+      for (int i = 0; i < 60; ++i) { at += std::chrono::seconds(1); (void)limited.observe(hopeless, ClientDecodeReport{300, 0}, at, true); }
+      require(limited.size() == whole, "A picture at the client's limit stayed small");
+    }
+    ++checks;
+
+    // A tick whose new frame is the same picture kept up: 59 frames taken of 60 asked for and 20 of them changed is
+    // no overload, 40 taken is.
+    {
+      const auto start = Clock::now();
+      EncodeScaleController c(bounds(1920, 1080, fast), {}, start); auto at = start;
+      auto window = motion(20, 4, 14, 0.95); window.captured = 59; window.cpuFrames = 20;
+      for (int i = 0; i < 20; ++i) { at += std::chrono::seconds(1); require(!c.observe(window, std::nullopt, at, true) && c.fps() == 60 && c.reason() == EncodeLimit::none, "Unchanged frames were counted as missed ones"); }
+      window.captured = 40;
+      for (int i = 0; i < 4; ++i) { at += std::chrono::seconds(1); (void)c.observe(window, std::nullopt, at, true); }
+      require(c.fps() == 30 && c.reason() == EncodeLimit::hostCpu && c.size() == std::pair{1920, 1080}, "A thread that misses the desktop's frames was not overloaded");
+    }
+    ++checks;
+
+    // The field's swing, ten minutes of it: with what the released loop told, the picture goes down and back every minute;
+    // with what the loop knows now it stays whole, and no fewer changes reach the encoder.
+    Swing released, kept;
+    {
+      released = textDesktop(false, false, 1.3, 600); kept = textDesktop(true, true, 1.3, 600);
+      require(released.sizes >= 20 && released.lowestPermille <= 500 && released.smaller >= 120, "The field's swing was not reproduced with the released inputs");
+      // Each half of the fix alone, and a load no rule can carry: knowing the taken frames is not enough there.
+      const auto taken = textDesktop(true, false, 1.7, 600), both = textDesktop(true, true, 1.7, 600);
+      require(textDesktop(true, false, 1.3, 600).sizes == 0 && taken.sizes >= 10 && both.sizes == 0 && both.frames >= taken.frames, "A heavier load still moved the size");
+      require(kept.sizes == 0 && kept.smaller == 0 && kept.lowestPermille == 1000, "A text desktop without a GPU still changed its size");
+      require(kept.frames >= released.frames, "Full size carried fewer changes than the swing did");
     }
     ++checks;
 
@@ -349,6 +534,7 @@ int main() {
         require(!streamDecoderReport(parse(bad)), "Malformed decoder report accepted");
     }
     ++checks;
+    std::cout << "{\"kind\":\"text-desktop-swing\",\"releasedSizeChanges\":" << released.sizes << ",\"releasedSecondsSmaller\":" << released.smaller << ",\"releasedFrames\":" << released.frames << ",\"sizeChanges\":" << kept.sizes << ",\"secondsSmaller\":" << kept.smaller << ",\"frames\":" << kept.frames << "}\n";
     std::cout << "{\"kind\":\"stream-size-v1\",\"checks\":" << checks << ",\"capture\":false,\"encoder\":false,\"display\":false,\"network\":false}\n";
     return 0;
   } catch (const std::exception& error) {

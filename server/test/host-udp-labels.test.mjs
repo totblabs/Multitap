@@ -2,7 +2,7 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { readFileSync, existsSync } from 'node:fs';
 import { hostEntries } from '../admin/js/timeline.js';
-import { hostActions, hostUdpProbeText, hostUdpPathText, hostUdpPathReasonText, hostHeldText, hostHeldPartText } from '../admin/js/labels.js';
+import { hostActions, hostUdpProbeText, hostUdpPathText, hostUdpPathReasonText, hostHeldText, hostHeldPartText, hostHeldRequestText, hostSlowCommandText } from '../admin/js/labels.js';
 
 // The Host sources are not part of the Linux QA stage; those cross-checks run where apps/ exists.
 const source = name => new URL(`../../apps/windows_host/src/${name}`, import.meta.url);
@@ -78,12 +78,41 @@ test('The Host that stood still is named: whose wait, how long, and what that st
   assert.deepEqual(unknown.detail, ['단계 9', '1.5초 동안'], 'an unknown stage stays visible as its number');
 });
 
+test('A command the stream worker left waiting, and one that kept it, are named', () => {
+  const [queue, request, odd, scale, command, other, empty] = entries([
+    { action: 277, stage: 5, ok: false, stale: 2900, expected: 41, cause: 0, items: 0 },
+    { action: 277, stage: 6, ok: false, stale: 1800, expected: 0, cause: 2, items: 0 },
+    { action: 277, stage: 6, ok: false, stale: 1800, expected: 0, cause: 77, items: 0 },
+    { action: 200, stage: 255, ok: true, error: 2838 },
+    { action: 200, stage: 256, ok: true, error: (3 << 24) | 1250 },
+    { action: 200, stage: 256, ok: true, error: 200 * 2 ** 24 + 700 },
+    { action: 200, stage: 256, ok: true, error: 0 }]);
+  assert.deepEqual(queue.detail, ['스트리밍 작업이 명령을 한동안 가져가지 않음', '2.9초 동안', '뒤에 기다린 명령 41개']);
+  assert.deepEqual(request.detail, ['앱의 요청 하나를 처리하는 데 오래 걸림', '1.8초 동안', '요청: 화면 크기 변경']);
+  assert.deepEqual(odd.detail.at(-1), '요청: 77', 'an unknown request stays visible as its number');
+  assert.deepEqual(scale.detail, ['Windows 배율을 바꾸는 데 2.8초 걸림']);
+  assert.notEqual(scale.failure, true, 'a slow change of the scale is no failed start');
+  assert.deepEqual(command.detail, ['명령 하나에 1.3초 걸림: 클립보드']);
+  assert.deepEqual(other.detail, ['명령 하나에 0.7초 걸림: 200'], 'an unknown command stays visible as its number');
+  assert.ok(!empty.detail.some(text => text.includes('명령')), 'an empty record stays as its numbers');
+});
+
+test('The command and request labels cover what the Host records', { skip: !hostSources }, () => {
+  const held = readFileSync(source('held_record.hpp'), 'utf8'), commands = readFileSync(source('worker_commands.hpp'), 'utf8'), stages = readFileSync(source('stream_prepare_diagnostics.hpp'), 'utf8');
+  assert.match(held, /`cause`: 1 sign-in, 2 a resize, 3 input,\r?\n\/\/ +4 a game controller, 5 anything else/);
+  assert.equal(Object.keys(hostHeldRequestText).length, 5);
+  assert.match(commands, /return code << 24 \| uint32_t\(ms > 0xffffffu \? 0xffffffu : ms\);/);
+  const codes = [...new Set([...commands.slice(commands.indexOf('inline uint32_t slowCommandCode')).split('\n}')[0].matchAll(/return (\d+);/g)].map(match => Number(match[1])))].filter(code => code);
+  assert.deepEqual(codes.sort((a, b) => a - b), Object.keys(hostSlowCommandText).map(Number));
+  assert.match(stages, /displayScaleSlowStage=55,slowCommandStage=56;/);
+});
+
 test('The stand-still labels cover every stage and part the Host records', { skip: !hostSources }, () => {
   const numbers = (text, pattern) => [...text.match(pattern)[1].matchAll(/=\s*(\d+)/g)].map(match => Number(match[1]));
   const held = readFileSync(source('held_record.hpp'), 'utf8'), loop = readFileSync(source('service_loop_guard.hpp'), 'utf8');
   assert.match(held, /heldAction=277;/);
   const stages = numbers(held, /enum class HeldStage:uint32_t\{([^}]*)\}/), parts = numbers(loop, /enum class ServiceLoopPart : uint32_t \{([^}]*)\}/);
-  assert.deepEqual(stages, [1, 2, 3, 4]);
+  assert.deepEqual(stages, [1, 2, 3, 4, 5, 6]);
   assert.equal(parts.length, 13);
   for (const stage of stages) assert.ok(hostHeldText[stage], `held stage ${stage} has no label`);
   for (const part of parts) assert.ok(hostHeldPartText[part], `loop part ${part} has no label`);

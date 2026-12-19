@@ -1749,7 +1749,7 @@ class Agent {
           if(stall.gapTick){stall.gapTick=false;stall.wait=stall.tickWait;stall.capture=capture.lastCaptureMs();stall.convert=capture.lastConvertMs();stall.encode=encodeMs;}
           // stream-size-v1: this tick's work; capture is source-sized, convert +
           // encode follow the picture's pixels.
-          if (scaler) { scaleWindow.busyMs += capture.lastCaptureMs() + capture.lastConvertMs() + encodeMs; if (submitted) { ++scaleWindow.frames; scaleWindow.fixedMs += capture.lastCaptureMs(); scaleWindow.scalableMs += capture.lastConvertMs() + encodeMs; } }
+          if (scaler) { scaleWindow.busyMs += capture.lastCaptureMs() + capture.lastConvertMs() + encodeMs; if (capture.frameUpdated()) ++scaleWindow.captured; if (submitted) { ++scaleWindow.frames; if (!gpuPicture) ++scaleWindow.cpuFrames; scaleWindow.fixedMs += capture.lastCaptureMs(); scaleWindow.scalableMs += capture.lastConvertMs() + encodeMs; } }
           if (seconds >= 1.0) {
             // hostAction 200 stage 246 kind 10: this worker injects the stream's input itself (no system injector)
             // and the window in front belongs to a process above it, so Windows drops that input without an

@@ -486,12 +486,17 @@ sides, whole 16x16 macroblocks) within the box, the declared sides, pixels per
 frame and pixels per second at the session's fps, and an optional
 `settings.json` `videoPixelBudget` administrator cap (unset: no cap). A decoder
 without a declared rate starts at the safe budget and goes above it only while
-the client's decode reports show headroom. The Host then steps the scale down
-on measured overload: two consecutive ~1 s windows in which its capture thread
-was at least 90 % busy, missed 92 % of the frame rate and spent at least 90 %
+the client's decode reports show headroom. The Host then gives way on measured
+overload: two consecutive ~1 s windows in which its capture thread was at least
+90 % busy, took less than 92 % of the frames asked for and spent at least 90 %
 of a frame interval per encoded frame, or in which the client reported a
 decoder busy share of at least 900 per mille or a backlog of at least four
-frame intervals (100 ms minimum). A step targets 75 % of a frame interval
+frame intervals (100 ms minimum). A frame it took and found unchanged counts as
+taken. The frame rate goes down first, to 30 at the lowest; the scale only
+after it. The Host's own overload steps the scale down only where the GPU makes
+the whole picture: the CPU shrinks a picture more slowly than it encodes the
+whole one, so a desktop without a GPU (a software encoder, or an encoder the CPU
+feeds) keeps its size and gives up frames. A step targets 75 % of a frame interval
 (conversion and encoding scale with the picture's pixels, capture does not) or
 750 per mille busy, between 10 % and 50 % per step, never below a quarter of
 the source and at most every 3 s. It steps back up after two calm windows, 2 s

@@ -172,7 +172,11 @@ export const hostUdpPathReasonText = { 1: t('labels.hostUdpPathReasonText.1'), 2
 // stale: how long (ms); stage 2: cause = the slowest part of the service loop's pass (ServiceLoopPart, service_loop_guard.hpp)
 // and expected = that part (ms); stage 4: expected = how much of the gap the relay spent handing the packet before it on (ms);
 // items: waits of the same stage that got no row since the last one.
-export const hostHeldText = { 1: t('labels.hostHeldText.1'), 2: t('labels.hostHeldText.2'), 3: t('labels.hostHeldText.3'), 4: t('labels.hostHeldText.4') };
+export const hostHeldText = { 1: t('labels.hostHeldText.1'), 2: t('labels.hostHeldText.2'), 3: t('labels.hostHeldText.3'), 4: t('labels.hostHeldText.4'), 5: t('labels.hostHeldText.5'), 6: t('labels.hostHeldText.6') };
+// Whose message kept the session (stage 6), and the command that kept the stream worker (hostAction 200 stage 256:
+// apps/windows_host/src/worker_commands.hpp).
+export const hostHeldRequestText = { 1: t('labels.hostHeldRequestText.1'), 2: t('labels.hostHeldRequestText.2'), 3: t('labels.hostHeldRequestText.3'), 4: t('labels.hostHeldRequestText.4'), 5: t('labels.hostHeldRequestText.5') };
+export const hostSlowCommandText = { 1: t('labels.hostSlowCommandText.1'), 2: t('labels.hostSlowCommandText.2'), 3: t('labels.hostSlowCommandText.3'), 4: t('labels.hostSlowCommandText.4'), 5: t('labels.hostSlowCommandText.5'), 6: t('labels.hostSlowCommandText.6'), 7: t('labels.hostSlowCommandText.7'), 8: t('labels.hostSlowCommandText.8'), 9: t('labels.hostSlowCommandText.9'), 10: t('labels.hostSlowCommandText.10') };
 export const hostHeldPartText = { 1: t('labels.hostHeldPartText.1'), 2: t('labels.hostHeldPartText.2'), 3: t('labels.hostHeldPartText.3'), 4: t('labels.hostHeldPartText.4'), 5: t('labels.hostHeldPartText.5'), 6: t('labels.hostHeldPartText.6'), 7: t('labels.hostHeldPartText.7'), 8: t('labels.hostHeldPartText.8'), 9: t('labels.hostHeldPartText.9'), 10: t('labels.hostHeldPartText.10'), 11: t('labels.hostHeldPartText.11'), 12: t('labels.hostHeldPartText.12'), 13: t('labels.hostHeldPartText.13') };
 // hostAction 298 (apps/windows_host/src/speaker_mute.hpp): a local PC's own speakers while it is streamed. stage: what happened;
 // cause: why (stages 1, 2, 5, 6) or the step that failed (stage 3); error: its HRESULT; items: output devices kept in the record.
