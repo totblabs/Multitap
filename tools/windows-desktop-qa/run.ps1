@@ -51,6 +51,8 @@ function Remove-Host([string]$log) {
     records = @(Get-ChildItem $private -File -ErrorAction SilentlyContinue | ForEach-Object { $phase = try { (Get-Content -LiteralPath $_.FullName -Raw | ConvertFrom-Json).phase } catch { 'not read' }; "$($_.Name): $phase" }) } }
   $before = & $look
   $at = Get-Date; $p = Start-Process msiexec.exe -ArgumentList '/x', $entry[0].PSChildName, '/passive', '/norestart', '/l*v', "`"$Out\$log`"" -PassThru; if (-not $p.WaitForExit(300000)) { $p.Kill(); throw 'not within 5 minutes' }
+  # How long the removal took, and apart from it what this looking around took.
+  $took = [int]((Get-Date) - $at).TotalSeconds
   $left = [ordered]@{}; $service = Get-Service MultitapHost -ErrorAction SilentlyContinue; if ($service) { $left.service = "$($service.Status)" }
   $files = @(Get-ChildItem (Join-Path $env:ProgramFiles 'Multitap') -Recurse -File -ErrorAction SilentlyContinue | Where-Object { $_.FullName -notlike '*\Multitap\Client\*' }); if ($files) { $left.files = @($files | Select-Object -First 5 -ExpandProperty FullName) }
   $nodes = @(Get-PnpDevice -Class Display -ErrorAction SilentlyContinue | Where-Object { $_.InstanceId -like 'ROOT\DISPLAY\*' }); if ($nodes) { $left.displays = @($nodes.InstanceId) }
@@ -62,7 +64,7 @@ function Remove-Host([string]$log) {
   $events = @(Get-ChildItem (Join-Path $env:ProgramData 'Multitap') -Recurse -Filter 'events*.jsonl' -ErrorAction SilentlyContinue | Sort-Object LastWriteTime | ForEach-Object { [IO.File]::ReadAllLines($_.FullName) })
   $events | Select-Object -Last 400 | Set-Content (Join-Path $Out "$log.events.jsonl") -Encoding UTF8
   $cleanup = "$($events -match '"action":285' | Select-Object -Last 1)"; $after = & $look
-  [ordered]@{ exit = $p.ExitCode; seconds = [int]((Get-Date) - $at).TotalSeconds; left = $left; cleanup = $cleanup; before = $before; after = $after }
+  [ordered]@{ exit = $p.ExitCode; seconds = $took; looked = [int]((Get-Date) - $at).TotalSeconds - $took; left = $left; cleanup = $cleanup; before = $before; after = $after }
 }
 
 $os = Get-CimInstance Win32_OperatingSystem

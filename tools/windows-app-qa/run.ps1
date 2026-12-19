@@ -80,7 +80,7 @@ try {
   if ($From) {
     # The update with a desktop open: the app closes, the new one opens by itself.
     App-Step 'update' {
-      Run-Setup $Installer
+      $done = Run-Setup $Installer; $done.calmAfter = Wait-Calm; $done
     } -Needed
     App-Step 'afterUpdate' { if (-not (App-Ids)) { $null = Start-Process $app }; $null = Wait-For 'the sign-in' 40 { Find-Words $apps '^Sign in$' }; Sign-In; $null = Wait-For 'the desktop list' 30 { Find-Words $apps 'Probe desktop' }; Connect }
   }
@@ -89,6 +89,14 @@ try {
     App-Ids | ForEach-Object { Stop-Process -Id $_ -Force }; Start-Sleep 2; $null = Start-Process $app; $null = Wait-For 'the sign-in' 40 { Find-Words $apps '^Sign in$' }; Sign-In
     $next = Wait-For 'the desktop list' 30 { Find-Words $apps 'Probe desktop|^Sign out and sign in$' }; if ($next.Current.Name -match '^Sign out') { throw 'asked about the sign-in of its own earlier run' }
     (Wait-For 'the record of the earlier end' 60 { Invoke-RestMethod "$control/events" | ForEach-Object { $_ } | Where-Object { $_.event -eq 'appStarted' -and "$($_.code)$($_ | ConvertTo-Json -Compress -Depth 6)" -match 'app_ended' } | Select-Object -First 1 })
+  }
+  # The same five times more: how long from the start to the desktop list, and that none stays at the sign-in.
+  App-Step 'starts' {
+    foreach ($round in 1..5) {
+      App-Ids | ForEach-Object { Stop-Process -Id $_ -Force }; Start-Sleep 1; $at = Get-Date; $null = Start-Process $app; $null = Wait-For "start $round, the sign-in" 40 { Find-Words $apps '^Sign in$' }; $seen = [int]((Get-Date) - $at).TotalMilliseconds
+      Sign-In; $at = Get-Date; $next = Wait-For "start $round, the desktop list" 30 { Find-Words $apps 'Probe desktop|^Sign out and sign in$' }; if ($next.Current.Name -match '^Sign out') { throw "start $round asked about the sign-in of its own earlier run" }
+      [ordered]@{ signInMs = $seen; listMs = [int]((Get-Date) - $at).TotalMilliseconds }
+    }
   }
   App-Step 'afterKill' { Connect }
   # What "Uninstall" in Windows settings runs.
