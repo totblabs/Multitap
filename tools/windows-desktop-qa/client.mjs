@@ -2,7 +2,7 @@
 //   node client.mjs <origin> <control> <out folder>
 import { writeFileSync } from 'node:fs';
 import { join } from 'node:path';
-import { connect, desktop, now, oneDisplay, out, seen, signIn, sleep, state, until } from './viewer.mjs';
+import { connect, desktop, now, oneDisplay, out, seen, signIn, signOut, sleep, state, until } from './viewer.mjs';
 
 const steps = []; let stream;
 async function step(name, run) {
@@ -25,4 +25,5 @@ if (await step('connect', async () => { stream = await connect(1600, 900, { keep
   await step('end', async () => { const closed = await stream.stop(); await sleep(6000); return { closed, desktop: size(), sessions: (await state()).sessions.length }; });
   await step('again', async () => { await oneDisplay(); stream = await connect(1600, 900, { audio: false }); await stream.pictures(30, 15_000); const ms = stream.firstPictureMs; await stream.stop(); return { firstPictureMs: ms }; });
 }
+await step('signOut', signOut);
 process.exit(steps.every(s => s.ok) ? 0 : 1);

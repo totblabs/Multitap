@@ -21,6 +21,7 @@ export const seen = () => existsSync(join(out, 'screen-events.txt')) ? readFileS
 export async function until(what, ms, test, every = 20) { const began = now(); for (;;) { const value = await test(); if (value) return { value, ms: Math.round(now() - began) }; if (now() - began > ms) throw Error(`${what}: not within ${ms} ms`); await sleep(every); } }
 
 export async function signIn() { token = null; token = (await api('/api/v1/auth/login', { username: 'probe', password: 'Probe-desk-1280' })).sessionToken; }
+export async function signOut() { await api('/api/v1/auth/logout', {}); token = null; }
 export const desktop = async () => (await api('/api/v1/desktops')).desktops[0];
 // A new Host has two virtual monitors; the apps ask for one before a single-window connection (prepareStreamDisplayCount).
 const single = d => d.display?.activeCount === 1 && !d.display.stale && !d.display.busy && d.host?.capabilities?.monitors?.length === 1 && d.host.capabilities.monitors[0].id === '0';

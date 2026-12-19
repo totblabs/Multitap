@@ -4,7 +4,7 @@
 //   node soak.mjs <origin> <control> <out folder> <minutes> [seed]
 import { appendFileSync, existsSync, readFileSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
-import { act, connect, now, oneDisplay, out, signIn, sleep, state, until } from './viewer.mjs';
+import { act, connect, now, oneDisplay, out, signIn, signOut, sleep, state, until } from './viewer.mjs';
 
 const minutes = Number(process.argv[5]), seed = Number(process.argv[6] ?? 1); if (!(minutes > 0)) throw Error('how many minutes?');
 let random = seed >>> 0; const roll = n => { random = (Math.imul(random, 1664525) + 1013904223) >>> 0; return Math.floor(random / 2 ** 32 * n); };
@@ -41,11 +41,11 @@ while (now() < end) {
   row.ms = Math.round(now() - at); note(row);
   if (!row.ok) { // Not tried again: the next action starts from a new connection.
     try { stream.ws?.terminate(); await sleep(2000); await until('the session to be gone', 60_000, async () => (await state()).sessions.length === 0, 500).catch(() => act('cut')); stream = await start(); }
-    catch (error) { note({ at: new Date().toISOString(), name: 'recover', ok: false, error: String(error.message ?? error).slice(0, 500) }); await sleep(30_000); if (rows.slice(-6).filter(r => r.name === 'recover').length >= 3) break; try { await signIn(); stream = await start(); } catch { } }
+    catch (error) { note({ at: new Date().toISOString(), name: 'recover', ok: false, error: String(error.message ?? error).slice(0, 500) }); await sleep(30_000); if (rows.slice(-6).filter(r => r.name === 'recover').length >= 3) break;  }
   }
   if (now() > nextLine) { nextLine += 600_000; console.log(`${Math.round((now() - began) / 60_000)} min: ${rows.length} actions, ${rows.filter(r => !r.ok).length} failed`); }
 }
-try { await stream.stop(); } catch { }
+try { await stream.stop(); await signOut(); } catch { }
 
 // What each action took, and whether a process of the Host grew: its last quarter against its second one.
 const by = {}; for (const r of rows) { const b = by[r.name] ??= { times: 0, failed: 0, ms: [] }; b.times++; if (!r.ok) b.failed++; const v = r.value?.ms ?? r.value?.pictureMs ?? r.value?.firstPictureMs; if (v !== undefined) b.ms.push(v); }
