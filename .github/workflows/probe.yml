@@ -15,9 +15,7 @@ jobs:
         run: |
           for /f "usebackq delims=" %%i in (`"C:\Program Files (x86)\Microsoft Visual Studio\Installer\vswhere.exe" -latest -products * -property installationPath`) do call "%%i\VC\Auxiliary\Build\vcvars64.bat"
           cl /nologo /DNOMINMAX /DWIN32_LEAN_AND_MEAN /EHsc /O2 /std:c++20 /permissive- /utf-8 /MT tools\probes\capture_race.cpp /Fe:race.exe windowsapp.lib advapi32.lib user32.lib
-      - name: Ask, let go, ask again
+          cl /nologo /DNOMINMAX /DWIN32_LEAN_AND_MEAN /EHsc /O2 /std:c++20 /permissive- /utf-8 /MT tools\probes\capture_mode.cpp /Fe:mode.exe windowsapp.lib advapi32.lib user32.lib
+      - name: A display change, then a request
         shell: cmd
-        run: race.exe 300
-      - name: The same, waiting for the service to settle
-        shell: cmd
-        run: race.exe 300 settle
+        run: mode.exe 60
