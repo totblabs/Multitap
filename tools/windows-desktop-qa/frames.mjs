@@ -18,18 +18,22 @@ for (const [name, [w, h]] of files) {
     const { stdout: raw, stderr } = run('ffmpeg', ['-v', 'error', '-i', file, '-f', 'rawvideo', '-pix_fmt', 'rgb24', '-']), size = w * h * 3, count = raw.length / size;
     if (String(stderr).trim()) throw Error('the decoder complained: ' + String(stderr).slice(0, 300));
     if (!Number.isInteger(count) || count < 20) throw Error(`${count} pictures`);
-    const at = (n, x, y) => { const o = n * size + (y * w + x) * 3; return [raw[o], raw[o + 1], raw[o + 2]]; }, places = new Set(); let worst = 0;
+    const at = (n, x, y) => { const o = n * size + (y * w + x) * 3; return [raw[o], raw[o + 1], raw[o + 2]]; }, places = new Set(); let worst = 0, first = null, early = '';
+    // The desktop has the new size a moment before the picture on it is drawn anew: up to fifteen pictures may show the
+    // earlier one; from the first right one on, all must be right.
     for (let n = 0; n < count; n++) {
+      let wrong = '';
       // Nine places in each quarter, away from the line the square walks on.
       for (const [colour, left, top] of [['red', 0, 0], ['lime', 1, 0], ['blue', 0, 1], ['yellow', 1, 1]]) for (const a of [.1, .25, .4]) for (const b of [.05, .2, .38]) {
         const x = Math.round(w * (left ? .5 + a : a)), y = Math.round(h * (top ? 1 - b : b)), d = off(at(n, x, y), want[colour]);
-        worst = Math.max(worst, d); if (d > 24) throw Error(`picture ${n}: ${at(n, x, y)} at ${x},${y}, not ${colour}`);
+        if (d > 24) wrong ||= `picture ${n}: ${at(n, x, y)} at ${x},${y}, not ${colour}`; else if (first !== null) worst = Math.max(worst, d);
       }
-      const white = []; for (let x = 0; x < w; x++) if (at(n, x, h >> 1).every(v => v > 225)) white.push(x);
+      if (wrong) { if (first !== null || n >= 15) throw Error(wrong); early = wrong; continue; }
+      first ??= n; const white = []; for (let x = 0; x < w; x++) if (at(n, x, h >> 1).every(v => v > 225)) white.push(x);
       if (white.length > 8) places.add(white[0]);
     }
-    Object.assign(row, { pictures: count, worstColourError: worst, squarePlaces: places.size });
-    if (places.size < count / 4) throw Error(`the square was at ${places.size} places in ${count} pictures`);
+    if (first === null) throw Error(early); Object.assign(row, { pictures: count, firstRight: first, worstColourError: worst, squarePlaces: places.size });
+    if (places.size < (count - first) / 4) throw Error(`the square was at ${places.size} places in ${count} pictures`);
     row.ok = true;
   } catch (error) { row.error = String(error.message ?? error); }
   console.log(row.ok ? 'PASS' : 'FAIL', JSON.stringify(row));
