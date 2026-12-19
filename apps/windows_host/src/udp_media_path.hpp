@@ -350,12 +350,20 @@ class UdpMediaPath {
       return;
     }
     const bool fresh=feedbackAt_&&nowUs-feedbackAt_<udpcore::feedbackSilenceUs;bool ask=false;
+    if(const uint32_t tiles=wssTiles_.load();tiles!=tilesSeen_){tilesSeen_=tiles;tilesAt_=nowUs;}
     {std::lock_guard lock(mutex_);
       if(route_==Route::armed){if(!fresh)route_=Route::wss;}
       else if(route_==Route::wss&&fresh&&!over_&&!ended_&&sender_->proven()&&backoff_.mayProbe(nowUs)){
         // The leg can start after the stream's first IDR went by unseen: that needs
         // a key frame of its own on WebSocket before one may go on UDP.
-        if(firstKey_){route_=Route::armed;ask=true;}
+        if(firstKey_){
+          // The key frame on UDP overtakes a tile packet still under way on WebSocket, and the client drops what comes
+          // from the path it left: a gap in the tiles, which sends them all again. So the switch waits until no tile
+          // packet has left for tileQuietUs (a new stream sends its whole picture in tiles in the first second or
+          // two), and for tileQuietMostUs at most: some desktops never stop sending them.
+          if(!readyAt_)readyAt_=nowUs;
+          if(!tilesAt_||nowUs-tilesAt_>=tileQuietUs||nowUs-readyAt_>=tileQuietMostUs){route_=Route::armed;readyAt_=0;ask=true;}
+        }
         else if(!firstKeyAsked_){firstKeyAsked_=true;ask=true;}
       }
     }
@@ -378,6 +386,7 @@ class UdpMediaPath {
   std::unique_ptr<udpcore::Sender> sender_;std::unique_ptr<udpcore::Sealer> sealer_;std::unique_ptr<udpcore::Opener> opener_;
   udpcore::ProbeBackoff backoff_;std::array<uint8_t,udpcore::maxDatagram> datagram_{};
   bool onUdp_=false,over_=false,holding_=false;uint64_t switchedAt_=0,feedbackAt_=0,keyFrameAt_=0,lossAt_=0;uint32_t received_=0,lost_=0;
+  static constexpr uint64_t tileQuietUs=250000,tileQuietMostUs=4000000;uint64_t tilesAt_=0,readyAt_=0;uint32_t tilesSeen_=0;
   static constexpr int udpSilentRetries=2;int silentRetries_=0;UdpPathPause pause_;
   UdpReturnLate late_;bool patient_=false,returning_=false;uint64_t leftAt_=0;  // return-late-v1
   static constexpr uint64_t refusedRecordUs=10000000;uint64_t refusedRecorded_=0,refusedAt_=0;uint32_t sendError_=0;
