@@ -11,9 +11,11 @@
 // with a stream session.stop "server_stopping" before it drops the channel.
 // After such an end the waits are 250 ms, 500 ms, then 1 s, each 80-120 %
 // (jitter: Hosts of one broker do not all arrive at once), for at most
-// restartMs.size() dials; then the released 2 s. A restart sequence starts at
-// most once per rearmMs, so a broker that keeps accepting and closing with 1012
-// is not dialled faster.
+// restartMs.size() dials; then the released 2 s. Within rearmMs at most
+// sequences of them start, so a broker that keeps accepting and closing with
+// 1012 is not dialled faster than once per 15 s on average; a channel lost again
+// a few seconds after it came back (a proxy that reloads twice, a path that
+// flaps) does not leave its picture dark for the 2 s.
 //
 // A lost channel takes the same steps. Field 11-30 to 12-06: the channels of
 // all Hosts dropped within the same seconds 15 times (no close frame, mostly
@@ -28,7 +30,8 @@ class BrokerReconnectWait {
  public:
   static constexpr uint32_t normalMs = 2000;
   static constexpr std::array<uint32_t, 6> restartMs{250, 500, 1000, 1000, 1000, 1000};
-  static constexpr uint64_t rearmMs = 15000;
+  static constexpr uint64_t rearmMs = 45000;
+  static constexpr size_t sequences = 3;
   // How long a dial may wait for the answer to its connection request. WinHTTP counts this in steps of 4 s (measured
   // 12-19: 8000 gives up after 12.0 s, anything up to 3000 after 4.0 s). A request that got lost while the broker's proxy
   // started cost those 12 s: field 12-14, 12.4 s on two Hosts at once, with the picture up and nobody's mouse or keyboard
@@ -39,7 +42,7 @@ class BrokerReconnectWait {
   // channel was lost (hostChannelLost). random: any value (the jitter). The
   // wait in milliseconds.
   uint32_t next(bool fast, uint64_t nowMs, uint32_t random) {
-    if (fast && (!armed_ || nowMs - armedAt_ >= rearmMs)) { armed_ = fast_ = true; armedAt_ = nowMs; step_ = 0; }
+    if (fast && !fast_ && (armed_ < sequences || nowMs - armedAt_[armed_ % sequences] >= rearmMs)) { armedAt_[armed_++ % sequences] = nowMs; fast_ = true; step_ = 0; }
     if (!fast_ || step_ >= restartMs.size()) { fast_ = false; return normalMs; }
     const uint32_t base = restartMs[step_++];
     return base * 4 / 5 + uint32_t(uint64_t(random % 1001) * (base * 2 / 5) / 1000);
@@ -49,7 +52,7 @@ class BrokerReconnectWait {
   bool restarting() const { return fast_; }
   uint32_t connectMs() const { return fast_ ? fastConnectMs : normalConnectMs; }
  private:
-  uint64_t armedAt_ = 0; size_t step_ = 0; bool armed_ = false, fast_ = false;
+  std::array<uint64_t, sequences> armedAt_{}; size_t armed_ = 0, step_ = 0; bool fast_ = false;
 };
 // The end of a channel was a broker restart: its close frame said 1012, or the
 // broker's session.stop said server_stopping at most 5 s before.

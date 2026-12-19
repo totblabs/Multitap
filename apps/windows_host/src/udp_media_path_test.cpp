@@ -574,6 +574,19 @@ Bytes tiles(uint64_t pts,uint32_t sequence,bool named){
   Bytes bytes=media(1,false,pts,(named?28:24)+60);bytes[12]='T';bytes[13]='S';bytes[14]='L';bytes[15]=named?'2':'1';
   for(int n=0;n<4;++n)bytes[20+n]=uint8_t(sequence>>(8*n));return bytes;
 }
+// The switch waits for the tiles of a new stream to be through, and not for ever.
+void tilesFirst(){
+  {Link link;require(!route(link,video(1000,true)),"The first IDR did not stay on WebSocket");link.handshake();
+    uint32_t n=0;for(int at=0;at<1500;at+=50){require(!route(link,tiles(2000+at,++n,false)),"A tile packet left WebSocket before the switch");link.step(50);}
+    require(link.keyFrames==0,"The switch was asked for between two tile packets");
+    link.step(150);require(link.keyFrames==0,"The switch did not wait for the last tile packet to arrive");
+    link.step(60);require(link.keyFrames==1,"The switch did not follow the tiles");require(route(link,video(9000,true)),"The armed key frame did not go on UDP");++passed;}
+  {Link link;require(!route(link,video(1000,true)),"The first IDR did not stay on WebSocket");link.handshake();
+    uint32_t n=0;int at=0;for(;at<6000&&!link.keyFrames;at+=50){route(link,tiles(2000+at,++n,false));link.step(50);}
+    require(at>=3500&&at<=4800,"A desktop that never stops sending tiles did not get its switch after four seconds");++passed;}
+  {Link link;require(!route(link,video(1000,true)),"The first IDR did not stay on WebSocket");link.handshake();int at=0;for(;at<2000&&!link.keyFrames;++at)link.step();
+    require(at<=500,"A stream without tiles waited for them");++passed;}
+}
 void tilesKept(){
   const auto sequences=[](const Link& link){std::vector<uint32_t> out;for(const auto& m:link.client.delivered)if(const uint32_t s=core::tileSequence(m.bytes.data(),m.bytes.size()))out.push_back(s);return out;};
   {Link link;
@@ -767,7 +780,7 @@ void legLate(){
 int main(){
   try{
     socketRefusals();legLate();
-    for(const auto& scenario:{exchangeRules,proofRequired,switching,firstIdrStaysOnWss,directInputGates,staleProof,fallback,pauses,returnLate,retry,legEnds,tooLarge,soundAgain,stalledLeg,hostile,keyframeRequests,lossAnswers,tilesKept,bitrate,arrival,statistics,exhausted,sessionSignals,sessionEdge,sessionOffice})scenario();
+    for(const auto& scenario:{exchangeRules,proofRequired,switching,firstIdrStaysOnWss,directInputGates,staleProof,fallback,pauses,returnLate,retry,legEnds,tooLarge,soundAgain,stalledLeg,hostile,keyframeRequests,lossAnswers,tilesFirst,tilesKept,bitrate,arrival,statistics,exhausted,sessionSignals,sessionEdge,sessionOffice})scenario();
     std::cout<<"{\"kind\":\"udp-media-path\",\"passed\":"<<passed<<",\"link\":\"simulated\",\"sockets\":false}\n";return 0;
   }catch(const std::exception& error){std::cerr<<"UDP media path check failed: "<<error.what()<<"\n";return 1;}
 }

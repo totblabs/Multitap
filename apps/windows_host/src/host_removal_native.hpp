@@ -13,6 +13,7 @@
 #include "operational_log.hpp"
 #include <cctype>
 #include <cwctype>
+#include <tlhelp32.h>
 
 namespace host::removal {
 // What the driver's nodes and packages are recognised by.
@@ -63,6 +64,24 @@ class Machine final:public Access {
     return !lock_;
   }
   bool foreignLockIgnored()override{return foreign_;}
+  // As the installer does before an update (host_installer.cpp, closeSessionProcesses): every program that runs
+  // from this install's folder outside session 0. This one is SYSTEM's, in session 0.
+  void closePrograms()override{
+    try{
+      const auto root=std::filesystem::path(executablePath()).parent_path().parent_path().wstring()+L"\\";
+      const HANDLE snapshot=CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS,0);if(snapshot==INVALID_HANDLE_VALUE)return;
+      PROCESSENTRY32W entry{};entry.dwSize=sizeof(entry);
+      for(BOOL more=Process32FirstW(snapshot,&entry);more;more=Process32NextW(snapshot,&entry)){
+        DWORD session=0;if(entry.th32ProcessID==GetCurrentProcessId()||!ProcessIdToSessionId(entry.th32ProcessID,&session)||!session)continue;
+        const HANDLE process=OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION|PROCESS_TERMINATE|SYNCHRONIZE,FALSE,entry.th32ProcessID);if(!process)continue;
+        wchar_t image[MAX_PATH*2]{};DWORD length=MAX_PATH*2;
+        if(QueryFullProcessImageNameW(process,0,image,&length)&&length>root.size()&&CompareStringOrdinal(image,int(root.size()),root.c_str(),int(root.size()),TRUE)==CSTR_EQUAL&&
+           TerminateProcess(process,0))WaitForSingleObject(process,5000);
+        CloseHandle(process);
+      }
+      CloseHandle(snapshot);
+    }catch(...){ }
+  }
   NamedLock lockSeen(const wchar_t* name){
     const HANDLE lock=OpenMutexW(SYNCHRONIZE|READ_CONTROL,FALSE,name);
     const DWORD error=lock?ERROR_SUCCESS:GetLastError();
@@ -78,7 +97,10 @@ class Machine final:public Access {
     const SC_HANDLE manager=OpenSCManagerW(nullptr,nullptr,SC_MANAGER_CONNECT);if(!manager)return false;
     bool stopped=false;
     if(const SC_HANDLE service=OpenServiceW(manager,L"MultitapHost",SERVICE_QUERY_STATUS)){
-      SERVICE_STATUS status{};stopped=QueryServiceStatus(service,&status)&&status.dwCurrentState==SERVICE_STOPPED;
+      SERVICE_STATUS status{};bool known=QueryServiceStatus(service,&status)!=FALSE;
+      // A stream that ends takes a moment: its display is put back first. Windows Installer waits for that, not without end.
+      for(const ULONGLONG until=GetTickCount64()+20000;known&&status.dwCurrentState==SERVICE_STOP_PENDING&&GetTickCount64()<until;known=QueryServiceStatus(service,&status)!=FALSE)Sleep(200);
+      stopped=known&&status.dwCurrentState==SERVICE_STOPPED;
       CloseServiceHandle(service);
     }else stopped=GetLastError()==ERROR_SERVICE_DOES_NOT_EXIST;
     CloseServiceHandle(manager);return stopped;
@@ -204,8 +226,7 @@ class Machine final:public Access {
     if(there==Existence::absent)return "absent";
     if(there!=Existence::present||!trustedMachineFile(path)||std::filesystem::file_size(path)>65536)return "unknown";
     std::ifstream file(path,std::ios::binary);const std::string bytes((std::istreambuf_iterator<char>(file)),{});
-    const auto* text=std::get_if<std::string>(&JsonParser::parse(bytes).get("phase").value);
-    return text&&!text->empty()?*text:std::string("unknown");
+    return recordPhase(bytes);
   }
   static bool removeFile(const std::filesystem::path& path){
     const DWORD attributes=GetFileAttributesW(path.c_str());

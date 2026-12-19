@@ -20,15 +20,16 @@ for (const [name, [w, h]] of files) {
     if (!Number.isInteger(count) || count < 20) throw Error(`${count} pictures`);
     const at = (n, x, y) => { const o = n * size + (y * w + x) * 3; return [raw[o], raw[o + 1], raw[o + 2]]; }, places = new Set(); let worst = 0, first = null, early = '';
     // The desktop has the new size a moment before the picture on it is drawn anew: up to fifteen pictures may show the
-    // earlier one; from the first right one on, all must be right.
+    // earlier one, or the taskbar that Windows moves; from the first right one on, all others must be right.
     for (let n = 0; n < count; n++) {
-      let wrong = '';
+      let wrong = '', taskbar = true;
       // Nine places in each quarter, away from the line the square walks on.
       for (const [colour, left, top] of [['red', 0, 0], ['lime', 1, 0], ['blue', 0, 1], ['yellow', 1, 1]]) for (const a of [.1, .25, .4]) for (const b of [.05, .2, .38]) {
         const x = Math.round(w * (left ? .5 + a : a)), y = Math.round(h * (top ? 1 - b : b)), d = off(at(n, x, y), want[colour]);
+        if (d > 24 && !(y >= h - 48 && at(n, x, y).every(v => v > 220))) taskbar = false;
         if (d > 24) wrong ||= `picture ${n}: ${at(n, x, y)} at ${x},${y}, not ${colour}`; else if (first !== null) worst = Math.max(worst, d);
       }
-      if (wrong) { if (first !== null || n >= 15) throw Error(wrong); early = wrong; continue; }
+      if (wrong) { if (n >= 15 || first !== null && !taskbar) throw Error(wrong); early = wrong; continue; }
       first ??= n; const white = []; for (let x = 0; x < w; x++) if (at(n, x, h >> 1).every(v => v > 225)) white.push(x);
       if (white.length > 8) places.add(white[0]);
     }

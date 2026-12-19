@@ -176,6 +176,25 @@ void pingSchedule() {
     require(r.keepSent == 3 && r.keepLost == 2 && r.code == udp::probeReachable, "Keepalives count sent and unanswered"); }
 }
 
+void passedEarly() {
+  { ProbeSim sim; sim.start(); sim.until(0); sim.answer([](uint32_t) { return 10; }); sim.ack(); sim.until(409);
+    require(!sim.probe.passed(), "Two PONGs are not enough yet");
+    sim.until(410);
+    require(sim.probe.passed() && sim.probe.report().code == 0, "The third PONG opens the path, with the burst still running");
+    sim.until(7000);
+    require(sim.probe.passed() && sim.pings().size() == 25 && sim.probe.report().lossPct == 0, "The burst goes on measuring"); }
+  { ProbeSim sim; sim.start(); sim.until(0); sim.answer([](uint32_t sequence) { return sequence && sequence < 3 ? 10 : sequence ? -1 : 10; }); sim.ack(); sim.until(7000);
+    require(sim.probe.passed() && sim.probe.report().lossPct == 88, "A path that went bad right after is what the burst says, and reachable"); }
+  { ProbeSim sim; sim.start(); sim.until(0); sim.answer([](uint32_t sequence) { return sequence < 2 ? 10 : -1; }); sim.ack(); sim.until(5799);
+    require(!sim.probe.passed(), "Two PONGs wait for the end of the burst");
+    sim.until(5800);
+    require(sim.probe.passed(), "The end of the burst takes any PONG"); }
+  { ProbeSim sim; sim.start(); sim.until(0); sim.ack(); sim.until(7000);
+    require(!sim.probe.passed(), "No PONG, no path"); }
+  { ProbeSim sim; sim.start(); sim.until(0); sim.answer([](uint32_t) { return 10; }); sim.ack(); sim.until(1000); sim.probe.socketLost();
+    require(!sim.probe.passed(), "A socket lost in the burst opens nothing"); }
+}
+
 void waitingForTheHost() {
   { ProbeSim sim; sim.start(); sim.until(0); sim.answer([](uint32_t) { return 450; }); sim.ack(); sim.until(7000);
     const auto pings = sim.pings();
@@ -558,7 +577,9 @@ void mediaWithLoss() {
   require(reading.arrivals.size() == videos * 3, "Arrivals differ from what the decoder took");
   require(reading.arrivals[1] >= 5000000 && reading.arrivals[1] < 65000000, "Arrivals are not on the session clock");
   require(reading.path.keyedStream == 1, "The key frame over UDP was not reported");
-  require(reading.report.code == udp::probeReachable && reading.report.relay == 0 && reading.report.lossPct == 0, "The probe's numbers went missing");
+  waitFor([&] { return session.Latest().report.code != 0; }, 9000, "The burst beside the media");
+  const auto probed = session.Latest().report;
+  require(probed.code == udp::probeReachable && probed.relay == 0 && probed.lossPct == 0, "The probe's numbers went missing");
   session.leg->Stop();
   require(session.engine.watches == int(videos), "Video on UDP was not watched");
 }
@@ -594,7 +615,8 @@ void pathsOverSockets() {
   waitFor([&] { return session.engine.count() == 4; }, 2000, "The switch back");
   require(session.gate->view().active == 1, "The switch back did not make UDP active");
   const auto reading = session.Latest();
-  require(reading.report.code == udp::probeReachable, "A path change touched the probe");
+  waitFor([&] { return session.Latest().report.code != 0; }, 9000, "The burst beside the media");
+  require(session.Latest().report.code == udp::probeReachable, "A path change touched the probe");
   // Three came over UDP; the frames the rule dropped arrived, but reach no count.
   require(reading.arrivals.size() == 3 * 3, "Arrivals count what the decoder never took");
 }
@@ -805,7 +827,9 @@ void phase2Only() {
   auto gate = std::make_shared<UdpPathGate>();
   gate->Attach(engine.offer()); gate->Stream(1, 1);
   UdpMediaLeg leg(grantFor({host.port}), gate, 0);
-  waitFor([&] { return leg.Read().publicKey.has_value(); }, 9000, "The probe passed");
+  waitFor([&] { return leg.Read().publicKey.has_value(); }, 2000, "The key waited for the whole burst");
+  require(leg.Read().report.code == 0, "The burst ended before the key was out");
+  waitFor([&] { return leg.Read().report.code != 0; }, 9000, "The burst");
   const auto reading = leg.Read();
   require(reading.report.lossPct == 0 && reading.report.rttP50Ms >= 0 && !reading.media && reading.publicKey.has_value(), "Phase 2 numbers");
   const auto packet = wire(frame(false, 1, 5, 200));
@@ -920,7 +944,7 @@ int main() {
   if (WSAStartup(MAKEWORD(2, 2), &data)) return 1;
   int failed = 0;
   // Pure first, one after the other; the sockets run side by side, each burst takes 6 s.
-  for (const auto& entry : std::vector<Case>{{"probe bytes", probeBytesMatchTheRelay}, {"bind", bindSchedule}, {"failure codes", failureCodes}, {"ping", pingSchedule}, {"waiting", waitingForTheHost}, {"path rule", pathRule}}) failed += run({entry});
+  for (const auto& entry : std::vector<Case>{{"probe bytes", probeBytesMatchTheRelay}, {"bind", bindSchedule}, {"failure codes", failureCodes}, {"ping", pingSchedule}, {"passed early", passedEarly}, {"waiting", waitingForTheHost}, {"path rule", pathRule}}) failed += run({entry});
   const int pure = checks;
   failed += run({{"media with loss", mediaWithLoss}, {"idle feedback", idleFeedbackAndBind}, {"paths", pathsOverSockets}, {"hostile datagrams", hostileDatagrams}, {"announced epochs", announcedEpochs}, {"full queue", fullQueue}, {"refused switch key", refusedSwitchKey}, {"given up", givenUp}, {"given up, recovered", givenUpRecovered}, {"given up, tiles kept", givenUpKeepsTiles}, {"phase 2 only", phase2Only}, {"closed relay", firstRelayClosed}, {"late Host", lateHost}, {"failures", failures}, {"teardown", teardown}});
   WSACleanup();

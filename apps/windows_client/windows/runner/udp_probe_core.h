@@ -19,6 +19,7 @@ constexpr int probeReachable = 1, probeSocketError = 2, probeLookupFailed = 3, p
 constexpr uint64_t bindIntervalUs = 200000, bindBudgetUs = 5000000;
 constexpr unsigned bindsPerRelay = 3;
 constexpr uint32_t burstPings = 25, hostWaitPings = 15;  // 3 s at the burst's rate
+constexpr size_t passedPongs = 3;
 constexpr uint64_t burstIntervalUs = 200000, pongWindowUs = 1000000, keepaliveIntervalUs = 20000000;
 
 class Probe {
@@ -34,6 +35,9 @@ class Probe {
   const Report& report() const { return report_; }
   bool over() const { return stage_ == Stage::over; }
   bool bound() const { return report_.relay >= 0; }
+  // The path carries datagrams both ways. A few answers say so; the rest of the burst
+  // measures the path and nothing waits for it. Where only one or two come back, its end decides.
+  bool passed() const { return report_.code == probeReachable || (!report_.code && rttsMs_.size() >= passedPongs); }
   size_t chosen() const { return size_t(report_.relay); }
 
   // A relay's name resolved: it takes its turn, at once if this is its turn.
