@@ -55,7 +55,7 @@ App-Step 'appCutHost' {
 }
 App-Step 'appAfterCuts' { Good-Picture (Get-Date) 150 }
 Set-Content (Join-Path $Out 'busy') 'busy'
-foreach ($name in 'clean', 'far', 'lossy', 'narrow', 'wireless', 'phone') { App-Step "line-$name" { Over-Line $name 15 } }
+foreach ($way in 'clean', 'far', 'lossy', 'narrow', 'wireless', 'phone') { App-Step "line-$way" { Over-Line $way 15 } }
 Remove-Item (Join-Path $Out 'busy'); $null = Invoke-RestMethod -Method Post "$control/line/clean"
 App-Step 'appClose' {
   [void][ProbeView]::PostMessage((Session-Window), 0x10, [IntPtr]::Zero, [IntPtr]::Zero); Start-Sleep 1; Save-Screen 'app-close-question'; [Probe.Keys]::Press(13, 0)
