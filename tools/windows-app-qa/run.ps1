@@ -115,7 +115,8 @@ function Fields {
 function Type-Into([int]$nth, [string]$text) {
   $field = Wait-For "text field $($nth + 1)" 20 { $all = @(Fields | Sort-Object { $_.Current.BoundingRectangle.Y }); if ($all.Count -gt $nth) { $all[$nth] } }
   $r = $field.Current.BoundingRectangle; Click ([int]($r.X + $r.Width / 2)) ([int]($r.Y + $r.Height / 2)); Start-Sleep -Milliseconds 400
-  [Windows.Forms.SendKeys]::SendWait('^a'); [Windows.Forms.SendKeys]::SendWait($text); Start-Sleep -Milliseconds 300
+  [Probe.Keys]::Press(65, 17); Start-Sleep -Milliseconds 100; [Probe.Keys]::Type($text); Start-Sleep -Milliseconds 300
+  $now = $field.Current.Name; $pattern = [Windows.Automation.ValuePattern]::Pattern; $held = $null; if ($field.TryGetCurrentPattern($pattern, [ref]$held) -and -not $field.Current.IsPassword) { $now = $held.Current.Value; if ($now -and $now -ne $text) { throw "the field holds `"$now`", not `"$text`"" } }
 }
 function Words { foreach ($id in App-Ids) { $of = New-Object Windows.Automation.PropertyCondition ([Windows.Automation.AutomationElement]::ProcessIdProperty), $id
     foreach ($window in [Windows.Automation.AutomationElement]::RootElement.FindAll([Windows.Automation.TreeScope]::Children, $of)) { "[$($window.Current.Name)]"; $window.FindAll([Windows.Automation.TreeScope]::Descendants, [Windows.Automation.Condition]::TrueCondition) | Where-Object { $_.Current.Name } | ForEach-Object { "$($_.Current.Name) ($($_.Current.ControlType.ProgrammaticName -replace '^ControlType\.'))" } } } }
@@ -171,7 +172,7 @@ try {
     $p = Wait-For 'the picture' 5 { Picture }; $before = State; Click ([int]($p.x + $p.width * 3 / 4)) ([int]($p.y + $p.height / 4))
     $null = Wait-For 'a click at the Host' 5 { (State).inputs.button -gt [int]$before.inputs.button }; (State).taps | Where-Object event -eq button | Select-Object -Last 2
   }
-  App-Step 'key' { $before = State; [Windows.Forms.SendKeys]::SendWait('k'); $null = Wait-For 'a key at the Host' 5 { $i = (State).inputs; ([int]$i.key + [int]$i.text) -gt ([int]$before.inputs.key + [int]$before.inputs.text) }; (State).text | Select-Object -Last 2 }
+  App-Step 'key' { $before = State; [Probe.Keys]::Press(75, 0); $null = Wait-For 'a key at the Host' 5 { $i = (State).inputs; ([int]$i.key + [int]$i.text) -gt ([int]$before.inputs.key + [int]$before.inputs.text) }; (State).text | Select-Object -Last 2 }
   App-Step 'udp' { $at = Get-Date; $null = Wait-For 'video on UDP' 15 { $s = State; $s.path -eq 'udp' -and $s.udp.feedbacks -gt 5 }; [ordered]@{ ms = [int]((Get-Date) - $at).TotalMilliseconds; picture = Moving 'on UDP' 5; udp = (State).udp } }
   App-Step 'sizes' {
     $window = Session-Window; if (-not $window) { throw 'no window of the desktop' }; $room = [Windows.Forms.Screen]::PrimaryScreen.WorkingArea
@@ -193,7 +194,7 @@ try {
     $before = State; Act refuse; Act cut; Start-Sleep 6; Act accept; $at = Get-Date; $p = Moving 'after 6 s without a server' 25 { $true } 25
     $s = State; if ($s.starts -ne $before.starts) { throw 'a new session instead of the same one' }; $p.backAfterMs = [int]((Get-Date) - $at).TotalMilliseconds; $p
   }
-  App-Step 'close' { $before = State; [void][ProbeView]::PostMessage((Session-Window), 0x10, [IntPtr]::Zero, [IntPtr]::Zero); $null = Wait-For 'session.stop at the Host' 10 { (State).stops -gt $before.stops }; $null = Wait-For 'the desktop list' 10 { Find-Words $apps '^Stream$' }; 'the desktop list is back' }
+  App-Step 'close' { $before = State; [void][ProbeView]::PostMessage((Session-Window), 0x10, [IntPtr]::Zero, [IntPtr]::Zero); Start-Sleep 1; Save-Screen 'close-question'; [Probe.Keys]::Press(13, 0); $null = Wait-For 'session.stop at the Host' 10 { (State).stops -gt $before.stops }; $null = Wait-For 'the desktop list' 10 { Find-Words $apps '^Stream$' }; 'the desktop list is back' }
   App-Step 'again' { Connect }
   if ($From) {
     # The update with a desktop open: the app closes, the new one opens by itself.

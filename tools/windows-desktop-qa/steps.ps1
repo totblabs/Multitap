@@ -7,6 +7,11 @@ Add-Type -AssemblyName System.Windows.Forms, System.Drawing, UIAutomationClient,
 [Console]::InputEncoding = New-Object Text.UTF8Encoding $false
 Add-Type -Namespace Probe -Name Mouse -MemberDefinition '[DllImport("user32.dll")] public static extern bool SetCursorPos(int x, int y); [DllImport("user32.dll")] public static extern void mouse_event(uint flags, int x, int y, uint data, UIntPtr extra); [DllImport("user32.dll")] public static extern bool SetProcessDPIAware();'
 [void][Probe.Mouse]::SetProcessDPIAware()
+# The keyboard as a real one gives it: every key with its scan code (SendKeys leaves it out).
+Add-Type -Namespace Probe -Name Keys -MemberDefinition '[DllImport("user32.dll")] static extern void keybd_event(byte key, byte scan, uint flags, UIntPtr extra); [DllImport("user32.dll")] static extern uint MapVirtualKey(uint key, uint type); [DllImport("user32.dll", CharSet = CharSet.Unicode)] static extern short VkKeyScan(char letter);
+  static void Key(int key, bool down) { keybd_event((byte)key, (byte)MapVirtualKey((uint)key, 0), down ? 0u : 2u, UIntPtr.Zero); System.Threading.Thread.Sleep(12); }
+  public static void Press(int key, int with) { if (with != 0) Key(with, true); Key(key, true); Key(key, false); if (with != 0) Key(with, false); }
+  public static void Type(string text) { foreach (char letter in text) { short k = VkKeyScan(letter); Press(k & 255, (k & 256) != 0 ? 16 : 0); } }'
 
 # Looks for a button by its words in the windows of these processes (ids, or a script that says which), as a screen
 # reader does, and clicks it with the mouse.
