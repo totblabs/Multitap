@@ -133,6 +133,24 @@ test('reboot from the client: 다시 시작 중 -> Windows 시작 중 -> 연결 
   assert.deepEqual(settled([...m.seen, m.view().vmState]), ['rebooting', 'windows_starting', 'host_wait', 'ready']);
 });
 
+test('reboot from the client: the moment between the shutdown and the start is 다시 시작 중, never 꺼짐', async () => {
+  const w = world({ status: 'running', uptime: 99999, host: true, ready: true });
+  const m = machine(w, { script: [
+    () => { w.host = false; w.ready = false; m.states.hostEvent(ID, 'disconnected', { unexpected: true }); },
+    () => { w.task = { status: 'stopped', exitStatus: 'OK' }; w.status = 'stopped'; w.uptime = null; },
+    () => {},
+    () => { w.status = 'running'; w.uptime = 1; },
+    () => { w.host = true; w.ready = true; m.states.hostEvent(ID, 'connected'); },
+  ] });
+  await m.power.refresh();
+  const { done } = await m.submit('reboot');
+  await done;
+  assert.deepEqual(settled([...m.seen, m.view().vmState]), ['rebooting', 'windows_starting', 'ready']);
+  // A VM Proxmox did not start again is off, once that can be said.
+  const off = { ...base, power: 'stopped', task: { active: null, last: { action: 'reboot', status: 'stopped', exit_status: 'OK', checked_at: base.now - 21000 } } };
+  assert.deepEqual(deriveVmState(off), { state: 'off', reason: 'proxmox_stopped' });
+});
+
 test('shutdown from inside Windows: the unexpected Host drop starts the watch and 꺼짐 is pushed without a refresh', async () => {
   const w = world({ status: 'running', uptime: 99999, host: true, ready: true, agent: 'down' });
   const m = machine(w, { script: [

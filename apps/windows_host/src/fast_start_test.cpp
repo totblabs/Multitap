@@ -4,14 +4,18 @@
 // compared only: no capture, display, audio stream or input) and the worker's
 // call sites.
 #include "media_warmup.hpp"
+#include "capture_service_hold.hpp"
 #include "encoder_early.hpp"
 #include "render_adapter_choice.hpp"
 #include <d3d11.h>
+#include <winsvc.h>
 #include <atomic>
 #include <cstdio>
 #include <fstream>
 #include <iostream>
+#include <optional>
 #include <string>
+#include <string_view>
 #include <vector>
 using namespace host;
 namespace {
@@ -203,6 +207,49 @@ void realDevice() {
   std::cout << "{\"realDevice\":{\"firstAdapter\":\"" << luidText(current) << "\",\"warmAdapter\":\"" << luidText(warmAdapter) << "\",\"ruled\":\"" << luidText(ruled) << "\",\"take\":" << devices.lastTake() << "}}\n";
 }
 
+// capture-hold-v1 (capture_service_hold.hpp): one answer kept until the worker ends, and nothing ever waits for it.
+void holdsTheCaptureService() {
+  const auto until = [](auto&& done) { const auto limit = std::chrono::steady_clock::now() + std::chrono::seconds(5); while (!done() && std::chrono::steady_clock::now() < limit) std::this_thread::sleep_for(std::chrono::milliseconds(1)); return done(); };
+  struct Asked { std::atomic<int> asks{0}, live{0}; std::atomic<bool> block{false}; };
+  const auto asked = std::make_shared<Asked>();
+  const auto ask = [asked]() -> CaptureServiceHold::Token { ++asked->asks; while (asked->block) std::this_thread::sleep_for(std::chrono::milliseconds(1)); ++asked->live; return CaptureServiceHold::Token(asked.get(), [asked](void*) { --asked->live; }); };
+  {
+    CaptureServiceHold hold;
+    hold.begin(ask); require(until([&] { return hold.holding(); }) && asked->live == 1, "An answer was not kept");
+    hold.begin(ask); std::this_thread::sleep_for(std::chrono::milliseconds(20));
+    require(asked->asks == 1, "A second warm-up asked again while an answer was held");
+  }
+  require(asked->live == 0, "The worker's end did not let the capture service go");
+  {
+    CaptureServiceHold hold;
+    hold.begin([]() -> CaptureServiceHold::Token { throw std::runtime_error("no capture"); });
+    hold.begin([]() -> CaptureServiceHold::Token { return {}; });
+    require(until([&] { hold.begin(ask); return hold.holding(); }), "A warm-up after a refused one did not ask again");
+  }
+  require(until([&] { return asked->live == 0; }), "An answer was left behind");
+  {
+    asked->block = true; const int before = asked->asks;
+    auto hold = std::make_unique<CaptureServiceHold>(); hold->begin(ask); require(until([&] { return asked->asks == before + 1; }), "Nothing was asked");
+    const auto start = std::chrono::steady_clock::now(); hold.reset();
+    require(std::chrono::steady_clock::now() - start < std::chrono::seconds(1), "The worker's end waited for Windows' answer");
+    asked->block = false; require(until([&] { return asked->live == 0; }), "A late answer was kept after the worker ended");
+  }
+  // This PC's own service: up while the answer is held, whoever else uses it.
+  const auto running = []() -> std::optional<bool> {
+    struct Handle { SC_HANDLE value; ~Handle() { if (value) CloseServiceHandle(value); } } manager{OpenSCManagerW(nullptr, nullptr, SC_MANAGER_CONNECT | SC_MANAGER_ENUMERATE_SERVICE)};
+    std::vector<BYTE> bytes(250000); DWORD needed = 0, number = 0, resume = 0;
+    if (!manager.value) return std::nullopt;
+    (void)EnumServicesStatusExW(manager.value, SC_ENUM_PROCESS_INFO, SERVICE_TYPE_ALL, SERVICE_STATE_ALL, bytes.data(), DWORD(bytes.size()), &needed, &number, &resume, nullptr);
+    const auto* rows = reinterpret_cast<const ENUM_SERVICE_STATUS_PROCESSW*>(bytes.data()); std::optional<bool> any;
+    for (DWORD at = 0; at < number; ++at) if (std::wstring_view(rows[at].lpServiceName).starts_with(L"CaptureService_")) any = any.value_or(false) || rows[at].ServiceStatusProcess.dwCurrentState == SERVICE_RUNNING;
+    return any;
+  };
+  CaptureServiceHold hold; const auto start = std::chrono::steady_clock::now(); hold.begin(openCaptureService);
+  const bool held = until([&] { return hold.holding(); }); const auto took = std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - start).count();
+  const auto up = running();
+  if (held && up) require(*up, "Windows' capture service is not up while its item is held");
+  std::cout << "{\"captureService\":{\"held\":" << (held ? "true" : "false") << ",\"ms\":" << took << ",\"up\":" << (up ? *up ? "true" : "false" : "null") << "}}\n";
+}
 std::string code(const char* path) {
   std::ifstream file(path); std::string line, text;
   while (std::getline(file, line)) { const auto at = line.find("//"); text += (at == std::string::npos ? line : line.substr(0, at)) + '\n'; }
@@ -225,12 +272,16 @@ void callSites() {
     "A start's WGC tries are not built on the device its first build was given");
   require(count(agent, "captureDevices_.keep(captureSlot->sharedDevice());captureSlot.reset();") == 1 && count(agent, "{auto kept=captureDevices_.take();captureSlot.emplace(width,height,current,kept);retryWgcStart(current,std::move(kept));}") == 1, "An encode-scale rebuild no longer keeps its device");
   const auto start = service.find("\"worker.v2.start\""), warm = service.find("worker.warmMedia(", start), change = service.find("displayV2->start(", start);
+  require(count(agent, "captureService_.begin(openCaptureService); captureDevices_.warm(audio);") == 1, "The warm-up no longer keeps Windows' capture service up");
   require(start != std::string::npos && warm != std::string::npos && change != std::string::npos && warm < change, "A single-output start no longer warms media before its display change");
 }
 }  // namespace
 int main() {
   try {
-    handOver(); wgcTriesKeepTheDevice(); warmUp(); supportCache(); realDevice(); callSites();
+    // As in the session worker: one multithreaded apartment for the whole process. C++/WinRT keeps the capture item's
+    // factory for the process, and it is gone with the apartment it was made in.
+    Runtime runtime;
+    handOver(); wgcTriesKeepTheDevice(); warmUp(); supportCache(); realDevice(); holdsTheCaptureService(); callSites();
     std::cout << "{\"kind\":\"fast-start\",\"checks\":" << checks << ",\"captured\":false,\"displayChanged\":false}\n";
     return 0;
   } catch (const std::exception& error) { std::cerr << "Fast start: " << error.what() << '\n'; return 1; }

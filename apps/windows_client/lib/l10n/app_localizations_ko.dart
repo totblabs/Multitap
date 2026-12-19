@@ -2237,6 +2237,10 @@ class AppLocalizationsKo extends AppLocalizations {
       '전원 작업을 끝내지 못했어요. 목록을 새로고침해 상태를 확인하고, 계속되면 관리자에게 알려 주세요.';
 
   @override
+  String get windowsDidntShutDownStillOn =>
+      'Windows가 꺼지지 않아서 아직 켜져 있어요.\n멈춘 것 같으면 전원 메뉴에서 정지를 누르세요.';
+
+  @override
   String get powerActionsResultIsntConfirmed =>
       '전원 작업 결과를 아직 확인하지 못했어요. 다시 요청하지 말고 목록을 새로고침하세요.';
 
@@ -5805,6 +5809,10 @@ class AppLocalizationsKo extends AppLocalizations {
 
   @override
   String get windowsSeemsFrozen => 'Windows가 멈춘 것 같아요';
+
+  @override
+  String get frozenWindowsPowerIsCutIfNeeded =>
+      'Windows가 1분 안에 꺼지지 않으면 전원을 끊고 다시 켜요.\n저장하지 않은 작업은 사라질 수 있어요.';
 
   @override
   String get noAnswerOverThreeMinutes => '3분 넘게 응답이 없어요';

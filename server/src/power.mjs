@@ -8,8 +8,19 @@ import { readRegisteredInventory } from './vm-relocate.mjs';
 // assigned account may ask for it too, not only an administrator).
 // Reset, suspend and any
 // other Proxmox action stay refused for everyone.
+//
+// power-cycle-v1 (2026-12-19). Proxmox restarts a VM by asking Windows to shut
+// down and starting it again; a Windows that takes no request stays as it is
+// and the task ends "VM quit/powerdown failed" after a minute. For a desktop
+// the state machine calls frozen (vm-state.mjs, windows_not_responding) the
+// client asks for 'power-cycle' instead, after saying that the power may be
+// cut: the same reboot first, and only when Proxmox reports exactly that
+// failure, stop and then start. It stays one task of the action 'reboot' for
+// everyone who follows it; which step it is at is read from its Proxmox task,
+// so a VM this server stopped is started again also after a server restart.
 const actions = new Set(['start', 'shutdown', 'reboot', 'stop']);
 const taskTypes = { start:['qmstart','hastart'], shutdown:['qmshutdown','hastop'], reboot:['qmreboot'], stop:['qmstop','hastop'] };
+const notShutDown = /^VM quit\/powerdown failed/;
 const validTask = (node, task, vmid, action) => {
   if (typeof node !== 'string' || !/^[A-Za-z0-9_.-]+$/.test(node) || typeof task !== 'string' || !/^UPID:[A-Za-z0-9_.:@!-]+:$/.test(task) || task.length > 400) return false;
   const parts = task.split(':');
@@ -18,8 +29,9 @@ const validTask = (node, task, vmid, action) => {
 const stamp = value => createHash('sha256').update(value).digest('hex');
 const iso = value => value == null ? null : new Date(value).toISOString();
 const safeError = error => error instanceof HttpError && /^proxmox_[a-z_]+$/.test(error.code) ? error.code : 'proxmox_unreachable';
-// The state a finished, successful action leaves the VM in (a reboot leaves it running).
-const resultState = { start: 'running', shutdown: 'stopped', stop: 'stopped' };
+// The state a finished, successful action leaves the VM in. Proxmox ends a
+// reboot's task when the VM has stopped and starts it a moment later.
+const resultState = { start: 'running', shutdown: 'stopped', stop: 'stopped', reboot: 'running' };
 const maxUptimeSeconds = 100 * 366 * 86400;
 // Waits for the work, but no longer than ms; the work goes on after that.
 export async function atMost(ms, work) {
@@ -36,9 +48,12 @@ export class PowerControl {
   // longer lookup still updates the row and the next refresh reads it.
   // answerMs: how long an answer that only shows the power state waits for a
   // read (refreshSoon); submitMs: how long a power action does, which needs one.
-  constructor({ store, vault, proxmox, cacheMs = 2000, settleMs = 20000, now = Date.now, mutationGuard = () => {}, relocation = null, relocationWaitMs = 3000, answerMs = 3000, submitMs = 10000 }) {
+  // cycleMs: how long a power cycle keeps trying its next step.
+  constructor({ store, vault, proxmox, cacheMs = 2000, settleMs = 20000, now = Date.now, mutationGuard = () => {}, relocation = null, relocationWaitMs = 3000, answerMs = 3000, submitMs = 10000, cycleMs = 300000 }) {
     this.store = store; this.vault = vault; this.proxmox = proxmox; this.cacheMs = cacheMs; this.settleMs = settleMs; this.now = now; this.mutationGuard = mutationGuard;
-    this.relocation = relocation; this.relocationWaitMs = relocationWaitMs; this.answerMs = answerMs; this.submitMs = submitMs;
+    this.relocation = relocation; this.relocationWaitMs = relocationWaitMs; this.answerMs = answerMs; this.submitMs = submitMs; this.cycleMs = cycleMs;
+    this.cycles = new Set(); // ids of power tasks whose account agreed to a power cut
+    this.hostBack = () => false; // desktop id -> its Host is connected again (http.mjs wires the relay)
     this.outdated = 0; this.pendingSince = 0;
     this.attemptAt = null; this.snapshotRevision = null; this.snapshotTargets = null; this.snapshotError = null; this.pendingSnapshot = null;
     this.polls = new Map(); this.mutations = 0; this.probed = new Map();
@@ -234,6 +249,11 @@ export class PowerControl {
           }
           this.current(config.revision);
           if (!result || !['running','stopped'].includes(result.status) || (result.status === 'stopped' && typeof result.exitStatus !== 'string')) throw new HttpError(502, 'proxmox_invalid_response');
+          if (result.status === 'stopped') {
+            const step = this.cycleStep(row, result.exitStatus);
+            if (step && await this.cycleNext(row, step, config)) return this.store.db.prepare('SELECT * FROM power_tasks WHERE id=?').get(row.id);
+            this.cycles.delete(row.id);
+          }
           // A late poll must not reactivate a shutdown after an atomic stop
           // reservation moved its guard to the replacement task.
           this.store.db.prepare('UPDATE power_tasks SET status=?,active=?,exit_status=?,checked_at=? WHERE id=? AND active=1').run(result.status, result.status === 'stopped' ? 0 : 1, result.status === 'stopped' ? result.exitStatus.slice(0,200) : null, this.now(), row.id);
@@ -244,6 +264,53 @@ export class PowerControl {
     })();
     this.polls.set(row.id, promise);
     try { return await promise; } finally { this.polls.delete(row.id); }
+  }
+  // The step that follows a finished Proxmox task of a power cycle, or null.
+  cycleStep(row, exitStatus) {
+    if (row.action !== 'reboot') return null;
+    const type = row.pve_task.split(':')[5];
+    if (type === 'qmreboot') return this.cycles.has(row.id) && notShutDown.test(exitStatus) && !this.hostBack(row.desktop_id) ? 'stop' : null;
+    return taskTypes.stop.includes(type) && exitStatus === 'OK' ? 'start' : null;
+  }
+  // Submits that step. True: the task goes on (the step was submitted, or is
+  // asked for again at the next poll). False: it ends with the result it has.
+  // Asking twice is harmless: Proxmox.power reads the VM's state first.
+  async cycleNext(row, step, config) {
+    const desktop = this.store.db.prepare("SELECT pve_node,pve_vmid,pve_machine_uuid FROM desktops WHERE id=? AND kind='vm'").get(row.desktop_id);
+    if (!desktop?.pve_machine_uuid) return false;
+    let result;
+    try {
+      result = await this.proxmox.power(config.value, desktop.pve_vmid, step, { node: desktop.pve_node, expectedUuid: desktop.pve_machine_uuid, beforeSubmit: () => {
+        this.current(config.revision);
+        if (step === 'stop') { if (this.hostBack(row.desktop_id)) throw new HttpError(409, 'desktop_changed'); this.mutationGuard(row.desktop_id); }
+      } });
+      if (!result || !validTask(result.node, result.task, desktop.pve_vmid, step)) throw new HttpError(502, 'proxmox_invalid_response');
+    } catch (error) {
+      if (error?.code === 'invalid_power_state') {
+        // Windows turned itself off after all.
+        if (step === 'stop') return this.cycleNext(row, 'start', config);
+        // The VM is on. After qmstop it was off, so somebody started it. A
+        // high-availability stop (hastop) ends before the VM is off: wait.
+        if (row.pve_task.split(':')[5] !== 'hastop') { this.finishCycle(row, 'OK'); return true; }
+      }
+      const later = step === 'start' || ['proxmox_unreachable', 'proxmox_invalid_response'].includes(error?.code);
+      if (later && this.now() - row.submitted_at < this.cycleMs) {
+        this.store.db.prepare("UPDATE power_tasks SET status='running',checked_at=? WHERE id=? AND active=1").run(this.now(), row.id);
+        return true;
+      }
+      // The VM is off and was not started: not a successful restart.
+      if (step === 'start') { this.finishCycle(row, 'request_rejected'); return true; }
+      return false;
+    }
+    this.store.transaction(() => {
+      this.store.db.prepare("UPDATE power_tasks SET status='running',exit_status=NULL,pve_node=?,pve_task=?,checked_at=?,guard_until=? WHERE id=? AND active=1").run(result.node, result.task, this.now(), this.now() + 30000, row.id);
+      if (step === 'stop') this.store.audit('power_forced', row.user_id, `${row.desktop_id}:${row.id}`);
+    });
+    return true;
+  }
+  finishCycle(row, exitStatus) {
+    this.store.db.prepare("UPDATE power_tasks SET status='stopped',active=0,exit_status=?,checked_at=? WHERE id=? AND active=1").run(exitStatus, this.now(), row.id);
+    this.cycles.delete(row.id); this.attemptAt = null; this.outdated++;
   }
   async status(authorize, actor, taskId) {
     const desktop = authorize();
@@ -257,12 +324,14 @@ export class PowerControl {
     await this.poll(this.active(desktop.id)); authorize(); await this.refreshSoon(); authorize();
     return this.view(desktop.id, actor);
   }
-  async submit(authorize, actor, action, { legacyAdmin = false } = {}) {
+  async submit(authorize, actor, action, { legacyAdmin = false, cutPower = false } = {}) {
     // legacyAdmin is supplied only by the authenticated administration route,
     // never by a request body, and only shapes its response. Every account
     // gets the same actions on the VMs it is authorized for (assignment for
     // the client route); historical task records are retained unchanged.
-    if (!actions.has(action)) throw new HttpError(400, 'invalid_power_action');
+    // cutPower: the account agreed that a Windows that does not shut down
+    // loses its power (power-cycle-v1); a restart only.
+    if (!actions.has(action) || typeof cutPower !== 'boolean' || (cutPower && action !== 'reboot')) throw new HttpError(400, 'invalid_power_action');
     let desktop = authorize();
     this.mutationGuard(desktop.id);
     if (this.mutations >= 4) throw new HttpError(503, 'power_busy');
@@ -309,6 +378,7 @@ export class PowerControl {
       }
       this.store.transaction(() => {
         this.store.db.prepare('UPDATE power_tasks SET pve_node=?,pve_task=?,checked_at=? WHERE id=?').run(result.node, result.task, this.now(), id);
+        if (cutPower) this.cycles.add(id);
         if (superseded) {
           this.store.db.prepare("UPDATE power_tasks SET status='superseded',exit_status=NULL,checked_at=? WHERE id=? AND active=0").run(this.now(), superseded.id);
           this.store.audit('power_superseded', actor, `${desktop.id}:${superseded.id}:${id}`);

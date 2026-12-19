@@ -152,6 +152,28 @@ class BitrateController {
   static constexpr double edgeBack = 0.94, edgeFrameShare = 0.6, edgeNear = 1.05;
   static constexpr int64_t edgeGrowUs = 2000;
   static constexpr uint64_t edgePushUs = 1000000;
+  // office-rate-v1: a stream of bursts (UDP only). A desktop at work sends almost nothing, then a page all at once. Field
+  // 2026-12-12..19: 8 of 125 streams fell under 6 Mbps and not one came back, one for 48 minutes with a round trip of 33 ms.
+  // Closed loop (udp_rate_loop_test.cpp, "office work"): at the floor of a 100 Mbps path a page takes 1.7 s to be whole on
+  // the client where it takes 0.2 at 20 Mbps. Four rules written for a stream that uses its target are wrong here:
+  //  - The cut for a standing queue goes to what arrived in the last 200 ms. A page that has just begun has hardly
+  //    arrived: two late reports took 20 Mbps to the floor at once. A stream of bursts is cut as an idle one (a step, given
+  //    back when the queue drains by itself).
+  //  - A full pacer queue halved the target. The pacer sends at three times the target and its queue is a share of it, so
+  //    a lower target only fills it sooner. While the reports say the path has room nothing is cut (the dropped pictures
+  //    still cost a key frame).
+  //  - Probing needs a stream that uses 0.7 of its target for half a second, which pages do not. What a burst does show
+  //    is better: proofMinimumBytes or more that went out and arrived over 150 ms or more, faster than the target, with no
+  //    queue and no loss in the two timed reports after it, is a rate this path carries. The target goes to proofShare
+  //    of it, not past the rate that last lost (ceilingMargin).
+  //  - Those bursts leave at three times the target whatever the path carries: on a 12 Mbps link each page lost datagrams.
+  //    When a burst faster than the target comes short and is lost, or leaves a queue of overuseExcessUs, the pace goes to
+  //    what arrived (pace). Every clean burst after a wait raises it by paceStep; the wait doubles with every failure, as
+  //    for the rate that lost.
+  // Not for a stream that uses paceSteady of its target over two seconds (a game, a video): its rules are the ones above.
+  static constexpr double proofShare = 0.9; static constexpr uint64_t proofMinimumBytes = 40000, proofSpanUs = 150000;
+  static constexpr double paceOwn = 3, paceRoom = 1.25, paceStep = 1.15, paceBack = 0.9, paceDeepest = 0.4, paceBurst = 1.3, paceSteady = 0.8;
+  static constexpr uint64_t paceWaitFirstUs = 10000000, paceWaitLongestUs = 160000000, paceMemoryUs = 300000000, paceAgainUs = 400000;
 
   BitrateController(int start, int maximum, int fps = 60)
       : maximum_(std::clamp(maximum, adaptiveMinimumBitrate, adaptiveMaximumBitrate)), floor_(adaptiveMinimumBitrate), fps_(std::clamp(fps, 1, 240)) {
@@ -168,6 +190,15 @@ class BitrateController {
   uint64_t edges() const { return edges_; }
   // false: without that rule, as a Host before 1.1.69 (udp_rate_loop_test.cpp compares the two).
   void pathEdge(bool on) { edge_ = on; }
+  // office-rate-v1: false: without its rules, as a Host before 1.1.82 (udp_rate_loop_test.cpp compares the two).
+  void officeRate(bool on) { office_ = on; }
+  // How often a burst raised the target, how often the pace of bursts was lowered to what the path carried, and how
+  // often the pacer's queue was full on a path with room (nothing cut).
+  uint64_t proofs() const { return proofs_; }
+  uint64_t pacings() const { return pacings_; }
+  uint64_t backlogs() const { return backlogs_; }
+  // The rate bursts may leave at (bits a second); 0: the pacer's own (udp_media.hpp, pacerFactor = paceOwn).
+  int pace(uint64_t nowUs) const { return pace_ > 0 && !steady(nowUs) ? int(std::min(1e9, std::max(pace_, paceRoom * target_))) : 0; }
   // Standing one-way queueing delay after the host send queue (ms), or -1.
   double standingDelayMs(uint64_t nowUs) const { return delayAtUs_ && nowUs - delayAtUs_ <= 2000000 ? double(standingDelayUs_) / 1000 : -1; }
   double deliveredKbps() const { return delivered() / 1000; }
@@ -275,6 +306,7 @@ class BitrateController {
     losses_.clear(); lossSeenUs_ = lossCutUs_ = lossHoldUs_ = 0; lossCutFraction_ = spikeBase_ = 0; lossStuck_ = false;
     lossCeiling_ = 0; lossCeilingAtUs_ = ceilingTryAtUs_ = 0; ceilingWaitUs_ = ceilingWaitFirstUs;
     udpAtUs_ = 0; firstShort_ = false; openingArrival_ = 0; openingAtUs_ = 0; arrival_[0] = arrival_[1] = {}; restoreRate_ = 0; restoreAtUs_ = restoreFailedUs_ = 0; restoreJumped_ = false;
+    proofRate_ = 0; proofClear_ = 0; proofSpan_ = proofBytes_ = 0; pace_ = 0; recent_[0] = recent_[1] = recent_[2] = 0; paceShortUs_ = paceFailedUs_ = paceTryUs_ = paceHoldUs_ = 0; paceWaitUs_ = paceWaitFirstUs; paceClear_ = 0; paceUsed_ = false;
     pauseAtUs_ = 0; edgeRuns_ = 0; edgeBeforeUs_ = edgeFirstUs_ = 0; raisedUs_ = edgeRateAtUs_ = 0; edgeRate_ = 0;
   }
   // One UDP FEEDBACK: the round trip (0 when it echoed no TAIL) and the datagrams
@@ -284,7 +316,9 @@ class BitrateController {
   // arrivedBytes / sentBytes: the wire bytes of the datagrams the client counted, and what the
   // sender put on the wire since the last report (0, 0 from a caller that does not know: then
   // only the counts decide, as before).
-  std::optional<int> udpFeedback(uint64_t nowUs, uint64_t rttUs, uint64_t received, uint64_t lost, uint64_t arrivedBytes = 0, uint64_t sentBytes = 0) {
+  // lateUs: how long this report may have waited on this PC before it was read (the sender's thread did not run). That
+  // much of the round trip is not shown to be the path's, so it is no queue; the floor is learned from the whole.
+  std::optional<int> udpFeedback(uint64_t nowUs, uint64_t rttUs, uint64_t received, uint64_t lost, uint64_t arrivedBytes = 0, uint64_t sentBytes = 0, uint64_t lateUs = 0) {
     drain(nowUs);
     lastFeedbackUs_ = nowUs;
     // This report and the one before it that told something: what was sent and what of it arrived.
@@ -316,7 +350,7 @@ class BitrateController {
       share >= arrivalBlackout && share < startupShort;
     const bool shortfall = openingLoss || (told && before && shareOf(arrival_[0]) < arrivalShort && shareOf(arrival_[1]) < arrivalShort);
     const bool blackout = told && share < arrivalBlackout;
-    if (rttUs) { baseline(nowUs, int64_t(rttUs)); standingDelayUs_ = standingExcessUs_ = std::max<int64_t>(0, int64_t(rttUs) - baseline_); delayAtUs_ = nowUs; }
+    if (rttUs) { baseline(nowUs, int64_t(rttUs)); standingDelayUs_ = standingExcessUs_ = std::max<int64_t>(0, int64_t(rttUs) - baseline_ - (office_ ? int64_t(lateUs) : 0)); delayAtUs_ = nowUs; }
     // path-edge-v1: reports in a row whose queue stands (edgeStandsUs) and does not shrink by a tenth; the first
     // one's depth is kept for how far it grew since. A report that echoed no TAIL says nothing either way.
     if (rttUs) {
@@ -390,6 +424,8 @@ class BitrateController {
         }
       }
     }
+    if (office_ && told && interval) pacing(nowUs, double(sentBytes) * 8e6 / double(interval), double(std::min(arrivedBytes, sentBytes)) * 8e6 / double(interval), rttUs != 0, lost != 0);
+    if (office_ && !gap && interval) proven(nowUs, interval, std::min(arrivedBytes, sentBytes), rttUs != 0, lost != 0);
     // The round trip of this report is the pause's own: the report that ends a gap, the ones right behind it, and
     // one that follows a deep short report.
     return decide(nowUs, rttUs != 0, gap || (pauseAtUs_ && nowUs - pauseAtUs_ <= arrivalPairUs) || (told && before && shareOf(arrival_[0]) < pauseShare));
@@ -398,6 +434,7 @@ class BitrateController {
   // rate to bound it (the broker channel carries only control now).
   std::optional<int> udpBacklog(uint64_t nowUs) {
     drain(nowUs);
+    if (office_ && clearPath(nowUs)) { ++backlogs_; return publish(); }  // our own burst: a lower target would only fill it sooner
     if (nowUs - lastEmergencyUs_ >= 150000) emergency(nowUs);
     return publish();
   }
@@ -462,6 +499,7 @@ class BitrateController {
   // that sat through three minutes of stalls came back at 2.4 of 17.5 Mbps.
   // A cut with evidence (loss, a queue our own sending filled) ends that.
   void cutting(bool evidence) {
+    proofRate_ = 0; proofSpan_ = proofBytes_ = 0;  // what was seen before a cut proves nothing after it
     if (!evidence) { idleRestore_ = std::max(idleRestore_, target_); return; }
     // A confirmed cut supersedes any tentative delay cut. When the new
     // rate drains the queue, restoring the old one would overflow it again.
@@ -480,6 +518,49 @@ class BitrateController {
     if (restoreRate_ > 0 && restoreJumped_) { restoreRate_ = 0; restoreFailedUs_ = nowUs; return; }
     if (target_ >= restoreDeep * before || (restoreFailedUs_ && nowUs - restoreFailedUs_ < restoreAgainUs)) return;
     restoreRate_ = std::max(restoreRate_, before); restoreAtUs_ = nowUs; restoreJumped_ = false;
+  }
+  // The last reports say the path has room: heard lately, no loss for a second, no standing queue.
+  bool clearPath(uint64_t nowUs) const {
+    return udpAtUs_ && nowUs - udpAtUs_ < pauseGapUs && standingExcessUs_ < probeExcessUs && (!lossSeenUs_ || nowUs - lossSeenUs_ >= 1000000);
+  }
+  // A stream that uses its target second after second (a game, a video) has no bursts of its own.
+  bool steady(uint64_t nowUs) const { return rate(video_, nowUs, 2000000) >= paceSteady * target_; }
+  // The pace of bursts (above, paceOwn). Every report that told something: what was sent and what arrived in it, as rates.
+  void pacing(uint64_t nowUs, double sentRate, double arrivedRate, bool timed, bool lost) {
+    recent_[0] = recent_[1]; recent_[1] = recent_[2]; recent_[2] = arrivedRate;
+    const double own = paceOwn * target_, now = pace_ > 0 ? std::min(own, std::max(pace_, paceRoom * target_)) : own;
+    const bool queued = timed && standingExcessUs_ >= probeExcessUs;
+    // Only what left faster than the target is the pace's doing.
+    if (!steady(nowUs) && sentRate > paceBurst * target_ && sentRate > 1.1 * arrivedRate && (queued || arrivedRate < arrivalShort * sentRate)) paceShortUs_ = nowUs;
+    const bool burst = paceShortUs_ && nowUs - paceShortUs_ < pauseLossUs;
+    if (burst && (lost || (timed && standingExcessUs_ >= (pace_ > 0 ? probeExcessUs : overuseExcessUs)))) {
+      if (nowUs < paceHoldUs_) return;  // the last step shows a round trip later
+      paceWaitUs_ = paceFailedUs_ && nowUs - paceFailedUs_ < paceMemoryUs ? std::min(2 * paceWaitUs_, paceWaitLongestUs) : paceWaitFirstUs;
+      pace_ = std::clamp(std::max({recent_[0], recent_[1], recent_[2]}), paceDeepest * now, paceBack * now);
+      paceFailedUs_ = nowUs; paceTryUs_ = nowUs + paceWaitUs_; paceHoldUs_ = nowUs + paceAgainUs; paceClear_ = 0; paceUsed_ = false; ++pacings_;
+      return;
+    }
+    if (pace_ <= 0) return;
+    if (nowUs - paceFailedUs_ >= paceMemoryUs) { pace_ = 0; return; }
+    if (lost || queued) { paceUsed_ = false; return; }
+    // A burst at about this pace, and two timed reports after it without a queue or a loss: room for a little more.
+    if (paceUsed_ && timed && ++paceClear_ >= 2) { paceUsed_ = false; if (nowUs >= paceTryUs_) pace_ = now * paceStep; }
+    if (sentRate >= 0.7 * now && !paceUsed_) { paceUsed_ = true; paceClear_ = 0; }
+  }
+  // What a burst proves (above, proofShare). `carried`: what arrived, at most what was sent, over this interval.
+  void proven(uint64_t nowUs, uint64_t interval, uint64_t carried, bool timed, bool lost) {
+    if (lost || (timed && standingExcessUs_ >= probeExcessUs)) proofRate_ = 0;
+    if (proofRate_ > 0 && timed && ++proofClear_ >= 2) {
+      double next = std::min(double(maximum_), proofShare * proofRate_); proofRate_ = 0;
+      // The rate that lost stays the probing's to pass (remember).
+      if (lossCeiling_ > 0 && nowUs - lossCeilingAtUs_ < ceilingMemoryUs) next = std::min(next, ceilingMargin * lossCeiling_);
+      if (next > target_ && nowUs >= holdUntilUs_ && !encoderLimited_ && clearPath(nowUs)) { target_ = next; ++proofs_; if (target_ >= idleRestore_) idleRestore_ = 0; }
+    }
+    const uint64_t span = interval + proofSpan_, bytes = carried + proofBytes_;
+    proofSpan_ = interval; proofBytes_ = carried;
+    if (lost || span < proofSpanUs || bytes < proofMinimumBytes || steady(nowUs)) return;
+    const double rate = double(bytes) * 8e6 / double(span);
+    if (proofShare * rate > target_ && rate > proofRate_) { proofRate_ = rate; proofClear_ = 0; }
   }
   // Overflow guard: at most half, and below what the backed-up leg carries.
   void emergency(uint64_t nowUs, double carried = 0) {
@@ -544,7 +625,7 @@ class BitrateController {
         // one delay spike. Step down instead: a real bottleneck
         // below even this rate keeps cutting until we are no longer limited.
         // A queue that drains anyway restores the rate before the series.
-        limitedCut_ = limited(nowUs);
+        limitedCut_ = limited(nowUs) || (office_ && udpAtUs_ && !steady(nowUs));  // office-rate-v1: a page just begun
         cutting(!limitedCut_);
         if (limitedCut_ && !limitedPending_) limitedRestore_ = target_;
         limitedPending_ = limitedCut_;
@@ -657,6 +738,10 @@ class BitrateController {
   // 30-60 pictures a second on a narrow link the round trip reads 10-17 ms above its floor with no queue behind it.
   int64_t edgeStandsUs() const { return std::max<int64_t>(probeExcessUs, int64_t(edgeFrameShare * 1e6 / fps_)); }
   int edgeRuns_ = 0; int64_t edgeBeforeUs_ = 0, edgeFirstUs_ = 0; uint64_t raisedUs_ = 0, edges_ = 0, edgeRateAtUs_ = 0; double edgeRate_ = 0; bool edge_ = true;
+  // office-rate-v1.
+  bool office_ = true; double proofRate_ = 0; int proofClear_ = 0; uint64_t proofSpan_ = 0, proofBytes_ = 0, proofs_ = 0, pacings_ = 0, backlogs_ = 0;
+  double pace_ = 0, recent_[3] = {};  // recent_: the arrived rates of the last three reports
+  uint64_t paceShortUs_ = 0, paceFailedUs_ = 0, paceTryUs_ = 0, paceHoldUs_ = 0, paceWaitUs_ = paceWaitFirstUs; int paceClear_ = 0; bool paceUsed_ = false;
   double undoTarget_ = 0, undoCongestion_ = 0, limitedRestore_ = 0, idleRestore_ = 0;
   int64_t standingDelayUs_ = 0, standingExcessUs_ = 0, relayExcessUs_ = 0, previousExcessUs_ = 0, cutDelayUs_ = 0, baseline_ = 0;
   int overuseRuns_ = 0;

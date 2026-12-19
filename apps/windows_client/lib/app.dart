@@ -2211,15 +2211,13 @@ class _MultitapAppState extends State<MultitapApp> with WidgetsBindingObserver {
               stale: machine.powerStale,
               busy: true,
               error: machine.powerError,
-              action: action,
+              // Its task is a restart ([clientVmPowerActions]).
+              action: action == 'power-cycle' ? 'reboot' : action,
               taskStatus: 'requesting',
             ),
       ],
     );
-    // A PC woken by Wake-on-LAN boots Windows first (the broker waits 4 min).
-    final deadline = DateTime.now().add(
-      Duration(minutes: pc && action == 'start' ? 5 : 2),
-    );
+    final deadline = DateTime.now().add(powerActionLimit(action, pc: pc));
     try {
       var result = await api.requestPower(session.token, desktopId, action);
       while (true) {
@@ -2238,7 +2236,7 @@ class _MultitapAppState extends State<MultitapApp> with WidgetsBindingObserver {
             throw BrokerException(
               pc && pcPowerTaskCodes.contains(task.exitStatus)
                   ? task.exitStatus!
-                  : 'power_task_failed',
+                  : powerTaskFailure(task.exitStatus),
             );
           }
           break;

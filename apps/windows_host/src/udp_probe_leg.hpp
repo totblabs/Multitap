@@ -4,6 +4,7 @@
 // here. The leg shares no lock or queue with capture or encode and blocks nothing
 // else, so any failure ends the leg and leaves media on the broker channel.
 // It runs in the service beside that channel, which owns the media send path.
+#include "card_watch.hpp"
 #include "udp_media_path.hpp"
 #include "../../../native/windows_video/udp_stun.hpp"
 #include <winsock2.h>
@@ -31,6 +32,9 @@ struct UdpProbeLegOptions {
   UdpMediaHooks media;
   // Each path change (hostAction 271), on the leg's thread: it writes a file.
   UdpMediaPath::Record recordPath;
+  // card-watch-v1: what the network card did during a pause that ended (hostAction 284), on a thread that outlives
+  // the leg: it must not hold anything of the session.
+  CardWatch::Record recordCard;
 };
 // What Windows may hold of this socket's sends while the network card is busy. A picture leaves in one go
 // (udp_media.hpp, pacerBurstUs: 135 KB at a 60 Mbps target), the default is 64 KB, and past it sendto refuses
@@ -72,8 +76,8 @@ inline std::optional<udpcore::DirectEndpoint> udpLocalEndpoint(SOCKET socket,con
   size=sizeof(route);const bool ok=connect(query,reinterpret_cast<const sockaddr*>(&relay),sizeof(relay))==0&&getsockname(query,reinterpret_cast<sockaddr*>(&route),&size)==0;closesocket(query);
   if(!ok)return {};route.sin_port=own.sin_port;return udpEndpoint(route);
 }
-inline void udpProbeRun(UdpGrant& grant,const UdpProbeLegOptions& options,HANDLE stop,HANDLE wake,UdpMediaPath& media)noexcept{
-  struct Ended{UdpMediaPath& media;~Ended(){media.ended();}}ended{media};
+inline void udpProbeRun(UdpGrant& grant,const UdpProbeLegOptions& options,HANDLE stop,HANDLE wake,UdpMediaPath& media,CardWatch& card)noexcept{
+  struct Ended{UdpMediaPath& media;CardWatch& card;~Ended(){media.ended();card.stop();}}ended{media,card};
   // An exception out of a thread would end the boot service.
   try{
     UdpLegDatagrams datagrams;const bool built=udpLegDatagrams(grant,datagrams);SecureZeroMemory(grant.ticket.data(),grant.ticket.size());
@@ -84,7 +88,7 @@ inline void udpProbeRun(UdpGrant& grant,const UdpProbeLegOptions& options,HANDLE
     std::vector<std::shared_ptr<Lookup>> stunLookups;udpcore::StunBinding stun;
     if(grant.direct)for(const auto& server:grant.stun){auto lookup=std::make_shared<Lookup>();stunLookups.push_back(lookup);try{std::thread([lookup,server]{lookup->address=udpResolveRelay(server);lookup->ready=true;}).detach();}catch(...){lookup->ready=true;}}
     // A full send buffer drops the datagram: UDP sends never wait here. Each one is counted (UdpMediaPath::refused).
-    const auto handed=[&](int sent,size_t size){if(sent==int(size))return true;media.refused(uint32_t(WSAGetLastError()));return false;};
+    const auto handed=[&](int sent,size_t size){if(sent==int(size)){card.sent();return true;}media.refused(uint32_t(WSAGetLastError()));return false;};
     const auto sendTo=[&](size_t relay,std::span<const uint8_t> bytes){return handed(sendto(sock.handle,reinterpret_cast<const char*>(bytes.data()),int(bytes.size()),0,reinterpret_cast<const sockaddr*>(&*addresses[relay]),sizeof(sockaddr_in)),bytes.size());};
     const auto directSend=[&](udpcore::DirectEndpoint endpoint,std::span<const uint8_t> bytes){
       const auto address=udpSockaddr(endpoint);std::array<uint8_t,udpHeaderBytes+udpcore::DirectPath::packetBytes> wrapped{};
@@ -101,7 +105,7 @@ inline void udpProbeRun(UdpGrant& grant,const UdpProbeLegOptions& options,HANDLE
         sockaddr_in from{};int size=sizeof(from);
         const int bytes=recvfrom(sock.handle,reinterpret_cast<char*>(buffer.data()),int(buffer.size()),0,reinterpret_cast<sockaddr*>(&from),&size);
         if(bytes==SOCKET_ERROR){const int error=WSAGetLastError();if(error==WSAEWOULDBLOCK)return true;if(!udpProbeReadTransient(error))return false;continue;}
-        const std::span<const uint8_t> incoming(buffer.data(),size_t(bytes));const auto stamp=udpProbeNowUs();
+        const std::span<const uint8_t> incoming(buffer.data(),size_t(bytes));const auto stamp=udpProbeNowUs();card.received();
         if(const auto mapped=stun.received(incoming.data(),incoming.size(),udpEndpoint(from),stamp)){char text[INET_ADDRSTRLEN]{};in_addr address{};address.s_addr=mapped->address;if(inet_ntop(AF_INET,&address,text,sizeof(text)))media.reflexive(text,mapped->port);continue;}
         if(media.directReceived(incoming,udpEndpoint(from),stamp,directSend))continue;
         if(media.directAccepts(udpEndpoint(from),stamp)){media.received(incoming,stamp,true);continue;}
@@ -115,7 +119,7 @@ inline void udpProbeRun(UdpGrant& grant,const UdpProbeLegOptions& options,HANDLE
       return true;
     };
     const HANDLE events[]{stop,sock.readable,wake,sock.pacer};const DWORD count=sock.pacer?4:3;
-    bool localReported=false;uint64_t waitedUs=0;
+    bool localReported=false,watching=false;uint64_t waitedUs=0;
     for(;;){
       uint64_t pumped=0;
       const auto now=udpProbeNowMs();const auto due=probe.tick(now);
@@ -125,6 +129,7 @@ inline void udpProbeRun(UdpGrant& grant,const UdpProbeLegOptions& options,HANDLE
         for(const auto& lookup:stunLookups)if(lookup->ready&&lookup->address)stun.server(udpEndpoint(*lookup->address));
         stun.tick(udpProbeNowUs(),directSend);
         media.directRelay(udpEndpoint(*addresses[*relay]));
+        if(!watching){watching=true;if(const auto index=cardTowards(*addresses[*relay]))card.begin([index=*index]{return readCard(index);});}
         if(grant.direct&&!localReported){localReported=true;if(const auto local=udpLocalEndpoint(sock.handle,*addresses[*relay])){char text[INET_ADDRSTRLEN]{};in_addr address{};address.s_addr=local->address;if(inet_ntop(AF_INET,&address,text,sizeof(text)))media.local(text,local->port);}}
         if(probe.answered()&&sock.pacer)media.probePassed();
         const auto stamp=udpProbeNowUs();pumped=stamp;
@@ -157,14 +162,18 @@ class UdpProbeLeg {
   static std::shared_ptr<UdpProbeLeg> start(UdpGrant grant,UdpProbeLegOptions options)noexcept{
     try{
       auto events=std::make_shared<Events>();if(!events->stop||!events->exited||!events->wake)return nullptr;
-      auto media=std::make_shared<UdpMediaPath>(grant.id,std::move(options.media),std::move(options.recordPath),grant.direct);
+      auto card=std::make_shared<CardWatch>([]{return udpProbeNowUs();},std::move(options.recordCard));
+      auto media=std::make_shared<UdpMediaPath>(grant.id,std::move(options.media),[record=std::move(options.recordPath),card](uint32_t stage,uint32_t reason,uint32_t cause){
+        if(record)record(stage,reason,cause);
+        if(stage==udpPathHeld&&reason==udpPathPaused)card->paused(uint64_t(cause)*1000);
+      },grant.direct);
       std::shared_ptr<UdpProbeLeg> leg(new UdpProbeLeg(events,media));
       // Detached so that nothing ever waits for a stalled resolver. It holds only
       // this shared state, never the Agent, and ends soon after close().
       // One copy, on the heap: std::array moves by copying, and the thread wipes this one
       // as soon as the datagrams are built.
       auto held=std::make_shared<UdpGrant>(std::move(grant));SecureZeroMemory(grant.ticket.data(),grant.ticket.size());
-      std::thread([events,media,held,options=std::move(options)]()mutable{udpProbeRun(*held,options,events->stop,events->wake,*media);SetEvent(events->exited);}).detach();
+      std::thread([events,media,card,held,options=std::move(options)]()mutable{udpProbeRun(*held,options,events->stop,events->wake,*media,*card);SetEvent(events->exited);}).detach();
       return leg;
     }catch(...){return nullptr;}
   }

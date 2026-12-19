@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.20)
-project(MultitapHost VERSION 1.1.81 LANGUAGES CXX)
+project(MultitapHost VERSION 1.1.82 LANGUAGES CXX)
 # No build-machine folder in the programs (__FILE__, std::source_location); before any target.
 include(../../native/cmake/msvc-source-paths.cmake)
 option(MULTITAP_SIGNIN_BACKEND "Compile the broker-admitted signin backend (machine preference defaults ON)" OFF)
@@ -700,6 +700,11 @@ target_include_directories(MultitapHostUdpDirectLoopbackTest PRIVATE "${CMAKE_CU
 target_compile_definitions(MultitapHostUdpMediaTest PRIVATE UNICODE _UNICODE NOMINMAX WIN32_LEAN_AND_MEAN _WIN32_WINNT=0x0A00)
 target_compile_options(MultitapHostUdpMediaTest PRIVATE /W4 /WX /permissive- /EHsc /utf-8)
 target_link_libraries(MultitapHostUdpMediaTest PRIVATE bcrypt)
+# card-watch-v1: the counts inside a pause, when a record is written, and this PC's own card while datagrams go out.
+add_executable(MultitapHostCardWatchTest EXCLUDE_FROM_ALL src/card_watch_test.cpp)
+target_compile_definitions(MultitapHostCardWatchTest PRIVATE UNICODE _UNICODE NOMINMAX WIN32_LEAN_AND_MEAN _WIN32_WINNT=0x0A00)
+target_compile_options(MultitapHostCardWatchTest PRIVATE /W4 /WX /permissive- /EHsc /utf-8)
+target_link_libraries(MultitapHostCardWatchTest PRIVATE ws2_32 iphlpapi)
 # udp-media-v1 Phase 3: the path's rules with injected time, then the real Agent and leg against a fake relay and the core Receiver.
 add_executable(MultitapHostUdpMediaPathTest EXCLUDE_FROM_ALL src/udp_media_path_test.cpp)
 target_link_libraries(MultitapHostUdpMediaPathTest PRIVATE host_engine winhttp crypt32)

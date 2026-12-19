@@ -90,6 +90,8 @@ export function deriveVmState({ now, power, powerStale, powerError, task, uptime
   if (power === 'stopped') {
     // The start finished but the status read still says stopped.
     if (recent(settleMs) && lastOk.action === 'start') return { state: 'starting', reason: 'awaiting_proxmox' };
+    // Proxmox ends a reboot's task at the shutdown and starts the VM after it.
+    if (recent(settleMs) && lastOk.action === 'reboot') return { state: 'rebooting', reason: 'awaiting_proxmox' };
     return { state: 'off', reason: failed ? 'power_task_failed' : 'proxmox_stopped' };
   }
   // power === 'running'
@@ -180,8 +182,9 @@ export class VmStates {
   async run(id, watch) {
     const memory = this.memory(id);
     let step = 0;
-    // Proxmox gives a Windows that does not answer about as long as this watch
-    // to shut down before the restart fails: that answer is waited for.
+    // Proxmox gives a Windows that does not answer a minute to shut down (or the
+    // VM's own "startup" time) before the restart fails or cuts the power
+    // (power-cycle-v1, power.mjs): that answer is waited for.
     const open = () => this.now() < watch.until || (memory.beforeReboot !== null && !!this.power.active(id) && this.now() < watch.until + this.watchMs);
     while (!this.closed && open()) {
       await this.sleep(this.schedule[Math.min(step++, this.schedule.length - 1)]);
@@ -260,10 +263,17 @@ export class VmStates {
     if (this.power.active(id)) return false;
     const { last } = this.power.taskState(id);
     const settling = last && last.status === 'stopped' && last.exit_status === 'OK' && this.now() - last.checked_at < this.power.settleMs;
-    if (state === 'stopped') return !host && !(settling && last.action === 'start');
+    if (state === 'stopped') return !host && !(settling && (last.action === 'start' || last.action === 'reboot'));
     // A reboot just acknowledged leaves the old Host connected until Windows drops it.
     if (state === 'running' && host && this.relay.hostReady(id) && !(settling && (last.action === 'shutdown' || last.action === 'stop' || last.action === 'reboot'))) return true;
     return false;
+  }
+  // Whether a restart of this desktop may end in a power cut (power-cycle-v1,
+  // power.mjs): exactly while its state is windows_not_responding.
+  frozen(id) {
+    const memory = this.memory(id);
+    return memory.droppedAt !== null && memory.dropKind === 'silent' && memory.agent !== 'up' &&
+      this.now() - memory.droppedAt >= this.lostMs && !this.relay.hostConnected(id) && !this.power.active(id);
   }
   // The newer of the inventory's uptime and the last per-VM probe's, advanced
   // by the time since it was read.
@@ -286,7 +296,7 @@ export class VmStates {
       const key = `${verdict.state}:${verdict.reason}`;
       if (memory.key !== key) { memory.key = key; memory.revision = Math.max(memory.revision + 1, this.now()); }
       if (desktop.powerState === 'stopped') { memory.droppedAt = null; memory.agent = null; memory.probe = null; }
-      return { ...desktop, vmState: verdict.state, vmStateReason: verdict.reason, vmStateRevision: memory.revision };
+      return { ...desktop, vmState: verdict.state, vmStateReason: verdict.reason, vmStateRevision: memory.revision, ...(verdict.reason === 'windows_not_responding' ? { powerCanCycle: true } : {}) };
     });
   }
   close() { this.closed = true; this.watches.clear(); this.follows.clear(); }

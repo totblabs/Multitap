@@ -9,7 +9,9 @@
 // are not congestion, and a stable rate on an idle desktop. A simulation, not a
 // real relay/VM measurement.
 #include "bitrate_controller.hpp"
+#include "office_rate_record.hpp"
 #include "path_edge_record.hpp"
+#include "path_frame_rate.hpp"
 #include <algorithm>
 #include <cmath>
 #include <cstdint>
@@ -443,7 +445,12 @@ int main(int argc, char** argv) {
       // 1 % given up in every report: one small cut, then the rate holds without probing into the loss.
       { Udp u; u.run(30, 20000, 400, 0); const int before = u.controller.target(); u.cuts = 0; u.run(50, 20000, 396, 4);
         require(u.cuts == 1 && u.controller.target() >= before * 0.93 && u.controller.target() <= before * 0.95, "UDP: 1 % given up was not one small cut, or probed into the loss"); }
-      { Udp u; u.run(30, 0, 400, 0); const auto first = u.controller.udpBacklog(u.now); require(first && *first <= 20000000, "UDP: a pacer backlog did not halve"); require(!u.controller.udpBacklog(u.now + 1000), "UDP: a second backlog cut within 150 ms"); }
+      // A full pacer queue halves the rate of a path that shows a queue or a loss, or was not heard for a while.
+      { Udp u; u.run(30, 20000, 400, 0); u.run(1, 60000, 400, 0); const int before = u.controller.target(); const auto first = u.controller.udpBacklog(u.now); require(first && *first <= before / 2 && !u.controller.backlogs(), "UDP: a pacer backlog on a queueing path did not halve"); require(!u.controller.udpBacklog(u.now + 1000), "UDP: a second backlog cut within 150 ms"); }
+      { Udp u; u.run(30, 0, 400, 0); const int before = u.controller.target(); const auto late = u.controller.udpBacklog(u.now + second); require(late && *late <= before / 2, "UDP: a pacer backlog on a path that went quiet did not halve"); }
+      // office-rate-v1: with room on the path it cuts nothing. A Host before 1.1.82 halved here too.
+      { Udp u; u.run(30, 0, 400, 0); const int before = u.controller.target(); require(!u.controller.udpBacklog(u.now) && u.controller.target() == before && u.controller.backlogs() == 1, "UDP: a pacer backlog cut the rate of a path with room");
+        u.controller.officeRate(false); const auto cut = u.controller.udpBacklog(u.now); require(cut && *cut <= before / 2, "UDP: without the rule a pacer backlog did not halve"); }
       // Round trips and arrival clocks are different numbers: neither floor survives a change of path.
       { Udp u; u.run(30, 200000, 400, 0); u.controller.pathChanged(); const int before = u.controller.target(); u.run(10, 2000, 400, 0); u.cuts = 0; u.run(10, 8000, 400, 0); require(u.cuts == 0 && u.controller.target() >= before, "UDP: a new path inherited the old floor"); }
       { // First reports on a 12 Mbps link with the 20 Mbps starting target.
@@ -749,6 +756,69 @@ int main(int argc, char** argv) {
         require(alone && *alone == host::PathEdgeGate::Row{27000, 11, 0}, "Edge record: a row kept what the row before it told");
       }
       std::cout << "{\"kind\":\"bitrate-controller-edge\",\"passed\":12}\n";
+    }
+    {
+      // office-rate-v1 (bitrate_controller.hpp, proofShare): a desktop that rests, then sends a page at once. Each report
+      // covers 100 ms; `mbps` is what went out in it, `share` what of it arrived.
+      struct Office {
+        host::BitrateController controller; uint64_t now = 1000000, pts = 0;
+        explicit Office(int start, bool rule = true) : controller(start, 100000000) { controller.geometry(1712, 1292, 60, host::pathFrameLowest(60)); controller.pathChanged(); controller.officeRate(rule); rest(20); }
+        void report(double mbps, uint64_t rttUs = 25000, uint64_t lost = 0, double share = 1, uint64_t lateUs = 0) {
+          now += 100000; const auto sent = uint64_t(mbps * 1e6 / 80), arrived = uint64_t(double(sent) * share);
+          controller.sent(now, true, 1, pts += 100000, size_t(sent)); (void)controller.udpFeedback(now, rttUs, arrived / 1200 + 1, lost, arrived, sent, lateUs);
+        }
+        void rest(int reports, uint64_t rttUs = 25000) { for (int n = 0; n < reports; ++n) report(0.3, rttUs); }
+      };
+      {  // A page that went out at 24 Mbps from a target of 8 and arrived whole: nine tenths of it, two clear reports later.
+        Office o(8000000); require(o.controller.target() == 8000000, "Office: a resting desktop's target moved");
+        o.report(24); o.report(24); require(o.controller.target() == 8000000, "Office: a burst raised the target before the reports after it");
+        o.rest(2); require(o.controller.target() >= 21000000 && o.controller.target() <= 21700000 && o.controller.proofs() == 1, "Office: a whole burst did not raise the target to what it showed (" + std::to_string(o.controller.target()) + ")");
+        o.rest(50); require(o.controller.target() >= 21000000, "Office: the target sank while the desktop rested");
+      }
+      {  // What proves nothing: a burst that left a queue, one that lost, a short one, and any without the rule.
+        Office queue(8000000); queue.report(24); queue.report(24, 40000); queue.rest(6, 40000); require(queue.controller.target() <= 8000000 && !queue.controller.proofs(), "Office: a burst whose queue stands raised the target");
+        // When it drains, what arrived over the time it took is what the path carried: 24 Mbps over half of it.
+        Office drained(8000000); drained.report(24); drained.report(24, 40000); drained.rest(1, 40000); drained.rest(5); require(drained.controller.target() > 8000000 && drained.controller.target() <= 11000000, "Office: a burst that had to drain proved more than it carried (" + std::to_string(drained.controller.target()) + ")");
+        Office loss(8000000); loss.report(24); loss.report(24, 25000, 3); loss.rest(5); require(loss.controller.target() <= 8000000 && !loss.controller.proofs(), "Office: a burst that lost raised the target");
+        Office small(8000000); small.report(0.5); small.report(2.5); small.rest(5); require(small.controller.target() == 8000000, "Office: 40 KB did not arrive and still proved a rate");
+        Office before(8000000, false); before.report(24); before.report(24); before.rest(20); require(before.controller.target() == 8000000, "Office: the rule's switch does not switch it off");
+      }
+      {  // The rate that lost is not passed by a burst: ceilingMargin of it, until that memory ends.
+        Office o(20000000); o.report(20, 25000, 60, 0.8); o.report(20, 25000, 60, 0.8); const int cut = o.controller.target(); o.rest(8);
+        for (int n = 0; n < 3; ++n) { o.report(40); o.report(40); o.rest(10); }
+        require(cut < 20000000 && o.controller.target() <= 20000000, "Office: bursts took the target past the rate that lost (" + std::to_string(o.controller.target()) + ")");
+      }
+      {  // A page of a megabyte was just coded and hardly any of it has arrived when two reports come late: one step, given
+         // back when the queue drains. A Host before 1.1.82 cut to the little that had arrived, the floor of the rate.
+        const auto twice = [](bool rule) { Office o(20000000, rule); o.controller.sent(o.now + 1000, true, 1, o.pts + 1000, 1000000); o.report(3, 70000); o.report(3, 95000); const int low = o.controller.target(); o.report(3, 25000); o.rest(10); return std::pair{low, o.controller.target()}; };
+        const auto [low, back] = twice(true); require(low >= 16000000 && back >= 19000000, "Office: two late reports took a page's rate down (" + std::to_string(low) + ", " + std::to_string(back) + ")");
+        const auto [floor, stays] = twice(false); require(floor <= 4000000 && stays <= 4000000, "Office: the model no longer shows the fall of a Host before 1.1.82 (" + std::to_string(floor) + ", " + std::to_string(stays) + ")");
+      }
+      {  // A report that waited here is no queue on the path: the same two round trips, read that much late.
+        Office o(20000000); o.report(3, 70000, 0, 1, 45000); o.report(3, 95000, 0, 1, 70000); require(o.controller.target() == 20000000 && o.controller.standingExcessMs() < 1, "Office: the Host's own lateness was cut for");
+        // What is left of it is: 70 ms of round trip with 10 ms of wait.
+        Office both(20000000); both.report(3, 70000, 0, 1, 10000); both.report(3, 95000, 0, 1, 10000); require(both.controller.target() < 20000000, "Office: a queue on the path hid behind a little lateness");
+      }
+      {  // Bursts at three times the target on a path of 15 Mbps: the pace goes to what arrived, at least 0.4 of it at a time.
+        Office o(12000000); require(!o.controller.pace(o.now), "Office: a pace before anything was measured");
+        o.report(36, 60000, 0, 0.42); o.report(36, 80000, 40, 0.42); o.rest(20);  // two seconds on, the page itself no longer counts as a stream that uses its target
+        const int pace = o.controller.pace(o.now); require(pace >= 12000000 && pace <= 17000000 && o.controller.pacings() >= 1, "Office: the pace did not follow what arrived (" + std::to_string(pace) + ")");
+        require(pace >= int(1.2 * o.controller.target()), "Office: the pace is below what the target itself needs");
+        o.controller.pathChanged(); require(!o.controller.pace(o.now), "Office: a new path kept the old one's pace");
+        Office before(12000000, false); before.report(36, 60000, 0, 0.42); before.report(36, 80000, 40, 0.42); require(!before.controller.pace(before.now), "Office: a pace without the rule");
+      }
+      {  // A stream that uses its target second after second keeps the pacer's own rate and the rules above.
+        Office o(20000000); for (int n = 0; n < 30; ++n) o.report(20); o.report(30, 70000, 20, 0.6); o.report(30, 90000, 20, 0.6); require(!o.controller.pace(o.now), "Office: a game's bursts were paced"); }
+      {  // The journal's gate (office_rate_record.hpp): a row when something happened, one a minute at most, each with what came since.
+        using Gate = host::OfficeRateGate; Gate gate;
+        require(!gate.changed(1000000, {0, 0, 0}, {0, 0, 0}, 8000000, 8000000, 0), "Office record: a row for nothing");
+        const auto first = gate.changed(2000000, {0, 0, 0}, {1, 0, 0}, 8000000, 21600000, 0); require(first && *first == Gate::Row{21600, 8000, 0, 1, 0, 0}, "Office record: the first raise got no row of its own");
+        require(!gate.changed(30000000, {1, 0, 0}, {1, 2, 0}, 21600000, 18000000, 24000000) && !gate.changed(61900000, {1, 2, 0}, {3, 2, 0}, 18000000, 20000000, 24000000), "Office record: more than one row within a minute");
+        const auto next = gate.changed(62000000, {3, 2, 0}, {4, 2, 5}, 20000000, 22000000, 27000000); require(next && *next == Gate::Row{22000, 20000, 27000, 3, 2, 5}, "Office record: the next row does not carry what got none");
+        require(!gate.changed(200000000, {4, 2, 5}, {4, 2, 5}, 22000000, 22000000, 0), "Office record: a row for what was told");
+        const auto full = gate.changed(300000000, {4, 2, 6}, {4, 2, 6}, 22000000, 22000000, 0); require(full && *full == Gate::Row{22000, 22000, 0, 0, 0, 1}, "Office record: a full queue that was let be got no row");
+      }
+      std::cout << "{\"kind\":\"bitrate-controller-office\",\"passed\":22}\n";
     }
     udpLossPatterns();
     std::cout << "{\"kind\":\"bitrate-controller-sim-summary\",\"passed\":true,\"simulatedLink\":true,\"realRelay\":false,\"realEncoder\":false}\n";

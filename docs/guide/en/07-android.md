@@ -77,6 +77,8 @@ Use **⏻** on the card to choose an allowed power action (**Start**, **Shut dow
 **▾** has **Streaming settings…** and **Console**, and **⋯** has Host update and more.
 If you **Stop** a VM, unsaved work can be lost.
 
+When a card says **Windows seems frozen**, tap **Restart**. If Windows does not shut down within a minute, its power is cut and turned back on.
+
 The desktop's sound always plays. Set the volume on your device.
 The resolution is set automatically to fit the device screen.
 

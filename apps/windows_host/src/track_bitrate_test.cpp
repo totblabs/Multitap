@@ -241,9 +241,32 @@ void edge() {
   round(31000); round(34000); require(rate.takeEdge().has_value(), "edge: a new session's first step back was held back by the session before it");
 }
 
+// office-rate-v1: both legs rest, then the outputs' pages go out at 24 Mbps in all and arrive. The target follows, each
+// leg is told its share of the pace only when there is one, and the session's owner gets one journal row.
+void office() {
+  uint64_t now = 1000000;
+  TrackBitrateSession rate; rate.clock([&] { return now; });
+  rate.start("s", {true, 20000000, 100000000}, 60, [] {});
+  rate.outgoing(true, text(info(1))); rate.udpPath("0", true); rate.udpPath("1", true);
+  const auto round = [&](double mbps, uint64_t rttUs = 25000, uint32_t lost = 0, double share = 1, uint32_t lateUs = 0) {
+    now += 100000; const auto sent = uint32_t(mbps * 1e6 / 80 / 2), arrived = uint32_t(sent * share);
+    rate.udpFeedback("0", rttUs, arrived / 1200 + 1, lost, arrived, sent, lateUs); rate.udpFeedback("1", rttUs, arrived / 1200 + 1, lost, arrived, sent, lateUs);
+  };
+  for (int n = 0; n < 20; ++n) round(0.3);
+  const int before = rate.target(); require(!rate.takeOffice() && !rate.udpPace("0") && !rate.udpPace("1"), "office: resting outputs left a row or a pace");
+  round(3, 70000, 0, 1, 45000); round(3, 95000, 0, 1, 70000); require(rate.target() == before, "office: the Host's own lateness was cut for");
+  for (int n = 0; n < 10; ++n) round(0.3);
+  const double page = before * 3 / 1e6; round(page); round(page); for (int n = 0; n < 3; ++n) round(0.3);
+  const auto row = rate.takeOffice();
+  require(rate.target() >= int(2.4 * before) && rate.target() <= int(2.8 * before) && row && row->proofs == 1 && row->fromKbps == uint32_t(before) / 1000 && !rate.takeOffice(), "office: the outputs' pages did not raise the rate, or left no row (" + std::to_string(rate.target()) + ")");
+  const double burst = rate.target() * 3 / 1e6; round(burst, 80000, 0, 0.3); round(burst, 90000, 40, 0.3);
+  const int first = rate.udpPace("0"), second = rate.udpPace("1");
+  require(first == second && first + second >= int(0.39 * burst * 1e6) && first + second <= int(0.91 * burst * 1e6), "office: the legs' paces are not shares of the path's (" + std::to_string(first) + ", " + std::to_string(second) + " of " + std::to_string(burst) + " Mbps)");
+}
+
 int main() {
   try {
-    split(); command(); request(); session(); simulated(); edge();
+    split(); command(); request(); session(); simulated(); edge(); office();
     std::cout << "{\"kind\":\"track-bitrate\",\"checks\":" << checks << ",\"simulatedLink\":true,\"realRelay\":false,\"realEncoder\":false}\n";
     return 0;
   } catch (const std::exception& error) { std::cerr << "FAILED: " << error.what() << '\n'; return 1; }

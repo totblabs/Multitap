@@ -322,7 +322,7 @@ class TrackSourcePipeline {
       const auto& t=state->output.media;
       auto settings=LosslessSettings::forBitrate(state->output.bitrate);
       // Automatic rate: tiles take what this output's video leaves of its share (as for one output).
-      if(adaptive_){settings=LosslessSettings::forTargetRate([share=state->tileShare]{return share->load();});settings.minimumRateBytesPerSecond=62500;}
+      if(adaptive_){settings=LosslessSettings::forTargetRate([share=state->tileShare]{return share->load();});settings.minimumRateBytesPerSecond=62500;settings.linkBytesPerSecond=[output=state.get()]{return size_t(std::max(output->output.bitrate,0))/8;};}
       settings.moves=moves;
       state->lossless=std::make_unique<LosslessTileSource>(t.width,t.height,settings);state->helper=std::make_unique<ParallelWork>();
     }

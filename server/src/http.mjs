@@ -247,6 +247,7 @@ export async function buildServer({ store, vault, proxmox = new Proxmox(), publi
   const { syncMs: desktopSyncMs = 45000, resourceMs = 5000, ...vmStateConfig } = vmStateOptions;
   const vmStates = new VmStates({ store, power, relay, onChange: () => desktopEvents?.notify(), ...vmStateConfig });
   power.hostReport = id => relay.hostResources(id);
+  power.hostBack = id => relay.hostConnected(id);
   // 홈 자원 (admin-resources.mjs): the server, its process, container or service, its data directory and the running desktops, for administrators only.
   const adminResources = new AdminResources({ store, power, relay, server: new ServerResources({ dataDir, deploymentKind, ...resourceOptions }) });
   relay.onHostEvent = (id, kind, detail) => { pcPower.hostEvent(id, kind); vmStates.hostEvent(id, kind, detail); };
@@ -1014,7 +1015,13 @@ export async function buildServer({ store, vault, proxmox = new Proxmox(), publi
           // never reached the VM.
           const refused = error => { if (error instanceof HttpError && powerRefusals.has(error.code) && typeof input.action === 'string' && input.action.length <= 16) store.audit('power_refused', user.id, `${id}:${input.action}:${error.code}`); };
           if (!powerAttempts.take(user.id, Date.now())) { const error = new HttpError(429, 'too_many_power_attempts'); refused(error); throw error; }
-          try { send(202, await control.submit(authorize, user.id, input.action)); } catch (error) { refused(error); throw error; }
+          try {
+            // power-cycle: a restart that may end in a power cut, only for a
+            // desktop whose Windows stopped answering (power.mjs).
+            const cutPower = input.action === 'power-cycle' && control === power;
+            if (cutPower && !vmStates.frozen(id)) throw new HttpError(409, 'invalid_power_state');
+            send(202, await (cutPower ? control.submit(authorize, user.id, 'reboot', { cutPower }) : control.submit(authorize, user.id, input.action)));
+          } catch (error) { refused(error); throw error; }
           return;
         }
         throw new HttpError(405, 'method_not_allowed');

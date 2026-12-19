@@ -732,6 +732,16 @@ void warmCaptureRuntime(ID3D11Device* device){
     if(device&&SUCCEEDED(device->QueryInterface(IID_PPV_ARGS(&dxgi))))(void)CreateDirect3D11DeviceFromDXGIDevice(dxgi.Get(),inspectable.put());
   }catch(...){ }
 }
+std::shared_ptr<void> openCaptureService(){
+  using namespace winrt::Windows::Graphics::Capture;
+  // The item is a proxy of this process's multithreaded apartment, which has to outlive the thread that asked.
+  struct Held{CO_MTA_USAGE_COOKIE apartment=nullptr;GraphicsCaptureItem item{nullptr};~Held(){item=nullptr;if(apartment)CoDecrementMTAUsage(apartment);}};
+  auto held=std::make_shared<Held>();
+  if(FAILED(CoIncrementMTAUsage(&held->apartment)))return {};
+  const auto factory=winrt::get_activation_factory<GraphicsCaptureItem,IGraphicsCaptureItemInterop>();
+  if(FAILED(factory->CreateForMonitor(MonitorFromPoint({0,0},MONITOR_DEFAULTTOPRIMARY),winrt::guid_of<GraphicsCaptureItem>(),winrt::put_abi(held->item))))return {};
+  return held;
+}
 void warmLoopbackAudio(){
   const HRESULT com=CoInitializeEx(nullptr,COINIT_MULTITHREADED);
   try{Loopback opened;(void)opened.available();}catch(...){ }

@@ -495,6 +495,9 @@ bool captureDeviceRemoved(ID3D11Device* device);
 // Like a Capture, it needs a process whose multithreaded apartment outlives
 // the call (the session worker's Runtime on its main thread).
 void warmCaptureRuntime(ID3D11Device* device);
+// capture_service_hold.hpp: the primary monitor's capture item, which keeps Windows' capture service up until the
+// answer is let go. Nothing is captured. Empty when Windows gives none. May take as long as that service's start.
+std::shared_ptr<void> openCaptureService();
 // Opens and closes the loopback endpoint the stream's audio uses (initialized,
 // never started).
 void warmLoopbackAudio();

@@ -124,6 +124,45 @@ test('The label of a rate at its path limit reads what the Host records', { skip
   assert.ok(hostActions[278]);
 });
 
+// office-rate-v1 (apps/windows_host/src/office_rate_record.hpp): a desktop at work, whose pages set the rate.
+test('A rate set by screen changes is named with where it went and why', () => {
+  const [raised, narrow, full, bare] = entries([
+    { action: 283, ok: true, expected: 18400, stale: 8000, format: 0, items: 2, cause: 0, error: 0 },
+    { action: 283, ok: true, expected: 9900, stale: 10200, format: 12400, items: 0, cause: 3, error: 0 },
+    { action: 283, ok: true, expected: 8000, stale: 8000, format: 0, items: 0, cause: 0, error: 4 }, { action: 283, ok: true }]);
+  assert.equal(raised.title, 'Host 작업 · 화면 전환에 맞춰 전송률 조절');
+  assert.deepEqual(raised.detail, ['목표 8.0 → 18.4Mbps', '화면이 바뀔 때 회선 여유를 확인해 올림 2번']);
+  assert.deepEqual(narrow.detail, ['목표 10.2 → 9.9Mbps', '한꺼번에 보내는 속도를 회선에 맞춰 낮춤 3번 (지금 12.4Mbps)']);
+  assert.deepEqual(full.detail, ['목표 8.0 → 8.0Mbps', '보낼 것이 잠깐 밀렸지만 회선에 여유가 있어 그대로 둠 4번']);
+  assert.notEqual(raised.failure, true, 'the rule at work is no failure');
+  assert.deepEqual(bare.detail, [], 'a row without its numbers shows none');
+});
+
+test('The label of a rate set by screen changes reads what the Host records', { skip: !hostSources }, () => {
+  const record = readFileSync(source('office_rate_record.hpp'), 'utf8'), agent = readFileSync(source('agent.hpp'), 'utf8');
+  assert.match(record, /officeRateAction = 283;/);
+  assert.match(agent, /\{"action",officeRateAction\},\{"ok",true\},\{"expected",row\.kbps\},\{"stale",row\.fromKbps\},\{"format",row\.paceKbps\},\{"items",row\.proofs\},\{"cause",row\.pacings\},\{"error",row\.backlogs\}/);
+  assert.ok(hostActions[283]);
+});
+
+// card-watch-v1 (apps/windows_host/src/card_watch.hpp): where a pause of the path was held.
+test('The network card during a pause is told with its own counts and the stream\'s', () => {
+  const [held, full, bare] = entries([
+    { action: 284, ok: true, expected: 1200, items: 18, stale: 600, kib: 10, format: 703, missingOwned: 0, missing: 540, dropped: 6, cause: 6 },
+    { action: 284, ok: true, expected: 2000, items: 90000, stale: 5000, kib: 220000, format: 400, missingOwned: 2, missing: 30, dropped: 0, cause: 6 }, { action: 284, ok: true }]);
+  assert.equal(held.title, 'Host 작업 · 끊긴 동안의 네트워크 카드');
+  assert.deepEqual(held.detail, ['보고가 끊긴 1.2초 동안', '카드가 받음 18개 0.1Mbps (이 연결 0개)', '카드가 보냄 600개 4.8Mbps (이 연결 540개)', '카드가 버리거나 오류 낸 것 6개']);
+  assert.equal(full.detail[1], '카드가 받음 90000개 901.1Mbps (이 연결 2개)'); assert.equal(full.detail.length, 3);
+  assert.deepEqual(bare.detail, [], 'a row without its numbers shows none');
+});
+
+test('The label of the network card during a pause reads what the Host records', { skip: !hostSources }, () => {
+  const watch = readFileSync(source('card_watch.hpp'), 'utf8'), agent = readFileSync(source('agent.hpp'), 'utf8');
+  assert.match(watch, /cardWatchAction = 284;/);
+  assert.match(agent, /\{"action",cardWatchAction\},\{"ok",true\},\{"expected",gap\.milliseconds\},\{"items",gap\.packetsIn\},\{"stale",gap\.packetsOut\},\{"kib",gap\.kibIn\},\{"format",gap\.kibOut\},\{"missingOwned",gap\.ownIn\},\{"missing",gap\.ownOut\},\{"dropped",gap\.lost\},\{"cause",gap\.type\}/);
+  assert.ok(hostActions[284]);
+});
+
 // refresh-ceiling-v1 (apps/windows_host/src/refresh_ceiling.hpp): the highest frame rate the Host says its encoder takes.
 test('The encoder\'s highest frame rate is named with what the Host tells from then on', () => {
   const [saved, first, changed, same, failed, lost, cut, cutEmpty, unknown] = entries([

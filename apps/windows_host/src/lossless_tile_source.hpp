@@ -1,5 +1,6 @@
 #pragma once
 #include "capture_compose.hpp"
+#include "tile_link_budget.hpp"
 #include "frame_encode_policy.hpp"
 #include "scroll_detect.hpp"
 #include "../../../native/windows_video/lossless_tiles.hpp"
@@ -124,7 +125,11 @@ struct LosslessSettings {
   bool moves = false;
   size_t movePacketBytes = 128 * 1024;
   size_t currentRate() const { return targetBytesPerSecond ? std::max<size_t>(minimumRateBytesPerSecond, targetBytesPerSecond()) : rateBytesPerSecond; }
-  size_t currentBurst() const { return targetBytesPerSecond ? std::max(currentRate() / 4, packetBytes) : burstBytes; }
+  // office-rate-v1 (tile_link_budget.hpp): the whole automatic target in bytes/s, read like the share above; empty: a
+  // packet and the bucket are packetBytes whatever the rate.
+  std::function<size_t()> linkBytesPerSecond;
+  size_t currentPacket() const { return linkBytesPerSecond ? tilePacketLimit(linkBytesPerSecond(), packetBytes) : packetBytes; }
+  size_t currentBurst() const { return targetBytesPerSecond ? std::max(currentRate() / 4, linkBytesPerSecond ? tileBucketLimit(linkBytesPerSecond(), packetBytes) : packetBytes) : burstBytes; }
   // Tiles may add up to the video target bitrate while the screen settles.
   static LosslessSettings forTargetRate(std::function<size_t()> videoBytesPerSecond) {
     LosslessSettings value; value.targetBytesPerSecond = std::move(videoBytesPerSecond);
@@ -230,6 +235,7 @@ class LosslessTileSource {
   std::optional<std::vector<uint8_t>> payload(ComposedFrame& frame, bool contentChanged, bool addsAllowed) {
     const auto began = Clock::now();
     refill();
+    const size_t most = settings_.currentPacket();  // of one packet, at the rate as it is now
     const bool adds = !ended_ && initialized_ && addsAllowed && tokens_ > 0 && (!haveAdd_ || nowUs_ - lastAddUs_ >= settings_.addIntervalUs);
     const std::vector<uint32_t> quick = quickCandidates(frame, contentChanged, addsAllowed);
     // tiles-keep-v1: after lost(), or as a new source's first packet, this tick's packet names what it
@@ -256,10 +262,10 @@ class LosslessTileSource {
       // the encoder got): an add replaces any drop of the same tile on the
       // client, so the new content shows at once and stays.
       const double quickBudgetMs = settings_.tickBudgetMs > 0 ? settings_.quickTickBudgetMs : 0;
-      const size_t limit = std::min(settings_.packetBytes, before + std::min(settings_.quickPacketBytes, size_t(std::max(tokens_, 0.0))));
+      const size_t limit = std::min(most, before + std::min(settings_.quickPacketBytes, size_t(std::max(tokens_, 0.0))));
       for (size_t n = 0; n < std::min(paneFrom_, quick.size()); ++n) {
         const uint32_t i = quick[n];
-        if (builder.size() + lossless::addHeaderBytes + lossless::maximumTileBytes > settings_.packetBytes || builder.size() >= limit) break;
+        if (builder.size() + lossless::addHeaderBytes + lossless::maximumTileBytes > most || builder.size() >= limit) break;
         if (quickBudgetMs > 0 && elapsed(began) >= quickBudgetMs) break;
         if (!matchesPicture(i)) continue;
         const auto rect = lossless::tileRect(i, width_, height_);
@@ -271,15 +277,15 @@ class LosslessTileSource {
       // of the next ticks: a move that cannot be paid drops every row again.
       // A row dearer than a tick may add (tiles shared with a photograph beside the
       // pane) goes alone, once the bucket holds it.
-      const size_t spare = size_t(std::max(tokens_ - double(settings_.movePacketBytes / 2), 0.0));
-      const size_t paneLimit = std::min(limit, before + spare), loneLimit = std::min(settings_.packetBytes, before + spare);
+      const size_t spare = size_t(std::max(tokens_ - double(std::min(settings_.movePacketBytes / 2, settings_.currentBurst() / 4)), 0.0));
+      const size_t paneLimit = std::min(limit, before + spare), loneLimit = std::min(most, before + spare);
       for (size_t n = paneFrom_; n < quick.size();) {
         if (quickBudgetMs > 0 && elapsed(began) >= quickBudgetMs) break;
         const uint32_t row = quick[n] / columns_; const size_t rowBytes = builder.size(), first = n; const uint16_t rowAdds = builder.adds();
         bool whole = true;
         for (; n < quick.size() && quick[n] / columns_ == row; ++n) {
           const uint32_t i = quick[n];
-          whole = whole && builder.size() + lossless::addHeaderBytes + lossless::maximumTileBytes <= settings_.packetBytes && matchesPicture(i);
+          whole = whole && builder.size() + lossless::addHeaderBytes + lossless::maximumTileBytes <= most && matchesPicture(i);
           if (!whole) continue;
           const auto rect = lossless::tileRect(i, width_, height_);
           builder.add(uint16_t(i), mirror_.data() + (size_t(rect.y) * width_ + rect.x) * 4, size_t(width_) * 4);
@@ -290,13 +296,13 @@ class LosslessTileSource {
       if (builder.size() > before) tokens_ -= double(builder.size() - before);
     }
     const size_t afterQuick = builder.size();
-    const size_t packetBytes = contentChanged ? std::min(settings_.packetBytes, afterQuick + settings_.motionPacketBytes) : settings_.packetBytes;
+    const size_t packetBytes = contentChanged ? std::min(most, afterQuick + settings_.motionPacketBytes) : most;
     const double budgetMs = contentChanged ? settings_.motionTickBudgetMs : settings_.tickBudgetMs;
     const auto overBudget = [&] { return budgetMs > 0 && elapsed(began) >= budgetMs; };
     if (adds) {
       const size_t limit = std::min(packetBytes, afterQuick + size_t(std::max(tokens_, 0.0)));
       const uint32_t start = scan_;  // round-robin: continue where the last packet stopped
-      for (uint32_t scanned = 0; scanned < count_ && builder.size() + lossless::addHeaderBytes + lossless::maximumTileBytes <= settings_.packetBytes &&
+      for (uint32_t scanned = 0; scanned < count_ && builder.size() + lossless::addHeaderBytes + lossless::maximumTileBytes <= most &&
                                  builder.size() < limit && !overBudget();) {
         // Verify a batch of settled candidates against the current frame.
         std::vector<uint32_t> batch, verify;
@@ -310,7 +316,7 @@ class LosslessTileSource {
         uint32_t last = scan_;
         for (const auto i : batch) {
           if (tiles_[i].changedUs == nowUs_) continue;  // changed on this very tick
-          if (builder.size() + lossless::addHeaderBytes + lossless::maximumTileBytes > settings_.packetBytes || builder.size() >= limit || overBudget()) break;
+          if (builder.size() + lossless::addHeaderBytes + lossless::maximumTileBytes > most || builder.size() >= limit || overBudget()) break;
           // Not what the encoder got: wait for the BGRA view to show it.
           // Downscaled (no exact check): its last picture change must have come
           // with a change of its own BGRA.

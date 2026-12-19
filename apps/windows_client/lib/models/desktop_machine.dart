@@ -48,6 +48,7 @@ class DesktopMachine {
     this.powerStale = true,
     this.powerBusy = false,
     this.powerCanForceStop = false,
+    this.powerCanCycle = false,
     this.powerError,
     this.powerAction,
     this.powerTaskStatus,
@@ -102,6 +103,11 @@ class DesktopMachine {
   final String powerState;
   final DateTime? powerCheckedAt;
   final bool powerStale, powerBusy, powerCanForceStop;
+
+  /// The broker accepts 'power-cycle' for this desktop now (power-cycle-v1,
+  /// server/src/power.mjs): its Windows stopped answering, and a restart may
+  /// end in a power cut. A broker before 1.2.71 never reports it.
+  final bool powerCanCycle;
   final String? powerError, powerAction, powerTaskStatus, powerExitStatus;
 
   /// The broker's VM state machine (server/src/vm-state.mjs): the
@@ -125,6 +131,9 @@ class DesktopMachine {
   /// The Host is away past the time a Windows restart gets, with nothing
   /// saying Windows itself froze.
   bool get hostNotBack => _hostLostFor('host_not_back');
+
+  /// Nobody can save anything on it from here before a restart.
+  bool get unreachable => windowsNotResponding || hostNotBack;
   final VirtualDisplayState display;
   final bool virtualMonitorControl;
   final bool independentDisplayStreaming;
@@ -250,6 +259,11 @@ class DesktopMachine {
             powerState == 'running';
   bool get canReboot => kind == MachineKind.pc ? _pcCan('reboot') : canShutdown;
 
+  /// What 다시 시작 asks the broker for. Proxmox restarts a VM by asking
+  /// Windows to shut down, which a frozen Windows does not do.
+  String get restartAction =>
+      windowsNotResponding && powerCanCycle ? 'power-cycle' : 'reboot';
+
   /// Why this client refuses a PC power [action] before sending it (null:
   /// send it); [pending] is this client's own request still running.
   String? pcPowerRefusal(String action, {bool pending = false}) =>
@@ -325,6 +339,7 @@ class DesktopMachine {
     powerStale: stale,
     powerBusy: busy,
     powerCanForceStop: canForceStop,
+    powerCanCycle: powerCanCycle,
     powerError: error,
     powerAction: action,
     powerTaskStatus: taskStatus,
@@ -380,6 +395,7 @@ class DesktopMachine {
     powerStale: powerStale,
     powerBusy: powerBusy,
     powerCanForceStop: powerCanForceStop,
+    powerCanCycle: powerCanCycle,
     powerError: powerError,
     powerAction: powerAction,
     powerTaskStatus: powerTaskStatus,
@@ -435,6 +451,7 @@ class DesktopMachine {
     powerStale: powerStale,
     powerBusy: powerBusy,
     powerCanForceStop: powerCanForceStop,
+    powerCanCycle: powerCanCycle,
     powerError: powerError,
     powerAction: powerAction,
     powerTaskStatus: powerTaskStatus,
@@ -490,6 +507,7 @@ class DesktopMachine {
     powerStale: powerStale,
     powerBusy: powerBusy,
     powerCanForceStop: powerCanForceStop,
+    powerCanCycle: powerCanCycle,
     powerError: powerError,
     powerAction: powerAction,
     powerTaskStatus: powerTaskStatus,
@@ -543,6 +561,7 @@ class DesktopMachine {
     powerStale: powerStale,
     powerBusy: powerBusy,
     powerCanForceStop: powerCanForceStop,
+    powerCanCycle: powerCanCycle,
     powerError: powerError,
     powerAction: powerAction,
     powerTaskStatus: powerTaskStatus,

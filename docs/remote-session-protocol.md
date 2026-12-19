@@ -721,6 +721,26 @@ heard sooner than that may have been written before the pause. The Host's record
 pause that has lasted a second, and stage 3 `error` 9 when a pause of 0.7 s
 or more ended with a UDP report, `cause` the milliseconds without one.
 
+Such a pause says how long nothing was heard, not where it was held. The Host
+reads the counters of the network card that leads to the relay every 200 ms
+while its UDP leg runs, and writes them for a pause that ended (hostAction 284,
+`card_watch.hpp`, one row every 10 s a leg at most). The counts are of the time
+inside the pause only (`expected` ms):
+
+| Field | Meaning |
+| --- | --- |
+| `items`, `kib` | packets and KiB the card received |
+| `stale`, `format` | packets and KiB it sent |
+| `missingOwned`, `missing` | datagrams this stream read, and handed to Windows |
+| `dropped` | packets the card discarded or counted as errors |
+| `cause` | the card's type (6 Ethernet, 71 wireless, 131 and 53 a tunnel) |
+
+Packets that went on arriving at the card while the stream read none were held
+between the two, on that PC (a firewall, a security program). A card that sent
+the stream's datagrams and received next to nothing points beyond it. A card
+that did not send what it was given points at that PC's sending side, and
+hundreds of megabits that are not this stream's at a full link.
+
 The Host's UDP leg sends from its own thread, every millisecond or so while
 media is on UDP. Two sends 0.5 s or more apart are recorded as stage 3 `error`
 10 (host-held-v1), at most one row every 10 s: `cause` holds the gap in

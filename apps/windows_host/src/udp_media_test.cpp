@@ -806,6 +806,14 @@ void pacer() {
     paced.video(video(1, 200000, true), true); while (paced.next(1, q)) first += q.size;
     require(first < 60000, "A key frame was not paced");
   }
+  {  // office-rate-v1: a path measured to carry less takes less at once; 0 is the pacer's own rate again, and a pace above it changes nothing.
+    const auto rateAt = [&](int pace) {
+      auto sender = provenSender(target); Plain q; sender.setPace(pace); uint64_t at = 0, sum = 0; sender.video(video(1, maxMessageBytes - 12), true);
+      for (; at < 250000; at += 100) while (sender.next(at, q)) sum += q.size + headerBytes + tagBytes;
+      return double(sum) * 8 / 0.25; };
+    const double narrow = rateAt(25000000), own = rateAt(0), above = rateAt(200000000);
+    require(narrow > 23e6 && narrow < 28e6 && own > expected * 0.95 && above == own, "The pace of bursts is not what was set");
+  }
   ++cases;
 }
 

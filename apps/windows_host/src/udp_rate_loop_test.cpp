@@ -11,6 +11,7 @@
 // there for two minutes of freezes.
 #include "arrival_frame_rate.hpp"
 #include "bitrate_controller.hpp"
+#include "tile_link_budget.hpp"
 #include "reference_history.hpp"
 #include "path_frame_rate.hpp"
 #include "udp_path_pause.hpp"
@@ -30,8 +31,9 @@ namespace {
 using namespace multitap::udp;
 using Bytes = std::vector<uint8_t>;
 constexpr uint64_t ms = 1000, second = 1000000;
-long long checks = 0;
-void require(bool value, const std::string& reason) { if (!value) throw std::runtime_error(reason); ++checks; }
+long long checks = 0; int failures = 0;
+bool keepGoing = false;  // --keep-going: every failed check is printed and the rest still runs (to compare rules)
+void require(bool value, const std::string& reason) { if (!value) { if (!keepGoing) throw std::runtime_error(reason); ++failures; std::printf("FAILED: %s\n", reason.c_str()); return; } ++checks; }
 
 Bytes media(bool key, uint16_t epoch, uint64_t pts, size_t payload) {
   Bytes value(12 + payload, 0x5a); value[0] = 1; value[1] = key ? 1 : 0; value[2] = uint8_t(epoch); value[3] = uint8_t(epoch >> 8);
@@ -39,7 +41,7 @@ Bytes media(bool key, uint16_t epoch, uint64_t pts, size_t payload) {
   return value;
 }
 
-enum class Content { idle, desktop, game };
+enum class Content { idle, desktop, game, office };
 struct Scenario {
   std::string name;
   int width = 1264, height = 760, fps = 144, start = 20000000, maximum = 100000000;
@@ -93,6 +95,17 @@ struct Scenario {
   // Match UdpMediaPath's switch from WSS to UDP on a fresh key frame.
   // Leave the older steady-state comparisons on their original sequence.
   bool keyOnProof = false;
+  // Office work (Content::office): a new page every pageUs on average (between half and one and a half of it), a few
+  // pictures of video and then its tiles (pageTiles bytes, between 0.4 and 1.6 of it) in packets as
+  // lossless_tile_source.hpp makes them; typing between the pages.
+  uint64_t pageUs = 4 * second; size_t pageTiles = 500000;
+  uint64_t scrollUs = 0;  // every third page comes by scrolling there for this long: full frames all the while
+  // A Host PC short of processor time: from, length. Nothing of the Host runs in these spans (capture, pump, reads);
+  // the network and the client go on.
+  std::vector<std::pair<uint64_t, uint64_t>> held;
+  // office-rate-v1 (bitrate_controller.hpp, tile_link_budget.hpp). false: a Host before 1.1.82, whose tile packets
+  // and bucket were 256 KB at any rate.
+  bool officeRule = true;
 };
 struct Result {
   std::vector<double> targetMbps, sentMbps, arrivedMbps;  // per second
@@ -111,6 +124,9 @@ struct Result {
   // From 60 s on (a stream that has found its rate): picture gaps of 50 ms and of 100 ms or more, recovery frames,
   // and the link's queue each millisecond in bins of 1 ms. In the whole run: the controller's step-backs.
   int gaps50 = 0, hitchesLate = 0, recoveriesLate = 0; uint64_t edges = 0;
+  // Office work: how long each page took from its change until the client had all its tiles, in ms, and when.
+  std::vector<std::pair<uint64_t, double>> pages; int tilesRefused = 0;
+  double pageMs(uint64_t from, uint64_t to, double share) const { std::vector<double> v; for (const auto& [at, took] : pages) if (at >= from && at < to) v.push_back(took); if (v.empty()) return 0; std::sort(v.begin(), v.end()); return v[std::min(v.size() - 1, size_t(share * double(v.size())))]; }
   std::vector<uint32_t> queueBins = std::vector<uint32_t>(201, 0);
   std::vector<uint32_t> earlyBins = std::vector<uint32_t>(201, 0);
   double queueMean() const { double s = 0, n = 0; for (size_t k = 0; k < queueBins.size(); ++k) { s += double(k) * queueBins[k]; n += queueBins[k]; } return n ? s / n : 0; }
@@ -168,7 +184,7 @@ bool traceRequested = false;
 Result simulate(const Scenario& s, uint64_t seed) {
   Result r; std::mt19937_64 random(seed);
   const auto uniform = [&] { return double(random() >> 11) / double(1ull << 53); };
-  host::BitrateController controller(s.start, s.maximum, s.fps); controller.geometry(s.width, s.height, s.fps, s.frameRate ? host::pathFrameLowest(s.fps) : 0); controller.pathChanged(); controller.pathEdge(s.edgeRule);
+  host::BitrateController controller(s.start, s.maximum, s.fps); controller.geometry(s.width, s.height, s.fps, s.frameRate ? host::pathFrameLowest(s.fps) : 0); controller.pathChanged(); controller.pathEdge(s.edgeRule); controller.officeRate(s.officeRule);
   host::PathFrameRate ladder(s.fps); int paced = s.fps; const double least = s.encoderLeast * s.width * s.height / 8;
   Sender sender(controller.target(), 1000, [&] { return random() | 1; });
   Receiver receiver(1, 1000); Receiver::Output out; Plain plain;
@@ -193,7 +209,16 @@ Result simulate(const Scenario& s, uint64_t seed) {
   uint64_t nextPing = 1000, pingHeard = 0; std::deque<uint64_t> pingFlying;
   host::ArrivalFrameRate arrival; double due = 0; uint32_t everMost = 0, everFastest = 0; int toldBefore = 0;
 
+  // Office work: the page shown, its tiles still to send, and the tile packets on their way.
+  uint64_t nextPage = second, pageAt = 0, pageSettles = 0, nextTyping = 0, lastTiles = 0, tokensAt = 1000; size_t pageLeft = 0; int pageFrames = 0, pageCount = 0; double tokens = 256 * 1024;
+  std::deque<std::pair<uint64_t, size_t>> recentVideo; struct TilePacket { uint64_t pts, at; size_t bytes; }; std::vector<TilePacket> tilesOut;
+  size_t heldAt = 0; uint64_t heldUntil = 0, ranAt = 1000, lateUs = 0;
+
   for (uint64_t now = 1000; now < s.durationUs; now += 250) {
+    while (heldAt < s.held.size() && s.held[heldAt].first <= now) { heldUntil = std::max(heldUntil, s.held[heldAt].first + s.held[heldAt].second); ++heldAt; }
+    const bool hostHeld = now < heldUntil;
+    if (!hostHeld) { lateUs = now - ranAt; ranAt = now; }  // how long the Host did not look: what it reads now may have waited that long
+    if (hostHeld) { nextFrame = std::max(nextFrame, heldUntil); nextPump = std::max(nextPump, heldUntil); nextTick = std::max(nextTick, heldUntil); }
     const Content content = s.content(now);
     const bool onUdp = !wssUntil && (!s.keyOnProof || sender.proven());
     if (s.restartAtUs && !restarted && now >= s.restartAtUs) {
@@ -221,6 +246,27 @@ Result simulate(const Scenario& s, uint64_t seed) {
         if (now >= nextBurst) { burstUntil = now + 700 * ms; nextBurst = now + 2 * second; }
         if (now < burstUntil) { size = size_t(budget * (0.8 + 0.4 * uniform())); tile = true; }
         else if (uniform() < 0.15) size = 3000;
+      } else if (content == Content::office) {
+        if (now >= nextPage) {
+          if (!pageLeft && tilesOut.empty()) pageAt = now;  // a page turned before the last was whole counts from that one
+          pageLeft = size_t(double(s.pageTiles) * (0.4 + 1.2 * uniform())); pageFrames = s.scrollUs && ++pageCount % 3 == 0 ? int(s.scrollUs / frameUs) : 6; tilesOut.clear(); nextPage = now + uint64_t(double(s.pageUs) * (0.5 + uniform()));
+        }
+        // A picture of a new page fills the encoder's budget; then the screen rests and its tiles may go.
+        if (pageFrames > 0) { --pageFrames; size = size_t(budget * (0.8 + 0.3 * uniform())); pageSettles = now + std::max<uint64_t>(30 * ms, 2 * frameUs); }
+        else if (now >= nextTyping) { nextTyping = now + uint64_t(double(200 * ms) * (0.5 + uniform())); size = 3000; }
+        while (!recentVideo.empty() && now - recentVideo.front().first > 500 * ms) recentVideo.pop_front();
+        double used = 0; for (const auto& [at, bytes] : recentVideo) used += double(bytes) * 2;
+        constexpr size_t tileMost = 262144; const size_t link = size_t(target / 8), packetMost = s.officeRule ? host::tilePacketLimit(link, tileMost) : tileMost, bucket = s.officeRule ? host::tileBucketLimit(link, tileMost) : tileMost;
+        const double rate = std::max(62500.0, target / 8 - used); tokens = std::min(std::max(rate / 4, double(bucket)), tokens + rate * double(now - tokensAt) / 1e6); tokensAt = now;
+        // A packet that was dropped here or given up is asked for again.
+        for (size_t n = 0; n < tilesOut.size();) if (now - tilesOut[n].at > second) { pageLeft += tilesOut[n].bytes; tilesOut.erase(tilesOut.begin() + int64_t(n)); } else ++n;
+        if (pageLeft && pageFrames == 0 && now >= pageSettles && tokens > 4096 && now - lastTiles >= 50 * ms) {
+          const size_t bytes = std::min({pageLeft, size_t(tokens), packetMost}); tokens -= double(bytes); pageLeft -= bytes; lastTiles = now; pts += frameUs;
+          controller.sent(now, true, epoch, pts - 1, bytes + 12, true);
+          if (onUdp && sender.video(media(false, epoch, pts - 1, bytes), false, false).queued) tilesOut.push_back({pts - 1, now, bytes});
+          else { ++r.tilesRefused; tilesOut.push_back({pts - 1, now, bytes}); }
+        }
+        if (size) recentVideo.push_back({now, size});
       } else if (now - lastIdleFrame >= second) { lastIdleFrame = now; size = 2000; }  // a still screen's refresh
       if (size || forceIdr) {
         pts += frameUs;
@@ -316,6 +362,9 @@ Result simulate(const Scenario& s, uint64_t seed) {
     }
     for (const auto& m : out.messages) {
       if (!m.video) continue;
+      if (content == Content::office) {
+        for (size_t n = 0; n < tilesOut.size(); ++n) if (tilesOut[n].pts == m.pts) { tilesOut.erase(tilesOut.begin() + int64_t(n)); if (!pageLeft && tilesOut.empty() && pageFrames == 0) r.pages.push_back({pageAt, double(now - pageAt) / 1000}); break; }
+      }
       if (content == Content::game) {
         ++r.delivered; ++shownNow;
         if (!r.firstPictureUs) {
@@ -333,7 +382,7 @@ Result simulate(const Scenario& s, uint64_t seed) {
       } else lastShown = 0;
     }
     out.messages.clear();
-    reverse.arrive(now, [&](const Bytes& d) {
+    if (!hostHeld) reverse.arrive(now, [&](const Bytes& d) {
       const bool proven = sender.proven();
       const auto c = sender.control(d.data(), d.size(), now);
       if (s.keyOnProof && !proven && sender.proven()) {
@@ -344,7 +393,7 @@ Result simulate(const Scenario& s, uint64_t seed) {
         // As UdpMediaPath: the wire bytes sent since the last report, and the same mean size for what arrived.
         const uint64_t sentWire = sender.stats().wireBytes - wireAt, sentCount = sender.stats().datagrams - datagramsAt; wireAt = sender.stats().wireBytes; datagramsAt = sender.stats().datagrams;
         if (sentCount) meanDatagram = double(sentWire) / double(sentCount);
-        if (onUdp) { (void)controller.udpFeedback(now, c.rttUs, arrived, given, s.arrival ? uint64_t(double(arrived) * meanDatagram) : 0, s.arrival ? sentWire : 0); sender.setTarget(controller.target(), now); }
+        if (onUdp) { (void)controller.udpFeedback(now, c.rttUs, arrived, given, s.arrival ? uint64_t(double(arrived) * meanDatagram) : 0, s.arrival ? sentWire : 0, s.officeRule && lateUs > 3000 ? lateUs : 0); sender.setTarget(controller.target(), now); if (s.officeRule) sender.setPace(controller.pace(now)); }
       }
       if (c.keyFrame && onUdp && c.epoch == epoch && now - keyFrameAt >= keyframeIntervalUs / 2) { keyFrameAt = now; ++r.clientKeys; forceIdr = true; }
       if (c.loss && c.lastGood && onUdp && c.epoch == epoch && now - lossAt >= 30000) { lossAt = now; sender.recovering(now); answerLoss = true; answerLastGood = c.lastGood; }
@@ -356,8 +405,8 @@ Result simulate(const Scenario& s, uint64_t seed) {
     if (now >= secondAt || (secondAt == s.durationUs && now + 250 == secondAt)) {
       r.targetMbps.push_back(controller.target() / 1e6); r.sentMbps.push_back(double(sentBytes) * 8 / 1e6); r.arrivedMbps.push_back(double(arrivedBytes) * 8 / 1e6);
       r.lostPerSecond.push_back(lostNow); r.keysPerSecond.push_back(keysNow); r.shownPerSecond.push_back(shownNow); shownNow = 0;
-      if (traceRequested) std::printf("  %3llu s %s target %6.2f sent %6.2f arrived %6.2f dropped %4d keys %2d %s\n", (unsigned long long)(secondAt / second), content == Content::game ? "game   " : content == Content::desktop ? "desktop" : "idle   ",
-        controller.target() / 1e6, double(sentBytes) * 8 / 1e6, double(arrivedBytes) * 8 / 1e6, lostNow, keysNow, onUdp ? "" : "WSS");
+      if (traceRequested) std::printf("  %3llu s %s target %6.2f pace %5.1f sent %6.2f arrived %6.2f dropped %4d keys %2d %s\n", (unsigned long long)(secondAt / second), content == Content::game ? "game   " : content == Content::desktop ? "desktop" : content == Content::office ? "office " : "idle   ",
+        controller.target() / 1e6, controller.pace(now) / 1e6, double(sentBytes) * 8 / 1e6, double(arrivedBytes) * 8 / 1e6, lostNow, keysNow, onUdp ? "" : "WSS");
       sentBytes = arrivedBytes = 0; lostNow = keysNow = 0; secondAt += second;
     }
   }
@@ -404,6 +453,64 @@ void qualityRuns(bool startup = false) {
   }
 }
 
+// A Host PC short of processor time: spans of `shortest` to `longest` in which nothing of it runs, `everyUs` apart on average.
+std::vector<std::pair<uint64_t, uint64_t>> busyHost(uint64_t from, uint64_t to, uint64_t everyUs, uint64_t shortest, uint64_t longest, uint64_t seed) {
+  std::mt19937_64 random(seed); const auto uniform = [&] { return double(random() >> 11) / double(1ull << 53); };
+  std::vector<std::pair<uint64_t, uint64_t>> spans;
+  for (uint64_t at = from; at < to; at += uint64_t(double(everyUs) * (0.2 + 1.6 * uniform()))) spans.push_back({at, shortest + uint64_t(double(longest - shortest) * uniform())});
+  return spans;
+}
+// Its processors all taken for two to three seconds out of five: every wait of the Host ends this much late, again and again.
+std::vector<std::pair<uint64_t, uint64_t>> starvedHost(uint64_t from, uint64_t to, uint64_t shortest, uint64_t longest, uint64_t seed) {
+  std::mt19937_64 random(seed); const auto uniform = [&] { return double(random() >> 11) / double(1ull << 53); };
+  std::vector<std::pair<uint64_t, uint64_t>> spans;
+  for (uint64_t spell = from; spell < to; spell += 5 * second) {
+    const uint64_t end = spell + uint64_t(double(second) * (2 + uniform()));
+    for (uint64_t at = spell; at < end;) { const uint64_t held = shortest + uint64_t(double(longest - shortest) * uniform()); spans.push_back({at, held}); at += held + ms + uint64_t(double(4 * ms) * uniform()); }
+  }
+  return spans;
+}
+// Another flow's delay, new every 100 ms: up to `topUs`, mostly little of it (the square of a uniform number).
+std::function<uint64_t(uint64_t)> jitter(uint64_t topUs, uint64_t seed) {
+  return [topUs, seed](uint64_t at) {
+    uint64_t x = (at / (100 * ms) + 1) * 0x9e3779b97f4a7c15ull + seed; x ^= x >> 31; x *= 0xbf58476d1ce4e5b9ull; x ^= x >> 29;
+    const double u = double(x >> 11) / double(1ull << 53); return uint64_t(double(topUs) * u * u);
+  };
+}
+// Office work (office-rate-v1): a 1712x1292 desktop, a page every four seconds and typing between, sound, a round trip
+// of 25 ms; a Host before 1.1.82 against this one. `late`: what the Host's own threads are held from 20 to 60 s.
+struct Office { const char* name; double mbps; int startMbps; uint64_t scrollUs = 0, jitterUs = 0; enum { prompt, busy, starved } late = prompt; uint64_t shortestUs = 0, longestUs = 0; };
+struct OfficeSum { double early = 0, target = 0, lowest = 1e9, page = 0, page95 = 0; int dropped = 0, backlogKeys = 0, wss = 0; };
+OfficeSum officeRun(const Office& c, bool rule) {
+  OfficeSum sum;
+  for (int seed = 0; seed < 5; ++seed) {
+    Scenario s; s.name = c.name; s.width = 1712; s.height = 1292; s.fps = 60; s.start = c.startMbps * 1000000; s.durationUs = 120 * second; s.rttUs = (c.jitterUs ? 45 : 25) * ms; s.silentRetries = 2; s.keyOnProof = true; s.officeRule = rule;
+    s.capacity = [m = c.mbps](uint64_t) { return m * 1e6; }; s.content = [](uint64_t) { return Content::office; }; s.audioUs = 10 * ms; s.scrollUs = c.scrollUs;
+    if (c.jitterUs) s.foreign = jitter(c.jitterUs, uint64_t(seed));
+    if (c.late == Office::busy) s.held = busyHost(20 * second, 60 * second, 4 * c.longestUs, c.shortestUs, c.longestUs, 77 + uint64_t(seed));
+    if (c.late == Office::starved) s.held = starvedHost(20 * second, 60 * second, c.shortestUs, c.longestUs, 77 + uint64_t(seed));
+    const Result r = simulate(s, 0x5eed + uint64_t(seed) * 7919);
+    sum.early += r.mean(r.targetMbps, 10 * second, 60 * second) / 5; sum.target += r.mean(r.targetMbps, 60 * second, 120 * second) / 5; sum.lowest = std::min(sum.lowest, r.lowest(5 * second, 120 * second));
+    sum.page += r.pageMs(5 * second, 120 * second, 0.5) / 5; sum.page95 += r.pageMs(5 * second, 120 * second, 0.95) / 5;
+    sum.dropped += r.lost(0, 120 * second); sum.backlogKeys += r.backlogKeys; sum.wss += r.wssUs > second;
+  }
+  std::printf("%-34s %-12s %8.1f %8.1f %7.1f %8.0f %8.0f %8d %6d\n", c.name, rule ? "as built" : "Host 1.1.81", sum.early, sum.target, sum.lowest, sum.page, sum.page95, sum.dropped, sum.backlogKeys);
+  return sum;
+}
+void officeHeader() { std::printf("%-34s %-12s %8s %8s %7s %8s %8s %8s %6s\n", "office work, 120 s x5", "", "10-60 s", "60-120 s", "lowest", "page ms", "95 %", "dropped", "full"); }
+// --office: more of them, to look at; nothing is required.
+void officeRuns() {
+  const std::vector<Office> cases{
+    {"100 Mbps", 100, 20}, {"100 Mbps, from 8", 100, 8}, {"100 Mbps, from the floor", 100, 2}, {"100 Mbps, scrolls", 100, 20, 1500 * ms}, {"100 Mbps, scrolls, from 5", 100, 5, 1500 * ms},
+    {"30 Mbps", 30, 20}, {"30 Mbps, from the floor", 30, 2}, {"12 Mbps", 12, 20}, {"12 Mbps, scrolls", 12, 20, 1500 * ms}, {"5 Mbps", 5, 20},
+    {"jitter 80 ms", 100, 20, 0, 80 * ms}, {"jitter 40 ms, scrolls", 100, 20, 1500 * ms, 40 * ms}, {"jitter 80 ms, scrolls", 100, 20, 1500 * ms, 80 * ms},
+    {"Host late 5-40 ms, scrolls", 100, 20, 1500 * ms, 0, Office::busy, 5 * ms, 40 * ms}, {"Host late 20-100 ms, scrolls", 100, 20, 1500 * ms, 0, Office::busy, 20 * ms, 100 * ms}, {"Host late 50-300 ms, scrolls", 100, 20, 1500 * ms, 0, Office::busy, 50 * ms, 300 * ms},
+    {"Host starved 20-80 ms", 100, 20, 0, 0, Office::starved, 20 * ms, 80 * ms}, {"Host starved 50-150 ms, scrolls", 100, 20, 1500 * ms, 0, Office::starved, 50 * ms, 150 * ms},
+    {"starved 20-80, jitter 40, scrolls", 100, 20, 1500 * ms, 40 * ms, Office::starved, 20 * ms, 80 * ms}, {"starved 20-80, jitter 80, scrolls", 100, 20, 1500 * ms, 80 * ms, Office::starved, 20 * ms, 80 * ms}};
+  officeHeader();
+  for (const auto& c : cases) { officeRun(c, false); officeRun(c, true); }
+}
+
 // Desktop work, a minute of nothing, then a game: the field day's order.
 Scenario fieldDay(bool recovers, uint64_t restartAtUs = 0) {
   Scenario s; s.name = std::string("desktop-idle-game") + (recovers ? "" : ", IDR per loss") + (restartAtUs ? ", resize" : "");
@@ -417,7 +524,8 @@ int main(int argc, char** argv) {
   try {
     if (argc == 2 && std::string(argv[1]) == "--quality") { qualityRuns(); return 0; }
     if (argc == 2 && std::string(argv[1]) == "--quality-startup") { qualityRuns(true); return 0; }
-    traceRequested = argc == 2 && std::string(argv[1]) == "--trace";
+    if (argc == 2 && std::string(argv[1]) == "--office") { officeRuns(); return 0; }
+    traceRequested = argc == 2 && std::string(argv[1]) == "--trace"; keepGoing = argc == 2 && std::string(argv[1]) == "--keep-going";
     std::printf("SIMULATION: the real Sender, Receiver and BitrateController over a modelled link (60 Mbps, a 40 ms queue, an 8 ms round trip unless named), a 144 fps game. Not a network measurement.\n");
     {  // The field day's order: desktop work, a minute of nothing, then the game.
       const Scenario s = fieldDay(false); const Result r = simulate(s, 0x5eed); print(s, r, 85 * second, 150 * second);
@@ -797,6 +905,41 @@ int main(int argc, char** argv) {
         require(target[1] >= 0.95 * target[0] && lowest[1] >= 0.8 * lowest[0], std::string(c.name) + ": another flow's delay lowered the rate");
       }
     }
+    // office-rate-v1 (bitrate_controller.hpp, tile_link_budget.hpp): office work, a stream of bursts. "page": from a
+    // page's change until the client has every tile of it, the middle one and 95 %. "full": key frames for a picture
+    // the pacer's queue refused.
+    {
+      officeHeader();
+      const auto both = [](const Office& c) { const OfficeSum before = officeRun(c, false); return std::pair{before, officeRun(c, true)}; };
+      {  // A path with room for all of it: as it was.
+        const auto [before, built] = both({"100 Mbps", 100, 20});
+        require(built.target >= 0.98 * before.target && built.lowest >= before.lowest && built.page <= 1.05 * before.page && !built.dropped && !built.backlogKeys, "office, 100 Mbps: the rule made a quiet wide path worse");
+      }
+      {  // A path of 100 or 30 Mbps and a rate at its floor. Nothing brought it back before: a page took 1.7 s.
+        for (const Office& c : {Office{"100 Mbps, from the floor", 100, 2}, Office{"30 Mbps, from the floor", 30, 2}}) {
+          const auto [before, built] = both(c); const std::string name = std::string("office, ") + c.name;
+          require(before.target < 4 && before.page > 1200, name + ": the model no longer shows a Host 1.1.81 that stays at its floor");
+          require(built.target >= 18 && built.early >= 14 && built.page * 4 <= before.page && built.wss == 0, name + ": the pages did not bring the rate back");
+        }
+      }
+      {  // Another flow's jitter, as a phone's radio has it, then a Host short of processor time on top: no loss at all,
+         // and a Host 1.1.81 went to the floor for good.
+        for (const Office& c : {Office{"jitter 80 ms, scrolls", 100, 20, 1500 * ms, 80 * ms}, Office{"starved 20-80, jitter 80, scrolls", 100, 20, 1500 * ms, 80 * ms, Office::starved, 20 * ms, 80 * ms}}) {
+          const auto [before, built] = both(c); const std::string name = std::string("office, ") + c.name;
+          require(before.target < 5 && before.lowest < 3 && before.dropped == 0, name + ": the model no longer shows a Host 1.1.81 falling without a loss");
+          require(built.target >= 20 && built.lowest >= 8 && built.page * 3 <= before.page && built.wss == 0, name + ": late reports still took the rate down");
+        }
+      }
+      {  // Narrow links: the pages come at the link's rate, and its queue is not filled by every one of them.
+        const auto [before, built] = both({"12 Mbps", 12, 20});
+        require(before.target < 4 && built.target >= 8.5 && built.target <= 12 && built.page * 2 <= before.page && built.dropped <= before.dropped && built.wss == 0, "office, 12 Mbps: the link was not used, or overrun");
+        const auto [was, now] = both({"5 Mbps", 5, 20});
+        require(now.target >= was.target && now.target <= 5 && now.page * 2 <= was.page && now.dropped * 2 <= was.dropped && now.backlogKeys * 10 <= was.backlogKeys && now.wss <= was.wss, "office, 5 Mbps: a narrow link's pages did not come sooner, or with more loss");
+        const auto [wide, paced] = both({"30 Mbps", 30, 20});
+        require(paced.target >= wide.target && paced.page <= 1.05 * wide.page && paced.dropped * 2 <= wide.dropped, "office, 30 Mbps: the pages' bursts still overran the link");
+      }
+    }
+    if (failures) { std::printf("udp-rate-loop: %d checks FAILED\n", failures); return 1; }
     std::printf("udp-rate-loop: %lld checks passed\n", checks);
     return 0;
   } catch (const std::exception& error) { std::fprintf(stderr, "udp rate loop check failed: %s\n", error.what()); return 1; }

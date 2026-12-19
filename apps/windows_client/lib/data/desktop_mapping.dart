@@ -50,6 +50,7 @@ DesktopMachine machineFromBroker(
     powerCheckedAt: desktop.power.checkedAt,
     powerStale: desktop.power.stale,
     powerCanForceStop: canForceStop ?? desktop.powerCanForceStop,
+    powerCanCycle: desktop.powerCanCycle,
     powerBusy: powerPending || desktop.powerBusy || task?.isActive == true,
     powerError: desktop.power.error,
     powerAction: task?.action,

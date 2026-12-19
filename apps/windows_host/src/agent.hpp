@@ -57,6 +57,7 @@
 #include "host_resume.hpp"
 #include "broker_reconnect.hpp"
 #include "media_warmup.hpp"
+#include "capture_service_hold.hpp"
 #include "secure_desktop_notice.hpp"
 #include "secure_desktop_scope.hpp"
 #include "secure_desktop_worker.hpp"
@@ -74,6 +75,14 @@ namespace host {
 // path-edge-v1 (path_edge_record.hpp): the journal row of a stream whose rate stepped back from its path's edge.
 inline void recordPathEdge(const PathEdgeGate::Row& row) noexcept {
   recordHostEvent("hostAction",{{"action",pathEdgeAction},{"ok",true},{"expected",row.kbps},{"stale",row.queueMs},{"items",row.more}});
+}
+// office-rate-v1 (office_rate_record.hpp), the same.
+inline void recordOfficeRate(const OfficeRateGate::Row& row) noexcept {
+  recordHostEvent("hostAction",{{"action",officeRateAction},{"ok",true},{"expected",row.kbps},{"stale",row.fromKbps},{"format",row.paceKbps},{"items",row.proofs},{"cause",row.pacings},{"error",row.backlogs}});
+}
+// card-watch-v1 (card_watch.hpp): what the network card did while no report of the client came.
+inline void recordCardGap(const CardGap& gap) noexcept {
+  recordHostEvent("hostAction",{{"action",cardWatchAction},{"ok",true},{"expected",gap.milliseconds},{"items",gap.packetsIn},{"stale",gap.packetsOut},{"kib",gap.kibIn},{"format",gap.kibOut},{"missingOwned",gap.ownIn},{"missing",gap.ownOut},{"dropped",gap.lost},{"cause",gap.type}});
 }
 // The worker's records (hostAction 200 stage 200 + N, stream_prepare_diagnostics.hpp) each have their own stage:
 // two meanings under one number read as each other, and one of them may be journalled ok and the other not.
@@ -645,8 +654,10 @@ class Agent {
   void suspendStreaming() { stopStream(); }
   // media_warmup.hpp: the session worker calls this before it prepares the
   // display of a single-output start; the stream's capture takes the device.
-  void warmMedia(bool audio) { captureDevices_.warm(audio); }
+  void warmMedia(bool audio) { captureService_.begin(openCaptureService); captureDevices_.warm(audio); }
  private:
+  // capture_service_hold.hpp: Windows' capture service stays up from the warm-up until this worker ends.
+  CaptureServiceHold captureService_;
   // media_warmup.hpp: the device the next capture of this worker starts with.
   CaptureDevices captureDevices_{windowsCaptureDeviceAccess()};
   using Outgoing = OutgoingPacket;
@@ -906,8 +917,8 @@ class Agent {
       const auto input=grant->direct?std::make_shared<DirectInputDispatcher>([this](const DirectInputItem& item){directInput(item);}):nullptr;
       directInput_.store(input);
       auto leg=UdpProbeLeg::start(std::move(*grant),{[](uint32_t stage,uint32_t relay){recordHostEvent("hostAction",{{"action",udpProbeAction},{"stage",stage},{"error",relay},{"ok",stage==udpStageBound}});},udpResolveRelay,
-        {[this]{bridge_->keyFrame();},[this](uint64_t rtt,uint32_t received,uint32_t lost,uint32_t arrivedBytes,uint32_t sentBytes){const int target=adaptive_.udpFeedback(rtt,received,lost,arrivedBytes,sentBytes);if(const auto edge=adaptive_.takeEdge())recordPathEdge(*edge);return target;},[this]{adaptive_.udpBacklog();},[this](bool onUdp){adaptive_.udpPath(onUdp);return adaptive_.target();},[this](uint64_t lastGood){bridge_->recover(lastGood);},[this,session=sessionId_](const std::string& address,uint16_t port){text("{\"type\":\"udp.local\",\"protocol\":\"udp-direct-v1\",\"sessionId\":"+jsonQuote(session)+",\"address\":"+jsonQuote(address)+",\"port\":"+std::to_string(port)+"}");},[this,session=sessionId_](const std::string& address,uint16_t port){text("{\"type\":\"udp.local\",\"protocol\":\"udp-direct-v1\",\"candidateType\":\"srflx\",\"sessionId\":"+jsonQuote(session)+",\"address\":"+jsonQuote(address)+",\"port\":"+std::to_string(port)+"}");},[input,relative=udpRelativeAllowed_](uint32_t sequence,uint16_t,const std::string& body){try{if(input&&validDirectInput(JsonParser::parse(body),relative))input->submit(false,{sequence,body,hostMonotonicUs()});}catch(...){}},[this](uint32_t from){bridge_->tilesLost(from);}},
-        [](uint32_t stage,uint32_t reason,uint32_t cause){recordHostEvent("hostAction",{{"action",udpPathAction},{"stage",stage},{"error",reason},{"cause",cause},{"ok",stage!=udpPathOnWss}});}});
+        {[this]{bridge_->keyFrame();},[this](uint64_t rtt,uint32_t received,uint32_t lost,uint32_t arrivedBytes,uint32_t sentBytes,uint32_t lateUs){const int target=adaptive_.udpFeedback(rtt,received,lost,arrivedBytes,sentBytes,lateUs);if(const auto edge=adaptive_.takeEdge())recordPathEdge(*edge);if(const auto office=adaptive_.takeOffice())recordOfficeRate(*office);return target;},[this]{adaptive_.udpBacklog();},[this](bool onUdp){adaptive_.udpPath(onUdp);return adaptive_.target();},[this](uint64_t lastGood){bridge_->recover(lastGood);},[this,session=sessionId_](const std::string& address,uint16_t port){text("{\"type\":\"udp.local\",\"protocol\":\"udp-direct-v1\",\"sessionId\":"+jsonQuote(session)+",\"address\":"+jsonQuote(address)+",\"port\":"+std::to_string(port)+"}");},[this,session=sessionId_](const std::string& address,uint16_t port){text("{\"type\":\"udp.local\",\"protocol\":\"udp-direct-v1\",\"candidateType\":\"srflx\",\"sessionId\":"+jsonQuote(session)+",\"address\":"+jsonQuote(address)+",\"port\":"+std::to_string(port)+"}");},[input,relative=udpRelativeAllowed_](uint32_t sequence,uint16_t,const std::string& body){try{if(input&&validDirectInput(JsonParser::parse(body),relative))input->submit(false,{sequence,body,hostMonotonicUs()});}catch(...){}},[this](uint32_t from){bridge_->tilesLost(from);},[this]{return adaptive_.udpPace();}},
+        [](uint32_t stage,uint32_t reason,uint32_t cause){recordHostEvent("hostAction",{{"action",udpPathAction},{"stage",stage},{"error",reason},{"cause",cause},{"ok",stage!=udpPathOnWss}});},recordCardGap});
       if(auto old=udpProbe_.exchange(std::move(leg)))old->close();
     } catch (...) { }
   }
@@ -1690,7 +1701,7 @@ class Agent {
           if(!lossless&&tilesWanted&&capture.composedWidth()==sourceWidth&&capture.composedHeight()==sourceHeight&&multitap::lossless::validFrame(uint32_t(sourceWidth),uint32_t(sourceHeight))){
             auto settings=LosslessSettings::forBitrate(applied);
             // Auto: tiles and video share the adaptive target (read every tick).
-            if(rate.adaptive){settings=LosslessSettings::forTargetRate([&tileShare]{return tileShare.load();});settings.minimumRateBytesPerSecond=62500;}
+            if(rate.adaptive){settings=LosslessSettings::forTargetRate([&tileShare]{return tileShare.load();});settings.minimumRateBytesPerSecond=62500;settings.linkBytesPerSecond=[&applied]{return size_t(std::max(applied,0))/8;};}
             settings.moves=losslessMoves(session);
             // The encoder's picture (width x height) anchors the tiles (lossless_tile_source.hpp).
             lossless=std::make_unique<LosslessTileSource>(uint32_t(sourceWidth),uint32_t(sourceHeight),settings,uint32_t(width),uint32_t(height),losslessAfter(session));losslessHelper=std::make_unique<ParallelWork>();losslessRetired=false;}

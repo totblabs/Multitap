@@ -584,6 +584,28 @@ void budgetsAndMotion() {
   require(heavy.packets <= uint64_t(seconds * 20) + 2, "Add packets exceeded 20 per second");
 }
 
+// office-rate-v1 (tile_link_budget.hpp): at an automatic rate a packet is a tenth of a second of the target at most and
+// the bucket a quarter, so that one settled page does not fill the UDP sender's queue by itself (0.31 s of the target).
+void packetsFollowTheTarget() {
+  constexpr size_t most = 256 * 1024;
+  require(host::tilePacketLimit(2650000 / 8, most) == 33125 && host::tileBucketLimit(2650000 / 8, most) == 82812, "The budget at the floor of the rate");
+  require(host::tilePacketLimit(0, most) == 32 * 1024 && host::tileBucketLimit(0, most) == 64 * 1024, "The least budget");
+  require(host::tilePacketLimit(21000000 / 8, most) == most && host::tileBucketLimit(21000000 / 8, most) == most, "From 21 Mbps on the budget is what it always was");
+  require(host::tilePacketLimit(1, 20000) == 20000, "Settings with smaller packets keep them");
+  size_t link = 2650000 / 8;
+  auto settings = host::LosslessSettings::forTargetRate([&] { return link; }); settings.tickBudgetMs = 0; settings.minimumRateBytesPerSecond = 62500;
+  const auto noise = [](Loop& loop) { std::mt19937 random(9); for (auto& b : loop.canvas.bgra) b = uint8_t(random()); };
+  const auto settle = [](Loop& loop) { int ticks = 0; while (!exact(loop.client, loop.canvas) && ticks < 4000) { loop.tick(); ++ticks; } require(exact(loop.client, loop.canvas), "A page of noise never became exact"); return ticks; };
+  { Loop before(960, 540, settings); noise(before); settle(before); require(before.maxPacket > 200000, "Fixture: without the link's rate a packet fills 256 KB"); }
+  settings.linkBytesPerSecond = [&] { return link; };
+  Loop loop(960, 540, settings); noise(loop); const int ticks = settle(loop);
+  require(loop.maxPacket <= 33125, "A tile packet is more than a tenth of a second of the target");
+  require(double(loop.tileBytes) <= 82812 + double(link) * ticks * 16667 / 1e6 + double(lossless::maximumTileBytes + 64), "Tile bytes exceeded the token bucket of a narrow target");
+  // The rate rose: the next page goes out in the large packets again.
+  link = 40000000 / 8; loop.maxPacket = 0; loop.until(60); for (auto& b : loop.canvas.bgra) b = uint8_t(b * 5 + 1); settle(loop);
+  require(loop.maxPacket > 200000, "A raised target kept the narrow one's packets");
+}
+
 // Tiles stop under a running client decoder (Agent::stream): 게임 마우스 holds
 // the mouse, or the capture was rebuilt for another mode (capture_follow,
 // field case: League of Legends left the old desktop's tiles over the
@@ -1131,7 +1153,7 @@ int screenProbe(int ticks, bool moves) {
 int main(int argc, char** argv) {
   try {
     if (argc >= 3 && std::string(argv[1]) == "--screen") return screenProbe(std::atoi(argv[2]), argc >= 4 && std::string(argv[3]) == "moves");
-    codecRoundTrip(); compositorRules(); upscalerMatchesReference(); scaledCompositorRules(); tileSourceDiffing(); smallChangesAreExactAtOnce(); largeChangeSettlesWhenStill(); candidateVerification(); budgetsAndMotion(); retirement(); restartAfterLoss(); basedPacketRules(); keepsTilesAfterLoss(); lossCost();
+    codecRoundTrip(); compositorRules(); upscalerMatchesReference(); scaledCompositorRules(); tileSourceDiffing(); smallChangesAreExactAtOnce(); largeChangeSettlesWhenStill(); candidateVerification(); budgetsAndMotion(); packetsFollowTheTarget(); retirement(); restartAfterLoss(); basedPacketRules(); keepsTilesAfterLoss(); lossCost();
     scenario = 0; pictureAnchorsTiles(); pictureAnchorsScaledTiles(); scrollingStaysExact(); scrollBeyondStripBudget();
     std::cout << "{\"kind\":\"lossless-tiles-unit\",\"checks\":" << checks << lossCostSummary << ",\"syntheticPixels\":true,\"encoder\":false,\"realSessionAcceptance\":false}\n";
     return 0;

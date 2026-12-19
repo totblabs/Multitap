@@ -13,7 +13,7 @@ import '../l10n/l10n.dart';
 /// (Proxmox's 종료 / 정지; "정상 종료" reads as jargon).
 String powerActionLabel(String action) => switch (action) {
   'start' => l10n.start,
-  'reboot' => l10n.restart,
+  'reboot' || 'power-cycle' => l10n.restart,
   'stop' => l10n.stop,
   _ => l10n.shutDown,
 };
@@ -28,20 +28,23 @@ String? stopUnavailableReason(DesktopMachine m) => !m.canStop && m.canShutdown
 /// The one question before 켜기, 종료, 다시 시작 or 정지.
 /// 정지 cuts the power, so it asks in the danger tone and Enter stays on
 /// 취소. Resolves true only for the main button. [pc]: an approved PC
-/// (pc-power-v1), the same question about the PC.
+/// (pc-power-v1), the same question about the PC. [unreachable]: the desktop
+/// does not answer ([DesktopMachine.unreachable]), so "save your work first"
+/// is not said; a 'power-cycle' also says that the power may be cut.
 Future<bool> confirmPowerAction(
   BuildContext context, {
   required String action,
   required String desktopId,
   required String name,
   bool pc = false,
+  bool unreachable = false,
 }) {
   final label = powerActionLabel(action);
   final noun = pc ? l10n.localPc2 : l10n.desktop3;
   return showAppConfirm(
     context,
     icon: switch (action) {
-      'reboot' => Icons.restart_alt_rounded,
+      'reboot' || 'power-cycle' => Icons.restart_alt_rounded,
       'stop' => Icons.power_off_rounded,
       _ => Icons.power_settings_new_rounded,
     },
@@ -52,6 +55,8 @@ Future<bool> confirmPowerAction(
       'start' when pc => l10n.startsLocalPcOverNetwork,
       'start' => l10n.youCanConnectOnceIts,
       'stop' => l10n.cutsPowerRightAwayUnsaved,
+      'power-cycle' => l10n.frozenWindowsPowerIsCutIfNeeded,
+      'reboot' when unreachable => l10n.getsVirtualDisplayReadyUnsaved,
       'reboot' => l10n.saveAnyUnsavedWorkFirst,
       _ => l10n.asksWindowsShutDownNormally,
     },

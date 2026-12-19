@@ -357,7 +357,47 @@ fed by the UDP leg (`native/windows_video/udp_media.hpp`):
   the Host journal, one row a minute at most (hostAction 278,
   `path_edge_record.hpp`: the rate it left, the queue then, the steps since
   the last row). Simulated only; not seen on a real narrow path.
-- **Backlog.** Video refused by the UDP pacer triggers the overflow guard.
+- **Backlog.** Video refused by the UDP pacer triggers the overflow guard,
+  unless the reports say the path has room (no loss for a second, no standing
+  queue): then the queue is the stream's own burst and the rate stays.
+- **Office work (office-rate-v1).** A desktop at work rests, then sends a page
+  at once. Such a stream never uses 0.7 of its target for half a second, so it
+  was never probed up again after a fall. In the field (2026-12-12 to 12-19)
+  8 of 125 streams fell under 6 Mbps and none came back, one for 48 minutes at
+  the floor of the rate. Five things changed for a stream that does not use
+  0.8 of its target over two seconds (a game or a video keeps the rules above):
+  - A page that arrived whole and faster than the target, with two timed
+    reports after it without a queue or a loss, raises the target to 0.9 of
+    what it showed, not past the rate that last lost.
+  - A standing queue lowers the rate by one step (0.85), not to what arrived
+    in the last 200 ms, which is next to nothing when a page has just begun.
+    The step is given back when the queue drains by itself.
+  - The time a report waited on the Host itself (its sending thread did not
+    run) is not counted as a queue on the path.
+  - Bursts leave at three times the target. When one comes short and is lost
+    or leaves a queue, the pace of the next ones goes to what arrived, at
+    least 1.25 times the target, and is raised again by 1.15 after clean ones.
+  - A lossless tile packet is a tenth of a second of the target at most (32 to
+    256 KB) and the tile bucket a quarter (64 to 256 KB). One packet of 256 KB
+    had filled the pacer's whole queue below 7 Mbps.
+
+  Simulated (`udp_rate_loop_test.cpp`, office work at 1712×1292, five runs of
+  120 s, a Host 1.1.81 → this version; the page is the time until the client
+  has every tile of it):
+
+  | path | target, 60–120 s (Mbps) | page, middle (ms) | datagrams dropped |
+  | --- | --- | --- | --- |
+  | 100 Mbps | 24.2 → 30.2 | 220 → 220 | 0 → 0 |
+  | 100 Mbps, from the floor | 3.0 → 31.3 | 1,683 → 226 | 0 → 0 |
+  | 100 Mbps, 80 ms of jitter, scrolling | 3.1 → 27.7 | 1,768 → 364 | 0 → 0 |
+  | 30 Mbps | 17.0 → 23.1 | 309 → 299 | 5,968 → 1,341 |
+  | 12 Mbps | 2.9 → 9.9 | 1,670 → 507 | 8,646 → 6,542 |
+  | 5 Mbps | 2.7 → 4.0 | 4,255 → 1,331 | 40,044 → 11,143 |
+
+  The tables above for games and the edge of a link do not move. Each stream
+  writes what the rules did to the Host journal, one row a minute at most
+  (hostAction 283, `office_rate_record.hpp`). Simulated only so far: which
+  event started each fall in the field is not proven.
 
 These three rules come from `udp_rate_loop_test.cpp`, which runs the real
 Sender, Receiver and controller in one loop over a modelled link, and from the

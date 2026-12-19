@@ -7,7 +7,7 @@ import { own, clientEvents, clientCodes, hostEvents, hostActions, hostClipboardW
 import { t } from './i18n.js';
 
 const uuid = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
-const powerActions = { start: t('common.150'), shutdown: t('timeline.1'), reboot: t('common.46'), stop: t('timeline.2') };
+const powerActions = { start: t('common.150'), shutdown: t('timeline.1'), reboot: t('common.46'), 'power-cycle': t('common.46'), stop: t('timeline.2') };
 // Automatic bookkeeping of every Proxmox synchronisation; hidden by default.
 export const routineAudit = e => e.event === 'proxmox_synchronized' || (e.event === 'integration_updated' && ['proxmox_sync', 'proxmox_token_status'].includes(e.subject));
 const settingNames = { proxmox: t('timeline.3'), proxmox_sync: t('timeline.4'), proxmox_token_status: t('timeline.5'), proxmox_initialized: t('timeline.6') };
@@ -229,6 +229,25 @@ const gpuEncoderReturn = {
 };
 // What the encoder is told for the desktop's own frame rate (hostAction 200 stage 254, arrival_frame_rate.hpp):
 // error = told | paced << 8 | most changed pictures a second << 16 | fastest run of eight << 24, each at most 255.
+// hostAction 283 (office_rate_record.hpp), one row a minute at most: the target before and after in kbit/s, then what
+// happened since the last row: bursts that raised it, the pace of bursts lowered to `format` kbit/s, full queues let be.
+function officeRateDetail(v) {
+  const mbps = value => (value / 1000).toFixed(1), counted = value => Number.isInteger(value) && value > 0;
+  return [counted(v.expected) && counted(v.stale) ? t('timeline.237', { from: mbps(v.stale), to: mbps(v.expected) }) : null,
+    counted(v.items) ? t('timeline.238', { count: v.items }) : null,
+    counted(v.cause) ? t('timeline.239', { value: mbps(counted(v.format) ? v.format : 0), count: v.cause }) : null,
+    counted(v.error) ? t('timeline.240', { count: v.error }) : null];
+}
+// hostAction 284 (card_watch.hpp): the card's own counts inside a pause of `expected` ms, and the datagrams this stream
+// read and handed to Windows in that time.
+function cardGapDetail(v) {
+  if (!Number.isInteger(v.expected) || v.expected <= 0) return [];
+  const count = value => Number.isInteger(value) ? value : 0, mbps = kib => (count(kib) * 8.192 / v.expected).toFixed(1);
+  return [t('timeline.241', { value: (v.expected / 1000).toFixed(1) }),
+    t('timeline.242', { count: count(v.items), value: mbps(v.kib), own: count(v.missingOwned) }),
+    t('timeline.243', { count: count(v.stale), value: mbps(v.format), own: count(v.missing) }),
+    v.dropped ? t('timeline.244', { count: v.dropped }) : null];
+}
 // hostAction 279: `expected` is the rate told from then on (0: none is known and 60 is told); stage 1 a service start
 // took the saved answer, 2 a measurement finished (`stale`: the rate told before it), 3 one failed, 4 a stream's
 // start ended one.
@@ -401,6 +420,10 @@ export function hostEntries(hostList) {
       // the rate it left in kbit/s, the queue that stood then in ms, and the steps since the last row that got none.
       : v.action === 278 ? [Number.isInteger(v.expected) && v.expected > 0 ? t('timeline.228', { value: (v.expected / 1000).toFixed(1) }) : null,
         Number.isInteger(v.stale) ? t('timeline.229', { value: v.stale }) : null, v.items ? t('timeline.223', { count: v.items }) : null]
+      // The rate of a stream of bursts (hostAction 283, apps/windows_host/src/office_rate_record.hpp).
+      : v.action === 283 ? officeRateDetail(v)
+      // The network card during a pause of the path (hostAction 284, apps/windows_host/src/card_watch.hpp).
+      : v.action === 284 ? cardGapDetail(v)
       // The highest frame rate the Host says its encoder takes (hostAction 279, apps/windows_host/src/refresh_ceiling.hpp).
       : v.action === 279 ? refreshCeilingDetail(v)
       // The desktop's own frame rate, as the encoder is told it.

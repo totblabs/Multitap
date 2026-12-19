@@ -58,9 +58,9 @@ struct Client {
 struct Link {
   int keyFrames=0,backlogs=0,inputs=0,target=20000000;std::vector<bool> paths;std::vector<std::pair<uint32_t,uint32_t>> records;std::vector<uint32_t> causes;std::vector<uint64_t> recoveries;
   std::vector<uint32_t> tilesLost,tilesAtRecover;  // tiles-keep-v1: what the hook was told, and that as each `recover` came
-  struct Sample {uint64_t rtt;uint32_t received,lost;};std::vector<Sample> samples;std::vector<std::pair<uint32_t,uint32_t>> arrived;  // per FEEDBACK: bytes arrived, bytes sent
+  struct Sample {uint64_t rtt;uint32_t received,lost;};std::vector<Sample> samples;std::vector<uint32_t> lates;int pace=0,paceAsked=0;std::vector<std::pair<uint32_t,uint32_t>> arrived;  // per FEEDBACK: bytes arrived, bytes sent
   UdpMediaPath path;Client client;uint64_t now=10000000,upDelayUs=0;size_t wire=0;bool upCut=false,downCut=false,wssFeedback=false,socketFull=false;std::function<bool(size_t)> dropDown;std::deque<std::pair<uint64_t,Bytes>> flying;
-  UdpMediaHooks hooks(){UdpMediaHooks out{[this]{++keyFrames;},[this](uint64_t rtt,uint32_t received,uint32_t lost,uint32_t arrivedBytes,uint32_t sentBytes){samples.push_back({rtt,received,lost});arrived.push_back({arrivedBytes,sentBytes});return target;},[this]{++backlogs;},[this](bool onUdp){paths.push_back(onUdp);return target;},[this](uint64_t lastGood){tilesAtRecover=tilesLost;recoveries.push_back(lastGood);}};out.tilesLost=[this](uint32_t from){tilesLost.push_back(from);};out.input=[this](uint32_t,uint16_t,const std::string&){++inputs;};return out;}
+  UdpMediaHooks hooks(){UdpMediaHooks out{[this]{++keyFrames;},[this](uint64_t rtt,uint32_t received,uint32_t lost,uint32_t arrivedBytes,uint32_t sentBytes,uint32_t lateUs){samples.push_back({rtt,received,lost});lates.push_back(lateUs);arrived.push_back({arrivedBytes,sentBytes});return target;},[this]{++backlogs;},[this](bool onUdp){paths.push_back(onUdp);return target;},[this](uint64_t lastGood){tilesAtRecover=tilesLost;recoveries.push_back(lastGood);}};out.tilesLost=[this](uint32_t from){tilesLost.push_back(from);};out.input=[this](uint32_t,uint16_t,const std::string&){++inputs;};out.pace=[this]{++paceAsked;return pace;};return out;}
   explicit Link(bool direct=false):path(hostLeg,hooks(),[this](uint32_t stage,uint32_t reason,uint32_t cause){records.push_back({stage,reason});causes.push_back(cause);},direct){}
   // The client on the broker channel, as the app does it (`wssFeedback`): stream.feedback for each 100 ms in
   // which a media message arrived, and a ping each second whatever arrives, heard `pingLagUs` later. One that
@@ -561,6 +561,15 @@ void bitrate(){
    const auto samples=late.samples.size();const uint32_t count=uint32_t(late.stat("udpDatagrams"))+100;
    late.path.received(late.client.seal(feedbackPlain(late.client.challenge,5,count)),late.now);require(late.samples.size()==samples+1,"A new report was not counted");
    late.path.received(late.client.seal(feedbackPlain(late.client.challenge,5,count-50)),late.now);require(late.samples.size()==samples+1,"A reordered report reached the controller");++passed;}
+  // office-rate-v1: a report read while the leg ran each millisecond waited for nothing; one that lay in the socket for
+  // 40 ms while the leg did not run says so.
+  {Link held;auto at=onUdp(held);play(held,300,at);held.step(20);require(held.lates.size()>=2&&std::all_of(held.lates.begin(),held.lates.end(),[](uint32_t late){return late==0;}),"A leg that ran told a wait of its own");
+   const auto reports=held.lates.size();held.upCut=true;const auto waiting=held.client.seal(feedbackPlain(held.client.challenge,5,uint32_t(held.stat("udpDatagrams"))+1));held.now+=40000;held.path.received(waiting,held.now);
+   require(held.lates.size()==reports+1&&held.lates.back()==40000,"A report that waited here did not say so");++passed;}
+  // The pace of bursts is asked with each report and reaches the pacer: 60 Mbps of it at a 20 Mbps target, then 10.
+  {Link burst;auto at=onUdp(burst);play(burst,300,at);burst.step(20);require(burst.paceAsked>=2,"The pace was not asked for with the reports");
+   const auto sent=[&](int pace){burst.pace=pace;burst.step(150);const auto before=burst.wire;at+=16667;require(route(burst,video(at,false,200000)),"The page did not go on UDP");burst.step(20);const auto count=burst.wire-before;burst.step(300);return count;};
+   const auto own=sent(0),slow=sent(10000000),again=sent(0);require(slow*3<own&&again*10>=own*9,"The pace did not reach the pacer, or stayed");++passed;}
   // Its output paces: 15 Mbps of frames pass at a 50 Mbps target and not at 2 Mbps.
   const auto rate=[&](int target){link.target=target;link.step(150);const auto before=link.wire;for(int at=0;at<300;at+=16){pts+=16667;route(link,video(pts,false,30000));link.step(16);}return link.wire-before;};
   const auto high=rate(50000000);const auto low=rate(2000000);require(low*2<high,"setTarget did not reach the pacer");++passed;
@@ -603,8 +612,9 @@ void sessionSignals(){
   session.feedback(JsonParser::parse(R"({"type":"stream.feedback","sessionId":"s","epoch":0,"bytes":1,"intervalUs":100000,"relayQueuedBytes":99999999,"frames":[]})"));require(published.size()==cuts,"stream.feedback moved a UDP stream");
   // A clear FEEDBACK may give the WebSocket guard's cut back (a cut without a measured cause), and publish that.
   require(session.udpFeedback(1000,10,0)==session.target(),"FEEDBACK did not return the target");const auto fed=published.size();
-  const auto before=session.target();session.udpBacklog();require(session.target()<before&&published.size()==fed+1,"The pacer backlog did not cut");Sleep(200);
-  session.udpPath(false);session.queue(0,8*1024*1024,1);require(published.size()==fed+2,"The queue guard did not come back");
+  const auto before=session.target();session.udpBacklog();require(session.target()==before&&published.size()==fed,"A full pacer queue cut the rate of a path with room (office-rate-v1)");
+  Sleep(1);session.udpFeedback(1000,10,5);session.udpBacklog();require(session.target()<before&&published.size()>fed,"The pacer backlog did not cut on a path that loses");const auto cut=published.size();Sleep(200);
+  session.udpPath(false);session.queue(0,8*1024*1024,1);require(published.size()==cut+1,"The queue guard did not come back");
   session.udpPath(true);session.start("s",{true,20000000,100000000},60,[&](const std::string&,int value){published.push_back(value);});Sleep(200);const auto now=published.size();session.queue(0,8*1024*1024,1);require(published.size()==now+1,"A new stream inherited the UDP path");
   session.stop();require(session.udpFeedback(1000,1,0)==0,"A stopped session answered");++passed;
 }
@@ -627,6 +637,22 @@ void sessionEdge(){
   begin();for(int n=0;n<20;++n)report(20000);report(31000);report(34000);
   require(session.takeEdge().has_value(),"Edge: a new session's first step back was held back by the session before it");
   session.stop();require(!session.takeEdge(),"Edge: a stopped session kept a row");++passed;
+}
+// office-rate-v1 (bitrate_controller.hpp, office_rate_record.hpp): a resting desktop at 8 Mbps sends a page at 24. The
+// target follows what arrived, the worker is told, and the Agent gets one journal row; a narrow path's pace is told too.
+void sessionOffice(){
+  uint64_t now=1000000;AdaptiveBitrateSession session;session.clock([&]{return now;});std::vector<int> published;
+  session.start("s",{true,8000000,100000000},60,[&](const std::string&,int value){published.push_back(value);});session.udpPath(true);
+  const auto report=[&](double mbps,uint64_t rttUs=25000,uint32_t lost=0,double share=1){now+=100000;const auto sent=uint32_t(mbps*1e6/80),arrived=uint32_t(sent*share);return session.udpFeedback(rttUs,arrived/1200+1,lost,arrived,sent,0);};
+  for(int n=0;n<20;++n)report(0.3);require(session.target()==8000000&&!session.takeOffice()&&!session.udpPace(),"Office: a resting desktop moved the rate or left a row");
+  report(24);report(24);report(0.3);const int raised=report(0.3);
+  require(raised==session.target()&&raised>=21000000&&raised<=21700000&&published.back()==raised,"Office: the page did not raise the rate, or the worker was not told");
+  const auto row=session.takeOffice();require(row&&*row==OfficeRateGate::Row{uint32_t(raised)/1000,8000,0,1,0,0}&&!session.takeOffice(),"Office: the raise left no journal row, or left it twice");
+  for(int n=0;n<20;++n)report(0.3);report(64,80000,0,0.3);report(64,90000,40,0.3);
+  require(session.udpPace()>=24000000&&session.udpPace()<=59000000,"Office: a path that could not take the bursts set no pace");
+  session.start("s",{true,8000000,100000000},60,[&](const std::string&,int value){published.push_back(value);});session.udpPath(true);
+  for(int n=0;n<20;++n)report(0.3);require(!session.udpPace(),"Office: a new stream inherited the pace");report(24);report(24);report(0.3);report(0.3);require(session.takeOffice().has_value(),"Office: a new stream's first row was held back by the one before it");
+  session.stop();require(!session.udpPace()&&!session.takeOffice(),"Office: a stopped session told a pace or kept a row");++passed;
 }
 }
 // What this PC's socket refuses is counted, said in stream.stats and recorded: at once, then at most every 10 s.
@@ -677,7 +703,7 @@ void legLate(){
 int main(){
   try{
     socketRefusals();legLate();
-    for(const auto& scenario:{exchangeRules,proofRequired,switching,firstIdrStaysOnWss,directInputGates,staleProof,fallback,pauses,retry,legEnds,tooLarge,soundAgain,stalledLeg,hostile,keyframeRequests,lossAnswers,tilesKept,bitrate,arrival,statistics,exhausted,sessionSignals,sessionEdge})scenario();
+    for(const auto& scenario:{exchangeRules,proofRequired,switching,firstIdrStaysOnWss,directInputGates,staleProof,fallback,pauses,retry,legEnds,tooLarge,soundAgain,stalledLeg,hostile,keyframeRequests,lossAnswers,tilesKept,bitrate,arrival,statistics,exhausted,sessionSignals,sessionEdge,sessionOffice})scenario();
     std::cout<<"{\"kind\":\"udp-media-path\",\"passed\":"<<passed<<",\"link\":\"simulated\",\"sockets\":false}\n";return 0;
   }catch(const std::exception& error){std::cerr<<"UDP media path check failed: "<<error.what()<<"\n";return 1;}
 }

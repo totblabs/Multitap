@@ -3299,10 +3299,7 @@ class _AndroidHomeState extends State<AndroidHome> with WidgetsBindingObserver {
       _powerPending[id] = operation;
       _powerCanStop[id] = false;
     });
-    // A PC woken by Wake-on-LAN boots Windows first (the broker waits 4 min).
-    final deadline = DateTime.now().add(
-      Duration(minutes: pc && action == 'start' ? 5 : 2),
-    );
+    final deadline = DateTime.now().add(powerActionLimit(action, pc: pc));
     try {
       var result = await api.requestPower(session.token, id, action);
       while (true) {
@@ -3320,7 +3317,7 @@ class _AndroidHomeState extends State<AndroidHome> with WidgetsBindingObserver {
             throw BrokerException(
               pc && pcPowerTaskCodes.contains(task.exitStatus)
                   ? task.exitStatus!
-                  : 'power_task_failed',
+                  : powerTaskFailure(task.exitStatus),
             );
           }
           return;
@@ -3388,6 +3385,7 @@ class _AndroidHomeState extends State<AndroidHome> with WidgetsBindingObserver {
           desktopId: desktop.id,
           name: desktop.name,
           pc: pc,
+          unreachable: _machine(desktop).unreachable,
         ) ||
         !current()) {
       return;
@@ -3557,7 +3555,7 @@ class _AndroidHomeState extends State<AndroidHome> with WidgetsBindingObserver {
                     : null,
               ReadinessAction.reboot =>
                 machine.canReboot
-                    ? () => unawaited(_power(desktop, 'reboot'))
+                    ? () => unawaited(_power(desktop, machine.restartAction))
                     : null,
               ReadinessAction.refresh => () => unawaited(_refresh()),
               ReadinessAction.console =>
@@ -3818,7 +3816,7 @@ class _AndroidHomeState extends State<AndroidHome> with WidgetsBindingObserver {
         ? l10n.numberMonitorsChangingPowerAvailable
         : null;
     final reboot = m.canReboot
-        ? () => unawaited(_power(desktop, 'reboot'))
+        ? () => unawaited(_power(desktop, m.restartAction))
         : null;
     final canStart =
         flow == null &&

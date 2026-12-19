@@ -658,6 +658,9 @@ class Sender {
     if (nowUs && next < bytesPerUs_ * (1 - parityCutShare)) gaveUp(nowUs);  // parity-v1
     bytesPerUs_ = next;
   }
+  // The most a burst may leave at (bits a second), when the path was measured to carry less than the pacer's own
+  // rate, which stays the target times pacerFactor; 0: nothing known (bitrate_controller.hpp, pace).
+  void setPace(int paceBps) { paceCap_ = double(std::max(paceBps, 0)) / 8e6; }
   bool proven() const { return proven_; }
   uint64_t rttUs() const { return rtt_; }
   // When the last authenticated FEEDBACK came, stale echo or not; 0 before the first.
@@ -857,11 +860,12 @@ class Sender {
     if (added) queuedBytes_ += size; else queuedBytes_ -= size;
     if (item.key || item.recovery) { if (added) queuedKeyBytes_ += size; else queuedKeyBytes_ -= size; }
   }
-  double creditLimit() const { return std::max(double(maxDatagram) * 2, bytesPerUs_ * pacerFactor * double(pacerBurstUs)); }
+  double creditLimit() const { return std::max(double(maxDatagram) * 2, paceRate() * double(pacerBurstUs)); }
+  double paceRate() const { const double own = bytesPerUs_ * pacerFactor; return paceCap_ > 0 ? std::min(own, paceCap_) : own; }
   double budgetLimit() const { return bytesPerUs_ * repairShare * double(repairWindowUs); }
   void refill(uint64_t nowUs) {
     const double elapsed = double(nowUs - at_); at_ = nowUs;
-    credit_ = std::min(credit_ + elapsed * bytesPerUs_ * pacerFactor, creditLimit());
+    credit_ = std::min(credit_ + elapsed * paceRate(), creditLimit());
     wire_ = std::min(wire_ + elapsed * wireBytesPerUs, wireClumpBytes);
     budget_ = std::min(budget_ + elapsed * bytesPerUs_ * repairShare, budgetLimit());
   }
@@ -943,7 +947,7 @@ class Sender {
 
   std::function<uint64_t()> random_;
   uint64_t at_, alive_, proofAt_, challengeAt_, challenge_, previous_ = 0, rtt_ = 0;
-  double bytesPerUs_ = 0, credit_ = 0, budget_ = 0, wire_ = wireClumpBytes;
+  double bytesPerUs_ = 0, paceCap_ = 0, credit_ = 0, budget_ = 0, wire_ = wireClumpBytes;
   bool proven_ = false, awaitingKey_ = false, stopped_ = false, arriving_ = true, staleEcho_ = false;  // as the last FEEDBACK showed
   uint32_t videoId_ = 1, audioId_ = 1;  // given when a message starts, so a dropped one leaves no gap
   size_t queuedBytes_ = 0, queuedKeyBytes_ = 0, keptBytes_ = 0;  // a key frame alone must not look like a backlog

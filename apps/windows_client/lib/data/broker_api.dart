@@ -83,10 +83,43 @@ export '../models/desktop_use.dart';
 /// 켜기 (start), 종료 (graceful shutdown), 다시 시작 (reboot) and 정지 (stop,
 /// immediate power-off). Never reset, suspend or
 /// any other Proxmox action. The broker authorizes every request itself.
-const clientVmPowerActions = {'start', 'shutdown', 'reboot', 'stop'};
+/// 'power-cycle' is 다시 시작 for a desktop whose Windows stopped answering
+/// ([DesktopMachine.restartAction]): the broker asks Windows first and cuts
+/// the power only if it does not shut down. Its task is a 'reboot'.
+const clientVmPowerActions = {
+  'start',
+  'shutdown',
+  'reboot',
+  'stop',
+  'power-cycle',
+};
 
 /// Diagnostics `action` numbers of the client power actions.
-const powerActionCodes = {'start': 1, 'reboot': 2, 'shutdown': 3, 'stop': 4};
+const powerActionCodes = {
+  'start': 1,
+  'reboot': 2,
+  'shutdown': 3,
+  'stop': 4,
+  'power-cycle': 5,
+};
+
+/// How long this client follows a power action before it says the result is
+/// not known. A PC woken by Wake-on-LAN boots Windows first (the broker waits
+/// 4 minutes); a power cycle waits for Windows and then has two more steps
+/// (the broker tries for 5).
+Duration powerActionLimit(String action, {bool pc = false}) =>
+    action == 'power-cycle'
+    ? const Duration(minutes: 6)
+    : pc && action == 'start'
+    ? const Duration(minutes: 5)
+    : const Duration(minutes: 2);
+
+/// The failure a finished VM power task stands for. Proxmox says in these
+/// words that Windows did not shut down and the VM was left running.
+String powerTaskFailure(String? exitStatus) =>
+    exitStatus != null && exitStatus.startsWith('VM quit/powerdown failed')
+    ? 'power_windows_still_on'
+    : 'power_task_failed';
 
 class BrokerException implements Exception {
   const BrokerException(
@@ -256,6 +289,7 @@ class BrokerException implements Exception {
     'power_status_unavailable' =>
       l10n.couldntCheckVmsPowerState,
     'power_task_failed' => l10n.couldntFinishPowerActionRefresh,
+    'power_windows_still_on' => l10n.windowsDidntShutDownStillOn,
     'power_task_unknown' || 'power_task_timeout' =>
       l10n.powerActionsResultIsntConfirmed,
     'proxmox_settings_changed' =>
@@ -616,6 +650,7 @@ class BrokerDesktop {
     this.vmStateRevision = 0,
     this.powerBusy = false,
     this.powerCanForceStop = false,
+    this.powerCanCycle = false,
     this.display = const VirtualDisplayState(),
     this.virtualMonitorControl = false,
     this.independentDisplayStreaming = false,
@@ -832,7 +867,7 @@ class BrokerDesktop {
   /// The broker's VM state, its reason code and monotonic revision.
   final String? vmState, vmStateReason;
   final int vmStateRevision;
-  final bool powerBusy, powerCanForceStop;
+  final bool powerBusy, powerCanForceStop, powerCanCycle;
   final VirtualDisplayState display;
   final bool virtualMonitorControl;
   final bool independentDisplayStreaming;
@@ -939,6 +974,7 @@ class BrokerDesktop {
             data['pcPower'] is Map &&
             (data['pcPower'] as Map)['busy'] == true),
     powerCanForceStop: data['powerCanForceStop'] == true,
+    powerCanCycle: data['powerCanCycle'] == true,
     display: data['display'] is Map<String, dynamic>
         ? VirtualDisplayState.fromJson(data['display'] as Map<String, dynamic>)
         : const VirtualDisplayState(),

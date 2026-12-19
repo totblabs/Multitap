@@ -113,6 +113,10 @@ The lock screen and the Windows sign-in screen are never captured for previews.
 
 > **Stop warning:** unsaved work can be lost. Use it only when Windows does not respond.
 
+When a card says **Windows seems frozen**, the desktop has not answered for over 3 minutes.
+**Restart** first asks Windows to shut down. If it does not shut down within a minute, its power is cut and turned back on.
+Nothing happens until you run it in the confirmation window.
+
 On a card that is off, the power symbol in the middle of the picture and the **Start** button below do the same thing.
 If a power action is disabled, check the reason shown.
 

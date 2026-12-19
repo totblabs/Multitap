@@ -3930,6 +3930,12 @@ abstract class AppLocalizations {
   /// **'전원 작업을 끝내지 못했어요. 목록을 새로고침해 상태를 확인하고, 계속되면 관리자에게 알려 주세요.'**
   String get couldntFinishPowerActionRefresh;
 
+  /// No description provided for @windowsDidntShutDownStillOn.
+  ///
+  /// In ko, this message translates to:
+  /// **'Windows가 꺼지지 않아서 아직 켜져 있어요.\n멈춘 것 같으면 전원 메뉴에서 정지를 누르세요.'**
+  String get windowsDidntShutDownStillOn;
+
   /// No description provided for @powerActionsResultIsntConfirmed.
   ///
   /// In ko, this message translates to:
@@ -10019,6 +10025,12 @@ abstract class AppLocalizations {
   /// In ko, this message translates to:
   /// **'Windows가 멈춘 것 같아요'**
   String get windowsSeemsFrozen;
+
+  /// No description provided for @frozenWindowsPowerIsCutIfNeeded.
+  ///
+  /// In ko, this message translates to:
+  /// **'Windows가 1분 안에 꺼지지 않으면 전원을 끊고 다시 켜요.\n저장하지 않은 작업은 사라질 수 있어요.'**
+  String get frozenWindowsPowerIsCutIfNeeded;
 
   /// No description provided for @noAnswerOverThreeMinutes.
   ///

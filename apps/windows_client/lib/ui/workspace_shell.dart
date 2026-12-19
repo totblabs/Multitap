@@ -1641,6 +1641,7 @@ class _WorkspaceShellState extends State<WorkspaceShell> {
           desktopId: machine.id,
           name: machine.name,
           pc: pc,
+          unreachable: machine.unreachable,
         ) ||
         !mounted) {
       return;
@@ -2135,7 +2136,9 @@ class _WorkspaceShellState extends State<WorkspaceShell> {
         r.phase == TilePhase.off;
     final mode = _modeFor(m);
     final powerOk = !busy && widget.onPower != null && !isDemo;
-    final reboot = powerOk && m.canReboot ? () => _power(m, 'reboot') : null;
+    final reboot = powerOk && m.canReboot
+        ? () => _power(m, m.restartAction)
+        : null;
     final refresh = busy || isDemo ? null : widget.onRefresh;
     // The previous connection is still being cleaned up: a press waits for it.
     final settleOk =

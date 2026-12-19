@@ -2356,6 +2356,10 @@ class AppLocalizationsEn extends AppLocalizations {
       'Couldn\'t finish the power action. Refresh the list to check the state, and if it keeps happening, tell your administrator.';
 
   @override
+  String get windowsDidntShutDownStillOn =>
+      'Windows didn\'t shut down, so the desktop is still on.\nIf it seems frozen, choose Stop in the power menu.';
+
+  @override
   String get powerActionsResultIsntConfirmed =>
       'The power action\'s result isn\'t confirmed yet. Don\'t request it again; refresh the list.';
 
@@ -6212,6 +6216,10 @@ class AppLocalizationsEn extends AppLocalizations {
 
   @override
   String get windowsSeemsFrozen => 'Windows seems frozen';
+
+  @override
+  String get frozenWindowsPowerIsCutIfNeeded =>
+      'If Windows doesn\'t shut down within a minute, its power is cut and turned back on.\nUnsaved work may be lost.';
 
   @override
   String get noAnswerOverThreeMinutes => 'No answer for over 3 minutes';

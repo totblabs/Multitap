@@ -204,7 +204,13 @@ void main() {
       );
     }
     expect(powerActionCodes['stop'], 4);
-    expect(clientVmPowerActions, {'start', 'shutdown', 'reboot', 'stop'});
+    expect(clientVmPowerActions, {
+      'start',
+      'shutdown',
+      'reboot',
+      'stop',
+      'power-cycle',
+    });
     for (final invalid in [
       'true',
       1,
@@ -227,6 +233,59 @@ void main() {
     expect(oldTask.isActive, isFalse);
     expect(oldTask.exitStatus, isNull);
   });
+  test('power-cycle: read from the list, sent as it is, and answered by a restart task', () async {
+    final answer = powerResponse(state: 'running');
+    (answer['powerTask'] as Map)['action'] = 'reboot';
+    final client = ApiClient()
+      ..responses.addAll([
+        (
+          200,
+          {
+            'desktops': [
+              for (final can in [true, false, 'true', null])
+                {
+                  'id': 'qa-vm',
+                  'name': 'QA VM',
+                  'kind': 'vm',
+                  'description': '',
+                  'os': 'Windows',
+                  'status': 'host_offline',
+                  'canConnect': false,
+                  'vmState': 'host_lost',
+                  'vmStateReason': 'windows_not_responding',
+                  'powerCanCycle': can,
+                },
+            ],
+          },
+        ),
+        (202, answer),
+      ]);
+    final api = HttpBrokerApi(
+      origin: Uri.parse('https://cloud.example.com'),
+      client: client,
+    );
+    final listed = await api.desktops('fixture-token');
+    expect(
+      [for (final d in listed) d.powerCanCycle],
+      [true, false, false, false],
+    );
+    final result = await api.requestPower(
+      'fixture-token',
+      'qa-vm',
+      'power-cycle',
+    );
+    expect(result.task!.action, 'reboot');
+    expect(jsonDecode(client.requests.last.body.toString()), {
+      'action': 'power-cycle',
+    });
+    expect(
+      powerTaskFailure('VM quit/powerdown failed - got timeout'),
+      'power_windows_still_on',
+    );
+    expect(powerTaskFailure('VM is locked (backup)'), 'power_task_failed');
+    expect(powerTaskFailure(null), 'power_task_failed');
+  });
+
   test('Task ownership identifiers and unknown result states are validated without claiming success', () {
     expect(
       () => BrokerPowerResult.fromJson(

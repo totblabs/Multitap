@@ -41,6 +41,7 @@ DesktopMachine vm(
   List<RemoteMonitor>? monitors,
   bool consoleInUse = false,
   bool qemuAgentOff = false,
+  bool canCycle = false,
 }) => DesktopMachine(
   id: id,
   consoleInUse: consoleInUse,
@@ -67,6 +68,7 @@ DesktopMachine vm(
   powerState: state,
   powerStale: stale,
   powerBusy: busy,
+  powerCanCycle: canCycle,
   virtualMonitorControl: monitorControl,
   display:
       display ??
@@ -1064,28 +1066,60 @@ void main() {
   );
 
   testWidgets(
-    'A Windows that stopped answering offers the restart on its main button, which asks first and warns of unsaved work',
+    'A Windows that stopped answering offers the restart on its main button, which asks first and says what may be lost',
     (t) async {
-      final f = await _show(t, [
-        vm(
-          'pve-173',
-          hostOnline: false,
-          vmState: 'host_lost',
-          vmStateReason: 'windows_not_responding',
+      // A broker with power-cycle-v1, one before it, and a Host that did not
+      // come back: what each restart does, and never "save your work first".
+      for (final (reason, cycle, action, message) in [
+        (
+          'windows_not_responding',
+          true,
+          'power-cycle',
+          'Windows가 1분 안에 꺼지지 않으면 전원을 끊고 다시 켜요.\n저장하지 않은 작업은 사라질 수 있어요.',
         ),
-      ]);
-      expect(find.text('Windows가 멈춘 것 같아요'), findsWidgets);
-      expect(find.text('Windows를 시작하고 있어요'), findsNothing);
-      await t.tap(find.byKey(const Key('attention-pve-173')));
-      await t.pumpAndSettle();
-      expect(find.text('데스크톱을 다시 시작할까요?'), findsOneWidget);
-      expect(find.textContaining('저장하지 않은 작업'), findsOneWidget);
-      expect(f.power, isEmpty);
-      await t.tap(find.byKey(const Key('confirm-power-reboot-pve-173')));
-      await t.pumpAndSettle();
-      expect(f.power, ['pve-173:reboot']);
+        ('windows_not_responding', false, 'reboot', '저장하지 않은 작업은 사라질 수 있어요.'),
+        ('host_not_back', true, 'reboot', '저장하지 않은 작업은 사라질 수 있어요.'),
+      ]) {
+        final f = await _show(t, [
+          vm(
+            'pve-173',
+            hostOnline: false,
+            vmState: 'host_lost',
+            vmStateReason: reason,
+            canCycle: cycle,
+          ),
+        ]);
+        expect(
+          find.text('Windows가 멈춘 것 같아요'),
+          reason == 'windows_not_responding' ? findsWidgets : findsNothing,
+        );
+        expect(find.text('Windows를 시작하고 있어요'), findsNothing);
+        await t.tap(find.byKey(const Key('attention-pve-173')));
+        await t.pumpAndSettle();
+        expect(find.text('데스크톱을 다시 시작할까요?'), findsOneWidget);
+        expect(find.text(message), findsOneWidget, reason: '$reason $cycle');
+        expect(find.textContaining('먼저 저장하세요'), findsNothing);
+        expect(f.power, isEmpty);
+        await t.tap(find.byKey(Key('confirm-power-$action-pve-173')));
+        await t.pumpAndSettle();
+        expect(f.power, ['pve-173:$action']);
+      }
     },
   );
+
+  testWidgets('A desktop that answers again keeps its ordinary restart', (
+    t,
+  ) async {
+    final f = await _show(t, [vm('pve-173', canCycle: true)]);
+    await t.tap(find.byKey(const Key('desktop-power-pve-173')));
+    await t.pumpAndSettle();
+    await t.tap(find.byKey(const Key('power-reboot-pve-173')));
+    await t.pumpAndSettle();
+    expect(find.text('저장하지 않은 작업이 있으면 먼저 저장하세요.'), findsOneWidget);
+    await t.tap(find.byKey(const Key('confirm-power-reboot-pve-173')));
+    await t.pumpAndSettle();
+    expect(f.power, ['pve-173:reboot']);
+  });
 
   testWidgets(
     'Tiles keep one size across states, rows and text scales without overflow',

@@ -41,9 +41,11 @@ class UdpTracksSession {
     // bitrate-adaptive-tracks-v1 (track_bitrate.hpp): a leg's round trip and losses,
     // its path, a pacer backlog. Each returns that output's share (0: keep its own rate).
     // A leg's FEEDBACK: round trip, datagrams received and given up, and the bytes that arrived of those sent since the last one.
-    std::function<int(const std::string&,uint64_t,uint32_t,uint32_t,uint32_t,uint32_t)> rateFeedback;
+    std::function<int(const std::string&,uint64_t,uint32_t,uint32_t,uint32_t,uint32_t,uint32_t)> rateFeedback;
     std::function<int(const std::string&,bool)> ratePath;
     std::function<void()> rateBacklog;
+    std::function<void(const CardGap&)> cardGap;  // card-watch-v1, on a thread that outlives this session
+    std::function<int(const std::string&)> ratePace;  // office-rate-v1: the most that output's bursts may leave at, 0: its pacer's own rate
   };
   UdpTracksSession(std::string session,Callbacks callbacks,bool relative=false):session_(std::move(session)),callbacks_(std::move(callbacks)),relative_(relative),input_([this](const DirectInputItem& item){emitInput(item);}){}
   ~UdpTracksSession(){close();}
@@ -167,9 +169,11 @@ class UdpTracksSession {
       const auto scope=item.first;const auto up=std::make_shared<std::atomic<bool>>(false);UdpProbeLegOptions options;
       options.media.keyFrame=[this,scope]{requestRepair(scope,true,{});};
       options.media.recover=[this,scope](uint64_t pts){requestRepair(scope,false,pts);};
-      options.media.feedback=[this,id=scope.track,rate=scope.bitrate](uint64_t rtt,uint32_t received,uint32_t lost,uint32_t arrivedBytes,uint32_t sentBytes){int share=0;try{if(!closed_&&callbacks_.rateFeedback)share=callbacks_.rateFeedback(id,rtt,received,lost,arrivedBytes,sentBytes);}catch(...){ }return share>0?share:rate;};
+      options.media.feedback=[this,id=scope.track,rate=scope.bitrate](uint64_t rtt,uint32_t received,uint32_t lost,uint32_t arrivedBytes,uint32_t sentBytes,uint32_t lateUs){int share=0;try{if(!closed_&&callbacks_.rateFeedback)share=callbacks_.rateFeedback(id,rtt,received,lost,arrivedBytes,sentBytes,lateUs);}catch(...){ }return share>0?share:rate;};
       options.media.path=[this,up,id=scope.track,rate=scope.bitrate](bool value){*up=value;int share=0;try{if(!closed_&&callbacks_.ratePath)share=callbacks_.ratePath(id,value);}catch(...){ }return share>0?share:rate;};
       options.media.backlog=[this]{try{if(!closed_&&callbacks_.rateBacklog)callbacks_.rateBacklog();}catch(...){ }};
+      options.recordCard=callbacks_.cardGap;
+      options.media.pace=[this,id=scope.track]{try{return !closed_&&callbacks_.ratePace?callbacks_.ratePace(id):0;}catch(...){return 0;}};
       options.media.local=[this,scope](const std::string& address,uint16_t port){send(scoped("udp.tracks.local",scope,",\"protocol\":\"udp-direct-v1\",\"address\":"+jsonQuote(address)+",\"port\":"+std::to_string(port)));};
       options.media.reflexive=[this,scope](const std::string& address,uint16_t port){send(scoped("udp.tracks.local",scope,",\"protocol\":\"udp-direct-v1\",\"candidateType\":\"srflx\",\"address\":"+jsonQuote(address)+",\"port\":"+std::to_string(port)));};
       options.media.input=[this,scope](uint32_t sequence,uint16_t epoch,const std::string& body){try{if(closed_||epoch!=scope.binding.epoch)return;{std::lock_guard lock(mutex_);if(scope.generation!=generation_||scope.binding.topology!=topology_||!legs_.contains(scope.track))return;}if(validDirectTrackInput(JsonParser::parse(body),scope,relative_))input_.submit(false,{sequence,body,udpProbeNowUs()});}catch(...){ }};

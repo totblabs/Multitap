@@ -14,6 +14,7 @@ BrokerDesktop state(
   String vmState, {
   String power = 'running',
   String reason = 'test',
+  bool canCycle = false,
 }) {
   final base = vm(power: power, stream: false);
   return BrokerDesktop(
@@ -29,6 +30,7 @@ BrokerDesktop state(
     vmState: vmState,
     vmStateReason: reason,
     vmStateRevision: 1,
+    powerCanCycle: canCycle,
   );
 }
 
@@ -150,17 +152,34 @@ void main() {
   testWidgets('a Windows that stopped answering offers the restart', (
     tester,
   ) async {
-    final desktop = state('host_lost', reason: 'windows_not_responding');
-    await open(tester, [desktop]);
-    expect(find.text('Windows가 멈춘 것 같아요'), findsWidgets);
-    expect(find.text('3분 넘게 응답이 없어요'), findsWidgets);
-    await tester.tap(mainButton(desktop.id));
-    await pumpWork(tester);
-    expect(
-      find.byKey(Key('confirm-power-reboot-${desktop.id}')),
-      findsOneWidget,
-    );
-    await tester.pumpWidget(const SizedBox.shrink());
+    for (final (cycle, action, message) in [
+      (
+        true,
+        'power-cycle',
+        'Windows가 1분 안에 꺼지지 않으면 전원을 끊고 다시 켜요.\n저장하지 않은 작업은 사라질 수 있어요.',
+      ),
+      // A broker before power-cycle-v1.
+      (false, 'reboot', '저장하지 않은 작업은 사라질 수 있어요.'),
+    ]) {
+      final desktop = state(
+        'host_lost',
+        reason: 'windows_not_responding',
+        canCycle: cycle,
+      );
+      final broker = await open(tester, [desktop]);
+      expect(find.text('Windows가 멈춘 것 같아요'), findsWidgets);
+      expect(find.text('3분 넘게 응답이 없어요'), findsWidgets);
+      await tester.tap(mainButton(desktop.id));
+      await pumpWork(tester);
+      expect(find.text(message), findsOneWidget);
+      expect(broker.calls.where((c) => c.startsWith('power:')), isEmpty);
+      await tester.tap(find.byKey(Key('confirm-power-$action-${desktop.id}')));
+      await pumpWork(tester);
+      expect(broker.calls.where((c) => c.startsWith('power:')), [
+        'power:$action',
+      ]);
+      await tester.pumpWidget(const SizedBox.shrink());
+    }
   });
 
   testWidgets(

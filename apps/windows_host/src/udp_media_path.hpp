@@ -35,7 +35,7 @@ enum UdpPathReason:uint32_t{udpPathProven=1,udpPathNewStream=2,udpPathSilent=3,u
   // ms (all of the gap: the leg was held inside its own work, on a lock, a hook or a journal row; none of it: its
   // thread asked for a millisecond and was not woken). One row every 10 s at most.
   udpPathLegLate=10};
-inline constexpr uint64_t udpPauseRecordUs=700000,udpLegLateUs=500000;
+inline constexpr uint64_t udpPauseRecordUs=700000,udpLegLateUs=500000,udpReadLateUs=3000;
 inline uint32_t udpLegLateCause(uint64_t gapUs,uint64_t workedUs){
   const auto ms=[](uint64_t us){return uint32_t(std::min<uint64_t>(us/1000,65535));};
   return ms(gapUs)|ms(workedUs)<<16;
@@ -47,8 +47,9 @@ struct UdpMediaHooks {
   std::function<void()> keyFrame;
   // FEEDBACK while on UDP: round trip (0 none), datagrams received and lost since the
   // last one, then the wire bytes of what was received (the count at the mean size of what
-  // was sent) and of what was sent since the last one. Returns the pacing target.
-  std::function<int(uint64_t,uint32_t,uint32_t,uint32_t,uint32_t)> feedback;
+  // was sent) and of what was sent since the last one, then how long (us) the report may have
+  // waited here before this thread read it. Returns the pacing target.
+  std::function<int(uint64_t,uint32_t,uint32_t,uint32_t,uint32_t,uint32_t)> feedback;
   std::function<void()> backlog;
   std::function<int(bool)> path;  // media is now on UDP or not; the pacing target
   // A LOSS: every frame after this PTS is lost to the client's decoder. The next frame
@@ -60,6 +61,8 @@ struct UdpMediaHooks {
   // tiles-keep-v1, right before `recover` for the same LOSS: the client's compositor took no tile packet
   // from this sequence on (lossless_tile_source.hpp, lost).
   std::function<void(uint32_t)> tilesLost;
+  // office-rate-v1, after each feedback and path change: the most a burst may leave at, 0 for the pacer's own rate.
+  std::function<int()> pace;
 };
 class UdpMediaPath {
  public:
@@ -174,7 +177,7 @@ class UdpMediaPath {
       const auto& sent=sender_->stats();const uint64_t wire=sent.wireBytes-wireAt_,count=sent.datagrams-datagramsAt_;wireAt_=sent.wireBytes;datagramsAt_=sent.datagrams;
       if(count)meanDatagram_=double(wire)/double(count);
       const auto bytes=[](double value){return uint32_t(std::clamp(value,0.0,double(UINT32_MAX)));};
-      if(onUdp_){std::lock_guard lock(hookMutex_);if(hooks_.feedback)if(const int target=hooks_.feedback(control.rttUs,arrived,lost,bytes(double(arrived)*meanDatagram_),bytes(double(wire)));target>0)sender_->setTarget(target,nowUs);}
+      if(onUdp_){std::lock_guard lock(hookMutex_);if(hooks_.feedback)if(const int target=hooks_.feedback(control.rttUs,arrived,lost,bytes(double(arrived)*meanDatagram_),bytes(double(wire)),unreadUs(nowUs));target>0)sender_->setTarget(target,nowUs);pace();}
     }
     // The Sender merges requests only once a key frame reaches it, so the encoder's gap
     // before that needs this limit: a client holding the keys must not turn this into
@@ -271,6 +274,11 @@ class UdpMediaPath {
       text.insert(text.end()-1,extra.begin(),extra.end());
     }
   }
+  // Under hookMutex_.
+  void pace(){if(hooks_.pace)sender_->setPace(hooks_.pace());}
+  // What is read now may have waited in the socket since the thread last ran: it pumps every millisecond or so while
+  // media is on UDP, and a PC short of processor time runs it 20 to 100 ms late. Up to udpReadLateUs is its own pace.
+  uint32_t unreadUs(uint64_t nowUs)const{const uint64_t late=pumpedAt_&&nowUs>pumpedAt_?nowUs-pumpedAt_:0;return late<=udpReadLateUs?0:uint32_t(std::min<uint64_t>(late,UINT32_MAX));}
   uint16_t epoch(){std::lock_guard lock(mutex_);return epoch_;}
   void askKeyFrame(){std::lock_guard lock(hookMutex_);if(hooks_.keyFrame)hooks_.keyFrame();}
   void apply(const Change& change,uint64_t nowUs){
@@ -278,7 +286,7 @@ class UdpMediaPath {
     if(change.onUdp)switchedAt_=nowUs;
     else if(change.reason!=udpPathNewStream){++fallbacks_;backoff_.failed(nowUs);}
     if(change.needsKey)askKeyFrame();
-    {std::lock_guard lock(hookMutex_);if(hooks_.path)if(const int target=hooks_.path(change.onUdp);target>0)sender_->setTarget(target,nowUs);}
+    {std::lock_guard lock(hookMutex_);if(hooks_.path)if(const int target=hooks_.path(change.onUdp);target>0)sender_->setTarget(target,nowUs);pace();}
     if(record_)record_(change.onUdp?udpPathOnUdp:udpPathOnWss,change.reason,change.cause);
   }
   void leave(uint32_t reason,uint64_t nowUs,bool forever=false,uint32_t cause=0){

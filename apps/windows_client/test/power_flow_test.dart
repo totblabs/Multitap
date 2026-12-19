@@ -91,6 +91,63 @@ class PowerBroker extends TestBroker {
   }
 }
 
+/// A frozen Windows: the broker cuts the power after a minute, and its task
+/// stays one restart that takes longer than an ordinary one.
+class CycleBroker extends PowerBroker {
+  CycleBroker({this.pollsNeeded = 150, this.exitStatus = 'OK'});
+  final int pollsNeeded;
+  final String exitStatus;
+  static BrokerDesktop frozen() => BrokerDesktop(
+    id: 'qa-vm',
+    name: 'QA VM',
+    kind: 'vm',
+    description: '',
+    os: 'Windows',
+    status: 'host_offline',
+    canConnect: false,
+    hostConnected: false,
+    power: BrokerPowerSnapshot(
+      state: 'running',
+      stale: false,
+      checkedAt: DateTime.utc(2026, 12, 19),
+    ),
+    vmState: 'host_lost',
+    vmStateReason: 'windows_not_responding',
+    powerCanCycle: true,
+  );
+
+  BrokerPowerResult _answer(String status, [String? exit]) => BrokerPowerResult(
+    power: const BrokerPowerSnapshot(state: 'running', stale: false),
+    task: BrokerPowerTask(
+      id: taskId,
+      desktopId: 'qa-vm',
+      action: 'reboot',
+      status: status,
+      exitStatus: exit,
+    ),
+  );
+
+  @override
+  Future<BrokerPowerResult> requestPower(
+    String token,
+    String id,
+    String action,
+  ) async {
+    submitted++;
+    this.action = action;
+    return _answer('submitted');
+  }
+
+  @override
+  Future<BrokerPowerResult> power(
+    String token,
+    String id, {
+    String? taskId,
+  }) async => ++polls < pollsNeeded
+      ? _answer('running')
+      : _answer('stopped', exitStatus);
+}
+
 class ForcedStopBroker extends PowerBroker {
   final delayedShutdown = Completer<BrokerPowerResult>();
   final actions = <String>[];
@@ -302,6 +359,58 @@ void main() {
       expect(api.action, 'reboot');
       await tester.pump(const Duration(seconds: 1));
       await pumpWork(tester);
+    },
+  );
+  testWidgets(
+    'The restart of a frozen Windows is followed past two minutes, shown as a restart, and only its end is told',
+    (tester) async {
+      final api = CycleBroker()..assigned = [CycleBroker.frozen()];
+      await login(tester, api);
+      await tester.tap(find.byKey(const Key('attention-qa-vm')));
+      await pumpWork(tester);
+      await tester.tap(
+        find.byKey(const Key('confirm-power-power-cycle-qa-vm')),
+      );
+      await tester.pump();
+      expect(api.action, 'power-cycle');
+      final workspace = tester.widget<WorkspaceShell>(
+        find.byType(WorkspaceShell),
+      );
+      expect(workspace.machines.single.powerAction, 'reboot');
+      for (var second = 0; second < 140; second++) {
+        await tester.pump(const Duration(seconds: 1));
+      }
+      expect(api.polls, greaterThan(125));
+      expect(find.textContaining('확인하지 못했어요'), findsNothing);
+      expect(find.text('QA VM 다시 시작 작업이 완료됐어요.'), findsNothing);
+      for (var second = 0; second < 12; second++) {
+        await tester.pump(const Duration(seconds: 1));
+      }
+      expect(find.text('QA VM 다시 시작 작업이 완료됐어요.'), findsOneWidget);
+      expect(api.submitted, 1);
+      await pumpWork(tester);
+    },
+  );
+  testWidgets(
+    'A restart Windows did not take says the desktop is still on and names 정지',
+    (tester) async {
+      final api = CycleBroker(
+        pollsNeeded: 1,
+        exitStatus: 'VM quit/powerdown failed - got timeout',
+      )..assigned = [desktop(state: 'running')];
+      await login(tester, api);
+      await tester.tap(find.byKey(const Key('desktop-power-qa-vm')));
+      await pumpWork(tester);
+      await tester.tap(find.byKey(const Key('power-reboot-qa-vm')));
+      await pumpWork(tester);
+      await tester.tap(find.byKey(const Key('confirm-power-reboot-qa-vm')));
+      await tester.pump(const Duration(seconds: 2));
+      await pumpWork(tester);
+      expect(api.action, 'reboot');
+      expect(
+        find.text('Windows가 꺼지지 않아서 아직 켜져 있어요.\n멈춘 것 같으면 전원 메뉴에서 정지를 누르세요.'),
+        findsOneWidget,
+      );
     },
   );
   testWidgets(
