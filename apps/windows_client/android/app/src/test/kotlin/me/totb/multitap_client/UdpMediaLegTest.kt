@@ -226,7 +226,9 @@ class UdpMediaLegTest {
             check(reading.arrivals.size == videos * 3, "Arrivals differ from what the decoder took")
             check(reading.arrivals[1] >= 5000000 && reading.arrivals[1] < 65000000, "Arrivals are not on the session clock")
             check(reading.path.keyedStream == 1L, "The key frame over UDP was not reported")
-            check(reading.report.code == UdpProbe.PROBE_REACHABLE && reading.report.relay == 0 && reading.report.lossPct == 0, "The probe's numbers went missing")
+            waitFor(9000, "The burst beside the media") { session.latest().report.code != 0 }
+            val probed = session.latest().report
+            check(probed.code == UdpProbe.PROBE_REACHABLE && probed.relay == 0 && probed.lossPct == 0, "The probe's numbers went missing")
             session.leg.stop(); session.leg.join(2000)
             check(session.engine.watches == videos, "Video on UDP was not watched")
         }
@@ -260,7 +262,8 @@ class UdpMediaLegTest {
             waitFor(2000, "The switch back") { session.engine.count() == 4 }
             check(session.gate.view().active == 1, "The switch back did not make UDP active")
             val reading = session.latest()
-            check(reading.report.code == UdpProbe.PROBE_REACHABLE, "A path change touched the probe")
+            waitFor(9000, "The burst beside the media") { session.latest().report.code != 0 }
+            check(session.latest().report.code == UdpProbe.PROBE_REACHABLE, "A path change touched the probe")
             check(reading.arrivals.size == 3 * 3, "Arrivals count what the decoder never took")
         }
     }
@@ -408,7 +411,9 @@ class UdpMediaLegTest {
         gate.attach(TEST_LEASE, engine.offer); gate.disengage(TEST_LEG); gate.stream(1, 1)
         val leg = UdpMediaLeg(grantFor(host.port), gate, TEST_LEG, 0)
         try {
-            waitFor(9000, "The probe passed") { leg.read().publicKey != null }
+            waitFor(2000, "The key waited for the whole burst") { leg.read().publicKey != null }
+            check(leg.read().report.code == 0, "The burst ended before the key was out")
+            waitFor(9000, "The burst") { leg.read().report.code != 0 }
             val reading = leg.read()
             check(reading.report.lossPct == 0 && reading.report.rttP50Ms >= 0 && !reading.media && reading.publicKey != null, "Phase 2 numbers")
             val packet = onWire(frame(false, 1, 5, 200))
@@ -423,7 +428,7 @@ class UdpMediaLegTest {
             // Probe only (no udp.key, or media not allowed): keepalives every 20 s.
             val leg = UdpMediaLeg(grantFor(host.port), UdpPathGate(), TEST_LEG, 0)
             try {
-                waitFor(9000, "The probe passed") { leg.read().publicKey != null }
+                waitFor(9000, "The burst") { leg.read().report.code != 0 }
                 val before = leg.passes(); Thread.sleep(1000); val probing = leg.passes() - before
                 summary["probeOnlyPassesPerSecond"] = probing
                 check(probing <= 8, "Probe only: $probing loop passes in an idle second")

@@ -243,9 +243,10 @@ void presentation() {
   require(apply(presenter, 5, 0, shapeRecord(2, 2, 32, 32, 15, 15)) == S_OK && apply(presenter, 5, 0, stateRecord(true, false, 2)) == S_OK && presenter.Owns(fake.current) && fake.current != shown, "second shape shown");
   require(apply(presenter, 5, 0, stateRecord(true, false, 1)) == S_OK && fake.current == shown, "cached first shape reused");
   // Sequence rules.
-  require(apply(presenter, 5, 0, shapeRecord(2, 1, 8, 8)) == E_INVALIDARG && presenter.cachedShapes() == 2, "non-increasing shape id rejected");
+  require(apply(presenter, 5, 0, shapeRecord(2, 1, 8, 8)) == S_FALSE && presenter.cachedShapes() == 2, "a shape it has, sent again after a lost connection, is left as it is");
   require(apply(presenter, 5, 0, stateRecord(true, false, 3)) == E_INVALIDARG && presenter.shapeId() == 1, "state naming a never-sent id rejected");
   require(apply(presenter, 5, 2, shapeRecord(3, 1, 8, 8)) == S_OK && apply(presenter, 5, 1, stateRecord(true, false, 3)) == S_FALSE && presenter.shapeId() == 1, "stale epoch ignored");
+  require(apply(presenter, 5, 2, shapeRecord(5, 1, 8, 8)) == S_OK && apply(presenter, 5, 2, shapeRecord(4, 1, 8, 8)) == E_INVALIDARG && presenter.cachedShapes() == 4, "an earlier id it never had rejected");
   // Capture release: the next WM_SETCURSOR/timer leaves Flutter in charge.
   captured = false;
   fake.current = nullptr;

@@ -43,8 +43,8 @@
 // certificate, any Windows security setting. The signed driver files are only
 // deleted with their package, never changed.
 //
-// First the Host's programs in user sessions (the tray, Host settings) end:
-// nothing else does it, and a running one keeps its files in use, so they would
+// Once the service has stopped, the Host's programs in user sessions (the tray,
+// Host settings) end: nothing else does it, and a running one keeps its files in use, so they would
 // stay until the next restart of Windows.
 //
 // The rest runs only when the Host service is stopped and no saved stream
@@ -116,7 +116,7 @@ class Access {
   virtual bool foreignLockIgnored(){return false;}
   // Ends the programs of this install that run in user sessions.
   virtual void closePrograms()=0;
-  // The Host service is stopped or no longer registered.
+  // The Host service is stopped or no longer registered; a stop under way is waited for, within limits.
   virtual bool serviceStopped()=0;
   // No stream display layout waits to be restored (unknown counts as waiting).
   virtual bool displayAtRest()=0;
@@ -191,9 +191,11 @@ inline Result cleanup(Access& access,const Request& request){
   // Only a lock of ours stops the removal; a squatted name never keeps the certificate or the driver behind.
   const bool installer=access.installerRunning();out.foreignLock=access.foreignLockIgnored();
   if(installer){out.reason="installer_running";return out;}
-  access.closePrograms();
+  // The service's own worker in the user's session puts the display back while the service stops: it is one of the
+  // programs that end, so the stop comes first.
+  const bool stopped=access.serviceStopped();access.closePrograms();
   const auto blocked=[&](const char* reason){out.outcome="blocked";out.reason=reason;return out;};
-  if(!access.serviceStopped())return blocked("service_running");
+  if(!stopped)return blocked("service_running");
   if(!access.displayAtRest())return blocked("display_restore_pending");
 
   // 1. Device nodes. One removal request per node; the outcome is what Windows

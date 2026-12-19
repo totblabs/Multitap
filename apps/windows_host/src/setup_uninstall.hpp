@@ -69,9 +69,16 @@ inline std::vector<char> readFile(HANDLE file,size_t maximum=64<<20){
 }
 inline Digest fileDigest(const std::wstring& path,bool protectedFiles){auto file=verifiedFile(path,protectedFiles);auto bytes=readFile(file.get());Sha256 hash;hash.add(bytes.data(),DWORD(bytes.size()));return hash.finish();}
 inline std::wstring modulePath(){std::wstring path(32768,L'\0');const auto size=GetModuleFileNameW(nullptr,path.data(),DWORD(path.size()));ensure(size&&size<path.size(),"uninstall_module_invalid");path.resize(size);return path;}
+// [file] is the file this process runs from. Windows itself says so for two mapped images; names say less: the running
+// image's may hold short (8.3) folder names (TEMP does when the account's name is longer than eight letters or has a
+// space), and what a name leads to can change between two looks.
 inline void verifyMappedModule(HANDLE file){
-  std::wstring mapped(32768,L'\0'),opened(32768,L'\0');const auto mapSize=K32GetMappedFileNameW(GetCurrentProcess(),GetModuleHandleW(nullptr),mapped.data(),DWORD(mapped.size()));const auto openSize=GetFinalPathNameByHandleW(file,opened.data(),DWORD(opened.size()),FILE_NAME_NORMALIZED|VOLUME_NAME_NT);
-  ensure(mapSize&&mapSize<mapped.size()&&openSize&&openSize<opened.size(),"uninstall_running_image_unverified");mapped.resize(mapSize);opened.resize(openSize);ensure(sameText(mapped,opened),"uninstall_running_image_replaced");
+  using SameFile=LONG(NTAPI*)(void*,void*);
+  const auto ntdll=GetModuleHandleW(L"ntdll.dll");const auto sameFile=ntdll?reinterpret_cast<SameFile>(reinterpret_cast<void*>(GetProcAddress(ntdll,"NtAreMappedFilesTheSame"))):nullptr;
+  ensure(sameFile!=nullptr,"uninstall_running_image_unverified");
+  Handle section(CreateFileMappingW(file,nullptr,PAGE_READONLY|SEC_IMAGE,0,0,nullptr));ensure(bool(section),"uninstall_running_image_replaced");  // no program at all
+  struct View {void* at;~View(){if(at)UnmapViewOfFile(at);}} view{MapViewOfFile(section.get(),FILE_MAP_READ,0,0,0)};
+  ensure(view.at!=nullptr,"uninstall_running_image_unverified");ensure(sameFile(GetModuleHandleW(nullptr),view.at)==0,"uninstall_running_image_replaced");
 }
 inline void verifyRoot(const Roots& roots){
   const auto root=rootPath(roots);ensure(canonicalPath(roots.programFiles)&&canonicalPath(root),"uninstall_path_invalid");plainChain(root,{});
