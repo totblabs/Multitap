@@ -888,8 +888,11 @@ stream that already shows pictures (`server/src/session-resume.mjs`).
   client hears `session.resuming` and then `session.resumed`.
 - `tracks-resume-v1`: for independent outputs, only from a Host that
   advertises `trackResumeProtocol`. Its track socket accepts
-  `{type:'stream.keyframe', sessionId}` (an IDR on every output), and a lost
-  track socket is dialled again. A send queue that stays full (128 packets or
+  `{type:'stream.keyframe', sessionId}` (an IDR on every output, and after
+  them the cursor again, its shape and its state: Host 1.1.87), and a lost
+  track socket is dialled again. A cursor state that names a shape the broker
+  never saw is passed on: the shape went with the lost socket, the client shows
+  its ordinary arrow until the next one, and the stream goes on. A send queue that stays full (128 packets or
   8 MiB: the path stalled) counts as a lost socket (Host 1.1.32; hostAction
   262), where it used to end the stream as `worker_failed`.
 - Any resume restarts the picture at an IDR; the display is not prepared

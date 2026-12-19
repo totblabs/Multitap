@@ -24,9 +24,11 @@ export async function signIn() { token = null; token = (await api('/api/v1/auth/
 export async function signOut() { await api('/api/v1/auth/logout', {}); token = null; }
 export const desktop = async () => (await api('/api/v1/desktops')).desktops[0];
 // A new Host has two virtual monitors; the apps ask for one before a single-window connection (prepareStreamDisplayCount).
-const single = d => d.display?.activeCount === 1 && !d.display.stale && !d.display.busy && d.host?.capabilities?.monitors?.length === 1 && d.host.capabilities.monitors[0].id === '0';
+// After a viewer that vanished, the desktop says for a moment that it puts its own screens back (sessionCleanup).
+const settled = d => d.sessionCleanup?.pending !== true && d.host?.capabilities?.virtualMonitorControl === true && d.display?.supported !== false;
+const single = d => settled(d) && d.display?.activeCount === 1 && !d.display.stale && !d.display.busy && d.host?.capabilities?.monitors?.length === 1 && d.host.capabilities.monitors[0].id === '0';
 export async function oneDisplay() {
-  let last = await desktop(); const before = last.host.capabilities.monitors.length; if (!single(last)) await api(`/api/v1/desktops/${last.id}/display`, { count: 1 });
+  let last = (await until('the desktop to be free', 45_000, async () => { const d = await desktop(); return settled(d) && d; }, 250)).value; const before = last.host.capabilities.monitors.length; if (!single(last)) await api(`/api/v1/desktops/${last.id}/display`, { count: 1 });
   try { const done = await until('one virtual monitor', 32_000, async () => single(last = await desktop()), 250); return { before, ms: done.ms }; }
   catch (error) { throw Error(`${error.message} ${JSON.stringify({ display: last.display, monitors: last.host?.capabilities?.monitors, reason: last.host?.capabilities?.viewportFailureReason })}`); }
 }
@@ -46,10 +48,11 @@ class Stream {
   }
   told(value) {
     if (value.type === 'stream.info') { this.infos.push({ at: now(), ...value }); if (this.infos.length > 50) this.infos.shift(); }
-    else if (value.type === 'session.resume.token' || value.type === 'session.resumed') this.resume = value.token;
+    else if (value.type === 'session.resume.token' || value.type === 'session.resumed') this.resume = value.token ?? this.resume; // no token: the Host came back, not this viewer
     if (value.type === 'session.resuming') this.resumings = (this.resumings ?? 0) + 1;
     if (value.type === 'session.resumed') this.resumed = (this.resumed ?? 0) + 1;
-    if (!['pong', 'input.ack', 'stream.host'].includes(value.type)) { this.messages.push({ at: Math.round(now()), type: value.type, ...(value.reason ? { reason: value.reason } : {}) }); if (this.messages.length > 500) this.messages.shift(); }
+    if (value.type === 'stream.resize.failed') this.refused = { ...value, at: now() };
+    if (!['pong', 'input.ack', 'stream.host', 'stream.stats'].includes(value.type)) { this.messages.push({ at: Math.round(now()), type: value.type, ...(value.reason ? { reason: value.reason } : {}) }); if (this.messages.length > 500) this.messages.shift(); }
   }
   media(data) {
     if (data[0] === 2) { this.sound++; return; }
@@ -74,8 +77,12 @@ class Stream {
   }
   async size(width, height, keep) {
     const infos = this.info; if (keep) this.keep(keep, width, height, 60, infos.epoch ?? 0);
-    this.send({ type: 'stream.resize', requestId: 'probe-' + Math.round(now()), ...viewport(width, height) });
-    const told = await until('the new size', 30_000, () => this.live() && this.info !== infos && this.info.sourceWidth === width && this.info.sourceHeight === height), at = this.frames;
+    // A size that comes while the one before it is being made is refused; the apps ask again, so does this.
+    let asked = 0, id = ''; const ask = () => { asked = now(); id = 'probe-' + Math.round(asked); this.send({ type: 'stream.resize', requestId: id, ...viewport(width, height) }); }; ask();
+    const told = await until('the new size', 30_000, () => {
+      if (this.refused?.requestId === id && this.refused.unchanged === true && ['resize_in_progress', 'resize_rate_limited'].includes(this.refused.reason) && now() - asked > 500) ask();
+      return this.live() && this.info !== infos && this.info.sourceWidth === width && this.info.sourceHeight === height;
+    }), at = this.frames;
     const first = await until('a picture of the new size', 20_000, () => this.live() && this.frames > at); await this.pictures(20, 20_000);
     return { infoMs: told.ms, pictureMs: told.ms + first.ms };
   }

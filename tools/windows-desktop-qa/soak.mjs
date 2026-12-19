@@ -41,7 +41,12 @@ while (now() < end) {
   row.ms = Math.round(now() - at); note(row);
   if (!row.ok) { // Not tried again: the next action starts from a new connection.
     try { stream.ws?.terminate(); await sleep(2000); await until('the session to be gone', 60_000, async () => (await state()).sessions.length === 0, 500).catch(() => act('cut')); stream = await start(); }
-    catch (error) { note({ at: new Date().toISOString(), name: 'recover', ok: false, error: String(error.message ?? error).slice(0, 500) }); await sleep(30_000); if (rows.slice(-6).filter(r => r.name === 'recover').length >= 3) break;  }
+    // Only what follows a new connection counts: three times without one ends the run.
+    catch (error) {
+      note({ at: new Date().toISOString(), name: 'recover', ok: false, error: String(error.message ?? error).slice(0, 500) }); let again = 0;
+      while (++again < 3) { await sleep(30_000); try { stream = await start(); break; } catch (next) { note({ at: new Date().toISOString(), name: 'recover', ok: false, error: String(next.message ?? next).slice(0, 500) }); } }
+      if (again >= 3) break;
+    }
   }
   if (now() > nextLine) { nextLine += 600_000; console.log(`${Math.round((now() - began) / 60_000)} min: ${rows.length} actions, ${rows.filter(r => !r.ok).length} failed`); }
 }
