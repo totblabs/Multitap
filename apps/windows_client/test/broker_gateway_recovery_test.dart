@@ -504,6 +504,49 @@ void main() {
       expect(watch.elapsed, lessThan(const Duration(seconds: 5)));
     });
 
+    test('a Windows that stopped answering ends the wait at once, with its own words', () async {
+      final frozen = DesktopMachine(
+        id: entryMachine(1).id,
+        name: 'VM',
+        description: '',
+        kind: MachineKind.vm,
+        status: MachineStatus.awaitingHost,
+        specification: 'Windows',
+        accent: Colors.blue,
+        hostOnline: false,
+        powerState: 'running',
+        powerStale: false,
+        vmState: 'host_lost',
+        vmStateReason: 'windows_not_responding',
+      );
+      var reads = 0;
+      final watch = Stopwatch()..start();
+      await expectLater(
+        waitForStreamDisplayControl(
+          entryMachine(1),
+          refresh: () async => ++reads < 3 ? away() : frozen,
+          current: () => true,
+          recovering: true,
+          refreshFirst: true,
+          retryGatewayErrors: true,
+          maxWait: const Duration(seconds: 30),
+          hostAwayWait: const Duration(minutes: 3),
+        ),
+        throwsA(
+          isA<BrokerException>()
+              .having((e) => e.code, 'code', 'host_offline')
+              .having((e) => e.windowsNotResponding, 'frozen', isTrue)
+              .having(
+                (e) => e.message,
+                'message',
+                'Windows가 멈춘 것 같아요.\n목록에서 데스크톱을 다시 시작해 보세요.',
+              ),
+        ),
+      );
+      expect(reads, 3);
+      expect(watch.elapsed, lessThan(const Duration(seconds: 5)));
+    });
+
     test('without hostAwayWait the ordinary bound still ends it', () async {
       await expectLater(
         waitForStreamDisplayControl(

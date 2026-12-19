@@ -10014,6 +10014,36 @@ abstract class AppLocalizations {
   /// **'실행 중 · Host가 돌아오면 자동으로 바뀌어요'**
   String get desktopRunningChangesAutomaticallyWhen;
 
+  /// No description provided for @windowsSeemsFrozen.
+  ///
+  /// In ko, this message translates to:
+  /// **'Windows가 멈춘 것 같아요'**
+  String get windowsSeemsFrozen;
+
+  /// No description provided for @noAnswerOverThreeMinutes.
+  ///
+  /// In ko, this message translates to:
+  /// **'3분 넘게 응답이 없어요'**
+  String get noAnswerOverThreeMinutes;
+
+  /// No description provided for @hostHasntComeBack.
+  ///
+  /// In ko, this message translates to:
+  /// **'Host가 돌아오지 않아요'**
+  String get hostHasntComeBack;
+
+  /// No description provided for @restartMayBringHostBack.
+  ///
+  /// In ko, this message translates to:
+  /// **'다시 시작하면 연결될 수 있어요'**
+  String get restartMayBringHostBack;
+
+  /// No description provided for @windowsSeemsFrozenRestartFromList.
+  ///
+  /// In ko, this message translates to:
+  /// **'Windows가 멈춘 것 같아요.\n목록에서 데스크톱을 다시 시작해 보세요.'**
+  String get windowsSeemsFrozenRestartFromList;
+
   /// No description provided for @hostNotResponding.
   ///
   /// In ko, this message translates to:

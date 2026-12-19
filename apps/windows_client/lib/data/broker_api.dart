@@ -112,6 +112,11 @@ class BrokerException implements Exception {
       (code == 'network_error' &&
           (reason == 'connection_refused' || reason == 'connection_reset'));
 
+  /// A wait for the Host ended because the broker says Windows stopped
+  /// answering ([DesktopMachine.windowsNotResponding]): trying again by
+  /// itself does not help.
+  bool get windowsNotResponding => reason == 'windows_not_responding';
+
   /// This PC has no working network path right now (no DNS answer, a timeout,
   /// another socket failure): Wi-Fi switching, a dropped line, just woken from
   /// sleep. A connection being recovered waits it out, on Windows as on
@@ -210,6 +215,7 @@ class BrokerException implements Exception {
     'timeout' => l10n.serverDidntRespondTimeCheck,
     'connection_refused' => l10n.cantReachServerAddressPort,
     'host_offline' => l10n.desktopIsntRespondingConnectAgain,
+    'windows_not_responding' => l10n.windowsSeemsFrozenRestartFromList,
     'same_pc' => l10n.samePcMessage,
     'capabilities_pending' => l10n.hostStillGettingReadyConnect,
     'initial_viewport_unavailable' =>

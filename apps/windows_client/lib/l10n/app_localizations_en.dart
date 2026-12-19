@@ -6211,6 +6211,22 @@ class AppLocalizationsEn extends AppLocalizations {
       'Running · changes when the Host is back';
 
   @override
+  String get windowsSeemsFrozen => 'Windows seems frozen';
+
+  @override
+  String get noAnswerOverThreeMinutes => 'No answer for over 3 minutes';
+
+  @override
+  String get hostHasntComeBack => 'Host hasn\'t come back';
+
+  @override
+  String get restartMayBringHostBack => 'A restart may bring it back';
+
+  @override
+  String get windowsSeemsFrozenRestartFromList =>
+      'Windows seems frozen.\nTry restarting the desktop from the list.';
+
+  @override
   String get hostNotResponding => 'Host not responding';
 
   @override

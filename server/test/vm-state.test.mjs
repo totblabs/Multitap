@@ -174,6 +174,134 @@ test('Host dropped but the VM is healthy (agent answers): Host 연결 끊김, ne
   assert.equal(m.view().vmStateReason, 'host_ready');
 });
 
+test('derive: a Host that stays away is named by how it left, and only past its limit', () => {
+  const d = patch => deriveVmState({ ...base, agent: 'down', dropKind: 'silent', ...patch });
+  const ago = ms => base.now - ms;
+  // The heartbeat stopped with no goodbye (Windows froze): 3 minutes.
+  assert.deepEqual(d({ droppedAt: ago(179999) }), { state: 'windows_starting', reason: 'restarting' });
+  assert.deepEqual(d({ droppedAt: ago(180000) }), { state: 'host_lost', reason: 'windows_not_responding' });
+  assert.deepEqual(d({ droppedAt: ago(3 * 3600000) }), { state: 'host_lost', reason: 'windows_not_responding' }, 'three hours later it still says so');
+  assert.deepEqual(d({ droppedAt: ago(180000), agent: null }), { state: 'host_lost', reason: 'windows_not_responding' }, 'a VM without the guest agent too');
+  assert.deepEqual(d({ droppedAt: ago(180000), agent: 'up' }), { state: 'host_lost', reason: 'host_not_back' }, 'Windows answers: never called frozen');
+  // The Host said it was stopping, or its connection was closed: Windows may be installing updates.
+  for (const dropKind of ['other', null]) {
+    assert.deepEqual(d({ dropKind, droppedAt: ago(180000) }), { state: 'windows_starting', reason: 'restarting' });
+    assert.deepEqual(d({ dropKind, droppedAt: ago(1799999) }), { state: 'windows_starting', reason: 'restarting' });
+    assert.deepEqual(d({ dropKind, droppedAt: ago(1799999), agent: 'up' }), { state: 'host_lost', reason: 'host_disconnected_vm_healthy' });
+    assert.deepEqual(d({ dropKind, droppedAt: ago(1800000) }), { state: 'host_lost', reason: 'host_not_back' });
+  }
+  // Everything that explains the absence still comes first.
+  assert.equal(d({ droppedAt: ago(200000), power: 'stopped' }).state, 'off');
+  assert.equal(d({ droppedAt: ago(200000), powerStale: true }).state, 'unknown');
+  assert.equal(d({ droppedAt: ago(200000), uptimeSeconds: 20 }).state, 'windows_starting');
+  assert.equal(d({ droppedAt: ago(200000), task: { active: { action: 'reboot' }, last: null } }).state, 'rebooting');
+  assert.equal(d({ droppedAt: ago(200000), host: true, ready: true }).state, 'ready');
+});
+
+test('frozen Windows: the card stops saying 시작 중 after 3 minutes, is pushed, and a restart brings the desktop back', async () => {
+  const w = world({ status: 'running', uptime: 99999, host: true, ready: true, agent: 'down' });
+  let steps = 0, restart = null;
+  const m = machine(w, { script: [], sleep: async ms => {
+    w.clock += ms; ++steps;
+    assert.ok(steps < 400, 'bounded');
+    if (restart === null && steps > 120) restart = m.submit('reboot');
+    if (restart && w.task.status === 'running') w.task = { status: 'stopped', exitStatus: 'OK' };
+    else if (restart && !w.host && steps > 130) { w.uptime = 20; w.host = true; w.ready = true; m.states.hostEvent(ID, 'connected'); }
+  } });
+  await m.power.refresh();
+  w.host = false; w.ready = false;
+  const dropped = w.clock, reasons = [];
+  const read = () => { const v = m.view(); reasons.push([Math.round((w.clock - dropped) / 1000), v.vmState, v.vmStateReason]); return v; };
+  const change = m.states.onChange;
+  m.states.onChange = id => { change(id); read(); };
+  await m.states.hostEvent(ID, 'disconnected', { reason: 'host_timeout', unexpected: true });
+  const last = reasons.at(-1);
+  assert.deepEqual(last.slice(1), ['host_lost', 'windows_not_responding'], 'pushed when the watch ends');
+  assert.ok(last[0] >= 180 && last[0] <= 190, `said after ${last[0]} s`);
+  assert.equal(m.states.follows.size, 1, 'followed while it stays away');
+  while (m.states.follows.size) await new Promise(resolve => setImmediate(resolve));
+  await restart.then(value => value.done);
+  assert.equal(m.view().vmState, 'ready');
+  assert.equal(m.states.watches.size, 0);
+});
+
+test('the follow asks one VM about once a minute, and believes the guest agent when Windows was only slow', async () => {
+  const w = world({ status: 'running', uptime: 99999, host: true, ready: true, agent: 'down' });
+  const waits = [];
+  const m = machine(w, { sleep: async ms => { waits.push(ms); w.clock += ms; if (w.clock - dropped > 600000) w.agent = 'up'; if (w.clock - dropped > 1200000) { w.host = true; w.ready = true; m.states.hostEvent(ID, 'connected'); } } });
+  await m.power.refresh();
+  w.host = false; w.ready = false;
+  const dropped = w.clock, inventory = w.inventoryReads, seen = new Set();
+  m.states.onChange = () => { seen.add(m.view().vmStateReason); };
+  await m.states.hostEvent(ID, 'disconnected', { reason: 'host_timeout', unexpected: true });
+  const fast = waits.length, pings = w.agentCalls;
+  while (m.states.follows.size) await new Promise(resolve => setImmediate(resolve));
+  assert.ok(waits.slice(fast).every(ms => ms === 60000), waits.slice(fast).join());
+  assert.ok(w.agentCalls - pings <= waits.length - fast);
+  assert.equal(w.inventoryReads, inventory, 'never the inventory');
+  assert.ok(seen.has('windows_not_responding') && seen.has('host_not_back'), [...seen].join());
+  await m.power.refresh();
+  assert.equal(m.view().vmState, 'ready');
+});
+
+test('Windows restarting for an update (the Host said it was stopping) is not called frozen for 30 minutes', async () => {
+  const w = world({ status: 'running', uptime: 99999, host: true, ready: true, agent: 'down' });
+  const at = [];
+  const m = machine(w, { sleep: async ms => { w.clock += ms; if (w.clock - dropped > 40 * 60000) { w.host = true; w.ready = true; m.states.hostEvent(ID, 'connected'); } } });
+  await m.power.refresh();
+  w.host = false; w.ready = false;
+  const dropped = w.clock;
+  m.states.onChange = () => { at.push([Math.round((w.clock - dropped) / 60000), m.view().vmStateReason]); };
+  await m.states.hostEvent(ID, 'disconnected', { reason: 'host_disconnected', unexpected: true });
+  while (m.states.follows.size) await new Promise(resolve => setImmediate(resolve));
+  assert.equal(at.some(([, reason]) => reason === 'windows_not_responding'), false);
+  assert.deepEqual(at.find(([, reason]) => reason === 'host_not_back'), [30, 'host_not_back'], 'pushed at its limit, without a refresh');
+});
+
+test('a restart Windows does not take (the task fails after 3 minutes) leaves the desktop named as frozen', async () => {
+  const w = world({ status: 'running', uptime: 99999, host: true, ready: true, agent: 'down' });
+  let submitted = null;
+  const m = machine(w, { sleep: async ms => { w.clock += ms; if (submitted && w.clock - submitted > 185000) w.task = { status: 'stopped', exitStatus: 'VM quit/powerdown failed' }; if (w.clock > dropped + 3600000) m.states.close(); } });
+  await m.power.refresh();
+  w.host = false; w.ready = false;
+  const dropped = w.clock;
+  w.clock += 400000;
+  m.states.memory(ID).droppedAt = dropped; m.states.memory(ID).dropKind = 'silent'; m.states.memory(ID).agent = 'down';
+  await m.power.refresh();
+  assert.equal(m.view().vmStateReason, 'windows_not_responding');
+  submitted = w.clock;
+  const { done } = await m.submit('reboot');
+  assert.equal(m.view().vmState, 'rebooting');
+  await done;
+  await m.power.refresh();
+  assert.deepEqual([m.view().vmState, m.view().vmStateReason], ['host_lost', 'windows_not_responding']);
+  m.states.close();
+});
+
+test('the follow ends when the VM is turned off, when its Host returns and when the server closes', async () => {
+  for (const end of ['off', 'host', 'close']) {
+    const w = world({ status: 'running', uptime: 99999, host: true, ready: true, agent: 'down' });
+    let after = 0;
+    const m = machine(w, { sleep: async ms => {
+      w.clock += ms;
+      if (w.clock - dropped < 400000) return;
+      assert.ok(++after < 5, end);
+      if (end === 'off') { w.status = 'stopped'; w.uptime = null; }
+      else if (end === 'host') { w.host = true; w.ready = true; m.states.hostEvent(ID, 'connected'); }
+      else m.states.close();
+    } });
+    await m.power.refresh();
+    w.host = false; w.ready = false;
+    const dropped = w.clock;
+    await m.states.hostEvent(ID, 'disconnected', { reason: 'host_timeout', unexpected: true });
+    while (m.states.follows.size) await new Promise(resolve => setImmediate(resolve));
+    await new Promise(resolve => setImmediate(resolve));
+    assert.equal(m.states.follows.size, 0);
+    await m.power.refresh();
+    if (end !== 'close') assert.equal(m.view().vmState, end === 'off' ? 'off' : 'ready');
+  }
+});
+
 test('a Host revoked or a server stopping is not an unexplained drop', () => {
   const w = world({ status: 'running', uptime: 99999 });
   const m = machine(w);

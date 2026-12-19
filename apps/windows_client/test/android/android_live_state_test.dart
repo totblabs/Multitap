@@ -10,7 +10,11 @@ import 'android_launcher_test.dart'
     show FakeBroker, MemoryStore, vm, mainButton;
 import '../helpers/pump_work.dart';
 
-BrokerDesktop state(String vmState, {String power = 'running'}) {
+BrokerDesktop state(
+  String vmState, {
+  String power = 'running',
+  String reason = 'test',
+}) {
   final base = vm(power: power, stream: false);
   return BrokerDesktop(
     id: base.id,
@@ -23,7 +27,7 @@ BrokerDesktop state(String vmState, {String power = 'running'}) {
     hostConnected: false,
     power: base.power,
     vmState: vmState,
-    vmStateReason: 'test',
+    vmStateReason: reason,
     vmStateRevision: 1,
   );
 }
@@ -141,6 +145,22 @@ void main() {
       expect(find.text(headline), findsWidgets, reason: vmState);
       await tester.pumpWidget(const SizedBox.shrink());
     }
+  });
+
+  testWidgets('a Windows that stopped answering offers the restart', (
+    tester,
+  ) async {
+    final desktop = state('host_lost', reason: 'windows_not_responding');
+    await open(tester, [desktop]);
+    expect(find.text('Windows가 멈춘 것 같아요'), findsWidgets);
+    expect(find.text('3분 넘게 응답이 없어요'), findsWidgets);
+    await tester.tap(mainButton(desktop.id));
+    await pumpWork(tester);
+    expect(
+      find.byKey(Key('confirm-power-reboot-${desktop.id}')),
+      findsOneWidget,
+    );
+    await tester.pumpWidget(const SizedBox.shrink());
   });
 
   testWidgets(

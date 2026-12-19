@@ -14,7 +14,8 @@
 //   in_use           사용 중            a session is active
 //   stopping         종료 중            shutdown / stop in flight or not yet seen as stopped
 //   rebooting        다시 시작 중       reboot task in flight
-//   host_lost        Host 연결 끊김     the Host dropped, VM healthy (agent answers)
+//   host_lost        Host 연결 끊김     the Host dropped, VM healthy (agent answers), or
+//                                      the Host stayed away past its wait (see "How a Host left")
 //   host_offline     Host 연결 안 됨    running, no Host, nothing says it is booting
 //   unknown          확인 중            Proxmox status unavailable
 // `reason` is a fixed code (never free text). `revision` only grows, also
@@ -23,7 +24,21 @@
 // The pure function `deriveVmState` decides; `VmStates` collects the signals:
 // events set per-VM memory, and a bounded per-VM watch (Proxmox status of that
 // one VM every 1-5 s, at most `watchMs`) runs only while a transition is open:
-// after a power task, and after a Host drop that nothing explains.
+// after a power task, and after a Host drop that nothing explains. A Host still
+// away when that watch ends is followed once a minute (`follow`), so the guest
+// agent's word does not go stale.
+//
+// How a Host left (away-limit-v1, 2026-12-19). A frozen Windows read
+// "Windows 시작 중" or "Host가 돌아오면 자동으로 바뀌어요" for hours, because a
+// drop had no end. The way the channel ended tells the two apart:
+//   silent  the heartbeat stopped with no goodbye: Windows froze, crashed or
+//           lost its network. After `lostMs` the reason is
+//           windows_not_responding, unless the agent answers.
+//   other   the Host said it was stopping, or its connection was closed:
+//           Windows is shutting down or restarting, possibly installing
+//           updates, and a forced restart could damage it. Only after
+//           `restartMs` is the reason host_not_back.
+// Both are reasons of host_lost, which released clients already draw.
 
 const SCHEDULE = [1000, 1000, 1500, 2000, 2000, 3000, 5000];
 
@@ -58,7 +73,10 @@ export function classifyHostPreparation(desktop) {
   return { transient: 'session_preparing' };
 }
 
-export function deriveVmState({ now, power, powerStale, powerError, task, uptimeSeconds, host, ready, session, agent, droppedAt, reconnected = false, bootMs = 300000, settleMs = 20000, hostConnectedAt = null, preparation = null, preparingMs = 180000 }) {
+// How long a Host may be away before its return stops being the ordinary case.
+const awayLimit = (dropKind, { lostMs, restartMs }) => dropKind === 'silent' ? lostMs : restartMs;
+
+export function deriveVmState({ now, power, powerStale, powerError, task, uptimeSeconds, host, ready, session, agent, droppedAt, reconnected = false, bootMs = 300000, settleMs = 20000, hostConnectedAt = null, preparation = null, preparingMs = 180000, dropKind = null, lostMs = 180000, restartMs = 1800000 }) {
   if (powerError || powerStale || power === 'unknown') return { state: 'unknown', reason: 'power_status_unavailable' };
   const { active, last } = task;
   const lastOk = last && last.status === 'stopped' && last.exit_status === 'OK' && last.checked_at !== null ? last : null;
@@ -97,6 +115,7 @@ export function deriveVmState({ now, power, powerStale, powerError, task, uptime
   }
   if (droppedAt !== null && droppedAt !== undefined) {
     // The Host went away without the broker asking for it.
+    if (now - droppedAt >= awayLimit(dropKind, { lostMs, restartMs })) return { state: 'host_lost', reason: dropKind === 'silent' && agent !== 'up' ? 'windows_not_responding' : 'host_not_back' };
     if (agent === 'down') return { state: 'windows_starting', reason: 'restarting' };
     return { state: 'host_lost', reason: agent === 'up' ? 'host_disconnected_vm_healthy' : 'host_disconnected' };
   }
@@ -104,12 +123,13 @@ export function deriveVmState({ now, power, powerStale, powerError, task, uptime
 }
 
 export class VmStates {
-  constructor({ store, power, relay, onChange = () => {}, now = Date.now, schedule = SCHEDULE, watchMs = 180000, bootMs = 300000, preparingMs = 180000, maxWatches = 64, agentRetryMs = 600000, sleep = ms => new Promise(resolve => setTimeout(resolve, ms)) }) {
-    Object.assign(this, { store, power, relay, onChange, now, schedule, watchMs, bootMs, preparingMs, maxWatches, sleep });
+  constructor({ store, power, relay, onChange = () => {}, now = Date.now, schedule = SCHEDULE, watchMs = 180000, bootMs = 300000, preparingMs = 180000, maxWatches = 64, agentRetryMs = 600000, lostMs = 180000, restartMs = 1800000, followMs = 60000, followForMs = 86400000, sleep = ms => new Promise(resolve => setTimeout(resolve, ms)) }) {
+    Object.assign(this, { store, power, relay, onChange, now, schedule, watchMs, bootMs, preparingMs, maxWatches, lostMs, restartMs, followMs, followForMs, sleep });
     this.agentDeniedAt = 0;
     this.agentRetryMs = agentRetryMs;
     this.mem = new Map();
     this.watches = new Map();
+    this.follows = new Map();
     this.closed = false;
   }
   // The identity's refusal is remembered (no error spam) but retried after a
@@ -119,17 +139,18 @@ export class VmStates {
   resetAgentDenial() { this.agentDeniedAt = 0; }
   memory(id) {
     let value = this.mem.get(id);
-    if (!value) { value = { revision: 0, key: null, agent: null, agentEnabled: null, droppedAt: null }; this.mem.set(id, value); }
+    if (!value) { value = { revision: 0, key: null, agent: null, agentEnabled: null, droppedAt: null, dropKind: null, beforeReboot: null }; this.mem.set(id, value); }
     return value;
   }
   // --- signals --------------------------------------------------------------
   hostEvent(id, kind, detail) {
     const memory = this.memory(id);
-    if (kind === 'connected' || kind === 'ready') { memory.droppedAt = null; memory.agent = null; }
+    if (kind === 'connected' || kind === 'ready') { memory.droppedAt = null; memory.agent = null; memory.beforeReboot = null; }
     if (kind === 'connected') { memory.reconnected = true; memory.hostConnectedAt = this.now(); }
     if (kind === 'disconnected') memory.hostConnectedAt = null;
     if (kind === 'disconnected' && detail?.unexpected && !this.power.active(id)) {
       memory.droppedAt = this.now();
+      memory.dropKind = detail.reason === 'host_timeout' ? 'silent' : 'other';
       this.onChange(id);
       return this.watch(id);
     }
@@ -140,6 +161,8 @@ export class VmStates {
   // the state it was asked for.
   powerEvent(id) {
     const memory = this.memory(id);
+    // A restart that fails leaves the desktop as it was: see run().
+    memory.beforeReboot = memory.droppedAt !== null && !this.relay.hostConnected(id) ? { droppedAt: memory.droppedAt, dropKind: memory.dropKind } : null;
     memory.droppedAt = null; memory.agent = null; memory.reconnected = false; memory.hostConnectedAt = null;
     this.onChange(id);
     return this.watch(id);
@@ -157,7 +180,10 @@ export class VmStates {
   async run(id, watch) {
     const memory = this.memory(id);
     let step = 0;
-    while (!this.closed && this.now() < watch.until) {
+    // Proxmox gives a Windows that does not answer about as long as this watch
+    // to shut down before the restart fails: that answer is waited for.
+    const open = () => this.now() < watch.until || (memory.beforeReboot !== null && !!this.power.active(id) && this.now() < watch.until + this.watchMs);
+    while (!this.closed && open()) {
       await this.sleep(this.schedule[Math.min(step++, this.schedule.length - 1)]);
       if (this.closed) return;
       let changed = false;
@@ -166,6 +192,12 @@ export class VmStates {
         const before = active.status;
         const polled = await this.power.poll(active).catch(() => null);
         if (polled && (polled.status !== before || !polled.active)) changed = true;
+      }
+      // The task is over (whoever polled it). If it failed, the Host has been
+      // away since it left, not since the task.
+      if (memory.beforeReboot && !this.power.active(id)) {
+        if (this.power.taskState(id).last?.exit_status !== 'OK' && !this.relay.hostConnected(id)) { Object.assign(memory, memory.beforeReboot); changed = true; }
+        memory.beforeReboot = null;
       }
       let probe = null;
       try { probe = await this.power.probe(id); } catch { /* The next step asks again; the slow sync is the backstop. */ }
@@ -178,7 +210,34 @@ export class VmStates {
       if (changed) this.onChange(id);
       if (this.finished(id, state, host)) { this.onChange(id); return; }
     }
+    if (this.closed) return;
     this.onChange(id);
+    if (memory.droppedAt !== null && this.follows.get(id) !== memory.droppedAt) void this.follow(id, memory.droppedAt).catch(() => {});
+  }
+  // The Host is still away when its watch ends: ask about this one VM once a
+  // minute until it returns, the VM stops, a power action or a new drop takes
+  // over, or a day has passed.
+  async follow(id, since) {
+    const memory = this.memory(id), until = this.now() + this.followForMs, limitAt = since + awayLimit(memory.dropKind, this);
+    const current = () => !this.closed && memory.droppedAt === since;
+    this.follows.set(id, since);
+    try {
+      let past = this.now() >= limitAt;
+      while (current() && this.now() < until) {
+        await this.sleep(past ? this.followMs : Math.max(1000, Math.min(this.followMs, limitAt - this.now())));
+        if (!current() || this.relay.hostConnected(id)) return;
+        let changed = false, probe = null;
+        try { probe = await this.power.probe(id); } catch { /* The next step asks again. */ }
+        if (!current()) return;
+        if (probe) memory.probe = { uptimeSeconds: probe.uptimeSeconds, at: this.now() };
+        if (probe?.state === 'stopped') { memory.droppedAt = null; memory.agent = null; this.onChange(id); return; }
+        if (probe?.changed) changed = true;
+        if (probe?.state === 'running') changed = await this.checkAgent(id, memory, probe) || changed;
+        if (!current()) return;
+        if (!past && this.now() >= limitAt) past = changed = true;
+        if (changed) this.onChange(id);
+      }
+    } finally { if (this.follows.get(id) === since) this.follows.delete(id); }
   }
   // The guest agent is only asked while Windows' state is in question, only
   // for VMs whose Proxmox config enables it, and never again after the
@@ -222,7 +281,7 @@ export class VmStates {
       const verdict = deriveVmState({
         now: this.now(), power: desktop.powerState, powerStale: desktop.powerStale, powerError: desktop.powerError,
         task: this.power.taskState(id), uptimeSeconds: this.uptime(memory, desktop), host: desktop.host?.connected === true,
-        ready: desktop.canConnect === true, session: this.relay.hasSession(id), agent: memory.agent, droppedAt: memory.droppedAt, reconnected: memory.reconnected === true, bootMs: this.bootMs, settleMs: this.power.settleMs, hostConnectedAt: memory.hostConnectedAt ?? null, preparation: classifyHostPreparation(desktop), preparingMs: this.preparingMs,
+        ready: desktop.canConnect === true, session: this.relay.hasSession(id), agent: memory.agent, droppedAt: memory.droppedAt, reconnected: memory.reconnected === true, bootMs: this.bootMs, settleMs: this.power.settleMs, hostConnectedAt: memory.hostConnectedAt ?? null, preparation: classifyHostPreparation(desktop), preparingMs: this.preparingMs, dropKind: memory.dropKind, lostMs: this.lostMs, restartMs: this.restartMs,
       });
       const key = `${verdict.state}:${verdict.reason}`;
       if (memory.key !== key) { memory.key = key; memory.revision = Math.max(memory.revision + 1, this.now()); }
@@ -230,5 +289,5 @@ export class VmStates {
       return { ...desktop, vmState: verdict.state, vmStateReason: verdict.reason, vmStateRevision: memory.revision };
     });
   }
-  close() { this.closed = true; this.watches.clear(); }
+  close() { this.closed = true; this.watches.clear(); this.follows.clear(); }
 }

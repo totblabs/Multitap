@@ -1201,7 +1201,8 @@ class DesktopStatusArea extends StatelessWidget {
 }
 
 /// The main button's wording for an attention state. A reboot is only ever
-/// offered for a restart-required state, so it says what it does.
+/// offered for a restart-required state or a Windows that stopped answering,
+/// so it says what it does.
 String footerActionLabel(ReadinessAction action) => switch (action) {
   ReadinessAction.start => l10n.start,
   ReadinessAction.reboot => l10n.restart2,

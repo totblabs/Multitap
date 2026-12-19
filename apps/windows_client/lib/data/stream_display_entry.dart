@@ -86,6 +86,10 @@ bool recoveryMayOutwait(BrokerException error) =>
 /// the VM still running extends this wait to [hostAwayWait] from then and
 /// waits like [restarting] (power task, Windows sign-in); [onHostAway] is
 /// told once. A VM that powers off ends the wait as before.
+///
+/// A Windows the broker calls not responding ends every wait at once as
+/// `host_offline` with the reason `windows_not_responding`: it needs a
+/// restart, not more waiting.
 Future<DesktopMachine> waitForStreamDisplayControl(
   DesktopMachine machine, {
   required Future<DesktopMachine> Function() refresh,
@@ -232,6 +236,13 @@ Future<DesktopMachine> waitForStreamDisplayControl(
       check();
       if (hostUpdating && fresh.hostMissingAfterUpdate != null) {
         throw const BrokerException('host_update', 409);
+      }
+      if (fresh.windowsNotResponding && !fresh.powerBusy) {
+        throw const BrokerException(
+          'host_offline',
+          409,
+          'windows_not_responding',
+        );
       }
       if (!waiting(fresh)) return fresh;
       // A Host that just reported is read again at the usual pace.

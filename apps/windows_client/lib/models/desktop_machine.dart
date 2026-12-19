@@ -110,6 +110,21 @@ class DesktopMachine {
   /// power and Host fields as before).
   final String? vmState, vmStateReason;
   final int vmStateRevision;
+
+  bool _hostLostFor(String reason) =>
+      kind == MachineKind.vm &&
+      hostOnline != true &&
+      vmState == 'host_lost' &&
+      vmStateReason == reason;
+
+  /// The broker says Windows stopped answering without a goodbye and has not
+  /// come back within its limit (server/src/vm-state.mjs, "How a Host left"):
+  /// waiting longer is not expected to help, a restart is.
+  bool get windowsNotResponding => _hostLostFor('windows_not_responding');
+
+  /// The Host is away past the time a Windows restart gets, with nothing
+  /// saying Windows itself froze.
+  bool get hostNotBack => _hostLostFor('host_not_back');
   final VirtualDisplayState display;
   final bool virtualMonitorControl;
   final bool independentDisplayStreaming;

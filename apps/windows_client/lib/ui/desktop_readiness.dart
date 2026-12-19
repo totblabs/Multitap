@@ -79,7 +79,8 @@ class DesktopReadiness {
   final bool console;
 
   /// The tile's main button while it needs attention: a reboot only for a
-  /// restart-required state, otherwise a refresh.
+  /// restart-required state or a Windows that stopped answering, otherwise a
+  /// refresh.
   final ReadinessAction? primary;
 
   /// Set while the Host is up and Windows is still getting ready (broker
@@ -275,6 +276,16 @@ class DesktopReadiness {
           l10n.hostService,
           CheckState.warn,
           missing.stepsFor(localPc: m.kind == MachineKind.pc),
+        );
+      }
+      if (running && (m.windowsNotResponding || m.hostNotBack)) {
+        return ReadinessCheck(
+          l10n.hostService,
+          CheckState.warn,
+          m.windowsNotResponding
+              ? l10n.noAnswerOverThreeMinutes
+              : l10n.restartMayBringHostBack,
+          action: m.canReboot ? ReadinessAction.reboot : null,
         );
       }
       if (m.hostOnline == false) {
@@ -574,6 +585,29 @@ class DesktopReadiness {
     // Windows starting, the agent up and the Host awaited, or a Host that
     // dropped from a healthy VM (never shown as 꺼짐).
     if (running && !hostUp) {
+      // Past the broker's limit the texts below would promise a return that
+      // is not coming (a frozen Windows read so for hours): say it and offer
+      // the restart. The restart itself asks first and warns of unsaved work.
+      if (m.windowsNotResponding || m.hostNotBack) {
+        final restart = m.canReboot
+            ? ReadinessAction.reboot
+            : ReadinessAction.refresh;
+        return m.windowsNotResponding
+            ? make(
+                TilePhase.attention,
+                l10n.noResponse,
+                l10n.windowsSeemsFrozen,
+                l10n.noAnswerOverThreeMinutes,
+                primary: restart,
+              )
+            : make(
+                TilePhase.attention,
+                l10n.hostDisconnected,
+                l10n.hostHasntComeBack,
+                l10n.restartMayBringHostBack,
+                primary: restart,
+              );
+      }
       switch (m.vmState) {
         case 'windows_starting':
           return make(

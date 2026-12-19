@@ -5201,6 +5201,36 @@ void main() {
     await _close(tester);
   });
 
+  // The server names a Windows that stopped answering: the wait ends there
+  // with what to do, instead of running out its 3 minutes and trying again.
+  testWidgets('a Windows that stopped answering ends the wait with the '
+      'restart advice', (tester) async {
+    final broker = _HostReadyBroker()
+      ..list = () => _restartDesktop(host: false);
+    final h = await _open(tester, awaitHostReturn: _returnWait(broker));
+    h.socket.incoming.add(
+      jsonEncode({
+        'type': 'session.ended',
+        'reason': 'host_disconnected',
+        'detail': 'host_timeout',
+      }),
+    );
+    await tester.pump(const Duration(milliseconds: 50));
+    for (var i = 0; i < 60; i++) {
+      await tester.pump(const Duration(seconds: 1));
+    }
+    expect(find.byKey(const Key('android-planned-restart')), findsOneWidget);
+    broker.list = () => _restartDesktop(host: false, frozen: true);
+    for (var i = 0; i < 15; i++) {
+      await tester.pump(const Duration(seconds: 1));
+    }
+    expect(find.byKey(const Key('android-planned-restart')), findsNothing);
+    expect(find.textContaining('Windows가 멈춘 것 같아요'), findsOneWidget);
+    expect(find.byKey(const Key('android-retry')), findsOneWidget);
+    expect(h.requested, hasLength(1), reason: 'no connect to a frozen desktop');
+    await _close(tester);
+  });
+
   testWidgets('a visit to another app while Windows restarts in the '
       'desktop: the wait for the Host goes on on return', (tester) async {
     final broker = _HostReadyBroker()
@@ -6344,21 +6374,24 @@ class _FakeNetwork implements AndroidNetworkEvents {
 const _refused = BrokerException('network_error', 0, 'connection_refused');
 
 /// The VM runs; [host]: its Host has reported to the (new) broker.
-BrokerDesktop _restartDesktop({required bool host}) => BrokerDesktop(
-  id: 'pve-149',
-  name: 'TESTER',
-  kind: 'vm',
-  description: '',
-  os: 'Windows',
-  status: host ? 'ready' : 'host_offline',
-  canConnect: host,
-  hostConnected: host,
-  power: BrokerPowerSnapshot(
-    state: 'running',
-    stale: false,
-    checkedAt: DateTime.utc(2026, 11, 3),
-  ),
-);
+BrokerDesktop _restartDesktop({required bool host, bool frozen = false}) =>
+    BrokerDesktop(
+      vmState: frozen ? 'host_lost' : null,
+      vmStateReason: frozen ? 'windows_not_responding' : null,
+      id: 'pve-149',
+      name: 'TESTER',
+      kind: 'vm',
+      description: '',
+      os: 'Windows',
+      status: host ? 'ready' : 'host_offline',
+      canConnect: host,
+      hostConnected: host,
+      power: BrokerPowerSnapshot(
+        state: 'running',
+        stale: false,
+        checkedAt: DateTime.utc(2026, 11, 3),
+      ),
+    );
 
 /// A broker whose list answers [list] at the moment of each read (a desktop,
 /// or an error to throw). No host-ready: a released broker.

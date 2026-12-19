@@ -362,6 +362,80 @@ void main() {
       expect(lost.checks[1].action, ReadinessAction.reboot);
     });
 
+    test(
+      'a Windows that stopped answering is named and offers the restart',
+      () {
+        final frozen = DesktopReadiness.of(
+          vm(
+            'a',
+            hostOnline: false,
+            vmState: 'host_lost',
+            vmStateReason: 'windows_not_responding',
+          ),
+        );
+        expect(frozen.phase, TilePhase.attention);
+        expect(frozen.chip, '응답 없음');
+        expect(frozen.headline, 'Windows가 멈춘 것 같아요');
+        expect(frozen.detail, '3분 넘게 응답이 없어요');
+        expect(frozen.primary, ReadinessAction.reboot);
+        expect(frozen.canStream, isFalse);
+        expect(frozen.checks[1].state, CheckState.warn);
+        expect(frozen.checks[1].detail, '3분 넘게 응답이 없어요');
+        expect(frozen.checks[1].action, ReadinessAction.reboot);
+        // Away for long, but nothing says Windows froze: not called frozen.
+        final away = DesktopReadiness.of(
+          vm(
+            'a',
+            hostOnline: false,
+            vmState: 'host_lost',
+            vmStateReason: 'host_not_back',
+          ),
+        );
+        expect(away.headline, 'Host가 돌아오지 않아요');
+        expect(away.detail, '다시 시작하면 연결될 수 있어요');
+        expect(away.primary, ReadinessAction.reboot);
+        // Within the limit, and from a broker before it: the texts of today.
+        for (final reason in [null, 'host_disconnected', 'something_new']) {
+          final lost = DesktopReadiness.of(
+            vm(
+              'a',
+              hostOnline: false,
+              vmState: 'host_lost',
+              vmStateReason: reason,
+            ),
+          );
+          expect(lost.headline, 'Host 연결이 끊겼어요', reason: '$reason');
+          expect(lost.primary, ReadinessAction.refresh, reason: '$reason');
+        }
+        // A restart under way, a VM turned off and a Host that is back win.
+        for (final machine in [
+          vm(
+            'a',
+            hostOnline: false,
+            busy: true,
+            vmState: 'host_lost',
+            vmStateReason: 'windows_not_responding',
+          ),
+          vm(
+            'a',
+            state: 'stopped',
+            vmState: 'host_lost',
+            vmStateReason: 'windows_not_responding',
+          ),
+          vm(
+            'a',
+            vmState: 'host_lost',
+            vmStateReason: 'windows_not_responding',
+          ),
+        ]) {
+          expect(
+            DesktopReadiness.of(machine).headline,
+            isNot('Windows가 멈춘 것 같아요'),
+          );
+        }
+      },
+    );
+
     test('a console holding the VM offers Console 끊고 연결, not a display wait', () {
       // Not '가상 모니터를 구성하고 있어요' with no way in.
       final r = DesktopReadiness.of(
@@ -986,6 +1060,30 @@ void main() {
       await t.tap(find.byKey(const Key('confirm-power-reboot-pve-160')));
       await t.pumpAndSettle();
       expect(f.power, ['pve-160:reboot']);
+    },
+  );
+
+  testWidgets(
+    'A Windows that stopped answering offers the restart on its main button, which asks first and warns of unsaved work',
+    (t) async {
+      final f = await _show(t, [
+        vm(
+          'pve-173',
+          hostOnline: false,
+          vmState: 'host_lost',
+          vmStateReason: 'windows_not_responding',
+        ),
+      ]);
+      expect(find.text('Windows가 멈춘 것 같아요'), findsWidgets);
+      expect(find.text('Windows를 시작하고 있어요'), findsNothing);
+      await t.tap(find.byKey(const Key('attention-pve-173')));
+      await t.pumpAndSettle();
+      expect(find.text('데스크톱을 다시 시작할까요?'), findsOneWidget);
+      expect(find.textContaining('저장하지 않은 작업'), findsOneWidget);
+      expect(f.power, isEmpty);
+      await t.tap(find.byKey(const Key('confirm-power-reboot-pve-173')));
+      await t.pumpAndSettle();
+      expect(f.power, ['pve-173:reboot']);
     },
   );
 

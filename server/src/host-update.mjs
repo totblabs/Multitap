@@ -206,11 +206,12 @@ export class HostUpdates {
   // The desktop list's hostMissingAfterUpdate, or null. `desktop` is the
   // decorated list entry: its Proxmox state (VM state machine) or this
   // broker's PC power record says whether anything else explains a missing
-  // Host. It names the attempt only; it never says why the Host is gone.
+  // Host. It names the attempt only; it never says why the Host is gone. A
+  // Windows that stopped answering is its own state, not the update's.
   missingAfterUpdate(desktop) {
     const id = desktop?.id, outcome = this.outcomes.get(id), operation = this.operations.get(id);
     if (!outcome || desktop.host?.connected !== false || (operation && active.has(operation.status))) return null;
-    if (desktop.kind === 'vm') { if (desktop.powerState !== 'running' || !['host_lost', 'host_offline'].includes(desktop.vmState)) return null; }
+    if (desktop.kind === 'vm') { if (desktop.powerState !== 'running' || !['host_lost', 'host_offline'].includes(desktop.vmState) || desktop.vmStateReason === 'windows_not_responding') return null; }
     else if (desktop.kind !== 'pc' || this.relay.pcPower?.explainsAbsence(id, outcome.endedAt) !== false) return null;
     let lastSeenAt;
     try { lastSeenAt = this.relay.store.hostLastSeen(id); } catch { return null; }

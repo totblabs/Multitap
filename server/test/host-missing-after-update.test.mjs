@@ -29,7 +29,7 @@ async function until(predicate, label) {
   assert.fail('timeout: ' + label);
 }
 
-async function fixture(t, { hostUpdateOptions = {}, seed } = {}) {
+async function fixture(t, { hostUpdateOptions = {}, vmStateOptions, relayOptions = {}, seed } = {}) {
   const store = new Store(':memory:'), vault = new Vault(randomBytes(32));
   const directory = await mkdtemp(join(tmpdir(), 'multitap-host-missing-'));
   await writeFile(join(directory, 'releases.json'), JSON.stringify([release('0.2.145'), release('0.2.146')]));
@@ -50,7 +50,7 @@ async function fixture(t, { hostUpdateOptions = {}, seed } = {}) {
   store.replaceVmAssignments('alice', ['pve-149', pcId], 'fixture');
   seed?.(store);
   const server = await buildServer({ store, vault, publicOrigin: origin, downloadDir: directory, proxmox: { inventory: async () => vms.map(vm => ({ ...vm })) },
-    relayOptions: { authorizationMs: 20, heartbeatMs: 1000 }, powerOptions: { cacheMs: 50 }, desktopEventOptions: { tickMs: 20, authorizationMs: 20, heartbeatMs: 1000 },
+    relayOptions: { authorizationMs: 20, heartbeatMs: 1000, ...relayOptions }, ...(vmStateOptions ? { vmStateOptions } : {}), powerOptions: { cacheMs: 50 }, desktopEventOptions: { tickMs: 20, authorizationMs: 20, heartbeatMs: 1000 },
     hostUpdateOptions: { tickMs: 20, retryMs: 0, catalogMs: 0, missingMs, ...hostUpdateOptions }, logger: { error: value => assert.fail(value) } });
   await new Promise(resolve => server.listen(0, '127.0.0.1', resolve));
   const sockets = [];
@@ -126,6 +126,34 @@ test('a Host that leaves after a failed update and stays away is named on the li
   assert.equal(Object.hasOwn(await f.desktop('pve-149'), 'hostMissingAfterUpdate'), false);
   await until(() => changes(alice) > pushed, 'return pushed');
   back.close();
+});
+
+test('a Host that goes silent right after its update is a Windows that stopped answering, not a missing update; a Host that closes its connection is not', async t => {
+  const vmStateOptions = { lostMs: missingMs, watchMs: 300, schedule: [100], followMs: 100 };
+  const f = await fixture(t, { vmStateOptions, relayOptions: { heartbeatMs: 150 } }), alice = await f.watch();
+  const h = await f.host('pve-149');
+  await f.update(h, 'pve-149', 'failed', 'install_failed');
+  // Frozen: the socket stays open and answers no ping.
+  h._socket.pause();
+  await until(async () => (await f.desktop('pve-149')).host.connected === false, 'heartbeat lost');
+  assert.equal((await f.desktop('pve-149')).vmStateReason, 'host_disconnected');
+  const before = changes(alice);
+  await until(async () => (await f.desktop('pve-149')).vmStateReason === 'windows_not_responding', 'named');
+  await until(() => changes(alice) > before, 'pushed without a refresh');
+  await delay(missingMs);
+  const frozen = await f.desktop('pve-149');
+  assert.equal(frozen.vmState, 'host_lost');
+  assert.equal(frozen.canConnect, false);
+  assert.equal(Object.hasOwn(frozen, 'hostMissingAfterUpdate'), false);
+  const back = await f.host('pve-149');
+  assert.equal((await f.desktop('pve-149')).vmState, 'ready');
+  // The same desktop, its connection closed: still the update's absence.
+  await f.update(back, 'pve-149', 'failed', 'install_failed');
+  await f.leave(back);
+  await delay(missingMs + 300);
+  const closed = await f.desktop('pve-149');
+  assert.equal(closed.vmStateReason, 'host_disconnected');
+  assert.equal(closed.hostMissingAfterUpdate?.result, 'failed');
 });
 
 test('a stopped VM is not reported; the same VM running again without its Host is', async t => {

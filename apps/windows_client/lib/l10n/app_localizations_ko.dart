@@ -5804,6 +5804,22 @@ class AppLocalizationsKo extends AppLocalizations {
       '실행 중 · Host가 돌아오면 자동으로 바뀌어요';
 
   @override
+  String get windowsSeemsFrozen => 'Windows가 멈춘 것 같아요';
+
+  @override
+  String get noAnswerOverThreeMinutes => '3분 넘게 응답이 없어요';
+
+  @override
+  String get hostHasntComeBack => 'Host가 돌아오지 않아요';
+
+  @override
+  String get restartMayBringHostBack => '다시 시작하면 연결될 수 있어요';
+
+  @override
+  String get windowsSeemsFrozenRestartFromList =>
+      'Windows가 멈춘 것 같아요.\n목록에서 데스크톱을 다시 시작해 보세요.';
+
+  @override
   String get hostNotResponding => 'Host가 응답하지 않아요';
 
   @override

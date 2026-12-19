@@ -1127,6 +1127,7 @@ class _AndroidRemoteViewState extends State<AndroidRemoteView>
             _reconnecting &&
             !_preparingAgain &&
             _retryable(failure) &&
+            !(error is BrokerException && error.windowsNotResponding) &&
             !androidReconnectRefusalFinal(error)) {
           // Still offline (or the old connection not released yet, or the
           // Host not back): the next attempt follows, within the budget.
