@@ -309,6 +309,46 @@ void main() {
     },
   );
 
+  testWidgets(
+    'resume-retry-v1: a new socket that stays silent lost the answer and is replaced within the window',
+    (t) async {
+      for (final retry in [true, false]) {
+        final first = SessionSocket(), dials = Dials(), clock = ManualClock();
+        final session = resumable(first, dials, clock: clock);
+        await streaming(t, session, first);
+        first.incoming.add(message('session.resume.token', tokenA, retry));
+        await settle(t);
+        // The path dies without a word, and so does the new socket on it.
+        await tick(t, clock, 6);
+        expect(dials.calls, [tokenA], reason: 'retry=$retry');
+        await tick(t, clock, 6);
+        if (!retry) {
+          // A broker that takes the token once: not asked again.
+          expect(dials.calls, [tokenA]);
+          await session.close();
+          await settle(t);
+          continue;
+        }
+        expect(dials.calls, [tokenA, tokenA]);
+        expect(dials.sockets.first.wasClosed, isTrue);
+        expect(session.closed, isFalse, reason: session.diagnosticCode);
+        final heard = dials.sockets.last;
+        heard.incoming.add(message('session.resumed', tokenB, true));
+        heard.incoming.add(packet());
+        await settle(t);
+        expect(session.resuming, isFalse);
+        // A path that stays dead ends with its window, not with one dial.
+        for (var n = 0; n < 40 && !session.closed; n++) {
+          await tick(t, clock, 1);
+        }
+        expect(session.closed, isTrue);
+        final asked = dials.calls.skip(2).toList();
+        expect(asked.toSet(), {tokenB});
+        expect(asked.length, inInclusiveRange(2, 5));
+      }
+    },
+  );
+
   test('resume-retry-v1: only the broker says that a session is gone', () {
     Object answered(int status) =>
         WebSocketException('not upgraded', status);

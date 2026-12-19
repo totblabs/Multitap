@@ -2,6 +2,7 @@ import 'dart:convert';
 import 'dart:io';
 
 import 'package:crypto/crypto.dart';
+import 'package:flutter/foundation.dart' show visibleForTesting;
 
 import 'session_access.dart';
 import 'user_data_path.dart';
@@ -12,6 +13,10 @@ import 'user_data_path.dart';
 /// (the server's clock, sent with every sign-in). Where the only sign-in the
 /// server names began at that very moment, it is this device's, nobody is
 /// using it, and there is nothing to ask.
+///
+/// Nobody: two people's Windows sign-ins can share one Windows account, each
+/// with this app running. The one that signed in keeps a lock for as long as
+/// it runs ([_claim]); while another holds it, the question is asked.
 ///
 /// It decides about a question of this app, never about access: the password
 /// (and the second factor) were verified before the server names anything, and
@@ -24,8 +29,10 @@ class OwnSignIn {
   OwnSignIn({
     required Future<String?> Function() read,
     required Future<void> Function(String value) write,
+    Future<bool> Function()? claim,
   }) : _read = read,
-       _write = write;
+       _write = write,
+       _claim = claim;
 
   /// `%LOCALAPPDATA%\Multitap\Client\own-sign-in.txt`
   factory OwnSignIn.windows() {
@@ -40,10 +47,45 @@ class OwnSignIn {
     read: () async =>
         await file.length() > 256 ? null : await file.readAsString(),
     write: (value) => writeUserDataFile(file, value),
+    claim: () => _claimFile(File('${file.path}.lock')),
   );
 
   final Future<String?> Function() _read;
   final Future<void> Function(String value) _write;
+
+  /// Whether no other run of this app has the sign-in; from then on this one
+  /// has it. Null where only one can run (Android).
+  final Future<bool> Function()? _claim;
+
+  /// The locks this process holds. Windows lets go of them when it ends,
+  /// however it ends.
+  static final _claimed = <String, RandomAccessFile>{};
+
+  @visibleForTesting
+  static Future<void> release() async {
+    for (final file in _claimed.values) {
+      await file.close();
+    }
+    _claimed.clear();
+  }
+
+  static Future<bool> _claimFile(File file) async {
+    if (_claimed.containsKey(file.path)) return true;
+    RandomAccessFile? opened;
+    try {
+      requirePlainUserDataPath(file.path);
+      await file.parent.create(recursive: true);
+      requirePlainUserDataPath(file.path);
+      opened = await file.open(mode: FileMode.append);
+      await opened.lock(FileLock.exclusive, 0, 1);
+      _claimed[file.path] = opened;
+      return true;
+    } catch (_) {
+      // Another run has it, or it cannot be known: the question is asked.
+      await opened?.close();
+      return false;
+    }
+  }
 
   static const maximumEntries = 3;
 
@@ -94,6 +136,7 @@ class OwnSignIn {
             if (entry.$1 != key) entry,
         ].take(maximumEntries).toList();
         _entries = kept;
+        if (at != null) await _claim?.call();
         try {
           await _write(kept.map((entry) => '${entry.$1}:${entry.$2}').join(','));
         } catch (_) {}
@@ -109,7 +152,9 @@ class OwnSignIn {
         if (known != key) continue;
         final late =
             at - existing.sessions.single.createdAt.millisecondsSinceEpoch;
-        return late >= 0 && late <= tolerance.inMilliseconds;
+        return late >= 0 &&
+            late <= tolerance.inMilliseconds &&
+            (await _claim?.call() ?? true);
       }
       return false;
     });

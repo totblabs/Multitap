@@ -154,7 +154,10 @@ test('An abrupt client loss keeps the stream; the same client resumes with its t
   assert.equal(everything.includes(first.token) || everything.includes(resumed.token), false, 'A resume token reached the audit log');
 });
 
-test('A resume token is spent once the client spoke on its new socket, and bound to the account; a refused resume ends the session at once', async t => {
+// A socket whose broker messages never arrive as far as the broker can tell: it answers no WebSocket ping.
+const unheard = { autoPong: false };
+
+test('A resume token is spent once the next one arrived, and bound to the account; only a token the broker never gave ends the session', async t => {
   const f = await fixture(t, { resumeGraceMs: 3000 });
   const hostWs = await host(f), { id, url, client } = await streaming(f, hostWs);
   const first = (await client.take(type('session.resume.token'))).token;
@@ -163,35 +166,43 @@ test('A resume token is spent once the client spoke on its new socket, and bound
   await hostWs.none(type('session.stop'));
   client.terminate(); await hostWs.take(type('input.reset'));
   const back = await socket(url, 'Bearer ' + f.alice, { 'X-Multitap-Resume': first });
-  await back.take(type('session.resumed'));
+  const second = (await back.take(type('session.resumed'))).token;
   back.json({ type: 'ping', id: 'here' }); await hostWs.take(type('ping'));
   back.terminate(); await hostWs.take(type('input.reset'));
-  // The client was heard on the socket that brought it the next token.
+  // The next token reached the client, so this is a late copy of an old attempt: the session still waits.
   await assert.rejects(socket(url, 'Bearer ' + f.alice, { 'X-Multitap-Resume': first }), error => error.status === 401);
+  await hostWs.none(type('session.stop'));
+  assert.equal(f.server.relay.sessions.has(id), true);
+  const again = await socket(url, 'Bearer ' + f.alice, { 'X-Multitap-Resume': second });
+  await again.take(type('session.resumed'));
+  again.terminate(); await hostWs.take(type('input.reset'));
+  await assert.rejects(socket(url, 'Bearer ' + f.alice, { 'X-Multitap-Resume': randomBytes(32).toString('base64url') }), error => error.status === 401);
   assert.equal((await hostWs.take(type('session.stop'))).reason, 'client_disconnected');
   assert.equal(f.server.relay.sessions.has(id), false);
 });
 
 test('resume-retry-v1: a resume whose answer never reached the client can be asked again with the same token', async t => {
-  const f = await fixture(t, { resumeGraceMs: 3000 });
+  const f = await fixture(t, { resumeGraceMs: 3000, heartbeatMs: 10000 });
   const hostWs = await host(f), { id, url, client } = await streaming(f, hostWs);
   const first = await client.take(type('session.resume.token'));
   assert.equal(first.retry, true);
-  const ask = token => socket(url, 'Bearer ' + f.alice, { 'X-Multitap-Resume': token });
+  const ask = (token, options) => socket(url, 'Bearer ' + f.alice, { 'X-Multitap-Resume': token }, options);
   client.terminate(); await hostWs.take(type('input.reset'));
-  // The path fails again right after each answer: the client never speaks.
-  const unheard = [];
+  // The path fails again right after each answer. The client speaks as soon as its socket is open, before
+  // it can have the answer: that says nothing about the answer.
+  const given = [];
   for (let n = 0; n < 3; n++) {
-    const lost = await ask(first.token);
-    unheard.push((await lost.take(type('session.resumed'))).token);
+    const lost = await ask(first.token, unheard);
+    given.push((await lost.take(type('session.resumed'))).token);
+    lost.json({ type: 'ping', id: 'early' }); await hostWs.take(type('ping'));
     lost.terminate(); await hostWs.take(type('input.reset'));
   }
-  // It may have received one of those answers after all.
-  const middle = await ask(unheard[1]);
+  // It may have received one of those answers after all, and the next may be lost without the broker
+  // noticing: the old socket still looks open.
+  const middle = await ask(given[1], unheard);
   await middle.take(type('session.resumed'));
-  // And the answer may be lost without the broker noticing: the old socket still looks open.
   const gone = once(middle, 'close');
-  const back = await ask(first.token), newest = await back.take(type('session.resumed'));
+  const back = await ask(given[1]), newest = await back.take(type('session.resumed'));
   await gone;
   back.json({ type: 'ping', id: 'heard' }); await hostWs.take(type('ping'));
   const markers = received(back, []);
@@ -200,17 +211,30 @@ test('resume-retry-v1: a resume whose answer never reached the client can be ask
   assert.equal(hostWs.messages.some(type('session.stop')), false);
   // Heard: every earlier token is spent. A late copy of an attempt (its bytes
   // were still on their way) is refused and the connected client stays.
-  for (const late of [first.token, ...unheard]) await assert.rejects(ask(late), error => error.status === 401);
+  for (const late of [first.token, ...given]) await assert.rejects(ask(late), error => error.status === 401);
   assert.equal(back.readyState, WebSocket.OPEN); assert.equal(f.server.relay.sessions.has(id), true);
   hostWs.send(frame(false, 31));
   assert.deepEqual(await arrived(markers, 2), [30, 31]);
   await hostWs.none(type('session.stop'));
-  // The newest one still resumes; a token the broker never gave ends the session, as before.
+  // So is one that comes while the client is away again: the newest one still resumes.
   back.terminate(); await hostWs.take(type('input.reset'));
+  for (const late of [first.token, ...given]) await assert.rejects(ask(late), error => error.status === 401);
   const again = await ask(newest.token); await again.take(type('session.resumed'));
-  await assert.rejects(ask(randomBytes(32).toString('base64url')), error => error.status === 401);
-  assert.equal((await hostWs.take(type('session.stop'))).reason, 'client_disconnected');
-  assert.equal(f.server.relay.sessions.has(id), false);
+  assert.equal(hostWs.messages.some(type('session.stop')), false);
+});
+
+test('resume-retry-v1: a client that asks with a later token has gone on from the earlier ones', async t => {
+  const f = await fixture(t, { resumeGraceMs: 3000, heartbeatMs: 10000 });
+  const hostWs = await host(f), { url, client } = await streaming(f, hostWs);
+  const first = (await client.take(type('session.resume.token'))).token;
+  const ask = token => socket(url, 'Bearer ' + f.alice, { 'X-Multitap-Resume': token }, unheard);
+  client.terminate(); await hostWs.take(type('input.reset'));
+  const lost = await ask(first), second = (await lost.take(type('session.resumed'))).token;
+  const back = await ask(second); await back.take(type('session.resumed'));
+  // A late copy of the first attempt does not take the stream from the socket that is there.
+  await assert.rejects(ask(first), error => error.status === 401);
+  back.json({ type: 'ping', id: 'still' }); await hostWs.take(type('ping'));
+  assert.equal(back.readyState, WebSocket.OPEN);
 });
 
 test('resume-retry-v1: a request that dies before the answer leaves the session waiting, and the kept tokens are bounded', async t => {
@@ -226,7 +250,7 @@ test('resume-retry-v1: a request that dies before the answer leaves the session 
   assert.equal(cut, 2);
   await hostWs.none(type('session.stop'));
   for (let n = 0; n < 40; n++) {
-    const back = await socket(url, 'Bearer ' + f.alice, { 'X-Multitap-Resume': token });
+    const back = await socket(url, 'Bearer ' + f.alice, { 'X-Multitap-Resume': token }, unheard);
     back.terminate(); await hostWs.take(type('input.reset'));
   }
   const { open, spent } = f.server.relay.sessions.get(id).resumeTokens;
@@ -381,6 +405,63 @@ test('Cursor shapes sent while the client was away reach it on resume', async t 
   const cursor = value => Buffer.isBuffer(value) && value[0] === 3;
   const records = [(await back.take(cursor))[12], (await back.take(cursor))[12]];
   assert.deepEqual(records, [1, 2], 'The shape and state of the absence were not replayed in order');
+});
+
+test('What a lost socket took with it is sent again: shapes, the last state and the picture size; what arrived is not', async t => {
+  const f = await fixture(t, { resumeGraceMs: 3000, heartbeatMs: 10000 });
+  const monitors = [{ id: '0', width: 1920, height: 1080, primary: true, modes: [{ width: 1920, height: 1080, refreshRate: 60 }] }];
+  const sized = { resizeProtocol: 'epoch-v1', initialViewportProtocol: 'epoch-v1', viewportEncoderLimitsProtocol: 'separate-v1', streamSizeProtocol: 'stream-size-v1' };
+  const hostWs = await host(f, { ...serviceCapabilities, ...sized, virtualDisplayReady: true, dynamicResolution: true, viewportProvisioning: true, virtualMonitorControl: true, cursorProtocol: 'cursor-v1', monitors });
+  const connection = await f.call('/desktops/pve-170/connect', { method: 'POST', token: f.alice, data: { mode: 'stream', ...sized, cursorProtocol: 'cursor-v1', sessionResumeProtocol: 'session-resume-v1',
+    options: { maxWidth: 3840, maxHeight: 3840, fps: 60, bitrate: 8000000, audio: false, monitor: '0' }, initialViewport: { monitor: '0', fps: 60, width: 1920, height: 1080 },
+    decoderLimits: { maxWidth: 3840, maxHeight: 3840, maxPixels: 8294400, maxPixelRate: 0 } } });
+  assert.equal(connection.status, 200, JSON.stringify(connection.body));
+  const id = connection.body.sessionId, url = f.wsUrl('/api/v1/sessions/' + id), session = f.server.relay.sessions.get(id);
+  const ask = (token, options) => socket(url, 'Bearer ' + f.alice, { 'X-Multitap-Resume': token }, options);
+  const client = await socket(url, 'Bearer ' + f.alice, {}, unheard);
+  await hostWs.take(type('session.start'));
+  const size = width => ({ ...streamInfo, ...connection.body.initialViewport, width, height: width * 9 / 16, sourceWidth: 1920, sourceHeight: 1080, fpsTarget: 60 });
+  const epoch = connection.body.initialViewport.epoch, key = frame(true, 1); key.writeUInt16LE(epoch, 2);
+  hostWs.json(size(1920)); await client.take(type('stream.info'));
+  hostWs.send(key); await client.take(Buffer.isBuffer);
+  const token = (await client.take(type('session.resume.token'))).token;
+  const shape = n => { const b = Buffer.alloc(12 + 16 + 8); b[0] = 3; b.writeUInt16LE(epoch, 2); b[12] = 1; b[13] = 2; b.writeUInt32LE(n, 16); b.writeUInt16LE(1, 20); b.writeUInt16LE(1, 22); return b; };
+  const state = n => { const b = Buffer.alloc(12 + 16); b[0] = 3; b.writeUInt16LE(epoch, 2); b[12] = 2; b[13] = 1; b.writeUInt32LE(n, 16); return b; };
+  const cursor = value => Buffer.isBuffer(value) && value[0] === 3;
+  // The socket looks open to the broker, and nothing on it arrives any more.
+  hostWs.send(shape(7)); hostWs.send(state(7)); hostWs.json(size(960));
+  for (let n = 0; n < 100 && !session.unproven.info; n++) await delay(10);
+  const replayed = async ws => {
+    const found = []; await ws.take(type('session.resumed'));
+    await delay(150);
+    for (const value of ws.messages) if (cursor(value)) found.push([value[12], value.readUInt32LE(16)]); else if (value.type === 'stream.info') found.push(value.width);
+    return found;
+  };
+  const lost = await ask(token, unheard);
+  assert.deepEqual(await replayed(lost), [960, [1, 7], [2, 7]]);
+  // That answer is lost as well, and a shape more, sent while this socket looked open.
+  hostWs.send(shape(8)); hostWs.send(state(8)); await lost.take(value => cursor(value) && value[12] === 2 && value.readUInt32LE(16) === 8);
+  const back = await ask(token);
+  assert.deepEqual(await replayed(back), [960, [1, 7], [1, 8], [2, 8]]);
+  // This one answered: the broker keeps nothing of it, and the next resume sends nothing again.
+  assert.equal(session.unproven.info, null); assert.equal(session.unproven.state, null); assert.equal(session.unproven.shapeBytes, 0);
+  const next = back.messages.find(type('session.resumed')).token;
+  back.terminate(); await hostWs.take(type('input.reset'));
+  assert.deepEqual(await replayed(await ask(next)), []);
+});
+
+test('The heartbeat tells what arrived later on the same socket', async t => {
+  const f = await fixture(t); // heartbeatMs 200
+  const hostWs = await host(f, { ...serviceCapabilities, cursorProtocol: 'cursor-v1' });
+  const connection = await f.call('/desktops/pve-170/connect', { method: 'POST', token: f.alice, data: { mode: 'stream', cursorProtocol: 'cursor-v1', sessionResumeProtocol: 'session-resume-v1' } });
+  const client = await socket(f.wsUrl('/api/v1/sessions/' + connection.body.sessionId), 'Bearer ' + f.alice), session = f.server.relay.sessions.get(connection.body.sessionId);
+  await hostWs.take(type('session.start'));
+  const shape = Buffer.alloc(12 + 16 + 8); shape[0] = 3; shape[12] = 1; shape[13] = 2; shape.writeUInt32LE(7, 16); shape.writeUInt16LE(1, 20); shape.writeUInt16LE(1, 22);
+  hostWs.json(streamInfo); hostWs.send(shape); await client.take(Buffer.isBuffer);
+  assert.equal(session.unproven.shapes.length, 1);
+  for (let n = 0; n < 100 && session.unproven.shapes.length; n++) await delay(20);
+  assert.equal(session.unproven.shapes.length, 0); assert.equal(session.unproven.shapeBytes, 0);
+  assert.equal(client.readyState, WebSocket.OPEN);
 });
 
 test('host-resume-v1: a lost Host channel keeps the session; the returning Host resumes it and the client continues', async t => {

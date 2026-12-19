@@ -19,14 +19,21 @@ import { clientStopReason } from './session-stop.mjs';
 //     graceMs}, on a resumed attach {type:'session.resumed', token, graceMs}.
 //     Only a token's SHA-256 is kept, it is never logged or audited.
 //   * Every attach issues the next token. The earlier one is spent when the
-//     client speaks on the new socket: until then nothing says that the answer
+//     client is known to have the next: until then nothing says that the answer
 //     reached it. On a path that fails again at that moment the client comes
 //     back with the token it has, and the session goes on (resume-retry-v1;
 //     both messages carry `retry: true`, so a client may ask again soon
 //     instead of waiting for an answer that was lost).
+//   * What says so is the pong to a WebSocket ping sent behind it (a client
+//     speaks as soon as its socket is open, before the answer reached it): the
+//     ping carries the number of the last thing sent, and WebSocket keeps the
+//     order. The heartbeat's pings say the same for what came later.
+//   * Cursor shapes and a rescaled picture are sent once. Those not known to
+//     have arrived are sent again on every resume, whether the client was
+//     known to be away or its socket only looked open.
 //   * A copy of a spent token that arrives late (the attempt's bytes were still
 //     on their way while the next attempt was through) is refused and changes
-//     nothing for the client that is connected.
+//     nothing, whether the client is connected or away.
 //   * A socket that ends without a close frame (or with a transport error,
 //     the heartbeat or the send bound) leaves the session waiting. A close
 //     frame is a deliberate end, as before.
@@ -63,7 +70,7 @@ export const trackResumeProtocol = 'tracks-resume-v1';
 export const resumeHeader = 'x-multitap-resume';
 const tokenPattern = /^[A-Za-z0-9_-]{43}$/;
 const sessionPattern = /^[0-9a-f-]{36}$/;
-// Cursor shapes a resumed client never saw: the newest ones, bounded.
+// Cursor shapes not known to have reached the client: the newest ones, bounded.
 const maxShapes = 32, maxShapeBytes = 2 * 1024 * 1024;
 // Transport losses only. Everything a peer said or did on purpose ends the session.
 const hostLosses = new Set(['host_timeout', 'host_backpressure']);
@@ -89,31 +96,33 @@ export function resumable(session) {
   return session.resume === true && session.mode === 'stream' && (session.trackState ? session.trackState.established && !session.trackState.expired : session.streamReady === true) &&
     !session.resize && !session.profilePreparing && !session.initialFrameDeadline;
 }
+// What went to the client and is not known to have arrived. `mark` numbers it; a
+// pong carrying a mark says that everything up to it did.
+const unproven = session => session.unproven ??= { mark: 0, info: null, state: null, shapes: [], shapeBytes: 0 };
 // resume-retry-v1: `open` are the tokens the client may hold, the one it is known
 // to have had first and the newest last; `spent` are the last ones before them.
 const maxTokens = 32;
 export function issueResumeToken(session) {
   const token = newToken(), tokens = session.resumeTokens ??= { open: [], spent: [] };
-  tokens.open.push(tokenHash(token));
+  tokens.open.push({ hash: tokenHash(token), mark: ++unproven(session).mark });
   if (tokens.open.length > maxTokens) tokens.open.splice(1, 1);
   return token;
 }
-// The client spoke on its socket: it has the newest token, the others are spent.
-export function provenResumeToken(session) {
-  const tokens = session.resumeTokens;
-  if (!tokens || tokens.open.length < 2) return;
-  tokens.spent.push(...tokens.open.splice(0, tokens.open.length - 1));
+// The client has the open token at `index`: it never asks with an earlier one again.
+function spendBefore(tokens, index) {
+  if (index < 1) return;
+  tokens.spent.push(...tokens.open.splice(0, index));
   tokens.spent.splice(0, tokens.spent.length - maxTokens);
 }
-const holds = (hashes, token) => {
-  if (typeof token !== 'string' || !tokenPattern.test(token)) return false;
+const position = (tokens, token) => {
+  if (typeof token !== 'string' || !tokenPattern.test(token)) return -1;
   const asked = Buffer.from(tokenHash(token), 'hex');
-  let found = false;
-  for (const hash of hashes ?? []) if (timingSafeEqual(Buffer.from(hash, 'hex'), asked)) found = true;
+  let found = -1;
+  for (const [index, { hash }] of (tokens ?? []).entries()) if (timingSafeEqual(Buffer.from(hash, 'hex'), asked)) found = index;
   return found;
 };
-export const resumeTokenOpen = (session, token) => holds(session.resumeTokens?.open, token);
-export const resumeTokenSpent = (session, token) => holds(session.resumeTokens?.spent, token);
+export const resumeTokenOpen = (session, token) => position(session.resumeTokens?.open, token) >= 0;
+export const resumeTokenSpent = (session, token) => position(session.resumeTokens?.spent, token) >= 0;
 
 export class SessionResume {
   constructor(relay, { clientGraceMs = 15000, hostGraceMs = 30000 } = {}) {
@@ -129,7 +138,7 @@ export class SessionResume {
     const now = Date.now();
     session.ws = null;
     session.trackState?.suspend();
-    session.detached = { reason, at: now, until: now + this.clientGraceMs, info: null, shapes: [], shapeBytes: 0, state: null };
+    session.detached = { reason, at: now, until: now + this.clientGraceMs };
     try { ws.terminate(); } catch { /* already closed */ }
     this.resetInput(session);
     // channel-resume-v1: the side channels end with the socket and wait for it (the Host is told).
@@ -158,14 +167,16 @@ export class SessionResume {
     // A return may race the periodic authorization check. Every missing
     // side must still be within grace, including at upgrade completion.
     if (this.expire(session)) return reject(401, 'Unauthorized');
-    // A late copy of an attempt the client has long gone on from.
-    if (session.ws && resumeTokenSpent(session, token)) return reject(401, 'Unauthorized');
+    // A late copy of an attempt the client has long gone on from: it has a later
+    // token, and while it is away it may still come back with that one.
+    if (resumeTokenSpent(session, token)) return reject(401, 'Unauthorized');
     if (session.resume !== true || !resumeTokenOpen(session, token) || !resumable(session)) {
       // A client that cannot resume starts over: release the session now
       // instead of making its next connection wait for the grace window.
       r.stop(session, session.detached?.reason ?? 'client_disconnected');
       return reject(401, 'Unauthorized');
     }
+    spendBefore(session.resumeTokens, position(session.resumeTokens.open, token));
     r.wss.handleUpgrade(req, socket, head, ws => r.attachClient(ws, session, true));
   }
   // attachClient(resumed): a socket the broker still had is replaced. Its close
@@ -184,15 +195,19 @@ export class SessionResume {
   attached(session, resumed) {
     const r = this.relay, detached = session.detached;
     session.detached = null;
+    // udp-tracks-v1: a grant this socket's predecessor may never have delivered is given again.
+    if (resumed && session.udpGranted) r.retireUdpTracks(session);
     r.send(session.ws, { type: resumed ? 'session.resumed' : 'session.resume.token', sessionId: session.id, token: issueResumeToken(session), graceMs: this.clientGraceMs, retry: true, ...(session.channelResume === true ? { channelResumeProtocol } : {}) });
-    if (!resumed) return;
+    if (!resumed) return this.ping(session);
     // channel-resume-v1: the Host may dial this session's side channels again.
     if (detached) r.channels?.clientBack(session);
-    // What changed while the client was away: a rescaled encoder (stream-size-v1)
-    // and the cursor shapes it will refer to.
-    if (detached?.info) r.send(session.ws, detached.info);
-    for (const shape of detached?.shapes ?? []) r.send(session.ws, shape, true);
-    if (detached?.state) r.send(session.ws, detached.state, true);
+    // What the client is not known to have: a rescaled encoder (stream-size-v1),
+    // the cursor shapes it will refer to and where the cursor is.
+    const { info, shapes, state } = unproven(session);
+    if (info) r.send(session.ws, info.value);
+    for (const shape of shapes) r.send(session.ws, shape.data, true);
+    if (state) r.send(session.ws, state.data, true);
+    this.ping(session);
     if (session.hostHeld || session.trackHeld) { r.send(session.ws, { type: 'session.resuming', sessionId: session.id }); return; }
     // gamepad-v1: each pad's latest rumble (one changed while the client was away never reached it).
     for (const [pad, level] of session.gamepad ? session.gamepadRumble ?? [] : []) r.send(session.ws, { type: 'gamepad.rumble', pad, low: level.low, high: level.high });
@@ -214,17 +229,34 @@ export class SessionResume {
     session.keyFrameRequestedAt = now;
     if (!this.relay.send(session.trackTunnel, { type: 'stream.keyframe', sessionId: session.id })) this.relay.stop(session, 'tracks_host_backpressure');
   }
-  // stream.info while the client is away (only a rescale can come).
-  info(session, info) { if (!session.ws && session.detached) session.detached.info = info; }
-  // A cursor record while the client is away: shapes in order, the last state
-  // (independent outputs: in the 28-byte TVT1 envelope).
+  // Asks whether what was sent so far arrived (also the heartbeat's ping).
+  ping(session) { if (session.resume === true) session.ws.ping(String(unproven(session).mark)); else session.ws.ping(); }
+  // The answer, from the socket the session has now.
+  pong(session, data) {
+    const sent = session.unproven, text = data?.length && data.length <= 15 ? data.toString('latin1') : '';
+    if (!sent || !/^[0-9]+$/.test(text)) return;
+    const mark = Number(text);
+    if (sent.info?.mark <= mark) sent.info = null;
+    if (sent.state?.mark <= mark) sent.state = null;
+    while (sent.shapes.length && sent.shapes[0].mark <= mark) sent.shapeBytes -= sent.shapes.shift().data.length;
+    const tokens = session.resumeTokens;
+    if (tokens) spendBefore(tokens, tokens.open.findLastIndex(token => token.mark <= mark));
+  }
+  // A stream.info that goes to the client, or would if it were there. `rescaled`: another
+  // picture size within the epoch; any other belongs to a picture that starts anew.
+  info(session, info, rescaled) {
+    if (session.resume !== true) return;
+    const sent = unproven(session);
+    sent.info = rescaled ? { mark: ++sent.mark, value: info } : null;
+  }
+  // A cursor record likewise: shapes in order, the last state (independent
+  // outputs: in the 28-byte TVT1 envelope).
   cursor(session, data) {
-    const held = session.detached;
-    if (!held) return;
-    const copy = Buffer.from(data);
-    if (data[session.trackState ? 28 : 12] !== 1) { held.state = copy; return; }
-    held.shapes.push(copy); held.shapeBytes += copy.length;
-    while (held.shapes.length > maxShapes || held.shapeBytes > maxShapeBytes) held.shapeBytes -= held.shapes.shift().length;
+    if (session.resume !== true) return;
+    const sent = unproven(session), entry = { mark: ++sent.mark, data: Buffer.from(data) };
+    if (data[session.trackState ? 28 : 12] !== 1) { sent.state = entry; return; }
+    sent.shapes.push(entry); sent.shapeBytes += entry.data.length;
+    while (sent.shapes.length > maxShapes || sent.shapeBytes > maxShapeBytes) sent.shapeBytes -= sent.shapes.shift().data.length;
   }
   // While the Host is away only the client's own stop counts.
   heldClientMessage(session, data, binary) {

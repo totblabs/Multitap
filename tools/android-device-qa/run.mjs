@@ -106,11 +106,16 @@ function path(...netem) {
     shaped = true;
   } else root('tc', 'qdisc', 'replace', 'dev', 'lo', 'parent', '1:4', 'handle', '40:', 'netem', 'limit', '10000', ...netem);
 }
-// How long the picture stood still at a time while something is done to the path.
+// How long the picture stood still while something is done to the path: the time between two looks in a row that
+// found the square at one place. A look that could not read the picture says nothing about it (`unread`).
 async function watch(ms) {
-  const end = Date.now() + ms; let last = null, since = Date.now(), longest = 0, looks = 0, changes = 0;
-  while (Date.now() < end) { const p = picture(); looks++; if (p && p.square !== last) { longest = Math.max(longest, Date.now() - since); since = Date.now(); last = p.square; changes++; } }
-  return { looks, changes, longestStillMs: Math.max(longest, Date.now() - since) };
+  const from = Date.now(), seen = []; let last = null, stoodMs = 0;
+  while (Date.now() - from < ms) {
+    const at = Date.now(), square = picture()?.square ?? null; seen.push([at - from, square]);
+    if (square === null) continue;
+    if (last && Math.abs(last.square - square) < 2) stoodMs = Math.max(stoodMs, at - last.at); else last = { at, square };
+  }
+  return { looks: seen.length, unread: seen.filter(v => v[1] === null).length, stoodMs, seen };
 }
 
 const steps = {
@@ -130,8 +135,7 @@ const steps = {
   async loss() {
     const before = (await state()).udp; path('loss', '2%', 'delay', '4ms', '1ms'); const seen = await watch(15_000); path('delay', '0ms'); const after = (await state()).udp;
     const used = Object.fromEntries(['messages', 'datagrams', 'nacks', 'repairs', 'keyframes'].map(k => [k, after[k] - before[k]])); if (!used.nacks) throw Error('nothing was asked again: ' + JSON.stringify(used));
-    // One look takes up to three seconds on a small machine: a picture that had moved at every look stood still nowhere.
-    if (seen.longestStillMs > 2500 && seen.looks - seen.changes > 1) throw Error('the picture stood still: ' + JSON.stringify(seen)); return { ...seen, ...used };
+    if (seen.stoodMs > 1500 || seen.unread * 2 > seen.looks) throw Error('the picture stood still: ' + JSON.stringify(seen)); return { ...seen, ...used };
   },
   async blackout() { path('loss', '100%'); await sleep(2500); path('delay', '0ms'); const at = Date.now(); const p = await moving('after a blackout of 2.5 s', 10_000); return { ...p, backAfterMs: Date.now() - at, udp: (await state()).udp }; },
   async home() {

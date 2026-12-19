@@ -163,6 +163,7 @@ void main() {
   test('the Windows file lives in plain folders and is read back', () async {
     final folder = await Directory.systemTemp.createTemp('own_sign_in_');
     addTearDown(() => folder.delete(recursive: true));
+    addTearDown(OwnSignIn.release);
     final file = File(
       '${await folder.resolveSymbolicLinks()}/Client/own-sign-in.txt',
     );
@@ -176,6 +177,54 @@ void main() {
       isTrue,
     );
   });
+
+  test('while another run of the app holds it, the question is asked', () async {
+    final kept = Kept();
+    var other = false;
+    OwnSignIn open() => OwnSignIn(
+      read: () async => kept.value,
+      write: (next) async => kept.value = next,
+      claim: () async => !other,
+    );
+    await open().remember(origin, 'alice', started);
+    expect(await open().covers(origin, existing([started])), isTrue);
+    other = true;
+    expect(await open().covers(origin, existing([started])), isFalse);
+  });
+
+  test('the lock is held until the run that has it ends', () async {
+    final folder = await Directory.systemTemp.createTemp('own_sign_in_');
+    addTearDown(() => folder.delete(recursive: true));
+    addTearDown(OwnSignIn.release);
+    final file = File(
+      '${await folder.resolveSymbolicLinks()}/Client/own-sign-in.txt',
+    );
+    // Another process signed in, and is still running.
+    await file.parent.create();
+    final holder = await File('${file.path}.lock').open(mode: FileMode.append);
+    await holder.lock(FileLock.exclusive, 0, 1);
+    await OwnSignIn.file(file).remember(origin, 'alice', started);
+    expect(
+      await OwnSignIn.file(file).covers(origin, existing([started])),
+      isFalse,
+    );
+    await holder.close(); // ended
+    expect(
+      await OwnSignIn.file(file).covers(origin, existing([started])),
+      isTrue,
+    );
+    // This run has it now, however often it asks.
+    expect(
+      await OwnSignIn.file(file).covers(origin, existing([started])),
+      isTrue,
+    );
+    final late = await File('${file.path}.lock').open(mode: FileMode.append);
+    await expectLater(
+      late.lock(FileLock.exclusive, 0, 1),
+      throwsA(isA<FileSystemException>()),
+    );
+    await late.close();
+  }, skip: Platform.isWindows ? false : 'Locks between handles are Windows\'s');
 
   test('Android keeps it among its preferences', () async {
     TestWidgetsFlutterBinding.ensureInitialized();

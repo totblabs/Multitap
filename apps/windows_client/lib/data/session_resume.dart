@@ -8,11 +8,12 @@ import 'connect_race.dart';
 /// single-use token the broker gave the previous one; the picture restarts at
 /// an IDR. The token is never logged or stored.
 ///
-/// resume-retry-v1: a token counts as spent once the broker heard this client
-/// on the new socket. A path that fails again before that (a phone between two
-/// networks) loses the answer, not the session: the same token is asked with
-/// again. A broker that can says so with `retry` beside the token; its answer
-/// is then waited for no longer than [resumeAnswerWithin].
+/// resume-retry-v1: a token counts as spent once the next one is known to have
+/// arrived here (the broker's WebSocket ping behind it was answered). A path
+/// that fails again before that (a phone between two networks) loses the
+/// answer, not the session: the same token is asked with again. A broker that
+/// can says so with `retry` beside the token; its answer is then waited for no
+/// longer than [resumeAnswerWithin], while connecting and on the new socket.
 const sessionResumeProtocol = 'session-resume-v1';
 
 /// From the moment the connection stands: the broker answers in one round trip.

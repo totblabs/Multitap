@@ -3854,6 +3854,8 @@ class RemoteSession extends ChangeNotifier {
       // session-resume-v1: while the socket or the Host comes back nothing is
       // a stall. A socket silent for resumeSilenceUs is replaced once (until
       // something arrives again); the broker keeps the stream meanwhile.
+      // resume-retry-v1: the new one brings its answer in one round trip.
+      // Silent, it lost it, and is replaced for as long as the window lasts.
       if (_resumingTransport || _hostResuming) {
         if (_hostResuming && now > _resumeBackstopUs) {
           diagnosticCode = 'host_timeout';
@@ -3862,11 +3864,14 @@ class RemoteSession extends ChangeNotifier {
         return;
       }
       final abandon = _abandonSocket;
+      final window = _resumeRetry ? _resumeDeadlineUs : null;
+      final silentUs = now - _lastArrivalUs;
       if (abandon != null &&
           !abandon.isCompleted &&
-          !_silenceResumed &&
           _resumeEligible &&
-          now - _lastArrivalUs > resumeSilenceUs) {
+          (window != null && now < window
+              ? silentUs > resumeAnswerWithin.inMicroseconds
+              : !_silenceResumed && silentUs > resumeSilenceUs)) {
         _silenceResumed = true;
         abandon.complete();
         return;
