@@ -138,6 +138,36 @@ void main() {
   );
 
   test(
+    'The statistics row describes the longest resume since the last row',
+    () {
+      final tally = ResumeTally();
+      expect(tally.take(), isEmpty);
+      tally.resumed(
+        gapMs: 900,
+        dials: 1,
+        connected: (attempts: 1, elapsed: const Duration(milliseconds: 40)),
+      );
+      tally.resumed(
+        gapMs: 9560,
+        dials: 3,
+        connected: (attempts: 2, elapsed: const Duration(milliseconds: 1080)),
+      );
+      tally.resumed(gapMs: 300, dials: 1);
+      expect(tally.take(), {
+        'resumes': 3,
+        'resumeGapMs': 9560,
+        'resumeDials': 3,
+        'resumeConnects': 2,
+        'resumeConnectMs': 1080,
+      });
+      expect(tally.take(), isEmpty);
+      // A dialer that does not measure its connection leaves those two out.
+      tally.resumed(gapMs: 0, dials: 1);
+      expect(tally.take(), {'resumes': 1, 'resumeGapMs': 0, 'resumeDials': 1});
+    },
+  );
+
+  test(
     'A grant carries its window; an unrequested or malformed grant is refused',
     () {
       final origin = Uri.parse('https://cloud.example.com');

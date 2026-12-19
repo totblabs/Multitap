@@ -253,6 +253,9 @@ for (const key of ['current', 'latest', 'attempts', 'receivedKib']) numeric.add(
 // kind, a hash of its file name, its build stamp and the offset in it.
 for (const code of ['app_crashed', 'app_hung', 'app_ended']) codes.add(code);
 for (const key of ['endAgoMs', 'endVersion', 'endCode', 'endModule', 'endModuleHash', 'endModuleStamp', 'endOffset']) numeric.add(key);
+// session-resume-v1 (client lib/data/session_resume.dart ResumeTally), in a streamStats row with a resume in its window: how many,
+// and of the longest one the time without a socket, the dials, and the connection attempts of the dial that worked and their time.
+for (const key of ['resumes', 'resumeGapMs', 'resumeDials', 'resumeConnects', 'resumeConnectMs']) numeric.add(key);
 // The relay's own session end reasons, recorded as sent.
 for (const code of ['client_disconnected', 'client_error', 'client_failed', 'client_stopped', 'client_timeout', 'clipboard_policy_changed', 'display_reconfigure', 'display_result_invalid', 'host_backpressure', 'host_error', 'host_rate_limit', 'invalid_control', 'invalid_input', 'invalid_media', 'invalid_resize_info', 'invalid_stream_info', 'invalid_track_control', 'invalid_track_info', 'invalid_track_media', 'invalid_track_ready', 'invalid_track_restore', 'invalid_track_stats', 'tracks_host_backpressure', 'tracks_host_disconnected', 'tracks_host_error', 'tracks_host_rate_limit', 'tracks_prepare_timeout', 'tracks_source_stalled', 'tracks_source_timeout']) codes.add(code);
 // Broker-initiated ends (an update asked to disconnect now;

@@ -441,6 +441,13 @@ test('gamepad-v1 counts are kept on streamStats (pads within four, the grant a b
   assert.equal(dropped.decodeFps10,598,'the rest of the row survives');
 });
 
+test('What a resume took is kept on streamStats as numbers',()=>{
+  const sent=statsReport(1),took={resumes:2,resumeGapMs:2410,resumeDials:3,resumeConnects:2,resumeConnectMs:1180};Object.assign(sent.events[0].values,took,{resumeToken:'PRIVATE_SENTINEL'});
+  const values=safeClientDiagnosticReport(sent).events[0].values;
+  for(const [key,value] of Object.entries(took))assert.equal(values[key],value,key);
+  assert.equal(values.resumeToken,undefined);assert.equal(values.decodeFps10,598);
+});
+
 test('Host latency split and capture loop fields are kept on streamStats and streamStall rows as fixed integers; anything else is dropped',()=>{
   // Guest vs Host share of input -> capture, skipped ticks by reason, pacing lateness, the unmeasured tail and the
   // worker pipe write: numbers only, so an old field set or a text value never rejects the row.

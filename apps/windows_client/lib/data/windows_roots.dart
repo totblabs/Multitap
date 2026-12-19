@@ -3,6 +3,8 @@ import 'dart:ffi';
 import 'dart:io';
 import 'dart:isolate';
 
+import 'connect_race.dart';
+
 /// windows-roots-v1: the app on a Windows that has never met the server's
 /// certificate authority.
 ///
@@ -102,29 +104,39 @@ class WindowsRoots {
   }
 }
 
-/// The client for every connection to a Multitap server.
-HttpClient brokerHttpClient({WindowsRoots? roots}) {
+/// The client for every connection to a Multitap server. Each connection is
+/// raced (connect_race.dart); [onConnected] hears what it took.
+HttpClient brokerHttpClient({
+  WindowsRoots? roots,
+  void Function(ConnectRaceResult result)? onConnected,
+}) {
   final client = HttpClient();
-  if (Platform.isWindows) {
-    client.connectionFactory = (uri, proxyHost, proxyPort) {
-      if (proxyHost != null && proxyPort != null) {
-        return Socket.startConnect(proxyHost, proxyPort);
-      }
-      // WebSocket.connect hands over a ws or wss address without a port as
-      // port 0. HttpClient corrects that only for connections it opens itself.
-      final secure = uri.isScheme('https');
-      final target = uri.port == 0
-          ? uri.replace(
-              port: secure
-                  ? HttpClient.defaultHttpsPort
-                  : HttpClient.defaultHttpPort,
-            )
-          : uri;
-      return secure
-          ? (roots ?? WindowsRoots.instance).connect(target)
-          : Socket.startConnect(target.host, target.port);
-    };
-  }
+  client.connectionFactory = (uri, proxyHost, proxyPort) async {
+    if (proxyHost != null && proxyPort != null) {
+      return raceConnect(
+        () => Socket.startConnect(proxyHost, proxyPort),
+        onConnected: onConnected,
+      );
+    }
+    // WebSocket.connect hands over a ws or wss address without a port as
+    // port 0. HttpClient corrects that only for connections it opens itself.
+    final secure = uri.isScheme('https');
+    final target = uri.port == 0
+        ? uri.replace(
+            port: secure
+                ? HttpClient.defaultHttpsPort
+                : HttpClient.defaultHttpPort,
+          )
+        : uri;
+    return raceConnect(
+      !secure
+          ? () => Socket.startConnect(target.host, target.port)
+          : Platform.isWindows
+          ? () => (roots ?? WindowsRoots.instance).connect(target)
+          : () => SecureSocket.startConnect(target.host, target.port),
+      onConnected: onConnected,
+    );
+  };
   return client;
 }
 

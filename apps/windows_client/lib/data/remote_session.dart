@@ -19,6 +19,7 @@ import 'relay_inbox.dart';
 import 'notices.dart' show noticeLiveFeature;
 import 'relay_socket.dart';
 import 'channel_redial.dart';
+import 'connect_race.dart';
 import 'clipboard_session.dart';
 import 'decode_path_choice.dart';
 import 'decode_settings.dart';
@@ -663,12 +664,17 @@ const _dialHeaders = {
 };
 Future<WebSocket> _dial(Uri uri, String token) =>
     connectRelaySocket(uri, token, headers: _dialHeaders);
-Future<WebSocket> _dialResume(Uri uri, String token, String resumeToken) =>
-    connectRelaySocket(
-      uri,
-      token,
-      headers: {..._dialHeaders, sessionResumeHeader: resumeToken},
-    );
+Future<WebSocket> _dialResume(
+  Uri uri,
+  String token,
+  String resumeToken,
+  void Function(ConnectRaceResult result) onConnected,
+) => connectRelaySocket(
+  uri,
+  token,
+  headers: {..._dialHeaders, sessionResumeHeader: resumeToken},
+  onConnected: onConnected,
+);
 
 /// Creates the print-v1 session of a connection the broker granted it
 /// ([BrokerConnection.printWebSocketUrl]); see print_session.dart.
@@ -737,7 +743,7 @@ class RemoteSession extends ChangeNotifier {
                  connection.textInput && connection.trackPlan == null,
            ),
        _dialer = dialer ?? _dial,
-       _resumeDialer = resumeDialer ?? _dialResume,
+       _resumeDialer = resumeDialer,
        _clock = clock ?? (Stopwatch()..start()),
        _observabilityEnabled = observe ?? StreamObservability.enabled;
   final BrokerConnection connection;
@@ -1069,7 +1075,7 @@ class RemoteSession extends ChangeNotifier {
   final _statsWindow = StreamStatsWindow();
   final RemoteMedia _media;
   final SessionDialer _dialer;
-  final SessionResumeDialer _resumeDialer;
+  final SessionResumeDialer? _resumeDialer;
   final Stopwatch _clock;
 
   // session-resume-v1 (session_resume.dart). The token is the broker's
@@ -1092,6 +1098,7 @@ class RemoteSession extends ChangeNotifier {
   /// marks the network a resumed socket runs on).
   int get transportResumes => _transportResumes;
   int _transportResumes = 0;
+  final _resumeTally = ResumeTally();
   // Independent outputs (tracks-resume-v1): once every output was shown and
   // while none is changing.
   bool get _resumeEligible =>
@@ -2814,16 +2821,27 @@ class RemoteSession extends ChangeNotifier {
     notifyListeners();
     final deadline =
         _clock.elapsedMicroseconds + connection.resumeGraceMs * 1000;
+    final silentSince = _lastArrivalUs;
     var wait = const Duration(milliseconds: 250);
     var replaced = false;
+    var dials = 0;
+    ConnectRaceResult? connected;
     try {
       while (!_closed && _clock.elapsedMicroseconds < deadline) {
         try {
-          final socket = await _resumeDialer(
-            connection.webSocketUrl,
-            _token,
-            token,
-          );
+          dials++;
+          final socket =
+              await (_resumeDialer?.call(
+                    connection.webSocketUrl,
+                    _token,
+                    token,
+                  ) ??
+                  _dialResume(
+                    connection.webSocketUrl,
+                    _token,
+                    token,
+                    (result) => connected = result,
+                  ));
           if (_closed) {
             unawaited(socket.close());
             return false;
@@ -2832,6 +2850,11 @@ class RemoteSession extends ChangeNotifier {
           _socket = socket;
           // The broker already replaced the old socket; closing it is local.
           if (old != null) unawaited(old.close().catchError((Object _) {}));
+          _resumeTally.resumed(
+            gapMs: (_clock.elapsedMicroseconds - silentSince) ~/ 1000,
+            dials: dials,
+            connected: connected,
+          );
           _resumeClocks();
           replaced = true;
           _transportResumes++;
@@ -2843,7 +2866,8 @@ class RemoteSession extends ChangeNotifier {
           // No network yet: try again within the window.
         }
         await Future<void>.delayed(wait);
-        if (wait < const Duration(seconds: 2)) wait *= 2;
+        // At most a second: a server that is back is met soon.
+        if (wait < const Duration(seconds: 1)) wait *= 2;
       }
       return false;
     } finally {
@@ -4469,6 +4493,7 @@ class RemoteSession extends ChangeNotifier {
         ...values,
         if (_tracks != null) 'monitors': _tracks.tracks.length,
         ..._gamepadTally.take(granted: gamepad),
+        ..._resumeTally.take(),
       });
     } catch (_) {
       // Diagnostics never affect the session.

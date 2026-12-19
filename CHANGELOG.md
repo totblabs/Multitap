@@ -6,8 +6,9 @@ What changed for the people who install and use Multitap. A release is numbered 
 
 ## [1.2.74](https://github.com/totblabs/Multitap/releases/tag/v1.2.74)
 
-This release includes server 1.2.74, Windows app 1.1.72 and Host 1.1.84. The Android app stays at 1.1.49.
+This release includes server 1.2.74, Windows app 1.1.72, Android app 1.1.50 and Host 1.1.84. All four change.
 
+- **Recovering a lost connection.** When the proxy in front of the server restarted, or a phone changed its network, the picture could go on while the mouse and keyboard did nothing for about 10 seconds. An attempt without an answer no longer holds up the next one, so control comes back sooner. Update both apps and the Host to get this.
 - **Pasting files.** Two faults could close the Windows app while files were being pasted, when File Explorer stopped receiving or moved its reading position. Both are fixed, also for pasting inside the desktop. This needs Windows app 1.1.72 and Host 1.1.84.
 - **When the app closes by itself.** If the Windows app crashes or stops answering, it tells the server the next time it starts. The diagnostics in the admin console show when it happened and which part of the app was involved. No screen content, file content or file name is sent.
 

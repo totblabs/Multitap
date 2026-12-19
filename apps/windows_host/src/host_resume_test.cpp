@@ -92,6 +92,16 @@ int main() {
       require(wait.next(true, 5000 + BrokerReconnectWait::rearmMs, 500) == 250, "A later restart did not dial fast again");
       ++passed;
     }
+    { // A dial of a fast sequence waits less long for a connection; every other dial keeps the released 8 s.
+      BrokerReconnectWait wait;
+      require(wait.connectMs() == 8000, "The first dial lost the released connection wait");
+      wait.next(false, 0, 500); require(wait.connectMs() == 8000, "An ordinary end shortened the connection wait");
+      wait.next(true, 20000, 500); require(wait.connectMs() == 2000, "A lost channel kept the long connection wait");
+      for (size_t step = 1; step < BrokerReconnectWait::restartMs.size(); ++step) { wait.next(false, 20000 + step * 1000, 500); require(wait.connectMs() == 2000, "A dial of the sequence took the long wait"); }
+      wait.next(false, 30000, 500); require(wait.connectMs() == 8000, "The short wait outlasted the sequence: a slow path could never connect");
+      BrokerReconnectWait back; back.next(true, 0, 500); back.connected(); require(back.connectMs() == 8000, "The short wait outlasted the connection");
+      ++passed;
+    }
     { // Which ends are lost channels: no close frame, and a first close that was a transport failure.
       for (const char* first : {"send_failed", "heartbeat_timeout", "send_queue_stalled"})
         require(hostChannelLost(first, 0, 0) && hostChannelLost(first, 12017, 0) && !hostChannelLost(first, 12017, 1000), "A transport failure misread");

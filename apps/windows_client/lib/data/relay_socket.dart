@@ -1,5 +1,6 @@
 import 'broker_transport.dart';
 import 'broker_probe.dart';
+import 'connect_race.dart';
 import 'windows_roots.dart';
 
 import 'dart:io';
@@ -7,8 +8,10 @@ import 'dart:io';
 // A broker session URL is validated before this call. Refuse redirects too:
 // an HTTP redirect must never move its Authorization header to another target.
 class _NoRedirectClient implements HttpClient {
-  final _client = brokerHttpClient()
-    ..connectionTimeout = const Duration(seconds: 12);
+  _NoRedirectClient(void Function(ConnectRaceResult result)? onConnected)
+    : _client = brokerHttpClient(onConnected: onConnected)
+        ..connectionTimeout = const Duration(seconds: 12);
+  final HttpClient _client;
   @override
   Future<HttpClientRequest> openUrl(String method, Uri url) async {
     final request = await _client.openUrl(method, url);
@@ -28,6 +31,7 @@ Future<WebSocket> connectRelaySocket(
   int maxPayloadLength = 4 * 1024 * 1024 + 12,
   Uri? origin,
   Map<String, String> headers = const {},
+  void Function(ConnectRaceResult result)? onConnected,
 }) async {
   final configured = origin ?? brokerOriginForRelay(uri);
   if (!brokerRelayMatches(uri, configured)) {
@@ -40,7 +44,7 @@ Future<WebSocket> connectRelaySocket(
     await ensureBrokerTransport(configured, force: true);
   }
   BrokerTransport.requireCurrent(configured, admission);
-  final client = _NoRedirectClient();
+  final client = _NoRedirectClient(onConnected);
   var connected = false;
   try {
     final socket = await WebSocket.connect(

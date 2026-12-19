@@ -29,6 +29,12 @@ class BrokerReconnectWait {
   static constexpr uint32_t normalMs = 2000;
   static constexpr std::array<uint32_t, 6> restartMs{250, 500, 1000, 1000, 1000, 1000};
   static constexpr uint64_t rearmMs = 15000;
+  // How long a dial may wait for the answer to its connection request. WinHTTP counts this in steps of 4 s (measured
+  // 12-19: 8000 gives up after 12.0 s, anything up to 3000 after 4.0 s). A request that got lost while the broker's proxy
+  // started cost those 12 s: field 12-14, 12.4 s on two Hosts at once, with the picture up and nobody's mouse or keyboard
+  // arriving. In a fast sequence the next dial sends a fresh request after 4 s instead. It does not bound a proxy that
+  // accepts and then stays silent; that wait is the receive timeout, which is left alone.
+  static constexpr uint32_t normalConnectMs = 8000, fastConnectMs = 2000;
   // The channel, or a dial, ended. fast: the broker said it restarts, or the
   // channel was lost (hostChannelLost). random: any value (the jitter). The
   // wait in milliseconds.
@@ -41,6 +47,7 @@ class BrokerReconnectWait {
   // The channel is up again: a restart sequence is over.
   void connected() { fast_ = false; }
   bool restarting() const { return fast_; }
+  uint32_t connectMs() const { return fast_ ? fastConnectMs : normalConnectMs; }
  private:
   uint64_t armedAt_ = 0; size_t step_ = 0; bool armed_ = false, fast_ = false;
 };

@@ -2135,6 +2135,8 @@ class Agent {
         Internet request(WinHttpOpenRequest(connection.handle, L"GET", L"/api/v1/hosts/channel", nullptr, WINHTTP_NO_REFERER, WINHTTP_DEFAULT_ACCEPT_TYPES, origin.flags()));
         DWORD redirects = WINHTTP_OPTION_REDIRECT_POLICY_NEVER; winCheck(WinHttpSetOption(request.handle, WINHTTP_OPTION_REDIRECT_POLICY, &redirects, sizeof(redirects)), "Disable channel redirects");
         winCheck(WinHttpSetOption(request.handle, WINHTTP_OPTION_UPGRADE_TO_WEB_SOCKET, nullptr, 0), "Request secure WebSocket");
+        // Restart recovery (broker_reconnect.hpp): in a fast sequence a connection request without an answer gives way to the next dial.
+        if(DWORD connectMs=reconnectWait_.connectMs();connectMs!=BrokerReconnectWait::normalConnectMs)WinHttpSetOption(request.handle,WINHTTP_OPTION_CONNECT_TIMEOUT,&connectMs,sizeof(connectMs));
         // host-route-v1: the request keeps the public name; only the address it resolves changes.
         routed_=false;
         if(const auto route=brokerRoute().current(GetTickCount64());!route.empty())routed_=WinHttpSetOption(request.handle,WINHTTP_OPTION_RESOLUTION_HOSTNAME,const_cast<wchar_t*>(route.c_str()),DWORD(route.size()*sizeof(wchar_t)))!=FALSE;

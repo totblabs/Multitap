@@ -1,3 +1,5 @@
+import 'connect_race.dart';
+
 /// session-resume-v1 (Broker server/src/session-resume.mjs): a short loss of
 /// the stream's socket no longer ends the session. The broker keeps it for a
 /// grace window and this client continues it on a new socket with the
@@ -24,3 +26,46 @@ String? resumeToken(Object? value) =>
 /// A grace window the broker may announce: 1 s to 2 min.
 int? validResumeGraceMs(Object? value) =>
     value is int && value >= 1000 && value <= 120000 ? value : null;
+
+/// What the resumes since the last statistics row took (numbers only). Nothing
+/// where there was none. With more than one, the longest is described:
+///  * `resumeGapMs`: from the last message on the lost socket to the new one,
+///    the time the mouse and keyboard reached nobody;
+///  * `resumeDials`: the dials it took, the refused ones included;
+///  * `resumeConnects`, `resumeConnectMs`: in the dial that worked, the
+///    connection attempts (connect_race.dart) and the time until one was
+///    through.
+class ResumeTally {
+  int _resumes = 0, _gapMs = -1, _dials = 0;
+  ConnectRaceResult? _connected;
+
+  void resumed({
+    required int gapMs,
+    required int dials,
+    ConnectRaceResult? connected,
+  }) {
+    _resumes++;
+    if (gapMs <= _gapMs) return;
+    _gapMs = gapMs;
+    _dials = dials;
+    _connected = connected;
+  }
+
+  Map<String, Object> take() {
+    if (_resumes == 0) return const {};
+    final connected = _connected;
+    final values = <String, Object>{
+      'resumes': _resumes,
+      'resumeGapMs': _gapMs.clamp(0, 600000),
+      'resumeDials': _dials,
+      if (connected != null) ...{
+        'resumeConnects': connected.attempts,
+        'resumeConnectMs': connected.elapsed.inMilliseconds.clamp(0, 600000),
+      },
+    };
+    _resumes = _dials = 0;
+    _gapMs = -1;
+    _connected = null;
+    return values;
+  }
+}
