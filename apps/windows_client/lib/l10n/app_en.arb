@@ -3288,5 +3288,10 @@
   "changeAndSignIn": "Change and sign in",
   "targetFrameRateFps": "Target frame rate (fps)",
   "frameRateMonitor": "Monitor rate",
-  "frameRateAutoHint": "Auto goes up to the refresh rate of your monitor."
+  "frameRateAutoHint": "Auto goes up to the refresh rate of your monitor.",
+  "appClosedUnexpectedly": "The app closed unexpectedly",
+  "closedMinutesAgo": "Minutes ago",
+  "closedVersion": "Closed version",
+  "faultModule": "Fault module",
+  "faultOffset": "Fault offset"
 }

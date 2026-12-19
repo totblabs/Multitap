@@ -6,7 +6,7 @@ import { Store } from '../src/store.mjs';
 import { Vault } from '../src/vault.mjs';
 import { buildServer } from '../src/http.mjs';
 import { newToken, tokenHash } from '../src/security.mjs';
-import { safeClientDiagnosticReport, receiveClientDiagnostics, clientDiagnostics, clientDiagnosticRetentionMs, clientDiagnosticBatchesPerUser as PER, clientDiagnosticBatchesTotal as TOTAL, clientDiagnosticNewestKept as KEPT, viewportStageNumeric, connectTimingNumeric } from '../src/client-diagnostics.mjs';
+import { safeClientDiagnosticReport, receiveClientDiagnostics, clientDiagnostics, clientDiagnosticEvidence, clientDiagnosticRetentionMs, clientDiagnosticBatchesPerUser as PER, clientDiagnosticBatchesTotal as TOTAL, clientDiagnosticNewestKept as KEPT, viewportStageNumeric, connectTimingNumeric } from '../src/client-diagnostics.mjs';
 
 const operationId = '614c03e4-5595-4d77-a075-f6a61cfc4e8b';
 const report = () => ({ protocol: 'client-diagnostics-v1', runId: 'a'.repeat(32), sequence: 1, version: '0.4.38+52', events: [{ time: new Date().toISOString(), event: 'displayConfigure', desktopId: 'pve-149', operationId, requestId: operationId, mode: 'stream', code: 'display_configuration_failed', values: { ok: false, action: 1, monitors: 2, elapsedMs: 7354 } }] });
@@ -128,6 +128,17 @@ test('Update download failures keep their class, versions, requests and bytes', 
     const safe = safeClientDiagnosticReport(raw);
     assert.equal(safe.events[0].code, code);
     assert.deepEqual(safe.events[0].values, { ok: false, current: 4162, latest: 4170, attempts: 4, receivedKib: 51200, elapsedMs: 61000 });
+  }
+});
+
+test('An earlier run of the app that did not end by itself keeps its reason and numbers, and is evidence', () => {
+  for (const code of ['app_crashed', 'app_hung', 'app_ended']) {
+    const raw = report();
+    raw.events[0] = { time: new Date().toISOString(), event: 'appStarted', code, values: { ok: false, endAgoMs: 1260000, endVersion: 1001066, endCode: 0xc0000005, endModule: 8, endModuleHash: 0xdeadbeef, endModuleStamp: 0x65c2f0aa, endOffset: 0x4d79a, path: 'PRIVATE_SENTINEL', name: 'PRIVATE_SENTINEL' } };
+    const safe = safeClientDiagnosticReport(raw);
+    assert.equal(safe.events[0].code, code);
+    assert.deepEqual(safe.events[0].values, { ok: false, endAgoMs: 1260000, endVersion: 1001066, endCode: 0xc0000005, endModule: 8, endModuleHash: 0xdeadbeef, endModuleStamp: 0x65c2f0aa, endOffset: 0x4d79a });
+    assert.equal(clientDiagnosticEvidence(safe), 1);
   }
 });
 

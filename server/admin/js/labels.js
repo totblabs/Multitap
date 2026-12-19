@@ -313,6 +313,11 @@ export const valueNames = { ok: t('labels.valueNames.ok'), elapsedMs: t('labels.
 // Client update downloads: versions as logVersion numbers, the
 // requests made and what was on disk when it ended; the fixed failure classes.
 Object.assign(valueNames, { current: t('labels.69'), latest: t('labels.70'), attempts: t('labels.71'), receivedKib: t('labels.72') });
+// earlier-ends-v1: an earlier run of the Windows app that did not end by itself, and the module it failed in
+// (apps/windows_client/windows/runner/earlier_ends.h ModuleKind).
+Object.assign(clientCodes, { app_crashed: t('labels.clientCodes.app_crashed'), app_hung: t('labels.clientCodes.app_hung'), app_ended: t('labels.clientCodes.app_ended') });
+Object.assign(valueNames, Object.fromEntries(['endAgoMs', 'endVersion', 'endCode', 'endModule', 'endModuleHash', 'endModuleStamp', 'endOffset'].map(key => [key, t('labels.valueNames.' + key)])));
+export const endModules = ['?', 'Multitap.exe', 'flutter_windows.dll', 'app.so', 'ntdll', 'kernel', 'C++', 'Direct3D', 'AMD', 'Intel', 'NVIDIA', 'Media Foundation', 'COM', 'Shell', 'WebView2', 'Audio'];
 Object.assign(valueNames, { uptimeMs: t('labels.73') }, Object.fromEntries(hostBootStages.map(([key, label]) => [key, `${label}(ms)`])));
 Object.assign(clientCodes, { download_network: t('labels.74'), download_timeout: t('labels.75'), download_server_error: t('labels.76'), download_not_found: t('labels.77'), download_http_status: t('labels.78'), download_disk_full: t('labels.79'), download_file_error: t('labels.80'), download_size_mismatch: t('labels.81'), download_failed: t('labels.82'), hash_mismatch: t('labels.83'), package_version_mismatch: t('labels.84'), installer_start_failed: t('labels.85'), invalid_catalog: t('labels.86') });
 

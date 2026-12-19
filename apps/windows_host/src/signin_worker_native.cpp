@@ -90,12 +90,14 @@ Handle pinnedOwnImage(const std::wstring& path,const std::array<uint8_t,32>& exp
   if(!file||!GetFileInformationByHandle(file.get(),&info)||!GetFileSizeEx(file.get(),&length)||
       GetFileType(file.get())!=FILE_TYPE_DISK||info.nNumberOfLinks!=1||
       (info.dwFileAttributes&(FILE_ATTRIBUTE_DIRECTORY|FILE_ATTRIBUTE_REPARSE_POINT))||length.QuadPart<=0||length.QuadPart>128*1024*1024||!nonzero(expected))fail(Step::serviceImage,GetLastError());
+  // CNG writes to this storage until the hash is destroyed, so it is declared before the guard and outlives it.
+  std::vector<uint8_t> object;
   BCRYPT_ALG_HANDLE algorithm=nullptr;BCRYPT_HASH_HANDLE hash=nullptr;
   struct Close {BCRYPT_ALG_HANDLE& a;BCRYPT_HASH_HANDLE& h;~Close(){if(h)BCryptDestroyHash(h);if(a)BCryptCloseAlgorithmProvider(a,0);}}close{algorithm,hash};
   if(BCryptOpenAlgorithmProvider(&algorithm,BCRYPT_SHA256_ALGORITHM,nullptr,0)<0)fail(Step::serviceImage);
   DWORD objectBytes=0,returned=0;
   if(BCryptGetProperty(algorithm,BCRYPT_OBJECT_LENGTH,reinterpret_cast<PUCHAR>(&objectBytes),sizeof(objectBytes),&returned,0)<0||objectBytes>65536)fail(Step::serviceImage);
-  std::vector<uint8_t> object(objectBytes);std::array<uint8_t,32> digest{};
+  object.resize(objectBytes);std::array<uint8_t,32> digest{};
   if(BCryptCreateHash(algorithm,&hash,object.data(),objectBytes,nullptr,0,0)<0)fail(Step::serviceImage);
   std::array<uint8_t,65536> buffer{};DWORD read=0;int64_t total=0;
   do{if(!ReadFile(file.get(),buffer.data(),DWORD(buffer.size()),&read,nullptr))fail(Step::serviceImage,GetLastError());total+=read;

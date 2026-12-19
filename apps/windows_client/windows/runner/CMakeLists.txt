@@ -225,7 +225,7 @@ set_target_properties(multitap_game_mouse_usb_test PROPERTIES RUNTIME_OUTPUT_DIR
 
 add_executable(multitap_ime_smoke EXCLUDE_FROM_ALL "../../test/native/password_ime_smoke.cpp")
 target_include_directories(multitap_ime_smoke PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}")
-target_link_libraries(multitap_ime_smoke PRIVATE "imm32.lib" "user32.lib")
+target_link_libraries(multitap_ime_smoke PRIVATE "imm32.lib" "user32.lib" "comctl32.lib")
 set_target_properties(multitap_ime_smoke PROPERTIES RUNTIME_OUTPUT_DIRECTORY_RELEASE "${CMAKE_BINARY_DIR}/qa")
 
 add_executable(multitap_decoder_smoke EXCLUDE_FROM_ALL "../../test/native/remote_decode_smoke.cpp" "remote_decoder.cpp")
@@ -407,6 +407,15 @@ target_compile_options(multitap_client_clipboard_smoke PRIVATE /utf-8 /W4 /WX /w
 target_link_libraries(multitap_client_clipboard_smoke PRIVATE "user32.lib" "shell32.lib" "advapi32.lib" "bcrypt.lib" "ole32.lib" "oleaut32.lib" "uuid.lib")
 set_target_properties(multitap_client_clipboard_smoke PROPERTIES RUNTIME_OUTPUT_DIRECTORY_RELEASE "${CMAKE_BINARY_DIR}/qa")
 
+# The paste object and its streams when a COM call arrives inside their wait: the last reference goes, the position moves.
+add_executable(multitap_paste_object_lifetime_test EXCLUDE_FROM_ALL "../../test/native/paste_object_lifetime_test.cpp" "../../../../native/windows_clipboard/clipboard.cpp")
+target_include_directories(multitap_paste_object_lifetime_test PRIVATE "../../../../native/windows_clipboard")
+target_compile_definitions(multitap_paste_object_lifetime_test PRIVATE NOMINMAX)
+target_compile_features(multitap_paste_object_lifetime_test PRIVATE cxx_std_17)
+target_compile_options(multitap_paste_object_lifetime_test PRIVATE /utf-8 /W4 /WX /wd4100)
+target_link_libraries(multitap_paste_object_lifetime_test PRIVATE "user32.lib" "shell32.lib" "advapi32.lib" "bcrypt.lib" "ole32.lib" "oleaut32.lib" "uuid.lib")
+set_target_properties(multitap_paste_object_lifetime_test PROPERTIES RUNTIME_OUTPUT_DIRECTORY_RELEASE "${CMAKE_BINARY_DIR}/qa")
+
 # print-v1 local printing: a generated PDF through Windows.Data.Pdf and the
 # Direct2D print control to "Microsoft Print to PDF", written to a file.
 add_executable(multitap_client_print_smoke EXCLUDE_FROM_ALL "../../test/native/client_print_smoke.cpp" "client_print.cpp")
@@ -446,6 +455,16 @@ target_compile_features(multitap_machine_uuid_test PRIVATE cxx_std_17)
 target_compile_options(multitap_machine_uuid_test PRIVATE /W4 /WX /permissive- /EHsc /utf-8)
 target_link_libraries(multitap_machine_uuid_test PRIVATE "ole32.lib")
 set_target_properties(multitap_machine_uuid_test PROPERTIES RUNTIME_OUTPUT_DIRECTORY_RELEASE "${CMAKE_BINARY_DIR}/qa")
+
+# How earlier runs of the app ended (earlier_ends.h): the fields of Windows' crash and hang events and the run's
+# volatile mark; `--live` lets a copy of the test crash and reads the event back.
+add_executable(multitap_earlier_ends_test EXCLUDE_FROM_ALL "../../test/native/earlier_ends_test.cpp")
+target_include_directories(multitap_earlier_ends_test PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}")
+target_compile_definitions(multitap_earlier_ends_test PRIVATE UNICODE _UNICODE NOMINMAX _WIN32_WINNT=0x0A00)
+target_compile_features(multitap_earlier_ends_test PRIVATE cxx_std_17)
+target_compile_options(multitap_earlier_ends_test PRIVATE /W4 /WX /permissive- /EHsc /utf-8)
+target_link_libraries(multitap_earlier_ends_test PRIVATE "advapi32.lib")
+set_target_properties(multitap_earlier_ends_test PROPERTIES RUNTIME_OUTPUT_DIRECTORY_RELEASE "${CMAKE_BINARY_DIR}/qa")
 
 # Where a paste on this PC goes: only a File Explorer window or the desktop, only the tab on screen, only names that
 # stay inside the folder (paste_target_policy.h). No window, COM or file system call.

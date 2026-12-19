@@ -94,12 +94,14 @@ Nonce imageIdentity(native::Handle& held){
   if(!length||length>=finalName.size())unavailable();finalName.resize(length);
   if(finalName.starts_with(L"\\\\?\\"))finalName.erase(0,4);
   if(CompareStringOrdinal(finalName.c_str(),int(finalName.size()),path.c_str(),int(path.size()),TRUE)!=CSTR_EQUAL)unavailable();
+  // CNG writes to this storage until the hash is destroyed, so it is declared before the guard and outlives it.
+  std::vector<uint8_t> object;
   struct Hash {BCRYPT_ALG_HANDLE alg=nullptr;BCRYPT_HASH_HANDLE hash=nullptr;
     ~Hash(){if(hash)BCryptDestroyHash(hash);if(alg)BCryptCloseAlgorithmProvider(alg,0);}} hash;
   if(BCryptOpenAlgorithmProvider(&hash.alg,BCRYPT_SHA256_ALGORITHM,nullptr,0)<0)unavailable();
   DWORD objectSize=0,count=0;if(BCryptGetProperty(hash.alg,BCRYPT_OBJECT_LENGTH,
       reinterpret_cast<BYTE*>(&objectSize),sizeof(objectSize),&count,0)<0||!objectSize||objectSize>65536)unavailable();
-  std::vector<uint8_t> object(objectSize);
+  object.resize(objectSize);
   if(BCryptCreateHash(hash.alg,&hash.hash,object.data(),objectSize,nullptr,0,0)<0)unavailable();
   std::array<uint8_t,65536> buffer{};uint64_t total=0;
   for(;;){DWORD read=0;if(!ReadFile(held.get(),buffer.data(),DWORD(buffer.size()),&read,nullptr))unavailable();

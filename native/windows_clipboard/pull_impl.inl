@@ -918,6 +918,9 @@ class PullStream final : public IStream {
     struct Guard { PullStream* self; explicit Guard(PullStream* s) : self(s) { self->AddRef(); ++self->readers_; } ~Guard() { --self->readers_; self->Release(); } } guard(this);
     if (!failure_.empty()) return hresultOfReason(failure_);
     auto* out = static_cast<uint8_t*>(buffer); ULONG total = 0;
+    // The range this call waits on, kept by the call itself: the wait lets COM calls of this apartment in, and a Seek
+    // (or another Read) of the same stream among them replaces range_.
+    std::shared_ptr<PullRange> range;
     try {
       while (total < count) {
         if (pos_ >= size_) {
@@ -927,33 +930,34 @@ class PullStream final : public IStream {
           drop(std::string());
           range_ = impl_->start(ordinal_, pos_);
         }
-        bool eof = false; setBusy(true);
-        const size_t got = [&] {
-          // A pause between relay chunks is not EOF. Keep this synchronous Read pending until
-          // its requested count, the verified end, cancellation or an actual error.
-          try { return impl_->read(range_, out + total, count - total, true, eof, [this] { return abandoned_; }); }
-          catch (...) { setBusy(false); throw; }
-        }();
+        range = range_;
+        bool eof = false; setBusy(range, true);
+        // A pause between relay chunks is not EOF. Keep this synchronous Read pending until
+        // its requested count, the verified end, cancellation or an actual error.
+        const size_t got = impl_->read(range, out + total, count - total, true, eof, [this] { return abandoned_; });
+        if (range_ != range) throw std::runtime_error("clipboard_cancelled");
         if (got == 0) throw std::runtime_error("clipboard_transfer_failed");
         total += ULONG(got); pos_ += got;
       }
       // A consumer may read exactly Stat::cbSize and then release the stream, without a
       // separate EOF read. Its final successful Read must therefore include the digest ACK.
       if (count && pos_ == size_ && range_) {
-        bool eof = false; setBusy(true);
-        impl_->read(range_, out, 0, true, eof, [this] { return abandoned_; });
+        range = range_;
+        bool eof = false; setBusy(range, true);
+        impl_->read(range, out, 0, true, eof, [this] { return abandoned_; });
         if (!eof) throw std::runtime_error("clipboard_transfer_failed");
       }
-      setBusy(false);
+      setBusy(range, false);
     } catch (const std::exception& error) {
-      setBusy(false);
-      failure_ = error.what();
-      // A reason the range already carries was reported; a local one (timeout) is reported through the hook.
-      drop(failure_ == "clipboard_timeout" ? failure_ : std::string());
+      setBusy(range, false);
+      const std::string reason = error.what();
+      // A reason the range already carries was reported; a local one (timeout) is reported through the hook. A call whose
+      // range was replaced meanwhile fails alone: the stream goes on where it was moved to.
+      if (!range || range_ == range) { failure_ = reason; drop(reason == "clipboard_timeout" ? reason : std::string()); }
       // Bytes already placed in the caller's buffer do not turn a failed or unverified
       // read into success. Report both its byte count and the failure in this same call.
       if (done) *done = total;
-      return hresultOfReason(failure_);
+      return hresultOfReason(reason);
     }
     if (done) *done = total;
     return total == count ? S_OK : S_FALSE;
@@ -1004,7 +1008,7 @@ class PullStream final : public IStream {
     auto* copy = new PullStream(impl_, ordinal_); copy->pos_ = pos_; *clone = copy; return S_OK;
   }
  private:
-  void setBusy(bool busy) { std::lock_guard lock(impl_->m); if (range_) range_->busy = busy; }
+  void setBusy(const std::shared_ptr<PullRange>& range, bool busy) { std::lock_guard lock(impl_->m); if (range) range->busy = busy; }
   // Gives the current range up (and tells the application why, for a local failure).
   void drop(const std::string& reason) { if (range_) { impl_->cancel(range_, reason); range_.reset(); } }
   void release() { drop(std::string()); }
@@ -1069,6 +1073,9 @@ class PullDataObject final : public IDataObject, public IDataObjectAsyncCapabili
   STDMETHODIMP GetData(FORMATETC* format, STGMEDIUM* medium) override {
     if (!format || !medium) return E_POINTER;
     *medium = STGMEDIUM{};
+    // A render waits for the peer's data and lets other calls in meanwhile: the last reference may go before it returns
+    // (another program took the clipboard, the session closed).
+    const Keep keep(this);
     const HRESULT query = QueryGetData(format);
     if (FAILED(query)) return query;
     for (const auto& extra : tree_->extras) {
@@ -1149,7 +1156,15 @@ class PullDataObject final : public IDataObject, public IDataObjectAsyncCapabili
   STDMETHODIMP EndOperation(HRESULT result, IBindCtx*, DWORD) override { if (inOperation_) { inOperation_ = false; notify(false, result); } return S_OK; }
 
  private:
+  // This object stays until the call it is in returns.
+  struct Keep {
+    explicit Keep(PullDataObject* self) : self(self) { self->AddRef(); }
+    ~Keep() { self->Release(); }
+    Keep(const Keep&) = delete; Keep& operator=(const Keep&) = delete;
+    PullDataObject* self;
+  };
   void notify(bool started, HRESULT result) {
+    const Keep keep(this);  // the hook may drop the offer
     if (tree_->operation) { try { tree_->operation(started); } catch (...) {} }
     if (tree_->operationState) { try { tree_->operationState(started, result); } catch (...) {} }
   }

@@ -119,6 +119,8 @@ int main(int argc, char** argv) {
   const auto root = std::filesystem::temp_directory_path() / (L"multitap-thumbnail-engine-" + std::to_wstring(GetCurrentProcessId()));
   int code = 0;
   try {
+    // The writer makes the folders below its root, never the root itself.
+    std::filesystem::create_directories(root);
     ComPtr<IWICImagingFactory> factory;
     require(SUCCEEDED(CoCreateInstance(CLSID_WICImagingFactory, nullptr, CLSCTX_INPROC_SERVER, IID_PPV_ARGS(&factory))), "WIC unavailable");
     const auto tracksTarget = multitap::ThumbnailWriter::Resolve("0123456789abcdef", "pve-149", root.wstring());

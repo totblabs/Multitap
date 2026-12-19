@@ -21,6 +21,7 @@ import 'data/track_stream.dart';
 import 'data/initial_viewport.dart';
 import 'models/stream_options.dart';
 import 'data/desktop_watch.dart';
+import 'data/earlier_ends.dart';
 import 'data/notices.dart';
 import 'models/vm_resources.dart';
 import 'data/console_resume.dart';
@@ -173,6 +174,8 @@ class _MultitapAppState extends State<MultitapApp> with WidgetsBindingObserver {
     _apiMade = true;
   }
 
+  // One per run: another server address does not tell it again.
+  static final _earlierEnds = EarlierEnds();
   static HttpBrokerApi _newApi(Uri origin) => HttpBrokerApi(
     origin: origin,
     enableDiagnostics: true,
@@ -183,6 +186,7 @@ class _MultitapAppState extends State<MultitapApp> with WidgetsBindingObserver {
     requestAudioOpus: true,
     requestPcLoginReplacement: true,
     requestStreamTakeoverContext: true,
+    earlierEnds: _earlierEnds,
   );
   BrokerSession? _session;
 

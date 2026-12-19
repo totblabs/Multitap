@@ -1,4 +1,8 @@
 const diagnosticCodes = {
+  // earlier-ends-v1: an earlier run of the app did not end by itself.
+  'app_crashed',
+  'app_hung',
+  'app_ended',
   'viewport_frame_timeout',
   'viewport_apply_timeout',
   'initial_viewport_timeout',

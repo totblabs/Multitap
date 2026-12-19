@@ -24,6 +24,7 @@
 #include "flutter/generated_plugin_registrant.h"
 #include "ui_language.h"
 #include "machine_uuid.h"
+#include "earlier_ends.h"
 
 namespace {
 
@@ -1264,6 +1265,25 @@ bool FlutterWindow::OnCreate() {
       // compares a value derived from it with each listed desktop (same_pc.dart); it is never sent anywhere.
       const auto uuid = multitap::MachineUuid();
       result->Success(uuid ? flutter::EncodableValue(*uuid) : flutter::EncodableValue()); return;
+    }
+    if (call.method_name() == "earlierEnds") {
+      // earlier-ends-v1 (earlier_ends.h, lib/data/earlier_ends.dart): numbers only. Null while Windows' log is read.
+      using V=flutter::EncodableValue;
+      if(host_settings_||session_owner_){result->Error("earlier_ends_unavailable","Only the main window reads them.");return;}
+      auto& history=multitap::earlier_ends::History::Get();
+      const auto ends=history.Ends();
+      if(!ends){result->Success();return;}
+      flutter::EncodableList list;
+      for(const auto& end:*ends)list.emplace_back(flutter::EncodableMap{
+        {V("kind"),V(int64_t(end.kind))},{V("at"),V(end.at_ms)},{V("version"),V(int64_t(end.version))},{V("code"),V(int64_t(end.code))},
+        {V("module"),V(int64_t(end.module))},{V("moduleHash"),V(int64_t(end.module_hash))},{V("moduleStamp"),V(int64_t(end.module_stamp))},{V("offset"),V(int64_t(end.offset))}});
+      result->Success(V(flutter::EncodableMap{{V("lost"),history.lost()?V(*history.lost()):V()},{V("ends"),V(list)}}));return;
+    }
+    if (call.method_name() == "earlierEndsReported") {
+      const auto* at=std::get_if<int64_t>(call.arguments());
+      if(host_settings_||session_owner_||!at){result->Error("earlier_ends_unavailable","Only the main window reads them.");return;}
+      multitap::earlier_ends::SetReportedMs(*at);
+      result->Success();return;
     }
     if (call.method_name() == "openConsoleWebView") {
       using V=flutter::EncodableValue;

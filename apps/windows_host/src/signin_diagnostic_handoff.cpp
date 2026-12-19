@@ -63,11 +63,13 @@ FileIdentity readIdentity(const Json& value){
     unhex<16>(value.get("fileId")),unhex<32>(value.get("sha256"))};
 }
 Nonce digest(const std::string& bytes){
+  // CNG writes to this storage until the hash is destroyed, so it is declared before the guard and outlives it.
+  std::vector<uint8_t> storage;
   BCRYPT_ALG_HANDLE algorithm=nullptr;BCRYPT_HASH_HANDLE hash=nullptr;
   struct Close{BCRYPT_ALG_HANDLE& a;BCRYPT_HASH_HANDLE& h;~Close(){if(h)BCryptDestroyHash(h);if(a)BCryptCloseAlgorithmProvider(a,0);}}close{algorithm,hash};
   if(BCryptOpenAlgorithmProvider(&algorithm,BCRYPT_SHA256_ALGORITHM,nullptr,0)<0)invalid();
   DWORD size=0,returned=0;if(BCryptGetProperty(algorithm,BCRYPT_OBJECT_LENGTH,reinterpret_cast<BYTE*>(&size),sizeof(size),&returned,0)<0||!size||size>65536)invalid();
-  std::vector<uint8_t> storage(size);Nonce result{};
+  storage.resize(size);Nonce result{};
   if(BCryptCreateHash(algorithm,&hash,storage.data(),size,nullptr,0,0)<0||
       BCryptHashData(hash,reinterpret_cast<BYTE*>(const_cast<char*>(bytes.data())),ULONG(bytes.size()),0)<0||
       BCryptFinishHash(hash,result.data(),DWORD(result.size()),0)<0)invalid();return result;

@@ -11493,4 +11493,19 @@ class AppLocalizationsKo extends AppLocalizations {
 
   @override
   String get frameRateAutoHint => '자동은 보는 모니터의 주사율까지 올려요.';
+
+  @override
+  String get appClosedUnexpectedly => '앱이 갑자기 꺼졌던 기록';
+
+  @override
+  String get closedMinutesAgo => '꺼진 지(분)';
+
+  @override
+  String get closedVersion => '꺼진 버전';
+
+  @override
+  String get faultModule => '오류 모듈';
+
+  @override
+  String get faultOffset => '오류 위치';
 }

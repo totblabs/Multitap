@@ -101,3 +101,18 @@ test('Advice covers only known client codes, and success or Host records keep th
   assert.equal(row.getAttribute('data-advice'), null); assert.equal(cell(row, 'result').textContent, '정상');
   assert.match(row.textContent, /보안 확인 창/, 'the Host label names the security prompt');
 });
+
+test('An app that crashed earlier: the row says so, and the numbers read as a code, a module and a version', t => {
+  const ctx = context(t);
+  const entry = clientEntry({ time: '2026-12-19T08:02:11Z', event: 'appStarted', code: 'app_crashed', account: 'fixture-user', version: '1.1.72+327',
+    values: { ok: false, endAgoMs: 1260000, endVersion: 1001066, endCode: 0xc0000005, endModule: 8, endModuleHash: 0xdeadbeef, endModuleStamp: 0x65c2f0aa, endOffset: 0x4d79a } });
+  const row = rowOf(ctx, entry);
+  assert.equal(cell(row, 'result').textContent, '실패');
+  assert.match(cell(row, 'cause').textContent, /앱이 오류로 꺼졌음/);
+  const facts = factsOf(entryFacts(ctx, entry));
+  assert.match(facts['내용'], /꺼진 버전 1\.1\.66/);
+  assert.match(facts['내용'], /오류 코드 0xc0000005/);
+  assert.match(facts['내용'], /오류 모듈 AMD/);
+  assert.match(facts['내용'], /오류 위치 0x4d79a/);
+  assert.match(facts['원인'] ?? facts['코드'], /앱이 오류로 꺼졌음/);
+});

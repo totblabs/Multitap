@@ -7,6 +7,7 @@
 #include <algorithm>
 
 #include "client_print.h"
+#include "earlier_ends.h"
 #include "flutter_window.h"
 #include "utils.h"
 #include "single_instance.hpp"
@@ -91,6 +92,12 @@ int APIENTRY wWinMain(_In_ HINSTANCE instance, _In_opt_ HINSTANCE prev,
   if (std::find(command_line_arguments.begin(), command_line_arguments.end(),
                 "--restore-existing") != command_line_arguments.end())
     return EXIT_SUCCESS;
+#if !defined(MULTITAP_WINDOW_LAYOUT_QA) && !defined(MULTITAP_SESSION_WINDOWS_QA)
+  // earlier-ends-v1: this run's mark, deleted as the last thing an ordinary end
+  // does. One that is still there was left by a run that crashed or was ended.
+  multitap::earlier_ends::RunMark run_mark;
+  if (!host_settings) multitap::earlier_ends::History::Get().SetLost(run_mark.Begin());
+#endif
   ::OleInitialize(nullptr);
 
   project.set_dart_entrypoint_arguments(std::move(command_line_arguments));
@@ -133,5 +140,8 @@ int APIENTRY wWinMain(_In_ HINSTANCE instance, _In_opt_ HINSTANCE prev,
   // A print a closed window left sending its pages ends before the app does.
   multitap::ClientPrintChannel::FinishClosed();
   ::OleUninitialize();
+#if !defined(MULTITAP_WINDOW_LAYOUT_QA) && !defined(MULTITAP_SESSION_WINDOWS_QA)
+  run_mark.End();
+#endif
   return EXIT_SUCCESS;
 }

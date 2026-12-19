@@ -278,7 +278,8 @@ std::string sessions() {
     check(owner.StartTracks(++lease, configuration, textures), "Track start after Prepare");
     for (const auto& unit : units) { push(owner, lease, track(unit, 0)); push(owner, lease, track(unit, 1)); }
     require(waitDecoded(owner, lease, 2 * int64_t(units.size())), "Track decode");
-    for (const auto& value : std::get<flutter::EncodableList>(stats(owner, lease).at(V("tracks"))))
+    const auto laneStats = stats(owner, lease);  // kept for the loop: a range over a temporary's member read freed memory
+    for (const auto& value : std::get<flutter::EncodableList>(laneStats.at(V("tracks"))))
       require(flag(std::get<flutter::EncodableMap>(value), "decoderPrestarted"), "A track lane did not use a prestart");
     // The session ends before its stream info: Close releases the prestart without waiting.
     owner.Prepare(1920, 1080, 60, 2);

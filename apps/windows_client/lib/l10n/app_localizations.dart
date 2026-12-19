@@ -19868,6 +19868,36 @@ abstract class AppLocalizations {
   /// In ko, this message translates to:
   /// **'자동은 보는 모니터의 주사율까지 올려요.'**
   String get frameRateAutoHint;
+
+  /// No description provided for @appClosedUnexpectedly.
+  ///
+  /// In ko, this message translates to:
+  /// **'앱이 갑자기 꺼졌던 기록'**
+  String get appClosedUnexpectedly;
+
+  /// No description provided for @closedMinutesAgo.
+  ///
+  /// In ko, this message translates to:
+  /// **'꺼진 지(분)'**
+  String get closedMinutesAgo;
+
+  /// No description provided for @closedVersion.
+  ///
+  /// In ko, this message translates to:
+  /// **'꺼진 버전'**
+  String get closedVersion;
+
+  /// No description provided for @faultModule.
+  ///
+  /// In ko, this message translates to:
+  /// **'오류 모듈'**
+  String get faultModule;
+
+  /// No description provided for @faultOffset.
+  ///
+  /// In ko, this message translates to:
+  /// **'오류 위치'**
+  String get faultOffset;
 }
 
 class _AppLocalizationsDelegate

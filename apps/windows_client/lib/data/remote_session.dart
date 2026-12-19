@@ -1038,6 +1038,14 @@ class RemoteSession extends ChangeNotifier {
       (_tracks == null
           ? _udp?.report['udpDirectPath'] == 2
           : _udpTracks.values.every((leg) => leg.report['udpDirectPath'] == 2));
+
+  /// The numbers of the UDP path for the statistics: the one leg's, or those of every output's leg as one.
+  Map<String, int>? get udpReport => _tracks == null
+      ? _udp?.report
+      : udpTracksReport([
+          for (final leg in _udpTracks.values) leg.report,
+        ], _tracks.tracks.length);
+
   String outputPathLabel(String track) {
     final report = _udpTracks[track]?.report;
     return report?['udpActivePath'] == 1
@@ -1443,6 +1451,7 @@ class RemoteSession extends ChangeNotifier {
   Timer? _feedbackTimer;
   final _arrivals = <List<int>>[];
   int _feedbackBytes = 0, _feedbackEpoch = 0, _feedbackSinceUs = 0;
+
   /// bitrate-adaptive-v1, or bitrate-adaptive-tracks-v1 on independent outputs
   /// (the broker grants that one only with the tracks marker).
   bool get adaptiveBitrate => connection.bitrateAdaptive;
@@ -2262,10 +2271,7 @@ class RemoteSession extends ChangeNotifier {
 
   Future<bool> _replacePrint() async {
     final previous = printer, url = connection.printWebSocketUrl;
-    if (_closed ||
-        previous == null ||
-        !previous.closed ||
-        url == null) {
+    if (_closed || previous == null || !previous.closed || url == null) {
       return true;
     }
     previous.removeListener(_printerChanged);
@@ -2284,10 +2290,7 @@ class RemoteSession extends ChangeNotifier {
 
   Future<bool> _replaceDrive() async {
     final previous = drive, factory = driveFactory;
-    if (_closed ||
-        previous == null ||
-        !previous.closed ||
-        factory == null) {
+    if (_closed || previous == null || !previous.closed || factory == null) {
       return true;
     }
     previous.removeListener(_driveChanged);
@@ -2302,10 +2305,7 @@ class RemoteSession extends ChangeNotifier {
 
   Future<bool> _replaceUsb() async {
     final previous = usb, factory = usbFactory;
-    if (_closed ||
-        previous == null ||
-        !previous.closed ||
-        factory == null) {
+    if (_closed || previous == null || !previous.closed || factory == null) {
       return true;
     }
     // Never two owners of one device: the ended channel first gives every
@@ -4105,8 +4105,7 @@ class RemoteSession extends ChangeNotifier {
                 converted >= _lastGpuConvertMs
             ? (converted - _lastGpuConvertMs) / decodedNow
             : null;
-        gpuWaitMs =
-            decodedNow > 0 && waited != null && waited >= _lastGpuWaitMs
+        gpuWaitMs = decodedNow > 0 && waited != null && waited >= _lastGpuWaitMs
             ? (waited - _lastGpuWaitMs) / decodedNow
             : null;
         if (converted != null) _lastGpuConvertMs = converted;
@@ -4316,7 +4315,7 @@ class RemoteSession extends ChangeNotifier {
   /// Host statistics covering them arrived. Diagnostics never affect the session.
   void _sampleStalls(Map<String, dynamic> stats, int nowUs) {
     try {
-      final udp = _udp?.report;
+      final udp = udpReport;
       _stallWatch.engine(stats['stalls'], udp, nowUs);
       final rtt = rttMs;
       for (final event in _stallWatch.take(
@@ -4422,7 +4421,7 @@ class RemoteSession extends ChangeNotifier {
         wlanScanLocationMs: wlanScanLocationMsTick,
         mediaWaits: mediaWaitsTick,
         videoGapMaxMs: videoGapMaxMsTick,
-        udpProbe: _udp?.report,
+        udpProbe: udpReport,
         audioDroppedFrames: audioDroppedTick,
         audio: audioTick,
         audioFormat: audioFormat,
@@ -4726,7 +4725,8 @@ class RemoteSession extends ChangeNotifier {
     if (clipboardRecovering || !_canReplaceClipboard(previous)) return;
     // clipboard-redial-v1: never the last attempt of a live connection.
     final delay = clipboardRedialDelay(_clipboardReconnectAttempts);
-    if (_clipboardReconnectAttempts >= clipboardQuickRedials && !_clipboardLost) {
+    if (_clipboardReconnectAttempts >= clipboardQuickRedials &&
+        !_clipboardLost) {
       _clipboardLost = true;
       notifyListeners();
     }

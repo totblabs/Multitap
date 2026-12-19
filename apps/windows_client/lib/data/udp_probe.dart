@@ -1,5 +1,6 @@
 import 'dart:async';
 import 'dart:convert';
+import 'dart:math' as math;
 
 import 'package:flutter/services.dart';
 
@@ -59,6 +60,54 @@ const udpProbeReachable = 1,
     udpProbeLookupFailed = 3,
     udpProbeBindTimeout = 4,
     udpProbeNoPong = 5;
+
+/// One report for a session with a leg per output ([expected] outputs): counts are
+/// added up, times and the probe's outcome are the worst of them, and the video is
+/// on UDP only when every output's is. Null while no leg has reported anything.
+Map<String, int>? udpTracksReport(
+  Iterable<Map<String, int>> legs,
+  int expected,
+) {
+  const worst = {
+    'udpProbe',
+    'udpRttP50Ms',
+    'udpRttP95Ms',
+    'udpLossPct',
+    'udpDirectRttMs',
+    'udpRelayRttMs',
+    'udpStallCause',
+    'udpLegFailed',
+    'udpLateMaxUs',
+    'udpNackDelayUs',
+  };
+  const least = {'udpActivePath', 'udpDirectPath'};
+  final total = <String, int>{};
+  var reported = 0;
+  for (final leg in legs) {
+    if (leg.isEmpty) continue;
+    reported++;
+    for (final MapEntry(:key, :value) in leg.entries) {
+      final before = total[key];
+      total[key] = before == null
+          ? value
+          : worst.contains(key)
+          ? math.max(before, value)
+          : least.contains(key)
+          ? math.min(before, value)
+          : key == 'udpRelayIndex'
+          ? before
+          : before + value;
+    }
+  }
+  if (reported == 0) return null;
+  // An output without a path of its own yet, or whose leg ended, is on WebSocket.
+  if (total.containsKey('udpActivePath') &&
+      (reported < expected ||
+          legs.any((leg) => !leg.containsKey('udpActivePath')))) {
+    total['udpActivePath'] = 0;
+  }
+  return total;
+}
 
 // 600 ms per relay: eight of them fit the 5 s budget once around.
 const _maxRelays = 8, _idBytes = 8, _ticketBytes = 32, _publicKeyBytes = 32;

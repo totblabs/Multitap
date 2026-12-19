@@ -8448,5 +8448,10 @@
   "@changeAndSignIn": {},
   "targetFrameRateFps": "목표 프레임 (fps)",
   "frameRateMonitor": "모니터 주사율",
-  "frameRateAutoHint": "자동은 보는 모니터의 주사율까지 올려요."
+  "frameRateAutoHint": "자동은 보는 모니터의 주사율까지 올려요.",
+  "appClosedUnexpectedly": "앱이 갑자기 꺼졌던 기록",
+  "closedMinutesAgo": "꺼진 지(분)",
+  "closedVersion": "꺼진 버전",
+  "faultModule": "오류 모듈",
+  "faultOffset": "오류 위치"
 }

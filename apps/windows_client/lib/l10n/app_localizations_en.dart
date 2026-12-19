@@ -12346,4 +12346,19 @@ class AppLocalizationsEn extends AppLocalizations {
   @override
   String get frameRateAutoHint =>
       'Auto goes up to the refresh rate of your monitor.';
+
+  @override
+  String get appClosedUnexpectedly => 'The app closed unexpectedly';
+
+  @override
+  String get closedMinutesAgo => 'Minutes ago';
+
+  @override
+  String get closedVersion => 'Closed version';
+
+  @override
+  String get faultModule => 'Fault module';
+
+  @override
+  String get faultOffset => 'Fault offset';
 }

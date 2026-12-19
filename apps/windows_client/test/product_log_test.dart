@@ -170,4 +170,20 @@ void main(){
     expect(find.textContaining('해상도 1920×1080'),findsOneWidget);
     expect(tester.takeException(),isNull);
   });
+  testWidgets('A run that did not end by itself says so with its numbers, not its age in ms or the server-only hash',(tester)async{
+    await tester.pumpWidget(MaterialApp(home:Builder(builder:(context)=>TextButton(
+      onPressed:()=>showProductLog(context,loadHost:()async=>[
+        ProductLogEntry(DateTime.utc(2026,12,19,3),LogEvent.appStarted,const {}),
+        ProductLogEntry(DateTime.utc(2026,12,19,3,0,10),LogEvent.appStarted,{'ok':false,'endAgoMs':1260000,'endVersion':logVersion('1.1.66')!,'endCode':0xc0000005,'endModule':8,'endModuleHash':0xdeadbeef,'endModuleStamp':0x65c2f0aa,'endOffset':0x4d79a},code:'app_crashed'),
+      ]),child:const Text('열기')))));
+    await tester.tap(find.text('열기'));await tester.pumpAndSettle();
+    expect(find.textContaining('앱 시작'),findsOneWidget);
+    expect(find.textContaining('앱이 갑자기 꺼졌던 기록'),findsOneWidget);
+    final row=find.textContaining('app_crashed');
+    expect(row,findsOneWidget);
+    expect(find.textContaining('꺼진 지(분) 21 · 꺼진 버전 1.1.66 · 오류 코드 0xc0000005 · 오류 모듈 8 · 오류 위치 0x4d79a'),findsOneWidget);
+    expect(find.textContaining('deadbeef'),findsNothing);
+    expect(find.text('확인 필요 1'),findsOneWidget);
+    expect(tester.takeException(),isNull);
+  });
 }

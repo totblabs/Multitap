@@ -34,9 +34,10 @@ int main() {
       fullClient.bottom==fullMonitor.rcMonitor.bottom-fullMonitor.rcMonitor.top&&
       clientOrigin.x==fullMonitor.rcMonitor.left&&clientOrigin.y==fullMonitor.rcMonitor.top;
   passed=passed&&maximizedPixels&&presentation.Set(window,false);
+  // Leaving fullscreen gives the normal window back, never the maximized one a maximize request came from.
   WINDOWPLACEMENT after{sizeof(after)}; GetWindowPlacement(window, &after);
-  passed = passed && before.showCmd == after.showCmd && EqualRect(&before.rcNormalPosition, &after.rcNormalPosition);
+  passed = passed && before.showCmd == SW_SHOWMAXIMIZED && after.showCmd == SW_SHOWNORMAL && EqualRect(&before.rcNormalPosition, &after.rcNormalPosition);
   DestroyWindow(window);
-  std::printf("{\"fullscreenRestoreCycles\":4,\"physicalMonitorBounds\":%s,\"maximizedPlacementRestored\":%s,\"keysInjected\":0}\n", passed ? "true" : "false", passed ? "true" : "false");
+  std::printf("{\"fullscreenRestoreCycles\":4,\"physicalMonitorBounds\":%s,\"normalWindowAfterMaximized\":%s,\"keysInjected\":0}\n", passed ? "true" : "false", passed ? "true" : "false");
   return passed ? 0 : 2;
 }

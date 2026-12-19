@@ -49,6 +49,7 @@ import 'session_resume.dart'
 import 'usb_redirection.dart' show usbProtocol, usbTracksProtocol;
 import 'print_session.dart';
 import 'drive_rules.dart';
+import 'earlier_ends.dart';
 import 'client_diagnostics.dart';
 import 'client_diagnostic_codes.dart';
 import 'stream_stall.dart';
@@ -2198,6 +2199,7 @@ class HttpBrokerApi
     this.requestSessionResume = false,
     this.requestPcLoginReplacement = false,
     this.requestStreamTakeoverContext = false,
+    this.earlierEnds,
     String? clientPlatform,
   }) : clientPlatform =
            clientPlatform ?? (Platform.isAndroid ? 'android' : 'windows'),
@@ -2398,6 +2400,10 @@ class HttpBrokerApi
   /// Ask for session-resume-v1 where the inventory advertises it (a Windows
   /// session window; Android reconnects on its own network events).
   final bool requestSessionResume;
+
+  /// What earlier runs of the app could not say themselves (the Windows
+  /// launcher): told once the server has accepted this run's first records.
+  final EarlierEnds? earlierEnds;
   ClientDiagnostics? _diagnostics;
   String? _diagnosticToken;
   bool _closed = false;
@@ -2444,6 +2450,14 @@ class HttpBrokerApi
               }
             }
             _diagnosticsAcknowledged = true;
+            unawaited(
+              earlierEnds?.report(
+                delivered: () async {
+                  await flushDiagnostics();
+                  return _diagnostics?.pending == false;
+                },
+              ),
+            );
             final stalls = List.of(_heldStalls);
             _heldStalls.clear();
             if (_streamStallAccepted) {

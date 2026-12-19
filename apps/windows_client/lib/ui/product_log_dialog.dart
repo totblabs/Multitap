@@ -369,6 +369,9 @@ String _title(ProductLogEntry entry) {
   final values = entry.values;
   String? version(String key) =>
       values[key] is int ? logVersionText(values[key] as int) : null;
+  if (entry.event == LogEvent.appStarted && values['ok'] == false) {
+    return l10n.appClosedUnexpectedly;
+  }
   final current = version('current'), latest = version('latest');
   final failed = values['ok'] == false;
   switch (entry.event) {
@@ -477,6 +480,15 @@ String? _values(Map<String, Object> values) {
         ?negative[key]
       else if (key == 'elapsedMs')
         l10n.tookMs(value)
+      else if (key == 'endVersion')
+        '${_field(key)} ${logVersionText(value as int)}'
+      else if (key == 'endAgoMs')
+        '${_field(key)} ${(value as int) ~/ 60000}'
+      else if (key == 'endModuleHash' || key == 'endModuleStamp')
+        // For the server: they name the file and its build.
+        ...const <String>[]
+      else if (key == 'endCode' || key == 'endOffset')
+        '${_field(key)} 0x${(value as int).toRadixString(16)}'
       else
         '${_field(key)} $value',
   ];
@@ -526,5 +538,10 @@ String _field(String value) =>
       'usbKib': l10n.kibTransferred,
       'usbClass': l10n.deviceType,
       'osError': l10n.systemErrorCode,
+      'endAgoMs': l10n.closedMinutesAgo,
+      'endVersion': l10n.closedVersion,
+      'endCode': l10n.errorCode2,
+      'endModule': l10n.faultModule,
+      'endOffset': l10n.faultOffset,
     }[value] ??
     value;

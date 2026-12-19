@@ -17,11 +17,12 @@ unsigned checks=0;
 void expect(bool condition,const char* reason){if(!condition)throw std::runtime_error(reason);++checks;}
 struct Dummy final:h::Retention {};
 Nonce hash(const std::string& bytes){
+  std::vector<uint8_t> object;  // outlives the guard: CNG writes to it until the hash is destroyed
   BCRYPT_ALG_HANDLE algorithm=nullptr;BCRYPT_HASH_HANDLE value=nullptr;
   struct Close{BCRYPT_ALG_HANDLE& a;BCRYPT_HASH_HANDLE& h;~Close(){if(h)BCryptDestroyHash(h);if(a)BCryptCloseAlgorithmProvider(a,0);}}close{algorithm,value};
   if(BCryptOpenAlgorithmProvider(&algorithm,BCRYPT_SHA256_ALGORITHM,nullptr,0)<0)throw std::runtime_error("Fixture hash unavailable");
   DWORD size=0,done=0;expect(BCryptGetProperty(algorithm,BCRYPT_OBJECT_LENGTH,reinterpret_cast<BYTE*>(&size),sizeof(size),&done,0)>=0,"Fixture hash property");
-  std::vector<uint8_t> object(size);Nonce digest{};
+  object.resize(size);Nonce digest{};
   expect(BCryptCreateHash(algorithm,&value,object.data(),size,nullptr,0,0)>=0&&
     BCryptHashData(value,reinterpret_cast<BYTE*>(const_cast<char*>(bytes.data())),ULONG(bytes.size()),0)>=0&&
     BCryptFinishHash(value,digest.data(),DWORD(digest.size()),0)>=0,"Fixture hash calculation");return digest;

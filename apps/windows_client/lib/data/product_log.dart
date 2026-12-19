@@ -155,6 +155,16 @@ const logFields = <String>{
   // on Windows, whether its decoder started before stream.info.
   'audioFormat',
   'decoderPrestarted',
+  // earlier-ends-v1 (earlier_ends.dart), an appStarted record about an earlier
+  // run: how long ago (ms), its version (logVersion), the exception code, the
+  // faulting module (kind, hash of its name, build stamp) and the offset in it.
+  'endAgoMs',
+  'endVersion',
+  'endCode',
+  'endModule',
+  'endModuleHash',
+  'endModuleStamp',
+  'endOffset',
   // serverSave: the operating system's error number of a settings file that
   // could not be written (5 is access denied on Windows).
   'osError',

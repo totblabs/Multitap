@@ -184,10 +184,65 @@ void main() {
     expect(legs[3].inputs.last.$1, greaterThan(oldSequence));
     await control(grant(1));
     expect(legs.length, 4);
+    // The statistics carry both outputs' paths as one.
+    legs[2].reading = const UdpLegReading(
+      report: {'udpProbe': 1, 'udpActivePath': 1, 'udpGaps': 2},
+    );
+    legs[3].reading = const UdpLegReading(
+      report: {'udpProbe': 1, 'udpActivePath': 1, 'udpGaps': 3},
+    );
+    await Future<void>.delayed(const Duration(milliseconds: 130));
+    expect(session.udpReport, {
+      'udpProbe': 1,
+      'udpActivePath': 1,
+      'udpGaps': 5,
+    });
     await session.close();
     await running;
     await media.events.close();
     expect(legs.skip(2).map((leg) => leg.stops), [1, 1]);
+  });
+
+  test('the paths of two outputs become one report', () {
+    const one = {
+      'udpProbe': 1,
+      'udpRttP95Ms': 4,
+      'udpRelayIndex': 0,
+      'udpKeyRequests': 2,
+      'udpLateMaxUs': 700,
+      'udpActivePath': 1,
+    };
+    const two = {
+      'udpProbe': 4,
+      'udpRttP95Ms': 9,
+      'udpRelayIndex': 1,
+      'udpKeyRequests': 5,
+      'udpLateMaxUs': 300,
+      'udpActivePath': 1,
+      'udpStalls': 1,
+    };
+    expect(udpTracksReport([one, two], 2), {
+      'udpProbe': 4,
+      'udpRttP95Ms': 9,
+      'udpRelayIndex': 0,
+      'udpKeyRequests': 7,
+      'udpLateMaxUs': 700,
+      'udpActivePath': 1,
+      'udpStalls': 1,
+    });
+    // On UDP only when every output is.
+    expect(udpTracksReport([one], 2)!['udpActivePath'], 0);
+    expect(udpTracksReport([one, const {}], 2)!['udpActivePath'], 0);
+    expect(
+      udpTracksReport([
+        one,
+        const {'udpProbe': 1},
+      ], 2)!['udpActivePath'],
+      0,
+    );
+    // Nothing was measured yet: no numbers rather than zeros.
+    expect(udpTracksReport(const [], 2), isNull);
+    expect(udpTracksReport(const [{}, {}], 2), isNull);
   });
 
   test('a track UDP grant is never accepted unsolicited or with an ordinary response', () {

@@ -247,6 +247,12 @@ codes.add('signature_invalid');
 // the versions (logVersion), requests made and KiB on disk when it ended.
 for (const code of ['download_network', 'download_timeout', 'download_server_error', 'download_not_found', 'download_http_status', 'download_disk_full', 'download_file_error', 'download_size_mismatch', 'download_failed', 'hash_mismatch', 'package_version_mismatch', 'installer_start_failed', 'invalid_catalog']) codes.add(code);
 for (const key of ['current', 'latest', 'attempts', 'receivedKib']) numeric.add(key);
+// earlier-ends-v1 (apps/windows_client/lib/data/earlier_ends.dart): an earlier run of the Windows app did not end by itself.
+// appStarted records with one of these codes: Windows recorded a crash, the app was ended while not answering, or it was ended
+// from outside with nothing recorded. Numbers only: how long ago (ms), the version, the exception code, the faulting module's
+// kind, a hash of its file name, its build stamp and the offset in it.
+for (const code of ['app_crashed', 'app_hung', 'app_ended']) codes.add(code);
+for (const key of ['endAgoMs', 'endVersion', 'endCode', 'endModule', 'endModuleHash', 'endModuleStamp', 'endOffset']) numeric.add(key);
 // The relay's own session end reasons, recorded as sent.
 for (const code of ['client_disconnected', 'client_error', 'client_failed', 'client_stopped', 'client_timeout', 'clipboard_policy_changed', 'display_reconfigure', 'display_result_invalid', 'host_backpressure', 'host_error', 'host_rate_limit', 'invalid_control', 'invalid_input', 'invalid_media', 'invalid_resize_info', 'invalid_stream_info', 'invalid_track_control', 'invalid_track_info', 'invalid_track_media', 'invalid_track_ready', 'invalid_track_restore', 'invalid_track_stats', 'tracks_host_backpressure', 'tracks_host_disconnected', 'tracks_host_error', 'tracks_host_rate_limit', 'tracks_prepare_timeout', 'tracks_source_stalled', 'tracks_source_timeout']) codes.add(code);
 // Broker-initiated ends (an update asked to disconnect now;
