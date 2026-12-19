@@ -6,6 +6,8 @@
 # Writes <Out>\result.json (one row for each step) and a picture of the screen after each; nothing is tried again to pass.
 param([Parameter(Mandatory)][string]$Installer, [Parameter(Mandatory)][string]$Out, [string]$From = '')
 $ErrorActionPreference = 'Stop'
+# GitHub starts this below normal priority, and what it starts inherits that: not what a person gets.
+(Get-Process -Id $PID).PriorityClass = 'Normal'
 if ($env:MULTITAP_THROWAWAY_MACHINE -ne 'yes') { throw 'Set MULTITAP_THROWAWAY_MACHINE=yes on a machine made for this.' }
 $here = $PSScriptRoot; New-Item -ItemType Directory -Force $Out | Out-Null; $Out = (Resolve-Path $Out).Path; $Installer = (Resolve-Path $Installer).Path; if ($From) { $From = (Resolve-Path $From).Path }
 $origin = 'http://127.0.0.1:8080'; $control = 'http://127.0.0.1:8081'
@@ -39,9 +41,16 @@ function Connect {
 
 $env:MAKE_CLIP = Join-Path $env:ProgramFiles 'Git\bin\bash.exe'; $clips = Join-Path $Out 'clips'; New-Item -ItemType Directory -Force $clips | Out-Null
 $broker = Start-Process node -ArgumentList "`"$(Resolve-Path (Join-Path $here '..\android-device-qa\host.mjs'))`"", "`"$clips`"", $origin, '8080', '8081', '8082' -RedirectStandardOutput (Join-Path $Out 'server.log') -RedirectStandardError (Join-Path $Out 'server-errors.log') -PassThru -WindowStyle Hidden
+$broker.PriorityClass = 'High'
+$load = Start-Process powershell -ArgumentList '-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', "`"$(Join-Path $here 'load.ps1')`"", '-Out', "`"$Out`"" -WindowStyle Hidden -PassThru
 try {
   App-Step 'server' { (Wait-For 'the server' 30 { State }).version } -Needed
-  App-Step 'install' { Run-Setup $(if ($From) { $From } else { $Installer }) } -Needed
+  App-Step 'install' {
+    if (-not $From) { return Run-Setup $Installer }
+    # Setups before 1.1.76 cannot install from a user folder with a long name, which GitHub's has: theirs is C:\t. The update runs from the real one.
+    $own = $env:TEMP; if ([version][regex]::Match((Split-Path $From -Leaf), '\d+\.\d+\.\d+').Value -lt [version]'1.1.76') { New-Item -ItemType Directory -Force C:\t | Out-Null; $env:TEMP = $env:TMP = 'C:\t' }
+    try { Run-Setup $From } finally { $env:TEMP = $env:TMP = $own }
+  } -Needed
   First-Use
   App-Step 'connect' { Connect } -Needed
   App-Step 'click' {
@@ -75,7 +84,7 @@ try {
   if ($From) {
     # The update with a desktop open: the app closes, the new one opens by itself.
     App-Step 'update' {
-      Run-Setup $Installer
+      $done = Run-Setup $Installer; $done.calmAfter = Wait-Calm; $done
     } -Needed
     App-Step 'afterUpdate' { if (-not (App-Ids)) { $null = Start-Process $app }; $null = Wait-For 'the sign-in' 40 { Find-Words $apps '^Sign in$' }; Sign-In; $null = Wait-For 'the desktop list' 30 { Find-Words $apps 'Probe desktop' }; Connect }
   }
@@ -84,6 +93,14 @@ try {
     App-Ids | ForEach-Object { Stop-Process -Id $_ -Force }; Start-Sleep 2; $null = Start-Process $app; $null = Wait-For 'the sign-in' 40 { Find-Words $apps '^Sign in$' }; Sign-In
     $next = Wait-For 'the desktop list' 30 { Find-Words $apps 'Probe desktop|^Sign out and sign in$' }; if ($next.Current.Name -match '^Sign out') { throw 'asked about the sign-in of its own earlier run' }
     (Wait-For 'the record of the earlier end' 60 { Invoke-RestMethod "$control/events" | ForEach-Object { $_ } | Where-Object { $_.event -eq 'appStarted' -and "$($_.code)$($_ | ConvertTo-Json -Compress -Depth 6)" -match 'app_ended' } | Select-Object -First 1 })
+  }
+  # The same five times more: how long from the start to the desktop list, and that none stays at the sign-in.
+  App-Step 'starts' {
+    foreach ($round in 1..5) {
+      App-Ids | ForEach-Object { Stop-Process -Id $_ -Force }; Start-Sleep 1; $at = Get-Date; $null = Start-Process $app; $null = Wait-For "start $round, the sign-in" 40 { Find-Words $apps '^Sign in$' }; $seen = [int]((Get-Date) - $at).TotalMilliseconds
+      Sign-In; $at = Get-Date; $next = Wait-For "start $round, the desktop list" 30 { Find-Words $apps 'Probe desktop|^Sign out and sign in$' }; if ($next.Current.Name -match '^Sign out') { throw "start $round asked about the sign-in of its own earlier run" }
+      [ordered]@{ signInMs = $seen; listMs = [int]((Get-Date) - $at).TotalMilliseconds }
+    }
   }
   App-Step 'afterKill' { Connect }
   # What "Uninstall" in Windows settings runs.
@@ -98,6 +115,7 @@ try {
     if ($left.Count) { throw ($left | ConvertTo-Json -Compress) }; [ordered]@{ seconds = [int]((Get-Date) - $at).TotalSeconds }
   }
 } finally {
+  if (-not $load.HasExited) { $load.Kill() }
   try { State | ConvertTo-Json -Depth 8 | Set-Content (Join-Path $Out 'state-end.json') -Encoding UTF8; (Invoke-WebRequest "$control/events" -UseBasicParsing).Content | Set-Content (Join-Path $Out 'events.json') -Encoding UTF8 } catch { }
   [ordered]@{ windows = $windows; steps = $steps } | ConvertTo-Json -Depth 10 | Set-Content -LiteralPath (Join-Path $Out 'result.json') -Encoding UTF8
   if (-not $broker.HasExited) { Stop-Process -Id $broker.Id -Force }; Remove-Item -Recurse -Force $clips -ErrorAction SilentlyContinue

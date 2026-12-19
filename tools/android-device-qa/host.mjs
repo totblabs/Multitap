@@ -44,7 +44,13 @@ store.consumeEnrollment(enrollment, machineUuid, { hostname: 'Probe', version: '
 const server = await buildServer({ store, vault: new Vault(randomBytes(32)), proxmox: Object.freeze({}),
   publicOrigin, allowInsecureHttp: true, relayOptions: { udp: { host: '127.0.0.1', port: Number(udpPort), media: true, logger: console,
     relays: { host: [{ host: '127.0.0.1', port: Number(udpPort) }], client: [{ host: new URL(publicOrigin).hostname, port: Number(udpPort) }] } } }, logger: { error: (...a) => say('broker error', ...a) } });
-server.prependListener('request', q => say('http', q.method, q.url.split('?')[0]));
+server.prependListener('request', (q, r) => {
+  const at = performance.now(), path = q.url.split('?')[0]; let read = 0; say('http', q.method, path); q.once('end', () => { read = performance.now() - at; });
+  // A sign-in always says how it was answered; anything else only when it was slow or had no answer.
+  r.once('close', () => { const ms = performance.now() - at; if (path.includes('/auth/login') || ms > 1000 || !r.writableFinished) say('http', q.method, path, r.writableFinished ? r.statusCode : 'NO ANSWER', `${ms | 0} ms, read after ${read | 0} ms`); });
+});
+// This process stood still: its answers were late for that reason.
+let beat = performance.now(); setInterval(() => { const now = performance.now(); if (now - beat > 700) say('THIS PROCESS STOOD STILL', `${now - beat - 200 | 0} ms`); beat = now; }, 200).unref();
 let refuse = false;
 server.prependListener('upgrade', (q, socket) => { say('upgrade', q.url.split('?')[0]); if (refuse && q.url.includes('/sessions/')) socket.destroy(); });
 server.listen(Number(port), '127.0.0.1'); await once(server, 'listening');

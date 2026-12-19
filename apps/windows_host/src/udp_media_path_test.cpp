@@ -713,7 +713,15 @@ void sessionEdge(){
   // A new session starts its own record: its first step gets a row though the minute is not over.
   begin();for(int n=0;n<20;++n)report(20000);report(31000);report(34000);
   require(session.takeEdge().has_value(),"Edge: a new session's first step back was held back by the session before it");
-  session.stop();require(!session.takeEdge(),"Edge: a stopped session kept a row");++passed;
+  // path-floor-v1: the way becomes 80 ms longer and stays so whatever is sent: one row, with how much longer.
+  require(!session.takeFloor(),"Floor: a row without a longer way");
+  const auto moving=[&](uint64_t rttUs){  // What the stream really carried in those 100 ms: it changes as the rate does.
+    const auto carried=uint32_t(session.target()/80);
+    for(int frame=0;frame<6;++frame){now+=16667;pts+=16667;std::vector<uint8_t> bytes(carried/6,0);bytes[0]=1;for(int i=0;i<8;++i)bytes[4+i]=uint8_t(pts>>(8*i));session.outgoing(false,bytes);}
+    session.udpFeedback(rttUs,400,0,carried,carried);};
+  for(int n=0;n<40;++n)moving(100000);
+  const auto longer=session.takeFloor();require(longer&&longer->queueMs>=79&&longer->queueMs<=81&&longer->kbps&&!session.takeFloor(),"Floor: the longer way left no journal row, or left it twice");
+  session.stop();require(!session.takeEdge()&&!session.takeFloor(),"Edge: a stopped session kept a row");++passed;
 }
 // office-rate-v1 (bitrate_controller.hpp, office_rate_record.hpp): a resting desktop at 8 Mbps sends a page at 24. The
 // target follows what arrived, the worker is told, and the Agent gets one journal row; a narrow path's pace is told too.

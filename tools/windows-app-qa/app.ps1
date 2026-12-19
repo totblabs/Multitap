@@ -112,7 +112,16 @@ function Run-Setup([string]$file) {
   $entry = Get-ItemProperty 'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall\MultitapClient'
   [ordered]@{ exit = $setup.ExitCode; version = (Get-Item $app).VersionInfo.ProductVersion; listed = $entry.DisplayVersion; seconds = $took; temp = $env:TEMP; running = @(App-Ids).Count }
 }
-function Sign-In { Type-Into 0 'probe'; Type-Into 1 'Probe-desk-1280'; $null = Click-Words $apps '^Sign in$' 15 }
+# Right after an installation this machine is busy for a while, and the server runs on it too: checking a password, which
+# takes two seconds here, took thirteen, and more than the fifteen the app waits. So first wait until it is calm.
+function Wait-Calm {
+  $at = Get-Date; $calm = 0
+  while ($calm -lt 3 -and ((Get-Date) - $at).TotalSeconds -lt 120) { if ((Get-CimInstance Win32_PerfFormattedData_PerfOS_Processor -Filter "Name='_Total'").PercentProcessorTime -lt 40) { $calm++ } else { $calm = 0 }; Start-Sleep 1 }
+  [int]((Get-Date) - $at).TotalSeconds
+}
+# The machine's own console can lie over an app that the setup opened: clicks and keys would go there.
+function Clear-View { Get-Process WindowsTerminal, conhost, OpenConsole -ErrorAction SilentlyContinue | ForEach-Object { foreach ($w in [ProbeView]::Windows($_.Id)) { [void][ProbeView]::ShowWindow($w.Key, 6) } }; Start-Sleep -Milliseconds 500 }
+function Sign-In { Clear-View; Type-Into 0 'probe'; Type-Into 1 'Probe-desk-1280'; $null = Click-Words $apps '^Sign in$' 15 }
 # A step that fails also says which words the app has on the screen.
 function App-Step([string]$name, [scriptblock]$run, [switch]$Needed) {
   if ($script:stopped) { $steps.Add([ordered]@{ name = $name; ok = $false; skipped = $script:stopped }); return }

@@ -7,6 +7,8 @@
 # it installs a display driver and, with the Host's own consent step, the certificate that driver is signed with.
 param([Parameter(Mandatory)][string]$Installer, [Parameter(Mandatory)][string]$Out, [string]$From = '', [string]$App = '', [string]$Before = '', [int]$SoakMinutes = 0, [int]$Seed = 1, [int]$RemoveAfter = 0)
 $ErrorActionPreference = 'Stop'
+# GitHub starts this below normal priority, and what it starts inherits that: not what a person gets.
+(Get-Process -Id $PID).PriorityClass = 'Normal'
 if ($env:MULTITAP_THROWAWAY_MACHINE -ne 'yes') { throw 'Set MULTITAP_THROWAWAY_MACHINE=yes on a machine made for this.' }
 $here = $PSScriptRoot; New-Item -ItemType Directory -Force $Out | Out-Null; $Out = (Resolve-Path $Out).Path; $Installer = (Resolve-Path $Installer).Path; if ($From) { $From = (Resolve-Path $From).Path }; if ($Before) { $Before = (Resolve-Path $Before).Path }; $appInstaller = if ($App) { (Resolve-Path $App).Path }
 $origin = 'http://127.0.0.1:8080'; $control = 'http://127.0.0.1:8181'
@@ -47,10 +49,12 @@ function Remove-Host([string]$log) {
   if ($entry.Count -ne 1) { throw "$($entry.Count) entries: $($entry.DisplayName -join ', ')" }
   # What the cleanup looks at first: is a display layout still to be put back, and which programs run.
   $private = Join-Path $env:ProgramData 'Multitap\Host\private'
-  $look = { [ordered]@{ programs = @(Get-CimInstance Win32_Process -Filter "Name like 'Multitap%'" | ForEach-Object { "$($_.ProcessId) session $($_.SessionId) $($_.CommandLine -replace '^"[^"]*\\', '')" })
+  $look = { [ordered]@{ programs = @(Get-CimInstance Win32_Process -Filter "Name like 'Multitap%'" | ForEach-Object { "$($_.ProcessId) session $($_.SessionId) $($_.CommandLine -replace '^"[^"]*\\', '') [$($_.ExecutablePath)]" })
     records = @(Get-ChildItem $private -File -ErrorAction SilentlyContinue | ForEach-Object { $phase = try { (Get-Content -LiteralPath $_.FullName -Raw | ConvertFrom-Json).phase } catch { 'not read' }; "$($_.Name): $phase" }) } }
   $before = & $look
   $at = Get-Date; $p = Start-Process msiexec.exe -ArgumentList '/x', $entry[0].PSChildName, '/passive', '/norestart', '/l*v', "`"$Out\$log`"" -PassThru; if (-not $p.WaitForExit(300000)) { $p.Kill(); throw 'not within 5 minutes' }
+  # How long the removal took, and apart from it what this looking around took.
+  $took = [int]((Get-Date) - $at).TotalSeconds
   $left = [ordered]@{}; $service = Get-Service MultitapHost -ErrorAction SilentlyContinue; if ($service) { $left.service = "$($service.Status)" }
   $files = @(Get-ChildItem (Join-Path $env:ProgramFiles 'Multitap') -Recurse -File -ErrorAction SilentlyContinue | Where-Object { $_.FullName -notlike '*\Multitap\Client\*' }); if ($files) { $left.files = @($files | Select-Object -First 5 -ExpandProperty FullName) }
   $nodes = @(Get-PnpDevice -Class Display -ErrorAction SilentlyContinue | Where-Object { $_.InstanceId -like 'ROOT\DISPLAY\*' }); if ($nodes) { $left.displays = @($nodes.InstanceId) }
@@ -58,11 +62,11 @@ function Remove-Host([string]$log) {
   $packages = @((& pnputil.exe /enum-drivers) -match 'sunshinevirtualdisplaydriver\.inf'); if ($packages) { $left.driver = $packages.Count }
   $programs = @(Get-Process Multitap* -ErrorAction SilentlyContinue); if ($programs) { $left.programs = @($programs.ProcessName) }
   # Windows and the Host's own programs may need a moment more; only what is left then counts.
-  Start-Sleep 5; $still = @(Get-CimInstance Win32_Process -Filter "Name like 'Multitap%'" | ForEach-Object { "$($_.ProcessId) session $($_.SessionId) $($_.CommandLine -replace '^"[^"]*\\', '')" }); if ($still) { $left.programs = $still } elseif ($left.Contains('programs')) { $left.Remove('programs') }
+  Start-Sleep 5; $still = @(Get-CimInstance Win32_Process -Filter "Name like 'Multitap%'" | ForEach-Object { "$($_.ProcessId) session $($_.SessionId) $($_.CommandLine -replace '^"[^"]*\\', '') [$($_.ExecutablePath)]" }); if ($still) { $left.programs = $still } elseif ($left.Contains('programs')) { $left.Remove('programs') }
   $events = @(Get-ChildItem (Join-Path $env:ProgramData 'Multitap') -Recurse -Filter 'events*.jsonl' -ErrorAction SilentlyContinue | Sort-Object LastWriteTime | ForEach-Object { [IO.File]::ReadAllLines($_.FullName) })
   $events | Select-Object -Last 400 | Set-Content (Join-Path $Out "$log.events.jsonl") -Encoding UTF8
   $cleanup = "$($events -match '"action":285' | Select-Object -Last 1)"; $after = & $look
-  [ordered]@{ exit = $p.ExitCode; seconds = [int]((Get-Date) - $at).TotalSeconds; left = $left; cleanup = $cleanup; before = $before; after = $after }
+  [ordered]@{ exit = $p.ExitCode; seconds = $took; looked = [int]((Get-Date) - $at).TotalSeconds - $took; left = $left; cleanup = $cleanup; before = $before; after = $after }
 }
 
 $os = Get-CimInstance Win32_OperatingSystem
@@ -77,6 +81,7 @@ $windows | ConvertTo-Json -Depth 4 | Write-Host
 $uuid = (Get-CimInstance Win32_ComputerSystemProduct).UUID.ToLowerInvariant()
 
 $broker = Start-Process node -ArgumentList (@("`"$here\server.mjs`"", $origin, $uuid, ([Uri]$control).Port) + @(if ($App) { 'line' })) -RedirectStandardOutput (Join-Path $Out 'server.log') -RedirectStandardError (Join-Path $Out 'server-errors.log') -PassThru -WindowStyle Hidden
+$broker.PriorityClass = 'High'
 $screen = $null; $sampler = $null
 try {
   $null = Step 'server' { (Wait-For 'the server' 30 { Invoke-RestMethod "$origin/healthz" }).version }
