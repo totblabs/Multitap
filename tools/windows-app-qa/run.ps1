@@ -52,21 +52,36 @@ public static class ProbeView {
     return r > 150 && g < 80 && b < 80 ? 0 : g > 120 && r < 80 && b < 110 ? 1 : b > 150 && r < 80 && g < 110 ? 2 : r > 170 && g > r * 0.85 && b < 90 ? 3 : -1; }
   // The test picture on the screen: red, green / blue, yellow quarters. x, y, width, height and how far (0 to 1000)
   // the white square on the middle line has walked (-1: not seen); null without the picture.
-  public static int[] Picture(IntPtr window) {
-    byte[] p; int stride; Rect inside; var corner = new Point();
-    if (IsIconic(window) || !GetClientRect(window, out inside) || !ClientToScreen(window, ref corner) || inside.Right < 40 || inside.Bottom < 40) return null;
-    int left = corner.X, top = corner.Y, w = inside.Right, h = inside.Bottom;
-    using (var image = new Bitmap(w, h, PixelFormat.Format32bppRgb)) {
-      using (var g = Graphics.FromImage(image)) g.CopyFromScreen(left, top, 0, 0, image.Size);
-      var data = image.LockBits(new Rectangle(0, 0, w, h), ImageLockMode.ReadOnly, PixelFormat.Format32bppRgb);
-      stride = data.Stride; p = new byte[stride * h]; Marshal.Copy(data.Scan0, p, 0, p.Length); image.UnlockBits(data);
-    }
-    var box = new int[4][]; const int step = 4;
-    for (int y = 0; y < h; y += step) for (int x = 0; x < w; x += step) { int c = Colour(p, y * stride + x * 4); if (c < 0) continue;
+  public static int[] Picture(IntPtr window) { int left, top; using (var image = Inside(window, out left, out top)) return image == null ? null : Picture(image, left, top); }
+  // The inside of the window as it is on the screen; null for a minimised one.
+  static Bitmap Inside(IntPtr window, out int left, out int top) {
+    Rect inside; var corner = new Point();
+    if (IsIconic(window) || !GetClientRect(window, out inside) || !ClientToScreen(window, ref corner) || inside.Right < 40 || inside.Bottom < 40) { left = top = 0; return null; }
+    left = corner.X; top = corner.Y; var image = new Bitmap(inside.Right, inside.Bottom, PixelFormat.Format32bppRgb);
+    using (var g = Graphics.FromImage(image)) g.CopyFromScreen(left, top, 0, 0, image.Size); return image;
+  }
+  static byte[] Pixels(Bitmap image, out int stride) {
+    var data = image.LockBits(new Rectangle(0, 0, image.Width, image.Height), ImageLockMode.ReadOnly, PixelFormat.Format32bppRgb);
+    stride = data.Stride; var p = new byte[stride * image.Height]; Marshal.Copy(data.Scan0, p, 0, p.Length); image.UnlockBits(data); return p;
+  }
+  // The middle of the app's amber button nearest to the top of the window (the note about the toolbar has one: "OK").
+  public static int[] Amber(IntPtr window) {
+    int left, top, stride; using (var image = Inside(window, out left, out top)) { if (image == null) return null; var p = Pixels(image, out stride); int x0 = 1 << 30, x1 = -1, y0 = -1, y1 = -1;
+      for (int y = 0; y < image.Height / 2; y += 2) { int row = 0, a = -1, b = -1; for (int x = 0; x < image.Width; x += 2) { int o = y * stride + x * 4; if (Math.Abs(p[o + 2] - 245) < 8 && Math.Abs(p[o + 1] - 166) < 8 && Math.Abs(p[o] - 35) < 12) { row++; if (a < 0) a = x; b = x; } }
+        if (row >= 10) { if (y0 < 0) y0 = y; y1 = y; x0 = Math.Min(x0, a); x1 = Math.Max(x1, b); } else if (y0 >= 0 && y1 - y0 >= 12) break; else { y0 = -1; x0 = 1 << 30; x1 = -1; } }
+      return y0 < 0 || y1 - y0 < 12 ? null : new[] { left + (x0 + x1) / 2, top + (y0 + y1) / 2 }; }
+  }
+  public static int[] Picture(Bitmap image, int left, int top) {
+    int stride, w = image.Width, h = image.Height; var p = Pixels(image, out stride); var box = new int[4][]; const int step = 4;
+    // A spot of one colour: an icon of the toolbar has reds and greens too, but no such spot.
+    for (int y = step * 2; y < h - step * 2; y += step) for (int x = step * 2; x < w - step * 2; x += step) { int c = Colour(p, y * stride + x * 4); if (c < 0) continue;
+      bool spot = true; for (int dy = -8; dy <= 8 && spot; dy += 8) for (int dx = -8; dx <= 8 && spot; dx += 8) spot = Colour(p, (y + dy) * stride + (x + dx) * 4) == c; if (!spot) continue;
       if (box[c] == null) box[c] = new[] { x, y, x, y }; var b = box[c]; b[0] = Math.Min(b[0], x); b[1] = Math.Min(b[1], y); b[2] = Math.Max(b[2], x); b[3] = Math.Max(b[3], y); }
     foreach (var b in box) if (b == null) return null;
     int[] red = box[0], green = box[1], blue = box[2], yellow = box[3];
     if (red[2] > green[0] + step || blue[2] > yellow[0] + step || red[3] > blue[1] + step || green[3] > yellow[1] + step) return null;
+    // The spots end 8 to 11 pixels inside the picture.
+    foreach (var b in box) { b[0] = Math.Max(0, b[0] - 8); b[1] = Math.Max(0, b[1] - 8); b[2] = Math.Min(w - 1, b[2] + 8); b[3] = Math.Min(h - 1, b[3] + 8); }
     int width = green[2] - red[0], height = blue[3] - red[1], middle = red[1] + height / 2, first = -1, last = -1; if (width < 40 || height < 40) return null;
     for (int x = red[0]; x <= green[2]; x++) { int o = middle * stride + x * 4; if (p[o] > 225 && p[o + 1] > 225 && p[o + 2] > 225) { if (first < 0) first = x; last = x; } }
     return new[] { left + red[0], top + red[1], width, height, first < 0 ? -1 : ((first + last) / 2 - red[0]) * 1000 / width };
@@ -123,9 +138,9 @@ function Connect {
   $null = Click-Words $apps '^Connect$' 10; $at = Get-Date
   $null = Wait-For 'session.start at the Host' 20 { (State).starts -gt $before.starts }; $started = [int]((Get-Date) - $at).TotalMilliseconds
   $p = Moving 'connect' 20; $s = State
-  # The note about the toolbar, once for a new user.
-  if (Find-Words $apps '^OK$') { $null = Click-Words $apps '^OK$' 5 }
-  [ordered]@{ startMs = $started; picture = $p; source = $s.source; encoded = $s.encoded; window = [bool](Session-Window) }
+  # The note about the toolbar, once for a new user. The desktop's window tells a screen reader no words: its button is found by its colour.
+  $note = [ProbeView]::Amber((Session-Window)); if ($note) { Click $note[0] $note[1]; Start-Sleep 1 }
+  [ordered]@{ startMs = $started; picture = $p; source = $s.source; encoded = $s.encoded; note = [bool]$note }
 }
 # A step that fails also says which words the app has on the screen.
 function App-Step([string]$name, [scriptblock]$run, [switch]$Needed) {
