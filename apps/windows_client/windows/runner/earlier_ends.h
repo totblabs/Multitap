@@ -31,8 +31,9 @@
 
 namespace multitap::earlier_ends {
 
-constexpr wchar_t kRunningKey[] = L"Software\\Multitap\\Running";
 constexpr wchar_t kProductKey[] = L"Software\\Multitap";
+constexpr wchar_t kRunningKey[] = L"\\Running";         // below it: volatile, the run's mark
+constexpr wchar_t kLastingKey[] = L"\\UpdateHandoff";  // below it: lasting, update_relaunch.hpp's
 constexpr wchar_t kReportedValue[] = L"EarlierEndsReported";
 constexpr wchar_t kExecutable[] = L"Multitap.exe";
 // How far back and how many: an app that crashes often says the same thing.
@@ -214,36 +215,6 @@ inline std::vector<End> Read(const std::wstring& executable, int64_t after_ms, s
   return ends;
 }
 
-// The run's own mark (see the top of the file). Begin: when the run before
-// this one began (Unix ms, 0 unknown) if it left its mark behind, no value if
-// it ended by itself. End: this run's ordinary end.
-class RunMark {
- public:
-  explicit RunMark(std::wstring key = kRunningKey) : key_(std::move(key)) {}
-  std::optional<int64_t> Begin() {
-    HKEY key = nullptr;
-    if (RegCreateKeyExW(HKEY_CURRENT_USER, key_.c_str(), 0, nullptr, REG_OPTION_VOLATILE, KEY_QUERY_VALUE | KEY_SET_VALUE, nullptr, &key, nullptr) != ERROR_SUCCESS) return std::nullopt;
-    DWORD process = 0, size = sizeof(process), type = 0;
-    const bool left = RegQueryValueExW(key, L"Process", nullptr, &type, reinterpret_cast<BYTE*>(&process), &size) == ERROR_SUCCESS && type == REG_DWORD;
-    uint64_t started = 0, now = uint64_t(NowMs());
-    size = sizeof(started);
-    if (RegQueryValueExW(key, L"Started", nullptr, &type, reinterpret_cast<BYTE*>(&started), &size) != ERROR_SUCCESS || type != REG_QWORD) started = 0;
-    const DWORD self = GetCurrentProcessId();
-    RegSetValueExW(key, L"Started", 0, REG_QWORD, reinterpret_cast<const BYTE*>(&now), sizeof(now));
-    begun_ = RegSetValueExW(key, L"Process", 0, REG_DWORD, reinterpret_cast<const BYTE*>(&self), sizeof(self)) == ERROR_SUCCESS;
-    RegCloseKey(key);
-    return left ? std::optional<int64_t>(int64_t(started)) : std::nullopt;
-  }
-  void End() {
-    if (begun_) RegDeleteKeyExW(HKEY_CURRENT_USER, key_.c_str(), 0, 0);
-    begun_ = false;
-  }
-
- private:
-  std::wstring key_;
-  bool begun_ = false;
-};
-
 // The newest event already reported, so a crash is said once.
 inline int64_t ReportedMs(const wchar_t* key = kProductKey) {
   uint64_t value = 0;
@@ -254,6 +225,65 @@ inline void SetReportedMs(int64_t at_ms, const wchar_t* key = kProductKey) {
   const uint64_t value = at_ms > 0 ? uint64_t(at_ms) : 0;
   RegSetKeyValueW(HKEY_CURRENT_USER, key, kReportedValue, REG_QWORD, &value, sizeof(value));
 }
+
+// The product's key must outlive the sign-in. Windows gives every key that one
+// call makes on its way that call's option, and refuses a lasting key below a
+// volatile one: a mark that was the first to need the product's key left no
+// place for an update's record (update_relaunch.hpp), and the app could not be
+// updated from inside. App 1.1.72 did that where no update had run before. A
+// volatile key holds only what is gone at the next sign-in anyway, so it is
+// made anew; the reported time, meant to last, is carried over.
+inline bool KeepProductKey(const std::wstring& product) {
+  const std::wstring lasting = product + kLastingKey;
+  const auto create = [&lasting] {
+    HKEY key = nullptr;
+    const LSTATUS status = RegCreateKeyExW(HKEY_CURRENT_USER, lasting.c_str(), 0, nullptr, REG_OPTION_NON_VOLATILE, KEY_QUERY_VALUE, nullptr, &key, nullptr);
+    if (status == ERROR_SUCCESS) RegCloseKey(key);
+    return status;
+  };
+  LSTATUS status = create();
+  if (status == ERROR_CHILD_MUST_BE_VOLATILE) {
+    const int64_t reported = ReportedMs(product.c_str());
+    if (RegDeleteTreeW(HKEY_CURRENT_USER, product.c_str()) != ERROR_SUCCESS) return false;
+    status = create();
+    if (status == ERROR_SUCCESS && reported) SetReportedMs(reported, product.c_str());
+  }
+  return status == ERROR_SUCCESS;
+}
+
+// The run's own mark (see the top of the file). Begin: when the run before
+// this one began (Unix ms, 0 unknown) if it left its mark behind, no value if
+// it ended by itself. End: this run's ordinary end.
+class RunMark {
+ public:
+  explicit RunMark(std::wstring product = kProductKey) : product_(std::move(product)), key_(product_ + kRunningKey) {}
+  std::optional<int64_t> Begin() {
+    DWORD process = 0, size = sizeof(process);
+    const bool left = RegGetValueW(HKEY_CURRENT_USER, key_.c_str(), L"Process", RRF_RT_REG_DWORD, nullptr, &process, &size) == ERROR_SUCCESS;
+    uint64_t started = 0, now = uint64_t(NowMs());
+    size = sizeof(started);
+    if (RegGetValueW(HKEY_CURRENT_USER, key_.c_str(), L"Started", RRF_RT_REG_QWORD, nullptr, &started, &size) != ERROR_SUCCESS) started = 0;
+    const auto lost = left ? std::optional<int64_t>(int64_t(started)) : std::nullopt;
+    // Only below a key that lasts: no mark is better than an app that cannot be updated.
+    HKEY key = nullptr;
+    if (!KeepProductKey(product_) ||
+        RegCreateKeyExW(HKEY_CURRENT_USER, key_.c_str(), 0, nullptr, REG_OPTION_VOLATILE, KEY_SET_VALUE, nullptr, &key, nullptr) != ERROR_SUCCESS)
+      return lost;
+    const DWORD self = GetCurrentProcessId();
+    RegSetValueExW(key, L"Started", 0, REG_QWORD, reinterpret_cast<const BYTE*>(&now), sizeof(now));
+    begun_ = RegSetValueExW(key, L"Process", 0, REG_DWORD, reinterpret_cast<const BYTE*>(&self), sizeof(self)) == ERROR_SUCCESS;
+    RegCloseKey(key);
+    return lost;
+  }
+  void End() {
+    if (begun_) RegDeleteKeyExW(HKEY_CURRENT_USER, key_.c_str(), 0, 0);
+    begun_ = false;
+  }
+
+ private:
+  std::wstring product_, key_;
+  bool begun_ = false;
+};
 
 // What the launcher's window answers the app with. The first question starts
 // the read on its own thread; a later one gets the answer.

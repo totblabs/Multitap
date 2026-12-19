@@ -10,7 +10,8 @@ import 'dart:io';
 /// that began a moment too early waited for seconds after the server was back,
 /// and the mouse and keyboard with it. While an attempt has no answer yet, a
 /// fresh one starts beside it; the first that is through is used and the
-/// others are closed.
+/// others are closed. A refusal is an answer: no further attempt starts after
+/// one, and those still open decide.
 ///
 /// An attempt ends where the connection stands (over TLS: with the server's
 /// certificate checked), before any request is sent on it. A single-use token
@@ -79,7 +80,9 @@ class _Race {
       _running.remove(task);
       _unanswered--;
       // An answer, even a refusal, is the result unless an attempt is still
-      // open: the one who asked decides when to try again.
+      // open: the one who asked decides when to try again. Windows reports a
+      // refusal only after 2 s, and attempts started meanwhile would hide it.
+      _next?.cancel();
       if (_result.isCompleted || _unanswered > 0) return;
       _settle();
       _result.completeError(error, trace);

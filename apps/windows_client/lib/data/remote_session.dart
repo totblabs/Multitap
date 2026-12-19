@@ -4488,13 +4488,19 @@ class RemoteSession extends ChangeNotifier {
   void _flushStats(int nowUs) {
     final values = _statsWindow.take(nowUs);
     if (values == null) return;
+    final report = <String, Object>{
+      ...values,
+      if (_tracks != null) 'monitors': _tracks.tracks.length,
+      ..._gamepadTally.take(granted: gamepad),
+      ..._resumeTally.take(),
+    };
+    assert(
+      streamStatsFields.containsAll(report.keys),
+      'dropped on the way out: '
+      '${report.keys.toSet().difference(streamStatsFields)}',
+    );
     try {
-      statsSink?.call({
-        ...values,
-        if (_tracks != null) 'monitors': _tracks.tracks.length,
-        ..._gamepadTally.take(granted: gamepad),
-        ..._resumeTally.take(),
-      });
+      statsSink?.call(report);
     } catch (_) {
       // Diagnostics never affect the session.
     }

@@ -100,6 +100,8 @@ class ClientDiagnostics {
           _batch != null ||
           _queue.isNotEmpty ||
           _isolatedRows.isNotEmpty);
+  /// Nothing is left to send. Never of a closed one: closing drops the rest.
+  bool get delivered => !_closed && !pending;
   bool get retryPending => _failures != 0;
   String? _sessionId;
   String? _sessionDesktop;

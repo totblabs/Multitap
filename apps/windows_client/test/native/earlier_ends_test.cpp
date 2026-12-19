@@ -12,6 +12,7 @@
 #include <vector>
 
 #include "earlier_ends.h"
+#include "../../../../native/windows_admin/update_relaunch.hpp"
 
 namespace ends = multitap::earlier_ends;
 
@@ -59,7 +60,7 @@ void Numbers() {
 }
 
 void Mark() {
-  const std::wstring key = L"Software\\MultitapEarlierEndsTest" + std::to_wstring(GetCurrentProcessId());
+  const std::wstring key = L"Software\\MultitapEarlierEndsTest" + std::to_wstring(GetCurrentProcessId()), running = key + ends::kRunningKey;
   {
     ends::RunMark first(key);
     Check(!first.Begin(), "the first run finds no mark");
@@ -79,14 +80,65 @@ void Mark() {
   Check(!fourth.Begin(), "and is found once");
   fourth.End();
   HKEY left = nullptr;
-  Check(RegOpenKeyExW(HKEY_CURRENT_USER, key.c_str(), 0, KEY_READ, &left) == ERROR_FILE_NOT_FOUND, "an ordinary end removes the key");
+  Check(RegOpenKeyExW(HKEY_CURRENT_USER, running.c_str(), 0, KEY_READ, &left) == ERROR_FILE_NOT_FOUND, "an ordinary end removes the mark");
   if (left) RegCloseKey(left);
+  RegDeleteTreeW(HKEY_CURRENT_USER, key.c_str());
 
   const std::wstring product = key + L"Product";
   Check(ends::ReportedMs(product.c_str()) == 0, "nothing was reported yet");
   ends::SetReportedMs(1797493697123, product.c_str());
   Check(ends::ReportedMs(product.c_str()) == 1797493697123, "the newest reported event is kept");
   RegDeleteKeyW(HKEY_CURRENT_USER, product.c_str());
+}
+
+// An update started inside the app writes its record below the product's key.
+bool UpdateCanBeRecorded(const std::wstring& product) {
+  multitap::relaunch::Record record;
+  record.fromVersion = "1.1.72";
+  record.toVersion = "1.1.73";
+  record.token = multitap::relaunch::NewToken();
+  record.created = multitap::relaunch::NowFileTime();
+  const multitap::relaunch::Store store(product + ends::kLastingKey);
+  return store.Write(multitap::relaunch::Product::Client, record) && store.Read(multitap::relaunch::Product::Client).has_value();
+}
+
+// The mark is made on a PC that never updated from inside the app, where the
+// product's key does not exist yet, and on one app 1.1.72 ran on.
+void ProductKey() {
+  const std::wstring product = L"Software\\MultitapEarlierEndsKeyTest" + std::to_wstring(GetCurrentProcessId()), running = product + ends::kRunningKey;
+  {
+    ends::RunMark mark(product);
+    Check(!mark.Begin(), "a new PC: the first run finds no mark");
+    Check(UpdateCanBeRecorded(product), "and an update can be recorded while the app runs");
+    ends::SetReportedMs(1797493697123, product.c_str());
+    mark.End();
+    ends::RunMark next(product);
+    Check(!next.Begin() && UpdateCanBeRecorded(product), "and on the next run");
+    Check(ends::ReportedMs(product.c_str()) == 1797493697123, "the reported event stays");
+    next.End();
+  }
+  RegDeleteTreeW(HKEY_CURRENT_USER, product.c_str());
+
+  // As 1.1.72 left it: its call made the product's key too.
+  HKEY key = nullptr;
+  Check(RegCreateKeyExW(HKEY_CURRENT_USER, running.c_str(), 0, nullptr, REG_OPTION_VOLATILE, KEY_SET_VALUE, nullptr, &key, nullptr) == ERROR_SUCCESS, "1.1.72's mark");
+  const DWORD process = 4;
+  const uint64_t started = uint64_t(ends::NowMs()) - 5000;
+  RegSetValueExW(key, L"Process", 0, REG_DWORD, reinterpret_cast<const BYTE*>(&process), sizeof(process));
+  RegSetValueExW(key, L"Started", 0, REG_QWORD, reinterpret_cast<const BYTE*>(&started), sizeof(started));
+  RegCloseKey(key);
+  ends::SetReportedMs(1797493697123, product.c_str());
+  Check(!UpdateCanBeRecorded(product), "1.1.72's key refuses an update's record");
+  ends::RunMark healed(product);
+  const auto lost = healed.Begin();
+  Check(lost && *lost == int64_t(started), "a run of 1.1.72 that went away is still told");
+  Check(UpdateCanBeRecorded(product), "an update can be recorded again");
+  Check(ends::ReportedMs(product.c_str()) == 1797493697123, "the reported event is carried over");
+  healed.End();
+  ends::RunMark after(product);
+  Check(!after.Begin(), "the mark is told once");
+  after.End();
+  RegDeleteTreeW(HKEY_CURRENT_USER, product.c_str());
 }
 
 void Print(const std::vector<ends::End>& list) {
@@ -147,6 +199,7 @@ int wmain(int argc, wchar_t** argv) {
   Fields();
   Numbers();
   Mark();
+  ProductKey();
   if (argc > 1 && !wcscmp(argv[1], L"--live")) Live();
   std::printf("earlier_ends: %d checks, %d failed\n", checks, failures);
   return failures ? 1 : 0;

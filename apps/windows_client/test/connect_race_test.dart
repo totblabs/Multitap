@@ -133,6 +133,29 @@ void main() {
     expect(run.connected.single.attempts, 2);
   });
 
+  // Windows tells a refusal only after 2 s. Attempts that kept starting
+  // meanwhile each hid the last one's refusal, and a server that was off was
+  // told after 7.5 s instead of 2.
+  test('after a refusal no further attempt starts', () async {
+    final attempts = [for (var i = 0; i < 6; i++) _Attempt()];
+    final run = race(attempts);
+    while (run.opened() < 2) {
+      await Future<void>.delayed(const Duration(milliseconds: 1));
+    }
+    attempts[0].answer.completeError(const SocketException('refused'));
+    await Future<void>.delayed(_step * 4);
+    expect(run.opened(), 2);
+    final failed = expectLater(
+      run.task.socket,
+      throwsA(
+        isA<SocketException>().having((e) => e.message, 'message', 'second'),
+      ),
+    );
+    attempts[1].answer.completeError(const SocketException('second'));
+    await failed;
+    expect(run.opened(), 2);
+  });
+
   test('the last error is told when every attempt failed', () async {
     final attempts = [_Attempt(), _Attempt()];
     final run = race(attempts, waits: 1);

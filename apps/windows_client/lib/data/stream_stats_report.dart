@@ -144,6 +144,13 @@ const streamStatsFields = <String>{
   // dropped to keep the playback queue within 200 ms (ms of 48 kHz audio).
   'mediaWaits',
   'audioDropMs',
+  // A session that found its way back after its socket was lost
+  // (session_resume.dart ResumeTally).
+  'resumes',
+  'resumeGapMs',
+  'resumeDials',
+  'resumeConnects',
+  'resumeConnectMs',
   // Where input -> frame goes (latest rolling p50/p95, us). Host clock
   // (absent from older Hosts): injection -> capture tick of the changed frame, that
   // tick -> encoder output. This PC's clock: tagged packet arrival -> native

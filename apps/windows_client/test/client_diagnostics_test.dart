@@ -7,6 +7,7 @@ import 'package:multitap_client/data/broker_api.dart';
 import 'package:multitap_client/data/client_diagnostics.dart';
 import 'package:multitap_client/data/client_build_version.dart';
 import 'package:multitap_client/data/product_log.dart';
+import 'package:multitap_client/data/session_resume.dart';
 import 'package:multitap_client/data/stream_stats_report.dart';
 
 import 'display_api_test.dart' show displayResponse;
@@ -613,15 +614,18 @@ void main() {
     for (var i = 0; i < 1000; i++) {
       log.record(LogEvent.viewportRequest, {'width': i});
     }
+    expect(reporter.delivered, isFalse);
     while (reporter.pending) {
       await reporter.flush();
     }
+    expect(reporter.delivered, isTrue);
     expect(reports.length, 8);
     expect(reports.every((r) => (r['events'] as List).length == 16), isTrue);
     reporter.close();
     log.record(LogEvent.streamEnd);
     await reporter.flush();
     expect(reports.length, 8);
+    expect(reporter.delivered, isFalse, reason: 'closing drops what is left');
     var attempts = 0;
     final unavailable = ClientDiagnostics(
       log: log,
@@ -637,6 +641,8 @@ void main() {
     log.record(LogEvent.streamStart);
     await unavailable.flush();
     expect(attempts, 1);
+    expect(unavailable.pending, isFalse);
+    expect(unavailable.delivered, isFalse, reason: 'the server refused them');
     unavailable.close();
     log.dispose();
   });
@@ -730,6 +736,41 @@ void main() {
     expect(row['values'], {'decodeFps10': 600, 'auto': true});
     expect(row['sessionId'], taskId);
     expect(row['mode'], 'stream');
+  });
+  // The reporter keeps only the fields it knows; a new one that is missing
+  // from that list is lost without a word (app 1.1.72 and these five).
+  test('What a resume took reaches the server', () async {
+    final client = DiagnosticClient()..ackStreamStats = true;
+    final api = HttpBrokerApi(
+      origin: Uri.parse('https://configured.invalid'),
+      client: client,
+      enableDiagnostics: true,
+      diagnosticsDesktopId: 'pve-149',
+      diagnosticsMode: 'stream',
+    );
+    addTearDown(api.close);
+    await api.desktops('token');
+    await api.flushDiagnostics();
+    final took =
+        (ResumeTally()..resumed(
+              gapMs: 9560,
+              dials: 3,
+              connected: (
+                attempts: 2,
+                elapsed: const Duration(milliseconds: 1080),
+              ),
+            ))
+            .take();
+    expect(took, hasLength(5));
+    api.recordStreamStats(
+      {'decodeFps10': 600, ...took},
+      sessionId: taskId,
+      desktopId: 'pve-149',
+    );
+    await api.flushDiagnostics();
+    final row = (client.reports.last['events'] as List).last;
+    expect(row['event'], 'streamStats');
+    expect(row['values'], {'decodeFps10': 600, ...took});
   });
   test(
     'Windows produced before the first acknowledgement are held, then sent',

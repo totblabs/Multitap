@@ -2453,8 +2453,9 @@ class HttpBrokerApi
             unawaited(
               earlierEnds?.report(
                 delivered: () async {
+                  final records = _diagnostics;
                   await flushDiagnostics();
-                  return _diagnostics?.pending == false;
+                  return records?.delivered == true;
                 },
               ),
             );
