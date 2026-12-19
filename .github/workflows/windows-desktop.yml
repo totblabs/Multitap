@@ -24,6 +24,10 @@ on:
         description: An earlier release (vX.Y.Z) installed first and updated under a running stream; empty skips the update
         type: string
         default: ''
+      before:
+        description: An earlier release (vX.Y.Z) whose Host is installed and removed first; empty skips it
+        type: string
+        default: ''
       soak:
         description: Minutes of mixed use after the test (0 to 330)
         type: number
@@ -46,7 +50,7 @@ on:
 permissions: {}
 
 concurrency:
-  group: windows-desktop-${{ github.ref }}-${{ inputs.draft }}-${{ inputs.soak || 0 }}-${{ inputs.seed || 1 }}-${{ inputs.from }}-${{ inputs.wait || 0 }}-${{ inputs.app || false }}
+  group: windows-desktop-${{ github.ref }}-${{ inputs.draft }}-${{ inputs.soak || 0 }}-${{ inputs.seed || 1 }}-${{ inputs.from }}-${{ inputs.wait || 0 }}-${{ inputs.app || false }}-${{ inputs.before }}
   cancel-in-progress: true
 
 jobs:
@@ -97,12 +101,14 @@ jobs:
           RELEASE: ${{ inputs.release }}
           DRAFT: ${{ inputs.draft }}
           FROM: ${{ inputs.from }}
+          BEFORE: ${{ inputs.before }}
           APP: ${{ inputs.app }}
         run: |
-          foreach ($v in $env:RELEASE, $env:FROM) { if ($v -and $v -notmatch '^v\d+\.\d+\.\d+$') { throw "A release is vX.Y.Z, not $v" } }
+          foreach ($v in $env:RELEASE, $env:FROM, $env:BEFORE) { if ($v -and $v -notmatch '^v\d+\.\d+\.\d+$') { throw "A release is vX.Y.Z, not $v" } }
           $tag = @(if ($env:RELEASE) { $env:RELEASE })
           if (-not $env:DRAFT) { New-Item -ItemType Directory installer | Out-Null; gh release download @tag --repo $env:GITHUB_REPOSITORY --pattern 'Multitap-Host-*.exe' --dir installer }
           if ($env:FROM) { New-Item -ItemType Directory earlier | Out-Null; gh release download $env:FROM --repo $env:GITHUB_REPOSITORY --pattern 'Multitap-Host-*.exe' --dir earlier; Get-ChildItem earlier | Format-Table Name, Length }
+          if ($env:BEFORE) { New-Item -ItemType Directory before | Out-Null; gh release download $env:BEFORE --repo $env:GITHUB_REPOSITORY --pattern 'Multitap-Host-*.exe' --dir before; Get-ChildItem before | Format-Table Name, Length }
           if (-not $env:DRAFT -and $env:APP -eq 'true') { gh release download @tag --repo $env:GITHUB_REPOSITORY --pattern 'Multitap-[0-9]*-windows-x64.exe' --dir installer/app }
           Get-ChildItem installer -Recurse | Format-Table Name, Length
       - name: The server's packages
@@ -121,6 +127,7 @@ jobs:
           $installer = @(Get-ChildItem installer -Filter *.exe)
           if ($installer.Count -ne 1) { throw "$($installer.Count) installers" }
           $more = @{}; if (Test-Path earlier) { $more.From = (Get-ChildItem earlier -Filter *.exe).FullName }
+          if (Test-Path before) { $more.Before = (Get-ChildItem before -Filter *.exe).FullName }
           if ($env:APP -eq 'true') { $more.App = (Get-ChildItem installer\app -Filter *.exe).FullName }
           & tools\windows-desktop-qa\run.ps1 -Installer $installer[0].FullName -Out desktop @more -SoakMinutes ([Math]::Min(330, [int]$env:SOAK)) -Seed ([int]$env:SEED) -RemoveAfter ([int]$env:WAIT)
           exit $LASTEXITCODE
