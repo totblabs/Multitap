@@ -23,7 +23,10 @@ public static class ProbeView {
   [DllImport("user32.dll")] static extern bool IsWindowVisible(IntPtr window);
   [DllImport("user32.dll")] static extern uint GetWindowThreadProcessId(IntPtr window, out uint process);
   [DllImport("user32.dll", CharSet = CharSet.Unicode)] static extern int GetWindowText(IntPtr window, StringBuilder text, int size);
-  [DllImport("user32.dll")] public static extern bool GetWindowRect(IntPtr window, out Rect rect);
+  [StructLayout(LayoutKind.Sequential)] struct Point { public int X, Y; }
+  [DllImport("user32.dll")] static extern bool GetClientRect(IntPtr window, out Rect rect);
+  [DllImport("user32.dll")] static extern bool ClientToScreen(IntPtr window, ref Point point);
+  [DllImport("user32.dll")] public static extern bool IsIconic(IntPtr window);
   [DllImport("user32.dll")] public static extern bool SetWindowPos(IntPtr window, IntPtr after, int x, int y, int w, int h, uint flags);
   [DllImport("user32.dll")] public static extern bool ShowWindow(IntPtr window, int how);
   [DllImport("user32.dll")] public static extern bool PostMessage(IntPtr window, uint message, IntPtr w, IntPtr l);
@@ -49,8 +52,10 @@ public static class ProbeView {
     return r > 150 && g < 80 && b < 80 ? 0 : g > 120 && r < 80 && b < 110 ? 1 : b > 150 && r < 80 && g < 110 ? 2 : r > 170 && g > r * 0.85 && b < 90 ? 3 : -1; }
   // The test picture on the screen: red, green / blue, yellow quarters. x, y, width, height and how far (0 to 1000)
   // the white square on the middle line has walked (-1: not seen); null without the picture.
-  public static int[] Picture(int left, int top, int w, int h) {
-    byte[] p; int stride;
+  public static int[] Picture(IntPtr window) {
+    byte[] p; int stride; Rect inside; var corner = new Point();
+    if (IsIconic(window) || !GetClientRect(window, out inside) || !ClientToScreen(window, ref corner) || inside.Right < 40 || inside.Bottom < 40) return null;
+    int left = corner.X, top = corner.Y, w = inside.Right, h = inside.Bottom;
     using (var image = new Bitmap(w, h, PixelFormat.Format32bppRgb)) {
       using (var g = Graphics.FromImage(image)) g.CopyFromScreen(left, top, 0, 0, image.Size);
       var data = image.LockBits(new Rectangle(0, 0, w, h), ImageLockMode.ReadOnly, PixelFormat.Format32bppRgb);
@@ -78,7 +83,7 @@ function State { Invoke-RestMethod "$control/state" }
 function Act([string]$name) { $null = Invoke-RestMethod -Method Post "$control/do/$name" }
 $apps = { App-Ids }
 function App-Ids { @(Get-Process Multitap -ErrorAction SilentlyContinue | ForEach-Object Id) }
-function Picture { $b = [Windows.Forms.Screen]::PrimaryScreen.Bounds; $p = [ProbeView]::Picture($b.X, $b.Y, $b.Width, $b.Height); if ($p) { [pscustomobject]@{ x = $p[0]; y = $p[1]; width = $p[2]; height = $p[3]; square = $p[4] } } }
+function Picture { $w = Session-Window; if (-not $w) { return }; $p = [ProbeView]::Picture($w); if ($p) { [pscustomobject]@{ x = $p[0]; y = $p[1]; width = $p[2]; height = $p[3]; square = $p[4] } } }
 # A picture that is there and moves. -Still: how many seconds it may stay as it was before the interruption.
 function Moving([string]$what, [int]$seconds, [scriptblock]$fits = { $true }, [int]$still = 8) {
   $at = Get-Date; $first = Wait-For "$what`: the picture" $seconds { $p = Picture; if ($p -and (& $fits $p)) { $p } }; $seen = [int]((Get-Date) - $at).TotalMilliseconds
@@ -117,7 +122,10 @@ function Connect {
   $before = State; $null = Click-Words $apps '^Stream$' 30; $null = Wait-For 'the question' 15 { Find-Words $apps '^Connect to Probe desktop' }
   $null = Click-Words $apps '^Connect$' 10; $at = Get-Date
   $null = Wait-For 'session.start at the Host' 20 { (State).starts -gt $before.starts }; $started = [int]((Get-Date) - $at).TotalMilliseconds
-  $p = Moving 'connect' 20; $s = State; [ordered]@{ startMs = $started; picture = $p; source = $s.source; encoded = $s.encoded; window = [bool](Session-Window) }
+  $p = Moving 'connect' 20; $s = State
+  # The note about the toolbar, once for a new user.
+  if (Find-Words $apps '^OK$') { $null = Click-Words $apps '^OK$' 5 }
+  [ordered]@{ startMs = $started; picture = $p; source = $s.source; encoded = $s.encoded; window = [bool](Session-Window) }
 }
 # A step that fails also says which words the app has on the screen.
 function App-Step([string]$name, [scriptblock]$run, [switch]$Needed) {
