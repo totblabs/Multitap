@@ -290,6 +290,15 @@ void trust(){
 }
 }
 
+// Which running programs a removal ends.
+void programs(){
+  const std::wstring root=L"C:\\Program Files\\Multitap\\Host\\";
+  check(hostProgram(L"c:\\program files\\multitap\\host\\bin\\MultitapHost.exe",L"MultitapHost.exe",root),"a program in the install's folder is ours");
+  check(hostProgram(L"C:\\Config.Msi\\555cc.rbf",L"MultitapHost.exe",root)&&hostProgram(L"d:\\config.msi\\1.rbf",L"MULTITAPHOSTSETTINGS.EXE",root),"a program of an earlier install, moved away by Windows Installer, is ours");
+  check(!hostProgram(L"C:\\Config.Msi\\555cc.rbf",L"notepad.exe",root)&&!hostProgram(L"C:\\Users\\a\\Config.Msi\\x.rbf",L"MultitapHost.exe",root),"another product's program, or another folder, is not");
+  check(!hostProgram(L"C:\\Program Files\\Multitap\\Client\\Multitap.exe",L"Multitap.exe",root)&&!hostProgram(L"C:\\Program Files\\Multitap\\Host",L"MultitapHost.exe",root)&&!hostProgram(L"",L"MultitapHost.exe",root)&&!hostProgram(L"C:\\x\\y.exe",L"y.exe",L""),"the app, the folder itself, an unknown path and an unknown folder are not");
+}
+
 // Any user can create Global\MultitapHostInstaller
 // (or the device-install lock) first. Only a lock of ours (opened, owned by
 // SYSTEM or Administrators) is an installer; any other is ignored and never
@@ -313,7 +322,7 @@ void phases(){
   bool refused=false;try{(void)recordPhase("phase");}catch(...){refused=true;}check(refused,"bytes that are no record are refused");
 }
 int main(){
-  requests();phases();upgrades();removals();blocked();trust();squattedLocks();
+  requests();phases();upgrades();removals();blocked();trust();programs();squattedLocks();
   std::printf("checks=%u failed=%u\n",checks,failed);
   return failed?1:0;
 }

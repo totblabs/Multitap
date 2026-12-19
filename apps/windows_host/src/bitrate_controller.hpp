@@ -175,6 +175,29 @@ class BitrateController {
   static constexpr double paceOwn = 3, paceRoom = 1.25, paceStep = 1.15, paceBack = 0.9, paceDeepest = 0.4, paceBurst = 1.3, paceSteady = 0.8;
   static constexpr uint64_t paceWaitFirstUs = 10000000, paceWaitLongestUs = 160000000, paceMemoryUs = 300000000, paceAgainUs = 400000;
 
+  // path-floor-v1: a delay that stands and is not our queue (UDP only). The floor the round trip is measured against rises by
+  // 2 ms a second, so that a queue is not learned as the path's own. A path that becomes longer by 80 ms all at once (another
+  // route, a VPN, a phone that leaves a wireless network, another flow that fills the link) then reads as a queue for forty
+  // seconds, and each cut finds it still standing: GitHub's Windows with a line of 40 ms each way put into a running stream,
+  // 2026-12-20: 23.7 to 2.7 Mbps and 30 pictures a second on a line without a limit or a loss.
+  // A queue of ours answers to what we send. While it stands the link is full: what arrives is what the link carries,
+  // whatever we send, and its depth stays the same only if we send just that. So: floorSpans spans of floorSpanUs in a row,
+  // each with its least round trip within floorFlat of the first one's (floorFlatMostUs at most), no loss, nearly everything
+  // arrived, and one in which floorVaried times as much arrived a second as in another: that is no queue of ours. The floor goes there at once, and the cuts made for it are given back (those of
+  // an application-limited stream whole, the others as after a dip: restoring). A shorter path shows at once, as before.
+  static constexpr uint64_t floorSpanUs = 500000; static constexpr size_t floorSpans = 3, floorSpansMost = 8;
+  static constexpr double floorFlat = 0.12, floorVaried = 1.25, floorArrived = 0.9; static constexpr int64_t floorFlatUs = 5000, floorFlatMostUs = 40000;
+
+  // path-noise-v1: a round trip that varies by itself (a phone's radio, a busy wireless network; UDP only). The rules above
+  // read every delay over the floor as a queue. Closed loop (udp_rate_loop_test.cpp, "a delay that varies"): a delay new
+  // every 100 ms, up to 40 ms and mostly little of it, took a video on a 300 Mbps link from 98 to 26 Mbps (path-edge-v1
+  // stepped back from a queue that was not there, again and again), and up to 80 ms took one on a 60 Mbps link to 5.
+  // How much it varies: a queue of ours only shrinks as fast as the link outruns what is sent, so a delay that falls from one
+  // report to the next while nothing was lowered for noiseQuietUs is not ours. The noiseRank-th largest such fall among the
+  // last noiseSpanUs (one pause of the path is one fall) is added to what counts as a standing queue, up to noiseMostUs.
+  static constexpr uint64_t noiseQuietUs = 600000, noiseSpanUs = 4000000; static constexpr size_t noiseRank = 4;
+  static constexpr int64_t noiseLeastUs = 10000, noiseMostUs = 60000; static constexpr size_t noiseReports = 4;
+
   BitrateController(int start, int maximum, int fps = 60)
       : maximum_(std::clamp(maximum, adaptiveMinimumBitrate, adaptiveMaximumBitrate)), floor_(adaptiveMinimumBitrate), fps_(std::clamp(fps, 1, 240)) {
     target_ = std::clamp(double(start), double(floor_), double(maximum_)); published_ = int(target_);
@@ -192,6 +215,13 @@ class BitrateController {
   void pathEdge(bool on) { edge_ = on; }
   // office-rate-v1: false: without its rules, as a Host before 1.1.82 (udp_rate_loop_test.cpp compares the two).
   void officeRate(bool on) { office_ = on; }
+  // path-floor-v1: how often a standing delay was taken for the path's own; false: never, as a Host before 1.1.88.
+  uint64_t floors() const { return floors_; }
+  double floorRoseMs() const { return double(floorRoseUs_) / 1000; }
+  void pathFloor(bool on) { floorRule_ = on; }
+  // path-noise-v1: how far the round trip varies by itself (ms); false: not asked, as a Host before 1.1.88.
+  double noiseMs() const { return double(noiseUs_) / 1000; }
+  void pathNoise(bool on) { noiseRule_ = on; }
   // How often a burst raised the target, how often the pace of bursts was lowered to what the path carried, and how
   // often the pacer's queue was full on a path with room (nothing cut).
   uint64_t proofs() const { return proofs_; }
@@ -308,6 +338,7 @@ class BitrateController {
     udpAtUs_ = 0; firstShort_ = false; openingArrival_ = 0; openingAtUs_ = 0; arrival_[0] = arrival_[1] = {}; restoreRate_ = 0; restoreAtUs_ = restoreFailedUs_ = 0; restoreJumped_ = false;
     proofRate_ = 0; proofClear_ = 0; proofSpan_ = proofBytes_ = 0; pace_ = 0; recent_[0] = recent_[1] = recent_[2] = 0; paceShortUs_ = paceFailedUs_ = paceTryUs_ = paceHoldUs_ = 0; paceWaitUs_ = paceWaitFirstUs; paceClear_ = 0; paceUsed_ = false;
     pauseAtUs_ = 0; edgeRuns_ = 0; edgeBeforeUs_ = edgeFirstUs_ = 0; raisedUs_ = edgeRateAtUs_ = 0; edgeRate_ = 0;
+    stands_.clear(); standRate_ = 0; falls_.clear(); noiseUs_ = 0; readUs_ = -1;
   }
   // One UDP FEEDBACK: the round trip (0 when it echoed no TAIL) and the datagrams
   // received and given up since the last. TAIL skips the pacer, so its round trip
@@ -351,12 +382,15 @@ class BitrateController {
     const bool shortfall = openingLoss || (told && before && shareOf(arrival_[0]) < arrivalShort && shareOf(arrival_[1]) < arrivalShort);
     const bool blackout = told && share < arrivalBlackout;
     if (rttUs) { baseline(nowUs, int64_t(rttUs)); standingDelayUs_ = standingExcessUs_ = std::max<int64_t>(0, int64_t(rttUs) - baseline_ - (office_ ? int64_t(lateUs) : 0)); delayAtUs_ = nowUs; }
+    if (noiseRule_ && rttUs) varying(nowUs, rttUs);
+    if (floorRule_) standing(nowUs, rttUs != 0, gap || lost || interval > 5000000, interval, sentBytes, std::min(arrivedBytes, sentBytes));
     // path-edge-v1: reports in a row whose queue stands (edgeStandsUs) and does not shrink by a tenth; the first
     // one's depth is kept for how far it grew since. A report that echoed no TAIL says nothing either way.
     if (rttUs) {
-      if (standingExcessUs_ >= edgeStandsUs() && (!edgeRuns_ || standingExcessUs_ * 10 >= edgeBeforeUs_ * 9)) { if (!edgeRuns_) edgeFirstUs_ = standingExcessUs_; ++edgeRuns_; }
+      const int64_t stands = noiseUs_ ? calmUs_ : standingExcessUs_;
+      if (stands >= edgeStandsUs() && (!edgeRuns_ || stands * 10 >= edgeBeforeUs_ * 9)) { if (!edgeRuns_) edgeFirstUs_ = stands; ++edgeRuns_; }
       else edgeRuns_ = 0;
-      edgeBeforeUs_ = standingExcessUs_;
+      edgeBeforeUs_ = stands;
     }
     const bool clear = !rttUs || standingExcessUs_ <= int64_t(pauseClearUs);
     // A pause shows as the gap (v2), and as a deep short report followed by a full one with the round trip back at
@@ -519,6 +553,41 @@ class BitrateController {
     if (target_ >= restoreDeep * before || (restoreFailedUs_ && nowUs - restoreFailedUs_ < restoreAgainUs)) return;
     restoreRate_ = std::max(restoreRate_, before); restoreAtUs_ = nowUs; restoreJumped_ = false;
   }
+  // How far the round trip varies by itself (above, noiseQuietUs). Every timed report.
+  void varying(uint64_t nowUs, uint64_t rttUs) {
+    const int64_t fell = readUs_ < 0 ? 0 : readUs_ - standingExcessUs_; readUs_ = standingExcessUs_;
+    while (!falls_.empty() && nowUs - falls_.front().atUs > noiseSpanUs) falls_.pop_front();
+    if (fell > 0 && nowUs - lastOveruseUs_ > noiseQuietUs + 2 * rttUs) falls_.push_back({nowUs, fell});
+    int64_t top[noiseRank] = {};
+    for (const auto& one : falls_) { int64_t value = one.byUs; for (auto& kept : top) if (value > kept) std::swap(value, kept); }
+    noiseUs_ = top[noiseRank - 1] < noiseLeastUs ? 0 : std::min(noiseMostUs, top[noiseRank - 1]);
+    least_[leastAt_++ % noiseReports] = standingExcessUs_; calmUs_ = standingExcessUs_;
+    if (noiseUs_) for (const int64_t value : least_) calmUs_ = std::min(calmUs_, value);
+  }
+  // Is the delay that stands our queue (above, floorSpanUs)? Every report.
+  void standing(uint64_t nowUs, bool timed, bool broken, uint64_t interval, uint64_t sent, uint64_t arrived) {
+    if (broken || (timed && standingExcessUs_ <= overuseExcessUs)) { stands_.clear(); if (!broken) standRate_ = 0; return; }
+    if (stands_.empty() && !timed) return;
+    if (!stands_.empty() && nowUs - stands_.back().fromUs >= floorSpanUs) {
+      const auto& first = stands_.front(); const auto& last = stands_.back();
+      if (last.least == std::numeric_limits<int64_t>::max() || std::abs(last.least - first.least) > std::clamp(int64_t(floorFlat * double(first.least)), floorFlatUs, floorFlatMostUs)) stands_.erase(stands_.begin(), stands_.end() - 1);
+      if (stands_.back().least == std::numeric_limits<int64_t>::max()) stands_.clear();
+      if (stands_.size() >= floorSpans) {
+        double most = 0, fewest = std::numeric_limits<double>::max(); uint64_t out = 0, in = 0; int64_t least = std::numeric_limits<int64_t>::max();
+        for (const auto& span : stands_) { const double carried = double(span.arrived) / double(std::max<uint64_t>(span.tookUs, 1)); most = std::max(most, carried); fewest = std::min(fewest, carried); out += span.sent; in += span.arrived; least = std::min(least, span.least); }
+        if (out && most >= floorVaried * fewest && double(in) >= floorArrived * double(out)) {
+          floorRoseUs_ = least; baseline_ += least; buckets_.assign(1, Bucket{nowUs / 1000000, baseline_}); ++floors_;
+          standingDelayUs_ = standingExcessUs_ = std::max<int64_t>(0, standingExcessUs_ - least);
+          readUs_ = -1; for (auto& value : least_) value = std::max<int64_t>(0, value - least);
+          if (standRate_ > target_ && !limitedPending_) { restoreRate_ = std::max(restoreRate_, standRate_); restoreAtUs_ = nowUs; restoreFailedUs_ = 0; restoreJumped_ = false; congestionVideo_ = 0; }
+          stands_.clear(); standRate_ = 0; return;
+        }
+        if (stands_.size() > floorSpansMost) stands_.pop_front();
+      }
+    }
+    if (stands_.empty() || nowUs - stands_.back().fromUs >= floorSpanUs) stands_.push_back({nowUs, std::numeric_limits<int64_t>::max(), 0, 0, 0});
+    auto& span = stands_.back(); span.tookUs += interval; span.sent += sent; span.arrived += arrived; if (timed) span.least = std::min(span.least, standingExcessUs_);
+  }
   // The last reports say the path has room: heard lately, no loss for a second, no standing queue.
   bool clearPath(uint64_t nowUs) const {
     return udpAtUs_ && nowUs - udpAtUs_ < pauseGapUs && standingExcessUs_ < probeExcessUs && (!lossSeenUs_ || nowUs - lossSeenUs_ >= 1000000);
@@ -595,7 +664,7 @@ class BitrateController {
     // retransmission) leaves one that already shrinks and drains on its own.
     const bool growing = excess * 10 >= previousExcessUs_ * 9;
     previousExcessUs_ = excess;
-    const bool over = excess > overuseExcessUs && growing;
+    const bool over = excess > overuseExcessUs + noiseUs_ && growing;
     overuseRuns_ = over ? overuseRuns_ + 1 : 0;
     if (excess <= overuseExcessUs) { cutDelayUs_ = 0; limitedPending_ = false; }
     // Spurious-cut undo: a link stall looks like a capacity drop for its first
@@ -627,6 +696,7 @@ class BitrateController {
         // A queue that drains anyway restores the rate before the series.
         limitedCut_ = limited(nowUs) || (office_ && udpAtUs_ && !steady(nowUs));  // office-rate-v1: a page just begun
         cutting(!limitedCut_);
+        if (standRate_ <= 0) standRate_ = target_;
         if (limitedCut_ && !limitedPending_) limitedRestore_ = target_;
         limitedPending_ = limitedCut_;
         undoTarget_ = limitedCut_ ? limitedRestore_ : target_; undoCongestion_ = congestionVideo_; undoCongestionAtUs_ = congestionAtUs_; undoUntilUs_ = nowUs + (limitedCut_ ? 3000000 : 1000000);
@@ -646,7 +716,7 @@ class BitrateController {
     }
     // path-edge-v1 (above): the queue our own raise is filling. One step back for one raise, at once; the way back to
     // the rate it left is the gentle one.
-    if (edge_ && edgeRuns_ && excess >= edgeFirstUs_ + edgeGrowUs && raisedUs_ && nowUs - raisedUs_ <= edgePushUs && nowUs >= holdUntilUs_ && !encoderLimited_ && !paused && !limited(nowUs)) {
+    if (edge_ && edgeRuns_ && (noiseUs_ ? calmUs_ : excess) >= edgeFirstUs_ + edgeGrowUs && raisedUs_ && nowUs - raisedUs_ <= edgePushUs && nowUs >= holdUntilUs_ && !encoderLimited_ && !paused && !limited(nowUs)) {
       cutting(true);
       edgeRate_ = target_; edgeRateAtUs_ = nowUs;
       target_ = std::clamp(edgeBack * target_, double(floor_), double(maximum_));
@@ -736,12 +806,18 @@ class BitrateController {
   // path-edge-v1: reports in a row with a standing queue, the queue of the last and of the first of them, the last raise by probing.
   // A frame takes its own time through the path's narrowest link and the TAIL behind it waits for part of that: at
   // 30-60 pictures a second on a narrow link the round trip reads 10-17 ms above its floor with no queue behind it.
-  int64_t edgeStandsUs() const { return std::max<int64_t>(probeExcessUs, int64_t(edgeFrameShare * 1e6 / fps_)); }
+  int64_t edgeStandsUs() const { return std::max<int64_t>(probeExcessUs, int64_t(edgeFrameShare * 1e6 / fps_)) + noiseUs_ / 4; }
   int edgeRuns_ = 0; int64_t edgeBeforeUs_ = 0, edgeFirstUs_ = 0; uint64_t raisedUs_ = 0, edges_ = 0, edgeRateAtUs_ = 0; double edgeRate_ = 0; bool edge_ = true;
   // office-rate-v1.
   bool office_ = true; double proofRate_ = 0; int proofClear_ = 0; uint64_t proofSpan_ = 0, proofBytes_ = 0, proofs_ = 0, pacings_ = 0, backlogs_ = 0;
   double pace_ = 0, recent_[3] = {};  // recent_: the arrived rates of the last three reports
   uint64_t paceShortUs_ = 0, paceFailedUs_ = 0, paceTryUs_ = 0, paceHoldUs_ = 0, paceWaitUs_ = paceWaitFirstUs; int paceClear_ = 0; bool paceUsed_ = false;
+  // path-floor-v1: spans of a standing delay (the least of it, what was sent and arrived), the rate before the cuts for it.
+  struct Stand { uint64_t fromUs; int64_t least; uint64_t tookUs, sent, arrived; };  // tookUs: what its reports cover, longer after one that was lost
+  std::deque<Stand> stands_; double standRate_ = 0; uint64_t floors_ = 0; int64_t floorRoseUs_ = 0; bool floorRule_ = true;
+  // path-noise-v1: falls of the delay nothing of ours explains, the last reading (-1: none).
+  struct Fall { uint64_t atUs; int64_t byUs; };
+  std::deque<Fall> falls_; int64_t noiseUs_ = 0, readUs_ = -1, least_[noiseReports] = {}, calmUs_ = 0; size_t leastAt_ = 0; bool noiseRule_ = true;
   double undoTarget_ = 0, undoCongestion_ = 0, limitedRestore_ = 0, idleRestore_ = 0;
   int64_t standingDelayUs_ = 0, standingExcessUs_ = 0, relayExcessUs_ = 0, previousExcessUs_ = 0, cutDelayUs_ = 0, baseline_ = 0;
   int overuseRuns_ = 0;

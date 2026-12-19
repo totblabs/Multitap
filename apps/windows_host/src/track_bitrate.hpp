@@ -174,6 +174,8 @@ class TrackBitrateSession {
   void udpBacklog() { std::lock_guard lock(mutex_); if (controller_) apply(controller_->udpBacklog(micros())); }
   // path-edge-v1 (path_edge_record.hpp): the journal row a step back is due, once; the caller writes it.
   std::optional<PathEdgeGate::Row> takeEdge() { std::lock_guard lock(mutex_); return std::exchange(edgeRow_, std::nullopt); }
+  // path-floor-v1, the same: a longer path was learned.
+  std::optional<PathEdgeGate::Row> takeFloor() { std::lock_guard lock(mutex_); return std::exchange(floorRow_, std::nullopt); }
   // stream.tracks.stats of this session: the target of all outputs, the
   // ceiling, what the controller sees, and each output's share.
   void annotate(Json& stats) {
@@ -207,7 +209,7 @@ class TrackBitrateSession {
   struct Output { uint8_t id = 0; uint64_t area = 0; int share = 0; std::deque<std::pair<uint64_t, size_t>> usage; size_t bytes = 0; };
   static uint32_t read32(const std::vector<uint8_t>& b, size_t at) { return uint32_t(b[at]) | uint32_t(b[at + 1]) << 8 | uint32_t(b[at + 2]) << 16 | uint32_t(b[at + 3]) << 24; }
   static uint64_t read64(const std::vector<uint8_t>& b, size_t at) { return uint64_t(read32(b, at)) | uint64_t(read32(b, at + 4)) << 32; }
-  void reset() { controller_.reset(); session_.clear(); wake_ = {}; outputs_.clear(); legs_.clear(); round_.clear(); topology_ = 0; udp_ = pending_ = false; lastSplitUs_ = lastTickUs_ = 0; edge_ = PathEdgeGate{}; edgeRow_.reset(); office_ = OfficeRateGate{}; officeRow_.reset(); }
+  void reset() { controller_.reset(); session_.clear(); wake_ = {}; outputs_.clear(); legs_.clear(); round_.clear(); topology_ = 0; udp_ = pending_ = false; lastSplitUs_ = lastTickUs_ = 0; edge_ = floor_ = PathEdgeGate{}; edgeRow_.reset(); floorRow_.reset(); office_ = OfficeRateGate{}; officeRow_.reset(); }
   uint64_t micros() const { if (clock_) return clock_(); return uint64_t(std::chrono::duration_cast<std::chrono::microseconds>(Clock::now() - origin_).count()) + 1; }
   // A new topology: its outputs, and a floor that is the sum of theirs.
   void metadata(const Json& value, uint64_t now) {
@@ -267,13 +269,14 @@ class TrackBitrateSession {
     const auto path = [](uint64_t whole, uint64_t own) { return whole > own ? whole - own : uint64_t(0); };
     for (const auto& [leg, report] : round_) { if (report.rttUs && (!rtt || path(report.rttUs, report.lateUs) > path(rtt, late))) { rtt = report.rttUs; late = report.lateUs; } received += report.received; lost += report.lost; arrived += report.arrivedBytes; sent += report.sentBytes; }
     round_.clear();
-    const auto now = micros(); const uint64_t edges = controller_->edges(); const OfficeRateGate::Counts counts = officeCounts(*controller_); const int from = controller_->target();
+    const auto now = micros(); const uint64_t edges = controller_->edges(), floors = controller_->floors(); const OfficeRateGate::Counts counts = officeCounts(*controller_); const int from = controller_->target();
     apply(controller_->udpFeedback(now, rtt, received, lost, arrived, sent, late));
     if (const auto row = office_.changed(now, counts, officeCounts(*controller_), from, controller_->target(), controller_->pace(now))) officeRow_ = row;
     // path-edge-v1: this round stepped the rate back from the path's edge.
     if (controller_->edges() != edges) if (const auto row = edge_.stepped(now, from, controller_->standingExcessMs())) edgeRow_ = row;
+    if (controller_->floors() != floors) if (const auto row = floor_.stepped(now, controller_->target(), controller_->floorRoseMs(), controller_->noiseMs())) floorRow_ = row;
   }
-  PathEdgeGate edge_; std::optional<PathEdgeGate::Row> edgeRow_;
+  PathEdgeGate edge_, floor_; std::optional<PathEdgeGate::Row> edgeRow_, floorRow_;
   OfficeRateGate office_; std::optional<OfficeRateGate::Row> officeRow_;
   uint32_t topology_ = 0;
   int fps_ = 60;

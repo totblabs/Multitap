@@ -1,6 +1,7 @@
 import 'package:flutter/material.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:multitap_client/data/appearance_settings.dart';
+import 'package:multitap_client/l10n/l10n.dart';
 import 'package:multitap_client/ui/app_palette.dart';
 import 'package:multitap_client/ui/sign_in_screen.dart';
 import 'package:multitap_client/ui/themed_app.dart';
@@ -196,6 +197,62 @@ void main() {
       await submit();
       expect(password(), isEmpty, reason: 'the server said it is wrong');
       expect(dot(), p.green);
+    },
+  );
+
+  testWidgets(
+    'A sign-in without an ID or a password says so and sends nothing',
+    (tester) async {
+      final sent = <(String, String)>[];
+      final memory = TestLoginMemory();
+      Future<void> show(String server) async {
+        await tester.pumpWidget(
+          ThemedApp(
+            appearance: AppAppearance(),
+            home: SignInScreen(
+              onLogin: (name, password) async {
+                sent.add((name, password));
+                return SignInResult.unreachable;
+              },
+              serverOrigin: Uri.parse(server),
+              onServerChanged: (_) async {},
+              loginMemory: memory,
+            ),
+          ),
+        );
+        await tester.pumpAndSettle();
+      }
+
+      await show('https://cloud.example.com');
+      final id = find.byKey(const Key('sign-in-id'));
+      final password = find.byKey(const Key('sign-in-password'));
+      final error = find.byKey(const Key('login-error'));
+      Future<void> press() async {
+        await tester.tap(find.byKey(const Key('login-submit')));
+        await tester.pumpAndSettle();
+      }
+
+      await press();
+      expect(error, findsOneWidget);
+      await tester.enterText(id, 'alice');
+      await tester.pumpAndSettle();
+      expect(error, findsNothing, reason: 'typing takes the message away');
+      await press();
+      expect(error, findsOneWidget, reason: 'an ID without a password');
+      expect(tester.widget<Text>(error).data, l10n.enterIdPassword);
+      await tester.enterText(password, 'synthetic');
+      await tester.pumpAndSettle();
+      expect(error, findsNothing);
+      expect(sent, isEmpty);
+      await press();
+      expect(sent, [('alice', 'synthetic')]);
+      expect(error, findsNothing);
+
+      await tester.enterText(password, '');
+      await press();
+      expect(error, findsOneWidget);
+      await show('https://other.example.com');
+      expect(error, findsNothing, reason: 'it was said of the other server');
     },
   );
 }

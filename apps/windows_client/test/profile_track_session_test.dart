@@ -108,7 +108,10 @@ class Fixture {
     await f.flush();
     socket.incoming.add(f.packet(0));
     socket.incoming.add(f.packet(1));
-    await Future<void>.delayed(const Duration(milliseconds: 1100));
+    // The session looks at its decoders once a second; a busy computer is late.
+    for (var waits = 0; !session.frameReady && waits < 100; waits++) {
+      await Future<void>.delayed(const Duration(milliseconds: 100));
+    }
     expect(session.frameReady, true);
   }
 
@@ -176,29 +179,38 @@ void main() {
     await x.close();
   });
 
-  test('An output change whose size check ends while the Host is away is not sent', () async {
-    final probe = Completer<DecoderAdmission>();
-    final x = Fixture(probe: probe);
-    await x.start();
-    final changing = x.session.resizeTracks(r.nextPlan());
-    await f.flush();
-    x.send({'type': 'session.resuming', 'sessionId': 'track-session'});
-    await f.flush();
-    expect(x.session.resuming, isTrue);
-    probe.complete(DecoderAdmission(DecoderLimits.safeDefault, [
-      for (final t in r.nextPlan().outputs) StreamSourceSize(t.width, t.height),
-    ]));
-    expect(
-      await changing.timeout(const Duration(seconds: 1), onTimeout: () => true),
-      isFalse,
-    );
-    expect(x.session.resizing, isFalse);
-    expect(
-      x.socket.sent.where((e) => e['type'] == 'stream.tracks.resize'),
-      isEmpty,
-    );
-    await x.close();
-  });
+  test(
+    'An output change whose size check ends while the Host is away is not sent',
+    () async {
+      final probe = Completer<DecoderAdmission>();
+      final x = Fixture(probe: probe);
+      await x.start();
+      final changing = x.session.resizeTracks(r.nextPlan());
+      await f.flush();
+      x.send({'type': 'session.resuming', 'sessionId': 'track-session'});
+      await f.flush();
+      expect(x.session.resuming, isTrue);
+      probe.complete(
+        DecoderAdmission(DecoderLimits.safeDefault, [
+          for (final t in r.nextPlan().outputs)
+            StreamSourceSize(t.width, t.height),
+        ]),
+      );
+      expect(
+        await changing.timeout(
+          const Duration(seconds: 1),
+          onTimeout: () => true,
+        ),
+        isFalse,
+      );
+      expect(x.session.resizing, isFalse);
+      expect(
+        x.socket.sent.where((e) => e['type'] == 'stream.tracks.resize'),
+        isEmpty,
+      );
+      await x.close();
+    },
+  );
 
   test('HTTP group negotiation is explicit and rejects downgrade, unsolicited upgrade and incomplete capability tuples', () async {
     final client = ApiClient()

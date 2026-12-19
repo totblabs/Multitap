@@ -3109,6 +3109,12 @@ class HttpBrokerApi
             throw const BrokerException('invalid_response', 409);
           }
         }
+        // Not an ID or a password any account has (an ID of one letter).
+        if (path == '/api/v1/auth/login' &&
+            response.statusCode == 400 &&
+            error?['code'] == 'invalid_credentials_format') {
+          throw const BrokerException('invalid_credentials', 400);
+        }
         if (path == '/api/v1/auth/login' &&
             requestPcLoginReplacement &&
             loginIntent == PcLoginIntent.confirmable &&

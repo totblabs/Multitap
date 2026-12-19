@@ -82,6 +82,9 @@ class _SignInScreenState extends State<SignInScreen> {
   bool _idFocused = false;
   bool _rememberPassword = false;
   bool _submitting = false;
+
+  /// 로그인 was pressed without an ID or a password: said here, nothing is sent.
+  bool _missing = false;
   // With no server yet, the address form is the first thing to fill in, so
   // it starts open.
   late bool _serverOpen = widget.serverOrigin == null;
@@ -147,6 +150,7 @@ class _SignInScreenState extends State<SignInScreen> {
       _password.clear();
       _rememberPassword = false;
       _memoryError = null;
+      _missing = false;
       _unreachable = false;
       unawaited(_restoreRemembered());
     } else if (oldWidget.restorePassword != widget.restorePassword) {
@@ -170,6 +174,7 @@ class _SignInScreenState extends State<SignInScreen> {
       }
       final allowed = passwordMemoryAllowed(origin);
       setState(() {
+        _missing = false;
         _id.text = remembered.username;
         _password.text = widget.restorePassword && allowed
             ? remembered.password ?? ''
@@ -191,6 +196,7 @@ class _SignInScreenState extends State<SignInScreen> {
 
   void _usernameChanged(String value) {
     final revision = ++_editRevision;
+    _missing = false;
     if (widget.error != null) widget.onEdited?.call();
     final origin = widget.serverOrigin;
     if (origin == null) return;
@@ -232,6 +238,11 @@ class _SignInScreenState extends State<SignInScreen> {
     if (widget.busy || _submitting || widget.serverOrigin == null) return;
     final username = _id.text.trim();
     var password = _password.text;
+    if (username.isEmpty || password.isEmpty) {
+      if (widget.error != null) widget.onEdited?.call();
+      setState(() => _missing = true);
+      return;
+    }
     final origin = widget.serverOrigin!;
     // Over HTTP nothing is remembered, and a password stored earlier is
     // forgotten by this sign-in.
@@ -241,6 +252,7 @@ class _SignInScreenState extends State<SignInScreen> {
     final messenger = ScaffoldMessenger.of(context);
     setState(() {
       _submitting = true;
+      _missing = false;
       _memoryError = null;
     });
     try {
@@ -664,6 +676,7 @@ class _SignInScreenState extends State<SignInScreen> {
 
   List<Widget> _loginFields(AppPalette palette, {required bool compact}) {
     final working = widget.busy || _submitting;
+    final error = _missing ? l10n.enterIdPassword : widget.error;
     final configured = widget.serverOrigin != null;
     // HTTP server: 비밀번호 기억 is off and disabled, with one plain line.
     final passwordMemory =
@@ -700,8 +713,11 @@ class _SignInScreenState extends State<SignInScreen> {
           onChanged: (_) {
             _editRevision++;
             if (widget.error != null) widget.onEdited?.call();
-            if (_memoryError != null) {
-              setState(() => _memoryError = null);
+            if (_memoryError != null || _missing) {
+              setState(() {
+                _memoryError = null;
+                _missing = false;
+              });
             }
           },
           autocorrect: false,
@@ -778,9 +794,9 @@ class _SignInScreenState extends State<SignInScreen> {
             mainAxisSize: MainAxisSize.min,
             crossAxisAlignment: CrossAxisAlignment.stretch,
             children: [
-              if (widget.error != null)
-                AppStatusLine(widget.error!, textKey: const Key('login-error')),
-              if (widget.error != null && _memoryError != null)
+              if (error != null)
+                AppStatusLine(error, textKey: const Key('login-error')),
+              if (error != null && _memoryError != null)
                 const SizedBox(height: 4),
               if (_memoryError != null)
                 AppStatusLine(

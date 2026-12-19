@@ -1256,7 +1256,7 @@ class ServiceBridge final : public AgentBridge {
         [this](const std::string& value){return tracks_.send(true,{value.begin(),value.end()});},
         [this,expected=id_](const Json& value){trackControl(jsonObject(value),expected,true);},
         [this]{SetEvent(relayWake_.value);},
-        [this](const std::string& track,uint64_t rtt,uint32_t received,uint32_t lost,uint32_t arrivedBytes,uint32_t sentBytes,uint32_t lateUs){const int share=trackRate_.udpFeedback(track,rtt,received,lost,arrivedBytes,sentBytes,lateUs);if(const auto edge=trackRate_.takeEdge())recordPathEdge(*edge);if(const auto office=trackRate_.takeOffice())recordOfficeRate(*office);return share;},
+        [this](const std::string& track,uint64_t rtt,uint32_t received,uint32_t lost,uint32_t arrivedBytes,uint32_t sentBytes,uint32_t lateUs){const int share=trackRate_.udpFeedback(track,rtt,received,lost,arrivedBytes,sentBytes,lateUs);if(const auto edge=trackRate_.takeEdge())recordPathEdge(*edge);if(const auto floor=trackRate_.takeFloor())recordPathFloor(*floor);if(const auto office=trackRate_.takeOffice())recordOfficeRate(*office);return share;},
         [this](const std::string& track,bool onUdp){return trackRate_.udpPath(track,onUdp);},
         [this]{trackRate_.udpBacklog();},
         recordCardGap,[this](const std::string& track){return trackRate_.udpPace(track);}},relativeMouseTrackSessionRequested(request)));}catch(...){ }

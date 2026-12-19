@@ -50,6 +50,8 @@ struct Scenario {
   std::function<double(uint64_t)> capacity = [](uint64_t) { return 60e6; };
   std::function<Content(uint64_t)> content = [](uint64_t) { return Content::game; };
   double lossPct = 0;          // random loss on the way to the client
+  // The way to the Host (the client's reports and its other small datagrams): random loss, and a delay of another flow's.
+  double reportLossPct = 0; std::function<uint64_t(uint64_t)> reportDelay;
   // A wireless last hop that goes off the air (a scan): from each of these times, for pauseUs, nothing
   // passes either way. The access point holds up to holdBytes for the client and drops the rest; all
   // of it leaves when the pause ends. Field 2026-11-24 (a viewing PC on Wi-Fi): 0.3 s, one to five
@@ -96,6 +98,10 @@ struct Scenario {
   // path-edge-v1 (bitrate_controller.hpp): a queue the rate's own raise is filling is stepped back from. false: a
   // Host before 1.1.69.
   bool edgeRule = true;
+  // path-floor-v1 (bitrate_controller.hpp): a standing delay that is not our queue becomes the floor. false: a Host before 1.1.88.
+  bool floorRule = true;
+  // path-noise-v1 (bitrate_controller.hpp): a round trip that varies by itself. false: a Host before 1.1.88.
+  bool noiseRule = true;
   // Match UdpMediaPath's switch from WSS to UDP on a fresh key frame.
   // Leave the older steady-state comparisons on their original sequence.
   bool keyOnProof = false;
@@ -129,19 +135,19 @@ struct Result {
   int rises = 0, falls = 0, toldUnder = 0;
   // From 60 s on (a stream that has found its rate): picture gaps of 50 ms and of 100 ms or more, recovery frames,
   // and the link's queue each millisecond in bins of 1 ms. In the whole run: the controller's step-backs.
-  int gaps50 = 0, hitchesLate = 0, recoveriesLate = 0; uint64_t edges = 0;
+  int gaps50 = 0, hitchesLate = 0, recoveriesLate = 0; uint64_t edges = 0, floors = 0;
   // Office work: how long each page took from its change until the client had all its tiles, in ms, and when.
   std::vector<std::pair<uint64_t, double>> pages; int tilesRefused = 0;
   double pageMs(uint64_t from, uint64_t to, double share) const { std::vector<double> v; for (const auto& [at, took] : pages) if (at >= from && at < to) v.push_back(took); if (v.empty()) return 0; std::sort(v.begin(), v.end()); return v[std::min(v.size() - 1, size_t(share * double(v.size())))]; }
-  std::vector<uint32_t> queueBins = std::vector<uint32_t>(201, 0);
-  std::vector<uint32_t> earlyBins = std::vector<uint32_t>(201, 0);
+  std::vector<uint32_t> queueBins = std::vector<uint32_t>(6001, 0);
+  std::vector<uint32_t> earlyBins = std::vector<uint32_t>(6001, 0);
   double queueMean() const { double s = 0, n = 0; for (size_t k = 0; k < queueBins.size(); ++k) { s += double(k) * queueBins[k]; n += queueBins[k]; } return n ? s / n : 0; }
   double queueAt(double share, bool early = false) const {
     const auto& bins = early ? earlyBins : queueBins;
     double n = 0, c = 0;
     for (const auto v : bins) n += v;
     for (size_t k = 0; k < bins.size(); ++k) { c += bins[k]; if (c >= share * n) return double(k); }
-    return 200;
+    return double(bins.size() - 1);
   }
   double target(uint64_t atUs) const { return targetMbps[std::min(targetMbps.size() - 1, size_t(atUs / second))]; }
   double lowest(uint64_t from, uint64_t to) const { double v = 1e9; for (size_t n = size_t(from / second); n < size_t(to / second) && n < targetMbps.size(); ++n) v = std::min(v, targetMbps[n]); return v; }
@@ -190,14 +196,15 @@ bool traceRequested = false;
 Result simulate(const Scenario& s, uint64_t seed) {
   Result r; std::mt19937_64 random(seed);
   const auto uniform = [&] { return double(random() >> 11) / double(1ull << 53); };
-  host::BitrateController controller(s.start, s.maximum, s.fps); controller.geometry(s.width, s.height, s.fps, s.frameRate ? host::pathFrameLowest(s.fps) : 0); controller.pathChanged(); controller.pathEdge(s.edgeRule); controller.officeRate(s.officeRule);
+  host::BitrateController controller(s.start, s.maximum, s.fps); controller.geometry(s.width, s.height, s.fps, s.frameRate ? host::pathFrameLowest(s.fps) : 0); controller.pathChanged(); controller.pathEdge(s.edgeRule); controller.officeRate(s.officeRule); controller.pathFloor(s.floorRule); controller.pathNoise(s.noiseRule);
   host::PathFrameRate ladder(s.fps); int paced = s.fps; const double least = s.encoderLeast * s.width * s.height / 8;
   Sender sender(controller.target(), 1000, [&] { return random() | 1; });
   Receiver receiver(1, 1000); Receiver::Output out; Plain plain;
-  Link forward(seed + 1, s.capacity, s.rttUs / 2, s.queueUs, s.lossPct), reverse(seed + 2, [](uint64_t) { return 1e9; }, s.rttUs / 2, 0, 0);
+  Link forward(seed + 1, s.capacity, s.rttUs / 2, s.queueUs, s.lossPct), reverse(seed + 2, [](uint64_t) { return 1e9; }, s.rttUs / 2, 0, s.reportLossPct);
   if (!s.pauses.empty()) { forward.pauses(s.pauses, s.pauseUs, s.holdBytes); reverse.pauses(s.pauses, s.pauseUs, size_t(1) << 30); }
   if (s.lossAt) { forward.lossAt(s.lossAt); reverse.lossAt(s.lossAt); }
   if (s.foreign) forward.foreign(s.foreign);
+  if (s.reportDelay) reverse.foreign(s.reportDelay);
   if (!s.late.empty()) reverse.foreign([&s](uint64_t t) { uint64_t wait = 0; for (const auto& l : s.late) if (t >= l.from && t < l.from + l.udpUs) wait = std::max(wait, l.from + l.udpUs - t); return wait; });
   const auto brokerLate = [&s](uint64_t t) { uint64_t at = t + s.rttUs / 2; for (const auto& l : s.late) if (t >= l.from && t < l.from + l.wssUs) at = std::max(at, l.from + l.wssUs + s.rttUs / 2); return at; };
   uint16_t epoch = 1; uint64_t pts = 0, nextFrame = 1000, nextPump = 1000, nextClient = 1000, nextTick = 1000;
@@ -311,8 +318,8 @@ Result simulate(const Scenario& s, uint64_t seed) {
     if (now >= nextPump) {
       nextPump += 1000;
       while (sender.next(now, plain)) { sentBytes += plain.size + headerBytes + tagBytes; if (!forward.send(plain.bytes.data(), plain.size, now) && plain.bytes[0] == kindFragment) ++lostNow; }
-      if (now >= 60 * second) ++r.queueBins[std::min<size_t>(200, size_t(forward.queuedMs(now)))];
-      if (now < 5 * second) ++r.earlyBins[std::min<size_t>(200, size_t(forward.queuedMs(now)))];
+      if (now >= 60 * second) ++r.queueBins[std::min<size_t>(6000, size_t(forward.queuedMs(now)))];
+      if (now < 5 * second) ++r.earlyBins[std::min<size_t>(6000, size_t(forward.queuedMs(now)))];
       // UdpMediaPath: back on UDP at a key frame once the backoff allows a try; that is a switch, and
       // the key frame gets its second before silence counts again.
       if (wssUntil && now >= wssUntil) { wssUntil = 0; switchedAt = now; forceIdr = true; controller.pathChanged(); }
@@ -421,7 +428,7 @@ Result simulate(const Scenario& s, uint64_t seed) {
       sentBytes = arrivedBytes = 0; lostNow = keysNow = 0; secondAt += second;
     }
   }
-  r.edges = controller.edges();
+  r.edges = controller.edges(); r.floors = controller.floors();
   return r;
 }
 
@@ -495,7 +502,7 @@ struct OfficeSum { double early = 0, target = 0, lowest = 1e9, page = 0, page95 
 OfficeSum officeRun(const Office& c, bool rule) {
   OfficeSum sum;
   for (int seed = 0; seed < 5; ++seed) {
-    Scenario s; s.name = c.name; s.width = 1712; s.height = 1292; s.fps = 60; s.start = c.startMbps * 1000000; s.durationUs = 120 * second; s.rttUs = (c.jitterUs ? 45 : 25) * ms; s.silentRetries = 2; s.keyOnProof = true; s.officeRule = rule;
+    Scenario s; s.name = c.name; s.width = 1712; s.height = 1292; s.fps = 60; s.start = c.startMbps * 1000000; s.durationUs = 120 * second; s.rttUs = (c.jitterUs ? 45 : 25) * ms; s.silentRetries = 2; s.keyOnProof = true; s.officeRule = s.floorRule = s.noiseRule = rule;
     s.capacity = [m = c.mbps](uint64_t) { return m * 1e6; }; s.content = [](uint64_t) { return Content::office; }; s.audioUs = 10 * ms; s.scrollUs = c.scrollUs;
     if (c.jitterUs) s.foreign = jitter(c.jitterUs, uint64_t(seed));
     if (c.late == Office::busy) s.held = busyHost(20 * second, 60 * second, 4 * c.longestUs, c.shortestUs, c.longestUs, 77 + uint64_t(seed));
@@ -521,6 +528,72 @@ void officeRuns() {
   officeHeader();
   for (const auto& c : cases) { officeRun(c, false); officeRun(c, true); }
 }
+
+// path-floor-v1: the way becomes longer at 60 s, or a queue of ours stands; a Host before 1.1.88 against this one.
+struct Longer { const char* name; bool office; int fps; double demandMbps; std::function<double(uint64_t)> mbps; std::function<uint64_t(uint64_t)> delay; uint64_t queueUs = 40000; uint64_t scrollUs = 0; double reportLossPct = 0; };
+struct LongerSum { double before = 0, soon = 0, later = 0, lowest = 1e9, arrived = 0, page = 0, queue95 = 0; int hitches = 0, dropped = 0, stalls = 0, wss = 0; uint64_t floors = 0; };
+LongerSum longerRun(const Longer& c, bool rule) {
+  constexpr int seeds = 4; LongerSum sum;
+  for (int seed = 0; seed < seeds; ++seed) {
+    Scenario s; s.name = c.name; s.fps = c.fps; s.width = c.office ? 1712 : 1920; s.height = c.office ? 1292 : 1080; s.gameDemand = c.demandMbps * 1e6; s.durationUs = 130 * second; s.rttUs = 10 * ms; s.queueUs = c.queueUs;
+    s.silentRetries = 2; s.keyOnProof = true; s.audioUs = 10 * ms; s.floorRule = s.noiseRule = rule; s.scrollUs = c.scrollUs; s.reportLossPct = c.reportLossPct; if (c.reportLossPct > 0) s.reportDelay = jitter(30 * ms, 11 + uint64_t(seed));
+    s.capacity = [m = c.mbps](uint64_t at) { return m(at) * 1e6; }; if (c.delay) s.foreign = c.delay; if (c.office) s.content = [](uint64_t) { return Content::office; };
+    const Result r = simulate(s, 0x5eed + uint64_t(seed) * 7919);
+    sum.before += r.mean(r.targetMbps, 45 * second, 60 * second) / seeds; sum.soon += r.mean(r.targetMbps, 62 * second, 75 * second) / seeds; sum.later += r.mean(r.targetMbps, 75 * second, 130 * second) / seeds; sum.lowest = std::min(sum.lowest, r.lowest(61 * second, 130 * second));
+    sum.arrived += r.mean(r.arrivedMbps, 62 * second, 130 * second) / seeds; if (c.office) sum.page += r.pageMs(62 * second, 130 * second, 0.5) / seeds; sum.queue95 += r.queueAt(0.95) / seeds;
+    sum.hitches += r.hitchesLate; sum.dropped += r.lost(60 * second, 130 * second); sum.stalls += r.stalls; sum.wss += r.wssUs > second; sum.floors += r.floors;
+  }
+  std::printf("%-38s %-12s %7.1f %7.1f %7.1f %7.1f %8.1f %7.0f %7.0f %8d %8d %6d %4d %6llu\n", c.name, rule ? "as built" : "Host 1.1.87", sum.before, sum.soon, sum.later, sum.lowest, sum.arrived, sum.page, sum.queue95, sum.hitches, sum.dropped, sum.stalls, sum.wss, (unsigned long long)sum.floors);
+  return sum;
+}
+void longerHeader() { std::printf("%-38s %-12s %7s %7s %7s %7s %8s %7s %7s %8s %8s %6s %4s %6s\n", "a longer way from 60 s on, 130 s x4", "", "before", "62-75", "75-130", "lowest", "arrived", "page ms", "queue95", "hitches", "dropped", "stalls", "wss", "floors"); }
+std::function<double(uint64_t)> wide(double mbps) { return [mbps](uint64_t) { return mbps; }; }
+std::function<uint64_t(uint64_t)> after(uint64_t addUs, uint64_t untilUs = UINT64_MAX) { return [addUs, untilUs](uint64_t at) { return at >= 60 * second && at < untilUs ? addUs : uint64_t(0); }; }
+std::function<uint64_t(uint64_t)> both(std::function<uint64_t(uint64_t)> a, std::function<uint64_t(uint64_t)> b) { return [a, b](uint64_t at) { return a(at) + b(at); }; }
+std::vector<Longer> longerCases() {
+  const auto narrower = [](double from, double to) { return [from, to](uint64_t at) { return at < 60 * second ? from : to; }; };
+  return {
+    {"game, 60 Mbps, 80 ms from the start", false, 60, 90, wide(60), [](uint64_t) { return uint64_t(80 * ms); }}, {"game, 60 Mbps, +80 ms", false, 60, 90, wide(60), after(80 * ms)}, {"game, 60 Mbps, +40 ms", false, 60, 90, wide(60), after(40 * ms)}, {"game at 120, 300 Mbps, +80 ms", false, 120, 400, wide(300), after(80 * ms)},
+    {"game, 60 Mbps, +80 ms for 20 s", false, 60, 90, wide(60), after(80 * ms, 80 * second)}, {"game, 60 Mbps, +60 ms, jitter 40", false, 60, 90, wide(60), both(after(60 * ms), jitter(40 * ms, 5))},
+    {"office, 100 Mbps, +40 ms", true, 60, 0, wide(100), after(40 * ms)}, {"office, 100 Mbps, +80 ms", true, 60, 0, wide(100), after(80 * ms)}, {"office, 100 Mbps, +200 ms", true, 60, 0, wide(100), after(200 * ms)},
+    {"office, 100 Mbps, +80, scrolls", true, 60, 0, wide(100), after(80 * ms), 40000, 1500 * ms}, {"office, 100 Mbps, +60, jitter 40", true, 60, 0, wide(100), both(after(60 * ms), jitter(40 * ms, 9))}, {"office, 12 Mbps, +80 ms", true, 60, 0, wide(12), after(80 * ms)},
+    // Another flow takes half of the link and keeps its queue full.
+    {"game, 60 to 30 Mbps, +60 ms", false, 60, 90, narrower(60, 30), after(60 * ms)},
+    // Our own queue, deep (a second): it must not be taken for the path's.
+    {"own: game, 60 to 25, queue 1 s", false, 60, 90, narrower(60, 25), nullptr, 1000 * ms}, {"own: game, 60 to 8, queue 1 s", false, 60, 90, narrower(60, 8), nullptr, 1000 * ms}, {"own: game, 20 Mbps, queue 1 s", false, 60, 90, wide(20), nullptr, 1000 * ms},
+    {"own: game, 10-40 Mbps, queue 0.5 s", false, 60, 90, [](uint64_t at) { return 25 + 15 * std::sin(double(at) / 1e6 * 0.8); }, jitter(30 * ms, 3), 500 * ms}, {"own: office, 5 Mbps, queue 1 s", true, 60, 0, wide(5), nullptr, 1000 * ms}, {"own: office, 3 Mbps, scrolls, queue 1 s", true, 60, 0, wide(3), nullptr, 1000 * ms, 1500 * ms},
+    // A link hardly wider than the rate's floor: no cut drains the queue, and reports that come early, late or not at all
+    // make one half second look like more than another.
+    {"own: game, 30 to 2.75, queue 2 s, jitter", false, 60, 90, narrower(30, 2.75), jitter(30 * ms, 7), 2000 * ms, 0, 5}, {"own: game, 30 to 2.75, queue 4 s, jitter", false, 60, 90, narrower(30, 2.75), jitter(30 * ms, 7), 4000 * ms, 0, 5}, {"own: game, 30 to 3.5, queue 3 s", false, 60, 90, narrower(30, 3.5), nullptr, 3000 * ms, 0, 5},
+  };
+}
+// --jitter: another flow's delay, new every 100 ms or every 20 ms; nothing is required.
+std::function<uint64_t(uint64_t)> quick(uint64_t topUs, uint64_t seed) { const auto slow = jitter(topUs, seed); return [slow](uint64_t at) { return slow(at * 5); }; }
+struct Varied { const char* name; int fps; double mbps, demand; std::function<uint64_t(uint64_t)> delay; uint64_t queueUs = 40000; };
+struct VariedSum { double target = 0, arrived = 0, lowest = 1e9, queue95 = 0; int hitches = 0, dropped = 0, stalls = 0; uint64_t edges = 0; };
+enum class Rules { noEdge, before, built };  // a Host before 1.1.69, one before 1.1.88, this one
+void variedHeader() { std::printf("%-38s %-12s %8s %8s %7s %7s %8s %8s %7s %6s\n", "a delay that varies, 60-130 s x4", "", "target", "arrived", "lowest", "queue95", "hitches", "dropped", "stalls", "backs"); }
+VariedSum variedRun(const Varied& c, Rules rules) {
+  VariedSum sum;
+  for (int seed = 0; seed < 4; ++seed) {
+    Scenario s; s.name = c.name; s.fps = c.fps; s.width = 1920; s.height = 1080; s.gameDemand = c.demand * 1e6; s.durationUs = 130 * second; s.rttUs = 10 * ms; s.queueUs = c.queueUs; s.silentRetries = 2; s.keyOnProof = true; s.audioUs = 10 * ms;
+    s.edgeRule = rules != Rules::noEdge; s.floorRule = s.noiseRule = rules == Rules::built; s.capacity = [m = c.mbps](uint64_t) { return m * 1e6; }; if (c.delay) s.foreign = c.delay;
+    const Result r = simulate(s, 0x5eed + uint64_t(seed) * 7919);
+    sum.target += r.mean(r.targetMbps, 60 * second, 130 * second) / 4; sum.arrived += r.mean(r.arrivedMbps, 60 * second, 130 * second) / 4; sum.lowest = std::min(sum.lowest, r.lowest(60 * second, 130 * second)); sum.queue95 += r.queueAt(0.95) / 4;
+    sum.hitches += r.hitchesLate; sum.dropped += r.lost(60 * second, 130 * second); sum.stalls += r.stalls; sum.edges += r.edges;
+  }
+  std::printf("%-38s %-12s %8.1f %8.1f %7.1f %7.0f %8d %8d %7d %6llu\n", c.name, rules == Rules::built ? "as built" : rules == Rules::before ? "Host 1.1.87" : "Host 1.1.68", sum.target, sum.arrived, sum.lowest, sum.queue95, sum.hitches, sum.dropped, sum.stalls, (unsigned long long)sum.edges);
+  return sum;
+}
+void variedRuns() {
+  variedHeader();
+  for (const Varied& c : {Varied{"60 Mbps, none", 60, 60, 90, nullptr}, Varied{"60 Mbps, 10 ms", 60, 60, 90, jitter(10 * ms, 3)}, Varied{"60 Mbps, 20 ms", 60, 60, 90, jitter(20 * ms, 3)}, Varied{"60 Mbps, 40 ms", 60, 60, 90, jitter(40 * ms, 3)}, Varied{"60 Mbps, 80 ms", 60, 60, 90, jitter(80 * ms, 3)},
+       Varied{"60 Mbps, 20 ms, quick", 60, 60, 90, quick(20 * ms, 3)}, Varied{"60 Mbps, 40 ms, quick", 60, 60, 90, quick(40 * ms, 3)}, Varied{"300 Mbps at 120, 20 ms", 120, 300, 400, jitter(20 * ms, 3)}, Varied{"300 Mbps at 120, 40 ms", 120, 300, 400, jitter(40 * ms, 3)},
+       Varied{"20 Mbps, 20 ms", 60, 20, 90, jitter(20 * ms, 3)}, Varied{"20 Mbps, 40 ms, queue 200 ms", 60, 20, 90, jitter(40 * ms, 3), 200 * ms}, Varied{"20 Mbps, none, queue 200 ms", 60, 20, 90, nullptr, 200 * ms}})
+    for (const Rules rules : {Rules::noEdge, Rules::before, Rules::built}) variedRun(c, rules);
+}
+// --floor: the table alone; nothing is required.
+void longerRuns() { longerHeader(); for (const auto& c : longerCases()) { longerRun(c, false); longerRun(c, true); } }
 
 // Desktop work, a minute of nothing, then a game: the field day's order.
 Scenario fieldDay(bool recovers, uint64_t restartAtUs = 0) {
@@ -579,6 +652,8 @@ int main(int argc, char** argv) {
     if (argc == 2 && std::string(argv[1]) == "--quality-startup") { qualityRuns(true); return 0; }
     if (argc == 2 && std::string(argv[1]) == "--office") { officeRuns(); return 0; }
     if (argc == 2 && std::string(argv[1]) == "--late") { lateRuns(); return 0; }
+    if (argc == 2 && std::string(argv[1]) == "--floor") { longerRuns(); return 0; }
+    if (argc == 2 && std::string(argv[1]) == "--jitter") { variedRuns(); return 0; }
     traceRequested = argc == 2 && std::string(argv[1]) == "--trace"; keepGoing = argc == 2 && std::string(argv[1]) == "--keep-going";
     std::printf("SIMULATION: the real Sender, Receiver and BitrateController over a modelled link (60 Mbps, a 40 ms queue, an 8 ms round trip unless named), a 144 fps game. Not a network measurement.\n");
     {  // The field day's order: desktop work, a minute of nothing, then the game.
@@ -992,6 +1067,32 @@ int main(int argc, char** argv) {
         require(now.target >= was.target && now.target <= 5 && now.page * 2 <= was.page && now.dropped * 2 <= was.dropped && now.backlogKeys * 10 <= was.backlogKeys && now.wss <= was.wss, "office, 5 Mbps: a narrow link's pages did not come sooner, or with more loss");
         const auto [wide, paced] = both({"30 Mbps", 30, 20});
         require(paced.target >= wide.target && paced.page <= 1.05 * wide.page && paced.dropped * 2 <= wide.dropped, "office, 30 Mbps: the pages' bursts still overran the link");
+      }
+    }
+    // path-floor-v1 and path-noise-v1 (bitrate_controller.hpp): a delay that is the path's own, longer from 60 s on or
+    // varying all the while, and queues of ours that must not be taken for it.
+    {
+      longerHeader();
+      for (const auto& c : longerCases()) {
+        const LongerSum before = longerRun(c, false), built = longerRun(c, true); const std::string name = c.name; const bool own = name.starts_with("own:");
+        // With its reports late and lost an older Host had a lower rate before the link narrowed, so less of a queue: only the rule itself is judged.
+        if (own && c.reportLossPct > 0) { require(built.floors == 0 && built.later >= 0.95 * before.later && built.wss <= 4, name + ": a queue no cut could drain was taken for the path's delay"); continue; }
+        if (own) { require(built.floors == 0 && built.later >= 0.95 * before.later && built.queue95 <= before.queue95 + 60 && built.dropped <= before.dropped * 11 / 10 + 100 && built.stalls <= before.stalls + 1 && built.wss <= before.wss && built.page <= 1.1 * before.page, name + ": a queue of ours was taken for the path's delay"); continue; }
+        if (name.find("from the start") != std::string::npos) { require(built.later >= 0.97 * before.later && built.floors == 0, name + ": a long way was made worse"); continue; }
+        require(built.floors >= 4 && built.wss == 0, name + ": the longer way was not learned");
+        if (c.office) require(before.page >= 900 && built.page * 9 <= before.page * 5 && built.later >= 0.6 * built.before, name + ": pages stayed slow after the way became longer");
+        // With a delay that varies by 40 ms too some runs learn it seconds later: 0.69 and 0.98 over 24 runs, 0.59 and 0.9 over these four.
+        else if (const bool varies = name.find("jitter") != std::string::npos; c.mbps(0) == c.mbps(100 * second)) require(built.soon >= (varies ? 0.5 : 0.6) * built.before && built.later >= (varies ? 0.85 : 0.95) * built.before && built.arrived >= 1.4 * before.arrived, name + ": the rate stayed down after the way became longer");
+        else require(built.later >= 1.5 * before.later, name + ": the rate stayed under the half of the link that was left");
+      }
+      variedHeader();
+      {
+        const Varied none{"60 Mbps, none", 60, 60, 90, nullptr}; const VariedSum before = variedRun(none, Rules::before), built = variedRun(none, Rules::built);
+        require(built.target >= 0.98 * before.target && built.hitches <= before.hitches + 4 && built.dropped <= before.dropped * 3 / 2 + 1000, "a delay that does not vary: the edge of the link was found less well");
+      }
+      for (const Varied& c : {Varied{"60 Mbps, 20 ms", 60, 60, 90, jitter(20 * ms, 3)}, Varied{"60 Mbps, 40 ms", 60, 60, 90, jitter(40 * ms, 3)}, Varied{"60 Mbps, 80 ms", 60, 60, 90, jitter(80 * ms, 3)}, Varied{"60 Mbps, 40 ms, quick", 60, 60, 90, quick(40 * ms, 3)}, Varied{"300 Mbps at 120, 40 ms", 120, 300, 400, jitter(40 * ms, 3)}, Varied{"20 Mbps, 40 ms, queue 200 ms", 60, 20, 90, jitter(40 * ms, 3), 200 * ms}}) {
+        const VariedSum first = variedRun(c, Rules::noEdge), before = variedRun(c, Rules::before), built = variedRun(c, Rules::built); const std::string name = c.name;
+        require(built.target >= 0.75 * std::min(c.mbps, 100.0) && built.target >= 0.94 * first.target && built.target >= 1.2 * before.target, name + ": a delay that varies took the rate down");
       }
     }
     if (failures) { std::printf("udp-rate-loop: %d checks FAILED\n", failures); return 1; }
