@@ -35,7 +35,7 @@ $windows = [ordered]@{ name = $os.Caption; build = $os.Version; session = $sessi
 $windows | ConvertTo-Json -Depth 4 | Write-Host
 $uuid = (Get-CimInstance Win32_ComputerSystemProduct).UUID.ToLowerInvariant()
 
-$broker = Start-Process node -ArgumentList "`"$here\server.mjs`"", $origin, $uuid -RedirectStandardOutput (Join-Path $Out 'server.log') -RedirectStandardError (Join-Path $Out 'server-errors.log') -PassThru -WindowStyle Hidden
+$broker = Start-Process node -ArgumentList (@("`"$here\server.mjs`"", $origin, $uuid, ([Uri]$control).Port) + @(if ($App) { 'line' })) -RedirectStandardOutput (Join-Path $Out 'server.log') -RedirectStandardError (Join-Path $Out 'server-errors.log') -PassThru -WindowStyle Hidden
 $screen = $null; $sampler = $null
 try {
   $null = Step 'server' { (Wait-For 'the server' 30 { Invoke-RestMethod "$origin/healthz" }).version }
@@ -124,7 +124,7 @@ try {
       $before = & $look
       $at = Get-Date; $p = Start-Process msiexec.exe -ArgumentList '/x', $entry[0].PSChildName, '/passive', '/norestart', '/l*v', "`"$Out\remove.log`"" -PassThru; if (-not $p.WaitForExit(300000)) { $p.Kill(); throw 'not within 5 minutes' }
       $left = [ordered]@{}; $service = Get-Service MultitapHost -ErrorAction SilentlyContinue; if ($service) { $left.service = "$($service.Status)" }
-      $files = @(Get-ChildItem (Join-Path $env:ProgramFiles 'Multitap') -Recurse -File -ErrorAction SilentlyContinue); if ($files) { $left.files = @($files | Select-Object -First 5 -ExpandProperty FullName) }
+      $files = @(Get-ChildItem (Join-Path $env:ProgramFiles 'Multitap') -Recurse -File -ErrorAction SilentlyContinue | Where-Object { $_.FullName -notlike '*\Multitap\Client\*' }); if ($files) { $left.files = @($files | Select-Object -First 5 -ExpandProperty FullName) }
       $nodes = @(Get-PnpDevice -Class Display -ErrorAction SilentlyContinue | Where-Object { $_.InstanceId -like 'ROOT\DISPLAY\*' }); if ($nodes) { $left.displays = @($nodes.InstanceId) }
       $certificates = @('Root', 'TrustedPublisher' | Where-Object { Test-Path "Cert:\LocalMachine\$_\37E100B2B382866FA7CE04EE33FE53DF53AEDC6D" }); if ($certificates) { $left.certificate = $certificates }
       $packages = @((& pnputil.exe /enum-drivers) -match 'sunshinevirtualdisplaydriver\.inf'); if ($packages) { $left.driver = $packages.Count }

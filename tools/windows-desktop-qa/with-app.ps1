@@ -14,17 +14,29 @@ function Server-State { Invoke-RestMethod "$control/state" }
 function App-Rows([DateTime]$since) { $from = $since.ToUniversalTime().ToString('yyyy-MM-ddTHH:mm:ss.fffZ'); Invoke-RestMethod "$control/events" | ForEach-Object { $_ } | Where-Object { $_.event -eq 'streamStats' -and [string]::CompareOrdinal($_.time, $from) -ge 0 } }
 function Rest-Mouse { [void][Probe.Mouse]::SetCursorPos(4, 4) }
 # As a click on the maximize button: the whole screen. A smaller window would shrink for ever, because the desktop takes
-# the window's size and Windows keeps the window inside the desktop.
-function Fill-Screen { $w = Wait-For 'its window' 10 { Session-Window }; [void][ProbeView]::PostMessage($w, 0x112, [IntPtr]0xF030, [IntPtr]::Zero) }
-# The picture as the app saw it: at least 10 new pictures a second over half a minute, on UDP.
-function Good-Picture([DateTime]$since, [int]$seconds) {
+# the window's size and Windows keeps the window inside the desktop. The app takes the click once the picture is there.
+function Fill-Screen { $null = Wait-For 'the whole screen' 15 { $w = Session-Window; if ($w) { if ([ProbeView]::FullScreen($w)) { 'full' } else { [void][ProbeView]::PostMessage($w, 0x112, [IntPtr]0xF030, [IntPtr]::Zero); Start-Sleep -Milliseconds 400 } } } }
+# The picture as the app saw it over half a minute.
+function Measure-Picture([DateTime]$since, [int]$seconds) {
   $row = Wait-For 'what the app says about its picture' $seconds { App-Rows $since | Where-Object { $_.values.windowMs -ge 20000 -and [string]::CompareOrdinal($_.time, $since.ToUniversalTime().AddMilliseconds($_.values.windowMs).ToString('yyyy-MM-ddTHH:mm:ss.fffZ')) -ge 0 } | Select-Object -Last 1 }
   $v = $row.values; $short = [ordered]@{}; foreach ($n in 'windowMs', 'width', 'height', 'decodeFps10', 'textureFps10', 'captureFps10', 'receiveKbps', 'targetKbps', 'rttMs', 'rttMaxMs', 'videoGapMaxMs', 'hostWorkUs', 'encodeUs', 'decodeUs', 'publishDelayUs', 'udpProbe', 'udpRttP50Ms', 'udpLossPct', 'udpActivePath', 'udpFallbacks', 'udpGaps', 'udpKeyRequests', 'losslessTiles', 'appCpuPct10', 'systemCpuPct10') { if ($null -ne $v.$n) { $short[$n] = $v.$n } }
-  if ($v.decodeFps10 -lt 100) { throw "too few pictures: $($short | ConvertTo-Json -Compress)" }; if ($v.udpActivePath -ne 1) { throw "not on UDP: $($short | ConvertTo-Json -Compress)" }; $short
+  $short
+}
+# At least 10 new pictures a second, on UDP.
+function Good-Picture([DateTime]$since, [int]$seconds) {
+  $v = Measure-Picture $since $seconds; $said = $v | ConvertTo-Json -Compress
+  if ($v.decodeFps10 -lt 100) { throw "too few pictures: $said" }; if ($v.udpActivePath -ne 1) { throw "not on UDP: $said" }; $v
+}
+# The same over a bad line, with a picture that needs real data. The connection must stay the one it was.
+function Over-Line([string]$name, [int]$fps) {
+  $id = (Server-State).sessions[0].id; $null = Invoke-RestMethod -Method Post "$control/line/$name"; Start-Sleep 5; $at = Get-Date
+  $v = Measure-Picture $at 100; $line = Invoke-RestMethod "$control/line"; $v.line = "down $($line.down.passed) passed, $($line.down.lost) lost, $($line.down.full) over the queue; up $($line.up.passed), $($line.up.lost), $($line.up.full)"
+  $rows = @(Host-Rows $at 271); $v.pathRows = @($rows | ForEach-Object { "$($_.values.stage)/$($_.values.error)" }) -join ' '; $said = $v | ConvertTo-Json -Compress
+  if (-not ((Server-State).sessions | Where-Object { $_.attached -and $_.ready -and $_.id -eq $id })) { throw "the connection is not the one it was: $said" }; if ($v.decodeFps10 -lt $fps * 10) { throw "fewer than $fps pictures a second: $said" }; $v
 }
 function Open-Desktop {
-  $null = Click-Words $apps '^Stream$' 30; $null = Wait-For 'the question' 15 { Find-Words $apps '^Connect to Probe desktop' }; $null = Click-Words $apps '^Connect$' 10; $script:asked = Get-Date; Rest-Mouse; Fill-Screen
-  $null = Wait-For 'the stream' 30 { (Server-State).sessions | Where-Object { $_.attached -and $_.ready } }; $ready = [int]((Get-Date) - $asked).TotalMilliseconds
+  $null = Click-Words $apps '^Stream$' 30; $null = Wait-For 'the question' 15 { Find-Words $apps '^Connect to Probe desktop' }; $null = Click-Words $apps '^Connect$' 10; $script:asked = Get-Date; Rest-Mouse
+  $null = Wait-For 'the stream' 30 { (Server-State).sessions | Where-Object { $_.attached -and $_.ready } }; $ready = [int]((Get-Date) - $asked).TotalMilliseconds; Fill-Screen
   $udp = Wait-For 'video on UDP' 15 { Host-Rows $asked 271 | Where-Object { $_.values.stage -eq 1 } | Select-Object -First 1 }
   [ordered]@{ readyMs = $ready; udpMs = [int]([DateTime]::Parse($udp.time).ToUniversalTime() - $asked.ToUniversalTime()).TotalMilliseconds; start = (Host-Rows $asked 200 | Where-Object { $_.values.stage -eq 10 } | Select-Object -Last 1).values }
 }
@@ -42,6 +54,9 @@ App-Step 'appCutHost' {
   $null = Wait-For 'the Host again' 20 { $v = Server-State; $s = $v.sessions | Where-Object { $_.attached -and $_.ready }; if ($v.host.connected -and $s -and $s.id -eq $id) { $s } }; [int]((Get-Date) - $at).TotalMilliseconds
 }
 App-Step 'appAfterCuts' { Good-Picture (Get-Date) 150 }
+Set-Content (Join-Path $Out 'busy') 'busy'
+foreach ($name in 'clean', 'far', 'lossy', 'narrow', 'wireless', 'phone') { App-Step "line-$name" { Over-Line $name 15 } }
+Remove-Item (Join-Path $Out 'busy'); $null = Invoke-RestMethod -Method Post "$control/line/clean"
 App-Step 'appClose' {
   [void][ProbeView]::PostMessage((Session-Window), 0x10, [IntPtr]::Zero, [IntPtr]::Zero); Start-Sleep 1; Save-Screen 'app-close-question'; [Probe.Keys]::Press(13, 0)
   $null = Wait-For 'the end of the session' 15 { -not (Server-State).sessions }; $null = Wait-For 'the desktop list' 15 { Find-Words $apps '^Stream$' }; 'the desktop list is back'

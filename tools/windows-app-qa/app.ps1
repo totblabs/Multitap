@@ -1,7 +1,7 @@
 # The Windows app used as a person uses it, for the tests that do (run.ps1 here, tools/windows-desktop-qa/run.ps1 -App):
 # its setup, its windows and fields, the first use. steps.ps1 comes first; the caller sets $origin.
 $app = Join-Path $env:ProgramFiles 'Multitap\Client\Multitap.exe'; $stopped = ''
-Add-Type -ReferencedAssemblies System.Drawing @'
+Add-Type -ReferencedAssemblies System.Drawing, System.Windows.Forms @'
 using System; using System.Collections.Generic; using System.Drawing; using System.Drawing.Imaging; using System.Runtime.InteropServices; using System.Text;
 public static class ProbeView {
   [StructLayout(LayoutKind.Sequential)] public struct Rect { public int Left, Top, Right, Bottom; }
@@ -30,6 +30,9 @@ public static class ProbeView {
     EnumWindows((w, _) => { uint owner; GetWindowThreadProcessId(w, out owner); if (owner == process && IsWindowVisible(w)) { var t = new StringBuilder(200); GetWindowText(w, t, 200); if (t.Length > 0) found.Add(new KeyValuePair<IntPtr, string>(w, t.ToString())); } return true; }, IntPtr.Zero);
     return found;
   }
+  // The window covers its whole screen.
+  [DllImport("user32.dll")] static extern bool GetWindowRect(IntPtr window, out Rect rect);
+  public static bool FullScreen(IntPtr window) { Rect r; if (!GetWindowRect(window, out r)) return false; var b = System.Windows.Forms.Screen.FromHandle(window).Bounds; return r.Left <= b.Left && r.Top <= b.Top && r.Right >= b.Right && r.Bottom >= b.Bottom; }
   // The largest screen this machine offers up to 1920x1080: the app's windows need the room.
   public static string LargestScreen() {
     var best = new Mode(); var mode = new Mode(); mode.Size = (short)Marshal.SizeOf(typeof(Mode)); var all = new SortedSet<string>();
