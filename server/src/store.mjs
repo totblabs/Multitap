@@ -354,7 +354,8 @@ export class Store {
     this.db.exec(`UPDATE client_diagnostics SET evidence=${clientDiagnosticEvidenceSql} WHERE evidence IS NULL AND json_valid(report);
       CREATE INDEX IF NOT EXISTS client_diagnostics_user_evidence ON client_diagnostics(user_id,evidence);
       CREATE INDEX IF NOT EXISTS client_diagnostics_evidence ON client_diagnostics(evidence);
-      CREATE INDEX IF NOT EXISTS audit_events_created ON audit_events(created_at);`);
+      CREATE INDEX IF NOT EXISTS audit_events_created ON audit_events(created_at);
+      CREATE INDEX IF NOT EXISTS audit_events_windows_stopped ON audit_events(id) WHERE event='windows_stopped';`);
     // Usage history of the 모니터링 page (usage.mjs): two tables and three triggers
     // on the sign-in tables, additive like the tables above (no version change),
     // and once what audit_events and client reports already hold.
@@ -1145,7 +1146,12 @@ export class Store {
   saveSetting(key, value, actor) {
     this.transaction(() => { this.db.prepare('INSERT INTO settings(key,value) VALUES(?,?) ON CONFLICT(key) DO UPDATE SET value=excluded.value').run(key, value); this.audit('integration_updated', actor, key); });
   }
-  auditLog() { return this.db.prepare('SELECT * FROM audit_events ORDER BY id DESC LIMIT 100').all(); }
+  // The newest 100 and, whatever came after them, the stops of Windows (host-diagnostics.mjs windowsStopSubject): a
+  // desktop that stops twice a month is seen only in months of records, and 100 rows are a day or two.
+  auditLog() {
+    return this.db.prepare(`SELECT * FROM audit_events WHERE id IN (SELECT id FROM (SELECT id FROM audit_events ORDER BY id DESC LIMIT 100)
+      UNION SELECT id FROM (SELECT id FROM audit_events WHERE event='windows_stopped' ORDER BY id DESC LIMIT 200)) ORDER BY id DESC`).all();
+  }
   logout(hash) { this.db.prepare('DELETE FROM sessions WHERE token_hash=?').run(hash); noteLoginEnd(this, hash, 'logout'); }
   inventory() {
     return {

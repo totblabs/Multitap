@@ -181,6 +181,37 @@ test('A stop of Windows becomes one audit event, with the reason where the Host 
     assert.deepEqual(stops(store).slice(1).map(row => [row.actor, row.subject]), [[next, 'pve-173:900:bugcheck:0x50:4318:7032:153941']]);
   } finally { store.close(); }
 });
+test('The admin console still gets a stop of months ago when newer records have pushed the others out', () => {
+  const store = new Store(':memory:');
+  try {
+    const day = 86400000, now = Date.now();
+    store.db.exec('DELETE FROM audit_events');
+    store.audit('login_succeeded', 'a', 'old', now - 150 * day); store.audit('windows_stopped', 'h', 'pve-184:5:silent::::', now - 150 * day);
+    for (let n = 0; n < 130; n++) store.audit('login_succeeded', 'a', String(n), now - 130 + n);
+    const rows = store.auditLog();
+    assert.equal(rows.length, 101); assert.equal(rows.filter(row => row.event === 'login_succeeded').length, 100);
+    assert.deepEqual([rows.at(-1).event, rows.at(-1).subject], ['windows_stopped', 'pve-184:5:silent::::']);
+    assert.ok(rows.every((row, i) => !i || row.id < rows[i - 1].id), 'newest first, none twice');
+    // One among the newest 100 as well is still one row, and the list has an end.
+    store.audit('windows_stopped', 'h', 'pve-184:6:silent::::', now);
+    assert.equal(store.auditLog().filter(row => row.event === 'windows_stopped').length, 2);
+    for (let n = 0; n < 250; n++) store.audit('windows_stopped', 'h', 'pve-173:' + n + ':silent::::', now);
+    assert.equal(store.auditLog().length, 200);
+  } finally { store.close(); }
+});
+test('No Host fills the audit trail with stops: ten an hour, each Host for itself', () => {
+  const store = new Store(':memory:');
+  try {
+    const [one, two] = enrolled(store, [184, 173]), now = Date.now(), hour = 3600000;
+    const stop = (at, n) => ({ time: new Date(at - n * 1000).toISOString(), event: 'hostAction', values: { action: 275, stage: 1, cause: 3, runSeconds: n + 1 } });
+    const send = (host, at) => { for (let batch = 0; batch < 5; batch++) recordHostEventHistory(store, host, report(Array.from({ length: 8 }, (_, n) => stop(at, batch * 8 + n)), '1.1.85'), at); };
+    const count = host => stops(store).filter(row => row.actor === host).length;
+    send(one, now); assert.equal(count(one), 10);
+    send(two, now); assert.equal(count(two), 10, 'one Host does not use up what another may say');
+    send(one, now + hour - 1000); assert.equal(count(one), 10);
+    send(one, now + hour + 1000); assert.equal(count(one), 20);
+  } finally { store.close(); }
+});
 test('Other ends, old events and a removed Host are no stop of Windows', () => {
   const at = values => windowsStopSubject({ event: 'hostAction', values }, '1.1.85');
   assert.equal(at({ action: 275, stage: 1, cause: 1, win32: 3221225477, runSeconds: 5 }), null, 'the service crashed, Windows went on');

@@ -8,7 +8,7 @@ What changed for the people who install and use Multitap. A release is numbered 
 
 This release includes server 1.2.78. The Windows app stays at 1.1.74, the Android app at 1.1.50 and the Host at 1.1.85.
 
-- **A record of every Windows that froze.** When Windows on a desktop freezes or shows a blue screen, the admin console's **Logs** now shows **Windows ended without shutting down** once it is back. Records are kept for 180 days, so you can compare which desktops stop and how often. It starts with what happens after the update.
+- **A record of every Windows that froze.** When Windows on a desktop freezes or shows a blue screen, **Logs → Admin actions** in the admin console now shows **Windows ended without shutting down** once it is back. Records are kept for 180 days, so you can compare which desktops stop and how often. It starts with what happens after the update.
 
 ## [1.2.77](https://github.com/totblabs/Multitap/releases/tag/v1.2.77)
 

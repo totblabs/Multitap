@@ -146,7 +146,8 @@ const canonicalEvent = event => JSON.stringify({ time: event.time, event: event.
 // stays 180 days: which desktop stops, how often and why. A Host before 1.1.86 says it with hostAction 275 (stage 1,
 // cause 3) and knows no reason. A later one adds hostAction 286 with what Windows recorded, and only that one counts.
 // Not an event older than a day: a Host sends its newest few events again after the history let go of them.
-const stopReasonSince = [1, 1, 86], stopAuditMs = 86400000;
+// And at most ten an hour for each Host, so that no Host can fill the audit trail.
+const stopReasonSince = [1, 1, 86], stopAuditMs = 86400000, stopsPerHour = 10;
 const atLeast = (version, wanted) => { const have = version.split('.').map(Number); for (let i = 0; i < 3; i++) if (have[i] !== wanted[i]) return have[i] > wanted[i]; return true; };
 export function windowsStopSubject(event, version) {
   const v = event.values;
@@ -162,6 +163,7 @@ export function recordHostEventHistory(store, hostId, report, now = Date.now()) 
       if (before(event, since) || !insert.run(hostId, now, report.version, canonicalEvent(event)).changes) continue;
       const stop = windowsStopSubject(event, report.version);
       if (stop === null || Math.abs(now - Date.parse(event.time)) > stopAuditMs) continue;
+      if (store.db.prepare("SELECT count(*) n FROM audit_events WHERE event='windows_stopped' AND actor=? AND created_at>?").get(hostId, now - 3600000).n >= stopsPerHour) continue;
       store.audit('windows_stopped', hostId, `${store.db.prepare('SELECT desktop_id FROM hosts WHERE id=?').get(hostId)?.desktop_id ?? ''}:${stop}`, now);
     }
     store.db.prepare('DELETE FROM host_diagnostic_events WHERE received_at<?').run(now - hostEventHistoryMs);

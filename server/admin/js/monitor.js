@@ -114,7 +114,7 @@ function adminWork(ctx) {
       apply, () => { terms.clear(); ctx.render(); }),
     panel({ className: 'activity-panel' },
     el('div', { class: 'result-bar' }, el('span', {}, t('monitor.17'), el('strong', {}, t('monitor.18', { entriesCount: entries.length }))), el('small', { class: 'muted' }, t('monitor.41'))),
-    logBoard(ctx, entries, { limit: 200, cause: false, open: show, emptyTitle: all.length ? t('common.130') : t('monitor.42'), emptyText: all.length ? t('common.132') : t('monitor.43') })), opened(ctx, all)];
+    logBoard(ctx, entries, { limit: 300, cause: false, open: show, emptyTitle: all.length ? t('common.130') : t('monitor.42'), emptyText: all.length ? t('common.132') : t('monitor.43') })), opened(ctx, all)];
 }
 
 export function log(ctx, route) {

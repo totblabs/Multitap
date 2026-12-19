@@ -31,7 +31,7 @@ export function auditEntry(e, usersById, desktopsById) {
   // desktopId:reason:detail:ended sessions (server/src/relay.mjs dropHost).
   else if (e.event === 'host_channel_closed') { entry.code = rest[1] || rest[0] || null; entry.codeLabel = entry.code ? own(clientCodes, entry.code) ?? null : null; if (Number(rest[2]) > 0) entry.detail.push(t('timeline.12', { Number: Number(rest[2]) })); }
   // desktopId:seconds:reason:code:graphics (server/src/host-diagnostics.mjs windowsStopSubject).
-  else if (e.event === 'windows_stopped') { if (rest[1] === 'bugcheck') entry.code = rest[2]; entry.detail.push(...windowsStopDetail(rest)); }
+  else if (e.event === 'windows_stopped') { if (rest[1] === 'bugcheck') entry.code = rest[2]; entry.detail.push(...windowsStopDetail(rest)); entry.codeLabel = entry.detail[0]; }
   // desktopId:code (server/src/relay.mjs auditConsoleProof).
   else if (['stream_console_unverified', 'stream_console_identity_refused'].includes(e.event) && rest[0]) { entry.code = rest[0]; entry.codeLabel = own(consoleProofCodeText, rest[0]) ?? null; if (entry.codeLabel) entry.detail.push(entry.codeLabel); }
   else if (['display_completed', 'console_resume_completed'].includes(e.event) && rest.length) { entry.code = rest.filter(Boolean).join(':'); if (e.event === 'display_completed' && rest[0] && rest[0] !== 'succeeded' && rest[0] !== 'completed') entry.failure = true; }

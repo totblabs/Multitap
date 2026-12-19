@@ -100,9 +100,9 @@ After the status changes, click **Refresh** in the client.
 
 ## A desktop keeps freezing
 
-When Windows freezes or shows a blue screen, **Logs** in the admin console shows **Windows ended without shutting down** once it is back. A forced power-off in Proxmox is recorded here too.
+When Windows freezes or shows a blue screen, **Logs → Admin actions** in the admin console shows **Windows ended without shutting down** once it is back. A forced power-off in Proxmox is recorded here too.
 
-- Records are kept for 180 days. Compare which desktops stop often.
+- Records are kept for 180 days. Search for `without shutting down` and compare which desktops stop often.
 - If only one desktop stops, check the drivers and programs of that Windows first.
 - If several stop, look for what only they have in common, such as the same graphics card or driver.
 

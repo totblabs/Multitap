@@ -434,6 +434,13 @@ test('기록 › 문제 찾기 shows failures first and, under 전체, audit, cl
   const adminSearch = content.querySelector('[data-focus=admin-search]');
   adminSearch.value = 'hash_mismatch'; adminSearch.dispatchEvent(new f.window.Event('input')); lookUp();
   assert.deepEqual(titles(), ['Host 업데이트 실패']);
+  // A stop of Windows months ago is here and is found with the words the guide names.
+  inventory.audit.push({ id: 9, created_at: Date.now() - 100 * 86400000, event: 'windows_stopped', actor: 'host-1', subject: 'pve-149:46520:silent::::' });
+  f.click(content, '새로고침'); await f.settle();
+  const again = content.querySelector('[data-focus=admin-search]');
+  again.value = '정상 종료 없이'; again.dispatchEvent(new f.window.Event('input')); lookUp();
+  assert.deepEqual(titles(), ['Windows가 정상 종료 없이 꺼짐']);
+  assert.match(content.querySelector('.log-board').textContent, /Windows가 멈췄거나 전원이 끊김/);
   assert.deepEqual(f.writes, [], 'looking up records writes nothing');
 });
 

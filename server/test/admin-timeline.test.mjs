@@ -128,6 +128,7 @@ test('An unexpected stop of Windows says why, how long it ran and with which gra
   const known = entry('pve-184:900:bugcheck:0x50:4318:7032:153941');
   assert.equal(known.title, 'Windows가 정상 종료 없이 꺼짐'); assert.equal(known.actor, 'Host'); assert.equal(known.desktopId, 'pve-184'); assert.equal(known.failure, true); assert.equal(known.code, '0x50');
   assert.deepEqual(known.detail, ['블루 스크린 0x50', 'Host가 실행된 지 15분 뒤', '그래픽카드 NVIDIA 539.41']);
+  assert.equal(known.codeLabel, '블루 스크린 0x50', 'the cause in the record window, not "unknown"'); assert.equal(entry('pve-184:5:silent::::').codeLabel, 'Windows가 멈췄거나 전원이 끊김');
   assert.deepEqual(entry('pve-184:46520:silent::::').detail, ['Windows가 멈췄거나 전원이 끊김', 'Host가 실행된 지 12시간 뒤']);
   assert.deepEqual(entry('pve-184::unknown::::').detail, ['Windows가 멈췄거나, 블루 스크린이거나, 전원이 끊김']);
   assert.deepEqual(entry('pve-184:60:silent::4098:1:153941').detail.at(-1), '그래픽카드 AMD', 'the short driver number is NVIDIA\'s own');
