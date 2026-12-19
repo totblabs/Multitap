@@ -116,7 +116,7 @@ function Type-Into([int]$nth, [string]$text) {
   $field = Wait-For "text field $($nth + 1)" 20 { $all = @(Fields | Sort-Object { $_.Current.BoundingRectangle.Y }); if ($all.Count -gt $nth) { $all[$nth] } }
   $r = $field.Current.BoundingRectangle; Click ([int]($r.X + $r.Width / 2)) ([int]($r.Y + $r.Height / 2)); Start-Sleep -Milliseconds 400
   [Probe.Keys]::Press(65, 17); Start-Sleep -Milliseconds 100; [Probe.Keys]::Type($text); Start-Sleep -Milliseconds 300
-  $now = $field.Current.Name; $pattern = [Windows.Automation.ValuePattern]::Pattern; $held = $null; if ($field.TryGetCurrentPattern($pattern, [ref]$held) -and -not $field.Current.IsPassword) { $now = $held.Current.Value; if ($now -and $now -ne $text) { throw "the field holds `"$now`", not `"$text`"" } }
+  $now = $field.Current.Name; $pattern = [Windows.Automation.ValuePattern]::Pattern; $held = $null; if ($field.TryGetCurrentPattern($pattern, [ref]$held) -and -not $field.Current.IsPassword) { $now = $held.Current.Value; if ($now -and $now -notmatch '\u2022' -and $now -ne $text) { throw "the field holds `"$now`", not `"$text`"" } }
 }
 function Words { foreach ($id in App-Ids) { $of = New-Object Windows.Automation.PropertyCondition ([Windows.Automation.AutomationElement]::ProcessIdProperty), $id
     foreach ($window in [Windows.Automation.AutomationElement]::RootElement.FindAll([Windows.Automation.TreeScope]::Children, $of)) { "[$($window.Current.Name)]"; $window.FindAll([Windows.Automation.TreeScope]::Descendants, [Windows.Automation.Condition]::TrueCondition) | Where-Object { $_.Current.Name } | ForEach-Object { "$($_.Current.Name) ($($_.Current.ControlType.ProgrammaticName -replace '^ControlType\.'))" } } } }
