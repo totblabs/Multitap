@@ -10,7 +10,27 @@ $here = $PSScriptRoot; New-Item -ItemType Directory -Force $Out | Out-Null; $Out
 $origin = 'http://127.0.0.1:8080'; $control = 'http://127.0.0.1:8181'
 $bin = Join-Path $env:ProgramFiles 'Multitap\Host\bin'
 $steps = New-Object System.Collections.Generic.List[object]; $began = Get-Date; $failed = $false
-Add-Type -AssemblyName System.Windows.Forms, System.Drawing
+Add-Type -AssemblyName System.Windows.Forms, System.Drawing, UIAutomationClient, UIAutomationTypes
+# Windows PowerShell puts a byte order mark on a program's standard input otherwise; the Host takes JSON only.
+[Console]::InputEncoding = New-Object Text.UTF8Encoding $false
+Add-Type -Namespace Probe -Name Mouse -MemberDefinition '[DllImport("user32.dll")] public static extern bool SetCursorPos(int x, int y); [DllImport("user32.dll")] public static extern void mouse_event(uint flags, int x, int y, uint data, UIntPtr extra); [DllImport("user32.dll")] public static extern bool SetProcessDPIAware();'
+[void][Probe.Mouse]::SetProcessDPIAware()
+
+# Looks for a button by its words in a program's windows, as a screen reader does, and clicks it with the mouse.
+function Find-Words([int]$id, [string]$pattern) {
+  $root = [Windows.Automation.AutomationElement]::RootElement
+  $mine = New-Object Windows.Automation.PropertyCondition ([Windows.Automation.AutomationElement]::ProcessIdProperty), $id
+  foreach ($window in $root.FindAll([Windows.Automation.TreeScope]::Children, $mine)) {
+    foreach ($element in $window.FindAll([Windows.Automation.TreeScope]::Descendants, [Windows.Automation.Condition]::TrueCondition)) {
+      if ($element.Current.Name -match $pattern -and -not $element.Current.BoundingRectangle.IsEmpty) { return $element }
+    }
+  }
+}
+function Click-Words([int]$id, [string]$pattern, [int]$seconds) {
+  $element = Wait-For "`"$pattern`" on the screen" $seconds { $e = Find-Words $id $pattern; if ($e -and $e.Current.IsEnabled) { $e } }
+  $r = $element.Current.BoundingRectangle; [void][Probe.Mouse]::SetCursorPos([int]($r.X + $r.Width / 2), [int]($r.Y + $r.Height / 2)); Start-Sleep -Milliseconds 150
+  [Probe.Mouse]::mouse_event(2, 0, 0, 0, [UIntPtr]::Zero); Start-Sleep -Milliseconds 60; [Probe.Mouse]::mouse_event(4, 0, 0, 0, [UIntPtr]::Zero); $element.Current.Name
+}
 
 function Save-Screen([string]$name) {
   try {
@@ -50,6 +70,8 @@ $session = (Get-Process -Id $PID).SessionId
 $windows = [ordered]@{ name = $os.Caption; build = $os.Version; session = $session; interactive = [Environment]::UserInteractive
   sessions = @((& query.exe session 2>$null) -replace '\s+', ' '); display = @(Get-CimInstance Win32_VideoController | ForEach-Object { "$($_.Name) $($_.CurrentHorizontalResolution)x$($_.CurrentVerticalResolution)" })
   screens = @([Windows.Forms.Screen]::AllScreens | ForEach-Object { "$($_.DeviceName) $($_.Bounds.Width)x$($_.Bounds.Height)" }); model = (Get-CimInstance Win32_ComputerSystem).Model
+  # GitHub's images run with test signing on: a driver Windows would refuse elsewhere could pass here.
+  testSigning = [bool](@(& bcdedit.exe /enum '{current}' 2>$null) -match '^testsigning\s+Yes')
   uac = (Get-ItemProperty 'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Policies\System').EnableLUA }
 $windows | ConvertTo-Json -Depth 4 | Write-Host
 $uuid = (Get-CimInstance Win32_ComputerSystemProduct).UUID.ToLowerInvariant()
@@ -67,11 +89,19 @@ try {
     [ordered]@{ exit = $setup.ExitCode; service = "$($service.Status)"; version = (Get-Item (Join-Path $bin 'MultitapHost.exe')).VersionInfo.ProductVersion }
   }
   if ($installed) {
-    $null = Step 'settingsWindow' { $w = Wait-For 'Host settings to open by itself' 40 { Get-Process MultitapHostSettings | Where-Object MainWindowHandle -ne 0 }; Start-Sleep 4; $w.MainWindowTitle }
-    Get-Process MultitapHostSettings -ErrorAction SilentlyContinue | Stop-Process -Force
     $null = Step 'needs' { (Invoke-Host @{ action = 'prerequisiteStatus' }).prerequisites }
-    $null = Step 'displayDriver' { (Invoke-Host @{ action = 'installNativeDisplay'; confirmed = $true; trustConfirmed = $true }).nativeDisplay }
-    $null = Step 'winfsp' { (Invoke-Host @{ action = 'installWinfsp'; confirmed = $true }).winfsp }
+    $null = Step 'settingsWindow' { $script:settings = Wait-For 'Host settings to open by itself' 40 { Get-Process MultitapHostSettings | Where-Object MainWindowHandle -ne 0 }; $settings.MainWindowTitle }
+    # One click, as a person gives it: the window asks by itself whether the driver's signature is trusted.
+    $finished = Step 'finish' {
+      $null = Click-Words $settings.Id '^Trust and install$' 40; $at = Get-Date
+      $done = Wait-For 'the driver and WinFsp' 240 { $v = (Invoke-Host @{ action = 'prerequisiteStatus' }).prerequisites; if ($v.display.state -eq 'ready' -and $v.winfsp.installed) { $v } }
+      [ordered]@{ seconds = [int]((Get-Date) - $at).TotalSeconds; now = $done }
+    }
+    Start-Sleep 5; Save-Screen 'after-finish'
+    if (-not $finished) {
+      $null = Step 'displayDriver' { (Invoke-Host @{ action = 'installNativeDisplay'; confirmed = $true; trustConfirmed = $true }).nativeDisplay }
+      $null = Step 'winfsp' { (Invoke-Host @{ action = 'installWinfsp'; confirmed = $true }).winfsp }
+    }
     $null = Step 'check' {
       $file = Join-Path $Out 'host-check.json'; & powershell.exe -NoProfile -ExecutionPolicy Bypass -File (Join-Path $here '..\release\host-fresh-install-check.ps1') -Out $file | Out-Null; $code = $LASTEXITCODE
       $rows = (Get-Content -LiteralPath $file -Raw -Encoding UTF8 | ConvertFrom-Json).checks; $bad = @($rows | Where-Object { $_.required -and $_.state -ne 'ok' } | ForEach-Object { "$($_.id)=$($_.state)" })

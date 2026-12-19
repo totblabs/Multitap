@@ -253,10 +253,19 @@ export class SessionResume {
   // outputs: in the 28-byte TVT1 envelope).
   cursor(session, data) {
     if (session.resume !== true) return;
-    const sent = unproven(session), entry = { mark: ++sent.mark, data: Buffer.from(data) };
-    if (data[session.trackState ? 28 : 12] !== 1) { sent.state = entry; return; }
+    const sent = unproven(session), entry = { mark: ++sent.mark, data: Buffer.from(data) }, at = session.trackState ? 28 : 12;
+    if (data[at] !== 1) {
+      // Sent again it would move the pointer back to where a program once put it: never a position.
+      entry.data[at + 1] &= 1; entry.data.fill(0, at + 8, at + 16);
+      sent.state = entry; return;
+    }
     sent.shapes.push(entry); sent.shapeBytes += entry.data.length;
     while (sent.shapes.length > maxShapes || sent.shapeBytes > maxShapeBytes) sent.shapeBytes -= sent.shapes.shift().data.length;
+  }
+  // After a record went out: a shape and the state that shows it are asked about at
+  // once, so that a resume seldom sends what the client has.
+  cursorSent(session, data) {
+    if (session.resume === true && session.ws && session.unproven.shapes.length && data[session.trackState ? 28 : 12] === 2) this.ping(session);
   }
   // While the Host is away only the client's own stop counts.
   heldClientMessage(session, data, binary) {

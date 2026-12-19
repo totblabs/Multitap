@@ -57,7 +57,7 @@ async function step(name, run) {
 }
 const pictures = async (more, ms) => { const before = stream.frames; return (await until(`${more} more pictures`, ms, () => stream.frames >= before + more)).ms; };
 
-await step('signIn', async () => { const answer = await api('/api/v1/auth/login', { method: 'POST', body: JSON.stringify({ username: 'probe', password: 'Probe-desk-1280' }) }); token = answer.token; const { desktops } = await api('/api/v1/desktops'); result.desktop = desktops[0]; return { name: desktops[0].name, streaming: desktops[0].host?.capabilities?.streaming, monitors: desktops[0].host?.capabilities?.monitors }; });
+await step('signIn', async () => { const answer = await api('/api/v1/auth/login', { method: 'POST', body: JSON.stringify({ username: 'probe', password: 'Probe-desk-1280' }) }); token = answer.sessionToken; const { desktops } = await api('/api/v1/desktops'); result.desktop = desktops[0]; return { name: desktops[0].name, streaming: desktops[0].host?.capabilities?.streaming, monitors: desktops[0].host?.capabilities?.monitors }; });
 const connected = await step('connect', async () => {
   const caps = result.desktop.host.capabilities, began = now();
   const answer = await api(`/api/v1/desktops/${result.desktop.id}/connect`, { method: 'POST', body: JSON.stringify({ mode: 'stream', options: { maxWidth: 3840, maxHeight: 2160, fps: 60, bitrate: 12_000_000, audio: true, monitor: caps.monitors[0].id },

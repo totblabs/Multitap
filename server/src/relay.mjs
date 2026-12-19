@@ -1357,6 +1357,7 @@ export class Relay {
           if (decision !== 'forward') return;
           this.resume.cursor(session, data);
           if (session.ws && !this.send(session.ws, data, true)) this.stop(session, 'client_backpressure');
+          else this.resume.cursorSent(session, data);
           return;
         }
         if (!validMediaEnvelope(data, audioOpusCapability(host.capabilities))) return this.dropHost(host, 'invalid_media');
@@ -2076,6 +2077,7 @@ export class Relay {
           if(decision!=='forward')return;
           this.resume.cursor(session,data);
           if(session.ws && !this.send(session.ws,data,true))this.stop(session,'client_backpressure');
+          else this.resume.cursorSent(session,data);
           return;
         }
         const result=state.media(data);

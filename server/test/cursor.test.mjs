@@ -181,6 +181,11 @@ test('cursor-tracks-v1 relay decisions: own TVT1 kind, granted session only, top
   for (const [name, change] of [['before info', s => { s.trackState.info = null; }], ['resize pending', s => { s.trackState.pending = { topologyEpoch: 3 }; }],
     ['older topology', s => { s.trackState.info.topologyEpoch = 3; }], ['before a key frame', s => { s.trackState.video.get('1').key = false; }]])
     { const session = ready(); change(session); assert.equal(trackCursorPacket(session, good), 'discard', name); assert.equal(session.cursor.lastShapeId, 0, name + ': ids do not advance'); }
+  // tracks-resume-v1: the client has shown its outputs and waits for new key frames. The Host's shape ids go on, so
+  // a shape of that moment is delivered: refused, the state that names it would end the session.
+  { const session = ready(); session.trackState.established = true; session.trackState.video.get('1').key = false;
+    assert.equal(trackCursorPacket(session, good), 'forward', 'a shape while the resumed outputs wait for their key frames'); session.trackState.video.get('1').key = true;
+    assert.equal(trackCursorPacket(session, trackCursor(state({ id: 1 }), 2)), 'forward'); }
   { const session = ready(); session.trackState.info.topologyEpoch = 1; assert.equal(trackCursorPacket(session, good), 'invalid', 'an unannounced topology'); }
   const session = ready();
   assert.equal(trackCursorPacket(session, trackCursor(state({ id: 1 }), 2)), 'invalid', 'a visible state cannot name an unsent shape');

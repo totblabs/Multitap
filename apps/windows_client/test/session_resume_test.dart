@@ -349,6 +349,41 @@ void main() {
     },
   );
 
+  testWidgets(
+    'resume-retry-v1: the answer is also missed while the Host is away; its silence is not',
+    (t) async {
+      final first = SessionSocket(), dials = Dials(), clock = ManualClock();
+      final session = resumable(first, dials, clock: clock);
+      await streaming(t, session, first);
+      first.incoming.add(message('session.resume.token', tokenA, true));
+      first.incoming.add(message('session.resuming'));
+      await settle(t);
+      // The Host is away: the broker has nothing to say, and that is no loss.
+      await tick(t, clock, 12);
+      expect(dials.calls, isEmpty);
+      unawaited(first.incoming.close());
+      await settle(t);
+      expect(dials.calls, [tokenA]);
+      // The new socket stands and stays silent: its answer is lost.
+      await tick(t, clock, 6);
+      expect(dials.calls, [tokenA, tokenA]);
+      expect(session.closed, isFalse, reason: session.diagnosticCode);
+      final heard = dials.sockets.last;
+      heard.incoming.add(message('session.resumed', tokenB, true));
+      heard.incoming.add(message('session.resuming'));
+      await settle(t);
+      await tick(t, clock, 8);
+      expect(dials.calls, [tokenA, tokenA], reason: 'heard: silence is fine');
+      heard.incoming.add(message('session.resumed'));
+      heard.incoming.add(packet());
+      await settle(t);
+      expect(session.resuming, isFalse);
+      expect(session.closed, isFalse, reason: session.diagnosticCode);
+      await session.close();
+      await settle(t);
+    },
+  );
+
   test('resume-retry-v1: only the broker says that a session is gone', () {
     Object answered(int status) =>
         WebSocketException('not upgraded', status);

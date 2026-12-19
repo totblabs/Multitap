@@ -126,17 +126,19 @@ class OwnSignIn {
   }
 
   /// This device signed in as [username]; [at] is the server's time of it.
-  /// A copy that cannot be written only means the next start asks.
+  /// A copy that cannot be written only means the next start asks. So does a
+  /// sign-in beside another run that has the lock: once that one ended, the
+  /// entry would pass this run's sign-in off as nobody's.
   Future<void> remember(Uri origin, String username, DateTime? at) =>
       _ordered(() async {
         final key = _key(origin, username);
+        final mine = at != null && (await _claim?.call() ?? true);
         final kept = [
-          if (at != null) (key, at.millisecondsSinceEpoch),
+          if (mine) (key, at.millisecondsSinceEpoch),
           for (final entry in await _load())
             if (entry.$1 != key) entry,
         ].take(maximumEntries).toList();
         _entries = kept;
-        if (at != null) await _claim?.call();
         try {
           await _write(kept.map((entry) => '${entry.$1}:${entry.$2}').join(','));
         } catch (_) {}

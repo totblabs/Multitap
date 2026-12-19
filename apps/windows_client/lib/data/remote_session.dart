@@ -1795,6 +1795,36 @@ class RemoteSession extends ChangeNotifier {
     _composeTimer = Timer(Duration(milliseconds: 250 + rtt), _endComposeHold);
   }
 
+  /// Cursor records of this decoder that came before its key frame: every
+  /// shape (ids strictly increase) and the last state.
+  final _cursorEarly = <(int, Uint8List)>[];
+
+  void _keepEarlyCursor(int epoch, Uint8List record) {
+    if (record[0] == cursorStateRecord) {
+      _cursorEarly.removeWhere((kept) => kept.$2[0] == cursorStateRecord);
+    }
+    if (_cursorEarly.length >= 40) _cursorEarly.removeAt(0);
+    _cursorEarly.add((epoch, Uint8List.fromList(record)));
+  }
+
+  /// The decoder has its key frame, on whichever path it came.
+  void _keyFrameHere() {
+    _awaitingKeyFrame = false;
+    if (_cursorEarly.isEmpty) return;
+    final kept = List.of(_cursorEarly);
+    _cursorEarly.clear();
+    if (_closed) return;
+    final held = _composeHeld;
+    if (held != null) {
+      held.addAll(kept);
+      return;
+    }
+    // Invoked in order now, as in _endComposeHold.
+    for (final (epoch, record) in kept) {
+      unawaited(_presentCursor(epoch, record).catchError((Object _) {}));
+    }
+  }
+
   /// One cursor record of [pts] while the hold lasts.
   void _holdCursor(int epoch, Uint8List record, int pts) {
     final held = _composeHeld!..add((epoch, record));
@@ -1970,6 +2000,7 @@ class RemoteSession extends ChangeNotifier {
     width = w;
     height = h;
     _awaitingKeyFrame = true;
+    _cursorEarly.clear();
     decodedFps = receivedMbps = textureFps = null;
     clientDecodeMs = clientDecodeMaxMs = clientQueueMs = null;
     gpuConvertMs = gpuWaitMs = publishDelayMs = null;
@@ -2633,9 +2664,13 @@ class RemoteSession extends ChangeNotifier {
             final record = Uint8List.sublistView(bytes, 12);
             if (!validCursorRecord(record)) throw const FormatException();
             receivedBytes += message.length;
-            // The host starts after the epoch's first key frame; anything
-            // earlier belongs to no picture yet.
-            if (_awaitingKeyFrame) continue;
+            // The host starts after the epoch's first key frame. Records are
+            // here before it where the broker sends them again after a lost
+            // connection, or where the key frame takes the other path (UDP).
+            if (_awaitingKeyFrame) {
+              _keepEarlyCursor(wireEpoch, record);
+              continue;
+            }
             if (_composeHeld != null) {
               _holdCursor(wireEpoch, record, _packetPts(bytes));
               continue;
@@ -2670,7 +2705,7 @@ class RemoteSession extends ChangeNotifier {
             if (message[0] != 1 || (message[1] & 1) == 0) {
               continue;
             }
-            _awaitingKeyFrame = false;
+            _keyFrameHere();
             connectTiming.mark('keyFrame', arrivedUs);
           }
           _lastMediaUs = _clock.elapsedMicroseconds;
@@ -3313,6 +3348,7 @@ class RemoteSession extends ChangeNotifier {
         _initialPreparationDeadlineUs = null;
         _epoch = infoEpoch;
         _awaitingKeyFrame = true;
+        _cursorEarly.clear();
         _lastFrames = 0;
         _lastMediaUs = _clock.elapsedMicroseconds;
         _lastVideoUs = _lastDecodedUs = _lastMediaUs;
@@ -3655,7 +3691,7 @@ class RemoteSession extends ChangeNotifier {
         }),
         inputSequence: _directInputSequence,
         delivered: _udpDelivered,
-        keyed: () => _awaitingKeyFrame = false,
+        keyed: _keyFrameHere,
       );
       udp.start(_epoch);
     } catch (_) {}
@@ -3853,27 +3889,33 @@ class RemoteSession extends ChangeNotifier {
       if (!frameReady || resizing) _observeSnapshot(now);
       // session-resume-v1: while the socket or the Host comes back nothing is
       // a stall. A socket silent for resumeSilenceUs is replaced once (until
-      // something arrives again); the broker keeps the stream meanwhile.
-      // resume-retry-v1: the new one brings its answer in one round trip.
-      // Silent, it lost it, and is replaced for as long as the window lasts.
+      // something arrives again); the broker keeps the stream meanwhile. It
+      // says nothing while the Host is away.
+      //
+      // resume-retry-v1: a new socket brings the broker's answer in one round
+      // trip, also while the Host is away. Silent, it lost it, and is
+      // replaced for as long as the window lasts.
+      final window = _resumeRetry ? _resumeDeadlineUs : null;
+      final silentUs = now - _lastArrivalUs;
+      final abandon = _abandonSocket;
+      if (!_resumingTransport &&
+          abandon != null &&
+          !abandon.isCompleted &&
+          _resumeEligible &&
+          (window != null && now < window
+              ? silentUs > resumeAnswerWithin.inMicroseconds
+              : !_hostResuming &&
+                    !_silenceResumed &&
+                    silentUs > resumeSilenceUs)) {
+        _silenceResumed = true;
+        abandon.complete();
+        return;
+      }
       if (_resumingTransport || _hostResuming) {
         if (_hostResuming && now > _resumeBackstopUs) {
           diagnosticCode = 'host_timeout';
           await _fail(l10n.hostStoppedRespondingSoConnection);
         }
-        return;
-      }
-      final abandon = _abandonSocket;
-      final window = _resumeRetry ? _resumeDeadlineUs : null;
-      final silentUs = now - _lastArrivalUs;
-      if (abandon != null &&
-          !abandon.isCompleted &&
-          _resumeEligible &&
-          (window != null && now < window
-              ? silentUs > resumeAnswerWithin.inMicroseconds
-              : !_silenceResumed && silentUs > resumeSilenceUs)) {
-        _silenceResumed = true;
-        abandon.complete();
         return;
       }
       final preparing = _initialPreparationDeadlineUs;
