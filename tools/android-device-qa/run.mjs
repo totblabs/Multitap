@@ -88,7 +88,8 @@ async function signIn() { await type(0, 'probe'); await closeKeyboard(); await t
 async function connect() {
   const before = await state();
   await press(/^Stream$/, 30_000); await see(/^Connect to Probe desktop/);
-  const buttons = nodes().filter(n => n.enabled && /^Connect$/.test(n.label)); const b = buttons.at(-1); if (!b) throw Error('no Connect button in the question'); tap(b.x, b.y);
+  // The question may be read before its buttons are there.
+  const { value: b } = await until('the Connect button in the question', 10_000, () => nodes().filter(n => n.enabled && /^Connect$/.test(n.label)).at(-1)); tap(b.x, b.y);
   await until('session.start at the Host', 20_000, async () => (await state()).starts > before.starts);
   // Android's own note about full screen, once for each app; it covers the picture until it is answered.
   for (const end = Date.now() + 8000; Date.now() < end;) { const note = nodes().find(n => /^got it$/i.test(n.label)); if (note) { tap(note.x, note.y); break; } if (picture()) break; await sleep(300); }
@@ -106,14 +107,15 @@ function path(...netem) {
     shaped = true;
   } else root('tc', 'qdisc', 'replace', 'dev', 'lo', 'parent', '1:4', 'handle', '40:', 'netem', 'limit', '10000', ...netem);
 }
-// How long the picture stood still while something is done to the path: the time between two looks in a row that
-// found the square at one place. A look that could not read the picture says nothing about it (`unread`).
+// How long the picture stood still while something is done to the path: the time over three looks in a row or more that
+// found the square at one place. (Two can meet by chance: the square has about seventy places.) A look that could not
+// read the picture says nothing about it (`unread`).
 async function watch(ms) {
-  const from = Date.now(), seen = []; let last = null, stoodMs = 0;
+  const from = Date.now(), seen = []; let last = null, same = 1, stoodMs = 0;
   while (Date.now() - from < ms) {
     const at = Date.now(), square = picture()?.square ?? null; seen.push([at - from, square]);
     if (square === null) continue;
-    if (last && Math.abs(last.square - square) < 2) stoodMs = Math.max(stoodMs, at - last.at); else last = { at, square };
+    if (last && Math.abs(last.square - square) < 2) { if (++same > 2) stoodMs = Math.max(stoodMs, at - last.at); } else { last = { at, square }; same = 1; }
   }
   return { looks: seen.length, unread: seen.filter(v => v[1] === null).length, stoodMs, seen };
 }
