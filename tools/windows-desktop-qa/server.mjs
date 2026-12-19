@@ -34,7 +34,7 @@ server.listen(port, '127.0.0.1'); await once(server, 'listening');
 say('broker', VERSION, 'ready on', publicOrigin);
 
 const call = async (path, options = {}) => {
-  const answer = await fetch(publicOrigin + path, { ...options, headers: { ...(options.body ? { 'Content-Type': 'application/json' } : {}), ...options.headers } });
+  const answer = await fetch(publicOrigin + path, { ...options, headers: { Origin: publicOrigin, ...(options.body ? { 'Content-Type': 'application/json' } : {}), ...options.headers } });
   return { status: answer.status, body: await answer.json().catch(() => null), cookie: answer.headers.getSetCookie?.().map(c => c.split(';')[0]).join('; ') };
 };
 // As an administrator does it: sign in, look at the waiting request, tick that the code is the same, approve.
