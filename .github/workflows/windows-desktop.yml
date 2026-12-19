@@ -1,0 +1,65 @@
+# The Host on a Windows that never had it: the installer, the finishing step, the approval and a real stream.
+#
+# The machine is GitHub's and is thrown away. This repository's own server code runs on it; a viewer without a window
+# connects to its desktop, takes the pictures, sends a click and a key, changes the size twice, and is cut off
+# (tools/windows-desktop-qa). The pictures are then decoded and looked at on another machine. Nothing is published.
+#
+# What it is not: no GPU (the pictures are coded by the processor), no Proxmox VM, no path outside the machine.
+name: Windows desktop
+
+on:
+  workflow_dispatch:
+    inputs:
+      release:
+        description: Release whose Host is tested (vX.Y.Z); empty takes the latest
+        type: string
+        default: ''
+  push:
+    branches: ['windows-desktop-*']
+
+permissions: {}
+
+concurrency:
+  group: windows-desktop-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  host:
+    name: The Host
+    runs-on: windows-2025
+    timeout-minutes: 45
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: The released Host
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RELEASE: ${{ inputs.release }}
+        run: |
+          if ($env:RELEASE -and $env:RELEASE -notmatch '^v\d+\.\d+\.\d+$') { throw "A release is vX.Y.Z, not $env:RELEASE" }
+          $tag = if ($env:RELEASE) { @($env:RELEASE) } else { @() }
+          New-Item -ItemType Directory installer | Out-Null
+          gh release download @tag --repo $env:GITHUB_REPOSITORY --pattern 'Multitap-Host-*.exe' --dir installer
+          Get-ChildItem installer | Format-Table Name, Length
+      - name: The server's packages
+        shell: pwsh
+        run: cd server; npm ci --ignore-scripts --no-audit --no-fund
+      - name: Install, approve, stream
+        shell: powershell
+        env:
+          MULTITAP_THROWAWAY_MACHINE: 'yes'
+        run: |
+          $installer = @(Get-ChildItem installer -Filter *.exe)
+          if ($installer.Count -ne 1) { throw "$($installer.Count) installers" }
+          & tools\windows-desktop-qa\run.ps1 -Installer $installer[0].FullName -Out desktop
+          exit $LASTEXITCODE
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: always()
+        with:
+          name: desktop
+          path: desktop
+          retention-days: 14

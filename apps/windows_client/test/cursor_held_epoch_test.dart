@@ -326,6 +326,71 @@ Future<void> runCase(
 }
 
 void main() {
+  testWidgets(
+    'Shapes and the last state that come before the key frame wait for it',
+    (tester) async {
+      final socket = SessionSocket(), media = NativeSemanticsMedia();
+      final session = RemoteSession(
+        connection: BrokerConnection(
+          sessionId: 'early-cursor-fixture',
+          webSocketUrl: Uri.parse('wss://fixture.invalid/early-cursor-fixture'),
+          cursor: true,
+          epochMedia: true,
+          viewportProvisioning: true,
+        ),
+        token: 'fixture',
+        media: media,
+        clock: tester.binding.clock.stopwatch()..start(),
+        dialer: (_, _) async => socket,
+      );
+      final running = session.start();
+      await tester.pump();
+      socket.incoming.add(jsonEncode(startInfo));
+      await tester.pump();
+      // What a lost connection took with it is sent again ahead of the new
+      // picture (session-resume-v1).
+      for (final record in [
+        shapeRecord(1),
+        stateRecord(true, 1),
+        shapeRecord(2),
+        stateRecord(true, 2),
+      ]) {
+        socket.incoming.add(cursorPacket(record));
+      }
+      await tester.pump();
+      expect(media.attempts, isEmpty);
+      expect(session.localCursorFallback, isTrue);
+      socket.incoming.add(video(epoch: 0));
+      await tester.pump();
+      expect(media.attempts, isEmpty, reason: 'not its key frame');
+      socket.incoming.add(video(epoch: 0, key: true));
+      await tester.pump();
+      expect(
+        [
+          for (final attempt in media.attempts)
+            (attempt['type'], attempt['id'], attempt['result']),
+        ],
+        [
+          (cursorShapeRecord, 1, 'applied'),
+          (cursorShapeRecord, 2, 'applied'),
+          (cursorStateRecord, 2, 'applied'),
+        ],
+      );
+      expect(session.localCursorFallback, isFalse);
+      expect(session.remoteCursorHidden, isFalse);
+      // Once: the next key frame brings nothing back.
+      socket.incoming.add(video(epoch: 0, key: true));
+      await tester.pump();
+      expect(media.attempts, hasLength(3));
+      final closing = session.close();
+      await tester.pump();
+      await closing;
+      await running;
+      await media.events.close();
+      await tester.pump();
+    },
+  );
+
   for (final oldVisible in [false, true]) {
     testWidgets(
       'same epoch compose-off preserves ${oldVisible ? 'visible' : 'hidden'} held cursor',

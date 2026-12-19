@@ -876,8 +876,11 @@ stream that already shows pictures (`server/src/session-resume.mjs`).
   4 s, for as long as the window lasts. The same proof decides what a resume
   sends again: the cursor shapes and the last cursor state, and the
   `stream.info` of a picture size that changed within the epoch
-  ([stream sizes](#stream-sizes)), until a pong says they arrived. A
-  udp-tracks-v1 grant is given anew with every resume.
+  ([stream sizes](#stream-sizes)), until a pong says they arrived (asked for
+  with every shown shape and by the heartbeat). A state goes again without
+  its position, and the client keeps records that come before the key frame
+  of their decoder until it is there. A udp-tracks-v1 grant is given anew with
+  every resume.
 - `host-resume-v1`: a Host that keeps its worker through a lost channel
   advertises `hostResumeProtocol`; its first message on the new channel is
   `{type:'host.session.resume', sessions:[id]}`, answered with

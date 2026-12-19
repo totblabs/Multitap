@@ -426,7 +426,8 @@ test('What a lost socket took with it is sent again: shapes, the last state and 
   hostWs.send(key); await client.take(Buffer.isBuffer);
   const token = (await client.take(type('session.resume.token'))).token;
   const shape = n => { const b = Buffer.alloc(12 + 16 + 8); b[0] = 3; b.writeUInt16LE(epoch, 2); b[12] = 1; b[13] = 2; b.writeUInt32LE(n, 16); b.writeUInt16LE(1, 20); b.writeUInt16LE(1, 22); return b; };
-  const state = n => { const b = Buffer.alloc(12 + 16); b[0] = 3; b.writeUInt16LE(epoch, 2); b[12] = 2; b[13] = 1; b.writeUInt32LE(n, 16); return b; };
+  // With a position: a program put the pointer somewhere. Sent again it would put it there again.
+  const state = n => { const b = Buffer.alloc(12 + 16); b[0] = 3; b.writeUInt16LE(epoch, 2); b[12] = 2; b[13] = 3; b.writeUInt32LE(n, 16); b.writeInt32LE(700, 20); b.writeInt32LE(500, 24); return b; };
   const cursor = value => Buffer.isBuffer(value) && value[0] === 3;
   // The socket looks open to the broker, and nothing on it arrives any more.
   hostWs.send(shape(7)); hostWs.send(state(7)); hostWs.json(size(960));
@@ -434,7 +435,7 @@ test('What a lost socket took with it is sent again: shapes, the last state and 
   const replayed = async ws => {
     const found = []; await ws.take(type('session.resumed'));
     await delay(150);
-    for (const value of ws.messages) if (cursor(value)) found.push([value[12], value.readUInt32LE(16)]); else if (value.type === 'stream.info') found.push(value.width);
+    for (const value of ws.messages) if (cursor(value)) { found.push([value[12], value.readUInt32LE(16)]); if (value[12] === 2) assert.deepEqual([...value.subarray(13, 14), value.readInt32LE(20), value.readInt32LE(24)], [1, 0, 0]); } else if (value.type === 'stream.info') found.push(value.width);
     return found;
   };
   const lost = await ask(token, unheard);
@@ -448,6 +449,21 @@ test('What a lost socket took with it is sent again: shapes, the last state and 
   const next = back.messages.find(type('session.resumed')).token;
   back.terminate(); await hostWs.take(type('input.reset'));
   assert.deepEqual(await replayed(await ask(next)), []);
+});
+
+test('A shape and the state that shows it are asked about at once, not at the next heartbeat', async t => {
+  const f = await fixture(t, { heartbeatMs: 10000 });
+  const hostWs = await host(f, { ...serviceCapabilities, cursorProtocol: 'cursor-v1' });
+  const connection = await f.call('/desktops/pve-170/connect', { method: 'POST', token: f.alice, data: { mode: 'stream', cursorProtocol: 'cursor-v1', sessionResumeProtocol: 'session-resume-v1' } });
+  const client = await socket(f.wsUrl('/api/v1/sessions/' + connection.body.sessionId), 'Bearer ' + f.alice), session = f.server.relay.sessions.get(connection.body.sessionId);
+  await hostWs.take(type('session.start'));
+  const shape = Buffer.alloc(12 + 16 + 8); shape[0] = 3; shape[12] = 1; shape[13] = 2; shape.writeUInt32LE(7, 16); shape.writeUInt16LE(1, 20); shape.writeUInt16LE(1, 22);
+  const state = Buffer.alloc(12 + 16); state[0] = 3; state[12] = 2; state[13] = 1; state.writeUInt32LE(7, 16);
+  hostWs.json(streamInfo); hostWs.send(frame(true)); hostWs.send(shape); hostWs.send(state);
+  const cursor = value => Buffer.isBuffer(value) && value[0] === 3;
+  await client.take(cursor); await client.take(cursor);
+  for (let n = 0; n < 100 && session.unproven.state; n++) await delay(10);
+  assert.equal(session.unproven.shapes.length, 0); assert.equal(session.unproven.state, null);
 });
 
 test('The heartbeat tells what arrived later on the same socket', async t => {

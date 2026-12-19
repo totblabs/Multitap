@@ -209,21 +209,25 @@ void main() {
       isFalse,
     );
     await holder.close(); // ended
+    // It is started again: the sign-in made beside it is somebody's.
     expect(
       await OwnSignIn.file(file).covers(origin, existing([started])),
-      isTrue,
+      isFalse,
     );
-    // This run has it now, however often it asks.
-    expect(
-      await OwnSignIn.file(file).covers(origin, existing([started])),
-      isTrue,
-    );
+    await OwnSignIn.file(file).remember(origin, 'alice', started);
+    // This run has had it since it signed in, however often it asks.
     final late = await File('${file.path}.lock').open(mode: FileMode.append);
     await expectLater(
       late.lock(FileLock.exclusive, 0, 1),
       throwsA(isA<FileSystemException>()),
     );
     await late.close();
+    for (var n = 0; n < 2; n++) {
+      expect(
+        await OwnSignIn.file(file).covers(origin, existing([started])),
+        isTrue,
+      );
+    }
   }, skip: Platform.isWindows ? false : 'Locks between handles are Windows\'s');
 
   test('Android keeps it among its preferences', () async {
