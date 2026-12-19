@@ -482,9 +482,9 @@ void callSites() {
   require(count(service, "\\\"speakerMuteProtocol\\\":\\\"\" + std::string(speakerMuteProtocol)") == 1, "the Host no longer advertises speaker-mute-v1");
   require(count(service, "if(stage==200+speakerMuteRecordStage){recordSpeakerMuteEvent(error);return;}") == 1 && count(service, "for(const auto value:result.speakerMute)recordSpeakerMuteEvent(value);") == 1, "the service no longer journals the records");
   // The worker: an earlier worker's leftovers are restored at its start, before any command; its session's
-  // end restores before the stop is reported.
+  // end restores before the stop is reported (and after the scale thread, whose records use the same stop flag).
   const auto worker = service.find("inline int interactiveWorker("), recover = service.find("speakerRecovered=speakerMuteRecover();", worker), loop = service.find("\"worker.probe\"", recover);
-  const auto tail = service.find("worker.suspendStreaming();{std::atomic<bool> speakerStopped{false};diagnosticStop=&speakerStopped;worker.speakerMuteEnd();", loop), reported = service.find("nativeStreamStoppedPacket(streamSession", tail);
+  const auto tail = service.find("worker.suspendStreaming();scaling.settle();{std::atomic<bool> speakerStopped{false};diagnosticStop=&speakerStopped;worker.speakerMuteEnd();", loop), reported = service.find("nativeStreamStoppedPacket(streamSession", tail);
   require(worker != none && recover != none && loop != none && tail != none && reported != none, "the worker no longer restores at its start and at its session's end, before it reports the stop");
   require(count(agent, "~Agent() { stop(); speakerMute_.end(); }") == 1, "a worker that ends without its tail no longer restores");
 }
