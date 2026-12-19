@@ -22,6 +22,9 @@ store.addUser({ name: 'probe', passwordHash: await hashPassword('Probe-desk-1280
 store.syncProxmox([vm], admin);
 store.saveSetting('proxmox', vault.seal({ endpoint: 'https://synthetic.invalid', tokenId: 'probe@pve!qa', secret: 'not-a-secret' }), admin);
 store.assign('probe', 'pve-60000');
+// The app refuses the desktop of the PC it runs on (same-pc-v1), as it should. Here both are one machine on purpose (run.ps1 -App).
+const listDesktops = store.listDesktops.bind(store);
+store.listDesktops = id => listDesktops(id).map(({ hostMachineTag, ...row }) => row);
 const proxmox = { inventory: async () => [vm], machineIdentity: async () => ({ machineUuid: vm.machineUuid, pveOsType: 'win11', osFamily: 'windows', osSource: 'proxmox-config' }) };
 const port = Number(new URL(publicOrigin).port || 80);
 const server = await buildServer({ store, vault, proxmox, publicOrigin, allowInsecureHttp: true,
