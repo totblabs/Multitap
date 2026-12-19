@@ -181,6 +181,13 @@ test('An idle Host close without sessions, pending display work or detail stays 
   assert.deepEqual(closeAuditRows(f),[]);assert.equal(f.server.relay.hosts.has('pve-610'),false);
 });
 
+// A Windows that froze with nobody connected left no trace of when (1.2.77).
+test('An idle Host that fell silent is audited, at most once a minute',async t=>{
+  const f=await fixture(t);
+  for(let i=0;i<2;i++){const host=await f.host(),closed=once(host,'close');f.server.relay.dropHost(f.server.relay.hosts.get('pve-610'),'host_timeout');await closed;}
+  assert.deepEqual(closeAuditRows(f).map(row=>row.subject),['pve-610:host_timeout::0']);
+});
+
 test('Pending-display close audits stay rate-limited and retired Hosts cannot affect a successor operation',async t=>{
   const f=await fixture(t),first=await f.host(),retired=f.server.relay.hosts.get('pve-610');
   const initial=await post(f);await first.take(v=>v.type==='host.display.configure');

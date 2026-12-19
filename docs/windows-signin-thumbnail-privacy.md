@@ -64,8 +64,8 @@ A recent picture on the card without connecting first:
 - **Another account's session.** While one account streams a desktop, an ordinary
   account gets no new picture of it and sees only one from before that session
   began. A picture taken during a session stays with the account whose session it
-  was, also after it ended (since 1.2.76): the next account gets a new one. An
-  administrator sees every desktop's current picture.
+  was, also after it ended (since 1.2.76): the next account gets a new one. A
+  person at the Console counts the same (since 1.2.77). An administrator sees every desktop's current picture.
 - **Off switch.** 미리보기 화면 끄기 in the admin console (System) turns
   previews off for the whole broker. It forgets every picture at once, and the
   list stops offering `previewProtocol`, so clients stop asking.

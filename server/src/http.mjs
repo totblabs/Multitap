@@ -253,6 +253,8 @@ export async function buildServer({ store, vault, proxmox = new Proxmox(), publi
   // its end without waiting for an app to ask: a restart between its power cut
   // and the start (power-cycle-v1) would leave the VM off until then.
   for (const { desktop_id } of store.db.prepare('SELECT desktop_id FROM power_tasks WHERE active=1 ORDER BY submitted_at DESC LIMIT 64').all()) void vmStates.watch(desktop_id);
+  // late-start-v1 (power.mjs): a VM that turned off after its restart had failed.
+  const lateStarts = setInterval(() => void power.startLate(), power.lateEveryMs); lateStarts.unref();
   // 홈 자원 (admin-resources.mjs): the server, its process, container or service, its data directory and the running desktops, for administrators only.
   const adminResources = new AdminResources({ store, power, relay, server: new ServerResources({ dataDir, deploymentKind, ...resourceOptions }) });
   relay.onHostEvent = (id, kind, detail) => { pcPower.hostEvent(id, kind); vmStates.hostEvent(id, kind, detail); };
@@ -1171,7 +1173,7 @@ export async function buildServer({ store, vault, proxmox = new Proxmox(), publi
   const close = server.close.bind(server);
   server.close = callback => {
     checks.close();
-    clearInterval(idleSweep);
+    clearInterval(idleSweep); clearInterval(lateStarts);
     usage.close(); backup.close(); accessRuntime.close(); vmStates.close(); catalogWatch.close(); desktopEvents.close(); relay.hostUpdate.close(); pcPower.close(); retention.close(); certificateMonitor?.close();
     const others = [...additional]; let waiting = others.length + 1;
     // A connection whose request was still running at close() stays open after

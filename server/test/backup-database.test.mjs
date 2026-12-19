@@ -49,7 +49,7 @@ test('the snapshot is taken online and cleaned: sign-ins, codes, operations in f
   for (const name of ['sessions', 'client_diagnostics', 'power_tasks']) assert.ok(tableCount(server.path, name) > 0, 'the live ' + name + ' stays');
   const db = new DatabaseSync(path, { readOnly: true });
   try {
-    for (const key of [...backupExcludedSettings, 'vm_away']) assert.equal(db.prepare('SELECT 1 FROM settings WHERE key=?').get(key), undefined, key);
+    for (const key of [...backupExcludedSettings, 'vm_away', 'vm_late_start']) assert.equal(db.prepare('SELECT 1 FROM settings WHERE key=?').get(key), undefined, key);
     assert.equal(db.prepare('SELECT count(*) AS n FROM usage_logins WHERE ended_at IS NULL OR token_hash IS NOT NULL').get().n, 0);
     assert.equal(db.prepare('SELECT count(*) AS n FROM usage_connections WHERE ended_at IS NULL').get().n, 0);
     assert.equal(db.prepare("SELECT count(*) AS n FROM audit_events WHERE event='written_after_snapshot'").get().n, 0);

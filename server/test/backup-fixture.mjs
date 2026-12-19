@@ -62,6 +62,7 @@ export function seedServer(directory, { seed = 'a', passwordHash = null, withSec
   }
   setting('desktop_previews', JSON.stringify({ enabled: seed === 'a' }));
   setting('initial_setup_code', sha('setup-code'));
+  setting('vm_late_start', JSON.stringify({ 'pve-149': { task: 'x', until: 1_800_000_000_000 } }));
   setting('vm_away', JSON.stringify({ 'pve-149': 1_800_000_000_000 }));
   for (let index = 0; index < 40; index++) store.audit(index % 2 ? 'login_succeeded' : 'desktop_assigned', index % 3 ? ids.member : ids.owner, seed + ':' + index, now + index * 1000);
   // Usage history: ended sign-ins and connections, and one of each still open.

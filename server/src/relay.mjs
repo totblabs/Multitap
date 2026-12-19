@@ -181,7 +181,7 @@ export class Relay {
     this.drive = new DriveRelay(this, driveOptions);
     this.usb = new UsbRelay(this, usbOptions);
     // desktop-preview-v1: launcher pictures on request, in memory only (desktop-previews.mjs).
-    this.previews = new DesktopPreviews({ store, send: (host, value) => this.send(host.ws, value), ...previewOptions, sessionUsers: id => [...this.sessions.values()].filter(session => session.desktopId === id).map(session => session.userId), allowed: host => ![...this.sessions.values()].some(session => session.host === host && session.signinPolicy) });
+    this.previews = new DesktopPreviews({ store, send: (host, value) => this.send(host.ws, value), ...previewOptions, sessionUsers: id => this.usersOn(id).map(user => user.userId), allowed: host => ![...this.sessions.values()].some(session => session.host === host && session.signinPolicy) });
     // Null unless a UDP port is configured: no worker, socket or timer exists.
     // A session waiting for its Host (host-resume-v1) keeps its binding.
     this.udp = udp && new UdpRelay({ ...udp, hostRoute: udpHostRoute, live: id => { const session = this.sessions.get(id); return !!session && (this.current(session) || !!session.hostHeld) && this.authorized(session); } });
@@ -241,13 +241,18 @@ export class Relay {
     for (const session of this.sessions.values()) if (session.desktopId === desktopId) return true;
     return false;
   }
+  // Everyone who sees this desktop's screen now: the streaming sessions and the
+  // Console ([{ userId, createdAt }]).
+  usersOn(desktopId) {
+    return [...this.sessions.values(), ...[...this.console.grants.values()].filter(grant => !grant.closed)].filter(value => value.desktopId === desktopId);
+  }
   // When the earliest live session of another account on this desktop began
   // (null when there is none): previews of that desktop stop for every other
   // account but an administrator while it lasts (desktop-previews.mjs).
   othersSince(desktopId, userId) {
     let since = null;
-    for (const session of this.sessions.values()) {
-      if (session.desktopId !== desktopId || session.userId === userId) continue;
+    for (const session of this.usersOn(desktopId)) {
+      if (session.userId === userId) continue;
       const at = Number.isFinite(session.createdAt) ? session.createdAt : 0;
       if (since === null || at < since) since = at;
     }
@@ -1121,11 +1126,12 @@ export class Relay {
       operation.status = 'unknown'; operation.error = reason; operation.checkedAt = Date.now(); this.displayBusy.delete(operation.desktopId); ++displayInterrupted;
     }
     // Record connections that ended sessions, interrupted display preparation
-    // or ended for a specific cause. The Host's own fixed reason also reaches
+    // or ended for a specific cause, and every Host that fell silent: a Windows
+    // that froze with nobody connected left no trace of when (1.2.77). The Host's own fixed reason also reaches
     // its diagnostics after it reconnects.
     // A Host failing on every reconnect without sessions is recorded once a minute.
     const now = Date.now(), desktopId = host.identity.desktop_id;
-    if (current && (ended || held || displayInterrupted || detail) && (ended || held || now - (this.hostCloseAudits.get(desktopId) ?? 0) >= 60000)) {
+    if (current && (ended || held || displayInterrupted || detail || reason === 'host_timeout') && (ended || held || now - (this.hostCloseAudits.get(desktopId) ?? 0) >= 60000)) {
       this.hostCloseAudits.set(desktopId, now);
       if (this.hostCloseAudits.size > 1000) this.hostCloseAudits.delete(this.hostCloseAudits.keys().next().value);
       try { this.store.audit('host_channel_closed', host.identity.id, [desktopId, reason, detail ?? '', ended].join(':')); } catch { /* Optional audit cannot keep a dead channel. */ }

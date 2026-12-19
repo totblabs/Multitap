@@ -116,6 +116,7 @@ The lock screen and the Windows sign-in screen are never captured for previews.
 When a card says **Windows seems frozen**, the desktop has not answered for over 3 minutes.
 **Restart** first asks Windows to shut down. If it does not shut down within a minute, its power is cut and turned back on.
 If Windows is still working, for example installing updates, its power is not cut and Multitap waits up to 5 minutes.
+If it is still on after that, the restart has failed. When Windows then turns itself off within 30 minutes, the server turns it back on.
 Nothing happens until you run it in the confirmation window.
 
 On a card that is off, the power symbol in the middle of the picture and the **Start** button below do the same thing.

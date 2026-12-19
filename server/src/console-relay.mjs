@@ -133,7 +133,7 @@ export class ConsoleRelay {
     const ticket = newToken(), config = this.r.config();
     const policy = profile === 'novnc' ? this.r.store.clipboardPolicy(user.id, desktopId) : null;
     const clipboardPolicy = profile === 'novnc' ? { textToRemote: policy?.textToRemote === true, textToLocal: policy?.textToLocal === true } : null;
-    const value = { id: randomUUID(), userId: user.id, tokenHash: hash, desktopId, origin, profile, clipboardPolicy, node: desktop.pve_node, vmid: desktop.pve_vmid,
+    const value = { id: randomUUID(), userId: user.id, createdAt: now, tokenHash: hash, desktopId, origin, profile, clipboardPolicy, node: desktop.pve_node, vmid: desktop.pve_vmid,
       machineUuid: desktop.pve_machine_uuid.toLowerCase(), config, configStamp: stamp(config), abort: new AbortController(),
       ticketHash: tokenHash(ticket), state: 'preparing', expiresAt: now + this.grantMs, pending: 1, closed: false };
     this.authorize(value); this.idle(value);

@@ -305,6 +305,27 @@ test('an administrator keeps seeing new pictures while another account\'s sessio
   } finally { sessions.delete(id); }
 });
 
+// A person at the Console sees the same screen as one who streams it (1.2.77).
+test('another account at the Console counts like its streaming session: nothing new for this viewer, and its picture stays its own', async t => {
+  const f = await fixture(t, { previewOptions: { intervalMs: 50, retryMs: 50 }, authorizationMs: 3600000 });
+  const other = f.store.findUser('preview-other'), grants = f.server.relay.console.grants, id = 'other-console';
+  const operator = () => f.call('/desktops/pve-149/preview', { name: 'preview-operator' });
+  try {
+    grants.set(id, { id, desktopId: 'pve-149', userId: other.id, createdAt: Date.now() - 1000, closed: false });
+    assert.equal(f.server.relay.othersSince('pve-149', other.id), null);
+    assert.deepEqual([(await preview(f)).body, f.requests.length], [{ protocol: desktopPreviewProtocol, state: 'unavailable' }, 0]);
+    const during = await operator();
+    assert.deepEqual([during.body.state, f.requests.length], ['captured', 1]);
+    // Over, and only its clean-up is left: the next account gets a picture of its own.
+    grants.get(id).closed = true;
+    assert.deepEqual([(await preview(f)).body, f.requests.length], [{ protocol: desktopPreviewProtocol, state: 'unavailable' }, 1]);
+    await sleep(60);
+    const fresh = await preview(f);
+    assert.deepEqual([fresh.body.state, f.requests.length], ['captured', 2]);
+    assert.notEqual(fresh.body.takenAt, during.body.takenAt);
+  } finally { grants.delete(id); }
+});
+
 // What was on the screen during somebody's session is not for the next account.
 test('a picture taken during another account\'s session is not shown after it ended: the next account gets a new one', async t => {
   const f = await fixture(t, { previewOptions: { intervalMs: 3600000, retryMs: 50 }, authorizationMs: 3600000 });
