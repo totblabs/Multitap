@@ -668,6 +668,13 @@ broker. Framing, fragmentation, NACK and key-frame recovery are in
 uncertain keeps or puts the session back on WSS; UDP is never a reason to
 refuse or end a session.
 
+A client's leg binds at the relay and pings the Host's leg 25 times, 200 ms
+apart. Three answers show that the path carries datagrams both ways, and the
+client then sends its `udp.key`; the rest of the burst runs beside the media
+and fills the diagnostics (round trip, loss). Where only one or two answers
+come back, the key goes out when the burst ends. The Host moves video to UDP
+only after the client's first sealed FEEDBACK and from a key frame.
+
 Sound on UDP is not asked for again. Where `stream.info` says the sound is
 Opus, the Host sends each sound message (one datagram) again, unchanged and
 under its own message ID, right before each of the next two. A client plays

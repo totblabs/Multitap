@@ -69,14 +69,16 @@ inline std::vector<char> readFile(HANDLE file,size_t maximum=64<<20){
 }
 inline Digest fileDigest(const std::wstring& path,bool protectedFiles){auto file=verifiedFile(path,protectedFiles);auto bytes=readFile(file.get());Sha256 hash;hash.add(bytes.data(),DWORD(bytes.size()));return hash.finish();}
 inline std::wstring modulePath(){std::wstring path(32768,L'\0');const auto size=GetModuleFileNameW(nullptr,path.data(),DWORD(path.size()));ensure(size&&size<path.size(),"uninstall_module_invalid");path.resize(size);return path;}
-// [file] is the file this process runs from. The running image is known by the name it was first opened by, which may
-// hold short (8.3) folder names: Windows writes TEMP so when the account's name is longer than eight letters or has a
-// space. So the files are compared, not the names.
+// [file] is the file this process runs from. Windows itself says so for two mapped images; names say less: the running
+// image's may hold short (8.3) folder names (TEMP does when the account's name is longer than eight letters or has a
+// space), and what a name leads to can change between two looks.
 inline void verifyMappedModule(HANDLE file){
-  std::wstring mapped(32768,L'\0');const auto size=K32GetMappedFileNameW(GetCurrentProcess(),GetModuleHandleW(nullptr),mapped.data(),DWORD(mapped.size()));
-  ensure(size&&size<mapped.size(),"uninstall_running_image_unverified");mapped.resize(size);
-  Handle image(CreateFileW((L"\\\\?\\GLOBALROOT"+mapped).c_str(),FILE_READ_ATTRIBUTES,FILE_SHARE_READ|FILE_SHARE_WRITE|FILE_SHARE_DELETE,nullptr,OPEN_EXISTING,FILE_FLAG_OPEN_REPARSE_POINT,nullptr));
-  ensure(bool(image),"uninstall_running_image_unverified");ensure(sameIdentity(identityOf(image.get()),identityOf(file)),"uninstall_running_image_replaced");
+  using SameFile=LONG(NTAPI*)(void*,void*);
+  const auto ntdll=GetModuleHandleW(L"ntdll.dll");const auto sameFile=ntdll?reinterpret_cast<SameFile>(reinterpret_cast<void*>(GetProcAddress(ntdll,"NtAreMappedFilesTheSame"))):nullptr;
+  ensure(sameFile!=nullptr,"uninstall_running_image_unverified");
+  Handle section(CreateFileMappingW(file,nullptr,PAGE_READONLY|SEC_IMAGE,0,0,nullptr));ensure(bool(section),"uninstall_running_image_replaced");  // no program at all
+  struct View {void* at;~View(){if(at)UnmapViewOfFile(at);}} view{MapViewOfFile(section.get(),FILE_MAP_READ,0,0,0)};
+  ensure(view.at!=nullptr,"uninstall_running_image_unverified");ensure(sameFile(GetModuleHandleW(nullptr),view.at)==0,"uninstall_running_image_replaced");
 }
 inline void verifyRoot(const Roots& roots){
   const auto root=rootPath(roots);ensure(canonicalPath(roots.programFiles)&&canonicalPath(root),"uninstall_path_invalid");plainChain(root,{});

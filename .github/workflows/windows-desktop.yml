@@ -123,7 +123,6 @@ jobs:
           WAIT: ${{ inputs.wait || 0 }}
           APP: ${{ inputs.app }}
         run: |
-          New-Item -ItemType Directory -Force C:\t | Out-Null; $env:TEMP = $env:TMP = 'C:\t'
           $installer = @(Get-ChildItem installer -Filter *.exe)
           if ($installer.Count -ne 1) { throw "$($installer.Count) installers" }
           $more = @{}; if (Test-Path earlier) { $more.From = (Get-ChildItem earlier -Filter *.exe).FullName }

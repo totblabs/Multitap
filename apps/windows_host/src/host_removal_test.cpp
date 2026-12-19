@@ -47,8 +47,10 @@ class Machine final:public Access {
   bool foreignLock=false;   // installerRunning() saw a lock that is not ours and ignored it
   bool foreignLockIgnored()override{return foreignLock;}
   unsigned programsClosed=0;
-  void closePrograms()override{++programsClosed;}
-  bool serviceStopped()override{++calls;return stopped;}
+  bool stopAsked=false;
+  // Never before the service was asked: its worker may be putting the display back.
+  void closePrograms()override{check(stopAsked,"programs ended before the service had stopped");++programsClosed;}
+  bool serviceStopped()override{++calls;stopAsked=true;return stopped;}
   bool displayAtRest()override{++calls;return atRest;}
   std::vector<Node> ownedNodes()override{++calls;return ledger;}
   Presence inspect(const Node& node)override{

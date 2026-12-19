@@ -97,7 +97,10 @@ class Machine final:public Access {
     const SC_HANDLE manager=OpenSCManagerW(nullptr,nullptr,SC_MANAGER_CONNECT);if(!manager)return false;
     bool stopped=false;
     if(const SC_HANDLE service=OpenServiceW(manager,L"MultitapHost",SERVICE_QUERY_STATUS)){
-      SERVICE_STATUS status{};stopped=QueryServiceStatus(service,&status)&&status.dwCurrentState==SERVICE_STOPPED;
+      SERVICE_STATUS status{};bool known=QueryServiceStatus(service,&status)!=FALSE;
+      // A stream that ends takes a moment: its display is put back first. Windows Installer waits for that, not without end.
+      for(const ULONGLONG until=GetTickCount64()+20000;known&&status.dwCurrentState==SERVICE_STOP_PENDING&&GetTickCount64()<until;known=QueryServiceStatus(service,&status)!=FALSE)Sleep(200);
+      stopped=known&&status.dwCurrentState==SERVICE_STOPPED;
       CloseServiceHandle(service);
     }else stopped=GetLastError()==ERROR_SERVICE_DOES_NOT_EXIST;
     CloseServiceHandle(manager);return stopped;
