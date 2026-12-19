@@ -13,7 +13,7 @@ import { hashPassword } from '../../server/src/security.mjs';
 
 const [publicOrigin, machineUuid, controlPort = '8181'] = process.argv.slice(2);
 const say = (...a) => console.log(new Date().toISOString().slice(11, 23), ...a);
-setTimeout(() => { say('time is up'); process.exit(3); }, 60 * 60_000).unref();
+setTimeout(() => { say('time is up'); process.exit(3); }, 7 * 60 * 60_000).unref();
 
 const vm = { vmid: 60000, node: 'synthetic', name: 'Probe desktop', status: 'running', machineUuid: machineUuid.toLowerCase() };
 const store = new Store(':memory:'), vault = new Vault(randomBytes(32));

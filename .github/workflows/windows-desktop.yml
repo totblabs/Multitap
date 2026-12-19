@@ -15,20 +15,28 @@ on:
         description: Release whose Host is tested (vX.Y.Z); empty takes the latest
         type: string
         default: ''
+      soak:
+        description: Minutes of mixed use after the test (0 to 330)
+        type: number
+        default: 0
+      seed:
+        description: The order of that use is drawn from this number
+        type: number
+        default: 1
   push:
     branches: ['windows-desktop-*']
 
 permissions: {}
 
 concurrency:
-  group: windows-desktop-${{ github.ref }}
+  group: windows-desktop-${{ github.ref }}-${{ inputs.soak || 0 }}-${{ inputs.seed || 1 }}
   cancel-in-progress: true
 
 jobs:
   host:
     name: The Host
     runs-on: windows-2025
-    timeout-minutes: 45
+    timeout-minutes: ${{ inputs.soak && 358 || 45 }}
     permissions:
       contents: read
     steps:
@@ -53,10 +61,12 @@ jobs:
         shell: powershell
         env:
           MULTITAP_THROWAWAY_MACHINE: 'yes'
+          SOAK: ${{ inputs.soak || 0 }}
+          SEED: ${{ inputs.seed || 1 }}
         run: |
           $installer = @(Get-ChildItem installer -Filter *.exe)
           if ($installer.Count -ne 1) { throw "$($installer.Count) installers" }
-          & tools\windows-desktop-qa\run.ps1 -Installer $installer[0].FullName -Out desktop
+          & tools\windows-desktop-qa\run.ps1 -Installer $installer[0].FullName -Out desktop -SoakMinutes ([Math]::Min(330, [int]$env:SOAK)) -Seed ([int]$env:SEED)
           exit $LASTEXITCODE
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         if: always()

@@ -1,0 +1,61 @@
+// Hours of one person's use against the real Host: sizes, clicks, a viewer and a Host that lose their connections, ends
+// and new connections, in an order drawn from a seed. Every action must give pictures again in its time; a stream that
+// ends by itself, a picture that stands still and a process that keeps growing (samples.csv of run.ps1) are faults.
+//   node soak.mjs <origin> <control> <out folder> <minutes> [seed]
+import { appendFileSync, existsSync, readFileSync, writeFileSync } from 'node:fs';
+import { join } from 'node:path';
+import { act, connect, now, oneDisplay, out, signIn, sleep, state, until } from './viewer.mjs';
+
+const minutes = Number(process.argv[5]), seed = Number(process.argv[6] ?? 1); if (!(minutes > 0)) throw Error('how many minutes?');
+let random = seed >>> 0; const roll = n => { random = (Math.imul(random, 1664525) + 1013904223) >>> 0; return Math.floor(random / 2 ** 32 * n); };
+const sizes = [[1600, 900], [1280, 800], [1920, 1080], [1366, 768], [1080, 1920], [2560, 1440], [1024, 768], [1920, 1200], [800, 600], [2160, 1350]];
+const began = now(), end = began + minutes * 60_000, rows = []; let stream, files = 0;
+const note = row => { rows.push(row); appendFileSync(join(out, 'soak.jsonl'), JSON.stringify(row) + '\n'); if (!row.ok) console.log('FAIL', JSON.stringify(row)); };
+const even = v => v - v % 2;
+
+const actions = {
+  // A stretch of plain watching. The test picture changes all the time, so a second without one is a stall.
+  watch: [5, async () => { const ms = 20_000 + roll(40_000); await sleep(ms); stream.live(); const rate = stream.rate(ms - 500); if (rate.longestGapMs > 1000 || rate.fps < 10) throw Error(JSON.stringify(rate)); return rate; }],
+  click: [4, async () => { await stream.click(); }],
+  size: [4, async () => { const [w, h] = sizes[roll(sizes.length)].map(even); if (stream.info.sourceWidth === w && stream.info.sourceHeight === h) return 'same'; const keep = rows.length % 10 === 0 && files < 40 ? `soak${++files}` : undefined; return { w, h, ...await stream.size(w, h, keep) }; }],
+  // Somebody drags the window's edge: several sizes before the first one is done.
+  drag: [1, async () => { for (let n = 0; n < 6; n++) { stream.send({ type: 'stream.resize', requestId: `drag-${n}-${Math.round(now())}`, monitor: '0', width: 1000 + n * 64, height: 700 + n * 36, fps: 60 }); await sleep(90); } return { ...await stream.size(1440, 900) }; }],
+  cut: [3, async () => ({ ms: await stream.cut() })],
+  cutTwice: [1, async () => { await stream.cut(); return { ms: await stream.cut() }; }],
+  away: [1, async () => ({ ms: await stream.cut(3000 + roll(9000)) })],
+  cutHost: [2, async () => ({ ms: await stream.cutHost() })],
+  again: [3, async () => { await stream.stop(); const { sessions } = await until('the session to be gone', 10_000, async () => { const s = await state(); return s.sessions.length === 0 && s; }).then(v => v.value); await sleep(roll(8000)); stream = await start(); return { firstPictureMs: stream.firstPictureMs, sessions: sessions.length }; }],
+};
+const draw = Object.entries(actions).flatMap(([name, [weight]]) => Array(weight).fill(name));
+async function start() {
+  const [w, h] = sizes[roll(sizes.length)].map(even);
+  // The display count goes back to the person's own after an end; the apps look each time.
+  await oneDisplay(); const s = await connect(w, h, { audio: roll(2) === 0 }); await s.pictures(20, 15_000); return s;
+}
+
+console.log(`soak: ${minutes} minutes, seed ${seed}`); await signIn(); stream = await start();
+let nextLine = now() + 600_000;
+while (now() < end) {
+  const name = draw[roll(draw.length)], at = now(), row = { at: new Date().toISOString(), name, ok: true };
+  try { row.value = await actions[name][1](); } catch (error) { row.ok = false; row.error = String(error.message ?? error).slice(0, 500); row.closed = stream.closed; row.messages = stream.messages.slice(-8); }
+  row.ms = Math.round(now() - at); note(row);
+  if (!row.ok) { // Not tried again: the next action starts from a new connection.
+    try { stream.ws?.terminate(); await sleep(2000); await until('the session to be gone', 60_000, async () => (await state()).sessions.length === 0, 500).catch(() => act('cut')); stream = await start(); }
+    catch (error) { note({ at: new Date().toISOString(), name: 'recover', ok: false, error: String(error.message ?? error).slice(0, 500) }); await sleep(30_000); if (rows.slice(-6).filter(r => r.name === 'recover').length >= 3) break; try { await signIn(); stream = await start(); } catch { } }
+  }
+  if (now() > nextLine) { nextLine += 600_000; console.log(`${Math.round((now() - began) / 60_000)} min: ${rows.length} actions, ${rows.filter(r => !r.ok).length} failed`); }
+}
+try { await stream.stop(); } catch { }
+
+// What each action took, and whether a process of the Host grew: its last quarter against its second one.
+const by = {}; for (const r of rows) { const b = by[r.name] ??= { times: 0, failed: 0, ms: [] }; b.times++; if (!r.ok) b.failed++; const v = r.value?.ms ?? r.value?.pictureMs ?? r.value?.firstPictureMs; if (v !== undefined) b.ms.push(v); }
+for (const b of Object.values(by)) { b.ms.sort((x, y) => x - y); const at = q => b.ms[Math.min(b.ms.length - 1, Math.floor(q * b.ms.length))]; b.ms = b.ms.length ? { half: at(.5), p95: at(.95), most: b.ms.at(-1) } : undefined; }
+const report = { minutes: Math.round((now() - began) / 60_000), seed, actions: rows.length, failed: rows.filter(r => !r.ok).length, by, growth: {}, grew: [] };
+const samples = existsSync(join(out, 'samples.csv')) ? readFileSync(join(out, 'samples.csv'), 'utf8').replace(/^\uFEFF/, '').trim().split(/\r?\n/).slice(1).map(l => l.split(',')) : [];
+const quarter = (list, n) => { const from = Math.floor(list.length * (n - 1) / 4), part = list.slice(from, Math.floor(list.length * n / 4)).sort((a, b) => a - b); return part[part.length >> 1]; };
+for (const what of new Set(samples.map(s => s[1]))) for (const [column, name, ratio, least] of [[2, 'privateMB', 1.25, 25], [3, 'handles', 1.2, 150], [4, 'threads', 1.3, 10], [5, 'gdi', 1.3, 100], [6, 'user', 1.3, 100]]) {
+  const list = samples.filter(s => s[1] === what).map(s => Number(s[column])); if (list.length < 40) continue;
+  const early = quarter(list, 2), late = quarter(list, 4); (report.growth[what] ??= {})[name] = [early, late]; if (late > early * ratio && late - early > least) report.grew.push(`${what} ${name} ${early} -> ${late}`);
+}
+writeFileSync(join(out, 'soak.json'), JSON.stringify(report, null, 1)); console.log(JSON.stringify(report, null, 1));
+process.exit(report.failed || report.grew.length ? 1 : 0);
