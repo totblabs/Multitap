@@ -10,18 +10,20 @@ Add-Type -Namespace Probe -Name Mouse -MemberDefinition '[DllImport("user32.dll"
 
 # Looks for a button by its words in the windows of these processes (ids, or a script that says which), as a screen
 # reader does, and clicks it with the mouse.
-function Find-Words($ids, [string]$pattern) {
+function Find-Words($ids, [string]$pattern, [switch]$Button) {
   if ($ids -is [scriptblock]) { $ids = @(& $ids) }
   $root = [Windows.Automation.AutomationElement]::RootElement
   foreach ($window in $root.FindAll([Windows.Automation.TreeScope]::Children, [Windows.Automation.Condition]::TrueCondition)) {
     if ($ids -notcontains $window.Current.ProcessId) { continue }
     foreach ($element in $window.FindAll([Windows.Automation.TreeScope]::Descendants, [Windows.Automation.Condition]::TrueCondition)) {
-      if ($element.Current.Name -match $pattern -and -not $element.Current.BoundingRectangle.IsEmpty) { return $element }
+      if ($element.Current.Name -notmatch $pattern -or $element.Current.BoundingRectangle.IsEmpty) { continue }
+      # -Button: a button that is a window of its own, not one of the title bar.
+      if (-not $Button -or ($element.Current.NativeWindowHandle -and $element.Current.ControlType -eq [Windows.Automation.ControlType]::Button)) { return $element }
     }
   }
 }
-function Click-Words($ids, [string]$pattern, [int]$seconds) {
-  $element = Wait-For "`"$pattern`" on the screen" $seconds { $e = Find-Words $ids $pattern; if ($e -and $e.Current.IsEnabled) { $e } }
+function Click-Words($ids, [string]$pattern, [int]$seconds, [switch]$Button) {
+  $element = Wait-For "`"$pattern`" on the screen" $seconds { $e = Find-Words $ids $pattern -Button:$Button; if ($e -and $e.Current.IsEnabled) { $e } }
   $r = $element.Current.BoundingRectangle; [void][Probe.Mouse]::SetCursorPos([int]($r.X + $r.Width / 2), [int]($r.Y + $r.Height / 2)); Start-Sleep -Milliseconds 150
   [Probe.Mouse]::mouse_event(2, 0, 0, 0, [UIntPtr]::Zero); Start-Sleep -Milliseconds 60; [Probe.Mouse]::mouse_event(4, 0, 0, 0, [UIntPtr]::Zero); $element.Current.Name
 }
