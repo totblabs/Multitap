@@ -2,7 +2,7 @@
 // machine's, an administrator who approves the Host's connection request, and an account the desktop is assigned to.
 // Memory database, throwaway accounts, loopback only.
 //   node server.mjs <public origin> <this machine's SMBIOS UUID> [control port] [line]
-// The control port (loopback only) answers GET /state, GET /events (what the app reported), POST /approve, POST /cut (every client socket) and POST /cut-host.
+// The control port (loopback only) answers GET /state, GET /events (what the app reported), POST /approve, POST /cut (every client socket), POST /cut-host and POST /cut-tracks.
 // With "line" everything but the Host's and the administrator's own connections goes over a line that can be made bad: POST /line/<name>, GET /line (line.mjs).
 import { randomBytes } from 'node:crypto';
 import { createServer } from 'node:http';
@@ -70,6 +70,8 @@ createServer(async (q, r) => {
     if (q.method === 'POST' && q.url === '/approve') return answer(200, await approve());
     if (q.method === 'POST' && q.url === '/cut') { let n = 0; for (const s of server.relay.sessions.values()) if (s.ws) { s.ws._socket?.destroy(); n++; } return answer(200, { cut: n }); }
     if (q.method === 'POST' && q.url === '/cut-host') { const h = server.relay.hosts.get('pve-60000'); h?.ws?._socket?.destroy(); return answer(200, { cut: h ? 1 : 0 }); }
+    // Two monitors: the Host's own socket for their pictures.
+    if (q.method === 'POST' && q.url === '/cut-tracks') { let n = 0; for (const s of server.relay.sessions.values()) if (s.trackTunnel) { s.trackTunnel._socket?.destroy(); n++; } return answer(200, { cut: n }); }
     if (line && q.method === 'POST' && q.url.startsWith('/line/')) { line.use(q.url.slice(6)); return answer(200, line.state()); }
     if (line && q.method === 'GET' && q.url === '/line') return answer(200, line.state());
     answer(404, {});
