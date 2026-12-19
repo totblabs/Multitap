@@ -221,7 +221,7 @@ struct UdpMediaLeg::Impl {
   }
 
   void Keys(const udp::Probe& probe, uint64_t now) {
-    if (key_failed || receiver || probe.report().code != udp::probeReachable) return;
+    if (key_failed || receiver || !probe.passed()) return;
     if (!own_key) {
       own_key.emplace();
       if (!own_key->valid()) { key_failed = true; return; }

@@ -7,21 +7,28 @@ Add-Type -AssemblyName System.Windows.Forms, System.Drawing, UIAutomationClient,
 [Console]::InputEncoding = New-Object Text.UTF8Encoding $false
 Add-Type -Namespace Probe -Name Mouse -MemberDefinition '[DllImport("user32.dll")] public static extern bool SetCursorPos(int x, int y); [DllImport("user32.dll")] public static extern void mouse_event(uint flags, int x, int y, uint data, UIntPtr extra); [DllImport("user32.dll")] public static extern bool SetProcessDPIAware();'
 [void][Probe.Mouse]::SetProcessDPIAware()
+# The keyboard as a real one gives it: every key with its scan code (SendKeys leaves it out).
+Add-Type -Namespace Probe -Name Keys -MemberDefinition '[DllImport("user32.dll")] static extern void keybd_event(byte key, byte scan, uint flags, UIntPtr extra); [DllImport("user32.dll")] static extern uint MapVirtualKey(uint key, uint type); [DllImport("user32.dll", CharSet = CharSet.Unicode)] static extern short VkKeyScan(char letter);
+  static void Key(int key, bool down) { keybd_event((byte)key, (byte)MapVirtualKey((uint)key, 0), down ? 0u : 2u, UIntPtr.Zero); System.Threading.Thread.Sleep(12); }
+  public static void Press(int key, int with) { if (with != 0) Key(with, true); Key(key, true); Key(key, false); if (with != 0) Key(with, false); }
+  public static void Type(string text) { foreach (char letter in text) { short k = VkKeyScan(letter); Press(k & 255, (k & 256) != 0 ? 16 : 0); } }'
 
 # Looks for a button by its words in the windows of these processes (ids, or a script that says which), as a screen
 # reader does, and clicks it with the mouse.
-function Find-Words($ids, [string]$pattern) {
+function Find-Words($ids, [string]$pattern, [switch]$Button) {
   if ($ids -is [scriptblock]) { $ids = @(& $ids) }
   $root = [Windows.Automation.AutomationElement]::RootElement
   foreach ($window in $root.FindAll([Windows.Automation.TreeScope]::Children, [Windows.Automation.Condition]::TrueCondition)) {
     if ($ids -notcontains $window.Current.ProcessId) { continue }
     foreach ($element in $window.FindAll([Windows.Automation.TreeScope]::Descendants, [Windows.Automation.Condition]::TrueCondition)) {
-      if ($element.Current.Name -match $pattern -and -not $element.Current.BoundingRectangle.IsEmpty) { return $element }
+      if ($element.Current.Name -notmatch $pattern -or $element.Current.BoundingRectangle.IsEmpty) { continue }
+      # -Button: a button that is a window of its own, not one of the title bar.
+      if (-not $Button -or ($element.Current.NativeWindowHandle -and $element.Current.ControlType -eq [Windows.Automation.ControlType]::Button)) { return $element }
     }
   }
 }
-function Click-Words($ids, [string]$pattern, [int]$seconds) {
-  $element = Wait-For "`"$pattern`" on the screen" $seconds { $e = Find-Words $ids $pattern; if ($e -and $e.Current.IsEnabled) { $e } }
+function Click-Words($ids, [string]$pattern, [int]$seconds, [switch]$Button) {
+  $element = Wait-For "`"$pattern`" on the screen" $seconds { $e = Find-Words $ids $pattern -Button:$Button; if ($e -and $e.Current.IsEnabled) { $e } }
   $r = $element.Current.BoundingRectangle; [void][Probe.Mouse]::SetCursorPos([int]($r.X + $r.Width / 2), [int]($r.Y + $r.Height / 2)); Start-Sleep -Milliseconds 150
   [Probe.Mouse]::mouse_event(2, 0, 0, 0, [UIntPtr]::Zero); Start-Sleep -Milliseconds 60; [Probe.Mouse]::mouse_event(4, 0, 0, 0, [UIntPtr]::Zero); $element.Current.Name
 }

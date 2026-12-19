@@ -303,7 +303,7 @@ internal class UdpMediaLeg(
     }
 
     private fun keys(probe: UdpProbe, now: Long) {
-        if (keyFailed || receiver != null || probe.report().code != UdpProbe.PROBE_REACHABLE) return
+        if (keyFailed || receiver != null || !probe.passed()) return
         val own = ownKey ?: try {
             UdpKeyPair().also { ownKey = it; synchronized(lock) { publicKey = it.publicKey.copyOf() } }
         } catch (_: Exception) { keyFailed = true; return }
