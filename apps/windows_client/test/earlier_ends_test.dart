@@ -118,6 +118,49 @@ void main() {
     expect(log.entries.skip(1).map((e) => e.code), ['app_crashed', 'app_ended']);
   });
 
+  test('Android: the reason of each end with its numbers, and the newest of them marked', () async {
+    const android = MethodChannel('multitap/android/earlier-ends');
+    final asked = <MethodCall>[];
+    messenger.setMockMethodCallHandler(android, (call) async {
+      asked.add(call);
+      if (call.method != 'earlierEnds') return null;
+      final at = now.millisecondsSinceEpoch;
+      return {
+        'lost': null,
+        'ends': [
+          {'kind': 3, 'at': at - 1000, 'reason': 3, 'status': 0, 'importance': 125, 'streaming': true, 'version': 1001051},
+          {'kind': 1, 'at': at - 5000, 'reason': 4, 'status': 0, 'importance': 100, 'streaming': false, 'version': 1001051, 'type': 0xfedcba98, 'place': 0x12345678, 'line': 412},
+        ],
+      };
+    });
+    addTearDown(() => messenger.setMockMethodCallHandler(android, null));
+    await EarlierEnds(channel: android, log: log, now: () => now, poll: Duration.zero).report(delivered: () async => true);
+    expect(log.entries.map((e) => e.code), ['app_crashed', 'app_ended']);
+    expect(log.entries.first.values, {
+      'ok': false,
+      'endAgoMs': 5000,
+      'endVersion': 1001051,
+      'endReason': 4,
+      'endStatus': 0,
+      'endImportance': 100,
+      'endStreaming': false,
+      'endTypeHash': 0xfedcba98,
+      'endPlaceHash': 0x12345678,
+      'endLine': 412,
+    });
+    expect(log.entries.last.values, {
+      'ok': false,
+      'endAgoMs': 1000,
+      'endVersion': 1001051,
+      'endReason': 3,
+      'endStatus': 0,
+      'endImportance': 125,
+      'endStreaming': true,
+    });
+    expect(asked.map((call) => call.method), ['earlierEnds', 'earlierEndsReported']);
+    expect(asked.last.arguments, now.millisecondsSinceEpoch - 1000);
+  });
+
   test('Nothing to tell records nothing and sends nothing', () async {
     answer([
       {'lost': null, 'ends': <Object?>[]},
@@ -151,7 +194,9 @@ void main() {
         'lost': 'yes',
         'ends': [
           null,
-          {'kind': 3, 'at': 1},
+          {'kind': 0, 'at': 1},
+          {'kind': 4, 'at': 1},
+          {'kind': 3, 'at': 0},
           {'kind': 1, 'at': 'x'},
           {'kind': 1, 'at': 0},
         ],
@@ -171,7 +216,8 @@ void main() {
       expect(diagnosticCodes, contains(code));
       expect(server, contains("'$code'"));
     }
-    const fields = ['endAgoMs', 'endVersion', 'endCode', 'endModule', 'endModuleHash', 'endModuleStamp', 'endOffset'];
+    const fields = ['endAgoMs', 'endVersion', 'endCode', 'endModule', 'endModuleHash', 'endModuleStamp', 'endOffset',
+      'endReason', 'endStatus', 'endImportance', 'endStreaming', 'endTypeHash', 'endPlaceHash', 'endLine'];
     for (final field in fields) {
       expect(logFields, contains(field));
       expect(server, contains("'$field'"));

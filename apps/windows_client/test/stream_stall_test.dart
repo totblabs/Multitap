@@ -236,13 +236,15 @@ void main() {
       expect(StallWatch.idle({...shownAgain, 'stallMs': 1200}), isFalse);
 
       // The session's own order: the path is known before the gap is judged.
-      for (final path in [1, 0]) {
+      // A gap that began on WebSocket counts, also where UDP opened before it was judged.
+      for (final (before, judged) in [(1, 1), (1, 0), (0, 1), (0, 0)]) {
         final watch = StallWatch();
-        watch.host(hostWindow(keyRequests: 1), 900000);
-        watch.engine([shown(1, gapMs: 1000, ptsGapMs: 1000, key: 1)], {'udpGaps': 0}, 1000000);
-        final rows = watch.take(2300000, udpActivePath: path);
-        expect(rows, hasLength(path == 1 ? 0 : 1));
-        if (path == 0) expect(rows.single['udpActivePath'], 0);
+        watch.engine(null, {'udpGaps': 0, 'udpActivePath': before}, 900000);
+        watch.host(hostWindow(keyRequests: 1), 1900000);
+        watch.engine([shown(1, gapMs: 1000, ptsGapMs: 1000, key: 1)], {'udpGaps': 0, 'udpActivePath': judged}, 2000000);
+        final rows = watch.take(3300000, udpActivePath: judged);
+        expect(rows, hasLength(before == 1 && judged == 1 ? 0 : 1), reason: '$before then $judged');
+        if (rows.isNotEmpty) expect(rows.single['udpActivePath'], judged);
       }
     });
 

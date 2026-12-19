@@ -116,10 +116,12 @@ class _MfaLoginDialogState extends State<MfaLoginDialog> {
       final elapsed = ticks > _age.elapsed ? ticks : _age.elapsed;
       final bounded = _initial - elapsed;
       final actual = widget.challenge.remaining;
-      final next = bounded < actual ? bounded : actual;
+      // A code being checked is the server's to judge, and a challenge it
+      // took is forgotten while the sign-in is still on its way.
+      final next = _busy || bounded < actual ? bounded : actual;
       setState(() {
         _remaining = next.isNegative ? Duration.zero : next;
-        if (_remaining == Duration.zero) {
+        if (_remaining == Duration.zero && !_busy) {
           _expired = true;
           _code.clear();
           widget.challenge.forget();

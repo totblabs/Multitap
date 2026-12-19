@@ -30,8 +30,8 @@ async function fixture(t,{capabilities=caps,media=true,udp=true,allowPeerDirect=
   await new Promise(done=>server.listen(0,'127.0.0.1',done));
   t.after(async()=>{for(const ws of sockets)ws.terminate();await new Promise(done=>server.close(done));store.close();});
   const origin='http://127.0.0.1:'+server.address().port;
-  async function open(path,authorization){
-    const ws=new WebSocket(origin.replace('http','ws')+new URL(path,origin).pathname,{headers:{Authorization:authorization},perMessageDeflate:false});sockets.push(ws);
+  async function open(path,authorization,headers={}){
+    const ws=new WebSocket(origin.replace('http','ws')+new URL(path,origin).pathname,{headers:{Authorization:authorization,...headers},perMessageDeflate:false});sockets.push(ws);
     ws.messages=[];ws.frames=[];ws.on('message',(data,binary)=>binary?ws.frames.push(data):ws.messages.push(JSON.parse(data)));
     ws.on('error',()=>{});await once(ws,'open');ws.json=value=>ws.send(JSON.stringify(value));return ws;
   }
@@ -44,7 +44,8 @@ async function fixture(t,{capabilities=caps,media=true,udp=true,allowPeerDirect=
     const client=await open(reply.body.webSocketUrl,'Bearer '+userToken);await until(()=>host.messages.some(v=>v.type==='session.start'&&v.sessionId===id));
     const start=host.messages.find(v=>v.type==='session.start'&&v.sessionId===id),source=await open(start.tunnelUrl,'Host '+hostToken),metadata=info(id,start);
     source.json(metadata);await until(()=>client.messages.some(v=>v.type==='stream.tracks.info'));
-    return {id,client,source,start,metadata,reply:reply.body,state:server.relay.sessions.get(id)};
+    const resume=token=>open(reply.body.webSocketUrl,'Bearer '+userToken,{'X-Multitap-Resume':token});
+    return {id,client,source,start,metadata,resume,reply:reply.body,state:server.relay.sessions.get(id)};
   }
   async function ready(c){for(const track of ['0','1'])c.source.send(packet({track}));await until(()=>c.client.frames.length===2);c.client.json(acknowledgement(c.metadata));await until(()=>c.state.trackState.ready);}
   return {server,relay:server.relay,store,host,call,connect,ready};
@@ -98,6 +99,20 @@ for(const [name,settings,request] of [
   const f=await fixture(t,settings),c=await f.connect(request);await f.ready(c);await delay(60);
   assert.equal(c.reply.udpTracksProtocol,undefined);assert.equal(c.start.udpTracksProtocol,undefined);
   assert.equal(grants(c.client).length+grants(c.source).length,0);assert.equal(c.client.frames.length,2);assert.equal(c.client.readyState,WebSocket.OPEN);
+});
+
+test('a resumed socket is given a grant of its own: the last one may have been lost with the socket it went to',async t=>{
+  const f=await fixture(t,{capabilities:{...caps,keyFrameProtocol:'keyframe-v1',trackResumeProtocol:'tracks-resume-v1'}});
+  const c=await f.connect({...base,sessionResumeProtocol:'session-resume-v1'});await f.ready(c);await until(()=>grants(c.client).length===1&&grants(c.source).length===1);
+  await until(()=>c.client.messages.some(v=>v.type==='session.resume.token'));
+  const back=await c.resume(c.client.messages.find(v=>v.type==='session.resume.token').token);
+  await until(()=>back.messages.some(v=>v.type==='session.resumed'));
+  await until(()=>c.source.messages.some(v=>v.type==='stream.keyframe'));assert.equal(grants(back).length,0);
+  for(const track of ['0','1'])c.source.send(packet({track,pts:1000}));
+  await until(()=>grants(back).length===1&&grants(c.source).length===2);
+  const next=grants(back)[0];assert.equal(next.generation,2);assert.equal(next.topologyEpoch,1);
+  assert.notEqual(next.tracks[0].grant.ticket,grants(c.client)[0].tracks[0].grant.ticket);
+  assert.equal(f.relay.udp.grants.has(c.id),true);assert.equal(back.readyState,WebSocket.OPEN);
 });
 
 test('trusted constructor-only dormant direct resize retires legs, retains key releases, and rekeys epochs',async t=>{

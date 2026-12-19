@@ -606,8 +606,17 @@ void main() {
       await flush();
     }
 
-    Future<void> reading() =>
-        Future<void>.delayed(const Duration(milliseconds: 130));
+    // The session reads its leg every 100 ms. A busy machine may be late with
+    // that, so this waits for the reading itself, for a while.
+    Future<void> reading() async {
+      int polls() => legs.fold(0, (sum, leg) => sum + leg.polls);
+      final before = polls();
+      await Future<void>.delayed(const Duration(milliseconds: 130));
+      for (var i = 0; i < 10 && polls() == before; i++) {
+        await Future<void>.delayed(const Duration(milliseconds: 30));
+      }
+      await flush();
+    }
 
     void expectUntouched(RemoteSession session) {
       expect(session.closed, isFalse);

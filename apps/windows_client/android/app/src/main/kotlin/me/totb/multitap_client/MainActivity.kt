@@ -287,6 +287,9 @@ class MainActivity : FlutterActivity() {
         gamepad?.dispose()
         gamepad = AndroidGamepad(this, engine)
         AndroidStore(this, engine)
+        // android-ends-v1: why an earlier run of the app ended.
+        AndroidEarlierEnds.watch(applicationContext)
+        AndroidEarlierEnds(applicationContext, engine)
         AndroidDisplay(this, engine)
         clipboard?.dispose()
         clipboard = AndroidClipboard(this, engine)

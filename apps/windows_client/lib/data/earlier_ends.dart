@@ -18,6 +18,13 @@ import 'product_log.dart';
 ///    Windows recorded nothing: it was ended from outside (Task Manager).
 /// endAgoMs is the age of the crash or hang, and for `app_ended` the time
 /// since that run began; endVersion is the version that ended.
+///
+/// android-ends-v1 ([EarlierEnds.android], AndroidEarlierEnds.kt): Android 11
+/// and later keep the reason of every end. The same codes; `app_ended` is any
+/// other end while a desktop was open, as old as endAgoMs says. Fields:
+/// endReason and endStatus (Android's numbers), endImportance, endStreaming,
+/// and of an error in the app's own code the hashes of its class and of the
+/// app class it came from (endTypeHash, endPlaceHash) and the line.
 class EarlierEnds {
   EarlierEnds({
     MethodChannel? channel,
@@ -28,6 +35,10 @@ class EarlierEnds {
   }) : _channel = channel ?? const MethodChannel('multitap/window'),
        _log = log ?? ProductLog.instance,
        _now = now ?? DateTime.now;
+
+  factory EarlierEnds.android() => EarlierEnds(
+    channel: const MethodChannel('multitap/android/earlier-ends'),
+  );
 
   final MethodChannel _channel;
   final ProductLog _log;
@@ -54,10 +65,9 @@ class EarlierEnds {
       final newest = _record(answer);
       if (newest == null || !await delivered()) return;
       await _channel.invokeMethod<void>('earlierEndsReported', newest);
-    } on MissingPluginException {
-      // Another platform, or a runner without it: nothing to report.
-    } on PlatformException {
-      // Diagnostics never stand in the way of the app.
+    } catch (_) {
+      // Another platform, or a runner without it: nothing to report. And
+      // whatever else goes wrong, diagnostics never stand in the way of the app.
     }
   }
 
@@ -72,15 +82,22 @@ class EarlierEnds {
         in (ends is List ? ends : const []).take(_most).toList().reversed) {
       if (end is! Map) continue;
       final at = end['at'], kind = end['kind'];
-      if (at is! int || at <= 0 || (kind != 1 && kind != 2)) continue;
+      if (at is! int || at <= 0 || !const {1, 2, 3}.contains(kind)) continue;
       if (newest == null || at > newest) newest = at;
       _log.recordFailure(
         LogEvent.appStarted,
-        kind == 1 ? 'app_crashed' : 'app_hung',
+        const ['app_crashed', 'app_hung', 'app_ended'][(kind as int) - 1],
         {
           'ok': false,
           'endAgoMs': (nowMs - at).clamp(0, _maximumMs),
           'endVersion': ?_number(end['version']),
+          'endReason': ?_number(end['reason']),
+          'endStatus': ?_number(end['status']),
+          'endImportance': ?_number(end['importance']),
+          if (end['streaming'] is bool) 'endStreaming': end['streaming'],
+          'endTypeHash': ?_number(end['type']),
+          'endPlaceHash': ?_number(end['place']),
+          'endLine': ?_number(end['line']),
           if (kind == 1) ...{
             'endCode': ?_number(end['code']),
             'endModule': ?_number(end['module']),

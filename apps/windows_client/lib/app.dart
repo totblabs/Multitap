@@ -16,6 +16,7 @@ import 'data/preview_desktops.dart';
 import 'models/desktop_machine.dart';
 import 'models/desktop_organize.dart' show DesktopGroup, DesktopGroupDraft;
 import 'data/login_memory.dart';
+import 'data/own_sign_in.dart';
 import 'data/remote_session.dart';
 import 'data/track_stream.dart';
 import 'data/initial_viewport.dart';
@@ -90,6 +91,7 @@ class MultitapApp extends StatefulWidget {
     this.serverOrigin,
     this.onServerChanged,
     this.loginMemory = const NoopLoginMemory(),
+    this.ownSignIn,
     this.desktopWatchFactory,
     this.appearance,
     this.launcherMemory,
@@ -135,6 +137,9 @@ class MultitapApp extends StatefulWidget {
   final Uri? serverOrigin;
   final Future<void> Function(Uri)? onServerChanged;
   final LoginMemory loginMemory;
+
+  /// When this PC last signed in, so its own sign-in is not asked about.
+  final OwnSignIn? ownSignIn;
   final DesktopWatchFactory? desktopWatchFactory;
   final AppAppearance? appearance;
 
@@ -176,7 +181,7 @@ class _MultitapAppState extends State<MultitapApp> with WidgetsBindingObserver {
 
   // One per run: another server address does not tell it again.
   static final _earlierEnds = EarlierEnds();
-  static HttpBrokerApi _newApi(Uri origin) => HttpBrokerApi(
+  HttpBrokerApi _newApi(Uri origin) => HttpBrokerApi(
     origin: origin,
     enableDiagnostics: true,
     requestTextInput: true,
@@ -187,6 +192,7 @@ class _MultitapAppState extends State<MultitapApp> with WidgetsBindingObserver {
     requestPcLoginReplacement: true,
     requestStreamTakeoverContext: true,
     earlierEnds: _earlierEnds,
+    ownSignIn: widget.ownSignIn,
   );
   BrokerSession? _session;
 

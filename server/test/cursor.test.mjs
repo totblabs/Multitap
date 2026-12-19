@@ -181,9 +181,14 @@ test('cursor-tracks-v1 relay decisions: own TVT1 kind, granted session only, top
   for (const [name, change] of [['before info', s => { s.trackState.info = null; }], ['resize pending', s => { s.trackState.pending = { topologyEpoch: 3 }; }],
     ['older topology', s => { s.trackState.info.topologyEpoch = 3; }], ['before a key frame', s => { s.trackState.video.get('1').key = false; }]])
     { const session = ready(); change(session); assert.equal(trackCursorPacket(session, good), 'discard', name); assert.equal(session.cursor.lastShapeId, 0, name + ': ids do not advance'); }
+  // tracks-resume-v1: the client has shown its outputs and waits for new key frames. The Host's shape ids go on, so
+  // a shape of that moment is delivered: refused, the state that names it would end the session.
+  { const session = ready(); session.trackState.established = true; session.trackState.video.get('1').key = false;
+    assert.equal(trackCursorPacket(session, good), 'forward', 'a shape while the resumed outputs wait for their key frames'); session.trackState.video.get('1').key = true;
+    assert.equal(trackCursorPacket(session, trackCursor(state({ id: 1 }), 2)), 'forward'); }
   { const session = ready(); session.trackState.info.topologyEpoch = 1; assert.equal(trackCursorPacket(session, good), 'invalid', 'an unannounced topology'); }
   const session = ready();
-  assert.equal(trackCursorPacket(session, trackCursor(state({ id: 1 }), 2)), 'invalid', 'a visible state cannot name an unsent shape');
+  assert.equal(trackCursorPacket(session, trackCursor(state({ id: 1 }), 2)), 'forward', 'a visible state may name a shape that was lost on the way here');
   assert.equal(trackCursorPacket(session, trackCursor(state({ visible: false }), 2)), 'forward');
   assert.equal(trackCursorPacket(session, trackCursor(shape({ id: 3 }), 2)), 'forward');
   assert.equal(trackCursorPacket(session, trackCursor(state({ id: 2 }), 2)), 'forward', 'an older id of this session stays nameable');
@@ -273,12 +278,12 @@ test('Relay decisions: discard outside a current granted decoder, stateful ids/p
   }
   assert.equal(cursorPacket(null, shape()), 'discard', 'no bound session');
   const session = ready(); cursorSource(session, streamInfo);
-  assert.equal(cursorPacket(session, state({ id: 1 })), 'invalid', 'a visible state cannot name an unsent shape');
+  assert.equal(cursorPacket(session, state({ id: 1 })), 'forward', 'a visible state may name a shape that was lost on the way here');
   assert.equal(cursorPacket(session, state({ visible: false })), 'forward');
   assert.equal(cursorPacket(session, shape({ id: 3 })), 'forward');
   assert.equal(cursorPacket(session, state({ id: 3 })), 'forward');
   assert.equal(cursorPacket(session, state({ id: 2 })), 'forward', 'an older id of this session stays nameable');
-  assert.equal(cursorPacket(session, state({ id: 4 })), 'invalid');
+  assert.equal(cursorPacket(session, state({ id: 4 })), 'forward');
   assert.equal(cursorPacket(session, shape({ id: 3 })), 'invalid', 'shape ids strictly increase');
   assert.equal(cursorPacket(session, shape({ id: 2 })), 'invalid');
   assert.equal(cursorPacket(session, state({ id: 3, x: 1919, y: 1079 })), 'forward');
@@ -371,7 +376,16 @@ async function dropped(t, packets, reason) {
 }
 test('Granted session: a malformed record drops the host channel', async t => { await dropped(t, [shape({ hotspotX: 40 })], 'invalid_media'); });
 test('Granted session: a non-increasing shape id drops the host channel', async t => { await dropped(t, [shape({ id: 2 }), shape({ id: 2 })], 'invalid_media'); });
-test('Granted session: a state naming an unsent shape drops the host channel', async t => { await dropped(t, [shape({ id: 1 }), state({ id: 2 })], 'invalid_media'); });
+// The Host sends each shape once; one is lost while its connection is away or a resize it then refuses is pending. The
+// client draws its ordinary arrow for a shape it does not have.
+test('Granted session: a state naming a shape that was lost on the way goes to the client and the stream goes on', async t => {
+  const f = await fixture(t), host = await f.host(cursorHost);
+  const { controller } = await f.stream(host, { cursorProtocol: 'cursor-v1' });
+  const sequence = [shape({ id: 1 }), state({ id: 3 }), state({ id: 1 }), shape({ id: 4 }), state({ id: 4 }), video(false)];
+  for (const value of sequence) host.send(value);
+  for (const value of sequence) assert.deepEqual(await controller.take(Buffer.isBuffer), value);
+  await hostOnline(host);
+});
 test('Granted session: a position outside the stream.info source drops the host channel', async t => { await dropped(t, [shape({ id: 1 }), state({ id: 1, x: 1920, y: 5 })], 'invalid_media'); });
 test('Granted session: more than 100 cursor messages per second drop the host channel', async t => {
   await dropped(t, [shape({ id: 1 }), ...Array.from({ length: cursorMessagesPerSecond }, () => state({ id: 1 }))], 'host_rate_limit');
@@ -425,6 +439,8 @@ test('cursor-tracks-v1 granted: markers in response and session.start, records f
   for (const value of sequence) source.send(value);
   for (const value of sequence) assert.deepEqual(await controller.take(Buffer.isBuffer), value, 'order and bytes are unchanged');
   assert.equal(binaries(controller).length, 0, 'the records before the key frames were discarded');
+  // A state naming a shape that was lost while the tunnel was away does not end the session.
+  source.send(trackCursor(state({ id: 7 }))); assert.deepEqual(await controller.take(Buffer.isBuffer), trackCursor(state({ id: 7 })));
   // Independent outputs never carry a position.
   source.send(trackCursor(state({ id: 1, x: 5, y: 5 })));
   assert.equal((await controller.take(value => value.type === 'session.ended')).reason, 'invalid_track_media');

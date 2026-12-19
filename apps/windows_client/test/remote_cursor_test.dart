@@ -789,8 +789,13 @@ void main() {
     socket.incoming.add(cursorPacket(stateRecord(true, 2)));
     socket.incoming.add(_video());
     await flush();
-    expect(media.records.map((r) => r.$1), [0, 0]);
-    expect(media.records.first.$2, shapeRecord(2));
+    expect(media.records.map((r) => r.$1), [0, 0, 0]);
+    expect(
+      media.records.first.$2,
+      shapeRecord(1),
+      reason: 'kept until the key frame: the broker sends some again ahead of it',
+    );
+    expect(media.records[1].$2, shapeRecord(2));
     expect(media.records.last.$2, stateRecord(true, 2));
     expect(media.packets.every((p) => p[0] == 1), isTrue);
     expect(media.packets, hasLength(2), reason: 'video only, each once');
@@ -900,7 +905,8 @@ void main() {
     socket.incoming.add(_video(key: true, epoch: 1));
     socket.incoming.add(cursorPacket(shapeRecord(3), epoch: 1));
     await flush();
-    expect(media.records.map((r) => r.$1), [0, 1]);
+    expect(media.records.map((r) => r.$1), [0, 1, 1]);
+    expect(media.records[1].$2, shapeRecord(2));
     expect(media.records.last.$2, shapeRecord(3));
     expect(session.closed, isFalse);
     await session.close();

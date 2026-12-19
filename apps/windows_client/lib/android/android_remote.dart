@@ -79,8 +79,9 @@ import '../l10n/l10n.dart';
 /// touch-input-v1 (each contact goes out as its own one-contact frame; the
 /// Host keeps the others where they were).
 class _SessionTouchContacts implements AndroidTouchContacts {
-  _SessionTouchContacts(this.session);
+  _SessionTouchContacts(this.session, this.counters);
   final RemoteSession session;
+  final AndroidInputCounters counters;
 
   /// Granted, and input is captured now (touch frames are only accepted
   /// then): otherwise this gesture is mouse emulation, which captures.
@@ -89,6 +90,7 @@ class _SessionTouchContacts implements AndroidTouchContacts {
 
   @override
   void contact(int id, Offset point, AndroidContactPhase phase) {
+    if (phase == AndroidContactPhase.down) counters.touches++;
     session.sendTouch([
       RemoteTouchContact(
         id: id & touchInputMaxId,
@@ -396,7 +398,7 @@ class _AndroidRemoteViewState extends State<AndroidRemoteView>
       return widget.touchContacts?.call(session) ??
           (identical(_sessionContacts?.session, session)
               ? _sessionContacts
-              : _sessionContacts = _SessionTouchContacts(session));
+              : _sessionContacts = _SessionTouchContacts(session, _counters));
     },
   );
   _SessionTouchContacts? _sessionContacts;

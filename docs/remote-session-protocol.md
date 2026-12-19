@@ -861,9 +861,26 @@ stream that already shows pictures (`server/src/session-resume.mjs`).
   that ends without a close frame (or by a transport error, the heartbeat or
   the send bound) leaves the session waiting; the client returns by opening
   the same session URL with its Bearer token and `X-Multitap-Resume: <token>`
-  and receives `{type:'session.resumed', token, graceMs}`. Tokens are single
-  use, bound to the account, the desktop and the session; only their hash is
-  kept. A close frame is a deliberate end.
+  and receives `{type:'session.resumed', token, graceMs}`. Tokens are bound to
+  the account, the desktop and the session; only their hash is kept. A close
+  frame is a deliberate end.
+- `resume-retry-v1` (server 1.2.80): a token is spent once the next one is
+  known to have arrived: the broker sends a WebSocket ping behind it, and the
+  pong names what was sent before it. (What the client says proves nothing:
+  it speaks before it has heard.) An answer lost on the way (the path failed
+  again) leaves the session waiting, and the same token is taken again. A
+  late copy of a spent token is refused and changes nothing; before, it ended
+  the session, as any second use did. `retry: true` beside the token tells
+  the client so: it then waits at most 4 s for the answer once the connection
+  stands (it waited 12), and replaces a new socket that brings nothing for
+  4 s, for as long as the window lasts. The same proof decides what a resume
+  sends again: the cursor shapes and the last cursor state, and the
+  `stream.info` of a picture size that changed within the epoch
+  ([stream sizes](#stream-sizes)), until a pong says they arrived (asked for
+  with every shown shape and by the heartbeat). A state goes again without
+  its position, and the client keeps records that come before the key frame
+  of their decoder until it is there. A udp-tracks-v1 grant is given anew with
+  every resume.
 - `host-resume-v1`: a Host that keeps its worker through a lost channel
   advertises `hostResumeProtocol`; its first message on the new channel is
   `{type:'host.session.resume', sessions:[id]}`, answered with

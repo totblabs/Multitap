@@ -69,10 +69,15 @@ void main() {
           await _fonts(tester);
           var now = DateTime.utc(2026, 11, 6);
           final activity = SessionActivity(clock: () => now);
+          // Ten seconds more at the start, gone by this clock below: the
+          // real clock beside it then leaves the words alone on a busy machine.
+          var more = const Duration(seconds: 10);
           SessionAccess policy(bool enabled) => SessionAccess(
             serverTime: now,
-            idleDeadline: enabled ? now.add(const Duration(minutes: 30)) : null,
-            idleTimeout: const Duration(minutes: 30),
+            idleDeadline: enabled
+                ? now.add(const Duration(minutes: 30) + more)
+                : null,
+            idleTimeout: const Duration(minutes: 30) + more,
             warning: const Duration(minutes: 1),
             idleEnabled: enabled,
           );
@@ -82,6 +87,8 @@ void main() {
             onTerminal: (_) {},
             setIdle: (value) async => policy(value),
           );
+          now = now.add(more);
+          more = Duration.zero;
           addTearDown(activity.dispose);
           var updates = 0;
           await _mount(
