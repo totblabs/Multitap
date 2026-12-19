@@ -78,15 +78,16 @@ struct Link {
       for(auto ping=pings.begin();ping!=pings.end();)if(*ping<=now){path.pingHeard(now);ping=pings.erase(ping);}else ++ping;
       path.pump(now,[&](std::span<const uint8_t> bytes){if(socketFull){path.refused(10035);return;}++wire;if(away){if(!downCut)heldDown.emplace_back(bytes.begin(),bytes.end());return;}if(!downCut&&!(dropDown&&dropDown(wire)))client.datagram(bytes,now);});
       client.tick(now);
-      for(auto& bytes:client.outbound)if(away)heldUp.push_back(std::move(bytes));else if(!upCut)flying.push_back({now+upDelayUs,std::move(bytes)});
+      for(auto& bytes:client.outbound)if(away||upHeld)heldUp.push_back(std::move(bytes));else if(!upCut)flying.push_back({now+upDelayUs,std::move(bytes)});
       client.outbound.clear();
       while(!flying.empty()&&flying.front().first<=now){path.received(flying.front().second,now);flying.pop_front();}
     }
   }
   // The client's network away (`away`): what either side sends is held, the Host's only without downCut, and
   // arrives in order when it is back.
-  bool away=false;std::vector<Bytes> heldDown,heldUp;
-  void back(){away=false;for(const auto& bytes:heldDown)client.datagram(bytes,now);heldDown.clear();for(const auto& bytes:heldUp)path.received(bytes,now);heldUp.clear();}
+  // upHeld: only what the client sends is held (return-late-v1).
+  bool away=false,upHeld=false;std::vector<Bytes> heldDown,heldUp;
+  void back(){away=upHeld=false;for(const auto& bytes:heldDown)client.datagram(bytes,now);heldDown.clear();for(const auto& bytes:heldUp)path.received(bytes,now);heldUp.clear();}
   void handshake(){
     path.probePassed();const auto reply=path.exchange(keyMessage(client.publicKey()),sessionId,target);
     require(bool(reply),"The key exchange failed");client.adopt(*reply,now);
@@ -368,6 +369,69 @@ void pauses(){
     require(!seen.left&&seen.fallbacks==0&&seen.onUdp==1&&seen.askedAway==0&&seen.tries==0,"A ping from before a pause ended its hold");
   }
   ++passed;
+}
+// return-late-v1 (udp_return_late.hpp): the way to the client works, what it sends arrives late.
+void returnLate(){
+  // The rule itself, report by report: a datagram every 10 ms, a report every 100 ms.
+  struct Feed {UdpReturnLate late;uint64_t now=10000000,sent=100;uint32_t received=100;
+    bool step(uint64_t us,uint64_t left,uint32_t arrived){now+=us;sent+=left;received+=arrived;return late.report(now,sent,received);}
+    void calm(){for(int n=0;n<10;++n)require(!step(100000,10,10),"Reports on time read as a silence");}
+    bool known()const{return late.patience(now,7)==UdpReturnLate::patienceUs;}};
+  {Feed f;f.calm();require(!f.known(),"Reports on time made the way back late");
+    // 1.2 s of reports arrive together, each with ten more: proven at the third that says everything arrived.
+    bool proven=f.step(1200000,120,10);for(int n=0;n<11;++n)proven=f.step(0,0,10)||proven;require(proven&&f.known(),"Late reports that say everything arrived proved nothing");
+    f.now+=UdpReturnLate::rememberUs-1;require(f.known(),"The memory ended early");f.now+=1;require(!f.known(),"The memory did not end");}
+  {Feed f;f.calm();require(!f.step(1200000,120,120)&&!f.step(100000,10,10)&&f.step(100000,10,10),"Reports lost rather than late proved nothing though everything arrived");}
+  {Feed f;f.calm();bool proven=f.step(1200000,120,0);for(int n=0;n<10;++n)proven=f.step(0,0,0)||proven;proven=f.step(0,0,120)||proven;for(int n=0;n<8;++n)proven=f.step(100000,10,10)||proven;
+    require(!proven&&!f.known(),"A network that held both ways read as a late way back");}
+  {Feed f;f.calm();bool proven=f.step(1200000,120,5);for(int n=0;n<11;++n)proven=f.step(0,0,8)||proven;for(int n=0;n<8;++n)proven=f.step(100000,10,10)||proven;
+    require(!proven&&!f.known(),"A silence in which a fifth was lost proved the way out");}
+  {Feed f;f.calm();bool proven=f.step(400000,40,40);for(int n=0;n<8;++n)proven=f.step(100000,10,10)||proven;require(!proven,"A silence under half a second was judged");}
+  {Feed f;f.calm();bool proven=f.step(1200000,2,1);for(int n=0;n<3;++n)proven=f.step(0,0,n?0:1)||proven;require(!proven,"Two datagrams proved a path");}
+  // What it allows: one return for the silence it left for, within ten seconds, once in the memory's time.
+  {Feed f;require(!f.late.mayReturn(f.now),"A return without a departure");f.late.left(f.now);require(f.late.mayReturn(f.now+9999999)&&!f.late.mayReturn(f.now+9999999),"The return is one and within ten seconds");
+    f.late.left(f.now+20000000);require(!f.late.mayReturn(f.now+21000000),"A second return in the memory's time");
+    f.late.left(f.now+700000000);require(!f.late.mayReturn(f.now+710000000)&&f.late.mayReturn(f.now+709000000),"The next return did not come after the memory's time");}
+  ++passed;
+  // The pause's patience: a silence on UDP alone is held that long, and only beyond half a second is it the patience's.
+  {UdpPathPause pause;const uint64_t t=10000000,four=UdpReturnLate::patienceUs;
+    auto step=pause.step(t+300000,t,t+290000,0,false,four);require(step.hold&&!step.patient,"A silence on UDP alone was not held with the way back known late");
+    step=pause.step(t+900000,t,t+890000,0,true,four);require(step.hold&&step.patient,"What the patience held was not named");
+    require(pause.step(t+4299999,t,t+4290000,0,true,four).hold&&!pause.step(t+4300000,t,t+4290000,0,true,four).hold,"The patience is not four seconds");
+    UdpPathPause ended;(void)ended.step(t+300000,t,t+290000,0,false,four);step=ended.step(t+2000000,t+2000000,t+1990000,0,true,four);require(!step.hold&&step.again&&step.endedUs==2000000,"A silence the patience held did not end as one");++passed;}
+  const auto row=[](const Link& link,uint32_t stage,uint32_t reason){for(size_t k=link.records.size();k--;)if(link.records[k]==std::pair{stage,reason})return int(link.causes[k]);return -1;};
+  const auto leaves=[](const Link& link){return std::count_if(link.records.begin(),link.records.end(),[](const auto& r){return r.first==udpPathOnWss;});};
+  // As the app sees it: pictures go on, the reports and the broker channel are held for `ms`, then arrive together.
+  struct Played {bool left=false;};
+  const auto hold=[&](Link& link,uint64_t& pts,int ms,bool broker){
+    link.upHeld=true;link.brokerCut=broker;int answered=link.keyFrames;Played seen;
+    const auto frame=[&]{const bool key=link.keyFrames>answered;answered=link.keyFrames;pts+=16667;const bool udp=route(link,video(pts,key));if(!udp){seen.left=true;if(key)link.client.receiver->keyFrameOtherPath();}link.step(16);};
+    for(int at=0;at<ms;at+=16)frame();
+    link.brokerCut=false;link.back();for(int at=0;at<2000;at+=16)frame();return seen;};
+  for(const bool broker:{false,true}){
+    Link link;link.wssFeedback=true;auto pts=onUdp(link);play(link,1500,pts);
+    // The first silence: nothing is known, it leaves as before. The reports then say that everything arrived.
+    auto seen=hold(link,pts,2300,broker);require(broker||seen.left,"Fixture: the first silence left UDP");
+    require(link.stat("udpPath")==1,"A stream that left for a silence of the reports alone did not come back at once");
+    if(seen.left){require(leaves(link)==1,"Fixture: one departure");const int away=row(link,udpPathOnUdp,udpPathReturnLate);require(away>0&&away<1600,"The return was not recorded with how long media was away");}
+    // From now on it stays.
+    const auto before=leaves(link);
+    for(const int ms:{700,1300,2200,3500}){seen=hold(link,pts,ms,broker);require(!seen.left,"A silence of the reports alone left UDP though the way back is known to be late");}
+    require(leaves(link)==before&&link.stat("udpPath")==1,"UDP was left");// With the broker channel held as long, neither is heard: a pause as before, and named one.
+    const int kept=row(link,udpPathHeld,broker?udpPathPaused:udpPathReturnLate);require(kept>=3500&&kept<=3800,"The silence it stayed through was not recorded with its length");
+    // Then UDP dies for good: it is left when the patience is used up, and waits for its backoff like any other.
+    link.upCut=link.downCut=true;const auto dead=link.now;while(link.stat("udpPath")==1&&link.now-dead<9000000){pts+=16667;route(link,video(pts));link.step(16);}
+    require(link.stat("udpPath")==0&&link.now-dead>=4000000&&link.now-dead<=5600000,"A dead path was not left after the patience");
+    link.upCut=link.downCut=false;link.client.receiver->keyFrameOtherPath();const int asked=link.keyFrames;link.step(20000);require(link.keyFrames==asked&&link.stat("udpPath")==0,"A dead path was tried again inside its backoff");
+    // The first departure was forgiven: this one waits the first backoff, 30 s.
+    if(!broker)require(link.stepUntil([&]{return link.keyFrames>asked;},13000),"A forgiven departure still doubled the backoff");
+    ++passed;
+  }
+  // A network that held both ways is a pause and no late way back: UDP dead after it is left as soon as ever.
+  {Link link;link.wssFeedback=true;auto pts=onUdp(link);play(link,1500,pts);link.away=link.brokerCut=true;for(int at=0;at<1300;at+=16){pts+=16667;route(link,video(pts));link.step(16);}
+    link.brokerCut=false;link.back();play(link,1500,pts);require(link.stat("udpPath")==1&&row(link,udpPathHeld,udpPathPaused)>0&&row(link,udpPathHeld,udpPathReturnLate)<0,"Fixture: a pause that was held through");
+    link.upCut=link.downCut=true;const auto dead=link.now;while(link.stat("udpPath")==1&&link.now-dead<9000000){pts+=16667;route(link,video(pts));link.step(16);}
+    require(link.stat("udpPath")==0&&link.now-dead<=3000000,"A pause made the Host patient with a dead path");++passed;}
 }
 void retry(){
   Link link;auto pts=onUdp(link);play(link,300,pts);link.step(50);
@@ -703,7 +767,7 @@ void legLate(){
 int main(){
   try{
     socketRefusals();legLate();
-    for(const auto& scenario:{exchangeRules,proofRequired,switching,firstIdrStaysOnWss,directInputGates,staleProof,fallback,pauses,retry,legEnds,tooLarge,soundAgain,stalledLeg,hostile,keyframeRequests,lossAnswers,tilesKept,bitrate,arrival,statistics,exhausted,sessionSignals,sessionEdge,sessionOffice})scenario();
+    for(const auto& scenario:{exchangeRules,proofRequired,switching,firstIdrStaysOnWss,directInputGates,staleProof,fallback,pauses,returnLate,retry,legEnds,tooLarge,soundAgain,stalledLeg,hostile,keyframeRequests,lossAnswers,tilesKept,bitrate,arrival,statistics,exhausted,sessionSignals,sessionEdge,sessionOffice})scenario();
     std::cout<<"{\"kind\":\"udp-media-path\",\"passed\":"<<passed<<",\"link\":\"simulated\",\"sockets\":false}\n";return 0;
   }catch(const std::exception& error){std::cerr<<"UDP media path check failed: "<<error.what()<<"\n";return 1;}
 }

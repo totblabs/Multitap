@@ -165,7 +165,7 @@ class UdpProbeLeg {
       auto card=std::make_shared<CardWatch>([]{return udpProbeNowUs();},std::move(options.recordCard));
       auto media=std::make_shared<UdpMediaPath>(grant.id,std::move(options.media),[record=std::move(options.recordPath),card](uint32_t stage,uint32_t reason,uint32_t cause){
         if(record)record(stage,reason,cause);
-        if(stage==udpPathHeld&&reason==udpPathPaused)card->paused(uint64_t(cause)*1000);
+        if(stage==udpPathHeld&&(reason==udpPathPaused||reason==udpPathReturnLate))card->paused(uint64_t(cause)*1000);
       },grant.direct);
       std::shared_ptr<UdpProbeLeg> leg(new UdpProbeLeg(events,media));
       // Detached so that nothing ever waits for a stalled resolver. It holds only

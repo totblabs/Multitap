@@ -1152,11 +1152,26 @@ void workerBackgroundRequests() {
   agent.localControl(hide);
   agent.inputLatencyTestStream(JsonParser::parse("{\"type\":\"session.start\",\"mode\":\"stream\",\"sessionId\":\"00000000-0000-4000-8000-0000000000c4\",\"resizeProtocol\":\"epoch-v1\",\"epoch\":0,\"monitor\":\"0\"" + granted + '}'), area);
   require(agent.backgroundTestGranted() && !agent.backgroundTestHidden(), "Another session inherited the hidden pace");
-  // The pace: every tick while shown; while hidden one a second, the first at once.
+  // The pace: every tick while shown; while hidden one every 1.1 s, the first at once.
   host::BackgroundPace pace; const auto t0 = host::BackgroundPace::Clock::now();
   require(pace.due(false, t0) && pace.due(false, t0), "A shown view skipped a tick");
-  require(pace.due(true, t0) && !pace.due(true, t0 + std::chrono::milliseconds(500)) && !pace.due(true, t0 + std::chrono::milliseconds(999)) && pace.due(true, t0 + std::chrono::seconds(1)), "The hidden pace is not one tick a second");
-  require(pace.due(false, t0 + std::chrono::milliseconds(1100)) && pace.due(true, t0 + std::chrono::milliseconds(1150)), "Coming back or hiding again waited");
+  require(pace.due(true, t0) && !pace.due(true, t0 + std::chrono::milliseconds(500)) && !pace.due(true, t0 + std::chrono::milliseconds(1099)) && pace.due(true, t0 + std::chrono::milliseconds(1100)), "The hidden pace is not one tick every 1.1 s");
+  require(pace.due(false, t0 + std::chrono::milliseconds(1200)) && pace.due(true, t0 + std::chrono::milliseconds(1250)), "Coming back or hiding again waited");
+  // Every hidden tick of a still screen finds the refresh due, whatever an encoder takes (up to 90 ms here): no
+  // second goes without a picture, so nothing reads the hidden view as a Host that stopped.
+  for (const uint64_t encodeUs : {3000ull, 25000ull, 90000ull}) {
+    host::BackgroundPace still; host::FrameEncodePolicy policy(4096);
+    uint64_t lastUs = 0, worstUs = 0; int pictures = 0;
+    for (uint64_t atUs = 1000000; atUs < 61000000; atUs += 50000) {
+      if (!still.due(true, t0 + std::chrono::microseconds(atUs))) continue;
+      const auto decision = policy.prepareChanged(false, atUs);
+      if (!decision.submit) continue;
+      policy.output(atUs, pictures == 0, atUs + encodeUs);
+      if (lastUs) worstUs = std::max(worstUs, atUs - lastUs);
+      lastUs = atUs; ++pictures;
+    }
+    require(pictures >= 52 && worstUs <= 1150000, "A hidden still screen skipped a refresh");
+  }
   // The service hands the request to its worker.
   struct Bridge final : AgentBridge {
     std::vector<Json> controls;

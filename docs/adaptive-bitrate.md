@@ -420,6 +420,17 @@ outage of 1.2 s stays on UDP. Independent outputs read the same ping on the
 track tunnel for each output's leg; the broker's `udp.tracks.lease` says only
 that the broker is there.
 
+A path whose way back alone is late is not a dead one (`return-late-v1`,
+`udp_return_late.hpp`; the rule is in `remote-session-protocol.md`). Field
+2026-12-19: for twenty minutes one desktop heard its client 0.7 to 3 s late
+while its pictures arrived on time; the Host left UDP six times, and all 30
+stalls of 1 to 2.8 s fell in the minutes on WebSocket, whose TCP waited for
+acknowledgements that were as late. Simulated (the "way to the Host late" rows,
+five runs of ten minutes, the client's datagrams held for 0.7 to 2.2 s every few
+seconds): Host 1.1.82 left 20 times and spent 1,891 s on WebSocket; now once,
+for 0.7 s. UDP that dies for good in such a stretch is left after 5 to 6 s, not
+1.5 to 2.5 s.
+
 ### UDP changes under test (2026-12-12)
 
 - The threshold for raising the rate is normally 10 ms. When UDP runs

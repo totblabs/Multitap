@@ -721,6 +721,21 @@ heard sooner than that may have been written before the pause. The Host's record
 pause that has lasted a second, and stage 3 `error` 9 when a pause of 0.7 s
 or more ended with a UDP report, `cause` the milliseconds without one.
 
+Nor are reports that only come late (`return-late-v1`,
+`udp_return_late.hpp`). The way to the client can work while everything the
+client sends reaches the Host seconds late. The client writes a report every
+100 ms with its count of what arrived, so the Host learns it when they come: at
+least 90 % of the datagrams sent during a silence of 0.5 s or more arrived, and
+the count grew in at least two of five reports (a network that held both ways
+gives reports that stand still). For ten minutes after that a silence on UDP
+alone, or one the client's ping is heard in, gets four seconds instead of half
+a second before the verdict stands; a departure with that patience used up
+ends the memory. If media had already left for the silence so judged, it goes
+back to UDP with the next key frame instead of after the backoff, at most once
+in ten minutes. The Host's records: stage 3 `error` 11 when a silence of 0.7 s
+or more was held through by this rule, `cause` its milliseconds, and stage 1
+`error` 11 for such a return, `cause` the milliseconds media was away.
+
 Such a pause says how long nothing was heard, not where it was held. The Host
 reads the counters of the network card that leads to the relay every 200 ms
 while its UDP leg runs, and writes them for a pause that ended (hostAction 284,
@@ -895,8 +910,10 @@ granted session (otherwise the session ends with `invalid_input`). `on:true`:
 the view is hidden; `on:false`: it is shown again.
 
 **Host.** While hidden, the worker's capture loop captures and encodes one
-tick a second (`BackgroundPace` in `background_video.hpp`); the other ticks
-only wait 50 ms. The encoder, its rate and the stream are unchanged, so every
+tick every 1.1 s (`BackgroundPace` in `background_video.hpp`); the other ticks
+only wait 50 ms. (Every second exactly fell a few milliseconds short of the
+still picture's one-second refresh, so pictures came two seconds apart and the
+service noted a Host that had stopped: Host 1.1.83.) The encoder, its rate and the stream are unchanged, so every
 watchdog sees what it sees for an idle screen (at least a picture a second,
 `stream.stats` each second). Sound, input, the cursor channel and the side
 channels go on. `on:false` takes effect at the next tick with an IDR. The

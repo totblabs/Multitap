@@ -969,11 +969,13 @@ class Sender {
 // "Probe again no sooner than 30 s later, doubling to 5 minutes."
 class ProbeBackoff {
  public:
-  void failed(uint64_t nowUs) { notBefore_ = nowUs + delay_; delay_ = std::min(delay_ * 2, probeBackoffMaximumUs); }
+  void failed(uint64_t nowUs) { before_ = delay_; notBefore_ = nowUs + delay_; delay_ = std::min(delay_ * 2, probeBackoffMaximumUs); }
+  // The last failure was none: the path may be tried now, and the next wait is what it was.
+  void forgive() { delay_ = before_; notBefore_ = 0; }
   bool mayProbe(uint64_t nowUs) const { return nowUs >= notBefore_; }
   void reset() { delay_ = probeBackoffFirstUs; notBefore_ = 0; }
  private:
-  uint64_t delay_ = probeBackoffFirstUs, notBefore_ = 0;
+  uint64_t delay_ = probeBackoffFirstUs, before_ = probeBackoffFirstUs, notBefore_ = 0;
 };
 
 // The path rule: a key frame from either path makes that path active, P-frames

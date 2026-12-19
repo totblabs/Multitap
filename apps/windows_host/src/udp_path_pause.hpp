@@ -39,13 +39,16 @@ class UdpPathPause {
   struct Step {
     bool hold = false;     // the client's network is away: no verdict on silence now
     bool again = false;    // a UDP report is heard again: the video's second starts now
+    bool patient = false;  // held only because the way back is known to be late
     uint64_t endedUs = 0;  // a pause ended with a UDP report heard: how long it was unheard
   };
   // Every pump while media is on UDP. `udpHeardUs`: the last authenticated FEEDBACK; `wssHeardUs`: the last
   // stream.feedback on the broker channel, 0 when none ever came (then nothing is a pause); `pingHeardUs`:
   // the client's last ping there, 0 when none came. `silent`: the path's own test (no newer video made whole
   // for a second).
-  Step step(uint64_t nowUs, uint64_t udpHeardUs, uint64_t wssHeardUs, uint64_t pingHeardUs, bool silent) {
+  // `patience`: how long UDP gets alone. More than aloneUs when the way back is known to be late
+  // (udp_return_late.hpp); a silence on UDP alone, the broker channel heard all along, is then a pause as well.
+  Step step(uint64_t nowUs, uint64_t udpHeardUs, uint64_t wssHeardUs, uint64_t pingHeardUs, bool silent, uint64_t patience = aloneUs) {
     Step out;
     if (!silent) graced_ = false;
     if (nowUs <= udpHeardUs || nowUs - udpHeardUs < quietUs) {  // heard on UDP: no pause, or the end of one
@@ -59,11 +62,14 @@ class UdpPathPause {
     if (wssQuiet) {
       if (!since_) since_ = udpHeardUs ? udpHeardUs : 1;
       if (!pinged) { alone_ = 0; out.hold = true; return out; }
-    } else if (!since_) return out;
+    } else if (!since_) {
+      if (patience <= aloneUs) return out;
+      since_ = udpHeardUs ? udpHeardUs : 1;
+    }
     // The client is heard on the broker channel and not on UDP. alone_ stands until UDP is heard again, so
     // the verdict is not held a second time.
     if (!alone_) alone_ = nowUs;
-    if (nowUs - alone_ < aloneUs) { out.hold = true; return out; }
+    if (nowUs - alone_ < patience) { out.hold = true; out.patient = nowUs - alone_ >= aloneUs; return out; }
     since_ = 0; return out;
   }
   // Unheard for this long so far; 0 outside a pause.

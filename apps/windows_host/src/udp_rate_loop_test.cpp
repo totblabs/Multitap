@@ -15,6 +15,7 @@
 #include "reference_history.hpp"
 #include "path_frame_rate.hpp"
 #include "udp_path_pause.hpp"
+#include "udp_return_late.hpp"
 #include "../../../native/windows_video/udp_media.hpp"
 #include <cstdio>
 #include <cstdlib>
@@ -57,6 +58,9 @@ struct Scenario {
   // Interference on that hop: this share (per cent) of what passes is lost, either way, by time.
   std::function<double(uint64_t)> lossAt;
   double gameDemand = 90e6;    // what the encoder emits for the game when the target allows it
+  // The way to the Host alone is late (return-late-v1): what the client sends on UDP from `from` on arrives together
+  // at from + udpUs, what it sends on the broker channel at from + wssUs. The way to the client is as ever.
+  struct Late { uint64_t from, udpUs, wssUs; }; std::vector<Late> late; bool lateRule = true;
   // How the encoder answers a LOSS (reference_history.hpp): 0 an IDR; 1 a P-frame while the client's last good
   // frame is among its last 16 (reference invalidation: NVENC on a GPU with several reference frames before
   // Host 1.1.40); 2 a P-frame from a long-term reference the client holds, begun at the first LOSS's IDR.
@@ -112,6 +116,8 @@ struct Result {
   std::vector<int> lostPerSecond, keysPerSecond, shownPerSecond;
   int generated = 0, delivered = 0, idrs = 0, recoveries = 0, backlogKeys = 0, clientKeys = 0, stalls = 0, fallbacks = 0;
   uint64_t stallUs = 0, longestStallUs = 0, wssUs = 0, gaps = 0;
+  int returned = 0;  // and came back at once, the silence having been the reports' own
+  int patientMs = 0;  // how long the stream stayed on UDP only by return-late-v1, in pumps of a millisecond
   int tries = 0, held = 0;  // UdpMediaPath: key frames asked again on silence (cause 3); pauses of the client's network held through
   std::vector<uint32_t> left;  // the cause of each departure for WebSocket
   std::vector<uint64_t> leftAtUs;  // and when
@@ -192,6 +198,8 @@ Result simulate(const Scenario& s, uint64_t seed) {
   if (!s.pauses.empty()) { forward.pauses(s.pauses, s.pauseUs, s.holdBytes); reverse.pauses(s.pauses, s.pauseUs, size_t(1) << 30); }
   if (s.lossAt) { forward.lossAt(s.lossAt); reverse.lossAt(s.lossAt); }
   if (s.foreign) forward.foreign(s.foreign);
+  if (!s.late.empty()) reverse.foreign([&s](uint64_t t) { uint64_t wait = 0; for (const auto& l : s.late) if (t >= l.from && t < l.from + l.udpUs) wait = std::max(wait, l.from + l.udpUs - t); return wait; });
+  const auto brokerLate = [&s](uint64_t t) { uint64_t at = t + s.rttUs / 2; for (const auto& l : s.late) if (t >= l.from && t < l.from + l.wssUs) at = std::max(at, l.from + l.wssUs + s.rttUs / 2); return at; };
   uint16_t epoch = 1; uint64_t pts = 0, nextFrame = 1000, nextPump = 1000, nextClient = 1000, nextTick = 1000;
   // UdpMediaPath's own state.
   uint64_t keyFrameAt = 0, lossAt = 0, switchedAt = 1000, wssUntil = 0; uint32_t received = 0, lost = 0;
@@ -205,7 +213,7 @@ Result simulate(const Scenario& s, uint64_t seed) {
   uint64_t sentBytes = 0, arrivedBytes = 0; int lostNow = 0, keysNow = 0, shownNow = 0; uint64_t secondAt = second;
   uint64_t burstUntil = 0, nextBurst = 2 * second, lastIdleFrame = 0, nextAudio = 1000;
   // The broker channel: the client's stream.feedback, and UdpMediaPath's pause of the client's network.
-  uint64_t nextWss = 1000, wssHeard = 0; bool mediaArrived = false, holding = false; std::deque<uint64_t> wssFlying; host::UdpPathPause pause;
+  uint64_t nextWss = 1000, wssHeard = 0; bool mediaArrived = false, holding = false; std::deque<uint64_t> wssFlying; host::UdpPathPause pause; host::UdpReturnLate back;
   uint64_t nextPing = 1000, pingHeard = 0; std::deque<uint64_t> pingFlying;
   host::ArrivalFrameRate arrival; double due = 0; uint32_t everMost = 0, everFastest = 0; int toldBefore = 0;
 
@@ -313,7 +321,8 @@ Result simulate(const Scenario& s, uint64_t seed) {
         const bool silent = sender.silent(now); const uint32_t cause = sender.silenceCause(now); bool hold = false;
         if (s.pauseRule) {
           // The client's network away (both channels unheard): no verdict; heard again, the video gets its second.
-          const auto step = pause.step(now, sender.heardUs(), wssHeard, s.pingRule ? pingHeard : 0, silent);
+          const auto step = pause.step(now, sender.heardUs(), wssHeard, s.pingRule ? pingHeard : 0, silent, s.lateRule ? back.patience(now, host::UdpPathPause::aloneUs) : host::UdpPathPause::aloneUs);
+          if (step.patient) ++r.patientMs;
           if (step.again) switchedAt = now;
           hold = step.hold;
           if (hold && !holding && silent && pause.lastingUs(now) >= feedbackSilenceUs) { holding = true; ++r.held; }
@@ -330,8 +339,8 @@ Result simulate(const Scenario& s, uint64_t seed) {
           ++retries; ++r.tries; switchedAt = now; sender.recovering(now); forceIdr = true;
           if (traceRequested) std::printf("    %.3f s: UDP silent (cause 3), key frame again (%d)\n", double(now) / 1e6, retries);
         } else {
-          ++r.fallbacks; r.left.push_back(cause); r.leftAtUs.push_back(now); retries = 0; holding = false; pause.reset();
-          { uint64_t wait = probeBackoffFirstUs; for (int k = 1; k < r.fallbacks; ++k) wait = std::min(wait * 2, probeBackoffMaximumUs); wssUntil = now + wait; }  // ProbeBackoff: 30 s, doubling to 5 minutes
+          ++r.fallbacks; r.left.push_back(cause); r.leftAtUs.push_back(now); retries = 0; holding = false; pause.reset(); if (cause == 1) back.left(now);
+          { uint64_t wait = probeBackoffFirstUs; for (int k = 1; k < r.fallbacks - r.returned; ++k) wait = std::min(wait * 2, probeBackoffMaximumUs); wssUntil = now + wait; }  // ProbeBackoff: 30 s, doubling to 5 minutes
           forceIdr = true; controller.pathChanged();
           if (traceRequested) std::printf("    %.3f s: UDP silent (cause %u), on WebSocket for %.0f s\n", double(now) / 1e6, cause, double(wssUntil - now) / 1e6);
         }
@@ -342,7 +351,7 @@ Result simulate(const Scenario& s, uint64_t seed) {
     if (now >= nextWss) {
       nextWss += 100 * ms;
       if (mediaArrived) {
-        uint64_t at = now + s.rttUs / 2;
+        uint64_t at = brokerLate(now);
         for (const uint64_t from : s.pauses) if (now >= from && now < from + s.pauseUs + s.wssLagUs) at = std::max(at, from + s.pauseUs + s.wssLagUs + s.rttUs / 2);
         wssFlying.push_back(at); mediaArrived = false;
       }
@@ -350,7 +359,7 @@ Result simulate(const Scenario& s, uint64_t seed) {
     if (now >= nextPing) {
       nextPing += second;
       if (pingFlying.empty()) {
-        uint64_t at = now + s.rttUs / 2;
+        uint64_t at = brokerLate(now);
         for (const uint64_t from : s.pauses) if (now >= from && now < from + s.pauseUs + s.wssLagUs) at = std::max(at, from + s.pauseUs + s.wssLagUs + s.rttUs / 2);
         pingFlying.push_back(at);
       }
@@ -385,6 +394,8 @@ Result simulate(const Scenario& s, uint64_t seed) {
     if (!hostHeld) reverse.arrive(now, [&](const Bytes& d) {
       const bool proven = sender.proven();
       const auto c = sender.control(d.data(), d.size(), now);
+      // UdpMediaPath: the silence it left for was the reports' own, so it comes back now.
+      if (s.lateRule && d[0] == kindFeedback && back.report(now, sender.stats().datagrams, get32(d.data() + 6)) && wssUntil && back.mayReturn(now)) { wssUntil = now; ++r.returned; }
       if (s.keyOnProof && !proven && sender.proven()) {
         forceIdr = true; switchedAt = now; controller.pathChanged();
       }
@@ -518,6 +529,48 @@ Scenario fieldDay(bool recovers, uint64_t restartAtUs = 0) {
   s.content = [](uint64_t at) { return at < 25 * second ? Content::desktop : at < 85 * second ? Content::idle : Content::game; };
   return s;
 }
+
+// return-late-v1 (udp_return_late.hpp): only the way to the Host is late. Ten minutes; from 60 s on, for eight
+// of them, what the client sends is held up for 0.7 to 2.2 s, 2 to 12 s apart, the broker channel between a
+// third and one and a half times as long (field 2026-12-19, one desktop's 271 rows). Nothing is lost and the
+// way out is as ever. "Host 1.1.82" took it for a dead path and spent minutes on WebSocket, whose own stalls in
+// that stretch are not modelled. Then UDP gone for good in the middle of it, with the memory at its freshest.
+Scenario lateScenario(int seed, bool still, bool rule) {
+  Scenario s; s.name = "late"; s.width = 1920; s.height = 1080; s.fps = 60; s.maximum = 20000000; s.gameDemand = 20e6; s.durationUs = 600 * second; s.silentRetries = 2; s.lateRule = rule;
+  s.capacity = [](uint64_t) { return 300e6; }; s.audioUs = 10 * ms;
+  if (still) s.content = [](uint64_t) { return Content::idle; };
+  std::mt19937_64 random(0x1a7e + uint64_t(seed)); const auto between = [&](double a, double b) { return a + (b - a) * double(random() >> 11) / double(1ull << 53); };
+  for (uint64_t t = 60 * second; t < 540 * second;) { const uint64_t length = uint64_t(between(0.7, 2.2) * 1e6); s.late.push_back({t, length, uint64_t(double(length) * between(0.33, 1.5))}); t += length + uint64_t(between(2, 12) * 1e6); }
+  return s;
+}
+void lateRuns() {
+  std::printf("%-32s %-12s %5s %6s %6s %7s %7s %7s %8s %5s %7s\n", "the way to the Host late, x5", "", "left", "back", "held", "WSS s", "patient", "stalls", "longest", "IDRs", "target");
+  for (const bool still : {true, false}) for (int k = 0; k < 2; ++k) {
+    int left = 0, returned = 0, held = 0, stalls = 0, idrs = 0; double wss = 0, longest = 0, patient = 0, target = 0;
+    for (int seed = 0; seed < 5; ++seed) {
+      const Result r = simulate(lateScenario(seed, still, k == 1), 0x1a7e + uint64_t(seed) * 7919);
+      { double sum = 0; for (size_t n = 60; n < 540 && n < r.targetMbps.size(); ++n) sum += r.targetMbps[n]; target += sum / 480 / 5; }
+      left += r.fallbacks; returned += r.returned; held += r.held; stalls += r.stalls; idrs += r.idrs; wss += double(r.wssUs) / 1e6; patient += r.patientMs / 1000.0; longest = std::max(longest, double(r.longestStallUs) / 1e6);
+    }
+    std::printf("%-32s %-12s %5d %6d %6d %7.1f %7.1f %7d %8.2f %5d %7.1f\n", still ? "still+sound" : "60 fps", k ? "as built" : "Host 1.1.82", left, returned, held, wss, patient, stalls, longest, idrs, target);
+    const std::string name = std::string("late ") + (still ? "still" : "60 fps");
+    if (!k) { require(wss >= 600, name + ": the model no longer shows a Host 1.1.82 leaving a path that works"); continue; }
+    // The first silence of a session is judged as before, nothing being known yet, and is taken back.
+    require(left <= 5 && returned == left && wss <= 15, name + ": a path whose reports alone are late was left");
+  }
+  for (const bool still : {true, false}) {
+    double soonest = 1e9, latest = 0; int returned = 0;
+    for (int seed = 0; seed < 5; ++seed) {
+      Scenario s = lateScenario(seed, still, true); const uint64_t from = 200 * second + uint64_t(seed) * 1370 * ms; s.durationUs = 300 * second;
+      s.lossAt = [from](uint64_t t) { return t >= from ? 100.0 : 0.0; };
+      const Result r = simulate(s, 0x1a7e + uint64_t(seed) * 7919); double after = 1e9;
+      for (const uint64_t at : r.leftAtUs) if (at > from) { after = double(at - from) / 1e6; break; }
+      returned += r.returned; soonest = std::min(soonest, after); latest = std::max(latest, after);
+    }
+    std::printf("%-32s %-12s left %.2f to %.2f s after\n", still ? "still+sound, then UDP dead" : "60 fps, then UDP dead", "as built", soonest, latest);
+    require(latest <= 7.5, "late, then dead: a dead UDP path was held longer than its patience");
+  }
+}
 }
 
 int main(int argc, char** argv) {
@@ -525,6 +578,7 @@ int main(int argc, char** argv) {
     if (argc == 2 && std::string(argv[1]) == "--quality") { qualityRuns(); return 0; }
     if (argc == 2 && std::string(argv[1]) == "--quality-startup") { qualityRuns(true); return 0; }
     if (argc == 2 && std::string(argv[1]) == "--office") { officeRuns(); return 0; }
+    if (argc == 2 && std::string(argv[1]) == "--late") { lateRuns(); return 0; }
     traceRequested = argc == 2 && std::string(argv[1]) == "--trace"; keepGoing = argc == 2 && std::string(argv[1]) == "--keep-going";
     std::printf("SIMULATION: the real Sender, Receiver and BitrateController over a modelled link (60 Mbps, a 40 ms queue, an 8 ms round trip unless named), a 144 fps game. Not a network measurement.\n");
     {  // The field day's order: desktop work, a minute of nothing, then the game.
@@ -743,6 +797,7 @@ int main(int argc, char** argv) {
         else require(left == 10 && soonest >= 1.4 && latest <= 2.7, name + ": a dead UDP path was not left between a second and a half and two and a half");
       }
     }
+    lateRuns();
     // A path that stalls 80 ms every 2.111 s for a minute (field 2026-11-26/27: flows through one Proxmox host's
     // physical card, in episodes of minutes; the card holds what it cannot send, up to its ring).
     {

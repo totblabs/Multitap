@@ -34,6 +34,17 @@ test('A pause of the network on the viewing side that ended is named with how lo
   assert.deepEqual(unmeasured.detail, ['네트워크가 잠시 멈춰도 UDP 유지', '보는 쪽 네트워크가 멈췄다 돌아옴']);
 });
 
+// return-late-v1 (apps/windows_host/src/udp_return_late.hpp): the way to the viewer worked, its reports came late.
+test('A path whose reports alone came late is named: how long video stayed without them, or was away for them', () => {
+  const [kept, back, bare] = entries([
+    { action: 271, stage: 3, error: 11, cause: 2239, ok: true }, { action: 271, stage: 1, error: 11, cause: 1331, ok: true }, { action: 271, stage: 3, error: 11, cause: 0, ok: true }]);
+  assert.deepEqual(kept.detail, ['네트워크가 잠시 멈춰도 UDP 유지', '영상은 제때 갔고 응답만 늦게 옴', '2.2초 동안 응답 없음']);
+  assert.notEqual(kept.failure, true);
+  assert.deepEqual(back.detail, ['UDP로 영상 전송', '영상은 제때 갔고 응답만 늦게 옴', '잠시 WebSocket으로 보내다 1.3초 뒤 돌아옴']);
+  assert.notEqual(back.failure, true);
+  assert.deepEqual(bare.detail, ['네트워크가 잠시 멈춰도 UDP 유지', '영상은 제때 갔고 응답만 늦게 옴']);
+});
+
 // host-held-v1 (apps/windows_host/src/held_record.hpp): the Host's own stand-still records.
 test('A UDP leg whose own thread stood still is named with the gap and how much of it was its own work', () => {
   const [late, bare, none] = entries([

@@ -11,6 +11,7 @@
 // never waits for pacing or sealing.
 #include "udp_probe.hpp"
 #include "udp_path_pause.hpp"
+#include "udp_return_late.hpp"
 #include "../../../native/windows_video/udp_media_crypto.hpp"
 #include "../../../native/windows_video/udp_direct.hpp"
 #include <atomic>
@@ -34,7 +35,11 @@ enum UdpPathReason:uint32_t{udpPathProven=1,udpPathNewStream=2,udpPathSilent=3,u
   // most), and above them how much of it the thread did not spend waiting for its timer, its socket or a wake, in
   // ms (all of the gap: the leg was held inside its own work, on a lock, a hook or a journal row; none of it: its
   // thread asked for a millisecond and was not woken). One row every 10 s at most.
-  udpPathLegLate=10};
+  udpPathLegLate=10,
+  // return-late-v1 (udp_return_late.hpp): what the Host sent on UDP arrived, only the client's reports came late. With
+  // stage 3: media stayed on UDP through a silence that would have sent it to WebSocket before, `cause` its length in
+  // milliseconds. With stage 1: media left for such a silence and came back at once, `cause` the milliseconds it was away.
+  udpPathReturnLate=11};
 inline constexpr uint64_t udpPauseRecordUs=700000,udpLegLateUs=500000,udpReadLateUs=3000;
 inline uint32_t udpLegLateCause(uint64_t gapUs,uint64_t workedUs){
   const auto ms=[](uint64_t us){return uint32_t(std::min<uint64_t>(us/1000,65535));};
@@ -169,6 +174,9 @@ class UdpMediaPath {
       std::lock_guard lock(hookMutex_);if(hooks_.input)hooks_.input(sequence,epoch,std::string(reinterpret_cast<const char*>(plain.data()+udpcore::directInputHeader),length));return;
     }
     const auto control=sender_->control(plain.data(),size,nowUs);
+    // return-late-v1: every report, a stale one too. The silence media left UDP for was the reports' own: no backoff,
+    // the next key frame goes on UDP again.
+    if(plain[0]==udpcore::kindFeedback&&size==udpcore::feedbackBytes&&late_.report(nowUs,sender_->stats().datagrams,udpcore::get32(plain.data()+6))&&!onUdp_&&late_.mayReturn(nowUs)){backoff_.forgive();returning_=true;}
     if(control.feedback){
       feedbackAt_=nowUs;
       const uint32_t arrived=control.received-received_,lost=control.lost-lost_;received_=control.received;lost_=control.lost;
@@ -282,12 +290,13 @@ class UdpMediaPath {
   uint16_t epoch(){std::lock_guard lock(mutex_);return epoch_;}
   void askKeyFrame(){std::lock_guard lock(hookMutex_);if(hooks_.keyFrame)hooks_.keyFrame();}
   void apply(const Change& change,uint64_t nowUs){
-    onUdp_=change.onUdp;silentRetries_=0;holding_=false;pause_.reset();
+    const bool back=change.onUdp&&returning_;
+    onUdp_=change.onUdp;silentRetries_=0;holding_=patient_=returning_=false;pause_.reset();
     if(change.onUdp)switchedAt_=nowUs;
-    else if(change.reason!=udpPathNewStream){++fallbacks_;backoff_.failed(nowUs);}
+    else if(change.reason!=udpPathNewStream){++fallbacks_;backoff_.failed(nowUs);leftAt_=nowUs;if(change.reason==udpPathSilent&&change.cause==1)late_.left(nowUs);}
     if(change.needsKey)askKeyFrame();
     {std::lock_guard lock(hookMutex_);if(hooks_.path)if(const int target=hooks_.path(change.onUdp);target>0)sender_->setTarget(target,nowUs);pace();}
-    if(record_)record_(change.onUdp?udpPathOnUdp:udpPathOnWss,change.reason,change.cause);
+    if(record_)record_(change.onUdp?udpPathOnUdp:udpPathOnWss,back?udpPathReturnLate:change.reason,back?uint32_t(std::min<uint64_t>((nowUs-leftAt_)/1000,UINT32_MAX)):change.cause);
   }
   void leave(uint32_t reason,uint64_t nowUs,bool forever=false,uint32_t cause=0){
     if(directEnabled_&&direct_.target(nowUs))direct_.backoff(nowUs+5000000);
@@ -311,10 +320,12 @@ class UdpMediaPath {
         // while that lasts, from the third missing report on, unless the client's ping says its network
         // works: then the outage is UDP's and the verdict stands (udp_path_pause.hpp).
         const bool silent=sender_->silent(nowUs);
-        const auto pause=pause_.step(nowUs,sender_->heardUs(),wssHeard_.load(),pingHeard_.load(),silent);
+        const auto pause=pause_.step(nowUs,sender_->heardUs(),wssHeard_.load(),pingHeard_.load(),silent,late_.patience(nowUs,UdpPathPause::aloneUs));
+        patient_=patient_||pause.patient;
         // Heard again: video gets the second a switch gets for its key frame.
         if(pause.again)switchedAt_=nowUs;
-        if(pause.endedUs>=udpPauseRecordUs&&record_)record_(udpPathHeld,udpPathPaused,uint32_t(std::min<uint64_t>(pause.endedUs/1000,UINT32_MAX)));
+        if(pause.endedUs>=udpPauseRecordUs&&record_)record_(udpPathHeld,patient_?udpPathReturnLate:udpPathPaused,uint32_t(std::min<uint64_t>(pause.endedUs/1000,UINT32_MAX)));
+        if(pause.endedUs)patient_=false;
         if(pause.hold){
           // Recorded once, when it has lasted the second after which the path would have left: cause 1 as before.
           if(!holding_&&silent&&pause_.lastingUs(nowUs)>=udpcore::feedbackSilenceUs){holding_=true;if(record_)record_(udpPathHeld,udpPathSilent,1);}
@@ -368,6 +379,7 @@ class UdpMediaPath {
   udpcore::ProbeBackoff backoff_;std::array<uint8_t,udpcore::maxDatagram> datagram_{};
   bool onUdp_=false,over_=false,holding_=false;uint64_t switchedAt_=0,feedbackAt_=0,keyFrameAt_=0,lossAt_=0;uint32_t received_=0,lost_=0;
   static constexpr int udpSilentRetries=2;int silentRetries_=0;UdpPathPause pause_;
+  UdpReturnLate late_;bool patient_=false,returning_=false;uint64_t leftAt_=0;  // return-late-v1
   static constexpr uint64_t refusedRecordUs=10000000;uint64_t refusedRecorded_=0,refusedAt_=0;uint32_t sendError_=0;
   uint64_t pumpedAt_=0,waitedUs_=0,lateAt_=0;  // host-held-v1 (udpPathLegLate)
   uint64_t wireAt_=0,datagramsAt_=0;double meanDatagram_=1200;  // the sender's counters at the last FEEDBACK

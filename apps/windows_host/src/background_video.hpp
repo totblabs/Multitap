@@ -1,8 +1,8 @@
 #pragma once
 // background-video-v1 (docs/remote-session-protocol.md "Background video"): while the client's picture cannot be
 // seen (the Android app in the background, the Windows app minimised) it sends {"type":"stream.background","on":true}
-// and the worker captures and encodes one picture a second instead of every frame, as for an idle screen (whose
-// refreshes keep every watchdog of the stream satisfied). Sound, input, the cursor channel and the side channels
+// and the worker captures and encodes about one picture a second instead of every frame, as for an idle screen
+// (whose refreshes keep every watchdog of the stream satisfied). Sound, input, the cursor channel and the side channels
 // go on. {"on":false} ends it at the next tick of the capture loop (at most `idleWait` later) with an IDR.
 // Ordinary stream sessions only; independent outputs keep every frame. Standard C++ only.
 #include <chrono>
@@ -27,12 +27,15 @@ template<class JsonValue> std::optional<bool> backgroundRequest(const JsonValue&
   return *on;
 }
 
-// The capture loop's gate. Shown: every tick captures. Hidden: one tick a second does; the others wait `idleWait`
-// and ask again, so coming back is seen within that.
+// The capture loop's gate. Shown: every tick captures. Hidden: one tick every `interval` does; the others wait
+// `idleWait` and ask again, so coming back is seen within that. A still picture is sent again only once the last
+// one has been out for FrameEncodePolicy::refreshIntervalUs (a second), counted from the encoder's output: with a
+// tick every second exactly, that output is a few milliseconds younger than the tick and the refresh falls to the
+// next one, two seconds after the last picture. The interval therefore leaves room for the encoder's time.
 class BackgroundPace {
  public:
   using Clock = std::chrono::steady_clock;
-  static constexpr std::chrono::seconds interval{1};
+  static constexpr std::chrono::milliseconds interval{1100};
   static constexpr std::chrono::milliseconds idleWait{50};
   bool due(bool hidden, Clock::time_point now) {
     if (!hidden) { last_.reset(); return true; }
