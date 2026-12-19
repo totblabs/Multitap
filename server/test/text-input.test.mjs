@@ -159,6 +159,6 @@ test('A capable Host without the client request keeps keys only', async t => {
 
 test('Android input counters pass the client diagnostics projection; unknown fields are dropped', () => {
   const report = safeClientDiagnosticReport({ protocol: 'client-diagnostics-v1', runId: 'a'.repeat(32), sequence: 1, version: null,
-    events: [{ event: 'streamStats', time: '2026-10-26T12:00:00.000Z', values: { samples: 10, touchMode: 1, taps: 4, rightClicks: 1, dragStarts: 2, wheelSteps: 5, pinches: 1, keyboardOpens: 1, textCommits: 3, textUnits: 9, textKeyChars: 0, textDropped: 0, keyPresses: 2, mouseButtons: 0, textInput: true, futureField: 7, words: 'never' } }] });
-  assert.deepEqual(report.events[0].values, { samples: 10, touchMode: 1, taps: 4, rightClicks: 1, dragStarts: 2, wheelSteps: 5, pinches: 1, keyboardOpens: 1, textCommits: 3, textUnits: 9, textKeyChars: 0, textDropped: 0, keyPresses: 2, mouseButtons: 0, textInput: true });
+    events: [{ event: 'streamStats', time: '2026-10-26T12:00:00.000Z', values: { samples: 10, touchMode: 1, taps: 4, touches: 6, rightClicks: 1, dragStarts: 2, wheelSteps: 5, pinches: 1, keyboardOpens: 1, textCommits: 3, textUnits: 9, textKeyChars: 0, textDropped: 0, keyPresses: 2, mouseButtons: 0, textInput: true, futureField: 7, words: 'never' } }] });
+  assert.deepEqual(report.events[0].values, { samples: 10, touchMode: 1, taps: 4, touches: 6, rightClicks: 1, dragStarts: 2, wheelSteps: 5, pinches: 1, keyboardOpens: 1, textCommits: 3, textUnits: 9, textKeyChars: 0, textDropped: 0, keyPresses: 2, mouseButtons: 0, textInput: true });
 });

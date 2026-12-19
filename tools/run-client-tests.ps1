@@ -46,7 +46,7 @@ for ($n = 0; $n -lt $groups.Count; ++$n) {
   [IO.File]::WriteAllLines($list, [string[]]$groups[$n])
   $line = ($groups[$n] -join ' ')
   if ($line.Length -gt 7600) { throw "group $n is too long for one command line ($($line.Length))" }
-  [IO.File]::WriteAllText($runner, "Set-Location -LiteralPath '$app'`r`n`$files = @(Get-Content -LiteralPath '$list')`r`n& '$flutter' test --no-pub --concurrency=$Concurrency --dart-define=TEST_GROUP=$n @files *> '$log'`r`nexit `$LASTEXITCODE`r`n")
+  [IO.File]::WriteAllText($runner, "Set-Location -LiteralPath '$app'`r`n`$files = @(Get-Content -LiteralPath '$list')`r`n& '$flutter' test --no-pub --reporter=compact --concurrency=$Concurrency --dart-define=TEST_GROUP=$n @files *> '$log'`r`nexit `$LASTEXITCODE`r`n")
   $process = Start-Process powershell -ArgumentList "-NoProfile -ExecutionPolicy Bypass -File `"$runner`"" -WindowStyle Hidden -PassThru
   $null = $process.Handle
   $running += @{ group = $n; process = $process; log = $log; started = Get-Date }

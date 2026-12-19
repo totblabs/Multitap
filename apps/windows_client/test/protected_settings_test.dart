@@ -25,10 +25,12 @@ void junction(String link, String target) {
 void main() {
   TestWidgetsFlutterBinding.ensureInitialized();
   late Directory temp;
-  setUp(
-    () async =>
-        temp = await Directory.systemTemp.createTemp('multitap-protected-'),
-  );
+  setUp(() async {
+    final made = await Directory.systemTemp.createTemp('multitap-protected-');
+    // By its long name: %TEMP% may be a short one (C:\Users\RUNNER~1), and
+    // then it would not lie below %LOCALAPPDATA%, as the app's own data does.
+    temp = Directory(await made.resolveSymbolicLinks());
+  });
   tearDown(() async {
     // Links first, as links: never through them.
     for (final entry

@@ -165,6 +165,15 @@ const logFields = <String>{
   'endModuleHash',
   'endModuleStamp',
   'endOffset',
+  // android-ends-v1: Android's reason and status, the app's importance then,
+  // whether a desktop was open, and the place of an error in the app's code.
+  'endReason',
+  'endStatus',
+  'endImportance',
+  'endStreaming',
+  'endTypeHash',
+  'endPlaceHash',
+  'endLine',
   // serverSave: the operating system's error number of a settings file that
   // could not be written (5 is access denied on Windows).
   'osError',

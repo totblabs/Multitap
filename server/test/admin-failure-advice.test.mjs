@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import { parseHTML } from 'linkedom';
 import { el } from '../admin/js/dom.js';
 import { clientEntry, entryFacts, failureAdviceFor, hostEntries, logBoard, logWindow } from '../admin/js/timeline.js';
-import { failureAdvice, clientCodes } from '../admin/js/labels.js';
+import { failureAdvice, clientCodes, endReasons } from '../admin/js/labels.js';
 
 // DOM text only: a failed connection as a row of the 기록 board (원인 in a few words, 조치 필요 when the operator has
 // something to do) and its detail (the fix, the code and the raw values).
@@ -115,4 +115,15 @@ test('An app that crashed earlier: the row says so, and the numbers read as a co
   assert.match(facts['내용'], /오류 모듈 AMD/);
   assert.match(facts['내용'], /오류 위치 0x4d79a/);
   assert.match(facts['원인'] ?? facts['코드'], /앱이 오류로 꺼졌음/);
+});
+
+test('An Android app ended with a desktop open: the row names the reason Android kept', t => {
+  const ctx = context(t);
+  const entry = clientEntry({ time: '2026-12-20T08:02:11Z', event: 'appStarted', code: 'app_ended', account: 'fixture-user', version: '1.1.51+120',
+    values: { ok: false, endAgoMs: 60000, endVersion: 1001050, endReason: 3, endStatus: 0, endImportance: 125, endStreaming: true } });
+  const facts = factsOf(entryFacts(ctx, entry));
+  assert.match(facts['내용'], /꺼진 버전 1\.1\.50/);
+  assert.match(facts['내용'], /꺼진 이유 메모리 부족/);
+  assert.match(facts['내용'], /데스크톱 사용 중 예/);
+  for (let reason = 0; reason <= 16; reason++) assert.doesNotMatch(endReasons[reason], /^labels\./, String(reason));
 });

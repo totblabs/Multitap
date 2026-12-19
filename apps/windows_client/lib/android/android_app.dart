@@ -18,6 +18,7 @@ import '../data/console_resume.dart';
 import '../data/desktop_mapping.dart';
 import '../data/desktop_previews.dart';
 import '../data/desktop_watch.dart';
+import '../data/earlier_ends.dart';
 import '../models/vm_resources.dart';
 import '../data/product_updates.dart'
     show UpdateFailure, ProductRelease, ProductUpdates;
@@ -159,6 +160,10 @@ class _AndroidVdiAppState extends State<AndroidVdiApp>
     super.initState();
     WidgetsBinding.instance.addObserver(this);
     AppLanguageController.instance.addListener(_languageChanged);
+    // The scene reaches under the system bars (androidSystemBars). Android 15
+    // does it by itself; before that the bar under the first screen was a
+    // plain strip until a remote screen had been open once.
+    unawaited(SystemChrome.setEnabledSystemUIMode(SystemUiMode.edgeToEdge));
     AndroidApplication.channel.setMethodCallHandler((call) async {
       if (!mounted) return;
       if (call.method == 'authenticationEvent') {
@@ -370,6 +375,8 @@ class _AndroidVdiAppState extends State<AndroidVdiApp>
 /// How often the list is read while the live channel is down.
 const androidFallbackPollInterval = Duration(seconds: 15);
 
+final _earlierEnds = EarlierEnds.android();
+
 /// The app's broker client: automatic client diagnostics (fixed fields, no
 /// content) as on Windows, and what this app asks of each connection.
 HttpBrokerApi androidBrokerApi(
@@ -381,6 +388,8 @@ HttpBrokerApi androidBrokerApi(
   client: client,
   enableDiagnostics: true,
   diagnosticsVersion: diagnosticsVersion,
+  // android-ends-v1: why an earlier run of the app ended, told once per run.
+  earlierEnds: _earlierEnds,
   // Committed text input where the Host offers it.
   requestTextInput: true,
   requestPcLoginReplacement: true,

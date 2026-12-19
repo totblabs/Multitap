@@ -139,6 +139,10 @@ test('An earlier run of the app that did not end by itself keeps its reason and 
     assert.equal(safe.events[0].code, code);
     assert.deepEqual(safe.events[0].values, { ok: false, endAgoMs: 1260000, endVersion: 1001066, endCode: 0xc0000005, endModule: 8, endModuleHash: 0xdeadbeef, endModuleStamp: 0x65c2f0aa, endOffset: 0x4d79a });
     assert.equal(clientDiagnosticEvidence(safe), 1);
+    // The Android app's (android-ends-v1): Android's reason, and the place of an error as hashes and a line.
+    const android = { ok: false, endAgoMs: 60000, endVersion: 1001051, endReason: 4, endStatus: 1, endImportance: 125, endStreaming: true, endTypeHash: 0xfedcba98, endPlaceHash: 0x12345678, endLine: 412 };
+    raw.events[0] = { ...raw.events[0], values: { ...android, type: 'PRIVATE_SENTINEL', file: 'PRIVATE_SENTINEL' } };
+    assert.deepEqual(safeClientDiagnosticReport(raw).events[0].values, android);
   }
 });
 

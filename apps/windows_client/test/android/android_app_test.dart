@@ -48,6 +48,31 @@ void main() {
     expect(tester.takeException(), isNull);
   });
 
+  testWidgets('the scene reaches under the navigation bar from the first '
+      'screen on', (tester) async {
+    final modes = <Object?>[];
+    tester.binding.defaultBinaryMessenger.setMockMethodCallHandler(
+      SystemChannels.platform,
+      (call) async {
+        if (call.method == 'SystemChrome.setEnabledSystemUIMode') {
+          modes.add(call.arguments);
+        }
+        return null;
+      },
+    );
+    addTearDown(
+      () => tester.binding.defaultBinaryMessenger.setMockMethodCallHandler(
+        SystemChannels.platform,
+        null,
+      ),
+    );
+    TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger
+        .setMockMethodCallHandler(AndroidStore.channel, (call) async => null);
+    await tester.pumpWidget(const AndroidVdiApp());
+    await tester.pumpAndSettle();
+    expect(modes, ['SystemUiMode.edgeToEdge']);
+  });
+
   testWidgets('the keyboard on a Fold inner screen keeps the sign-in field '
       'focused', (tester) async {
     TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger

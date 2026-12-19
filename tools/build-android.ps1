@@ -216,6 +216,8 @@ foreach ($daemon in @(Get-MultitapLinkedGradleDaemon -Tools $paths.Tools)) {
         if(!(Test-Path -LiteralPath $current) -or (Get-FileHash -LiteralPath $current -Algorithm SHA256).Hash.ToLowerInvariant()-cne$apk.sha256){throw "Earlier preview APK changed: $($apk.path)"}
     }
     $receipt=@{version=$Version;applicationId='me.totb.multitap_client';minSdk=26;targetSdk=36;signerSha256=$signer;files=$built;sourceStage=$stage.Substring($workspace.Length+1).Replace('\','/');sourceCommit=$sourceCommit;sourceUncommittedChanges=$sourceDirty;sourceRevisionState=$sourceRevision.state;sourcePinsSHA256=(Get-FileHash -LiteralPath (Join-Path $stage 'source-inputs.json') -Algorithm SHA256).Hash.ToLowerInvariant();pubspecModified=$false;isolatedGeneratedFiles=$true;preservedEarlierApks=$previous;nativeDeviceTest='not performed by this build';builtAt=[DateTime]::UtcNow.ToString('o')}
+    # The names and lines of an error this release reports are read with its own map (android-ends-v1).
+    Copy-Item -LiteralPath (Join-Path $stage 'build/app/outputs/mapping/release/mapping.txt') -Destination (Join-Path $out 'mapping.txt')
     $receiptPath=Join-Path $out 'build-receipt.json'
     if(Test-Path -LiteralPath $receiptPath){$receiptPath=Join-Path $out ('build-receipt-'+[guid]::NewGuid().ToString('N')+'.json')}
     [IO.File]::WriteAllText($receiptPath,(ConvertTo-Json -InputObject $receipt -Depth 6),$utf8)
