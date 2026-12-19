@@ -132,6 +132,7 @@ const side = sizes => sizes.map(([width, height], n) => ({ id: String(n), width,
 export async function connectBoth(sizes) {
   const { id, host: { capabilities } } = await desktop(), began = now();
   const stream = new Tracks(await api(`/api/v1/desktops/${id}/connect`, { mode: 'stream', mediaProtocol: 'tracks-v1', tracks: side(sizes), options: { maxWidth: 3840, maxHeight: 2160, fps: 60, bitrate: 20_000_000, audio: true, monitor: 'all' },
+    ...(capabilities.streamProfileTracksProtocol ? { streamProfileTracksProtocol: capabilities.streamProfileTracksProtocol } : {}),
     ...(capabilities.cursorTracksProtocol ? { cursorProtocol: 'cursor-v1', cursorTracksProtocol: capabilities.cursorTracksProtocol } : {}), ...(capabilities.audioOpusTracksProtocol ? { audioCodecProtocol: 'audio-opus-v1' } : {}),
     ...(capabilities.sessionResumeProtocol ? { sessionResumeProtocol: capabilities.sessionResumeProtocol } : {}) }));
   await stream.open(); await until('pictures of both monitors', 90_000, () => stream.live() && stream.readied); stream.firstPictureMs = Math.round(now() - began); return stream;

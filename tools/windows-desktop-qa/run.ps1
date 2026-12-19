@@ -7,6 +7,8 @@
 # it installs a display driver and, with the Host's own consent step, the certificate that driver is signed with.
 param([Parameter(Mandatory)][string]$Installer, [Parameter(Mandatory)][string]$Out, [string]$From = '', [string]$App = '', [string]$Before = '', [int]$SoakMinutes = 0, [int]$Seed = 1, [int]$RemoveAfter = 0)
 $ErrorActionPreference = 'Stop'
+# GitHub starts this below normal priority, and what it starts inherits that: not what a person gets.
+(Get-Process -Id $PID).PriorityClass = 'Normal'
 if ($env:MULTITAP_THROWAWAY_MACHINE -ne 'yes') { throw 'Set MULTITAP_THROWAWAY_MACHINE=yes on a machine made for this.' }
 $here = $PSScriptRoot; New-Item -ItemType Directory -Force $Out | Out-Null; $Out = (Resolve-Path $Out).Path; $Installer = (Resolve-Path $Installer).Path; if ($From) { $From = (Resolve-Path $From).Path }; if ($Before) { $Before = (Resolve-Path $Before).Path }; $appInstaller = if ($App) { (Resolve-Path $App).Path }
 $origin = 'http://127.0.0.1:8080'; $control = 'http://127.0.0.1:8181'
@@ -79,6 +81,7 @@ $windows | ConvertTo-Json -Depth 4 | Write-Host
 $uuid = (Get-CimInstance Win32_ComputerSystemProduct).UUID.ToLowerInvariant()
 
 $broker = Start-Process node -ArgumentList (@("`"$here\server.mjs`"", $origin, $uuid, ([Uri]$control).Port) + @(if ($App) { 'line' })) -RedirectStandardOutput (Join-Path $Out 'server.log') -RedirectStandardError (Join-Path $Out 'server-errors.log') -PassThru -WindowStyle Hidden
+$broker.PriorityClass = 'High'
 $screen = $null; $sampler = $null
 try {
   $null = Step 'server' { (Wait-For 'the server' 30 { Invoke-RestMethod "$origin/healthz" }).version }

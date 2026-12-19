@@ -6,6 +6,8 @@
 # Writes <Out>\result.json (one row for each step) and a picture of the screen after each; nothing is tried again to pass.
 param([Parameter(Mandatory)][string]$Installer, [Parameter(Mandatory)][string]$Out, [string]$From = '')
 $ErrorActionPreference = 'Stop'
+# GitHub starts this below normal priority, and what it starts inherits that: not what a person gets.
+(Get-Process -Id $PID).PriorityClass = 'Normal'
 if ($env:MULTITAP_THROWAWAY_MACHINE -ne 'yes') { throw 'Set MULTITAP_THROWAWAY_MACHINE=yes on a machine made for this.' }
 $here = $PSScriptRoot; New-Item -ItemType Directory -Force $Out | Out-Null; $Out = (Resolve-Path $Out).Path; $Installer = (Resolve-Path $Installer).Path; if ($From) { $From = (Resolve-Path $From).Path }
 $origin = 'http://127.0.0.1:8080'; $control = 'http://127.0.0.1:8081'
@@ -39,6 +41,8 @@ function Connect {
 
 $env:MAKE_CLIP = Join-Path $env:ProgramFiles 'Git\bin\bash.exe'; $clips = Join-Path $Out 'clips'; New-Item -ItemType Directory -Force $clips | Out-Null
 $broker = Start-Process node -ArgumentList "`"$(Resolve-Path (Join-Path $here '..\android-device-qa\host.mjs'))`"", "`"$clips`"", $origin, '8080', '8081', '8082' -RedirectStandardOutput (Join-Path $Out 'server.log') -RedirectStandardError (Join-Path $Out 'server-errors.log') -PassThru -WindowStyle Hidden
+$broker.PriorityClass = 'High'
+$load = Start-Process powershell -ArgumentList '-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', "`"$(Join-Path $here 'load.ps1')`"", '-Out', "`"$Out`"" -WindowStyle Hidden -PassThru
 try {
   App-Step 'server' { (Wait-For 'the server' 30 { State }).version } -Needed
   App-Step 'install' {
@@ -111,6 +115,7 @@ try {
     if ($left.Count) { throw ($left | ConvertTo-Json -Compress) }; [ordered]@{ seconds = [int]((Get-Date) - $at).TotalSeconds }
   }
 } finally {
+  if (-not $load.HasExited) { $load.Kill() }
   try { State | ConvertTo-Json -Depth 8 | Set-Content (Join-Path $Out 'state-end.json') -Encoding UTF8; (Invoke-WebRequest "$control/events" -UseBasicParsing).Content | Set-Content (Join-Path $Out 'events.json') -Encoding UTF8 } catch { }
   [ordered]@{ windows = $windows; steps = $steps } | ConvertTo-Json -Depth 10 | Set-Content -LiteralPath (Join-Path $Out 'result.json') -Encoding UTF8
   if (-not $broker.HasExited) { Stop-Process -Id $broker.Id -Force }; Remove-Item -Recurse -Force $clips -ErrorAction SilentlyContinue
