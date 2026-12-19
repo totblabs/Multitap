@@ -176,6 +176,10 @@ function parseRecordAt(data, at) {
 // a retired worker's packet in transit, stale epoch, pending resize, before
 // the epoch's first video key frame) and 'forward' for the exact bytes to send
 // to this session's controller. Cursor records are never video.
+// A visible state may name a shape that never came through here: the Host sends
+// each shape once, and one is lost while the Host's connection is away or a
+// resize it then refused is pending. The client shows the ordinary arrow for a
+// shape it does not have; ending the stream for it would be the worse answer.
 export function cursorPacket(session, data, now = Date.now()) {
   const record = parseCursorRecord(data);
   if (!record) return 'invalid';
@@ -191,7 +195,6 @@ export function cursorPacket(session, data, now = Date.now()) {
     state.lastShapeId = record.id;
     return 'forward';
   }
-  if (record.visible && record.id > state.lastShapeId) return 'invalid';
   if (record.position && (record.x >= state.sourceWidth || record.y >= state.sourceHeight)) return 'invalid';
   return 'forward';
 }
@@ -223,7 +226,7 @@ export function trackCursorPacket(session, data, now = Date.now()) {
     state.lastShapeId = record.id;
     return 'forward';
   }
-  return record.visible && record.id > state.lastShapeId ? 'invalid' : 'forward';
+  return 'forward';
 }
 
 // The accepted stream.info source size bounds later position records.
