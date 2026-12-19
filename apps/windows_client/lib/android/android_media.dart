@@ -116,6 +116,15 @@ class AndroidRemoteMedia extends NativeRemoteMedia
   bool get losslessResync =>
       _losslessComposite && diagnostics['losslessRestarts'] is int;
 
+  /// tiles-keep-v1: only an engine that takes a packet naming the one it
+  /// follows (stats `losslessRebases`). The Kotlin compositor does not: it
+  /// starts over with packet 1 alone, so the Host must number a restarted
+  /// source from 1. Claiming it left a phone on plain video for the rest of
+  /// a session after its first loss or resize (1.1.32 to 1.1.48).
+  @override
+  bool get losslessKeep =>
+      _losslessComposite && diagnostics['losslessRebases'] is int;
+
   /// tiles-v2: the Kotlin compositor takes moves whenever it composites
   /// (LosslessTiles.kt), so the opt-in carries the moves mark then.
   /// Not on a device where applying them takes too much of a frame (stats

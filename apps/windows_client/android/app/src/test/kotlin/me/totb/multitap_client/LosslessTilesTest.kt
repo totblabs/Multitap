@@ -186,6 +186,28 @@ class LosslessTilesTest {
     }
 
     @Test
+    fun anotherTileVersionNeverReachesTheDecoderAndWaitsForARestart() {
+        // The field fault of app 1.1.32 to 1.1.48: the Host continued its numbering with "TSL2",
+        // which was taken for H.264 and left the compositor unaware that its tiles were old.
+        val first = hex(vectors().steps.first { it[0] == "packet" }[1])
+        val other = first.copyOf().also { it[3] = '2'.code.toByte() }
+        assertTrue(LosslessTiles.isTilePayload(other, 0, other.size))
+        assertFalse(LosslessTiles.isTilePayload("TSLx".toByteArray(), 0, 4))
+        val compositor = LosslessCompositor(144, 80)
+        val sink = Layer(144, 80)
+        assertEquals(LosslessCompositor.Outcome.ACCEPTED, compositor.accept(first, 0, first.size, sink))
+        assertTrue(compositor.presentTiles > 0)
+        assertEquals(LosslessCompositor.Outcome.IGNORED, compositor.accept(other, 0, other.size, sink))
+        assertTrue(compositor.poisoned)
+        assertEquals(0, compositor.presentTiles)
+        assertEquals("a first packet of an unreadable version restarts nothing", 0L, compositor.restarts)
+        assertEquals(LosslessCompositor.Outcome.ACCEPTED, compositor.accept(first, 0, first.size, sink))
+        assertFalse(compositor.poisoned)
+        assertEquals(1L, compositor.restarts)
+        assertTrue(compositor.presentTiles > 0)
+    }
+
+    @Test
     fun aTilePacketInsideAMediaPacketIsReadAtItsOffset() {
         val payload = hex(vectors().steps.first { it[0] == "packet" }[1])
         val packet = ByteArray(12) + payload

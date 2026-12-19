@@ -53,10 +53,17 @@ internal object LosslessTiles {
             width.toLong() * height <= 0xFFFFFFFFL * 2 / 3 &&
             columns(width).toLong() * rows(height) <= 65536L
 
+    /**
+     * Tiles of any version ("TSL" and a digit; H.264 starts with a zero byte):
+     * never bytes for the video decoder, also when this compositor cannot read them.
+     */
     fun isTilePayload(bytes: ByteArray, offset: Int, length: Int): Boolean =
         length >= 4 && offset >= 0 && offset + 4 <= bytes.size &&
             bytes[offset] == 'T'.code.toByte() && bytes[offset + 1] == 'S'.code.toByte() &&
-            bytes[offset + 2] == 'L'.code.toByte() && bytes[offset + 3] == '1'.code.toByte()
+            bytes[offset + 2] == 'L'.code.toByte() && bytes[offset + 3] in '0'.code.toByte()..'9'.code.toByte()
+
+    /** The layout this compositor reads. */
+    fun readable(bytes: ByteArray, offset: Int): Boolean = bytes[offset + 3] == '1'.code.toByte()
 
     fun u16(bytes: ByteArray, at: Int): Int = (bytes[at].toInt() and 255) or ((bytes[at + 1].toInt() and 255) shl 8)
     fun u32(bytes: ByteArray, at: Int): Long = u16(bytes, at).toLong() or (u16(bytes, at + 2).toLong() shl 16)
@@ -231,6 +238,9 @@ internal class LosslessCompositor(val videoWidth: Int, val videoHeight: Int, pri
      */
     fun accept(payload: ByteArray, offset: Int, length: Int, sink: TileSink): Outcome {
         if (!LosslessTiles.isTilePayload(payload, offset, length)) return Outcome.NOT_TILE
+        // What another version drew is unknown here: the tiles wait for a
+        // source that starts over (losslessPoisoned asks the Host for one).
+        if (!LosslessTiles.readable(payload, offset)) { poison(); return Outcome.IGNORED }
         val restarting = valid && (poisoned || sequence != 0L) && length in LosslessTiles.HEADER..LosslessTiles.MAX_PAYLOAD &&
             length <= payload.size - offset && LosslessTiles.u32(payload, offset + 8) == 1L
         if (restarting) {

@@ -246,6 +246,104 @@ void main() {
     media.dispose();
   });
 
+  test('Android asks for restarts it can read: no keep mark from its engine', () async {
+    // Field 2026-12-07 to 12-19: AndroidRemoteMedia inherited the keep mark of
+    // the Windows runner, so the Host numbered a restarted source on (TSL2)
+    // and the Kotlin compositor, which only starts over with packet 1, showed
+    // plain video for the rest of the session after one loss or resize.
+    TestWidgetsFlutterBinding.ensureInitialized();
+    const channel = MethodChannel('multitap/remote');
+    final messenger =
+        TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger;
+    var poisoned = false;
+    var decoded = 0;
+    int? rebases;
+    messenger.setMockMethodCallHandler(channel, (call) async {
+      if (call.method == 'start') return 70;
+      if (call.method == 'stats') {
+        return <String, dynamic>{
+          'decodedFrames': ++decoded,
+          'error': 0,
+          'audioError': -1,
+          'audioPlayedFrames': 0,
+          'losslessComposite': true,
+          'losslessRestarts': 0,
+          'losslessPoisoned': poisoned,
+          'losslessRebases': ?rebases,
+        };
+      }
+      return null;
+    });
+    messenger.setMockDecodedMessageHandler<ByteData?>(
+      androidMediaChannel,
+      (message) async => ByteData(1),
+    );
+    addTearDown(() {
+      messenger.setMockMethodCallHandler(channel, null);
+      messenger.setMockDecodedMessageHandler<ByteData?>(
+        androidMediaChannel,
+        null,
+      );
+    });
+    final socket = SessionSocket();
+    final media = AndroidRemoteMedia();
+    final remote = RemoteSession(
+      connection: BrokerConnection(
+        sessionId: 'test-session',
+        webSocketUrl: Uri.parse(
+          'wss://cloud.example.com/api/v1/sessions/test-session',
+        ),
+        options: const StreamOptions(),
+      ),
+      token: 'test-session-token',
+      media: media,
+      dialer: (uri, token) async => socket,
+    );
+    unawaited(remote.start());
+    await flush();
+    socket.incoming.add(jsonEncode(info));
+    await flush();
+    socket.incoming.add(idr());
+    await flush();
+    List<String> pings() => [
+      for (final event in socket.sent)
+        if (event['type'] == 'ping') event['id'] as String,
+    ];
+    // Pictures keep coming and every ping is answered.
+    var answered = 0;
+    Future<void> run(int ms) async {
+      final end = DateTime.now().add(Duration(milliseconds: ms));
+      while (DateTime.now().isBefore(end)) {
+        socket.incoming.add(idr());
+        for (final id in pings().skip(answered)) {
+          socket.incoming.add(jsonEncode({'type': 'pong', 'id': id}));
+          answered++;
+        }
+        await Future<void>.delayed(const Duration(milliseconds: 100));
+      }
+    }
+
+    await run(2200);
+    expect(media.losslessTiles, isTrue);
+    expect(media.losslessKeep, isFalse);
+    expect(pings().last, matches(RegExp(r'^lt1-m\d+$')));
+    poisoned = true;
+    await run(2200);
+    final asked = pings().where((id) => id.startsWith('lt1-mr')).toList();
+    expect(asked, hasLength(1), reason: pings().join(' '));
+    expect(
+      asked.single,
+      matches(RegExp(r'^lt1-mr\d+$')),
+      reason: 'a restart numbered from packet 1',
+    );
+    // An engine that takes such packets says so with its counter.
+    rebases = 0;
+    await media.stats();
+    expect(media.losslessKeep, isTrue);
+    await remote.close();
+    media.dispose();
+  });
+
   test('A downscaled start opts in when its engine composites at the source size', () async {
     // Field row: a 1264x1000 desktop the Host encodes at 1088x862.
     final socket = SessionSocket();
