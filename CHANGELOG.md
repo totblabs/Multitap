@@ -9,6 +9,7 @@ What changed for the people who install and use Multitap. A release is numbered 
 This release includes server 1.2.80, Windows app 1.1.75 and Android app 1.1.51. The Host stays at 1.1.86.
 
 - **Connections on an unsteady network.** When the network failed again just as a lost connection was coming back, streaming could end and you had to connect from the start. The same session now goes on. Updating the server is enough for this, and with the new app the connection also comes back sooner.
+- **Viewing on two monitors.** After the desktop's own network connection dropped for a moment, the next change of the mouse pointer could end streaming. It now goes on. Updating the server is enough.
 - **Signing in after an app update.** After the app was updated or had ended, signing in again asked **Sign in here?** about the sign-in that very device had left behind. The app no longer asks about its own earlier sign-in. If you are signed in on another device, it still asks. This starts after your first sign-in with the new app.
 - **The first screen on Android.** The white strip at the bottom of the first screen on Android 14 and earlier is gone.
 - **Why the Android app ended.** When the Android app ends suddenly, the reason Android kept is added to the server's records at the next sign-in. This needs Android 11 or later.

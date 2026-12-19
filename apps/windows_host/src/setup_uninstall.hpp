@@ -69,9 +69,14 @@ inline std::vector<char> readFile(HANDLE file,size_t maximum=64<<20){
 }
 inline Digest fileDigest(const std::wstring& path,bool protectedFiles){auto file=verifiedFile(path,protectedFiles);auto bytes=readFile(file.get());Sha256 hash;hash.add(bytes.data(),DWORD(bytes.size()));return hash.finish();}
 inline std::wstring modulePath(){std::wstring path(32768,L'\0');const auto size=GetModuleFileNameW(nullptr,path.data(),DWORD(path.size()));ensure(size&&size<path.size(),"uninstall_module_invalid");path.resize(size);return path;}
+// [file] is the file this process runs from. The running image is known by the name it was first opened by, which may
+// hold short (8.3) folder names: Windows writes TEMP so when the account's name is longer than eight letters or has a
+// space. So the files are compared, not the names.
 inline void verifyMappedModule(HANDLE file){
-  std::wstring mapped(32768,L'\0'),opened(32768,L'\0');const auto mapSize=K32GetMappedFileNameW(GetCurrentProcess(),GetModuleHandleW(nullptr),mapped.data(),DWORD(mapped.size()));const auto openSize=GetFinalPathNameByHandleW(file,opened.data(),DWORD(opened.size()),FILE_NAME_NORMALIZED|VOLUME_NAME_NT);
-  ensure(mapSize&&mapSize<mapped.size()&&openSize&&openSize<opened.size(),"uninstall_running_image_unverified");mapped.resize(mapSize);opened.resize(openSize);ensure(sameText(mapped,opened),"uninstall_running_image_replaced");
+  std::wstring mapped(32768,L'\0');const auto size=K32GetMappedFileNameW(GetCurrentProcess(),GetModuleHandleW(nullptr),mapped.data(),DWORD(mapped.size()));
+  ensure(size&&size<mapped.size(),"uninstall_running_image_unverified");mapped.resize(size);
+  Handle image(CreateFileW((L"\\\\?\\GLOBALROOT"+mapped).c_str(),FILE_READ_ATTRIBUTES,FILE_SHARE_READ|FILE_SHARE_WRITE|FILE_SHARE_DELETE,nullptr,OPEN_EXISTING,FILE_FLAG_OPEN_REPARSE_POINT,nullptr));
+  ensure(bool(image),"uninstall_running_image_unverified");ensure(sameIdentity(identityOf(image.get()),identityOf(file)),"uninstall_running_image_replaced");
 }
 inline void verifyRoot(const Roots& roots){
   const auto root=rootPath(roots);ensure(canonicalPath(roots.programFiles)&&canonicalPath(root),"uninstall_path_invalid");plainChain(root,{});

@@ -10,49 +10,7 @@ if ($env:MULTITAP_THROWAWAY_MACHINE -ne 'yes') { throw 'Set MULTITAP_THROWAWAY_M
 $here = $PSScriptRoot; New-Item -ItemType Directory -Force $Out | Out-Null; $Out = (Resolve-Path $Out).Path; $Installer = (Resolve-Path $Installer).Path; if ($From) { $From = (Resolve-Path $From).Path }
 $origin = 'http://127.0.0.1:8080'; $control = 'http://127.0.0.1:8181'
 $bin = Join-Path $env:ProgramFiles 'Multitap\Host\bin'
-$steps = New-Object System.Collections.Generic.List[object]; $began = Get-Date; $failed = $false
-Add-Type -AssemblyName System.Windows.Forms, System.Drawing, UIAutomationClient, UIAutomationTypes
-# Windows PowerShell puts a byte order mark on a program's standard input otherwise; the Host takes JSON only.
-[Console]::InputEncoding = New-Object Text.UTF8Encoding $false
-Add-Type -Namespace Probe -Name Mouse -MemberDefinition '[DllImport("user32.dll")] public static extern bool SetCursorPos(int x, int y); [DllImport("user32.dll")] public static extern void mouse_event(uint flags, int x, int y, uint data, UIntPtr extra); [DllImport("user32.dll")] public static extern bool SetProcessDPIAware();'
-[void][Probe.Mouse]::SetProcessDPIAware()
-
-# Looks for a button by its words in a program's windows, as a screen reader does, and clicks it with the mouse.
-function Find-Words([int]$id, [string]$pattern) {
-  $root = [Windows.Automation.AutomationElement]::RootElement
-  $mine = New-Object Windows.Automation.PropertyCondition ([Windows.Automation.AutomationElement]::ProcessIdProperty), $id
-  foreach ($window in $root.FindAll([Windows.Automation.TreeScope]::Children, $mine)) {
-    foreach ($element in $window.FindAll([Windows.Automation.TreeScope]::Descendants, [Windows.Automation.Condition]::TrueCondition)) {
-      if ($element.Current.Name -match $pattern -and -not $element.Current.BoundingRectangle.IsEmpty) { return $element }
-    }
-  }
-}
-function Click-Words([int]$id, [string]$pattern, [int]$seconds) {
-  $element = Wait-For "`"$pattern`" on the screen" $seconds { $e = Find-Words $id $pattern; if ($e -and $e.Current.IsEnabled) { $e } }
-  $r = $element.Current.BoundingRectangle; [void][Probe.Mouse]::SetCursorPos([int]($r.X + $r.Width / 2), [int]($r.Y + $r.Height / 2)); Start-Sleep -Milliseconds 150
-  [Probe.Mouse]::mouse_event(2, 0, 0, 0, [UIntPtr]::Zero); Start-Sleep -Milliseconds 60; [Probe.Mouse]::mouse_event(4, 0, 0, 0, [UIntPtr]::Zero); $element.Current.Name
-}
-
-function Save-Screen([string]$name) {
-  try {
-    $b = [Windows.Forms.Screen]::PrimaryScreen.Bounds; $image = New-Object Drawing.Bitmap $b.Width, $b.Height; $g = [Drawing.Graphics]::FromImage($image)
-    $g.CopyFromScreen($b.Location, [Drawing.Point]::Empty, $b.Size); $image.Save((Join-Path $Out "$name.png")); $g.Dispose(); $image.Dispose()
-  } catch { "screen $name not saved: $_" }
-}
-function Step([string]$name, [scriptblock]$run, [switch]$Optional) {
-  $at = Get-Date; $row = [ordered]@{ name = $name; ok = $false; ms = 0; value = $null; error = $null }
-  try { $row.value = & $run; $row.ok = $true } catch { $row.error = "$_"; if (-not $Optional) { $script:failed = $true } }
-  $row.ms = [int]((Get-Date) - $at).TotalMilliseconds; $steps.Add($row)
-  $text = if ($row.ok) { ($row.value | ConvertTo-Json -Compress -Depth 8) } else { $row.error }
-  Write-Host ('{0,6:0.0} {1} {2} {3}' -f ((Get-Date) - $began).TotalSeconds, $(if ($row.ok) { 'PASS' } else { 'FAIL' }), $name, $(if ("$text".Length -gt 900) { "$text".Substring(0, 900) } else { $text }))
-  [ordered]@{ windows = $windows; steps = $steps } | ConvertTo-Json -Depth 10 | Set-Content -LiteralPath (Join-Path $Out 'result.json') -Encoding UTF8
-  Save-Screen ('{0:00}-{1}' -f $steps.Count, $name)
-  $row.ok
-}
-function Wait-For([string]$what, [int]$seconds, [scriptblock]$test) {
-  $end = (Get-Date).AddSeconds($seconds)
-  while ($true) { $value = try { & $test } catch { $null }; if ($value) { return $value }; if ((Get-Date) -gt $end) { throw "$what`: not within $seconds s" }; Start-Sleep -Milliseconds 300 }
-}
+. (Join-Path $here 'steps.ps1')
 # What Host settings itself does for every button: one JSON request on the Host program's standard input.
 function Invoke-Host([hashtable]$request, [int]$seconds = 300) {
   $start = New-Object Diagnostics.ProcessStartInfo (Join-Path $bin 'MultitapHost.exe'), '--settings-rpc-stdin'
@@ -155,8 +113,9 @@ try {
       if ($entry.Count -ne 1) { throw "$($entry.Count) entries: $($entry.DisplayName -join ', ')" }
       # What the cleanup looks at first: is a display layout still to be put back, and which programs run.
       $private = Join-Path $env:ProgramData 'Multitap\Host\private'
-      $before = [ordered]@{ programs = @(Get-CimInstance Win32_Process -Filter "Name like 'Multitap%'" | ForEach-Object { "$($_.ProcessId) session $($_.SessionId) $($_.CommandLine -replace '^"[^"]*\\', '')" })
-        records = @(Get-ChildItem $private -File -ErrorAction SilentlyContinue | ForEach-Object { $phase = try { (Get-Content -LiteralPath $_.FullName -Raw | ConvertFrom-Json).phase } catch { 'not read' }; "$($_.Name): $phase" }) }
+      $look = { [ordered]@{ programs = @(Get-CimInstance Win32_Process -Filter "Name like 'Multitap%'" | ForEach-Object { "$($_.ProcessId) session $($_.SessionId) $($_.CommandLine -replace '^"[^"]*\\', '')" })
+        records = @(Get-ChildItem $private -File -ErrorAction SilentlyContinue | ForEach-Object { $phase = try { (Get-Content -LiteralPath $_.FullName -Raw | ConvertFrom-Json).phase } catch { 'not read' }; "$($_.Name): $phase" }) } }
+      $before = & $look
       $at = Get-Date; $p = Start-Process msiexec.exe -ArgumentList '/x', $entry[0].PSChildName, '/passive', '/norestart', '/l*v', "`"$Out\remove.log`"" -PassThru; if (-not $p.WaitForExit(300000)) { $p.Kill(); throw 'not within 5 minutes' }
       $left = [ordered]@{}; $service = Get-Service MultitapHost -ErrorAction SilentlyContinue; if ($service) { $left.service = "$($service.Status)" }
       $files = @(Get-ChildItem (Join-Path $env:ProgramFiles 'Multitap') -Recurse -File -ErrorAction SilentlyContinue); if ($files) { $left.files = @($files | Select-Object -First 5 -ExpandProperty FullName) }
@@ -166,8 +125,10 @@ try {
       $programs = @(Get-Process Multitap* -ErrorAction SilentlyContinue); if ($programs) { $left.programs = @($programs.ProcessName) }
       # Windows and the Host's own programs may need a moment more; only what is left then counts.
       Start-Sleep 5; $still = @(Get-CimInstance Win32_Process -Filter "Name like 'Multitap%'" | ForEach-Object { "$($_.ProcessId) session $($_.SessionId) $($_.CommandLine -replace '^"[^"]*\\', '')" }); if ($still) { $left.programs = $still } elseif ($left.Contains('programs')) { $left.Remove('programs') }
-      $cleanup = @(Get-ChildItem (Join-Path $env:ProgramData 'Multitap') -Recurse -Filter 'events*.jsonl' -ErrorAction SilentlyContinue | Get-Content | Where-Object { $_ -match '"action":285' }) | Select-Object -Last 1
-      if ($p.ExitCode -ne 0 -or $left.Count) { throw ([ordered]@{ exit = $p.ExitCode; left = $left; cleanup = $cleanup; before = $before } | ConvertTo-Json -Compress -Depth 5) }
+      $events = @(Get-ChildItem (Join-Path $env:ProgramData 'Multitap') -Recurse -Filter 'events*.jsonl' -ErrorAction SilentlyContinue | Sort-Object LastWriteTime | ForEach-Object { [IO.File]::ReadAllLines($_.FullName) })
+      $events | Select-Object -Last 400 | Set-Content (Join-Path $Out 'events-after-removal.jsonl') -Encoding UTF8
+      $cleanup = "$($events -match '"action":285' | Select-Object -Last 1)"; $after = & $look
+      if ($p.ExitCode -ne 0 -or $left.Count) { throw ([ordered]@{ exit = $p.ExitCode; left = $left; cleanup = $cleanup; before = $before; after = $after } | ConvertTo-Json -Compress -Depth 5) }
       [ordered]@{ exit = $p.ExitCode; seconds = [int]((Get-Date) - $at).TotalSeconds; winfsp = [bool](Get-Service WinFsp.Launcher -ErrorAction SilentlyContinue); screens = @([Windows.Forms.Screen]::AllScreens).Count }
     }
   }

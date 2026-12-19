@@ -361,8 +361,8 @@ int main(){try{
     {Fixture f;f.agent.publicationTestChannelLost("transport_closed");
       require(within(f.agent.publicationTestEndWait(ERROR_WINHTTP_CONNECTION_ERROR,0),250),"A lost channel waited the released 2 s");
       require(within(f.agent.publicationTestEndWait(ERROR_WINHTTP_CANNOT_CONNECT,0),500),"A failed dial after a lost channel left the steps");
-      f.agent.publicationTestDialed();f.agent.publicationTestNewChannel();f.agent.publicationTestChannelLost("transport_closed");
-      require(f.agent.publicationTestEndWait(ERROR_WINHTTP_CONNECTION_ERROR,0)==2000,"A channel lost again within rearmMs was dialled fast");++checks;}
+      for(size_t again=1;again<=host::BrokerReconnectWait::sequences;++again){f.agent.publicationTestDialed();f.agent.publicationTestNewChannel();f.agent.publicationTestChannelLost("transport_closed");
+        const auto wait=f.agent.publicationTestEndWait(ERROR_WINHTTP_CONNECTION_ERROR,0);require(again<host::BrokerReconnectWait::sequences?within(wait,250):wait==2000,"A channel lost again soon was dialled neither at once nor, the fourth time, after 2 s");}++checks;}
     // The sender's failed write closes first; run()'s own close after it does not rename the end.
     {Fixture f;f.agent.publicationTestSendFailedThenLost();require(within(f.agent.publicationTestEndWait(ERROR_WINHTTP_OPERATION_CANCELLED,0),250),"A failed write was not dialled again at once");++checks;}
     for(const char* reason:{"heartbeat_timeout","send_queue_stalled"}){Fixture f;f.agent.publicationTestChannelLost(reason);

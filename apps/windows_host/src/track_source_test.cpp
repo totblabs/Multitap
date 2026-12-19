@@ -479,6 +479,12 @@ void cursorRecords(){
     require(records.size()==1&&records[0][29]==0&&fixture.composed[0]==true&&fixture.composed[1]==true,"A requested compose did not draw the cursor into the outputs");
     source.composeRequested(false);run(1);
     require(records.size()==1&&records[0][29]==1&&fixture.composed[0]==false&&fixture.composed[1]==false,"The cursor stayed composed after the request ended");
+    // tracks-resume-v1: the shape may have been lost with the broken connection. After both outputs' IDRs (run checks
+    // the order) the client gets it again under a new id, then the state that names it, and nothing twice.
+    const auto lost=wire::read32(records[0].data()+32);run(2);require(records.empty(),"Fixture: a resting cursor sent records");
+    keyed={};source.keyFrame();run(4);
+    require(keyed[0]&&keyed[1]&&records.size()==2&&records[0][28]==host::cursor::shapeRecordType&&records[1][28]==host::cursor::stateRecordType&&records[1][29]==1&&
+      std::equal(records[0].begin()+32,records[0].begin()+36,records[1].begin()+32)&&wire::read32(records[0].data()+32)!=lost,"After a resume the cursor was not sent again, its shape first");
   }
   {
     const auto start=[](const std::string& fields){return host::JsonParser::parse("{\"type\":\"session.start\",\"mode\":\"stream\",\"mediaProtocol\":\"tracks-v1\""+fields+'}');};

@@ -393,7 +393,7 @@ class TrackSourcePipeline {
     // tick's video (at most a shape and a state). An unrepresentable cursor is
     // composed from the next tick on by the output it is over.
     if(cursor_){
-      if(keysReady())cursor_->keyFrame();
+      if(keysReady()&&cursorWaits_==std::array<bool,2>{})cursor_->keyFrame();
       const auto pts=now_();
       for(const auto& record:cursor_->observe(states_.front()->capture->cursorSample(),{},pts))packets.push_back(trackCursorPacket(plan_.topology,pts,record));
       for(auto& state:states_)state->capture->composeCursor(cursor_->composeFallback());
@@ -412,7 +412,14 @@ class TrackSourcePipeline {
   bool keysReady()const{std::lock_guard lock(gateMutex_);return gate_.ready();}
   // tracks-resume-v1 (stream.keyframe on the track tunnel): every output codes
   // its next frame as an IDR. Call between step()s, on the stepping thread.
-  void keyFrame(){for(auto& state:states_)state->keyFrame=true;}
+  // The relay asks after a broken connection came back. What was sent while it
+  // was broken is gone, a cursor shape with it, and the states after that name
+  // a shape the client never had: after every output's IDR the cursor is sent
+  // again, shape and state (as one output does, host-resume-v1).
+  void keyFrame(){
+    for(auto& state:states_)state->keyFrame=true;
+    if(cursor_){cursor_->pictureRestart();cursorWaits_={};for(const auto& state:states_)cursorWaits_[state->output.media.id]=true;}
+  }
   void repair(const TrackRepair& request){
     if(request.topology!=plan_.topology)return;
     for(auto& state:states_)if(state->output.media.id==request.track&&state->output.media.epoch==request.epoch)
@@ -574,6 +581,7 @@ class TrackSourcePipeline {
       if(observability_)readback_.observe(std::exchange(state->readbackMs,std::nullopt));
       for(auto& bytes:state->packets){
         if(packets.size()>=8||total+bytes.size()>8*1024*1024)throw std::runtime_error("track_output_backpressure");
+        if(bytes[4]==multitap::tracks::video&&(bytes[5]&1))cursorWaits_[state->output.media.id]=false;
         total+=bytes.size();packets.push_back(std::move(bytes));
       }
       state->packets.clear();
@@ -739,6 +747,7 @@ class TrackSourcePipeline {
   SecureDesktopNotice::Clock::time_point resumeUntil_{};std::string resumeError_;
   std::array<std::optional<EncoderDiagnosticTrack>,2> outputUsage_;
   std::optional<cursor::Channel> cursor_;
+  std::array<bool,2> cursorWaits_{};  // keyFrame(): outputs whose IDR the cursor still waits for
   mutable std::mutex gateMutex_;multitap::tracks::Gate gate_;
   // Destroy/join the callback before its owner's other members and captures.
   std::unique_ptr<CaptureTopologyWatch> topology_;

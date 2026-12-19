@@ -88,7 +88,36 @@ static void politeClose(unsigned& checks){
   run(L"old 0",code,waited);check(code==8&&waited<3000,"an earlier client was not sent the plain WM_CLOSE at once");++checks;
   run(L"asks 0",code,waited);check(code==0&&waited>=4500&&waited<10000,"a client that only asks was not ended after the WM_CLOSE grace");++checks;
 }
-int main(){unsigned checks=0;try{
+// The running image is itself whatever name it was started by: Windows writes TEMP with short (8.3) names when the
+// account's name is longer than eight letters or has a space, and the setup runs from there. A file put in the place of
+// the running one is refused. Real processes: this test, copied, checks its own image (--running-image).
+static int runningImage(const wchar_t* event){
+  try{
+    if(event){Handle replaced(OpenEventW(SYNCHRONIZE,FALSE,event));if(!replaced||WaitForSingleObject(replaced.get(),20000)!=WAIT_OBJECT_0)return 3;}
+    auto file=install::verifiedFile(install::modulePath(),false);install::verifyMappedModule(file.get());return 0;
+  }catch(const Failure& f){return std::string(f.code)=="uninstall_running_image_replaced"?7:8;}
+}
+static void runningImages(unsigned& checks,bool& shortNames){
+  qa::Tree tree;check(tree.ready(),"image tree");const auto folder=tree/L"a long account name",program=folder+L"\\the setup program.exe";
+  check(qa::makeDirectory(folder)&&CopyFileW(install::modulePath().c_str(),program.c_str(),TRUE),"a copy of this test");
+  const auto run=[&](const std::wstring& path,const std::wstring& arguments,const std::function<void()>& meanwhile)->DWORD{
+    std::wstring command=L"\""+path+L"\" --running-image"+arguments;STARTUPINFOW startup{};startup.cb=sizeof(startup);PROCESS_INFORMATION process{};
+    check(CreateProcessW(path.c_str(),command.data(),nullptr,nullptr,FALSE,CREATE_NO_WINDOW,nullptr,nullptr,&startup,&process)!=FALSE,"start the copy");Handle child(process.hProcess);CloseHandle(process.hThread);
+    if(meanwhile)meanwhile();DWORD code=99;if(WaitForSingleObject(child.get(),30000)!=WAIT_OBJECT_0){TerminateProcess(child.get(),99);WaitForSingleObject(child.get(),5000);}
+    check(GetExitCodeProcess(child.get(),&code)!=FALSE,"the copy's answer");return code;
+  };
+  std::wstring brief(32768,L'\0');const auto size=GetShortPathNameW(program.c_str(),brief.data(),DWORD(brief.size()));check(size&&size<brief.size(),"short path");brief.resize(size);
+  // A volume without 8.3 names has nothing to start it by.
+  shortNames=!sameText(brief,program);if(shortNames){check(run(brief,L"",{})==0,"a setup started by a short path takes itself for another file");++checks;}
+  check(run(program,L"",{})==0,"a setup started by its long path");++checks;
+  const auto name=L"Local\\MultitapImageQa-"+std::to_wstring(GetCurrentProcessId());Handle replaced(CreateEventW(nullptr,TRUE,FALSE,name.c_str()));check(bool(replaced),"replaced event");
+  const auto code=run(program,L" "+name,[&]{check(MoveFileW(program.c_str(),(folder+L"\\moved away.exe").c_str())&&CopyFileW(install::modulePath().c_str(),program.c_str(),TRUE),"put another file in its place");SetEvent(replaced.get());});
+  check(code==7,"a file in the place of the running one was taken");++checks;
+}
+int wmain(int argc,wchar_t** argv){
+  if(argc>1&&std::wstring(argv[1])==L"--running-image")return runningImage(argc>2?argv[2]:nullptr);
+  unsigned checks=0;bool shortNames=false;try{
+  runningImages(checks,shortNames);
   // The payload-v1 placement, shortcut and request rules (throwaway trees under %TEMP%).
   check(qa::Run(),"payload contract");++checks;
   qa::Tree tree;check(tree.ready(),"tree");Roots roots;roots.qa=true;roots.programFiles=tree/L"ProgramFiles";roots.localAppData=tree/L"LocalAppData";roots.desktop=tree/L"Desktop";roots.source=tree/L"Source";
@@ -134,5 +163,5 @@ int main(){unsigned checks=0;try{
   install::Key absent;check(RegOpenKeyExW(reg.hive,reg.key.c_str(),0,KEY_READ,&absent.value)==ERROR_FILE_NOT_FOUND,"ARP removed");++checks;
   {const auto directory=install::rootPath(roots);check(qa::writeBytes(directory+L"\\Multitap.exe",qa::pattern(100,83)),"unregister failure fixture");marker(directory,L"multitap-client.json","Multitap","1.0.7");install::registerInstalled(roots,"1.0.7",setup,reg);const auto retryPlan=install::preflight(roots,reg,"1.0.7");refused([&]{install::removeInstalled(roots,reg,retryPlan,[]{throw Failure{"injected_registry_delete_failure"};});},"unregister failure is explicit partial removal");check(install::fileDigest(install::rootPath(roots)+L"\\Uninstall.exe",false)==retryPlan.uninstaller,"failed unregister restores exact verified native remover");install::checkRegistration(reg,roots,true);check(*qa::readBytes(personal)==profile,"unregister failure preserves profile");++checks;}
   politeClose(checks);
-  std::cout<<"{\"kind\":\"native-client-installation\",\"checks\":"<<checks<<",\"realProductPathsTouched\":false,\"realServicesTouched\":false,\"isolatedHKCUOnly\":true}\n";return 0;
+  std::cout<<"{\"kind\":\"native-client-installation\",\"checks\":"<<checks<<",\"shortNames\":"<<(shortNames?"true":"false")<<",\"realProductPathsTouched\":false,\"realServicesTouched\":false,\"isolatedHKCUOnly\":true}\n";return 0;
 }catch(const Failure& f){std::cerr<<f.code<<'\n';return 1;}catch(const std::exception& e){std::cerr<<e.what()<<'\n';return 1;}}
