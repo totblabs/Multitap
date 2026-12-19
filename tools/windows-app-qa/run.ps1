@@ -41,7 +41,12 @@ $env:MAKE_CLIP = Join-Path $env:ProgramFiles 'Git\bin\bash.exe'; $clips = Join-P
 $broker = Start-Process node -ArgumentList "`"$(Resolve-Path (Join-Path $here '..\android-device-qa\host.mjs'))`"", "`"$clips`"", $origin, '8080', '8081', '8082' -RedirectStandardOutput (Join-Path $Out 'server.log') -RedirectStandardError (Join-Path $Out 'server-errors.log') -PassThru -WindowStyle Hidden
 try {
   App-Step 'server' { (Wait-For 'the server' 30 { State }).version } -Needed
-  App-Step 'install' { Run-Setup $(if ($From) { $From } else { $Installer }) } -Needed
+  App-Step 'install' {
+    if (-not $From) { return Run-Setup $Installer }
+    # Setups before 1.1.76 cannot install from a user folder with a long name, which GitHub's has: theirs is C:\t. The update runs from the real one.
+    $own = $env:TEMP; if ([version][regex]::Match((Split-Path $From -Leaf), '\d+\.\d+\.\d+').Value -lt [version]'1.1.76') { New-Item -ItemType Directory -Force C:\t | Out-Null; $env:TEMP = $env:TMP = 'C:\t' }
+    try { Run-Setup $From } finally { $env:TEMP = $env:TMP = $own }
+  } -Needed
   First-Use
   App-Step 'connect' { Connect } -Needed
   App-Step 'click' {
