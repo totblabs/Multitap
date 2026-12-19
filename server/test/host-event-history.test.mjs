@@ -8,7 +8,7 @@ import { Store } from '../src/store.mjs';
 import { Vault } from '../src/vault.mjs';
 import { buildServer } from '../src/http.mjs';
 import { newToken, tokenHash } from '../src/security.mjs';
-import { safeDiagnosticReport, recordHostEventHistory, hostEventHistory, hostEventHistoryLimit, hostEventHistoryMs, hostHistorySince, hostHistoryRequestWindowMs, hostHistoryClockToleranceMs } from '../src/host-diagnostics.mjs';
+import { safeDiagnosticReport, recordHostEventHistory, windowsStopSubject, hostEventHistory, hostEventHistoryLimit, hostEventHistoryMs, hostHistorySince, hostHistoryRequestWindowMs, hostHistoryClockToleranceMs } from '../src/host-diagnostics.mjs';
 import { clientEntry, desktopHostList, hostEntries } from '../admin/js/timeline.js';
 
 // Event times just before the fixtures register: a Host's history starts with its registration (hostHistorySince).
@@ -162,5 +162,41 @@ test('A Host registered with an enrollment code starts its history 10 minutes be
     const around = ms => ({ time: new Date(registered + ms).toISOString(), event: 'hostAction', values: { action: 250, stage: 31, ok: true, items: Math.abs(ms) } });
     recordHostEventHistory(store, host, report([around(-(hostHistoryRequestWindowMs + hostHistoryClockToleranceMs + 1000)), around(-60000), around(0)]), now);
     assert.deepEqual(hostEventHistory(store, host, now).map(row => row.values.items), [0, 60000]);
+  } finally { store.close(); }
+});
+
+// windows-stop-v1: the history is gone after 7 days; each unexpected stop of Windows stays as an audit event.
+const stops = store => store.db.prepare("SELECT created_at,actor,subject FROM audit_events WHERE event='windows_stopped' ORDER BY id").all();
+test('A stop of Windows becomes one audit event, with the reason where the Host knows it', () => {
+  const store = new Store(':memory:');
+  try {
+    const [old, next] = enrolled(store, [184, 173]), now = Date.now(), when = ms => new Date(now - ms).toISOString();
+    const stopped = { time: when(5000), event: 'hostAction', values: { action: 275, stage: 1, cause: 3, runSeconds: 46520, ok: false } };
+    // A Host before 1.1.86: the service's own record is all there is. Sent again with every report.
+    for (let n = 0; n < 3; n++) recordHostEventHistory(store, old, report([stopped, event(n)], '1.1.85'), now + n);
+    assert.deepEqual(stops(store).map(row => [row.actor, row.subject]), [[old, 'pve-184:46520:unknown::::']]);
+    // 1.1.86 sends both; only the one with the reason counts.
+    const why = { time: when(2000), event: 'hostAction', values: { action: 286, stage: 1, cause: 1, win32: 0x50, runSeconds: 900, graphicsVendor: 4318, graphicsDevice: 7032, graphicsDriver: 153941, ok: false } };
+    recordHostEventHistory(store, next, report([stopped, why], '1.1.86'), now); recordHostEventHistory(store, next, report([stopped, why], '1.1.87'), now + 1);
+    assert.deepEqual(stops(store).slice(1).map(row => [row.actor, row.subject]), [[next, 'pve-173:900:bugcheck:0x50:4318:7032:153941']]);
+  } finally { store.close(); }
+});
+test('Other ends, old events and a removed Host are no stop of Windows', () => {
+  const at = values => windowsStopSubject({ event: 'hostAction', values }, '1.1.85');
+  assert.equal(at({ action: 275, stage: 1, cause: 1, win32: 3221225477, runSeconds: 5 }), null, 'the service crashed, Windows went on');
+  assert.equal(at({ action: 275, stage: 1, cause: 2, runSeconds: 5 }), null, 'the service was ended');
+  assert.equal(at({ action: 275, stage: 2, cause: 3, runSeconds: 5 }), null);
+  assert.equal(at({ action: 285, stage: 1, cause: 1, ok: true }), null, 'the Host was removed (hostAction 285)');
+  assert.equal(windowsStopSubject({ event: 'serviceState', values: { action: 286, stage: 1 } }, '1.1.86'), null);
+  for (const [version, counts] of [['1.1.85', true], ['1.1.86', false], ['1.2.0', false], ['2.0.0', false], ['1.0.99', true], ['0.9.200', true]])
+    assert.equal(windowsStopSubject({ event: 'hostAction', values: { action: 275, stage: 1, cause: 3, runSeconds: 5 } }, version) !== null, counts, version);
+  assert.equal(windowsStopSubject({ event: 'hostAction', values: { action: 286, stage: 1, cause: 2, runSeconds: 60 } }, '1.1.86'), '60:silent::::');
+  assert.equal(windowsStopSubject({ event: 'hostAction', values: { action: 286, stage: 1, cause: 0 } }, '1.1.86'), ':unknown::::');
+  const store = new Store(':memory:');
+  try {
+    const [host] = enrolled(store, [184]), now = Date.now() + 9 * 86400000;
+    // The history let go of it after 7 days and the Host's report still carries it: not a second stop.
+    recordHostEventHistory(store, host, report([{ time: new Date(now - 8 * 86400000).toISOString(), event: 'hostAction', values: { action: 275, stage: 1, cause: 3, runSeconds: 5 } }], '1.1.85'), now);
+    assert.deepEqual(stops(store), []);
   } finally { store.close(); }
 });

@@ -29,7 +29,9 @@ export const bootStageFields = ['configMs', 'brokerMs', 'virtualDisplayMs', 'log
 export const mediaStartFields = ['mediaPreMs', 'mediaDeviceMs', 'mediaCaptureMs', 'mediaWgcMs', 'mediaEncoderMs', 'mediaSetupMs', 'mediaAudioMs', 'mediaWorkerMs', 'mediaWarm',
   'mediaCapGdiMs', 'mediaCapDeviceMs', 'mediaCapItemMs', 'mediaCapPoolMs', 'mediaCapSessionMs', 'mediaCapStartMs', 'mediaEncoderOpenMs', 'mediaEarly'];
 const logNumbers = new Set(['action', 'stage', 'runSeconds', 'monitors', 'width', 'height', 'error', 'expected', 'missing', 'missingOwned', 'fallback', 'stale', 'dropped', 'format', 'items', 'kib', 'cause', 'win32',
-  'admitMs', 'workerMs', 'displayMs', 'mediaMs', 'frameMs', ...mediaStartFields, 'uptimeMs', ...bootStageFields]);
+  'admitMs', 'workerMs', 'displayMs', 'mediaMs', 'frameMs', ...mediaStartFields, 'uptimeMs', ...bootStageFields,
+  // windows-stop-v1: hostAction 286 (apps/windows_host/src/windows_stop_record.hpp), the graphics card at the start after a stop.
+  'graphicsVendor', 'graphicsDevice', 'graphicsDriver']);
 const logBooleans = new Set(['ok', 'installed', 'started', 'active', 'owned', 'pending', 'recovery', 'reboot', 'remote', 'running', 'registered', 'online', 'changed', 'restartAttempted', 'consoleExpected', 'consoleActive', 'remapped']);
 const time = value => typeof value === 'string' && /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d{3}Z$/.test(value) && Number.isFinite(Date.parse(value)) && new Date(value).toISOString() === value;
 // Optional native profile-recovery explanation. Fixed
@@ -139,11 +141,29 @@ export function hostHistorySince(store, hostId) {
 }
 const before = (event, since) => since !== null && !(Date.parse(event.time) >= since);
 const canonicalEvent = event => JSON.stringify({ time: event.time, event: event.event, values: Object.fromEntries(Object.entries(event.values).sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0))) });
+// windows-stop-v1: Windows stopped without shutting down (it froze, showed a blue screen or lost power) and the Host
+// says so after the next start. The history above is gone after 7 days, so each stop is also an audit event, which
+// stays 180 days: which desktop stops, how often and why. A Host before 1.1.86 says it with hostAction 275 (stage 1,
+// cause 3) and knows no reason. A later one adds hostAction 286 with what Windows recorded, and only that one counts.
+// Not an event older than a day: a Host sends its newest few events again after the history let go of them.
+const stopReasonSince = [1, 1, 86], stopAuditMs = 86400000;
+const atLeast = (version, wanted) => { const have = version.split('.').map(Number); for (let i = 0; i < 3; i++) if (have[i] !== wanted[i]) return have[i] > wanted[i]; return true; };
+export function windowsStopSubject(event, version) {
+  const v = event.values;
+  if (event.event !== 'hostAction' || !(v.action === 286 ? v.stage === 1 : v.action === 275 && v.stage === 1 && v.cause === 3 && !atLeast(version, stopReasonSince))) return null;
+  const reason = v.action !== 286 ? 'unknown' : v.cause === 1 && v.win32 ? 'bugcheck' : v.cause === 2 ? 'silent' : 'unknown';
+  return [v.runSeconds ?? '', reason, reason === 'bugcheck' ? '0x' + v.win32.toString(16).toUpperCase() : '', v.graphicsVendor ?? '', v.graphicsDevice ?? '', v.graphicsDriver ?? ''].join(':');
+}
 export function recordHostEventHistory(store, hostId, report, now = Date.now()) {
   store.transaction(() => {
     const insert = store.db.prepare('INSERT INTO host_diagnostic_events(host_id,received_at,version,row) VALUES(?,?,?,?) ON CONFLICT(host_id,row) DO NOTHING');
     const since = hostHistorySince(store, hostId);
-    for (const event of report.events) if (!before(event, since)) insert.run(hostId, now, report.version, canonicalEvent(event));
+    for (const event of report.events) {
+      if (before(event, since) || !insert.run(hostId, now, report.version, canonicalEvent(event)).changes) continue;
+      const stop = windowsStopSubject(event, report.version);
+      if (stop === null || Math.abs(now - Date.parse(event.time)) > stopAuditMs) continue;
+      store.audit('windows_stopped', hostId, `${store.db.prepare('SELECT desktop_id FROM hosts WHERE id=?').get(hostId)?.desktop_id ?? ''}:${stop}`, now);
+    }
     store.db.prepare('DELETE FROM host_diagnostic_events WHERE received_at<?').run(now - hostEventHistoryMs);
     store.db.prepare(`DELETE FROM host_diagnostic_events WHERE host_id=? AND id NOT IN (SELECT id FROM host_diagnostic_events WHERE host_id=? ORDER BY id DESC LIMIT ${hostEventHistoryLimit})`).run(hostId, hostId);
   });

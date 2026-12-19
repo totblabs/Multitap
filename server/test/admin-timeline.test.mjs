@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { hostEntries } from '../admin/js/timeline.js';
+import { auditEntry, hostEntries } from '../admin/js/timeline.js';
 
 test('Encoder usage history names actual vendors without promoting initialization or CPU fallback to GPU', () => {
   const values = [
@@ -121,4 +121,16 @@ test('two-step sign-in failures and blocks read as failures with their count, mi
   assert.deepEqual(entry('mfa_locked', id + ':4').detail, ['4분 동안 막힘']); assert.equal(entry('mfa_locked', id + ':4').title, '2단계 인증 막힘');
   assert.deepEqual(entry('mfa_locked', id + ':day').detail, ['오늘은 복구 코드로만 로그인']);
   assert.deepEqual(entry('mfa_locked', id + ':<b>').detail, [], 'anything else adds nothing');
+});
+
+test('An unexpected stop of Windows says why, how long it ran and with which graphics card', () => {
+  const desktops = new Map([['pve-184', { id: 'pve-184' }]]), entry = subject => auditEntry({ id: 1, created_at: '2026-12-19T00:00:00.000Z', event: 'windows_stopped', actor: 'host-1', subject }, new Map(), desktops);
+  const known = entry('pve-184:900:bugcheck:0x50:4318:7032:153941');
+  assert.equal(known.title, 'Windows가 정상 종료 없이 꺼짐'); assert.equal(known.actor, 'Host'); assert.equal(known.desktopId, 'pve-184'); assert.equal(known.failure, true); assert.equal(known.code, '0x50');
+  assert.deepEqual(known.detail, ['블루 스크린 0x50', 'Host가 실행된 지 15분 뒤', '그래픽카드 NVIDIA 539.41']);
+  assert.deepEqual(entry('pve-184:46520:silent::::').detail, ['Windows가 멈췄거나 전원이 끊김', 'Host가 실행된 지 12시간 뒤']);
+  assert.deepEqual(entry('pve-184::unknown::::').detail, ['Windows가 멈췄거나, 블루 스크린이거나, 전원이 끊김']);
+  assert.deepEqual(entry('pve-184:60:silent::4098:1:153941').detail.at(-1), '그래픽카드 AMD', 'the short driver number is NVIDIA\'s own');
+  const [row] = hostEntries([{ desktopId: 'pve-184', diagnostics: { version: '1.1.86', events: [{ time: '2026-12-19T00:00:00.000Z', event: 'hostAction', values: { action: 286, stage: 1, cause: 1, win32: 0x50, runSeconds: 900, graphicsVendor: 4318, graphicsDriver: 153941, ok: false } }] } }]);
+  assert.match(row.title, /Windows가 정상 종료 없이 꺼짐/); assert.deepEqual(row.detail, known.detail);
 });
