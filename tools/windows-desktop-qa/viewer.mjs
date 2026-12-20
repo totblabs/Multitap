@@ -82,7 +82,7 @@ class Stream {
   // A window of a SYSTEM process is in front (above.ps1), as when Windows asks before it installs a driver. One click and
   // one key, as a person gives them after reading it; then the desktop's own window gets its click and key as before.
   async above() {
-    const version = (await state()).host?.version ?? '', able = version.split('.').reduce((sum, n) => sum * 1000 + Number(n), 0) >= 1_001_091;
+    const version = process.env.HOST_VERSION, able = version.split('.').reduce((sum, n) => sum * 1000 + Number(n), 0) >= 1_001_091;
     const before = seen().length, got = event => seen().slice(before).filter(v => v.event === event), close = join(out, 'above-close'); rmSync(close, { force: true });
     await new Promise((done, fail) => execFile('schtasks.exe', ['/run', '/tn', 'MultitapProbeAbove'], error => error ? fail(error) : done()));
     const shown = (await until('the window above', 40_000, () => got('aboveShown')[0])).value; if (!shown.system) throw Error('its process is not SYSTEM');
