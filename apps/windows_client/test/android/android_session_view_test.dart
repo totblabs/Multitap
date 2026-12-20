@@ -5232,6 +5232,143 @@ void main() {
     await _close(tester);
   });
 
+  testWidgets('a restart asked for in the desktop list is waited for, then '
+      'the view connects by itself', (tester) async {
+    final broker = _HostReadyBroker()
+      ..list = () => _restartDesktop(host: false, powerBusy: true);
+    final h = await _open(tester, awaitHostReturn: _returnWait(broker));
+    h.socket.incoming.add(
+      jsonEncode({
+        'type': 'session.ended',
+        'reason': 'host_disconnected',
+        'detail': 'host_service_stopping',
+      }),
+    );
+    await tester.pump(const Duration(milliseconds: 50));
+    for (var i = 0; i < 60; i++) {
+      await tester.pump(const Duration(seconds: 1));
+    }
+    expect(find.byKey(const Key('android-planned-restart')), findsOneWidget);
+    expect(h.requested, hasLength(1), reason: 'no connect while it is away');
+    broker.list = () => _restartDesktop(host: true);
+    broker.report();
+    for (var i = 0; i < 10; i++) {
+      await tester.pump(const Duration(milliseconds: 100));
+    }
+    expect(h.requested, hasLength(2));
+    await _frame(tester, h);
+    expect(find.byKey(const Key('android-planned-restart')), findsNothing);
+    expect(find.byKey(const Key('android-retry')), findsNothing);
+    await _close(tester);
+  });
+
+  testWidgets('a desktop that was shut down ends the wait and says it is '
+      'off', (tester) async {
+    final broker = _HostReadyBroker()
+      ..list = () => _restartDesktop(host: false);
+    final h = await _open(tester, awaitHostReturn: _returnWait(broker));
+    h.socket.incoming.add(
+      jsonEncode({
+        'type': 'session.ended',
+        'reason': 'host_disconnected',
+        'detail': 'host_service_stopping',
+      }),
+    );
+    await tester.pump(const Duration(milliseconds: 50));
+    for (var i = 0; i < 20; i++) {
+      await tester.pump(const Duration(seconds: 1));
+    }
+    expect(find.byKey(const Key('android-planned-restart')), findsOneWidget);
+    broker.list = () => _restartDesktop(host: false, off: true);
+    for (var i = 0; i < 10; i++) {
+      await tester.pump(const Duration(seconds: 1));
+    }
+    expect(
+      find.byKey(const Key('android-planned-restart')),
+      findsOneWidget,
+      reason: 'it may be the stop of a restart',
+    );
+    for (var i = 0; i < 15; i++) {
+      await tester.pump(const Duration(seconds: 1));
+    }
+    expect(find.byKey(const Key('android-planned-restart')), findsNothing);
+    expect(find.textContaining('데스크톱이 꺼졌어요'), findsOneWidget);
+    expect(find.byKey(const Key('android-retry')), findsOneWidget);
+    expect(h.requested, hasLength(1), reason: 'nothing to connect to');
+    await _close(tester);
+  });
+
+  testWidgets('after a Host update a desktop somebody else has taken is said '
+      'so within the ordinary tries', (tester) async {
+    final broker = _HostReadyBroker()
+      ..list = () => _updateDesktop('downloading');
+    final h = await _open(tester, awaitHostUpdate: _updateWait(broker));
+    _hostUpdateEnd(h);
+    await tester.pump(const Duration(milliseconds: 50));
+    await tester.pump(const Duration(seconds: 3));
+    expect(find.byKey(const Key('android-host-update')), findsOneWidget);
+    h.loadFailures.addAll(
+      List.filled(40, const BrokerException('desktop_busy', 409)),
+    );
+    broker.list = () => _restartDesktop(host: true);
+    for (var i = 0; i < 5; i++) {
+      await tester.pump(const Duration(seconds: 1));
+    }
+    expect(find.byKey(const Key('android-host-update')), findsNothing);
+    for (var i = 0; i < 120; i++) {
+      await tester.pump(const Duration(seconds: 1));
+    }
+    expect(find.byKey(const Key('android-retry')), findsOneWidget);
+    await _close(tester);
+  });
+
+  testWidgets('a new connection to a desktop whose Host is being updated is '
+      'told so', (tester) async {
+    final broker = _HostReadyBroker()
+      ..list = () => _updateDesktop('downloading');
+    final h = await _open(tester, awaitHostUpdate: _updateWait(broker));
+    h.socket.incoming.add(
+      jsonEncode({'type': 'session.ended', 'reason': 'client_stopped'}),
+    );
+    await tester.pump(const Duration(milliseconds: 50));
+    h.loadFailures.add(const BrokerException('host_update_in_progress', 409));
+    await tester.tap(find.byKey(const Key('android-retry')));
+    for (var i = 0; i < 20; i++) {
+      await tester.pump(const Duration(seconds: 1));
+    }
+    expect(find.byKey(const Key('android-host-update')), findsNothing);
+    expect(find.byKey(const Key('android-retry')), findsOneWidget);
+    expect(h.requested, hasLength(2));
+    await _close(tester);
+  });
+
+  testWidgets('a stream that drops while its Host downloads an update waits '
+      'for the update and connects by itself', (tester) async {
+    final broker = _HostReadyBroker()
+      ..list = () => _updateDesktop('downloading');
+    final h = await _open(tester, awaitHostUpdate: _updateWait(broker));
+    h.loadFailures.add(const BrokerException('host_update_in_progress', 409));
+    h.socket.incoming.add(
+      jsonEncode({'type': 'session.ended', 'reason': 'network_error'}),
+    );
+    await tester.pump(const Duration(milliseconds: 50));
+    for (var i = 0; i < 100; i++) {
+      await tester.pump(const Duration(seconds: 1));
+    }
+    expect(h.requested, hasLength(2), reason: 'refused once, then not asked');
+    expect(find.byKey(const Key('android-host-update')), findsOneWidget);
+    expect(find.byKey(const Key('android-retry')), findsNothing);
+    broker.list = () => _restartDesktop(host: true);
+    for (var i = 0; i < 5; i++) {
+      await tester.pump(const Duration(seconds: 1));
+    }
+    expect(h.requested, hasLength(3));
+    await _frame(tester, h);
+    expect(find.byKey(const Key('android-host-update')), findsNothing);
+    expect(find.byKey(const Key('android-retry')), findsNothing);
+    await _close(tester);
+  });
+
   // The server names a Windows that stopped answering: the wait ends there
   // with what to do, instead of running out its 3 minutes and trying again.
   testWidgets('a Windows that stopped answering ends the wait with the '
@@ -6442,8 +6579,13 @@ class _FakeNetwork implements AndroidNetworkEvents {
 const _refused = BrokerException('network_error', 0, 'connection_refused');
 
 /// The VM runs; [host]: its Host has reported to the (new) broker.
-BrokerDesktop _restartDesktop({required bool host, bool frozen = false}) =>
-    BrokerDesktop(
+BrokerDesktop _restartDesktop({
+  required bool host,
+  bool frozen = false,
+  bool powerBusy = false,
+  bool off = false,
+}) => BrokerDesktop(
+      powerBusy: powerBusy,
       vmState: frozen ? 'host_lost' : null,
       vmStateReason: frozen ? 'windows_not_responding' : null,
       id: 'pve-149',
@@ -6455,7 +6597,7 @@ BrokerDesktop _restartDesktop({required bool host, bool frozen = false}) =>
       canConnect: host,
       hostConnected: host,
       power: BrokerPowerSnapshot(
-        state: 'running',
+        state: off ? 'stopped' : 'running',
         stale: false,
         checkedAt: DateTime.utc(2026, 11, 3),
       ),

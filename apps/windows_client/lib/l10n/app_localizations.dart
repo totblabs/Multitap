@@ -8973,13 +8973,13 @@ abstract class AppLocalizations {
   /// No description provided for @connectedDesktopsDisconnectedUpdatedRight.
   ///
   /// In ko, this message translates to:
-  /// **'연결된 데스크톱은 연결을 끊고 바로 업데이트해요.\nWindows는 다시 시작하지 않아요.'**
+  /// **'연결된 데스크톱은 설치하는 동안만 연결이 끊겨요.\nWindows는 다시 시작하지 않아요.'**
   String get connectedDesktopsDisconnectedUpdatedRight;
 
   /// No description provided for @connectedDesktopsConnectionEndsUpdate.
   ///
   /// In ko, this message translates to:
-  /// **'연결된 데스크톱은 내 연결을 끊고 바로 업데이트해요.\n다른 사용자가 연결 중이면 끝난 뒤에 해요.'**
+  /// **'연결된 데스크톱은 설치하는 동안만 연결이 끊겨요.\n다른 사용자가 연결 중이면 끝난 뒤에 해요.'**
   String get connectedDesktopsConnectionEndsUpdate;
 
   /// No description provided for @stopRemainingRequestsClose.
@@ -10055,6 +10055,12 @@ abstract class AppLocalizations {
   /// In ko, this message translates to:
   /// **'Windows가 멈춘 것 같아요.\n목록에서 데스크톱을 다시 시작해 보세요.'**
   String get windowsSeemsFrozenRestartFromList;
+
+  /// No description provided for @desktopTurnedOffStartFromList.
+  ///
+  /// In ko, this message translates to:
+  /// **'데스크톱이 꺼졌어요.\n목록에서 켠 뒤 다시 연결하세요.'**
+  String get desktopTurnedOffStartFromList;
 
   /// No description provided for @hostNotResponding.
   ///
@@ -14608,7 +14614,7 @@ abstract class AppLocalizations {
   /// No description provided for @someoneConnectedNowUpdateWhen.
   ///
   /// In ko, this message translates to:
-  /// **'지금 이 {kind}에 연결된 사용자가 있어요.\n‘끝나면 업데이트’는 연결이 끝난 뒤 시작해요.\n‘지금 업데이트’는 연결을 끊고 바로 시작해요.'**
+  /// **'지금 이 {kind}에 연결된 사용자가 있어요.\n‘끝나면 업데이트’는 연결이 끝난 뒤 시작해요.\n‘지금 업데이트’는 설치하는 동안 연결이 잠시 끊겨요.'**
   String someoneConnectedNowUpdateWhen(Object kind);
 
   /// No description provided for @updateWhenDone.

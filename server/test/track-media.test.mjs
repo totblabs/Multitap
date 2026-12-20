@@ -102,7 +102,8 @@ test('Ready acknowledgements and inputs require exact current output identities 
 });
 
 test('Viewport transition is correlated, blocks input/audio, advances only changed output epoch and requires both fresh keys',()=>{
-  const s=ready(),oldMetadata=info(),command=s.resize(resize());assert.equal(command.topologyEpoch,2);
+  assert.equal(state().shown,false);const s=ready(),oldMetadata=info(),command=s.resize(resize());assert.equal(command.topologyEpoch,2);
+  assert.deepEqual([s.established,s.shown],[false,true],'the screens being changed have been shown');
   assert.deepEqual(command.tracks.map(t=>[t.id,t.epoch]),[['0',1],['1',2]]);assert.equal(JSON.stringify(command).includes('epochs'),false);
   assert.equal(s.resize(resize()).reason,'resize_in_progress');assert.equal(s.ready,false);
   assert.equal(s.input(pointer(),()=>true),'waiting');assert.equal(s.media(sound()),'waiting');

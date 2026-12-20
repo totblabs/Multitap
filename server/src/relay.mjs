@@ -152,7 +152,7 @@ export class Relay {
     this.signinAdmissionRevisions = new WeakMap();
     this.signinOffers = new SigninEligibilityOffers({ isCurrentHost: host => this.hostAuthenticated(host) && host.signinNegotiated === true });
     // host-ready-wait-v1 (host-ready-wait.mjs): clients waiting for a Host after a restart.
-    this.hostReadyWaits = new HostReadyWaits({ reported: id => this.hostReported(id), ...hostReadyOptions });
+    this.hostReadyWaits = new HostReadyWaits({ reported: id => this.hostReported(id), installing: id => this.hostUpdate?.ending(id) === true, ...hostReadyOptions });
     // session-resume-v1 / host-resume-v1 (session-resume.mjs).
     this.resume = new SessionResume(this, { clientGraceMs: resumeGraceMs, hostGraceMs: hostResumeGraceMs });
     // channel-resume-v1: the side channels of a resumed stream pair again (channel-resume.mjs).
@@ -1011,6 +1011,8 @@ export class Relay {
   takeoverContext(user, hash, desktopId) {
     this.assertAccessAdmission?.();
     const details = this.takeoverDetails(user, hash, desktopId, true);
+    // Nobody can connect while the Host updates: the connection there stays, and this one is told why.
+    if (details) this.hostUpdate?.guard(desktopId);
     if (details) throw new HttpError(409, 'desktop_busy', 'desktop_busy', details);
     return { busy: false };
   }
@@ -1026,6 +1028,7 @@ export class Relay {
     if (!current || current.id !== user.id || current.must_change_credentials || !this.store.assignedDesktop(user.id, desktopId)) throw new HttpError(404, 'desktop_not_found');
     const sessions = [...this.sessions.values()].filter(session => session.desktopId === desktopId);
     if (sessions.length && !this.takeoverAllowed(current, desktopId)) throw new HttpError(409, 'desktop_busy', 'desktop_busy', { reason: 'other_user', takeover: false });
+    if (sessions.length) this.hostUpdate?.guard(desktopId);
     if (confirmation !== undefined) this.takeoverContexts.consume({ context: confirmation.context, userId: current.id, tokenHash: hash, desktopId, sessions });
     for (const session of sessions) {
       // The ended stream is told whether its own account or another one took
@@ -1123,8 +1126,10 @@ export class Relay {
     if (this.signinEnabled) this.signinOffers.forgetDisconnected(host);
     if (current) this.hostEvent(host.identity.desktop_id, 'disconnected', { reason, unexpected: reason !== 'host_revoked' && reason !== 'server_stopping' });
     let ended = 0, displayInterrupted = 0, held = 0;
+    // update-live-v1: the service stopped for its installer. No session comes back from that, and the client waits for the update.
+    const updating = current && reason !== 'server_stopping' && reason !== 'host_revoked' && this.hostUpdate?.ending(host.identity.desktop_id) === true;
     // host-resume-v1: a session can wait for this Host to come back.
-    for (const session of this.sessions.values()) if (session.host === host) { if (this.resume.hostLost(session, reason, detail)) ++held; else { this.stop(session, reason, detail); ++ended; } }
+    for (const session of this.sessions.values()) if (session.host === host) { if (updating) { this.stop(session, 'host_update'); ++ended; } else if (this.resume.hostLost(session, reason, detail)) ++held; else { this.stop(session, reason, detail); ++ended; } }
     for (const operation of this.displayBusy.values()) if (operation.host === host) {
       operation.status = 'unknown'; operation.error = reason; operation.checkedAt = Date.now(); this.displayBusy.delete(operation.desktopId); ++displayInterrupted;
     }

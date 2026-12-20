@@ -79,6 +79,7 @@ export class TrackStream {
     this.maxStreamFps=Math.max(60, options.fps);
     this.pending={topologyEpoch:1,epochs:new Map(requests.map(t=>[t.id,1])),tracks:requests,fps:options.fps};
     this.deadline=now()+prepareMs;this.info=null;this.video=new Map();this.audioPts=null;this.clientReady=false;
+    this.shown=false; // The client has shown every output once (a later change of the screens keeps it).
   }
   get ready(){return !!this.info && !this.pending && this.clientReady && [...this.video.values()].every(t=>t.key);}
   get expired(){return this.deadline!==null && this.now()>this.deadline;}
@@ -156,7 +157,7 @@ export class TrackStream {
     const tracks=ordered(value.tracks);
     if(tracks.some((t,n)=>!shape(t,['id','epoch']) || t.id!==this.info.tracks[n].id || t.epoch!==this.video.get(t.id)?.epoch) ||
        [...this.video.values()].some(t=>!t.key))return 'invalid';
-    this.clientReady=true;this.deadline=null;return 'accepted';
+    this.clientReady=true;this.shown=true;this.deadline=null;return 'accepted';
   }
   // validRelative: the session granted 게임 마우스 (relative-mouse-tracks-v1):
   // movement, and buttons and wheel at the current cursor (no track, no position).
