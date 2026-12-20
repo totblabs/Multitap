@@ -173,10 +173,11 @@ try {
       if (-not (Get-PrinterDriver -Name 'Microsoft Print To PDF' -ErrorAction SilentlyContinue)) { return 'no PDF driver here' }
       $name = "Multitap $([char]0xD504)$([char]0xB9B0)$([char]0xD130) (PC)"
       foreach ($n in 50998, 50999) { Add-PrinterPort -Name "Multitap_Print_$n" -PrinterHostAddress '127.0.0.1' -PortNumber $n }; Add-Printer -Name $name -DriverName 'Microsoft Print To PDF' -PortName 'Multitap_Print_50999'
-      # Off its port, as the Host leaves it. Add-Printer does not know "nul:".
+      # Off its port, as the Host leaves it. Some Windows Server has no "nul:" port: the Host's queue stays on its own port there.
+      $nul = @(Get-PrinterPort | ForEach-Object Name); if ($nul -notcontains 'nul:') { try { Add-PrinterPort -Name 'nul:' -ErrorAction Stop; $nul = 'made' } catch { $nul = "none: $_" } } else { $nul = 'there' }
       Start-Process rundll32.exe -ArgumentList 'printui.dll,PrintUIEntry', '/q', '/Xs', '/n', "`"$name`"", 'PortName', '"nul:"' -Wait
-      if ((Get-Printer -Name $name).PortName -ne 'nul:') { throw "still on $((Get-Printer -Name $name).PortName)" }
-      @(Get-Printer | Where-Object Name -like 'Multitap*' | ForEach-Object { "$($_.Name) on $($_.PortName)" }) + @(Get-PrinterPort | Where-Object Name -like 'Multitap*' | ForEach-Object Name)
+      $on = (Get-Printer -Name $name).PortName; if ($on -ne 'nul:' -and $nul -notlike 'none*') { throw "still on $on, nul: $nul, ports: $(@(Get-PrinterPort | ForEach-Object Name) -join ' ')" }
+      @("nul: $nul") + @(Get-Printer | Where-Object Name -like 'Multitap*' | ForEach-Object { "$($_.Name) on $($_.PortName)" }) + @(Get-PrinterPort | Where-Object Name -like 'Multitap*' | ForEach-Object Name)
     }
     # Everything the Host brought goes (host_removal.hpp).
     if ($RemoveAfter) { Start-Sleep $RemoveAfter }
