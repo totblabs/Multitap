@@ -124,6 +124,7 @@ try {
     $connected = Step 'host' { $state = Wait-For 'the Host at the server' 60 { $v = Invoke-RestMethod "$control/state"; if ($v.host.connected -and $v.host.capabilities.streaming) { $v } }; [ordered]@{ version = $state.host.version; monitors = @($state.host.capabilities.monitors).Count; capabilities = @($state.host.capabilities.PSObject.Properties).Count } }
     if (-not $connected) { (Invoke-RestMethod "$control/state" | ConvertTo-Json -Depth 8) | Set-Content (Join-Path $Out 'state.json') }
     $screen = Start-Process powershell.exe -ArgumentList '-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', "`"$here\screen.ps1`"", '-Out', "`"$Out`"" -PassThru -WindowStyle Hidden -RedirectStandardError (Join-Path $Out 'screen-errors.txt')
+    & (Join-Path $here 'above.ps1') -Out $Out -Register
     $null = Step 'stream' {
       & node (Join-Path $here 'client.mjs') $origin $control $Out | Write-Host
       if ($LASTEXITCODE) { throw "client exit $LASTEXITCODE" }; 'see client.json'
