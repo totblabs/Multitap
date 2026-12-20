@@ -296,14 +296,14 @@ test('먼저 알리기: ticked, it sends the prepared notice, counts down and th
   assert.equal(f.node.querySelector('.announce-options').hidden, false);
   assert.deepEqual([...f.node.querySelectorAll('.announce-waits .segment')].map(node => [node.textContent, node.getAttribute('aria-pressed')]), [['지금 바로', 'false'], ['1분', 'true'], ['5분', 'false']]);
   assert.equal(f.node.querySelector('.announce-preview strong').textContent, '서버를 업데이트해요');
-  assert.equal(f.node.querySelector('.announce-preview p').textContent, '1분 뒤 연결이 잠시 끊겨요.\n하던 작업을 저장해 주세요.\n끝나면 다시 연결할 수 있어요.');
+  assert.equal(f.node.querySelector('.announce-preview p').textContent, '1분 뒤 화면이 몇 초 멈췄다가 이어져요.\n데스크톱에서 하던 작업은 그대로예요.\n이어지지 않으면 다시 연결해 주세요.');
   assert.match(f.node.querySelector('.announce-options .field-hint').textContent, /접속 중인 2명에게 보내요\. 기다리는 동안 취소할 수 있어요\./);
   f.wait(300);
-  assert.match(f.node.querySelector('.announce-preview p').textContent, /^5분 뒤 연결이 잠시 끊겨요\./);
+  assert.match(f.node.querySelector('.announce-preview p').textContent, /^5분 뒤 화면이 몇 초 멈췄다가 이어져요\./);
   f.wait(60);
   const pending = f.made.wrap(async input => ran.push(input))({ n: 2 });
   await f.flush();
-  assert.deepEqual(f.calls, [{ path: '/notices', method: 'POST', data: { title: '서버를 업데이트해요', body: '1분 뒤 연결이 잠시 끊겨요.\n하던 작업을 저장해 주세요.\n끝나면 다시 연결할 수 있어요.', target: { kind: 'all' }, operation: { waitSeconds: 60 } } }]);
+  assert.deepEqual(f.calls, [{ path: '/notices', method: 'POST', data: { title: '서버를 업데이트해요', body: '1분 뒤 화면이 몇 초 멈췄다가 이어져요.\n데스크톱에서 하던 작업은 그대로예요.\n이어지지 않으면 다시 연결해 주세요.', target: { kind: 'all' }, operation: { waitSeconds: 60 } } }]);
   const countdown = f.node.querySelector('.announce-countdown');
   assert.equal(countdown.hidden, false); assert.equal(countdown.getAttribute('role'), 'status');
   assert.equal(countdown.querySelector('strong').textContent, '2명에게 알렸어요.');
@@ -322,7 +322,7 @@ test('먼저 알리기: ticked, it sends the prepared notice, counts down and th
 test('먼저 알리기: 지금 바로 still gives the apps a moment; 취소 ends it before the operation and withdraws the notice', async t => {
   const f = step(t), ran = [];
   f.toggle(true); f.wait(0);
-  assert.match(f.node.querySelector('.announce-preview p').textContent, /^곧 연결이 잠시 끊겨요\./);
+  assert.match(f.node.querySelector('.announce-preview p').textContent, /^곧 화면이 몇 초 멈췄다가 이어져요\./);
   const now = f.made.wrap(async () => ran.push('now'))({});
   await f.flush();
   assert.deepEqual(f.calls[0].data.operation, { waitSeconds: 0 });
@@ -376,8 +376,8 @@ test('the prepared texts are short, plain and name the wait', () => {
     assert.ok([...text.title].length <= 60, text.title); assert.match(text.title, /요$/);
     for (const when of ['곧', '1분 뒤', '5분 뒤']) {
       const body = text.body(when);
-      assert.ok(body.startsWith(when + ' 연결이'), body); assert.ok(body.split('\n').length <= 3 && [...body].length <= 500, body);
-      assert.doesNotMatch(body + text.title, /이 PC|내 PC|VM\b/, 'the reader is told about a 데스크톱 and a 연결');
+      assert.ok(body.startsWith(when + (text === announcements.serverUpdate ? ' 화면이' : ' 연결이')), body); assert.ok(body.split('\n').length <= 3 && [...body].length <= 500, body);
+      assert.doesNotMatch(body + text.title, /이 PC|내 PC|VM\b/, 'the reader is told about a 데스크톱, a 화면 and a 연결');
     }
   }
   assert.equal(announcements.reboot('가'.repeat(80)).title.length <= 60, true, 'a long name is cut');
@@ -395,7 +395,7 @@ test('server update: the option appears only while somebody is signed in, and th
   const quiet = await open(t, 'update-quiet', { hash: '#/updates', deploymentKind: 'systemd', respond });
   quiet.click(quiet.content, '업데이트'); await quiet.settle();
   assert.equal(quiet.dialog.open, true); assert.equal(announceIn(quiet.dialog), null, 'nobody is signed in: nothing to announce');
-  assert.match(quiet.dialog.textContent, /진행 중인 원격 연결은 종료돼요/);
+  assert.match(quiet.dialog.textContent, /보던 화면은 몇 초 멈췄다가 이어져요/);
   await quiet.submitModal();
   assert.deepEqual(quiet.writes.map(write => write.path), ['/api/v1/admin/server-update/apply']);
 
@@ -413,7 +413,7 @@ test('server update: the option appears only while somebody is signed in, and th
   assert.equal(announceIn(f.dialog).querySelector('.announce-preview strong').textContent, '서버를 업데이트해요');
   t.mock.timers.enable({ apis: ['setInterval', 'Date'] });
   const submitted = document.querySelector('#modal-form').onsubmit({ preventDefault() {} }); await f.settle();
-  assert.deepEqual(f.writes.map(write => [write.path, write.data]), [['/api/v1/admin/notices', { title: '서버를 업데이트해요', body: '1분 뒤 연결이 잠시 끊겨요.\n하던 작업을 저장해 주세요.\n끝나면 다시 연결할 수 있어요.', target: { kind: 'all' }, operation: { waitSeconds: 60 } }]]);
+  assert.deepEqual(f.writes.map(write => [write.path, write.data]), [['/api/v1/admin/notices', { title: '서버를 업데이트해요', body: '1분 뒤 화면이 몇 초 멈췄다가 이어져요.\n데스크톱에서 하던 작업은 그대로예요.\n이어지지 않으면 다시 연결해 주세요.', target: { kind: 'all' }, operation: { waitSeconds: 60 } }]]);
   assert.equal(f.dialog.open, true); assert.equal(announceIn(f.dialog).querySelector('.announce-countdown').hidden, false);
   assert.equal(announceIn(f.dialog).querySelector('.announce-countdown strong').textContent, '2명에게 알렸어요.');
   assert.equal(document.querySelector('#modal-save').disabled, true, 'the dialog cannot be submitted twice while it waits');
