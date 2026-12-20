@@ -93,24 +93,27 @@ try {
     App-Step 'update' {
       $done = Run-Setup $Installer; $done.calmAfter = Wait-Calm; $null = Test-Icons; $done
     } -Needed
-    App-Step 'afterUpdate' { if (-not (App-Ids)) { Start-App }; $null = Wait-For 'the sign-in' 40 { Find-Words $apps '^Sign in$' }; Sign-In
+    App-Step 'afterUpdate' {
+      # The setup opens the app for the owner of the Windows desktop, who is not this test's person.
+      if ($ordinary) { App-Ids | ForEach-Object { Stop-Process -Id $_ -Force }; Start-Sleep 2 }
+      if (-not (App-Ids)) { Start-App }; $null = Wait-For 'the sign-in' 40 { Find-Words $apps '^Sign in$' }; Sign-In
       # An app before 1.1.74 left no note of its own sign-in: the new one asks about it once.
       $asks = [version][regex]::Match((Split-Path $From -Leaf), '\d+\.\d+\.\d+').Value -lt [version]'1.1.74'
-      $next = Wait-For 'the desktop list' 30 { Find-Words $apps 'Probe desktop|^Sign out and sign in$' }; $asked = $next.Current.Name -match '^Sign out'
-      if ($asked) { if (-not $asks) { throw 'asked about the sign-in of its own earlier run' }; $null = Click-Words $apps '^Sign out and sign in$' 5; $null = Wait-For 'the desktop list' 30 { Find-Words $apps 'Probe desktop' } }
+      $null = Wait-For 'the desktop list' 30 { Find-Words $apps '^Stream$|^Sign out and sign in$' }; $asked = [bool](Find-Words $apps '^Sign out and sign in$')
+      if ($asked) { if (-not $asks) { throw 'asked about the sign-in of its own earlier run' }; $null = Click-Words $apps '^Sign out and sign in$' 5 }
       $c = Connect; $c.asked = $asked; $c }
   }
   # Ended from outside, as Task Manager does: the next run signs in without a question about the sign-in it left, and says so once.
   App-Step 'killed' {
     App-Ids | ForEach-Object { Stop-Process -Id $_ -Force }; Start-Sleep 2; Start-App; $null = Wait-For 'the sign-in' 40 { Find-Words $apps '^Sign in$' }; Sign-In
-    $next = Wait-For 'the desktop list' 30 { Find-Words $apps 'Probe desktop|^Sign out and sign in$' }; if ($next.Current.Name -match '^Sign out') { throw 'asked about the sign-in of its own earlier run' }
+    $next = Wait-For 'the desktop list' 30 { Find-Words $apps '^Stream$|^Sign out and sign in$' }; if ($next.Current.Name -match '^Sign out') { throw 'asked about the sign-in of its own earlier run' }
     (Wait-For 'the record of the earlier end' 60 { Invoke-RestMethod "$control/events" | ForEach-Object { $_ } | Where-Object { $_.event -eq 'appStarted' -and "$($_.code)$($_ | ConvertTo-Json -Compress -Depth 6)" -match 'app_ended' } | Select-Object -First 1 })
   }
   # The same five times more: how long from the start to the desktop list, and that none stays at the sign-in.
   App-Step 'starts' {
     foreach ($round in 1..5) {
       App-Ids | ForEach-Object { Stop-Process -Id $_ -Force }; Start-Sleep 1; $at = Get-Date; Start-App; $null = Wait-For "start $round, the sign-in" 40 { Find-Words $apps '^Sign in$' }; $seen = [int]((Get-Date) - $at).TotalMilliseconds
-      Sign-In; $at = Get-Date; $next = Wait-For "start $round, the desktop list" 30 { Find-Words $apps 'Probe desktop|^Sign out and sign in$' }; if ($next.Current.Name -match '^Sign out') { throw "start $round asked about the sign-in of its own earlier run" }
+      Sign-In; $at = Get-Date; $next = Wait-For "start $round, the desktop list" 30 { Find-Words $apps '^Stream$|^Sign out and sign in$' }; if ($next.Current.Name -match '^Sign out') { throw "start $round asked about the sign-in of its own earlier run" }
       [ordered]@{ signInMs = $seen; listMs = [int]((Get-Date) - $at).TotalMilliseconds }
     }
   }
