@@ -708,8 +708,9 @@ export class ClipboardRelay{
   }
   releasePulls(pair){this.activeTransfers-=pair.pulls.length;pair.pulls=[];}
   // The Host serves one transfer at a time (clipboard_worker.hpp): a copy that reaches it while it serves a paste of the PC waits
-  // its turn there, unanswered. The progress of that paste (the oldest pull) is the waiting copy's own, up to the paste's end.
-  carryServed(pair,pull){if(pair.transfer&&pull?.from==='host'&&pull.at>pair.transfer.at)pair.transfer.at=pull.at;}
+  // its turn there, unanswered. So does one that reaches it while a paste in the desktop waits for the PC's list (reading a .zip or
+  // a phone takes minutes). The progress of that paste (the oldest pull) is the waiting copy's own, up to the paste's end.
+  carryServed(pair,pull){if(pair.transfer&&(pull?.from==='host'||pull?.manifest===true)&&pull.at>pair.transfer.at)pair.transfer.at=pull.at;}
   // Acknowledgements are cumulative: each names the exact end of a sent chunk (index, offset) or item end and
   // releases that unit and every earlier one.
   acknowledgeUnits(transfer,kind,index,offset){

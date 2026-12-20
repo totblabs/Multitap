@@ -42,6 +42,13 @@ function Open-Desktop {
   [ordered]@{ readyMs = $ready; udpMs = [int]([DateTime]::Parse($udp.time).ToUniversalTime() - $asked.ToUniversalTime()).TotalMilliseconds; start = (Host-Rows $asked 200 | Where-Object { $_.values.stage -eq 10 } | Select-Object -Last 1).values }
 }
 
+# Everything the app's windows say.
+function App-Words {
+  $ids = App-Ids
+  foreach ($window in [Windows.Automation.AutomationElement]::RootElement.FindAll([Windows.Automation.TreeScope]::Children, [Windows.Automation.Condition]::TrueCondition)) {
+    if ($ids -contains $window.Current.ProcessId) { $window.FindAll([Windows.Automation.TreeScope]::Descendants, [Windows.Automation.Condition]::TrueCondition) | ForEach-Object { $_.Current.Name -replace '\s+', ' ' } | Where-Object { $_ } | Select-Object -Unique }
+  }
+}
 $room = [ProbeView]::LargestScreen(); Start-Sleep 2; Write-Host "       the screen: $room"
 # On a small screen the Host's settings would lie over the app's setup and take its clicks.
 foreach ($p in Get-Process MultitapHostSettings -ErrorAction SilentlyContinue) { foreach ($w in [ProbeView]::Windows($p.Id)) { [void][ProbeView]::ShowWindow($w.Key, 6) } }; Clear-View
@@ -70,6 +77,14 @@ App-Step 'appRestart' {
   if ($server.streams -ne 1) { throw "the server handed no stream over: $($server | ConvertTo-Json -Compress)" }; $after = Good-Picture (Get-Date) 150
   $rows = @(App-Rows $at); $gap = ($rows | ForEach-Object { $_.values.videoGapMaxMs } | Measure-Object -Maximum).Maximum; $resumes = @($rows | Where-Object { $_.values.resumes } | ForEach-Object { "$($_.values.resumes) in $($_.values.resumeGapMs) ms, $($_.values.resumeDials) dials" }) -join '; '
   [ordered]@{ backMs = $backMs; server = $server; pictureGapMs = $gap; resumes = $resumes; paths = (@(Host-Rows $at 271 | ForEach-Object { "$($_.values.stage)/$($_.values.error)" }) -join ' '); after = $after }
+}
+# The Host is away as long as a Windows that starts again: the app waits with its window open and connects by itself,
+# with no question and no click.
+App-Step 'appHostAway' {
+  $at = Get-Date; Stop-Service MultitapHost -Force
+  try { $null = Wait-For 'the Host to be away' 20 { -not (Server-State).host.connected }; Start-Sleep 15; $words = (App-Words) -join ' / '; Save-Screen 'app-host-away'; Start-Sleep 25 } finally { Start-Service MultitapHost }
+  $began = Get-Date; $null = Wait-For 'the app again by itself' 90 { $v = Server-State; $s = $v.sessions | Where-Object { $_.attached -and $_.ready }; if ($v.host.connected -and $s) { $s } }; $backMs = [int]((Get-Date) - $began).TotalMilliseconds; Rest-Mouse; Fill-Screen; $after = Good-Picture (Get-Date) 150
+  [ordered]@{ awayMs = [int]($began - $at).TotalMilliseconds; backMs = $backMs; said = $words; after = $after }
 }
 Set-Content (Join-Path $Out 'busy') 'busy'
 foreach ($way in 'clean', 'far', 'lossy', 'narrow', 'wireless', 'phone') { App-Step "line-$way" { Over-Line $way 15 } }

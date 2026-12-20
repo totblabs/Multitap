@@ -587,13 +587,14 @@ Snapshot read(HWND owner, const ReadOptions& options) {
     stage.stop = [readAt, callerStop] { return GetClipboardSequenceNumber() != readAt || (callerStop && callerStop()); };
     std::shared_ptr<StagedSource> staged;
     try { staged = stageVirtualFiles(nullptr, stage); }
+    catch (const VirtualCopyLater&) { result.virtualLater = true; }
     catch (const std::runtime_error& error) {
       if (std::string(error.what()) == "clipboard_cancelled" && GetClipboardSequenceNumber() != readAt) throw std::runtime_error("clipboard_changed");
       throw;
     }
-    require(staged != nullptr, "unsupported_clipboard_format");
+    require(staged != nullptr || result.virtualLater, "unsupported_clipboard_format");
     require(GetClipboardSequenceNumber() == result.sequence, "clipboard_changed");
-    result.files = staged->tops; result.staged = std::move(staged);
+    if (staged) { result.files = staged->tops; result.staged = std::move(staged); }
   }
   if (!bitmap.empty()) {
     try { result.image = encodePngFromDib(bitmap.data(), bitmap.size()); } catch (const std::runtime_error& error) {

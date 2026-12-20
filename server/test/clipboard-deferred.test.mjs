@@ -194,6 +194,23 @@ test('a list request with no word from the walk for the idle bound is cancelled 
   assert.equal((await p.host.take(v=>v.type==='clipboard.cancel'&&v.requestId==='pullc-1',5000)).requestId,'pullc-1');
 });
 
+// Reading a .zip's items or a phone takes minutes. The desktop waits for the list in one call, so a newer copy of the PC waits behind it.
+test('a newer copy of the PC waits behind a list the PC still makes; a list that stops moving lets it end',async t=>{
+  const idleMs=400,p=await ready(t,{relayOptions:{clipboardOptions:{idleMs}}});
+  p.client.json({type:'clipboard.offer',requestId:'c1',format:'tree',deferred:true});await p.host.take(v=>v.type==='clipboard.offer');
+  p.host.json({type:'clipboard.applied',requestId:'c1'});
+  await p.host.take(v=>v.type==='clipboard.complete');await p.client.take(v=>v.type==='clipboard.complete');
+  p.host.json({type:'clipboard.manifest',requestId:'pullh-1',offerId:'c1'});await p.client.take(v=>v.type==='clipboard.manifest');
+  p.client.json({type:'clipboard.begin',requestId:'copy',format:'text',size:1});await p.host.take(v=>v.type==='clipboard.begin');
+  for(let i=1;i<=12;i++){
+    await new Promise(resolve=>setTimeout(resolve,100));
+    p.client.json({type:'clipboard.manifest.progress',requestId:'pullh-1',entries:i});await p.host.take(v=>v.type==='clipboard.manifest.progress');
+  }
+  assert.deepEqual([...p.client.queue,...p.host.queue].filter(v=>v.type==='clipboard.error'),[]);
+  const stopped=Date.now(),error=await p.client.take(v=>v.type==='clipboard.error',5000);
+  assert.equal(error.requestId,'copy');assert.equal(error.reason,'clipboard_timeout');assert.ok(Date.now()-stopped>=idleMs-100);
+});
+
 test('a pair without the deferred manifest refuses a deferred offer',async t=>{
   const p=await ready(t,{client:'onpaste',host:'onpaste'});
   p.client.json({type:'clipboard.offer',requestId:'c1',format:'tree',deferred:true});

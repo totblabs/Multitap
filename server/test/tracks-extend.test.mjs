@@ -351,6 +351,11 @@ test('host-resume-v1 for tracks: a lost Host channel keeps the session and its t
   await s.client.take(type('session.resumed'));
   await restartsAtIdr(s.tunnel, s.client, 50);
   s.client.json(keyboard()); assert.equal((await s.tunnel.take(type('input'))).event, 'key');
+  // Nothing was let go of meanwhile, so nothing is reset. A key that was: on the tunnel, where the input goes.
+  assert.equal(s.tunnel.messages.filter(type('input.reset')).length, 0);
+  f.server.relay.sessions.get(s.id).releasedAt = 0; second.terminate(); await s.client.take(type('session.resuming')); s.client.json({ ...keyboard(), down: false }); await delay(50);
+  const third = await host(f, resumeHost); third.json({ type: 'host.session.resume', sessions: [s.id] });
+  assert.deepEqual(await s.tunnel.take(type('input.reset')), { type: 'input.reset', sessionId: s.id }); await s.client.take(type('session.resumed'));
 });
 
 test('Tracks keep the released ending: a deliberate tunnel close, no grant, a released Host, a resize in flight and a missed window', async t => {

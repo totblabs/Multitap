@@ -45,7 +45,7 @@ import { udpTracksProtocol, udpTracksCapability, requestedUdpTracks, negotiateUd
 import { udpMediaProtocol, udpMediaCapability, requestedUdpMedia, negotiateUdpMedia, udpMediaAllowed, udpGrantMessage, udpKeyMessage } from './udp-media.mjs';
 import { DesktopPreviews, desktopPreviewProtocol, thumbnailCaptureProtocol, thumbnailCaptureCapability } from './desktop-previews.mjs';
 import { carriedFrom, restoreCarried } from './session-carry.mjs';
-import { SessionResume, sessionResumeProtocol, hostResumeProtocol, trackResumeProtocol, resumeHeader, sessionResumeCapability, requestedSessionResume, negotiateSessionResume, hostResumeCapability, trackResumeCapability } from './session-resume.mjs';
+import { SessionResume, sessionResumeProtocol, hostResumeProtocol, trackResumeProtocol, resumeHeader, sessionResumeCapability, requestedSessionResume, negotiateSessionResume, hostResumeCapability, trackResumeCapability, letsGo } from './session-resume.mjs';
 import { ChannelResume, channelResumeProtocol, channelResumeHeader, hostChannelResumeCapability } from './channel-resume.mjs';
 import { HostReadyWaits, hostReadyProtocol } from './host-ready-wait.mjs';
 import { ImeState, imeStateProtocol, imeStateCapability } from './ime-state.mjs';
@@ -1346,7 +1346,7 @@ export class Relay {
       // Check before media, capabilities, heartbeat or completion can act for
       // a VM whose authoritative UUID changed since this socket attached.
       if (!this.hostAuthenticated(host)) return this.dropHost(host, 'host_revoked');
-      host.traffic = true;
+      host.traffic = true; host.heardAt = Date.now();
       if (Date.now() - host.windowStart >= 1000) { host.windowStart = Date.now(); host.messages = 0; host.bytes = 0; }
       if (++host.messages > 1000 || (host.bytes += data.length) > 32 * 1024 * 1024) return this.dropHost(host, 'host_rate_limit');
       const session = this.hostSession(host);
@@ -1618,6 +1618,7 @@ export class Relay {
       const forwardControl=control=>{
         if (control.type === 'input' && this.sessionInputAccepted?.(session) === false) { this.stop(session, this.revokedReason(session)); return true; }
         const result=this.send(session.trackState?session.trackTunnel:session.host.ws,direct?{type:'input.direct',protocol:udpDirectProtocol,sequence:direct.sequence,epoch:direct.epoch,sessionId:session.id,input:control}:control);
+        if(letsGo(control))session.releasedAt=Date.now();
         if(result&&control.sample)for(const report of takeEarlyDirectInputReports(session,control.sample))if(!this.send(session.ws,report))this.stop(session,'client_backpressure');
         return result;
       };

@@ -259,17 +259,41 @@ void OfferRegistry::trimLocked() {
     offers_.erase(victim);
   }
 }
-void OfferRegistry::add(std::shared_ptr<SourceOffer> offer, std::optional<DWORD> sequence) {
+void OfferRegistry::add(std::shared_ptr<SourceOffer> offer, std::optional<DWORD> sequence, const std::string& scope) {
   std::lock_guard lock(mutex_);
   const std::string id = offer->id(); auto selection = offer->selection();
-  offers_.push_back({id, std::move(offer), sequence, std::nullopt, std::move(selection)});
+  offers_.push_back({id, std::move(offer), sequence, std::nullopt, std::move(selection), false, scope});
   trimLocked();
 }
-void OfferRegistry::addDeferred(const std::string& id, std::vector<std::filesystem::path> selection, DWORD sequence) {
+void OfferRegistry::addDeferred(const std::string& id, std::vector<std::filesystem::path> selection, DWORD sequence, const std::string& scope) {
   require(!id.empty() && !selection.empty(), "clipboard_empty");
   std::lock_guard lock(mutex_);
-  offers_.push_back({id, nullptr, sequence, std::nullopt, std::move(selection), true});
+  offers_.push_back({id, nullptr, sequence, std::nullopt, std::move(selection), true, scope});
   trimLocked();
+}
+void OfferRegistry::addVirtual(const std::string& id, DWORD sequence, const std::string& scope) {
+  require(!id.empty(), "clipboard_empty");
+  std::lock_guard lock(mutex_);
+  offers_.push_back({id, nullptr, sequence, std::nullopt, {}, true, scope});
+  trimLocked();
+}
+std::shared_ptr<SourceOffer> stageDeferred(const std::string& offerId, const OfferRegistry::Deferred& copy, const std::filesystem::path& parent, const Bounds& bounds,
+                                           const std::function<void(size_t, uint64_t)>& alive,
+                                           const std::function<std::shared_ptr<StagedSource>(const VirtualStageOptions&)>& stage) {
+  VirtualStageOptions options; options.parent = parent; options.bounds = bounds; options.expectedSequence = copy.sequence;
+  size_t items = 0; uint64_t bytes = 0; std::exception_ptr ended;
+  options.progress = [&](uint64_t read, size_t done, size_t total) { bytes = read; items = std::min(done + 1, total); };
+  options.stop = [&] { try { alive(items, bytes); } catch (...) { ended = std::current_exception(); } return ended != nullptr; };
+  std::shared_ptr<StagedSource> staged;
+  try { staged = stage(options); } catch (...) { if (ended) std::rethrow_exception(ended); throw; }
+  require(staged != nullptr, "unsupported_clipboard_format");
+  TreeScanControl control; control.progress = [&](size_t entries) { alive(entries, staged->bytes); };
+  auto scan = scanTree(staged->tops, bounds, control);
+  if (!shouldOffer(scan, true)) throw PathTooLongError(scan.longestPath, maxPasteChars);
+  const size_t walked = scan.entries.size(); const uint64_t size = staged->bytes;
+  std::shared_ptr<SourceOffer> offer(SourceOffer::fromScan(offerId, std::move(scan), [&](size_t) { alive(walked, size); }));
+  offer->keepAlive(std::move(staged));
+  return offer;
 }
 std::optional<OfferRegistry::Deferred> OfferRegistry::deferred(const std::string& id) const {
   std::lock_guard lock(mutex_);
@@ -348,7 +372,11 @@ void OfferRegistry::remove(const std::string& id) {
   std::lock_guard lock(mutex_);
   for (auto at = offers_.begin(); at != offers_.end(); ++at) if (at->id == id) { offers_.erase(at); return; }
 }
-void OfferRegistry::clear() { std::lock_guard lock(mutex_); offers_.clear(); }
+void OfferRegistry::clear(const std::string& scope) {
+  std::lock_guard lock(mutex_);
+  if (scope.empty()) { offers_.clear(); return; }
+  offers_.erase(std::remove_if(offers_.begin(), offers_.end(), [&](const Kept& kept) { return kept.scope == scope; }), offers_.end());
+}
 size_t OfferRegistry::size() const { std::lock_guard lock(mutex_); return offers_.size(); }
 std::vector<std::string> OfferRegistry::ids() const { std::lock_guard lock(mutex_); std::vector<std::string> out; for (const auto& kept : offers_) out.push_back(kept.id); return out; }
 
@@ -424,6 +452,8 @@ struct PullOffer::Impl : std::enable_shared_from_this<PullOffer::Impl> {
   // is the last word from the offering side (the request, a progress message), for the idle bound.
   bool deferred = false, listed = true; std::string manifestFailure; std::chrono::steady_clock::time_point manifestHeard{};
   EventHandle manifestEvent;
+  // PullOffer::laneAlive: the offering side was heard at work on another copy's list, which the files asked for here wait behind.
+  std::chrono::steady_clock::time_point laneHeard{};
   // One list request at a time per copy (the hooks name the copy, not the attempt): `manifestAsking` while one is out, owned by attempt
   // `manifestOwner`. An attempt that starts while an abandoned one still winds down takes its request over (the older one then leaves
   // without cancelling it); `manifestCancelling` while the owner's cancel is on its way, so no newer request can overtake it.
@@ -697,7 +727,10 @@ struct PullOffer::Impl : std::enable_shared_from_this<PullOffer::Impl> {
       waiting.begin();
       const auto now = std::chrono::steady_clock::now();
       if (abandoned()) throw std::runtime_error("clipboard_cancelled");
-      if (now >= deadline) throw std::runtime_error("clipboard_timeout");
+      if (now >= deadline) {
+        { std::lock_guard lock(m); if (laneHeard != std::chrono::steady_clock::time_point{}) deadline = std::max(deadline, laneHeard + timeouts.idle); }
+        if (now >= deadline) throw std::runtime_error("clipboard_timeout");
+      }
       const DWORD millis = DWORD(std::min<int64_t>(250, std::chrono::duration_cast<std::chrono::milliseconds>(deadline - now).count() + 1));
       DWORD signalled = 0; HANDLE handle = range->event.value;
       // Serve COM calls of this apartment while waiting (a Release of this stream, another stream's Read).
@@ -1262,7 +1295,7 @@ std::shared_ptr<PullOffer> PullOffer::createDeferred(std::string offerId, PullHo
   require(!offerId.empty() && hooks.manifest, "clipboard_transfer_failed");
   std::shared_ptr<PullOffer> offer(new PullOffer()); offer->impl_ = std::make_shared<PullOffer::Impl>(); auto& s = *offer->impl_;
   s.id = std::move(offerId); s.hooks = std::move(hooks); s.timeouts = timeouts; s.options = options;
-  s.deferred = true; s.listed = false;  // never CF_HDROP: a deferred copy is larger than the CF_HDROP bounds
+  s.deferred = true; s.listed = false;  // never CF_HDROP: a deferred copy is larger than the CF_HDROP bounds, or slow to read
   auto tree = std::make_shared<VirtualTree>();
   tree->listing = [impl = offer->impl_](std::string& failure) { return impl->manifest(failure); };
   tree->status = [impl = offer->impl_]() -> HRESULT {
@@ -1299,6 +1332,7 @@ void PullOffer::failManifest(const std::string& reason) {
   s.manifestFailure = reason.empty() ? std::string("clipboard_transfer_failed") : reason; SetEvent(s.manifestEvent.value);
 }
 void PullOffer::manifestProgress() { auto& s = *impl_; std::lock_guard lock(s.m); s.manifestHeard = std::chrono::steady_clock::now(); }
+void PullOffer::laneAlive() { auto& s = *impl_; std::lock_guard lock(s.m); s.laneHeard = std::chrono::steady_clock::now(); }
 bool PullOffer::deferredPending() const { std::lock_guard lock(impl_->m); return impl_->deferred && !impl_->listed; }
 std::shared_ptr<PullOffer> PullOffer::createContent(std::string offerId, const std::string& format, std::vector<Item> items, PullHooks hooks, PullTimeouts timeouts, PullRenderPolicy renderPolicy) {
   require(!renderPolicy.synchronous||bool(renderPolicy.allowed),"clipboard_transfer_failed");

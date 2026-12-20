@@ -41,7 +41,7 @@ const shaped = ['cursor', 'inputLatency', 'gamepadPads', 'channelState', 'resume
 // Counters, timers and sockets of this process: they begin anew. Two screens
 // and sign-in streams, which are never carried, have more (session-carry.test.mjs).
 const dropped = ['host', 'ws', 'trackState', 'trackTunnel', 'trackHeld', 'trackAlive', 'trackTraffic', 'alive', 'expiresAt', 'resize', 'resizeWindow', 'resizeCount', 'initialFrameDeadline', 'profileDeadline', 'consoleIdentity', 'keyFrameRequestedAt', 'skippingVideo',
-  'decoderReportAt', 'caretRate', 'gamepadRumble', 'observabilityForward', 'observabilityPending', 'hostPings', 'hostRttMaxMs', 'clipboardPair', 'printPair', 'drivePair', 'usbPair', 'takenBy'];
+  'decoderReportAt', 'caretRate', 'gamepadRumble', 'releasedAt', 'resetOwed', 'observabilityForward', 'observabilityPending', 'hostPings', 'hostRttMaxMs', 'clipboardPair', 'printPair', 'drivePair', 'usbPair', 'takenBy'];
 const known = new Set([...kept, ...shaped, ...dropped]);
 export const unknownFields = session => Object.keys(session).filter(key => !known.has(key));
 
@@ -109,7 +109,8 @@ function restored(relay, row, at, time) {
     cursor: row.cursor ? { ...cursorState(), ...row.cursor } : null, inputLatency: row.inputLatency ? { ...inputLatencyState(), lastSample: row.inputLatency.lastSample } : null,
     gamepadPads: new Set(row.gamepadPads), channelState: Object.fromEntries(row.finalChannels.map(kind => [kind, { final: true, pairs: [] }])),
     resumeTokens: row.resumeTokens, unproven: { mark: row.unproven.mark, info: row.unproven.info, state: null, shapes: [], shapeBytes: 0 },
-    detached,
+    // Both sides are away: whatever the client held is let go of, whichever comes back first.
+    detached, resetOwed: true,
     hostHeld: row.hostHeld ?? { reason: 'host_disconnected', at, until: time + relay.resume.hostGraceMs },
   });
 }
