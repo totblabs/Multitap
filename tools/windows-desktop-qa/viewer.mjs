@@ -1,7 +1,8 @@
 // A viewer without a window, shared by client.mjs and soak.mjs: signs in, connects to the desktop as the apps do, and
 // keeps count of (and, when asked, the bytes of) the pictures it is sent.
 //   node client.mjs|soak.mjs <origin> <control> <out folder> ...
-import { appendFileSync, readFileSync, writeFileSync, existsSync } from 'node:fs';
+import { appendFileSync, readFileSync, rmSync, writeFileSync, existsSync } from 'node:fs';
+import { execFile } from 'node:child_process';
 import { createRequire } from 'node:module';
 import { join } from 'node:path';
 
@@ -71,10 +72,30 @@ class Stream {
   async pictures(more, ms) { const before = this.frames; return (await until(`${more} more pictures`, ms, () => this.live() && this.frames >= before + more)).ms; }
 
   async click() {
-    const before = seen().length, epoch = this.info.epoch ?? 0, send = value => this.send({ type: 'input', ...(epoch ? { epoch } : {}), ...value });
-    for (const down of [true, false]) { send({ event: 'button', button: 'left', down, x: 0.25, y: 0.75 }); await sleep(60); }
-    for (const down of [true, false]) { send({ event: 'key', vk: 65, scan: 30, down, extended: false }); await sleep(60); }
+    const before = seen().length;
+    for (const down of [true, false]) { this.send({ type: 'input', event: 'button', button: 'left', down, ...this.at(0.25, 0.75) }); await sleep(60); }
+    for (const down of [true, false]) { this.send({ type: 'input', event: 'key', vk: 65, scan: 30, down, extended: false, ...this.at() }); await sleep(60); }
     return (await until('a click and the A key at the desktop', 8000, () => { const got = seen().slice(before), click = got.find(v => v.event === 'button' && v.down), key = got.find(v => v.event === 'key' && v.code === 65 && v.down); return click && key && { click, key }; })).value;
+  }
+  // What an input at a place of the picture says besides itself.
+  at(x, y) { const epoch = this.info.epoch ?? 0; return { ...(epoch ? { epoch } : {}), ...(x === undefined ? {} : { x, y }) }; }
+  // A window of a SYSTEM process is in front (above.ps1), as when Windows asks before it installs a driver. One click and
+  // one key, as a person gives them after reading it; then the desktop's own window gets its click and key as before.
+  async above() {
+    const version = process.env.HOST_VERSION, able = version.split('.').reduce((sum, n) => sum * 1000 + Number(n), 0) >= 1_001_091;
+    const before = seen().length, got = event => seen().slice(before).filter(v => v.event === event), close = join(out, 'above-close'); rmSync(close, { force: true });
+    await new Promise((done, fail) => execFile('schtasks.exe', ['/run', '/tn', 'MultitapProbeAbove'], error => error ? fail(error) : done()));
+    const shown = (await until('the window above', 40_000, () => got('aboveShown')[0])).value; if (!shown.system) throw Error('its process is not SYSTEM');
+    await sleep(1500);
+    for (const down of [true, false]) { this.send({ type: 'input', event: 'button', button: 'left', down, ...this.at(0.62, 0.25) }); await sleep(60); }
+    await sleep(300);
+    for (const down of [true, false]) { this.send({ type: 'input', event: 'key', vk: 73, scan: 23, down, extended: false, ...this.at() }); await sleep(60); }
+    const taken = { button: () => got('aboveButton').some(v => v.down) && got('aboveButton').some(v => !v.down), key: () => got('aboveKey').some(v => v.code === 73 && v.down) && got('aboveKey').some(v => v.code === 73 && !v.down) };
+    const reached = await until('the click and the key', 5000, () => taken.button() && taken.key()).then(v => v.ms, () => false);
+    writeFileSync(close, ''); await until('the window above to close', 10_000, () => got('aboveClosed')[0]); await sleep(300);
+    if (!reached && able) throw Error(`the window of a SYSTEM process got${taken.button() ? '' : ' no click'}${taken.key() ? '' : ' no key'}`);
+    if (reached && !able) throw Error('a Host before 1.1.91 reached it: this test proves nothing');
+    return { reached: reached !== false, version, after: await this.click() };
   }
   async size(width, height, keep) {
     const infos = this.info; if (keep) this.keep(keep, width, height, 60, infos.epoch ?? 0);
@@ -119,6 +140,7 @@ class Tracks extends Stream {
     own.frames++; this.frames++; this.bytes += data.length; own.times.push(now()); this.times.push(now()); if (data[5] & 1) { own.keys++; own.keyed = true; }
     if (!this.readied && this.layout.tracks.every(t => this.tracks[t.id].keyed)) { this.readied = true; this.send({ type: 'stream.tracks.ready', topologyEpoch: this.layout.topologyEpoch, tracks: this.layout.tracks.map(t => ({ id: t.id, epoch: t.epoch })) }); }
   }
+  at(x, y) { const { topologyEpoch, tracks: [first] } = this.layout; return { topologyEpoch, ...(x === undefined ? {} : { track: first.id, epoch: first.epoch, x, y }) }; }
   counts() { return Object.fromEntries(Object.entries(this.tracks).map(([id, t]) => [id, { frames: t.frames, keys: t.keys }])); }
   // A new key frame on each of them: that is what a viewer needs after a break.
   async both(ms) { const before = this.counts(); return (await until('a key frame on each monitor', ms, () => this.live() && Object.entries(this.tracks).every(([id, t]) => t.keys > (before[id]?.keys ?? 0)))).ms; }

@@ -11,6 +11,9 @@ using System; using System.Drawing; using System.Windows.Forms; using System.IO;
 public class ProbeScreen : Form {
   [DllImport("user32.dll")] static extern bool SetProcessDpiAwarenessContext(IntPtr value);
   public static void Aware() { SetProcessDpiAwarenessContext(new IntPtr(-4)); }
+  [DllImport("user32.dll")] static extern int GetSystemMetrics(int index);
+  // Asked of Windows each time: Screen.PrimaryScreen keeps what it read and misses a change that comes while this program starts.
+  static Rectangle Whole { get { return new Rectangle(0, 0, GetSystemMetrics(0), GetSystemMetrics(1)); } }
   readonly string file; readonly bool small; readonly System.Windows.Forms.Timer timer = new System.Windows.Forms.Timer(); int step; Size last; Bitmap busy; readonly string busyFile;
   public ProbeScreen(string file, bool small) {
     this.file = file; this.small = small; busyFile = Path.Combine(Path.GetDirectoryName(file), "busy"); Text = "Multitap probe screen"; FormBorderStyle = FormBorderStyle.None; TopMost = true; KeyPreview = true;
@@ -28,7 +31,7 @@ public class ProbeScreen : Form {
     return p;
   }
   void Fit() { if (small && step % 30 == 0 && File.Exists(busyFile) != (busy != null)) { if (busy == null) busy = Detail(); else { busy.Dispose(); busy = null; } Invalidate(); }
-    var b = Screen.PrimaryScreen.Bounds; var at = busy != null ? new Rectangle(b.X, b.Y, 640, 400) : small ? new Rectangle(b.X, b.Y, 240, 160) : b; if (Bounds != at) Bounds = at; if (last != b.Size) { last = b.Size; Line("{\"event\":\"size\",\"width\":" + b.Width + ",\"height\":" + b.Height + ",\"screens\":" + Screen.AllScreens.Length + "}"); Invalidate(); } }
+    var b = Whole; var at = busy != null ? new Rectangle(b.X, b.Y, 640, 400) : small ? new Rectangle(b.X, b.Y, 240, 160) : b; if (Bounds != at) Bounds = at; if (last != b.Size) { last = b.Size; Line("{\"event\":\"size\",\"width\":" + b.Width + ",\"height\":" + b.Height + ",\"screens\":" + GetSystemMetrics(80) + "}"); Invalidate(); } }
   void Write(string what, int code, bool down) { Line("{\"event\":\"" + what + "\",\"code\":" + code + ",\"down\":" + (down ? "true" : "false") + "}"); }
   void Press(MouseEventArgs e, bool down) { Line("{\"event\":\"button\",\"button\":\"" + e.Button + "\",\"x\":" + e.X + ",\"y\":" + e.Y + ",\"down\":" + (down ? "true" : "false") + "}"); }
   void Line(string value) { File.AppendAllText(file, value + "\n"); }
