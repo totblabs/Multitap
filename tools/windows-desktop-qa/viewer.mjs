@@ -59,12 +59,13 @@ class Stream {
     if (data[0] !== 1) return;
     const key = !!(data[1] & 1), epoch = data.readUInt16LE(2); this.frames++; this.bytes += data.length; this.epoch = epoch; this.times.push(now()); if (key) this.keys++;
     if (this.times.length > 20_000) this.times.splice(0, 10_000);
-    if (this.file) { if (key && epoch !== this.file.not) this.file.ready = true; if (this.file.ready && this.file.left > 0) { this.file.left--; appendFileSync(this.file.name, data.subarray(12)); } }
+    if (this.file) { if (key && epoch !== this.file.not) this.file.ready = true; if (this.file.ready && this.file.left > 0) { this.file.left--; appendFileSync(this.file.name, data.subarray(12)); appendFileSync(this.file.name + '.at', Date.now() + '\n'); } }
   }
   send(value) { this.ws.send(JSON.stringify(value)); }
   get info() { return this.infos.at(-1); }
-  // Pictures from the next key frame on, of another epoch than `not`; <what>-<width>x<height>.h264, for frames.mjs.
-  keep(what, width, height, count, not = -1) { const path = join(out, `${what}-${width}x${height}.h264`); writeFileSync(path, ''); this.file = { name: path, left: count, ready: false, not }; }
+  // Pictures from the next key frame on, of another epoch than `not`; <what>-<width>x<height>.h264, for frames.mjs, and
+  // beside it when each came.
+  keep(what, width, height, count, not = -1) { const path = join(out, `${what}-${width}x${height}.h264`); writeFileSync(path, ''); writeFileSync(path + '.at', ''); this.file = { name: path, left: count, ready: false, not }; }
   rate(ms) { const from = now() - ms, inside = this.times.filter(t => t > from); let gap = 0; for (let n = 1; n < inside.length; n++) gap = Math.max(gap, inside[n] - inside[n - 1]); return { fps: +(inside.length * 1000 / ms).toFixed(1), longestGapMs: Math.round(gap) }; }
   live() { if (this.closed) throw Error('the stream ended: ' + JSON.stringify(this.closed)); return true; }
   async pictures(more, ms) { const before = this.frames; return (await until(`${more} more pictures`, ms, () => this.live() && this.frames >= before + more)).ms; }
