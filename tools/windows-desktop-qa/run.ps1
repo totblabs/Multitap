@@ -172,7 +172,10 @@ try {
     $null = Step 'printer left' {
       if (-not (Get-PrinterDriver -Name 'Microsoft Print To PDF' -ErrorAction SilentlyContinue)) { return 'no PDF driver here' }
       $name = "Multitap $([char]0xD504)$([char]0xB9B0)$([char]0xD130) (PC)"
-      Add-Printer -Name $name -DriverName 'Microsoft Print To PDF' -PortName 'nul:'; Add-PrinterPort -Name 'Multitap_Print_50999' -PrinterHostAddress '127.0.0.1' -PortNumber 50999
+      foreach ($n in 50998, 50999) { Add-PrinterPort -Name "Multitap_Print_$n" -PrinterHostAddress '127.0.0.1' -PortNumber $n }; Add-Printer -Name $name -DriverName 'Microsoft Print To PDF' -PortName 'Multitap_Print_50999'
+      # Off its port, as the Host leaves it. Add-Printer does not know "nul:".
+      Start-Process rundll32.exe -ArgumentList 'printui.dll,PrintUIEntry', '/q', '/Xs', '/n', "`"$name`"", 'PortName', '"nul:"' -Wait
+      if ((Get-Printer -Name $name).PortName -ne 'nul:') { throw "still on $((Get-Printer -Name $name).PortName)" }
       @(Get-Printer | Where-Object Name -like 'Multitap*' | ForEach-Object { "$($_.Name) on $($_.PortName)" }) + @(Get-PrinterPort | Where-Object Name -like 'Multitap*' | ForEach-Object Name)
     }
     # Everything the Host brought goes (host_removal.hpp).
