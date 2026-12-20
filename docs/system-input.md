@@ -8,7 +8,7 @@ service in the stream's console session, and both end with the stream.
 |---|---|---|
 | Entry | `MultitapHost.exe --secure-desktop-helper-v1` | `MultitapHost.exe --system-input-v1` |
 | Desktop | `winsta0\Winlogon` | `winsta0\Default` |
-| Runs | only while a security prompt shows on the secure desktop (UAC with the secure desktop on) | for the whole stream, when the stream needs it (below) |
+| Runs | only while a security prompt shows on the secure desktop (UAC with the secure desktop on) | for the whole stream, or from the first window its worker cannot reach (below) |
 | Captures | the stream's one output, for the worker to encode | nothing |
 | Injects | on the secure desktop only | on the user's desktop only |
 | Code | `secure_desktop_*.hpp` | `system_input.hpp`, `system_input_entry.hpp` |
@@ -26,23 +26,34 @@ integrity level (UIPI). `SendInput` reports no error when that happens.
   place (it stopped at the prompt, and the Host's cursor channel reported the
   stuck position to the client as an application warp).
 * An administrator's worker runs with the elevated token (High). It reaches
-  elevated windows, but not `consent.exe` on the user's desktop (System is above
-  High). This is inferred from the integrity rule, not measured.
+  elevated windows, but not those of a SYSTEM process on the user's desktop: the
+  question before a driver is installed ("Windows Security", seen on a user's
+  desktop: no click and no key arrived), or `consent.exe` with
+  `PromptOnSecureDesktop = 0`.
 
 ## Which stream gets it
 
-Decided once, when the stream's relay starts (`sysinput::systemInputNeed`):
+When the stream's relay starts (`sysinput::systemInputNeed`):
 
 | Worker | UAC policy | Injector |
 |---|---|---|
 | below High (standard user) | any | yes, all input of the stream |
 | High (administrator) | `PromptOnSecureDesktop = 0` and `ConsentPromptBehaviorAdmin != 0` | yes, all input of the stream |
-| High (administrator) | secure desktop on (Windows default), or prompts off | no: unchanged, the worker injects |
+| High (administrator) | secure desktop on (Windows default), or prompts off | not yet: the worker injects until it meets a window it cannot reach |
 | any | independent outputs (모든 모니터) | decided by the two rows above, like one stream |
 
-All input of such a stream goes through the injector. Switching per window was
-not chosen: a prompt can appear between two events, and a key pressed by one
-process would have to be released by another.
+A worker without an injector looks ten times a second at the window in front and
+at the one where the client last pointed (`input_reach.hpp`; Windows also drops a
+pointer movement over such a window, so the pointer's own place does not tell).
+As soon as one of them belongs to a process above the worker, the worker says so
+(`worker.input.reach`, levels only) and the service starts the injector, which
+then takes all input for the rest of the stream. What the worker had pressed is
+released by the injector when the client lets go, and the worker forgets it. The
+worker asks again every 2 s while the input still comes to it unmarked; the
+service starts at most eight injectors for one stream.
+
+All input of a stream with an injector goes through it. Switching back when the
+window is gone was not chosen: a prompt can appear between two events.
 
 The two policy values are only read. No policy or registry value is written.
 
@@ -172,9 +183,8 @@ client -> tunnel -> service: keeps the client's event, numbers it
 * On independent outputs a compromised worker can misplace the client's own
   pointer (answer a wrong pixel) or make inputs disappear (refuse them). It
   cannot choose what is pressed and cannot inject when the client sent nothing.
-* An administrator's worker with the secure desktop on is unchanged. A window of
-  a SYSTEM process on the user's desktop other than `consent.exe` stays out of
-  its reach; 246/10 shows that too.
+* A worker can ask for the injector without a reason. It gains nothing by it:
+  the injector takes only the client's own input.
 
 ## Records
 
@@ -192,7 +202,7 @@ client -> tunnel -> service: keeps the client's event, numbers it
 | 7 | service, when a secure-desktop helper ends | inputs written to the helper |
 | 8 | 〃 | inputs kept for the worker while a helper was held but not showing |
 | 9 | 〃 | failed writes to the helper |
-| 10 | worker without an injector | the window in front is above the worker: worker level \| window level << 4 (2 medium, 3 high, 4 system, 15 not readable). At most every 10 s |
+| 10 | service, when a worker without an injector asks for one | the window in front, or where the client points, is above the worker: worker level \| window level << 4 (2 medium, 3 high, 4 system, 15 not readable) |
 | 11 | service, when the injector ends | inputs the injector received (written even when 0) |
 | 12 | 〃 | inputs Windows accepted |
 | 13 | 〃 | dropped (not an input, or not granted to the session) |
@@ -200,7 +210,7 @@ client -> tunnel -> service: keeps the client's event, numbers it
 | 15 | 〃 | `SendInput` failures |
 | 16 | 〃 | last `SendInput` error |
 | 17 | 〃 | not injected because the input desktop was not the user's |
-| 18 | service, at the stream's start | the injector was started: worker level \| reason << 4 (1 worker not elevated, 2 elevated worker with prompts on the user's desktop) |
+| 18 | service, at the stream's start or after 10 | the injector was started: worker level \| reason << 4 (1 worker not elevated, 2 elevated worker with prompts on the user's desktop, 3 the worker met a window it cannot reach) |
 | 19 | 〃 | the injector could not be started (same value); the worker injects as before |
 | 20 | service, when the injector ends | inputs written to the injector (written even when 0) |
 | 21 | 〃 | failed writes |

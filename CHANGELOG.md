@@ -9,6 +9,9 @@ What changed for the people who install and use Multitap. A release is numbered 
 This release includes server 1.2.85, Windows app 1.1.80, Android app 1.1.54 and Host 1.1.91.
 
 - **Security: forged certificates.** In October 2026, certificates of the authority eMudhra turned out to have weak keys. Someone on the network between you and your server could use them to forge a certificate for any address, and the Windows app, the Android app and Host settings accepted it. All three now refuse these certificates. Update both apps and the Hosts ([advisory](https://github.com/dart-lang/sdk/security/advisories/GHSA-frr6-h895-5pxp)).
+- **Node.js 24.24.0 on the server.** The server now runs on the version of Node.js with the security fixes of November and December. This comes with the server update ([Node.js security releases](https://nodejs.org/en/blog/vulnerability)).
+- **Windows' own windows take your clicks.** A question such as "Would you like to install this device software?" was in the picture, but for an administrator neither the mouse nor the keyboard reached it: Windows drops such input without an error. It works now, in the same window. This comes with the Host update.
+- **Starting the app right after it crashed or was ended.** Windows sometimes needs seconds to finish the old one, and the new start gave up without a word. It now waits and opens. This comes with the Windows app update.
 - **A faster first picture on desktops with a graphics card.** The first time a video encoder of a graphics card is opened takes up to half a second, and you waited for it on every connection. The Host now does that while Windows prepares the screen. Connections with two screens start as before. This comes with the Host update.
 
 ## [1.2.84](https://github.com/totblabs/Multitap/releases/tag/v1.2.84)

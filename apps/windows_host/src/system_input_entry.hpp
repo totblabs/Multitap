@@ -93,6 +93,8 @@ inline int command(int argc, const wchar_t* const* argv) noexcept {
       }
       return sent;
     }, false, [&desktop] { return desktop.right > desktop.left ? desktop : remotePointerDesktopBounds(); }, nativeTouchInjection());
+    // The keypad follows the client's NumLock here as in the worker.
+    injector.numLock([] { return (GetKeyState(VK_NUMLOCK) & 1) != 0; });
 
     InjectorExit exit = InjectorExit::badConfig;
     {

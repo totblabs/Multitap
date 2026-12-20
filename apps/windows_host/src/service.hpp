@@ -1476,7 +1476,7 @@ class ServiceBridge final : public AgentBridge {
         // administrator's elevated worker cannot operate that prompt either (consent.exe is at System integrity):
         // Windows drops such input without an error. For such a stream the client's input is written from
         // control() to a SYSTEM injector this service starts here, in the stream's own console session, for the
-        // whole stream. The worker only learns that an input was injected elsewhere. Independent outputs keep
+        // whole stream, or for the rest of it once the worker meets a window it cannot reach. The worker only learns that an input was injected elsewhere. Independent outputs keep
         // the worker's own injection (their coordinates are the worker's track plan). The injector ends with
         // this relay on every way out, and by itself on a lock, a sign-out or a session change.
         const auto systemInput=std::make_shared<sysinput::ServiceSystemInput>();
@@ -1499,20 +1499,25 @@ class ServiceBridge final : public AgentBridge {
           [secureTracks](const std::string& message,int32_t x,int32_t y,bool positional){return secureTracks->send(message,x,y,positional);},
           [secureTracks](const std::string& message){return secureTracks->reset(message);}});
         systemInput_.store(systemInput);
-        if(!stopped_&&!stopping_&&sameInteractiveConsole(session_)&&sessionUnlocked(session_))try{
+        // For the rest of this stream. why: record 246/18.
+        const auto startSystemInput=[&](uint32_t workerLevel,uint32_t why){
+          if(stopped_||stopping_||!sameInteractiveConsole(session_)||!sessionUnlocked(session_))return;
+          // Independent outputs take keys, positions, buttons and wheel, and 게임 마우스 by their own grant; text
+          // and touch are not part of their input (track_input.hpp), so the track plan refuses them.
+          const uint32_t grants=trackSession?(relativeMouseTrackSessionRequested(command)?1u:0u):(relativeMouseSessionRequested(command)?1u:0u)|(textInputSessionRequested(command)?2u:0u)|(touchInputSessionRequested(command)?4u:0u);
+          const auto sid=secure::processUserSid(child.process.value);
+          auto launch=sid?secure::launchSystemInput(executablePath(),session_,child.process.value,*sid,grants):std::nullopt;
+          const uint32_t detail=(workerLevel&15u)|(why<<4);
+          if(launch){systemInputCounts=launch->counts;systemInput->attach(launch->helper);inputRecord(sysinput::record246Started,detail);}
+          else inputRecord(sysinput::record246StartFailed,detail);
+        };
+        // A worker that met a window it cannot reach (input_reach.hpp): an administrator's, and a window Windows shows.
+        const auto systemInputAsked=[&]{const auto ask=systemInput->takeAsk();if(!ask)return;try{inputRecord(secure::input246Unreachable,(ask->worker&15u)|((ask->window&15u)<<4));startSystemInput(ask->worker,3);}catch(...){ }};
+        try{
           uint32_t workerLevel=secure::integrityUnknown;{HANDLE raw=nullptr;if(OpenProcessToken(child.process.value,TOKEN_QUERY,&raw)){WinHandle token(raw);workerLevel=secure::worker::tokenLevel(token.value);}}
           const auto policy=[](const wchar_t* name,DWORD fallback){DWORD value=fallback,size=sizeof(value);return RegGetValueW(HKEY_LOCAL_MACHINE,L"SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\Policies\\System",name,RRF_RT_REG_DWORD,nullptr,&value,&size)==ERROR_SUCCESS?value:fallback;};
           const auto need=sysinput::systemInputNeed(workerLevel,policy(L"PromptOnSecureDesktop",1)!=0,policy(L"ConsentPromptBehaviorAdmin",5));
-          if(need!=sysinput::Need::none){
-            // Independent outputs take keys, positions, buttons and wheel, and 게임 마우스 by their own grant; text
-            // and touch are not part of their input (track_input.hpp), so the track plan refuses them.
-            const uint32_t grants=trackSession?(relativeMouseTrackSessionRequested(command)?1u:0u):(relativeMouseSessionRequested(command)?1u:0u)|(textInputSessionRequested(command)?2u:0u)|(touchInputSessionRequested(command)?4u:0u);
-            const auto sid=secure::processUserSid(child.process.value);
-            auto launch=sid?secure::launchSystemInput(executablePath(),session_,child.process.value,*sid,grants):std::nullopt;
-            const uint32_t detail=(workerLevel&15u)|(uint32_t(need==sysinput::Need::workerNotElevated?1:2)<<4);
-            if(launch){systemInputCounts=launch->counts;systemInput->attach(launch->helper);inputRecord(sysinput::record246Started,detail);}
-            else inputRecord(sysinput::record246StartFailed,detail);
-          }
+          if(need!=sysinput::Need::none)startSystemInput(workerLevel,need==sysinput::Need::workerNotElevated?1:2);
         }catch(...){ }
         const auto sendCommand=[&](const std::string& line){if(workerCommand(pipe,line))return true;relayFacts.ended(WorkerRelayCause::commandWriteFailed);return false;};
         // Commands for the worker leave after a packet and, on a still screen
@@ -1592,7 +1597,7 @@ class ServiceBridge final : public AgentBridge {
               // Role::secure: request / active / stop, and anything else under worker.secure.*, end here.
               if(secureTracks?secureTracks->consume(value):secureService->consume(value))return ControlAction::handled;
               // System input: the worker's rectangle for the injector (worker.input.*), consumed whether or not one runs.
-              if(systemInput->consume(value,id_))return ControlAction::handled;
+              if(systemInput->consume(value,id_)){systemInputAsked();return ControlAction::handled;}
               if(value.get("type").string()=="worker.session.stopped"){if(!stopFence_.acknowledge(value))return ControlAction::invalid;return ControlAction::ended;}if(value.get("type").string()=="clip.diag"){recordClipboardWorkerDiagnostic(value,id_);return ControlAction::handled;}if(value.get("type").string()=="clip.packet"){if(value.get("sessionId").string()==id_)clipboard_.send(jsonObject(value.get("payload")),clipboardGenerationNumber(value.get("generation").number()));return ControlAction::handled;}
             if(value.get("type").string()=="worker.stream.failure"){const auto diagnostic=streamPreparationObservation(value,id_);if(!diagnostic)return ControlAction::invalid;preparationLog(streamObservationOk(diagnostic->first,diagnostic->second),200+diagnostic->first,diagnostic->second);observeGpuPath(diagnostic->first,diagnostic->second);return ControlAction::handled;}
             if(value.get("type").string()=="stream.unavailable"&&value.get("sessionId").string()==id_)preparationLog(false,90,streamPreparationReasonCode(value.get("reason").string()));

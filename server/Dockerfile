@@ -1,6 +1,6 @@
 # Build through the root compose.build.yaml or: docker build ./server
-# Official node:24-bookworm-slim OCI index, verified from registry-1.docker.io.
-FROM node:24-bookworm-slim@sha256:55fb5f5a527ea2c5c4a95f963e48ef90aa38c7b346054fdc8ee9957a2b55d205 AS bundle
+# Official node:24-bookworm-slim OCI index (Node.js 24.24.0), verified from registry-1.docker.io.
+FROM node:24-bookworm-slim@sha256:57701ab7c5e907b8a28c043c4ae5dad66156fc2016bc05602f07d688cf2c0202 AS bundle
 # Deliberate release inputs, never the workspace's .artifacts/ directory. A
 # missing bundle fails COPY. The bundle holds the Windows client/Host EXEs,
 # the three Android APKs, their receipts, releases.json and bundle.json, all
@@ -9,7 +9,7 @@ FROM node:24-bookworm-slim@sha256:55fb5f5a527ea2c5c4a95f963e48ef90aa38c7b346054f
 COPY release-bundle/ /bundle/
 RUN chmod 0555 /bundle && find /bundle -mindepth 1 -maxdepth 1 -type f -exec chmod 0444 {} +
 
-FROM node:24-bookworm-slim@sha256:55fb5f5a527ea2c5c4a95f963e48ef90aa38c7b346054fdc8ee9957a2b55d205
+FROM node:24-bookworm-slim@sha256:57701ab7c5e907b8a28c043c4ae5dad66156fc2016bc05602f07d688cf2c0202
 
 ARG MULTITAP_VERSION=1.2.85
 LABEL org.opencontainers.image.title="multitap-broker" \

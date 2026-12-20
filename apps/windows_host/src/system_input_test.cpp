@@ -5,6 +5,7 @@
 // opened by a process that is not SYSTEM, and the time one input takes from the
 // service's write to the injection call over the real pipe. No SYSTEM process is
 // started and no input is sent to Windows.
+#include "input_reach.hpp"
 #include "remote_pointer.hpp"
 #include "secure_desktop_capture.hpp"
 #include "secure_desktop_launch.hpp"
@@ -408,8 +409,61 @@ void reach() {
   // This process's own level reads as a level; the window in front reads as a level or as unreadable.
   const uint32_t own = secure::worker::processLevel(GetCurrentProcess());
   expect(own >= 1 && own <= 4, "the worker's own integrity level is readable");
-  const uint32_t front = secure::worker::foregroundLevel();
+  const uint32_t front = secure::worker::windowLevel(GetForegroundWindow());
   expect(front <= 4 || front == secure::integrityUnknown, "the window in front has a level, or cannot be read");
+}
+
+// A stream of an elevated worker begins without an injector. When the worker meets a window it cannot reach it asks,
+// and the service gives the stream one: the rest of the input is marked.
+void outOfReach() {
+  using secure::integrityUnknown;
+  inputreach::Ask ask;
+  expect(!ask.due(false, false, 1000), "a window in reach asks for nothing");
+  expect(ask.due(true, false, 1100) && !ask.due(true, false, 1200) && !ask.due(true, false, 3099), "a window out of reach asks at once, and not at every look");
+  expect(ask.due(true, false, 3100), "it asks again while the input still comes unmarked");
+  expect(!ask.due(true, true, 9000), "marked input ends the asking");
+  expect(ask.due(true, false, 9100), "input that comes unmarked again (the injector is gone) asks at once");
+  expect(!ask.due(false, false, 9200) && ask.due(true, false, 9300), "the next window out of reach asks at once");
+
+  const auto text = inputreach::askJson("s1", 3, integrityUnknown);
+  ServiceSystemInput service;
+  const auto input = [] { return JsonParser::parse(R"({"type":"input","event":"button","button":"left","down":true,"x":0.5,"y":0.5})"); };
+  expect(service.consume(JsonParser::parse(R"({"type":"worker.input.area","sessionId":"s1","left":0,"top":0,"right":1920,"bottom":1080})"), "s1"), "the area before any injector");
+  auto before = input();
+  expect(!service.route(before), "without an injector the worker injects");
+  expect(service.consume(JsonParser::parse(text), "s2") && !service.takeAsk(), "another session's worker asks for nothing");
+  for (const char* bad : {R"({"type":"worker.input.reach","sessionId":"s1"})", R"({"type":"worker.input.reach","sessionId":"s1","worker":3,"window":3})", R"({"type":"worker.input.reach","sessionId":"s1","worker":4,"window":15})", R"({"type":"worker.input.reach","sessionId":"s1","worker":3,"window":16})"})
+    expect(service.consume(JsonParser::parse(bad), "s1") && !service.takeAsk(), "a window in reach or a malformed report asks for nothing");
+  expect(service.consume(JsonParser::parse(text), "s1"), "the report never goes on to the server");
+  const auto asked = service.takeAsk();
+  expect(asked && asked->worker == 3 && asked->window == integrityUnknown && !service.takeAsk(), "the relay sees it once, with both levels");
+  const auto helper = std::make_shared<FakeHelper>();
+  service.attach(helper);
+  auto after = input();
+  expect(service.route(after) && marked(after) && helper->sent.size() == 2 && helper->sent[0].find("system.area") != std::string::npos, "from then on the injector has the picture's place and every input");
+  expect(service.consume(JsonParser::parse(text), "s1") && !service.takeAsk(), "with an injector alive nothing more is started");
+  helper->running = false;
+  int again = 0;
+  for (int i = 0; i < 20; ++i) { (void)service.consume(JsonParser::parse(text), "s1"); if (service.takeAsk()) ++again; }
+  expect(again == int(ServiceSystemInput::askLimit) - 1, "an injector that ended is started again, not without end");
+  (void)service.close();
+  ServiceSystemInput closed;
+  (void)closed.close();
+  expect(closed.consume(JsonParser::parse(text), "s1") && !closed.takeAsk(), "a stream that ended starts none");
+
+  // The thread itself: it asks while the window in front is above a level below everything, and stops.
+  std::atomic<int> asks{0}; std::atomic<bool> elsewhere{false};
+  inputreach::Watch watch;
+  watch.start(4, [] { return std::optional<POINT>{}; }, [] { return false; }, [&](uint32_t) { ++asks; });
+  std::this_thread::sleep_for(std::chrono::milliseconds(250));
+  expect(asks == 0, "a SYSTEM worker watches nothing");
+  watch.start(0, [] { return std::optional<POINT>{POINT{1, 1}}; }, [&] { return elsewhere.load(); }, [&](uint32_t level) { if (secure::inputUnreachable(0, level)) ++asks; });
+  std::this_thread::sleep_for(std::chrono::milliseconds(350));
+  const int seen = asks; elsewhere = true;
+  std::this_thread::sleep_for(std::chrono::milliseconds(250));
+  watch.stop();
+  std::cout << "[input reach] windows on this desktop asked for: " << seen << '\n';
+  expect(seen <= 1, "one window asks once within two seconds");
 }
 
 // The whole way of one input over the real objects: the service's link writes to
@@ -596,6 +650,7 @@ int main() {
   serviceRouting();
   geometry();
   reach();
+  outOfReach();
   throughput();
   if (failures) { std::cerr << failures << " failure(s) of " << checks << " checks\n"; return 1; }
   std::cout << "system input: ok (" << checks << " checks)\n";

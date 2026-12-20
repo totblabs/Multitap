@@ -26,14 +26,15 @@ for (const [name, [w, h]] of files) {
     const came = lines(name + '.at').map(Number), drawn = painted.findLast(v => v.width === w && v.height === h && v.at <= came.at(-1))?.at;
     if (!drawn || came.length !== count) throw Error(`no time to compare: drawn ${drawn}, ${came.length} times for ${count} pictures`);
     for (let n = 0; n < count; n++) {
-      let wrong = '', taskbar = true;
+      let wrong = '', all9 = [], taskbar = true;
       // Nine places in each quarter, away from the line the square walks on.
       for (const [colour, left, top] of [['red', 0, 0], ['lime', 1, 0], ['blue', 0, 1], ['yellow', 1, 1]]) for (const a of [.1, .25, .4]) for (const b of [.05, .2, .38]) {
         const x = Math.round(w * (left ? .5 + a : a)), y = Math.round(h * (top ? 1 - b : b)), d = off(at(n, x, y), want[colour]);
         if (d > 24 && !(y >= h - 48 && at(n, x, y).every(v => v > 180))) taskbar = false;
+        if (d > 24) all9.push(`${at(n, x, y)} at ${x},${y}`);
         if (d > 24) wrong ||= `picture ${n}: ${at(n, x, y)} at ${x},${y}, not ${colour}`; else if (first !== null) worst = Math.max(worst, d);
       }
-      if (wrong) { if (came[n] > drawn + 250 || first !== null && !taskbar) throw Error(`${wrong}, ${came[n] - drawn} ms after the desktop had drawn it`); early = wrong; continue; }
+      if (wrong) { if (came[n] > drawn + 250 || first !== null && !taskbar) { run('ffmpeg', ['-v', 'error', '-y', '-i', file, '-vf', `select=eq(n\\,${n})`, '-frames:v', '1', join(folder, `wrong-${name}-${n}.png`)]); throw Error(`${wrong}, ${came[n] - drawn} ms after the desktop had drawn it; every wrong place: ${all9.join('; ')}`); } early = wrong; continue; }
       first ??= n; const white = []; for (let x = 0; x < w; x++) if (at(n, x, h >> 1).every(v => v > 225)) white.push(x);
       if (white.length > 8) places.add(white[0]);
     }

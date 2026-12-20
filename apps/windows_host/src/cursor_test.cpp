@@ -862,6 +862,15 @@ void workerSystemInputMarker() {
   // Without the marker (no injector, or it is gone) the worker injects as it always did.
   agent.localControl(R"({"type":"input","event":"move","x":0.25,"y":0.25,"systemInput":false})");
   require(injections == 1, "An input marked false was not injected by the worker");
+  // What the worker pressed before the service took the input over is let go of there: this worker holds nothing.
+  agent.localControl(R"({"type":"input","event":"key","vk":17,"scan":29,"down":true})");
+  agent.localControl(R"({"type":"input","event":"button","button":"left","down":true,"x":0.5,"y":0.5})");
+  require(injections == 3, "Unmarked presses were not injected by the worker");
+  agent.localControl(R"({"type":"input","event":"key","vk":17,"scan":29,"down":false,"systemInput":true})");
+  agent.localControl(R"({"type":"input","event":"button","button":"left","down":false,"x":0.5,"y":0.5,"systemInput":true})");
+  agent.localControl(R"({"type":"input.reset"})");
+  require(injections == 3, "The worker let go once more of what the system injector had let go of");
+  injections = 1;
   agent.localControl(R"({"type":"input","event":"move","x":0.75,"y":0.75})");
   require(injections == 2, "An unmarked input was not injected by the worker");
   mark = agent.cursorTestMark();

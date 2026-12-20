@@ -636,7 +636,16 @@ void offerRoundTrip(const fs::path& root){
   OleUninitialize();fs::remove_all(root/L"offer-state");fs::remove_all(root/L"offer-receive");fs::remove_all(source);
 }
 }
+// What automatic sharing asks Windows itself (is a protected copy on the clipboard) has to be this test's own clipboard too, not the one
+// of whoever uses this computer. An unnamed window station needs no privilege; it has a clipboard of its own and goes with the process.
+void leaveTheUsersClipboard(){
+  const HWINSTA station=CreateWindowStationW(nullptr,0,WINSTA_ALL_ACCESS,nullptr);require(station&&SetProcessWindowStation(station));
+  const HDESK desktop=CreateDesktopW(L"ClipboardOnly",nullptr,nullptr,0,GENERIC_ALL,nullptr);require(desktop&&SetThreadDesktop(desktop));
+  require(CountClipboardFormats()==0);
+}
+bool asked(const wchar_t* name){wchar_t flag[8]{};return GetEnvironmentVariableW(name,flag,8)&&flag[0]==L'1';}
 int wmain(int argc,wchar_t** argv){try{
+  if(asked(L"MULTITAP_CLIPBOARD_QA_SUBSTITUTED_ONLY"))leaveTheUsersClipboard();
   require(argc==2);const auto root=fs::absolute(argv[1]);require(root.filename().wstring().rfind(L"run-",0)==0&&!fs::exists(root));fs::create_directories(root);
   std::vector<uint8_t> bytes(150123);for(size_t i=0;i<bytes.size();i++)bytes[i]=static_cast<uint8_t>(i*31%251);write(root/L"한글 파일.bin",bytes);write(root/L"empty.txt",{});
   pasteKeepsPeerContent(root,{root/L"한글 파일.bin",root/L"empty.txt"});
@@ -652,7 +661,7 @@ int wmain(int argc,wchar_t** argv){try{
   pendingPasteOutlivesTimeout();
   // MULTITAP_CLIPBOARD_QA_SUBSTITUTED_ONLY=1: the scenarios above run on substituted clipboards, so a normal user (no window-station
   // privilege) can run them without touching the real clipboard.
-  { wchar_t flag[8]{}; if (GetEnvironmentVariableW(L"MULTITAP_CLIPBOARD_QA_SUBSTITUTED_ONLY", flag, 8) && flag[0] == L'1') { for (const auto& entry : fs::directory_iterator(root)) if (entry.path().filename().wstring().rfind(L"receive", 0) == 0) fs::remove_all(entry.path()); fs::remove_all(root); std::cout << "{\"passed\":true,\"substitutedClipboardsOnly\":true,\"flatChunkSizes\":true}\n"; return 0; } }
+  { if (asked(L"MULTITAP_CLIPBOARD_QA_SUBSTITUTED_ONLY")) { for (const auto& entry : fs::directory_iterator(root)) if (entry.path().filename().wstring().rfind(L"receive", 0) == 0) fs::remove_all(entry.path()); fs::remove_all(root); std::cout << "{\"passed\":true,\"substitutedClipboardsOnly\":true,\"flatChunkSizes\":true}\n"; return 0; } }
   { wchar_t flag[8]{}; if (GetEnvironmentVariableW(L"MULTITAP_CLIPBOARD_QA_CURRENT_DESKTOP", flag, 8) && flag[0] == L'1') { offerRoundTrip(root); fs::remove_all(root); std::cout << "{\"passed\":true,\"pasteExtractionAdapter\":true,\"currentDesktopOnly\":true}\n"; return 0; } }
   std::vector<fs::path> received;
   {
