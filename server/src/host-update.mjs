@@ -87,7 +87,7 @@ export class HostUpdates {
   // stream. What shows no picture yet, and a sign-in stream, ends at once.
   watched(session) {
     return session.mode === 'stream' && !session.signinPolicy && !session.initialFrameDeadline && !session.profilePreparing &&
-      (session.trackState ? session.trackState.established === true : session.streamReady === true || !!session.resize);
+      (session.trackState ? session.trackState.shown === true : session.streamReady === true || (!!session.resize && !session.resize.initial));
   }
   // The Host goes away for its installer now: that is how its connections end.
   ending(desktopId) { return this.operations.get(desktopId)?.status === 'installing'; }
@@ -194,6 +194,7 @@ export class HostUpdates {
     operation.status = status; operation.code = hostUpdateCodes.has(code) ? code : ''; operation.checkedAt = this.now();
     this.audit(auditEvents[status], operation.actor, `${operation.desktopId}:${operation.fromVersion}>${operation.targetVersion}:${operation.code || '-'}${operation.rebootRequired ? ':restart_required' : ''}`);
     this.remember(this.outcomes, operation.desktopId, status, operation.code, operation.fromVersion, operation.targetVersion, operation.checkedAt);
+    this.relay.hostReadyWaits?.wake(operation.desktopId);
     this.changed();
   }
   remember(outcomes, desktopId, status, code, fromVersion, targetVersion, endedAt) {

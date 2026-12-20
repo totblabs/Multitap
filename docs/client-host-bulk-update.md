@@ -17,7 +17,7 @@ Windows 클라이언트와 Android 앱에서 로그인한 계정에 할당된 VM
 - 대상은 할당되어 있고, 서버가 업데이트를 제안하며, 제안 버전이 그 최신 버전이고 현재 버전보다 높은 Host뿐이다. 오프라인·미지원·업데이트 중인 Host는 고를 수 없다.
 - 한 번 시작한 묶음의 버전은 고정된다. 서버가 `host_release_unavailable`을 돌려주거나 카탈로그가 바뀌면 남은 요청을 멈추고 다시 확인하라고 안내한다. 새 버전으로 조용히 바꿔 요청하지 않는다.
 - 각 VM은 `POST /api/v1/desktops/:id/host-update` `{version, disconnectSessions}`로 요청한다. 클라이언트의 표시는 권한 근거가 아니다. 서버가 요청마다 로그인, 할당, 최신 릴리스(더 낮은 버전 불가), Host 상태를 다시 확인한다.
-- 연결 중인 VM: 먼저 연결을 끊고 바로 업데이트하도록 요청한다(`disconnectSessions:true`). 일반 계정은 자신의 연결만 끊을 수 있으므로, 다른 사용자가 연결 중이면 서버가 `desktop_busy`(`other_user`)로 거절하고, 클라이언트는 그 VM을 "연결이 끝나면 업데이트"(`disconnectSessions:false`)로 다시 요청한다. 관리자 계정의 요청은 모든 연결을 끊는다. Windows는 재시작하지 않는다.
+- 연결 중인 VM: 바로 업데이트하도록 요청한다(`disconnectSessions:true`). 서버는 화면이 나오고 있는 연결을 Host가 설치를 시작할 때까지 그대로 두고, 아직 화면이 나오지 않은 연결은 먼저 끊는다. 일반 계정은 자신의 연결만 끊을 수 있으므로, 다른 사용자가 연결 중이면 서버가 `desktop_busy`(`other_user`)로 거절하고, 클라이언트는 그 VM을 "연결이 끝나면 업데이트"(`disconnectSessions:false`)로 다시 요청한다. 관리자 계정의 요청은 모든 연결을 끊는다. Windows는 재시작하지 않는다.
 
 ## 요청 간격과 재시도
 

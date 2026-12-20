@@ -35,17 +35,22 @@ DesktopMachine restoring() => DesktopMachine(
 );
 
 /// A stream whose Host went away with the VM running (Windows restarting
-/// from inside), pumped until the window waits for the desktop. This is
-/// the only way into that wait: the window never restarts a VM itself.
+/// from inside, or 다시 시작 in the desktop list: [powerBusy]), pumped until
+/// the window waits for the desktop.
 Future<
   ({
     List<ViewFixture> fixtures,
     void Function() back,
     void Function() freeze,
+    void Function() off,
     int Function() reconnects,
   })
 >
-_hostAwayWait(WidgetTester tester) async {
+_hostAwayWait(
+  WidgetTester tester, {
+  bool powerBusy = false,
+  bool shutdown = false,
+}) async {
   tester.view.devicePixelRatio = 1;
   tester.view.physicalSize = const Size(800, 600);
   addTearDown(tester.view.resetPhysicalSize);
@@ -63,23 +68,25 @@ _hostAwayWait(WidgetTester tester) async {
     return fixture;
   }
 
-  DesktopMachine away({bool frozen = false}) => DesktopMachine(
+  DesktopMachine away({bool frozen = false, bool off = false}) => DesktopMachine(
     id: 'qa-vm',
     name: 'QA VM',
     description: '',
     kind: MachineKind.vm,
-    status: MachineStatus.awaitingHost,
+    status: off ? MachineStatus.poweredOff : MachineStatus.awaitingHost,
     specification: 'Windows',
     accent: Colors.blue,
     hostOnline: false,
-    powerState: 'running',
+    powerState: off ? 'stopped' : 'running',
     powerStale: false,
-    powerBusy: false,
+    powerBusy: powerBusy && !off,
+    powerAction: powerBusy ? (shutdown ? 'shutdown' : 'reboot') : null,
+    powerTaskStatus: powerBusy ? (off ? 'stopped' : 'running') : null,
     vmState: frozen ? 'host_lost' : null,
     vmStateReason: frozen ? 'windows_not_responding' : null,
   );
   final first = create();
-  var reconnects = 0, back = false, frozen = false;
+  var reconnects = 0, back = false, frozen = false, off = false;
   await tester.pumpWidget(
     MaterialApp(
       home: RemoteView(
@@ -87,7 +94,8 @@ _hostAwayWait(WidgetTester tester) async {
         initialOptions: const StreamOptions(),
         initialDisplayMode: SessionDisplayMode.windowed,
         load: () async => first.session,
-        onRefreshDesktop: () async => back ? machine(1) : away(frozen: frozen),
+        onRefreshDesktop: () async =>
+            back ? machine(1) : away(frozen: frozen, off: off),
         onReconnect: (_) async {
           reconnects++;
           return create().session;
@@ -116,6 +124,7 @@ _hostAwayWait(WidgetTester tester) async {
     fixtures: fixtures,
     back: () => back = true,
     freeze: () => frozen = true,
+    off: () => off = true,
     reconnects: () => reconnects,
   );
 }
@@ -132,6 +141,75 @@ Future<void> _dispose(WidgetTester tester, List<ViewFixture> fixtures) async {
 }
 
 void main() {
+  testWidgets(
+    'A restart asked for in the desktop list: the window waits for the desktop and connects by itself',
+    (tester) async {
+      final run = await _hostAwayWait(tester, powerBusy: true);
+      try {
+        expect(find.byKey(const Key('planned-restart-wait')), findsOneWidget);
+        expect(find.byKey(const Key('retry-remote-connection')), findsNothing);
+        expect(run.reconnects(), 0);
+        run.back();
+        for (var n = 0; n < 4; n++) {
+          await tester.pump(const Duration(milliseconds: 500));
+        }
+        expect(run.reconnects(), 1);
+        await run.fixtures.last.initialFrame(tester);
+        expect(find.byKey(const Key('planned-restart-wait')), findsNothing);
+        expect(find.byKey(const Key('retry-remote-connection')), findsNothing);
+        expect(tester.takeException(), isNull);
+      } finally {
+        await _dispose(tester, run.fixtures);
+      }
+    },
+  );
+
+  for (final fromList in [false, true]) {
+    testWidgets(
+      'A desktop shut down ${fromList ? 'in the list' : 'inside Windows'}: the wait ends and the card says it is off',
+      (tester) async {
+        final run = await _hostAwayWait(
+          tester,
+          powerBusy: fromList,
+          shutdown: fromList,
+        );
+        try {
+          expect(find.byKey(const Key('planned-restart-wait')), findsOneWidget);
+          run.off();
+          for (var n = 0; n < 4; n++) {
+            await tester.pump(const Duration(milliseconds: 500));
+          }
+          if (!fromList) {
+            expect(
+              find.byKey(const Key('planned-restart-wait')),
+              findsOneWidget,
+              reason: 'it may be the stop of a restart',
+            );
+            for (var n = 0; n < 30; n++) {
+              await tester.pump(const Duration(milliseconds: 500));
+            }
+          }
+          expect(find.byKey(const Key('planned-restart-wait')), findsNothing);
+          expect(find.textContaining('데스크톱이 꺼졌어요'), findsOneWidget);
+          expect(
+            find.byKey(const Key('retry-remote-connection')),
+            findsOneWidget,
+          );
+          // Pressed while it is still off: the same answer.
+          await tester.tap(find.byKey(const Key('retry-remote-connection')));
+          for (var n = 0; n < 40; n++) {
+            await tester.pump(const Duration(milliseconds: 500));
+          }
+          expect(find.textContaining('데스크톱이 꺼졌어요'), findsOneWidget);
+          expect(run.reconnects(), 0);
+          expect(tester.takeException(), isNull);
+        } finally {
+          await _dispose(tester, run.fixtures);
+        }
+      },
+    );
+  }
+
   testWidgets(
     'A Windows the broker calls not responding ends the wait with the restart advice instead of running it out',
     (tester) async {

@@ -2167,8 +2167,9 @@ class Agent {
     while (!stopped_) {
       input_.retry();
       Outgoing packet; bool found = false;
-      // Idle: wake when the next sample or heartbeat is due (about every 2 s, was every 1 s).
-      { std::unique_lock lock(queueMutex_); queueCondition_.wait_for(lock, hostSenderIdleWait(Clock::now(), resourceSampledAt, hostSenderWakeAnchor(heartbeat, heartbeatCapabilities_)), [this] { return queueClosed_ || !queue_.empty(); }); if (queueClosed_) return; found = queue_.pop(packet); sending_ = found; }
+      // Idle: wake when the next sample or heartbeat is due (about every 2 s), sooner while an update's result is awaited.
+      auto idle = hostSenderIdleWait(Clock::now(), resourceSampledAt, hostSenderWakeAnchor(heartbeat, heartbeatCapabilities_)); if (updater_) idle = updater_->wait(idle);
+      { std::unique_lock lock(queueMutex_); queueCondition_.wait_for(lock, idle, [this] { return queueClosed_ || !queue_.empty(); }); if (queueClosed_) return; found = queue_.pop(packet); sending_ = found; }
       if(brokerStatus_&&brokerStatus_->expired(brokerAttempt_.load())){closeTransport("heartbeat_timeout");return;}
       collectDiagnostics();
       if(updater_)try{updater_->poll();}catch(...){ }

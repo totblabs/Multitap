@@ -228,6 +228,17 @@ test('Waits are bounded per account and in total, and a client that leaves ends 
   assert.equal(await waits.wait('pve-170', 'u1'), false, 'A closed broker held a wait');
 });
 
+test('A Host that is back but whose update is not finished is waited for a little longer, then reported as it is', async () => {
+  const state = { reported: false, installing: false }, waits = new HostReadyWaits({ reported: () => state.reported, installing: () => state.installing, holdMs: 40, finishMs: 80 });
+  const timed = async () => { const began = performance.now(), value = await waits.wait('pve-170', 'u1'); return [value, performance.now() - began]; };
+  const away = await timed(); assert.equal(away[0], false); assert.ok(away[1] < 100, 'no Host: the usual hold');
+  state.reported = state.installing = true;
+  const slow = await timed(); assert.equal(slow[0], true); assert.ok(slow[1] >= 115, 'the update is still running: the longer hold');
+  const soon = waits.wait('pve-170', 'u1'); waits.wake('pve-170'); assert.equal(waits.size, 1, 'a Host that only reported does not end it');
+  state.installing = false; waits.wake('pve-170'); assert.equal(await soon, true); assert.equal(await waits.wait('pve-170', 'u1'), true);
+  waits.close();
+});
+
 // Real broker listeners with scripted Host/Client peers and synthetic relay
 // bytes. This verifies recovery, authentication and freshness, not H.264
 // decoding or field performance. Startup duration and discrete retry phases
