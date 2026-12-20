@@ -444,7 +444,7 @@ void virtualCopyReadOnPaste(const fs::path& root){
   auto* source=new vsrc::Source({folder,virtualItem(L"Archive\\one.bin",3*1024*1024,false,10),virtualItem(L"Archive\\sub/two.bin",700)});
   const auto stage=[&](const clip::VirtualStageOptions& options){require(options.expectedSequence==DWORD(7)&&!options.eager&&options.parent==parent);return clip::stageVirtualFiles(source,options);};
   std::vector<uint64_t> read;size_t most=0;
-  auto offer=clip::stageDeferred("qa-virtual",*copy,parent,clip::Bounds::scale(),[&](size_t items,uint64_t bytes){read.push_back(bytes);most=std::max(most,items);},stage);
+  auto offer=clip::stageDeferred("qa-virtual",*copy,parent,clip::Bounds::scale(),[&](size_t items,uint64_t bytes){read.push_back(bytes);most=(std::max)(most,items);},stage);
   require(offer->id()=="qa-virtual"&&offer->items().size()==4&&offer->tops()==1&&offer->totalBytes()==3*1024*1024+700);
   require(std::is_sorted(read.begin(),read.end())&&read.size()>=3&&read.back()==3*1024*1024+700&&most>=3);
   require(std::any_of(read.begin(),read.end(),[&](uint64_t bytes){return bytes>0&&bytes<read.back();}));

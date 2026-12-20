@@ -17,20 +17,46 @@ struct RemoteInputTestPeer {
     key.scanCode = scan;
     key.flags = flags | (down ? 0 : LLKHF_UP);
     key.dwExtraInfo = extra;
-    return input.HandleKey(system ? (down ? WM_SYSKEYDOWN : WM_SYSKEYUP)
-                                  : (down ? WM_KEYDOWN : WM_KEYUP),
-                           key, foreground);
+    const bool taken = Take(input, system ? (down ? WM_SYSKEYDOWN : WM_SYSKEYUP)
+                                          : (down ? WM_KEYDOWN : WM_KEYUP), key, foreground);
+    Deliver(input);
+    return taken;
   }
+  // As on the hook's thread: the window thread has not come to it yet.
+  static bool Take(RemoteInput& input, WPARAM message, const KBDLLHOOKSTRUCT& key, bool foreground = true) {
+    RemoteInput::Lock lock;
+    return input.HandleKey(message, key, foreground);
+  }
+  static bool Late(RemoteInput& input, UINT vk, UINT scan, bool down) {
+    KBDLLHOOKSTRUCT key{};
+    key.vkCode = vk;
+    key.scanCode = scan;
+    key.flags = down ? 0 : LLKHF_UP;
+    return Take(input, down ? WM_KEYDOWN : WM_KEYUP, key);
+  }
+  // The same, made at a given time.
+  static bool LateAt(RemoteInput& input, DWORD time, UINT vk, UINT scan, bool down) {
+    { RemoteInput::Lock lock; input.key_time_ = time; }
+    const bool taken = Late(input, vk, scan, down);
+    RemoteInput::Lock lock;
+    input.key_time_ = 0;
+    return taken;
+  }
+  static void Deliver(RemoteInput& input) { input.Deliver(true); }
+  // A capture without a hook: what Windows has down is given.
+  static void Begin(RemoteInput& input) { RemoteInput::Lock lock; input.Begin({}); }
   static bool InvalidMessage(RemoteInput& input) {
     KBDLLHOOKSTRUCT key{};
     key.vkCode = VK_HANGUL;
     key.scanCode = 0xf2;
-    return input.HandleKey(WM_CHAR, key, true);
+    const bool taken = Take(input, WM_CHAR, key);
+    Deliver(input);
+    return taken;
   }
   static bool Held(const RemoteInput& input, UINT vk) { return input.pressed_[vk]; }
   // What Capture(true) reads from Windows: the key went down before capture.
   static void DownBeforeCapture(RemoteInput& input, UINT vk) { input.outside_[vk] = true; }
-  static bool Installed(const RemoteInput& input) { return input.hook_ != nullptr; }
+  static bool Installed(const RemoteInput& input) { return input.captured(); }
   static WPARAM ToggleGeneration(const RemoteInput& input) {
     return input.relative_toggle_generation_;
   }
@@ -457,6 +483,105 @@ void KeysDownBeforeCapture() {
   Check(Peer::Dispatch(input, VK_LCONTROL, 0x1d, false), "A release after capture ended was passed on");
 }
 
+// The window thread was busy: keys wait in order, and nothing is lost or doubled.
+void KeysThatWait() {
+  std::vector<Event> events;
+  RemoteInput* current = nullptr;
+  bool endOnX = false;
+  RemoteInput input([&](auto event) {
+    events.push_back(std::move(event));
+    const auto& type = std::get<std::string>(events.back().at(V("type")));
+    if (endOnX && type == "input" && Number(events.back(), "vk") == 'X') { endOnX = false; current->Capture(nullptr, false); }
+  });
+  current = &input;
+  const auto type = [&](size_t index) { return std::get<std::string>(events.at(index).at(V("type"))); };
+  Peer::Begin(input);
+  Check(Peer::Late(input, VK_LSHIFT, 0x2a, true) && Peer::Late(input, 'A', 0x1e, true) && Peer::Late(input, 'A', 0x1e, false) &&
+        Peer::Late(input, VK_LSHIFT, 0x2a, false), "A waiting key was given to Windows");
+  Check(events.empty(), "The hook's thread called back");
+  Peer::Deliver(input);
+  Check(events.size() == 4, "A waiting key was lost");
+  WireKey(events[0], VK_LSHIFT, 0x2a, true, false);
+  WireKey(events[1], 'A', 0x1e, true, false);
+  WireKey(events[2], 'A', 0x1e, false, false);
+  WireKey(events[3], VK_LSHIFT, 0x2a, false, false);
+
+  // A key held during the pause repeats only while its press has been told.
+  events.clear();
+  for (int i = 0; i < 40; ++i) Check(Peer::Late(input, VK_BACK, 0x0e, true), "A repeat was given to Windows");
+  Peer::Deliver(input);
+  Check(events.size() == 1 && Down(events[0]), "The repeats of a pause came down at once");
+  Peer::Dispatch(input, VK_BACK, 0x0e, true);
+  Check(events.size() == 2 && Down(events[1]), "A held key stopped repeating after the pause");
+  for (int i = 0; i < 3; ++i) Peer::Late(input, VK_BACK, 0x0e, true);
+  Peer::Late(input, VK_BACK, 0x0e, false);
+  Peer::Late(input, VK_BACK, 0x0e, true);
+  Peer::Late(input, VK_BACK, 0x0e, false);
+  Peer::Deliver(input);
+  Check(events.size() == 6 && Down(events[2]) && !Down(events[3]) && Down(events[4]) && !Down(events[5]),
+        "A second press during a pause was lost");
+
+  // Five seconds without an answer: from then on Windows gets the keys, except
+  // the release of one that the desktop has down.
+  events.clear();
+  Check(Peer::LateAt(input, 1000, 'A', 0x1e, true) && Peer::LateAt(input, 1100, 'A', 0x1e, false) &&
+        Peer::LateAt(input, 5999, 'B', 0x30, true), "A key was given up too early");
+  Check(!Peer::LateAt(input, 6000, VK_LMENU, 0x38, true) && !Peer::LateAt(input, 6100, VK_TAB, 0x0f, true) &&
+        !Peer::LateAt(input, 6200, VK_TAB, 0x0f, false) && !Peer::LateAt(input, 6300, VK_LMENU, 0x38, false),
+        "A window that does not answer kept Alt+Tab");
+  Check(Peer::LateAt(input, 6400, 'B', 0x30, false), "A release for the desktop went to Windows");
+  Check(!Peer::LateAt(input, 6500, VK_LSHIFT, 0x2a, true), "A window that does not answer kept Shift");
+  Peer::Deliver(input);
+  Check(events.size() == 4 && Number(events[0], "vk") == 'A' && Number(events[2], "vk") == 'B' && Down(events[2]) && !Down(events[3]),
+        "What was typed before the limit was not told");
+  // It answers again with Shift still down: the desktop hears of Shift with the next key.
+  Check(Peer::LateAt(input, 6600, 'C', 0x2e, true) && Peer::LateAt(input, 6700, 'C', 0x2e, false) &&
+        !Peer::LateAt(input, 6800, VK_LSHIFT, 0x2a, false), "The keyboard did not come back");
+  Peer::Deliver(input);
+  Check(events.size() == 8 && Number(events[4], "vk") == VK_LSHIFT && Down(events[4]) && Number(events[5], "vk") == 'C' &&
+        Number(events[7], "vk") == VK_LSHIFT && !Down(events[7]), "Shift held over a pause was lost");
+
+  // Another window came to the front: what was typed here is told, then the end.
+  events.clear();
+  Peer::Late(input, 'B', 0x30, true);
+  KBDLLHOOKSTRUCT elsewhere{};
+  elsewhere.vkCode = 'C';
+  elsewhere.scanCode = 0x2e;
+  Check(!Peer::Take(input, WM_KEYDOWN, elsewhere, false), "Another window's key was taken");
+  Check(!input.captured(), "The end of a capture waited for the window thread");
+  Peer::Deliver(input);
+  Check(events.size() == 3 && type(0) == "input" && type(1) == "input.reset" && type(2) == "capture.released",
+        "The end of a capture did not follow its keys");
+  input.Capture(nullptr, false);
+  Check(events.size() == 3, "The end of a capture was told twice");
+
+  // The window thread ends it: what waits is told first as well.
+  events.clear();
+  Peer::Begin(input);
+  Peer::Late(input, 'D', 0x20, true);
+  input.Capture(nullptr, false);
+  Check(events.size() == 3 && type(0) == "input" && type(1) == "input.reset" && type(2) == "capture.released",
+        "A key typed before the capture ended was lost");
+
+  // Ended by what a key led to: the keys after it are nobody's, the end is told once.
+  events.clear();
+  Peer::Begin(input);
+  endOnX = true;
+  for (const UINT vk : {UINT('W'), UINT('X'), UINT('Y')}) { Peer::Late(input, vk, 0x11, true); Peer::Late(input, vk, 0x11, false); }
+  Peer::Deliver(input);
+  Check(events.size() == 5 && Number(events[2], "vk") == 'X' && type(3) == "input.reset" && type(4) == "capture.released",
+        "Keys outlived the capture that one of them ended");
+  // Ended by the hook's thread and by a key of the same batch: still told once.
+  events.clear();
+  Peer::Begin(input);
+  endOnX = true;
+  Peer::Late(input, 'X', 0x2d, true);
+  Peer::Take(input, WM_KEYDOWN, elsewhere, false);
+  Peer::Deliver(input);
+  Check(events.size() == 3 && type(1) == "input.reset" && type(2) == "capture.released", "An end was lost or told twice");
+  Check(!input.captured(), "Memory test acquired an OS hook");
+}
+
 int main() {
   try {
     DedicatedLanguageKeys();
@@ -466,6 +591,7 @@ int main() {
     RelativeToggleQueueOwnership();
     ReentrantCaptureReturn();
     KeysDownBeforeCapture();
+    KeysThatWait();
     std::cout << "{\"kind\":\"substituted-keyboard-dispatch\",\"checks\":" << checks
               << ",\"osHookInstalled\":false,\"osInputInjected\":false,"
                  "\"physicalKeyboardVerified\":false,\"guestImeVerified\":false}\n";
