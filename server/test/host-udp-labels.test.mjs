@@ -158,10 +158,28 @@ test('A rate that stepped back at the limit of its path is named with the rate i
 
 test('The label of a rate at its path limit reads what the Host records', { skip: !hostSources }, () => {
   const record = readFileSync(source('path_edge_record.hpp'), 'utf8'), agent = readFileSync(source('agent.hpp'), 'utf8');
-  assert.match(record, /pathEdgeAction = 278;/);
-  assert.match(record, /Row \{ uint32_t kbps = 0, queueMs = 0, more = 0;/);
+  assert.match(record, /pathEdgeAction = 278\b/);
+  assert.match(record, /Row \{ uint32_t kbps = 0, queueMs = 0, more = 0, noiseMs = 0;/);
   assert.match(agent, /\{"action",pathEdgeAction\},\{"ok",true\},\{"expected",row\.kbps\},\{"stale",row\.queueMs\},\{"items",row\.more\}/);
   assert.ok(hostActions[278]);
+});
+
+// path-floor-v1 (the same record): the path became longer, and no cut of the rate could change that.
+test('A rate restored on a path that became longer is named with how much longer', () => {
+  const [longer, varies, bare] = entries([
+    { action: 287, ok: true, expected: 24000, stale: 80, items: 0, format: 0 }, { action: 287, ok: true, expected: 9800, stale: 31, items: 2, format: 14 }, { action: 287, ok: true }]);
+  assert.equal(longer.title, 'Host 작업 · 길어진 회선의 지연을 새 기준으로 삼음');
+  assert.deepEqual(longer.detail, ['회선 지연이 80ms 길어진 채로 이어짐', '목표 24.0Mbps']);
+  assert.notEqual(longer.failure, true, 'the rule at work is no failure');
+  assert.deepEqual(varies.detail, ['회선 지연이 31ms 길어진 채로 이어짐', '목표 9.8Mbps', '회선 지연이 저절로 14ms씩 오르내림', '그 사이 2번 더 있었음']);
+  assert.deepEqual(bare.detail, [], 'a row without its numbers shows none');
+});
+
+test('The label of a longer path reads what the Host records', { skip: !hostSources }, () => {
+  const record = readFileSync(source('path_edge_record.hpp'), 'utf8'), agent = readFileSync(source('agent.hpp'), 'utf8');
+  assert.match(record, /pathFloorAction = 287;/);
+  assert.match(agent, /\{"action",pathFloorAction\},\{"ok",true\},\{"expected",row\.kbps\},\{"stale",row\.queueMs\},\{"items",row\.more\},\{"format",row\.noiseMs\}/);
+  assert.ok(hostActions[287]);
 });
 
 // office-rate-v1 (apps/windows_host/src/office_rate_record.hpp): a desktop at work, whose pages set the rate.

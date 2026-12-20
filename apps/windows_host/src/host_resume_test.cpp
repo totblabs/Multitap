@@ -84,12 +84,19 @@ int main() {
       BrokerReconnectWait spread; require(spread.next(true, 0, 0) == 200 && BrokerReconnectWait().next(true, 0, 1000) == 300, "The jitter does not spread the first dial");
       ++passed;
     }
-    { // A dial that got through ends the steps; a broker that keeps closing with 1012 is not dialled faster.
+    { // A dial that got through ends the steps. A channel lost again soon after is dialled fast too, three times in
+      // rearmMs: a broker that keeps closing with 1012 is not dialled faster than once per 15 s on average.
       BrokerReconnectWait wait;
-      require(wait.next(true, 0, 500) == 250, "First restart step");
-      wait.connected();
-      require(wait.next(true, 5000, 500) == 2000, "A second restart close within rearmMs was dialled fast");
-      require(wait.next(true, 5000 + BrokerReconnectWait::rearmMs, 500) == 250, "A later restart did not dial fast again");
+      for (const uint64_t at : {0u, 1000u, 9000u}) {
+        require(wait.next(true, at, 500) == 250 && wait.next(false, at + 250, 500) == 500, "A channel lost again soon did not start its steps anew");
+        wait.connected();
+      }
+      require(wait.next(true, 14000, 500) == 2000 && wait.next(true, BrokerReconnectWait::rearmMs - 1, 500) == 2000, "A fourth loss within rearmMs was dialled fast");
+      require(wait.next(true, BrokerReconnectWait::rearmMs, 500) == 250, "A later restart did not dial fast again"); wait.connected();
+      require(wait.next(true, BrokerReconnectWait::rearmMs + 999, 500) == 2000 && wait.next(true, BrokerReconnectWait::rearmMs + 1000, 500) == 250, "The second loss was not counted from its own time");
+      // Closed with 1012 as soon as it is back, for ten minutes.
+      BrokerReconnectWait flood; unsigned fast = 0; for (uint64_t now = 0; now < 600000;) { const auto value = flood.next(true, now, 500); fast += value < 2000; flood.connected(); now += value + 20; }
+      require(fast <= 600000 / 15000 + BrokerReconnectWait::sequences, "A broker that keeps closing was dialled faster than once per 15 s on average");
       ++passed;
     }
     { // A dial of a fast sequence waits less long for a connection; every other dial keeps the released 8 s.

@@ -1,0 +1,91 @@
+# The tests of the Windows and Android app: every Dart test on Windows, in four groups side by side
+# (tools/run-client-tests.ps1), and the Kotlin tests of the Android side on Linux.
+#
+# Nothing is built for release or published, and no server or Host is used.
+name: App tests
+
+on:
+  push:
+    branches: [main, 'app-tests-*']
+    paths: ['apps/windows_client/**', 'tools/run-client-tests.ps1', '.github/workflows/app-tests.yml']
+  pull_request:
+    paths: ['apps/windows_client/**', 'tools/run-client-tests.ps1', '.github/workflows/app-tests.yml']
+  workflow_dispatch:
+
+permissions: {}
+
+concurrency:
+  group: app-tests-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  dart:
+    name: Dart tests, group ${{ matrix.group }}
+    runs-on: windows-2025
+    timeout-minutes: 40
+    permissions:
+      contents: read
+    strategy:
+      fail-fast: false
+      matrix:
+        group: [0, 1, 2, 3]
+    defaults:
+      run:
+        shell: pwsh
+    steps:
+      # The tests compare files byte for byte.
+      - run: git config --global core.autocrlf false
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Flutter
+        run: |
+          $version = [regex]::Match((Get-Content -Raw tools/setup-flutter.ps1), "(?m)^\`$sdkVersion = '([^']+)'").Groups[1].Value
+          if (-not $version) { throw 'tools/setup-flutter.ps1 names no version' }
+          git clone --quiet --depth 1 --branch $version https://github.com/flutter/flutter.git "$env:RUNNER_TEMP\flutter"
+          Set-Location apps/windows_client
+          & "$env:RUNNER_TEMP\flutter\bin\flutter.bat" --suppress-analytics pub get
+          exit $LASTEXITCODE
+      - name: Tests
+        run: |
+          New-Item -ItemType Directory -Force app-test-logs | Out-Null
+          powershell -NoProfile -ExecutionPolicy Bypass -File tools/run-client-tests.ps1 -LogRoot app-test-logs -ToolRoot "$env:RUNNER_TEMP" -Group ${{ matrix.group }} -Parallel 1 -Concurrency 4
+          exit $LASTEXITCODE
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: always()
+        with:
+          name: app-tests-${{ matrix.group }}
+          path: app-test-logs
+          retention-days: 14
+
+  kotlin:
+    name: Kotlin tests
+    runs-on: ubuntu-24.04
+    timeout-minutes: 40
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Tests
+        run: |
+          version=$(sed -n "s/^\$sdkVersion = '\(.*\)'/\1/p" tools/setup-flutter.ps1)
+          git clone --quiet --depth 1 --branch "$version" https://github.com/flutter/flutter.git "$RUNNER_TEMP/flutter"
+          export PATH="$RUNNER_TEMP/flutter/bin:$PATH" JAVA_HOME="$JAVA_HOME_21_X64"
+          cd apps/windows_client
+          flutter --suppress-analytics pub get
+          flutter --suppress-analytics build apk --config-only --debug --target lib/android_main.dart
+          cd android
+          bash ./gradlew --no-daemon :app:testDebugUnitTest
+      - name: Results
+        if: always()
+        run: |
+          python3 - <<'PY' | tee -a "$GITHUB_STEP_SUMMARY"
+          import glob, xml.etree.ElementTree as E
+          n = [0, 0, 0, 0]
+          for f in glob.glob('apps/windows_client/build/app/test-results/testDebugUnitTest/*.xml'):
+              t = E.parse(f).getroot(); n = [a + int(t.get(k, 0)) for a, k in zip(n, ('tests', 'failures', 'errors', 'skipped'))]
+          print('Kotlin: %d tests, %d failures, %d errors, %d skipped' % tuple(n))
+          raise SystemExit(n[0] == 0)
+          PY

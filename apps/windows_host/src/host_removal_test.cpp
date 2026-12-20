@@ -46,7 +46,11 @@ class Machine final:public Access {
   bool installerRunning()override{++calls;return installer;}
   bool foreignLock=false;   // installerRunning() saw a lock that is not ours and ignored it
   bool foreignLockIgnored()override{return foreignLock;}
-  bool serviceStopped()override{++calls;return stopped;}
+  unsigned programsClosed=0;
+  bool stopAsked=false;
+  // Never before the service was asked: its worker may be putting the display back.
+  void closePrograms()override{check(stopAsked,"programs ended before the service had stopped");++programsClosed;}
+  bool serviceStopped()override{++calls;stopAsked=true;return stopped;}
   bool displayAtRest()override{++calls;return atRest;}
   std::vector<Node> ownedNodes()override{++calls;return ledger;}
   Presence inspect(const Node& node)override{
@@ -136,7 +140,7 @@ void upgrades(){
     {L"--remove=",L"--upgrading=",L"--product="+Product},{L"--remove=ALL",L"--upgrading=",L"--product="+Newer},{},{L"--remove=ALL",L"--upgrading=",L"--product="+Product,L"--extra"}};
   for(const auto& arguments:refused){
     Machine m;const auto result=cleanup(m,parseRequest(arguments,Product));
-    check(text(result.outcome)=="skipped"&&m.calls==0&&m.untouched()&&!result.reason.empty(),"a run that is not a real removal neither asks nor changes anything");
+    check(text(result.outcome)=="skipped"&&m.calls==0&&m.untouched()&&!m.programsClosed&&!result.reason.empty(),"a run that is not a real removal neither asks nor changes anything");
   }
   {Machine m;const auto result=cleanup(m,parseRequest({L"--remove=ALL",L"--upgrading="+Newer,L"--product="+Product},Product));
    check(result.reason=="upgrade"&&resultJson(result)=="{\"kind\":\"host-removal-cleanup\",\"outcome\":\"skipped\",\"reason\":\"upgrade\",\"nodes\":{\"removed\":0,\"gone\":0,\"pending\":0,\"unknown\":0,\"foreign\":0},\"packages\":{\"removed\":0,\"kept\":0,\"failed\":0},\"certificate\":\"none\",\"certificateEntries\":0,\"state\":\"kept\"}","an update reports that it was skipped as an update");}
@@ -145,7 +149,7 @@ void upgrades(){
   // The Multitap installer is running (install or update): even a command line
   // that says removal changes nothing.
   {Machine m;m.installer=true;const auto result=cleanup(m,removal());
-   check(text(result.outcome)=="skipped"&&result.reason=="installer_running"&&m.calls==1&&m.untouched(),"nothing is cleaned while the Multitap installer runs");}
+   check(text(result.outcome)=="skipped"&&result.reason=="installer_running"&&m.calls==1&&m.untouched(),"nothing is cleaned while the Multitap installer runs");check(!m.programsClosed,"an install keeps its programs");}
 }
 
 void removals(){
@@ -153,6 +157,7 @@ void removals(){
   {Machine m;const auto result=cleanup(m,removal());
    check(text(result.outcome)=="cleaned"&&result.reason.empty()&&result.nodesRemoved==1&&result.packagesRemoved==1&&text(result.certificate)=="removed"&&result.certificateEntries==2&&text(result.state)=="removed","a real removal takes everything Multitap installed");
    check(m.devices.empty()&&m.store.empty()&&m.certificates.empty()&&m.trust.empty()&&!m.stateFiles&&m.ledger.empty(),"nothing of Multitap's is left");
+   check(m.programsClosed==1,"the tray and Host settings end with the product");
    check(m.log==list({"node:ROOT\\DISPLAY\\0004","forget:ROOT\\DISPLAY\\0004","package:oem12.inf","certificate:Root","forget-trust:Root","certificate:TrustedPublisher","forget-trust:TrustedPublisher","state"}),"the node first, then its package, then the trust, then the records");
    check(resultJson(result)=="{\"kind\":\"host-removal-cleanup\",\"outcome\":\"cleaned\",\"reason\":\"\",\"nodes\":{\"removed\":1,\"gone\":0,\"pending\":0,\"unknown\":0,\"foreign\":0},\"packages\":{\"removed\":1,\"kept\":0,\"failed\":0},\"certificate\":\"removed\",\"certificateEntries\":2,\"state\":\"removed\"}","result shape");}
   // A second recorded node (an interrupted earlier install) and both driver versions in the store.
@@ -189,7 +194,7 @@ void removals(){
 void blocked(){
   // A stream is running: the service has not stopped. Nothing is removed.
   {Machine m;m.stopped=false;const auto result=cleanup(m,removal());
-   check(text(result.outcome)=="blocked"&&result.reason=="service_running"&&m.untouched()&&m.calls==2,"nothing is removed while the Host service runs");}
+   check(text(result.outcome)=="blocked"&&result.reason=="service_running"&&m.untouched()&&m.calls==2,"nothing is removed while the Host service runs");check(m.programsClosed==1,"the files go even then, so the programs end");}
   // The service stopped but the stream's display layout was not put back.
   {Machine m;m.atRest=false;const auto result=cleanup(m,removal());
    check(text(result.outcome)=="blocked"&&result.reason=="display_restore_pending"&&m.untouched()&&m.calls==3,"nothing is removed while a display layout waits to be restored");}
@@ -285,6 +290,15 @@ void trust(){
 }
 }
 
+// Which running programs a removal ends.
+void programs(){
+  const std::wstring root=L"C:\\Program Files\\Multitap\\Host\\";
+  check(hostProgram(L"c:\\program files\\multitap\\host\\bin\\MultitapHost.exe",L"MultitapHost.exe",root),"a program in the install's folder is ours");
+  check(hostProgram(L"C:\\Config.Msi\\555cc.rbf",L"MultitapHost.exe",root)&&hostProgram(L"d:\\config.msi\\1.rbf",L"MULTITAPHOSTSETTINGS.EXE",root),"a program of an earlier install, moved away by Windows Installer, is ours");
+  check(!hostProgram(L"C:\\Config.Msi\\555cc.rbf",L"notepad.exe",root)&&!hostProgram(L"C:\\Users\\a\\Config.Msi\\x.rbf",L"MultitapHost.exe",root),"another product's program, or another folder, is not");
+  check(!hostProgram(L"C:\\Program Files\\Multitap\\Client\\Multitap.exe",L"Multitap.exe",root)&&!hostProgram(L"C:\\Program Files\\Multitap\\Host",L"MultitapHost.exe",root)&&!hostProgram(L"",L"MultitapHost.exe",root)&&!hostProgram(L"C:\\x\\y.exe",L"y.exe",L""),"the app, the folder itself, an unknown path and an unknown folder are not");
+}
+
 // Any user can create Global\MultitapHostInstaller
 // (or the device-install lock) first. Only a lock of ours (opened, owned by
 // SYSTEM or Administrators) is an installer; any other is ignored and never
@@ -300,8 +314,15 @@ void squattedLocks(){
   {Machine m;m.installer=true;const auto result=cleanup(m,removal());
    check(result.reason=="installer_running"&&!result.foreignLock&&m.certificates.size()==2,"a real installer of ours still stops the removal");}
 }
+// The records as the service writes them (native_display_journal.hpp, native_stream_profile).
+void phases(){
+  check(recordPhase("{\"schema\":2,\"provider\":\"libvirtualdisplay-1.6.4\",\"deviceInstanceId\":\"ROOT\\\\DISPLAY\\\\0000\",\"generation\":7,\"phase\":\"stopped\",\"baselineSha256\":\"\",\"outputs\":[{\"id\":\"0\",\"width\":1600,\"height\":900}]}")=="stopped","a stopped display is read as stopped");
+  check(recordPhase("{\"phase\":\"restored\"}")=="restored"&&recordPhase("{\"phase\":\"a phase longer than a short string holds in place\"}")=="a phase longer than a short string holds in place","a phase is read whole");
+  check(recordPhase("{\"phase\":\"\"}")=="unknown"&&recordPhase("{}")=="unknown"&&recordPhase("{\"phase\":3}")=="unknown","a record without a phase is unknown");
+  bool refused=false;try{(void)recordPhase("phase");}catch(...){refused=true;}check(refused,"bytes that are no record are refused");
+}
 int main(){
-  requests();upgrades();removals();blocked();trust();squattedLocks();
+  requests();phases();upgrades();removals();blocked();trust();programs();squattedLocks();
   std::printf("checks=%u failed=%u\n",checks,failed);
   return failed?1:0;
 }

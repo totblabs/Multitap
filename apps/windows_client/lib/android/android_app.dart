@@ -7,6 +7,7 @@ import 'package:flutter/services.dart';
 import '../data/appearance_settings.dart';
 import '../data/broker_api.dart';
 import '../data/notices.dart';
+import '../data/own_sign_in.dart';
 import 'android_notices.dart';
 import '../data/broker_probe.dart';
 import '../data/broker_transport.dart';
@@ -18,6 +19,7 @@ import '../data/console_resume.dart';
 import '../data/desktop_mapping.dart';
 import '../data/desktop_previews.dart';
 import '../data/desktop_watch.dart';
+import '../data/earlier_ends.dart';
 import '../models/vm_resources.dart';
 import '../data/product_updates.dart'
     show UpdateFailure, ProductRelease, ProductUpdates;
@@ -159,6 +161,10 @@ class _AndroidVdiAppState extends State<AndroidVdiApp>
     super.initState();
     WidgetsBinding.instance.addObserver(this);
     AppLanguageController.instance.addListener(_languageChanged);
+    // The scene reaches under the system bars (androidSystemBars). Android 15
+    // does it by itself; before that the bar under the first screen was a
+    // plain strip until a remote screen had been open once.
+    unawaited(SystemChrome.setEnabledSystemUIMode(SystemUiMode.edgeToEdge));
     AndroidApplication.channel.setMethodCallHandler((call) async {
       if (!mounted) return;
       if (call.method == 'authenticationEvent') {
@@ -370,17 +376,25 @@ class _AndroidVdiAppState extends State<AndroidVdiApp>
 /// How often the list is read while the live channel is down.
 const androidFallbackPollInterval = Duration(seconds: 15);
 
+final _earlierEnds = EarlierEnds.android();
+
 /// The app's broker client: automatic client diagnostics (fixed fields, no
 /// content) as on Windows, and what this app asks of each connection.
 HttpBrokerApi androidBrokerApi(
   Uri origin, {
   required String? Function() diagnosticsVersion,
+  OwnSignIn? ownSignIn,
   @visibleForTesting HttpClient? client,
 }) => HttpBrokerApi(
   origin: origin,
   client: client,
   enableDiagnostics: true,
   diagnosticsVersion: diagnosticsVersion,
+  // android-ends-v1: why an earlier run of the app ended, told once per run.
+  earlierEnds: _earlierEnds,
+  // own-sign-in-v1: the sign-in an ended run of this app left behind is
+  // replaced without asking.
+  ownSignIn: ownSignIn,
   // Committed text input where the Host offers it.
   requestTextInput: true,
   requestPcLoginReplacement: true,
@@ -601,7 +615,6 @@ class _AndroidHomeState extends State<AndroidHome> with WidgetsBindingObserver {
           ? (NoticeCenter(
               api: api as NoticeBrokerApi,
               token: token,
-              clock: widget.clock,
               pushConnected: () => _watch?.connected == true,
             )..start())
           : null;
@@ -1396,6 +1409,7 @@ class _AndroidHomeState extends State<AndroidHome> with WidgetsBindingObserver {
         androidBrokerApi(
           origin,
           diagnosticsVersion: () => androidDiagnosticVersion(_version),
+          ownSignIn: _store.ownSignIn,
         );
     if (!mounted || request != _loginRequestRevision) {
       nextApi.close();

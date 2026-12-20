@@ -189,6 +189,28 @@ class UdpProbeTest {
         }
     }
 
+    @Test fun passedEarly() {
+        run {
+            val sim = ProbeSim(); sim.start(); sim.until(0); sim.answer { 10 }; sim.ack(); sim.until(409)
+            assertTrue("Two PONGs are not enough yet", !sim.probe.passed())
+            sim.until(410)
+            assertTrue("The third PONG opens the path, with the burst still running", sim.probe.passed() && sim.probe.report().code == 0)
+            sim.until(7000)
+            assertTrue("The burst goes on measuring", sim.probe.passed() && sim.pings().size == 25 && sim.probe.report().lossPct == 0)
+        }
+        run {
+            val sim = ProbeSim(); sim.start(); sim.until(0); sim.answer { sequence -> if (sequence < 2) 10 else -1 }; sim.ack(); sim.until(5799)
+            assertTrue("Two PONGs wait for the end of the burst", !sim.probe.passed())
+            sim.until(5800)
+            assertTrue("The end of the burst takes any PONG", sim.probe.passed())
+        }
+        run { val sim = ProbeSim(); sim.start(); sim.until(0); sim.ack(); sim.until(7000); assertTrue("No PONG, no path", !sim.probe.passed()) }
+        run {
+            val sim = ProbeSim(); sim.start(); sim.until(0); sim.answer { 10 }; sim.ack(); sim.until(1000); sim.probe.socketLost()
+            assertTrue("A socket lost in the burst opens nothing", !sim.probe.passed())
+        }
+    }
+
     @Test fun waitingForTheHost() {
         run {
             val sim = ProbeSim(); sim.start(); sim.until(0); sim.answer { 450 }; sim.ack(); sim.until(7000)

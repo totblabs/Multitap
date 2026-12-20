@@ -780,7 +780,12 @@ struct Capture::Modern {
     // deliverEveryComposedFrame took effect on this session (diagnostics: stream.stats captureMinInterval).
     bool intervalSet=false;
     std::unique_ptr<capture::AreaScaler> scaler;
-    ~Surface(){try{if(pool)pool.FrameArrived(arrived);if(session)session.Close();if(pool)pool.Close();}catch(...) {}}
+    // still-repaint-v1: the newest frame a resting loop took from the pool (Modern::hold), and the dirty rectangles
+    // of every frame it took since the last one read back (heldDirtyKnown false: some of them could not say).
+    winrt::Windows::Graphics::Capture::Direct3D11CaptureFrame held{nullptr};
+    std::vector<capture::PixelRect> heldDirty;bool heldDirtyKnown=false;
+    ~Surface(){try{if(held)held.Close();}catch(...) {}
+      try{if(pool)pool.FrameArrived(arrived);if(session)session.Close();if(pool)pool.Close();}catch(...) {}}
   };
   std::shared_ptr<Signal> signal=std::make_shared<Signal>();
   Com<ID3D11Device> device;
@@ -826,7 +831,7 @@ struct Capture::Modern {
     EnumDisplayMonitors(nullptr,nullptr,[](HMONITOR monitor,HDC,LPRECT bounds,LPARAM value)->BOOL{reinterpret_cast<decltype(monitors)*>(value)->push_back({monitor,*bounds});return TRUE;},reinterpret_cast<LPARAM>(&monitors));
     const auto factory=winrt::get_activation_factory<GraphicsCaptureItem,IGraphicsCaptureItemInterop>();
     uint64_t covered=0;
-    stages.itemMs=captureLapMs(lap);
+    stages.itemMs=stages.listMs=captureLapMs(lap);
     for(const auto& [monitor,bounds]:monitors){RECT overlap{};if(!IntersectRect(&overlap,&source,&bounds))continue;
       // Selected monitors must be complete; never capture a neighbouring display
       // through an overlapping or partially clipped topology.
@@ -934,6 +939,19 @@ struct Capture::Modern {
     }
     cursor.reset();refreshAll=false;
   }
+  // still-repaint-v1: takes the frames that arrived and keeps the newest one unread. The pool has two buffers, and
+  // Windows hands over nothing newer while both are full (measured 2026-12-19, Windows 11 24H2: the latest picture
+  // comes once a buffer is given back). Without this a tick after a rest would read an old frame and show the change
+  // one rest later. One buffer is held, the other stays free.
+  void hold(){
+    for(auto& surface:surfaces)for(int n=0;n<3;++n){
+      auto frame=surface->pool.TryGetNextFrame();if(!frame)break;
+      if(!surface->held){surface->heldDirty.clear();surface->heldDirtyKnown=surface->dirtyReporting;}
+      if(surface->heldDirtyKnown)surface->heldDirtyKnown=collectDirtyRegions(frame,surface->heldDirty);
+      if(surface->held)surface->held.Close();
+      surface->held=std::move(frame);
+    }
+  }
   // gpuTick: the frames of this tick only go to the composer (no readback).
   bool render(HDC target,std::span<uint8_t> pixels,int width,int height,RECT source,std::span<uint8_t> nv12,double& convertMs,double* readbackMs=nullptr,bool gpuTick=false) {
     bool updated=false;const bool direct=!nv12.empty();
@@ -946,6 +964,8 @@ struct Capture::Modern {
         // capture-dirty-v1: the dirty rectangles of every frame taken; their
         // union describes the newest frame against the last one read back.
         std::vector<capture::PixelRect> dirty;bool dirtyKnown=surface->dirtyReporting;
+        // What a resting loop took before this tick comes first (hold()).
+        if(surface->held){latest=std::move(surface->held);surface->held=nullptr;dirty.swap(surface->heldDirty);surface->heldDirty.clear();dirtyKnown=surface->heldDirtyKnown;}
         for(int n=0;n<3;++n){auto frame=surface->pool.TryGetNextFrame();if(!frame)break;if(dirtyKnown)dirtyKnown=collectDirtyRegions(frame,dirty);if(latest)latest.Close();latest=std::move(frame);}
         if(!latest)continue;
         arrivedUs=std::max(arrivedUs,signal->arrivedUs.load(std::memory_order_relaxed));
@@ -1055,6 +1075,7 @@ bool Capture::minUpdateIntervalSet()const{return modern_&&!modern_->surfaces.emp
 uint64_t Capture::lastArrivedUs()const{return modern_?modern_->arrivedUs:0;}
 bool Capture::dirtyReadback()const{return modern_&&!modern_->surfaces.empty()&&std::all_of(modern_->surfaces.begin(),modern_->surfaces.end(),[](const auto& s){return s->dirtyReporting;});}
 HANDLE Capture::frameEvent()const{return modern_?modern_->signal->handle:nullptr;}
+bool Capture::holdFrames()noexcept{if(!modern_)return false;try{modern_->hold();return true;}catch(...){return false;}}
 std::optional<uint64_t> Capture::adapterLuid()const{return modern_?modern_->adapter:std::nullopt;}
 bool Capture::raiseGpuThreadPriority(){if(!modern_||modern_->warp)return false;Com<IDXGIDevice> dxgi;return SUCCEEDED(modern_->device.As(&dxgi))&&SUCCEEDED(dxgi->SetGPUThreadPriority(7));}
 ID3D11Device* Capture::gpuDevice()const{return modern_&&!modern_->warp?modern_->device.Get():nullptr;}

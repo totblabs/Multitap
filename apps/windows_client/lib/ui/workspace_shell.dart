@@ -70,6 +70,10 @@ class _StartFlow {
   bool console = false;
 }
 
+/// spare-window-v1: how long the question before a connection has been on the
+/// screen when its window starts being made.
+const prepareWindowAfter = Duration(milliseconds: 250);
+
 /// What this client is doing for one desktop right now: its tile says so
 /// beside a moving mark until the work ends ([DesktopActions.working]).
 enum _TileWork { console, window, hostUpdate }
@@ -105,6 +109,7 @@ class WorkspaceShell extends StatefulWidget {
     this.onConfigureDisplays,
     this.onPrepareConsole,
     this.onOpenWindow,
+    this.onPrepareWindow,
     this.onOpenConsole,
     this.onEndConsoles,
     this.onConnectTracks,
@@ -265,6 +270,10 @@ class WorkspaceShell extends StatefulWidget {
     StreamOptions options,
   )?
   onOpenWindow;
+
+  /// The question before a connection is on the screen: its window may be made
+  /// ahead, hidden. Null: the answer was no.
+  final void Function(DesktopMachine? machine)? onPrepareWindow;
   final Future<SessionWindowOpenResult?> Function(DesktopMachine machine)?
   onOpenConsole;
 
@@ -1398,6 +1407,22 @@ class _WorkspaceShellState extends State<WorkspaceShell> {
         widget.onOpenWindow == onOpenWindow &&
         widget.onConnectTracks == onTracks;
     final messenger = ScaffoldMessenger.maybeOf(context);
+    // Making a window holds this one for a moment: after the question has come
+    // up, and not for a connection that waits for the previous one first.
+    final onPrepare = onOpenWindow == null || _readiness(current).settling
+        ? null
+        : widget.onPrepareWindow;
+    var asked = false;
+    final ahead = onPrepare == null
+        ? null
+        : Timer(prepareWindowAfter, () {
+            asked = true;
+            onPrepare(current);
+          });
+    void leaveNoneBehind() {
+      if (asked) onPrepare?.call(null);
+    }
+
     _streamConnectPromptOpen = true;
     var accepted = false;
     try {
@@ -1414,14 +1439,19 @@ class _WorkspaceShellState extends State<WorkspaceShell> {
             );
     } finally {
       _streamConnectPromptOpen = false;
+      ahead?.cancel();
     }
-    if (!accepted || !owned()) return;
+    if (!accepted || !owned()) {
+      leaveNoneBehind();
+      return;
+    }
     final latest = widget.machines
         .where((value) => value.id == current.id && value.kind == current.kind)
         .firstOrNull;
     if (latest == null || !eligible(latest)) {
       // The desktop's state changed while the question was open: said, the
       // same way as before the question.
+      leaveNoneBehind();
       messenger?.showSnackBar(
         SnackBar(content: KeepAllText(l10n.connectionReadinessChangedCheckList)),
       );
@@ -1430,6 +1460,8 @@ class _WorkspaceShellState extends State<WorkspaceShell> {
     // Agreed only for the state that was asked about: a screen that needs the
     // takeover only now gets its own question later.
     await connect(latest, asksHandover);
+    // Nor does a yes that opened nothing after all.
+    leaveNoneBehind();
   }
 
   /// The one question before a Windows screen held by RDP is taken over.

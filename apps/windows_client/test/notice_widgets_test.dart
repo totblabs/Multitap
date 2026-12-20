@@ -1,10 +1,14 @@
+import 'dart:io' show HttpDate;
+
 import 'package:flutter/gestures.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
+import 'package:multitap_client/app.dart';
 import 'package:multitap_client/data/appearance_settings.dart';
 import 'package:multitap_client/data/broker_api.dart';
 import 'package:multitap_client/data/notices.dart';
+import 'package:multitap_client/data/server_clock.dart';
 import 'package:multitap_client/data/session_windows.dart';
 import 'package:multitap_client/data/window_close_guard.dart';
 import 'package:multitap_client/models/desktop_machine.dart';
@@ -17,6 +21,7 @@ import 'package:multitap_client/ui/session_window.dart';
 import 'package:multitap_client/ui/themed_app.dart';
 import 'package:multitap_client/ui/workspace_shell.dart';
 
+import 'auth_flow_test.dart' show TestBroker, TestLoginMemory, fixtureOrigin;
 import 'notices_test.dart'
     show FakeNotices, FakeRemovableNotices, hex, wire;
 import 'session_recovery_test.dart' show mockPresentation;
@@ -270,6 +275,23 @@ class _SessionApi extends Fake implements BrokerApi, NoticeBrokerApi {
       notices_.markNoticesSeen(token, ids);
   @override
   void close() {}
+}
+
+class _LauncherApi extends TestBroker implements NoticeBrokerApi {
+  final notices_ = FakeNotices();
+  @override
+  Future<List<BrokerNotice>> notices(String token) => notices_.notices(token);
+  @override
+  Future<void> markNoticesSeen(String token, List<String> ids) =>
+      notices_.markNoticesSeen(token, ids);
+}
+
+/// What the server's clock says, with this PC's [hours] ahead of it.
+DateTime serverSaysHoursAgo(int hours) {
+  final there = DateTime.now().toUtc().subtract(Duration(hours: hours));
+  noteServerTime(HttpDate.format(there));
+  addTearDown(forgetServerTime);
+  return there;
 }
 
 class _Guard implements WindowCloseGuard {
@@ -743,6 +765,76 @@ void main() {
     expect(find.byKey(const Key('notice-banner')), findsNothing);
     // The window's own controls still work under where the banner was.
     expect(find.text('원격 창 닫기'), findsOneWidget);
+  });
+
+  noticeTest('a session window times notices by the server, not by a PC clock that is hours ahead', (
+    t,
+  ) async {
+    final messenger =
+        TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger;
+    mockPresentation();
+    messenger.setMockMethodCallHandler(
+      SessionWindows.channel,
+      (_) async => null,
+    );
+    addTearDown(
+      () => messenger.setMockMethodCallHandler(SessionWindows.channel, null),
+    );
+    final there = serverSaysHoursAgo(3);
+    final api = _SessionApi();
+    api.notices_.list = [
+      BrokerNotice.parse({
+        ...wire(2, title: '방금 온 공지'),
+        'sentAt': there.subtract(const Duration(minutes: 1)).toIso8601String(),
+        'expiresAt': there.add(const Duration(hours: 1)).toIso8601String(),
+      })!,
+    ];
+    await t.pumpWidget(
+      MaterialApp(
+        builder: PrimaryRegionScope.builder,
+        home: SessionWindow(
+          launch: SessionWindowLaunch.fromMap(launch().toMap()),
+          api: api,
+          guard: _Guard(),
+        ),
+      ),
+    );
+    await settle(t);
+    expect(find.byKey(const Key('notice-banner')), findsOneWidget);
+    expect(find.text('방금 온 공지'), findsOneWidget);
+  });
+
+  noticeTest('the launcher times notices by the server, not by a PC clock that is hours ahead', (
+    t,
+  ) async {
+    final there = serverSaysHoursAgo(3);
+    final api = _LauncherApi()
+      ..notices_.list = [
+        BrokerNotice.parse({
+          ...wire(1, title: '방금 온 공지'),
+          'sentAt': there.subtract(const Duration(minutes: 1)).toIso8601String(),
+          'expiresAt': there.add(const Duration(hours: 1)).toIso8601String(),
+        })!,
+      ];
+    t.view.physicalSize = const Size(1440, 900);
+    t.view.devicePixelRatio = 1;
+    addTearDown(t.view.resetPhysicalSize);
+    addTearDown(t.view.resetDevicePixelRatio);
+    await t.pumpWidget(
+      MultitapApp(
+        api: api,
+        serverOrigin: fixtureOrigin,
+        loginMemory: TestLoginMemory(),
+      ),
+    );
+    await t.pumpAndSettle();
+    await t.enterText(find.byKey(const Key('sign-in-id')), 'alice');
+    await t.enterText(find.byKey(const Key('sign-in-password')), 'secret-pass');
+    await t.tap(find.byKey(const Key('login-submit')));
+    await t.pumpAndSettle();
+    expect(find.byKey(const Key('workspace-account')), findsOneWidget);
+    expect(find.byKey(const Key('notice-banner')), findsOneWidget);
+    expect(find.text('방금 온 공지'), findsOneWidget);
   });
 
   // ---- 지우기 in the list.

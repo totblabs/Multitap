@@ -273,6 +273,27 @@ void main() {
       expect(broker.inventoryTokens, isEmpty);
     },
   );
+  testWidgets(
+    'a challenge the server took while the code is checked is not a time that ran out',
+    (tester) async {
+      final broker = MfaFixtureBroker()..held = Completer<BrokerSession>();
+      await windows(tester, broker, remembered());
+      await tester.enterText(find.byKey(const Key('mfa-code')), '123456');
+      await tester.tap(find.byKey(const Key('mfa-submit')));
+      await tester.pump();
+      // own-sign-in-v1: the factor was right, and the sign-in goes on with
+      // the replacement of this device's own earlier one.
+      broker.pending!.forget();
+      await tester.pump(const Duration(seconds: 3));
+      expect(find.text('인증 시간이 끝났어요.\n로그인부터 다시 시작하세요.'), findsNothing);
+      expect(find.byKey(const Key('mfa-remaining')), findsOneWidget);
+      broker.held!.complete(finalSession());
+      await tester.pumpAndSettle();
+      expect(broker.logouts, 0);
+      expect(broker.inventoryTokens, ['verified-only']);
+      expect(find.byKey(const Key('mfa-title')), findsNothing);
+    },
+  );
   testWidgets('MFA-OFF remains the existing Windows sign-in flow', (
     tester,
   ) async {

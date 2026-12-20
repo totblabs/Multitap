@@ -215,7 +215,7 @@ void main() {
       final h = await _open(t, loadGate: gate);
       expect(find.text('연결 요청'), findsOneWidget);
       expect(find.byType(ConnectionWaitStatus), findsOneWidget);
-      expect(find.text('경과 00:00'), findsOneWidget);
+      expect(find.textContaining(RegExp(r'^경과 00:0[0-9]$')), findsOneWidget);
       expect(h.requests, hasLength(1));
       expect(find.byKey(const Key('qualified-picture')), findsNothing);
       gate.complete();

@@ -200,7 +200,8 @@ class LosslessTileSource {
   bool beforeEncode(ComposedFrame& frame, uint64_t nowUs, std::span<const uint8_t> picture, bool pictureChanged) {
     const auto began = Clock::now();
     if (haveTick_ && nowUs <= nowUs_) throw std::runtime_error("Lossless tile clock did not progress");
-    nowUs_ = nowUs; haveTick_ = true; ++tick_; drops_.clear(); dirty(frame); pictureChanges(picture, pictureChanged);
+    nowUs_ = nowUs; haveTick_ = true; ++tick_; if (holdForUs_) holdUntilUs_ = nowUs_ + std::exchange(holdForUs_, 0);
+    drops_.clear(); dirty(frame); pictureChanges(picture, pictureChanged);
     // tiles-keep-v1: what lost() counted absent is dropped on the client with this tick's video, like any drop.
     drops_.swap(lostTiles_); lostTiles_.clear();
     // Consecutive ticks on which no part of the picture changed (the screen stopped).
@@ -236,6 +237,7 @@ class LosslessTileSource {
     const auto began = Clock::now();
     refill();
     const size_t most = settings_.currentPacket();  // of one packet, at the rate as it is now
+    if (nowUs_ < holdUntilUs_) addsAllowed = false;
     const bool adds = !ended_ && initialized_ && addsAllowed && tokens_ > 0 && (!haveAdd_ || nowUs_ - lastAddUs_ >= settings_.addIntervalUs);
     const std::vector<uint32_t> quick = quickCandidates(frame, contentChanged, addsAllowed);
     // tiles-keep-v1: after lost(), or as a new source's first packet, this tick's packet names what it
@@ -374,6 +376,12 @@ class LosslessTileSource {
   }
   // The last sequence used: what a source that replaces this one counts on from.
   uint32_t sequence() const { return sequence_; }
+  // tiles-hold-v1: from the next tick on no tile is added and no scroll is sent as a move for this long, so that no tile
+  // packet is under way when the stream changes its path (udp_media_path.hpp, decide). What changes is still dropped, with
+  // the video that shows it. release(): the key frame that opens the new path has been coded.
+  void hold(uint64_t forUs) { holdForUs_ = forUs; }
+  void release() { holdForUs_ = holdUntilUs_ = 0; }
+  bool held() const { return holdForUs_ || nowUs_ < holdUntilUs_; }
   // Phase 3, after this tick's video was emitted: settle timing of the other tiles.
   void afterEncode(ComposedFrame& frame) {
     const auto began = Clock::now();
@@ -462,7 +470,7 @@ class LosslessTileSource {
   // then finds those tiles unchanged, so they stay. Without a move the tick is as
   // before: every changed tile is dropped.
   void moveTiles(ComposedFrame& frame) {
-    if (!settings_.moves || scaled() || ended_ || !initialized_ || tick_ < moveRetryTick_) return;
+    if (!settings_.moves || scaled() || ended_ || !initialized_ || tick_ < moveRetryTick_ || nowUs_ < holdUntilUs_) return;
     const auto began = Clock::now();
     int left = int(width_), top = int(height_), right = 0, bottom = 0; uint32_t changed = 0;
     for (uint32_t i = 0; i < count_; ++i) if (pictureChanged_[i]) {
@@ -707,6 +715,7 @@ class LosslessTileSource {
   // so its packet names what it follows whatever was lost (cleared by that tick's packet or the
   // lack of one).
   uint32_t floor_ = 1; bool restart_ = false, answering_ = false;
+  uint64_t holdForUs_ = 0, holdUntilUs_ = 0;  // tiles-hold-v1
   std::optional<uint32_t> base_; std::vector<uint16_t> lostTiles_;
   // tiles-v2: this tick's move, the coded rectangles that go with it, the tiles it
   // touches, and the current frame where the picture changed when it had to be put

@@ -112,12 +112,21 @@ constexpr double wireClumpBytes = double(wireClump * maxDatagram), wireBytesPerU
 //    controller lowers by more than parityCutShare (the path carries less), and so does a
 //    second in which more than parityLossShare of the datagrams sent did not arrive (single
 //    losses are rarer than that; a full queue is not).
+//  * steady-loss-v1. A stream that fills its link has its target lowered by a few per cent every few seconds (the link's
+//    edge), so parity ended in each trial, and the next was a minute away. Closed loop, 12 Mbps with a 70 ms round trip
+//    and 1 % of the datagrams lost at random: parity never on, 3.5 gaps of 100 ms a second, half the pictures 104 ms old
+//    or more; with it on 0.9 and 53 ms. A path that loses for itself loses nearly every second, a queue that overflows
+//    only around its edge. So where steadyLossSeconds of the last steadyLossOf seconds had a repair (asked for, or made
+//    by parity), a lowered target ends nothing and a trial does not wait, unless a whole trial repaired nothing: losses in
+//    runs longer than a message's parities are brought back by a NACK alone.
+//    The other ends of parity stay as they are.
 constexpr uint8_t kindParity = 7, kindAbilities = 8;
 constexpr size_t abilitiesBytes = 8, maxParities = 16;
 constexpr uint16_t abilityParity = 1;
 constexpr uint64_t abilitiesIntervalUs = 1000000, parityHoldUs = 60000000, parityTrialUs = 10000000, parityBackoffUs = 15000000, repairedAfterUs = 50000;
 constexpr double parityCutShare = 0.03, parityLossShare = 0.04;
 constexpr uint64_t parityLossWindowUs = 1000000, parityLossDatagrams = 200;
+constexpr int steadyLossSeconds = 6, steadyLossOf = 10;
 constexpr size_t maxRebuiltWatched = 256;
 // quick-nack-v1. A NACK waited minimumNackDelayUs (10 ms) for a datagram that might only be out
 // of order, so a repaired frame reached the decoder that wait and a round trip late: 18 ms at a
@@ -655,7 +664,7 @@ class Sender {
   // `nowUs`: when the rate controller set it (0: no change of its own, the first target).
   void setTarget(int targetBps, uint64_t nowUs = 0) {
     const double next = double(std::max(targetBps, 1)) / 8e6;
-    if (nowUs && next < bytesPerUs_ * (1 - parityCutShare)) gaveUp(nowUs);  // parity-v1
+    if (nowUs && next < bytesPerUs_ * (1 - parityCutShare) && !parityKept()) gaveUp(nowUs);  // parity-v1
     bytesPerUs_ = next;
   }
   // The most a burst may leave at (bits a second), when the path was measured to carry less than the pacer's own
@@ -729,7 +738,7 @@ class Sender {
     else if (size == abilitiesBytes && plain[0] == kindAbilities && !plain[1]) {
       parityAsked_ = (get16(plain + 2) & abilityParity) != 0;
       const uint32_t repaired = get32(plain + 4);
-      if (int32_t(repaired - repaired_) > 0) { repaired_ = repaired; if (parityAsked_ && nowUs >= parityBlockedUntil_) parityUntil_ = std::max(parityUntil_, nowUs + parityHoldUs); }
+      if (int32_t(repaired - repaired_) > 0) { lossy_ |= 1; fruitless_ = false; repaired_ = repaired; if (parityAsked_ && nowUs >= parityBlockedUntil_) parityUntil_ = std::max(parityUntil_, nowUs + parityHoldUs); }
     }
     return result;
   }
@@ -796,12 +805,18 @@ class Sender {
   }
   // parity-v1: whether a message that starts now is followed by parity.
   bool parityOn(uint64_t nowUs) const { return parityAsked_ && nowUs < parityUntil_; }
+  // steady-loss-v1: the path loses for itself, second after second (the second that runs does not count yet).
+  bool steadyLoss() const { int seconds = 0; for (int k = 1; k <= steadyLossOf; ++k) seconds += int(lossy_ >> k & 1); return seconds >= steadyLossSeconds; }
+  bool parityKept() const { return !fruitless_ && steadyLoss(); }
   // The client gave a frame up, or the rate controller lowered the target: parity is load on this path now.
   void gaveUp(uint64_t nowUs) { parityUntil_ = 0; parityBlockedUntil_ = nowUs + parityBackoffUs; }
   // The client asked for a repair: parity gets a trial, unless one ran lately and repaired
   // nothing, or the path gave datagrams up lately.
   void lossShown(uint64_t nowUs) {
-    if (!parityAsked_ || nowUs < parityUntil_ || nowUs < parityBlockedUntil_ || (trialAt_ && nowUs - trialAt_ < parityHoldUs)) return;
+    lossy_ |= 1;
+    // A trial that ran its whole time (a repair would have made it longer, an end zeroes it) and repaired nothing.
+    if (trialAt_ && parityUntil_ == trialAt_ + parityTrialUs && nowUs >= parityUntil_) fruitless_ = true;
+    if (!parityAsked_ || nowUs < parityUntil_ || nowUs < parityBlockedUntil_ || (trialAt_ && nowUs - trialAt_ < parityHoldUs && !parityKept())) return;
     trialAt_ = std::max<uint64_t>(nowUs, 1); parityUntil_ = nowUs + parityTrialUs;
   }
 
@@ -896,6 +911,9 @@ class Sender {
     // Authenticated, so the client is heard even when its echo is stale: the echo is
     // stale when no TAIL reaches it, which only the cause below may use.
     heard_ = nowUs;
+    // steady-loss-v1: the next second, or all of them anew after a pause.
+    if (nowUs - lossyAt_ >= 32 * lossySecondUs) { lossy_ = 0; lossyAt_ = nowUs; }
+    while (nowUs - lossyAt_ >= lossySecondUs) { lossy_ <<= 1; lossyAt_ += lossySecondUs; }
     const uint64_t challenge = get64(plain + 26);
     if (!challenge || (challenge != challenge_ && challenge != previous_)) { staleEcho_ = true; return; }
     proven_ = true; staleEcho_ = false;
@@ -954,7 +972,9 @@ class Sender {
   uint64_t tailAt_ = 0, keySentAt_ = 0, recoverAt_ = 0; int tailsLeft_ = 0;
   // parity-v1: the client asked for parity; until when it goes; when its last trial began; the client's count of repaired fragments.
   // parityBlockedUntil_: no parity before then (the client gave a frame up).
-  bool parityAsked_ = false; uint64_t parityUntil_ = 0, trialAt_ = 0, parityBlockedUntil_ = 0; uint32_t repaired_ = 0;
+  bool parityAsked_ = false, fruitless_ = false; uint64_t parityUntil_ = 0, trialAt_ = 0, parityBlockedUntil_ = 0; uint32_t repaired_ = 0;
+  // steady-loss-v1: a bit for each of the last 32 seconds, the lowest the one that runs: something of it was repaired.
+  static constexpr uint64_t lossySecondUs = 1000000; uint32_t lossy_ = 0; uint64_t lossyAt_ = 0;
   // The start of the second now measured for parityLossShare, and the two counts then.
   uint64_t shareAt_ = 0, shareSent_ = 0; uint32_t shareReceived_ = 0;
   uint64_t sent_ = 0, sentAtConfirm_ = 0, heard_ = 0; uint32_t confirmed_ = 0, confirmedLost_ = 0, whole_ = 0, finished_ = 0;

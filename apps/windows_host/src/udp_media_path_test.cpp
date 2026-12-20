@@ -57,10 +57,10 @@ struct Client {
 };
 struct Link {
   int keyFrames=0,backlogs=0,inputs=0,target=20000000;std::vector<bool> paths;std::vector<std::pair<uint32_t,uint32_t>> records;std::vector<uint32_t> causes;std::vector<uint64_t> recoveries;
-  std::vector<uint32_t> tilesLost,tilesAtRecover;  // tiles-keep-v1: what the hook was told, and that as each `recover` came
+  int tileHolds=0;std::vector<uint32_t> tilesLost,tilesAtRecover;  // tiles-keep-v1: what the hook was told, and that as each `recover` came
   struct Sample {uint64_t rtt;uint32_t received,lost;};std::vector<Sample> samples;std::vector<uint32_t> lates;int pace=0,paceAsked=0;std::vector<std::pair<uint32_t,uint32_t>> arrived;  // per FEEDBACK: bytes arrived, bytes sent
   UdpMediaPath path;Client client;uint64_t now=10000000,upDelayUs=0;size_t wire=0;bool upCut=false,downCut=false,wssFeedback=false,socketFull=false;std::function<bool(size_t)> dropDown;std::deque<std::pair<uint64_t,Bytes>> flying;
-  UdpMediaHooks hooks(){UdpMediaHooks out{[this]{++keyFrames;},[this](uint64_t rtt,uint32_t received,uint32_t lost,uint32_t arrivedBytes,uint32_t sentBytes,uint32_t lateUs){samples.push_back({rtt,received,lost});lates.push_back(lateUs);arrived.push_back({arrivedBytes,sentBytes});return target;},[this]{++backlogs;},[this](bool onUdp){paths.push_back(onUdp);return target;},[this](uint64_t lastGood){tilesAtRecover=tilesLost;recoveries.push_back(lastGood);}};out.tilesLost=[this](uint32_t from){tilesLost.push_back(from);};out.input=[this](uint32_t,uint16_t,const std::string&){++inputs;};out.pace=[this]{++paceAsked;return pace;};return out;}
+  UdpMediaHooks hooks(){UdpMediaHooks out{[this]{++keyFrames;},[this](uint64_t rtt,uint32_t received,uint32_t lost,uint32_t arrivedBytes,uint32_t sentBytes,uint32_t lateUs){samples.push_back({rtt,received,lost});lates.push_back(lateUs);arrived.push_back({arrivedBytes,sentBytes});return target;},[this]{++backlogs;},[this](bool onUdp){paths.push_back(onUdp);return target;},[this](uint64_t lastGood){tilesAtRecover=tilesLost;recoveries.push_back(lastGood);}};out.tilesLost=[this](uint32_t from){tilesLost.push_back(from);};out.input=[this](uint32_t,uint16_t,const std::string&){++inputs;};out.pace=[this]{++paceAsked;return pace;};out.holdTiles=[this]{++tileHolds;};return out;}
   explicit Link(bool direct=false):path(hostLeg,hooks(),[this](uint32_t stage,uint32_t reason,uint32_t cause){records.push_back({stage,reason});causes.push_back(cause);},direct){}
   // The client on the broker channel, as the app does it (`wssFeedback`): stream.feedback for each 100 ms in
   // which a media message arrived, and a ping each second whatever arrives, heard `pingLagUs` later. One that
@@ -574,6 +574,25 @@ Bytes tiles(uint64_t pts,uint32_t sequence,bool named){
   Bytes bytes=media(1,false,pts,(named?28:24)+60);bytes[12]='T';bytes[13]='S';bytes[14]='L';bytes[15]=named?'2':'1';
   for(int n=0;n<4;++n)bytes[20+n]=uint8_t(sequence>>(8*n));return bytes;
 }
+// The switch waits for the tiles of a new stream to be through, and not for ever.
+void tilesFirst(){
+  {Link link;require(!route(link,video(1000,true)),"The first IDR did not stay on WebSocket");link.handshake();
+    uint32_t n=0;for(int at=0;at<1500;at+=50){require(!route(link,tiles(2000+at,++n,false)),"A tile packet left WebSocket before the switch");link.step(50);}
+    require(link.keyFrames==0,"The switch was asked for between two tile packets");
+    link.step(150);require(link.keyFrames==0,"The switch did not wait for the last tile packet to arrive");
+    link.step(60);require(link.keyFrames==1,"The switch did not follow the tiles");require(route(link,video(9000,true)),"The armed key frame did not go on UDP");++passed;}
+  {Link link;require(!route(link,video(1000,true)),"The first IDR did not stay on WebSocket");link.handshake();
+    uint32_t n=0;int at=0;for(;at<6000&&!link.keyFrames;at+=50){route(link,tiles(2000+at,++n,false));link.step(50);}
+    require(at>=3500&&at<=4800,"A desktop that never stops sending tiles did not get its switch after four seconds");
+    require(link.tileHolds>=3&&link.tileHolds<=5,"The encoder was not asked about once a second to hold its tiles");++passed;}
+  // An encoder that does as it is asked (tiles-hold-v1): the switch a quarter of a second later.
+  {Link link;require(!route(link,video(1000,true)),"The first IDR did not stay on WebSocket");link.handshake();
+    uint32_t n=0;int at=0,asked=-1;for(;at<6000&&!link.keyFrames;at+=10){if(!link.tileHolds)route(link,tiles(2000+at,++n,false));else if(asked<0)asked=at;link.step(10);}
+    require(link.tileHolds==1&&asked>=0&&at-asked>=200&&at-asked<=320&&at<=700,"The switch did not follow a hold of the tiles");
+    require(route(link,video(9000,true)),"The armed key frame did not go on UDP");++passed;}
+  {Link link;require(!route(link,video(1000,true)),"The first IDR did not stay on WebSocket");link.handshake();int at=0;for(;at<2000&&!link.keyFrames;++at)link.step();
+    require(at<=500&&!link.tileHolds,"A stream without tiles waited for them");++passed;}
+}
 void tilesKept(){
   const auto sequences=[](const Link& link){std::vector<uint32_t> out;for(const auto& m:link.client.delivered)if(const uint32_t s=core::tileSequence(m.bytes.data(),m.bytes.size()))out.push_back(s);return out;};
   {Link link;
@@ -700,7 +719,15 @@ void sessionEdge(){
   // A new session starts its own record: its first step gets a row though the minute is not over.
   begin();for(int n=0;n<20;++n)report(20000);report(31000);report(34000);
   require(session.takeEdge().has_value(),"Edge: a new session's first step back was held back by the session before it");
-  session.stop();require(!session.takeEdge(),"Edge: a stopped session kept a row");++passed;
+  // path-floor-v1: the way becomes 80 ms longer and stays so whatever is sent: one row, with how much longer.
+  require(!session.takeFloor(),"Floor: a row without a longer way");
+  const auto moving=[&](uint64_t rttUs){  // What the stream really carried in those 100 ms: it changes as the rate does.
+    const auto carried=uint32_t(session.target()/80);
+    for(int frame=0;frame<6;++frame){now+=16667;pts+=16667;std::vector<uint8_t> bytes(carried/6,0);bytes[0]=1;for(int i=0;i<8;++i)bytes[4+i]=uint8_t(pts>>(8*i));session.outgoing(false,bytes);}
+    session.udpFeedback(rttUs,400,0,carried,carried);};
+  for(int n=0;n<40;++n)moving(100000);
+  const auto longer=session.takeFloor();require(longer&&longer->queueMs>=79&&longer->queueMs<=81&&longer->kbps&&!session.takeFloor(),"Floor: the longer way left no journal row, or left it twice");
+  session.stop();require(!session.takeEdge()&&!session.takeFloor(),"Edge: a stopped session kept a row");++passed;
 }
 // office-rate-v1 (bitrate_controller.hpp, office_rate_record.hpp): a resting desktop at 8 Mbps sends a page at 24. The
 // target follows what arrived, the worker is told, and the Agent gets one journal row; a narrow path's pace is told too.
@@ -767,7 +794,7 @@ void legLate(){
 int main(){
   try{
     socketRefusals();legLate();
-    for(const auto& scenario:{exchangeRules,proofRequired,switching,firstIdrStaysOnWss,directInputGates,staleProof,fallback,pauses,returnLate,retry,legEnds,tooLarge,soundAgain,stalledLeg,hostile,keyframeRequests,lossAnswers,tilesKept,bitrate,arrival,statistics,exhausted,sessionSignals,sessionEdge,sessionOffice})scenario();
+    for(const auto& scenario:{exchangeRules,proofRequired,switching,firstIdrStaysOnWss,directInputGates,staleProof,fallback,pauses,returnLate,retry,legEnds,tooLarge,soundAgain,stalledLeg,hostile,keyframeRequests,lossAnswers,tilesFirst,tilesKept,bitrate,arrival,statistics,exhausted,sessionSignals,sessionEdge,sessionOffice})scenario();
     std::cout<<"{\"kind\":\"udp-media-path\",\"passed\":"<<passed<<",\"link\":\"simulated\",\"sockets\":false}\n";return 0;
   }catch(const std::exception& error){std::cerr<<"UDP media path check failed: "<<error.what()<<"\n";return 1;}
 }

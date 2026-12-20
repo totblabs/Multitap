@@ -8,6 +8,7 @@ import 'package:flutter/services.dart'
 
 import 'broker_probe.dart';
 import 'same_pc.dart';
+import 'server_clock.dart';
 import 'mfa_auth.dart';
 export 'mfa_auth.dart';
 import 'mfa_account.dart';
@@ -50,6 +51,7 @@ import 'usb_redirection.dart' show usbProtocol, usbTracksProtocol;
 import 'print_session.dart';
 import 'drive_rules.dart';
 import 'earlier_ends.dart';
+import 'own_sign_in.dart';
 import 'client_diagnostics.dart';
 import 'client_diagnostic_codes.dart';
 import 'stream_stall.dart';
@@ -510,6 +512,17 @@ class LoginConfirmationRequired extends BrokerException {
   final LoginConfirmation challenge;
 }
 
+/// When a sign-in ends, by this device's clock. The clock or the time zone of
+/// a PC can be hours off: one far ahead would take a new sign-in for an ended
+/// one, so the time the server says is left counts too. The later of the two
+/// holds, and setting the clock right while signed in ends nothing.
+DateTime brokerSessionEnd(Map<String, dynamic> data, {DateTime? now}) {
+  final at = DateTime.parse(data['expiresAt'] as String), left = data['expiresInMs'];
+  if (left is! int || left < 0 || left > const Duration(days: 366).inMilliseconds) return at;
+  final here = (now ?? DateTime.now()).toUtc().add(Duration(milliseconds: left));
+  return here.isAfter(at) ? here : at;
+}
+
 class BrokerSession {
   const BrokerSession({
     required this.token,
@@ -578,7 +591,7 @@ class BrokerSession {
     final role = user['role'];
     return BrokerSession(
       token: data['sessionToken'] as String,
-      expiresAt: DateTime.parse(data['expiresAt'] as String),
+      expiresAt: brokerSessionEnd(data),
       username: user['username'] as String,
       accountId: id is String && id.isNotEmpty && id.length <= 256
           ? id
@@ -2200,6 +2213,7 @@ class HttpBrokerApi
     this.requestPcLoginReplacement = false,
     this.requestStreamTakeoverContext = false,
     this.earlierEnds,
+    this.ownSignIn,
     String? clientPlatform,
   }) : clientPlatform =
            clientPlatform ?? (Platform.isAndroid ? 'android' : 'windows'),
@@ -2404,6 +2418,9 @@ class HttpBrokerApi
   /// What earlier runs of the app could not say themselves (the Windows
   /// launcher): told once the server has accepted this run's first records.
   final EarlierEnds? earlierEnds;
+
+  /// own-sign-in-v1: this device's own last sign-in is replaced without asking.
+  final OwnSignIn? ownSignIn;
   ClientDiagnostics? _diagnostics;
   String? _diagnosticToken;
   bool _closed = false;
@@ -3047,6 +3064,7 @@ class HttpBrokerApi
       );
       responseStatus = response.statusCode;
       onRequestId?.call(response.headers.value('x-request-id'));
+      noteServerTime(response.headers.value(HttpHeaders.dateHeader));
       final bytes = <int>[];
       await for (final chunk in response.timeout(const Duration(seconds: 15))) {
         if (bytes.length + chunk.length > 1048576) {
@@ -3103,6 +3121,12 @@ class HttpBrokerApi
             }
             throw const BrokerException('invalid_response', 409);
           }
+        }
+        // Not an ID or a password any account has (an ID of one letter).
+        if (path == '/api/v1/auth/login' &&
+            response.statusCode == 400 &&
+            error?['code'] == 'invalid_credentials_format') {
+          throw const BrokerException('invalid_credentials', 400);
         }
         if (path == '/api/v1/auth/login' &&
             requestPcLoginReplacement &&
@@ -3781,8 +3805,42 @@ class HttpBrokerApi
   @override
   Future<BrokerSession> loginInteractively(String username, String password) =>
       requestPcLoginReplacement
-      ? _loginWithIntent(username, password, PcLoginIntent.confirmable)
+      ? _replacingOwn(
+          () => _loginWithIntent(username, password, PcLoginIntent.confirmable),
+        )
       : login(username, password);
+
+  /// Only for a sign-in the person asked for: the password (and the second
+  /// factor) are verified, and what the server would end is the sign-in this
+  /// device left behind (own_sign_in.dart).
+  Future<BrokerSession> _replacingOwn(
+    Future<BrokerSession> Function() attempt,
+  ) async {
+    try {
+      return await attempt();
+    } on LoginConfirmationRequired catch (required) {
+      final own = ownSignIn, challenge = required.challenge;
+      if (own == null || !await own.covers(origin, challenge.existingLogin)) {
+        rethrow;
+      }
+      return confirmLogin(challenge);
+    }
+  }
+
+  /// Every sign-in of this app, the silent ones too: the next start may find it.
+  BrokerSession _signedIn(BrokerSession session) {
+    final own = ownSignIn;
+    if (own != null) {
+      unawaited(
+        own.remember(
+          origin,
+          session.username,
+          session.sessionAccess?.serverTime,
+        ),
+      );
+    }
+    return session;
+  }
 
   @override
   Future<BrokerSession> confirmLogin(LoginConfirmation challenge) async {
@@ -3805,10 +3863,12 @@ class HttpBrokerApi
       loginIntent: PcLoginIntent.confirmable,
       onPcPolicy: (policy) => accepted = policy,
     );
-    return BrokerSession.fromJson(
-      value,
-      responseElapsed: elapsed.elapsed,
-    ).withPcSessionPolicy(accepted);
+    return _signedIn(
+      BrokerSession.fromJson(
+        value,
+        responseElapsed: elapsed.elapsed,
+      ).withPcSessionPolicy(accepted),
+    );
   }
 
   @override
@@ -3857,14 +3917,24 @@ class HttpBrokerApi
       loginIntent: intent,
       onPcPolicy: (policy) => accepted = policy,
     );
-    return BrokerSession.fromJson(
-      value,
-      responseElapsed: elapsed.elapsed,
-    ).withPcSessionPolicy(accepted);
+    return _signedIn(
+      BrokerSession.fromJson(
+        value,
+        responseElapsed: elapsed.elapsed,
+      ).withPcSessionPolicy(accepted),
+    );
   }
 
   @override
   Future<BrokerSession> verifyMfa(
+    MfaChallenge challenge, {
+    String? code,
+    String? recoveryCode,
+  }) => _replacingOwn(
+    () => _verifyMfa(challenge, code: code, recoveryCode: recoveryCode),
+  );
+
+  Future<BrokerSession> _verifyMfa(
     MfaChallenge challenge, {
     String? code,
     String? recoveryCode,
@@ -3897,7 +3967,7 @@ class HttpBrokerApi
         ),
       );
       challenge.forget();
-      return session.withPcSessionPolicy(accepted);
+      return _signedIn(session.withPcSessionPolicy(accepted));
     } on BrokerException catch (error) {
       if (error is MfaChallengeRetiredException ||
           error.code == 'mfa_challenge_expired' ||
@@ -3968,14 +4038,16 @@ class HttpBrokerApi
 
   @override
   Future<DateTime> renewSession(String token) async {
-    final value = (await _request(
+    final value = await _request(
       '/api/v1/auth/renew',
       method: 'POST',
       token: token,
-    ))['expiresAt'];
-    final expiry = value is String ? DateTime.tryParse(value) : null;
-    if (expiry == null) throw const BrokerException('invalid_response');
-    return expiry;
+    );
+    final expiry = value['expiresAt'];
+    if (expiry is! String || DateTime.tryParse(expiry) == null) {
+      throw const BrokerException('invalid_response');
+    }
+    return brokerSessionEnd(value);
   }
 
   @override

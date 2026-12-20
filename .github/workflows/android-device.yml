@@ -44,16 +44,18 @@ jobs:
         with:
           persist-credentials: false
       - name: A release's app
-        if: inputs.release != ''
         env:
           GH_TOKEN: ${{ github.token }}
           RELEASE: ${{ inputs.release }}
         run: |
+          # A branch android-device-vX.Y.Z tries the test itself with that release's app.
+          case "$GITHUB_REF_NAME" in android-device-v*) RELEASE=${GITHUB_REF_NAME#android-device-};; esac
+          [ -n "$RELEASE" ] || exit 0
           [[ "$RELEASE" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]] || { echo "::error::A release is vX.Y.Z, not $RELEASE"; exit 1; }
           gh release download "$RELEASE" --repo "$GITHUB_REPOSITORY" --pattern '*-android-x86_64.apk' --output app.apk
       - name: The app from this commit, signed with a key made here
-        if: inputs.release == ''
         run: |
+          [ ! -f app.apk ] || { echo "a release's app is used"; exit 0; }
           version=$(sed -n "s/^\$sdkVersion = '\(.*\)'/\1/p" tools/setup-flutter.ps1)
           git clone --quiet --depth 1 --branch "$version" https://github.com/flutter/flutter.git "$RUNNER_TEMP/flutter"
           export PATH="$RUNNER_TEMP/flutter/bin:$PATH" JAVA_HOME="$JAVA_HOME_21_X64"
@@ -79,7 +81,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        api: ${{ fromJSON(inputs.apis || '[34]') }}
+        api: ${{ fromJSON(inputs.apis || '[28, 31, 34, 36]') }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:

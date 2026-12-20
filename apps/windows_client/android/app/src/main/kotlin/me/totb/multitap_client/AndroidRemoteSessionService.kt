@@ -80,6 +80,8 @@ class AndroidRemoteSessionService : Service() {
         // All entry points and Service callbacks run on the Android main thread.
         fun start(activity: Activity, foreground: Boolean, lease: String, reply: (String) -> Unit) {
             if (!Regex("[a-f0-9]{32}").matches(lease)) { reply("failed"); return }
+            // The desktop is open from here, also where Android refuses the service: then it is the likeliest to end.
+            AndroidEarlierEnds.mark(activity, true)
             if (!foreground || activity.isFinishing || activity.isDestroyed) { reply("background"); return }
             pending?.invoke("superseded")
             wanted = lease
@@ -97,6 +99,8 @@ class AndroidRemoteSessionService : Service() {
         }
 
         fun stop(context: Context, lease: String): Boolean {
+            // Without a service too (refused, or ended by Android before): the desktop was open until now.
+            if (wanted == null || wanted == lease) AndroidEarlierEnds.mark(context, false)
             if (wanted != lease) return false
             wanted = null
             active = null

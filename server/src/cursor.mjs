@@ -176,6 +176,10 @@ function parseRecordAt(data, at) {
 // a retired worker's packet in transit, stale epoch, pending resize, before
 // the epoch's first video key frame) and 'forward' for the exact bytes to send
 // to this session's controller. Cursor records are never video.
+// A visible state may name a shape that never came through here: the Host sends
+// each shape once, and one is lost while the Host's connection is away or a
+// resize it then refused is pending. The client shows the ordinary arrow for a
+// shape it does not have; ending the stream for it would be the worse answer.
 export function cursorPacket(session, data, now = Date.now()) {
   const record = parseCursorRecord(data);
   if (!record) return 'invalid';
@@ -191,7 +195,6 @@ export function cursorPacket(session, data, now = Date.now()) {
     state.lastShapeId = record.id;
     return 'forward';
   }
-  if (record.visible && record.id > state.lastShapeId) return 'invalid';
   if (record.position && (record.x >= state.sourceWidth || record.y >= state.sourceHeight)) return 'invalid';
   return 'forward';
 }
@@ -201,7 +204,9 @@ export function cursorPacket(session, data, now = Date.now()) {
 // 0, flags 0, the session's topology and exactly one record, never with a
 // position. Same results as cursorPacket. A session without the grant keeps
 // refusing it as invalid track media; records of an older topology, during a
-// resize or before every output's first key frame are discarded.
+// resize or before the client showed every output are discarded. After a resume
+// (tracks-resume-v1) the client has its outputs and the Host goes on with its
+// shape ids: a record before the new key frames counts.
 export function trackCursorPacket(session, data, now = Date.now()) {
   if (!Buffer.isBuffer(data) || data.length < trackHeader + recordHeader || data.length > maxTrackPacket ||
       data.toString('latin1', 0, 4) !== 'TVT1' || data[4] !== cursorKind || data[5] !== 0 || data[6] !== 255 || data[7] !== 0 ||
@@ -215,13 +220,13 @@ export function trackCursorPacket(session, data, now = Date.now()) {
   const info = tracks.info;
   if (!info || tracks.pending || topology < info.topologyEpoch) return 'discard';
   if (topology !== info.topologyEpoch) return 'invalid';
-  if ([...tracks.video.values()].some(output => !output.key)) return 'discard';
+  if (!tracks.established && [...tracks.video.values()].some(output => !output.key)) return 'discard';
   if (record.type === 'shape') {
     if (record.id <= state.lastShapeId) return 'invalid';
     state.lastShapeId = record.id;
     return 'forward';
   }
-  return record.visible && record.id > state.lastShapeId ? 'invalid' : 'forward';
+  return 'forward';
 }
 
 // The accepted stream.info source size bounds later position records.

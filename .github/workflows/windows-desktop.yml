@@ -1,0 +1,170 @@
+# The Host on a Windows that never had it: the installer, the finishing step, the approval and a real stream.
+#
+# The machine is GitHub's and is thrown away. This repository's own server code runs on it; a viewer without a window
+# connects to its desktop, takes the pictures, sends a click and a key, changes the size twice, and is cut off
+# (tools/windows-desktop-qa). At the end the Host is removed and nothing of it may be left. The pictures are decoded and
+# looked at on another machine. Nothing is published.
+#
+# What it is not: no GPU (the pictures are coded by the processor), no Proxmox VM, no path outside the machine, no sound
+# card. GitHub's Windows runs with test signing on: a driver signature Windows would refuse elsewhere is not found here.
+name: Windows desktop
+
+on:
+  workflow_dispatch:
+    inputs:
+      release:
+        description: Release whose Host is tested (vX.Y.Z); empty takes the latest
+        type: string
+        default: ''
+      draft:
+        description: Tag of a draft release whose Host is tested instead, before it is published
+        type: string
+        default: ''
+      from:
+        description: An earlier release (vX.Y.Z) installed first and updated under a running stream; empty skips the update
+        type: string
+        default: ''
+      before:
+        description: An earlier release (vX.Y.Z) whose Host is installed and removed first; empty skips it
+        type: string
+        default: ''
+      soak:
+        description: Minutes of mixed use after the test (0 to 330)
+        type: number
+        default: 0
+      seed:
+        description: The order of that use is drawn from this number
+        type: number
+        default: 1
+      only:
+        description: Only these actions in that use, such as again (connections made anew) or size,drag; empty draws from all
+        type: string
+        default: ''
+      app:
+        description: Also install the Windows app of the same release and let it show this desktop through the Host
+        type: boolean
+        default: false
+      wait:
+        description: Seconds between the last connection and the removal
+        type: number
+        default: 0
+      windows:
+        description: The Windows it runs on
+        type: choice
+        options: [windows-2025, windows-2022]
+        default: windows-2025
+  push:
+    branches: ['windows-desktop-*']
+
+permissions: {}
+
+concurrency:
+  group: windows-desktop-${{ github.ref }}-${{ inputs.draft }}-${{ inputs.soak || 0 }}-${{ inputs.seed || 1 }}-${{ inputs.only }}-${{ inputs.from }}-${{ inputs.wait || 0 }}-${{ inputs.app || false }}-${{ inputs.before }}-${{ inputs.windows }}
+  cancel-in-progress: true
+
+jobs:
+  # A draft can be read only with the right to write; the machine that runs the installer never has it.
+  candidate:
+    name: The draft's Host
+    if: inputs.draft
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions:
+      contents: write
+    steps:
+      - env:
+          GH_TOKEN: ${{ github.token }}
+          DRAFT: ${{ inputs.draft }}
+        run: |
+          [[ "$DRAFT" =~ ^[a-z0-9][a-z0-9.-]{0,60}$ ]]
+          gh release download "$DRAFT" --repo "$GITHUB_REPOSITORY" --pattern 'Multitap-Host-*.exe' --dir installer
+          gh release download "$DRAFT" --repo "$GITHUB_REPOSITORY" --pattern 'Multitap-[0-9]*-windows-x64.exe' --dir installer/app
+          ls -lR installer; sha256sum installer/*.exe installer/app/*
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: candidate
+          path: installer
+          retention-days: 1
+
+  host:
+    name: The Host
+    needs: candidate
+    if: ${{ !cancelled() && needs.candidate.result != 'failure' }}
+    runs-on: ${{ inputs.windows || 'windows-2025' }}
+    timeout-minutes: ${{ inputs.soak && 358 || 45 }}
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        if: inputs.draft
+        with:
+          name: candidate
+          path: installer
+      - name: The released Host
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RELEASE: ${{ inputs.release }}
+          DRAFT: ${{ inputs.draft }}
+          FROM: ${{ inputs.from }}
+          BEFORE: ${{ inputs.before }}
+          APP: ${{ inputs.app }}
+        run: |
+          foreach ($v in $env:RELEASE, $env:FROM, $env:BEFORE) { if ($v -and $v -notmatch '^v\d+\.\d+\.\d+$') { throw "A release is vX.Y.Z, not $v" } }
+          $tag = @(if ($env:RELEASE) { $env:RELEASE })
+          if (-not $env:DRAFT) { New-Item -ItemType Directory installer | Out-Null; gh release download @tag --repo $env:GITHUB_REPOSITORY --pattern 'Multitap-Host-*.exe' --dir installer }
+          if ($env:FROM) { New-Item -ItemType Directory earlier | Out-Null; gh release download $env:FROM --repo $env:GITHUB_REPOSITORY --pattern 'Multitap-Host-*.exe' --dir earlier; Get-ChildItem earlier | Format-Table Name, Length }
+          if ($env:BEFORE) { New-Item -ItemType Directory before | Out-Null; gh release download $env:BEFORE --repo $env:GITHUB_REPOSITORY --pattern 'Multitap-Host-*.exe' --dir before; Get-ChildItem before | Format-Table Name, Length }
+          if (-not $env:DRAFT -and $env:APP -eq 'true') { gh release download @tag --repo $env:GITHUB_REPOSITORY --pattern 'Multitap-[0-9]*-windows-x64.exe' --dir installer/app }
+          Get-ChildItem installer -Recurse | Format-Table Name, Length
+      - name: The server's packages
+        shell: pwsh
+        run: cd server; npm ci --ignore-scripts --no-audit --no-fund
+      - name: Install, approve, stream
+        shell: powershell
+        env:
+          MULTITAP_THROWAWAY_MACHINE: 'yes'
+          SOAK: ${{ inputs.soak || 0 }}
+          SEED: ${{ inputs.seed || 1 }}
+          ONLY: ${{ inputs.only }}
+          WAIT: ${{ inputs.wait || 0 }}
+          APP: ${{ inputs.app }}
+        run: |
+          $installer = @(Get-ChildItem installer -Filter *.exe)
+          if ($installer.Count -ne 1) { throw "$($installer.Count) installers" }
+          if ($env:ONLY -notmatch '^[A-Za-z,]*$') { throw 'Names of actions, separated by commas' }
+          $more = @{}; if (Test-Path earlier) { $more.From = (Get-ChildItem earlier -Filter *.exe).FullName }
+          if (Test-Path before) { $more.Before = (Get-ChildItem before -Filter *.exe).FullName }
+          if ($env:APP -eq 'true') { $more.App = (Get-ChildItem installer\app -Filter *.exe).FullName }
+          & tools\windows-desktop-qa\run.ps1 -Installer $installer[0].FullName -Out desktop @more -SoakMinutes ([Math]::Min(330, [int]$env:SOAK)) -Seed ([int]$env:SEED) -SoakOnly "$env:ONLY" -RemoveAfter ([int]$env:WAIT)
+          exit $LASTEXITCODE
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: always()
+        with:
+          name: desktop
+          path: desktop
+          retention-days: 14
+
+  pictures:
+    name: The pictures
+    needs: host
+    if: ${{ !cancelled() && needs.host.result != 'skipped' }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: desktop
+          path: desktop
+      - name: Decode them and look
+        run: |
+          sudo apt-get update -qq && sudo apt-get install -y -qq ffmpeg > /dev/null
+          node tools/windows-desktop-qa/frames.mjs desktop

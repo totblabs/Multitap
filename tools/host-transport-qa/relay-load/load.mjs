@@ -25,7 +25,7 @@ const results = join(import.meta.dirname, '../../../.artifacts/quality/relay-loa
 mkdirSync(results, { recursive: true });
 const directory = mkdtempSync(join(results, 'run-' + sessions + '-' + Date.now() + '-'));
 const run = basename(directory), output = join(directory, 'events.jsonl');
-const began = performance.now(), mib = 1024 * 1024, bytes = 8192, fps = 60, holdMs = 3000;
+const began = performance.now(), mib = 1024 * 1024, bytes = 8192, fps = 60, holdMs = 3000, noticeMs = 250;
 const now = () => performance.now();
 const round = x => Math.round(x * 1000) / 1000;
 let stage = 'setup', child, peers = [], finished = false, startWall, outageMs, base, httpPort;
@@ -250,7 +250,9 @@ async function launch(resume) {
   check(first.p95 <= 5000, 'first_limit');
   if (base) {
     const limit = resume ? base.resumeFirstMs.p95 : base.initialFirstMs.p95;
-    check(first.p95 <= 2 * limit, resume ? 'resume_regression' : 'initial_regression');
+    // Twice the stage before stops the run only where somebody would notice (README.md, 12-20).
+    result[resume ? 'resumeRatio' : 'initialRatio'] = round(first.p95 / limit);
+    check(first.p95 <= Math.max(2 * limit, noticeMs), resume ? 'resume_regression' : 'initial_regression');
   }
   await command(stage);
 }

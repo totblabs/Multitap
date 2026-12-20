@@ -354,13 +354,55 @@ class SessionWindows {
     return value == null ? null : SessionWindowLaunch.fromMap(value);
   }
 
+  static String _key(Uri origin, String desktopId) => '$origin|$desktopId';
+  static String _title(String name) =>
+      '$name · ${l10n.streaming} · Multitap';
+
+  /// spare-window-v1: makes the window of [desktopId] ahead, hidden, while its
+  /// user still answers "연결할까요?". It gets no sign-in and nothing is asked of
+  /// the server; [open] for the same desktop uses it, and without one the runner
+  /// throws it away. Never an error: without a spare [open] makes the window.
+  static Future<void> prepare({
+    required Uri origin,
+    required String desktopId,
+    required String name,
+  }) {
+    final asked = _quiet(
+      channel.invokeMethod<bool>('prepare', {
+        'key': _key(origin, desktopId),
+        'title': _title(name),
+      }),
+    );
+    _preparing = asked;
+    return asked.whenComplete(() {
+      if (identical(_preparing, asked)) _preparing = null;
+    });
+  }
+
+  static Future<void>? _preparing;
+
+  /// The answer was no: the window made ahead goes away.
+  static Future<void> discardPrepared() =>
+      _quiet(channel.invokeMethod<void>('discardPrepared', const {}));
+
+  static Future<void> _quiet(Future<Object?> call) async {
+    try {
+      await call;
+    } on PlatformException {
+      // The window opens without one made ahead.
+    } on MissingPluginException {
+      // Previews and tests without the runner.
+    }
+  }
+
   static Future<SessionWindowOpenResult?> open(
     SessionWindowLaunch launch,
   ) async {
+    // The runner makes one window at a time.
+    await _preparing;
     final result = await channel.invokeMapMethod<Object?, Object?>('open', {
-      'key': '${launch.origin}|${launch.desktopId}',
-      'title':
-          '${launch.name} · ${l10n.streaming} · Multitap',
+      'key': _key(launch.origin, launch.desktopId),
+      'title': _title(launch.name),
       'payload': launch.toMap(),
     });
     if (result?['opened'] is! bool) return null;

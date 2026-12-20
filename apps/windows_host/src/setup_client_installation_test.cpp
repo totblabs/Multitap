@@ -72,11 +72,15 @@ static void politeClose(unsigned& checks){
   for(const auto& path:{roots.programFiles,roots.localAppData,roots.desktop,roots.source})check(qa::makeDirectory(path),"close root");
   const auto folder=install::rootPath(roots),client=folder+L"\\Multitap.exe";
   check(qa::makeDirectory(folder)&&CopyFileW(MULTITAP_SETUP_CLOSE_QA_CLIENT,client.c_str(),TRUE),"stand-in client");marker(folder,L"multitap-client.json","Multitap","1.0.6");
-  const auto run=[&](const std::wstring& arguments,DWORD& code,ULONGLONG& waited){
+  // [closed]: the program of another account, which only SYSTEM can open (here: the same account's, with that right alone).
+  const auto run=[&](const std::wstring& arguments,DWORD& code,ULONGLONG& waited,bool closed=false){
+    PSECURITY_DESCRIPTOR only=nullptr;check(ConvertStringSecurityDescriptorToSecurityDescriptorW(L"D:P(A;;GA;;;SY)",SDDL_REVISION_1,&only,nullptr)!=FALSE,"a program only SYSTEM can open");
+    struct Free{PSECURITY_DESCRIPTOR value;~Free(){LocalFree(value);}}release{only};SECURITY_ATTRIBUTES rights{sizeof(rights),only,FALSE};
     const auto name=L"Local\\MultitapSetupCloseQa-"+std::to_wstring(GetCurrentProcessId());Handle ready(CreateEventW(nullptr,TRUE,FALSE,name.c_str()));check(bool(ready),"ready event");
     std::wstring command=L"\""+client+L"\" "+arguments+L" "+name;STARTUPINFOW startup{};startup.cb=sizeof(startup);PROCESS_INFORMATION process{};
-    check(CreateProcessW(client.c_str(),command.data(),nullptr,nullptr,FALSE,0,nullptr,nullptr,&startup,&process)!=FALSE,"start the stand-in client");
+    check(CreateProcessW(client.c_str(),command.data(),closed?&rights:nullptr,nullptr,FALSE,0,nullptr,nullptr,&startup,&process)!=FALSE,"start the stand-in client");
     Handle child(process.hProcess);CloseHandle(process.hThread);
+    if(closed){Handle opened(OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION,FALSE,process.dwProcessId));check(!opened&&GetLastError()==ERROR_ACCESS_DENIED,"the other account's program can be opened here");}
     // Never left running by a failed check (the throwaway tree is removed after).
     struct Reap{HANDLE value;~Reap(){if(WaitForSingleObject(value,0)==WAIT_TIMEOUT){TerminateProcess(value,1);WaitForSingleObject(value,5000);}}}reap{child.get()};
     check(WaitForSingleObject(ready.get(),10000)==WAIT_OBJECT_0,"the stand-in client is ready");
@@ -87,8 +91,51 @@ static void politeClose(unsigned& checks){
   run(L"new 6500",code,waited);check(code==7&&waited>=6000,"a client ending its remote windows was terminated");++checks;
   run(L"old 0",code,waited);check(code==8&&waited<3000,"an earlier client was not sent the plain WM_CLOSE at once");++checks;
   run(L"asks 0",code,waited);check(code==0&&waited>=4500&&waited<10000,"a client that only asks was not ended after the WM_CLOSE grace");++checks;
+  run(L"new 6500",code,waited,true);check(code==7&&waited>=6000,"another account's client was not asked and waited for");++checks;
+  run(L"old 0",code,waited,true);check(code==8&&waited<3000,"another account's earlier client was not sent the WM_CLOSE");++checks;
+  // One that stays: ended by Windows' session manager, or the setup says that it still runs. Never "gone" while it runs.
+  std::string told;try{run(L"asks 0",code,waited,true);check(code==0&&waited>=4500,"another account's client ended early");}catch(const Failure& failure){told=failure.code;check(told=="uninstall_client_still_running","a client that stays was not told as such");}++checks;
+  std::printf("{\"kind\":\"other-account-client\",\"stayed\":\"%s\"}\n",told.empty()?"ended":told.c_str());
+  {// A copy somewhere else, of another account: none of these roots' programs is in use, so it is left alone.
+    const auto elsewhere=tree/L"Elsewhere",copy=elsewhere+L"\\Multitap.exe";check(qa::makeDirectory(elsewhere)&&CopyFileW(MULTITAP_SETUP_CLOSE_QA_CLIENT,copy.c_str(),TRUE),"a copy elsewhere");
+    const auto name=L"Local\\MultitapSetupCloseQa-elsewhere-"+std::to_wstring(GetCurrentProcessId());Handle ready(CreateEventW(nullptr,TRUE,FALSE,name.c_str()));
+    PSECURITY_DESCRIPTOR only=nullptr;check(ConvertStringSecurityDescriptorToSecurityDescriptorW(L"D:P(A;;GA;;;SY)",SDDL_REVISION_1,&only,nullptr)!=FALSE,"rights elsewhere");SECURITY_ATTRIBUTES rights{sizeof(rights),only,FALSE};
+    std::wstring command=L"\""+copy+L"\" new 0 "+name;STARTUPINFOW startup{};startup.cb=sizeof(startup);PROCESS_INFORMATION process{};
+    const bool started=CreateProcessW(copy.c_str(),command.data(),&rights,nullptr,FALSE,0,nullptr,nullptr,&startup,&process)!=FALSE;LocalFree(only);check(started,"start the copy elsewhere");
+    Handle child(process.hProcess);CloseHandle(process.hThread);struct Reap{HANDLE value;~Reap(){TerminateProcess(value,1);WaitForSingleObject(value,5000);}}reap{child.get()};
+    check(WaitForSingleObject(ready.get(),10000)==WAIT_OBJECT_0,"the copy is ready");install::stopClientProcesses(roots);
+    check(WaitForSingleObject(child.get(),500)==WAIT_TIMEOUT,"a copy elsewhere was closed");++checks;}
 }
-int main(){unsigned checks=0;try{
+// The running image is itself whatever name it was started by: Windows writes TEMP with short (8.3) names when the
+// account's name is longer than eight letters or has a space, and the setup runs from there. A file put in the place of
+// the running one is refused. Real processes: this test, copied, checks its own image (--running-image).
+static int runningImage(const wchar_t* event){
+  try{
+    if(event){Handle replaced(OpenEventW(SYNCHRONIZE,FALSE,event));if(!replaced||WaitForSingleObject(replaced.get(),20000)!=WAIT_OBJECT_0)return 3;}
+    auto file=install::verifiedFile(install::modulePath(),false);install::verifyMappedModule(file.get());return 0;
+  }catch(const Failure& f){return std::string(f.code)=="uninstall_running_image_replaced"?7:8;}
+}
+static void runningImages(unsigned& checks,bool& shortNames){
+  qa::Tree tree;check(tree.ready(),"image tree");const auto folder=tree/L"a long account name",program=folder+L"\\the setup program.exe";
+  check(qa::makeDirectory(folder)&&CopyFileW(install::modulePath().c_str(),program.c_str(),TRUE),"a copy of this test");
+  const auto run=[&](const std::wstring& path,const std::wstring& arguments,const std::function<void()>& meanwhile)->DWORD{
+    std::wstring command=L"\""+path+L"\" --running-image"+arguments;STARTUPINFOW startup{};startup.cb=sizeof(startup);PROCESS_INFORMATION process{};
+    check(CreateProcessW(path.c_str(),command.data(),nullptr,nullptr,FALSE,CREATE_NO_WINDOW,nullptr,nullptr,&startup,&process)!=FALSE,"start the copy");Handle child(process.hProcess);CloseHandle(process.hThread);
+    if(meanwhile)meanwhile();DWORD code=99;if(WaitForSingleObject(child.get(),30000)!=WAIT_OBJECT_0){TerminateProcess(child.get(),99);WaitForSingleObject(child.get(),5000);}
+    check(GetExitCodeProcess(child.get(),&code)!=FALSE,"the copy's answer");return code;
+  };
+  std::wstring brief(32768,L'\0');const auto size=GetShortPathNameW(program.c_str(),brief.data(),DWORD(brief.size()));check(size&&size<brief.size(),"short path");brief.resize(size);
+  // A volume without 8.3 names has nothing to start it by.
+  shortNames=!sameText(brief,program);if(shortNames){check(run(brief,L"",{})==0,"a setup started by a short path takes itself for another file");++checks;}
+  check(run(program,L"",{})==0,"a setup started by its long path");++checks;
+  const auto name=L"Local\\MultitapImageQa-"+std::to_wstring(GetCurrentProcessId());Handle replaced(CreateEventW(nullptr,TRUE,FALSE,name.c_str()));check(bool(replaced),"replaced event");
+  const auto code=run(program,L" "+name,[&]{check(MoveFileW(program.c_str(),(folder+L"\\moved away.exe").c_str())&&CopyFileW(install::modulePath().c_str(),program.c_str(),TRUE),"put another file in its place");SetEvent(replaced.get());});
+  check(code==7,"a file in the place of the running one was taken");++checks;
+}
+int wmain(int argc,wchar_t** argv){
+  if(argc>1&&std::wstring(argv[1])==L"--running-image")return runningImage(argc>2?argv[2]:nullptr);
+  unsigned checks=0;bool shortNames=false;try{
+  runningImages(checks,shortNames);
   // The payload-v1 placement, shortcut and request rules (throwaway trees under %TEMP%).
   check(qa::Run(),"payload contract");++checks;
   qa::Tree tree;check(tree.ready(),"tree");Roots roots;roots.qa=true;roots.programFiles=tree/L"ProgramFiles";roots.localAppData=tree/L"LocalAppData";roots.desktop=tree/L"Desktop";roots.source=tree/L"Source";
@@ -106,6 +153,27 @@ int main(){unsigned checks=0;try{
   Server channel(roots,"1.0.6");check(qa::feed(channel,"-6|shortcut-preflight-v1|client|1.0.6\n")==std::vector<std::string>{"payload-v1|ok\n"},"native preflight protocol");++checks;
   check(qa::feed(channel,"-6|shortcut-v1|client|1.0.6\n")==std::vector<std::string>{"payload-v1|ok\n"},"earlier shortcut upgrade");check(sameText(qa::readLink(old.path)->target,current+L"\\Multitap.exe"),"new target");++checks;
   check(qa::feed(channel,"-6|shortcut-restore-v1|client\n")==std::vector<std::string>{"payload-v1|ok\n"}&&*qa::readBytes(old.path)==original,"exact rollback");++checks;
+  // The Start menu: refused without a folder for it, written beside the desktop's, and no rollback of its own.
+  check(qa::feed(channel,"-6|start-menu-v1|client|1.0.6\n")==std::vector<std::string>{"payload-v1|error|shortcut_unavailable\n"},"a Start menu that is not known refused");++checks;
+  roots.startMenu=tree/L"StartMenu";roots.publicDesktop=tree/L"PublicDesktop";check(qa::makeDirectory(roots.startMenu)&&qa::makeDirectory(roots.publicDesktop),"menu folders");
+  const auto menuLink=roots.startMenu+L"\\Multitap.lnk",everyones=roots.publicDesktop+L"\\Multitap.lnk";
+  {Server menu(roots,"1.0.6");check(qa::feed(menu,"-6|start-menu-v1|client|1.0.6\n")==std::vector<std::string>{"payload-v1|ok\n"}&&sameText(qa::readLink(menuLink)->target,current+L"\\Multitap.exe")&&*qa::readBytes(old.path)==original,"the Start menu entry");++checks;
+   check(qa::feed(menu,"-6|start-menu-v1|client|1.0.6\n")==std::vector<std::string>{"payload-v1|ok\n"}&&qa::feed(menu,"-6|shortcut-restore-v1|client\n")==std::vector<std::string>{"payload-v1|error|shortcut_restore_unavailable\n"},"written again by an update; it is not what a rollback puts back");++checks;}
+  // Installed with another account's approval: the icon is on everyone's desktop.
+  roots.ownDesktop=roots.desktop;
+  {Roots shared=roots;placeIcon(shared,false);check(shared.desktop==roots.ownDesktop,"approved by the person at the screen: their own desktop");++checks;
+   placeIcon(shared,true);check(shared.desktop==roots.publicDesktop,"approved by another account: everyone's desktop");++checks;
+   install::removeOwnIcon(shared);check(plainFile(old.path),"the own icon stays while there is none on everyone's desktop");++checks;
+   Server channelShared(shared,"1.0.6");check(clientShortcutPreflight(shared).empty()&&qa::feed(channelShared,"-6|shortcut-v1|client|1.0.6\n")==std::vector<std::string>{"payload-v1|ok\n"}&&plainFile(everyones),"the icon on everyone's desktop");++checks;
+   Roots later=roots;placeIcon(later,false);check(later.desktop==roots.publicDesktop,"an update keeps the icon on everyone's desktop");++checks;
+   install::removeOwnIcon(roots);check(plainFile(old.path),"an icon of the own desktop is not removed for being there");++checks;
+   install::removeOwnIcon(later);check(!plainFile(old.path)&&plainFile(everyones),"one icon is left, on everyone's desktop");++checks;
+   check(qa::writeBytes(old.path,original),"the icon again on the own desktop, for the checks below and the removal");
+   // Another program's icon of this name on everyone's desktop.
+   const auto foreign=tree/L"Foreign";check(qa::makeDirectory(foreign)&&qa::writeBytes(foreign+L"\\Multitap.exe",qa::pattern(100,5))&&DeleteFileW(everyones.c_str()),"foreign program");
+   Shortcut other;other.path=everyones;other.boundary=foreign;other.target=foreign+L"\\Multitap.exe";other.icon=other.target;other.directory=foreign;check(WriteShortcut(other).ok,"foreign icon");const auto bytes=*qa::readBytes(everyones);
+   Roots kept=roots;placeIcon(kept,true);check(kept.desktop==roots.ownDesktop&&clientShortcutPreflight(kept).empty()&&*qa::readBytes(everyones)==bytes,"another program's icon is left alone and stops nothing");++checks;
+   check(DeleteFileW(everyones.c_str()),"foreign icon removed");check(qa::feed(channelShared,"-6|shortcut-v1|client|1.0.6\n")==std::vector<std::string>{"payload-v1|ok\n"},"the icon on everyone's desktop for the removal");}
   marker(leftover,L"multitap-client.json","OtherProduct","1.0.5");check(!clientShortcutPreflight(roots).empty()&&*qa::readBytes(old.path)==original,"foreign marker refused");++checks;
   marker(leftover,L"multitap-client.json","Multitap","1.0.4");check(!clientShortcutPreflight(roots).empty(),"wrong version refused");++checks;
   marker(leftover,L"multitap-client.json","Multitap","1.0.5");
@@ -131,8 +199,9 @@ int main(){unsigned checks=0;try{
   const auto personal=perUser+L"\\settings.json",unknown=roots.programFiles+L"\\Multitap\\UserNotes";check(qa::writeBytes(personal,qa::pattern(20,8))&&qa::makeDirectory(unknown)&&qa::writeBytes(unknown+L"\\keep.txt",qa::pattern(10,9)),"preserved fixtures");const auto profile=*qa::readBytes(personal);
   {Handle busy(CreateFileW((current+L"\\Multitap.exe").c_str(),GENERIC_READ,FILE_SHARE_READ,nullptr,OPEN_EXISTING,0,nullptr));check(bool(busy),"busy file fixture");refused([&]{install::removeInstalled(roots,reg,plan);},"locked file fails before any version deletion");check(plainFile(current+L"\\multitap-client.json")&&plainFile(current+L"\\Multitap.exe"),"busy refusal preserves installation");++checks;}
   install::removeInstalled(roots,reg,plan);check(!plainFile(current+L"\\Multitap.exe")&&!plainFile(current+L"\\multitap-client.json")&&!plainFile(leftover+L"\\Multitap.exe")&&*qa::readBytes(personal)==profile&&plainFile(unknown+L"\\keep.txt"),"only the owned Client removed; profile and unknown folders preserved");++checks;
+  check(GetFileAttributesW(menuLink.c_str())==INVALID_FILE_ATTRIBUTES&&GetFileAttributesW(everyones.c_str())==INVALID_FILE_ATTRIBUTES,"the Start menu entry and the icon on everyone's desktop removed too");++checks;
   install::Key absent;check(RegOpenKeyExW(reg.hive,reg.key.c_str(),0,KEY_READ,&absent.value)==ERROR_FILE_NOT_FOUND,"ARP removed");++checks;
   {const auto directory=install::rootPath(roots);check(qa::writeBytes(directory+L"\\Multitap.exe",qa::pattern(100,83)),"unregister failure fixture");marker(directory,L"multitap-client.json","Multitap","1.0.7");install::registerInstalled(roots,"1.0.7",setup,reg);const auto retryPlan=install::preflight(roots,reg,"1.0.7");refused([&]{install::removeInstalled(roots,reg,retryPlan,[]{throw Failure{"injected_registry_delete_failure"};});},"unregister failure is explicit partial removal");check(install::fileDigest(install::rootPath(roots)+L"\\Uninstall.exe",false)==retryPlan.uninstaller,"failed unregister restores exact verified native remover");install::checkRegistration(reg,roots,true);check(*qa::readBytes(personal)==profile,"unregister failure preserves profile");++checks;}
   politeClose(checks);
-  std::cout<<"{\"kind\":\"native-client-installation\",\"checks\":"<<checks<<",\"realProductPathsTouched\":false,\"realServicesTouched\":false,\"isolatedHKCUOnly\":true}\n";return 0;
+  std::cout<<"{\"kind\":\"native-client-installation\",\"checks\":"<<checks<<",\"shortNames\":"<<(shortNames?"true":"false")<<",\"realProductPathsTouched\":false,\"realServicesTouched\":false,\"isolatedHKCUOnly\":true}\n";return 0;
 }catch(const Failure& f){std::cerr<<f.code<<'\n';return 1;}catch(const std::exception& e){std::cerr<<e.what()<<'\n';return 1;}}

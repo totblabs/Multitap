@@ -42,11 +42,11 @@ class AdaptiveBitrateSession {
   using Publish = std::function<void(const std::string& session, int bitrate)>;
   void start(const std::string& session, const AdaptiveBitrateRequest& request, int fps, Publish publish) {
     std::lock_guard lock(mutex_);
-    controller_.reset(); session_.clear(); publish_ = {}; udp_ = false; edge_ = PathEdgeGate{}; edgeRow_.reset(); office_ = OfficeRateGate{}; officeRow_.reset();
+    controller_.reset(); session_.clear(); publish_ = {}; udp_ = false; edge_ = floor_ = PathEdgeGate{}; edgeRow_.reset(); floorRow_.reset(); office_ = OfficeRateGate{}; officeRow_.reset();
     if (!request.adaptive) return;
     controller_.emplace(request.bitrate, request.maximum, fps); session_ = session; publish_ = std::move(publish); origin_ = Clock::now();
   }
-  void stop() { std::lock_guard lock(mutex_); controller_.reset(); session_.clear(); publish_ = {}; udp_ = false; edgeRow_.reset(); officeRow_.reset(); }
+  void stop() { std::lock_guard lock(mutex_); controller_.reset(); session_.clear(); publish_ = {}; udp_ = false; edgeRow_.reset(); floorRow_.reset(); officeRow_.reset(); }
   // Tests: a simulated clock in microseconds (above 0); kept across sessions.
   void clock(std::function<uint64_t()> now) { std::lock_guard lock(mutex_); clock_ = std::move(now); }
   bool active() const { std::lock_guard lock(mutex_); return controller_.has_value(); }
@@ -95,15 +95,18 @@ class AdaptiveBitrateSession {
   // Datagrams since the last call; the pacing target that follows, 0 with no controller.
   int udpFeedback(uint64_t rttUs, uint32_t received, uint32_t lost, uint32_t arrivedBytes = 0, uint32_t sentBytes = 0, uint32_t lateUs = 0) {
     std::lock_guard lock(mutex_); if (!controller_) return 0;
-    const auto now = micros(); const uint64_t edges = controller_->edges(); const OfficeRateGate::Counts counts = officeCounts(*controller_); const int from = controller_->target();
+    const auto now = micros(); const uint64_t edges = controller_->edges(), floors = controller_->floors(); const OfficeRateGate::Counts counts = officeCounts(*controller_); const int from = controller_->target();
     apply(controller_->udpFeedback(now, rttUs, received, lost, arrivedBytes, sentBytes, lateUs));
     if (const auto row = office_.changed(now, counts, officeCounts(*controller_), from, controller_->target(), controller_->pace(now))) officeRow_ = row;
     // path-edge-v1: this report stepped the rate back from the path's edge.
     if (controller_->edges() != edges) if (const auto row = edge_.stepped(now, from, controller_->standingExcessMs())) edgeRow_ = row;
+    if (controller_->floors() != floors) if (const auto row = floor_.stepped(now, controller_->target(), controller_->floorRoseMs(), controller_->noiseMs())) floorRow_ = row;
     return controller_->target();
   }
   // path-edge-v1 (path_edge_record.hpp): the journal row a step back is due, once; the caller writes it.
   std::optional<PathEdgeGate::Row> takeEdge() { std::lock_guard lock(mutex_); return std::exchange(edgeRow_, std::nullopt); }
+  // path-floor-v1, the same: a longer path was learned.
+  std::optional<PathEdgeGate::Row> takeFloor() { std::lock_guard lock(mutex_); return std::exchange(floorRow_, std::nullopt); }
   // office-rate-v1: the most a burst may leave at now, 0 for the pacer's own rate; and the journal row it is due.
   int udpPace() const { std::lock_guard lock(mutex_); return controller_ ? controller_->pace(micros()) : 0; }
   std::optional<OfficeRateGate::Row> takeOffice() { std::lock_guard lock(mutex_); return std::exchange(officeRow_, std::nullopt); }
@@ -154,7 +157,7 @@ class AdaptiveBitrateSession {
   Clock::time_point origin_ = Clock::now();
   uint64_t lastTickUs_ = 0;
   bool udp_ = false;
-  PathEdgeGate edge_; std::optional<PathEdgeGate::Row> edgeRow_;
+  PathEdgeGate edge_, floor_; std::optional<PathEdgeGate::Row> edgeRow_, floorRow_;
   OfficeRateGate office_; std::optional<OfficeRateGate::Row> officeRow_;
 };
 }

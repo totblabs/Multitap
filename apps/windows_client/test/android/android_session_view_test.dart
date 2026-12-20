@@ -269,6 +269,8 @@ Future<_Harness> _open(
   StreamOptions options = const StreamOptions(),
   bool resizable = false,
   bool textInput = false,
+  // touch-input-v1 granted: 터치 mode sends real Windows touch.
+  bool touchInput = false,
   bool inputLatency = false,
   bool separatedCursor = false,
   bool horizontalWheel = false,
@@ -385,6 +387,7 @@ Future<_Harness> _open(
                 'wss://fixture.invalid/api/v1/sessions/android-session/drive',
               ),
         textInput: textInput,
+        touchInput: touchInput,
         inputLatency: inputLatency,
         streamSizeV2: streamSizeV2,
         displayScale: grantedScale == null ? null : scale,
@@ -6086,6 +6089,43 @@ void main() {
     expect(h.texts, isEmpty);
     expect(h.keys, ['47↓', '47↑', '4b↓', '4b↑', '53↓', '53↑']);
     await _close(tester);
+  });
+
+  testWidgets('real Windows touch is sent and counted: a window of touching '
+      'is not one nobody used', (tester) async {
+    final h = await _open(
+      tester,
+      routed: true,
+      touchInput: true,
+      settings: const AndroidSessionSettings(
+        touch: AndroidTouchMode.direct,
+        helpSeen: true,
+      ),
+    );
+    for (var n = 0; n < 3; n++) {
+      await tester.tapAt(const Offset(180, 400));
+      await tester.pump(const Duration(milliseconds: 400));
+    }
+    final downs = [
+      for (final m in h.inputs)
+        if (m['event'] == 'touch')
+          for (final contact in m['contacts'] as List)
+            if ((contact as Map)['phase'] == 'down') contact,
+    ];
+    expect(downs, isNotEmpty);
+    for (var n = 2; n <= 5; n++) {
+      h.socket.incoming.add(_video(16667 * n));
+      await tester.pump(const Duration(seconds: 1));
+    }
+    await tester.binding.handlePopRoute();
+    await tester.pumpAndSettle();
+    await tester.tap(find.widgetWithText(FilledButton, '연결 끊기'));
+    await tester.pumpAndSettle();
+    final row = h.stats.first;
+    expect(row['touchMode'], 0);
+    expect(row['touches'], downs.length);
+    // A tap before input was captured is a mouse click, and counts as one.
+    expect((row['taps']! as int) + downs.length, 3);
   });
 
   testWidgets('input counts (never content) ride along with the statistics '

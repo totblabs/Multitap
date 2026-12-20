@@ -109,7 +109,7 @@ const streamStatsNumeric = [...Object.keys(observabilityDiagnosticBounds), 'samp
   // their UTF-16 units, characters typed as key presses (Hosts without
   // text-input-v1), characters that could not be sent, PC keys pressed,
   // hardware mouse button changes.
-  'touchMode', 'taps', 'rightClicks', 'dragStarts', 'wheelSteps', 'pinches', 'keyboardOpens', 'textCommits', 'textUnits', 'textKeyChars', 'textDropped', 'keyPresses', 'mouseButtons',
+  'touchMode', 'taps', 'touches', 'rightClicks', 'dragStarts', 'wheelSteps', 'pinches', 'keyboardOpens', 'textCommits', 'textUnits', 'textKeyChars', 'textDropped', 'keyPresses', 'mouseButtons',
   // Android picture crispness: the Windows display scale the Host applied to
   // the streamed output (display-scale-v1, percent; 0 = none), the one this
   // device asked for, and device pixels per remote pixel (1 = the device's
@@ -253,9 +253,16 @@ for (const key of ['current', 'latest', 'attempts', 'receivedKib']) numeric.add(
 // kind, a hash of its file name, its build stamp and the offset in it.
 for (const code of ['app_crashed', 'app_hung', 'app_ended']) codes.add(code);
 for (const key of ['endAgoMs', 'endVersion', 'endCode', 'endModule', 'endModuleHash', 'endModuleStamp', 'endOffset']) numeric.add(key);
+// android-ends-v1 (AndroidEarlierEnds.kt): the Android app's, with the same codes. Android's own reason and status, the app's importance
+// then, whether a desktop was open, and of an error in the app's code the hashes of its class and of the app class it came from, and the line.
+for (const key of ['endReason', 'endStatus', 'endImportance', 'endTypeHash', 'endPlaceHash', 'endLine']) numeric.add(key);
+boolean.add('endStreaming');
 // session-resume-v1 (client lib/data/session_resume.dart ResumeTally), in a streamStats row with a resume in its window: how many,
 // and of the longest one the time without a socket, the dials, and the connection attempts of the dial that worked and their time.
 for (const key of ['resumes', 'resumeGapMs', 'resumeDials', 'resumeConnects', 'resumeConnectMs']) numeric.add(key);
+// channel-resume-v1: a side channel closed because the stream is away for a moment, and the broker's own ends of a clipboard
+// channel. Recorded as unknown_failure before.
+for (const code of ['clipboard_stream_away', 'drive_stream_away', 'usb_stream_away', 'clipboard_backpressure', 'clipboard_out_of_order', 'clipboard_rate_limit']) codes.add(code);
 // The relay's own session end reasons, recorded as sent.
 for (const code of ['client_disconnected', 'client_error', 'client_failed', 'client_stopped', 'client_timeout', 'clipboard_policy_changed', 'display_reconfigure', 'display_result_invalid', 'host_backpressure', 'host_error', 'host_rate_limit', 'invalid_control', 'invalid_input', 'invalid_media', 'invalid_resize_info', 'invalid_stream_info', 'invalid_track_control', 'invalid_track_info', 'invalid_track_media', 'invalid_track_ready', 'invalid_track_restore', 'invalid_track_stats', 'tracks_host_backpressure', 'tracks_host_disconnected', 'tracks_host_error', 'tracks_host_rate_limit', 'tracks_prepare_timeout', 'tracks_source_stalled', 'tracks_source_timeout']) codes.add(code);
 // Broker-initiated ends (an update asked to disconnect now;

@@ -301,7 +301,9 @@ HRESULT CursorPresenter::Apply(int64_t lease, uint32_t epoch, const uint8_t* byt
   if (lease != lease_) { Reset(); lease_ = lease; }
   if (epochSeen_ && epoch < epoch_) return S_FALSE;  // a retired capture epoch
   if (record->isShape) {
-    // Ids strictly increase within a session (across epochs).
+    // Ids strictly increase within a session (across epochs). One it has is sent
+    // again after a lost connection (session-resume-v1).
+    if (Cached(record->shape.id)) return S_FALSE;
     if (record->shape.id <= lastShapeId_) return E_INVALIDARG;
     epoch_ = epoch;
     epochSeen_ = true;

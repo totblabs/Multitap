@@ -1212,7 +1212,7 @@ export class Relay {
       const trackTraffic = session.trackTraffic === true;
       session.trackTraffic = false;
       if (session.alive === false) { this.stop(session, 'client_timeout'); continue; }
-      session.alive = false; session.ws.ping();
+      session.alive = false; this.resume.ping(session);
       if (session.trackTunnel?.readyState === WebSocket.OPEN) {
         if (trackTraffic) session.trackAlive = true;
         else {
@@ -1354,8 +1354,10 @@ export class Relay {
           const decision = cursorPacket(session, data);
           if (decision === 'invalid') return this.dropHost(host, 'invalid_media');
           if (decision === 'rate') return this.dropHost(host, 'host_rate_limit');
-          if (decision === 'forward' && !session.ws) this.resume.cursor(session, data);
-          else if (decision === 'forward' && !this.send(session.ws, data, true)) this.stop(session, 'client_backpressure');
+          if (decision !== 'forward') return;
+          this.resume.cursor(session, data);
+          if (session.ws && !this.send(session.ws, data, true)) this.stop(session, 'client_backpressure');
+          else this.resume.cursorSent(session, data);
           return;
         }
         if (!validMediaEnvelope(data, audioOpusCapability(host.capabilities))) return this.dropHost(host, 'invalid_media');
@@ -1496,6 +1498,7 @@ export class Relay {
       if (value.type === 'stream.info') {
         if (session.signinPolicy) return this.signinInvalidate(session, 'invalid_signin_info');
         if (session.mode !== 'stream') return;
+        let rescaled = false;
         if (!validStreamInfo(value, session.streamSizeVersion ?? !!session.streamSize, session.audioOpus, session.maxStreamFps ?? 60)) return this.dropHost(host, 'invalid_stream_info');
         if (session.resize) {
           const resize = session.resize;
@@ -1516,10 +1519,11 @@ export class Relay {
           // stream-size-v1: the Host restarted its encoder at another scale of
           // the same source within this epoch (its next video is an IDR).
           if (!rescaledInfoValid(value, session)) return this.dropHost(host, 'invalid_stream_info');
+          rescaled = true;
         } else if ((value.epoch ?? 0) !== session.epoch || (value.sessionId !== undefined && value.sessionId !== session.id)) return;
         const info = session.epochMedia ? { ...value, epoch: session.epoch } : value;
         cursorSource(session, value);
-        this.resume.info(session, info);
+        this.resume.info(session, info, rescaled);
         session.streamReady = true; this.send(session.ws, info); this.grantUdpMedia(session); return;
       }
       // resize-accept-v1: only now does the client let its picture go.
@@ -1571,7 +1575,7 @@ export class Relay {
     this.usage?.attached(session);
     let windowStart = Date.now(), count = 0, bytes = 0;
     // Only the session's current socket speaks for it: a replaced one is gone.
-    ws.on('pong', () => { if (session.ws === ws) session.alive = true; });
+    ws.on('pong', data => { if (session.ws === ws) { session.alive = true; this.resume.pong(session, data); } });
     ws.on('error', error => { if (session.ws === ws && !this.resume.clientError(session, ws, error)) this.stop(session, 'client_error'); });
     ws.on('close', code => { if (session.ws === ws && !this.resume.clientClosed(session, ws, code)) this.stop(session, 'client_disconnected'); });
     ws.on('message', (data, binary) => {
@@ -2070,8 +2074,10 @@ export class Relay {
           const decision=trackCursorPacket(session,data);
           if(decision==='invalid')return this.stop(session,'invalid_track_media');
           if(decision==='rate')return this.stop(session,'tracks_host_rate_limit');
-          if(decision==='forward' && !session.ws)this.resume.cursor(session,data);
-          else if(decision==='forward' && !this.send(session.ws,data,true))this.stop(session,'client_backpressure');
+          if(decision!=='forward')return;
+          this.resume.cursor(session,data);
+          if(session.ws && !this.send(session.ws,data,true))this.stop(session,'client_backpressure');
+          else this.resume.cursorSent(session,data);
           return;
         }
         const result=state.media(data);

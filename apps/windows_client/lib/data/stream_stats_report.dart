@@ -196,7 +196,8 @@ const streamStatsFields = <String>{
   'inputDownlinkP50Us',
   'inputDownlinkP95Us',
   // Android input in the window (counts only, never content): touch mode
-  // (0 direct, 1 trackpad), taps, right clicks, drags started, wheel steps,
+  // (0 direct, 1 trackpad), taps, fingers put down as real Windows touch
+  // (direct mode), right clicks, drags started, wheel steps,
   // pinches, keyboard opens, text-input-v1 commits and their UTF-16 units,
   // characters typed as key presses (Hosts without text-input-v1), characters
   // that could not be sent, PC keys pressed, hardware mouse button changes,
@@ -204,6 +205,7 @@ const streamStatsFields = <String>{
   // fields drop them; the row itself stays valid.
   'touchMode',
   'taps',
+  'touches',
   'rightClicks',
   'dragStarts',
   'wheelSteps',

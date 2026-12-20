@@ -14,7 +14,9 @@
 //   5. (once, rate=1, off unless asked: it draws a 640x360 window of noise for about ten seconds) the rate the
 //      encoder is told: see encoderRate below. rate=N (5 to 600) watches N seconds after the first record
 //      instead of four, and prints every record of that time.
-//   MultitapHostMediaStartProbe [runs=N] [wait=ms] [warm=0|1] [audio=0|1] [trace=0|1] [tiles=0|1] [rate=0|1|seconds]
+//   6. (once, still=1, off unless asked: it covers the primary monitor with one colour for about a minute) a desktop
+//      that is drawn again and again without changing is read less often: see stillRepaint below.
+//   MultitapHostMediaStartProbe [runs=N] [wait=ms] [warm=0|1] [audio=0|1] [trace=0|1] [tiles=0|1] [rate=0|1|seconds] [still=0|1]
 #include "agent.hpp"
 #include "media_start_stages.hpp"
 #include <dwmapi.h>
@@ -89,7 +91,7 @@ std::string startCommand(const Monitor& monitor, const std::string& session, int
   return out;
 }
 
-struct Options { int runs = 1, waitMs = 324, rateSeconds = 4; bool warm = true, audio = true, trace = false, tiles = true, rate = false; };
+struct Options { int runs = 1, waitMs = 324, rateSeconds = 4; bool warm = true, audio = true, trace = false, tiles = true, rate = false, still = false; };
 bool tracing = false;
 void trace(const char* step) { if (tracing) std::cerr << "step: " << step << std::endl; }
 // trace=1: a crash names its module and offset before the process ends.
@@ -191,27 +193,31 @@ void plainStart(const Options& options, int run) {
 }
 
 // A window of the probe's own at the primary monitor's corner, which takes no focus and is shown by a live session
-// on this desktop: noise that changes with every composition of the desktop (blinkMs 0), or a small square that
-// changes its colour every blinkMs.
+// on this desktop: noise that changes with every composition of the desktop (blinkMs 0), a small square that
+// changes its colour every blinkMs, or one colour drawn again with every composition (blinkMs below 0), which
+// another() changes once. last() does the same and then draws no more, until drawing is set again.
 struct ProbeWindow {
-  std::atomic<bool> stop{false}; std::atomic<uint32_t> painted{0}; std::thread thread;
+  std::atomic<bool> stop{false}, drawing{true}; std::atomic<uint32_t> painted{0}, shade{0}; std::thread thread;
+  std::chrono::steady_clock::time_point another() { const auto at = std::chrono::steady_clock::now(); ++shade; return at; }
+  std::chrono::steady_clock::time_point last() { drawing = false; return another(); }
   ProbeWindow(RECT monitor, int width, int height, int blinkMs) {
     thread = std::thread([this, monitor, width, height, blinkMs] {
       WNDCLASSW type{}; type.lpfnWndProc = DefWindowProcW; type.hInstance = GetModuleHandleW(nullptr); type.lpszClassName = L"MultitapHostProbeWindow";
       RegisterClassW(&type);
-      const HWND window = CreateWindowExW(WS_EX_TOPMOST | WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW, type.lpszClassName, L"", WS_POPUP, monitor.left + 40, monitor.top + 40, width, height, nullptr, nullptr, type.hInstance, nullptr);
+      const HWND window = CreateWindowExW(WS_EX_TOPMOST | WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW, type.lpszClassName, L"", WS_POPUP, monitor.left + (width < monitor.right - monitor.left ? 40 : 0), monitor.top + (height < monitor.bottom - monitor.top ? 40 : 0), width, height, nullptr, nullptr, type.hInstance, nullptr);
       if (!window) return;
       ShowWindow(window, SW_SHOWNOACTIVATE);
       std::vector<uint32_t> pixels(size_t(width) * size_t(height)); BITMAPINFO info{}; info.bmiHeader.biSize = sizeof(BITMAPINFOHEADER); info.bmiHeader.biWidth = width; info.bmiHeader.biHeight = -height; info.bmiHeader.biPlanes = 1; info.bmiHeader.biBitCount = 32; info.bmiHeader.biCompression = BI_RGB;
       const auto pump = [] { MSG message; while (PeekMessageW(&message, nullptr, 0, 0, PM_REMOVE)) { TranslateMessage(&message); DispatchMessageW(&message); } };
-      uint64_t state = 0x9E3779B97F4A7C15ull;
+      uint64_t state = 0x9E3779B97F4A7C15ull; uint32_t drawn = ~0u;
       while (!stop) {
         pump();
-        if (blinkMs) std::fill(pixels.begin(), pixels.end(), painted.load() & 1 ? 0x00F2A33Au : 0x00303030u);
+        const uint32_t wanted = shade; if (!drawing && drawn == wanted) { Sleep(2); continue; } drawn = wanted;
+        if (blinkMs) std::fill(pixels.begin(), pixels.end(), (blinkMs > 0 ? painted.load() : wanted) & 1 ? 0x00F2A33Au : 0x00303030u);
         else for (auto& pixel : pixels) { state ^= state << 13; state ^= state >> 7; state ^= state << 17; pixel = uint32_t(state >> 24); }
         if (const HDC dc = GetDC(window)) { SetDIBitsToDevice(dc, 0, 0, DWORD(width), DWORD(height), 0, 0, 0, UINT(height), pixels.data(), &info, DIB_RGB_COLORS); ReleaseDC(window, dc); ++painted; }
         // Noise: one paint for each composition; a desktop without one paints every millisecond.
-        if (blinkMs) for (int waited = 0; waited < blinkMs && !stop; waited += 20) { Sleep(20); pump(); }
+        if (blinkMs > 0) for (int waited = 0; waited < blinkMs && !stop; waited += 20) { Sleep(20); pump(); }
         else if (FAILED(DwmFlush())) Sleep(1);
       }
       DestroyWindow(window); UnregisterClassW(type.lpszClassName, type.hInstance);
@@ -228,11 +234,11 @@ struct ProbeWindow {
 // (before that, the check passed only while something on the desktop happened to blink).
 // `keep` false: a client that did not say it keeps them. The same report then changes nothing in its tiles:
 // no packet names what it follows, as with every app before this.
-struct Media { int tile = 0; uint32_t sequence = 0, base = 0; uint64_t pts = 0; size_t bytes = 0; std::chrono::steady_clock::time_point at{}; };
+struct Media { int tile = 0; bool key = false; uint32_t sequence = 0, base = 0; uint64_t pts = 0; size_t bytes = 0; std::chrono::steady_clock::time_point at{}; };
 struct TileWatch {
   std::mutex mutex; std::condition_variable changed; std::vector<Media> media;
   void packet(const std::vector<uint8_t>& bytes) {
-    Media m; m.at = std::chrono::steady_clock::now(); m.bytes = bytes.size();
+    Media m; m.at = std::chrono::steady_clock::now(); m.bytes = bytes.size(); m.key = bytes.size() > 1 && bytes[1] & 1;
     if (bytes.size() >= 12) for (unsigned n = 0; n < 8; ++n) m.pts |= uint64_t(bytes[4 + n]) << (8 * n);
     m.tile = multitap::udp::tileKind(bytes.data(), bytes.size()); m.sequence = multitap::udp::tileSequence(bytes.data(), bytes.size());
     if (m.tile == 2 && bytes.size() >= 40) m.base = uint32_t(bytes[36]) | uint32_t(bytes[37]) << 8 | uint32_t(bytes[38]) << 16 | uint32_t(bytes[39]) << 24;
@@ -403,6 +409,65 @@ void encoderRate(const Options& options) {
             << R"(},"after":{"frames":)" << afterFrames << R"(,"framesASecond":)" << uint64_t(double(afterFrames) / afterSeconds + 0.5) << R"(,"bytesAFrame":)" << uint64_t(afterSize) << R"(,"kbps":)" << uint64_t(double(afterBytes) * 8 / afterSeconds / 1000)
             << R"(},"compared":)" << (compared ? "true" : "false") << R"(,"watchedMs":)" << msBetween(recorded, ended) << R"(,"underPacingMs":)" << underMs << R"(,"records":[)" << all << "]}" << std::endl;
 }
+
+// still-repaint-v1 (still_repaint.hpp) on the worker's own loop (agent.hpp), which no test runs. A window of one
+// colour is drawn again with every composition of the desktop, so every tick takes a new frame that changes nothing.
+// It covers the monitor: a desktop in use always has something that moves (the first version saw 60 changes a second).
+// The rule is for desktops whose frames are costly, so here every frame counts as costly. Wanted: seconds with at
+// most 18 frames taken (they were one per composition before), and after them a changed colour sent within 150 ms,
+// also when the window draws it once and then stands still (Capture::holdFrames), 20 times. The video is not decoded:
+// a refresh (one a second at most) can come within that time too, which explains one in seven, so 19 of the 20 are
+// wanted.
+// A key frame asked for while it rests (the client lost a picture) starts a tick at once: 20 of them, the middle one
+// within 30 ms. Waiting for the rest to end would take 33 ms more on average.
+void stillRepaint(const Options& options, bool rule) {
+  const auto monitor = primaryMonitor(); const std::string session = std::string("media-start-probe-still-") + (rule ? "on-" : "off-") + std::to_string(GetCurrentProcessId());
+  StillRepaint::costlyMs = rule ? 0 : 1e9;
+  Sent sent; TileWatch watch; std::vector<double> late, last, keys; std::vector<std::pair<double, double>> seconds;
+  {
+    ProbeWindow still(monitor.bounds, int(monitor.bounds.right - monitor.bounds.left), int(monitor.bounds.bottom - monitor.bounds.top), -1);
+    Agent worker([&](const std::wstring& status) { sent.status(status); }, nullptr, [&](bool text, std::vector<uint8_t> bytes) {
+      if (text) sent.text({bytes.begin(), bytes.end()}); else if (!bytes.empty() && bytes[0] == 1) { watch.packet(bytes); sent.video(); } });
+    StopInOrder stop{worker, session};
+    if (options.warm) worker.warmMedia(false);
+    std::this_thread::sleep_for(std::chrono::milliseconds(options.waitMs));
+    worker.localControl(startCommand(monitor, session, -1, {}, false));
+    awaitStart(sent, 1, "still: start");
+    // Tiles make every tick read its picture back (gpu_capture.hpp), as on a desktop without a GPU.
+    worker.localControl(R"({"type":"stream.lossless","protocol":"tiles-v1","moves":true})");
+    std::this_thread::sleep_for(std::chrono::seconds(4));
+    for (int n = 0; n < (rule ? 25 : 5); ++n) {
+      // The first five go on drawing, the others stop with the changed colour.
+      const bool stops = n >= 5; still.drawing = true;
+      std::this_thread::sleep_for(std::chrono::milliseconds(stops ? 900 + 7 * n : 1400 + 37 * n));
+      size_t from; { std::lock_guard lock(watch.mutex); from = watch.media.size(); }
+      const auto asked = stops ? still.last() : still.another();
+      // The video of the change: a packet that is no small refresh. The window is a solid colour, so size says little;
+      // the first video after the paint is taken, and a refresh that happens to come first makes it look early.
+      watch.await([&](const std::vector<Media>& media) { for (size_t i = from; i < media.size(); ++i) if (!media[i].tile && media[i].at >= asked) return true; return false; }, 5, "still: no video within 5 s of a changed colour");
+      std::lock_guard lock(watch.mutex); for (size_t i = from; i < watch.media.size(); ++i) if (!watch.media[i].tile && watch.media[i].at >= asked) { (stops ? last : late).push_back(double(msBetween(asked, watch.media[i].at))); break; }
+    }
+    still.drawing = true;
+    for (int n = 0; n < (rule ? 20 : 5); ++n) {
+      std::this_thread::sleep_for(std::chrono::milliseconds(700 + 13 * n));
+      const auto asked = std::chrono::steady_clock::now(); worker.localControl(R"({"type":"stream.keyframe"})");
+      watch.await([&](const std::vector<Media>& media) { for (auto m = media.rbegin(); m != media.rend() && m->at >= asked; ++m) if (m->key) return true; return false; }, 5, "still: no key frame within 5 s of asking");
+      std::lock_guard lock(watch.mutex); for (const auto& m : watch.media) if (m.key && m.at >= asked) { keys.push_back(double(msBetween(asked, m.at))); break; }
+    }
+  }
+  { std::lock_guard lock(sent.mutex); for (const auto& text : sent.texts) try { const auto message = JsonParser::parse(text.body); if (message.get("type").string() == "stream.stats") seconds.push_back({message.get("capturedFps").number(-1), message.get("encodedFps").number(-1)}); } catch (...) { } }
+  StillRepaint::costlyMs = 5;
+  double fewest = 1e9, most = 0; std::string shown = "[";
+  for (const auto& [captured, encoded] : seconds) { fewest = std::min(fewest, captured); most = std::max(most, captured); shown += (shown.size() > 1 ? ",[" : "[") + std::to_string(int(captured)) + ',' + std::to_string(int(encoded)) + ']'; }
+  shown += ']'; const double worst = late.empty() ? 1e9 : *std::max_element(late.begin(), late.end());
+  std::sort(keys.begin(), keys.end()); std::sort(last.begin(), last.end()); const auto inTime = std::count_if(last.begin(), last.end(), [](double ms) { return ms <= 150; });
+  std::cout << R"({"kind":"media-start-probe","start":"still","rule":)" << (rule ? "true" : "false") << R"(,"fewestFrames":)" << fewest << R"(,"mostFrames":)" << most << R"(,"changeSeenMs":)" << worst << R"(,"lastChanges":)" << last.size() << R"(,"inTime":)" << inTime << R"(,"lastMedianMs":)" << (last.empty() ? -1 : last[last.size() / 2]) << R"(,"lastWorstMs":)" << (last.empty() ? -1 : last.back()) << R"(,"framesAndSent":)" << shown << "}" << std::endl;
+  std::cout << R"({"kind":"media-start-probe","start":"still-key","rule":)" << (rule ? "true" : "false") << R"(,"asked":)" << keys.size() << R"(,"medianMs":)" << keys[keys.size() / 2] << R"(,"worstMs":)" << keys.back() << "}" << std::endl;
+  require(seconds.size() >= 5, "still: fewer than five statistics");
+  if (rule) require(keys[keys.size() / 2] <= 30, "still: a key frame asked for came after " + std::to_string(keys[keys.size() / 2]) + " ms");
+  if (rule) { require(fewest <= 18, "still: no second with at most 18 frames: the loop did not rest"); require(worst <= 150, "still: a change came " + std::to_string(worst) + " ms after it was drawn"); require(last.size() == 20 && inTime >= 19, "still: only " + std::to_string(inTime) + " of 20 last changes came within 150 ms"); }
+  else require(fewest >= 25, "still: without the rule the loop took only " + std::to_string(fewest) + " frames in a second, so this desktop shows nothing");
+}
 }
 
 int main(int argc, char** argv) {
@@ -422,7 +487,8 @@ int main(int argc, char** argv) {
     else if (key == "trace" && (value == 0 || value == 1)) options.trace = value == 1;
     else if (key == "tiles" && (value == 0 || value == 1)) options.tiles = value == 1;
     else if (key == "rate" && value >= 0 && value <= 600) { options.rate = value != 0; options.rateSeconds = std::max(value, 4); }
-    else { std::cerr << "MultitapHostMediaStartProbe [runs=N] [wait=ms] [warm=0|1] [audio=0|1] [trace=0|1] [tiles=0|1] [rate=0|1|seconds]\n"; return 2; }
+    else if (key == "still" && (value == 0 || value == 1)) options.still = value == 1;
+    else { std::cerr << "MultitapHostMediaStartProbe [runs=N] [wait=ms] [warm=0|1] [audio=0|1] [trace=0|1] [tiles=0|1] [rate=0|1|seconds] [still=0|1]\n"; return 2; }
   }
   tracing = options.trace; if (tracing) AddVectoredExceptionHandler(1, crashNote);
   unsigned failed = 0;
@@ -432,6 +498,7 @@ int main(int argc, char** argv) {
   }
   if (options.tiles) for (const bool keep : {true, false}) try { tilesAfterLoss(options, keep); } catch (const std::exception& error) { ++failed; std::cerr << (keep ? "tiles kept: " : "tiles of a client that does not keep them: ") << error.what() << std::endl; }
   if (options.rate) try { encoderRate(options); } catch (const std::exception& error) { ++failed; std::cerr << "encoder rate: " << error.what() << std::endl; }
+  if (options.still) for (const bool rule : {false, true}) try { stillRepaint(options, rule); } catch (const std::exception& error) { ++failed; std::cerr << (rule ? "still desktop: " : "still desktop without the rule: ") << error.what() << std::endl; }
   std::cout << "{\"kind\":\"media-start-probe\",\"runs\":" << options.runs << ",\"failed\":" << failed << ",\"checks\":" << checks << ",\"tiles\":" << (options.tiles ? "true" : "false") << ",\"rate\":" << (options.rate ? "true" : "false") << ",\"captureStarted\":true,\"displayChanged\":false,\"realSession\":false}\n";
   return failed ? 1 : 0;
 }

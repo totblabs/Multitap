@@ -38,6 +38,9 @@ internal class UdpProbe(
     fun report(): Report = report
     fun over() = stage == Stage.OVER
     fun bound() = report.relay >= 0
+    /** The path carries datagrams both ways. A few answers say so; the rest of the burst
+     *  measures the path and nothing waits for it. Where only one or two come back, its end decides. */
+    fun passed() = report.code == PROBE_REACHABLE || (report.code == 0 && rttsMs.size >= PASSED_PONGS)
     fun chosen() = report.relay
     /** When [tick] next has work: the timer, or the end of the BIND budget. */
     fun nextUs(): Long = when (stage) {
@@ -172,6 +175,7 @@ internal class UdpProbe(
         const val BINDS_PER_RELAY = 3
         const val BURST_PINGS = 25L
         const val HOST_WAIT_PINGS = 15L  // 3 s at the burst's rate
+        const val PASSED_PONGS = 3
         const val BURST_INTERVAL_US = 200000L
         const val PONG_WINDOW_US = 1000000L
         const val KEEPALIVE_INTERVAL_US = 20000000L

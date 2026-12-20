@@ -6,21 +6,28 @@ set -euo pipefail
 [ "${MULTITAP_THROWAWAY_MACHINE:-}" = yes ] || { echo 'Set MULTITAP_THROWAWAY_MACHINE=yes on a machine made for this.'; exit 2; }
 apk=$(realpath "$1"); mkdir -p "$2"; out=$(realpath "$2"); here=$(cd "$(dirname "$0")" && pwd); api=${API:-34}; image=${IMAGE:-google_apis}
 sdk=${ANDROID_HOME:-/usr/local/lib/android/sdk}; export ANDROID_HOME=$sdk PATH="$sdk/cmdline-tools/latest/bin:$sdk/platform-tools:$sdk/emulator:$PATH"
+# avdmanager and the emulator look in different places unless told.
+export ANDROID_USER_HOME="$HOME/.android" ANDROID_AVD_HOME="$HOME/.android/avd"; mkdir -p "$ANDROID_AVD_HOME"
+# Software drawing. Without Vulkan: with it the emulator itself ended once by a segmentation fault (12-20).
+export GPU=${GPU:-swiftshader_indirect}; args=${EMULATOR_ARGS--feature -Vulkan}
 package="system-images;android-$api;$image;x86_64"
 # `yes` ends with a broken pipe when sdkmanager has its answers.
-(yes || true) | sdkmanager --licenses > /dev/null
+(yes 2>/dev/null || true) | sdkmanager --licenses > /dev/null
 sdkmanager --install emulator platform-tools "$package" > "$out/sdkmanager.log" 2>&1 || { tail -20 "$out/sdkmanager.log"; exit 1; }
-echo no | avdmanager create avd --force --name probe --package "$package" --device pixel_6 > /dev/null
-emulator -avd probe -no-window -no-audio -no-boot-anim -no-snapshot -gpu swiftshader_indirect -memory 4096 -cores 4 > "$out/emulator.log" 2>&1 &
+echo no | avdmanager create avd --force --name probe --package "$package" --device pixel_6 > "$out/avdmanager.log" 2>&1
+emulator -avd probe -no-window -no-audio -no-boot-anim -no-snapshot -gpu "$GPU" $args -memory 4096 -cores 4 > "$out/emulator.log" 2>&1 &
 emulator=$!
 trap 'kill $emulator ${host:-} 2>/dev/null || true' EXIT
+sleep 5; kill -0 $emulator 2>/dev/null || { echo 'the emulator ended:'; cat "$out/emulator.log"; exit 1; }
 timeout 300 adb wait-for-device
 for _ in $(seq 1 150); do [ "$(adb shell getprop sys.boot_completed 2>/dev/null | tr -d '\r')" = 1 ] && break; kill -0 $emulator || { tail -30 "$out/emulator.log"; exit 1; }; sleep 2; done
 [ "$(adb shell getprop sys.boot_completed | tr -d '\r')" = 1 ] || { echo 'the emulator did not start'; exit 1; }
 for a in window_animation_scale transition_animation_scale animator_duration_scale; do adb shell settings put global $a 0; done
 adb shell settings put system screen_off_timeout 1800000
+# The emulator's own home screen can be too slow right after the start; its "isn't responding" window would
+# cover the app. The app's own crashes and hangs are read from the system's log.
+adb shell settings put global hide_error_dialogs 1
 adb shell input keyevent 82
-bash "$here/make-clip.sh" "$out/clip.h264"
-node "$here/host.mjs" "$out/clip.h264" http://10.0.2.2:8080 > "$out/host.log" 2>&1 & host=$!
+node "$here/host.mjs" "$out" http://10.0.2.2:8080 > "$out/host.log" 2>&1 & host=$!
 for _ in $(seq 1 50); do curl -fsS http://127.0.0.1:8081/state > /dev/null 2>&1 && break; sleep 0.2; done
 node "$here/run.mjs" "$apk" "$out" ${STEPS:+--only=$STEPS}

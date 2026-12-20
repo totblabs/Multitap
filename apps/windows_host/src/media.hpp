@@ -325,12 +325,13 @@ struct CaptureGeometryChanged : std::runtime_error { CaptureGeometryChanged() : 
 // against 8-22 ms on a display that did not change.
 //   gdiMs      the interactive desktop check, the screen DC and the DIB section
 //   deviceMs   the D3D11 device (handed over or created) and its WinRT wrapper
-//   itemMs     the monitors listed and each selected one's capture item
+//   itemMs     the monitors listed and each selected one's capture item, and of it
+//   listMs     the list alone
 //   poolMs     the frame pools
 //   sessionMs  the capture sessions and their options
 //   startMs    StartCapture
 // A capture left on GDI carries the steps WGC completed before it failed.
-struct CaptureBuildStages { uint32_t gdiMs = 0, deviceMs = 0, itemMs = 0, poolMs = 0, sessionMs = 0, startMs = 0; };
+struct CaptureBuildStages { uint32_t gdiMs = 0, deviceMs = 0, itemMs = 0, poolMs = 0, sessionMs = 0, startMs = 0, listMs = 0; };
 class Capture {
  public:
   Capture(int width, int height);
@@ -370,6 +371,10 @@ class Capture {
   // output since the last frame() read; null on the GDI fallback. A capture
   // loop may wait on it to start its next tick early (FramePacer).
   HANDLE frameEvent() const;
+  // A loop that skips ticks (still_repaint.hpp) calls this for every frameEvent(): the newest frame is kept for the
+  // next frame() without being read, and the pool stays free for the one after it. false: no such frames (GDI) or
+  // a failed capture, which the next frame() reports.
+  bool holdFrames() noexcept;
   // Actual WGC D3D device identity; GDI/WARP have no physical GPU hint.
   std::optional<uint64_t> adapterLuid() const;
   // GPU thread priority 7 for the WGC device's work (stream_gpu_priority.hpp;

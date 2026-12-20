@@ -1,0 +1,148 @@
+// A viewer without a window, shared by client.mjs and soak.mjs: signs in, connects to the desktop as the apps do, and
+// keeps count of (and, when asked, the bytes of) the pictures it is sent.
+//   node client.mjs|soak.mjs <origin> <control> <out folder> ...
+import { appendFileSync, readFileSync, writeFileSync, existsSync } from 'node:fs';
+import { createRequire } from 'node:module';
+import { join } from 'node:path';
+
+const { WebSocket } = createRequire(new URL('../../server/package.json', import.meta.url))('ws');
+const [origin, control] = process.argv.slice(2);
+export const out = process.argv[4];
+export const sleep = ms => new Promise(done => setTimeout(done, ms)), now = () => performance.now();
+let token = null;
+export const api = async (path, body) => {
+  const answer = await fetch(origin + path, { method: body ? 'POST' : 'GET', body: body && JSON.stringify(body), headers: { ...(body ? { 'Content-Type': 'application/json' } : {}), ...(token ? { Authorization: 'Bearer ' + token } : {}) } });
+  const value = await answer.json().catch(() => null); if (!answer.ok) throw Error(`${path} ${answer.status} ${JSON.stringify(value)}`); return value;
+};
+export const state = async () => (await fetch(control + '/state')).json();
+export const act = name => fetch(`${control}/${name}`, { method: 'POST' });
+// What screen.ps1 wrote down at the desktop.
+export const seen = () => existsSync(join(out, 'screen-events.txt')) ? readFileSync(join(out, 'screen-events.txt'), 'utf8').trim().split('\n').filter(Boolean).map(v => JSON.parse(v)) : [];
+export async function until(what, ms, test, every = 20) { const began = now(); for (;;) { const value = await test(); if (value) return { value, ms: Math.round(now() - began) }; if (now() - began > ms) throw Error(`${what}: not within ${ms} ms`); await sleep(every); } }
+
+export async function signIn() { token = null; token = (await api('/api/v1/auth/login', { username: 'probe', password: 'Probe-desk-1280' })).sessionToken; }
+export async function signOut() { await api('/api/v1/auth/logout', {}); token = null; }
+export const desktop = async () => (await api('/api/v1/desktops')).desktops[0];
+// A new Host has two virtual monitors; the apps ask for one before a single-window connection (prepareStreamDisplayCount).
+// After a viewer that vanished, the desktop says for a moment that it puts its own screens back (sessionCleanup).
+const settled = d => d.sessionCleanup?.pending !== true && d.host?.capabilities?.virtualMonitorControl === true && d.display?.supported !== false;
+const single = d => settled(d) && d.display?.activeCount === 1 && !d.display.stale && !d.display.busy && d.host?.capabilities?.monitors?.length === 1 && d.host.capabilities.monitors[0].id === '0';
+export async function oneDisplay() {
+  let last = (await until('the desktop to be free', 45_000, async () => { const d = await desktop(); return settled(d) && d; }, 250)).value; const before = last.host.capabilities.monitors.length; if (!single(last)) await api(`/api/v1/desktops/${last.id}/display`, { count: 1 });
+  try { const done = await until('one virtual monitor', 32_000, async () => single(last = await desktop()), 250); return { before, ms: done.ms }; }
+  catch (error) { throw Error(`${error.message} ${JSON.stringify({ display: last.display, monitors: last.host?.capabilities?.monitors, reason: last.host?.capabilities?.viewportFailureReason })}`); }
+}
+
+const viewport = (width, height) => ({ monitor: '0', width, height, fps: 60 });
+// One stream. `file`: where the pictures of the present size go.
+class Stream {
+  constructor(answer) { this.answer = answer; this.infos = []; this.messages = []; this.frames = 0; this.bytes = 0; this.times = []; this.keys = 0; this.sound = 0; this.resume = null; this.file = null; this.began = now(); }
+  open() {
+    const began = now();
+    return new Promise((done, fail) => {
+      const ws = this.ws = new WebSocket(this.answer.webSocketUrl, { headers: { Authorization: 'Bearer ' + token, ...(this.resume ? { 'X-Multitap-Resume': this.resume } : {}) }, perMessageDeflate: false });
+      ws.once('open', () => done(Math.round(now() - began))); ws.on('error', error => { this.error = String(error.message ?? error); fail(error); });
+      ws.on('close', (code, reason) => { if (this.ws === ws) this.closed = { code, reason: String(reason) }; });
+      ws.on('message', (data, binary) => binary ? this.media(data) : this.told(JSON.parse(data)));
+    });
+  }
+  told(value) {
+    if (value.type === 'stream.info') { this.infos.push({ at: now(), ...value }); if (this.infos.length > 50) this.infos.shift(); }
+    else if (value.type === 'session.resume.token' || value.type === 'session.resumed') this.resume = value.token ?? this.resume; // no token: the Host came back, not this viewer
+    if (value.type === 'session.resuming') this.resumings = (this.resumings ?? 0) + 1;
+    if (value.type === 'session.resumed') this.resumed = (this.resumed ?? 0) + 1;
+    if (value.type === 'stream.resize.failed') this.refused = { ...value, at: now() };
+    if (!['pong', 'input.ack', 'stream.host', 'stream.stats'].includes(value.type)) { this.messages.push({ at: Math.round(now()), type: value.type, ...(value.reason ? { reason: value.reason } : {}) }); if (this.messages.length > 500) this.messages.shift(); }
+  }
+  media(data) {
+    if (data[0] === 2) { this.sound++; return; }
+    if (data[0] !== 1) return;
+    const key = !!(data[1] & 1), epoch = data.readUInt16LE(2); this.frames++; this.bytes += data.length; this.epoch = epoch; this.times.push(now()); if (key) this.keys++;
+    if (this.times.length > 20_000) this.times.splice(0, 10_000);
+    if (this.file) { if (key && epoch !== this.file.not) this.file.ready = true; if (this.file.ready && this.file.left > 0) { this.file.left--; appendFileSync(this.file.name, data.subarray(12)); appendFileSync(this.file.name + '.at', Date.now() + '\n'); } }
+  }
+  send(value) { this.ws.send(JSON.stringify(value)); }
+  get info() { return this.infos.at(-1); }
+  // Pictures from the next key frame on, of another epoch than `not`; <what>-<width>x<height>.h264, for frames.mjs, and
+  // beside it when each came.
+  keep(what, width, height, count, not = -1) { const path = join(out, `${what}-${width}x${height}.h264`); writeFileSync(path, ''); writeFileSync(path + '.at', ''); this.file = { name: path, left: count, ready: false, not }; }
+  rate(ms) { const from = now() - ms, inside = this.times.filter(t => t > from); let gap = 0; for (let n = 1; n < inside.length; n++) gap = Math.max(gap, inside[n] - inside[n - 1]); return { fps: +(inside.length * 1000 / ms).toFixed(1), longestGapMs: Math.round(gap) }; }
+  live() { if (this.closed) throw Error('the stream ended: ' + JSON.stringify(this.closed)); return true; }
+  async pictures(more, ms) { const before = this.frames; return (await until(`${more} more pictures`, ms, () => this.live() && this.frames >= before + more)).ms; }
+
+  async click() {
+    const before = seen().length, epoch = this.info.epoch ?? 0, send = value => this.send({ type: 'input', ...(epoch ? { epoch } : {}), ...value });
+    for (const down of [true, false]) { send({ event: 'button', button: 'left', down, x: 0.25, y: 0.75 }); await sleep(60); }
+    for (const down of [true, false]) { send({ event: 'key', vk: 65, scan: 30, down, extended: false }); await sleep(60); }
+    return (await until('a click and the A key at the desktop', 8000, () => { const got = seen().slice(before), click = got.find(v => v.event === 'button' && v.down), key = got.find(v => v.event === 'key' && v.code === 65 && v.down); return click && key && { click, key }; })).value;
+  }
+  async size(width, height, keep) {
+    const infos = this.info; if (keep) this.keep(keep, width, height, 60, infos.epoch ?? 0);
+    // A size that comes while the one before it is being made is refused; the apps ask again, so does this.
+    let asked = 0, id = ''; const ask = () => { asked = now(); id = 'probe-' + Math.round(asked); this.send({ type: 'stream.resize', requestId: id, ...viewport(width, height) }); }; ask();
+    const told = await until('the new size', 30_000, () => {
+      if (this.refused?.requestId === id && this.refused.unchanged === true && ['resize_in_progress', 'resize_rate_limited'].includes(this.refused.reason) && now() - asked > 500) ask();
+      return this.live() && this.info !== infos && this.info.sourceWidth === width && this.info.sourceHeight === height;
+    }), at = this.frames;
+    const first = await until('a picture of the new size', 20_000, () => this.live() && this.frames > at); await this.pictures(20, 20_000);
+    return { infoMs: told.ms, pictureMs: told.ms + first.ms };
+  }
+  // The viewer's own connection breaks; it comes back after `away` ms.
+  async cut(away = 0) {
+    const { resume } = this; if (!resume) throw Error('no resume token'); const from = now(); await act('cut'); await until('the socket to end', 5000, () => this.closed); this.closed = null; if (away) await sleep(away);
+    const frames = this.frames, back = now(); await this.open(); await until('session.resumed', 5000, () => this.live() && this.resume !== resume); await until('a picture', 15_000, () => this.live() && this.frames > frames);
+    const ms = Math.round(now() - (away ? back : from)); await this.pictures(20, 10_000); return ms;
+  }
+  async cutHost() {
+    const was = this.resumed ?? 0, from = now(); await act('cut-host'); await until('session.resumed', 40_000, () => this.live() && (this.resumed ?? 0) > was); const ms = Math.round(now() - from); await this.pictures(20, 15_000); return ms;
+  }
+  async stop() { this.send({ type: 'session.stop' }); await until('the end', 8000, () => this.closed); return this.closed; }
+}
+// Two virtual monitors, and a stream that shows each in a window of its own ("all monitors" in the app).
+export async function twoDisplays() {
+  let last = (await until('the desktop to be free', 45_000, async () => { const d = await desktop(); return settled(d) && d; }, 250)).value;
+  const two = d => settled(d) && d.display?.activeCount === 2 && !d.display.stale && !d.display.busy && d.host.capabilities.monitors?.length === 2;
+  if (!two(last)) await api(`/api/v1/desktops/${last.id}/display`, { count: 2 });
+  const done = await until('two virtual monitors', 32_000, async () => two(last = await desktop()), 250); return { ms: done.ms, monitors: last.host.capabilities.monitors.map(m => m.id) };
+}
+class Tracks extends Stream {
+  constructor(answer) { super(answer); this.tracks = {}; this.cursors = 0; }
+  told(value) {
+    super.told(value);
+    if (value.type === 'stream.tracks.info') { this.layout = value; this.readied = false; for (const t of value.tracks) { const own = this.tracks[t.id] ??= { frames: 0, keys: 0, times: [] }; own.epoch = t.epoch; own.keyed = false; } }
+    if (value.type === 'stream.tracks.resize.failed') this.refused = value;
+  }
+  media(data) {
+    if (data.length < 28 || data.toString('latin1', 0, 4) !== 'TVT1' || data.readUInt32LE(24) !== data.length - 28) throw Error('not a TVT1 message: ' + data.subarray(0, 28).toString('hex'));
+    const kind = data[4]; if (kind === 2) { this.sound++; return; } if (kind === 3) { this.cursors++; return; }
+    const own = this.tracks[data[6]], epoch = data.readUInt32LE(12); if (!own || !this.layout || data.readUInt32LE(8) !== this.layout.topologyEpoch || epoch !== own.epoch) return;
+    own.frames++; this.frames++; this.bytes += data.length; own.times.push(now()); this.times.push(now()); if (data[5] & 1) { own.keys++; own.keyed = true; }
+    if (!this.readied && this.layout.tracks.every(t => this.tracks[t.id].keyed)) { this.readied = true; this.send({ type: 'stream.tracks.ready', topologyEpoch: this.layout.topologyEpoch, tracks: this.layout.tracks.map(t => ({ id: t.id, epoch: t.epoch })) }); }
+  }
+  counts() { return Object.fromEntries(Object.entries(this.tracks).map(([id, t]) => [id, { frames: t.frames, keys: t.keys }])); }
+  // A new key frame on each of them: that is what a viewer needs after a break.
+  async both(ms) { const before = this.counts(); return (await until('a key frame on each monitor', ms, () => this.live() && Object.entries(this.tracks).every(([id, t]) => t.keys > (before[id]?.keys ?? 0)))).ms; }
+  async sizes(sizes) {
+    const layout = this.layout, requestId = 'probe-' + Math.round(now());
+    this.send({ type: 'stream.tracks.resize', requestId, topologyEpoch: layout.topologyEpoch, fps: 60, tracks: side(sizes) });
+    const told = await until('the new sizes', 30_000, () => { if (this.refused?.requestId === requestId) throw Error('refused: ' + JSON.stringify(this.refused)); return this.live() && this.layout !== layout && sizes.every(([w, h], n) => { const t = this.layout.tracks.find(v => v.id === String(n)); return t?.sourceWidth === w && t.sourceHeight === h; }); });
+    await until('both monitors at the new size', 20_000, () => this.live() && this.readied); return { infoMs: told.ms, tracks: this.layout.tracks.map(t => `${t.width}x${t.height}`) };
+  }
+}
+const side = sizes => sizes.map(([width, height], n) => ({ id: String(n), width, height, x: sizes.slice(0, n).reduce((sum, [w]) => sum + w, 0), y: 0 }));
+export async function connectBoth(sizes) {
+  const { id, host: { capabilities } } = await desktop(), began = now();
+  const stream = new Tracks(await api(`/api/v1/desktops/${id}/connect`, { mode: 'stream', mediaProtocol: 'tracks-v1', tracks: side(sizes), options: { maxWidth: 3840, maxHeight: 2160, fps: 60, bitrate: 20_000_000, audio: true, monitor: 'all' },
+    ...(capabilities.streamProfileTracksProtocol ? { streamProfileTracksProtocol: capabilities.streamProfileTracksProtocol } : {}),
+    ...(capabilities.cursorTracksProtocol ? { cursorProtocol: 'cursor-v1', cursorTracksProtocol: capabilities.cursorTracksProtocol } : {}), ...(capabilities.audioOpusTracksProtocol ? { audioCodecProtocol: 'audio-opus-v1' } : {}),
+    ...(capabilities.sessionResumeProtocol ? { sessionResumeProtocol: capabilities.sessionResumeProtocol } : {}) }));
+  await stream.open(); await until('pictures of both monitors', 90_000, () => stream.live() && stream.readied); stream.firstPictureMs = Math.round(now() - began); return stream;
+}
+export async function connect(width, height, { audio = true, keep } = {}) {
+  const { id, host: { capabilities } } = await desktop(), monitor = capabilities.monitors[0].id, began = now();
+  const stream = new Stream(await api(`/api/v1/desktops/${id}/connect`, { mode: 'stream', options: { maxWidth: 3840, maxHeight: 2160, fps: 60, bitrate: 12_000_000, audio, monitor },
+    resizeProtocol: 'epoch-v1', initialViewportProtocol: 'epoch-v1', initialViewport: viewport(width, height), viewportEncoderLimitsProtocol: 'separate-v1', ...(capabilities.sessionResumeProtocol ? { sessionResumeProtocol: capabilities.sessionResumeProtocol } : {}) }));
+  if (keep) stream.keep(keep, width, height, 120);
+  await stream.open(); await until('stream.info', 60_000, () => stream.live() && stream.info); await until('the first picture', 20_000, () => stream.live() && stream.frames);
+  stream.firstPictureMs = Math.round(now() - began); return stream;
+}

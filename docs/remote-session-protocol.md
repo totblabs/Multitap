@@ -668,6 +668,13 @@ broker. Framing, fragmentation, NACK and key-frame recovery are in
 uncertain keeps or puts the session back on WSS; UDP is never a reason to
 refuse or end a session.
 
+A client's leg binds at the relay and pings the Host's leg 25 times, 200 ms
+apart. Three answers show that the path carries datagrams both ways, and the
+client then sends its `udp.key`; the rest of the burst runs beside the media
+and fills the diagnostics (round trip, loss). Where only one or two answers
+come back, the key goes out when the burst ends. The Host moves video to UDP
+only after the client's first sealed FEEDBACK and from a key frame.
+
 Sound on UDP is not asked for again. Where `stream.info` says the sound is
 Opus, the Host sends each sound message (one datagram) again, unchanged and
 under its own message ID, right before each of the next two. A client plays
@@ -861,9 +868,26 @@ stream that already shows pictures (`server/src/session-resume.mjs`).
   that ends without a close frame (or by a transport error, the heartbeat or
   the send bound) leaves the session waiting; the client returns by opening
   the same session URL with its Bearer token and `X-Multitap-Resume: <token>`
-  and receives `{type:'session.resumed', token, graceMs}`. Tokens are single
-  use, bound to the account, the desktop and the session; only their hash is
-  kept. A close frame is a deliberate end.
+  and receives `{type:'session.resumed', token, graceMs}`. Tokens are bound to
+  the account, the desktop and the session; only their hash is kept. A close
+  frame is a deliberate end.
+- `resume-retry-v1` (server 1.2.80): a token is spent once the next one is
+  known to have arrived: the broker sends a WebSocket ping behind it, and the
+  pong names what was sent before it. (What the client says proves nothing:
+  it speaks before it has heard.) An answer lost on the way (the path failed
+  again) leaves the session waiting, and the same token is taken again. A
+  late copy of a spent token is refused and changes nothing; before, it ended
+  the session, as any second use did. `retry: true` beside the token tells
+  the client so: it then waits at most 4 s for the answer once the connection
+  stands (it waited 12), and replaces a new socket that brings nothing for
+  4 s, for as long as the window lasts. The same proof decides what a resume
+  sends again: the cursor shapes and the last cursor state, and the
+  `stream.info` of a picture size that changed within the epoch
+  ([stream sizes](#stream-sizes)), until a pong says they arrived (asked for
+  with every shown shape and by the heartbeat). A state goes again without
+  its position, and the client keeps records that come before the key frame
+  of their decoder until it is there. A udp-tracks-v1 grant is given anew with
+  every resume.
 - `host-resume-v1`: a Host that keeps its worker through a lost channel
   advertises `hostResumeProtocol`; its first message on the new channel is
   `{type:'host.session.resume', sessions:[id]}`, answered with
@@ -871,8 +895,11 @@ stream that already shows pictures (`server/src/session-resume.mjs`).
   client hears `session.resuming` and then `session.resumed`.
 - `tracks-resume-v1`: for independent outputs, only from a Host that
   advertises `trackResumeProtocol`. Its track socket accepts
-  `{type:'stream.keyframe', sessionId}` (an IDR on every output), and a lost
-  track socket is dialled again. A send queue that stays full (128 packets or
+  `{type:'stream.keyframe', sessionId}` (an IDR on every output, and after
+  them the cursor again, its shape and its state: Host 1.1.87), and a lost
+  track socket is dialled again. A cursor state that names a shape the broker
+  never saw is passed on: the shape went with the lost socket, the client shows
+  its ordinary arrow until the next one, and the stream goes on. A send queue that stays full (128 packets or
   8 MiB: the path stalled) counts as a lost socket (Host 1.1.32; hostAction
   262), where it used to end the stream as `worker_failed`.
 - Any resume restarts the picture at an IDR; the display is not prepared

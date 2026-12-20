@@ -83,6 +83,10 @@ const _hostRefreshMs = 1000;
 /// arrivals the watch keeps ([StallWatch.arrivalGapUs]).
 const _lateMs = 100;
 
+/// The Host's stamps and its own measure of the time between two encodes
+/// differ by less than this (a few milliseconds in the field).
+const _stampMs = 20;
+
 /// Any of these during the stall means video was lost, refused or replaced
 /// by a key frame on its way: the gap is no idle one. The Host's key frame
 /// requests count only where video came back at a key frame ([StallWatch.idle]).
@@ -262,14 +266,23 @@ class StallWatch {
   /// for a client that fell behind, a decoder that lost its references and a
   /// resumed socket all go on only at one. A gap that an ordinary frame ended
   /// lost nothing; the request belongs to another moment of the window (a UDP
-  /// route that opened, a view shown again: 33 of 85 field rows, 12-17).
-  static bool idle(Map<String, int> values) {
+  /// route that opened, a view shown again: 33 of 85 field rows, 12-17). Nor
+  /// did a gap on the UDP path (its own loss counts above) through which the
+  /// Host encoded nothing, its longest gap between two frames being as long
+  /// as the spacing: the key frame was asked for on a still picture (every
+  /// such field row until 12-19).
+  static bool idle(Map<String, int> values, {bool? onUdp}) {
     final spacing = values['stallPtsGapMs'], gap = values['stallMs'];
     if (values['stallKind'] != 1 || spacing == null || gap == null) return false;
     if (spacing * 4 > _hostRefreshMs * 5) return false;
     if (_lossFields.any((key) => (values[key] ?? 0) > 0)) return false;
     if ((values['hostKeyRequests'] ?? 0) > 0 && values['stallKey'] != 0) {
-      return false;
+      final encoded = values['hostEncodeGapMs'];
+      if (!(onUdp ?? values['udpActivePath'] == 1) ||
+          encoded == null ||
+          encoded < spacing - _stampMs) {
+        return false;
+      }
     }
     if (spacing < _stallMs) return gap - spacing < _lateMs;
     if (gap - spacing >= _stallMs) return false;
@@ -277,6 +290,15 @@ class StallWatch {
     // long as a Host stall in the same window counts too (rare, one row).
     final late = values['hostChangeLateMs'] ?? 0;
     return late < _stallMs || spacing - late >= _stallMs;
+  }
+
+  /// The video came over UDP already when the gap began: the last reading before it.
+  bool _onUdpBefore(_Pending stall) {
+    var before = _udp.isEmpty ? null : _udp.first.$2['udpActivePath'];
+    for (final (atUs, report) in _udp) {
+      if (atUs <= stall.startUs) before = report['udpActivePath'];
+    }
+    return before == 1;
   }
 
   /// Events whose Host coverage arrived or timed out.
@@ -294,7 +316,8 @@ class StallWatch {
       values['stallArrivalMs'] = arrival;
       _addUdp(values, stall);
       _addHost(values, stall);
-      if (idle(values)) continue;
+      if (udpActivePath != null) values['udpActivePath'] = udpActivePath;
+      if (idle(values, onUdp: udpActivePath == 1 && _onUdpBefore(stall))) continue;
       _windowStalls++;
       if (values['stallMs']! > _windowMaxMs) _windowMaxMs = values['stallMs']!;
       _sentUs.removeWhere((atUs) => nowUs - atUs >= 60000000);
@@ -311,7 +334,6 @@ class StallWatch {
       if (decoderBusy != null && decoderBusy >= 0) {
         values['decoderBusy'] = decoderBusy;
       }
-      if (udpActivePath != null) values['udpActivePath'] = udpActivePath;
       values['stallDropped'] = _dropped;
       _dropped = 0;
       ready.add({

@@ -75,10 +75,11 @@ RemoteSession resumable(
   resumeDialer: dials.call,
 );
 
-String message(String type, [String? token]) => jsonEncode({
+String message(String type, [String? token, bool retry = false]) => jsonEncode({
   'type': type,
   'sessionId': sessionId,
   'token': ?token,
+  if (retry) 'retry': true,
   if (token != null) 'graceMs': 15000,
 });
 
@@ -264,6 +265,138 @@ void main() {
       await settle(t);
     },
   );
+
+  testWidgets(
+    'resume-retry-v1: a new socket lost before it brought anything is asked for again with the same token',
+    (t) async {
+      final first = SessionSocket(), dials = Dials(), clock = ManualClock();
+      final session = resumable(first, dials, clock: clock);
+      await streaming(t, session, first);
+      first.incoming.add(message('session.resume.token', tokenA, true));
+      await settle(t);
+      unawaited(first.incoming.close());
+      await settle(t);
+      expect(dials.calls, [tokenA]);
+      // The new socket is gone before session.resumed arrived on it.
+      unawaited(dials.sockets.last.incoming.close());
+      await settle(t);
+      expect(dials.calls, [tokenA], reason: 'Not at once again');
+      expect(session.resuming, isTrue);
+      await t.pump(const Duration(milliseconds: 250));
+      await settle(t);
+      expect(dials.calls, [tokenA, tokenA]);
+      expect(session.closed, isFalse, reason: session.diagnosticCode);
+      // This one is heard: the next token, and this client is heard at once.
+      final heard = dials.sockets.last;
+      heard.incoming.add(message('session.resumed', tokenB, true));
+      heard.incoming.add(packet());
+      await settle(t);
+      expect(heard.sent.where((event) => event['type'] == 'ping'), hasLength(1));
+      unawaited(heard.incoming.close());
+      await settle(t);
+      expect(dials.calls, [tokenA, tokenA, tokenB]);
+      // A path that takes every socket and brings nothing ends with the
+      // window that began with the first of them.
+      for (var n = 0; n < 20 && !session.closed; n++) {
+        unawaited(dials.sockets.last.incoming.close());
+        clock.now += 1000000;
+        await t.pump(const Duration(seconds: 1));
+        await settle(t);
+      }
+      expect(session.closed, isTrue);
+      expect(dials.calls.length, lessThan(22));
+      expect(dials.calls.skip(2).toSet(), {tokenB});
+    },
+  );
+
+  testWidgets(
+    'resume-retry-v1: a new socket that stays silent lost the answer and is replaced within the window',
+    (t) async {
+      for (final retry in [true, false]) {
+        final first = SessionSocket(), dials = Dials(), clock = ManualClock();
+        final session = resumable(first, dials, clock: clock);
+        await streaming(t, session, first);
+        first.incoming.add(message('session.resume.token', tokenA, retry));
+        await settle(t);
+        // The path dies without a word, and so does the new socket on it.
+        await tick(t, clock, 6);
+        expect(dials.calls, [tokenA], reason: 'retry=$retry');
+        await tick(t, clock, 6);
+        if (!retry) {
+          // A broker that takes the token once: not asked again.
+          expect(dials.calls, [tokenA]);
+          await session.close();
+          await settle(t);
+          continue;
+        }
+        expect(dials.calls, [tokenA, tokenA]);
+        expect(dials.sockets.first.wasClosed, isTrue);
+        expect(session.closed, isFalse, reason: session.diagnosticCode);
+        final heard = dials.sockets.last;
+        heard.incoming.add(message('session.resumed', tokenB, true));
+        heard.incoming.add(packet());
+        await settle(t);
+        expect(session.resuming, isFalse);
+        // A path that stays dead ends with its window, not with one dial.
+        for (var n = 0; n < 40 && !session.closed; n++) {
+          await tick(t, clock, 1);
+        }
+        expect(session.closed, isTrue);
+        final asked = dials.calls.skip(2).toList();
+        expect(asked.toSet(), {tokenB});
+        expect(asked.length, inInclusiveRange(2, 5));
+      }
+    },
+  );
+
+  testWidgets(
+    'resume-retry-v1: the answer is also missed while the Host is away; its silence is not',
+    (t) async {
+      final first = SessionSocket(), dials = Dials(), clock = ManualClock();
+      final session = resumable(first, dials, clock: clock);
+      await streaming(t, session, first);
+      first.incoming.add(message('session.resume.token', tokenA, true));
+      first.incoming.add(message('session.resuming'));
+      await settle(t);
+      // The Host is away: the broker has nothing to say, and that is no loss.
+      await tick(t, clock, 12);
+      expect(dials.calls, isEmpty);
+      unawaited(first.incoming.close());
+      await settle(t);
+      expect(dials.calls, [tokenA]);
+      // The new socket stands and stays silent: its answer is lost.
+      await tick(t, clock, 6);
+      expect(dials.calls, [tokenA, tokenA]);
+      expect(session.closed, isFalse, reason: session.diagnosticCode);
+      final heard = dials.sockets.last;
+      heard.incoming.add(message('session.resumed', tokenB, true));
+      heard.incoming.add(message('session.resuming'));
+      await settle(t);
+      await tick(t, clock, 8);
+      expect(dials.calls, [tokenA, tokenA], reason: 'heard: silence is fine');
+      heard.incoming.add(message('session.resumed'));
+      heard.incoming.add(packet());
+      await settle(t);
+      expect(session.resuming, isFalse);
+      expect(session.closed, isFalse, reason: session.diagnosticCode);
+      await session.close();
+      await settle(t);
+    },
+  );
+
+  test('resume-retry-v1: only the broker says that a session is gone', () {
+    Object answered(int status) =>
+        WebSocketException('not upgraded', status);
+    for (final status in [401, 403, 404, 409]) {
+      expect(resumeRefused(answered(status)), isTrue, reason: '$status');
+    }
+    for (final status in [500, 502, 503, 504]) {
+      expect(resumeRefused(answered(status)), isFalse, reason: '$status');
+    }
+    expect(resumeRefused(const WebSocketException('cut off')), isFalse);
+    expect(resumeRefused(const SocketException('no network')), isFalse);
+    expect(resumeRefused(TimeoutException('no answer')), isFalse);
+  });
 
   testWidgets(
     'Cursor and caret requests the outage swallowed go again once it is back',

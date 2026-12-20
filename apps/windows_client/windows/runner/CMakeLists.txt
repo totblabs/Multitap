@@ -466,6 +466,15 @@ target_compile_options(multitap_earlier_ends_test PRIVATE /W4 /WX /permissive- /
 target_link_libraries(multitap_earlier_ends_test PRIVATE "advapi32.lib")
 set_target_properties(multitap_earlier_ends_test PROPERTIES RUNTIME_OUTPUT_DIRECTORY_RELEASE "${CMAKE_BINARY_DIR}/qa")
 
+# Where a remote window opens again (session_place.h): the rules on today's monitors and the registry value.
+add_executable(multitap_session_place_test EXCLUDE_FROM_ALL "../../test/native/session_place_test.cpp")
+target_include_directories(multitap_session_place_test PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}")
+target_compile_definitions(multitap_session_place_test PRIVATE UNICODE _UNICODE NOMINMAX _WIN32_WINNT=0x0A00)
+target_compile_features(multitap_session_place_test PRIVATE cxx_std_17)
+target_compile_options(multitap_session_place_test PRIVATE /W4 /WX /permissive- /EHsc /utf-8)
+target_link_libraries(multitap_session_place_test PRIVATE "advapi32.lib" "shcore.lib" "user32.lib")
+set_target_properties(multitap_session_place_test PROPERTIES RUNTIME_OUTPUT_DIRECTORY_RELEASE "${CMAKE_BINARY_DIR}/qa")
+
 # Where a paste on this PC goes: only a File Explorer window or the desktop, only the tab on screen, only names that
 # stay inside the folder (paste_target_policy.h). No window, COM or file system call.
 add_executable(multitap_paste_target_test EXCLUDE_FROM_ALL "../../test/native/paste_target_test.cpp")

@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.20)
-project(MultitapHost VERSION 1.1.85 LANGUAGES CXX)
+project(MultitapHost VERSION 1.1.90 LANGUAGES CXX)
 # No build-machine folder in the programs (__FILE__, std::source_location); before any target.
 include(../../native/cmake/msvc-source-paths.cmake)
 option(MULTITAP_SIGNIN_BACKEND "Compile the broker-admitted signin backend (machine preference defaults ON)" OFF)
@@ -870,6 +870,14 @@ add_executable(MultitapHostCapturePacingTest EXCLUDE_FROM_ALL src/capture_pacing
 target_compile_definitions(MultitapHostCapturePacingTest PRIVATE UNICODE _UNICODE NOMINMAX WIN32_LEAN_AND_MEAN _WIN32_WINNT=0x0A00)
 target_link_libraries(MultitapHostCapturePacingTest PRIVATE d3d11 dxgi windowsapp user32 gdi32)
 target_compile_options(MultitapHostCapturePacingTest PRIVATE /W4 /WX /permissive- /EHsc /utf-8)
+# still-repaint-v1: a desktop drawn again and again without changing is read less often (rule, loop model, real wait).
+add_executable(MultitapHostStillRepaintTest EXCLUDE_FROM_ALL src/still_repaint_test.cpp)
+target_compile_definitions(MultitapHostStillRepaintTest PRIVATE UNICODE _UNICODE NOMINMAX WIN32_LEAN_AND_MEAN _WIN32_WINNT=0x0A00)
+target_compile_options(MultitapHostStillRepaintTest PRIVATE /W4 /WX /permissive- /EHsc /utf-8)
+# windows-stop-v1: why Windows stopped without shutting down (the rule, the record, the wait, this PC's own log).
+add_executable(MultitapHostWindowsStopTest EXCLUDE_FROM_ALL src/windows_stop_test.cpp)
+target_link_libraries(MultitapHostWindowsStopTest PRIVATE host_engine)
+target_compile_options(MultitapHostWindowsStopTest PRIVATE /W4 /WX /permissive- /EHsc /utf-8)
 # The capture loop's window diagnostics (skipped ticks by reason, pacing lateness, tail, pipe write maximum).
 add_executable(MultitapHostLosslessMovesTest EXCLUDE_FROM_ALL src/lossless_moves_test.cpp)
 target_compile_features(MultitapHostLosslessMovesTest PRIVATE cxx_std_20)
@@ -1022,7 +1030,7 @@ add_executable(MultitapClientSetupQA WIN32 src/setup_main.cpp "${CMAKE_CURRENT_B
 target_include_directories(MultitapClientSetupQA PRIVATE "${CMAKE_CURRENT_BINARY_DIR}")
 target_compile_definitions(MultitapClientSetupQA PRIVATE MULTITAP_SETUP_QA UNICODE _UNICODE _WIN32_WINNT=0x0A00)
 target_compile_options(MultitapClientSetupQA PRIVATE /W4 /permissive- /EHsc /utf-8)
-target_link_libraries(MultitapClientSetupQA PRIVATE comctl32 shell32 advapi32 ole32 user32 gdi32 gdiplus uxtheme crypt32)
+target_link_libraries(MultitapClientSetupQA PRIVATE comctl32 shell32 advapi32 ole32 user32 gdi32 gdiplus uxtheme crypt32 wtsapi32)
 set_property(TARGET MultitapClientSetupQA PROPERTY MSVC_RUNTIME_LIBRARY "MultiThreaded$<$<CONFIG:Debug>:Debug>")
 target_include_directories(MultitapClientSetup PRIVATE "${CMAKE_CURRENT_BINARY_DIR}")
 target_link_options(MultitapClientSetup PRIVATE "/MANIFESTUAC:level='requireAdministrator' uiAccess='false'")
@@ -1032,10 +1040,10 @@ target_link_options(MultitapClientSetup PRIVATE "/MANIFESTUAC:level='requireAdmi
 target_link_libraries(MultitapClientSetup PRIVATE delayimp)
 target_link_options(MultitapClientSetup PRIVATE /DEPENDENTLOADFLAG:0x800
   /DELAYLOAD:comctl32.dll /DELAYLOAD:uxtheme.dll /DELAYLOAD:crypt32.dll /DELAYLOAD:version.dll /DELAYLOAD:bcrypt.dll
-  /DELAYLOAD:newdev.dll /DELAYLOAD:msi.dll /DELAYLOAD:wintrust.dll /DELAYLOAD:d2d1.dll /DELAYLOAD:dwrite.dll)
+  /DELAYLOAD:newdev.dll /DELAYLOAD:msi.dll /DELAYLOAD:wintrust.dll /DELAYLOAD:d2d1.dll /DELAYLOAD:dwrite.dll /DELAYLOAD:wtsapi32.dll)
 target_compile_definitions(MultitapClientSetup PRIVATE UNICODE _UNICODE _WIN32_WINNT=0x0A00)
 target_compile_options(MultitapClientSetup PRIVATE /W4 /permissive- /EHsc /utf-8)
-target_link_libraries(MultitapClientSetup PRIVATE comctl32 shell32 advapi32 ole32 user32 gdi32 gdiplus uxtheme crypt32)
+target_link_libraries(MultitapClientSetup PRIVATE comctl32 shell32 advapi32 ole32 user32 gdi32 gdiplus uxtheme crypt32 wtsapi32)
 set_property(TARGET MultitapClientSetup PROPERTY MSVC_RUNTIME_LIBRARY "MultiThreaded$<$<CONFIG:Debug>:Debug>")
 target_compile_definitions(MultitapHostTool PRIVATE HOST_CONSOLE_ENTRY)
 # main.cpp includes the whole service (adaptive bitrate + remote update made it
@@ -1117,7 +1125,7 @@ target_compile_options(MultitapSetupUninstallReasonTest PRIVATE /W4 /WX /permiss
 add_executable(MultitapClientInstallationTest EXCLUDE_FROM_ALL src/setup_client_installation_test.cpp)
 target_compile_definitions(MultitapClientInstallationTest PRIVATE UNICODE _UNICODE NOMINMAX WIN32_LEAN_AND_MEAN _WIN32_WINNT=0x0A00)
 target_compile_options(MultitapClientInstallationTest PRIVATE /W4 /WX /permissive- /EHsc /utf-8)
-target_link_libraries(MultitapClientInstallationTest PRIVATE bcrypt ole32 shell32 shlwapi advapi32 version user32 cldapi)
+target_link_libraries(MultitapClientInstallationTest PRIVATE bcrypt ole32 shell32 shlwapi advapi32 version user32 cldapi wtsapi32)
 # A stand-in client for the setup's process stop (setup-close-v1), copied as
 # Multitap.exe into the test's throwaway install folder. Never packaged.
 add_executable(MultitapSetupCloseQaClient EXCLUDE_FROM_ALL src/setup_close_qa_client.cpp)

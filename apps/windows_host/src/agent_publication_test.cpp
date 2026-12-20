@@ -243,6 +243,11 @@ int main(){try{
     require(!worker.publicationTestKeyFrameRequested(),"Another session's keyframe request reached this encoder");
     worker.localControl(R"({"type":"stream.keyframe","sessionId":"00000000-0000-0000-0000-000000000001"})");
     require(worker.publicationTestKeyFrameRequested(),"The worker ignored its keyframe request");
+    // tiles-hold-v1.
+    worker.localControl(R"({"type":"stream.tiles.hold","sessionId":"00000000-0000-0000-0000-000000000002"})");
+    require(!worker.publicationTestTilesHeld(),"Another session held this one's tiles");
+    worker.localControl(R"({"type":"stream.tiles.hold","sessionId":"00000000-0000-0000-0000-000000000001"})");
+    require(worker.publicationTestTilesHeld(),"The worker did not hold its tiles");
     // udp-media-v1 LOSS: the oldest last good PTS wins, another session's is ignored, junk too.
     worker.localControl(R"({"type":"stream.recover","sessionId":"00000000-0000-0000-0000-000000000002","pts":5})");
     require(!worker.publicationTestRecoverRequested(),"Another session's LOSS reached this encoder");
@@ -361,8 +366,8 @@ int main(){try{
     {Fixture f;f.agent.publicationTestChannelLost("transport_closed");
       require(within(f.agent.publicationTestEndWait(ERROR_WINHTTP_CONNECTION_ERROR,0),250),"A lost channel waited the released 2 s");
       require(within(f.agent.publicationTestEndWait(ERROR_WINHTTP_CANNOT_CONNECT,0),500),"A failed dial after a lost channel left the steps");
-      f.agent.publicationTestDialed();f.agent.publicationTestNewChannel();f.agent.publicationTestChannelLost("transport_closed");
-      require(f.agent.publicationTestEndWait(ERROR_WINHTTP_CONNECTION_ERROR,0)==2000,"A channel lost again within rearmMs was dialled fast");++checks;}
+      for(size_t again=1;again<=host::BrokerReconnectWait::sequences;++again){f.agent.publicationTestDialed();f.agent.publicationTestNewChannel();f.agent.publicationTestChannelLost("transport_closed");
+        const auto wait=f.agent.publicationTestEndWait(ERROR_WINHTTP_CONNECTION_ERROR,0);require(again<host::BrokerReconnectWait::sequences?within(wait,250):wait==2000,"A channel lost again soon was dialled neither at once nor, the fourth time, after 2 s");}++checks;}
     // The sender's failed write closes first; run()'s own close after it does not rename the end.
     {Fixture f;f.agent.publicationTestSendFailedThenLost();require(within(f.agent.publicationTestEndWait(ERROR_WINHTTP_OPERATION_CANCELLED,0),250),"A failed write was not dialled again at once");++checks;}
     for(const char* reason:{"heartbeat_timeout","send_queue_stalled"}){Fixture f;f.agent.publicationTestChannelLost(reason);

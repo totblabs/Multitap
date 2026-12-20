@@ -1354,6 +1354,10 @@ class AndroidTouchInput {
 /// did (taps, drags, text commits) next to what the session measured.
 class AndroidInputCounters {
   int taps = 0, rightClicks = 0, dragStarts = 0, wheelSteps = 0;
+
+  /// Fingers put down as real Windows touch (터치 mode), which has no cue:
+  /// without it a window full of touching looked like one nobody used.
+  int touches = 0;
   int pinches = 0, keyboardOpens = 0, keyPresses = 0, mouseButtons = 0;
   int textCommits = 0, textUnits = 0, textKeyChars = 0, textDropped = 0;
 
@@ -1382,6 +1386,7 @@ class AndroidInputCounters {
     final values = <String, Object>{
       'touchMode': mode == AndroidTouchMode.trackpad ? 1 : 0,
       'taps': taps,
+      'touches': touches,
       'rightClicks': rightClicks,
       'dragStarts': dragStarts,
       'wheelSteps': wheelSteps,
@@ -1395,7 +1400,7 @@ class AndroidInputCounters {
       'mouseButtons': mouseButtons,
       'textInput': textInput,
     };
-    taps = rightClicks = dragStarts = wheelSteps = 0;
+    taps = touches = rightClicks = dragStarts = wheelSteps = 0;
     pinches = keyboardOpens = keyPresses = mouseButtons = 0;
     textCommits = textUnits = textKeyChars = textDropped = 0;
     return values;

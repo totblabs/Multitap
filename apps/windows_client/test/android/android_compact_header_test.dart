@@ -27,16 +27,31 @@ class _Policy {
     idleDeadline: enabled ? now.add(const Duration(minutes: 30)) : null,
   );
 
-  void start(bool enabled) => activity.start(
-    value(enabled),
-    owner: 'synthetic-header-owner',
-    record: () async {
-      records++;
-      return value(enabled);
-    },
-    onTerminal: (_) {},
-    setIdle: (enabled) async => value(enabled),
-  );
+  // The countdown is the smaller of this clock and a real one. Started ten
+  // seconds ago with ten seconds more, the real one leaves the words alone
+  // however long a busy machine takes for the first frame.
+  void start(bool enabled) {
+    const ago = Duration(seconds: 10);
+    now = _initial.subtract(ago);
+    final first = value(enabled);
+    activity.start(
+      SessionAccess(
+        idleTimeout: first.idleTimeout + ago,
+        warning: first.warning,
+        serverTime: first.serverTime,
+        idleEnabled: enabled,
+        idleDeadline: first.idleDeadline?.add(ago),
+      ),
+      owner: 'synthetic-header-owner',
+      record: () async {
+        records++;
+        return value(enabled);
+      },
+      onTerminal: (_) {},
+      setIdle: (enabled) async => value(enabled),
+    );
+    now = _initial;
+  }
 }
 
 Future<void> _capture(GlobalKey boundary, String name) async {

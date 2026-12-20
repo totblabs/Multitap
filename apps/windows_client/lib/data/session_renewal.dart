@@ -35,6 +35,7 @@ class SessionRenewer {
     this.lead = const Duration(minutes: 5),
     this.retry = const Duration(seconds: 30),
     this.minimumGain = const Duration(minutes: 1),
+    this.longest = const Duration(hours: 4),
     DateTime Function()? clock,
   }) : _clock = clock ?? DateTime.now;
 
@@ -42,6 +43,10 @@ class SessionRenewer {
   final void Function(DateTime expiresAt) onRenewed;
   final void Function(RenewalLapse reason) onLapse;
   final Duration lead, retry, minimumGain;
+
+  /// A renewal comes this soon whatever the expiry says: by a clock that is
+  /// hours behind the server's it would come after the sign-in has ended.
+  final Duration longest;
   final DateTime Function() _clock;
   Timer? _timer;
   DateTime? _expiresAt;
@@ -69,7 +74,8 @@ class SessionRenewer {
     _timer?.cancel();
     final expiry = _expiresAt;
     if (expiry == null) return;
-    final delay = after ?? expiry.subtract(lead).difference(now);
+    var delay = after ?? expiry.subtract(lead).difference(now);
+    if (delay > longest) delay = longest;
     final generation = _generation;
     _timer = Timer(delay.isNegative ? Duration.zero : delay, () {
       if (generation == _generation) unawaited(_attempt(generation));

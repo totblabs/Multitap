@@ -4,6 +4,7 @@ import 'package:flutter/foundation.dart';
 
 import 'broker_api.dart' show BrokerException;
 import '../l10n/l10n.dart';
+import 'server_clock.dart';
 
 /// 공지 (notice-v1, server/src/notices.mjs): a short notice an administrator
 /// sent to the people who are signed in or connected.
@@ -157,7 +158,7 @@ class NoticeCenter extends ChangeNotifier {
     this.pollInterval = const Duration(seconds: 60),
     this.quietInterval = const Duration(minutes: 5),
     bool Function()? pushConnected,
-  }) : _clock = clock ?? DateTime.now,
+  }) : _clock = clock ?? serverNow,
        _pushConnected = pushConnected ?? (() => false);
   final NoticeBrokerApi _api;
   final String _token;
@@ -211,7 +212,9 @@ class NoticeCenter extends ChangeNotifier {
     _dropExpired();
     final last = _lastRead;
     final every = _pushConnected() ? quietInterval : pollInterval;
-    if (_supported && (last == null || _clock().difference(last) >= every)) {
+    // A clock that was set back since then must not put the next read off.
+    final since = last == null ? null : _clock().difference(last);
+    if (_supported && (since == null || since.isNegative || since >= every)) {
       unawaited(refresh());
     }
   }

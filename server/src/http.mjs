@@ -135,6 +135,8 @@ function accessFailure(error) {
   return new HttpError(503, 'session_access_unavailable');
 }
 
+// When a sign-in ends, and how long that is from now: the clock of a PC can be hours off this server's.
+const sessionEnd = at => ({ expiresAt: new Date(at).toISOString(), expiresInMs: Math.max(0, at - Date.now()) });
 export async function buildServer({ store, vault, proxmox = new Proxmox(), publicOrigin, allowInsecureHttp = false, tls = null, accessConfig = undefined, accessRevision = null, accessInstallationId = null, accessIdentityFile = null, accessIdentityRead = null, accessOperationId = null, legacyAdminOrigin = null, bootstrap = false, setupOrigin = null, accessClient = null, restoreClient = null, backupDir = null, backupOptions = {}, deploymentKind = 'unknown', serverAddress = null, dataDir = null, downloadDir, serverUpdate = null, restartServer = null, sessionTtlMs = 8 * 60 * 60 * 1000, sessionMaxLifetimeMs = 7 * 24 * 60 * 60 * 1000, loginLimit = 8, addressLimit = 60, trustedProxies: proxies, initialSetupOptions = {}, relayOptions = {}, browserConsoleOptions = {}, powerOptions = {}, relocationOptions = {}, resourceOptions = {}, pcPowerOptions = {}, desktopEventOptions = {}, vmStateOptions = {}, catalogWatchOptions = {}, hostRequestOptions = {}, hostUpdateOptions = {}, sessionAccessOptions = {}, mfaOptions = {}, proxmoxReadMs = undefined, certificateMonitor = null, logger = console }) {
   const strictAccess = accessConfig !== undefined || bootstrap;
   // A fresh installation has only its management listener, not a fabricated
@@ -712,20 +714,20 @@ export async function buildServer({ store, vault, proxmox = new Proxmox(), publi
         const session = await login(await body(req), false, policy, loginContextRequested);
         if (policy.issuer === pcSessionPolicy) securityHeaders['X-Multitap-Session-Policy'] = pcSessionPolicy;
         if (session.mfa) { send(202, session); return; }
-        send(200, { sessionToken: session.token, expiresAt: new Date(session.issuedAt + session.ttl).toISOString(), user: publicUser(session.user), sessionAccess: session.sessionAccess }); return;
+        send(200, { sessionToken: session.token, ...sessionEnd(session.issuedAt + session.ttl), user: publicUser(session.user), sessionAccess: session.sessionAccess }); return;
       }
       if (req.method === 'POST' && path === '/api/v1/auth/mfa/verify') {
         const input = await body(req, 1024);
         try {
           const session = mfaRoutes.verify(input);
           if (session.issuer === pcSessionPolicy) securityHeaders['X-Multitap-Session-Policy'] = pcSessionPolicy;
-          send(200, { sessionToken: session.token, expiresAt: new Date(session.issuedAt + session.ttl).toISOString(), user: publicUser(session.user), sessionAccess: session.sessionAccess }); return;
+          send(200, { sessionToken: session.token, ...sessionEnd(session.issuedAt + session.ttl), user: publicUser(session.user), sessionAccess: session.sessionAccess }); return;
         } finally { input.challengeToken = ''; input.code = ''; input.recoveryCode = ''; }
       }
       if (req.method === 'POST' && path === '/api/v1/auth/login/confirm') {
         const session = confirmLogin(await body(req, 1024));
         if (session.issuer === pcSessionPolicy) securityHeaders['X-Multitap-Session-Policy'] = pcSessionPolicy;
-        send(200, { sessionToken: session.token, expiresAt: session.expiresAt, user: publicUser(session.user), sessionAccess: session.sessionAccess }); return;
+        send(200, { sessionToken: session.token, ...sessionEnd(Date.parse(session.expiresAt)), user: publicUser(session.user), sessionAccess: session.sessionAccess }); return;
       }
       const match = /^Bearer ([A-Za-z0-9_-]{43})$/.exec(req.headers.authorization ?? '');
       if (!match) throw new HttpError(401, 'authentication_required');
@@ -803,7 +805,7 @@ export async function buildServer({ store, vault, proxmox = new Proxmox(), publi
         if (req.headers['transfer-encoding'] || Number(req.headers['content-length']) > 0) throw new HttpError(400, 'unexpected_body');
         const expiresAt = store.renewSession(hash, Date.now(), sessionTtlMs, sessionMaxLifetimeMs);
         if (expiresAt === null) throw new HttpError(401, 'session_expired');
-        send(200, { expiresAt: new Date(expiresAt).toISOString(), maxLifetimeMs: sessionMaxLifetimeMs }); return;
+        send(200, { ...sessionEnd(expiresAt), maxLifetimeMs: sessionMaxLifetimeMs }); return;
       }
       // notice-v1 (notices.mjs): the notices this account's app shows now, and
       // the ones the person has seen. Reading never wakes the live channel and

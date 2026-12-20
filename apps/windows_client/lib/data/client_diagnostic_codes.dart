@@ -59,6 +59,15 @@ const diagnosticCodes = {
   'usb_rate_limit',
   'usb_backpressure',
   'usb_pair_timeout',
+  // The broker closed a side channel because the stream itself is away for a
+  // moment (channel-resume-v1); it is dialled again with the stream.
+  'clipboard_stream_away',
+  'drive_stream_away',
+  'usb_stream_away',
+  // The broker's own ends of a clipboard channel (server clipboard.mjs).
+  'clipboard_backpressure',
+  'clipboard_out_of_order',
+  'clipboard_rate_limit',
   'usb_transport_closed',
   'usb_unavailable',
   'usb_invalid_url',

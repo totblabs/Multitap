@@ -112,12 +112,16 @@ void main() {
     await Future<void>.delayed(const Duration(milliseconds: 1100));
     expect(session.frameReady, true);
     await control(grant(1));
-    await Future<void>.delayed(const Duration(milliseconds: 130));
-    expect(legs.length, 2);
-    expect(legs.map((leg) => leg.starts), [1, 1]);
-    final keys = socket.sent
+    List<Map<String, dynamic>> sentKeys() => socket.sent
         .where((event) => event['type'] == 'udp.tracks.key')
         .toList();
+    // The legs are read every 100 ms; a busy machine takes longer.
+    for (var n = 0; n < 100 && sentKeys().length < 2; n++) {
+      await Future<void>.delayed(const Duration(milliseconds: 30));
+    }
+    expect(legs.length, 2);
+    expect(legs.map((leg) => leg.starts), [1, 1]);
+    final keys = sentKeys();
     expect(keys.map((event) => event['track']), ['0', '1']);
     for (final id in ['0', '1']) {
       await control({

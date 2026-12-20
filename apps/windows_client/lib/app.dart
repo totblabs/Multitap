@@ -16,6 +16,7 @@ import 'data/preview_desktops.dart';
 import 'models/desktop_machine.dart';
 import 'models/desktop_organize.dart' show DesktopGroup, DesktopGroupDraft;
 import 'data/login_memory.dart';
+import 'data/own_sign_in.dart';
 import 'data/remote_session.dart';
 import 'data/track_stream.dart';
 import 'data/initial_viewport.dart';
@@ -90,6 +91,7 @@ class MultitapApp extends StatefulWidget {
     this.serverOrigin,
     this.onServerChanged,
     this.loginMemory = const NoopLoginMemory(),
+    this.ownSignIn,
     this.desktopWatchFactory,
     this.appearance,
     this.launcherMemory,
@@ -135,6 +137,9 @@ class MultitapApp extends StatefulWidget {
   final Uri? serverOrigin;
   final Future<void> Function(Uri)? onServerChanged;
   final LoginMemory loginMemory;
+
+  /// When this PC last signed in, so its own sign-in is not asked about.
+  final OwnSignIn? ownSignIn;
   final DesktopWatchFactory? desktopWatchFactory;
   final AppAppearance? appearance;
 
@@ -176,7 +181,7 @@ class _MultitapAppState extends State<MultitapApp> with WidgetsBindingObserver {
 
   // One per run: another server address does not tell it again.
   static final _earlierEnds = EarlierEnds();
-  static HttpBrokerApi _newApi(Uri origin) => HttpBrokerApi(
+  HttpBrokerApi _newApi(Uri origin) => HttpBrokerApi(
     origin: origin,
     enableDiagnostics: true,
     requestTextInput: true,
@@ -187,6 +192,7 @@ class _MultitapAppState extends State<MultitapApp> with WidgetsBindingObserver {
     requestPcLoginReplacement: true,
     requestStreamTakeoverContext: true,
     earlierEnds: _earlierEnds,
+    ownSignIn: widget.ownSignIn,
   );
   BrokerSession? _session;
 
@@ -257,7 +263,6 @@ class _MultitapAppState extends State<MultitapApp> with WidgetsBindingObserver {
     final center = NoticeCenter(
       api: api as NoticeBrokerApi,
       token: session.token,
-      clock: widget.clock,
       // While the live channel is up it says when to read; the timer is the
       // fallback (the window in the tray keeps no channel).
       pushConnected: () => _liveChannel.value,
@@ -388,6 +393,23 @@ class _MultitapAppState extends State<MultitapApp> with WidgetsBindingObserver {
       return null;
     } finally {
       _browserConsolePending.remove(machine.id);
+    }
+  }
+
+  /// spare-window-v1: while "연결할까요?" is on the screen (null: the answer was
+  /// no). Only this PC works; the server is asked nothing before the answer.
+  void _prepareWindow(DesktopMachine? machine) {
+    final origin = _origin;
+    if (machine == null) {
+      unawaited(SessionWindows.discardPrepared());
+    } else if (origin != null && _session != null && !machine.samePc) {
+      unawaited(
+        SessionWindows.prepare(
+          origin: origin,
+          desktopId: machine.id,
+          name: machine.name,
+        ),
+      );
     }
   }
 
@@ -2794,6 +2816,9 @@ class _MultitapAppState extends State<MultitapApp> with WidgetsBindingObserver {
             onOpenWindow: _previewOpen || !_detachedWindows
                 ? null
                 : _openWindow,
+            onPrepareWindow: _previewOpen || !_detachedWindows
+                ? null
+                : _prepareWindow,
             onOpenConsole: _previewOpen ? null : _openNegotiatedConsole,
             onEndConsoles: _previewOpen || _api is! ConsoleTakeoverBrokerApi
                 ? null

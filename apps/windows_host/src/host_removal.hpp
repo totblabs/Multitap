@@ -43,18 +43,32 @@
 // certificate, any Windows security setting. The signed driver files are only
 // deleted with their package, never changed.
 //
-// It runs only when the Host service is stopped and no saved stream display
-// layout waits to be restored; otherwise nothing is removed (the leftovers
-// stay as they did before this existed). Removing trust or a device is never
+// Once the service has stopped, the Host's programs in user sessions (the tray,
+// Host settings) end: nothing else does it, and a running one keeps its files in use, so they would
+// stay until the next restart of Windows.
+//
+// The rest runs only when the Host service is stopped and no saved stream
+// display layout waits to be restored; otherwise nothing is removed (the
+// leftovers stay as they did before this existed). Removing trust or a device is never
 // required for the removal itself: Windows Installer ignores the exit code.
 //
 // This header holds every decision and is tested on fakes
 // (host_removal_test.cpp); host_removal_native.hpp makes the calls.
+#include "support.hpp"
+#include <cwctype>
 #include <optional>
 #include <string>
 #include <vector>
 
 namespace host::removal {
+// The phase a display record names, "unknown" when it names none; throws for
+// bytes that are no JSON. The document lives as long as its text is read: a
+// temporary one made every record unreadable, and no removal cleaned anything.
+inline std::string recordPhase(const std::string& bytes){
+  const auto record=JsonParser::parse(bytes);
+  const auto* text=std::get_if<std::string>(&record.get("phase").value);
+  return text&&!text->empty()?*text:std::string("unknown");
+}
 
 // ---- Is this a real removal? ------------------------------------------------
 struct Request {
@@ -101,7 +115,9 @@ class Access {
   // installerRunning() saw a lock of that name that is not ours (any user
   // can create Global\ objects first) and ignored it.
   virtual bool foreignLockIgnored(){return false;}
-  // The Host service is stopped or no longer registered.
+  // Ends the programs of this install that run in user sessions.
+  virtual void closePrograms()=0;
+  // The Host service is stopped or no longer registered; a stop under way is waited for, within limits.
   virtual bool serviceStopped()=0;
   // No stream display layout waits to be restored (unknown counts as waiting).
   virtual bool displayAtRest()=0;
@@ -155,6 +171,19 @@ inline NamedLock judgeNamedLock(bool exists, bool opened, bool administrativeOwn
   return opened&&administrativeOwner?NamedLock::ours:NamedLock::foreign;
 }
 
+// A running program is this Host's own when its file is in this install's folder (`root`, with the last "\"), or when
+// Windows Installer moved that file away because it was in use: to X:\Config.Msi, which it keeps for itself. An
+// earlier install that was removed leaves such programs running until the user signs out. `name`: the file's name
+// when the program started (a moved file has another one).
+inline bool hostProgram(const std::wstring& image, const std::wstring& name, const std::wstring& root){
+  const auto begins=[](const std::wstring& text,size_t at,const std::wstring& with){
+    if(text.size()<=at+with.size())return false;
+    for(size_t i=0;i<with.size();++i)if(std::towlower(text[at+i])!=std::towlower(with[i]))return false;
+    return true;};
+  if(!root.empty()&&begins(image,0,root))return true;
+  return image.size()>3&&image[1]==L':'&&begins(image,2,L"\\Config.Msi\\")&&begins(name,0,L"MultitapHost");
+}
+
 // Append only: the index is the number Host diagnostics record (hostAction 285
 // `error`; server/admin/js/labels.js). 99: a code not listed here.
 inline unsigned reasonNumber(const std::string& value){
@@ -176,8 +205,11 @@ inline Result cleanup(Access& access,const Request& request){
   // Only a lock of ours stops the removal; a squatted name never keeps the certificate or the driver behind.
   const bool installer=access.installerRunning();out.foreignLock=access.foreignLockIgnored();
   if(installer){out.reason="installer_running";return out;}
+  // The service's own worker in the user's session puts the display back while the service stops: it is one of the
+  // programs that end, so the stop comes first.
+  const bool stopped=access.serviceStopped();access.closePrograms();
   const auto blocked=[&](const char* reason){out.outcome="blocked";out.reason=reason;return out;};
-  if(!access.serviceStopped())return blocked("service_running");
+  if(!stopped)return blocked("service_running");
   if(!access.displayAtRest())return blocked("display_restore_pending");
 
   // 1. Device nodes. One removal request per node; the outcome is what Windows

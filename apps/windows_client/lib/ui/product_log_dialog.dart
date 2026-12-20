@@ -472,7 +472,7 @@ String? _values(Map<String, Object> values) {
     if (width is int && height is int && width > 0 && height > 0)
       l10n.resolution2(width, height),
     for (final MapEntry(:key, :value) in values.entries)
-      if (key == 'ok' || key == 'width' || key == 'height')
+      if (key == 'ok' || key == 'width' || key == 'height' || _serverOnly.contains(key))
         ...const <String>[]
       else if (value == true)
         _field(key)
@@ -484,9 +484,6 @@ String? _values(Map<String, Object> values) {
         '${_field(key)} ${logVersionText(value as int)}'
       else if (key == 'endAgoMs')
         '${_field(key)} ${(value as int) ~/ 60000}'
-      else if (key == 'endModuleHash' || key == 'endModuleStamp')
-        // For the server: they name the file and its build.
-        ...const <String>[]
       else if (key == 'endCode' || key == 'endOffset')
         '${_field(key)} 0x${(value as int).toRadixString(16)}'
       else
@@ -494,6 +491,12 @@ String? _values(Map<String, Object> values) {
   ];
   return parts.isEmpty ? null : parts.join(' · ');
 }
+
+/// For the server: they name a file and its build, or are Android's numbers.
+const _serverOnly = {
+  'endModuleHash', 'endModuleStamp', 'endReason', 'endStatus', 'endImportance',
+  'endStreaming', 'endTypeHash', 'endPlaceHash', 'endLine',
+};
 
 String _field(String value) =>
     {

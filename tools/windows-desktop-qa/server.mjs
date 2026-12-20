@@ -1,0 +1,79 @@
+// The real broker code for a Host installed on this Windows (run.ps1): one made-up VM whose machine UUID is this
+// machine's, an administrator who approves the Host's connection request, and an account the desktop is assigned to.
+// Memory database, throwaway accounts, loopback only.
+//   node server.mjs <public origin> <this machine's SMBIOS UUID> [control port] [line]
+// The control port (loopback only) answers GET /state, GET /events (what the app reported), POST /approve, POST /cut (every client socket), POST /cut-host and POST /cut-tracks.
+// With "line" everything but the Host's and the administrator's own connections goes over a line that can be made bad: POST /line/<name>, GET /line (line.mjs).
+import { randomBytes } from 'node:crypto';
+import { createServer } from 'node:http';
+import { once } from 'node:events';
+import { Vault } from '../../server/src/vault.mjs';
+import { Store } from '../../server/src/store.mjs';
+import { buildServer, VERSION } from '../../server/src/http.mjs';
+import { hashPassword } from '../../server/src/security.mjs';
+import { Line, seeded } from './line.mjs';
+
+const [publicOrigin, machineUuid, controlPort = '8181', withLine] = process.argv.slice(2);
+const say = (...a) => console.log(new Date().toISOString().slice(11, 23), ...a);
+setTimeout(() => { say('time is up'); process.exit(3); }, 7 * 60 * 60_000).unref();
+
+const vm = { vmid: 60000, node: 'synthetic', name: 'Probe desktop', status: 'running', machineUuid: machineUuid.toLowerCase() };
+const store = new Store(':memory:'), vault = new Vault(randomBytes(32));
+const admin = store.addUser({ name: 'chief', role: 'admin', passwordHash: await hashPassword('Probe-admin-1280') });
+store.addUser({ name: 'probe', passwordHash: await hashPassword('Probe-desk-1280') });
+store.syncProxmox([vm], admin);
+store.saveSetting('proxmox', vault.seal({ endpoint: 'https://synthetic.invalid', tokenId: 'probe@pve!qa', secret: 'not-a-secret' }), admin);
+store.assign('probe', 'pve-60000');
+// The app refuses the desktop of the PC it runs on (same-pc-v1), as it should. Here both are one machine on purpose (run.ps1 -App).
+const listDesktops = store.listDesktops.bind(store);
+store.listDesktops = id => listDesktops(id).map(({ hostMachineTag, ...row }) => row);
+const proxmox = { inventory: async () => [vm], machineIdentity: async () => ({ machineUuid: vm.machineUuid, pveOsType: 'win11', osFamily: 'windows', osSource: 'proxmox-config' }) };
+const port = Number(new URL(publicOrigin).port || 80), line = withLine === 'line' ? new Line(seeded(1)) : null, inner = line ? port + 10 : port;
+const server = await buildServer({ store, vault, proxmox, publicOrigin, allowInsecureHttp: true,
+  relayOptions: { udp: { host: '127.0.0.1', port: port + 2, media: true, logger: console,
+    relays: { host: [{ host: '127.0.0.1', port: port + 2 }], client: [{ host: '127.0.0.1', port: line ? port + 3 : port + 2 }] } } },
+  logger: { error: (...a) => say('broker error', ...a) } });
+server.prependListener('request', q => say('http', q.method, q.url.split('?')[0]));
+server.prependListener('upgrade', q => say('upgrade', q.url.split('?')[0].replace(/[0-9a-f-]{36}/, ':id')));
+server.listen(inner, '127.0.0.1'); await once(server, 'listening');
+if (line) { line.udp(port + 3, port + 2); await once(line.tcp(port, inner, first => /^[A-Z]+ \/api\/v1\/(hosts|admin)\//.test(first)), 'listening'); }
+say('broker', VERSION, 'ready on', publicOrigin);
+
+const call = async (path, options = {}) => {
+  const answer = await fetch(publicOrigin + path, { ...options, headers: { Origin: publicOrigin, ...(options.body ? { 'Content-Type': 'application/json' } : {}), ...options.headers } });
+  return { status: answer.status, body: await answer.json().catch(() => null), cookie: answer.headers.getSetCookie?.().map(c => c.split(';')[0]).join('; ') };
+};
+// As an administrator does it: sign in, look at the waiting request, tick that the code is the same, approve.
+async function approve() {
+  const login = await call('/api/v1/admin/login', { method: 'POST', body: JSON.stringify({ username: 'chief', password: 'Probe-admin-1280' }) });
+  if (login.status !== 200) return { step: 'login', ...login, cookie: undefined };
+  const headers = { Cookie: login.cookie, 'X-CSRF-Token': login.body.csrfToken };
+  const listing = await call('/api/v1/admin/hosts/requests', { headers });
+  const [waiting] = listing.body?.requests ?? [];
+  if (!waiting) return { step: 'list', status: listing.status, body: listing.body };
+  const approved = await call(`/api/v1/admin/hosts/requests/${waiting.requestId}/approve`, { method: 'POST', headers, body: JSON.stringify({ desktopId: waiting.suggestedDesktopId, acknowledgeCode: true }) });
+  return { step: 'approve', status: approved.status, body: approved.body, code: waiting.verificationCode, hostname: waiting.hostname, version: waiting.version, matchState: waiting.matchState };
+}
+const state = () => {
+  const host = server.relay.hosts.get('pve-60000');
+  return { version: VERSION, host: host ? { connected: true, version: host.version, capabilities: host.capabilities } : { connected: false },
+    sessions: [...server.relay.sessions.values()].map(s => ({ id: s.id, attached: !!s.ws, ready: s.streamReady === true })),
+    events: store.db.prepare('SELECT event,subject,created_at FROM audit_events ORDER BY created_at').all(),
+    hostRows: store.db.prepare("SELECT row FROM host_diagnostic_events ORDER BY received_at").all().map(r => JSON.parse(r.row)) };
+};
+const events = () => store.db.prepare('SELECT report FROM client_diagnostics ORDER BY received_at').all().flatMap(r => { try { return JSON.parse(r.report).events ?? []; } catch { return []; } });
+createServer(async (q, r) => {
+  const answer = (status, value) => { r.writeHead(status, { 'Content-Type': 'application/json' }); r.end(JSON.stringify(value)); };
+  try {
+    if (q.method === 'GET' && q.url === '/state') return answer(200, state());
+    if (q.method === 'GET' && q.url === '/events') return answer(200, events());
+    if (q.method === 'POST' && q.url === '/approve') return answer(200, await approve());
+    if (q.method === 'POST' && q.url === '/cut') { let n = 0; for (const s of server.relay.sessions.values()) if (s.ws) { s.ws._socket?.destroy(); n++; } return answer(200, { cut: n }); }
+    if (q.method === 'POST' && q.url === '/cut-host') { const h = server.relay.hosts.get('pve-60000'); h?.ws?._socket?.destroy(); return answer(200, { cut: h ? 1 : 0 }); }
+    // Two monitors: the Host's own socket for their pictures.
+    if (q.method === 'POST' && q.url === '/cut-tracks') { let n = 0; for (const s of server.relay.sessions.values()) if (s.trackTunnel) { s.trackTunnel._socket?.destroy(); n++; } return answer(200, { cut: n }); }
+    if (line && q.method === 'POST' && q.url.startsWith('/line/')) { line.use(q.url.slice(6)); return answer(200, line.state()); }
+    if (line && q.method === 'GET' && q.url === '/line') return answer(200, line.state());
+    answer(404, {});
+  } catch (error) { say('control', error); answer(500, { error: String(error?.message ?? error) }); }
+}).listen(Number(controlPort), '127.0.0.1');
