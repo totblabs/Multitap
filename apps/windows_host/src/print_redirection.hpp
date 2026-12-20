@@ -34,7 +34,11 @@
 // - The printer and its port are removed when the channel or the session ends,
 //   and any left by a crash are removed at the next service start and before
 //   the next install (identified by this product's port and exact driver;
-//   every other printer, port, driver and setting is untouched).
+//   every other printer, port, driver and setting is untouched). Where the
+//   session's user is signed out, their default printer cannot be given back
+//   yet: the printer then waits, paused, empty and off its port, until they
+//   sign in (PrintLeftoverSweep), because Windows chooses another default for
+//   good as soon as a program asks for one that is gone.
 // - Diagnostics: hostAction 242 with fixed stage codes and counts only, never a
 //   document title, name or content.
 #include <winsock2.h>
@@ -82,7 +86,8 @@ enum class PrintStage : uint32_t {
   userUnavailable = 18, storageUnavailable = 19, spoolerUnavailable = 20,
   resultPrinted = 21, resultSaved = 22, resultCancelled = 23, resultFailed = 24, channelClosed = 25, readFailed = 26,
   defaultClaimed = 27, defaultRestored = 28, defaultKept = 29, defaultFailed = 30, defaultRecovered = 31,
-  heldResumed = 32, heldOver = 33 };  // print-hold-v1: `expected` documents sent again; documents dropped
+  heldResumed = 32, heldOver = 33,  // print-hold-v1: `expected` documents sent again; documents dropped
+  queueWaits = 34 };                // the printer waits for its user to sign in
 // cause: the Windows error behind a failure, when known (default-printer steps).
 inline void recordPrintEvent(PrintStage stage, bool ok, uint32_t error = 0, uint32_t count = 0, uint32_t cause = 0) noexcept {
   if (cause) recordHostEvent("hostAction", {{"action", 242}, {"stage", int64_t(stage)}, {"ok", ok ? 1 : 0}, {"error", int64_t(error)}, {"expected", int64_t(count)}, {"cause", int64_t(cause)}});
@@ -169,6 +174,8 @@ struct PrintSpoolerAccess {
   std::function<std::wstring(const std::wstring& name)> printingTitle;
   // Device nodes of our queues the spooler no longer has; empty in tests.
   std::function<uint32_t()> removeStaleDevices;
+  // Whether the queue was made for this user (its security says so).
+  std::function<bool(const std::wstring& name, const std::wstring& userSid)> madeFor;
 };
 
 // The one printer queue of a session and its port.
@@ -176,11 +183,18 @@ class PrintQueueKeeper {
  public:
   explicit PrintQueueKeeper(PrintSpoolerAccess access) : access_(std::move(access)) {}
   // Printers on this product's ports and unused ports of this product, left by
-  // an earlier run. Returns how many were removed.
-  uint32_t removeLeftovers() noexcept {
+  // an earlier run. Returns how many were removed. One of our name that `mayGo`
+  // refuses waits instead, off its port, and is counted in `waiting`.
+  uint32_t removeLeftovers(const std::function<bool(const std::wstring&)>& mayGo = {}, uint32_t* waiting = nullptr) noexcept {
     uint32_t removed = 0;
     try {
-      for (const auto& printer : access_.printers()) if ((printOwnedBinding({printer.port, printer.driver}) || printQuarantined(printer)) && access_.deletePrinter(printer.name) == ERROR_SUCCESS) ++removed;
+      for (const auto& printer : access_.printers()) {
+        const bool retired = printQuarantined(printer);
+        if (!retired && !printOwnedBinding({printer.port, printer.driver})) continue;
+        if (mayGo && (samePrintText(printer.name, printQueueName) || samePrintText(printer.name, printLegacyQueueName)) && !mayGo(printer.name) &&
+            (retired || (access_.quarantinePrinter && access_.quarantinePrinter(printer.name) == ERROR_SUCCESS))) { if (waiting) ++*waiting; continue; }
+        if (access_.deletePrinter(printer.name) == ERROR_SUCCESS) ++removed;
+      }
       const auto printers = access_.printers();
       for (const auto& port : access_.ports()) {
         if (!printOwnedPort(port) || std::any_of(printers.begin(), printers.end(), [&](const auto& printer) { return samePrintText(printer.port, port); })) continue;
@@ -211,21 +225,21 @@ class PrintQueueKeeper {
       return PrintSetup::ready;
     } catch (...) { remove(); return PrintSetup::failed; }
   }
-  // A queue of ours that an earlier removal could not delete and moved to "nul:".
-  static bool printQuarantined(const PrintPrinterEntry& printer) {
-    return (samePrintText(printer.name, printQueueName) || samePrintText(printer.name, printLegacyQueueName)) &&
-           samePrintText(printer.driver, printDriverName) && samePrintText(printer.port, L"nul:");
-  }
+  // A queue of ours that an earlier removal could not delete, or that waits for its user, on "nul:".
+  static bool printQuarantined(const PrintPrinterEntry& printer) { return printRetiredBinding(printer.name, {printer.port, printer.driver}); }
   // Removes this session's printer (its pending documents are purged) and port. A queue that cannot
   // be deleted is tried again, then quarantined (paused, emptied, moved to "nul:"): the listener of
   // this port is about to close, and a queue left on it would send documents to whatever program
   // binds 127.0.0.1:<port> next. The next session's removeLeftovers deletes it.
-  void remove() noexcept {
-    if (port_.empty()) return;
-    bool ok = true;
+  // `wait`: the user's default still names this queue and cannot be given back yet; it is quarantined
+  // at once. Returns whether one is left for a later look.
+  bool remove(bool wait = false) noexcept {
+    if (port_.empty()) return false;
+    bool ok = true, left = false;
     try {
       for (const auto& printer : access_.printers()) {
         if (!samePrintText(printer.port, port_) || !printOwnedBinding({printer.port, printer.driver})) continue;
+        if (wait && access_.quarantinePrinter && access_.quarantinePrinter(printer.name) == ERROR_SUCCESS) { left = true; recordPrintEvent(PrintStage::queueWaits, true); continue; }
         DWORD error = ERROR_GEN_FAILURE;
         for (int attempt = 0; attempt < 3 && error != ERROR_SUCCESS; ++attempt) { error = access_.deletePrinter(printer.name); if (error != ERROR_SUCCESS && attempt < 2 && access_.retryWait) access_.retryWait(); }
         if (error == ERROR_SUCCESS) continue;
@@ -241,6 +255,7 @@ class PrintQueueKeeper {
     } catch (...) { ok = false; }
     recordPrintEvent(PrintStage::removed, ok);
     port_.clear();
+    return left || !ok;
   }
   bool installed() const { return !port_.empty(); }
   const std::wstring& port() const { return port_; }
@@ -250,16 +265,6 @@ class PrintQueueKeeper {
 };
 
 // --- Windows spooler ---------------------------------------------------------
-inline DWORD printSpoolerProcessId() {
-  SC_HANDLE manager = OpenSCManagerW(nullptr, nullptr, SC_MANAGER_CONNECT); if (!manager) return 0;
-  DWORD pid = 0;
-  if (SC_HANDLE service = OpenServiceW(manager, L"Spooler", SERVICE_QUERY_STATUS)) {
-    SERVICE_STATUS_PROCESS status{}; DWORD needed = 0;
-    if (QueryServiceStatusEx(service, SC_STATUS_PROCESS_INFO, reinterpret_cast<BYTE*>(&status), sizeof(status), &needed) && status.dwCurrentState == SERVICE_RUNNING) pid = status.dwProcessId;
-    CloseServiceHandle(service);
-  }
-  CloseServiceHandle(manager); return pid;
-}
 template <class Enumerate> inline std::vector<BYTE> printEnumeration(Enumerate enumerate, DWORD& count) {
   DWORD needed = 0; count = 0;
   for (int attempt = 0; attempt < 4; ++attempt) {
@@ -452,6 +457,12 @@ inline uint32_t printRemoveStaleQueueDevices() noexcept {
   }
   return removed;
 }
+inline bool printQueueMadeFor(const std::wstring& name, const std::wstring& userSid) {
+  std::wstring copy = name; PRINTER_DEFAULTSW defaults{nullptr, nullptr, PRINTER_ACCESS_USE | READ_CONTROL}; HANDLE printer = nullptr;
+  if (!OpenPrinterW(copy.data(), &printer, &defaults)) return false;
+  const bool made = printQueueSecured(printer, userSid);
+  ClosePrinter(printer); return made;
+}
 inline PrintSpoolerAccess nativePrintSpoolerAccess() {
   PrintSpoolerAccess access;
   access.spoolerRunning = [] { return printSpoolerProcessId() != 0; };
@@ -461,7 +472,7 @@ inline PrintSpoolerAccess nativePrintSpoolerAccess() {
   access.addPrinter = printAddQueue; access.deletePrinter = printDeleteQueue;
   access.quarantinePrinter = printQuarantineQueue; access.retryWait = [] { Sleep(200); };
   access.printingTitle = printCurrentDocument;
-  access.removeStaleDevices = printRemoveStaleQueueDevices;
+  access.removeStaleDevices = printRemoveStaleQueueDevices; access.madeFor = printQueueMadeFor;
   return access;
 }
 // Advertised only when nothing would have to be installed (checked at most
@@ -1017,6 +1028,15 @@ class PrintChannel {
   void close() { stopped_ = true; if (const auto socket = socket_.exchange(nullptr)) WinHttpCloseHandle(socket); { std::lock_guard lock(mutex_); queue_.clear(); bytes_ = 0; } condition_.notify_all(); }
 };
 
+// One at a time: a session making or removing its printer, and the look at what earlier ones left. `live`: a session has its
+// printer; nothing is left over then, and the default belongs to that session.
+struct PrintQueueTurn { std::mutex lock; bool live = false; };
+inline PrintQueueTurn& printQueueTurn() { static PrintQueueTurn turn; return turn; }
+// Wakes PrintLeftoverSweep: a user signed in, or a printer was left for later (`printLeftoversDue`).
+inline HANDLE printLeftoversEvent() { static const HANDLE event = CreateEventW(nullptr, FALSE, FALSE, nullptr); return event; }
+inline std::atomic<bool>& printLeftoversDue() { static std::atomic<bool> due{true}; return due; }
+inline void printUserSignedIn() { if (const HANDLE event = printLeftoversEvent()) SetEvent(event); }
+
 // --- One stream session's printer redirection ---------------------------------
 class PrintRedirection {
  public:
@@ -1026,7 +1046,7 @@ class PrintRedirection {
     std::filesystem::path storage = printJobDirectory();
     bool secureStorage = true;
     // Claim / release / recover the default printer as the session user; a DefaultPrinterResult code.
-    std::function<uint32_t(DWORD session, const char* op)> defaultPrinter = runPrintDefault;
+    std::function<uint32_t(DWORD session, const char* op, const service_workers::DriveCleanupPermit* owner)> defaultPrinter = runPrintDefault;
     std::function<bool(SOCKET)> trusted = [](SOCKET socket) { return printTrustedSpooler(printLoopbackPeerProcess(socket)); };
     std::chrono::milliseconds hold = printHold;
     std::function<bool(const std::string&)> send;  // tests: takes the messages instead of the channel
@@ -1121,7 +1141,10 @@ class PrintRedirection {
     PrintQueueKeeper keeper(options_.spooler);
     std::unique_ptr<PrintJobStore> store;
     PrintSessionCore::Hooks hooks;
+    // Taken now: the default printer is given back also when this ends because the service does.
+    const auto owner = []() -> std::optional<service_workers::DriveCleanupPermit> { try { return service_workers::admitCurrentDriveCleanupOwner(); } catch (...) { return std::nullopt; } }();
     hooks.install = [&]() -> PrintSetup {
+      std::lock_guard turn(printQueueTurn().lock);
       const auto sid = options_.userSid ? options_.userSid(windowsSession_) : std::nullopt;
       if (!sid) { recordPrintEvent(PrintStage::userUnavailable, false); return PrintSetup::failed; }
       try { store = std::make_unique<PrintJobStore>(options_.storage, budget, options_.secureStorage); }
@@ -1135,17 +1158,28 @@ class PrintRedirection {
           [this](const char* reason) { { std::lock_guard lock(mutex_); if (skips_.size() < 16) skips_.push_back(reason); } wake_.notify_all(); }, budget);
       if (!port) { recordPrintEvent(PrintStage::listenerFailed, false, DWORD(WSAGetLastError())); return PrintSetup::failed; }
       const auto setup = keeper.install(*sid, port, [&] {
-        const auto result = options_.defaultPrinter ? options_.defaultPrinter(windowsSession_, "prepare") : 0;
+        const auto result = options_.defaultPrinter ? options_.defaultPrinter(windowsSession_, "prepare", nullptr) : 0;
         return acceptPrintRecovery(result);
       });
       if (setup != PrintSetup::ready) listener_.stop();
-      else defaultResult(options_.defaultPrinter ? options_.defaultPrinter(windowsSession_, "claim") : 0);
+      else { printQueueTurn().live = true; defaultResult(options_.defaultPrinter ? options_.defaultPrinter(windowsSession_, "claim", nullptr) : 0); }
       return setup;
     };
-    // Try release while ownership is still observable. Revocation still removes
-    // the queue if restoration fails; a later recovery cannot invent ownership
-    // after that removal and may conservatively keep the user's later default.
-    hooks.remove = [&] { defaultResult(options_.defaultPrinter ? options_.defaultPrinter(windowsSession_, "release") : 0); keeper.remove(); listener_.stop(); };
+    // Try release while ownership is still observable. Revocation still takes
+    // the queue away from its port if restoration fails. With the user signed out
+    // the queue waits for them; after any other failure it is removed, a later
+    // recovery cannot invent ownership, and the user's later default is kept.
+    hooks.remove = [&] {
+      std::lock_guard turn(printQueueTurn().lock);
+      const auto released = options_.defaultPrinter ? options_.defaultPrinter(windowsSession_, "release", owner ? &*owner : nullptr) : 0;
+      defaultResult(released);
+      // A helper that failed may have ended with the user's session: the sweep looks again at once.
+      const auto reason = printDefaultDetail().reason;
+      const bool left = keeper.remove(printDefaultLater(released, reason) || (released == uint32_t(DefaultPrinterResult::failed) && reason == uint32_t(DefaultFailure::helperFailed)));
+      printQueueTurn().live = false;
+      if (left) { printLeftoversDue() = true; printUserSignedIn(); }
+      listener_.stop();
+    };
     hooks.full = [&] { return !budget->room(); };
     PrintSessionCore core(sessionId_, [this](const std::string& message) { return !closed_ && !stopped_ && (options_.send ? options_.send(message) : channel_.trySend(message)); }, std::move(hooks));
     bool violated = false, over = false; std::optional<std::chrono::steady_clock::time_point> until; size_t again = 0;
@@ -1211,25 +1245,62 @@ class PrintRedirection {
   }
 };
 
-// Removes printers, ports and documents left by a run that ended abnormally.
-// Waits (bounded) for the spooler, which may start after this service.
-inline void removePrintLeftovers(HANDLE stopping) noexcept {
+// Printers, ports and documents left by a session that did not end in the ordinary way (a crash, a restart of Windows, a
+// sign-out), and the default printer such a session left behind.
+struct PrintUser { DWORD session = 0; std::wstring sid; };
+struct PrintLeftoverAccess {
+  PrintSpoolerAccess spooler;
+  std::function<std::optional<PrintUser>()> user;     // signed in at the console, with their settings loaded
+  std::function<uint32_t(DWORD session)> recover;     // runPrintDefault "recover"; its reason in printDefaultDetail()
+  std::function<uint32_t()> documents;                // removes left documents; asked at the service start
+  std::function<bool(DWORD ms)> wait;                 // true: the service is ending
+};
+enum class PrintLeftovers { settled, nobody, waiting };
+// The default goes back first, then the printer: between the two a program that asks for the default still finds one. With
+// nobody signed in the printer waits off its port (`nobody`), and so does one made for somebody else (`waiting`).
+inline PrintLeftovers settlePrintLeftovers(const PrintLeftoverAccess& access, bool serviceStart) noexcept {
   try {
-    for (int attempt = 0; attempt < 45 && !printSpoolerProcessId(); ++attempt) if (WaitForSingleObject(stopping, 2000) == WAIT_OBJECT_0) return;
-    if (!printSpoolerProcessId()) return;
-    PrintQueueKeeper keeper(nativePrintSpoolerAccess());
-    const auto removed = keeper.removeLeftovers() + PrintJobStore::sweep(printJobDirectory());
-    // A default printer left pointing at our gone queue by a crash, for the signed-in user.
-    if (const DWORD session = WTSGetActiveConsoleSessionId(); session && session != 0xffffffff) {
-      const auto code = runPrintDefault(session, "recover");
-      if (code >= uint32_t(PrintStage::defaultClaimed) && code <= uint32_t(PrintStage::defaultRecovered)) {
-        const bool failed = code == uint32_t(PrintStage::defaultFailed);
-        recordPrintEvent(PrintStage(code), !failed, failed || code == uint32_t(PrintStage::defaultKept) ? printDefaultDetail().reason : 0, 0, failed ? printDefaultDetail().win32 : 0);
+    PrintQueueKeeper keeper(access.spooler);
+    // nullopt: the answer may be another one in a moment (a record that is busy, a user who is just signing out).
+    const auto look = [&](bool last) -> std::optional<PrintLeftovers> {
+      const auto user = access.user();
+      std::lock_guard turn(printQueueTurn().lock);
+      if (printQueueTurn().live) return PrintLeftovers::settled;  // that session settled the record before it made its printer
+      uint32_t code = 0, waiting = 0; bool later = false;
+      if (user) {
+        printDefaultDetail() = {}; code = access.recover(user->session);
+        const bool failed = code == uint32_t(DefaultPrinterResult::failed); later = printDefaultLater(code, printDefaultDetail().reason);
+        if (failed && !last) return std::nullopt;
+        if (code >= uint32_t(PrintStage::defaultClaimed) && code <= uint32_t(PrintStage::defaultRecovered))
+          recordPrintEvent(PrintStage(code), !failed, failed || code == uint32_t(PrintStage::defaultKept) ? printDefaultDetail().reason : 0, 0, failed ? printDefaultDetail().win32 : 0);
       }
+      // A settled record was about the printer that is there; without one only a printer made for this user goes.
+      const bool settled = code == uint32_t(DefaultPrinterResult::recovered) || code == uint32_t(DefaultPrinterResult::kept);
+      auto removed = keeper.removeLeftovers([&](const std::wstring& name) { return user && !later && (settled || !access.spooler.madeFor || access.spooler.madeFor(name, user->sid)); }, &waiting);
+      if (serviceStart && access.documents) removed += access.documents();
+      if (removed) recordPrintEvent(PrintStage::leftovers, true, 0, removed);
+      if (waiting && serviceStart) recordPrintEvent(PrintStage::queueWaits, true);
+      return !user ? PrintLeftovers::nobody : later || waiting ? PrintLeftovers::waiting : PrintLeftovers::settled;
+    };
+    for (int attempt = 1;; ++attempt) {
+      if (const auto seen = look(attempt == 3)) return *seen;
+      if (access.wait(1000)) return PrintLeftovers::waiting;
     }
-    if (removed) recordPrintEvent(PrintStage::leftovers, true, 0, removed);
-  } catch (...) { }
+  } catch (...) { return PrintLeftovers::waiting; }
 }
+// Whoever is signed in at the console, once Windows has loaded their settings (it says "signed in" a little before that).
+inline std::optional<PrintUser> printConsoleUser(const std::function<bool(DWORD)>& wait) {
+  for (int attempt = 0; attempt < 60; ++attempt) {
+    const DWORD session = WTSGetActiveConsoleSessionId();
+    const auto sid = session && session != 0xffffffff ? printSessionUserSid(session) : std::nullopt;
+    if (!sid) return std::nullopt;
+    HKEY settings = nullptr;
+    if (RegOpenKeyExW(HKEY_USERS, (*sid + L"\\Software\\Microsoft\\Windows NT\\CurrentVersion\\Windows").c_str(), 0, KEY_QUERY_VALUE, &settings) == ERROR_SUCCESS) { RegCloseKey(settings); return PrintUser{session, *sid}; }
+    if (wait(500)) break;
+  }
+  return std::nullopt;
+}
+// At the service start, and whenever a user signs in or a session left its printer for later.
 class PrintLeftoverSweep {
  public:
   ~PrintLeftoverSweep() { if (thread_.joinable()) thread_.join(); }
@@ -1237,9 +1308,34 @@ class PrintLeftoverSweep {
     HANDLE copy = nullptr;
     if (!stopEvent || !DuplicateHandle(GetCurrentProcess(), stopEvent, GetCurrentProcess(), &copy, SYNCHRONIZE, FALSE, 0)) return;
     stop_ = WinHandle(copy);
-    thread_ = std::thread([this] { removePrintLeftovers(stop_.value); });
+    thread_ = std::thread([this] { run(); });
   }
  private:
   WinHandle stop_; std::thread thread_;
+  void run() noexcept {
+    const auto wait = [this](DWORD ms) { return WaitForSingleObject(stop_.value, ms) == WAIT_OBJECT_0; };
+    PrintLeftoverAccess access;
+    try {
+      access.spooler = nativePrintSpoolerAccess(); access.wait = wait; access.user = [wait] { return printConsoleUser(wait); };
+      access.recover = [](DWORD session) { return runPrintDefault(session, "recover"); };
+      access.documents = [] { return PrintJobStore::sweep(printJobDirectory()); };
+    } catch (...) { return; }
+    for (bool start = true;;) {
+      if (printLeftoversDue().exchange(false)) {
+        // The spooler may start after this service.
+        int attempt = 0; while (!printSpoolerProcessId() && attempt < 45) { ++attempt; if (wait(2000)) return; }
+        auto seen = PrintLeftovers::waiting;
+        if (attempt < 45) {
+          seen = settlePrintLeftovers(access, start);
+          // Woken by a sign-in that Windows does not show yet.
+          for (int look = 0; !start && seen == PrintLeftovers::nobody && look < 5; ++look) { if (wait(1000)) return; seen = settlePrintLeftovers(access, false); }
+          start = false;
+        }
+        if (seen != PrintLeftovers::settled) printLeftoversDue() = true;
+      }
+      HANDLE events[]{stop_.value, printLeftoversEvent()};
+      if (!events[1] || WaitForMultipleObjects(2, events, FALSE, INFINITE) != WAIT_OBJECT_0 + 1) return;
+    }
+  }
 };
 }  // namespace host

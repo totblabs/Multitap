@@ -149,6 +149,9 @@ App-Step 'folderNames' {
     [IO.File]::WriteAllText("$there\a.txt", 'one'); [IO.File]::WriteAllText("$there\~new.tmp", 'two'); [IO.File]::Replace("$there\~new.tmp", "$there\a.txt", "$there\a.bak"); $null = & cmd.exe /c "move /y `"$there\a.bak`" `"$there\a.txt`" 2>&1"
     Rename-Item "$there\a.txt" 'A.TXT'; $said[$side[0]] = (Get-ChildItem $there).Name -join ', '
   }
+  # What is really on the PC, the names Windows made for old programs, and the drive's list when every cache is over.
+  $said.pc = (Get-ChildItem "$pc\names again").Name -join ', '; $said.short = ((& cmd.exe /c "dir /x `"$pc\names again`"") | Where-Object { $_ -match 'TXT' }) -join ' / '
+  if ($said.disk -cne $said.drive) { Start-Sleep 3; $said.later = (Get-ChildItem "$($script:drive)\names again").Name -join ', ' }
   if ($said.disk -cne $said.drive) { throw "the drive keeps other names: $($said | ConvertTo-Json -Compress)" }; $said
 }
 # How long one operation takes: the average of 60, each on a file or folder of its own.

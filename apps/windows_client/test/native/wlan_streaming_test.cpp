@@ -335,6 +335,18 @@ void ScanCases() {
     Check(Until([&] { return wlan.TakeRearms() == 1; }), "rearm: background scans found on again");
     Check(wlan.Touched(), "rearm: and turned off again");
   }
+  {  // The Touch comes while a slow driver is being asked: the sample under way still reads the lost setting, and counts nothing new.
+    fake.Reset();
+    Wlan wlan(Functions(), &ReadUses, 20);
+    wlan.Held();
+    Check(Until([&] { return wlan.link().channel == 149; }) && wlan.TakeRearms() == 0, "touch in a sample: nothing lost at first");
+    With([] { fake.streaming = FALSE; fake.slowMs = 40; });
+    Check(Until([&] { return wlan.TakeRearms() == 1; }), "touch in a sample: found");
+    const int asked = Seen([] { return fake.queries; });
+    Check(Until([&] { return Seen([] { return fake.queries; }) > asked; }) && wlan.Touched(), "touch in a sample: set again");
+    Sleep(400);
+    Check(wlan.TakeRearms() == 0, "touch in a sample: counted once");
+  }
   {  // What Windows refused at the start was never taken: not a loss, and not asked for again every sample.
     fake.Reset(); With([] { fake.setResult = ERROR_ACCESS_DENIED; });
     Wlan wlan(Functions(), &ReadUses, 20);
