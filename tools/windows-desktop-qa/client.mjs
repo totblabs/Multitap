@@ -23,7 +23,7 @@ if (await step('connect', async () => { stream = await connect(1600, 900, { keep
   await step('above', () => stream.above());
   for (const [width, height] of [[1280, 800], [1920, 1080]]) await step(`size ${width}x${height}`, async () => ({ ...await stream.size(width, height, 'size'), desktop: size() }));
   await step('cut', async () => ({ pictureAfterMs: await stream.cut() }));
-  await step('cutHost', async () => ({ resumedAfterMs: await stream.cutHost() }));
+  await step('cutHost', () => stream.cutHost(true));
   await step('restart', async () => { const v = await stream.restart(); if (v.server.streams !== 1) throw Error('the server handed no stream over: ' + JSON.stringify(v)); return { ...v, after: await stream.click() }; });
   await step('minute', async () => { await sleep(60_000); stream.live(); return { ...stream.rate(60_000), frames: stream.frames, keys: stream.keys }; });
   await step('end', async () => { const closed = await stream.stop(); await sleep(6000); return { closed, desktop: size(), sessions: (await state()).sessions.length }; });
@@ -37,7 +37,7 @@ if (await step('bothConnect', async () => { both = await connectBoth([[1600, 900
   await step('bothInput', () => both.click());
   await step('bothAbove', () => both.above());
   await step('bothCut', async () => { const { resume } = both, from = now(); if (!resume) throw Error('no resume token'); await act('cut'); await until('the socket to end', 5000, () => both.closed); both.closed = null; const keys = both.both(20_000); await both.open(); await keys; return { keysAfterMs: Math.round(now() - from) }; });
-  await step('bothCutHost', async () => { const was = both.resumed ?? 0, from = now(), keys = both.both(40_000); await act('cut-host'); await act('cut-tracks'); await until('session.resumed', 40_000, () => both.live() && (both.resumed ?? 0) > was); const resumedMs = Math.round(now() - from); await keys; return { resumedMs, keysAfterMs: Math.round(now() - from) }; });
+  await step('bothCutHost', async () => { const held = await both.hold(), was = both.resumed ?? 0, from = now(), keys = both.both(40_000); await act('cut-host'); await act('cut-tracks'); held.letGo(); await until('session.resumed', 40_000, () => both.live() && (both.resumed ?? 0) > was); const resumedMs = Math.round(now() - from); await keys; const keysAfterMs = Math.round(now() - from); return { resumedMs, keysAfterMs, upMs: await held.up() }; });
   await step('bothSizes', () => both.sizes([[1280, 800], [1600, 900]]));
   await step('bothAfter', async () => { await sleep(12_000); both.live(); return both.counts(); });
   await step('bothEnd', async () => { const closed = await both.stop(); await sleep(6000); return { closed, desktop: size(), sessions: (await state()).sessions.length }; });
