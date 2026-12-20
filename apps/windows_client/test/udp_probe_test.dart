@@ -981,6 +981,26 @@ void main() {
         });
       }
 
+      // The Host answers one key only: its answer to the first one may come
+      // after the resume, before the next reading sends the key again.
+      test('the Host\'s late answer after a resume still counts', () async {
+        final session = await granted(true, resume: true);
+        Map<String, dynamic> about(String type) => {
+          'type': type,
+          'sessionId': 'resize-session',
+        };
+        await control(about('session.resuming'));
+        await control(about('session.resumed'));
+        expect(session.resuming, isFalse);
+        await control(hostKey);
+        expect(legs.single.keys, hasLength(1));
+        await reading();
+        await reading();
+        expect(keysSent(), hasLength(1));
+        expectUntouched(session);
+        await finish(session);
+      });
+
       test('no key before the probe passed', () async {
         final session = await open();
         await control({..._event(), 'keys': true});
