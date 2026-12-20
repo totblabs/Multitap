@@ -1339,6 +1339,7 @@ class _AndroidRemoteViewState extends State<AndroidRemoteView>
   Timer? _preparationTimer;
   bool _reconnecting = false;
   DateTime? _reconnectSince;
+  final _decoderLostClock = Stopwatch();
 
   /// The quiet reconnect waits for the return to the app ([_pauseReconnect]).
   bool _reconnectPaused = false;
@@ -1400,8 +1401,18 @@ class _AndroidRemoteViewState extends State<AndroidRemoteView>
     // reconnect (as on Windows); any other end keeps its own rule.
     final updating =
         session.diagnosticCode == 'host_update' && session.canRetry;
+    // One that stops again within a minute is not tried a third time.
+    final decoderAgain =
+        session.decoderLost &&
+        _decoderLostClock.isRunning &&
+        _decoderLostClock.elapsed < const Duration(minutes: 1);
+    if (session.decoderLost) {
+      _decoderLostClock
+        ..reset()
+        ..start();
+    }
     final transient =
-        (session.canAutomaticallyReconnect ||
+        ((session.canAutomaticallyReconnect && !decoderAgain) ||
             preparing ||
             restarting ||
             updating) &&

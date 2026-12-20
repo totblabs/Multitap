@@ -12,6 +12,7 @@ import { serverAccessListeners } from '../update/server-access-policy.mjs';
 import { startupSecurityWarnings } from './startup-security.mjs';
 import { setupGuide, containerRun } from './initial-setup.mjs';
 import { CertificateMonitor, monitoredOrigin } from './certificate-expiry.mjs';
+import { saveCarried, takeCarried } from './session-carry.mjs';
 
 process.umask(0o077);
 let config;
@@ -42,6 +43,11 @@ let closing = false;
 function shutdown(code = 0) {
   if (closing) return;
   closing = true;
+  // restart-resume-v1 (session-carry.mjs): the streams that can go on do, with the server that starts next.
+  try {
+    const streams = server.relay.carry(value => saveCarried(config.dataDir, value));
+    if (streams) console.log(JSON.stringify({ service: 'multitap-broker', event: 'streams_handed_over', streams }));
+  } catch (error) { console.warn(JSON.stringify({ service: 'multitap-broker', event: 'streams_handover_failed', code: /^[A-Z0-9_a-z]{1,40}$/.test(error?.code ?? '') ? error.code : 'error' })); }
   server.close(() => { store.close(); process.exit(code); });
   setTimeout(() => process.exit(code || 1), 10000).unref();
 }
@@ -70,7 +76,7 @@ try {
           restartServer: selfAccess ? () => shutdown(selfAccessRestartCode) : null,
           // 백업·복원: its working directory, and the updater that applies a restore.
           backupDir: join(config.dataDir, 'backup-work'), restoreClient: config.updateSocket ? new ServerRestoreClient(config.updateSocket) : null,
-          deploymentKind: config.deploymentKind, serverAddress: config.serverAddress, trustedProxies: config.trustedProxies, dataDir: config.dataDir, downloadDir: join(config.dataDir, 'downloads'), serverUpdate, relayOptions: { udp: config.udp, hostRoute: config.hostRoute, hostChannelRoute: config.hostChannelRoute, signinOptions: { enabled: false, qualifiedService: true } /* signed out -> Console, no in-stream sign-in */ } });
+          deploymentKind: config.deploymentKind, serverAddress: config.serverAddress, trustedProxies: config.trustedProxies, dataDir: config.dataDir, downloadDir: join(config.dataDir, 'downloads'), serverUpdate, relayOptions: { carried: takeCarried(config.dataDir), udp: config.udp, hostRoute: config.hostRoute, hostChannelRoute: config.hostChannelRoute, signinOptions: { enabled: false, qualifiedService: true } /* signed out -> Console, no in-stream sign-in */ } });
         current = server;
       } else current = server.createAdditionalListener(tls);
       if (served) served.listener = current;
@@ -78,6 +84,7 @@ try {
     await new Promise((resolve, reject) => { current.once('error', reject); current.listen(listener.port, listener.host, resolve); });
   }
   certificates.start();
+  if (server.relay.carriedSessions) console.log(JSON.stringify({ service: 'multitap-broker', event: 'streams_taken_over', streams: server.relay.carriedSessions }));
   for (const warning of startupSecurityWarnings(config)) console.warn(JSON.stringify(warning));
   // The saved access policy is in use; the address lines in .env name other addresses.
   if (config.selfAccess?.envAddressesIgnored) console.warn(JSON.stringify({ service: 'multitap-broker', event: 'env_addresses_ignored', message: 'The saved server access settings are in use. MULTITAP_PUBLIC_ORIGIN and MULTITAP_HTTP_ORIGIN in .env name other addresses and are ignored.' }));

@@ -202,7 +202,9 @@ export class UsageRecorder {
   }
   recover() {
     try {
-      this.store.db.prepare("UPDATE usage_connections SET ended_at=max(started_at,last_seen_at),end_reason='server_restart',estimated=1 WHERE ended_at IS NULL").run();
+      // restart-resume-v1: the connections this server goes on with stay open.
+      for (const session of this.relay?.sessions.values() ?? []) this.open.set(session.id, session);
+      this.store.db.prepare("UPDATE usage_connections SET ended_at=max(started_at,last_seen_at),end_reason='server_restart',estimated=1 WHERE ended_at IS NULL AND session_id NOT IN (SELECT value FROM json_each(?))").run(JSON.stringify([...this.open.keys()]));
       settleLogins(this.store, this.now());
     } catch { /* The next tick tries again. */ }
   }
@@ -239,6 +241,11 @@ export class UsageRecorder {
       this.store.db.prepare('UPDATE usage_connections SET ended_at=max(started_at,?),last_seen_at=max(started_at,?),end_reason=?,estimated=? WHERE session_id=? AND ended_at IS NULL')
         .run(endedAt, endedAt, reasonPattern.test(reason ?? '') ? reason : 'unknown', lost.length || lateReasons.has(reason) ? 1 : 0, session.id);
     } catch { /* The next start closes the row at its last heartbeat. */ }
+  }
+  // The next server goes on with it (restart-resume-v1): seen until now, and its row stays open.
+  carried(session) {
+    try { if (this.open.delete(session.id)) this.store.db.prepare('UPDATE usage_connections SET last_seen_at=? WHERE session_id=? AND ended_at IS NULL').run(this.now(), session.id); }
+    catch { /* The last heartbeat stands. */ }
   }
   tick() {
     try {

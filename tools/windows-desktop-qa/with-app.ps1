@@ -63,6 +63,14 @@ App-Step 'appCutHost' {
   $null = Wait-For 'the Host again' 20 { $v = Server-State; $s = $v.sessions | Where-Object { $_.attached -and $_.ready }; if ($v.host.connected -and $s -and $s.id -eq $id) { $s } }; [int]((Get-Date) - $at).TotalMilliseconds
 }
 App-Step 'appAfterCuts' { Good-Picture (Get-Date) 150 }
+# The server is updated under the stream: another one runs three seconds later, and the connection is still the same one.
+App-Step 'appRestart' {
+  $id = (Server-State).sessions[0].id; $at = Get-Date; $server = Invoke-RestMethod -Method Post "$control/restart?away=3000"
+  $null = Wait-For 'the app and the Host again' 30 { $v = Server-State; $s = $v.sessions | Where-Object { $_.attached -and $_.ready }; if ($v.host.connected -and $s -and $s.id -eq $id) { $s } }; $backMs = [int]((Get-Date) - $at).TotalMilliseconds
+  if ($server.streams -ne 1) { throw "the server handed no stream over: $($server | ConvertTo-Json -Compress)" }; $after = Good-Picture (Get-Date) 150
+  $rows = @(App-Rows $at); $gap = ($rows | ForEach-Object { $_.values.videoGapMaxMs } | Measure-Object -Maximum).Maximum; $resumes = @($rows | Where-Object { $_.values.resumes } | ForEach-Object { "$($_.values.resumes) in $($_.values.resumeGapMs) ms, $($_.values.resumeDials) dials" }) -join '; '
+  [ordered]@{ backMs = $backMs; server = $server; pictureGapMs = $gap; resumes = $resumes; paths = (@(Host-Rows $at 271 | ForEach-Object { "$($_.values.stage)/$($_.values.error)" }) -join ' '); after = $after }
+}
 Set-Content (Join-Path $Out 'busy') 'busy'
 foreach ($way in 'clean', 'far', 'lossy', 'narrow', 'wireless', 'phone') { App-Step "line-$way" { Over-Line $way 15 } }
 Remove-Item (Join-Path $Out 'busy'); $null = Invoke-RestMethod -Method Post "$control/line/clean"
