@@ -2,8 +2,8 @@
 // The machine side of host-removal-v1 (host_removal.hpp holds every decision).
 // Run by Windows Installer as SYSTEM while it removes the Host:
 //   MultitapHostTool.exe --product-removal-cleanup --remove=ALL --upgrading= --product={...}
-// Device nodes, the driver package, the two certificate entries and the display
-// records are deleted, each only as host_removal.hpp decides. Nothing is added
+// Device nodes, the driver package, the two certificate entries, the Multitap
+// printer and the display records are deleted, each only as host_removal.hpp decides. Nothing is added
 // to a trust store, no Windows policy or security setting is read or changed,
 // no driver file is modified, and Windows is never restarted.
 #include "host_removal.hpp"
@@ -11,6 +11,7 @@
 #include "installed_host_layout.hpp"
 #include "native_display_trust.hpp"
 #include "operational_log.hpp"
+#include "print_redirection.hpp"
 #include <cctype>
 #include <cwctype>
 #include <tlhelp32.h>
@@ -107,6 +108,7 @@ class Machine final:public Access {
   }
   // What the service leaves when it stopped normally: no saved stream layout
   // (display-v2.state), a stream profile that was restored, outputs stopped.
+  unsigned removePrinters()override{try{return PrintQueueKeeper(nativePrintSpoolerAccess()).removeLeftovers();}catch(...){return 0;}}
   bool displayAtRest()override{
     try{
       const auto directory=machineDirectory()/L"private";

@@ -145,8 +145,13 @@ struct FakeFsp {
 struct Vol {
   FSP_FILE_SYSTEM* fs; const FSP_FILE_SYSTEM_INTERFACE* t;
   explicit Vol(FakeFsp& f) : fs(f.fs), t(f.table) {}
-  NTSTATUS open(const wchar_t* n, PVOID* c, FSP_FSCTL_FILE_INFO* i) { return t->Open(fs, const_cast<PWSTR>(n), 0, 0, c, i); }
-  NTSTATUS create(const wchar_t* n, bool dir, PVOID* c, FSP_FSCTL_FILE_INFO* i) { return t->Create(fs, const_cast<PWSTR>(n), dir ? FILE_DIRECTORY_FILE : FILE_NON_DIRECTORY_FILE, 0, 0, nullptr, 0, c, i); }
+  std::wstring name;  // the last Open or Create answered: the name Windows is told ("" none)
+  template <class F> NTSTATUS answered(F&& run, FSP_FSCTL_FILE_INFO* i) {
+    std::wstring text(FSP_FSCTL_TRANSACT_PATH_SIZEMAX / sizeof(WCHAR), L'\0'); FSP_FSCTL_OPEN_FILE_INFO all{}; all.NormalizedName = text.data(); all.NormalizedNameSize = FSP_FSCTL_TRANSACT_PATH_SIZEMAX;
+    const NTSTATUS status = run(&all.FileInfo); *i = all.FileInfo; text.resize(all.NormalizedNameSize == FSP_FSCTL_TRANSACT_PATH_SIZEMAX ? 0 : all.NormalizedNameSize / sizeof(WCHAR)); name = text; return status;
+  }
+  NTSTATUS open(const wchar_t* n, PVOID* c, FSP_FSCTL_FILE_INFO* i) { return answered([&](FSP_FSCTL_FILE_INFO* info) { return t->Open(fs, const_cast<PWSTR>(n), 0, 0, c, info); }, i); }
+  NTSTATUS create(const wchar_t* n, bool dir, PVOID* c, FSP_FSCTL_FILE_INFO* i) { return answered([&](FSP_FSCTL_FILE_INFO* info) { return t->Create(fs, const_cast<PWSTR>(n), dir ? FILE_DIRECTORY_FILE : FILE_NON_DIRECTORY_FILE, 0, 0, nullptr, 0, c, info); }, i); }
   NTSTATUS sec(const wchar_t* n, UINT32* attr) { std::vector<uint8_t> sd(512); SIZE_T size = sd.size(); return t->GetSecurityByName(fs, const_cast<PWSTR>(n), attr, sd.data(), &size); }
   NTSTATUS read(PVOID c, std::string& out, UINT64 off, ULONG len) { out.assign(len, '\0'); ULONG done = 0; const NTSTATUS s = t->Read(fs, c, out.data(), off, len, &done); out.resize(done); return s; }
   NTSTATUS write(PVOID c, const std::string& data, UINT64 off, FSP_FSCTL_FILE_INFO* i, bool end = false, bool constrained = false, ULONG* done = nullptr) { ULONG d = 0; std::string copy = data; const NTSTATUS s = t->Write(fs, c, copy.data(), off, ULONG(copy.size()), end, constrained, &d, i); if (done) *done = d; return s; }
@@ -366,6 +371,36 @@ void basicFlow() {
   share.unmount();
 }
 
+// Windows is told how a name is spelled on the PC, whatever letters a program used.
+void trueNames() {
+  Mem mem; FakeFsp fsp; const auto api = fsp.api(); fs::ShareFs share(api, mem, options()); std::wstring l; CHECK_EQ(share.mount(l), 0); Vol v(fsp);
+  mem.dir("Work Files"); mem.dir("Work Files/Sub"); mem.file("Work Files/Sub/Report.docx", "x"); mem.file(utf8(L"Work Files/\uD55C\uAE00 \u00C9t\u00E9.txt"), "y"); mem.file("Top.txt", "z");
+  PVOID ctx = nullptr; FSP_FSCTL_FILE_INFO info{};
+  const auto opened = [&](const wchar_t* asked) { CHECK_EQ(v.open(asked, &ctx, &info), 0); v.cleanup(ctx, const_cast<PWSTR>(asked), 0); v.close(ctx); return v.name; };
+  const auto moved = [&](const wchar_t* from, const wchar_t* to) { CHECK_EQ(v.open(from, &ctx, &info), 0); CHECK_EQ(v.t->Rename(fsp.fs, ctx, const_cast<PWSTR>(from), const_cast<PWSTR>(to), FALSE), 0); v.close(ctx); };
+  CHECK(opened(L"\\").empty());                                                                  // the root has no name of its own
+  CHECK(opened(L"\\TOP.TXT") == L"\\Top.txt");
+  // A folder nobody opened yet keeps the program's letters; from then on its own are known. Asking costs nothing extra.
+  CHECK(opened(L"\\WORK FILES\\sub\\REPORT.DOCX") == L"\\WORK FILES\\sub\\Report.docx");
+  CHECK(opened(L"\\work files") == L"\\Work Files"); const size_t asked = mem.count(Op::stat); CHECK(opened(L"\\WORK FILES\\SUB") == L"\\Work Files\\Sub"); CHECK(mem.count(Op::stat) - asked <= 1);
+  CHECK(opened(L"\\WORK FILES\\SUB\\report.docx") == L"\\Work Files\\Sub\\Report.docx");
+  CHECK(opened(L"\\WORK FILES\\\uD55C\uAE00 \u00C9T\u00E9.TXT") == L"\\Work Files\\\uD55C\uAE00 \u00C9t\u00E9.txt");
+  // Only the letters change: the new ones are told at once. A moved folder is known by its new name, what was below it goes with it.
+  moved(L"\\Top.txt", L"\\TOP.txt"); CHECK(mem.nameOf("top.txt") == "TOP.txt" && opened(L"\\top.txt") == L"\\TOP.txt");
+  moved(L"\\Work Files", L"\\WORK files"); CHECK(opened(L"\\work files\\sub\\report.docx") == L"\\WORK files\\sub\\Report.docx");
+  moved(L"\\work files\\sub", L"\\Moved"); CHECK(opened(L"\\MOVED\\REPORT.docx") == L"\\Moved\\Report.docx");
+  // Made here: as the program wrote it, in the folder's own letters.
+  CHECK_EQ(v.create(L"\\MOVED\\New One", true, &ctx, &info), 0); v.close(ctx); CHECK(v.name == L"\\Moved\\New One" && opened(L"\\moved\\NEW ONE") == L"\\Moved\\New One");
+  CHECK_EQ(v.create(L"\\moved\\new one\\a.TXT", false, &ctx, &info), 0); v.close(ctx); CHECK(v.name == L"\\Moved\\New One\\a.TXT");
+  CHECK_EQ(v.create(L"\\moved\\new one\\A.txt", false, &ctx, &info), STATUS_OBJECT_NAME_COLLISION); CHECK(v.name.empty());
+  // A folder deleted and made again has the letters of the new one.
+  mem.nodes.erase(lowerKey("Moved/New One/a.TXT")); CHECK_EQ(v.open(L"\\Moved\\New One", &ctx, &info), 0); v.cleanup(ctx, L"\\Moved\\New One", FspCleanupDelete); v.close(ctx); CHECK(!mem.exists("Moved/New One"));
+  CHECK_EQ(v.create(L"\\Moved\\NEW one", true, &ctx, &info), 0); v.close(ctx); CHECK(opened(L"\\moved\\new one") == L"\\Moved\\NEW one");
+  // An answer that is another name (a short 8.3 one) is not told. Too little room: nothing is, and nothing is written past it.
+  mem.nodes[lowerKey("LONGNA~1.TXT")] = mem.nodes[lowerKey("top.txt")]; mem.nodes[lowerKey("LONGNA~1.TXT")].name = "Long name.txt"; CHECK(opened(L"\\longna~1.txt") == L"\\longna~1.txt");
+  { wchar_t room[4]{L'q', L'q', L'q', L'q'}; FSP_FSCTL_OPEN_FILE_INFO all{}; all.NormalizedName = room; all.NormalizedNameSize = 3 * sizeof(WCHAR); CHECK_EQ(v.t->Open(fsp.fs, const_cast<PWSTR>(L"\\top.txt"), 0, 0, &ctx, &all.FileInfo), 0); v.close(ctx); CHECK(room[0] == L'q' && room[3] == L'q' && all.NormalizedNameSize == 3 * sizeof(WCHAR)); }
+  share.unmount();
+}
 void sizesAndTruncation() {
   Mem mem; FakeFsp fsp; const auto api = fsp.api(); fs::ShareFs share(api, mem, options()); std::wstring l; CHECK_EQ(share.mount(l), 0); Vol v(fsp);
   mem.file("f.bin", "0123456789"); PVOID ctx = nullptr; FSP_FSCTL_FILE_INFO info{};
@@ -1419,7 +1454,7 @@ void realWinFsp() {
 
 int main() {
   WSADATA data{}; WSAStartup(MAKEWORD(2, 2), &data);
-  const std::vector<std::pair<const char*, void (*)()>> sections{{"rules", rules}, {"wire", wireChecks}, {"mount", mountAndSecurity}, {"security", securityDescriptor}, {"basic", basicFlow}, {"sizes", sizesAndTruncation}, {"readahead", readAhead}, {"office", officePatterns}, {"directories", directories}, {"readonly", readOnlyShare}, {"failures", failuresAndRevocation}, {"caches", cachesAndIdentity}, {"listing-caches", listingCaches}, {"descriptors", openDescriptorsStayCurrent}, {"open-rename", openDescendantsFollowRename}, {"bounds-flush", boundsAndVolumeFlush}, {"bridge", bridgeAndHelper}, {"append-race", concurrentAppendsKeepBothWrites}, {"mutation-window", mutationGateKeepsChunkWindowAndBoundsWait}, {"flush-write-race", flushDoesNotForgetConcurrentWrite}, {"late-mount", lateMountIsCancelled}, {"helper", helperLossAndMissingWinFsp}, {"queued-bridge", queuedBridgeCalls}, {"startup-recovery", mounterStartupAndRecovery}, {"frame-serialization", helperFramesAreSerialized}, {"queue-bounds", helperQueuesAreBounded}, {"orchestrator", orchestrator}, {"holds", holds}, {"installer", installer}, {"real", realWinFsp}};
+  const std::vector<std::pair<const char*, void (*)()>> sections{{"rules", rules}, {"wire", wireChecks}, {"mount", mountAndSecurity}, {"security", securityDescriptor}, {"basic", basicFlow}, {"names", trueNames}, {"sizes", sizesAndTruncation}, {"readahead", readAhead}, {"office", officePatterns}, {"directories", directories}, {"readonly", readOnlyShare}, {"failures", failuresAndRevocation}, {"caches", cachesAndIdentity}, {"listing-caches", listingCaches}, {"descriptors", openDescriptorsStayCurrent}, {"open-rename", openDescendantsFollowRename}, {"bounds-flush", boundsAndVolumeFlush}, {"bridge", bridgeAndHelper}, {"append-race", concurrentAppendsKeepBothWrites}, {"mutation-window", mutationGateKeepsChunkWindowAndBoundsWait}, {"flush-write-race", flushDoesNotForgetConcurrentWrite}, {"late-mount", lateMountIsCancelled}, {"helper", helperLossAndMissingWinFsp}, {"queued-bridge", queuedBridgeCalls}, {"startup-recovery", mounterStartupAndRecovery}, {"frame-serialization", helperFramesAreSerialized}, {"queue-bounds", helperQueuesAreBounded}, {"orchestrator", orchestrator}, {"holds", holds}, {"installer", installer}, {"real", realWinFsp}};
   try { for (const auto& [name, run] : sections) { try { std::cerr << "[" << name << "]\n"; run(); } catch (const std::exception& error) { ++failures; std::cerr << "FAIL exception in " << name << ": " << error.what() << "\n"; } } }
   catch (const std::exception& error) { ++failures; std::cerr << "FAIL exception: " << error.what() << "\n"; }
   std::cout << "winfsp drive backend checks: " << checks << ", failures: " << failures << "\n";

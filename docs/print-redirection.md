@@ -40,9 +40,15 @@ VM app -> "Multitap 프린터 (PC)" (in-box Print To PDF driver, loopback RAW po
   if the default is still the Multitap queue: a default the user picked meanwhile
   stays. Windows is asked for the default only before the queue is there: for a
   user without one, or with one whose printer is gone, it picks a printer itself,
-  and that must not be ours. A record left by a crash or a Host update is settled
-  at the next Host start or connection: the saved default returns where the
-  setting still names the queue that is gone. "Windows가 기본 프린터
+  and that must not be ours. A record left by a crash, a restart of Windows or a
+  sign-out during a session is settled at the next Host start, sign-in or
+  connection. Until then the queue stays, paused, empty and on `nul:`: with it
+  gone, the first program that asks for the default would make Windows pick
+  another one for good. The default goes back first, then the queue goes. Where that fails for a
+  reason that passes (the record is busy, their own network printer is not ready
+  yet), it is tried again every 15 s, ten times; then the queue goes all the same
+  and the record stays for the next start. Removing the Host takes the queue away
+  too. "Windows가 기본 프린터
   관리" (`LegacyDefaultPrinterMode`) is left as the user has it
   (`apps/windows_host/src/print_default.hpp`).
 * Layout settings are the PC printer's own defaults: paper source, colour and
@@ -97,6 +103,7 @@ hardening and is never changed.
 | Spooler stopped, PDF driver or TCP port monitor missing | `print-v1` is not advertised (nothing is installed or started); the reason is said once | `이 VM에서는 PC로 인쇄할 수 없어요 · …` |
 | Another printer already has the name | Kept, never touched | `VM에 같은 이름의 다른 프린터가 있어 만들지 않았어요. …` |
 | The Host or session ends with a document in the spooler | The printer is removed (its documents purged); crash leftovers (printers on `Multitap_Print_<n>` ports, unused ports, stale document files) are removed at the next service start; the user's default is restored then or at the next connection | stages 2, 9, 28, 31 |
+| The user signs out, or Windows restarts, during the session | The printer waits paused and empty until they sign in; then their default returns and the printer goes | stages 34, 31, 9 |
 
 ### On the PC
 

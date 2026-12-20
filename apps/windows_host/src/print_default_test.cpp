@@ -14,18 +14,18 @@ void require(bool condition, const char* reason) { ++checks; if (!condition) thr
 const std::wstring ours = printQueueName;
 
 struct FakeUser {
-  std::wstring def = L"HP LaserJet"; std::set<std::wstring> printers{L"HP LaserJet", L"Office", ours}; std::string record; bool setFails = false, loadFails = false, saveFails = false; unsigned sets = 0, error = 0, asked = 0;
+  std::wstring def = L"HP LaserJet"; std::set<std::wstring> printers{L"HP LaserJet", L"Office", ours}; std::string record; bool setFails = false, loadFails = false, saveFails = false, spooler = true, elsewhere = false; unsigned sets = 0, error = 0, asked = 0;
   std::map<std::wstring, PrintQueueBinding> bindings{{ours, {L"Multitap_Print_50000", printDriverName}}, {printLegacyQueueName, {L"Multitap_Print_50001", printDriverName}}};
   DefaultPrinterAccess access() {
     DefaultPrinterAccess a;
     a.named = [this] { return def; };
     // As Windows does: without a default that exists it picks one of the printers there are, the newest first, and keeps it.
     a.current = [this] { ++asked; if (!printers.count(def)) def = printers.empty() ? L"" : printers.count(ours) ? ours : *printers.begin(); return def; };
-    a.set = [this](const std::wstring& name) { ++sets; if (setFails || !printers.count(name)) return false; def = name; return true; };
-    a.exists = [this](const std::wstring& name) { return printers.count(name) != 0; };
+    a.set = [this](const std::wstring& name) { ++sets; if (setFails || !spooler || !printers.count(name)) return false; if (!elsewhere) def = name; return true; };
+    a.exists = [this](const std::wstring& name) -> std::optional<bool> { if (!spooler) return std::nullopt; return printers.count(name) != 0; };
     a.binding = [this](const std::wstring& name) -> std::optional<PrintQueueBinding> {
       const auto found = bindings.find(name);
-      return printers.count(name) && found != bindings.end() ? std::optional<PrintQueueBinding>(found->second) : std::nullopt;
+      return spooler && printers.count(name) && found != bindings.end() ? std::optional<PrintQueueBinding>(found->second) : std::nullopt;
     };
     a.lastError = [this] { return error; };
     a.load = [this]() -> std::optional<std::string> { if (loadFails) return std::nullopt; return record; };
@@ -34,6 +34,8 @@ struct FakeUser {
   }
 };
 using R = DefaultPrinterResult;
+// The user's default written down, with no queue bound to it.
+bool onlyNoted(const std::string& record) { const auto value = JsonParser::parse(record); return value.get("previous").string() == "HP LaserJet" && value.get("port").string().empty(); }
 
 void saveSetRestore() {
   FakeUser user; DefaultPrinterKeeper keeper(user.access());
@@ -100,6 +102,35 @@ void beforeTheQueue() {
     require(keeper.release() == R::restored && user.def == L"HP LaserJet" && user.record.empty(), "The note alone did not bring the default back"); }
   { auto user = without(); DefaultPrinterKeeper keeper(user.access()); (void)keeper.prepare(); user.printers.insert(ours); user.def = L"Office"; user.saveFails = true;
     require(keeper.claim() == R::failed && keeper.failure() == F::recordNotWritten && user.def == L"Office", "The default changed though another one was written down"); }
+  // Windows is asked only when the setting itself does not name a printer there is: a print server that does not answer
+  // would hold up the session's printer.
+  { auto user = without(); DefaultPrinterKeeper keeper(user.access()); (void)keeper.prepare(); require(user.asked == 0 && JsonParser::parse(user.record).get("previous").string() == "HP LaserJet", "Windows was asked for what the setting says"); }
+  // The claim does not come about: the note stays, because Windows may make the queue the default by itself.
+  { auto user = without(); DefaultPrinterKeeper keeper(user.access()); (void)keeper.prepare(); user.printers.insert(ours); user.setFails = true;
+    require(keeper.claim() == R::failed && keeper.failure() == F::setRefused && !user.record.empty(), "A refused claim forgot the user's default"); user.setFails = false; user.def = ours;
+    require(keeper.release() == R::restored && user.def == L"HP LaserJet" && user.record.empty(), "The default Windows gave the queue stayed"); }
+  { auto user = without(); DefaultPrinterKeeper keeper(user.access()); (void)keeper.prepare(); user.printers.insert(ours); user.setFails = true; (void)keeper.claim(); const auto sets = user.sets;
+    require(keeper.release() == R::none && user.def == L"HP LaserJet" && user.sets == sets && user.record.empty(), "A claim that never was changed or reported something"); }
+  // The default changes while it is claimed, to the queue itself (Windows) or to another printer (the user).
+  for (const bool windows : {true, false}) {
+    auto user = without(); (void)DefaultPrinterKeeper(user.access()).prepare(); user.printers.insert(ours); auto access = user.access(); unsigned reads = 0;
+    access.named = [&, windows] { if (++reads == 2) user.def = windows ? ours : std::wstring(L"Office"); return user.def; };
+    require(DefaultPrinterKeeper(access).claim() == R::failed && !user.sets, "A default that changed under the claim was overwritten");
+    const auto end = DefaultPrinterKeeper(user.access()).release(); require(end == (windows ? R::restored : R::none) && user.def == (windows ? L"HP LaserJet" : L"Office") && user.record.empty(), "The end after a change under the claim"); }
+  // Windows keeps the choice where this does not read it: the queue does not stay the default there.
+  { FakeUser user; user.elsewhere = true; DefaultPrinterKeeper keeper(user.access()); require(keeper.claim() == R::failed && user.sets == 2 && user.record.empty(), "A default that cannot be seen was kept"); }
+  // Nobody can say what printers there are: the record waits, also when the queue's name is all there is.
+  { FakeUser user; DefaultPrinterKeeper keeper(user.access()); (void)keeper.claim(); const auto record = user.record; user.spooler = false;
+    require(keeper.release() == R::failed && keeper.failure() == F::spoolerStopped && user.record == record && user.def == ours, "A stopped spooler was taken for printers that are gone"); user.spooler = true;
+    require(keeper.recover() == R::recovered && user.def == L"HP LaserJet" && user.record.empty(), "The record did not wait for the spooler"); }
+  for (const auto passing : {F::noSession, F::helperFailed, F::recordUnreadable, F::restoreRefused, F::helperNotStarted, F::spoolerStopped}) require(printDefaultLater(uint32_t(R::failed), uint32_t(passing)) && !printDefaultLater(uint32_t(R::kept), uint32_t(passing)), "What is asked again later");
+  for (const auto lasting : {F::none, F::recordNotWritten, F::setRefused, F::unexpected, F::previousUnknown, F::previousGone, F::changedSince, F::recordUnusable}) require(!printDefaultLater(uint32_t(R::failed), uint32_t(lasting)), "What is not asked again");
+  // A network printer by the key Windows keeps the user's connection in.
+  require(printConnectionKey(LR"(\\server\Office 2)") == LR"(Printers\Connections\,,server,Office 2)" && printConnectionKey(LR"(\\server.example\a)") == LR"(Printers\Connections\,,server.example,a)", "The key of a network printer");
+  for (const auto* other : {L"", L"HP LaserJet", LR"(\\server)", LR"(\\server\)", LR"(\\\server\a)", LR"(\server\a)"}) require(printConnectionKey(other).empty() && !printUserConnection(other), "A local printer is not a network one");
+  // The queue waits for its user, off its port: it is still the one that was claimed.
+  { FakeUser user; DefaultPrinterKeeper keeper(user.access()); (void)keeper.claim(); user.bindings[ours].port = L"nul:";
+    require(keeper.recover() == R::recovered && user.def == L"HP LaserJet" && user.record.empty(), "The waiting queue was taken for another printer"); }
   // Why a default stayed as it is.
   { FakeUser user; DefaultPrinterKeeper keeper(user.access()); (void)keeper.claim(); user.def = L"Office"; require(keeper.release() == R::kept && keeper.failure() == F::changedSince, "Another choice was not named"); }
   { FakeUser user; DefaultPrinterKeeper keeper(user.access()); (void)keeper.claim(); user.printers.erase(L"HP LaserJet"); require(keeper.release() == R::kept && keeper.failure() == F::previousGone, "A printer that is gone was not named"); }
@@ -147,7 +178,8 @@ void failures() {
   FakeUser unsaved; unsaved.saveFails = true;
   require(DefaultPrinterKeeper(unsaved.access()).claim() == R::failed && unsaved.def == L"HP LaserJet" && unsaved.sets == 0, "The default changed without a recovery record");
   FakeUser refused; refused.setFails = true;
-  require(DefaultPrinterKeeper(refused.access()).claim() == R::failed && refused.record.empty() && refused.def == L"HP LaserJet", "A refused set left a record or a change");
+  require(DefaultPrinterKeeper(refused.access()).claim() == R::failed && onlyNoted(refused.record) && refused.def == L"HP LaserJet", "A refused set left a claim or a change");
+  require(DefaultPrinterKeeper(refused.access()).release() == R::none && refused.record.empty() && refused.def == L"HP LaserJet", "The note stayed after the session");
   // Restore refused: the record stays for the next start.
   FakeUser stuck; DefaultPrinterKeeper keeper(stuck.access()); (void)keeper.claim(); stuck.setFails = true;
   require(keeper.release() == R::failed && !stuck.record.empty(), "A failed restore dropped the record");
@@ -218,7 +250,7 @@ void migrationAndOwnership() {
   require(blocked.claim() == R::failed && blocked.failure() == DefaultFailure::restoreRefused && refused.record == pending && refused.sets == 1, "A failed legacy restore was overwritten by a new claim");
   FakeUser racing; auto access = racing.access(); unsigned reads = 0;
   access.binding = [&](const std::wstring&) -> std::optional<PrintQueueBinding> { return PrintQueueBinding{++reads == 1 ? L"Multitap_Print_50000" : L"Multitap_Print_50001", printDriverName}; };
-  require(DefaultPrinterKeeper(access).claim() == R::failed && !racing.sets && racing.record.empty(), "Claim did not recheck the saved binding before changing the default");
+  require(DefaultPrinterKeeper(access).claim() == R::failed && !racing.sets && onlyNoted(racing.record), "Claim did not recheck the saved binding before changing the default");
   FakeUser restoreRace; DefaultPrinterKeeper first(restoreRace.access()); require(first.claim() == R::claimed, "Restore race setup");
   auto changing = restoreRace.access(); reads = 0;
   changing.binding = [&](const std::wstring&) -> std::optional<PrintQueueBinding> { return PrintQueueBinding{++reads == 1 ? L"Multitap_Print_50000" : L"Multitap_Print_50001", printDriverName}; };
