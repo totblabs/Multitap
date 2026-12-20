@@ -138,6 +138,7 @@ const streamStatsFields = <String>{
   // (20 and up: windows/runner/held_calls.h).
   'wlanAnswerMs',
   'gpuPrepareMs',
+  'keyWaitMs',
   'heldCallMs',
   'heldCall',
   'heldMessage',
@@ -393,6 +394,7 @@ class StreamStatsSample {
     this.wlanScanLocationMs,
     this.wlanAnswerMs,
     this.gpuPrepareMs,
+    this.keyWaitMs,
     this.heldCallMs,
     this.heldCall,
     this.heldMessage,
@@ -477,7 +479,8 @@ class StreamStatsSample {
   final int? wlanScanSet, wlanScanLocation, wlanScanLocationMs, wlanRearms;
 
   /// Told in the reading they became known in (see RemoteSession).
-  final int? wlanAnswerMs, gpuPrepareMs, heldCallMs, heldCall, heldMessage;
+  final int? wlanAnswerMs, gpuPrepareMs, keyWaitMs;
+  final int? heldCallMs, heldCall, heldMessage;
 
   /// Where H.264 decodes (0 CPU, 1 hardware on the render adapter, 2 on
   /// another one) and that adapter's PCI vendor id.
@@ -612,7 +615,7 @@ class StreamStatsWindow {
   var _wlanLinks = _Sum(), _wlanHops = _Sum(), _wlanRearms = _Sum();
   var _wlanNegDbm = _Max(), _wlanLinkMbps = _Min(), _wlanLocationMs = _Min();
   int? _wlanChannel, _wlanScanSet, _wlanLocation;
-  var _wlanAnswer = _Max(), _gpuPrepare = _Max();
+  var _wlanAnswer = _Max(), _gpuPrepare = _Max(), _keyWait = _Max();
   int? _heldCallMs, _heldCall, _heldMessage;
   var _mediaWaits = _Sum(), _audioDropped = _Sum();
   var _decoderBusy = _Mean();
@@ -681,6 +684,7 @@ class StreamStatsWindow {
     _wlanLocationMs.add(sample.wlanScanLocationMs?.toDouble());
     _wlanAnswer.add(sample.wlanAnswerMs?.toDouble());
     _gpuPrepare.add(sample.gpuPrepareMs?.toDouble());
+    _keyWait.add(sample.keyWaitMs?.toDouble());
     final heldMs = sample.heldCallMs;
     if (heldMs != null && heldMs > (_heldCallMs ?? -1)) {
       _heldCallMs = heldMs;
@@ -857,6 +861,7 @@ class StreamStatsWindow {
       'wlanScanLocationMs': _wlanLocation == 1 ? _wlanLocationMs.scaled(1) : null,
       'wlanAnswerMs': _wlanAnswer.scaled(1),
       'gpuPrepareMs': _gpuPrepare.scaled(1),
+      'keyWaitMs': _keyWait.scaled(1),
       'heldCallMs': _heldCallMs,
       'heldCall': _heldCall,
       'heldMessage': _heldMessage,
@@ -941,6 +946,7 @@ class StreamStatsWindow {
     _wlanChannel = _wlanScanSet = _wlanLocation = null;
     _wlanAnswer = _Max();
     _gpuPrepare = _Max();
+    _keyWait = _Max();
     _heldCallMs = _heldCall = _heldMessage = null;
     _mediaWaits = _Sum();
     _audioDropped = _Sum();

@@ -503,6 +503,18 @@ test('host-resume-v1: a lost Host channel keeps the session; the returning Host 
   assert.equal(record.side, 'host'); assert.equal(record.reason, 'host_disconnected');
 });
 
+test('A message that meets a closing Host line says disconnected, one that fills the queue says the Host fell behind', async t => {
+  const f = await fixture(t, { hostResumeGraceMs: 3000 });
+  let hostWs = await host(f, resumeCapabilities); const { id, client } = await streaming(f, hostWs), { relay } = f.server;
+  const meets = async prepare => {
+    const session = relay.sessions.get(id); prepare(session.host.ws); session.keyFrameRequestedAt = 0; relay.requestKeyFrame(session); await client.take(type('session.resuming'), 3000);
+    hostWs = await host(f, resumeCapabilities); hostWs.json({ type: 'host.session.resume', sessions: [id] }); await client.take(type('session.resumed'), 3000);
+    return JSON.parse(audits(f, 'session_resumed').at(-1)).reason;
+  };
+  assert.equal(await meets(ws => ws.close(1001)), 'host_disconnected');
+  assert.equal(await meets(ws => Object.defineProperty(ws, 'bufferedAmount', { get: () => 2 ** 40 })), 'host_backpressure');
+});
+
 test('What the client let go of while the Host was away does not stay pressed there; what it still holds goes on', async t => {
   const key = (vk, down) => ({ type: 'input', event: 'key', vk, scan: 30, down, extended: false }), button = down => ({ type: 'input', event: 'button', button: 'left', down, x: .5, y: .5 });
   const f = await fixture(t, { hostResumeGraceMs: 3000, resumeGraceMs: 3000 });
