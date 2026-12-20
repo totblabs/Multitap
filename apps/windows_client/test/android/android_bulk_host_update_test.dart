@@ -275,7 +275,7 @@ void main() {
         find.descendant(
           of: find.byKey(const Key('bulk-host-disconnect-note')),
           matching: find.text(
-            '연결된 데스크톱은 내 연결을 끊고 바로 업데이트해요.\n'
+            '연결된 데스크톱은 설치하는 동안만 연결이 끊겨요.\n'
             '다른 사용자가 연결 중이면 끝난 뒤에 해요.',
           ),
         ),

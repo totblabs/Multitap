@@ -465,6 +465,63 @@ void reporting(const std::filesystem::path& base) {
   { std::ofstream record(f.pendingPath, std::ios::binary); record << host::hostUpdatePendingJson({id3, "0.2.59", "0.2.60", L"C:\\Windows\\{00000000-0000-0000-0000-000000000000}", 0}); }
   { host::HostUpdater updater(f.environment(), f.sink()); require(!updater.pending() && !std::filesystem::exists(f.pendingPath), "foreign stage path rejected"); }
 }
+
+// The new service tells the broker how the install ended as soon as its
+// installer has said it, and only that service looks so often.
+void resultSoon(const std::filesystem::path& base) {
+  using std::chrono::milliseconds;
+  const milliseconds idle(2010), soon(100); const auto completedJson = "{\"schema\":1,\"product\":\"host\",\"version\":\"0.2.60\",\"outcome\":\"completed\",\"completed\":6,\"rebootRequired\":false,\"attention\":false,\"code\":\"\"}";
+  Fixture f(base); std::filesystem::path stage, installer;
+  const auto environment = [&](const char* running) { auto value = f.environment(running); value.pollMs = 2000; return value; };
+  {
+    host::HostUpdater updater(environment("0.2.59"), f.sink());
+    require(updater.wait(idle) == idle, "no update: the sending thread sleeps as before");
+    updater.start(parse(signedRequest(id1))); require(f.waitFor(id1, {"installing"}), "installing"); updater.stop();
+    require(updater.wait(idle) == idle, "the old service does not wait for its own end");
+    installer = f.launched.at(0); stage = installer.parent_path();
+  }
+  f.clear(); f.clock += 4000;
+  host::HostUpdater updater(environment("0.2.60"), f.sink());
+  require(parse(updater.hello()).get("result").get("state").string() == "installing", "the new service is connected before its installer has ended");
+  updater.acknowledged(parse("{\"type\":\"host.update.hello.ack\",\"protocol\":\"host-update-v1\"}"));
+  require(updater.wait(idle) == soon && updater.wait(milliseconds(0)) == milliseconds(0), "it wakes often, and no later than it would have");
+  updater.poll(); require(f.sent.empty(), "nothing to say yet");
+  { std::ofstream result(stage / L"result.json", std::ios::binary); result << completedJson; }
+  f.clock += 50; updater.poll(); require(f.sent.empty(), "two looks are 100 ms apart");
+  f.clock += 50; updater.poll();
+  require(f.messages().size() == 1 && f.messages().back().get("state").string() == "completed", "told 100 ms after the last look");
+  require(updater.wait(idle) == idle, "told: nothing left to wait for");
+  // The installer still runs for a moment (it tidies up): its file cannot go yet, and other messages wake the thread many times a second.
+  const HANDLE running = CreateFileW(installer.c_str(), GENERIC_READ, FILE_SHARE_READ, nullptr, OPEN_EXISTING, 0, nullptr);
+  updater.acknowledged(parse("{\"type\":\"host.update.status.ack\",\"requestId\":\"" + id1 + "\"}"));
+  for (int i = 0; i < 200; ++i) { f.clock += 10; updater.poll(); }
+  require(running != INVALID_HANDLE_VALUE && std::filesystem::exists(installer), "the installer's file is held");
+  if (running != INVALID_HANDLE_VALUE) CloseHandle(running);
+  f.clock += 1000; updater.poll();
+  require(!std::filesystem::exists(stage) && f.stageCount() == 0, "and goes once the installer has ended");
+  // A failure the line took with it is said again when the Host is back, until the broker knows.
+  {
+    Fixture g(base); g.httpStatus = 404; host::HostUpdater lost(g.environment(), g.sink());
+    require(parse(lost.hello()).get("result").get("state").string().empty(), "nothing failed yet");
+    const std::string ack = "{\"type\":\"host.update.hello.ack\",\"protocol\":\"host-update-v1\"";
+    lost.acknowledged(parse(ack + "}")); lost.start(parse(signedRequest(id1))); require(g.waitFor(id1, {"failed"}), "failed"); lost.stop();
+    for (int i = 0; i < 2; ++i) { const auto again = parse(lost.hello()).get("result"); require(again.get("requestId").string() == id1 && again.get("state").string() == "failed" && again.get("code").string() == "download_failed", "said in every hello"); lost.acknowledged(parse(ack + "}")); }
+    lost.acknowledged(parse(ack + ",\"result\":\"" + id1 + "\"}")); require(parse(lost.hello()).get("result").get("state").string().empty(), "the broker knows");
+    lost.start(parse(signedRequest(id2))); require(g.waitFor(id2, {"failed"}), "failed again"); lost.stop();
+    lost.acknowledged(parse("{\"type\":\"host.update.status.ack\",\"requestId\":\"" + id2 + "\"}")); require(parse(lost.hello()).get("result").get("state").string().empty(), "told over the line it had");
+    lost.start(parse(signedRequest(id1))); require(g.waitFor(id1, {"failed"}), "failed a third time"); lost.stop();
+    g.httpStatus = 200; g.clear(); lost.start(parse(signedRequest(id3))); require(g.waitFor(id3, {"installing"}), "and then works"); lost.stop();
+    require(parse(lost.hello()).get("result").get("requestId").string() == id3, "the update under way, not the old failure");
+  }
+  // An installer that never says anything: the often looks end after five minutes.
+  {
+    f.clear(); host::HostUpdater first(environment("0.2.59"), f.sink());
+    first.start(parse(signedRequest(id2))); require(f.waitFor(id2, {"installing"}), "second installing"); first.stop();
+  }
+  host::HostUpdater quiet(environment("0.2.60"), f.sink());
+  require(quiet.wait(idle) == soon, "waiting again"); f.clock += 5 * 60 * 1000; require(quiet.wait(idle) == idle, "not for ever");
+  f.clock -= 6 * 60 * 1000; require(quiet.wait(idle) == idle, "a clock set back is not waited out");
+}
 }
 
 int wmain(int argc, wchar_t** argv) {
@@ -473,7 +530,7 @@ int wmain(int argc, wchar_t** argv) {
     wchar_t temporary[MAX_PATH + 1]{}; GetTempPathW(MAX_PATH, temporary);
     const std::filesystem::path base = argc > 1 ? std::filesystem::path(argv[1]) : std::filesystem::path(temporary);
     std::filesystem::create_directories(base);
-    parsingAndDecisions(); handoffDecisions(); verifier(); signatures(); installerEnvironment(base); foreignUpdateRoot(base); signedUpdates(base); endToEnd(base); failures_(base); reporting(base);
+    parsingAndDecisions(); handoffDecisions(); verifier(); signatures(); installerEnvironment(base); foreignUpdateRoot(base); signedUpdates(base); endToEnd(base); failures_(base); reporting(base); resultSoon(base);
     if (SUCCEEDED(initialized)) CoUninitialize();
   } catch (const std::exception& error) { std::cout << "FAILED: exception " << error.what() << '\n'; ++failures; }
   std::cout << "{\"kind\":\"host-remote-update\",\"checks\":" << checks << ",\"failures\":" << failures << ",\"releaseSignature\":true,\"network\":false,\"installerExecuted\":false,\"programDataChanged\":false}\n";

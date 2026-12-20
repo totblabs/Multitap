@@ -5228,11 +5228,11 @@ class AppLocalizationsKo extends AppLocalizations {
 
   @override
   String get connectedDesktopsDisconnectedUpdatedRight =>
-      '연결된 데스크톱은 연결을 끊고 바로 업데이트해요.\nWindows는 다시 시작하지 않아요.';
+      '연결된 데스크톱은 설치하는 동안만 연결이 끊겨요.\nWindows는 다시 시작하지 않아요.';
 
   @override
   String get connectedDesktopsConnectionEndsUpdate =>
-      '연결된 데스크톱은 내 연결을 끊고 바로 업데이트해요.\n다른 사용자가 연결 중이면 끝난 뒤에 해요.';
+      '연결된 데스크톱은 설치하는 동안만 연결이 끊겨요.\n다른 사용자가 연결 중이면 끝난 뒤에 해요.';
 
   @override
   String get stopRemainingRequestsClose => '남은 요청 중지·닫기';
@@ -5826,6 +5826,9 @@ class AppLocalizationsKo extends AppLocalizations {
   @override
   String get windowsSeemsFrozenRestartFromList =>
       'Windows가 멈춘 것 같아요.\n목록에서 데스크톱을 다시 시작해 보세요.';
+
+  @override
+  String get desktopTurnedOffStartFromList => '데스크톱이 꺼졌어요.\n목록에서 켠 뒤 다시 연결하세요.';
 
   @override
   String get hostNotResponding => 'Host가 응답하지 않아요';
@@ -8467,7 +8470,7 @@ class AppLocalizationsKo extends AppLocalizations {
 
   @override
   String someoneConnectedNowUpdateWhen(Object kind) {
-    return '지금 이 $kind에 연결된 사용자가 있어요.\n‘끝나면 업데이트’는 연결이 끝난 뒤 시작해요.\n‘지금 업데이트’는 연결을 끊고 바로 시작해요.';
+    return '지금 이 $kind에 연결된 사용자가 있어요.\n‘끝나면 업데이트’는 연결이 끝난 뒤 시작해요.\n‘지금 업데이트’는 설치하는 동안 연결이 잠시 끊겨요.';
   }
 
   @override

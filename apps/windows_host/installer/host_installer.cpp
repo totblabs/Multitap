@@ -826,10 +826,12 @@ int installPackage(bool quiet, bool foreignLock) {
   const auto restartTray = [&] { if (quiet) startTrayInSessions(traySessions); else startTray(); };
 
   if (succeeded(code)) {
+    // The new service waits for this before anybody can connect: before the tidying.
+    if (quiet) writeServiceResult(true, code == ERROR_SUCCESS_REBOOT_REQUIRED, "");
     if (cached) removeOtherCachedPackages();
     removeOldVersionFolders();
     restartTray();
-    if (quiet) { writeServiceResult(true, code == ERROR_SUCCESS_REBOOT_REQUIRED, ""); return 0; }
+    if (quiet) return 0;
     // Host settings is the result screen: it shows the installed version and, on a first
     // install, finishes it (virtual display driver, WinFsp) after one confirmation. A message
     // box comes first only when Windows asked for a restart, or instead when it did not open.

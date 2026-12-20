@@ -79,7 +79,19 @@ export class HostUpdates {
   }
   supported(host) { return host?.ws.readyState === WebSocket.OPEN && host.updateProtocol === hostUpdateProtocol; }
   sessionActive(desktopId) { for (const session of this.relay.sessions.values()) if (session.desktopId === desktopId) return true; return false; }
-  busy(desktopId) { const r = this.relay; return r.accessPending?.() === true || this.sessionActive(desktopId) || r.vmConfigBusy?.(desktopId) === true || r.displayBusy.has(desktopId) || !!r.powerBusy(desktopId) || r.sessionStop.blocked(desktopId); }
+  // update-live-v1: an update that may end connections leaves a picture that is
+  // being watched alone while the Host downloads (tens of megabytes, over
+  // whatever line the Host has) and checks the installer. The connection ends
+  // when the Host's service stops for the installer (ending), and not at all
+  // when the download fails. Every Host with host-update-v1 downloads beside a
+  // stream. What shows no picture yet, and a sign-in stream, ends at once.
+  watched(session) {
+    return session.mode === 'stream' && !session.signinPolicy && !session.initialFrameDeadline && !session.profilePreparing &&
+      (session.trackState ? session.trackState.shown === true : session.streamReady === true || (!!session.resize && !session.resize.initial));
+  }
+  // The Host goes away for its installer now: that is how its connections end.
+  ending(desktopId) { return this.operations.get(desktopId)?.status === 'installing'; }
+  busy(desktopId, watched = false) { const r = this.relay; return r.accessPending?.() === true || (!watched && this.sessionActive(desktopId)) || r.vmConfigBusy?.(desktopId) === true || r.displayBusy.has(desktopId) || !!r.powerBusy(desktopId) || r.sessionStop.blocked(desktopId); }
   // Sessions, display/console changes and power actions wait for a dispatched
   // update; a disconnecting request also holds them while it waits for its
   // connected Host. With the Host gone (the desktop shut down) nothing can be
@@ -147,8 +159,8 @@ export class HostUpdates {
       progress: null, rebootRequired: false, disconnectSessions, allowDowngrade: order < 0 && allowDowngrade, submittedAt: now, checkedAt: now, retryAt: now };
     this.operations.set(desktopId, operation); this.outcomes.delete(desktopId);
     this.audit('host_update_requested', actor, `${desktopId}:${running}>${version}:${source}${disconnectSessions ? ':disconnect' : ''}`);
-    if (disconnectSessions) for (const session of [...r.sessions.values()]) if (session.desktopId === desktopId) r.stop(session, 'host_update');
-    if (this.busy(desktopId)) { if (!disconnectSessions && this.sessionActive(desktopId)) operation.code = 'session_active'; }
+    if (disconnectSessions) for (const session of [...r.sessions.values()]) if (session.desktopId === desktopId && !this.watched(session)) r.stop(session, 'host_update');
+    if (this.busy(desktopId, disconnectSessions)) { if (!disconnectSessions && this.sessionActive(desktopId)) operation.code = 'session_active'; }
     else this.dispatch(operation);
     this.changed();
     return this.view(desktopId, latest);
@@ -182,6 +194,7 @@ export class HostUpdates {
     operation.status = status; operation.code = hostUpdateCodes.has(code) ? code : ''; operation.checkedAt = this.now();
     this.audit(auditEvents[status], operation.actor, `${operation.desktopId}:${operation.fromVersion}>${operation.targetVersion}:${operation.code || '-'}${operation.rebootRequired ? ':restart_required' : ''}`);
     this.remember(this.outcomes, operation.desktopId, status, operation.code, operation.fromVersion, operation.targetVersion, operation.checkedAt);
+    this.relay.hostReadyWaits?.wake(operation.desktopId);
     this.changed();
   }
   remember(outcomes, desktopId, status, code, fromVersion, targetVersion, endedAt) {
@@ -280,7 +293,7 @@ export class HostUpdates {
     for (const operation of this.operations.values()) {
       if (operation.status === 'waiting') {
         if (now - operation.submittedAt > this.waitMs) this.finish(operation, 'expired', 'wait_expired');
-        else if (now >= operation.retryAt && !this.busy(operation.desktopId) && this.supported(this.relay.hosts.get(operation.desktopId))) { this.dispatch(operation); this.changed(); }
+        else if (now >= operation.retryAt && !this.busy(operation.desktopId, operation.disconnectSessions) && this.supported(this.relay.hosts.get(operation.desktopId))) { this.dispatch(operation); this.changed(); }
       } else if (operation.status === 'dispatched' && now - operation.checkedAt > this.dispatchMs) this.finish(operation, 'unknown', 'host_no_response');
       else if (['accepted', 'downloading', 'verifying'].includes(operation.status) && now - operation.checkedAt > this.progressMs) this.finish(operation, 'unknown', 'host_no_progress');
       else if (operation.status === 'installing' && now - operation.checkedAt > this.installMs) this.finish(operation, 'unknown', 'host_not_returned');

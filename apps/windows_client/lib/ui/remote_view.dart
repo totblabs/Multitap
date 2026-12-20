@@ -2585,6 +2585,17 @@ class _RemoteViewState extends State<RemoteView> with WidgetsBindingObserver {
   static const hostUpdateWait = Duration(minutes: 10);
   bool get _hostUpdating => _hostUpdateTimer?.isActive == true;
 
+  void _beginHostUpdateWait() {
+    _plannedRestartUntil = _plannedRestartFrom = null;
+    _hostAwayRestart = false;
+    _hostUpdateTimer?.cancel();
+    _hostUpdateTimer = Timer(
+      hostUpdateWait,
+      () => _stopHostUpdateWait(cancelled: false),
+    );
+    _hostLossRecoveryUntil = DateTime.now().add(hostUpdateWait);
+  }
+
   void _endHostUpdateWait() {
     _hostUpdateTimer?.cancel();
     _hostUpdateTimer = null;
@@ -4023,11 +4034,16 @@ class _RemoteViewState extends State<RemoteView> with WidgetsBindingObserver {
     } catch (error) {
       if (current()) {
         _clearInitialViewportEntry();
-        // A Host update's wait: the broker refusing while that update still
-        // runs is expected, not a failure; the next try follows shortly.
-        if (_hostUpdating &&
+        // Its Host is being updated: the broker refuses a connection until
+        // that is over. A window that showed this desktop waits as after an
+        // update that ended the stream, then the next try follows shortly. A
+        // new window says so instead: somebody else may be using the desktop
+        // and be about to come back.
+        if ((_hostUpdating || _intentHasStreamed) &&
             error is BrokerException &&
             error.code == 'host_update_in_progress') {
+          if (!_hostUpdating) _beginHostUpdateWait();
+          setState(() => _screenTransitionStage = null);
           _serverRestartRetry = Timer(hostUpdatePollInterval, () {
             if (mounted &&
                 !_closingWindow &&
@@ -4075,6 +4091,8 @@ class _RemoteViewState extends State<RemoteView> with WidgetsBindingObserver {
         if (_hostUpdateTimer != null) {
           _endHostUpdateWait();
           if (error is BrokerException &&
+              !error.desktopOff &&
+              !error.windowsNotResponding &&
               const {
                 'host_update',
                 'host_update_in_progress',
@@ -4087,9 +4105,16 @@ class _RemoteViewState extends State<RemoteView> with WidgetsBindingObserver {
         }
         setState(() {
           _screenTransitionStage = null;
+          // The wait for a restarting desktop ended here: 다시 연결 asks again
+          // what the desktop does now.
+          _plannedRestartUntil = _plannedRestartFrom = null;
+          _hostAwayRestart = false;
           _error = failure.message;
+          // Off is not a Host away: the Console does not help there.
           _requestErrorCode = error is BrokerException
-              ? error.code
+              ? error.desktopOff
+                    ? 'desktop_off'
+                    : error.code
               : failure.code;
           _retryAllowed = failure.canRetry;
           _takeoverAllowed = failure.takeover;
@@ -4200,12 +4225,7 @@ class _RemoteViewState extends State<RemoteView> with WidgetsBindingObserver {
         !_closingWindow &&
         !_reconnecting) {
       _hostLossHandled = session;
-      _hostUpdateTimer?.cancel();
-      _hostUpdateTimer = Timer(
-        hostUpdateWait,
-        () => _stopHostUpdateWait(cancelled: false),
-      );
-      _hostLossRecoveryUntil = DateTime.now().add(hostUpdateWait);
+      _beginHostUpdateWait();
       _afterThisFrame(() {
         if (!mounted || _closingWindow || !identical(session, _session)) return;
         unawaited(_load(reconnect: true));
