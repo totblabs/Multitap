@@ -7,6 +7,7 @@ import 'dart:async';
 import 'dart:convert';
 import 'dart:io' show Directory, File, Platform;
 
+import 'package:fake_async/fake_async.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter/widgets.dart';
 import 'package:flutter_test/flutter_test.dart';
@@ -171,6 +172,15 @@ Future<void> _pictureSettled(RemoteSession session) async {
     expect(session.closed, isFalse, reason: 'readiness cannot come from close');
   } finally {
     session.removeListener(observe);
+  }
+}
+
+class _LatePictureMedia extends _PictureMedia {
+  Duration late = Duration.zero;
+  @override
+  Future<int> restart(int width, int height) async {
+    await Future<void>.delayed(late);
+    return super.restart(width, height);
   }
 }
 
@@ -805,6 +815,39 @@ void main() {
         expect(session.captured, isTrue);
       },
     );
+
+    // The window thread held for longer than 5 s: the answer is there when the
+    // thread runs again, beside the limit that ran out meanwhile.
+    for (final (late, goesOn) in [(5300, true), (7000, false)]) {
+      test('a picture change whose decoder answers after $late ms '
+          '${goesOn ? 'is shown' : 'is given up'}', () {
+        fakeAsync((async) {
+          final socket = SessionSocket(), media = _LatePictureMedia();
+          final session = RemoteSession(
+            connection: _connection(1080, 2400),
+            token: 'fixture-only',
+            media: media,
+            dialer: (_, _) async => socket,
+          );
+          unawaited(session.start());
+          async.flushMicrotasks();
+          socket.incoming.add(jsonEncode(_info(1080, 2400, 1080, 2400)));
+          async.elapse(const Duration(milliseconds: 10));
+          socket.incoming.add(packet()..[2] = 1);
+          async.elapse(const Duration(milliseconds: 10));
+          expect(session.textureId, isNotNull, reason: session.error);
+          media.late = Duration(milliseconds: late);
+          socket.incoming.add(jsonEncode(_info(864, 1920, 1080, 2400)));
+          async.elapse(const Duration(milliseconds: 6500));
+          expect(
+            (session.width, session.height),
+            goesOn ? (864, 1920) : (1080, 2400),
+          );
+          unawaited(session.close());
+          async.elapse(const Duration(seconds: 8));
+        });
+      });
+    }
 
     test('a portrait source streams 1:1 and the Host may change the picture within the epoch', () async {
       final (session, socket, media, running) = await open(

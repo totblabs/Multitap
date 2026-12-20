@@ -10,6 +10,8 @@ This release includes server 1.2.90, Windows app 1.1.85 and Host 1.1.95. The And
 
 - **Typing while the app is busy for a moment.** Keys you pressed while the app stood still for a moment could go to Windows on the PC instead of the desktop. The app now takes the keyboard separately and passes the keys on in the order you pressed them, also in order with mouse clicks.
 - **Parts of a page that filled in late.** Sending lost parts of the picture again had only a small share of the connection, so parts of a screen full of text could arrive 0.1 to 0.3 seconds late. If the connection was mostly idle, they are now sent again at once. Screens that use the connection heavily, such as video and games, behave as before.
+- **Connections that did not come back.** If the connection was lost while files were being pasted, the app stayed on the disconnected screen instead of connecting again. If you minimized the window while it waited for the desktop, it did not connect until you opened the window again. It now connects by itself in both cases.
+- **Disconnects while resizing the window.** Resizing the window during a short connection loss, or on a PC so busy that preparing the picture in the new size took more than 5 seconds, could end the connection for good. It now goes on in the new size.
 
 ## [1.2.89](https://github.com/totblabs/Multitap/releases/tag/v1.2.89)
 

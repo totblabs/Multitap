@@ -483,6 +483,14 @@ class UdpMedia {
     sendKey(key);
   }
 
+  /// The connection was lost and came back (session-resume-v1): a key sent
+  /// meanwhile may have gone with it, and the session would stay on WebSocket.
+  /// Without an answer it goes again, with the next reading; a Host that had
+  /// the first takes no second.
+  void resumed() {
+    if (!_hostKey) _keySent = false;
+  }
+
   Future<void> _read() async {
     if (_closed || _reading) return;
     _reading = true;

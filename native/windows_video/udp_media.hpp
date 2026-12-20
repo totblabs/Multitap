@@ -50,8 +50,8 @@ constexpr double pacerFactor = 3, queueFactor = 1.25, repairShare = 0.25;
 // repair-spare-v1. The repair budget, a quarter of the target over repairWindowUs, is for a stream that fills its target:
 // more on top of that is load on a path that has just lost. A desktop hardly ever fills it. A page is a few pictures
 // of a quarter megabyte and then little, and a run of a hundred datagrams lost of one of them was past the budget
-// (field 2026-12-20, 2100x1286 at 44 to 60 Mbps: 461 to 737 repairs refused, the picture stood still for 0.26 to 0.88 s,
-// five times in two minutes, while the path had nothing else to carry). So a repair first takes what the last
+// (field 2026-12-20, 2100x1286 at 44 to 60 Mbps: 461 to 737 repairs refused, five times in two minutes, while the path had
+// nothing else to carry: what was lost came 0.26 to 0.88 s late, three times the sharp tiles of a still page, twice the video). So a repair first takes what the last
 // spareSlots of spareSlotUs left of the target, and then the budget: video and repairs together stay within the target,
 // the budget on top as before. Only while the stream is quiet: the last quietSlots carried less than quietShare of
 // the target. Closed loop (udp_rate_loop_test --flips), 25 runs each, pictures of a page more than 0.1 s late: a 62 Mbps link with a
