@@ -77,7 +77,7 @@ function Make-Files {
 # The toolbar (open for its hint at the first connection, folded later), "Shared folder", "Add folder", and Windows'
 # own window to choose one.
 function Share-Folder {
-  if (-not (Find-Words $apps '^Shared folder$')) { $null = Click-Words $apps 'click to open toolbar' 15 }; $null = Click-Words $apps '^Shared folder$' 10; $null = Click-Words $apps '^Add folder' 10
+  $null = Wait-For 'the toolbar' 20 { if (Find-Words $apps '^Shared folder$') { 'open' } elseif (Find-Words $apps 'click to open toolbar') { $null = Click-Words $apps 'click to open toolbar' 5; Start-Sleep 1 } }; $null = Click-Words $apps '^Shared folder$' 10; $null = Click-Words $apps '^Add folder' 10
   $null = Wait-For 'the window to choose a folder' 15 { Find-Words $apps '^Select Folder$' }; Start-Sleep 1; [Probe.Keys]::Type($pc); Start-Sleep -Milliseconds 500; Save-Screen 'folder-chosen'; [Probe.Keys]::Press(13, 0); Start-Sleep 1
   if (Find-Words $apps '^Select Folder$') { $null = Click-Words $apps '^Select Folder$' 5 }; $script:chosen = Get-Date; $ms = Wait-Drive 30; Save-Screen 'folder-shared'; $ms
 }
