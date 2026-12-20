@@ -10,7 +10,8 @@ namespace multitap {
 class StreamSizeQueryChannel {
  public:
   static constexpr UINT completed_message=WM_APP+193;
-  static constexpr UINT_PTR timeout_timer=19043;
+  // Its own number: the mouse lock (relative_mouse.h, 19043) runs a timer on the same window.
+  static constexpr UINT_PTR timeout_timer=19048;
   static constexpr ULONGLONG observer_timeout_ms=5000;
   using V=flutter::EncodableValue;
   using Result=flutter::MethodResult<V>;

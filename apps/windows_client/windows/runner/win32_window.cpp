@@ -117,22 +117,24 @@ Win32Window::~Win32Window() {
 bool Win32Window::Create(const std::wstring& title,
                          const Point& origin,
                          const Size& size) {
-  Destroy();
-
-  const wchar_t* window_class =
-      WindowClassRegistrar::GetInstance()->GetWindowClass();
-
   const POINT target_point = {static_cast<LONG>(origin.x),
                               static_cast<LONG>(origin.y)};
   HMONITOR monitor = MonitorFromPoint(target_point, MONITOR_DEFAULTTONEAREST);
   UINT dpi = FlutterDesktopGetDpiForMonitor(monitor);
   const auto frame=multitap::initialWindowFrame(MonitorWorkArea(monitor),dpi,
       static_cast<LONG>(origin.x),static_cast<LONG>(origin.y),size.width,size.height);
-  if(!frame)return false;
+  return frame && CreateAt(title, *frame);
+}
+
+bool Win32Window::CreateAt(const std::wstring& title, const RECT& frame) {
+  Destroy();
+
+  const wchar_t* window_class =
+      WindowClassRegistrar::GetInstance()->GetWindowClass();
 
   HWND window = CreateWindow(
       window_class, title.c_str(), WS_OVERLAPPEDWINDOW,
-      frame->left, frame->top, frame->right-frame->left, frame->bottom-frame->top,
+      frame.left, frame.top, frame.right-frame.left, frame.bottom-frame.top,
       nullptr, nullptr, GetModuleHandle(nullptr), this);
 
   if (!window) {
@@ -260,7 +262,7 @@ Win32Window* Win32Window::GetThisFromHandle(HWND const window) noexcept {
       GetWindowLongPtr(window, GWLP_USERDATA));
 }
 
-void Win32Window::SetChildContent(HWND content) {
+void Win32Window::SetChildContent(HWND content, bool focus) {
   child_content_ = content;
   SetParent(content, window_handle_);
   RECT frame = GetClientArea();
@@ -268,7 +270,11 @@ void Win32Window::SetChildContent(HWND content) {
   MoveWindow(content, frame.left, frame.top, frame.right - frame.left,
              frame.bottom - frame.top, true);
 
-  SetFocus(child_content_);
+  if (focus) FocusChildContent();
+}
+
+void Win32Window::FocusChildContent() {
+  if (child_content_) SetFocus(child_content_);
 }
 
 RECT Win32Window::GetClientArea() {

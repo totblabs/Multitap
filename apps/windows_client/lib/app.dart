@@ -397,6 +397,23 @@ class _MultitapAppState extends State<MultitapApp> with WidgetsBindingObserver {
     }
   }
 
+  /// spare-window-v1: while "연결할까요?" is on the screen (null: the answer was
+  /// no). Only this PC works; the server is asked nothing before the answer.
+  void _prepareWindow(DesktopMachine? machine) {
+    final origin = _origin;
+    if (machine == null) {
+      unawaited(SessionWindows.discardPrepared());
+    } else if (origin != null && _session != null && !machine.samePc) {
+      unawaited(
+        SessionWindows.prepare(
+          origin: origin,
+          desktopId: machine.id,
+          name: machine.name,
+        ),
+      );
+    }
+  }
+
   Future<SessionWindowOpenResult?> _openWindow(
     DesktopMachine machine,
     SessionDisplayMode mode,
@@ -2800,6 +2817,9 @@ class _MultitapAppState extends State<MultitapApp> with WidgetsBindingObserver {
             onOpenWindow: _previewOpen || !_detachedWindows
                 ? null
                 : _openWindow,
+            onPrepareWindow: _previewOpen || !_detachedWindows
+                ? null
+                : _prepareWindow,
             onOpenConsole: _previewOpen ? null : _openNegotiatedConsole,
             onEndConsoles: _previewOpen || _api is! ConsoleTakeoverBrokerApi
                 ? null

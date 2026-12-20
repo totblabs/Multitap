@@ -38,6 +38,7 @@
 #include "stream_size_query.h"
 #include "console_webview.h"
 #include "session_visibility.h"
+#include "session_place.h"
 
 // A window that does nothing but host a Flutter view.
 class FlutterWindow : public Win32Window, private multitap::tray::Delegate {
@@ -66,6 +67,25 @@ class FlutterWindow : public Win32Window, private multitap::tray::Delegate {
   FlutterWindow(const flutter::DartProject& project, FlutterWindow* owner,
                 std::string key, flutter::EncodableValue payload);
   void ConfigureSessionWindows();
+  // spare-window-v1: the session window of a desktop is made while its user
+  // still reads "연결할까요?", because an engine and the app's own start take
+  // longer than the rest of opening it. Until "open" gives it the payload it is
+  // hidden, knows no sign-in and asks the server nothing.
+  std::unique_ptr<FlutterWindow> MakeSessionWindow(const std::string& key, const std::wstring& title,
+                                                   flutter::EncodableValue payload);
+  void CentreSessionWindow(FlutterWindow& child);
+  bool PrepareSpare(const std::string& key, const std::wstring& title);
+  bool SpareUsable() const;
+  // Destroys the spare from the launcher's own message, never from a callback.
+  void DropSpareSoon(UINT after = 10);
+  void GiveLaunch(const std::string& owner, flutter::EncodableValue payload);
+  void ResolveThumbnail();
+  void BindThumbnail();
+  void ShowFirstFrame();
+  std::unique_ptr<FlutterWindow> spare_;
+  bool spare_dropped_ = false;
+  bool waiting_for_launch_ = false;
+  std::unique_ptr<flutter::MethodResult<flutter::EncodableValue>> bootstrap_result_;
   void RequestSessionWindowsClose(const std::string& reason, bool close_parent);
   void CheckSessionWindowsClosed();
   void DeliverSessionClose();
@@ -177,6 +197,11 @@ class FlutterWindow : public Win32Window, private multitap::tray::Delegate {
   std::unique_ptr<flutter::EventChannel<flutter::EncodableValue>> remote_events_;
   std::unique_ptr<flutter::EventSink<flutter::EncodableValue>> remote_sink_;
   multitap::WindowPresentation presentation_;
+  // A remote window's place on the screen, for the next time (session_place.h).
+  multitap::session_place::Keeper place_;
+  bool placed_by_user_ = false;
+  void NotePlace();
+  void SavePlace();
   // A remote view opted in: maximizing the window asks Dart for fullscreen
   // instead of a maximized window with its title bar.
   bool maximize_to_fullscreen_ = false;

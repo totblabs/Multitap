@@ -548,6 +548,8 @@ void main() {
 }
 
 class _Headers extends Fake implements HttpHeaders {
+  @override
+  String? value(String name) => null;
   final values = <String, Object>{};
   @override
   ContentType? contentType;

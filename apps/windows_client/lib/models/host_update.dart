@@ -6,6 +6,7 @@
 /// authorized again by the broker (latest release only from the client).
 library;
 
+import '../data/server_clock.dart';
 import '../l10n/l10n.dart';
 
 const hostUpdateProtocol = 'host-update-v1';
@@ -170,7 +171,7 @@ class HostUpdateState {
         !op.active ||
         op.status == 'waiting' ||
         op.checkedAt == null ||
-        (now ?? DateTime.now()).difference(op.checkedAt!) > restartBound) {
+        (now ?? serverNow()).difference(op.checkedAt!) > restartBound) {
       return null;
     }
     final after = l10n.youCanReconnectWhenIts;
@@ -189,7 +190,7 @@ class HostUpdateState {
     if (!present || op == null) return null;
     if (!op.active &&
         op.checkedAt != null &&
-        (now ?? DateTime.now()).difference(op.checkedAt!) >
+        (now ?? serverNow()).difference(op.checkedAt!) >
             const Duration(minutes: 10)) {
       return null;
     }

@@ -1338,6 +1338,7 @@ class ServiceBridge final : public AgentBridge {
             // identified, monitors = active other displays before the change.
             recordHostEvent("hostAction",{{"action",uint32_t(210)},{"ok",value.get("ok").boolean()},{"stage",uint32_t(stage)},{"error",uint32_t(error)},{"changed",value.get("consoleRemoved").boolean()},
               {"recovery",value.get("consoleProof").boolean()},{"active",value.get("consoleIdentified").boolean()},{"monitors",uint32_t(std::clamp(value.get("foreignCount").number(),0.0,64.0))}});
+            recordDisplayV2Retries(value);
             if(initial){
               std::lock_guard lock(resizeMutex_);const bool eligible=!stopped_&&!stopping_&&pendingResize_&&sameInteractiveConsole(session_)&&sessionUnlocked(session_)&&interactiveSession()==session_&&epochMedia_;
               if(value.get("type").string()!="worker.initial.result"||!pendingResize_||!pendingResize_->matches(value))break;
@@ -2179,15 +2180,18 @@ class ServiceBridge final : public AgentBridge {
     else if(available&&secureDesktopSeen_.exchange(false))v2RecoveryRearm_=true;
   }
   bool v2Mode(){return nativeDisplay_&&nativeDisplay_->displayManagerV2();}
-  // What a v2 resize needed (fixed counts, display_v2_tracks.hpp): hostAction
+  // What a v2 resize or start needed (fixed counts, display_v2_tracks.hpp): hostAction
   // 202 stage 410 = session packets kept while an RPC waited (each one used to
   // fail the resize), 411 = SDK size calls asked again, 412 = capture
-  // confirmation rounds that re-planned. `ok` is the resize's own result.
+  // confirmation rounds that re-planned, 413 and 414 = where a slow one spent
+  // its time. `ok` is the change's own result.
   static void recordDisplayV2Retries(const Json& value){
     const auto retries=displayV2RetryDiagnostic(value);const bool ok=value.get("ok").boolean();
     if(retries.deferredPackets)recordHostEvent("hostAction",{{"action",uint32_t(202)},{"stage",uint32_t(410)},{"error",retries.deferredPackets},{"ok",ok}});
     if(retries.sdkRetries)recordHostEvent("hostAction",{{"action",uint32_t(202)},{"stage",uint32_t(411)},{"error",retries.sdkRetries},{"ok",ok}});
     if(retries.confirmRetries)recordHostEvent("hostAction",{{"action",uint32_t(202)},{"stage",uint32_t(412)},{"error",retries.confirmRetries},{"ok",ok}});
+    if(retries.sdkMs>=displayV2SlowMs)recordHostEvent("hostAction",{{"action",uint32_t(202)},{"stage",uint32_t(413)},{"error",retries.sdkMs},{"ok",ok}});
+    if(retries.settleMs>=displayV2SlowMs)recordHostEvent("hostAction",{{"action",uint32_t(202)},{"stage",uint32_t(414)},{"error",retries.settleMs},{"items",retries.settleRounds},{"cause",retries.settleWhy},{"ok",ok}});
   }
   // The state file for a worker that is not an administrator
   // (display_v2_state_rpc.hpp). `authorized` and `session` are the caller's:
@@ -3138,7 +3142,7 @@ inline int interactiveWorker(const std::wstring& pipeName, DWORD servicePid) {
       if(!ok){display.active=false;display.viewportProvisioning=false;}
       // Stage 8 carries the fixed foreign-difference code in nativeError.
       const auto fields=",\"ok\":"+std::string(ok?"true":"false")+",\"nativeStage\":"+std::to_string(ok?0u:std::min<uint32_t>(result.stage?result.stage:9u,9u))+",\"nativeError\":"+std::to_string(ok?DWORD(0):result.stage==displayV2Stage::foreign?DWORD(result.foreignDifference):result.error)+",\"consoleRemoved\":"+(result.consoleRemoved?"true":"false")+
-        ",\"consoleProof\":"+(result.consoleProof?"true":"false")+",\"consoleIdentified\":"+(result.consoleIdentified?"true":"false")+",\"foreignCount\":"+std::to_string(std::min<uint32_t>(result.foreignBefore,64))+",\"desktopAvailable\":"+(interactiveDesktopAvailable()?"true":"false")+",\"display\":"+workerDisplayJson(display);
+        ",\"consoleProof\":"+(result.consoleProof?"true":"false")+",\"consoleIdentified\":"+(result.consoleIdentified?"true":"false")+",\"foreignCount\":"+std::to_string(std::min<uint32_t>(result.foreignBefore,64))+",\"desktopAvailable\":"+(interactiveDesktopAvailable()?"true":"false")+displayV2RetryFields(result,0)+",\"display\":"+workerDisplayJson(display);
       const auto response=withV2Trace(request?"{\"type\":\"worker.initial.result\","+streamResizeFields(*request)+fields+",\"nativeReason\":0,\"unchanged\":false,\"command\":"+jsonObject(prepared)+'}':"{\"type\":\"worker.v2.started\",\"sessionId\":"+jsonQuote(initialSession)+fields+'}',1);
       if(!pipePacket(pipe.value,true,{response.begin(),response.end()},stopped,writeMutex)||!ok)break;
       v2Prepared=prepared;continue;
