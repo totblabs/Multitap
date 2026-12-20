@@ -2998,7 +2998,7 @@ class AppLocalizationsEn extends AppLocalizations {
 
   @override
   String get notEnoughDiskSpaceReceiving =>
-      'Not enough disk space on the receiving side. Free up space and try again.';
+      'Not enough disk space to transfer it. Check the free space on your PC and the desktop.';
 
   @override
   String get desktopDidntRespondTime => 'The desktop didn\'t respond in time.';
@@ -5657,6 +5657,11 @@ class AppLocalizationsEn extends AppLocalizations {
 
   @override
   String get richText => 'Rich text';
+
+  @override
+  String readingCopied(String size) {
+    return 'Reading the copy · $size';
+  }
 
   @override
   String listingItems(Object count) {

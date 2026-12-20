@@ -2813,7 +2813,7 @@ class AppLocalizationsKo extends AppLocalizations {
 
   @override
   String get notEnoughDiskSpaceReceiving =>
-      '받는 쪽 디스크 공간이 부족해요. 공간을 확보한 뒤 다시 시도하세요.';
+      '디스크 공간이 부족해서 옮기지 못했어요. PC와 데스크톱의 남은 공간을 확인해 주세요.';
 
   @override
   String get desktopDidntRespondTime => '데스크톱이 시간 안에 응답하지 않았어요.';
@@ -5286,6 +5286,11 @@ class AppLocalizationsKo extends AppLocalizations {
 
   @override
   String get richText => '서식 있는 텍스트';
+
+  @override
+  String readingCopied(String size) {
+    return '복사한 내용 읽는 중 · $size';
+  }
 
   @override
   String listingItems(Object count) {

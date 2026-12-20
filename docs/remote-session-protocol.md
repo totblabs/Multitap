@@ -2203,8 +2203,19 @@ announced without walking it, and its list is walked when a paste asks for it.
   offer CF_HDROP and any application can paste it). Anything larger is offered
   as `clipboard.offer {requestId, format:'tree', deferred:true}` (exactly these
   keys): the receiver publishes the virtual files at once without a list and
-  answers `clipboard.applied`. Virtual-file sources staged at copy time and pairs
-  without the profile keep the walked offer.
+  answers `clipboard.applied`. Pairs without the profile keep the walked offer.
+- **Virtual files.** A copy without paths (an archive's contents, a mail
+  attachment, a phone) has to be read to be offered. On a deferred pair it is
+  read at copy time only when it is small and quick: within the same bounds
+  (declared by its descriptors or met while reading) and within one second.
+  Anything else is announced as the deferred offer above and read into a private
+  folder when a paste asks for the list: `clipboard.manifest.progress` counts the
+  items read so far, and the folder is kept with the offer, so a later paste uses
+  it. It is the same copy only while the clipboard sequence is the one it was
+  announced at.
+- **What waits behind it.** The relay serves the pulls of a pair one after the
+  other, so files asked for after a list request wait until it is answered. Each
+  `clipboard.manifest.progress` restarts the idle clock of those waits too.
 - **The list on paste.** The first `GetData` of `FileGroupDescriptorW` (or of a
   file) waits, pumping COM calls, while the receiver asks with
   `clipboard.manifest {requestId: pullc-<n>|pullh-<n>, offerId}`. The request is

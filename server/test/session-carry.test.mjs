@@ -79,6 +79,7 @@ test('A stream goes on over a restart: the client and the Host come back to it, 
   const second = await f.host(); second.json({ type: 'host.session.resume', sessions: [s.id] });
   assert.equal((await second.take(type('session.channels'))).state, 'back');
   assert.deepEqual(await second.take(type('host.session.resumed')), { type: 'host.session.resumed', sessionId: s.id }); await client.take(type('session.resumed'));
+  assert.equal((await second.take(type('input.reset'))).sessionId, s.id, 'what was held when the server stopped is let go of');
   assert.equal((await second.take(type('stream.keyframe'))).sessionId, s.id);
   second.send(picture(s.epoch, false, 2)); second.send(picture(s.epoch, true, 3)); await client.take(marked(3)); assert.equal(client.messages.some(marked(2)), false, 'the picture starts again at a whole one');
   // The keyboard, a new size and the side channels work as before.

@@ -110,6 +110,10 @@ client -> tunnel -> service: keeps the client's event, numbers it
   client has not acknowledged, a malformed event), when a positional event gets
   no usable pixel, when the worker does not answer within 2 s, or when the pixel
   is not on the physical desktop (the injector's own 246/14).
+* Nothing stays pressed. A key that such a dropped input lets go of is let go of
+  without a position, and so is a button whose press went to the injector. An
+  `input.reset` waits for the inputs before it, so that a press does not go down
+  after it.
 * There is no stored geometry outside the worker: every input is placed against
   the plan under the plan's lock, and the answer is written under that lock, so a
   mode change and the inputs around it stay in order.
