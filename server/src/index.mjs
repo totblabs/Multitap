@@ -43,12 +43,15 @@ let closing = false;
 function shutdown(code = 0) {
   if (closing) return;
   closing = true;
+  let streams = 0;
   // restart-resume-v1 (session-carry.mjs): the streams that can go on do, with the server that starts next.
   try {
-    const streams = server.relay.carry(value => saveCarried(config.dataDir, value));
+    streams = server.relay.carry(value => saveCarried(config.dataDir, value));
     if (streams) console.log(JSON.stringify({ service: 'multitap-broker', event: 'streams_handed_over', streams }));
   } catch (error) { console.warn(JSON.stringify({ service: 'multitap-broker', event: 'streams_handover_failed', code: /^[A-Z0-9_a-z]{1,40}$/.test(error?.code ?? '') ? error.code : 'error' })); }
   server.close(() => { store.close(); process.exit(code); });
+  // Their clients wait 15 s in all: a download that is still running gets 5 of them.
+  if (streams) setTimeout(() => server.closeRequests(), 5000).unref();
   setTimeout(() => process.exit(code || 1), 10000).unref();
 }
 // A Docker Compose install without an updater applies its own access settings

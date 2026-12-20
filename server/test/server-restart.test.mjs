@@ -84,7 +84,7 @@ test('서버 정보 offers 서버 다시 시작 only where the server says it ca
   const button = () => f.content.querySelector('[data-server-restart]');
   assert.equal(button().textContent, '서버 다시 시작'); assert.equal(button().disabled, false);
   f.click(f.content, '서버 다시 시작'); await f.settle();
-  assert.equal(f.dialog.open, true); assert.match(f.dialog.textContent, /서버를 다시 시작할까요\?/); assert.match(f.dialog.textContent, /접속 중인 연결이 모두 끊겨요/); assert.deepEqual(f.writes, []);
+  assert.equal(f.dialog.open, true); assert.match(f.dialog.textContent, /서버를 다시 시작할까요\?/); assert.match(f.dialog.textContent, /보던 화면은 몇 초 멈췄다가 이어져요/); assert.deepEqual(f.writes, []);
   f.click(f.dialog, '취소'); await f.settle(); assert.deepEqual(f.writes, []);
   f.click(f.content, '서버 다시 시작'); await f.settle();
   down = true;

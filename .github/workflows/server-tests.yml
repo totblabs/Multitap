@@ -6,7 +6,10 @@
 # image is built from (the FROM line of server/Dockerfile), once as an
 # ordinary account and once as root, because some tests need one and some the
 # other. tools/oss/server-tests-linux.sh makes the certificates the TLS tests
-# ask for and runs it. Nothing is built for release and nothing is published.
+# ask for and runs it. A third job builds the server's image and looks at a
+# stream while that server is updated and restarted under it
+# (tools/oss/stream-carry-docker.sh). Nothing is built for release and nothing
+# is published.
 #
 # Runs for every push to main and every pull request that changes the server
 # or this test's own files, and by hand (Run workflow). About 14 minutes.
@@ -17,12 +20,16 @@ on:
     branches: [main]
     paths:
       - server/**
+      - compose.yaml
       - tools/oss/server-tests-linux.sh
+      - tools/oss/stream-carry-docker.*
       - .github/workflows/server-tests.yml
   pull_request:
     paths:
       - server/**
+      - compose.yaml
       - tools/oss/server-tests-linux.sh
+      - tools/oss/stream-carry-docker.*
       - .github/workflows/server-tests.yml
   workflow_dispatch:
 
@@ -88,4 +95,26 @@ jobs:
               echo '```'
             fi
           } >> "$GITHUB_STEP_SUMMARY"
+          exit "$status"
+
+  docker:
+    name: A stream over a restart (Docker)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Dependencies
+        working-directory: server
+        run: npm ci --omit=dev --ignore-scripts --no-audit --no-fund
+
+      - name: Update and restart the server under a stream
+        run: |
+          status=0
+          sudo bash tools/oss/stream-carry-docker.sh 2>&1 | tee "$RUNNER_TEMP/stream-carry.log" || status=$?
+          { echo '```'; grep '^stream-carry: ' "$RUNNER_TEMP/stream-carry.log" | cut -c1-300 || true; echo '```'; } >> "$GITHUB_STEP_SUMMARY"
           exit "$status"
