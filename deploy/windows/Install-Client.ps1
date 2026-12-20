@@ -57,6 +57,7 @@ function Request-ClientPayloadPlacement($Files,[string]$Version){
   Invoke-ClientSetupRequest $request.ToString() 1800000
 }
 function Request-ClientShortcut([string]$Version){Invoke-ClientSetupRequest "-6|shortcut-v1|client|$Version`n" 120000}
+function Request-ClientStartMenu([string]$Version){Invoke-ClientSetupRequest "-6|start-menu-v1|client|$Version`n" 120000}
 function Restore-ClientShortcut{Invoke-ClientSetupRequest "-6|shortcut-restore-v1|client`n" 120000}
 # The verified installation replaces an earlier per-user one:
 # the setup removes exactly its marked version folders, by handle and never
@@ -158,6 +159,8 @@ try{
   # client keeps starting. The setup writes the shortcut (payload-v1).
   if(Test-Path -LiteralPath $previousShortcutPath){$previousShortcut=@{TargetPath=$shortcut.TargetPath}}
   Request-ClientShortcut $metadata.version;$shortcutChanged=$true
+  # The Start menu of every account of this PC. The installation stands without it.
+  try{Request-ClientStartMenu $metadata.version}catch{Write-ClientInstallLog ('start menu: '+$_.Exception.Message)}
   Report 4 (Words '설치된 파일을 확인하고 있어요.' 'Checking the installed files.')
   foreach($file in $metadata.files){if((Get-FileHash -LiteralPath (Join-Path $target $file.path) -Algorithm SHA256).Hash -ne $file.sha256){throw (Words '설치된 파일을 확인하지 못했어요. 다시 설치하세요.' 'Could not verify the installed files. Install again.')}}
   Assert-ClientExecutableVersion $executable $metadata.version

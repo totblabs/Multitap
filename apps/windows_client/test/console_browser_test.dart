@@ -214,6 +214,10 @@ void main() {
       MultitapApp(api: broker, serverOrigin: configured, loginMemory: memory),
     );
     await pumpWork(t);
+    // A server over HTTP: its password is not remembered, so it is typed.
+    if (configured.scheme == 'http') {
+      await t.enterText(find.byKey(const Key('sign-in-password')), 'fixture');
+    }
     await tap(t, 'login-submit');
   }
 
@@ -303,36 +307,7 @@ void main() {
     },
   );
   for (final marker in <String?>[null, 'future']) {
-    testWidgets(
-      'Windows browser marker $marker requires update',
-      (t) async {
-        final calls = <String>[];
-        messenger.setMockMethodCallHandler(
-          const MethodChannel('multitap/window'),
-          (call) async {
-            calls.add(call.method);
-            return true;
-          },
-        );
-        final broker = BrowserFixtureBroker()
-          ..assigned = [
-            desktop(id: 'pve-149', marker: marker),
-          ];
-        await windows(t, broker);
-        await tap(t, 'stream-modes-pve-149');
-        await tap(t, 'emergency-console-pve-149');
-        await t.tap(find.text('Console로 열기').last);
-        await pumpWork(t);
-        expect(find.textContaining('관리자에게 알려 주세요'), findsOneWidget);
-        expect(calls, isNot(contains('openConsoleWebView')));
-        expect(calls, isNot(contains('openSessionWindow')));
-        expect(broker.connects, 0);
-      },
-    );
-  }
-  testWidgets(
-    'Windows HTTP console explains HTTPS and never opens a browser',
-    (t) async {
+    testWidgets('Windows browser marker $marker requires update', (t) async {
       final calls = <String>[];
       messenger.setMockMethodCallHandler(
         const MethodChannel('multitap/window'),
@@ -341,21 +316,43 @@ void main() {
           return true;
         },
       );
-      final broker = BrowserFixtureBroker();
-      await windows(
-        t,
-        broker,
-        server: Uri.parse('http://console.fixture.invalid:8080'),
-      );
-      await tap(t, 'stream-modes-lab_149');
-      await tap(t, 'emergency-console-lab_149');
+      final broker = BrowserFixtureBroker()
+        ..assigned = [desktop(id: 'pve-149', marker: marker)];
+      await windows(t, broker);
+      await tap(t, 'stream-modes-pve-149');
+      await tap(t, 'emergency-console-pve-149');
       await t.tap(find.text('Console로 열기').last);
       await pumpWork(t);
-      expect(find.textContaining('HTTPS 주소로 다시 로그인'), findsOneWidget);
+      expect(find.textContaining('관리자에게 알려 주세요'), findsOneWidget);
       expect(calls, isNot(contains('openConsoleWebView')));
       expect(calls, isNot(contains('openSessionWindow')));
-    },
-  );
+      expect(broker.connects, 0);
+    });
+  }
+  testWidgets('Windows HTTP console explains HTTPS and never opens a browser', (
+    t,
+  ) async {
+    final calls = <String>[];
+    messenger.setMockMethodCallHandler(const MethodChannel('multitap/window'), (
+      call,
+    ) async {
+      calls.add(call.method);
+      return true;
+    });
+    final broker = BrowserFixtureBroker();
+    await windows(
+      t,
+      broker,
+      server: Uri.parse('http://console.fixture.invalid:8080'),
+    );
+    await tap(t, 'stream-modes-lab_149');
+    await tap(t, 'emergency-console-lab_149');
+    await t.tap(find.text('Console로 열기').last);
+    await pumpWork(t);
+    expect(find.textContaining('HTTPS 주소로 다시 로그인'), findsOneWidget);
+    expect(calls, isNot(contains('openConsoleWebView')));
+    expect(calls, isNot(contains('openSessionWindow')));
+  });
   testWidgets(
     'Windows fresh capability revocation fails with update guidance and pending duplicate opens are ignored',
     (t) async {
@@ -383,23 +380,20 @@ void main() {
       expect(opens, 0);
     },
   );
-  testWidgets(
-    'Windows browser launch failure is reported',
-    (t) async {
-      messenger.setMockMethodCallHandler(
-        const MethodChannel('multitap/window'),
-        (_) async => false,
-      );
-      final broker = BrowserFixtureBroker();
-      await windows(t, broker);
-      await tap(t, 'stream-modes-lab_149');
-      await tap(t, 'emergency-console-lab_149');
-      await t.tap(find.text('Console로 열기').last);
-      await pumpWork(t);
-      expect(find.textContaining('네트워크를 확인하고 다시 시도'), findsOneWidget);
-      expect(broker.connects, 0);
-    },
-  );
+  testWidgets('Windows browser launch failure is reported', (t) async {
+    messenger.setMockMethodCallHandler(
+      const MethodChannel('multitap/window'),
+      (_) async => false,
+    );
+    final broker = BrowserFixtureBroker();
+    await windows(t, broker);
+    await tap(t, 'stream-modes-lab_149');
+    await tap(t, 'emergency-console-lab_149');
+    await t.tap(find.text('Console로 열기').last);
+    await pumpWork(t);
+    expect(find.textContaining('네트워크를 확인하고 다시 시도'), findsOneWidget);
+    expect(broker.connects, 0);
+  });
   for (final changed in [
     <BrokerDesktop>[desktop(kind: 'pc')],
     <BrokerDesktop>[desktop(), desktop()],

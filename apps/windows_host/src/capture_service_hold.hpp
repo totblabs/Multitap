@@ -53,6 +53,8 @@ class CaptureServiceHold {
     { std::lock_guard lock(state_->mutex); state_->ended = true; token = std::exchange(state_->held, {}); }
   }
   bool holding() const { std::lock_guard lock(state_->mutex); return bool(state_->held); }
+  // 0 nothing is held (never asked, or Windows refused), 1 still being asked for, 2 held.
+  uint32_t standing() const { std::lock_guard lock(state_->mutex); return state_->held ? 2 : state_->asking ? 1 : 0; }
  private:
   struct State { std::mutex mutex; bool asking = false, ended = false; Token held; };
   std::shared_ptr<State> state_;

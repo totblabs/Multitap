@@ -1588,6 +1588,32 @@ void parityRules() {
       lowered.setTarget(18000000, at); require(!parityIn(run(lowered, at, video(40, 20 * fragmentPayload))), "Parity went on while the rate controller lowered the target");
       lowered.setTarget(20000000, at); lowered.control(nack.data(), nack.size(), at);
       require(!parityIn(run(lowered, at, video(50, 20 * fragmentPayload))), "Parity came back within the backoff after a lowered target"); }
+    // steady-loss-v1: a repair in six of the last ten seconds is a path that loses for itself. While parity repairs
+    // something there, a lowered target ends nothing and a trial does not wait for the hold. A frame given up still ends parity.
+    { const auto parityIn = [](const std::vector<Bytes>& sent) { size_t n = 0; for (const auto& d : sent) n += d[0] == kindParity; return n; };
+      const auto lose = [&](Sender& s, uint64_t& at, int seconds, int every) {  // FEEDBACK each second, a NACK in every `every`-th of them
+        for (int n = 0; n < seconds; ++n) { if (n % every == 0) s.control(nack.data(), nack.size(), at); at += 1000000; const auto f = feedbackFor(0); s.control(f.data(), f.size(), at); } };
+      const auto repaired = [](Sender& s, uint64_t at, uint32_t count) { Bytes plain(abilitiesBytes); plain[0] = kindAbilities; put16(&plain[2], abilityParity); put32(&plain[4], count); s.control(plain.data(), plain.size(), at); };
+      auto steady = provenSender(); uint64_t at = 1000; steady.control(asks.data(), asks.size(), at); lose(steady, at, 8, 1);
+      require(parityIn(run(steady, at, video(10, 20 * fragmentPayload, true), true)) == 2, "Fixture: a trial");
+      repaired(steady, at, 1); steady.setTarget(17000000, at); require(parityIn(run(steady, at, video(20, 20 * fragmentPayload))) == 2, "A lowered target ended parity on a path that loses all the time");
+      lose(steady, at, 4, 1); require(parityIn(run(steady, at, video(30, 20 * fragmentPayload))) == 2, "The next trial waited on a path that loses all the time");
+      { Bytes loss(lossBytes); loss[0] = kindLoss; put16(&loss[2], 1); put32(&loss[4], 9); put64(&loss[8], 20); steady.control(loss.data(), loss.size(), at); }
+      lose(steady, at, 4, 1); require(!parityIn(run(steady, at, video(40, 20 * fragmentPayload))), "Parity came back within the backoff on a path that loses all the time");
+      lose(steady, at, 12, 1); require(parityIn(run(steady, at, video(50, 20 * fragmentPayload))) == 2, "Parity did not come back after the backoff on a path that loses all the time");
+      // After a minute without a report nothing is known of the path any more.
+      at += 60000000; { const auto f = feedbackFor(0); steady.control(f.data(), f.size(), at); } steady.control(nack.data(), nack.size(), at);
+      require(parityIn(run(steady, at, video(60, 20 * fragmentPayload))) == 2, "Fixture: a trial again"); steady.setTarget(14000000, at);
+      require(!parityIn(run(steady, at, video(70, 20 * fragmentPayload))), "Losses of a minute ago still kept parity on");
+      // Losses in runs longer than its parities: a trial repairs nothing. A lowered target ends it, and the next waits for the hold.
+      auto runs = provenSender(); at = 1000; runs.control(asks.data(), asks.size(), at); lose(runs, at, 8, 1); repaired(runs, at, 0);
+      require(parityIn(run(runs, at, video(10, 20 * fragmentPayload, true), true)) == 2, "Fixture: a trial");
+      lose(runs, at, 12, 1); require(!parityIn(run(runs, at, video(20, 20 * fragmentPayload))), "A trial that repaired nothing was followed by another at once");
+      lose(runs, at, 45, 1); require(parityIn(run(runs, at, video(30, 20 * fragmentPayload))) == 2, "No trial came after the hold"); runs.setTarget(17000000, at);
+      require(!parityIn(run(runs, at, video(40, 20 * fragmentPayload))), "A lowered target did not end a trial that repaired nothing");
+      auto some = provenSender(); at = 1000; some.control(asks.data(), asks.size(), at); lose(some, at, 9, 2);
+      require(parityIn(run(some, at, video(10, 20 * fragmentPayload, true), true)) == 2, "Fixture: a trial");
+      some.setTarget(17000000, at); require(!parityIn(run(some, at, video(20, 20 * fragmentPayload))), "Losses in half of the seconds kept parity on under a lowered target"); }
     // A second in which a twentieth of what was sent did not arrive is a full queue: the same. A hundredth is not.
     { auto full = provenSender(); uint64_t at = 1000; full.control(asks.data(), asks.size(), at); full.control(nack.data(), nack.size(), at);
       const auto parityIn = [](const std::vector<Bytes>& sent) { size_t n = 0; for (const auto& d : sent) n += d[0] == kindParity; return n; };

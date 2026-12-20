@@ -55,6 +55,7 @@
 // This header holds every decision and is tested on fakes
 // (host_removal_test.cpp); host_removal_native.hpp makes the calls.
 #include "support.hpp"
+#include <cwctype>
 #include <optional>
 #include <string>
 #include <vector>
@@ -168,6 +169,19 @@ enum class NamedLock { absent, ours, foreign };
 inline NamedLock judgeNamedLock(bool exists, bool opened, bool administrativeOwner){
   if(!exists)return NamedLock::absent;
   return opened&&administrativeOwner?NamedLock::ours:NamedLock::foreign;
+}
+
+// A running program is this Host's own when its file is in this install's folder (`root`, with the last "\"), or when
+// Windows Installer moved that file away because it was in use: to X:\Config.Msi, which it keeps for itself. An
+// earlier install that was removed leaves such programs running until the user signs out. `name`: the file's name
+// when the program started (a moved file has another one).
+inline bool hostProgram(const std::wstring& image, const std::wstring& name, const std::wstring& root){
+  const auto begins=[](const std::wstring& text,size_t at,const std::wstring& with){
+    if(text.size()<=at+with.size())return false;
+    for(size_t i=0;i<with.size();++i)if(std::towlower(text[at+i])!=std::towlower(with[i]))return false;
+    return true;};
+  if(!root.empty()&&begins(image,0,root))return true;
+  return image.size()>3&&image[1]==L':'&&begins(image,2,L"\\Config.Msi\\")&&begins(name,0,L"MultitapHost");
 }
 
 // Append only: the index is the number Host diagnostics record (hostAction 285

@@ -44,13 +44,18 @@ on:
         description: Seconds between the last connection and the removal
         type: number
         default: 0
+      windows:
+        description: The Windows it runs on
+        type: choice
+        options: [windows-2025, windows-2022]
+        default: windows-2025
   push:
     branches: ['windows-desktop-*']
 
 permissions: {}
 
 concurrency:
-  group: windows-desktop-${{ github.ref }}-${{ inputs.draft }}-${{ inputs.soak || 0 }}-${{ inputs.seed || 1 }}-${{ inputs.from }}-${{ inputs.wait || 0 }}-${{ inputs.app || false }}-${{ inputs.before }}
+  group: windows-desktop-${{ github.ref }}-${{ inputs.draft }}-${{ inputs.soak || 0 }}-${{ inputs.seed || 1 }}-${{ inputs.from }}-${{ inputs.wait || 0 }}-${{ inputs.app || false }}-${{ inputs.before }}-${{ inputs.windows }}
   cancel-in-progress: true
 
 jobs:
@@ -81,7 +86,7 @@ jobs:
     name: The Host
     needs: candidate
     if: ${{ !cancelled() && needs.candidate.result != 'failure' }}
-    runs-on: windows-2025
+    runs-on: ${{ inputs.windows || 'windows-2025' }}
     timeout-minutes: ${{ inputs.soak && 358 || 45 }}
     permissions:
       contents: read

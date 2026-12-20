@@ -97,6 +97,37 @@ void main() {
     expect(client.requests, hasLength(2));
   });
 
+  test(
+    'An ID or a password no account can have is a wrong one, not an old server',
+    () async {
+      final client = AckClient()
+        ..queue.add((
+          400,
+          {
+            'error': {'code': 'invalid_credentials_format'},
+          },
+          null,
+        ));
+      final api = HttpBrokerApi(
+        origin: Uri.parse('https://access.fixture.invalid'),
+        client: client,
+        requestPcLoginReplacement: true,
+      );
+      addTearDown(api.close);
+      await expectLater(
+        api.loginInteractively('a', 'synthetic'),
+        throwsA(
+          isA<BrokerException>().having(
+            (e) => e.code,
+            'code',
+            'invalid_credentials',
+          ),
+        ),
+      );
+      expect(client.requests, hasLength(1));
+    },
+  );
+
   test('cancel forgets challenge without a request; legacy intent rejection never retries destructively', () async {
     final client = AckClient()
       ..queue.add((

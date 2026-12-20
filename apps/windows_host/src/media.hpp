@@ -325,12 +325,13 @@ struct CaptureGeometryChanged : std::runtime_error { CaptureGeometryChanged() : 
 // against 8-22 ms on a display that did not change.
 //   gdiMs      the interactive desktop check, the screen DC and the DIB section
 //   deviceMs   the D3D11 device (handed over or created) and its WinRT wrapper
-//   itemMs     the monitors listed and each selected one's capture item
+//   itemMs     the monitors listed and each selected one's capture item, and of it
+//   listMs     the list alone
 //   poolMs     the frame pools
 //   sessionMs  the capture sessions and their options
 //   startMs    StartCapture
 // A capture left on GDI carries the steps WGC completed before it failed.
-struct CaptureBuildStages { uint32_t gdiMs = 0, deviceMs = 0, itemMs = 0, poolMs = 0, sessionMs = 0, startMs = 0; };
+struct CaptureBuildStages { uint32_t gdiMs = 0, deviceMs = 0, itemMs = 0, poolMs = 0, sessionMs = 0, startMs = 0, listMs = 0; };
 class Capture {
  public:
   Capture(int width, int height);

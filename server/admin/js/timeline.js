@@ -425,6 +425,11 @@ export function hostEntries(hostList) {
       // the rate it left in kbit/s, the queue that stood then in ms, and the steps since the last row that got none.
       : v.action === 278 ? [Number.isInteger(v.expected) && v.expected > 0 ? t('timeline.228', { value: (v.expected / 1000).toFixed(1) }) : null,
         Number.isInteger(v.stale) ? t('timeline.229', { value: v.stale }) : null, v.items ? t('timeline.223', { count: v.items }) : null]
+      // The path itself became longer (hostAction 287, the same record): by how many ms, the target then in kbit/s, and by
+      // how much the round trip goes up and down on its own.
+      : v.action === 287 ? [Number.isInteger(v.stale) && v.stale > 0 ? t('timeline.250', { value: v.stale }) : null,
+        Number.isInteger(v.expected) && v.expected > 0 ? t('timeline.251', { value: (v.expected / 1000).toFixed(1) }) : null,
+        v.format ? t('timeline.252', { value: v.format }) : null, v.items ? t('timeline.223', { count: v.items }) : null]
       // The rate of a stream of bursts (hostAction 283, apps/windows_host/src/office_rate_record.hpp).
       : v.action === 283 ? officeRateDetail(v)
       // The network card during a pause of the path (hostAction 284, apps/windows_host/src/card_watch.hpp).

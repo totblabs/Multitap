@@ -511,6 +511,17 @@ class LoginConfirmationRequired extends BrokerException {
   final LoginConfirmation challenge;
 }
 
+/// When a sign-in ends, by this device's clock. The clock or the time zone of
+/// a PC can be hours off: one far ahead would take a new sign-in for an ended
+/// one, so the time the server says is left counts too. The later of the two
+/// holds, and setting the clock right while signed in ends nothing.
+DateTime brokerSessionEnd(Map<String, dynamic> data, {DateTime? now}) {
+  final at = DateTime.parse(data['expiresAt'] as String), left = data['expiresInMs'];
+  if (left is! int || left < 0 || left > const Duration(days: 366).inMilliseconds) return at;
+  final here = (now ?? DateTime.now()).toUtc().add(Duration(milliseconds: left));
+  return here.isAfter(at) ? here : at;
+}
+
 class BrokerSession {
   const BrokerSession({
     required this.token,
@@ -579,7 +590,7 @@ class BrokerSession {
     final role = user['role'];
     return BrokerSession(
       token: data['sessionToken'] as String,
-      expiresAt: DateTime.parse(data['expiresAt'] as String),
+      expiresAt: brokerSessionEnd(data),
       username: user['username'] as String,
       accountId: id is String && id.isNotEmpty && id.length <= 256
           ? id
@@ -3109,6 +3120,12 @@ class HttpBrokerApi
             throw const BrokerException('invalid_response', 409);
           }
         }
+        // Not an ID or a password any account has (an ID of one letter).
+        if (path == '/api/v1/auth/login' &&
+            response.statusCode == 400 &&
+            error?['code'] == 'invalid_credentials_format') {
+          throw const BrokerException('invalid_credentials', 400);
+        }
         if (path == '/api/v1/auth/login' &&
             requestPcLoginReplacement &&
             loginIntent == PcLoginIntent.confirmable &&
@@ -4019,14 +4036,16 @@ class HttpBrokerApi
 
   @override
   Future<DateTime> renewSession(String token) async {
-    final value = (await _request(
+    final value = await _request(
       '/api/v1/auth/renew',
       method: 'POST',
       token: token,
-    ))['expiresAt'];
-    final expiry = value is String ? DateTime.tryParse(value) : null;
-    if (expiry == null) throw const BrokerException('invalid_response');
-    return expiry;
+    );
+    final expiry = value['expiresAt'];
+    if (expiry is! String || DateTime.tryParse(expiry) == null) {
+      throw const BrokerException('invalid_response');
+    }
+    return brokerSessionEnd(value);
   }
 
   @override

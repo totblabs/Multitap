@@ -740,6 +740,68 @@ int main(int argc, char** argv) {
         Edge e; e.run(1, 20000, 1, 0.3); e.run(1, 31000); e.run(1, 34000);
         require(e.controller.pauses() == 1 && e.controller.edges() == 0, "Edge: the delay a pause left was taken for a raise's queue");
       }
+      // path-floor-v1: a delay that stands 80 ms above the floor. The stream uses its target, so every cut changes what is
+      // sent, and the delay stays: no queue of ours. It is the path's own after one and a half to two and a half seconds.
+      struct Longer : Edge {
+        // Reports of 100 ms with exactly these bytes sent in each; `lost` datagrams.
+        void fixed(int reports, uint64_t rttUs, uint64_t bytes, uint64_t lost = 0) {
+          for (int n = 0; n < reports; ++n) { for (int frame = 0; frame < 6; ++frame) { now += 16667; controller.sent(now, true, 1, pts += 16667, size_t(bytes / 6)); } (void)controller.udpFeedback(now, rttUs, bytes / 1200, lost, bytes, bytes); }
+        }
+      };
+      {
+        Longer e; const int before = e.controller.target(); e.run(12, 100000); const int low = e.controller.target();
+        require(low <= int(0.8 * before) && e.controller.floors() == 0, "Floor: fixture, a delay that has just begun to stand is cut for");
+        e.run(13, 100000); require(e.controller.floors() == 1 && std::abs(e.controller.floorRoseMs() - 80) < 1 && e.controller.standingDelayMs(e.now) < 1, "Floor: a delay no cut changed was not taken for the path's own");
+        e.run(25, 100000); require(e.controller.floors() == 1 && e.controller.target() >= int(0.85 * before), "Floor: the cuts made for the path's own delay were not given back");
+        // The path is short again: the floor falls at once, nothing is cut, and 80 ms later is a queue as before.
+        const int far = e.controller.target(); e.run(10, 20000); require(e.controller.target() >= far, "Floor: a path that became shorter was cut for");
+        e.run(6, 100000); require(e.controller.target() < far, "Floor: the longer path was remembered after it had become short again");
+      }
+      {  // The same bytes in every report: the link may take out just that. Nothing is shown, so nothing is learned.
+        Longer e; const uint64_t bytes = uint64_t(e.controller.target()) / 80; e.fixed(50, 100000, bytes); require(e.controller.floors() == 0, "Floor: a queue that may be ours was taken for the path's own");
+        e.fixed(5, 100000, bytes / 4); e.fixed(12, 100000, bytes / 4); require(e.controller.floors() == 1, "Floor: less was sent and the delay stayed, and it was not seen");
+      }
+      {  // A queue that shrinks while less is sent is ours, however slowly; so is one that grows; and one that drops.
+        Longer shrinks; for (int n = 0; n < 40; ++n) shrinks.run(1, uint64_t(200000 - 3000 * n)); require(shrinks.controller.floors() == 0, "Floor: a queue that drained was taken for the path's own");
+        Longer grows; for (int n = 0; n < 40; ++n) grows.run(1, uint64_t(60000 + 4000 * n)); require(grows.controller.floors() == 0, "Floor: a queue that grew was taken for the path's own");
+        Longer drops; const uint64_t bytes = uint64_t(drops.controller.target()) / 80; for (int n = 0; n < 10; ++n) { drops.fixed(4, 100000, bytes / (1 + n % 2)); drops.fixed(1, 100000, bytes, 3); } require(drops.controller.floors() == 0, "Floor: a full queue that drops was taken for the path's own");
+      }
+      {  // A full link carries the same whatever is sent: a delay that stands while the half seconds hold five reports or seven is ours.
+        Longer e; const uint64_t bytes = uint64_t(e.controller.target()) / 80;
+        const auto quick = [&](int reports, uint64_t spacing) { for (int n = 0; n < reports; ++n) { for (int frame = 0; frame < 6; ++frame) { e.now += spacing / 6; e.controller.sent(e.now, true, 1, e.pts += 16667, size_t(bytes / 6)); } (void)e.controller.udpFeedback(e.now, 400000, bytes / 1200, 0, bytes * spacing / 100000, bytes * spacing / 100000); } };
+        for (int n = 0; n < 8; ++n) { quick(5, 100200); quick(7, 84000); } require(e.controller.floors() == 0, "Floor: half seconds that hold more reports were taken for a higher rate");
+        // Two reports lost: the next one tells of three times as long and three times as much.
+        for (int n = 0; n < 10; ++n) { quick(3, 100200); quick(1, 300000); } require(e.controller.floors() == 0, "Floor: a report that stands for three was taken for a higher rate");
+      }
+      {  // A deep queue that moves by more than 40 ms from one half second to the next is no standing delay.
+        Longer e; const uint64_t bytes = uint64_t(e.controller.target()) / 80; for (int n = 0; n < 40; ++n) e.fixed(1, 1000000 + (n / 5 % 2 ? 90000 : 0), n / 5 % 2 ? bytes : bytes / 2); require(e.controller.floors() == 0, "Floor: a deep queue that moved was taken for a standing delay");
+      }
+      {  // An idle desktop: hardly anything is sent, a little more in some reports. The target is back whole.
+        Longer e; const int before = e.controller.target(); for (int n = 0; n < 45; ++n) e.fixed(1, 120000, n % 7 ? 1200 : 9000);
+        require(e.controller.floors() == 1 && e.controller.target() >= before, "Floor: an idle desktop's rate stayed down on a path that became longer");
+      }
+      {  // Without the rule (a Host before 1.1.88).
+        Longer e; e.controller.pathFloor(false); const int before = e.controller.target(); e.run(50, 100000); require(e.controller.floors() == 0 && e.controller.target() <= before / 4, "Floor: the rule's switch does not switch it off, or the old fall is gone");
+      }
+      // path-noise-v1: a round trip that varies by itself.
+      {  // Up and down by 14 ms: after four such falls that much is no queue, and the rate goes on.
+        Edge e; const int before = e.controller.target(); for (int n = 0; n < 40; ++n) e.run(1, n % 3 == 1 ? 34000 : 20000);
+        require(e.controller.noiseMs() >= 13 && e.controller.noiseMs() <= 15 && e.controller.edges() <= 3, "Noise: a round trip that goes up and down was read as a queue again and again");
+        require(e.controller.target() > before, "Noise: the rate did not go on on a path whose round trip only varies");
+        Edge old; old.controller.pathNoise(false); for (int n = 0; n < 40; ++n) old.run(1, n % 3 == 1 ? 34000 : 20000); require(old.controller.noiseMs() == 0 && old.controller.target() <= e.controller.target(), "Noise: the rule's switch does not switch it off");
+      }
+      {  // A queue that stands on such a path is still seen: the least of four reports is far over what varies.
+        Edge e; for (int n = 0; n < 40; ++n) e.run(1, n % 3 == 1 ? 34000 : 20000); const int before = e.controller.target();
+        for (int n = 0; n < 12; ++n) e.run(1, uint64_t(80000 + 3000 * n + (n % 3 == 1 ? 14000 : 0))); require(e.controller.target() <= int(0.9 * before), "Noise: a real queue on a path that varies was not cut for");
+      }
+      {  // Three pauses in four seconds are three falls, not a path that varies; nor is a queue that drains after a cut.
+        Edge e; for (int n = 0; n < 3; ++n) { e.run(1, 60000); e.run(11, 20000); } require(e.controller.noiseMs() == 0, "Noise: three single delays were taken for a path that varies");
+        Edge cut; cut.run(1, 80000); cut.run(1, 90000); const int low = cut.controller.target(); for (int n = 0; n < 6; ++n) cut.run(1, uint64_t(90000 - 12000 * n)); require(low < 40000000 && cut.controller.noiseMs() == 0, "Noise: the queue a cut drains was taken for noise");
+      }
+      {  // Another transport starts from nothing.
+        Edge e; for (int n = 0; n < 40; ++n) e.run(1, n % 3 == 1 ? 34000 : 20000); e.controller.pathChanged(); require(e.controller.noiseMs() == 0, "Noise: kept over a change of the path");
+      }
+      std::cout << "{\"kind\":\"bitrate-controller-floor-noise\",\"passed\":20}\n";
       {  // Without the rule (a Host before 1.1.69): the rate is held where the queue grows.
         Edge e; e.controller.pathEdge(false); const int before = e.controller.target(); e.run(1, 31000); e.run(1, 34000);
         require(e.controller.edges() == 0 && e.controller.target() == before, "Edge: the rule's switch does not switch it off");

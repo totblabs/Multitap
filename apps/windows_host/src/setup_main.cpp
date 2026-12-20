@@ -468,6 +468,21 @@ std::wstring environmentPath(const wchar_t* name){
   wchar_t value[32768]{};const DWORD length=GetEnvironmentVariableW(name,value,DWORD(std::size(value)));
   return length&&length<std::size(value)?std::wstring(value,length):std::wstring();
 }
+#ifndef MULTITAP_SETUP_QA
+// Whether the desktop on this screen belongs to another account than this elevated process: someone else's administrator
+// account approved the setup. What cannot be read counts as the same account.
+bool approvedByAnotherAccount(){
+  const auto user=[](HANDLE process){
+    std::vector<BYTE> bytes;HANDLE token=nullptr;if(!process||!OpenProcessToken(process,TOKEN_QUERY,&token))return bytes;
+    DWORD size=0;GetTokenInformation(token,TokenUser,nullptr,0,&size);bytes.resize(size);
+    if(!size||!GetTokenInformation(token,TokenUser,bytes.data(),size,&size))bytes.clear();
+    CloseHandle(token);return bytes;
+  };
+  DWORD shell=0;if(const HWND desktop=GetShellWindow())GetWindowThreadProcessId(desktop,&shell);if(!shell)return false;
+  const HANDLE process=OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION,FALSE,shell);const auto theirs=user(process),own=user(GetCurrentProcess());if(process)CloseHandle(process);
+  return !theirs.empty()&&!own.empty()&&!EqualSid(reinterpret_cast<const TOKEN_USER*>(theirs.data())->User.Sid,reinterpret_cast<const TOKEN_USER*>(own.data())->User.Sid);
+}
+#endif
 // Production: this setup's own payload (bin beside it), the %ProgramFiles% /
 // %LOCALAPPDATA% the script reads and the desktop folder it used. QA binary:
 // every root lies under the isolated harness directory (MULTITAP_SETUP_QA_ROOT);
@@ -478,7 +493,7 @@ multitap::payload::Roots setupRoots(){
   const auto base=environmentPath(L"MULTITAP_SETUP_QA_ROOT");
   if(!multitap::payload::canonicalPath(base))return roots;
   roots.qa=true;roots.source=base+L"\\payload\\bin";roots.programFiles=base+L"\\ProgramFiles";roots.localAppData=base+L"\\LocalAppData";
-  roots.desktop=base+L"\\Desktop";
+  roots.desktop=base+L"\\Desktop";roots.startMenu=base+L"\\StartMenu";
 #else
   wchar_t executable[32768]{};GetModuleFileNameW(nullptr,executable,32768);
   roots.source=(std::filesystem::path(executable).parent_path()/L"bin").wstring();
@@ -487,7 +502,10 @@ multitap::payload::Roots setupRoots(){
   // administrator-only folder whatever this process inherited.
   if(const auto folder=multitap::relaunch::KnownFolder(FOLDERID_ProgramFiles))roots.programFiles=folder->wstring();
   roots.localAppData=environmentPath(L"LOCALAPPDATA");
-  if(const auto folder=multitap::relaunch::KnownFolder(FOLDERID_Desktop))roots.desktop=folder->wstring();
+  if(const auto folder=multitap::relaunch::KnownFolder(FOLDERID_Desktop))roots.ownDesktop=folder->wstring();
+  if(const auto folder=multitap::relaunch::KnownFolder(FOLDERID_CommonPrograms))roots.startMenu=folder->wstring();
+  if(const auto folder=multitap::relaunch::KnownFolder(FOLDERID_PublicDesktop))roots.publicDesktop=folder->wstring();
+  multitap::payload::placeIcon(roots,approvedByAnotherAccount());
 #endif
   return roots;
 }
@@ -519,7 +537,9 @@ struct SetupChannel {
           // QA cannot write a real Apps & Features key or install a remover.
           throw multitap::payload::Failure{"registration_qa_refused"};
 #else
-          multitap::installation::registerInstalled(setupRoots(),setupVersion(),multitap::installation::modulePath(),multitap::installation::registration());
+          const auto roots=setupRoots();
+          multitap::installation::registerInstalled(roots,setupVersion(),multitap::installation::modulePath(),multitap::installation::registration());
+          try{multitap::installation::removeOwnIcon(roots);}catch(...){}  // a second icon is no reason to fail the installation
           reply="payload-v1|ok\n";
 #endif
         }catch(const multitap::payload::Failure& failure){reply=std::string("payload-v1|error|")+failure.code+"\n";}catch(...){reply="payload-v1|error|registration_failed\n";}

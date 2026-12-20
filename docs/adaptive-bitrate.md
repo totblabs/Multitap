@@ -39,7 +39,8 @@ so `arrival − enqueue` excludes capture and encode time (CPU encoding at 4K
 takes tens of milliseconds and is not a network signal). A 10 s windowed
 minimum of that value, allowed to rise by at most 2 ms/s (clock drift, route
 change) so that a standing queue is not learned, is the baseline; the
-remainder is queueing delay anywhere after the encoder.
+remainder is queueing delay anywhere after the encoder. On UDP the baseline
+follows a path that became longer at once (path-floor-v1, below).
 
 ## Controller
 
@@ -357,6 +358,43 @@ fed by the UDP leg (`native/windows_video/udp_media.hpp`):
   the Host journal, one row a minute at most (hostAction 278,
   `path_edge_record.hpp`: the rate it left, the queue then, the steps since
   the last row). Simulated only; not seen on a real narrow path.
+- **A path that becomes longer (path-floor-v1).** Another route, a VPN, or a
+  phone that leaves a wireless network adds tens of milliseconds at once. With
+  a baseline that rises 2 ms a second that reads as a queue for half a minute,
+  and every cut finds it still standing. While a queue of ours stands the link
+  is full, and what arrives is what the link carries, whatever is sent. So a
+  delay that stays within 12 % (5 to 40 ms) over three half seconds in a row,
+  without loss, with nine tenths arrived, while in one of them 1.25 times as
+  much arrived a second as in another, is the path's own. The baseline goes there
+  at once, and the cuts made for it are given back: whole for a stream that
+  does not use its target, as after a dip for the others. A shorter path shows
+  at once, as before. The Host journal gets one row a minute at most
+  (hostAction 287, `path_edge_record.hpp`: the target, by how much the path
+  grew, the times since the last row, and how much the delay varies).
+- **A delay that varies by itself (path-noise-v1).** On a phone's radio or a
+  busy wireless network the round trip goes up and down with nothing queued.
+  A queue only shrinks as fast as the link outruns what is sent, so a fall of
+  the delay while nothing was lowered for 0.6 s and two round trips is not
+  ours. The fourth largest such fall of the last four seconds (10 to 60 ms;
+  less counts as none) is added to what counts as a standing queue, and the
+  step back at the edge of a path reads the least of the last four reports.
+  Simulated (`udp_rate_loop_test.cpp`, "a path that becomes longer" and "a
+  delay that varies"; a Host without both rules against this one):
+
+  | link, stream | mean target (Mbps) |
+  | --- | --- |
+  | 300 Mbps, game at 120, 80 ms more | 23.8 → 100 |
+  | 60 Mbps, game, 80 ms more | 18.3 → 55.3 |
+  | 100 Mbps, office work, 80 ms more | 4.9 → 29.8 (a page in 346 ms instead of 1,586) |
+  | 60 Mbps, game, delay varying by 40 ms | 9.0 → 53.7 |
+  | 300 Mbps, game at 120, delay varying by 40 ms | 25.6 → 100 |
+  | 20 Mbps, game, delay varying by 40 ms | 6.6 → 18.2 |
+  | 60 → 25 Mbps, a queue of one second (ours) | 22.6 → 22.7 |
+  | 60 Mbps, no variation | 54.7 → 54.7 |
+
+  The cost: a link that is full and varies keeps a queue of 20 to 40 ms where
+  it had nearly none, and drops a datagram now and then, as every stream at
+  the limit of its link does.
 - **Backlog.** Video refused by the UDP pacer triggers the overflow guard,
   unless the reports say the path has room (no loss for a second, no standing
   queue): then the queue is the stream's own burst and the rate stays.
