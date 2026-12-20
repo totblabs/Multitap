@@ -56,8 +56,8 @@ void main() {
 
     test('a failure splits into its cause and the next step', () {
       expect(
-        splitReason('받는 쪽 디스크 공간이 부족해요. 공간을 확보한 뒤 다시 시도하세요.'),
-        ('받는 쪽 디스크 공간이 부족해요.', '공간을 확보한 뒤 다시 시도하세요.'),
+        splitReason('디스크 공간이 부족해서 옮기지 못했어요. PC와 데스크톱의 남은 공간을 확인해 주세요.'),
+        ('디스크 공간이 부족해서 옮기지 못했어요.', 'PC와 데스크톱의 남은 공간을 확인해 주세요.'),
       );
       expect(splitReason('클립보드 응답 시간이 초과됐어요.'), ('클립보드 응답 시간이 초과됐어요.', ''));
       expect(splitReason('공간 부족'), ('공간 부족', ''));

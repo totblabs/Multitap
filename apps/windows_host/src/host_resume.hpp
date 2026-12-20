@@ -8,12 +8,13 @@
 // lost broker channel used to stop the stream at once, so the user's next
 // connection prepared the display again. Now a stream whose channel was lost
 // (not refused) keeps its worker, capture and display for holdMs. Its media is
-// dropped meanwhile (the send queue is closed), and input was released when
-// the channel ended. The next channel offers it to a Broker whose capabilities
-// ACK names the protocol: {"type":"host.session.resume","sessions":[id]} (or
-// [] with nothing kept, so the Broker ends a waiting session at once). The
-// Broker answers host.session.resumed (keep streaming from an IDR) or a plain
-// session.stop. A released Broker, a refusal or the end of the hold stops it.
+// dropped meanwhile (the send queue is closed). What the client holds stays
+// held: the Broker knows whether it let go of something meanwhile, and then
+// sends input.reset after host.session.resumed. The next channel offers it to a Broker whose capabilities ACK names the protocol:
+// {"type":"host.session.resume","sessions":[id]} (or [] with nothing kept, so
+// the Broker ends a waiting session at once). The Broker answers
+// host.session.resumed (keep streaming from an IDR) or a plain session.stop. A
+// released Broker, a refusal or the end of the hold stops it.
 namespace host {
 inline constexpr char hostResumeProtocol[] = "host-resume-v1";
 class HostResumeHold {

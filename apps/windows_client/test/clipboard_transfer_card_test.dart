@@ -444,6 +444,28 @@ void main() {
       expect(window.taskbars.last, (TaskbarProgressMode.normal, 10));
     });
 
+    cardTest('a copy being listed or read for a paste says how far it is', (tester) async {
+      await mount(tester);
+      ClipboardProgress listing(int items, int bytes) => ClipboardProgress(
+        sending: true,
+        format: 'tree',
+        fileCount: 0,
+        fileIndex: 0,
+        transferred: 0,
+        total: 0,
+        listed: items,
+        listedBytes: bytes,
+      );
+      clipboard.begin(listing(1280, 0));
+      await advance(tester, 800);
+      expect(find.text('목록 확인 중 · 1,280개'), findsOneWidget);
+      expect(barValue(tester), isNull);
+      clipboard.update(listing(2, 12 * _mb));
+      await advance(tester, 300);
+      expect(find.text('복사한 내용 읽는 중 · 12.0 MB'), findsOneWidget);
+      expect(find.textContaining('목록 확인 중'), findsNothing);
+    });
+
     cardTest('says what moves: folders, an image', (tester) async {
       await mount(tester);
       clipboard.begin(
