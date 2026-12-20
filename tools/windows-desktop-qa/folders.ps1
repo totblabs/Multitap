@@ -76,8 +76,17 @@ function Make-Files {
 
 # The toolbar (open for its hint at the first connection, folded later), "Shared folder", "Add folder", and Windows'
 # own window to choose one.
+# The bar is open at the first connection and folded later. What every press did is kept: toolbar.txt and a picture.
+function Open-Toolbar {
+  $script:presses = 0
+  $null = Wait-For 'the toolbar' 20 {
+    if (Find-Words $apps '^Shared folder$') { return 'open' }; $handle = Find-Words $apps 'click to open toolbar'; if (-not $handle) { return }
+    $r = $handle.Current.BoundingRectangle; $null = Click-Words $apps 'click to open toolbar' 5; $at = [Windows.Forms.Cursor]::Position; $script:presses++; Save-Screen "toolbar-$($script:presses)"
+    Add-Content (Join-Path $Out 'toolbar.txt') "$((Get-Date).ToString('HH:mm:ss.fff')) handle $([int]$r.X),$([int]$r.Y) $([int]$r.Width)x$([int]$r.Height), pointer $($at.X),$($at.Y), in front $([Probe.Over]::Front()), open $([bool](Find-Words $apps '^Shared folder$'))"; Start-Sleep 1
+  }
+}
 function Share-Folder {
-  $null = Wait-For 'the toolbar' 20 { if (Find-Words $apps '^Shared folder$') { 'open' } elseif (Find-Words $apps 'click to open toolbar') { $null = Click-Words $apps 'click to open toolbar' 5; Start-Sleep 1 } }; $null = Click-Words $apps '^Shared folder$' 10; $null = Click-Words $apps '^Add folder' 10
+  Open-Toolbar; $null = Click-Words $apps '^Shared folder$' 10; $null = Click-Words $apps '^Add folder' 10
   $null = Wait-For 'the window to choose a folder' 15 { Find-Words $apps '^Select Folder$' }; Start-Sleep 1; [Probe.Keys]::Type($pc); Start-Sleep -Milliseconds 500; Save-Screen 'folder-chosen'; [Probe.Keys]::Press(13, 0); Start-Sleep 1
   if (Find-Words $apps '^Select Folder$') { $null = Click-Words $apps '^Select Folder$' 5 }; $script:chosen = Get-Date; $ms = Wait-Drive 30; Save-Screen 'folder-shared'; $ms
 }
