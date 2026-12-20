@@ -5,15 +5,19 @@
 //  * The default printer is a per-user setting (HKCU), so it is read and set
 //    only by `MultitapHost.exe --print-default`, started by the service with the
 //    session user's own token (the drive-v1 helper pattern), never as SYSTEM.
-//  * Claim (queue ready): the current default is saved in a per-user recovery
-//    record, then the queue becomes the default. Release (session or grant
-//    ends, before the queue is removed): the saved default returns only when the
+//  * Prepare (before the queue is made): the user's default is written down in
+//    a per-user recovery record. GetDefaultPrinter is asked only here: without a
+//    default, or when the one written down is a printer that is gone, Windows
+//    picks one of the printers there are and keeps it. With our queue there it
+//    would pick that one, and nobody would know the user's own any more.
+//  * Claim (queue ready): the queue becomes the default; a default the user
+//    chose since Prepare is the one saved. Release (session or grant ends,
+//    before the queue is removed): the saved default returns only when the
 //    default is still our queue; a default the user picked meanwhile is left
-//    alone. Recover (next session start and Host start): a record left by a
-//    crash or a Host update in the middle of a session is settled the same way.
-//    With the queue gone the saved default returns only where there is no
-//    default now (Windows picks none by itself and offers no way to choose
-//    none); another one was chosen since and stays.
+//    alone. Recover (Host start, and the beginning of Prepare): a record left by
+//    a crash or a Host update in the middle of a session is settled the same
+//    way. With the queue gone the saved default returns where the user's setting
+//    still names the queue or nothing; another one was chosen since and stays.
 //  * Nothing else is changed: "Windows가 기본 프린터 관리"
 //    (LegacyDefaultPrinterMode) stays as the user has it.
 //  * The record is opened with the same link-hardened file code as the display
@@ -31,12 +35,16 @@ enum class DefaultPrinterResult : uint32_t { none = 0, claimed = 27, restored = 
 // Why a step failed (hostAction 242 stage 30 error), so a field report can tell
 // a helper that never ran from a record that could not be kept from a refused
 // SetDefaultPrinter. 1..2 and 8 are set by the service when the helper does not
-// answer; 3..7 by the helper's keeper.
-enum class DefaultFailure : uint32_t { none = 0, noSession = 1, helperFailed = 2, recordUnreadable = 3, recordNotWritten = 4, setRefused = 5, restoreRefused = 6, unexpected = 7, helperNotStarted = 8 };
+// answer; 3..7 by the helper's keeper. 9..12 say why a default stayed as it is
+// (stage 29): no earlier one was known, its printer is gone, the default is not
+// our queue any more, or the record could not be read as one.
+enum class DefaultFailure : uint32_t { none = 0, noSession = 1, helperFailed = 2, recordUnreadable = 3, recordNotWritten = 4, setRefused = 5, restoreRefused = 6, unexpected = 7, helperNotStarted = 8,
+  previousUnknown = 9, previousGone = 10, changedSince = 11, recordUnusable = 12 };
 
 struct DefaultPrinterAccess {
   std::function<uint32_t()> lastError;                    // the Win32 error of the last failed set (optional)
-  std::function<std::wstring()> current;                  // "" when there is no default
+  std::function<std::wstring()> current;                  // Windows' answer; without a default that exists it picks one and keeps it. "": no printer
+  std::function<std::wstring()> named;                    // the user's setting as it is, also the name of a printer that is gone. "": none
   std::function<bool(const std::wstring&)> set, exists;
   std::function<std::optional<PrintQueueBinding>(const std::wstring&)> binding;  // current local queue's actual driver and port
   std::function<std::optional<std::string>()> load;       // "" no record; nullopt unreadable
@@ -46,24 +54,37 @@ struct DefaultPrinterAccess {
 class DefaultPrinterKeeper {
  public:
   explicit DefaultPrinterKeeper(DefaultPrinterAccess access) : access_(std::move(access)) {}
+  // Before the queue is made. The answer is that of recover(); the note is not a condition for printing.
+  DefaultPrinterResult prepare() noexcept {
+    const auto result = finish(true);
+    if (result == DefaultPrinterResult::failed) return result;
+    try { if (const auto now = access_.current(); !now.empty() && !samePrintText(now, printQueueName)) (void)access_.save(recordText(now, {})); } catch (...) { }
+    return result;
+  }
   DefaultPrinterResult claim() noexcept {
     failure_ = DefaultFailure::none; win32_ = 0;
     try {
       const auto record = access_.load();
       if (!record) return fail(DefaultFailure::recordUnreadable);
-      if (!record->empty() && settle(*record, true) == DefaultPrinterResult::failed) return DefaultPrinterResult::failed;
+      std::wstring noted;
+      if (!record->empty()) {
+        if (const auto value = preparedNote(*record)) noted = *value;
+        else if (settle(*record, true) == DefaultPrinterResult::failed) return DefaultPrinterResult::failed;
+        failure_ = DefaultFailure::none;
+      }
       const auto binding = access_.binding ? access_.binding(printQueueName) : std::nullopt;
       if (!binding || !printOwnedBinding(*binding)) return fail(DefaultFailure::unexpected);
-      const auto now = access_.current();
-      const std::wstring previous = samePrintText(now, printQueueName) ? std::wstring() : now;
-      if (!access_.save(recordText(previous, binding->port))) return fail(DefaultFailure::recordNotWritten);
+      const auto now = access_.named();
+      const std::wstring previous = now.empty() || samePrintText(now, printQueueName) ? noted : now;
+      // Another program may hold the note just written (a virus scanner); it says the same already, without the port.
+      if (!access_.save(recordText(previous, binding->port)) && (noted.empty() || !samePrintText(previous, noted))) return fail(DefaultFailure::recordNotWritten);
       const auto current = access_.binding(printQueueName);
-      if (!current || !printOwnedBinding(*current) || !samePrintText(current->port, binding->port) || !samePrintText(access_.current(), now)) { (void)access_.save(""); return fail(DefaultFailure::unexpected); }
+      if (!current || !printOwnedBinding(*current) || !samePrintText(current->port, binding->port) || !samePrintText(access_.named(), now)) { (void)access_.save(""); return fail(DefaultFailure::unexpected); }
       if (!access_.set(printQueueName)) { const auto error = access_.lastError ? access_.lastError() : 0; (void)access_.save(""); return fail(DefaultFailure::setRefused, error); }
       return DefaultPrinterResult::claimed;
     } catch (...) { return fail(DefaultFailure::unexpected); }
   }
-  // Why the last claim / release / recover failed (none after a success).
+  // Why the last operation failed, or why the default stayed as it is (none after a success).
   DefaultFailure failure() const { return failure_; }
   uint32_t win32() const { return win32_; }
   // Session end / revocation, with the queue still present.
@@ -76,6 +97,15 @@ class DefaultPrinterKeeper {
   static std::string recordText(const std::wstring& previous, const std::wstring& port) {
     return "{\"v\":2,\"queue\":" + jsonQuote(utf8(printQueueName)) + ",\"port\":" + jsonQuote(utf8(port)) + ",\"previous\":" + jsonQuote(utf8(previous)) + "}";
   }
+  // The default Prepare wrote down, when the record is that note: no queue was bound to it yet.
+  static std::optional<std::wstring> preparedNote(const std::string& record) {
+    try {
+      const auto json = JsonParser::parse(record.size() > 4096 ? std::string() : record);
+      if (json.get("v").number(0) != 2 || !json.get("port").string().empty() || !samePrintText(wide(json.get("queue").string()), printQueueName)) return std::nullopt;
+      auto previous = wide(json.get("previous").string()); if (previous.size() > 512) previous.clear();
+      return previous;
+    } catch (...) { return std::nullopt; }
+  }
   DefaultPrinterResult finish(bool crashed) noexcept {
     failure_ = DefaultFailure::none; win32_ = 0;
     try {
@@ -86,7 +116,7 @@ class DefaultPrinterKeeper {
     } catch (...) { return fail(DefaultFailure::unexpected); }
   }
   DefaultPrinterResult settle(const std::string& record, bool crashed) {
-    std::wstring previous, queue, port;
+    std::wstring previous, queue, port; const bool noted = preparedNote(record).has_value();
     try {
       if (record.size() > 4096) throw std::runtime_error("size");
       const auto json = JsonParser::parse(record);
@@ -95,23 +125,27 @@ class DefaultPrinterKeeper {
       else if (json.get("v").number(0) == 2) {
         queue = wide(json.get("queue").string()); port = wide(json.get("port").string());
         // A record of the previous label still restores the default.
-        if (!(samePrintText(queue, printQueueName) || samePrintText(queue, printLegacyQueueName)) || !printOwnedPort(port)) throw std::runtime_error("binding");
+        if (!(samePrintText(queue, printQueueName) || samePrintText(queue, printLegacyQueueName)) || (!noted && !printOwnedPort(port))) throw std::runtime_error("binding");
       } else throw std::runtime_error("v");
     }
-    catch (...) { return access_.save("") ? DefaultPrinterResult::kept : fail(DefaultFailure::recordNotWritten); }  // unusable record: drop it
+    catch (...) { if (!access_.save("")) return fail(DefaultFailure::recordNotWritten); failure_ = DefaultFailure::recordUnusable; return DefaultPrinterResult::kept; }  // drop it
     if (previous.size() > 512) previous.clear();
-    const auto now = access_.current();
+    const auto now = access_.named();
     const auto binding = samePrintText(now, queue) && access_.binding ? access_.binding(queue) : std::nullopt;
     const bool ours = binding && printOwnedBinding(*binding) && (port.empty() || samePrintText(port, binding->port));
     const bool vacant = now.empty() || (samePrintText(now, queue) && !access_.exists(queue));  // no default, or only the name of the queue that is gone
-    auto result = crashed ? DefaultPrinterResult::recovered : DefaultPrinterResult::restored;
-    if (!(ours || vacant) || previous.empty() || !access_.exists(previous)) result = DefaultPrinterResult::kept;
+    if (noted && !ours && !vacant) return access_.save("") ? DefaultPrinterResult::none : fail(DefaultFailure::recordNotWritten);  // never claimed
+    auto result = crashed ? DefaultPrinterResult::recovered : DefaultPrinterResult::restored; auto why = DefaultFailure::none;
+    if (!(ours || vacant)) why = DefaultFailure::changedSince;
+    else if (previous.empty()) why = DefaultFailure::previousUnknown;
+    else if (!access_.exists(previous)) why = DefaultFailure::previousGone;
     else if (!samePrintText(now, previous)) {
       const auto current = ours ? access_.binding(queue) : std::nullopt;
-      if ((ours && (!current || !printOwnedBinding(*current) || !samePrintText(current->port, binding->port))) || !samePrintText(access_.current(), now)) result = DefaultPrinterResult::kept;
+      if ((ours && (!current || !printOwnedBinding(*current) || !samePrintText(current->port, binding->port))) || !samePrintText(access_.named(), now)) why = DefaultFailure::changedSince;
       else if (!access_.set(previous)) return fail(DefaultFailure::restoreRefused, access_.lastError ? access_.lastError() : 0);  // record kept for the next start
     }
-    return access_.save("") ? result : fail(DefaultFailure::recordNotWritten);
+    if (!access_.save("")) return fail(DefaultFailure::recordNotWritten);
+    failure_ = why; return why == DefaultFailure::none ? result : DefaultPrinterResult::kept;
   }
 };
 
@@ -126,6 +160,11 @@ inline DefaultPrinterAccess nativeDefaultPrinterAccess() {
     std::wstring name(size, L'\0');
     if (!GetDefaultPrinterW(name.data(), &size) || !size) return std::wstring();
     name.resize(size - 1); return name;
+  };
+  access.named = [] {
+    wchar_t value[1024]{}; DWORD size = sizeof(value);  // "name,driver,port"; a printer's name has no comma
+    if (RegGetValueW(HKEY_CURRENT_USER, L"Software\\Microsoft\\Windows NT\\CurrentVersion\\Windows", L"Device", RRF_RT_REG_SZ, nullptr, value, &size) != ERROR_SUCCESS) return std::wstring();
+    const std::wstring device(value); return device.substr(0, device.find(L','));
   };
   access.set = [](const std::wstring& name) { const bool ok = SetDefaultPrinterW(name.c_str()) != FALSE; lastSetError() = ok ? 0 : GetLastError(); return ok; };
   access.lastError = [] { return uint32_t(lastSetError()); };
@@ -150,7 +189,7 @@ inline DefaultPrinterAccess nativeDefaultPrinterAccess() {
   access.save = [](const std::string& text) { try { return DisplayScaleRecordFile(printDefaultRecordPath()).save(text); } catch (...) { return false; } };
   return access;
 }
-// `MultitapHost.exe --print-default`: {"op":"claim"|"release"|"recover"} on stdin,
+// `MultitapHost.exe --print-default`: {"op":"prepare"|"claim"|"release"|"recover"} on stdin,
 // {"code":N} on stdout.
 inline int printDefaultHelper() {
   try {
@@ -160,7 +199,7 @@ inline int printDefaultHelper() {
     while (ReadFile(input, buffer, sizeof(buffer), &count, nullptr) && count) { bytes.append(buffer, count); if (bytes.size() > 1024) return 2; }
     const auto op = JsonParser::parse(bytes).get("op").string();
     DefaultPrinterKeeper keeper(nativeDefaultPrinterAccess());
-    const auto result = op == "claim" ? keeper.claim() : op == "release" ? keeper.release() : op == "recover" ? keeper.recover() : DefaultPrinterResult::failed;
+    const auto result = op == "prepare" ? keeper.prepare() : op == "claim" ? keeper.claim() : op == "release" ? keeper.release() : op == "recover" ? keeper.recover() : DefaultPrinterResult::failed;
     const auto answer = "{\"code\":" + std::to_string(uint32_t(result)) + ",\"reason\":" + std::to_string(uint32_t(keeper.failure())) + ",\"win32\":" + std::to_string(keeper.win32()) + "}\n";
     DWORD written = 0; return WriteFile(output, answer.data(), DWORD(answer.size()), &written, nullptr) && written == answer.size() ? 0 : 1;
   } catch (...) { return 1; }

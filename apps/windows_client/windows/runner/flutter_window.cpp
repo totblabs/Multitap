@@ -1299,9 +1299,9 @@ bool FlutterWindow::OnCreate() {
       const bool keep_capture = keep != args->end() && std::get<bool>(keep->second);
       // A viewport resize keeps the previous picture on screen until the new
       // decoder's first frame (RemoteMediaSession::Start `hold`).
-      const auto held = args->find(flutter::EncodableValue("holdPrevious"));
-      if (held != args->end() && !std::get_if<bool>(&held->second)) { result->Error("invalid_stream", "Picture hold must be boolean."); return; }
-      const bool hold_previous = held != args->end() && std::get<bool>(held->second);
+      const auto hold = args->find(flutter::EncodableValue("holdPrevious"));
+      if (hold != args->end() && !std::get_if<bool>(&hold->second)) { result->Error("invalid_stream", "Picture hold must be boolean."); return; }
+      const bool hold_previous = hold != args->end() && std::get<bool>(hold->second);
       const auto hardware = args->find(flutter::EncodableValue("hardwareDecode"));
       if (hardware != args->end() && !std::get_if<bool>(&hardware->second)) { result->Error("invalid_stream", "Hardware decoding flag must be boolean."); return; }
       const bool hardware_decode = hardware == args->end() || std::get<bool>(hardware->second);
