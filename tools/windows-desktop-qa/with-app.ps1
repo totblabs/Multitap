@@ -47,6 +47,11 @@ $room = [ProbeView]::LargestScreen(); Start-Sleep 2; Write-Host "       the scre
 foreach ($p in Get-Process MultitapHostSettings -ErrorAction SilentlyContinue) { foreach ($w in [ProbeView]::Windows($p.Id)) { [void][ProbeView]::ShowWindow($w.Key, 6) } }; Clear-View
 App-Step 'appInstall' { Run-Setup $appInstaller } -Needed
 First-Use
+function Close-Desktop([string]$picture) {
+  [void][ProbeView]::PostMessage((Session-Window), 0x10, [IntPtr]::Zero, [IntPtr]::Zero); Start-Sleep 1; if ($picture) { Save-Screen $picture }; [Probe.Keys]::Press(13, 0)
+  $null = Wait-For 'the end of the session' 15 { -not (Server-State).sessions }; $null = Wait-For 'the desktop list' 15 { Find-Words $apps '^Stream$' }
+}
+if ($Folders) { . (Join-Path $here 'folders.ps1'); return }
 App-Step 'appConnect' { Open-Desktop } -Needed
 App-Step 'appPicture' { Good-Picture (Get-Date) 150 }
 App-Step 'appCut' {
@@ -60,10 +65,6 @@ App-Step 'appAfterCuts' { Good-Picture (Get-Date) 150 }
 Set-Content (Join-Path $Out 'busy') 'busy'
 foreach ($way in 'clean', 'far', 'lossy', 'narrow', 'wireless', 'phone') { App-Step "line-$way" { Over-Line $way 15 } }
 Remove-Item (Join-Path $Out 'busy'); $null = Invoke-RestMethod -Method Post "$control/line/clean"
-function Close-Desktop([string]$picture) {
-  [void][ProbeView]::PostMessage((Session-Window), 0x10, [IntPtr]::Zero, [IntPtr]::Zero); Start-Sleep 1; if ($picture) { Save-Screen $picture }; [Probe.Keys]::Press(13, 0)
-  $null = Wait-For 'the end of the session' 15 { -not (Server-State).sessions }; $null = Wait-For 'the desktop list' 15 { Find-Words $apps '^Stream$' }
-}
 App-Step 'appClose' { Close-Desktop 'app-close-question'; 'the desktop list is back' }
 App-Step 'appAgain' { Open-Desktop }
 # The same app for a long time: its desktop closed and opened again and again, with a lost connection in every fourth

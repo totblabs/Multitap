@@ -1,11 +1,11 @@
 # The Host on a Windows that never had it (a machine made for this, thrown away afterwards): the installer a person
 # downloads, the finishing step of Host settings, the connection request and its approval, a real stream, an update
-# under a running stream (-From), the Windows app against this Host (-App) and the removal. -Before: an earlier Host is
+# under a running stream (-From), the Windows app against this Host (-App), a shared folder through both (-Folders) and the removal. -Before: an earlier Host is
 # installed and removed first.
-#   $env:MULTITAP_THROWAWAY_MACHINE = 'yes'; run.ps1 -Installer <MultitapHost-x.y.z.exe> -Out <folder> [-From <an earlier MultitapHost-x.y.z.exe>] [-App <Multitap-x.y.z.exe> [-AppRounds n]] [-Before <an earlier MultitapHost-x.y.z.exe>] [-SoakMinutes n] [-Seed n] [-SoakOnly <names of actions>] [-RemoveAfter seconds]
+#   $env:MULTITAP_THROWAWAY_MACHINE = 'yes'; run.ps1 -Installer <MultitapHost-x.y.z.exe> -Out <folder> [-From <an earlier MultitapHost-x.y.z.exe>] [-App <Multitap-x.y.z.exe> [-AppRounds n | -Folders]] [-Before <an earlier MultitapHost-x.y.z.exe>] [-SoakMinutes n] [-Seed n] [-SoakOnly <names of actions>] [-RemoveAfter seconds]
 # Writes <Out>\result.json (one row for each step) and pictures of the screen. Never run it on a machine somebody uses:
 # it installs a display driver and, with the Host's own consent step, the certificate that driver is signed with.
-param([Parameter(Mandatory)][string]$Installer, [Parameter(Mandatory)][string]$Out, [string]$From = '', [string]$App = '', [int]$AppRounds = 0, [string]$Before = '', [int]$SoakMinutes = 0, [int]$Seed = 1, [string]$SoakOnly = '', [int]$RemoveAfter = 0)
+param([Parameter(Mandatory)][string]$Installer, [Parameter(Mandatory)][string]$Out, [string]$From = '', [string]$App = '', [int]$AppRounds = 0, [string]$Before = '', [int]$SoakMinutes = 0, [int]$Seed = 1, [string]$SoakOnly = '', [int]$RemoveAfter = 0, [switch]$Folders)
 $ErrorActionPreference = 'Stop'
 # GitHub starts this below normal priority, and what it starts inherits that: not what a person gets.
 (Get-Process -Id $PID).PriorityClass = 'Normal'

@@ -1,0 +1,135 @@
+# A shared folder from one end to the other (run.ps1 -App ... -Folders): a folder of the PC, remembered by the app for
+# this desktop, appears on the desktop as a drive through the real app, the server and the real Host. PC and desktop are
+# one machine here, so every file can be looked at from both sides: $pc is the folder itself, $drive the drive.
+$pc = 'C:\probe shared'; $made = 'C:\probe-made'; $script:drive = $null
+Add-Type -TypeDefinition @'
+using System; using System.Collections.Generic; using System.IO; using System.Security.Cryptography;
+public static class ProbeFiles {
+  public static void Fill(string path, long size, int seed) {
+    Directory.CreateDirectory(Path.GetDirectoryName(path)); var random = new Random(seed); var block = new byte[1 << 20];
+    using (var file = new FileStream(path, FileMode.Create)) for (long left = size; left > 0; left -= block.Length) { random.NextBytes(block); file.Write(block, 0, (int)Math.Min(left, block.Length)); }
+  }
+  public static string Hash(string path) { using (var sha = SHA256.Create()) using (var file = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete, 1 << 20)) return BitConverter.ToString(sha.ComputeHash(file)).Replace("-", "").Substring(0, 16); }
+  // Every file below a folder: its path from there, size, time (to the second) and content.
+  public static SortedDictionary<string, string> Tree(string root) {
+    var all = new SortedDictionary<string, string>(StringComparer.Ordinal); var top = root.TrimEnd('\\');
+    foreach (var path in Directory.GetFiles(top + "\\", "*", SearchOption.AllDirectories)) { var info = new FileInfo(path); all[path.Substring(top.Length + 1)] = info.Length + " " + info.LastWriteTimeUtc.ToString("yyyy-MM-dd HH:mm:ss") + " " + Hash(path); }
+    foreach (var path in Directory.GetDirectories(top + "\\", "*", SearchOption.AllDirectories)) all[path.Substring(top.Length + 1) + "\\"] = "folder";
+    return all;
+  }
+  public static string Differences(SortedDictionary<string, string> wanted, SortedDictionary<string, string> found) {
+    var said = new List<string>();
+    foreach (var row in wanted) { string is_; if (!found.TryGetValue(row.Key, out is_)) said.Add("missing: " + row.Key); else if (is_ != row.Value) said.Add(row.Key + ": " + row.Value + " became " + is_); }
+    foreach (var row in found) if (!wanted.ContainsKey(row.Key)) said.Add("extra: " + row.Key);
+    return said.Count == 0 ? "" : said.Count + " differences: " + string.Join("; ", said.GetRange(0, Math.Min(6, said.Count)).ToArray());
+  }
+}
+'@
+$korean = -join [char[]](0xD55C, 0xAE00, 0x20, 0xD30C, 0xC77C)  # "Korean file", in Korean
+$picture = [char]::ConvertFromUtf32(0x1F4C1)                     # a letter outside the first 65,536
+function Same-Trees([string]$wanted, [string]$found) { $said = [ProbeFiles]::Differences([ProbeFiles]::Tree($wanted), [ProbeFiles]::Tree($found)); if ($said) { throw "$found is not $wanted`: $said" } }
+function Find-Drive { [IO.DriveInfo]::GetDrives() | Where-Object { $_.IsReady -and $_.VolumeLabel -like 'Probe*' } | Select-Object -First 1 }
+function Wait-Drive([int]$seconds) { $at = Get-Date; $found = Wait-For 'the shared folder as a drive' $seconds { Find-Drive }; $script:drive = $found.RootDirectory.FullName.TrimEnd('\'); [int]((Get-Date) - $at).TotalMilliseconds }
+function Must-Fail([string]$what, [scriptblock]$run) { try { $got = & $run } catch { return ($_.Exception.GetBaseException().GetType().Name) }; throw "$what worked: $got" }
+function Rate([long]$bytes, [DateTime]$since) { [Math]::Round($bytes / 1MB / ((Get-Date) - $since).TotalSeconds, 1) }
+
+# Before the first connection: what the app has after "Choose folder" once (FileDriveMemory).
+function Remember-Folder {
+  $sha = [Security.Cryptography.SHA256]::Create(); $key = -join ($sha.ComputeHash([Text.Encoding]::UTF8.GetBytes("$origin`npve-60000")) | ForEach-Object { $_.ToString('x2') })
+  $file = Join-Path (App-Data) "Client\drives\$($key.Substring(0, 32)).json"; New-Item -ItemType Directory -Force (Split-Path $file) | Out-Null
+  [IO.File]::WriteAllText($file, (@{ server = $origin; desktop = 'pve-60000'; folders = @(@{ path = $pc; label = 'Probe'; readOnly = $false }) } | ConvertTo-Json -Compress -Depth 4)); $file
+}
+function Make-Files {
+  foreach ($root in $pc, $made) { if (Test-Path $root) { Remove-Item $root -Recurse -Force } }
+  foreach ($root in @($pc, 1), @($made, 2)) {
+    $n = $root[1] * 1000; foreach ($size in 0, 1, 511, 4095, 4096, 4097, 65536, 262143, 262144, 262145, 1048577, 12582912, 12582913) { [ProbeFiles]::Fill("$($root[0])\sizes\$size.bin", $size, $n++) }
+    foreach ($name in "$korean.txt", "with space and (marks) & 100% #1.txt", "$picture.txt", ('long ' * 40 + '.txt'), '.hidden start', 'no ending', 'two.dots.tar.gz') { [ProbeFiles]::Fill("$($root[0])\names\$name", 2000 + $n, $n++) }
+    foreach ($i in 1..400) { [ProbeFiles]::Fill("$($root[0])\many\$([Math]::Floor($i / 50))\file $i.dat", 37 * $i, $n++) }
+    [ProbeFiles]::Fill("$($root[0])\deep\" + ('a\b\c\d\e\f\g\h\i\j\' * 2) + 'end.txt', 10, $n++); New-Item -ItemType Directory -Force "$($root[0])\empty\inside" | Out-Null
+  }
+  [ProbeFiles]::Fill("$pc\big.bin", 300MB, 7); [ProbeFiles]::Fill("$made-big.bin", 300MB, 8); "$(@(Get-ChildItem $pc -Recurse -File).Count) files"
+}
+
+App-Step 'folderMake' { Make-Files } -Needed
+App-Step 'folderRemember' { Remember-Folder } -Needed
+App-Step 'folderConnect' { Open-Desktop } -Needed
+App-Step 'folderAppears' {
+  $ms = Wait-Drive 30; $d = New-Object IO.DriveInfo $script:drive; $disk = New-Object IO.DriveInfo 'C'
+  if ([Math]::Abs($d.TotalFreeSpace - $disk.TotalFreeSpace) -gt 2GB) { throw "free: $($d.TotalFreeSpace), the PC has $($disk.TotalFreeSpace)" }
+  [ordered]@{ afterMs = $ms; drive = $script:drive; label = $d.VolumeLabel; kind = "$($d.DriveType)"; format = $d.DriveFormat; freeGB = [int]($d.TotalFreeSpace / 1GB) }
+} -Needed
+App-Step 'folderRead' {
+  $at = Get-Date; Same-Trees $pc $script:drive; $all = [int]((Get-Date) - $at).TotalMilliseconds
+  $at = Get-Date; $null = [ProbeFiles]::Hash("$script:drive\big.bin"); [ordered]@{ treeMs = $all; bigMBs = Rate 300MB $at }
+}
+App-Step 'folderWrite' {
+  $at = Get-Date; $null = robocopy $made "$script:drive\copied" /E /COPY:DAT /DCOPY:DAT /MT:8 /R:0 /NP /NFL /NDL; if ($LASTEXITCODE -ge 8) { throw "robocopy $LASTEXITCODE" }; $tree = [int]((Get-Date) - $at).TotalMilliseconds
+  Same-Trees $made "$pc\copied"; Same-Trees $made "$script:drive\copied"
+  $at = Get-Date; Copy-Item "$made-big.bin" "$script:drive\big-copied.bin"; $rate = Rate 300MB $at; if ([ProbeFiles]::Hash("$made-big.bin") -ne [ProbeFiles]::Hash("$pc\big-copied.bin")) { throw 'the big copy differs' }
+  [ordered]@{ treeMs = $tree; bigMBs = $rate }
+}
+# What programs do with a document: each line leaves the same bytes on both sides.
+App-Step 'folderEdit' {
+  $there = "$script:drive\edit"; $here = "$pc\edit"; $null = New-Item -ItemType Directory $there; $said = [ordered]@{}; $text = New-Object Text.UTF8Encoding $false
+  function Both([string]$name, [string]$wanted) { foreach ($side in $here, $there) { $got = [IO.File]::ReadAllText("$side\$name"); if ($got -cne $wanted) { throw "$side\$name holds `"$got`", not `"$wanted`"" } } }
+  [IO.File]::WriteAllText("$there\a.txt", 'first and long', $text); Both 'a.txt' 'first and long'
+  [IO.File]::WriteAllText("$there\a.txt", 'shorter', $text); Both 'a.txt' 'shorter'
+  [IO.File]::AppendAllText("$there\a.txt", ' and more', $text); Both 'a.txt' 'shorter and more'
+  # As Word saves: a new file takes the old one's place, the old one stays under another name for a moment.
+  [IO.File]::WriteAllText("$there\~new.tmp", 'saved by a program', $text); $said.replace = try { [IO.File]::Replace("$there\~new.tmp", "$there\a.txt", "$there\a.bak"); 'ok' } catch { $_.Exception.GetBaseException().Message }
+  if ($said.replace -eq 'ok') { Both 'a.txt' 'saved by a program'; Both 'a.bak' 'shorter and more' } else { throw "a program cannot save its document: $($said.replace)" }
+  $null = & cmd.exe /c "move /y `"$there\a.bak`" `"$there\a.txt`" 2>&1"; Both 'a.txt' 'shorter and more'; if (Test-Path "$here\a.bak") { throw 'moved, and still there' }
+  Rename-Item "$there\a.txt" 'A.TXT'; if ((Get-ChildItem $here -Filter a.txt).Name -cne 'A.TXT') { throw 'only the case of a name changed, and it did not' }
+  $file = [IO.File]::Open("$there\middle.bin", 'Create', 'ReadWrite'); try {
+    $file.SetLength(1000000); $file.Position = 500000; $file.Write([byte[]](1, 2, 3), 0, 3); $file.Flush($true); $file.Position = 499999; $five = New-Object byte[] 5; $null = $file.Read($five, 0, 5); if ("$five" -ne '0 1 2 3 0') { throw "in the middle: $five" }
+    $said.locked = Must-Fail 'opening a file another program keeps for itself' { $other = [IO.File]::Open("$there\middle.bin", 'Open', 'ReadWrite', 'None'); $other.Dispose(); 'opened' }
+  } finally { $file.Dispose() }
+  if ((Get-Item "$here\middle.bin").Length -ne 1000000) { throw 'the length is another' }
+  $null = New-Item -ItemType Directory "$there\one\two"; [IO.File]::WriteAllText("$there\one\two\x.txt", 'x'); Rename-Item "$there\one" 'uno'; Both 'uno\two\x.txt' 'x'
+  $said.notEmpty = Must-Fail 'removing a folder that holds files' { [IO.Directory]::Delete("$there\uno"); 'gone' }
+  Remove-Item "$there\uno" -Recurse -Force; if (Test-Path "$here\uno") { throw 'removed, and still there' }
+  Set-ItemProperty "$here\A.TXT" IsReadOnly $true; $said.readOnlyFile = Must-Fail 'writing a read-only file' { [IO.File]::WriteAllText("$there\A.TXT", 'no'); 'written' }; Set-ItemProperty "$here\A.TXT" IsReadOnly $false
+  $said.absent = Must-Fail 'reading what is not there' { [IO.File]::ReadAllText("$there\nothing.txt") }; $said
+}
+# Programs that open, lock, rename and delete a lot.
+App-Step 'folderPrograms' {
+  $said = [ordered]@{}; $work = "$script:drive\programs"; $null = New-Item -ItemType Directory $work
+  $at = Get-Date; Compress-Archive "$made\many\*" "$work\many.zip"; Expand-Archive "$work\many.zip" "$work\out"; $said.zipMs = [int]((Get-Date) - $at).TotalMilliseconds
+  $wanted = @(Get-ChildItem "$made\many" -Recurse -File | ForEach-Object { [ProbeFiles]::Hash($_.FullName) } | Sort-Object) -join ' '; $got = @(Get-ChildItem "$pc\programs\out" -Recurse -File | ForEach-Object { [ProbeFiles]::Hash($_.FullName) } | Sort-Object) -join ' '; if ($wanted -ne $got) { throw 'what came out of the archive differs' }
+  if (Get-Command git.exe -ErrorAction SilentlyContinue) {
+    $at = Get-Date; $log = & cmd.exe /c "git init -q `"$work\repository`" 2>&1 && cd /d `"$work\repository`" && robocopy `"$made\many`" . /E >nul & git config core.autocrlf false && git -c safe.directory=* add -A 2>&1 && git -c safe.directory=* -c user.name=probe -c user.email=probe@localhost commit -q -m probe 2>&1 && git -c safe.directory=* fsck 2>&1 && git -c safe.directory=* status --porcelain 2>&1"
+    $count = @(& git.exe -c safe.directory=* -C "$pc\programs\repository" ls-tree -r --name-only HEAD).Count; $said.git = "$count files in $([int]((Get-Date) - $at).TotalMilliseconds) ms"; if ($count -ne 400) { throw "git: $count files; $($log -join ' / ')" }
+  }
+  $said
+}
+# The PC changes a file: the desktop sees it.
+App-Step 'folderSeen' {
+  $said = [ordered]@{}; [IO.File]::WriteAllText("$pc\seen.txt", 'AAAA'); $at = Get-Date; $null = Wait-For 'a new file' 15 { Test-Path "$script:drive\seen.txt" }; $said.newMs = [int]((Get-Date) - $at).TotalMilliseconds
+  if ([IO.File]::ReadAllText("$script:drive\seen.txt") -ne 'AAAA') { throw 'another content' }
+  [IO.File]::WriteAllText("$pc\seen.txt", 'BBBB'); $at = Get-Date; $null = Wait-For 'the new content' 15 { [IO.File]::ReadAllText("$script:drive\seen.txt") -eq 'BBBB' }; $said.changedMs = [int]((Get-Date) - $at).TotalMilliseconds
+  Remove-Item "$pc\seen.txt"; $at = Get-Date; $null = Wait-For 'the end of the file' 15 { -not (Test-Path "$script:drive\seen.txt") }; $said.goneMs = [int]((Get-Date) - $at).TotalMilliseconds; $said
+}
+# A link in the folder leads out of it: the desktop must not come out.
+App-Step 'folderOutside' {
+  $null = New-Item -ItemType Junction "$pc\way out" -Value 'C:\Windows\System32\drivers\etc'; $null = New-Item -ItemType SymbolicLink "$pc\link.txt" -Value 'C:\Windows\System32\drivers\etc\hosts'
+  Start-Sleep 2; $said = [ordered]@{ listed = @(Get-ChildItem $script:drive | Where-Object { $_.Name -in 'way out', 'link.txt' }).Count }
+  $said.junction = Must-Fail 'reading through a junction' { [IO.File]::ReadAllText("$script:drive\way out\hosts") }; $said.symbolic = Must-Fail 'reading a symbolic link' { [IO.File]::ReadAllText("$script:drive\link.txt") }
+  $said.writing = Must-Fail 'writing through a junction' { [IO.File]::WriteAllText("$script:drive\way out\probe.txt", 'x'); 'written' }; if (Test-Path 'C:\Windows\System32\drivers\etc\probe.txt') { throw 'written outside the folder' }
+  (Get-Item "$pc\way out").Delete(); (Get-Item "$pc\link.txt").Delete(); $said
+}
+# A big copy while the connection is lost. Whatever the copy says must be true, and the drive must work again.
+function Copy-Over([string]$way) {
+  $id = (Server-State).sessions[0].id; $target = "cut-$way.bin"
+  $job = Start-Job { param($from, $to) try { [IO.File]::Copy($from, $to); 'copied' } catch { "refused: $($_.Exception.GetBaseException().Message)" } } -ArgumentList "$made-big.bin", "$script:drive\$target"
+  $null = Wait-For 'the copy to begin' 30 { (Test-Path "$pc\$target") -and (Get-Item "$pc\$target").Length -gt 0 }; Start-Sleep -Milliseconds 300; $at = Get-Date; $null = Invoke-RestMethod -Method Post "$control/$way"
+  $null = Wait-Job $job -Timeout 180; if ($job.State -eq 'Running') { throw 'the copy stands still' }; $said = [ordered]@{ copy = (Receive-Job $job); copyMs = [int]((Get-Date) - $at).TotalMilliseconds }; Remove-Job $job
+  $whole = (Test-Path "$pc\$target") -and [ProbeFiles]::Hash("$pc\$target") -eq [ProbeFiles]::Hash("$made-big.bin"); if ($said.copy -eq 'copied' -and -not $whole) { throw 'the copy says it is done, and the file is another' }
+  $null = Wait-For 'the folder again' 60 { $d = Find-Drive; if ($d) { $script:drive = $d.RootDirectory.FullName.TrimEnd('\'); [IO.File]::WriteAllText("$script:drive\after-$way.txt", 'works'); [IO.File]::ReadAllText("$pc\after-$way.txt") -eq 'works' } }; $said.againMs = [int]((Get-Date) - $at).TotalMilliseconds; $said.drive = $script:drive
+  $said.sameConnection = [bool]((Server-State).sessions | Where-Object { $_.attached -and $_.ready -and $_.id -eq $id }); if ($said.copy -ne 'copied') { $said.left = if (Test-Path "$pc\$target") { (Get-Item "$pc\$target").Length } else { 'nothing' } }; $said
+}
+App-Step 'folderCut' { Copy-Over 'cut' }
+App-Step 'folderCutHost' { Copy-Over 'cut-host' }
+App-Step 'folderClose' { Close-Desktop; $at = Get-Date; $null = Wait-For 'the end of the drive' 20 { -not (Find-Drive) }; [int]((Get-Date) - $at).TotalMilliseconds }
+App-Step 'folderAgain' { $opened = Open-Desktop; $ms = Wait-Drive 30; if ([ProbeFiles]::Hash("$script:drive\big.bin") -ne [ProbeFiles]::Hash("$pc\big.bin")) { throw 'the big file differs' }; [ordered]@{ readyMs = $opened.readyMs; driveMs = $ms } }
+App-Step 'folderEnd' { Close-Desktop; $rows = @(Host-Rows $began 247); ($rows | ForEach-Object { "$($_.values.stage)/$($_.values.error)" }) -join ' ' }
+App-Step 'appEnd' { App-Ids | ForEach-Object { Stop-Process -Id $_ -Force }; $null = Wait-For 'the end of the session' 60 { -not ((Server-State).sessions | Where-Object attached) }; 'ended' }
