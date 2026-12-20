@@ -10,7 +10,8 @@
 //  - warm(): while the display is prepared, its own thread creates the device
 //    a capture will create after that change (createWarmCaptureDevice: the GPU
 //    the virtual display is asked to render on, hardware, BGRA) and loads
-//    Windows Graphics Capture, then opens and closes the loopback endpoint.
+//    Windows Graphics Capture, then opens and closes the loopback endpoint and,
+//    beside it, one small encoder on that device (encoder-warm-v1, media.hpp).
 //    None of this depends on the prepared display; nothing is captured.
 //  - keep(): a capture leaves its device for the next capture (a resize
 //    restart, an encode-scale rebuild) instead of releasing it.
@@ -42,6 +43,7 @@ struct CaptureDeviceAccess {
   std::function<bool(ID3D11Device*)> removed;
   std::function<void(ID3D11Device*)> warmCapture;                 // optional
   std::function<void()> warmAudio;                                // optional
+  std::function<void(ID3D11Device*)> warmEncoder;                 // optional; runs while the device may be in use already
 };
 // A capture waits at most this long for a warm-up still creating its device;
 // then it creates its own, as before.
@@ -72,19 +74,22 @@ class CaptureDevices {
     creating_ = true; const uint64_t started = generation_;
     try {
       thread_ = std::thread([this, audio, started] {
-        Device created;
+        Device created, encoding;
         try { if (access_.create) created = access_.create(); } catch (...) { created.reset(); }
         try { if (access_.warmCapture && created) access_.warmCapture(created.get()); } catch (...) {}
         {
           std::lock_guard guard(mutex_);
           // A keep() or take() since the start wins; this device is dropped.
-          if (!device_ && generation_ == started) device_ = std::move(created);
+          if (!device_ && generation_ == started) { if (access_.warmEncoder) encoding = created; device_ = std::move(created); }
           creating_ = false;
         }
         ready_.notify_all();
         created.reset();
-        // Only loads the audio engine; the capture may already run beside it.
+        // Both only load something; the capture and the stream's own encoder may already run beside them.
+        std::thread encoder;
+        try { if (encoding) encoder = std::thread([this, &encoding] { try { access_.warmEncoder(encoding.get()); } catch (...) {} }); } catch (...) {}
         try { if (audio && access_.warmAudio) access_.warmAudio(); } catch (...) {}
+        if (encoder.joinable()) encoder.join();
       });
     } catch (...) { creating_ = false; }
   }
@@ -144,6 +149,8 @@ void retryWgcOnDevice(CaptureDevices& devices, CaptureDevices::Device device, On
 }
 // The worker's devices: media.cpp's own capture device creation and checks.
 inline CaptureDeviceAccess windowsCaptureDeviceAccess() {
-  return {createWarmCaptureDevice, captureDeviceAdapter, defaultCaptureAdapter, captureDeviceRemoved, warmCaptureRuntime, warmLoopbackAudio};
+  // Two threads use the device once it is handed on, the stream's and warmGpuEncoder's: its context is serialized before.
+  return {createWarmCaptureDevice, captureDeviceAdapter, defaultCaptureAdapter, captureDeviceRemoved,
+    [](ID3D11Device* device) { shareCaptureDevice(device); warmCaptureRuntime(device); }, warmLoopbackAudio, warmGpuEncoder};
 }
 }  // namespace host

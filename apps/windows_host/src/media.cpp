@@ -732,6 +732,15 @@ void warmCaptureRuntime(ID3D11Device* device){
     if(device&&SUCCEEDED(device->QueryInterface(IID_PPV_ARGS(&dxgi))))(void)CreateDirect3D11DeviceFromDXGIDevice(dxgi.Get(),inspectable.put());
   }catch(...){ }
 }
+void warmGpuEncoder(ID3D11Device* device){
+  const auto adapter=captureDeviceGpuAdapter(device);if(!adapter)return;
+#ifdef MULTITAP_X264
+  if(x264testing::configurationProvider.load())return;
+#endif
+  struct Apartment{HRESULT entered=CoInitializeEx(nullptr,COINIT_MULTITHREADED);~Apartment(){if(SUCCEEDED(entered))CoUninitialize();}}apartment;
+  // An encoder that cannot open says the same again to the stream's own, where it is handled and recorded.
+  try{const auto selection=gpu::configuredSelection();if(selection.mode!=gpu::Mode::disabled)(void)gpu::createEncoder(320,192,60,2000000,selection,adapter,device);}catch(...){ }
+}
 std::shared_ptr<void> openCaptureService(){
   using namespace winrt::Windows::Graphics::Capture;
   // The item is a proxy of this process's multithreaded apartment, which has to outlive the thread that asked.
