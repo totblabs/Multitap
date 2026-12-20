@@ -26,6 +26,7 @@ const actions = {
   cutTwice: [1, async () => { await stream.cut(); return { ms: await stream.cut() }; }],
   away: [1, async () => ({ ms: await stream.cut(3000 + roll(9000)) })],
   cutHost: [2, async () => ({ ms: await stream.cutHost() })],
+  restart: [1, async () => { const { dials, pictureMs } = await stream.restart(1000 + roll(4000)); return { ms: pictureMs, dials }; }],
   again: [3, async () => { await stream.stop(); const { sessions } = await until('the session to be gone', 10_000, async () => { const s = await state(); return s.sessions.length === 0 && s; }).then(v => v.value); await sleep(roll(8000)); stream = await start(); return { firstPictureMs: stream.firstPictureMs, sessions: sessions.length }; }],
 };
 const only = (process.argv[7] ?? '').split(',').filter(Boolean); for (const name of only) if (!actions[name]) throw Error(`no action ${name}`);

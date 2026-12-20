@@ -1499,7 +1499,16 @@ class RemoteSession extends ChangeNotifier {
       canRetry &&
       !_transportRetryBlocked &&
       !SessionFailure.blocksAutomaticReconnect(diagnosticCode) &&
-      (endedByHostLoss || SessionFailure.transientTransportEnd(diagnosticCode));
+      (endedByHostLoss ||
+          decoderLost ||
+          SessionFailure.transientTransportEnd(diagnosticCode));
+
+  /// This device's video decoder stopped after it had shown the stream: its
+  /// service ended, Android gave it to another app, the graphics card was
+  /// reset. A new connection starts a new one. Without a first picture the
+  /// stream itself may be what the decoder cannot take: that stays an end.
+  bool get decoderLost =>
+      _closed && _hasPresentedFrame && diagnosticCode == 'decoder_failed';
   bool get resizing =>
       _resize != null || _outputChange != null || _capacityPending;
   bool get canResizeTracks => connection.profileTracks && _tracks != null;

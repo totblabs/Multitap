@@ -36,6 +36,10 @@ class AndroidNativeFake {
   final frames = <List<int>>[];
   int lease = 0, decoded = 0, wirePackets = 0, fullAnswered = 0;
 
+  /// The decoder of this lease stopped: AndroidMedia.kt answers its packets
+  /// with decoder_failed and `stats` with an error. The next start has another.
+  int failedLease = 0;
+
   /// audio-stats-v1 members of each `stats` answer. AndroidMedia.kt reports
   /// its AndroidAudioTrim counters, which count for the whole app.
   Map<String, Object> audio = const {};
@@ -67,6 +71,7 @@ class AndroidNativeFake {
       return _answer(4);
     }
     if (wireLease != lease) return _answer(2);
+    if (failedLease == lease) return _answer(3);
     if (fullAnswers > 0) {
       fullAnswers--;
       fullAnswered++;
@@ -113,7 +118,7 @@ class AndroidNativeFake {
           return {
             'decodedFrames': decoded,
             'textureFrames': decoded,
-            'error': 0,
+            'error': failedLease == lease ? -1 : 0,
             'audioError': 0,
             'audioPlayedFrames': 0,
             'inputFrames': delivered,

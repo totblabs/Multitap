@@ -2,15 +2,20 @@
 // machine's, an administrator who approves the Host's connection request, and an account the desktop is assigned to.
 // Memory database, throwaway accounts, loopback only.
 //   node server.mjs <public origin> <this machine's SMBIOS UUID> [control port] [line]
-// The control port (loopback only) answers GET /state, GET /events (what the app reported), POST /approve, POST /cut (every client socket), POST /cut-host and POST /cut-tracks.
+// The control port (loopback only) answers GET /state, GET /events (what the app reported), POST /approve, POST /cut (every client socket), POST /cut-host, POST /cut-tracks
+// and POST /restart?away=<ms>: the server stops as a process told to, is away for so long, and the next one starts (restart-resume-v1).
 // With "line" everything but the Host's and the administrator's own connections goes over a line that can be made bad: POST /line/<name>, GET /line (line.mjs).
 import { randomBytes } from 'node:crypto';
 import { createServer } from 'node:http';
 import { once } from 'node:events';
+import { mkdtempSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 import { Vault } from '../../server/src/vault.mjs';
 import { Store } from '../../server/src/store.mjs';
 import { buildServer, VERSION } from '../../server/src/http.mjs';
 import { hashPassword } from '../../server/src/security.mjs';
+import { saveCarried, takeCarried } from '../../server/src/session-carry.mjs';
 import { Line, seeded } from './line.mjs';
 
 const [publicOrigin, machineUuid, controlPort = '8181', withLine] = process.argv.slice(2);
@@ -31,13 +36,22 @@ const listDesktops = store.listDesktops.bind(store);
 store.listDesktops = id => listDesktops(id).map(({ hostMachineTag, ...row }) => row);
 const proxmox = { inventory: async () => [vm], machineIdentity: async () => ({ machineUuid: vm.machineUuid, pveOsType: 'win11', osFamily: 'windows', osSource: 'proxmox-config' }) };
 const port = Number(new URL(publicOrigin).port || 80), line = withLine === 'line' ? new Line(seeded(1)) : null, inner = line ? port + 10 : port;
-const server = await buildServer({ store, vault, proxmox, publicOrigin, allowInsecureHttp: true,
-  relayOptions: { udp: { host: '127.0.0.1', port: port + 2, media: true, logger: console,
+const directory = mkdtempSync(join(tmpdir(), 'multitap-probe-')); let server;
+async function start() {
+const next = await buildServer({ store, vault, proxmox, publicOrigin, allowInsecureHttp: true,
+  relayOptions: { carried: takeCarried(directory), udp: { host: '127.0.0.1', port: port + 2, media: true, logger: console,
     relays: { host: [{ host: '127.0.0.1', port: port + 2 }], client: [{ host: '127.0.0.1', port: line ? port + 3 : port + 2 }] } } },
   logger: { error: (...a) => say('broker error', ...a) } });
-server.prependListener('request', q => say('http', q.method, q.url.split('?')[0]));
-server.prependListener('upgrade', q => say('upgrade', q.url.split('?')[0].replace(/[0-9a-f-]{36}/, ':id')));
-server.listen(inner, '127.0.0.1'); await once(server, 'listening');
+next.prependListener('request', q => say('http', q.method, q.url.split('?')[0]));
+next.prependListener('upgrade', q => say('upgrade', q.url.split('?')[0].replace(/[0-9a-f-]{36}/, ':id')));
+next.listen(inner, '127.0.0.1'); await once(next, 'listening'); server = next;
+}
+await start();
+async function restart(away) {
+  const old = server, began = performance.now(), since = () => Math.round(performance.now() - began); server = null; say('the server stops');
+  const streams = old.relay.carry(value => saveCarried(directory, value)); await new Promise(done => old.close(done)); const stoppedMs = since();
+  await new Promise(done => setTimeout(done, away)); await start(); say('the next server runs'); return { streams, taken: server.relay.carriedSessions, stoppedMs, awayMs: since() };
+}
 if (line) { line.udp(port + 3, port + 2); await once(line.tcp(port, inner, first => /^[A-Z]+ \/api\/v1\/(hosts|admin)\//.test(first)), 'listening'); }
 say('broker', VERSION, 'ready on', publicOrigin);
 
@@ -57,6 +71,7 @@ async function approve() {
   return { step: 'approve', status: approved.status, body: approved.body, code: waiting.verificationCode, hostname: waiting.hostname, version: waiting.version, matchState: waiting.matchState };
 }
 const state = () => {
+  if (!server) return { version: VERSION, host: { connected: false }, sessions: [], events: [], hostRows: [] };
   const host = server.relay.hosts.get('pve-60000');
   return { version: VERSION, host: host ? { connected: true, version: host.version, capabilities: host.capabilities } : { connected: false },
     sessions: [...server.relay.sessions.values()].map(s => ({ id: s.id, attached: !!s.ws, ready: s.streamReady === true })),
@@ -74,6 +89,7 @@ createServer(async (q, r) => {
     if (q.method === 'POST' && q.url === '/cut-host') { const h = server.relay.hosts.get('pve-60000'); h?.ws?._socket?.destroy(); return answer(200, { cut: h ? 1 : 0 }); }
     // Two monitors: the Host's own socket for their pictures.
     if (q.method === 'POST' && q.url === '/cut-tracks') { let n = 0; for (const s of server.relay.sessions.values()) if (s.trackTunnel) { s.trackTunnel._socket?.destroy(); n++; } return answer(200, { cut: n }); }
+    if (q.method === 'POST' && q.url.startsWith('/restart')) return answer(200, await restart(Number(new URL(q.url, publicOrigin).searchParams.get('away') ?? 3000)));
     if (line && q.method === 'POST' && q.url.startsWith('/line/')) { line.use(q.url.slice(6)); return answer(200, line.state()); }
     if (line && q.method === 'GET' && q.url === '/line') return answer(200, line.state());
     answer(404, {});
