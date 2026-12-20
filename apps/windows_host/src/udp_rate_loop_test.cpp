@@ -118,6 +118,8 @@ struct Scenario {
   // office-rate-v1 (bitrate_controller.hpp, tile_link_budget.hpp). false: a Host before 1.1.82, whose tile packets
   // and bucket were 256 KB at any rate.
   bool officeRule = true;
+  int pagePictures = 6;  // of full size, at the start of a page
+  bool spareRule = true;  // repair-spare-v1 (udp_media.hpp). false: a Host before 1.1.95
 };
 struct Result {
   std::vector<double> targetMbps, sentMbps, arrivedMbps;  // per second
@@ -143,6 +145,8 @@ struct Result {
   int gaps50 = 0, hitchesLate = 0, recoveriesLate = 0; uint64_t edges = 0, floors = 0;
   // Office work: how long each page took from its change until the client had all its tiles, in ms, and when.
   std::vector<std::pair<uint64_t, double>> pages; int tilesRefused = 0;
+  // The large pictures of office work: how many reached the client (they, or a newer one) 100 ms and 250 ms after they were made.
+  int pictures = 0, late100 = 0, late250 = 0; double worstMs = 0; uint64_t refused = 0, repaired = 0;
   double pageMs(uint64_t from, uint64_t to, double share) const { std::vector<double> v; for (const auto& [at, took] : pages) if (at >= from && at < to) v.push_back(took); if (v.empty()) return 0; std::sort(v.begin(), v.end()); return v[std::min(v.size() - 1, size_t(share * double(v.size())))]; }
   std::vector<uint32_t> queueBins = std::vector<uint32_t>(6001, 0);
   std::vector<uint32_t> earlyBins = std::vector<uint32_t>(6001, 0);
@@ -205,6 +209,7 @@ Result simulate(const Scenario& s, uint64_t seed) {
   host::PathFrameRate ladder(s.fps); int paced = s.fps; const double least = s.encoderLeast * s.width * s.height / 8;
   Sender sender(controller.target(), 1000, [&] { return random() | 1; });
   std::map<uint64_t, uint64_t> made;  // game pictures on their way: when each was captured
+  sender.spareRepairs(s.spareRule);
   Receiver receiver(1, 1000, s.parity); Receiver::Output out; Plain plain;
   Link forward(seed + 1, s.capacity, s.rttUs / 2, s.queueUs, s.lossPct), reverse(seed + 2, [](uint64_t) { return 1e9; }, s.rttUs / 2, 0, s.reportLossPct);
   if (!s.pauses.empty()) { forward.pauses(s.pauses, s.pauseUs, s.holdBytes); reverse.pauses(s.pauses, s.pauseUs, size_t(1) << 30); }
@@ -270,7 +275,7 @@ Result simulate(const Scenario& s, uint64_t seed) {
       } else if (content == Content::office) {
         if (now >= nextPage) {
           if (!pageLeft && tilesOut.empty()) pageAt = now;  // a page turned before the last was whole counts from that one
-          pageLeft = size_t(double(s.pageTiles) * (0.4 + 1.2 * uniform())); pageFrames = s.scrollUs && ++pageCount % 3 == 0 ? int(s.scrollUs / frameUs) : 6; tilesOut.clear(); nextPage = now + uint64_t(double(s.pageUs) * (0.5 + uniform()));
+          pageLeft = size_t(double(s.pageTiles) * (0.4 + 1.2 * uniform())); pageFrames = s.scrollUs && ++pageCount % 3 == 0 ? int(s.scrollUs / frameUs) : s.pagePictures; tilesOut.clear(); nextPage = now + uint64_t(double(s.pageUs) * (0.5 + uniform()));
         }
         // A picture of a new page fills the encoder's budget; then the screen rests and its tiles may go.
         if (pageFrames > 0) { --pageFrames; size = size_t(budget * (0.8 + 0.3 * uniform())); pageSettles = now + std::max<uint64_t>(30 * ms, 2 * frameUs); }
@@ -307,6 +312,7 @@ Result simulate(const Scenario& s, uint64_t seed) {
         recentPts.push_back(pts); if (recentPts.size() > 16) recentPts.erase(recentPts.begin());
         if (longTerm) { const auto mark = longTerm->due(pts, idr); longTerm->encoded(pts, idr, mark); }
         if (content == Content::game) { ++r.generated; made[pts] = now; }
+        if (content == Content::office && size > 20000) { ++r.pictures; made[pts] = now; }
         controller.sent(now, true, epoch, pts, size + 12, false);
         if (onUdp) {
           const auto admitted = sender.video(media(idr, epoch, pts, size), idr, recovery);
@@ -385,6 +391,7 @@ Result simulate(const Scenario& s, uint64_t seed) {
     for (const auto& m : out.messages) {
       if (!m.video) continue;
       if (content == Content::office) {
+        for (auto at = made.begin(); at != made.end() && at->first <= m.pts; at = made.erase(at)) { const double age = double(now - at->second) / 1000; r.late100 += age >= 100; r.late250 += age >= 250; r.worstMs = std::max(r.worstMs, age); }
         for (size_t n = 0; n < tilesOut.size(); ++n) if (tilesOut[n].pts == m.pts) { tilesOut.erase(tilesOut.begin() + int64_t(n)); if (!pageLeft && tilesOut.empty() && pageFrames == 0) r.pages.push_back({pageAt, double(now - pageAt) / 1000}); break; }
       }
       if (content == Content::game) {
@@ -436,7 +443,7 @@ Result simulate(const Scenario& s, uint64_t seed) {
       sentBytes = arrivedBytes = 0; lostNow = keysNow = 0; secondAt += second;
     }
   }
-  r.edges = controller.edges(); r.floors = controller.floors();
+  r.edges = controller.edges(); r.floors = controller.floors(); r.refused = sender.stats().refused; r.repaired = sender.stats().repairs;
   return r;
 }
 
@@ -536,6 +543,34 @@ void officeRuns() {
   officeHeader();
   for (const auto& c : cases) { officeRun(c, false); officeRun(c, true); }
 }
+
+// repair-spare-v1 (udp_media.hpp): a page of a large desktop is a few pictures of a quarter megabyte, and a run of their
+// datagrams does not arrive.
+struct Flip { const char* name; double mbps; uint64_t queueUs; int fps, pictures, startMbps, rttMs; uint64_t goneUs = 0; bool game = false; uint64_t scrollUs = 0; };
+void flipHeader() { std::printf("%-36s %-12s %7s %8s %8s %7s %8s %8s %8s %7s %6s %6s %7s\n", "pages of a large desktop, 120 s x5", "", "target", "pictures", "over 100", "250 ms", "worst ms", "refused", "repairs", "dropped", "IDRs", "P ans.", "page 95"); }
+struct FlipSum { int pictures = 0, late100 = 0, late250 = 0, dropped = 0, idrs = 0, recoveries = 0, wss = 0; double worst = 0, target = 0, page = 0; uint64_t refused = 0, repaired = 0; };
+FlipSum flipRun(const Flip& c, bool rule) {
+  FlipSum sum; auto& [pictures, late100, late250, dropped, idrs, recoveries, wss, worst, target, page, refused, repaired] = sum;
+  for (int seed = 0; seed < 5; ++seed) {
+    Scenario s; s.name = c.name; s.width = 2100; s.height = 1286; s.fps = c.fps; s.start = c.startMbps * 1000000; s.durationUs = 120 * second; s.rttUs = uint64_t(c.rttMs) * ms; s.queueUs = c.queueUs; s.silentRetries = 2; s.keyOnProof = true; s.spareRule = rule;
+    s.capacity = [m = c.mbps](uint64_t) { return m * 1e6; }; s.audioUs = 10 * ms; s.pagePictures = c.pictures; s.scrollUs = c.scrollUs; if (!c.game) s.content = [](uint64_t) { return Content::office; };
+    if (c.goneUs) s.lossAt = [gone = c.goneUs, seed](uint64_t at) { const uint64_t spell = at / (500 * ms); uint64_t x = (spell + 1) * 0x9e3779b97f4a7c15ull + uint64_t(seed); x ^= x >> 31; x *= 0xbf58476d1ce4e5b9ull; x ^= x >> 29; const uint64_t from = spell * 500 * ms + x % (400 * ms); return at >= from && at < from + gone ? 100.0 : 0.0; };
+    const Result r = simulate(s, 0x5eed + uint64_t(seed) * 7919);
+    if (c.game) { pictures += r.generated; late100 += r.hitches; late250 += r.stalls; worst = std::max(worst, double(r.longestStallUs) / 1000); } else { pictures += r.pictures; late100 += r.late100; late250 += r.late250; worst = std::max(worst, r.worstMs); page += r.pageMs(5 * second, 120 * second, 0.95) / 5; }
+    target += r.mean(r.targetMbps, 10 * second, 120 * second) / 5; dropped += r.lost(0, 120 * second); idrs += r.idrs; recoveries += r.recoveries; refused += r.refused; repaired += r.repaired; wss += r.wssUs > second;
+  }
+  std::printf("%-36s %-12s %7.1f %8d %8d %7d %8.0f %8llu %8llu %7d %6d %6d %7.0f\n", c.name, rule ? "as built" : "Host 1.1.94", target, pictures, late100, late250, worst, (unsigned long long)refused, (unsigned long long)repaired, dropped, idrs, recoveries, page);
+  return sum;
+}
+std::vector<Flip> flipCases() {
+  return {
+      Flip{"62 Mbps, 20 ms queue, 25 fps x3", 62, 20 * ms, 25, 3, 55, 9}, Flip{"62 Mbps, 20 ms queue, 60 fps x6", 62, 20 * ms, 60, 6, 55, 9}, Flip{"62 Mbps, 10 ms queue, 25 fps x3", 62, 10 * ms, 25, 3, 55, 9}, Flip{"62 Mbps, 40 ms queue, 25 fps x3", 62, 40 * ms, 25, 3, 55, 9},
+      Flip{"200 Mbps, gone 10 ms, 25 fps x3", 200, 20 * ms, 25, 3, 55, 9, 10 * ms}, Flip{"200 Mbps, gone 25 ms, 25 fps x3", 200, 20 * ms, 25, 3, 55, 9, 25 * ms}, Flip{"62 Mbps, gone 25 ms, 25 fps x3", 62, 20 * ms, 25, 3, 55, 9, 25 * ms}, Flip{"62 Mbps, gone 25 ms, 60 fps x6", 62, 20 * ms, 60, 6, 55, 9, 25 * ms},
+      Flip{"30 Mbps, gone 25 ms, 60 fps x6", 30, 20 * ms, 60, 6, 25, 25, 25 * ms}, Flip{"12 Mbps, 20 ms queue, 60 fps x6", 12, 20 * ms, 60, 6, 20, 25}, Flip{"62 Mbps, scrolls", 62, 20 * ms, 60, 6, 55, 9, 0, false, 1500 * ms},
+      Flip{"game at 144, 60 Mbps", 60, 20 * ms, 144, 6, 55, 9, 0, true}, Flip{"game at 144, 60 Mbps, gone 25 ms", 60, 20 * ms, 144, 6, 55, 9, 25 * ms, true}, Flip{"game at 60, 20 Mbps, gone 25 ms", 20, 20 * ms, 60, 6, 20, 9, 25 * ms, true}};
+}
+// --flips: the table alone; nothing is required.
+void flipRuns() { flipHeader(); for (const auto& c : flipCases()) for (const bool rule : {false, true}) flipRun(c, rule); }
 
 // path-floor-v1: the way becomes longer at 60 s, or a queue of ours stands; a Host before 1.1.88 against this one.
 struct Longer { const char* name; bool office; int fps; double demandMbps; std::function<double(uint64_t)> mbps; std::function<uint64_t(uint64_t)> delay; uint64_t queueUs = 40000; uint64_t scrollUs = 0; double reportLossPct = 0; };
@@ -678,6 +713,7 @@ int main(int argc, char** argv) {
     if (argc == 2 && std::string(argv[1]) == "--quality") { qualityRuns(); return 0; }
     if (argc == 2 && std::string(argv[1]) == "--quality-startup") { qualityRuns(true); return 0; }
     if (argc == 2 && std::string(argv[1]) == "--office") { officeRuns(); return 0; }
+    if (argc == 2 && std::string(argv[1]) == "--flips") { flipRuns(); return 0; }
     if (argc == 2 && std::string(argv[1]) == "--late") { lateRuns(); return 0; }
     if (argc == 2 && std::string(argv[1]) == "--floor") { longerRuns(); return 0; }
     if (argc == 2 && std::string(argv[1]) == "--lossy") { lossyRuns(); return 0; }
@@ -1129,6 +1165,14 @@ int main(int argc, char** argv) {
       require(built.wssUs <= 2 * second && built.stalls <= none.stalls + 1 && built.arrived >= 0.97 * none.arrived, name + ": parity cost the stream its line");
       require(built.median <= 0.8 * none.median && built.p95 <= 0.85 * none.p95 && built.gaps50 * 3 <= none.gaps50 && built.hitches * 2 <= none.hitches + 4, name + ": every loss still cost a round trip");
     }
+    flipHeader(); FlipSum all[2];
+    for (const auto& c : flipCases()) {
+      const FlipSum before = flipRun(c, false), built = flipRun(c, true); const std::string name = c.name;
+      require(built.wss == 0, name + ": the stream left UDP");
+      require(built.late250 <= before.late250 + 1 && built.late100 <= before.late100 + std::max(6, before.late100 / 5) && built.target >= 0.75 * before.target, name + ": repairs from what the stream left cost it something");
+      if (!c.game) for (int k = 0; k < 2; ++k) { const FlipSum& one = k ? built : before; all[k].late100 += one.late100; all[k].late250 += one.late250; all[k].refused += one.refused; all[k].dropped += one.dropped; }
+    }
+    require(all[1].late100 * 10 <= all[0].late100 * 7 && all[1].late250 * 10 <= all[0].late250 * 7 && all[1].refused * 2 <= all[0].refused, "pages: lost runs of a page still held the picture up");
     if (failures) { std::printf("udp-rate-loop: %d checks FAILED\n", failures); return 1; }
     std::printf("udp-rate-loop: %lld checks passed\n", checks);
     return 0;
