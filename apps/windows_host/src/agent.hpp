@@ -77,6 +77,10 @@ namespace host {
 inline void recordPathEdge(const PathEdgeGate::Row& row) noexcept {
   recordHostEvent("hostAction",{{"action",pathEdgeAction},{"ok",true},{"expected",row.kbps},{"stale",row.queueMs},{"items",row.more}});
 }
+// path-floor-v1 (path_edge_record.hpp): the path had become longer; its delay no longer counts as a queue.
+inline void recordPathFloor(const PathEdgeGate::Row& row) noexcept {
+  recordHostEvent("hostAction",{{"action",pathFloorAction},{"ok",true},{"expected",row.kbps},{"stale",row.queueMs},{"items",row.more},{"format",row.noiseMs}});
+}
 // office-rate-v1 (office_rate_record.hpp), the same.
 inline void recordOfficeRate(const OfficeRateGate::Row& row) noexcept {
   recordHostEvent("hostAction",{{"action",officeRateAction},{"ok",true},{"expected",row.kbps},{"stale",row.fromKbps},{"format",row.paceKbps},{"items",row.proofs},{"cause",row.pacings},{"error",row.backlogs}});
@@ -172,6 +176,9 @@ class AgentBridge {
   // tiles-keep-v1, right before `recover` for the same LOSS: the client took no tile packet from this
   // sequence on (lossless_tile_source.hpp, lost). Any Agent thread; only store it.
   virtual void tilesLost(uint32_t) {}
+  // tiles-hold-v1: the stream's media is about to go on UDP; no tiles are added for a moment (lossless_tile_source.hpp,
+  // hold). Any Agent thread; only store it.
+  virtual void holdTiles() {}
 };
 // hostAction 241 stage: why the Host closed an established broker channel
 // (labels: server/admin/js/labels.js hostChannelCloseCodes). Index 0 unused.
@@ -452,6 +459,7 @@ class Agent {
   uint64_t losslessResyncTestCount(const std::string& session)const{return losslessResync(session);}
   bool losslessKeepTestRequested(const std::string& session)const{return losslessKeep(session);}
   uint32_t publicationTestTilesLost(){return tilesLostRequested_.load();}
+  bool publicationTestTilesHeld(){return tilesHoldRequested_.load();}
   // The send loop's diagnostics step, and the wait the connection end does.
   void diagnosticsTestTick(){collectDiagnostics();}
   void diagnosticsTestJoin(){joinDiagnostics();}
@@ -792,6 +800,7 @@ class Agent {
   std::atomic<uint64_t> recoverRequested_{0};
   // tiles-keep-v1: with a LOSS, the first tile packet the client did not take (0: not known or none). The oldest waiting.
   std::atomic<uint32_t> tilesLostRequested_{0};
+  std::atomic<bool> tilesHoldRequested_{false};  // tiles-hold-v1
   void requestTilesLost(uint32_t from) {
     uint32_t seen = tilesLostRequested_.load();
     while (from && (!seen || from < seen) && !tilesLostRequested_.compare_exchange_weak(seen, from)) {}
@@ -926,7 +935,7 @@ class Agent {
       const auto input=grant->direct?std::make_shared<DirectInputDispatcher>([this](const DirectInputItem& item){directInput(item);}):nullptr;
       directInput_.store(input);
       auto leg=UdpProbeLeg::start(std::move(*grant),{[](uint32_t stage,uint32_t relay){recordHostEvent("hostAction",{{"action",udpProbeAction},{"stage",stage},{"error",relay},{"ok",stage==udpStageBound}});},udpResolveRelay,
-        {[this]{bridge_->keyFrame();},[this](uint64_t rtt,uint32_t received,uint32_t lost,uint32_t arrivedBytes,uint32_t sentBytes,uint32_t lateUs){const int target=adaptive_.udpFeedback(rtt,received,lost,arrivedBytes,sentBytes,lateUs);if(const auto edge=adaptive_.takeEdge())recordPathEdge(*edge);if(const auto office=adaptive_.takeOffice())recordOfficeRate(*office);return target;},[this]{adaptive_.udpBacklog();},[this](bool onUdp){adaptive_.udpPath(onUdp);return adaptive_.target();},[this](uint64_t lastGood){bridge_->recover(lastGood);},[this,session=sessionId_](const std::string& address,uint16_t port){text("{\"type\":\"udp.local\",\"protocol\":\"udp-direct-v1\",\"sessionId\":"+jsonQuote(session)+",\"address\":"+jsonQuote(address)+",\"port\":"+std::to_string(port)+"}");},[this,session=sessionId_](const std::string& address,uint16_t port){text("{\"type\":\"udp.local\",\"protocol\":\"udp-direct-v1\",\"candidateType\":\"srflx\",\"sessionId\":"+jsonQuote(session)+",\"address\":"+jsonQuote(address)+",\"port\":"+std::to_string(port)+"}");},[input,relative=udpRelativeAllowed_](uint32_t sequence,uint16_t,const std::string& body){try{if(input&&validDirectInput(JsonParser::parse(body),relative))input->submit(false,{sequence,body,hostMonotonicUs()});}catch(...){}},[this](uint32_t from){bridge_->tilesLost(from);},[this]{return adaptive_.udpPace();}},
+        {[this]{bridge_->keyFrame();},[this](uint64_t rtt,uint32_t received,uint32_t lost,uint32_t arrivedBytes,uint32_t sentBytes,uint32_t lateUs){const int target=adaptive_.udpFeedback(rtt,received,lost,arrivedBytes,sentBytes,lateUs);if(const auto edge=adaptive_.takeEdge())recordPathEdge(*edge);if(const auto floor=adaptive_.takeFloor())recordPathFloor(*floor);if(const auto office=adaptive_.takeOffice())recordOfficeRate(*office);return target;},[this]{adaptive_.udpBacklog();},[this](bool onUdp){adaptive_.udpPath(onUdp);return adaptive_.target();},[this](uint64_t lastGood){bridge_->recover(lastGood);},[this,session=sessionId_](const std::string& address,uint16_t port){text("{\"type\":\"udp.local\",\"protocol\":\"udp-direct-v1\",\"sessionId\":"+jsonQuote(session)+",\"address\":"+jsonQuote(address)+",\"port\":"+std::to_string(port)+"}");},[this,session=sessionId_](const std::string& address,uint16_t port){text("{\"type\":\"udp.local\",\"protocol\":\"udp-direct-v1\",\"candidateType\":\"srflx\",\"sessionId\":"+jsonQuote(session)+",\"address\":"+jsonQuote(address)+",\"port\":"+std::to_string(port)+"}");},[input,relative=udpRelativeAllowed_](uint32_t sequence,uint16_t,const std::string& body){try{if(input&&validDirectInput(JsonParser::parse(body),relative))input->submit(false,{sequence,body,hostMonotonicUs()});}catch(...){}},[this](uint32_t from){bridge_->tilesLost(from);},[this]{return adaptive_.udpPace();},[this]{bridge_->holdTiles();}},
         [](uint32_t stage,uint32_t reason,uint32_t cause){recordHostEvent("hostAction",{{"action",udpPathAction},{"stage",stage},{"error",reason},{"cause",cause},{"ok",stage!=udpPathOnWss}});},recordCardGap});
       if(auto old=udpProbe_.exchange(std::move(leg)))old->close();
     } catch (...) { }
@@ -1113,7 +1122,7 @@ class Agent {
     { std::lock_guard lock(queueMutex_); queue_.clear(); }
     { std::lock_guard lock(dropMutex_); dropReported_ = false; droppedVideo_ = droppedOther_ = 0; }
     audioSend_.clear();
-    keyFrameRequested_ = false; recoverRequested_ = 0; tilesLostRequested_ = 0;
+    keyFrameRequested_ = false; recoverRequested_ = 0; tilesLostRequested_ = 0; tilesHoldRequested_ = false;
     sessionId_.clear();
   }
   // The session worker's start. What startStream throws before its capture thread runs (the checks of the
@@ -1281,8 +1290,8 @@ class Agent {
          if(warmDevice){shareCaptureDevice(warmDevice.get());const auto adapter=captureDeviceGpuAdapter(warmDevice.get());earlyEncoder.begin(adapter,warmDevice.get(),[&encoderSlot,width,height,fps,applied,adapter,device=warmDevice]{
            struct Apartment{HRESULT entered=CoInitializeEx(nullptr,COINIT_MULTITHREADED);~Apartment(){if(SUCCEEDED(entered))CoUninitialize();}}apartment;
            encoderSlot.emplace(width, height, fps, applied,EncoderTuning{},EncoderBackend::automatic,adapter,device.get());});}
-         captureSlot.emplace(width, height, source, std::move(warmDevice));mediaStages.captureMs=resizeStageMs(step,std::chrono::steady_clock::now());
-         const auto built=captureSlot->buildStages();mediaStages.capGdiMs=built.gdiMs;mediaStages.capDeviceMs=built.deviceMs;mediaStages.capItemMs=built.itemMs;mediaStages.capPoolMs=built.poolMs;mediaStages.capSessionMs=built.sessionMs;mediaStages.capStartMs=built.startMs;}
+         mediaStages.capHold=captureService_.standing();captureSlot.emplace(width, height, source, std::move(warmDevice));mediaStages.captureMs=resizeStageMs(step,std::chrono::steady_clock::now());
+         const auto built=captureSlot->buildStages();mediaStages.capGdiMs=built.gdiMs;mediaStages.capDeviceMs=built.deviceMs;mediaStages.capItemMs=built.itemMs;mediaStages.capPoolMs=built.poolMs;mediaStages.capSessionMs=built.sessionMs;mediaStages.capStartMs=built.startMs;mediaStages.capListMs=built.listMs;}
         Capture& capture=*captureSlot;
         // capture_wgc_retry.hpp: WGC made while Windows still applies the new mode can fail and leave a GDI copy (17-33 ms a
         // frame). A start or a resize tries again a few times before the encoder opens on the capture's device; a capture
@@ -1722,8 +1731,11 @@ class Agent {
           const auto collect=[&]{encoder.encode(encoderInput,uint64_t(pts),[&](Frame output){outputs.push_back(std::move(output));});};
           // A GPU tick never has tiles wanted; it can only retire them.
           if(lossless)lossless->moves(losslessMoves(session));
+          // tiles-hold-v1: until the key frame the media path asks for next is coded: the stream goes on UDP with it.
+          if(tilesHoldRequested_.exchange(false)&&lossless)lossless->hold(tileHoldUs);
           if(lossless&&!gpuPicture)tiled=losslessStreamTick(*lossless,losslessRetired,tilesWanted,*losslessHelper,composed,encodePolicy,frame,uint64_t(pts),collect,force);
           else if(lossless)tiled=losslessRetireTick(*lossless,losslessRetired,[&](bool forced){return encodePolicy.prepareChanged(capture.gpuPictureChanged(),uint64_t(pts),forced);},uint64_t(pts),collect,force);
+          if(keyFrame&&lossless)lossless->release();
           if(tiled){
             losslessMs+=tiled->tileMs;submitted=tiled->decision.submit;changedTick=tiled->decision.contentChanged;sentMore=tiled->payload.has_value()||(submitted&&(!tiled->decision.refresh||tiled->decision.forced));
             inputLatency_.submitted(uint64_t(pts),tiled->decision.contentChanged);
@@ -2060,6 +2072,8 @@ class Agent {
     // The service's send queue dropped video of this session (service.hpp
     // forwards it to the worker): the capture loop codes its next frame as an IDR.
     else if (type == "stream.keyframe") { if (bridge_) bridge_->keyFrame(); else { if (const auto* resend = std::get_if<bool>(&message.get("cursor").value); resend && *resend) cursorResend_ = true; keyFrameRequested_ = true; endRest(); } }
+    // tiles-hold-v1, the same way.
+    else if (type == "stream.tiles.hold") { if (!bridge_) tilesHoldRequested_ = true; }
     // udp-media-v1 LOSS, from the service (service.hpp) to the worker's capture loop only.
     else if (type == "stream.recover") {
       const double pts = message.get("pts").number(-1), tiles = message.get("tiles").number(0);

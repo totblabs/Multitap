@@ -135,6 +135,27 @@ int wmain(int argc,wchar_t** argv){
   Server channel(roots,"1.0.6");check(qa::feed(channel,"-6|shortcut-preflight-v1|client|1.0.6\n")==std::vector<std::string>{"payload-v1|ok\n"},"native preflight protocol");++checks;
   check(qa::feed(channel,"-6|shortcut-v1|client|1.0.6\n")==std::vector<std::string>{"payload-v1|ok\n"},"earlier shortcut upgrade");check(sameText(qa::readLink(old.path)->target,current+L"\\Multitap.exe"),"new target");++checks;
   check(qa::feed(channel,"-6|shortcut-restore-v1|client\n")==std::vector<std::string>{"payload-v1|ok\n"}&&*qa::readBytes(old.path)==original,"exact rollback");++checks;
+  // The Start menu: refused without a folder for it, written beside the desktop's, and no rollback of its own.
+  check(qa::feed(channel,"-6|start-menu-v1|client|1.0.6\n")==std::vector<std::string>{"payload-v1|error|shortcut_unavailable\n"},"a Start menu that is not known refused");++checks;
+  roots.startMenu=tree/L"StartMenu";roots.publicDesktop=tree/L"PublicDesktop";check(qa::makeDirectory(roots.startMenu)&&qa::makeDirectory(roots.publicDesktop),"menu folders");
+  const auto menuLink=roots.startMenu+L"\\Multitap.lnk",everyones=roots.publicDesktop+L"\\Multitap.lnk";
+  {Server menu(roots,"1.0.6");check(qa::feed(menu,"-6|start-menu-v1|client|1.0.6\n")==std::vector<std::string>{"payload-v1|ok\n"}&&sameText(qa::readLink(menuLink)->target,current+L"\\Multitap.exe")&&*qa::readBytes(old.path)==original,"the Start menu entry");++checks;
+   check(qa::feed(menu,"-6|start-menu-v1|client|1.0.6\n")==std::vector<std::string>{"payload-v1|ok\n"}&&qa::feed(menu,"-6|shortcut-restore-v1|client\n")==std::vector<std::string>{"payload-v1|error|shortcut_restore_unavailable\n"},"written again by an update; it is not what a rollback puts back");++checks;}
+  // Installed with another account's approval: the icon is on everyone's desktop.
+  roots.ownDesktop=roots.desktop;
+  {Roots shared=roots;placeIcon(shared,false);check(shared.desktop==roots.ownDesktop,"approved by the person at the screen: their own desktop");++checks;
+   placeIcon(shared,true);check(shared.desktop==roots.publicDesktop,"approved by another account: everyone's desktop");++checks;
+   install::removeOwnIcon(shared);check(plainFile(old.path),"the own icon stays while there is none on everyone's desktop");++checks;
+   Server channelShared(shared,"1.0.6");check(clientShortcutPreflight(shared).empty()&&qa::feed(channelShared,"-6|shortcut-v1|client|1.0.6\n")==std::vector<std::string>{"payload-v1|ok\n"}&&plainFile(everyones),"the icon on everyone's desktop");++checks;
+   Roots later=roots;placeIcon(later,false);check(later.desktop==roots.publicDesktop,"an update keeps the icon on everyone's desktop");++checks;
+   install::removeOwnIcon(roots);check(plainFile(old.path),"an icon of the own desktop is not removed for being there");++checks;
+   install::removeOwnIcon(later);check(!plainFile(old.path)&&plainFile(everyones),"one icon is left, on everyone's desktop");++checks;
+   check(qa::writeBytes(old.path,original),"the icon again on the own desktop, for the checks below and the removal");
+   // Another program's icon of this name on everyone's desktop.
+   const auto foreign=tree/L"Foreign";check(qa::makeDirectory(foreign)&&qa::writeBytes(foreign+L"\\Multitap.exe",qa::pattern(100,5))&&DeleteFileW(everyones.c_str()),"foreign program");
+   Shortcut other;other.path=everyones;other.boundary=foreign;other.target=foreign+L"\\Multitap.exe";other.icon=other.target;other.directory=foreign;check(WriteShortcut(other).ok,"foreign icon");const auto bytes=*qa::readBytes(everyones);
+   Roots kept=roots;placeIcon(kept,true);check(kept.desktop==roots.ownDesktop&&clientShortcutPreflight(kept).empty()&&*qa::readBytes(everyones)==bytes,"another program's icon is left alone and stops nothing");++checks;
+   check(DeleteFileW(everyones.c_str()),"foreign icon removed");check(qa::feed(channelShared,"-6|shortcut-v1|client|1.0.6\n")==std::vector<std::string>{"payload-v1|ok\n"},"the icon on everyone's desktop for the removal");}
   marker(leftover,L"multitap-client.json","OtherProduct","1.0.5");check(!clientShortcutPreflight(roots).empty()&&*qa::readBytes(old.path)==original,"foreign marker refused");++checks;
   marker(leftover,L"multitap-client.json","Multitap","1.0.4");check(!clientShortcutPreflight(roots).empty(),"wrong version refused");++checks;
   marker(leftover,L"multitap-client.json","Multitap","1.0.5");
@@ -160,6 +181,7 @@ int wmain(int argc,wchar_t** argv){
   const auto personal=perUser+L"\\settings.json",unknown=roots.programFiles+L"\\Multitap\\UserNotes";check(qa::writeBytes(personal,qa::pattern(20,8))&&qa::makeDirectory(unknown)&&qa::writeBytes(unknown+L"\\keep.txt",qa::pattern(10,9)),"preserved fixtures");const auto profile=*qa::readBytes(personal);
   {Handle busy(CreateFileW((current+L"\\Multitap.exe").c_str(),GENERIC_READ,FILE_SHARE_READ,nullptr,OPEN_EXISTING,0,nullptr));check(bool(busy),"busy file fixture");refused([&]{install::removeInstalled(roots,reg,plan);},"locked file fails before any version deletion");check(plainFile(current+L"\\multitap-client.json")&&plainFile(current+L"\\Multitap.exe"),"busy refusal preserves installation");++checks;}
   install::removeInstalled(roots,reg,plan);check(!plainFile(current+L"\\Multitap.exe")&&!plainFile(current+L"\\multitap-client.json")&&!plainFile(leftover+L"\\Multitap.exe")&&*qa::readBytes(personal)==profile&&plainFile(unknown+L"\\keep.txt"),"only the owned Client removed; profile and unknown folders preserved");++checks;
+  check(GetFileAttributesW(menuLink.c_str())==INVALID_FILE_ATTRIBUTES&&GetFileAttributesW(everyones.c_str())==INVALID_FILE_ATTRIBUTES,"the Start menu entry and the icon on everyone's desktop removed too");++checks;
   install::Key absent;check(RegOpenKeyExW(reg.hive,reg.key.c_str(),0,KEY_READ,&absent.value)==ERROR_FILE_NOT_FOUND,"ARP removed");++checks;
   {const auto directory=install::rootPath(roots);check(qa::writeBytes(directory+L"\\Multitap.exe",qa::pattern(100,83)),"unregister failure fixture");marker(directory,L"multitap-client.json","Multitap","1.0.7");install::registerInstalled(roots,"1.0.7",setup,reg);const auto retryPlan=install::preflight(roots,reg,"1.0.7");refused([&]{install::removeInstalled(roots,reg,retryPlan,[]{throw Failure{"injected_registry_delete_failure"};});},"unregister failure is explicit partial removal");check(install::fileDigest(install::rootPath(roots)+L"\\Uninstall.exe",false)==retryPlan.uninstaller,"failed unregister restores exact verified native remover");install::checkRegistration(reg,roots,true);check(*qa::readBytes(personal)==profile,"unregister failure preserves profile");++checks;}
   politeClose(checks);

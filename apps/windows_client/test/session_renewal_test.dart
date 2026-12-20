@@ -143,6 +143,66 @@ void main() {
     });
   });
 
+  group('a PC whose clock is off', () {
+    final real = DateTime.utc(2026, 12, 20, 1);
+    const life = Duration(hours: 8);
+    Map<String, dynamic> answer([Object? left]) => {
+      'sessionToken': 'token',
+      'expiresAt': real.add(life).toIso8601String(),
+      'expiresInMs': ?left,
+      'user': {'id': 1, 'username': 'alice', 'role': 'user'},
+    };
+
+    test('a clock far ahead does not end a new sign-in', () {
+      // The time zone of America with the hour of Korea: 17 hours ahead.
+      final now = real.add(const Duration(hours: 17));
+      final end = brokerSessionEnd(answer(life.inMilliseconds), now: now);
+      expect(end.difference(now), life);
+      // Set right while signed in, it stays a sign-in that goes on.
+      expect(end.isAfter(real), isTrue);
+    });
+    test('a clock that is right or behind keeps what the server says', () {
+      for (final now in [real, real.subtract(const Duration(hours: 9))]) {
+        expect(
+          brokerSessionEnd(answer(life.inMilliseconds), now: now),
+          real.add(life),
+        );
+      }
+    });
+    test('an older server, and an answer that makes no sense', () {
+      final now = real.add(const Duration(hours: 17));
+      for (final left in [null, -1, '28800000', 1 << 50]) {
+        expect(brokerSessionEnd(answer(left), now: now), real.add(life));
+      }
+    });
+    test('the sign-in itself uses it', () {
+      final passed = {...answer(life.inMilliseconds)};
+      passed['expiresAt'] = DateTime.now()
+          .toUtc()
+          .subtract(const Duration(hours: 9))
+          .toIso8601String();
+      final left = BrokerSession.fromJson(passed).expiresAt.difference(DateTime.now());
+      expect(left, greaterThan(const Duration(hours: 7, minutes: 59)));
+      expect(left, lessThanOrEqualTo(life));
+    });
+    test('by a clock far behind, the renewal still comes in time', () async {
+      var renews = 0;
+      final renewer = SessionRenewer(
+        lead: const Duration(minutes: 5),
+        longest: const Duration(milliseconds: 100),
+        renew: () async {
+          renews++;
+          return DateTime.now().add(const Duration(hours: 17));
+        },
+        onRenewed: (_) {},
+        onLapse: (_) => fail('no lapse expected'),
+      )..start(DateTime.now().add(const Duration(hours: 17)));
+      await Future<void>.delayed(const Duration(milliseconds: 350));
+      renewer.stop();
+      expect(renews, greaterThanOrEqualTo(2));
+    });
+  });
+
   group('signed-in client', () {
     late VirtualClock clock;
     setUp(() => clock = VirtualClock());

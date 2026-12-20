@@ -23,13 +23,26 @@ on:
         description: An earlier release (vX.Y.Z) installed first and updated with a desktop open; empty skips the update
         type: string
         default: ''
+      windows:
+        description: The Windows it runs on
+        type: choice
+        options: [windows-2025, windows-2022]
+        default: windows-2025
+      person:
+        description: An ordinary account of this name uses the app, and another administrator account installs it; empty does both with one account
+        type: string
+        default: ''
+      clock:
+        description: How many hours the clock of the app's PC is ahead of the server's
+        type: string
+        default: ''
   push:
     branches: ['windows-app-*']
 
 permissions: {}
 
 concurrency:
-  group: windows-app-${{ github.ref }}-${{ inputs.draft }}-${{ inputs.release }}-${{ inputs.from }}
+  group: windows-app-${{ github.ref }}-${{ inputs.draft }}-${{ inputs.release }}-${{ inputs.from }}-${{ inputs.windows }}-${{ inputs.person }}-${{ inputs.clock }}
   cancel-in-progress: true
 
 jobs:
@@ -59,7 +72,7 @@ jobs:
     name: The app
     needs: candidate
     if: ${{ !cancelled() && needs.candidate.result != 'failure' }}
-    runs-on: windows-2025
+    runs-on: ${{ inputs.windows || 'windows-2025' }}
     timeout-minutes: 40
     permissions:
       contents: read
@@ -94,10 +107,14 @@ jobs:
         shell: powershell
         env:
           MULTITAP_THROWAWAY_MACHINE: 'yes'
+          PERSON: ${{ inputs.person }}
+          CLOCK: ${{ inputs.clock }}
         run: |
           $installer = @(Get-ChildItem installer -Filter *.exe)
           if ($installer.Count -ne 1) { throw "$($installer.Count) installers" }
           $more = @{}; if (Test-Path earlier) { $more.From = (Get-ChildItem earlier -Filter *.exe).FullName }
+          if ($env:PERSON) { $more.Person = $env:PERSON }
+          if ($env:CLOCK) { $more.ClockAhead = [int]$env:CLOCK }
           & tools\windows-app-qa\run.ps1 -Installer $installer[0].FullName -Out app @more
           exit $LASTEXITCODE
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2

@@ -113,7 +113,7 @@ test('HTTPS-resolved real HTTP login uses a separate session cookie and projects
   assert.equal((await f.call('/console/api/session',{ headers:{ Authorization:'Bearer '+auth.cookie.split('=')[1] } })).status,401);
   const native=await f.call('/api/v1/auth/login',{ method:'POST',data:{ username:'alice',password } });
   const accepted=await f.call('/api/v1/auth/login/confirm',{method:'POST',data:confirmation(native)});
-  assert.equal(accepted.status,200);assert.deepEqual(Object.keys(accepted.body).sort(),['expiresAt','sessionAccess','sessionToken','user']); assert.equal(accepted.headers['set-cookie'],undefined);
+  assert.equal(accepted.status,200);assert.deepEqual(Object.keys(accepted.body).sort(),['expiresAt','expiresInMs','sessionAccess','sessionToken','user']); assert.equal(accepted.headers['set-cookie'],undefined);
   assert.equal((await f.call('/console/api/session',auth)).status,401,'explicit native confirmation retires the browser principal');
 });
 

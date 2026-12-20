@@ -171,6 +171,13 @@ inline void removeShortcut(const std::wstring& path,const std::function<bool(con
     const auto current=readFile(file.get(),1<<20);ensure(current==*bytes&&deleteByHandle(file.get()),"uninstall_shortcut_changed");SHChangeNotify(SHCNE_DELETE,SHCNF_PATHW,path.c_str(),nullptr);
   }catch(const Failure&){throw;}
 }
+inline void removeIcon(const Roots& roots,const std::wstring& folder){
+  if(!folder.empty())removeShortcut(folder+L"\\Multitap.lnk",[&](const auto& target,const auto&){return ownedClientTarget(target,clientShortcutRoots(roots));});
+}
+// After an installation whose icon is on everyone's desktop: the one an earlier installation left on this account's own.
+inline void removeOwnIcon(const Roots& roots){
+  if(!roots.publicDesktop.empty()&&sameText(roots.desktop,roots.publicDesktop)&&plainFile(roots.desktop+L"\\Multitap.lnk"))removeIcon(roots,roots.ownDesktop);
+}
 // setup-close-v1 (native/windows_admin/setup_close.hpp): every running client of these roots is
 // asked to close the way its own update closes it. True when one accepted: it is ending its
 // remote windows through their normal cleanup. At most about 5 s for the asking itself.
@@ -234,7 +241,7 @@ inline void removeInstalled(const Roots& roots,const Registration& reg,const Pla
   ensure(fixedClientOwned(roots,reviewed.version),"uninstall_version_changed");verifyTree(rootPath(roots),!roots.qa,0,true);
   bool irreversible=false;
   try{
-  removeShortcut(roots.desktop+L"\\Multitap.lnk",[&](const auto& target,const auto&){return ownedClientTarget(target,clientShortcutRoots(roots));});
+  for(const auto* folder:{&roots.desktop,&roots.ownDesktop,&roots.publicDesktop,&roots.startMenu})removeIcon(roots,*folder);
   for(const auto& name:reviewed.versions){const auto directory=rootPath(roots)+L"\\"+name;irreversible=true;ensure(removeOwnedTree(expectedFinal(directory)),"uninstall_files_in_use");}
   {
     // The fixed folder's own files and folders; Uninstall.exe goes last, below.

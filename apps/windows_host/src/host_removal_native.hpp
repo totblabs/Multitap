@@ -64,8 +64,8 @@ class Machine final:public Access {
     return !lock_;
   }
   bool foreignLockIgnored()override{return foreign_;}
-  // As the installer does before an update (host_installer.cpp, closeSessionProcesses): every program that runs
-  // from this install's folder outside session 0. This one is SYSTEM's, in session 0.
+  // As the installer does before an update (host_installer.cpp, closeSessionProcesses): every program of this Host
+  // (hostProgram) outside session 0. This one is SYSTEM's, in session 0.
   void closePrograms()override{
     try{
       const auto root=std::filesystem::path(executablePath()).parent_path().parent_path().wstring()+L"\\";
@@ -75,7 +75,7 @@ class Machine final:public Access {
         DWORD session=0;if(entry.th32ProcessID==GetCurrentProcessId()||!ProcessIdToSessionId(entry.th32ProcessID,&session)||!session)continue;
         const HANDLE process=OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION|PROCESS_TERMINATE|SYNCHRONIZE,FALSE,entry.th32ProcessID);if(!process)continue;
         wchar_t image[MAX_PATH*2]{};DWORD length=MAX_PATH*2;
-        if(QueryFullProcessImageNameW(process,0,image,&length)&&length>root.size()&&CompareStringOrdinal(image,int(root.size()),root.c_str(),int(root.size()),TRUE)==CSTR_EQUAL&&
+        if(QueryFullProcessImageNameW(process,0,image,&length)&&hostProgram(std::wstring(image,length),entry.szExeFile,root)&&
            TerminateProcess(process,0))WaitForSingleObject(process,5000);
         CloseHandle(process);
       }

@@ -279,6 +279,24 @@ void smallChangesAreExactAtOnce() {
   require(double(loop.tileBytes - bytes0) <= double(settings.burstBytes) + double(settings.rateBytesPerSecond) * seconds + double(lossless::maximumTileBytes + 64), "Typing tiles exceeded the token bucket");
 }
 
+// tiles-hold-v1: something moves on the desktop all the while. Held, no tile packet leaves but the ones that take
+// tiles away; what is shown stays right (Loop compares every tick), and afterwards everything is exact again.
+void holdStopsTilePackets() {
+  Loop loop(1280, 720, deterministic()); loop.canvas.texture(5); loop.until(400); int at = 0;
+  const auto move = [&] { loop.canvas.fill(200, 200, 300, 260, 250, 250, 250); loop.canvas.fill(200 + at % 80, 210, 216 + at % 80, 250, uint8_t(at), 40, 90); ++at; loop.tick(); };
+  const auto count = [&](int ticks) { const auto before = loop.packets; for (int n = 0; n < ticks; ++n) move(); return loop.packets - before; };
+  require(count(60) >= 15, "Fixture: a desktop with something moving on it sends tile packets all the time");
+  loop.source.hold(500000); require(loop.source.held(), "A hold did not begin");
+  const auto added = loop.source.stats().addedTiles, held = count(28);
+  // One when the hold begins, and one for each tile the bar then comes to.
+  require(loop.source.stats().addedTiles == added && held <= 3, "Tiles left while they were held");
+  require(count(60) >= 15 && !loop.source.held(), "Tiles did not come back after the hold");
+  loop.source.hold(5000000); count(5); loop.source.release(); require(!loop.source.held() && count(60) >= 15, "The key frame did not end the hold");
+  // A large change under a hold is video, and exact once the hold is over.
+  loop.source.hold(400000); loop.canvas.fill(100, 100, 1000, 550, 200, 40, 90); for (int n = 0; n < 20; ++n) loop.tick();
+  require(!exact(loop.client, loop.canvas), "A held change went out as tiles"); loop.until(120); require(exact(loop.client, loop.canvas), "A held change never became exact");
+}
+
 // A large change is video while it lasts; once the whole picture stops for
 // stillTicks ticks it becomes exact after stillSettleUs, not settleUs.
 void largeChangeSettlesWhenStill() {
@@ -1153,7 +1171,7 @@ int screenProbe(int ticks, bool moves) {
 int main(int argc, char** argv) {
   try {
     if (argc >= 3 && std::string(argv[1]) == "--screen") return screenProbe(std::atoi(argv[2]), argc >= 4 && std::string(argv[3]) == "moves");
-    codecRoundTrip(); compositorRules(); upscalerMatchesReference(); scaledCompositorRules(); tileSourceDiffing(); smallChangesAreExactAtOnce(); largeChangeSettlesWhenStill(); candidateVerification(); budgetsAndMotion(); packetsFollowTheTarget(); retirement(); restartAfterLoss(); basedPacketRules(); keepsTilesAfterLoss(); lossCost();
+    codecRoundTrip(); compositorRules(); upscalerMatchesReference(); scaledCompositorRules(); tileSourceDiffing(); smallChangesAreExactAtOnce(); holdStopsTilePackets(); largeChangeSettlesWhenStill(); candidateVerification(); budgetsAndMotion(); packetsFollowTheTarget(); retirement(); restartAfterLoss(); basedPacketRules(); keepsTilesAfterLoss(); lossCost();
     scenario = 0; pictureAnchorsTiles(); pictureAnchorsScaledTiles(); scrollingStaysExact(); scrollBeyondStripBudget();
     std::cout << "{\"kind\":\"lossless-tiles-unit\",\"checks\":" << checks << lossCostSummary << ",\"syntheticPixels\":true,\"encoder\":false,\"realSessionAcceptance\":false}\n";
     return 0;

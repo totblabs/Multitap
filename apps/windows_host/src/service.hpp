@@ -1209,7 +1209,7 @@ class ServiceBridge final : public AgentBridge {
       try{const auto snapshot=nativeDisplayLeaseSnapshot();profileSnapshot=snapshot;profileLease=nativeDisplayLeaseKey(snapshot);nativeReady=nativeActivationPublished(snapshot)&&nativeActivationGate_.readinessAllowed(std::to_string(interactiveSession())+":"+profileLease);}catch(...){nativeReady=false;}
     }
     refreshProbe_.yieldToStream();
-    videoRelayed_=false;pendingBitrate_=0;pendingScale_=0;pendingCaret_=0;pendingCursorEcho_=0;pendingCursorCompose_=0;pendingBackground_=0;pendingKeyFrame_=false;commandRefused_=false;commands_.store(nullptr);pendingCursorResend_=false;pendingRecover_=0;pendingTilesLost_=0;send_ = std::move(send); id_ = request.get("sessionId").string(); streaming_ = true;sessionModeIsStream_=streaming_;rejectedStream_.reset();workerCreatedForSession_=false;sessionHadProfile_=false;v2Session_=false;nativeStopGuard_=sessionModeIsStream_&&nativeDisplaySelected();nativeStopInstance_=profileSnapshot.get("deviceInstanceId").string();if(sessionModeIsStream_)lastSessionStop_.reset();epochMedia_=request.get("resizeProtocol").string()=="epoch-v1";streamSizesV2_=streamSizeV2(request);streamMonitor_=request.get("monitor").string();currentEpoch_=0;
+    videoRelayed_=false;pendingBitrate_=0;pendingScale_=0;pendingCaret_=0;pendingCursorEcho_=0;pendingCursorCompose_=0;pendingBackground_=0;pendingKeyFrame_=false;commandRefused_=false;commands_.store(nullptr);pendingCursorResend_=false;pendingRecover_=0;pendingTilesLost_=0;pendingTilesHold_=false;send_ = std::move(send); id_ = request.get("sessionId").string(); streaming_ = true;sessionModeIsStream_=streaming_;rejectedStream_.reset();workerCreatedForSession_=false;sessionHadProfile_=false;v2Session_=false;nativeStopGuard_=sessionModeIsStream_&&nativeDisplaySelected();nativeStopInstance_=profileSnapshot.get("deviceInstanceId").string();if(sessionModeIsStream_)lastSessionStop_.reset();epochMedia_=request.get("resizeProtocol").string()=="epoch-v1";streamSizesV2_=streamSizeV2(request);streamMonitor_=request.get("monitor").string();currentEpoch_=0;
     sessionActivity_=std::move(activity);
     try{pendingEncoderLimits_.reset();encoderLimits_=viewportEncoderLimits(request);if(encoderLimits_&&!hasInitialViewport(request))throw std::runtime_error("initial_viewport_invalid");}catch(...){unavailable("virtual_display_required");return;}
     if(!nativeReady){unavailable("virtual_display_required");return;}
@@ -1256,7 +1256,7 @@ class ServiceBridge final : public AgentBridge {
         [this](const std::string& value){return tracks_.send(true,{value.begin(),value.end()});},
         [this,expected=id_](const Json& value){trackControl(jsonObject(value),expected,true);},
         [this]{SetEvent(relayWake_.value);},
-        [this](const std::string& track,uint64_t rtt,uint32_t received,uint32_t lost,uint32_t arrivedBytes,uint32_t sentBytes,uint32_t lateUs){const int share=trackRate_.udpFeedback(track,rtt,received,lost,arrivedBytes,sentBytes,lateUs);if(const auto edge=trackRate_.takeEdge())recordPathEdge(*edge);if(const auto office=trackRate_.takeOffice())recordOfficeRate(*office);return share;},
+        [this](const std::string& track,uint64_t rtt,uint32_t received,uint32_t lost,uint32_t arrivedBytes,uint32_t sentBytes,uint32_t lateUs){const int share=trackRate_.udpFeedback(track,rtt,received,lost,arrivedBytes,sentBytes,lateUs);if(const auto edge=trackRate_.takeEdge())recordPathEdge(*edge);if(const auto floor=trackRate_.takeFloor())recordPathFloor(*floor);if(const auto office=trackRate_.takeOffice())recordOfficeRate(*office);return share;},
         [this](const std::string& track,bool onUdp){return trackRate_.udpPath(track,onUdp);},
         [this]{trackRate_.udpBacklog();},
         recordCardGap,[this](const std::string& track){return trackRate_.udpPace(track);}},relativeMouseTrackSessionRequested(request)));}catch(...){ }
@@ -1543,10 +1543,12 @@ class ServiceBridge final : public AgentBridge {
             return true;
           }
           if(prepareStage<10||terminal)return true;
-          if(!pendingBitrate_.load()&&!pendingKeyFrame_.load()&&!pendingRecover_.load()&&!pendingDecoder_.load()&&!pendingScale_.load()&&!pendingCaret_.load()&&!pendingCursorEcho_.load()&&!pendingCursorCompose_.load()&&!pendingBackground_.load())return true;
+          if(!pendingBitrate_.load()&&!pendingKeyFrame_.load()&&!pendingRecover_.load()&&!pendingTilesHold_.load()&&!pendingDecoder_.load()&&!pendingScale_.load()&&!pendingCaret_.load()&&!pendingCursorEcho_.load()&&!pendingCursorCompose_.load()&&!pendingBackground_.load())return true;
           std::lock_guard lock(resizeMutex_);
           if(stopping_||pendingResize_||pendingTrack_||initialCompletion_.pending())return true;
           if(const int target=pendingBitrate_.exchange(0))if(!sendCommand("{\"type\":\"stream.bitrate\",\"sessionId\":"+jsonQuote(id_)+",\"bitrate\":"+std::to_string(target)+'}'))return false;
+          // tiles-hold-v1: before a key frame asked for at the same time, which ends the hold.
+          if(pendingTilesHold_.exchange(false))if(!sendCommand("{\"type\":\"stream.tiles.hold\",\"sessionId\":"+jsonQuote(id_)+'}'))return false;
           // The broker channel's send queue dropped this stream's video: the
           // worker codes its next frame as an IDR.
           if(pendingKeyFrame_.exchange(false))if(!sendCommand("{\"type\":\"stream.keyframe\",\"sessionId\":"+jsonQuote(id_)+(pendingCursorResend_.exchange(false)?",\"cursor\":true":"")+'}'))return false;
@@ -1641,7 +1643,8 @@ class ServiceBridge final : public AgentBridge {
             {"mediaCapGdiMs",mediaStageLogged(mediaStages,&MediaStartStages::capGdiMs)},{"mediaCapDeviceMs",mediaStageLogged(mediaStages,&MediaStartStages::capDeviceMs)},
             {"mediaCapItemMs",mediaStageLogged(mediaStages,&MediaStartStages::capItemMs)},{"mediaCapPoolMs",mediaStageLogged(mediaStages,&MediaStartStages::capPoolMs)},
             {"mediaCapSessionMs",mediaStageLogged(mediaStages,&MediaStartStages::capSessionMs)},{"mediaCapStartMs",mediaStageLogged(mediaStages,&MediaStartStages::capStartMs)},
-            {"mediaEncoderOpenMs",mediaStageLogged(mediaStages,&MediaStartStages::encoderOpenMs)},{"mediaEarly",mediaStageLogged(mediaStages,&MediaStartStages::early)}});}
+            {"mediaEncoderOpenMs",mediaStageLogged(mediaStages,&MediaStartStages::encoderOpenMs)},{"mediaEarly",mediaStageLogged(mediaStages,&MediaStartStages::early)},
+            {"mediaCapListMs",mediaStageLogged(mediaStages,&MediaStartStages::capListMs)},{"mediaCapHold",mediaStageLogged(mediaStages,&MediaStartStages::capHold)}});}
           if(!deliverPending())break;
           if(terminal){stopping_=true;resizeDeadline_=0;const auto stop="{\"type\":\"session.stop\",\"sessionId\":"+jsonQuote(id_)+'}';if(!sendCommand(stop))break;terminal=false;}
         }
@@ -1701,6 +1704,7 @@ class ServiceBridge final : public AgentBridge {
     uint32_t seen = pendingTilesLost_.load();
     while (from && (!seen || from < seen) && !pendingTilesLost_.compare_exchange_weak(seen, from)) {}
   }
+  void holdTiles() override { pendingTilesHold_ = true; SetEvent(relayWake_.value); }
   // worker-commands-v1: one command of this stream for its worker, in the order of these calls. With the stream's
   // queue (from its start command on) this never waits; before it, the command is written here. After its end it is
   // refused: what the queue last wrote may be half a command, and the pipe is closing.
@@ -2148,6 +2152,7 @@ class ServiceBridge final : public AgentBridge {
   ime::Service ime_{[]{auto access=ime::nativeWatchAccess([]()->std::optional<DWORD>{const DWORD session=interactiveSession();if(!sameInteractiveConsole(session)||!sessionUnlocked(session))return std::nullopt;return session;});access.record=[](uint32_t stage,uint32_t error,uint32_t format){recordHostEvent("hostAction",{{"action",uint32_t(296)},{"stage",stage},{"error",error},{"format",format},{"ok",stage==4}});};return access;}()};
   std::atomic<std::shared_ptr<sysinput::ServiceSystemInput>> systemInput_;  // the running relay's system input (system_input.hpp)
   std::atomic<uint64_t> pendingRecover_{0};  // udp-media-v1 LOSS for the worker: last good PTS + 1 (0 = none)
+  std::atomic<bool> pendingTilesHold_{false};  // tiles-hold-v1
   std::atomic<uint32_t> pendingTilesLost_{0};  // tiles-keep-v1, with it: the first tile sequence the client did not take (0 = not known)
   std::atomic<uint64_t> pendingDecoder_{0};  // stream-size-v1 client decoder report for the worker (0 = none)
   WinHandle relayWake_{CreateEventW(nullptr,FALSE,FALSE,nullptr)};  // one of the above waits while the relay thread reads the pipe

@@ -214,8 +214,8 @@ void holdsTheCaptureService() {
   const auto asked = std::make_shared<Asked>();
   const auto ask = [asked]() -> CaptureServiceHold::Token { ++asked->asks; while (asked->block) std::this_thread::sleep_for(std::chrono::milliseconds(1)); ++asked->live; return CaptureServiceHold::Token(asked.get(), [asked](void*) { --asked->live; }); };
   {
-    CaptureServiceHold hold;
-    hold.begin(ask); require(until([&] { return hold.holding(); }) && asked->live == 1, "An answer was not kept");
+    CaptureServiceHold hold; require(hold.standing() == 0, "Nothing was asked for yet");
+    hold.begin(ask); require(until([&] { return hold.holding(); }) && asked->live == 1 && hold.standing() == 2, "An answer was not kept");
     hold.begin(ask); std::this_thread::sleep_for(std::chrono::milliseconds(20));
     require(asked->asks == 1, "A second warm-up asked again while an answer was held");
   }
@@ -229,7 +229,7 @@ void holdsTheCaptureService() {
   require(until([&] { return asked->live == 0; }), "An answer was left behind");
   {
     asked->block = true; const int before = asked->asks;
-    auto hold = std::make_unique<CaptureServiceHold>(); hold->begin(ask); require(until([&] { return asked->asks == before + 1; }), "Nothing was asked");
+    auto hold = std::make_unique<CaptureServiceHold>(); hold->begin(ask); require(until([&] { return asked->asks == before + 1; }) && hold->standing() == 1, "Nothing was asked");
     const auto start = std::chrono::steady_clock::now(); hold.reset();
     require(std::chrono::steady_clock::now() - start < std::chrono::seconds(1), "The worker's end waited for Windows' answer");
     asked->block = false; require(until([&] { return asked->live == 0; }), "A late answer was kept after the worker ended");

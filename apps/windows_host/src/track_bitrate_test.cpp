@@ -239,6 +239,15 @@ void edge() {
   rate.outgoing(true, text(info(1))); rate.udpPath("0", true); rate.udpPath("1", true);
   for (int n = 0; n < 20; ++n) round(20000);
   round(31000); round(34000); require(rate.takeEdge().has_value(), "edge: a new session's first step back was held back by the session before it");
+  // path-floor-v1: the way becomes 80 ms longer and stays so whatever is sent: one row, with how much longer.
+  require(!rate.takeFloor(), "floor: a row without a longer way");
+  const auto moving = [&](uint64_t rttUs) {  // What the two legs really carried in those 100 ms: it changes as the rate does.
+    const uint32_t leg = uint32_t(rate.target() / 160);
+    for (int frame = 0; frame < 6; ++frame) { now += 16667; rate.outgoing(false, packet(1, 0, 1, now, leg / 6)); rate.outgoing(false, packet(1, 1, 1, now, leg / 6)); }
+    rate.udpFeedback("0", rttUs, 400, 0, leg, leg); rate.udpFeedback("1", rttUs, 400, 0, leg, leg);
+  };
+  for (int n = 0; n < 40; ++n) moving(100000);
+  const auto longer = rate.takeFloor(); require(longer && longer->queueMs >= 79 && longer->queueMs <= 81 && longer->kbps && !rate.takeFloor(), "floor: the longer way left no journal row, or left it twice");
 }
 
 // office-rate-v1: both legs rest, then the outputs' pages go out at 24 Mbps in all and arrive. The target follows, each
