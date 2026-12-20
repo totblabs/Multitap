@@ -123,7 +123,11 @@ void beforeTheQueue() {
   { FakeUser user; DefaultPrinterKeeper keeper(user.access()); (void)keeper.claim(); const auto record = user.record; user.spooler = false;
     require(keeper.release() == R::failed && keeper.failure() == F::spoolerStopped && user.record == record && user.def == ours, "A stopped spooler was taken for printers that are gone"); user.spooler = true;
     require(keeper.recover() == R::recovered && user.def == L"HP LaserJet" && user.record.empty(), "The record did not wait for the spooler"); }
-  require(printDefaultLater(uint32_t(R::failed), uint32_t(F::noSession)) && printDefaultLater(uint32_t(R::failed), uint32_t(F::spoolerStopped)) && !printDefaultLater(uint32_t(R::failed), uint32_t(F::restoreRefused)) && !printDefaultLater(uint32_t(R::kept), uint32_t(F::noSession)), "What is asked again later");
+  for (const auto passing : {F::noSession, F::helperFailed, F::recordUnreadable, F::restoreRefused, F::helperNotStarted, F::spoolerStopped}) require(printDefaultLater(uint32_t(R::failed), uint32_t(passing)) && !printDefaultLater(uint32_t(R::kept), uint32_t(passing)), "What is asked again later");
+  for (const auto lasting : {F::none, F::recordNotWritten, F::setRefused, F::unexpected, F::previousUnknown, F::previousGone, F::changedSince, F::recordUnusable}) require(!printDefaultLater(uint32_t(R::failed), uint32_t(lasting)), "What is not asked again");
+  // A network printer by the key Windows keeps the user's connection in.
+  require(printConnectionKey(LR"(\\server\Office 2)") == LR"(Printers\Connections\,,server,Office 2)" && printConnectionKey(LR"(\\server.example\a)") == LR"(Printers\Connections\,,server.example,a)", "The key of a network printer");
+  for (const auto* other : {L"", L"HP LaserJet", LR"(\\server)", LR"(\\server\)", LR"(\\\server\a)", LR"(\server\a)"}) require(printConnectionKey(other).empty() && !printUserConnection(other), "A local printer is not a network one");
   // The queue waits for its user, off its port: it is still the one that was claimed.
   { FakeUser user; DefaultPrinterKeeper keeper(user.access()); (void)keeper.claim(); user.bindings[ours].port = L"nul:";
     require(keeper.recover() == R::recovered && user.def == L"HP LaserJet" && user.record.empty(), "The waiting queue was taken for another printer"); }

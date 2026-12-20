@@ -176,6 +176,7 @@ class ShareFs {
   struct MutationGate { std::timed_mutex mutex; };
   struct File {
     std::string path; bool dir = false, dirty = false, deleteOnClose = false, invalid = false;
+    std::wstring spelled;  // the name as it is on the PC, for Windows (trueNames_)
     FSP_FSCTL_FILE_INFO info{}; PVOID dirBuffer = nullptr; uint64_t lastEnd = ~0ULL; unsigned streak = 0;
     int64_t fetchedSize = -1, fetchedModified = -1;  // identity the read cache is keyed with
     Clock::time_point metadataAt = Clock::now(); uint64_t mutation = 0;
@@ -214,6 +215,7 @@ class ShareFs {
     if ((createOptions & FILE_NON_DIRECTORY_FILE) && found.entry.dir) return STATUS_FILE_IS_A_DIRECTORY;
     auto file = std::make_unique<File>(); file->path = *path; file->dir = found.entry.dir;
     fill(found.entry, *path, file->info); file->fetchedSize = int64_t(found.entry.size); file->fetchedModified = found.entry.modified;
+    file->spelled = spell(*path, found.entry.name, found.entry.dir);
     *info = file->info; *context = remember(std::move(file));
     return STATUS_SUCCESS;
   }
@@ -230,6 +232,7 @@ class ShareFs {
     auto file = std::make_unique<File>(); file->path = *path; file->dir = dir;
     Entry entry; entry.name = path->substr(path->rfind('/') == std::string::npos ? 0 : path->rfind('/') + 1); entry.dir = dir; entry.modified = entry.created = nowMs();
     fill(entry, *path, file->info); file->fetchedSize = 0; file->fetchedModified = entry.modified;
+    file->spelled = spell(*path, entry.name, dir);
     *info = file->info; *context = remember(std::move(file));
     return STATUS_SUCCESS;
   }
@@ -251,7 +254,7 @@ class ShareFs {
     if (flags & FspCleanupDelete) {
       if (readOnly_) return;
       Call c; c.op = Op::remove; c.share = options_.shareId; c.path = file->path;
-      (void)call(std::move(c)); clearCaches();
+      (void)call(std::move(c)); clearCaches(); forgetNames(file->path);
     }
     // Every write was answered by the PC before the program heard of it, so a
     // closed file is whole there. As on a local disk, only a program that asks
@@ -437,7 +440,7 @@ class ShareFs {
     const auto source = toDrivePath(from), target = toDrivePath(to);
     if (!source || !target || source->empty() || target->empty()) return STATUS_OBJECT_NAME_INVALID;
     Call c; c.op = Op::rename; c.share = options_.shareId; c.path = *source; c.to = *target; c.replace = replace != FALSE;
-    const Result r = call(std::move(c)); clearCaches();
+    const Result r = call(std::move(c)); clearCaches(); forgetNames(*source); forgetNames(*target);
     if (!r.ok()) return r.error == "drive_not_found" ? STATUS_OBJECT_NAME_NOT_FOUND : statusFor(r.error);
     // Every open descriptor under a renamed directory follows the new path.
     // An overwritten destination descriptor must never rebind to the new file.
@@ -448,6 +451,7 @@ class ShareFs {
       if (moved) { open->path = *moved; open->metadataAt = Clock::time_point{}; }
       else if (replace && remapPath(open->path, *target, *target)) open->invalid = true;
     }
+    if (file->dir) (void)spell(*target, target->substr(target->rfind('/') == std::string::npos ? 0 : target->rfind('/') + 1), true);
     return STATUS_SUCCESS;
   }
   NTSTATUS getSecurity(File*, PSECURITY_DESCRIPTOR descriptor, SIZE_T* size) { return copySecurity(descriptor, size); }
@@ -507,6 +511,49 @@ class ShareFs {
     const auto first = wide(a), second = wide(b);
     return first.size() == second.size() && CompareStringOrdinal(first.data(), int(first.size()), second.data(), int(second.size()), TRUE) == CSTR_EQUAL;
   }
+  // How the names on the PC are spelled. Windows takes a name in any letters and asks the file system which ones are right;
+  // without an answer it takes capitals only: programs that ask for a file's path then read Z:\DOCS\REPORT.TXT, and changing
+  // nothing but a name's letters does nothing, because the file seems to have the new name already.
+  // A folder is remembered when it is opened; one nobody opened keeps the letters the program used. Not asked for: that would
+  // cost a round trip for every folder on the way.
+  std::mutex namesMutex_; std::map<std::wstring, std::wstring> trueNames_;  // folder in capitals -> as it is on the PC
+  static constexpr size_t maxTrueNames = 4096;
+  static std::wstring capitals(std::wstring text) { if (!text.empty()) (void)LCMapStringEx(LOCALE_NAME_INVARIANT, LCMAP_UPPERCASE, text.data(), int(text.size()), text.data(), int(text.size()), nullptr, nullptr, 0); return text; }
+  std::wstring spell(const std::string& path, const std::string& real, bool dir) {
+    try {
+      const auto asked = wide(path); if (asked.empty()) return {};
+      const auto cut = asked.rfind(L'/'); const auto begin = cut == std::wstring::npos ? 0 : cut + 1;
+      auto leaf = asked.substr(begin); const auto shown = wide(real);
+      // The answer may differ in its letters only (not a short 8.3 name's long one).
+      if (samePath(path.substr(path.rfind('/') == std::string::npos ? 0 : path.rfind('/') + 1), real)) leaf = shown;
+      std::lock_guard lock(namesMutex_);
+      // The longest part of the way that is known, then what the program said.
+      std::wstring folder = begin ? asked.substr(0, cut) : std::wstring();
+      for (size_t end = folder.size(); end && end != std::wstring::npos; end = folder.rfind(L'/', end - 1)) {
+        const auto known = trueNames_.find(capitals(folder.substr(0, end)));
+        if (known != trueNames_.end()) { folder = known->second + folder.substr(end); break; }
+      }
+      auto out = begin ? folder + L'/' + leaf : leaf;
+      if (dir) { if (trueNames_.size() >= maxTrueNames) trueNames_.clear(); trueNames_[capitals(out)] = out; }
+      return out;
+    } catch (...) { return {}; }
+  }
+  void forgetNames(const std::string& path) {
+    try {
+      const auto gone = capitals(wide(path)); std::lock_guard lock(namesMutex_);
+      for (auto it = trueNames_.lower_bound(gone); it != trueNames_.end() && it->first.compare(0, gone.size(), gone) == 0;) if (it->first.size() == gone.size() || it->first[gone.size()] == L'/') it = trueNames_.erase(it); else ++it;
+    } catch (...) { }
+  }
+  // Tells Windows (Create and Open only: their `info` is the larger FSP_FSCTL_OPEN_FILE_INFO).
+  static NTSTATUS named(NTSTATUS status, PVOID* context, FSP_FSCTL_FILE_INFO* info) {
+    const File* opened = status == STATUS_SUCCESS ? file(*context) : nullptr;
+    if (!opened || opened->spelled.empty()) return status;
+    auto* out = FspFileSystemGetOpenFileInfo(info); const size_t size = (opened->spelled.size() + 1) * sizeof(WCHAR);
+    if (!out->NormalizedName || size > out->NormalizedNameSize) return status;
+    out->NormalizedName[0] = L'\\';
+    for (size_t i = 0; i < opened->spelled.size(); ++i) out->NormalizedName[i + 1] = opened->spelled[i] == L'/' ? L'\\' : opened->spelled[i];
+    out->NormalizedNameSize = UINT16(size); return status;
+  }
   static std::optional<std::string> remapPath(const std::string& path, const std::string& source, const std::string& target) {
     const auto name = wide(path), from = wide(source);
     if (name.size() < from.size() || CompareStringOrdinal(name.data(), int(from.size()), from.data(), int(from.size()), TRUE) != CSTR_EQUAL) return std::nullopt;
@@ -563,8 +610,8 @@ class ShareFs {
       FSP_FILE_SYSTEM_INTERFACE t{};
       t.GetVolumeInfo = [](FSP_FILE_SYSTEM* f, FSP_FSCTL_VOLUME_INFO* i) { return self(f)->getVolumeInfo(i); };
       t.GetSecurityByName = [](FSP_FILE_SYSTEM* f, PWSTR n, PUINT32 a, PSECURITY_DESCRIPTOR d, SIZE_T* s) { return self(f)->getSecurityByName(n, a, d, s); };
-      t.Create = [](FSP_FILE_SYSTEM* f, PWSTR n, UINT32 o, UINT32 g, UINT32 a, PSECURITY_DESCRIPTOR d, UINT64 z, PVOID* c, FSP_FSCTL_FILE_INFO* i) { return self(f)->create(n, o, g, a, d, z, c, i); };
-      t.Open = [](FSP_FILE_SYSTEM* f, PWSTR n, UINT32 o, UINT32 g, PVOID* c, FSP_FSCTL_FILE_INFO* i) { return self(f)->open(n, o, g, c, i); };
+      t.Create = [](FSP_FILE_SYSTEM* f, PWSTR n, UINT32 o, UINT32 g, UINT32 a, PSECURITY_DESCRIPTOR d, UINT64 z, PVOID* c, FSP_FSCTL_FILE_INFO* i) { return named(self(f)->create(n, o, g, a, d, z, c, i), c, i); };
+      t.Open = [](FSP_FILE_SYSTEM* f, PWSTR n, UINT32 o, UINT32 g, PVOID* c, FSP_FSCTL_FILE_INFO* i) { return named(self(f)->open(n, o, g, c, i), c, i); };
       t.Overwrite = [](FSP_FILE_SYSTEM* f, PVOID c, UINT32 a, BOOLEAN r, UINT64 z, FSP_FSCTL_FILE_INFO* i) { return self(f)->overwrite(file(c), a, r, z, i); };
       t.Cleanup = [](FSP_FILE_SYSTEM* f, PVOID c, PWSTR n, ULONG fl) { self(f)->cleanup(file(c), n, fl); };
       t.Close = [](FSP_FILE_SYSTEM* f, PVOID c) { self(f)->close(file(c)); };

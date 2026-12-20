@@ -65,6 +65,7 @@ function Remove-Host([string]$log) {
   $nodes = @(Get-PnpDevice -Class Display -ErrorAction SilentlyContinue | Where-Object { $_.InstanceId -like 'ROOT\DISPLAY\*' }); if ($nodes) { $left.displays = @($nodes.InstanceId) }
   $certificates = @('Root', 'TrustedPublisher' | Where-Object { Test-Path "Cert:\LocalMachine\$_\37E100B2B382866FA7CE04EE33FE53DF53AEDC6D" }); if ($certificates) { $left.certificate = $certificates }
   $packages = @((& pnputil.exe /enum-drivers) -match 'sunshinevirtualdisplaydriver\.inf'); if ($packages) { $left.driver = $packages.Count }
+  $printers = @(Get-Printer -ErrorAction SilentlyContinue | Where-Object Name -like 'Multitap*') + @(Get-PrinterPort -ErrorAction SilentlyContinue | Where-Object Name -like 'Multitap*'); if ($printers) { $left.printers = @($printers.Name) }
   $programs = @(Get-Process Multitap* -ErrorAction SilentlyContinue); if ($programs) { $left.programs = @($programs.ProcessName) }
   # Windows and the Host's own programs may need a moment more; only what is left then counts.
   Start-Sleep 5; $still = @(Get-CimInstance Win32_Process -Filter "Name like 'Multitap%'" | ForEach-Object { "$($_.ProcessId) session $($_.SessionId) $($_.CommandLine -replace '^"[^"]*\\', '') [$($_.ExecutablePath)]" }); if ($still) { $left.programs = $still } elseif ($left.Contains('programs')) { $left.Remove('programs') }
@@ -167,6 +168,13 @@ try {
     try { (Invoke-Host @{ action = 'logs' } 30) | ConvertTo-Json -Depth 8 | Set-Content (Join-Path $Out 'host-log.json') -Encoding UTF8 } catch { "no Host log: $_" }
     if ($screen -and -not $screen.HasExited) { Stop-Process -Id $screen.Id -Force }
     Get-Process MultitapHostSettings -ErrorAction SilentlyContinue | Stop-Process -Force
+    # A printer that waits for somebody who is signed out (print_redirection.hpp), and a port: nobody is left to take them away.
+    $null = Step 'printer left' {
+      if (-not (Get-PrinterDriver -Name 'Microsoft Print To PDF' -ErrorAction SilentlyContinue)) { return 'no PDF driver here' }
+      $name = "Multitap $([char]0xD504)$([char]0xB9B0)$([char]0xD130) (PC)"
+      Add-Printer -Name $name -DriverName 'Microsoft Print To PDF' -PortName 'nul:'; Add-PrinterPort -Name 'Multitap_Print_50999' -PrinterHostAddress '127.0.0.1' -PortNumber 50999
+      @(Get-Printer | Where-Object Name -like 'Multitap*' | ForEach-Object { "$($_.Name) on $($_.PortName)" }) + @(Get-PrinterPort | Where-Object Name -like 'Multitap*' | ForEach-Object Name)
+    }
     # Everything the Host brought goes (host_removal.hpp).
     if ($RemoveAfter) { Start-Sleep $RemoveAfter }
     $null = Step 'remove' {

@@ -1173,11 +1173,10 @@ class PrintRedirection {
       std::lock_guard turn(printQueueTurn().lock);
       const auto released = options_.defaultPrinter ? options_.defaultPrinter(windowsSession_, "release", owner ? &*owner : nullptr) : 0;
       defaultResult(released);
-      // A helper that failed may have ended with the user's session: the sweep looks again at once.
-      const auto reason = printDefaultDetail().reason;
-      const bool left = keeper.remove(printDefaultLater(released, reason) || (released == uint32_t(DefaultPrinterResult::failed) && reason == uint32_t(DefaultFailure::helperFailed)));
+      const bool left = keeper.remove(printDefaultLater(released, printDefaultDetail().reason));
       printQueueTurn().live = false;
-      if (left) { printLeftoversDue() = true; printUserSignedIn(); }
+      if (left) printLeftoversDue() = true;
+      if (printLeftoversDue()) printUserSignedIn();  // the sweep looks at once, also at what it left while this printer was there
       listener_.stop();
     };
     hooks.full = [&] { return !budget->room(); };
@@ -1255,38 +1254,41 @@ struct PrintLeftoverAccess {
   std::function<uint32_t()> documents;                // removes left documents; asked at the service start
   std::function<bool(DWORD ms)> wait;                 // true: the service is ending
 };
-enum class PrintLeftovers { settled, nobody, waiting };
+enum class PrintLeftovers { settled, live, nobody, waiting, again };
 // The default goes back first, then the printer: between the two a program that asks for the default still finds one. With
-// nobody signed in the printer waits off its port (`nobody`), and so does one made for somebody else (`waiting`).
-inline PrintLeftovers settlePrintLeftovers(const PrintLeftoverAccess& access, bool serviceStart) noexcept {
+// nobody signed in the printer waits off its port (`nobody`), and so does one made for somebody else (`waiting`). `live`: a
+// session has its printer, look when it ends. `again`: the default could not go back for a reason that passes
+// (printDefaultLater), look soon; without `patient` the printer goes all the same, and the record stays for the next start.
+inline PrintLeftovers settlePrintLeftovers(const PrintLeftoverAccess& access, bool serviceStart, bool patient = true) noexcept {
   try {
     PrintQueueKeeper keeper(access.spooler);
+    // Documents of a session that goes on are open and stay.
+    if (serviceStart && access.documents) if (const auto removed = access.documents()) recordPrintEvent(PrintStage::leftovers, true, 0, removed);
     // nullopt: the answer may be another one in a moment (a record that is busy, a user who is just signing out).
     const auto look = [&](bool last) -> std::optional<PrintLeftovers> {
       const auto user = access.user();
       std::lock_guard turn(printQueueTurn().lock);
-      if (printQueueTurn().live) return PrintLeftovers::settled;  // that session settled the record before it made its printer
+      if (printQueueTurn().live) return PrintLeftovers::live;  // that session settled the record before it made its printer
       uint32_t code = 0, waiting = 0; bool later = false;
       if (user) {
         printDefaultDetail() = {}; code = access.recover(user->session);
-        const bool failed = code == uint32_t(DefaultPrinterResult::failed); later = printDefaultLater(code, printDefaultDetail().reason);
+        const bool failed = code == uint32_t(DefaultPrinterResult::failed); later = printDefaultLater(code, printDefaultDetail().reason) && (patient || printDefaultDetail().reason == uint32_t(DefaultFailure::spoolerStopped));
         if (failed && !last) return std::nullopt;
         if (code >= uint32_t(PrintStage::defaultClaimed) && code <= uint32_t(PrintStage::defaultRecovered))
           recordPrintEvent(PrintStage(code), !failed, failed || code == uint32_t(PrintStage::defaultKept) ? printDefaultDetail().reason : 0, 0, failed ? printDefaultDetail().win32 : 0);
       }
       // A settled record was about the printer that is there; without one only a printer made for this user goes.
       const bool settled = code == uint32_t(DefaultPrinterResult::recovered) || code == uint32_t(DefaultPrinterResult::kept);
-      auto removed = keeper.removeLeftovers([&](const std::wstring& name) { return user && !later && (settled || !access.spooler.madeFor || access.spooler.madeFor(name, user->sid)); }, &waiting);
-      if (serviceStart && access.documents) removed += access.documents();
+      const auto removed = keeper.removeLeftovers([&](const std::wstring& name) { return user && !later && (settled || !access.spooler.madeFor || access.spooler.madeFor(name, user->sid)); }, &waiting);
       if (removed) recordPrintEvent(PrintStage::leftovers, true, 0, removed);
       if (waiting && serviceStart) recordPrintEvent(PrintStage::queueWaits, true);
-      return !user ? PrintLeftovers::nobody : later || waiting ? PrintLeftovers::waiting : PrintLeftovers::settled;
+      return !user ? PrintLeftovers::nobody : later ? PrintLeftovers::again : waiting ? PrintLeftovers::waiting : PrintLeftovers::settled;
     };
     for (int attempt = 1;; ++attempt) {
       if (const auto seen = look(attempt == 3)) return *seen;
-      if (access.wait(1000)) return PrintLeftovers::waiting;
+      if (access.wait(1000)) return PrintLeftovers::again;
     }
-  } catch (...) { return PrintLeftovers::waiting; }
+  } catch (...) { return PrintLeftovers::again; }
 }
 // Whoever is signed in at the console, once Windows has loaded their settings (it says "signed in" a little before that).
 inline std::optional<PrintUser> printConsoleUser(const std::function<bool(DWORD)>& wait) {
@@ -1299,6 +1301,12 @@ inline std::optional<PrintUser> printConsoleUser(const std::function<bool(DWORD)
     if (wait(500)) break;
   }
   return std::nullopt;
+}
+// How long until the next look by itself, after `looks` in a row: a reason that passes does so in seconds (a sign-out, a busy
+// record) or with the spooler, which may start after this service or not at all.
+inline constexpr unsigned printLeftoverLooks = 10;
+inline DWORD printLeftoverRest(PrintLeftovers seen, bool spooler, unsigned looks) noexcept {
+  return seen != PrintLeftovers::again ? INFINITE : spooler ? (looks < printLeftoverLooks ? 15000 : 60000) : looks < 45 ? 2000 : 60000;
 }
 // At the service start, and whenever a user signs in or a session left its printer for later.
 class PrintLeftoverSweep {
@@ -1320,21 +1328,25 @@ class PrintLeftoverSweep {
       access.recover = [](DWORD session) { return runPrintDefault(session, "recover"); };
       access.documents = [] { return PrintJobStore::sweep(printJobDirectory()); };
     } catch (...) { return; }
+    HANDLE events[]{stop_.value, printLeftoversEvent()};
+    if (!events[1]) return;
+    unsigned looks = 0; bool ran = false;
     for (bool start = true;;) {
+      DWORD rest = INFINITE;
       if (printLeftoversDue().exchange(false)) {
-        // The spooler may start after this service.
-        int attempt = 0; while (!printSpoolerProcessId() && attempt < 45) { ++attempt; if (wait(2000)) return; }
-        auto seen = PrintLeftovers::waiting;
-        if (attempt < 45) {
-          seen = settlePrintLeftovers(access, start);
+        auto seen = PrintLeftovers::again; const bool spooler = printSpoolerProcessId() != 0;
+        if (spooler != ran) { looks = 0; ran = spooler; }
+        if (spooler) {
+          seen = settlePrintLeftovers(access, start, looks < printLeftoverLooks);
           // Woken by a sign-in that Windows does not show yet.
           for (int look = 0; !start && seen == PrintLeftovers::nobody && look < 5; ++look) { if (wait(1000)) return; seen = settlePrintLeftovers(access, false); }
           start = false;
         }
+        rest = printLeftoverRest(seen, spooler, ++looks);
         if (seen != PrintLeftovers::settled) printLeftoversDue() = true;
       }
-      HANDLE events[]{stop_.value, printLeftoversEvent()};
-      if (!events[1] || WaitForMultipleObjects(2, events, FALSE, INFINITE) != WAIT_OBJECT_0 + 1) return;
+      const DWORD woken = WaitForMultipleObjects(2, events, FALSE, rest);
+      if (woken == WAIT_OBJECT_0 + 1) looks = 0; else if (woken != WAIT_TIMEOUT) return;
     }
   }
 };
