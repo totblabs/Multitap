@@ -11,8 +11,11 @@ $ErrorActionPreference = 'Stop'
 (Get-Process -Id $PID).PriorityClass = 'Normal'
 if ($env:MULTITAP_THROWAWAY_MACHINE -ne 'yes') { throw 'Set MULTITAP_THROWAWAY_MACHINE=yes on a machine made for this.' }
 $here = $PSScriptRoot; New-Item -ItemType Directory -Force $Out | Out-Null; $Out = (Resolve-Path $Out).Path; $Installer = (Resolve-Path $Installer).Path; if ($From) { $From = (Resolve-Path $From).Path }; if ($Before) { $Before = (Resolve-Path $Before).Path }; $appInstaller = if ($App) { (Resolve-Path $App).Path }
-# A notification of Windows would lie on the test picture.
+# A notification of Windows would lie on the test picture. The one about a program that starts with Windows comes from Windows itself and
+# has its own switch; the notification service reads them when it starts.
 $toasts = 'HKCU:\Software\Microsoft\Windows\CurrentVersion\PushNotifications'; if (-not (Test-Path $toasts)) { New-Item $toasts -Force | Out-Null }; New-ItemProperty $toasts ToastEnabled -Value 0 -PropertyType DWord -Force | Out-Null
+$startup = 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Notifications\Settings\Windows.SystemToast.StartupApp'; if (-not (Test-Path $startup)) { New-Item $startup -Force | Out-Null }; New-ItemProperty $startup Enabled -Value 0 -PropertyType DWord -Force | Out-Null
+Get-Service WpnUserService* -ErrorAction SilentlyContinue | Restart-Service -Force -ErrorAction SilentlyContinue
 $origin = 'http://127.0.0.1:8080'; $control = 'http://127.0.0.1:8181'
 $bin = Join-Path $env:ProgramFiles 'Multitap\Host\bin'
 . (Join-Path $here 'steps.ps1')

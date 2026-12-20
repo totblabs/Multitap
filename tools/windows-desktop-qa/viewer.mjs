@@ -96,8 +96,8 @@ class Stream {
     const taken = { button: () => got('aboveButton').some(v => v.down) && got('aboveButton').some(v => !v.down), key: () => got('aboveKey').some(v => v.code === 73 && v.down) && got('aboveKey').some(v => v.code === 73 && !v.down) };
     const reached = await until('the click and the key', 5000, () => taken.button() && taken.key()).then(v => v.ms, () => false);
     writeFileSync(close, ''); await until('the window above to close', 10_000, () => got('aboveClosed')[0]); await sleep(300);
-    if (!reached && able) throw Error(`the window of a SYSTEM process got${taken.button() ? '' : ' no click'}${taken.key() ? '' : ' no key'}`);
-    if (reached && !able) throw Error('a Host before 1.1.91 reached it: this test proves nothing');
+    if (reached === false && able) throw Error(`the window of a SYSTEM process got${taken.button() ? '' : ' no click'}${taken.key() ? '' : ' no key'}`);
+    if (reached !== false && !able) throw Error('a Host before 1.1.91 reached it: this test proves nothing');
     return { reached: reached !== false, version, after: await this.click() };
   }
   // The question itself: a SYSTEM process stores a driver (.inf) of a publisher this Windows does not trust yet, and
