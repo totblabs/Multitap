@@ -4,9 +4,11 @@
 #   -Register   tasks that start what follows when asked: schtasks /run /tn MultitapProbeAbove (or MultitapProbeQuestion)
 #   -Start      what a task runs (SYSTEM, without a desktop): starts -Window or -Question on the signed-in person's desktop
 #   -Window     the window
-#   -Question   no window of its own: it writes down each question of Windows itself before a driver is installed (whose
-#               process, and where its buttons are) as "question", and "questionGone" when it was answered. While
-#               <out>\question-refuse exists it answers no itself; it ends when <out>\question-close exists, or after 10 minutes.
+#   -Question   no window of its own: it stores the driver whose .inf <out>\question-driver.txt names, as an installer that
+#               runs as SYSTEM does, writes down the question Windows itself asks before that (whose process, and where its
+#               buttons are) as "question", "questionGone" when it was answered and "questionEnd" when the driver is stored or
+#               refused. While <out>\question-refuse exists it answers no itself; it ends when <out>\question-close exists, or
+#               after 10 minutes.
 param([Parameter(Mandatory)][string]$Out, [switch]$Register, [switch]$Start, [switch]$Window, [switch]$Question)
 $ErrorActionPreference = 'Stop'
 $me = "-NoProfile -ExecutionPolicy Bypass -File `"$PSCommandPath`" -Out `"$Out`""
@@ -77,9 +79,11 @@ public static class ProbeAsks {
   function Note([string]$text) { Add-Content (Join-Path $Out 'above.txt') "$((Get-Date).ToString('HH:mm:ss')) $text" }
   function Picture([string]$name) { $s = [Windows.Forms.SystemInformation]::VirtualScreen; $b = New-Object Drawing.Bitmap $s.Width, $s.Height; $g = [Drawing.Graphics]::FromImage($b); $g.CopyFromScreen($s.Location, [Drawing.Point]::Empty, $s.Size); $b.Save((Join-Path $Out $name)); $g.Dispose(); $b.Dispose() }
   $known = 0; $number = 0; $seen = @{}; $began = Get-Date; $late = $false; Line ([ordered]@{ event = 'questionWatch' })
+  $store = Start-Process pnputil.exe -ArgumentList '/add-driver', "`"$((Get-Content (Join-Path $Out 'question-driver.txt') -Raw).Trim())`"" -WindowStyle Hidden -PassThru; $null = $store.Handle
   while ((Get-Date) -lt $began.AddMinutes(10) -and -not (Test-Path (Join-Path $Out 'question-close'))) {
     Start-Sleep -Milliseconds 200
     try {
+      if ($store -and $store.HasExited) { Line ([ordered]@{ event = 'questionEnd'; exit = $store.ExitCode }); $store = $null }
       $windows = [ProbeAsks]::See(0)
       # Every window that comes is written down, so a question that looks otherwise can be told from none.
       foreach ($w in $windows) { if (-not $seen[$w.Handle]) { $seen[$w.Handle] = $true; if ($w.Title) { Note "window '$($w.Title)' $($w.Class) of $((Get-Process -Id $w.Process -ErrorAction SilentlyContinue).ProcessName)" } } }

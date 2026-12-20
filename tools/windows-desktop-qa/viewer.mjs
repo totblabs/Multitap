@@ -2,7 +2,7 @@
 // keeps count of (and, when asked, the bytes of) the pictures it is sent.
 //   node client.mjs|soak.mjs <origin> <control> <out folder> ...
 import { appendFileSync, readFileSync, rmSync, writeFileSync, existsSync } from 'node:fs';
-import { execFile, spawn } from 'node:child_process';
+import { execFile } from 'node:child_process';
 import { createRequire } from 'node:module';
 import { join } from 'node:path';
 
@@ -100,25 +100,23 @@ class Stream {
     if (reached && !able) throw Error('a Host before 1.1.91 reached it: this test proves nothing');
     return { reached: reached !== false, version, after: await this.click() };
   }
-  // The question itself: a driver (.inf) or an installer with drivers (.msi) of a publisher this Windows does not trust
-  // yet, and Windows asks for each ("Would you like to install this device software?"). Every one is answered with a
-  // click on Install in the stream.
-  async question(installer) {
+  // The question itself: a SYSTEM process stores a driver (.inf) of a publisher this Windows does not trust yet, and
+  // Windows asks ("Would you like to install this device software?"). It is answered with a click on Install in the stream.
+  async question(driver) {
     const able = reachesSystem(), before = seen().length, got = event => seen().slice(before).filter(v => v.event === event), answered = [], refuse = join(out, 'question-refuse'), close = join(out, 'question-close');
     for (const file of [refuse, close]) rmSync(file, { force: true });
-    await task('MultitapProbeQuestion'); await until('the watcher', 40_000, () => got('questionWatch')[0]);
-    let exit = null; const setup = installer.endsWith('.inf') ? spawn('pnputil.exe', ['/add-driver', installer]) : spawn('msiexec.exe', ['/i', installer, '/passive', '/norestart', '/l*v', join(out, 'question-install.log')]); setup.on('exit', code => { exit = code; });
+    writeFileSync(join(out, 'question-driver.txt'), driver); await task('MultitapProbeQuestion'); await until('the watcher', 40_000, () => got('questionWatch')[0]);
     for (;;) {
-      const n = answered.length; await until('a question or the end of the installation', 180_000, () => exit !== null || got('question').length > n, 100); const asks = got('question')[n]; if (!asks) break;
+      const n = answered.length; await until('a question or the end', 60_000, () => got('questionEnd')[0] || got('question').length > n, 100); const asks = got('question')[n]; if (!asks) break;
       await sleep(1500); this.live(); const [px, py] = asks.buttons.Install, { sourceWidth, sourceHeight } = this.info, place = this.at(px / (sourceWidth - 1), py / (sourceHeight - 1));
       this.send({ type: 'input', event: 'move', ...place }); await sleep(150); for (const down of [true, false]) { this.send({ type: 'input', event: 'button', button: 'left', down, ...place }); await sleep(60); }
       const ms = await until('the answer', 8000, () => got('questionGone').length > n).then(v => v.ms, () => false);
       answered.push({ process: asks.process, user: asks.user, reached: ms !== false, ms });
       if (ms === false) { writeFileSync(refuse, ''); await until('the question to go away', 30_000, () => got('questionGone').length > n); }
     }
-    writeFileSync(close, ''); if (!answered.length) throw Error(`Windows asked nothing (the installer ended with ${exit})`); if (!answered.every(a => a.user === 'SYSTEM')) throw Error('not a window of SYSTEM: ' + JSON.stringify(answered));
+    writeFileSync(close, ''); const exit = got('questionEnd')[0]?.exit ?? null; if (!answered.length) throw Error(`Windows asked nothing (pnputil ended with ${exit})`); if (!answered.every(a => a.user === 'SYSTEM')) throw Error('not a window of SYSTEM: ' + JSON.stringify(answered));
     const value = { exit, answered, after: await this.click() };
-    if (able && !answered.every(a => a.reached)) throw Error('a question did not take the click: ' + JSON.stringify(value)); return value;
+    if (able && !answered.every(a => a.reached)) throw Error('the question did not take the click: ' + JSON.stringify(value)); if (!able && answered.some(a => a.reached)) throw Error('a Host before 1.1.91 reached it: this test proves nothing'); return value;
   }
   async size(width, height, keep) {
     const infos = this.info; if (keep) this.keep(keep, width, height, 60, infos.epoch ?? 0);
