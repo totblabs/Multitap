@@ -1,4 +1,4 @@
-# A shared folder from one end to the other (run.ps1 -App ... -Folders): a folder of the PC, chosen in the stream as a
+# A shared folder from one end to the other (run.ps1 -App ... -Devices folders): a folder of the PC, chosen in the stream as a
 # person does, appears on the desktop as a drive through the real app, the server and the real Host. PC and desktop are
 # one machine here, so every file can be looked at from both sides: $pc is the folder itself, $drive the drive.
 $pc = 'C:\probe shared'; $made = 'C:\probe-made'; $script:drive = $null
@@ -87,7 +87,6 @@ App-Step 'folderEdit' {
   [IO.File]::WriteAllText("$there\~new.tmp", 'saved by a program', $text); $said.replace = try { [IO.File]::Replace("$there\~new.tmp", "$there\a.txt", "$there\a.bak"); 'ok' } catch { $_.Exception.GetBaseException().Message }
   if ($said.replace -eq 'ok') { Both 'a.txt' 'saved by a program'; Both 'a.bak' 'shorter and more' } else { throw "a program cannot save its document: $($said.replace)" }
   $null = & cmd.exe /c "move /y `"$there\a.bak`" `"$there\a.txt`" 2>&1"; Both 'a.txt' 'shorter and more'; if (Test-Path "$here\a.bak") { throw 'moved, and still there' }
-  Rename-Item "$there\a.txt" 'A.TXT'; if ((Get-ChildItem $here -Filter a.txt).Name -cne 'A.TXT') { throw 'only the case of a name changed, and it did not' }
   $file = [IO.File]::Open("$there\middle.bin", 'Create', 'ReadWrite'); try {
     $file.SetLength(1000000); $file.Position = 500000; $file.Write([byte[]](1, 2, 3), 0, 3); $file.Flush($true); $file.Position = 499999; $five = New-Object byte[] 5; $null = $file.Read($five, 0, 5); if ("$five" -ne '0 1 2 3 0') { throw "in the middle: $five" }
     $said.locked = Must-Fail 'opening a file another program keeps for itself' { $other = [IO.File]::Open("$there\middle.bin", 'Open', 'ReadWrite', 'None'); $other.Dispose(); 'opened' }
@@ -96,8 +95,29 @@ App-Step 'folderEdit' {
   $null = New-Item -ItemType Directory "$there\one\two"; [IO.File]::WriteAllText("$there\one\two\x.txt", 'x'); Rename-Item "$there\one" 'uno'; Both 'uno\two\x.txt' 'x'
   $said.notEmpty = Must-Fail 'removing a folder that holds files' { [IO.Directory]::Delete("$there\uno"); 'gone' }
   Remove-Item "$there\uno" -Recurse -Force; if (Test-Path "$here\uno") { throw 'removed, and still there' }
-  Set-ItemProperty "$here\A.TXT" IsReadOnly $true; $said.readOnlyFile = Must-Fail 'writing a read-only file' { [IO.File]::WriteAllText("$there\A.TXT", 'no'); 'written' }; Set-ItemProperty "$here\A.TXT" IsReadOnly $false
+  Set-ItemProperty "$here\a.txt" IsReadOnly $true; $said.readOnlyFile = Must-Fail 'writing a read-only file' { [IO.File]::WriteAllText("$there\a.txt", 'no'); 'written' }; Set-ItemProperty "$here\a.txt" IsReadOnly $false
   $said.absent = Must-Fail 'reading what is not there' { [IO.File]::ReadAllText("$there\nothing.txt") }; $said
+}
+# Only the capital letters of a name change: in Explorer, in a command window and in a program, and a folder's too.
+App-Step 'folderCase' {
+  $there = "$script:drive\case"; $here = "$pc\case"; $null = New-Item -ItemType Directory $there; $said = [ordered]@{}
+  $ways = [ordered]@{ powershell = { Rename-Item "$there\powershell.txt" 'PowerShell.TXT' }; cmd = { & cmd.exe /c "ren `"$there\cmd.txt`" Cmd.TXT 2>&1" }; move = { [IO.File]::Move("$there\move.txt", "$there\Move.TXT") }; folder = { & cmd.exe /c "ren `"$there\folder.txt`" Folder.TXT 2>&1" } }
+  foreach ($way in $ways.Keys) {
+    if ($way -eq 'folder') { $null = New-Item -ItemType Directory "$there\$way.txt" } else { [IO.File]::WriteAllText("$there\$way.txt", $way) }
+    $error_ = try { "$(& $ways[$way])" } catch { $_.Exception.GetBaseException().Message }; $said[$way] = "$((Get-ChildItem $here -Filter "$way.txt").Name) / $((Get-ChildItem $there -Filter "$way.txt").Name) $error_".Trim()
+  }
+  foreach ($way in $ways.Keys) { if ($said[$way] -cnotmatch '^[A-Z]\w+\.TXT / [A-Z]\w+\.TXT$') { throw "a name keeps its letters: $($said | ConvertTo-Json -Compress)" } }; $said
+}
+# How long one operation takes: the average of 60, each on a file or folder of its own.
+App-Step 'folderSmall' {
+  $there = "$script:drive\small"; $null = New-Item -ItemType Directory $there; $said = [ordered]@{}; $bytes = New-Object byte[] 3000
+  $ways = [ordered]@{
+    absent = { param($n) [IO.File]::Exists("$there\no$n") }; create = { param($n) [IO.File]::Open("$there\c$n", 'CreateNew').Dispose() }; write = { param($n) [IO.File]::WriteAllBytes("$there\w$n", $bytes) }
+    overwrite = { param($n) [IO.File]::WriteAllBytes("$there\w$n", $bytes) }; read = { param($n) [IO.File]::ReadAllBytes("$there\w$n") }; time = { param($n) [IO.File]::SetLastWriteTime("$there\w$n", '2020-01-02') }
+    rename = { param($n) [IO.File]::Move("$there\w$n", "$there\r$n") }; folder = { param($n) [IO.Directory]::CreateDirectory("$there\d$n") }; list = { param($n) [IO.Directory]::GetFiles("$there\d$n") }; delete = { param($n) [IO.File]::Delete("$there\r$n") }
+  }
+  foreach ($way in $ways.Keys) { $at = [Diagnostics.Stopwatch]::StartNew(); foreach ($n in 1..60) { $null = & $ways[$way] $n }; $said["$($way)Ms"] = [Math]::Round($at.Elapsed.TotalMilliseconds / 60, 1) }
+  $at = [Diagnostics.Stopwatch]::StartNew(); foreach ($n in 1..60) { [IO.File]::WriteAllBytes("$made\w$n", $bytes) }; $said.writeOnDiskMs = [Math]::Round($at.Elapsed.TotalMilliseconds / 60, 1); $said
 }
 # Programs that open, lock, rename and delete a lot.
 App-Step 'folderPrograms' {
@@ -140,4 +160,3 @@ App-Step 'folderCutHost' { Copy-Over 'cut-host' }
 App-Step 'folderClose' { Close-Desktop; $at = Get-Date; $null = Wait-For 'the end of the drive' 20 { -not (Find-Drive) }; [int]((Get-Date) - $at).TotalMilliseconds }
 App-Step 'folderAgain' { $opened = Open-Desktop; Start-Sleep 3; if (Find-Drive) { throw 'the folder is shared before anybody chose it' }; $ms = Share-Folder; if ([ProbeFiles]::Hash("$script:drive\big.bin") -ne [ProbeFiles]::Hash("$pc\big.bin")) { throw 'the big file differs' }; [ordered]@{ readyMs = $opened.readyMs; driveMs = $ms } }
 App-Step 'folderEnd' { Close-Desktop; $rows = @(Host-Rows $began 247); ($rows | ForEach-Object { "$($_.values.stage)/$($_.values.error)" }) -join ' ' }
-$script:stopped = $null; App-Step 'appEnd' { App-Ids | ForEach-Object { Stop-Process -Id $_ -Force }; $null = Wait-For 'the end of the session' 60 { -not ((Server-State).sessions | Where-Object attached) }; 'ended' }

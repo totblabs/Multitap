@@ -51,7 +51,8 @@ function Close-Desktop([string]$picture) {
   [void][ProbeView]::PostMessage((Session-Window), 0x10, [IntPtr]::Zero, [IntPtr]::Zero); Start-Sleep 1; if ($picture) { Save-Screen $picture }; [Probe.Keys]::Press(13, 0)
   $null = Wait-For 'the end of the session' 15 { -not (Server-State).sessions }; $null = Wait-For 'the desktop list' 15 { Find-Words $apps '^Stream$' }
 }
-if ($Folders) { . (Join-Path $here 'folders.ps1'); return }
+function End-App { $script:stopped = $null; App-Step 'appEnd' { App-Ids | ForEach-Object { Stop-Process -Id $_ -Force }; $null = Wait-For 'the end of the session' 60 { -not ((Server-State).sessions | Where-Object attached) }; 'ended' } }
+if ($Devices) { foreach ($name in $Devices -split ',') { . (Join-Path $here "$name.ps1") }; End-App; return }
 App-Step 'appConnect' { Open-Desktop } -Needed
 App-Step 'appPicture' { Good-Picture (Get-Date) 150 }
 App-Step 'appCut' {
@@ -89,4 +90,4 @@ if ($AppRounds -gt 0) {
     $said
   }
 }
-App-Step 'appEnd' { App-Ids | ForEach-Object { Stop-Process -Id $_ -Force }; $null = Wait-For 'the end of the session' 60 { -not ((Server-State).sessions | Where-Object attached) }; 'ended' }
+End-App

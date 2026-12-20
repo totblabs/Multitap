@@ -24,7 +24,8 @@ store.addUser({ name: 'probe', passwordHash: await hashPassword('Probe-desk-1280
 store.syncProxmox([vm], admin);
 store.saveSetting('proxmox', vault.seal({ endpoint: 'https://synthetic.invalid', tokenId: 'probe@pve!qa', secret: 'not-a-secret' }), admin);
 store.assign('probe', 'pve-60000');
-store.updateAssignmentPolicy('probe', 'pve-60000', { devicePolicy: { drives: true, printers: false, usbDevices: false, smartCards: false, serialPorts: false } });
+const devices = (process.env.PROBE_DEVICES ?? '').split(',');
+store.updateAssignmentPolicy('probe', 'pve-60000', { devicePolicy: { drives: devices.includes('folders'), printers: devices.includes('printing'), usbDevices: false, smartCards: false, serialPorts: false } });
 // The app refuses the desktop of the PC it runs on (same-pc-v1), as it should. Here both are one machine on purpose (run.ps1 -App).
 const listDesktops = store.listDesktops.bind(store);
 store.listDesktops = id => listDesktops(id).map(({ hostMachineTag, ...row }) => row);
