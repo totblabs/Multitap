@@ -1,21 +1,26 @@
 // Actual OS hook/focus checks plus explicitly simulated physical-key dispatch.
 // Never inject global shortcuts: SendInput is limited to F24 in this QA window.
 #include "remote_input.h"
+#include <algorithm>
 #include <chrono>
 #include <iostream>
 #include <stdexcept>
 #include <string>
+#include <thread>
 #include <vector>
 
 namespace multitap {
 struct RemoteInputTestPeer {
-  static bool Installed(const RemoteInput& input) { return input.hook_ != nullptr; }
+  static bool Installed(const RemoteInput& input) { return input.captured(); }
   static bool Dispatch(RemoteInput& input, UINT vk, UINT scan, bool down,
                        DWORD flags = 0, bool foreground = true, ULONG_PTR extra = 0) {
     KBDLLHOOKSTRUCT key{};
     key.vkCode = vk; key.scanCode = scan; key.flags = flags;
     key.dwExtraInfo = extra;
-    return input.HandleKey(down ? WM_KEYDOWN : WM_KEYUP, key, foreground);
+    bool taken = false;
+    { RemoteInput::Lock lock; taken = input.HandleKey(down ? WM_KEYDOWN : WM_KEYUP, key, foreground); }
+    input.Deliver(true);
+    return taken;
   }
 };
 }
@@ -27,6 +32,7 @@ RemoteInput* current = nullptr;
 HWND peer_window = nullptr;
 int received_f24 = 0, observed_injected = 0, deactivations = 0;
 bool peer_mode = false;
+std::string order;  // of the clicks and keys that reach the window thread
 void Check(bool okay, const char* message) {
   if (!okay) throw std::runtime_error(message);
 }
@@ -41,6 +47,13 @@ LRESULT CALLBACK WindowProc(HWND window, UINT message, WPARAM wparam, LPARAM lpa
   if (message == WM_KEYDOWN || message == WM_KEYUP) {
     if (wparam == VK_F24) ++received_f24;
   }
+  if (message == WM_INPUT) {
+    RAWINPUT raw{}; UINT size = sizeof(raw);
+    if (GetRawInputData(reinterpret_cast<HRAWINPUT>(lparam), RID_INPUT, &raw, &size, sizeof(RAWINPUTHEADER)) != UINT(-1) &&
+        raw.header.dwType == RIM_TYPEMOUSE && (raw.data.mouse.lLastX || raw.data.mouse.lLastY)) order += 'm';
+  }
+  if (message == WM_LBUTTONDOWN) order += 'd';
+  if (message == WM_LBUTTONUP) order += 'u';
   if (message == WM_ACTIVATEAPP && !wparam && current) {
     ++deactivations;
     current->Capture(nullptr, false);  // Same dispatch as FlutterWindow.
@@ -88,8 +101,17 @@ int FieldInt(const flutter::EncodableMap& event, const char* field) {
   return std::get<int32_t>(event.at(V(field)));
 }
 }
+// A real click of this PC's pointer, so only where nobody uses it.
+void Click(HWND window, bool down) {
+  RECT area{}; GetClientRect(window, &area);
+  POINT middle{area.right / 2, area.bottom / 2}; ClientToScreen(window, &middle);
+  if (down) { SetCursorPos(middle.x, middle.y); Sleep(20); }
+  INPUT click{}; click.type = INPUT_MOUSE; click.mi.dwFlags = down ? MOUSEEVENTF_LEFTDOWN : MOUSEEVENTF_LEFTUP;
+  SendInput(1, &click, sizeof(INPUT));
+}
 int wmain(int argc, wchar_t** argv) {
   peer_mode = argc == 3 && std::wstring(argv[1]) == L"--peer";
+  const bool click = argc == 2 && std::wstring(argv[1]) == L"--click";
   HWND window = CreateQaWindow();
   if (!window) return 2;
   if (peer_mode) {
@@ -114,7 +136,10 @@ int wmain(int argc, wchar_t** argv) {
       Check(false, "QA window could not obtain foreground; no input sent");
     }
     std::vector<flutter::EncodableMap> events;
-    RemoteInput input([&](auto event) { events.push_back(std::move(event)); });
+    RemoteInput input([&](auto event) {
+      if (Type(event) == "input") order += FieldBool(event, "down") ? 'K' : 'k';
+      events.push_back(std::move(event));
+    });
     current = &input;
     auto capture = [&] {
       Check(GetForegroundWindow() == window, "Refusing capture outside QA foreground");
@@ -153,6 +178,83 @@ int wmain(int argc, wchar_t** argv) {
     Check(events.size() == before_release + 1 && !FieldBool(events.back(), "down") &&
           FieldInt(events.back(), "vk") == VK_F24, "Held F24 release was not sent to the remote");
     Check(reached && !still_down, "Held F24 release was kept from Windows (left down)");
+
+    // This thread stands still for longer than Windows waits for a hook: the
+    // keys made meanwhile reach the remote, all and in order, and not this window.
+    const size_t before_hold = events.size();
+    const int window_before_hold = received_f24;
+    bool sent = true;
+    DWORD slowest = 0;
+    std::thread typist([&] {
+      for (int i = 0; i < 10; ++i) {
+        Sleep(80);
+        INPUT f24{}; f24.type = INPUT_KEYBOARD; f24.ki.wVk = VK_F24;
+        f24.ki.dwFlags = i % 2 ? KEYEVENTF_KEYUP : 0;
+        const DWORD began = GetTickCount();
+        sent = SendInput(1, &f24, sizeof(INPUT)) == 1 && sent;
+        slowest = std::max(slowest, GetTickCount() - began);
+      }
+    });
+    Sleep(1500);
+    typist.join();
+    Check(sent, "QA F24 during the hold failed");
+    Check(events.size() == before_hold, "A key called back from another thread");
+    const bool all = Wait([&] { return events.size() >= before_hold + 10; }, 1000);
+    Pump();
+    ReleaseF24();
+    Check(received_f24 - window_before_hold <= 1, "Keys made while the window thread was busy went to the window");
+    Check(all && events.size() == before_hold + 10, "Keys made while the window thread was busy were lost");
+    for (int i = 0; i < 10; ++i) Check(FieldBool(events[before_hold + i], "down") == (i % 2 == 0), "Keys came out of order after a hold");
+    Check(slowest < 200, "The keyboard waited for the busy window thread");
+    const DWORD waited = input.TakeLongestWait();
+    Check(waited >= 1000 && waited < 1600 && input.TakeLongestWait() == 0, "The longest wait of a key was told wrong");
+
+    // A click, then keys, then a click, all while this thread stands still:
+    // the remote is told in that order, or the text goes where the click was not yet.
+    if (click) {
+      Pump(); order.clear();
+      std::thread hand([&] {
+        const auto tap = [](bool down) {
+          INPUT f24{}; f24.type = INPUT_KEYBOARD; f24.ki.wVk = VK_F24; f24.ki.dwFlags = down ? 0 : KEYEVENTF_KEYUP;
+          SendInput(1, &f24, sizeof(INPUT)); Sleep(60);
+        };
+        Sleep(100); Click(window, true); Sleep(60); Click(window, false); Sleep(60);
+        tap(true); tap(false); tap(true); tap(false);
+        Click(window, true); Sleep(60); Click(window, false); Sleep(60);
+        tap(true); tap(false);
+      });
+      Sleep(1500);
+      hand.join();
+      Wait([&] { return order.size() >= 10; }, 2000);
+      ReleaseF24();
+      std::cout << "order after a hold: " << order << '\n';
+      Check(order == "duKkKkduKk", "Clicks and keys of a hold were told out of order");
+
+      // With the mouse locked its movement comes raw: aim, click, key.
+      RAWINPUTDEVICE mouse{1, 2, 0, window};
+      Check(RegisterRawInputDevices(&mouse, 1, sizeof(mouse)) != FALSE, "Raw mouse registration failed");
+      Pump(); order.clear();
+      std::thread aim([&] {
+        Sleep(100);
+        INPUT move{}; move.type = INPUT_MOUSE; move.mi.dwFlags = MOUSEEVENTF_MOVE; move.mi.dx = 5;
+        SendInput(1, &move, sizeof(INPUT)); Sleep(60);
+        INPUT press{}; press.type = INPUT_MOUSE; press.mi.dwFlags = MOUSEEVENTF_LEFTDOWN; SendInput(1, &press, sizeof(INPUT)); Sleep(60);
+        press.mi.dwFlags = MOUSEEVENTF_LEFTUP; SendInput(1, &press, sizeof(INPUT)); Sleep(60);
+        for (const DWORD flags : {DWORD(0), DWORD(KEYEVENTF_KEYUP)}) {
+          INPUT f24{}; f24.type = INPUT_KEYBOARD; f24.ki.wVk = VK_F24; f24.ki.dwFlags = flags;
+          SendInput(1, &f24, sizeof(INPUT)); Sleep(60);
+        }
+      });
+      Sleep(900);
+      aim.join();
+      Wait([&] { return order.size() >= 5; }, 2000);
+      ReleaseF24();
+      mouse.dwFlags = RIDEV_REMOVE; mouse.hwndTarget = nullptr;
+      RegisterRawInputDevices(&mouse, 1, sizeof(mouse));
+      std::cout << "order of aim, click and key: " << order << '\n';
+      Check(order == "mduKk", "A click overtook the movement before it");
+      input.TakeLongestWait();
+    }
 
     // The following vectors call production dispatch, not an OS physical keyboard.
     for (auto vector : std::vector<std::pair<UINT, UINT>>{
@@ -210,6 +312,32 @@ int wmain(int argc, wchar_t** argv) {
     Check(deactivations > 0 && events.size() == before_focus + 2 &&
           Type(events[before_focus]) == "input.reset" && Type(events.back()) == "capture.released", "Focus loss did not emit reset/release");
     Check(!input.Capture(window, true), "Background QA window acquired keyboard hook");
+
+    // A key, then another program comes to the front, all while this thread
+    // stands still: the key is told, then the end, once each.
+    SetForegroundWindow(window);
+    Check(Wait([&] { return GetForegroundWindow() == window; }), "QA window could not regain foreground");
+    capture();
+    const size_t before_switch = events.size();
+    std::thread switcher([&] {
+      Sleep(50);
+      for (const DWORD flags : {DWORD(0), DWORD(KEYEVENTF_KEYUP)}) {
+        INPUT f24{}; f24.type = INPUT_KEYBOARD; f24.ki.wVk = VK_F24; f24.ki.dwFlags = flags;
+        SendInput(1, &f24, sizeof(INPUT)); Sleep(30);
+      }
+      AllowSetForegroundWindow(child.dwProcessId);
+      PostMessageW(peer_window, WM_APP + 2, 0, 0);
+    });
+    Sleep(900);
+    switcher.join();
+    Check(events.size() == before_switch, "A key called back from another thread");
+    Check(Wait([&] { return events.size() >= before_switch + 4; }, 1500), "A key or the end was lost when another program took the front");
+    Pump();
+    ReleaseF24();
+    Check(GetForegroundWindow() == peer_window && events.size() == before_switch + 4 && !Peer::Installed(input) &&
+          Type(events[before_switch]) == "input" && Type(events[before_switch + 1]) == "input" &&
+          Type(events[before_switch + 2]) == "input.reset" && Type(events.back()) == "capture.released",
+          "A key before another program took the front was told wrong");
     PostMessageW(peer_window, WM_CLOSE, 0, 0);
     Check(Wait([&] { return WaitForSingleObject(child.hProcess, 0) == WAIT_OBJECT_0; }), "QA peer did not exit");
     SetForegroundWindow(window);
@@ -219,7 +347,7 @@ int wmain(int argc, wchar_t** argv) {
     std::cout << "PASS actualHookRegistration=1 injectedF24PassThrough=2 actualOwnProcessFocusRelease=1 "
                  "idempotentUnhook=1 simulatedKoreanVkScan=3 simulatedWinAltTabCtrlShiftEsc=1 "
                  "simulatedRepeat=4 simulatedTrackedModifierRelease=1 simulatedLoneCtrlAltKept=1 "
-                 "heldF24ReleaseToWindows=1 "
+                 "heldF24ReleaseToWindows=1 keysDuringHold=10 keysBeforeSwitch=2 "
                  "physicalKeysTested=0\n";
     CloseHandle(child.hThread); CloseHandle(child.hProcess);
     DestroyWindow(window); return 0;

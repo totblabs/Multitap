@@ -23,7 +23,7 @@ const printHost = { ...releasedHost, printProtocol: 'print-v1' };
 const streamInfo = { type: 'stream.info', codec: 'h264', width: 1920, height: 1080, sourceWidth: 1920, sourceHeight: 1080, fpsTarget: 60, audio: { sampleRate: 48000, channels: 2, format: 's16le', available: false } };
 const deny = { drives: false, printers: false, usbDevices: false, smartCards: false, serialPorts: false };
 
-async function fixture(t, { printers = true, printOptions = {} } = {}) {
+async function fixture(t, { printers = true, printOptions = {}, heartbeatMs = 200 } = {}) {
   const store = new Store(':memory:'), vault = new Vault(randomBytes(32));
   const hash = await hashPassword(password);
   store.addUser({ name: 'admin', passwordHash: hash, role: 'admin' });
@@ -33,7 +33,7 @@ async function fixture(t, { printers = true, printOptions = {} } = {}) {
   if (printers) store.updateAssignmentPolicy('alice', 'pve-182', { devicePolicy: { ...deny, printers: true } }, 'fixture');
   store.saveSetting('proxmox', vault.seal({ endpoint: 'https://pve-fixture.example', tokenId: 'fixture@pve!broker', secret: 'only-fixture-secret' }), 'fixture');
   const proxmox = { machineIdentity: async () => ({ machineUuid }) };
-  const server = await buildServer({ store, vault, proxmox, publicOrigin: origin, relayOptions: { authorizationMs: 20, heartbeatMs: 200, printOptions }, logger: { error: value => assert.fail(value) } });
+  const server = await buildServer({ store, vault, proxmox, publicOrigin: origin, relayOptions: { authorizationMs: 20, heartbeatMs, printOptions }, logger: { error: value => assert.fail(value) } });
   await new Promise(resolve => server.listen(0, '127.0.0.1', resolve));
   const base = `http://127.0.0.1:${server.address().port}`;
   t.after(async () => { await new Promise(resolve => server.close(resolve)); store.close(); });
@@ -303,7 +303,9 @@ test('Going over the broker-wide budget pauses the socket for the rest of the se
 });
 
 test('A flood of tiny frames far past the message budget is still closed as abusive', async t => {
-  const f = await fixture(t, { printOptions: { softMessages: 100 } }); const host = await f.host(printHost);
+  // Broker, Host and client share one thread here: a busy machine that holds it longer than a heartbeat (3000 frames
+  // are under way) would end the stream as host_timeout, which is not what this is about.
+  const f = await fixture(t, { printOptions: { softMessages: 100 }, heartbeatMs: 10000 }); const host = await f.host(printHost);
   const { sessionId, controller } = await f.stream(host, { printProtocol: 'print-v1' });
   const { printHost: hostPrint } = await f.printPair(sessionId);
   const queue = JSON.stringify({ type: 'print.queue', state: 'ready' });

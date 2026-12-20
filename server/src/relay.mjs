@@ -957,7 +957,8 @@ export class Relay {
     // Serialize a control value once; the bounded size and sent text are the same bytes.
     const payload = binary ? value : JSON.stringify(value);
     const size = binary ? value.length : Buffer.byteLength(payload);
-    if (ws.readyState !== WebSocket.OPEN || ws.bufferedAmount + size > MAX_QUEUE) { ws.terminate(); return false; }
+    if (ws.readyState !== WebSocket.OPEN) { ws.terminate(); return false; }
+    if (ws.bufferedAmount + size > MAX_QUEUE) { ws.full = true; ws.terminate(); return false; }
     // `written`: the socket accepted the bytes (diagnostic timing only).
     ws.send(payload, { binary }, error => { if (error) { failed?.(); ws.terminate(); } else written?.(); });
     return true;
@@ -1116,6 +1117,8 @@ export class Relay {
     if (!this.send(session.host.ws, { type: 'stream.keyframe', sessionId: session.id })) this.dropHost(session.host, 'host_backpressure');
   }
   dropHost(host, reason, detail) {
+    // A message met a line that was already closing: the Host did not fall behind, its connection ended.
+    if (reason === 'host_backpressure' && !host.ws.full) reason = 'host_disconnected';
     if (this.signinEnabled) this.signinOffers.withdraw(host);
     this.previews?.hostLost(host);
     this.qemuConsole.hostLost(host);

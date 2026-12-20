@@ -59,7 +59,7 @@ struct Link {
   int keyFrames=0,backlogs=0,inputs=0,target=20000000;std::vector<bool> paths;std::vector<std::pair<uint32_t,uint32_t>> records;std::vector<uint32_t> causes;std::vector<uint64_t> recoveries;
   int tileHolds=0;std::vector<uint32_t> tilesLost,tilesAtRecover;  // tiles-keep-v1: what the hook was told, and that as each `recover` came
   struct Sample {uint64_t rtt;uint32_t received,lost;};std::vector<Sample> samples;std::vector<uint32_t> lates;int pace=0,paceAsked=0;std::vector<std::pair<uint32_t,uint32_t>> arrived;  // per FEEDBACK: bytes arrived, bytes sent
-  UdpMediaPath path;Client client;uint64_t now=10000000,upDelayUs=0;size_t wire=0;bool upCut=false,downCut=false,wssFeedback=false,socketFull=false;std::function<bool(size_t)> dropDown;std::deque<std::pair<uint64_t,Bytes>> flying;
+  UdpMediaPath path;Client client;uint64_t now=10000000,upDelayUs=0;size_t wire=0;bool upCut=false,downCut=false,wssFeedback=false,socketFull=false,tailsPass=false;std::function<bool(size_t)> dropDown;std::deque<std::pair<uint64_t,Bytes>> flying;
   UdpMediaHooks hooks(){UdpMediaHooks out{[this]{++keyFrames;},[this](uint64_t rtt,uint32_t received,uint32_t lost,uint32_t arrivedBytes,uint32_t sentBytes,uint32_t lateUs){samples.push_back({rtt,received,lost});lates.push_back(lateUs);arrived.push_back({arrivedBytes,sentBytes});return target;},[this]{++backlogs;},[this](bool onUdp){paths.push_back(onUdp);return target;},[this](uint64_t lastGood){tilesAtRecover=tilesLost;recoveries.push_back(lastGood);}};out.tilesLost=[this](uint32_t from){tilesLost.push_back(from);};out.input=[this](uint32_t,uint16_t,const std::string&){++inputs;};out.pace=[this]{++paceAsked;return pace;};out.holdTiles=[this]{++tileHolds;};return out;}
   explicit Link(bool direct=false):path(hostLeg,hooks(),[this](uint32_t stage,uint32_t reason,uint32_t cause){records.push_back({stage,reason});causes.push_back(cause);},direct){}
   // The client on the broker channel, as the app does it (`wssFeedback`): stream.feedback for each 100 ms in
@@ -76,7 +76,7 @@ struct Link {
         if(pingDue&&up){pings.push_back(now+pingLagUs);pingDue=false;}
       }
       for(auto ping=pings.begin();ping!=pings.end();)if(*ping<=now){path.pingHeard(now);ping=pings.erase(ping);}else ++ping;
-      path.pump(now,[&](std::span<const uint8_t> bytes){if(socketFull){path.refused(10035);return;}++wire;if(away){if(!downCut)heldDown.emplace_back(bytes.begin(),bytes.end());return;}if(!downCut&&!(dropDown&&dropDown(wire)))client.datagram(bytes,now);});
+      path.pump(now,[&](std::span<const uint8_t> bytes){if(socketFull){path.refused(10035);return;}++wire;if(away){if(!downCut)heldDown.emplace_back(bytes.begin(),bytes.end());return;}if(!downCut&&!(dropDown&&dropDown(wire)&&!(tailsPass&&bytes.size()<100)))client.datagram(bytes,now);});
       client.tick(now);
       for(auto& bytes:client.outbound)if(away||upHeld)heldUp.push_back(std::move(bytes));else if(!upCut)flying.push_back({now+upDelayUs,std::move(bytes)});
       client.outbound.clear();
@@ -254,7 +254,8 @@ void fallback(){
     require(left&&left-back>=450000&&left-back<=700000&&link.records.back()==std::pair{udpPathOnWss,uint32_t(udpPathSilent)},"UDP stayed dead under a live WSS and did not leave half a second after the ping");++passed;}
   // Datagrams arrive but no picture is made whole (the path carries a fraction of what is sent): a key frame
   // again, twice, each with its own second, and only then WebSocket. Each try is recorded as held, cause 3.
-  {Link link;auto pts=onUdp(link);play(link,500,pts);link.step(100);link.dropDown=[](size_t n){return n%8!=0;};const int before=link.keyFrames;const auto cut=link.now;
+  // The TAILs arrive: without them for two challenges the path reads as one that carries nothing (cause 2).
+  {Link link;auto pts=onUdp(link);play(link,500,pts);link.step(100);link.tailsPass=true;link.dropDown=[](size_t n){return n%8!=0;};const int before=link.keyFrames;const auto cut=link.now;
     uint64_t left=0;for(int ms=0;ms<6000&&!left;ms+=16){pts+=16667;if(!route(link,video(pts,false,12000)))left=link.now;link.step(16);}
     const auto tries=std::count(link.records.begin(),link.records.end(),std::pair{udpPathHeld,uint32_t(udpPathSilent)});
     require(left&&tries==2&&link.causes.back()==3&&link.records.back()==std::pair{udpPathOnWss,uint32_t(udpPathSilent)},"A path that carries a fraction did not get its two key frames before WebSocket");

@@ -1,50 +1,258 @@
 #include "remote_input.h"
+#include <algorithm>
+#include <utility>
 namespace multitap {
 using V = flutter::EncodableValue;
+namespace {
+constexpr UINT kSync = WM_APP + 1, kMail = WM_APP + 2;
+constexpr DWORD kLateMs = 100;
+// As Windows itself counts a window that does not answer.
+constexpr DWORD kStuckMs = 5000;
+}  // namespace
+
+// The hook and its thread, kept for the life of the process: the thread takes
+// a key and returns, and is never busy with anything else.
+class KeyboardHook {
+  using Lock = RemoteInput::Lock;
+
+ public:
+  static KeyboardHook& Get() { static auto* const hook = new KeyboardHook; return *hook; }
+  // On the window thread, without the lock. True once keys go to `input`.
+  bool Install(RemoteInput* input) {
+    if (!Start()) return false;
+    uint64_t serial = 0;
+    { Lock lock; wanted_ = input; serial = ++serial_; }
+    if (PostThreadMessageW(thread_id_, kSync, 0, 0)) {
+      const ULONGLONG until = GetTickCount64() + 2000;
+      for (;;) {
+        const ULONGLONG now = GetTickCount64();
+        WaitForSingleObject(settled_event_, now < until ? static_cast<DWORD>(until - now) : 0);
+        Lock lock;
+        if (settled_ >= serial || now >= until) break;
+      }
+    }
+    Lock lock;
+    if (active_ == input) return true;
+    Remove(input);
+    return false;
+  }
+  // With the lock, on either thread. No key goes to `input` from here on.
+  void Remove(const RemoteInput* input) {
+    if (wanted_ != input && active_ != input) return;
+    wanted_ = active_ = nullptr;
+    ++serial_;
+    PostThreadMessageW(thread_id_, kSync, 0, 0);
+  }
+  // With the lock: the window keys go to now.
+  RemoteInput* active() const { return active_; }
+
+ private:
+  KeyboardHook() = default;
+  bool Start() {
+    if (thread_id_) return true;
+    if (!settled_event_) settled_event_ = CreateEventW(nullptr, FALSE, FALSE, nullptr);
+    if (!settled_event_) return false;
+    DWORD id = 0;
+    const HANDLE thread = CreateThread(nullptr, 0, [](void* self) -> DWORD {
+      static_cast<KeyboardHook*>(self)->Run();
+      return 0;
+    }, this, 0, &id);
+    if (!thread) return false;
+    SetThreadPriority(thread, THREAD_PRIORITY_HIGHEST);
+    // Run() tells that it can be posted to.
+    WaitForSingleObject(settled_event_, INFINITE);
+    CloseHandle(thread);
+    thread_id_ = id;
+    return true;
+  }
+  void Run() {
+    MSG message{};
+    PeekMessageW(&message, nullptr, WM_USER, WM_USER, PM_NOREMOVE);
+    SetEvent(settled_event_);
+    while (GetMessageW(&message, nullptr, 0, 0) > 0) {
+      if (message.hwnd == nullptr && message.message == kSync) Sync();
+      else DispatchMessageW(&message);
+    }
+  }
+  void Sync() {
+    RemoteInput* wanted = nullptr;
+    uint64_t serial = 0;
+    { Lock lock; wanted = wanted_; serial = serial_; if (serial == settled_) return; }
+    // Put in anew each time: the hook set last is asked first.
+    if (hook_) { UnhookWindowsHookEx(hook_); hook_ = nullptr; }
+    std::array<bool, 256> outside{};
+    if (wanted) {
+      hook_ = SetWindowsHookExW(WH_KEYBOARD_LL, Hook, GetModuleHandleW(nullptr), 0);
+      // Read once the hook is in: from here every key event waits for this
+      // thread, so what Windows has down now is exactly what went down before.
+      if (hook_) for (size_t vk = 1; vk < outside.size(); ++vk) {
+        outside[vk] = (GetAsyncKeyState(static_cast<int>(vk)) & 0x8000) != 0;
+      }
+    }
+    {
+      Lock lock;
+      if (serial == serial_ && wanted && hook_) { active_ = wanted; wanted->Begin(outside); }
+      settled_ = serial;
+    }
+    SetEvent(settled_event_);
+  }
+  static LRESULT CALLBACK Hook(int code, WPARAM message, LPARAM data) {
+    if (code >= 0) {
+      const auto& key = *reinterpret_cast<const KBDLLHOOKSTRUCT*>(data);
+      Lock lock;
+      if (RemoteInput* const input = Get().active_; input && input->TakeKey(message, key)) return 1;
+    }
+    return CallNextHookEx(nullptr, code, message, data);
+  }
+  HANDLE settled_event_ = nullptr;
+  DWORD thread_id_ = 0;
+  HHOOK hook_ = nullptr;  // of its thread alone
+  // Under the lock.
+  RemoteInput* wanted_ = nullptr;
+  RemoteInput* active_ = nullptr;
+  uint64_t serial_ = 0, settled_ = 0;
+};
+
+RemoteInput::~RemoteInput() {
+  Capture(nullptr, false);
+  HWND mail = nullptr;
+  { Lock lock; mail = std::exchange(mail_, nullptr); }
+  if (mail) DestroyWindow(mail);
+}
 void RemoteInput::SetTextInputEnabled(bool enabled) {
+  Lock lock;
   if (enabled != text_input_enabled_) text_high_surrogate_ = 0;
   text_input_enabled_ = enabled;
 }
+void RemoteInput::SetRelativeToggle(bool enabled) {
+  Lock lock;
+  if (relative_toggle_ != enabled) ++relative_toggle_generation_;
+  relative_toggle_ = enabled;
+}
+bool RemoteInput::RelativeTogglePending(WPARAM generation) const {
+  Lock lock;
+  return captured_ && RelativeToggleCurrent(generation);
+}
+DWORD RemoteInput::TakeLongestWait() { return std::exchange(longest_wait_, 0); }
 bool RemoteInput::Capture(HWND window, bool enabled) {
   if (!enabled) {
-    ++capture_generation_;
-    ++relative_toggle_generation_;
-    pressed_.fill(false);
-    outside_.fill(false);
-    toggle_held_ = false;
-    text_input_enabled_ = false;
-    text_high_surrogate_ = 0;
-    if (hook_) {
-      UnhookWindowsHookEx(hook_); hook_ = nullptr;
-      if (active_ == this) active_ = nullptr;
-      callback_({{V("type"), V("input.reset")}});
-      callback_({{V("type"), V("capture.released")}});
+    {
+      Lock lock;
+      // Ended by what a key or an earlier click led to: the rest belongs to nobody.
+      if (delivering_) waiting_.erase(std::remove_if(waiting_.begin(), waiting_.end(), [](const Event& event) { return event.key; }), waiting_.end());
+      Release();
     }
+    Deliver(true);
     return true;
   }
-  if (hook_) return true;
+  // An end that the hook's thread found is told before a new beginning.
+  Deliver(true);
+  if (captured()) return true;
   if (!window || GetAncestor(GetForegroundWindow(), GA_ROOT) != GetAncestor(window, GA_ROOT)) return false;
-  if (active_ && active_ != this) active_->Capture(nullptr, false);
-  ++capture_generation_;
+  RemoteInput* other = nullptr;
+  { Lock lock; other = KeyboardHook::Get().active(); }
+  if (other && other != this) other->Capture(nullptr, false);
+  if (!mail_) {
+    WNDCLASSW type{};
+    type.lpfnWndProc = MailProc;
+    type.hInstance = GetModuleHandleW(nullptr);
+    type.lpszClassName = L"MultitapRemoteInputMail";
+    RegisterClassW(&type);  // fails when it is there already
+    const HWND mail = CreateWindowExW(0, type.lpszClassName, nullptr, 0, 0, 0, 0, 0, HWND_MESSAGE, nullptr, type.hInstance, nullptr);
+    if (!mail) return false;
+    SetWindowLongPtrW(mail, GWLP_USERDATA, reinterpret_cast<LONG_PTR>(this));
+    Lock lock;
+    mail_ = mail;
+  }
+  { Lock lock; window_ = window; }
+  return KeyboardHook::Get().Install(this);
+}
+void RemoteInput::Begin(const std::array<bool, 256>& outside) {
   ++relative_toggle_generation_;
   pressed_.fill(false);
+  outside_ = outside;
   toggle_held_ = false;
-  window_ = window; active_ = this;
-  hook_ = SetWindowsHookExW(WH_KEYBOARD_LL, Hook, GetModuleHandleW(nullptr), 0);
-  if (!hook_) { active_ = nullptr; return false; }
-  // Read once the hook is in: from here every key event waits for it, so
-  // what Windows has down now is exactly what went down before capture.
-  for (size_t vk = 1; vk < outside_.size(); ++vk) {
-    outside_[vk] = (GetAsyncKeyState(static_cast<int>(vk)) & 0x8000) != 0;
+  captured_ = true;
+}
+void RemoteInput::Release() {
+  ++relative_toggle_generation_;
+  pressed_.fill(false);
+  outside_.fill(false);
+  toggle_held_ = false;
+  text_input_enabled_ = false;
+  text_high_surrogate_ = 0;
+  if (!captured_) return;
+  captured_ = false;
+  KeyboardHook::Get().Remove(this);
+  waiting_.push_back({{{V("type"), V("input.reset")}}});
+  waiting_.push_back({{{V("type"), V("capture.released")}}});
+  if (mail_) PostMessageW(mail_, kMail, 0, 0);
+}
+bool RemoteInput::TakeKey(WPARAM message, const KBDLLHOOKSTRUCT& key) {
+  key_time_ = std::max<DWORD>(GetTickCount(), 1);
+  return HandleKey(message, key, GetAncestor(GetForegroundWindow(), GA_ROOT) == GetAncestor(window_, GA_ROOT));
+}
+void RemoteInput::Emit(flutter::EncodableMap value, UINT held) {
+  waiting_.push_back({std::move(value), true, held, key_time_});
+  if (mail_) PostMessageW(mail_, kMail, 0, 0);
+}
+void RemoteInput::Deliver(bool all) {
+  bool late = false;  // and so are the keys after a late one
+  for (;;) {
+    DWORD time = 0;
+    {
+      Lock lock;
+      if (waiting_.empty()) break;
+      time = waiting_.front().time;
+    }
+    const DWORD waited = time ? GetTickCount() - time : 0;
+    late = late || waited >= kLateMs;
+    if (!all && time && late && InputBefore(time)) continue;
+    Event event;
+    {
+      Lock lock;
+      // Looking at the mouse can end the capture and tell everything.
+      if (waiting_.empty()) break;
+      event = std::move(waiting_.front());
+      waiting_.pop_front();
+    }
+    longest_wait_ = std::max(longest_wait_, waited);
+    ++delivering_;
+    callback_(std::move(event.value));
+    --delivering_;
   }
+}
+// This thread was busy, and Windows hands out what was posted before what was
+// put in. A click made before the key goes before it: text belongs where the
+// click put it. The first and the last message are those of the mouse (its raw
+// movement too), pen and touch; what else lies between them is not input, which
+// PM_QS_INPUT leaves alone, or a key this hook did not take.
+bool RemoteInput::InputBefore(DWORD time) {
+  // A window moved or sized by its frame and an open menu read the mouse in a
+  // loop of their own, which must see each message itself.
+  GUITHREADINFO gui{};
+  gui.cbSize = sizeof(gui);
+  if (!GetGUIThreadInfo(GetCurrentThreadId(), &gui) ||
+      (gui.flags & (GUI_INMOVESIZE | GUI_INMENUMODE | GUI_SYSTEMMENUMODE | GUI_POPUPMENUMODE))) return false;
+  MSG input{};
+  // This can bring the news that another window is in front: what was typed
+  // before that is told (Capture).
+  if (!PeekMessageW(&input, nullptr, WM_INPUT, WM_POINTERROUTEDRELEASED, PM_NOREMOVE | PM_QS_INPUT) ||
+      static_cast<LONG>(time - input.time) <= 0) return false;
+  ++delivering_;
+  if (PeekMessageW(&input, nullptr, WM_INPUT, WM_POINTERROUTEDRELEASED, PM_REMOVE | PM_QS_INPUT)) {
+    TranslateMessage(&input);
+    DispatchMessageW(&input);
+  }
+  --delivering_;
   return true;
 }
-LRESULT CALLBACK RemoteInput::Hook(int code, WPARAM message, LPARAM data) {
-  RemoteInput* self = active_;
-  if (code < 0 || !self) return CallNextHookEx(nullptr, code, message, data);
-  const auto* key = reinterpret_cast<KBDLLHOOKSTRUCT*>(data);
-  const bool foreground = GetAncestor(GetForegroundWindow(), GA_ROOT) == GetAncestor(self->window_, GA_ROOT);
-  return self->HandleKey(message, *key, foreground) ? 1 : CallNextHookEx(nullptr, code, message, data);
+LRESULT CALLBACK RemoteInput::MailProc(HWND window, UINT message, WPARAM wparam, LPARAM lparam) {
+  if (message == kMail) {
+    if (auto* const self = reinterpret_cast<RemoteInput*>(GetWindowLongPtrW(window, GWLP_USERDATA))) self->Deliver(false);
+    return 0;
+  }
+  return DefWindowProcW(window, message, wparam, lparam);
 }
 bool RemoteInput::HandleKey(WPARAM message, const KBDLLHOOKSTRUCT& key, bool foreground) {
   // A foreground nested client receives legitimate outer Host SendInput.
@@ -54,8 +262,15 @@ bool RemoteInput::HandleKey(WPARAM message, const KBDLLHOOKSTRUCT& key, bool for
       ((key.flags & LLKHF_INJECTED) && key.dwExtraInfo == ULONG_PTR(0x54425141))) return false;
   if (message != WM_KEYDOWN && message != WM_SYSKEYDOWN &&
       message != WM_KEYUP && message != WM_SYSKEYUP) return false;
-  if (!foreground) { Capture(nullptr, false); return false; }
+  if (!foreground) { Release(); return false; }
   const bool down = message == WM_KEYDOWN || message == WM_SYSKEYDOWN;
+  // The window thread does not answer: Windows gets the keyboard back, so that
+  // Alt+Tab and Ctrl+Shift+Esc work. A key the desktop has down comes up there.
+  if (!waiting_.empty() && waiting_.front().time && key_time_ - waiting_.front().time >= kStuckMs &&
+      (key.vkCode >= pressed_.size() || !pressed_[key.vkCode])) {
+    if (key.vkCode < outside_.size()) outside_[key.vkCode] = down;
+    return false;
+  }
   if (key.vkCode == VK_PACKET) return HandleTextPacket(key, down);
   // Ordinary editing/modifier keys interrupt a partial Unicode scalar.
   text_high_surrogate_ = 0;
@@ -67,13 +282,9 @@ bool RemoteInput::HandleKey(WPARAM message, const KBDLLHOOKSTRUCT& key, bool for
   if (!down && !pressed_[key.vkCode] &&
       ((key.vkCode == VK_HANGUL && key.scanCode == 0xf2) ||
        (key.vkCode == VK_HANJA && key.scanCode == 0xf1))) {
-    const auto generation = capture_generation_;
     auto make = key;
     make.flags &= ~DWORD(LLKHF_UP);
     HandleKey(message == WM_SYSKEYUP ? WM_SYSKEYDOWN : WM_KEYDOWN, make, true);
-    // A callback may release/reacquire capture. Its reset owns the old press;
-    // never send the remaining release through a successor input owner.
-    if (capture_generation_ != generation) return true;
   }
   // Shift, Ctrl and Alt down before capture went to Windows, not the desktop.
   // A key pressed with them tells the desktop first: Ctrl held in a PC
@@ -87,11 +298,9 @@ bool RemoteInput::HandleKey(WPARAM message, const KBDLLHOOKSTRUCT& key, bool for
     for (const auto& held : kHeld) {
       if (held.vk == key.vkCode || !outside_[held.vk] || pressed_[held.vk]) continue;
       pressed_[held.vk] = true;
-      const auto generation = capture_generation_;
-      callback_({
+      Emit({
           {V("type"), V("input")}, {V("event"), V("key")}, {V("vk"), V(static_cast<int32_t>(held.vk))},
           {V("scan"), V(held.scan)}, {V("down"), V(true)}, {V("extended"), V(held.extended)}});
-      if (capture_generation_ != generation) return true;
     }
   }
   // WH_KEYBOARD_LL runs before Windows updates GetAsyncKeyState. Track the
@@ -116,7 +325,7 @@ bool RemoteInput::HandleKey(WPARAM message, const KBDLLHOOKSTRUCT& key, bool for
   }
   if (down && ctrl && alt && ((shift && key.vkCode == VK_F12) || key.vkCode == VK_DELETE)) {
     const bool release_key = key.vkCode == VK_F12;
-    Capture(nullptr, false);
+    Release();
     if (release_key) PostMessageW(GetAncestor(window_, GA_ROOT), WM_APP + 180, 0, 0);
     return release_key;
   }
@@ -143,10 +352,13 @@ bool RemoteInput::HandleKey(WPARAM message, const KBDLLHOOKSTRUCT& key, bool for
   bool extended = (key.flags & LLKHF_EXTENDED) != 0;
   if (key.vkCode == VK_NUMLOCK || key.vkCode == VK_RSHIFT) extended = false;
   else if (key.vkCode == VK_PAUSE) { scan = 0; extended = false; }
-  callback_({
+  // A repeat while the press itself still waits is not told: what a held key did
+  // during a pause must not come down all at once after it.
+  const bool piled = down && was_down && !waiting_.empty() && waiting_.back().held == key.vkCode;
+  if (!piled) Emit({
       {V("type"), V("input")}, {V("event"), V("key")}, {V("vk"), V(static_cast<int32_t>(key.vkCode))},
       {V("scan"), V(scan)}, {V("down"), V(down)},
-      {V("extended"), V(extended)}});
+      {V("extended"), V(extended)}}, down ? key.vkCode : 0);
   return key.vkCode != VK_NUMLOCK && !to_windows;
 }
 bool RemoteInput::HandleTextPacket(const KBDLLHOOKSTRUCT& key, bool down) {
@@ -188,8 +400,6 @@ void RemoteInput::EmitText(uint32_t scalar) {
     text.push_back(static_cast<char>(0x80 | ((scalar >> 6) & 0x3f)));
     text.push_back(static_cast<char>(0x80 | (scalar & 0x3f)));
   }
-  // Partial state was retired before this callback; it may synchronously
-  // release capture and start a successor owner.
-  callback_({{V("type"), V("input")}, {V("event"), V("text")}, {V("text"), V(text)}});
+  Emit({{V("type"), V("input")}, {V("event"), V("text")}, {V("text"), V(text)}});
 }
 }
