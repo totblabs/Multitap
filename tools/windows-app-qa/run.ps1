@@ -108,7 +108,7 @@ try {
   # What "Uninstall" in Windows settings runs.
   App-Step 'remove' {
     $entry = Get-ItemProperty 'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall\MultitapClient'; if ($entry.UninstallString -notmatch '^"([^"]+)"\s*(.*)$') { throw $entry.UninstallString }
-    $at = Get-Date; $p = Start-As $approver $Matches[1] $Matches[2]
+    $at = Get-Date; $p = Start-Approved $Matches[1] $Matches[2]
     $ids = { @(Get-CimInstance Win32_Process | Where-Object { $_.CommandLine -match '--uninstall' } | ForEach-Object { [int]$_.ProcessId }) + $p.Id }
     $null = Click-Words $ids '^Remove$' 30 -Button; $null = Wait-For 'the end of the removal' 90 { $b = Find-Words $ids '^Close$' -Button; if ($b -and $b.Current.IsEnabled) { $b } }; Save-Screen 'removed'; $null = Click-Words $ids '^Close$' 10 -Button; Start-Sleep 3
     $left = [ordered]@{}; $files = @(Get-ChildItem (Join-Path $env:ProgramFiles 'Multitap') -Recurse -File -ErrorAction SilentlyContinue); if ($files) { $left.files = @($files | Select-Object -First 5 -ExpandProperty FullName) }

@@ -8,11 +8,30 @@ function New-Account([string]$name, [string]$group) {
   $secret = ConvertTo-SecureString ('Pq-' + [guid]::NewGuid().ToString('N').Substring(0, 12) + '-7') -AsPlainText -Force
   $null = New-LocalUser -Name $name -Password $secret -PasswordNeverExpires; Add-LocalGroupMember -SID $group -Member $name; New-Object Management.Automation.PSCredential "$env:COMPUTERNAME\$name", $secret
 }
-function Start-As($who, [string]$file, [string]$arguments) {
-  $how = @{ FilePath = $file; PassThru = $true }; if ($arguments) { $how.ArgumentList = $arguments }
-  if ($who) { $how.Credential = $who; $how.LoadUserProfile = $true; $how.WorkingDirectory = 'C:\' }; Start-Process @how
+# A program that asks for an administrator cannot be started with a name and a password: Windows gives such a start the
+# account's ordinary half. The token of a batch logon is the whole one, as after someone typed the password in the question.
+Add-Type @'
+using System; using System.ComponentModel; using System.Runtime.InteropServices; using System.Text;
+public static class ProbeLogon {
+  [StructLayout(LayoutKind.Sequential, CharSet = CharSet.Unicode)] struct Startup { public int Size; public string Reserved, Desktop, Title; public int X, Y, Width, Height, Columns, Rows, Fill, Flags; public short Show, More; public IntPtr Bytes, In, Out, Error; }
+  [StructLayout(LayoutKind.Sequential)] struct Started { public IntPtr Process, Thread; public int Id, ThreadId; }
+  [DllImport("advapi32.dll", CharSet = CharSet.Unicode, SetLastError = true)] static extern bool LogonUserW(string user, string domain, string password, int type, int provider, out IntPtr token);
+  [DllImport("advapi32.dll", CharSet = CharSet.Unicode, SetLastError = true)] static extern bool CreateProcessWithTokenW(IntPtr token, int logon, string file, StringBuilder command, int flags, IntPtr environment, string folder, ref Startup startup, out Started started);
+  [DllImport("kernel32.dll")] static extern bool CloseHandle(IntPtr handle);
+  public static int Start(string user, string password, string command) {
+    IntPtr token; if (!LogonUserW(user, ".", password, 4, 0, out token)) throw new Win32Exception();
+    var startup = new Startup(); startup.Size = Marshal.SizeOf(typeof(Startup)); Started started;
+    try { if (!CreateProcessWithTokenW(token, 1, null, new StringBuilder(command, 32000), 0, IntPtr.Zero, "C:\\", ref startup, out started)) throw new Win32Exception(); } finally { CloseHandle(token); }
+    CloseHandle(started.Thread); CloseHandle(started.Process); return started.Id;
+  }
 }
-function Start-App { $null = Start-As $ordinary $app }
+'@
+# The setup and the removal: by $approver when there is one.
+function Start-Approved([string]$file, [string]$arguments) {
+  if ($approver) { $started = [Diagnostics.Process]::GetProcessById([ProbeLogon]::Start($approver.GetNetworkCredential().UserName, $approver.GetNetworkCredential().Password, "`"$file`" $arguments")); $null = $started.Handle; return $started }
+  $how = @{ FilePath = $file; PassThru = $true }; if ($arguments) { $how.ArgumentList = $arguments }; Start-Process @how
+}
+function Start-App { if ($ordinary) { $null = Start-Process $app -Credential $ordinary -LoadUserProfile -WorkingDirectory 'C:\' } else { $null = Start-Process $app } }
 # Where the app of the person who uses it keeps its files.
 function App-Data { if (-not $ordinary) { return Join-Path $env:LOCALAPPDATA 'Multitap' }
   $sid = (New-Object Security.Principal.NTAccount $ordinary.UserName).Translate([Security.Principal.SecurityIdentifier]).Value
@@ -121,7 +140,7 @@ function Session-Window { foreach ($id in App-Ids) { foreach ($w in [ProbeView]:
 
 # The setup paints its headings; its buttons say how it ended: "Close" alone after a success, "Try again" beside it otherwise.
 function Run-Setup([string]$file) {
-  $at = Get-Date; $setup = Start-As $approver $file; $ids = { @($setup.Id) + @(Get-CimInstance Win32_Process -Filter "ParentProcessId=$($setup.Id)" | ForEach-Object { [int]$_.ProcessId }) }
+  $at = Get-Date; $setup = Start-Approved $file; $ids = { @($setup.Id) + @(Get-CimInstance Win32_Process -Filter "ParentProcessId=$($setup.Id)" | ForEach-Object { [int]$_.ProcessId }) }
   $null = Click-Words $ids '^Start install$' 60 -Button; $null = Click-Words $ids '^Install$' 10 -Button; $asked = Get-Date
   $null = Wait-For 'the end of the installation' 180 { $b = Find-Words $ids '^Close$|^Try again$' -Button; if ($b -and $b.Current.IsEnabled) { $b } }; $took = [int]((Get-Date) - $asked).TotalSeconds; Save-Screen 'setup-end'
   if (Find-Words $ids '^Try again$' -Button) { throw "the setup could not install (its log: $(Get-Content (Join-Path $env:LOCALAPPDATA 'Multitap\Logs\Installer\install-client.log') -Tail 1 -ErrorAction SilentlyContinue))" }
@@ -154,7 +173,7 @@ function First-Use {
     App-Ids | ForEach-Object { foreach ($w in [ProbeView]::Windows($_)) { [void][ProbeView]::PostMessage($w.Key, 0x10, [IntPtr]::Zero, [IntPtr]::Zero) } }; $null = Wait-For 'the app to end' 20 { -not (App-Ids) }
     # The icon is on the desktop the person sees: this account's own, or everyone's when another account approved.
     $icon = Join-Path ([Environment]::GetFolderPath($(if ($ordinary) { 'CommonDesktopDirectory' } else { 'Desktop' }))) 'Multitap.lnk'; if ((Link-Target $icon) -ne $app) { throw "$icon opens $(Link-Target $icon)" }
-    $menu = Join-Path ([Environment]::GetFolderPath('CommonPrograms')) 'Multitap.lnk'; if ([version](Get-Item $app).VersionInfo.ProductVersion -ge [version]'1.1.78' -and (Link-Target $menu) -ne $app) { throw "$menu opens $(Link-Target $menu)" }
+    $menu = Join-Path ([Environment]::GetFolderPath('CommonPrograms')) 'Multitap.lnk'; if ([version]((Get-Item $app).VersionInfo.ProductVersion -replace '\+.*') -ge [version]'1.1.78' -and (Link-Target $menu) -ne $app) { throw "$menu opens $(Link-Target $menu)" }
     $at = Get-Date; if ($ordinary) { Start-App } else { $null = Start-Process $icon }
     $null = Wait-For 'the first screen' 40 { Find-Words $apps 'Server setup needed' }; $took = [int]((Get-Date) - $at).TotalMilliseconds
     [ordered]@{ ms = $took; account = (Get-Process Multitap -IncludeUserName | Select-Object -First 1).UserName; files = App-Data }

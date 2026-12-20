@@ -42,6 +42,8 @@ function Open-Desktop {
 }
 
 $room = [ProbeView]::LargestScreen(); Start-Sleep 2; Write-Host "       the screen: $room"
+# On a small screen the Host's settings would lie over the app's setup and take its clicks.
+foreach ($p in Get-Process MultitapHostSettings -ErrorAction SilentlyContinue) { foreach ($w in [ProbeView]::Windows($p.Id)) { [void][ProbeView]::ShowWindow($w.Key, 6) } }; Clear-View
 App-Step 'appInstall' { Run-Setup $appInstaller } -Needed
 First-Use
 App-Step 'appConnect' { Open-Desktop } -Needed
