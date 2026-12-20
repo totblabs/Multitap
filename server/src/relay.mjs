@@ -1123,10 +1123,8 @@ export class Relay {
     if (this.signinEnabled) this.signinOffers.forgetDisconnected(host);
     if (current) this.hostEvent(host.identity.desktop_id, 'disconnected', { reason, unexpected: reason !== 'host_revoked' && reason !== 'server_stopping' });
     let ended = 0, displayInterrupted = 0, held = 0;
-    // update-live-v1: the service stopped for its installer. No session comes back from that, and the client waits for the update.
-    const updating = current && reason !== 'server_stopping' && reason !== 'host_revoked' && this.hostUpdate?.ending(host.identity.desktop_id) === true;
     // host-resume-v1: a session can wait for this Host to come back.
-    for (const session of this.sessions.values()) if (session.host === host) { if (updating) { this.stop(session, 'host_update'); ++ended; } else if (this.resume.hostLost(session, reason, detail)) ++held; else { this.stop(session, reason, detail); ++ended; } }
+    for (const session of this.sessions.values()) if (session.host === host) { if (this.resume.hostLost(session, reason, detail)) ++held; else { this.stop(session, reason, detail); ++ended; } }
     for (const operation of this.displayBusy.values()) if (operation.host === host) {
       operation.status = 'unknown'; operation.error = reason; operation.checkedAt = Date.now(); this.displayBusy.delete(operation.desktopId); ++displayInterrupted;
     }
