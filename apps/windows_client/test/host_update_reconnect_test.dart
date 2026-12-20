@@ -429,6 +429,92 @@ void main() {
     },
   );
 
+  // The picture goes on while a Host downloads its update; a connection that
+  // drops then is refused until the update is over.
+  testWidgets(
+    'a stream that drops while its Host downloads an update waits for the update and connects by itself',
+    (t) async {
+      final run = await _ended(
+        t,
+        during: () => machine(1),
+        reason: 'host_disconnected',
+        refusals: const [BrokerException('host_update_in_progress', 409)],
+      );
+      try {
+        expect(run.reconnects, 1);
+        expect(_wait, findsOneWidget);
+        expect(_retry, findsNothing);
+        run.list = () => _updating('downloading');
+        for (var n = 0; n < 12; n++) {
+          await t.pump(const Duration(seconds: 5));
+        }
+        expect(_wait, findsOneWidget, reason: 'past the 30 s of a lost Host');
+        expect(run.reconnects, 1, reason: 'no connection the broker refuses');
+        run.list = _updated;
+        await t.pump(hostUpdatePollInterval);
+        await t.pump(const Duration(milliseconds: 100));
+        expect(run.reconnects, 2);
+        await t.pump();
+        await run.fixtures.last.initialFrame(t);
+        expect(_wait, findsNothing);
+        expect(_retry, findsNothing);
+        expect(t.takeException(), isNull);
+      } finally {
+        await _dispose(t, run);
+      }
+    },
+  );
+
+  testWidgets(
+    'a new window whose desktop is being updated waits for the update too',
+    (t) async {
+      t.view.devicePixelRatio = 1;
+      t.view.physicalSize = const Size(800, 600);
+      addTearDown(t.view.reset);
+      await mockWindow(t);
+      final run = _Run()..list = () => _updating('downloading');
+      var loads = 0;
+      await t.pumpWidget(
+        MaterialApp(
+          home: RemoteView(
+            machine: machine(1),
+            initialOptions: const StreamOptions(),
+            initialDisplayMode: SessionDisplayMode.windowed,
+            load: () async {
+              if (++loads == 1) {
+                throw const BrokerException('host_update_in_progress', 409);
+              }
+              return run.create().session;
+            },
+            onRefreshDesktop: () async => run.list(),
+          ),
+        ),
+      );
+      await t.pump();
+      await t.pump();
+      try {
+        expect(loads, 1);
+        expect(_wait, findsOneWidget);
+        expect(_retry, findsNothing);
+        for (var n = 0; n < 12; n++) {
+          await t.pump(const Duration(seconds: 5));
+        }
+        expect(_wait, findsOneWidget);
+        expect(loads, 1);
+        run.list = _updated;
+        await t.pump(hostUpdatePollInterval);
+        await t.pump(const Duration(milliseconds: 100));
+        expect(loads, 2);
+        await t.pump();
+        await run.fixtures.last.initialFrame(t);
+        expect(_wait, findsNothing);
+        expect(t.takeException(), isNull);
+      } finally {
+        await _dispose(t, run);
+      }
+    },
+  );
+
   testWidgets('기다리기 취소: no reconnect afterwards, the card with 다시 연결', (
     t,
   ) async {

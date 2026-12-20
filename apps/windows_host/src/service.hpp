@@ -3708,7 +3708,7 @@ inline void WINAPI serviceMain(DWORD, LPWSTR*) {
     nativeDisplay.setRenderRearmIdle([&bridge]{return bridge&&bridge->renderRearmIdle();});
     // host-held-v1 (held_record.hpp, stages 2 and 3): this loop's own times.
     ServiceLoopPass loopPass;HeldGate heldPass,heldWake;const auto loopPart=[&](ServiceLoopPart part){loopPass.part(part,GetTickCount64());};
-    for(bool firstPass=true;;firstPass=false) {const DWORD asked=serviceLoopWaitMs(firstPass);const DWORD event=WaitForMultipleObjects(2,events,FALSE,asked);if(event==WAIT_OBJECT_0){windowsAutologonRecovery.closeScheduling();break;}
+    for(bool firstPass=true;;firstPass=false) {const DWORD asked=serviceLoopWaitMs(firstPass);const DWORD event=WaitForMultipleObjects(2,events,FALSE,asked);if(event==WAIT_OBJECT_0){recordHostEvent("serviceState",{{"running",0},{"pending",1}});windowsAutologonRecovery.closeScheduling();break;}
       if (qaService) continue;
       {const auto now=GetTickCount64();if(const auto late=loopPass.woke(now,asked))if(const auto row=heldWake.held(*late,now))recordHeld(HeldStage::loopWake,*row);}
       if(runMarker)runMarker->alive();loopPart(ServiceLoopPart::marker);
@@ -3765,7 +3765,7 @@ inline void WINAPI serviceMain(DWORD, LPWSTR*) {
     resetServer.reset();
     closePrivateDiagnostics();
 #endif
-    if(catalogMaintenance)catalogMaintenance->shutdown();brokerStatus.stop();pendingConnection.reset();if (agent) agent->stop(); agent.reset();if(bridge)bridge->closeSchedulingAndJoin();if(signinRuntime)signinRuntime->closeSchedulingAndJoin();physicalWorkers.drain([](const service_workers::DrainFacts&){});bridge.reset();usb::servicePointerDevice()=nullptr;pointerDevice.reset();usb::serviceGamepads()=nullptr;gamepads.reset();signinRuntime.reset();profileCleanupHeartbeat.stop();catalogMaintenance.reset();brokerStatusServer.reset();nativeDisplay.shutdown(); WSACleanup(); windowsStop.reset();if(runMarker)runMarker->stopped();stopHeartbeat->stop(); reportService(SERVICE_STOPPED);
+    if(catalogMaintenance)catalogMaintenance->shutdown();brokerStatus.stop();pendingConnection.reset();if (agent) agent->stop(); agent.reset();if(bridge)bridge->closeSchedulingAndJoin();if(signinRuntime)signinRuntime->closeSchedulingAndJoin();physicalWorkers.drain([](const service_workers::DrainFacts&){});bridge.reset();usb::servicePointerDevice()=nullptr;pointerDevice.reset();usb::serviceGamepads()=nullptr;gamepads.reset();signinRuntime.reset();profileCleanupHeartbeat.stop();catalogMaintenance.reset();brokerStatusServer.reset();nativeDisplay.shutdown(); WSACleanup(); windowsStop.reset();if(runMarker)runMarker->stopped();recordHostEvent("serviceState",{{"running",0},{"pending",0}});stopHeartbeat->stop(); reportService(SERVICE_STOPPED);
   } catch (...) {
     nativeDisplay.setRenderRearmIdle({});
     physicalWorkers.closeAdmission();serviceStopRequested=true;SetEvent(serviceStopEvent);

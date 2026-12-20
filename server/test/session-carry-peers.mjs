@@ -25,7 +25,7 @@ export async function until(check, ms = 4000) { const end = Date.now() + ms; for
 
 // What both peers do at `f.base`.
 export function opening(f) {
-  f.call = async (path, method = 'GET', data) => { const answer = await fetch(`http://${f.base}/api/v1${path}`, { method, headers: { Authorization: 'Bearer ' + f.alice, ...(data ? { 'Content-Type': 'application/json' } : {}) }, body: data && JSON.stringify(data) }); return { status: answer.status, body: await answer.json() }; };
+  f.call = async (path, method = 'GET', data, headers) => { const answer = await fetch(`http://${f.base}/api/v1${path}`, { method, headers: { Authorization: 'Bearer ' + f.alice, ...(data ? { 'Content-Type': 'application/json' } : {}), ...headers }, body: data && JSON.stringify(data) }); return { status: answer.status, body: await answer.json() }; };
   f.open = (path, authorization, headers = {}) => new Promise((done, fail) => {
     const ws = new WebSocket(`ws://${f.base}${path}`, { headers: { Authorization: authorization, ...headers }, perMessageDeflate: false }); ws.messages = [];
     ws.once('unexpected-response', (_req, answer) => { answer.resume(); fail(Object.assign(Error('refused'), { status: answer.statusCode })); }); ws.on('error', fail);

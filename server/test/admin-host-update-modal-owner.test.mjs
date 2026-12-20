@@ -129,7 +129,7 @@ async function seedFleet(h) {
 function beginBulk(h) {
  hosts.hostUpdateAll(h.qa.ctx);
  assert.equal(h.node('#modal-title').textContent, '데스크톱 3대를 업데이트할까요?');
- assert.equal(h.node('#modal-fields .confirm-who').textContent, '접속 중인 1명의 연결을 먼저 끊어요');
+ assert.equal(h.node('#modal-fields .confirm-who').textContent, '설치하는 동안 접속 중인 1명의 연결이 잠시 끊겨요');
  assert.equal(h.node('#modal-save').textContent, '연결을 끊고 3대 업데이트');
  const idle = [...h.node('#modal-fields').querySelectorAll('button')].find(node => node.textContent === '접속 안 한 2대만'); assert.ok(idle); return idle;
 }

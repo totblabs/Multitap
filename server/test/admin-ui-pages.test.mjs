@@ -222,7 +222,7 @@ test('Desktops show Host versions, explain unsupported Hosts and confirm a remot
   f.click(content.querySelector('.update-bar'), '2대 모두 업데이트'); await f.settle();
   assert.equal(document.querySelector('#modal-title').textContent, '데스크톱 2대를 업데이트할까요?');
   // The session list names nobody here, so the count comes from the desktops in use, without a name.
-  assert.equal(f.dialog.querySelector('p.confirm-who').textContent, '접속 중인 1대의 연결을 먼저 끊어요');
+  assert.equal(f.dialog.querySelector('p.confirm-who').textContent, '설치하는 동안 접속 중인 1대의 연결이 잠시 끊겨요');
   assert.ok(f.dialog.textContent.includes('Host를 0.2.60 버전으로 올려요. Windows는 다시 시작하지 않아요.')); assert.ok(f.dialog.textContent.includes('원격 업데이트 지원'));
   assert.equal(document.querySelector('#modal-save').textContent, '연결을 끊고 2대 업데이트');
   assert.ok(buttonIn(f.dialog, '접속 안 한 1대만'));
@@ -1270,14 +1270,14 @@ test('power and bulk update confirmations name who is connected, a failed Host u
   assert.equal(document.querySelector('[data-nav-badge=updates]').textContent, '2', 'two desktops can be updated');
   const updates = f.content.querySelector('.settings-updates'), row = text => [...updates.querySelectorAll('.row-line')].find(node => node.querySelector('strong').textContent === text);
   assert.ok(f.find(row('업무 A · 지난 업데이트 실패'), 'button', '다시 시도')); assert.equal(row('업무 B · 지난 업데이트 실패'), undefined);
-  assert.equal(row('데스크톱 2대 → Host 1.0.12').querySelector('small').textContent, 'Windows는 다시 시작하지 않아요. 접속 중인 1대는 연결을 먼저 끊어요.');
+  assert.equal(row('데스크톱 2대 → Host 1.0.12').querySelector('small').textContent, 'Windows는 다시 시작하지 않아요. 접속 중인 1대는 설치하는 동안 연결이 잠시 끊겨요.');
   // 한 대씩 고르기 opens 데스크톱 on the 업데이트 state; the bulk question is the same from both pages.
   f.follow(row('데스크톱 2대 → Host 1.0.12'), '한 대씩 고르기'); await f.settle();
   assert.equal(f.crumb(), '데스크톱'); assert.equal(f.content.querySelector('select[data-focus=desktops-state] option[value=update]').hasAttribute('selected'), true);
   assert.deepEqual([...f.content.querySelectorAll('.vm-list-item')].map(node => node.getAttribute('data-focus')), ['vm-pick-pve-170', 'vm-pick-pve-101'], 'the desktop in use first, then the available one');
   f.click(f.content.querySelector('.update-bar'), '2대 모두 업데이트'); await f.settle();
   assert.equal(document.querySelector('#modal-title').textContent, '데스크톱 2대를 업데이트할까요?');
-  assert.equal(who(), '접속 중인 1명의 연결을 먼저 끊어요');
+  assert.equal(who(), '설치하는 동안 접속 중인 1명의 연결이 잠시 끊겨요');
   assert.ok([...f.dialog.querySelectorAll('.modal-description')].some(node => node.textContent === '홍길동 (업무 B)'), 'who is connected to which desktop');
   assert.match(f.dialog.textContent, /Windows는 다시 시작하지 않아요\./);
   assert.equal(document.querySelector('#modal-save').textContent, '연결을 끊고 2대 업데이트');

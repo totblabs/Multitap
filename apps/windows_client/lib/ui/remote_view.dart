@@ -2585,6 +2585,15 @@ class _RemoteViewState extends State<RemoteView> with WidgetsBindingObserver {
   static const hostUpdateWait = Duration(minutes: 10);
   bool get _hostUpdating => _hostUpdateTimer?.isActive == true;
 
+  void _beginHostUpdateWait() {
+    _hostUpdateTimer?.cancel();
+    _hostUpdateTimer = Timer(
+      hostUpdateWait,
+      () => _stopHostUpdateWait(cancelled: false),
+    );
+    _hostLossRecoveryUntil = DateTime.now().add(hostUpdateWait);
+  }
+
   void _endHostUpdateWait() {
     _hostUpdateTimer?.cancel();
     _hostUpdateTimer = null;
@@ -4023,11 +4032,14 @@ class _RemoteViewState extends State<RemoteView> with WidgetsBindingObserver {
     } catch (error) {
       if (current()) {
         _clearInitialViewportEntry();
-        // A Host update's wait: the broker refusing while that update still
-        // runs is expected, not a failure; the next try follows shortly.
-        if (_hostUpdating &&
+        // Its Host is being updated: the broker refuses a connection until
+        // that is over. The window waits as after an update that ended the
+        // stream, then the next try follows shortly.
+        if (widget.onRefreshDesktop != null &&
             error is BrokerException &&
             error.code == 'host_update_in_progress') {
+          if (!_hostUpdating) _beginHostUpdateWait();
+          setState(() => _screenTransitionStage = null);
           _serverRestartRetry = Timer(hostUpdatePollInterval, () {
             if (mounted &&
                 !_closingWindow &&
@@ -4087,6 +4099,10 @@ class _RemoteViewState extends State<RemoteView> with WidgetsBindingObserver {
         }
         setState(() {
           _screenTransitionStage = null;
+          // The wait for a restarting desktop ended here: 다시 연결 asks again
+          // what the desktop does now.
+          _plannedRestartUntil = _plannedRestartFrom = null;
+          _hostAwayRestart = false;
           _error = failure.message;
           _requestErrorCode = error is BrokerException
               ? error.code
@@ -4200,12 +4216,7 @@ class _RemoteViewState extends State<RemoteView> with WidgetsBindingObserver {
         !_closingWindow &&
         !_reconnecting) {
       _hostLossHandled = session;
-      _hostUpdateTimer?.cancel();
-      _hostUpdateTimer = Timer(
-        hostUpdateWait,
-        () => _stopHostUpdateWait(cancelled: false),
-      );
-      _hostLossRecoveryUntil = DateTime.now().add(hostUpdateWait);
+      _beginHostUpdateWait();
       _afterThisFrame(() {
         if (!mounted || _closingWindow || !identical(session, _session)) return;
         unawaited(_load(reconnect: true));

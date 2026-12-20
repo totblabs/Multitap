@@ -76,7 +76,7 @@ test('configured server update requires changelog review and confirmation before
   // The dashboard already names an available server update.
   assert.match(content.textContent, /서버 0\.8\.2 업데이트가 있어요/);
   navigate('updates'); await settle(); assert.match(content.textContent, /한글 업데이트/); assert.equal(content.querySelector('script'), null);
-  click(content, '업데이트'); await settle(); assert.equal(dialog.open, true); assert.match(dialog.textContent, /진행 중인 원격 연결은 종료/); assert.deepEqual(writes, []);
+  click(content, '업데이트'); await settle(); assert.equal(dialog.open, true); assert.match(dialog.textContent, /보던 화면은 몇 초 멈췄다가 이어져요/); assert.deepEqual(writes, []);
   click(dialog, '취소'); await settle(); assert.deepEqual(writes, []);
   t.mock.timers.enable({ apis: ['setTimeout'] });
   click(content, '업데이트'); await settle(); await document.querySelector('#modal-form').onsubmit({ preventDefault() {} }); await settle();

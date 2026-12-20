@@ -4,6 +4,8 @@
 //   node server.mjs <public origin> <this machine's SMBIOS UUID> [control port] [line]
 // The control port (loopback only) answers GET /state, GET /events (what the app reported), POST /approve, POST /cut (every client socket), POST /cut-host, POST /cut-tracks
 // and POST /restart?away=<ms>: the server stops as a process told to, is away for so long, and the next one starts (restart-resume-v1).
+// PROBE_DOWNLOADS: a folder with releases.json and the Host installer in it. POST /update?version=<x.y.z> asks for the update of every
+// Host as the administrator's button does, GET /update says how far it is and when it got there.
 // With "line" everything but the Host's and the administrator's own connections goes over a line that can be made bad: POST /line/<name>, GET /line (line.mjs).
 import { randomBytes } from 'node:crypto';
 import { createServer } from 'node:http';
@@ -38,7 +40,7 @@ const proxmox = { inventory: async () => [vm], machineIdentity: async () => ({ m
 const port = Number(new URL(publicOrigin).port || 80), line = withLine === 'line' ? new Line(seeded(1)) : null, inner = line ? port + 10 : port;
 const directory = mkdtempSync(join(tmpdir(), 'multitap-probe-')); let server;
 async function start() {
-const next = await buildServer({ store, vault, proxmox, publicOrigin, allowInsecureHttp: true,
+const next = await buildServer({ store, vault, proxmox, publicOrigin, allowInsecureHttp: true, downloadDir: process.env.PROBE_DOWNLOADS || undefined,
   relayOptions: { carried: takeCarried(directory), udp: { host: '127.0.0.1', port: port + 2, media: true, logger: console,
     relays: { host: [{ host: '127.0.0.1', port: port + 2 }], client: [{ host: '127.0.0.1', port: line ? port + 3 : port + 2 }] } } },
   logger: { error: (...a) => say('broker error', ...a) } });
@@ -59,16 +61,27 @@ const call = async (path, options = {}) => {
   const answer = await fetch(publicOrigin + path, { ...options, headers: { Origin: publicOrigin, ...(options.body ? { 'Content-Type': 'application/json' } : {}), ...options.headers } });
   return { status: answer.status, body: await answer.json().catch(() => null), cookie: answer.headers.getSetCookie?.().map(c => c.split(';')[0]).join('; ') };
 };
+const signIn = async () => { const login = await call('/api/v1/admin/login', { method: 'POST', body: JSON.stringify({ username: 'chief', password: 'Probe-admin-1280' }) }); return { login, headers: { Cookie: login.cookie, 'X-CSRF-Token': login.body?.csrfToken } }; };
 // As an administrator does it: sign in, look at the waiting request, tick that the code is the same, approve.
 async function approve() {
-  const login = await call('/api/v1/admin/login', { method: 'POST', body: JSON.stringify({ username: 'chief', password: 'Probe-admin-1280' }) });
+  const { login, headers } = await signIn();
   if (login.status !== 200) return { step: 'login', ...login, cookie: undefined };
-  const headers = { Cookie: login.cookie, 'X-CSRF-Token': login.body.csrfToken };
   const listing = await call('/api/v1/admin/hosts/requests', { headers });
   const [waiting] = listing.body?.requests ?? [];
   if (!waiting) return { step: 'list', status: listing.status, body: listing.body };
   const approved = await call(`/api/v1/admin/hosts/requests/${waiting.requestId}/approve`, { method: 'POST', headers, body: JSON.stringify({ desktopId: waiting.suggestedDesktopId, acknowledgeCode: true }) });
   return { step: 'approve', status: approved.status, body: approved.body, code: waiting.verificationCode, hostname: waiting.hostname, version: waiting.version, matchState: waiting.matchState };
+}
+// Every state of a Host update with the time since it was asked for, and whether the desktop was being watched then.
+const update = { since: 0, steps: [] };
+setInterval(() => {
+  const operation = server?.relay.hostUpdate.operations.get('pve-60000'), connected = !!server?.relay.hosts.get('pve-60000'), sessions = server?.relay.sessions.size ?? 0; if (!operation) return;
+  const key = [operation.status, operation.code, connected, sessions].join(); if (update.key === key) return;
+  update.key = key; const row = { ms: Math.round(performance.now() - update.since), status: operation.status, code: operation.code, host: connected, sessions }; update.steps.push(row); say('host update', JSON.stringify(row));
+}, 10).unref();
+async function updateHosts(version) {
+  const { login, headers } = await signIn(); if (login.status !== 200) return { step: 'login', status: login.status, body: login.body };
+  update.since = performance.now(); const asked = await call('/api/v1/admin/host-updates/all', { method: 'POST', headers, body: JSON.stringify({ version }) }); return { status: asked.status, body: asked.body };
 }
 const state = () => {
   if (!server) return { version: VERSION, host: { connected: false }, sessions: [], events: [], hostRows: [] };
@@ -85,6 +98,8 @@ createServer(async (q, r) => {
     if (q.method === 'GET' && q.url === '/state') return answer(200, state());
     if (q.method === 'GET' && q.url === '/events') return answer(200, events());
     if (q.method === 'POST' && q.url === '/approve') return answer(200, await approve());
+    if (q.method === 'POST' && q.url.startsWith('/update')) return answer(200, await updateHosts(new URL(q.url, publicOrigin).searchParams.get('version')));
+    if (q.method === 'GET' && q.url === '/update') return answer(200, update);
     if (q.method === 'POST' && q.url === '/cut') { let n = 0; for (const s of server.relay.sessions.values()) if (s.ws) { s.ws._socket?.destroy(); n++; } return answer(200, { cut: n }); }
     if (q.method === 'POST' && q.url === '/cut-host') { const h = server.relay.hosts.get('pve-60000'); h?.ws?._socket?.destroy(); return answer(200, { cut: h ? 1 : 0 }); }
     // Two monitors: the Host's own socket for their pictures.

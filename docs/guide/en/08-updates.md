@@ -223,7 +223,7 @@ If someone is connected, you get two choices.
 | Choice | What happens |
 | --- | --- |
 | **Update when done** | Starts after all connections end. |
-| **Update now** | Disconnects the connections you may end and starts at once. |
+| **Update now** | Starts at once. The picture stays while the Host downloads; the connection drops for a moment during the install and comes back. |
 
 Regular users can end only their own connection.
 If another user is connected, choose **Update when done** or ask an administrator.
@@ -244,7 +244,7 @@ The way in appears while at least one desktop assigned to you has a Host that ca
 5. Click **Update N selected**.
 6. Check the progress and the install result for each one.
 
-Your own connections to the chosen desktops are ended and the update starts at once.
+Desktops you are connected to are updated at once too. The connection drops for a moment during the install and comes back.
 If another user is connected to a desktop assigned to a regular user, it waits until that connection ends.
 A request from an admin account can end every connection to the desktop.
 

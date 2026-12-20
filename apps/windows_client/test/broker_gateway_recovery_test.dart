@@ -454,17 +454,24 @@ void main() {
   // Windows restarting inside the VM keeps the
   // Host away past the ordinary recovery wait.
   group('Host away with the VM running', () {
-    DesktopMachine away({String power = 'running'}) => DesktopMachine(
+    DesktopMachine away({
+      String power = 'running',
+      bool busy = false,
+      bool host = false,
+    }) => DesktopMachine(
       id: entryMachine(1).id,
       name: 'TESTER',
       description: '',
       kind: MachineKind.vm,
-      status: MachineStatus.awaitingHost,
+      status: power == 'stopped'
+          ? MachineStatus.poweredOff
+          : MachineStatus.awaitingHost,
       specification: 'Windows',
       accent: Colors.blue,
-      hostOnline: false,
+      hostOnline: host,
       powerState: power,
       powerStale: false,
+      powerBusy: busy,
     );
 
     test('extends the wait past maxWait and tells once', () async {
@@ -485,23 +492,114 @@ void main() {
       expect(told, 1);
     });
 
-    test('a VM that was shut down is not waited for', () async {
-      var reads = 0;
-      final watch = Stopwatch()..start();
-      await expectLater(
-        waitForStreamDisplayControl(
+    // 다시 시작 in the desktop list while its window is open: the power task
+    // runs from the first read on, and Proxmox stops the VM on the way.
+    for (final host in [false, true]) {
+      test('a restart asked for in the list is waited through (Host '
+          '${host ? 'still' : 'not'} connected)', () async {
+        var reads = 0, told = 0;
+        final ready = await waitForStreamDisplayControl(
           entryMachine(1),
-          refresh: () async => ++reads < 2 ? away() : away(power: 'stopped'),
+          refresh: () async => switch (++reads) {
+            < 3 => away(busy: true, host: host),
+            3 => away(busy: true, power: 'stopped'),
+            < 6 => away(),
+            _ => entryMachine(1),
+          },
           current: () => true,
           recovering: true,
           refreshFirst: true,
           retryGatewayErrors: true,
-          maxWait: const Duration(seconds: 30),
-          hostAwayWait: const Duration(minutes: 3),
-        ),
-        completes,
+          maxWait: const Duration(milliseconds: 700),
+          hostAwayWait: const Duration(seconds: 10),
+          onHostAway: () => told++,
+        );
+        expect(ready.id, entryMachine(1).id);
+        expect(reads, 6);
+        expect(told, 1);
+      });
+    }
+
+    // Shut down inside Windows (the Host just goes away) or from the list.
+    for (final busy in [false, true]) {
+      test('a VM that was shut down is not waited for, and says so '
+          '(power task: $busy)', () async {
+        var reads = 0;
+        final watch = Stopwatch()..start();
+        await expectLater(
+          waitForStreamDisplayControl(
+            entryMachine(1),
+            refresh: () async =>
+                ++reads < 2 ? away(busy: busy) : away(power: 'stopped'),
+            current: () => true,
+            recovering: true,
+            refreshFirst: true,
+            retryGatewayErrors: true,
+            maxWait: const Duration(seconds: 30),
+            hostAwayWait: const Duration(minutes: 3),
+          ),
+          throwsA(
+            isA<BrokerException>()
+                .having((e) => e.code, 'code', 'host_offline')
+                .having((e) => e.desktopOff, 'off', isTrue)
+                .having(
+                  (e) => e.message,
+                  'message',
+                  '데스크톱이 꺼졌어요.\n목록에서 켠 뒤 다시 연결하세요.',
+                ),
+          ),
+        );
+        expect(reads, 2);
+        expect(watch.elapsed, lessThan(const Duration(seconds: 5)));
+      });
+    }
+
+    test('the wait for a restart the window knows of goes through the stop of '
+        'the VM', () async {
+      var reads = 0;
+      await waitForStreamDisplayControl(
+        entryMachine(1),
+        refresh: () async => ++reads < 3
+            ? away(power: 'stopped')
+            : DesktopMachine(
+                id: entryMachine(1).id,
+                name: 'TESTER',
+                description: '',
+                kind: MachineKind.vm,
+                status: MachineStatus.ready,
+                specification: 'Windows',
+                accent: Colors.blue,
+                hostOnline: true,
+                powerState: 'running',
+                powerStale: false,
+              ),
+        current: () => true,
+        recovering: true,
+        countControl: false,
+        refreshFirst: true,
+        restarting: true,
+        maxWait: const Duration(seconds: 10),
       );
-      expect(watch.elapsed, lessThan(const Duration(seconds: 5)));
+      expect(reads, 3);
+    });
+
+    test('a new connection to a desktop that is off says that too', () async {
+      await expectLater(
+        prepareStreamDisplayCount(away(power: 'stopped'), 1, null),
+        throwsA(
+          isA<BrokerException>()
+              .having((e) => e.code, 'code', 'host_offline')
+              .having((e) => e.desktopOff, 'off', isTrue),
+        ),
+      );
+      await expectLater(
+        prepareStreamDisplayCount(away(), 1, null),
+        throwsA(
+          isA<BrokerException>()
+              .having((e) => e.code, 'code', 'host_offline')
+              .having((e) => e.desktopOff, 'off', isFalse),
+        ),
+      );
     });
 
     test('a Windows that stopped answering ends the wait at once, with its own words', () async {

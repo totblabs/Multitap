@@ -303,7 +303,9 @@ export class SessionResume {
       if (this.expire(session)) continue;
       if (!ids.includes(session.id) || session.host.identity.id !== host.identity.id || session.host.tokenHash !== host.tokenHash || !r.authorized(session)) {
         this.record('session_resume_expired', session, 'host', held);
-        r.stop(session, held.reason, held.detail); continue;
+        // Its line was lost first and then its service stopped for the installer: that is what ended the connection.
+        if (r.hostUpdate?.ending(session.desktopId)) r.stop(session, 'host_update'); else r.stop(session, held.reason, held.detail);
+        continue;
       }
       session.hostHeld = null; session.host = host; host.attachedSession = undefined;
       resumed.add(session.id);

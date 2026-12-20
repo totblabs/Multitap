@@ -329,7 +329,8 @@ struct HostUpdateEnvironment {
   std::filesystem::path pendingPath;
   std::function<bool(const std::filesystem::path&)> trusted;
   std::function<int64_t()> now = hostUpdateClock;
-  int64_t resultTimeoutMs = 15 * 60 * 1000, pollMs = 2000;
+  // awaitedPollMs: while the new service waits for its installer's result, for awaitedForMs at most.
+  int64_t resultTimeoutMs = 15 * 60 * 1000, pollMs = 2000, awaitedPollMs = 100, awaitedForMs = 5 * 60 * 1000;
   // True when this Host has no virtual display (hostVirtualDisplayMissing).
   std::function<bool()> displayMissing;
   // The pinned project release key; fixtures substitute their own.
@@ -378,6 +379,7 @@ class HostUpdater {
     std::string message = "{\"type\":\"host.update.hello\",\"protocol\":\"host-update-v1\",\"version\":" + jsonQuote(environment_.runningVersion) +
         ",\"releaseSignature\":" + jsonQuote(hostUpdateReleaseSignature);
     if (pending_) { message += ",\"result\":{" + hostUpdateReportFields(report_) + '}'; helloCarriedFinal_ = report_.state != "installing"; }
+    else if (unsaid_) message += ",\"result\":{" + hostUpdateReportFields(*unsaid_) + '}';
     return message + '}';
   }
   void acknowledged(const Json& message) {
@@ -389,7 +391,9 @@ class HostUpdater {
       // This broker knows the signature_invalid code (older ones would ignore it).
       brokerSignatures_ = message.get("releaseSignature").string() == hostUpdateReleaseSignature;
       if (pending_ && helloCarriedFinal_ && message.get("result").string() == pending_->requestId) completePending();
-    } else if (type == "host.update.status.ack" && pending_ && finalSent_ && message.get("requestId").string() == pending_->requestId) completePending();
+      heard(message.get("result").string());
+    } else if (type == "host.update.status.ack" && unsaid_ && message.get("requestId").string() == unsaid_->requestId) heard(unsaid_->requestId);
+    else if (type == "host.update.status.ack" && pending_ && finalSent_ && message.get("requestId").string() == pending_->requestId) completePending();
   }
   void start(const Json& message) {
     const auto request = parseHostUpdateRequest(message);
@@ -406,7 +410,7 @@ class HostUpdater {
       // release-signature support hears a code it already knows.
       if ((decision.state == "accepted" || decision.state == "deferred") && !hostUpdateSignatureValid(*request, environment_.releaseKey))
         decision = {"rejected", brokerSignatures_ ? "signature_invalid" : "invalid_request"};
-      if (decision.state == "accepted") { running_ = true; stopping_ = false; }  // Reserved: a second request is "busy".
+      if (decision.state == "accepted") { running_ = true; stopping_ = false; unsaid_.reset(); }  // Reserved: a second request is "busy".
     }
     // "accepted" is sent before the worker can report any progress.
     status(replyId, decision.state, decision.code);
@@ -417,14 +421,21 @@ class HostUpdater {
       try { worker_ = std::thread([this, value = *request] { run(value); running_ = false; }); started = true; }
       catch (...) { running_ = false; }
     }
-    if (!started) status(replyId, "failed", "launch_failed");
+    if (!started) failed(replyId, "launch_failed");
   }
-  // Called about once a second from the sending thread.
+  // How long the sending thread may sleep. The broker lets nobody connect
+  // until the new service has told it how the install ended, so that service
+  // looks for the installer's result again soon (awaited).
+  std::chrono::milliseconds wait(std::chrono::milliseconds idle) const {
+    std::lock_guard lock(mutex_);
+    return awaited() ? std::min(idle, std::chrono::milliseconds(environment_.awaitedPollMs)) : idle;
+  }
+  // Called from the sending thread each time it wakes.
   void poll() {
     std::lock_guard lock(mutex_);
     if (!pending_ || finalSent_) { retryCleanup(); return; }
     const auto now = environment_.now();
-    if (now - lastPoll_ < environment_.pollMs) return;
+    if (now - lastPoll_ < (awaited() ? environment_.awaitedPollMs : environment_.pollMs)) return;
     lastPoll_ = now; refreshPending(false);
     if (report_.state != "installing" && brokerSupports_) { send(hostUpdateReportFields(report_)); finalSent_ = true; recordHostUpdateEvent(report_.state, report_.code); }
   }
@@ -435,8 +446,23 @@ class HostUpdater {
   HostUpdateEnvironment environment_; Send send_;
   mutable std::mutex mutex_; std::thread worker_; std::atomic<bool> running_{false}, stopping_{false};
   std::optional<HostUpdatePending> pending_; HostUpdateReport report_; bool brokerSupports_ = false, brokerSignatures_ = false, finalSent_ = false, helloCarriedFinal_ = false;
-  int64_t lastPoll_ = 0; std::vector<std::filesystem::path> cleanup_; int cleanupAttempts_ = 0;
+  int64_t lastPoll_ = 0, cleanupAt_ = 0; std::vector<std::filesystem::path> cleanup_; int cleanupAttempts_ = 0;
 
+  // This service is the version the update installs, and its installer has not said yet how it ended.
+  bool awaited() const {
+    if (!pending_ || finalSent_ || environment_.runningVersion != pending_->targetVersion) return false;
+    const auto waited = environment_.now() - pending_->startedAt;
+    return waited >= 0 && waited < environment_.awaitedForMs;
+  }
+
+  // An update that ended before its installer, until the broker has said it
+  // knows: the line it failed over may have taken the message with it.
+  std::optional<HostUpdateReport> unsaid_;
+  void heard(const std::string& requestId) { if (unsaid_ && unsaid_->requestId == requestId) unsaid_.reset(); }
+  void failed(const std::string& requestId, const std::string& code) {
+    { std::lock_guard lock(mutex_); unsaid_ = HostUpdateReport{requestId, "failed", code, environment_.runningVersion, false}; }
+    status(requestId, "failed", code);
+  }
   void send(const std::string& fields) { try { send_("{\"type\":\"host.update.status\"," + fields + '}'); } catch (...) { } }
   void status(const std::string& requestId, const std::string& state, const std::string& code, std::optional<std::pair<uint64_t, uint64_t>> progress = {}) {
     std::string fields = "\"requestId\":" + jsonQuote(requestId) + ",\"state\":" + jsonQuote(state) + ",\"code\":" + jsonQuote(code) + ",\"version\":" + jsonQuote(environment_.runningVersion);
@@ -478,12 +504,15 @@ class HostUpdater {
     // The protected TEMP folder goes only when the installer left it empty.
     cleanup_ ={pending_->stage / L"result.json", pending_->stage / std::filesystem::path(L"Multitap-Host-" + wide(pending_->targetVersion) + L"-windows-x64.exe"),
       hostUpdateTemporaryDirectory(pending_->stage), pending_->stage};
-    cleanupAttempts_ = 0; pending_.reset(); report_ = {}; finalSent_ = false; helloCarriedFinal_ = false;
+    cleanupAttempts_ = 0; cleanupAt_ = 0; pending_.reset(); report_ = {}; finalSent_ = false; helloCarriedFinal_ = false;
     retryCleanup();
   }
   void retryCleanup() {
     if (cleanup_.empty() || cleanupAttempts_ >= 30) return;
-    ++cleanupAttempts_;
+    // The installer's own file goes only when the installer has ended: the attempts are a second apart.
+    const auto now = environment_.now();
+    if (cleanupAttempts_ && now - cleanupAt_ < 1000 && now >= cleanupAt_) return;
+    cleanupAt_ = now; ++cleanupAttempts_;
     for (auto at = cleanup_.begin(); at != cleanup_.end();) {
       std::error_code error; const bool directory = std::filesystem::is_directory(*at, error);
       const bool gone = !std::filesystem::exists(*at, error) || (directory ? RemoveDirectoryW(at->c_str()) != FALSE : DeleteFileW(at->c_str()) != FALSE);
@@ -557,9 +586,9 @@ class HostUpdater {
       }
       keepStage = true;
     } catch (const HostUpdateFailure& failure) {
-      status(request.requestId, "failed", hostUpdateCode(failure.what()) ? failure.what() : "install_failed");
+      failed(request.requestId, hostUpdateCode(failure.what()) ? failure.what() : "install_failed");
     } catch (...) {
-      status(request.requestId, "failed", "stage_failed");
+      failed(request.requestId, "stage_failed");
     }
   }
 };
