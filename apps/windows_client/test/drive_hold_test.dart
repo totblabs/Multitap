@@ -12,7 +12,11 @@ import 'drive_session_test.dart'
     show DriveSocket, FakeFiles, driveUrl, ready, sessionId, writeFrame;
 
 void main() {
-  DriveSession channel(FakeFiles files, DriveSocket socket) => DriveSession(
+  DriveSession channel(
+    FakeFiles files,
+    DriveSocket socket, {
+    Duration wait = const Duration(seconds: 10),
+  }) => DriveSession(
     url: driveUrl,
     token: 'synthetic',
     sessionId: sessionId,
@@ -20,6 +24,7 @@ void main() {
     dialer: (_, _) async => socket,
     log: ProductLog(),
     folderCheckInterval: const Duration(hours: 1),
+    restoreWait: wait,
   );
   Future<void> settle() =>
       Future<void>.delayed(const Duration(milliseconds: 80));
@@ -75,6 +80,41 @@ void main() {
     expect(files.writes, hasLength(2));
     await again.close();
   });
+
+  for (final patient in [true, false]) {
+    test('two folders, one with a write that still runs: ${patient ? 'one offer names both, so the Host keeps both drives' : 'the open one goes ahead when the wait is over'}', () async {
+      final files = FakeFiles(), old = DriveSocket(), next = DriveSocket();
+      final (drive, first) = await share(files, old);
+      files.pick = const DrivePick('R:/memory/second', 'second');
+      expect(await drive.addFolder(), isNull);
+      final second = drive.shares.last.id;
+      final running = files.gates[second] = Completer<void>();
+      old.incoming.add(writeFrame(1, header(second), [1, 2, 3]));
+      await settle();
+      unawaited(old.close());
+      await settle();
+
+      final again = channel(
+        files,
+        next,
+        wait: patient
+            ? const Duration(seconds: 10)
+            : const Duration(milliseconds: 150),
+      )..inherit(drive);
+      await again.start();
+      next.emit(ready);
+      await settle();
+      expect(offered(next), isEmpty);
+      if (!patient) {
+        await Future<void>.delayed(const Duration(milliseconds: 200));
+        expect(offered(next), [first]);
+      }
+      running.complete();
+      await settle();
+      expect(offered(next), [if (!patient) first, first, second]);
+      await again.close();
+    });
+  }
 
   test('a read that still runs, and a write that failed, hold nothing back', () async {
     final files = FakeFiles(), old = DriveSocket(), next = DriveSocket();

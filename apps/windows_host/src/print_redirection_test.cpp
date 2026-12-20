@@ -531,7 +531,14 @@ void holdCore() {
     if (type == "print.end") require(value.get("sha256").string() == sha256(bytes[id]), "Another document arrived");
   }
   require(queues == 1 && order == std::vector<std::string>({"open", "half", "waiting", "meanwhile"}) && bytes["half"] == large, "The documents did not go again in their order");
-  // Nothing confirms them (an earlier server keeps the last acknowledgement to itself): after a while they count as arrived.
+  // Nothing confirms them (an earlier server keeps the last acknowledgement to itself): they give way when the room is
+  // needed, and after a while they count as arrived.
+  bool full = false;
+  {
+    Wire other; PrintSessionCore crowded(session, other.send(), {[] { return PrintSetup::ready; }, [] { }, [&] { return full; }}); crowded.endedYield = std::chrono::milliseconds(40);
+    require(crowded.message(JsonParser::parse(ready(session, 1024, 8, 1 << 20))), "The second core was refused"); crowded.offer(memoryJob("first", brief)); crowded.pump(); Sleep(60); crowded.offer(memoryJob("second", brief)); crowded.pump();
+    full = true; crowded.pump(); require(crowded.detach() == 1, "Only the older document gives way");
+  }
   core.endedKeep = std::chrono::milliseconds(40); Sleep(60); core.pump(); require(core.detach() == 0 && core.unsent() == 0, "Documents that arrived long ago would go again");
   // A document that loses channel after channel is given up, and said.
   say(ready(session, 1024, 2, 1 << 20)); wire.take(); core.offer(memoryJob("heavy", large));

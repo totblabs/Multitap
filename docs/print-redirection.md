@@ -119,7 +119,7 @@ hardening and is never changed.
 
 | Case | What happens | Message |
 |---|---|---|
-| The channel loses its transport (the stream goes on or comes back) | The VM printer and its documents stay for up to 45 s (`print-hold-v1`). The next channel gets every document the client has not confirmed, from its beginning; the client declines one it already has. Documents waiting at the client wait for the next channel, too | none · stage 32 |
+| The channel loses its transport (the stream goes on or comes back) | The VM printer and its documents stay for up to 45 s (`print-hold-v1`). The next channel gets every document the client has not confirmed, from its beginning; the client declines one it already has. A document sent to its end is kept without a confirmation for a minute, or for ten seconds when the next document needs the room. Documents waiting at the client wait for the next channel, too | none · stage 32 |
 | The channel is lost while a document is arriving | The partial file is deleted and the document comes again. If it does not come within 5 s of the printer being ready, it is said | `문서를 받지 못했어요. 데스크톱에서 다시 인쇄하세요.` |
 | One document is on its way in five channels that are lost | It is given up, so it cannot take every channel with it | the same |
 | The channel ends while a dialog is open | The document on screen stays on disk until the person finishes (print and save still work; the Host hears nothing) | none |

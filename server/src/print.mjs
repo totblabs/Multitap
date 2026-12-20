@@ -162,8 +162,12 @@ export class PrintRelay {
     if (transfer) transfer.at = Date.now();
     if (value.type === 'print.cancel') {
       require(exact(value, ['type', 'jobId']) && typeof value.jobId === 'string');
-      if (transfer?.jobId !== value.jobId) { require(this.retired(pair, value.jobId), 'print_out_of_order'); return; }
-      pair.transfer = null; pair.cancelled.add(value.jobId);
+      // The client declines a document whose end crossed its answer: the Host hears it, so it does not send it again
+      // over the session's next pair (print-hold-v1).
+      const declined = role === 'client' && transfer?.jobId !== value.jobId && pair.ended.delete(value.jobId);
+      if (transfer?.jobId !== value.jobId && !declined) { require(this.retired(pair, value.jobId), 'print_out_of_order'); return; }
+      if (!declined) pair.transfer = null;
+      pair.cancelled.add(value.jobId);
       while (pair.cancelled.size > 64) pair.cancelled.delete(pair.cancelled.values().next().value);
       this.send(pair, this.other(role), value); return;
     }

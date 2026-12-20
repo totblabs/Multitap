@@ -1078,9 +1078,10 @@ class FakeMounter final : public Mounter {
 };
 class FakeFs final : public fs::FsMounter {
  public:
-  std::mutex mutex; bool usable = true; std::vector<std::vector<fs::FsShare>> mapped; std::vector<std::vector<std::string>> unmapped; std::vector<std::pair<std::string, bool>> readOnly; int stops = 0; Backend* backend = nullptr; char next = 'Z'; std::function<void()> lost;
+  std::mutex mutex; bool usable = true; std::vector<std::vector<fs::FsShare>> mapped; std::vector<std::vector<std::string>> unmapped; std::vector<std::pair<std::string, bool>> readOnly; int stops = 0; Backend* backend = nullptr; char next = 'Z'; std::function<void()> lost, mapping;
   bool available() override { return usable; }
   std::vector<fs::FsMountResult> map(DWORD, Backend& b, const std::vector<fs::FsShare>& shares) override {
+    std::function<void()> first; { std::lock_guard lock(mutex); first = mapping; } if (first) first();
     std::lock_guard lock(mutex); backend = &b; mapped.push_back(shares); std::vector<fs::FsMountResult> out;
     for (const auto& s : shares) { fs::FsMountResult r; r.token = s.token; if (s.label == "NoLetter") { r.error = "drive_letter_unavailable"; r.status = uint32_t(STATUS_NO_SUCH_DEVICE); } else if (s.label == "Broken") { r.error = "drive_map_failed"; r.status = uint32_t(STATUS_ACCESS_DENIED); } else r.letter = std::string(1, next--); out.push_back(r); }
     return out; }
@@ -1270,6 +1271,19 @@ void holds() {
     CHECK(eventually([&] { std::lock_guard lock(rig.dav->mutex); return rig.dav->unmapped.size() == 1 && rig.dav->unmapped[0] == std::vector<std::string>{dav}; }));
     rig.drives->redial(); rig.link->text(readyJson(session)); rig.link->text(mixed); CHECK(rig.said("{\"id\":\"dav\",\"state\":\"mapped\"")); CHECK(rig.drives->token("docs") == docs && rig.drives->token("dav") != dav && rig.unmapped() == 0);
     rig.drives->stop();
+  }
+  // 7. A folder is being mapped when the channel is lost and is there before the next one is ready: the relay takes
+  // nothing from this side until then, so the client hears of it after its own offer.
+  {
+    Rig rig; rig.drives->start(credentials, session, url, 1, true); rig.link->text(readyJson(session)); rig.link->text(one); CHECK(rig.said("{\"id\":\"docs\",\"state\":\"mapped\",\"letter\":\"Z\"}"));
+    std::promise<void> entered, go; auto held = go.get_future().share(); std::atomic<bool> told{false};
+    { std::lock_guard lock(rig.fs->mutex); rig.fs->mapping = [&, held] { if (!told.exchange(true)) entered.set_value(); held.wait(); }; }
+    rig.link->text(both); CHECK(entered.get_future().wait_for(std::chrono::seconds(5)) == std::future_status::ready);
+    rig.link->closed(); CHECK(rig.drives->held()); rig.drives->redial(); go.set_value();
+    CHECK(eventually([&] { return rig.mapped() == 2; })); Sleep(50);
+    { std::lock_guard lock(rig.link->mutex); CHECK(rig.link->texts.empty() && !rig.link->aborted); }
+    rig.link->text(readyJson(session)); Sleep(50); { std::lock_guard lock(rig.link->mutex); CHECK(rig.link->texts.empty()); }
+    rig.link->text(both); CHECK(rig.said(letters) && rig.unmapped() == 0 && rig.mapped() == 2); rig.drives->stop();
   }
 }
 

@@ -214,6 +214,20 @@ test('A granted session carries print-v1 to the client and the Host; a job reach
   printClient.json({ type: 'print.result', jobId: 'job-2', result: 'saved' });
   const next = await hostPrint.take(value => value.type === 'print.ack' || value.type === 'print.result');
   assert.deepEqual(next, { type: 'print.result', jobId: 'job-2', result: 'saved' });
+  // A client that declines a small document answers after its end: the Host hears it once, and the next one goes on.
+  hostPrint.json({ type: 'print.job', jobId: 'job-3', format: 'pdf', size: small.length, title: '' });
+  hostPrint.json({ type: 'print.chunk', jobId: 'job-3', offset: 0, data: small.toString('base64') });
+  hostPrint.json({ type: 'print.end', jobId: 'job-3', sha256: digest(small) });
+  await printClient.take(value => value.type === 'print.end' && value.jobId === 'job-3');
+  hostPrint.json({ type: 'print.job', jobId: 'job-4', format: 'pdf', size: small.length, title: '' });
+  await printClient.take(value => value.type === 'print.job' && value.jobId === 'job-4');
+  for (let n = 0; n < 2; n++) printClient.json({ type: 'print.cancel', jobId: 'job-3' });
+  printClient.json({ type: 'print.ack', jobId: 'job-3', offset: small.length });
+  hostPrint.json({ type: 'print.chunk', jobId: 'job-4', offset: 0, data: small.toString('base64') });
+  await printClient.take(value => value.type === 'print.chunk' && value.jobId === 'job-4');
+  printClient.json({ type: 'print.ack', jobId: 'job-4', offset: small.length });
+  assert.deepEqual(await hostPrint.take(value => value.type === 'print.cancel' || value.type === 'print.ack'), { type: 'print.cancel', jobId: 'job-3' });
+  assert.deepEqual(await hostPrint.take(value => value.type === 'print.cancel' || value.type === 'print.ack'), { type: 'print.ack', jobId: 'job-4', offset: small.length });
   // The stream itself is untouched.
   controller.json({ type: 'ping', id: 'still-streaming' }); await host.take(value => value.type === 'ping');
 });

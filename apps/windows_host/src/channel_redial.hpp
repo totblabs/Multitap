@@ -16,9 +16,10 @@
 //   * lets a channel that ended for a transport reason pair again, with the
 //     checks of a first pair (this Host's token, the stored permissions as
 //     they are then). Anything else it refuses, and that refusal is final here.
-// Nothing of an ended channel is kept on the Host: its printer, drive letters
-// and USB devices go with it exactly as before, and the fresh pair sets them
-// up again (the client offers its folders and devices again). Every other
+// USB devices and WebDAV drives go with the ended channel, and the fresh pair
+// sets them up again (the client offers them again). The printer and the WinFsp
+// drives stay for up to 45 seconds and go on with it (print-hold-v1 in
+// print_redirection.hpp, drive-hold-v1 in drive_redirection.hpp). Every other
 // Broker gets the released behaviour: no session names the protocol, so
 // nothing below is started.
 //

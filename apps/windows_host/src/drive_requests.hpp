@@ -70,10 +70,11 @@ class Requests final : public Backend {
   Requests(SendText text, SendBinary binary, std::chrono::milliseconds slotWait = std::chrono::seconds(65)) : text_(std::move(text)), binary_(std::move(binary)), slotWait_(slotWait) {}
   ~Requests() override { close(); }
   std::future<Result> submit(Call call) override {
+    const auto asked = std::chrono::steady_clock::now();  // its program waits from here on, also for a free place
     std::unique_lock lock(mutex_);
     if (!slots_.wait_for(lock, slotWait_, [this] { return closed_ || refusing_ || pending_.size() < maxInFlight; })) return readyResult("drive_timeout");
     if (closed_ || refusing_ || lastId_ == 0xffffffffu) return readyResult("drive_unavailable");
-    Pending pending; pending.call = std::move(call); pending.since = std::chrono::steady_clock::now();
+    Pending pending; pending.call = std::move(call); pending.since = asked;
     auto future = pending.promise.get_future();
     if (parked_) pending_.emplace(++lastId_, std::move(pending)); else dispatch(std::move(pending));
     return future;

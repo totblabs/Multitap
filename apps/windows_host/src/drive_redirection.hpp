@@ -218,10 +218,12 @@ class Redirection {
   // broker announces `notices` in drive.ready when it can pass it on; an older
   // broker would close the pair on an unknown message, so nothing is sent then.
   void notice(const std::string& code, uint32_t stage) {
-    bool fresh = false, send = false;
-    { std::lock_guard lock(mutex_); if (!closed_ && !stopping_ && noticed_.insert(code).second) { fresh = true; send = notices_; } }
+    bool fresh = false;
+    {
+      std::lock_guard lock(mutex_);
+      if (!closed_ && !stopping_ && noticed_.insert(code).second) { fresh = true; if (notices_ && ready_) (void)link_->sendText("{\"type\":\"drive.notice\",\"code\":" + jsonQuote(code) + "}"); }
+    }
     if (fresh && stage == 12) record(stage, false);
-    if (send) link_->sendText("{\"type\":\"drive.notice\",\"code\":" + jsonQuote(code) + "}");
   }
   void violation(const std::string& code) {
     bool waiting;
@@ -362,6 +364,14 @@ class Redirection {
       if (closed_ || stopping_) return;
     }
   }
+  // Which drives stand now, for the client of a pair that is ready; before that the relay takes nothing from this
+  // side. Otherwise the next pair's client hears it (announce_). Checked and queued under one lock.
+  void tellMounted() {
+    std::lock_guard lock(mutex_);
+    if (closed_ || stopping_) return;
+    if (!ready_ || held_) { announce_ = true; return; }
+    (void)link_->sendText(mountedJson());
+  }
   std::string mountedJson() {
     std::string out = "{\"type\":\"drive.mounted\",\"shares\":[";
     bool first = true;
@@ -380,7 +390,7 @@ class Redirection {
     const auto unmapDav = [&](DWORD session, const std::vector<std::string>& tokens) { if (tokens.empty()) return; mounter_->unmap(session, tokens); for (const auto& token : tokens) { const auto at = std::find(mapped.begin(), mapped.end(), token); if (at != mapped.end()) mapped.erase(at); } };
     const auto unmapFs = [&](const std::vector<std::string>& tokens) { if (tokens.empty()) return; fs_->unmap(tokens); for (const auto& token : tokens) fsMapped.erase(token); };
     for (;;) {
-      std::vector<std::string> unmap; std::vector<std::pair<std::string, std::string>> map; std::vector<fs::FsShare> fsShares; std::vector<std::pair<std::string, bool>> readOnlyUpdates; DWORD session = 0; uint16_t port = 0; std::string announce; bool useFs = false;
+      std::vector<std::string> unmap; std::vector<std::pair<std::string, std::string>> map; std::vector<fs::FsShare> fsShares; std::vector<std::pair<std::string, bool>> readOnlyUpdates; DWORD session = 0; uint16_t port = 0; bool announce = false, useFs = false;
       {
         std::unique_lock lock(mutex_);
         wake_.wait(lock, [this] { return dirty_ || closed_ || stopping_; });
@@ -392,7 +402,7 @@ class Redirection {
           if (share.state == State::pending) { share.state = State::mapping; map.emplace_back(share.token, share.label); fsShares.push_back({share.token, id, share.label, share.readOnly}); }
           else if (share.viaFs && share.state == State::mapped && share.roApplied != share.readOnly) { share.roApplied = share.readOnly; readOnlyUpdates.emplace_back(share.token, share.readOnly); }
         }
-        if (!map.empty() || (announce_ && !held_)) { announce = mountedJson(); announce_ = false; }
+        if (!map.empty() || (announce_ && !held_)) { announce = true; announce_ = false; }
       }
       // One current mapping action, outside every state/map mutex. The native
       // operation owns this slot until actual reply; a client deadline cannot replay it.
@@ -418,15 +428,14 @@ class Redirection {
           try { error = openFs ? fs_->openRoot(session, opening->token) : mounter_->openRoot(session, port, opening->token); }
           catch (...) { error = "drive_open_unknown"; }
         }
-        bool reply = false;
         {
           std::lock_guard lock(mutex_);
           const auto found = shares_.find(opening->share);
-          reply = !closed_ && !stopping_ && pendingOpen_ && pendingOpen_->id == opening->id && !pendingOpen_->stale;
+          const bool reply = !closed_ && !stopping_ && ready_ && pendingOpen_ && pendingOpen_->id == opening->id && !pendingOpen_->stale;
           if (reply && (found == shares_.end() || found->second.token != opening->token || found->second.state != State::mapped)) error = "drive_share_unknown";
           pendingOpen_.reset(); // this native helper invocation actually returned
+          if (reply) (void)link_->sendText(openResponse(opening->id, opening->share, error));
         }
-        if (reply) link_->sendText(openResponse(opening->id, opening->share, error));
       }
       // WebDAV-only sessions prepare the WebClient service up front as before; a WinFsp session
       // touches it only when a share falls back to WebDAV.
@@ -441,7 +450,7 @@ class Redirection {
       for (const auto& token : unmap) { if (fsMapped.count(token)) removeFs.push_back(token); else if (std::find(mapped.begin(), mapped.end(), token) != mapped.end()) removeDav.push_back(token); }
       if (!removeDav.empty()) { unmapDav(session, removeDav); record(4, true, int64_t(removeDav.size()), 0); }
       if (!removeFs.empty()) { unmapFs(removeFs); record(4, true, int64_t(removeFs.size()), 0); }
-      if (!announce.empty()) link_->sendText(announce);
+      if (announce) tellMounted();
       if (map.empty()) continue;
       std::vector<MountResult> results; std::set<std::string> viaFs; std::map<std::string, bool> mountedReadOnly;
       auto davMap = map;
@@ -469,7 +478,7 @@ class Redirection {
         if (!prepareError_.empty()) for (const auto& [token, label] : davMap) { (void)label; results.push_back({token, {}, prepareError_}); }
         else { auto dav = mounter_->map(session, port, davMap); results.insert(results.end(), dav.begin(), dav.end()); }
       }
-      size_t failed = 0; std::vector<std::string> orphanedDav, orphanedFs; std::string mounted; std::string firstError; uint32_t firstCause = 0;
+      size_t failed = 0; std::vector<std::string> orphanedDav, orphanedFs; std::string firstError; uint32_t firstCause = 0;
       {
         std::lock_guard lock(mutex_);
         for (const auto& result : results) {
@@ -482,12 +491,11 @@ class Redirection {
         }
         // A share that never got an answer is a failure, not a forever-pending one.
         for (auto& [id, share] : shares_) if (share.state == State::mapping) { share.state = State::failed; share.error = "drive_map_failed"; ++failed; }
-        if (!closed_ && !stopping_) mounted = mountedJson();
       }
       // Removed while it was being mapped: unmapped right away.
       unmapDav(session, orphanedDav); unmapFs(orphanedFs);
       record(failed ? 3 : 2, !failed, int64_t(results.size()), int64_t(failed), firstError, firstCause);
-      if (!mounted.empty()) link_->sendText(mounted);
+      tellMounted();
     }
     // Every drive this session mapped goes with it.
     DWORD session; { std::lock_guard lock(mutex_); session = session_; }

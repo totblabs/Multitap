@@ -70,8 +70,9 @@ inline constexpr size_t printMaxQueuedJobs = 8;
 inline constexpr uint64_t printMaxQueuedBytes = 512ull * 1024 * 1024;
 inline constexpr size_t printMaxTitleUnits = 200;
 inline constexpr std::chrono::milliseconds printHold{45000};
-// How long a document whose last piece is on its way is kept without the client's word that it has it all.
-inline constexpr std::chrono::milliseconds printEndedKeep{10000};
+// How long a document that was sent to its end is kept without the client's word that it has it all. A dead channel
+// is noticed well within a minute. Past ten seconds it gives way when the spooler's next document needs the room.
+inline constexpr std::chrono::milliseconds printEndedKeep{60000}, printEndedYield{10000};
 
 // hostAction 242 stages (fixed codes; `expected` carries a count). Not 240,
 // which agent.hpp mediaDropped uses.
@@ -718,7 +719,7 @@ class PrintSessionCore {
  public:
   // false: the message could not be queued now (retried by pump()).
   using Send = std::function<bool(const std::string&)>;
-  struct Hooks { std::function<PrintSetup()> install; std::function<void()> remove; };
+  struct Hooks { std::function<PrintSetup()> install; std::function<void()> remove; std::function<bool()> full = {}; };  // full: no room for the next document
   PrintSessionCore(std::string sessionId, Send send, Hooks hooks) : sessionId_(std::move(sessionId)), send_(std::move(send)), hooks_(std::move(hooks)) {}
   ~PrintSessionCore() { closed(); }
   // A relay message. false: the channel must close.
@@ -776,7 +777,10 @@ class PrintSessionCore {
   // Sends what the window and the channel allow now.
   void pump() {
     if (!ready_ || !installed_) return;
-    while (!ended_.empty() && std::chrono::steady_clock::now() - ended_.front().at >= endedKeep) ended_.pop_front();
+    for (const auto now = std::chrono::steady_clock::now(); !ended_.empty(); ended_.pop_front()) {
+      const auto age = now - ended_.front().at;
+      if (age < endedKeep && (age < endedYield || !hooks_.full || !hooks_.full())) break;
+    }
     while (!pendingNotices_.empty()) { if (!send_(pendingNotices_.front())) return; pendingNotices_.pop_front(); }
     std::vector<uint8_t> buffer;
     for (;;) {
@@ -821,7 +825,7 @@ class PrintSessionCore {
     if (ready_) recordPrintEvent(PrintStage::channelClosed, true, 0, uint32_t(queue_.size() + (active_ ? 1 : 0)));
     installed_ = false; ready_ = false; active_.reset(); queue_.clear(); ended_.clear(); pendingNotices_.clear();
   }
-  std::chrono::milliseconds endedKeep = printEndedKeep;
+  std::chrono::milliseconds endedKeep = printEndedKeep, endedYield = printEndedYield;
   bool installed() const { return installed_; }
   bool ready() const { return ready_; }
   bool busy() const { return active_.has_value() || !queue_.empty() || !pendingNotices_.empty(); }
@@ -1142,6 +1146,7 @@ class PrintRedirection {
     // the queue if restoration fails; a later recovery cannot invent ownership
     // after that removal and may conservatively keep the user's later default.
     hooks.remove = [&] { defaultResult(options_.defaultPrinter ? options_.defaultPrinter(windowsSession_, "release") : 0); keeper.remove(); listener_.stop(); };
+    hooks.full = [&] { return !budget->room(); };
     PrintSessionCore core(sessionId_, [this](const std::string& message) { return !closed_ && !stopped_ && (options_.send ? options_.send(message) : channel_.trySend(message)); }, std::move(hooks));
     bool violated = false, over = false; std::optional<std::chrono::steady_clock::time_point> until; size_t again = 0;
     const auto serve = [&] {

@@ -2451,7 +2451,9 @@ the pair is ready the service (LocalSystem) prepares the queue and answers
   for up to 45 s (`print-hold-v1`) and the next pair of the session
   (`channel-resume-v1`) gets every document the client has not confirmed
   (its last acknowledgement, a result or a cancel), under the same `jobId` and
-  from its beginning; the client cancels one it already has. Printers on `Multitap_Print_<n>` ports, unused
+  from its beginning; the client cancels one it already has. A document sent
+  to its end waits a minute for that confirmation, or ten seconds when the
+  next one needs its room. Printers on `Multitap_Print_<n>` ports, unused
   ports of that name and stale document files left by a crash or power loss
   are removed at the next service start (after waiting up to 90 s for the
   spooler) and before every install. Every other printer, port, driver and

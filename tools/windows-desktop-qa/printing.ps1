@@ -67,4 +67,12 @@ App-Step 'printClose' {
   [ordered]@{ goneMs = $gone; usual = Usual-Printer; ports = @(Get-PrinterPort | Where-Object { $_.Name -like 'Multitap*' }).Count }
 }
 App-Step 'printAgain' { $opened = Open-Desktop; $ms = Wait-Queue 30; $v = Print-It 'again' 1 0 60; $v.pdf = Save-Document 'again.pdf'; $v.readyMs = $opened.readyMs; $v.queueMs = $ms; $v }
-App-Step 'printEnd' { Close-Desktop; $rows = @(Host-Rows $began 242); ($rows | ForEach-Object { "$($_.values.stage)/$($_.values.error)" }) -join ' ' }
+# The Host starts anew in a session, as it does in an update: the stream comes back, and the usual printer from before is there after it.
+App-Step 'printRestart' {
+  $at = Get-Date; Restart-Service MultitapHost -Force; $null = Wait-For 'the Host service' 30 { Get-Service MultitapHost | Where-Object Status -eq Running }; $said = [ordered]@{ serviceMs = [int]((Get-Date) - $at).TotalMilliseconds }
+  $said.back = Wait-For 'the stream again, or the desktop list' 90 { if (Host-Rows $at 200 | Where-Object { $_.values.stage -eq 10 }) { 'by itself' } elseif (Find-Words $apps '^Stream$') { 'the list' } }; $said.backMs = [int]((Get-Date) - $at).TotalMilliseconds
+  if ($said.back -ne 'by itself') { $null = Open-Desktop }; $said.queueMs = Wait-Queue 60; Start-Sleep 3; Close-Desktop
+  $null = Wait-For 'the end of the printer' 20 { -not (Our-Queue) }; $usual = try { Wait-For 'it' 15 { (Usual-Printer) -eq $script:first } } catch { $false }
+  if (-not $usual) { throw "the usual printer was `"$($script:first)`" and is `"$(Usual-Printer)`" after the restart: $($said | ConvertTo-Json -Compress)" }; $said.usual = Usual-Printer; $said
+}
+App-Step 'printEnd' { if ((Server-State).sessions) { Close-Desktop }; $rows = @(Host-Rows $began 242); ($rows | ForEach-Object { "$($_.values.stage)/$($_.values.error)" }) -join ' ' }

@@ -580,7 +580,7 @@ Messages are the Korean strings of `lib/ui/drive_panel.dart`.
 | A file locked by a PC program | `drive_busy` (sharing violation / HTTP 423) | the VM program's own message |
 | Disk full on the PC | `drive_no_space` (disk full / HTTP 507) | the VM program's own message |
 | A save interrupted by a network drop or PC sleep | The file is written in place, so a half-written file can remain on the PC (as with a network share or RDP drive) | the connection-lost toast (next row) |
-| The PC sleeps or the network drops | The pair closes and the Host removes every drive. When the stream goes on, the folders come back by themselves | none; when they cannot come back, `공유 폴더 연결이 끊겼어요 · 다시 연결한 뒤 공유할 폴더를 선택해 주세요` |
+| The PC sleeps or the network drops | The pair closes. WinFsp drives, open files and running calls wait for up to 45 s and go on with the session's next pair (drive-hold-v1); WebDAV drives are removed. When the stream goes on later than that, the folders come back by themselves | none; when they cannot come back, `공유 폴더 연결이 끊겼어요 · 다시 연결한 뒤 공유할 폴더를 선택해 주세요` |
 | The administrator removes `drives` | The pair closes, the stream continues | `공유 폴더 연결이 끝났어요 · 관리자가 권한을 해제했어요` |
 | The VM user disconnects the mapped drive in Explorer | The panel keeps showing it until the session ends | none |
 

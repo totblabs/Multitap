@@ -134,6 +134,7 @@ class DriveSession extends ChangeNotifier {
     this.readyTimeout = const Duration(seconds: 20),
     this.snapshotLifetime = const Duration(seconds: 30),
     this.folderCheckInterval = const Duration(seconds: 2),
+    this.restoreWait = const Duration(seconds: 10),
     this.requestDeadline = const Duration(seconds: 40),
     ProductLog? log,
   }) : _dialer = dialer ?? _dial,
@@ -163,6 +164,10 @@ class DriveSession extends ChangeNotifier {
   /// The broker origin and VM the remembered folders belong to.
   final String? server, desktopId;
   final Duration readyTimeout, snapshotLifetime, folderCheckInterval;
+
+  /// How long the folders of a lost channel that are open again wait for the
+  /// others. The Host keeps its drives for 45 s after the loss.
+  final Duration restoreWait;
 
   /// How long one file request may take on this PC. The relay ends the whole
   /// pair when the Host's request is unanswered for 60 s, which would unmap
@@ -1196,15 +1201,16 @@ class DriveSession extends ChangeNotifier {
     unawaited(_forgetRemembered());
     final inherited = _inherited.where((share) => share._chosen).toList();
     _inherited = const [];
-    // Batch quick opens into one offer. When a device is slow, publish
-    // already-open folders without waiting for its previous channel to drain.
+    // One offer for all of them: the Host keeps the drives of the lost channel
+    // (drive-hold-v1) until it hears the first one, and gives up those it does
+    // not name. When a device is slow, the folders that are open go ahead.
     Future<void> reopen(DriveShare share) async {
       while (share._changes.isNotEmpty) {
         await Future.wait(share._changes.toList());
       }
       await _open(share);
       if (closed || !_shares.contains(share)) return;
-      _restoreReport ??= Timer(const Duration(milliseconds: 50), () {
+      _restoreReport ??= Timer(restoreWait, () {
         _restoreReport = null;
         if (closed) return;
         _sendShares();
