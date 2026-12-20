@@ -21,7 +21,7 @@ function Find-Words($ids, [string]$pattern, [switch]$Button) {
   foreach ($window in $root.FindAll([Windows.Automation.TreeScope]::Children, [Windows.Automation.Condition]::TrueCondition)) {
     if ($ids -notcontains $window.Current.ProcessId) { continue }
     foreach ($element in $window.FindAll([Windows.Automation.TreeScope]::Descendants, [Windows.Automation.Condition]::TrueCondition)) {
-      if ($element.Current.Name -notmatch $pattern -or $element.Current.BoundingRectangle.IsEmpty) { continue }
+      if (($element.Current.Name -notmatch $pattern -and $element.Current.HelpText -notmatch $pattern) -or $element.Current.BoundingRectangle.IsEmpty) { continue }
       # -Button: a button that is a window of its own, not one of the title bar.
       if (-not $Button -or ($element.Current.NativeWindowHandle -and $element.Current.ControlType -eq [Windows.Automation.ControlType]::Button)) { return $element }
     }

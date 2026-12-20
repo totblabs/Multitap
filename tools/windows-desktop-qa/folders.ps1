@@ -50,9 +50,10 @@ function Make-Files {
   [ProbeFiles]::Fill("$pc\big.bin", 300MB, 7); [ProbeFiles]::Fill("$made-big.bin", 300MB, 8); "$(@(Get-ChildItem $pc -Recurse -File).Count) files"
 }
 
-# The toolbar, "Folders and USB", "Add folder", and Windows' own window to choose one.
+# The toolbar (open for its hint at the first connection, folded later), "Shared folder", "Add folder", and Windows'
+# own window to choose one.
 function Share-Folder {
-  $null = Click-Words $apps 'click to open toolbar' 15; $null = Click-Words $apps '^Folders and USB' 10; $null = Click-Words $apps '^Add folder' 10
+  if (-not (Find-Words $apps '^Shared folder$')) { $null = Click-Words $apps 'click to open toolbar' 15 }; $null = Click-Words $apps '^Shared folder$' 10; $null = Click-Words $apps '^Add folder' 10
   $null = Wait-For 'the window to choose a folder' 15 { Find-Words $apps '^Select Folder$' }; Start-Sleep 1; [Probe.Keys]::Type($pc); Start-Sleep -Milliseconds 500; Save-Screen 'folder-chosen'; [Probe.Keys]::Press(13, 0); Start-Sleep 1
   if (Find-Words $apps '^Select Folder$') { $null = Click-Words $apps '^Select Folder$' 5 }; $script:chosen = Get-Date; $ms = Wait-Drive 30; Save-Screen 'folder-shared'; $ms
 }
@@ -139,4 +140,4 @@ App-Step 'folderCutHost' { Copy-Over 'cut-host' }
 App-Step 'folderClose' { Close-Desktop; $at = Get-Date; $null = Wait-For 'the end of the drive' 20 { -not (Find-Drive) }; [int]((Get-Date) - $at).TotalMilliseconds }
 App-Step 'folderAgain' { $opened = Open-Desktop; Start-Sleep 3; if (Find-Drive) { throw 'the folder is shared before anybody chose it' }; $ms = Share-Folder; if ([ProbeFiles]::Hash("$script:drive\big.bin") -ne [ProbeFiles]::Hash("$pc\big.bin")) { throw 'the big file differs' }; [ordered]@{ readyMs = $opened.readyMs; driveMs = $ms } }
 App-Step 'folderEnd' { Close-Desktop; $rows = @(Host-Rows $began 247); ($rows | ForEach-Object { "$($_.values.stage)/$($_.values.error)" }) -join ' ' }
-App-Step 'appEnd' { App-Ids | ForEach-Object { Stop-Process -Id $_ -Force }; $null = Wait-For 'the end of the session' 60 { -not ((Server-State).sessions | Where-Object attached) }; 'ended' }
+$script:stopped = $null; App-Step 'appEnd' { App-Ids | ForEach-Object { Stop-Process -Id $_ -Force }; $null = Wait-For 'the end of the session' 60 { -not ((Server-State).sessions | Where-Object attached) }; 'ended' }
