@@ -1,14 +1,19 @@
 # A window of Windows itself on the test desktop, as the question before a driver is installed: its process runs as
 # SYSTEM, so Windows takes injected input for it only from a SYSTEM process. What reaches it goes to
 # <out>\screen-events.txt as "aboveButton" and "aboveKey"; it closes when <out>\above-close exists, or after 60 s.
-#   -Register   a task that opens it when asked: schtasks /run /tn MultitapProbeAbove
-#   -Start      what the task runs (SYSTEM, without a desktop): starts -Window on the desktop of the signed-in person
+#   -Register   tasks that start what follows when asked: schtasks /run /tn MultitapProbeAbove (or MultitapProbeQuestion)
+#   -Start      what a task runs (SYSTEM, without a desktop): starts -Window or -Question on the signed-in person's desktop
 #   -Window     the window
-param([Parameter(Mandatory)][string]$Out, [switch]$Register, [switch]$Start, [switch]$Window)
+#   -Question   no window of its own: it writes down each question of Windows itself before a driver is installed (whose
+#               process, and where its buttons are) as "question", and "questionGone" when it was answered. While
+#               <out>\question-refuse exists it answers no itself; it ends when <out>\question-close exists, or after 10 minutes.
+param([Parameter(Mandatory)][string]$Out, [switch]$Register, [switch]$Start, [switch]$Window, [switch]$Question)
 $ErrorActionPreference = 'Stop'
 $me = "-NoProfile -ExecutionPolicy Bypass -File `"$PSCommandPath`" -Out `"$Out`""
 if ($Register) {
-  $null = Register-ScheduledTask -TaskName MultitapProbeAbove -Force -User 'S-1-5-18' -RunLevel Highest -Action (New-ScheduledTaskAction -Execute 'powershell.exe' -Argument "$me -Start") -Settings (New-ScheduledTaskSettingsSet -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries)
+  foreach ($task in @{ MultitapProbeAbove = '-Window'; MultitapProbeQuestion = '-Question' }.GetEnumerator()) {
+    $null = Register-ScheduledTask -TaskName $task.Key -Force -User 'S-1-5-18' -RunLevel Highest -Action (New-ScheduledTaskAction -Execute 'powershell.exe' -Argument "$me -Start $($task.Value)") -Settings (New-ScheduledTaskSettingsSet -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries)
+  }
   return
 }
 if ($Start) {
@@ -34,8 +39,31 @@ public static class ProbeSystem {
   }
 }
 '@
-    Add-Content (Join-Path $Out 'above.txt') "$((Get-Date).ToString('HH:mm:ss')) process $([ProbeSystem]::Open("powershell.exe $me -Window"))"
+    Add-Content (Join-Path $Out 'above.txt') "$((Get-Date).ToString('HH:mm:ss')) process $([ProbeSystem]::Open("powershell.exe $me $(if ($Question) { '-Question' } else { '-Window' })"))"
   } catch { Add-Content (Join-Path $Out 'above.txt') "$((Get-Date).ToString('HH:mm:ss')) not started: $_" }
+  return
+}
+if ($Question) {
+  Add-Type -AssemblyName UIAutomationClient, UIAutomationTypes; Add-Type -Namespace Probe -Name Dpi -MemberDefinition '[DllImport("user32.dll")] public static extern bool SetProcessDPIAware();'; [void][Probe.Dpi]::SetProcessDPIAware()
+  function Line($value) { [IO.File]::AppendAllText((Join-Path $Out 'screen-events.txt'), ($value | ConvertTo-Json -Compress -Depth 5) + "`n") }
+  $type = [Windows.Automation.AutomationElement]; $children = [Windows.Automation.TreeScope]::Children; $all = [Windows.Automation.Condition]::TrueCondition
+  $known = $null; $until = (Get-Date).AddMinutes(10); Line ([ordered]@{ event = 'questionWatch' })
+  while ((Get-Date) -lt $until -and -not (Test-Path (Join-Path $Out 'question-close'))) {
+    Start-Sleep -Milliseconds 200
+    try {
+      $asks = $type::RootElement.FindAll($children, $all) | Where-Object { $_.Current.Name -eq 'Windows Security' } | Select-Object -First 1
+      if ($known -and (-not $asks -or $asks.Current.NativeWindowHandle -ne $known)) { Line ([ordered]@{ event = 'questionGone'; window = $known }); $known = $null }
+      if (-not $asks) { continue }
+      $inside = @($asks.FindAll([Windows.Automation.TreeScope]::Descendants, $all)); $buttons = [ordered]@{}
+      foreach ($b in $inside | Where-Object { $_.Current.ControlType -eq [Windows.Automation.ControlType]::Button -and -not $_.Current.BoundingRectangle.IsEmpty }) { $r = $b.Current.BoundingRectangle; $buttons[$b.Current.Name] = @([int]($r.X + $r.Width / 2), [int]($r.Y + $r.Height / 2)) }
+      if (-not $known) {
+        if (-not $buttons.Contains('Install')) { continue }
+        $process = Get-CimInstance Win32_Process -Filter "ProcessId=$($asks.Current.ProcessId)"; $known = $asks.Current.NativeWindowHandle
+        Line ([ordered]@{ event = 'question'; window = $known; process = $process.Name; user = (Invoke-CimMethod $process -MethodName GetOwner).User; buttons = $buttons; says = @($inside | Where-Object { $_.Current.ControlType -eq [Windows.Automation.ControlType]::Text } | ForEach-Object { $_.Current.Name }) })
+      }
+      if (Test-Path (Join-Path $Out 'question-refuse')) { $no = $inside | Where-Object { $_.Current.ControlType -eq [Windows.Automation.ControlType]::Button -and $_.Current.Name -match '^Don.t [Ii]nstall$' } | Select-Object -First 1; if ($no) { $no.GetCurrentPattern([Windows.Automation.InvokePattern]::Pattern).Invoke() } }
+    } catch { Add-Content (Join-Path $Out 'above.txt') "$((Get-Date).ToString('HH:mm:ss')) question: $_" }
+  }
   return
 }
 Add-Type -AssemblyName System.Windows.Forms, System.Drawing

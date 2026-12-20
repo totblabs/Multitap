@@ -121,6 +121,17 @@ try {
       [ordered]@{ earlierStillThere = $left; signInMs = $seen; listMs = [int]((Get-Date) - $at).TotalMilliseconds }
     }
   }
+  # Quit for good (the tray's and the account menu's request, WM_CLOSE) and started again at once: the old app ends its
+  # sign-in first, and the new start must not show the window that is about to close and go away with it.
+  App-Step 'quit' {
+    foreach ($pause in 0, 150, 400) {
+      $old = App-Ids; $main = foreach ($id in $old) { foreach ($w in [ProbeView]::Windows($id)) { if ($w.Value -eq 'Multitap') { $w.Key } } }; if (@($main).Count -ne 1) { throw "$(@($main).Count) main windows" }
+      $at = Get-Date; [void][ProbeView]::PostMessage($main, 0x10, [IntPtr]::Zero, [IntPtr]::Zero); Start-Sleep -Milliseconds $pause; $there = @(App-Ids | Where-Object { $_ -in $old }).Count; Start-App
+      $null = Wait-For "started $pause ms after the quit ($there of the earlier run not gone yet), the sign-in" 40 { if (-not (App-Ids | Where-Object { $_ -in $old })) { Find-Words $apps '^Sign in$' } }; $seen = [int]((Get-Date) - $at).TotalMilliseconds
+      Sign-In; $next = Wait-For "after the quit, the desktop list" 30 { Find-Words $apps '^Stream$|^Sign out and sign in$' }; if ($next.Current.Name -match '^Sign out') { throw 'asked about the sign-in of its own earlier run' }
+      [ordered]@{ pause = $pause; earlierStillThere = $there; signInMs = $seen }
+    }
+  }
   App-Step 'afterKill' { Connect }
   # What "Uninstall" in Windows settings runs.
   App-Step 'remove' {

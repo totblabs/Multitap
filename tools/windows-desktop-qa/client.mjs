@@ -19,6 +19,7 @@ if (await step('connect', async () => { stream = await connect(1600, 900, { keep
   await step('moves', async () => { await stream.pictures(60, 30_000); await sleep(5000); return { ...stream.rate(5000), kbps: Math.round(stream.bytes * 8 / 1000 / ((stream.times.at(-1) - stream.times[0]) / 1000)), sound: stream.sound, desktop: size() }; });
   await step('input', () => stream.click());
   await step('above', () => stream.above());
+  if (process.env.QUESTION) await step('question', () => stream.question(process.env.QUESTION));
   for (const [width, height] of [[1280, 800], [1920, 1080]]) await step(`size ${width}x${height}`, async () => ({ ...await stream.size(width, height, 'size'), desktop: size() }));
   await step('cut', async () => ({ pictureAfterMs: await stream.cut() }));
   await step('cutHost', async () => ({ resumedAfterMs: await stream.cutHost() }));
