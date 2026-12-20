@@ -30,4 +30,9 @@ adb shell settings put global hide_error_dialogs 1
 adb shell input keyevent 82
 node "$here/host.mjs" "$out" http://10.0.2.2:8080 > "$out/host.log" 2>&1 & host=$!
 for _ in $(seq 1 50); do curl -fsS http://127.0.0.1:8081/state > /dev/null 2>&1 && break; sleep 0.2; done
-node "$here/run.mjs" "$apk" "$out" ${STEPS:+--only=$STEPS}
+node "$here/run.mjs" "$apk" "$out" ${STEPS:+--only=$STEPS} || {
+  failed=$?
+  # The emulator of API 34 ended by itself now and then (12-20): what the system says about it.
+  if ! kill -0 $emulator 2>/dev/null; then wait $emulator && ended=0 || ended=$?; { echo "the emulator ended with $ended"; sudo dmesg | tail -15; free -m; } | tee "$out/emulator-end.txt"; fi
+  exit $failed
+}

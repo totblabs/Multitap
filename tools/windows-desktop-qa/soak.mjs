@@ -5,6 +5,7 @@
 //   node soak.mjs <origin> <control> <out folder> <minutes> [seed] [names]
 import { appendFileSync, existsSync, readFileSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
+import { execFileSync } from 'node:child_process';
 import { act, connect, now, oneDisplay, out, signIn, signOut, sleep, state, until } from './viewer.mjs';
 
 const minutes = Number(process.argv[5]), seed = Number(process.argv[6] ?? 1); if (!(minutes > 0)) throw Error('how many minutes?');
@@ -32,7 +33,19 @@ const draw = Object.entries(actions).flatMap(([name, [weight]]) => Array(only.le
 async function start() {
   const [w, h] = sizes[roll(sizes.length)].map(even);
   // The display count goes back to the person's own after an end; the apps look each time.
-  await oneDisplay(); const s = await connect(w, h, { audio: roll(2) === 0 }); await s.pictures(20, 15_000); return s;
+  await oneDisplay(); const slow = setTimeout(stacks, 3000);
+  try { const s = await connect(w, h, { audio: roll(2) === 0 }); await s.pictures(20, 15_000); return s; } finally { clearTimeout(slow); }
+}
+// A start without a picture after three seconds: what every thread of the Host, the display driver's process and the
+// window manager is doing at that moment (slow-*.dmp; read into slow-*.txt after the run). Six times at most.
+const cdb = 'C:\\Program Files (x86)\\Windows Kits\\10\\Debuggers\\x64\\cdb.exe'; let slow = 0; const dumps = [];
+function stacks() {
+  if (!existsSync(cdb) || ++slow > 6) return; const at = new Date().toISOString();
+  try {
+    const list = execFileSync('tasklist.exe', ['/fo', 'csv', '/nh'], { encoding: 'utf8' }).split(/\r?\n/).map(l => l.split('","').map(v => v.replaceAll('"', ''))).filter(v => /^(MultitapHost.*|dwm|WUDFHost|csrss)\.exe$/i.test(v[0]));
+    for (const [name, pid] of list) { const file = join(out, `slow-${slow}-${name}-${pid}.dmp`); try { execFileSync(cdb, ['-pv', '-p', pid, '-c', `.dump /m ${file};q`], { stdio: 'ignore', timeout: 5000 }); if (existsSync(file)) dumps.push(file); } catch { } }
+  } catch { }
+  appendFileSync(join(out, 'slow.jsonl'), JSON.stringify({ at, slow, tookMs: Date.now() - Date.parse(at) }) + '\n');
 }
 
 console.log(`soak: ${minutes} minutes, seed ${seed}${only.length ? `, only ${only}` : ''}`); await signIn(); stream = await start();
@@ -55,6 +68,7 @@ while (now() < end) {
   if (now() > nextLine) { nextLine += 600_000; console.log(`${Math.round((now() - began) / 60_000)} min: ${rows.length} actions, ${rows.filter(r => !r.ok).length} failed`); }
 }
 try { await stream.stop(); await signOut(); } catch { }
+for (const file of dumps) try { writeFileSync(file.replace(/dmp$/, 'txt'), execFileSync(cdb, ['-z', file, '-y', 'srv*C:\\sym*https://msdl.microsoft.com/download/symbols', '-c', '~*kn 40;q'], { encoding: 'utf8', timeout: 180_000, maxBuffer: 64 << 20 })); } catch { }
 
 // What each action took, and whether a process of the Host grew: its last quarter against its second one.
 const by = {}; for (const r of rows) { const b = by[r.name] ??= { times: 0, failed: 0, ms: [] }; b.times++; if (!r.ok) b.failed++; const v = r.value?.ms ?? r.value?.pictureMs ?? r.value?.firstPictureMs; if (v !== undefined) b.ms.push(v); }
