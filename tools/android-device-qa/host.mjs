@@ -2,7 +2,8 @@
 // app asks for, for the Android app on an emulator (run.mjs). Memory database and a throwaway account.
 //   node host.mjs <folder for the clips> <public origin> [port] [control port] [UDP port]
 // SERVER_CLOCK_BEHIND=<hours> with node --import clock.mjs: this server's clock is behind the machine's.
-// The control port (loopback only) answers GET /state, /events and POST /do/<cut|refuse|accept|udpoff|udpon>.
+// The control port (loopback only) answers GET /state, /events and POST /do/<cut|refuse|accept|udpoff|udpon|restart>
+// (restart: the server stops as a process that is told to, is away for 3 s, and the next one starts: restart-resume-v1).
 import { randomUUID, randomBytes } from 'node:crypto';
 import { createServer } from 'node:http';
 import { createRequire } from 'node:module';
@@ -15,6 +16,7 @@ import { Vault } from '../../server/src/vault.mjs';
 import { Store } from '../../server/src/store.mjs';
 import { buildServer, VERSION } from '../../server/src/http.mjs';
 import { newToken, tokenHash, hashPassword } from '../../server/src/security.mjs';
+import { setTimeout as delay } from 'node:timers/promises';
 import { accessUnits } from './clip.mjs';
 import { UdpHost } from './udp-host.mjs';
 const { WebSocket } = createRequire(new URL('../../server/package.json', import.meta.url))('ws');
@@ -33,7 +35,7 @@ function clipOf(width, height) {
   })));
   return clips.get(key);
 }
-const state = { version: VERSION, frames: 0, keyRequests: 0, starts: 0, stops: 0, resets: 0, inputs: {}, taps: [], text: [], lastInputAt: null, streaming: false, source: null, encoded: null, resizes: [], sessions: 0, cuts: 0, path: 'websocket', udp: null };
+const state = { version: VERSION, frames: 0, keyRequests: 0, starts: 0, stops: 0, resets: 0, inputs: {}, taps: [], text: [], lastInputAt: null, streaming: false, source: null, encoded: null, resizes: [], sessions: 0, cuts: 0, path: 'websocket', udp: null, restarts: [] };
 
 const store = new Store(':memory:'), machineUuid = randomUUID();
 store.syncProxmox([{ node: 'synthetic', vmid: 60000, name: 'Probe desktop', status: 'running', machineUuid }], 'synthetic');
@@ -42,19 +44,22 @@ store.assign('probe', 'pve-60000');
 const hostToken = newToken(), enrollment = tokenHash(newToken());
 store.issueEnrollment('pve-60000', machineUuid, enrollment, 'synthetic');
 store.consumeEnrollment(enrollment, machineUuid, { hostname: 'Probe', version: '1.1.86', tokenHash: tokenHash(hostToken) });
-const server = await buildServer({ store, vault: new Vault(randomBytes(32)), proxmox: Object.freeze({}),
-  publicOrigin, allowInsecureHttp: true, relayOptions: { udp: { host: '127.0.0.1', port: Number(udpPort), media: true, logger: console,
+const vault = new Vault(randomBytes(32)); let server, refuse = false, restarting = false;
+async function start(carried = null) {
+server = await buildServer({ store, vault, proxmox: Object.freeze({}),
+  publicOrigin, allowInsecureHttp: true, relayOptions: { carried, udp: { host: '127.0.0.1', port: Number(udpPort), media: true, logger: console,
     relays: { host: [{ host: '127.0.0.1', port: Number(udpPort) }], client: [{ host: new URL(publicOrigin).hostname, port: Number(udpPort) }] } } }, logger: { error: (...a) => say('broker error', ...a) } });
 server.prependListener('request', (q, r) => {
   const at = performance.now(), path = q.url.split('?')[0]; let read = 0; say('http', q.method, path); q.once('end', () => { read = performance.now() - at; });
   // A sign-in always says how it was answered; anything else only when it was slow or had no answer.
   r.once('close', () => { const ms = performance.now() - at; if (path.includes('/auth/login') || ms > 1000 || !r.writableFinished) say('http', q.method, path, r.writableFinished ? r.statusCode : 'NO ANSWER', `${ms | 0} ms, read after ${read | 0} ms`); });
 });
-// This process stood still: its answers were late for that reason.
-let beat = performance.now(); setInterval(() => { const now = performance.now(); if (now - beat > 700) say('THIS PROCESS STOOD STILL', `${now - beat - 200 | 0} ms`); beat = now; }, 200).unref();
-let refuse = false;
 server.prependListener('upgrade', (q, socket) => { say('upgrade', q.url.split('?')[0]); if (refuse && q.url.includes('/sessions/')) socket.destroy(); });
 server.listen(Number(port), '127.0.0.1'); await once(server, 'listening');
+}
+await start();
+// This process stood still: its answers were late for that reason.
+let beat = performance.now(); setInterval(() => { const now = performance.now(); if (now - beat > 700) say('THIS PROCESS STOOD STILL', `${now - beat - 200 | 0} ms`); beat = now; }, 200).unref();
 say('broker', VERSION, 'ready on', publicOrigin);
 
 // One virtual screen that takes any size, as the Host's does.
@@ -63,12 +68,17 @@ const capabilities = { service: true, interactiveSession: true, streaming: true,
   streamSizeProtocol: 'stream-size-v2', resizeAcceptProtocol: 'resize-accept-v1',
   keyFrameProtocol: 'keyframe-v1', hostResumeProtocol: 'host-resume-v1', udpMediaProtocol: 'udp-media-v1', bitrateProtocol: 'bitrate-adaptive-v1', maxBitrate: 100000000,
   monitors: [{ id: '0', width: 1920, height: 1080, primary: true, modes: [{ width: 1920, height: 1080, refreshRate: 60 }] }] };
-const host = new WebSocket(`ws://127.0.0.1:${port}/api/v1/hosts/channel`, { perMessageDeflate: false, headers: {
-  Authorization: 'Host ' + hostToken, 'X-Multitap-Host-Protocol': 'capabilities-v1', 'X-Multitap-Host-Machine': machineUuid } });
-const send = m => host.send(JSON.stringify(m));
-host.on('open', () => send({ type: 'host.capabilities', capabilities }));
-host.on('error', e => say('host error', e.message));
-host.on('close', c => { say('host closed', c); process.exit(4); });
+let host; const send = m => { if (host.readyState === 1) host.send(JSON.stringify(m)); };
+// host-resume-v1: after a restart of the server it comes back by itself and offers the stream it kept.
+function dial() {
+  host = new WebSocket(`ws://127.0.0.1:${port}/api/v1/hosts/channel`, { perMessageDeflate: false, headers: {
+    Authorization: 'Host ' + hostToken, 'X-Multitap-Host-Protocol': 'capabilities-v1', 'X-Multitap-Host-Machine': machineUuid } });
+  let opened = false;
+  host.on('open', () => { opened = true; restarting = false; send({ type: 'host.capabilities', capabilities }); if (state.streaming) send({ type: 'host.session.resume', sessions: [sessionId] }); });
+  host.on('error', e => say('host error', e.message));
+  host.on('close', c => { say('host closed', c); if (!restarting) process.exit(4); setTimeout(dial, opened ? 0 : 250); });
+  host.on('message', received);
+}
 setInterval(() => send({ type: 'host.heartbeat', capabilities }), 10_000);
 
 let clip = null, epoch = 0, turn = 0, box = null, timer = null, at = 0, sent = 0, opening = true, wantKey = true, began = 0, udp = null, udpReady = false, udpOff = false, sessionId = '';
@@ -79,7 +89,7 @@ function picture() {
     if (wantKey) { while (!clip[at].key) at = (at + 1) % clip.length; wantKey = opening && udpReady; state.path = udpReady && !udpOff && !opening ? 'udp' : 'websocket'; opening = false; }
     const { data, key } = clip[at], b = Buffer.alloc(12 + data.length);
     b[0] = 1; b[1] = key ? 1 : 0; b.writeUInt16LE(epoch, 2); b.writeBigUInt64LE(BigInt(Math.round(sent * 1e6 / FPS)), 4); data.copy(b, 12);
-    if (state.path === 'udp') udp.media(b); else host.send(b);
+    if (state.path === 'udp') udp.media(b); else if (host.readyState === 1) host.send(b);
     at = (at + 1) % clip.length; sent++; state.frames++;
   }
 }
@@ -97,7 +107,7 @@ async function show(wanted, limits) {
   timer = setInterval(picture, 10);
 }
 function stop() { turn++; clearInterval(timer); timer = null; udp?.close(); udp = null; udpReady = false; state.streaming = false; state.path = 'websocket'; }
-host.on('message', (d, binary) => {
+function received(d, binary) {
   if (binary) return;
   const m = JSON.parse(d.toString());
   if (/\.ack$/.test(m.type)) return;
@@ -126,7 +136,8 @@ host.on('message', (d, binary) => {
     state.udp = udp.stats; udp.grant(m);
   } else if (m.type === 'udp.key') udp?.key(m);
   else if (m.type === 'input.reset') state.resets++;
-});
+}
+dial();
 
 function events() {
   const rows = store.db.prepare('SELECT report FROM client_diagnostics ORDER BY received_at').all();
@@ -136,10 +147,14 @@ const acts = {
   cut() { for (const s of server.relay.sessions.values()) if (s.ws) { state.cuts++; s.ws.terminate(); } },
   refuse() { refuse = true; }, accept() { refuse = false; },
   udpoff() { udpOff = true; wantKey = true; }, udpon() { udpOff = false; wantKey = true; },
+  async restart(away = 3000) {
+    const row = { streams: 0, taken: 0 }; state.restarts.push(row); restarting = true; let kept = null;
+    row.streams = server.relay.carry(value => { kept = JSON.parse(JSON.stringify(value)); }); await new Promise(done => server.close(done)); await delay(away); await start(kept); row.taken = server.relay.carriedSessions;
+  },
 };
 createServer((q, res) => {
   const act = q.method === 'POST' && q.url.match(/^\/do\/([a-z]+)$/)?.[1];
-  if (act && Object.hasOwn(acts, act)) { say('do', act); acts[act](); res.end('ok'); return; }
+  if (act && Object.hasOwn(acts, act)) { say('do', act); Promise.resolve(acts[act]()).catch(error => { say('do', act, 'FAILED', error.stack); process.exit(5); }); res.end('ok'); return; }
   if (q.url === '/state') { state.sessions = server.relay.sessions.size; state.attached = [...server.relay.sessions.values()].filter(s => s.ws).length; res.end(JSON.stringify(state)); return; }
   if (q.url === '/events') { res.end(JSON.stringify(events())); return; }
   res.statusCode = 404; res.end();
