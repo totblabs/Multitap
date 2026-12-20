@@ -26,8 +26,10 @@ export const bootStageFields = ['configMs', 'brokerMs', 'virtualDisplayMs', 'log
 // 1 handed over, 0 none was held, 2 to 4 why a held one was not used (Host 1.1.59).
 // Host 1.1.60: the capture's own build steps (mediaCap*), the encoder's own open (mediaEncoderOpenMs) and
 // mediaEarly: 1 the encoder opened beside the capture's build was used, 0 none was started, 2 and 3 why it was opened again.
+// Host 1.1.89: mediaCapListMs is the part of mediaCapItemMs that listed the monitors; mediaCapHold is whether Windows' capture
+// service was held when the capture's build began: 0 no, 1 still being asked for, 2 held.
 export const mediaStartFields = ['mediaPreMs', 'mediaDeviceMs', 'mediaCaptureMs', 'mediaWgcMs', 'mediaEncoderMs', 'mediaSetupMs', 'mediaAudioMs', 'mediaWorkerMs', 'mediaWarm',
-  'mediaCapGdiMs', 'mediaCapDeviceMs', 'mediaCapItemMs', 'mediaCapPoolMs', 'mediaCapSessionMs', 'mediaCapStartMs', 'mediaEncoderOpenMs', 'mediaEarly'];
+  'mediaCapGdiMs', 'mediaCapDeviceMs', 'mediaCapItemMs', 'mediaCapPoolMs', 'mediaCapSessionMs', 'mediaCapStartMs', 'mediaEncoderOpenMs', 'mediaEarly', 'mediaCapListMs', 'mediaCapHold'];
 const logNumbers = new Set(['action', 'stage', 'runSeconds', 'monitors', 'width', 'height', 'error', 'expected', 'missing', 'missingOwned', 'fallback', 'stale', 'dropped', 'format', 'items', 'kib', 'cause', 'win32',
   'admitMs', 'workerMs', 'displayMs', 'mediaMs', 'frameMs', ...mediaStartFields, 'uptimeMs', ...bootStageFields,
   // windows-stop-v1: hostAction 286 (apps/windows_host/src/windows_stop_record.hpp), the graphics card at the start after a stop.

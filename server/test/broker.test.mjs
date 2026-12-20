@@ -176,6 +176,8 @@ test('Renewal slides the same token forward, within an absolute maximum lifetime
   const renewed = await f.call('/api/v1/auth/renew', { token, method: 'POST' });
   assert.equal(renewed.status, 200); assert.equal(renewed.headers.get('cache-control'), 'no-store');
   assert.ok(Date.parse(renewed.body.expiresAt) > first);
+  // How long is left, for a PC whose clock is off.
+  for (const body of [login.body, renewed.body]) assert.ok(body.expiresInMs > 0 && body.expiresInMs <= 400, String(body.expiresInMs));
   assert.equal(f.store.db.prepare('SELECT count(*) AS n FROM sessions').get().n, 1, 'renewal rotates nothing');
   await new Promise(resolve => setTimeout(resolve, 250)); // past the original expiry
   assert.equal((await f.call('/api/v1/auth/me', { token })).status, 200);

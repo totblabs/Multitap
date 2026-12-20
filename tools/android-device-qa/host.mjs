@@ -1,6 +1,7 @@
 // The real broker code with one made-up desktop and a stand-in Host that streams a test picture in the size the
 // app asks for, for the Android app on an emulator (run.mjs). Memory database and a throwaway account.
 //   node host.mjs <folder for the clips> <public origin> [port] [control port] [UDP port]
+// SERVER_CLOCK_BEHIND=<hours> with node --import clock.mjs: this server's clock is behind the machine's.
 // The control port (loopback only) answers GET /state, /events and POST /do/<cut|refuse|accept|udpoff|udpon>.
 import { randomUUID, randomBytes } from 'node:crypto';
 import { createServer } from 'node:http';

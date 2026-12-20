@@ -1,10 +1,12 @@
 # The Windows app on a Windows that never had it (a machine made for this, thrown away afterwards), used as a person
 # uses it: the installer, the server address, the sign-in, a desktop, its window in other sizes, a connection that is
 # cut, an app that is killed, and the removal. It looks at what is really on the screen.
-#   $env:MULTITAP_THROWAWAY_MACHINE = 'yes'; run.ps1 -Installer <Multitap-x.y.z.exe> -Out <folder> [-From <an earlier Multitap-x.y.z.exe>]
+#   $env:MULTITAP_THROWAWAY_MACHINE = 'yes'; run.ps1 -Installer <Multitap-x.y.z.exe> -Out <folder> [-From <an earlier Multitap-x.y.z.exe>] [-Person <account name>] [-ClockAhead <hours>]
+# -Person: an ordinary account of that name uses the app, and another administrator account installs and removes it.
+# -ClockAhead: the app's PC has a clock that many hours ahead of the server's (the server's is put behind).
 # The server is this repository's code with a stand-in Host that streams a test picture (tools/android-device-qa/host.mjs).
 # Writes <Out>\result.json (one row for each step) and a picture of the screen after each; nothing is tried again to pass.
-param([Parameter(Mandatory)][string]$Installer, [Parameter(Mandatory)][string]$Out, [string]$From = '')
+param([Parameter(Mandatory)][string]$Installer, [Parameter(Mandatory)][string]$Out, [string]$From = '', [string]$Person = '', [int]$ClockAhead = 0)
 $ErrorActionPreference = 'Stop'
 # GitHub starts this below normal priority, and what it starts inherits that: not what a person gets.
 (Get-Process -Id $PID).PriorityClass = 'Normal'
@@ -14,6 +16,11 @@ $origin = 'http://127.0.0.1:8080'; $control = 'http://127.0.0.1:8081'
 . (Join-Path $here '..\windows-desktop-qa\steps.ps1')
 . (Join-Path $here 'app.ps1')
 
+if ($Person) {
+  $ordinary = New-Account $Person 'S-1-5-32-545'; $approver = New-Account 'approver' 'S-1-5-32-544'
+  # Signed in all the time, as at a real PC: without a program of theirs Windows would unload the account's registry.
+  $null = Start-Process powershell -Credential $ordinary -LoadUserProfile -WorkingDirectory 'C:\' -WindowStyle Hidden -ArgumentList '-NoProfile', '-Command', 'Start-Sleep 3600'
+}
 $room = [ProbeView]::LargestScreen(); Start-Sleep 2
 $os = Get-CimInstance Win32_OperatingSystem
 $windows = [ordered]@{ name = $os.Caption; build = $os.Version; display = @(Get-CimInstance Win32_VideoController | ForEach-Object { "$($_.Name) $($_.CurrentHorizontalResolution)x$($_.CurrentVerticalResolution)" }); screen = $room }
@@ -39,8 +46,8 @@ function Connect {
   [ordered]@{ startMs = $started; picture = $p; source = $s.source; encoded = $s.encoded; note = [bool]$note }
 }
 
-$env:MAKE_CLIP = Join-Path $env:ProgramFiles 'Git\bin\bash.exe'; $clips = Join-Path $Out 'clips'; New-Item -ItemType Directory -Force $clips | Out-Null
-$broker = Start-Process node -ArgumentList "`"$(Resolve-Path (Join-Path $here '..\android-device-qa\host.mjs'))`"", "`"$clips`"", $origin, '8080', '8081', '8082' -RedirectStandardOutput (Join-Path $Out 'server.log') -RedirectStandardError (Join-Path $Out 'server-errors.log') -PassThru -WindowStyle Hidden
+$env:MAKE_CLIP = Join-Path $env:ProgramFiles 'Git\bin\bash.exe'; $clips = Join-Path $Out 'clips'; New-Item -ItemType Directory -Force $clips | Out-Null; $env:SERVER_CLOCK_BEHIND = $ClockAhead
+$broker = Start-Process node -ArgumentList '--import', ([Uri]"$(Resolve-Path (Join-Path $here '..\android-device-qa\clock.mjs'))").AbsoluteUri, "`"$(Resolve-Path (Join-Path $here '..\android-device-qa\host.mjs'))`"", "`"$clips`"", $origin, '8080', '8081', '8082' -RedirectStandardOutput (Join-Path $Out 'server.log') -RedirectStandardError (Join-Path $Out 'server-errors.log') -PassThru -WindowStyle Hidden
 $broker.PriorityClass = 'High'
 $load = Start-Process powershell -ArgumentList '-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', "`"$(Join-Path $here 'load.ps1')`"", '-Out', "`"$Out`"" -WindowStyle Hidden -PassThru
 try {
@@ -84,21 +91,29 @@ try {
   if ($From) {
     # The update with a desktop open: the app closes, the new one opens by itself.
     App-Step 'update' {
-      $done = Run-Setup $Installer; $done.calmAfter = Wait-Calm; $done
+      $done = Run-Setup $Installer; $done.calmAfter = Wait-Calm; $null = Test-Icons; $done
     } -Needed
-    App-Step 'afterUpdate' { if (-not (App-Ids)) { $null = Start-Process $app }; $null = Wait-For 'the sign-in' 40 { Find-Words $apps '^Sign in$' }; Sign-In; $null = Wait-For 'the desktop list' 30 { Find-Words $apps 'Probe desktop' }; Connect }
+    App-Step 'afterUpdate' {
+      # The setup opens the app for the owner of the Windows desktop, who is not this test's person.
+      if ($ordinary) { App-Ids | ForEach-Object { Stop-Process -Id $_ -Force }; Start-Sleep 2 }
+      if (-not (App-Ids)) { Start-App }; $null = Wait-For 'the sign-in' 40 { Find-Words $apps '^Sign in$' }; Sign-In
+      # An app before 1.1.74 left no note of its own sign-in: the new one asks about it once.
+      $asks = [version][regex]::Match((Split-Path $From -Leaf), '\d+\.\d+\.\d+').Value -lt [version]'1.1.74'
+      $null = Wait-For 'the desktop list' 30 { Find-Words $apps '^Stream$|^Sign out and sign in$' }; $asked = [bool](Find-Words $apps '^Sign out and sign in$')
+      if ($asked) { if (-not $asks) { throw 'asked about the sign-in of its own earlier run' }; $null = Click-Words $apps '^Sign out and sign in$' 5 }
+      $c = Connect; $c.asked = $asked; $c }
   }
   # Ended from outside, as Task Manager does: the next run signs in without a question about the sign-in it left, and says so once.
   App-Step 'killed' {
-    App-Ids | ForEach-Object { Stop-Process -Id $_ -Force }; Start-Sleep 2; $null = Start-Process $app; $null = Wait-For 'the sign-in' 40 { Find-Words $apps '^Sign in$' }; Sign-In
-    $next = Wait-For 'the desktop list' 30 { Find-Words $apps 'Probe desktop|^Sign out and sign in$' }; if ($next.Current.Name -match '^Sign out') { throw 'asked about the sign-in of its own earlier run' }
+    App-Ids | ForEach-Object { Stop-Process -Id $_ -Force }; Start-Sleep 2; Start-App; $null = Wait-For 'the sign-in' 40 { Find-Words $apps '^Sign in$' }; Sign-In
+    $next = Wait-For 'the desktop list' 30 { Find-Words $apps '^Stream$|^Sign out and sign in$' }; if ($next.Current.Name -match '^Sign out') { throw 'asked about the sign-in of its own earlier run' }
     (Wait-For 'the record of the earlier end' 60 { Invoke-RestMethod "$control/events" | ForEach-Object { $_ } | Where-Object { $_.event -eq 'appStarted' -and "$($_.code)$($_ | ConvertTo-Json -Compress -Depth 6)" -match 'app_ended' } | Select-Object -First 1 })
   }
   # The same five times more: how long from the start to the desktop list, and that none stays at the sign-in.
   App-Step 'starts' {
     foreach ($round in 1..5) {
-      App-Ids | ForEach-Object { Stop-Process -Id $_ -Force }; Start-Sleep 1; $at = Get-Date; $null = Start-Process $app; $null = Wait-For "start $round, the sign-in" 40 { Find-Words $apps '^Sign in$' }; $seen = [int]((Get-Date) - $at).TotalMilliseconds
-      Sign-In; $at = Get-Date; $next = Wait-For "start $round, the desktop list" 30 { Find-Words $apps 'Probe desktop|^Sign out and sign in$' }; if ($next.Current.Name -match '^Sign out') { throw "start $round asked about the sign-in of its own earlier run" }
+      App-Ids | ForEach-Object { Stop-Process -Id $_ -Force }; Start-Sleep 1; $at = Get-Date; Start-App; $null = Wait-For "start $round, the sign-in" 40 { Find-Words $apps '^Sign in$' }; $seen = [int]((Get-Date) - $at).TotalMilliseconds
+      Sign-In; $at = Get-Date; $next = Wait-For "start $round, the desktop list" 30 { Find-Words $apps '^Stream$|^Sign out and sign in$' }; if ($next.Current.Name -match '^Sign out') { throw "start $round asked about the sign-in of its own earlier run" }
       [ordered]@{ signInMs = $seen; listMs = [int]((Get-Date) - $at).TotalMilliseconds }
     }
   }
@@ -106,7 +121,7 @@ try {
   # What "Uninstall" in Windows settings runs.
   App-Step 'remove' {
     $entry = Get-ItemProperty 'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall\MultitapClient'; if ($entry.UninstallString -notmatch '^"([^"]+)"\s*(.*)$') { throw $entry.UninstallString }
-    $at = Get-Date; $p = Start-Process $Matches[1] -ArgumentList $Matches[2] -PassThru
+    $at = Get-Date; $p = Start-Approved $Matches[1] $Matches[2]
     $ids = { @(Get-CimInstance Win32_Process | Where-Object { $_.CommandLine -match '--uninstall' } | ForEach-Object { [int]$_.ProcessId }) + $p.Id }
     $null = Click-Words $ids '^Remove$' 30 -Button; $null = Wait-For 'the end of the removal' 90 { $b = Find-Words $ids '^Close$' -Button; if ($b -and $b.Current.IsEnabled) { $b } }; Save-Screen 'removed'; $null = Click-Words $ids '^Close$' 10 -Button; Start-Sleep 3
     $left = [ordered]@{}; $files = @(Get-ChildItem (Join-Path $env:ProgramFiles 'Multitap') -Recurse -File -ErrorAction SilentlyContinue); if ($files) { $left.files = @($files | Select-Object -First 5 -ExpandProperty FullName) }
@@ -119,7 +134,7 @@ try {
   try { State | ConvertTo-Json -Depth 8 | Set-Content (Join-Path $Out 'state-end.json') -Encoding UTF8; (Invoke-WebRequest "$control/events" -UseBasicParsing).Content | Set-Content (Join-Path $Out 'events.json') -Encoding UTF8 } catch { }
   [ordered]@{ windows = $windows; steps = $steps } | ConvertTo-Json -Depth 10 | Set-Content -LiteralPath (Join-Path $Out 'result.json') -Encoding UTF8
   if (-not $broker.HasExited) { Stop-Process -Id $broker.Id -Force }; Remove-Item -Recurse -Force $clips -ErrorAction SilentlyContinue
-  $logs = Join-Path $env:LOCALAPPDATA 'Multitap\Logs'; if (Test-Path $logs) { Copy-Item -Recurse $logs (Join-Path $Out 'logs') }
+  $logs = Join-Path (App-Data) 'Logs'; if (Test-Path $logs) { Copy-Item -Recurse $logs (Join-Path $Out 'logs') }
   Get-WinEvent -FilterHashtable @{ LogName = 'System', 'Application'; Level = 1, 2; StartTime = $began } -ErrorAction SilentlyContinue | Select-Object TimeCreated, ProviderName, Id, Message | ConvertTo-Json -Depth 3 | Set-Content (Join-Path $Out 'windows-errors.json') -Encoding UTF8
 }
 exit [int]([bool]($failed -or $stopped))

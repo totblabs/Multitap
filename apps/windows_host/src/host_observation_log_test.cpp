@@ -14,7 +14,7 @@ Json snapshot(unsigned epoch=1,const std::string& id=session,bool tracks=false){
 // 192 of them pass the snapshot's 60,000 bytes. items carries the order.
 std::string stageRow(unsigned order){
   std::string values="{\"ok\":true,\"action\":200,\"stage\":10,\"items\":"+std::to_string(order);
-  for(const auto* key:{"admitMs","workerMs","displayMs","mediaMs","frameMs","mediaPreMs","mediaDeviceMs","mediaCaptureMs","mediaWgcMs","mediaEncoderMs","mediaSetupMs","mediaAudioMs","mediaWorkerMs","mediaCapGdiMs","mediaCapDeviceMs","mediaCapItemMs","mediaCapPoolMs","mediaCapSessionMs","mediaCapStartMs","mediaEncoderOpenMs"})
+  for(const auto* key:{"admitMs","workerMs","displayMs","mediaMs","frameMs","mediaPreMs","mediaDeviceMs","mediaCaptureMs","mediaWgcMs","mediaEncoderMs","mediaSetupMs","mediaAudioMs","mediaWorkerMs","mediaCapGdiMs","mediaCapDeviceMs","mediaCapItemMs","mediaCapPoolMs","mediaCapSessionMs","mediaCapStartMs","mediaEncoderOpenMs","mediaCapListMs"})
     values+=",\""+std::string(key)+"\":4000000000";
   return "{\"time\":\"2026-12-18T10:00:00.000Z\",\"event\":\"hostAction\",\"values\":"+values+"}}";
 }

@@ -21,7 +21,7 @@
   X(QaConfirmFooter, L"실제 Windows 설정 변경 없음", L"No real Windows setting changes") \
   X(InstallConfirmTitle, L"설치 내용 확인", L"Confirm installation") \
   X(InstallConfirmHeadingClient, L"Multitap을 설치할까요?", L"Install Multitap?") \
-  X(InstallConfirmBodyClient, L"Multitap을 설치하고 바탕 화면에 바로가기를 만들어요.\n서버 주소와 로그인 설정은 그대로예요.", L"Installs Multitap and adds a shortcut to the desktop.\nYour server address and sign-in settings stay as they are.") \
+  X(InstallConfirmBodyClient, L"Multitap을 설치하고 바탕 화면과 시작 메뉴에 추가해요.\n서버 주소와 로그인 설정은 그대로예요.", L"Installs Multitap and adds it to the desktop and the Start menu.\nYour server address and sign-in settings stay as they are.") \
   X(InstallConfirmFooterPreview, L"화면 미리보기예요. 실제로 설치하지 않아요.", L"This is a preview. Nothing is installed.") \
   X(InstallConfirmFooterClient, L"열려 있는 Multitap은 닫히고, 데스크톱 연결도 끊겨요.", L"Open Multitap windows close, and desktop connections end.") \
   X(InstallAction, L"설치", L"Install") \
@@ -92,13 +92,13 @@
   X(HeaderInstall, L" · 설치", L" · Install") \
   X(PreviewBadge, L"화면 미리보기", L"Preview") \
   X(WelcomeTitleClient, L"Multitap 클라이언트 설치", L"Install Multitap Client") \
-  X(WelcomeSubtitleClient, L"Multitap을 설치하고 바탕 화면에 바로가기를 만들어요.", L"Installs Multitap and adds a shortcut to the desktop.") \
+  X(WelcomeSubtitleClient, L"Multitap을 설치하고 바탕 화면과 시작 메뉴에 추가해요.", L"Installs Multitap and adds it to the desktop and the Start menu.") \
   X(CardClient1, L"클라이언트 파일", L"Client files") \
   X(CardClient2, L"서버·로그인 설정", L"Server and sign-in settings") \
-  X(CardClient3, L"바탕 화면 바로가기", L"Desktop shortcut") \
+  X(CardClient3, L"바로가기", L"Shortcuts") \
   X(CardClientDetail1, L"필요한 구성 요소를 함께 설치", L"Installed with the components it needs") \
   X(CardClientDetail2, L"기존 설정을 그대로 유지", L"Your existing settings stay") \
-  X(CardClientDetail3, L"바탕 화면 바로가기 추가", L"Adds a desktop shortcut") \
+  X(CardClientDetail3, L"바탕 화면과 시작 메뉴에 추가", L"Added to the desktop and the Start menu") \
   X(WelcomeNoteClient, L"설치할 때 열려 있는 Multitap은 닫혀요.", L"Open Multitap windows close when it installs.") \
   X(WelcomeFooterClient, L"Windows를 다시 시작하지 않아요", L"Windows does not restart") \
   X(WorkingTitleUpdate, L"업데이트하고 있어요", L"Updating") \

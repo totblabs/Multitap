@@ -22,6 +22,7 @@
 #include <functional>
 #include <optional>
 #include <iostream>
+#include <map>
 #include <queue>
 #include <random>
 #include <stdexcept>
@@ -50,6 +51,7 @@ struct Scenario {
   std::function<double(uint64_t)> capacity = [](uint64_t) { return 60e6; };
   std::function<Content(uint64_t)> content = [](uint64_t) { return Content::game; };
   double lossPct = 0;          // random loss on the way to the client
+  bool parity = true;          // false: a client that takes none
   // The way to the Host (the client's reports and its other small datagrams): random loss, and a delay of another flow's.
   double reportLossPct = 0; std::function<uint64_t(uint64_t)> reportDelay;
   // A wireless last hop that goes off the air (a scan): from each of these times, for pauseUs, nothing
@@ -131,6 +133,9 @@ struct Result {
   int hitches = 0; uint64_t hitchUs = 0;
   uint64_t firstPictureUs = 0, longestEarlyGapUs = 0;
   int hitchesEarly = 0;
+  // From 60 s on: how old a picture was when the client had it whole, in bins of 1 ms.
+  std::vector<uint32_t> ages = std::vector<uint32_t>(2001, 0);
+  int ageAt(double share) const { double n = 0, c = 0; for (const auto v : ages) n += v; for (size_t k = 0; k < ages.size(); ++k) { c += ages[k]; if (c >= share * n) return int(k); } return int(ages.size()) - 1; }
   // The told rate: how often it rose and fell, and the game's frames told under the pacing.
   int rises = 0, falls = 0, toldUnder = 0;
   // From 60 s on (a stream that has found its rate): picture gaps of 50 ms and of 100 ms or more, recovery frames,
@@ -199,7 +204,8 @@ Result simulate(const Scenario& s, uint64_t seed) {
   host::BitrateController controller(s.start, s.maximum, s.fps); controller.geometry(s.width, s.height, s.fps, s.frameRate ? host::pathFrameLowest(s.fps) : 0); controller.pathChanged(); controller.pathEdge(s.edgeRule); controller.officeRate(s.officeRule); controller.pathFloor(s.floorRule); controller.pathNoise(s.noiseRule);
   host::PathFrameRate ladder(s.fps); int paced = s.fps; const double least = s.encoderLeast * s.width * s.height / 8;
   Sender sender(controller.target(), 1000, [&] { return random() | 1; });
-  Receiver receiver(1, 1000); Receiver::Output out; Plain plain;
+  std::map<uint64_t, uint64_t> made;  // game pictures on their way: when each was captured
+  Receiver receiver(1, 1000, s.parity); Receiver::Output out; Plain plain;
   Link forward(seed + 1, s.capacity, s.rttUs / 2, s.queueUs, s.lossPct), reverse(seed + 2, [](uint64_t) { return 1e9; }, s.rttUs / 2, 0, s.reportLossPct);
   if (!s.pauses.empty()) { forward.pauses(s.pauses, s.pauseUs, s.holdBytes); reverse.pauses(s.pauses, s.pauseUs, size_t(1) << 30); }
   if (s.lossAt) { forward.lossAt(s.lossAt); reverse.lossAt(s.lossAt); }
@@ -300,7 +306,7 @@ Result simulate(const Scenario& s, uint64_t seed) {
         if (idr) { ++r.idrs; ++keysNow; recentPts.clear(); } else if (recovery) { ++r.recoveries; if (now >= 60 * second) ++r.recoveriesLate; }
         recentPts.push_back(pts); if (recentPts.size() > 16) recentPts.erase(recentPts.begin());
         if (longTerm) { const auto mark = longTerm->due(pts, idr); longTerm->encoded(pts, idr, mark); }
-        if (content == Content::game) ++r.generated;
+        if (content == Content::game) { ++r.generated; made[pts] = now; }
         controller.sent(now, true, epoch, pts, size + 12, false);
         if (onUdp) {
           const auto admitted = sender.video(media(idr, epoch, pts, size), idr, recovery);
@@ -383,6 +389,8 @@ Result simulate(const Scenario& s, uint64_t seed) {
       }
       if (content == Content::game) {
         ++r.delivered; ++shownNow;
+        if (const auto at = made.find(m.pts); at != made.end() && now >= 60 * second) ++r.ages[std::min<uint64_t>((now - at->second) / 1000, r.ages.size() - 1)];
+        made.erase(made.begin(), made.upper_bound(m.pts));
         if (!r.firstPictureUs) {
           if (s.keyOnProof) require(m.key, "First UDP picture was not a key frame");
           r.firstPictureUs = now;
@@ -592,7 +600,26 @@ void variedRuns() {
        Varied{"20 Mbps, 20 ms", 60, 20, 90, jitter(20 * ms, 3)}, Varied{"20 Mbps, 40 ms, queue 200 ms", 60, 20, 90, jitter(40 * ms, 3), 200 * ms}, Varied{"20 Mbps, none, queue 200 ms", 60, 20, 90, nullptr, 200 * ms}})
     for (const Rules rules : {Rules::noEdge, Rules::before, Rules::built}) variedRun(c, rules);
 }
-// --floor: the table alone; nothing is required.
+// steady-loss-v1 (udp_media.hpp): a line the stream fills that also loses datagrams by itself, as a phone's or a hotel's
+// does. The client that takes no parity waits a round trip for each loss.
+struct Lossy { const char* name; double mbps; int rttMs; double lossPct; int fps; };
+struct LossySum { double arrived = 0; int hitches = 0, gaps50 = 0, stalls = 0, median = 0, p95 = 0; uint64_t wssUs = 0; };
+LossySum lossyRun(const Lossy& c, bool parity) {
+  Result all; LossySum sum;
+  for (int seed = 0; seed < 4; ++seed) {
+    Scenario s; s.name = c.name; s.fps = c.fps; s.maximum = 60000000; s.durationUs = 130 * second; s.rttUs = uint64_t(c.rttMs) * ms; s.queueUs = 100 * ms; s.lossPct = s.reportLossPct = c.lossPct; s.silentRetries = 2; s.keyOnProof = true; s.frameRate = true; s.parity = parity;
+    s.capacity = [m = c.mbps](uint64_t) { return m * 1e6; };
+    const Result r = simulate(s, 0x5eed + uint64_t(seed) * 7919);
+    sum.arrived += r.mean(r.arrivedMbps, 60 * second, 130 * second) / 4; sum.hitches += r.hitchesLate; sum.gaps50 += r.gaps50; sum.stalls += r.stalls; sum.wssUs += r.wssUs; for (size_t k = 0; k < all.ages.size(); ++k) all.ages[k] += r.ages[k];
+  }
+  sum.median = all.ageAt(0.5); sum.p95 = all.ageAt(0.95);
+  std::printf("%-38s %-12s %8.1f %8d %8d %7d %9d %7d\n", c.name, parity ? "as built" : "no parity", sum.arrived, sum.hitches, sum.gaps50, sum.stalls, sum.median, sum.p95);
+  return sum;
+}
+std::vector<Lossy> lossyCases() { return {{"12 Mbps, 70 ms away, 1 % lost", 12, 70, 1, 60}, {"30 Mbps, 40 ms away, 0.5 % lost", 30, 40, 0.5, 60}, {"60 Mbps at 144, 8 ms away, 0.5 % lost", 60, 8, 0.5, 144}}; }
+void lossyHeader() { std::printf("%-38s %-12s %8s %8s %8s %7s %9s %7s\n", "a full line that loses, 60-130 s x4", "", "arrived", "hitches", "gaps 50", "stalls", "median ms", "95 %"); }
+// --lossy, --floor: the table alone; nothing is required.
+void lossyRuns() { lossyHeader(); for (const auto& c : lossyCases()) for (const bool parity : {false, true}) lossyRun(c, parity); }
 void longerRuns() { longerHeader(); for (const auto& c : longerCases()) { longerRun(c, false); longerRun(c, true); } }
 
 // Desktop work, a minute of nothing, then a game: the field day's order.
@@ -653,6 +680,7 @@ int main(int argc, char** argv) {
     if (argc == 2 && std::string(argv[1]) == "--office") { officeRuns(); return 0; }
     if (argc == 2 && std::string(argv[1]) == "--late") { lateRuns(); return 0; }
     if (argc == 2 && std::string(argv[1]) == "--floor") { longerRuns(); return 0; }
+    if (argc == 2 && std::string(argv[1]) == "--lossy") { lossyRuns(); return 0; }
     if (argc == 2 && std::string(argv[1]) == "--jitter") { variedRuns(); return 0; }
     traceRequested = argc == 2 && std::string(argv[1]) == "--trace"; keepGoing = argc == 2 && std::string(argv[1]) == "--keep-going";
     std::printf("SIMULATION: the real Sender, Receiver and BitrateController over a modelled link (60 Mbps, a 40 ms queue, an 8 ms round trip unless named), a 144 fps game. Not a network measurement.\n");
@@ -1094,6 +1122,12 @@ int main(int argc, char** argv) {
         const VariedSum first = variedRun(c, Rules::noEdge), before = variedRun(c, Rules::before), built = variedRun(c, Rules::built); const std::string name = c.name;
         require(built.target >= 0.75 * std::min(c.mbps, 100.0) && built.target >= 0.94 * first.target && built.target >= 1.2 * before.target, name + ": a delay that varies took the rate down");
       }
+    }
+    lossyHeader();
+    for (const auto& c : lossyCases()) {
+      const LossySum none = lossyRun(c, false), built = lossyRun(c, true); const std::string name = c.name;
+      require(built.wssUs <= 2 * second && built.stalls <= none.stalls + 1 && built.arrived >= 0.97 * none.arrived, name + ": parity cost the stream its line");
+      require(built.median <= 0.8 * none.median && built.p95 <= 0.85 * none.p95 && built.gaps50 * 3 <= none.gaps50 && built.hitches * 2 <= none.hitches + 4, name + ": every loss still cost a round trip");
     }
     if (failures) { std::printf("udp-rate-loop: %d checks FAILED\n", failures); return 1; }
     std::printf("udp-rate-loop: %lld checks passed\n", checks);
