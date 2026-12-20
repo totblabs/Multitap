@@ -36,7 +36,7 @@ function transmit(leg, datagram, target) {
 }
 
 function bind(leg, datagram, from, pinned) {
-  if (datagram.length !== BIND_BYTES || !timingSafeEqual(datagram, leg.bind)) return drop('bad_proof');
+  if (!leg.bind || datagram.length !== BIND_BYTES || !timingSafeEqual(datagram, leg.bind)) return drop('bad_proof');
   if (leg.address && !pinned) return drop('ticket_reused');
   if (!leg.address) {
     if (Date.now() >= leg.expiresAt) return drop('ticket_expired');
@@ -73,6 +73,16 @@ function grant({ session, legs: rows, expiresAt }) {
   grants.set(session, pair);
 }
 
+// restart-resume-v1: a pair the server before this one had bound goes on at the
+// same two addresses. It takes no proof: the tickets went with that server.
+function restore({ session, legs: rows }) {
+  const bucket = new TokenBucket(sessionBytesPerSecond);
+  const pair = rows.map(leg => ({ ...leg, session, bucket, expiresAt: 0, peer: null }));
+  [pair[0].peer, pair[1].peer] = [pair[1], pair[0]];
+  for (const leg of pair) { legs.set(leg.id, leg); counts[slot.bindings]++; }
+  grants.set(session, pair);
+}
+
 function revoke({ session }) {
   for (const leg of grants.get(session) ?? []) {
     legs.delete(leg.id);
@@ -81,7 +91,8 @@ function revoke({ session }) {
   grants.delete(session);
 }
 
-parentPort.on('message', message => (message.type === 'grant' ? grant : revoke)(message));
+const orders = { grant, restore, revoke };
+parentPort.on('message', message => orders[message.type](message));
 socket.on('message', receive);
 // No 'error' listener: a socket failure ends this worker and the controller,
 // which owns recovery, starts a clean one without any spent ticket.

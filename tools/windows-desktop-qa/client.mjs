@@ -24,6 +24,7 @@ if (await step('connect', async () => { stream = await connect(1600, 900, { keep
   for (const [width, height] of [[1280, 800], [1920, 1080]]) await step(`size ${width}x${height}`, async () => ({ ...await stream.size(width, height, 'size'), desktop: size() }));
   await step('cut', async () => ({ pictureAfterMs: await stream.cut() }));
   await step('cutHost', async () => ({ resumedAfterMs: await stream.cutHost() }));
+  await step('restart', async () => { const v = await stream.restart(); if (v.server.streams !== 1) throw Error('the server handed no stream over: ' + JSON.stringify(v)); return { ...v, after: await stream.click() }; });
   await step('minute', async () => { await sleep(60_000); stream.live(); return { ...stream.rate(60_000), frames: stream.frames, keys: stream.keys }; });
   await step('end', async () => { const closed = await stream.stop(); await sleep(6000); return { closed, desktop: size(), sessions: (await state()).sessions.length }; });
   await step('again', async () => { await oneDisplay(); stream = await connect(1600, 900, { audio: false }); await stream.pictures(30, 15_000); const ms = stream.firstPictureMs; await stream.stop(); return { firstPictureMs: ms }; });

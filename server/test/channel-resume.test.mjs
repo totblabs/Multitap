@@ -395,6 +395,23 @@ test('a line that keeps breaking does not use up the pairs: the count starts ove
   client.close(1000);
 });
 
+test('a client that returns before the broker saw it go does not use up the pairs either', async t => {
+  const f = await fixture(t);
+  f.server.relay.channels.maxPairs = 2;
+  const control = await host(f);
+  const s = await streaming(f, control);
+  let token = s.token.token, client = s.client;
+  await pairs(f, s);
+  for (let n = 0; n < 5; n++) {
+    const back = await resumeClient(f, s, token); client = back.client; token = back.resumed.token;
+    await pairs(f, s);
+  }
+  // Without a return the bound stands.
+  await pair(f, s, 'usb');
+  assert.equal(await status(dialClient(f, s, 'usb')), 503);
+  client.close(1000);
+});
+
 // R7. The old desktop is still online and fully capable in both cases.
 // Only the current account's assignment may grant a side channel.
 const noClipboard = Object.fromEntries(clipboardPolicyKeys.map(key => [key, false]));

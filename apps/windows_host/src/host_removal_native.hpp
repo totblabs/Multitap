@@ -13,7 +13,10 @@
 #include "operational_log.hpp"
 #include "print_redirection.hpp"
 #include <cctype>
+#include <condition_variable>
 #include <cwctype>
+#include <mutex>
+#include <thread>
 #include <tlhelp32.h>
 
 namespace host::removal {
@@ -108,7 +111,19 @@ class Machine final:public Access {
   }
   // What the service leaves when it stopped normally: no saved stream layout
   // (display-v2.state), a stream profile that was restored, outputs stopped.
-  unsigned removePrinters()override{try{return PrintQueueKeeper(nativePrintSpoolerAccess()).removeLeftovers();}catch(...){return 0;}}
+  // The spooler's calls have no limit of their own; one that does not answer must not hold the removal.
+  unsigned removePrinters()override{
+    try{
+      struct Done{std::mutex mutex;std::condition_variable changed;std::optional<unsigned> removed;};
+      const auto done=std::make_shared<Done>();
+      std::thread([done]{
+        const unsigned removed=PrintQueueKeeper(nativePrintSpoolerAccess()).removeLeftovers();
+        {std::lock_guard lock(done->mutex);done->removed=removed;}done->changed.notify_all();
+      }).detach();
+      std::unique_lock lock(done->mutex);done->changed.wait_for(lock,std::chrono::seconds(20),[&]{return done->removed.has_value();});
+      return done->removed.value_or(0);
+    }catch(...){return 0;}
+  }
   bool displayAtRest()override{
     try{
       const auto directory=machineDirectory()/L"private";

@@ -3816,6 +3816,34 @@ void main() {
     await _close(tester);
   });
 
+  testWidgets('a decoder that stops is started again by a new connection, '
+      'once', (tester) async {
+    final h = await _open(tester);
+    expect(h.session.hasPresentedFrame, isTrue);
+    h.native.failedLease = h.native.lease;
+    h.socket.incoming.add(_video(33334));
+    for (var i = 0; i < 20; i++) {
+      await tester.pump(const Duration(milliseconds: 100));
+    }
+    expect(h.requested, hasLength(2), reason: 'connected again by itself');
+    expect(find.byKey(const Key('android-retry')), findsNothing);
+    await _frame(tester, h);
+    expect(h.session.hasPresentedFrame, isTrue);
+    // It stops again right away: not a third time without being asked.
+    final second = h.session;
+    h.native.failedLease = h.native.lease;
+    h.socket.incoming.add(_video(33334));
+    for (var i = 0; i < 20 && !second.closed; i++) {
+      await tester.pump(const Duration(milliseconds: 100));
+    }
+    expect(second.diagnosticCode, 'decoder_failed');
+    expect(second.canAutomaticallyReconnect, isTrue);
+    await tester.pump(const Duration(seconds: 40));
+    expect(h.requested, hasLength(2));
+    expect(find.byKey(const Key('android-retry')), findsOneWidget);
+    await _close(tester);
+  });
+
   testWidgets('initial WS failures other than maintenance are not retried', (
     tester,
   ) async {

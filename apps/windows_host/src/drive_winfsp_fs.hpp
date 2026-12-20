@@ -442,6 +442,7 @@ class ShareFs {
     Call c; c.op = Op::rename; c.share = options_.shareId; c.path = *source; c.to = *target; c.replace = replace != FALSE;
     const Result r = call(std::move(c)); clearCaches(); forgetNames(*source); forgetNames(*target);
     if (!r.ok()) return r.error == "drive_not_found" ? STATUS_OBJECT_NAME_NOT_FOUND : statusFor(r.error);
+    if (file->dir) (void)spell(*target, target->substr(target->rfind('/') == std::string::npos ? 0 : target->rfind('/') + 1), true);
     // Every open descriptor under a renamed directory follows the new path.
     // An overwritten destination descriptor must never rebind to the new file.
     std::lock_guard filesLock(filesMutex_);
@@ -451,7 +452,6 @@ class ShareFs {
       if (moved) { open->path = *moved; open->metadataAt = Clock::time_point{}; }
       else if (replace && remapPath(open->path, *target, *target)) open->invalid = true;
     }
-    if (file->dir) (void)spell(*target, target->substr(target->rfind('/') == std::string::npos ? 0 : target->rfind('/') + 1), true);
     return STATUS_SUCCESS;
   }
   NTSTATUS getSecurity(File*, PSECURITY_DESCRIPTOR descriptor, SIZE_T* size) { return copySecurity(descriptor, size); }
@@ -514,29 +514,42 @@ class ShareFs {
   // How the names on the PC are spelled. Windows takes a name in any letters and asks the file system which ones are right;
   // without an answer it takes capitals only: programs that ask for a file's path then read Z:\DOCS\REPORT.TXT, and changing
   // nothing but a name's letters does nothing, because the file seems to have the new name already.
-  // A folder is remembered when it is opened; one nobody opened keeps the letters the program used. Not asked for: that would
-  // cost a round trip for every folder on the way.
+  // Windows compares these names letter by letter when it tells a folder's window what changed in it. A folder therefore has
+  // one spelling, the PC's, for as long as something in it is open: each one on the way is asked for once and remembered.
   std::mutex namesMutex_; std::map<std::wstring, std::wstring> trueNames_;  // folder in capitals -> as it is on the PC
   static constexpr size_t maxTrueNames = 4096;
   static std::wstring capitals(std::wstring text) { if (!text.empty()) (void)LCMapStringEx(LOCALE_NAME_INVARIANT, LCMAP_UPPERCASE, text.data(), int(text.size()), text.data(), int(text.size()), nullptr, nullptr, 0); return text; }
   std::wstring spell(const std::string& path, const std::string& real, bool dir) {
     try {
-      const auto asked = wide(path); if (asked.empty()) return {};
-      const auto cut = asked.rfind(L'/'); const auto begin = cut == std::wstring::npos ? 0 : cut + 1;
-      auto leaf = asked.substr(begin); const auto shown = wide(real);
-      // The answer may differ in its letters only (not a short 8.3 name's long one).
-      if (samePath(path.substr(path.rfind('/') == std::string::npos ? 0 : path.rfind('/') + 1), real)) leaf = shown;
-      std::lock_guard lock(namesMutex_);
-      // The longest part of the way that is known, then what the program said.
-      std::wstring folder = begin ? asked.substr(0, cut) : std::wstring();
-      for (size_t end = folder.size(); end && end != std::wstring::npos; end = folder.rfind(L'/', end - 1)) {
-        const auto known = trueNames_.find(capitals(folder.substr(0, end)));
-        if (known != trueNames_.end()) { folder = known->second + folder.substr(end); break; }
+      std::wstring out; bool sure = true;
+      for (size_t from = 0; !path.empty() && from != std::string::npos;) {
+        const size_t end = path.find('/', from); const bool last = end == std::string::npos;
+        const auto way = path.substr(0, end), part = path.substr(from, last ? end : end - from);
+        from = last ? end : end + 1;
+        std::string name = real;
+        if (!last) {
+          { std::lock_guard lock(namesMutex_); const auto known = trueNames_.find(capitals(wide(way))); if (known != trueNames_.end()) { out = known->second; continue; } }
+          const Result found = stat(way); name = found.entry.name; sure = sure && found.ok() && found.entry.dir;
+        }
+        // The answer may differ in its letters only (not a short 8.3 name's long one).
+        if (!out.empty()) out += L'/';
+        out += wide(samePath(part, name) ? name : part);
+        if (sure && (!last || dir)) out = rememberName(way, out);
       }
-      auto out = begin ? folder + L'/' + leaf : leaf;
-      if (dir) { if (trueNames_.size() >= maxTrueNames) trueNames_.clear(); trueNames_[capitals(out)] = out; }
       return out;
     } catch (...) { return {}; }
+  }
+  // The letters that count from now on: the known ones while somebody has the folder, or something in it, open by them.
+  std::wstring rememberName(const std::string& way, const std::wstring& name) {
+    std::wstring before;
+    { std::lock_guard lock(namesMutex_); const auto known = trueNames_.find(capitals(name)); if (known != trueNames_.end()) before = known->second; }
+    if (!before.empty() && before != name) {
+      { std::lock_guard lock(filesMutex_); for (const auto* open : files_) if (!open->invalid && remapPath(open->path, way, way)) return before; }
+      forgetNames(way);
+    }
+    std::lock_guard lock(namesMutex_);
+    if (trueNames_.size() >= maxTrueNames) trueNames_.clear();
+    trueNames_[capitals(name)] = name; return name;
   }
   void forgetNames(const std::string& path) {
     try {

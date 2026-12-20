@@ -154,6 +154,18 @@ App-Step 'folderNames' {
   if ($said.disk -cne $said.drive) { Start-Sleep 3; $said.later = (Get-ChildItem "$($script:drive)\names again").Name -join ', ' }
   if ($said.disk -cne $said.drive) { throw "the drive keeps other names: $($said | ConvertTo-Json -Compress)" }; $said
 }
+# A window that shows a folder hears what changes in it, also while a program has the folder open by other letters.
+App-Step 'folderWatch' {
+  $null = New-Item -ItemType Directory "$pc\Watch Here\Sub"; $there = "$script:drive\Watch Here"
+  $holder = Start-Process ping.exe -ArgumentList '-n', '60', '127.0.0.1' -WorkingDirectory "$($script:drive)\WATCH here\SUB" -WindowStyle Hidden -PassThru; Start-Sleep 1; $null = Get-ChildItem $there
+  $watch = New-Object IO.FileSystemWatcher "$there\Sub"; $watch.EnableRaisingEvents = $true
+  try {
+    foreach ($kind in 'Created', 'Deleted', 'Renamed') { $null = Register-ObjectEvent $watch $kind -SourceIdentifier "folder$kind" }
+    [IO.File]::WriteAllText("$there\Sub\one.txt", 'x'); Start-Sleep -Milliseconds 300; $null = & cmd.exe /c "ren `"$there\Sub\one.txt`" ONE.txt 2>&1"; Start-Sleep -Milliseconds 300; Remove-Item "$there\Sub\one.txt"; Start-Sleep 2
+    $heard = @(Get-Event | Where-Object SourceIdentifier -like 'folder*' | ForEach-Object { "$($_.SourceIdentifier.Substring(6)) $($_.SourceEventArgs.Name)" }) -join ', '
+  } finally { $watch.Dispose(); Get-EventSubscriber | Where-Object SourceIdentifier -like 'folder*' | Unregister-Event; if (-not $holder.HasExited) { Stop-Process -Id $holder.Id -Force } }
+  if ($heard -cnotmatch 'Created one\.txt' -or $heard -cnotmatch 'Renamed ONE\.txt' -or $heard -cnotmatch 'Deleted ONE\.txt') { throw "the window misses changes: $heard" }; $heard
+}
 # How long one operation takes: the average of 60, each on a file or folder of its own.
 App-Step 'folderSmall' {
   $there = "$script:drive\small"; $null = New-Item -ItemType Directory $there; $said = [ordered]@{}; $bytes = New-Object byte[] 3000
@@ -209,6 +221,7 @@ App-Step 'folderCutWork' {
 }
 App-Step 'folderCut' { Copy-Over 'cut' }
 App-Step 'folderCutHost' { Copy-Over 'cut-host' }
+App-Step 'folderRestart' { Copy-Over 'restart' }
 App-Step 'folderClose' { Close-Desktop; $at = Get-Date; $null = Wait-For 'the end of the drive' 20 { -not (Find-Drive) }; [int]((Get-Date) - $at).TotalMilliseconds }
 App-Step 'folderAgain' { $opened = Open-Desktop; Start-Sleep 3; if (Find-Drive) { throw 'the folder is shared before anybody chose it' }; $ms = Share-Folder; if ([ProbeFiles]::Hash("$script:drive\big.bin") -ne [ProbeFiles]::Hash("$pc\big.bin")) { throw 'the big file differs' }; [ordered]@{ readyMs = $opened.readyMs; driveMs = $ms } }
 App-Step 'folderEnd' { Close-Desktop; $rows = @(Host-Rows $began 247); ($rows | ForEach-Object { "$($_.values.stage)/$($_.values.error)" }) -join ' ' }

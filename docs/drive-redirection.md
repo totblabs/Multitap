@@ -246,7 +246,7 @@ sharing ended.
 | WinFsp | drive-v1 |
 |---|---|
 | GetSecurityByName / Open / GetFileInfo | `stat`, cached 1 s (`FileInfoTimeout`), negative answers too; any change through the volume clears the cache; errors are never cached |
-| Names (Open, Create) | Windows is told how the name is spelled on the PC (`NormalizedName`), whatever letters the program used. Without it Windows takes capitals: programs that ask for a file's path get `Z:\DOCS\REPORT.TXT`, and a rename that changes only a name's letters is dropped. The folders on the way are known once they were opened; until then they keep the program's letters, because asking would cost a round trip each |
+| Names (Open, Create) | Windows is told how the name is spelled on the PC (`NormalizedName`), whatever letters the program used. Without it Windows takes capitals: programs that ask for a file's path get `Z:\DOCS\REPORT.TXT`, and a rename that changes only a name's letters is dropped. Each folder on the way is asked for once (`stat`) and remembered: Windows compares these names letter by letter when it tells a folder's window what changed, so a folder keeps one spelling while something in it is open, also when its letters change on the PC |
 | Create (file / folder) | `create` |
 | Read | aligned 256 KiB blocks via `read`, all blocks of one request in flight together; sequential reads prefetch up to 8 blocks; a 48-block (12 MiB) cache per share keyed by path, size and modified time, dropped on any write |
 | Write | 256 KiB `write` frames, up to 8 in flight; constrained I/O and write-to-end handled |

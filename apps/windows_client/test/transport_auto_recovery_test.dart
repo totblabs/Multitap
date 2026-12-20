@@ -13,9 +13,19 @@ import 'package:multitap_client/ui/remote_view.dart';
 
 import 'display_change_robustness_test.dart' show ViewFixture, mockWindow;
 import 'display_remote_test.dart' show machine;
-import 'remote_session_test.dart' show SessionSocket;
+import 'remote_session_test.dart' show SessionSocket, info;
 import 'session_recovery_test.dart' show RecoveryMedia, session, connected;
 import 'viewport_session_test.dart' show ResizeMedia;
+
+/// The engine reports that its decoder stopped.
+class StoppingMedia extends RecoveryMedia {
+  bool failed = false;
+  @override
+  Future<Map<String, dynamic>> stats() async => {
+    ...await super.stats(),
+    if (failed) 'error': -1,
+  };
+}
 
 void main() {
   for (final status in [503, 200, 401]) {
@@ -219,6 +229,37 @@ void main() {
       );
       await media.events.close();
     });
+  }
+
+  for (final shown in [true, false]) {
+    testWidgets(
+      shown
+          ? 'A decoder that stops after the first picture is started again by a new connection'
+          : 'A stream the decoder never showed stays an end',
+      (t) async {
+        final socket = SessionSocket(), media = StoppingMedia()..failed = !shown;
+        final current = session(socket, media);
+        if (shown) {
+          await connected(t, current, socket);
+        } else {
+          unawaited(current.start());
+          await t.pump();
+          socket.incoming.add(jsonEncode(info));
+          await t.pump();
+        }
+        for (var i = 0; i < 30 && !current.closed; i++) {
+          await t.pump(const Duration(milliseconds: 100));
+          media.failed = media.failed || current.hasPresentedFrame;
+        }
+        expect(current.closed, isTrue);
+        expect(current.diagnosticCode, 'decoder_failed');
+        expect(current.hasPresentedFrame, shown);
+        expect(current.decoderLost, shown);
+        expect(current.canAutomaticallyReconnect, shown);
+        expect(current.endedByHostLoss, isFalse);
+        await media.events.close();
+      },
+    );
   }
 
   testWidgets(

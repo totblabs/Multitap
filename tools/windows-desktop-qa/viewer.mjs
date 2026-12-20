@@ -138,6 +138,14 @@ class Stream {
   async cutHost() {
     const was = this.resumed ?? 0, from = now(); await act('cut-host'); await until('session.resumed', 40_000, () => this.live() && (this.resumed ?? 0) > was); const ms = Math.round(now() - from); await this.pictures(20, 15_000); return ms;
   }
+  // The server stops and another one starts `away` ms later. The viewer asks again as the apps do; the stream is the same one.
+  async restart(away = 3000) {
+    const { resume } = this; if (!resume) throw Error('no resume token'); const from = now(), answer = act(`restart?away=${away}`).then(v => v.json()); await until('the socket to end', 5000, () => this.closed);
+    const ended = this.closed, frames = this.frames; let dials = 0, wait = 250;
+    for (;;) { this.closed = null; dials++; try { await this.open(); break; } catch (error) { if (now() - from > 15_000) throw Error(`not again within 15 s: ${error.message}`); await sleep(wait); wait = Math.min(1000, wait * 2); } }
+    await until('session.resumed', 5000, () => this.live() && this.resume !== resume); const resumedMs = Math.round(now() - from); await until('a picture', 30_000, () => this.live() && this.frames > frames); const pictureMs = Math.round(now() - from);
+    await this.pictures(20, 10_000); return { ended, dials, resumedMs, pictureMs, server: await answer };
+  }
   async stop() { this.send({ type: 'session.stop' }); await until('the end', 8000, () => this.closed); return this.closed; }
 }
 // Two virtual monitors, and a stream that shows each in a window of its own ("all monitors" in the app).

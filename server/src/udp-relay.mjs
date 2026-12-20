@@ -1,5 +1,6 @@
 import { Worker } from 'node:worker_threads';
 import { randomBytes } from 'node:crypto';
+import { isIPv4 } from 'node:net';
 import { readFileSync } from 'node:fs';
 import { ID_BYTES, TICKET_BYTES, ackDatagram, bindDatagram, counterNames, dropReasons } from './media-udp.mjs';
 import { localCandidate, udpPeerDirectAllowed } from './udp-direct.mjs';
@@ -39,6 +40,7 @@ export class UdpRelay {
     this.limits = { port, host, sessionBytesPerSecond, globalBytesPerSecond, burstMs };
     this.counters = new SharedArrayBuffer(counterNames.length * Float64Array.BYTES_PER_ELEMENT);
     this.counts = new Float64Array(this.counters);
+    this.pinned = new Map(); // session -> leg id -> where it is bound, of single-picture grants (restart-resume-v1)
     this.grants = new Set(); this.running = false; this.closed = false; this.restarts = 0;
     this.direct = new Map(); this.stun = stun;
     // Removing an assignment reaches the relay only through its 250 ms tick;
@@ -60,7 +62,7 @@ export class UdpRelay {
     worker.on('error', error => this.failed(error));
     worker.on('exit', () => {
       // Tickets end with the worker: granting them again would revive spent ones.
-      this.running = false; this.grants.clear(); this.direct.clear(); this.counts[BINDINGS] = 0;
+      this.running = false; this.grants.clear(); this.direct.clear(); this.pinned.clear(); this.counts[BINDINGS] = 0;
       if (!this.closed) { this.restarts++; this.retry(); }
     });
   }
@@ -111,13 +113,27 @@ export class UdpRelay {
     const pairs=(tracks??[null]).map(row=>({scope:row?{track:row.track,topologyEpoch:row.topologyEpoch,epoch:row.epoch,generation:row.generation}:null,client:newLeg(),host:newLeg()})),expiresAt=Date.now()+this.ticketMs;
     if(direct&&udpPeerDirectAllowed(this))this.direct.set(sessionId,pairs.map(row=>({scope:row.scope,client:{id:row.client.wire.id},host:{id:row.host.wire.id}})));
     this.worker.postMessage({type:'grant',session:sessionId,expiresAt,legs:pairs.flatMap(row=>[row.client.wire,row.host.wire])});
-    this.grants.add(sessionId);
+    this.grants.add(sessionId); if (!tracks) this.pinned.set(sessionId, new Map(pairs.flatMap(row => [[row.client.wire.id, null], [row.host.wire.id, null]])));
     const secret=leg=>({id:leg.id,ticket:leg.ticket});
     if(tracks)return {port:this.port,expiresAt,tracks:pairs.map(row=>({...row.scope,client:secret(row.client),host:secret(row.host)}))};
     return {port:this.port,expiresAt,client:secret(pairs[0].client),host:secret(pairs[0].host)};
   }
-  revoke(sessionId) { this.direct.delete(sessionId); if (this.grants.delete(sessionId)) this.worker.postMessage({ type: 'revoke', session: sessionId }); }
+  // restart-resume-v1 (session-carry.mjs): both legs of a session and the address each is bound to, client first; null
+  // where one is not bound. A leg's id routes its datagrams, and only from that address: no proof is needed, or given.
+  carried(sessionId) {
+    const legs = [...this.pinned.get(sessionId) ?? []].map(([id, at]) => at && { id: Buffer.from(id, 'latin1').toString('hex'), ...at });
+    return this.grants.has(sessionId) && legs.length === 2 && legs.every(Boolean) ? legs : null;
+  }
+  restore(sessionId, legs) {
+    if (!Array.isArray(legs) || legs.length !== 2 || legs.some(leg => !/^[0-9a-f]{16}$/.test(leg?.id) || !isIPv4(leg.address) || !Number.isInteger(leg.port) || leg.port < 1 || leg.port > 65535) || legs[0].id === legs[1].id) return false;
+    const rows = legs.map(({ id, address, port }) => ({ id: Buffer.from(id, 'hex').toString('latin1'), address, port }));
+    this.worker.postMessage({ type: 'restore', session: sessionId, legs: rows });
+    this.grants.add(sessionId); this.pinned.set(sessionId, new Map(rows.map(({ id, address, port }) => [id, { address, port }])));
+    return true;
+  }
+  revoke(sessionId) { this.direct.delete(sessionId); this.pinned.delete(sessionId); if (this.grants.delete(sessionId)) this.worker.postMessage({ type: 'revoke', session: sessionId }); }
   bound({ session, id, address, port }) {
+    const legs = this.pinned.get(session); if (legs?.has(id)) legs.set(id, { address, port });
     if (!udpPeerDirectAllowed(this)) return;
     const pair = this.direct.get(session)?.find(row=>row.client.id===id||row.host.id===id);
     if (!pair || !this.allowed(session)) return;
@@ -148,7 +164,7 @@ export class UdpRelay {
       recvBuffer: running ? this.buffers.recvBuffer : null, sendBuffer: running ? this.buffers.sendBuffer : null, kernel: running ? kernelSocket(this.port) : null };
   }
   close() {
-    this.closed = true; this.running = false; this.grants.clear(); this.direct.clear();
+    this.closed = true; this.running = false; this.grants.clear(); this.direct.clear(); this.pinned.clear();
     clearInterval(this.timer); clearTimeout(this.restart);
     return this.worker?.terminate();
   }

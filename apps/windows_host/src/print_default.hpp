@@ -40,7 +40,8 @@ enum class DefaultPrinterResult : uint32_t { none = 0, claimed = 27, restored = 
 // SetDefaultPrinter. 1..2 and 8 are set by the service when the helper does not
 // answer; 3..7 by the helper's keeper. 9..12 say why a default stayed as it is
 // (stage 29): no earlier one was known, its printer is gone, the default is not
-// our queue any more, or the record could not be read as one. 13 (stage 30):
+// our queue any more, or the record could not be read as one (6 there: it is
+// still written down, Windows does not take it now). 13 (stage 30):
 // nobody can say what printers there are, the spooler does not run.
 enum class DefaultFailure : uint32_t { none = 0, noSession = 1, helperFailed = 2, recordUnreadable = 3, recordNotWritten = 4, setRefused = 5, restoreRefused = 6, unexpected = 7, helperNotStarted = 8,
   previousUnknown = 9, previousGone = 10, changedSince = 11, recordUnusable = 12, spoolerStopped = 13 };
@@ -62,8 +63,11 @@ class DefaultPrinterKeeper {
   // Before the queue is made. The answer is that of recover(); the note is not a condition for printing.
   DefaultPrinterResult prepare() noexcept {
     const auto result = finish(true);
-    if (result == DefaultPrinterResult::failed) return result;
     try {
+      // Their own printer cannot be the default now (a print server that does not answer). It stays written down, and this
+      // session has its printer all the same.
+      if (result == DefaultPrinterResult::failed && failure_ == DefaultFailure::restoreRefused && access_.save(recordText(refused_, {}))) return DefaultPrinterResult::kept;
+      if (result == DefaultPrinterResult::failed) return result;
       auto now = access_.named();
       if (now.empty() || samePrintText(now, printQueueName) || access_.exists(now) == false) now = access_.current();
       if (!now.empty() && !samePrintText(now, printQueueName)) (void)access_.save(recordText(now, {}));
@@ -84,7 +88,7 @@ class DefaultPrinterKeeper {
       const auto binding = access_.binding ? access_.binding(printQueueName) : std::nullopt;
       if (!binding || !printOwnedBinding(*binding)) return fail(DefaultFailure::unexpected);
       const auto now = access_.named();
-      const std::wstring previous = now.empty() || samePrintText(now, printQueueName) ? noted : now;
+      const std::wstring previous = now.empty() || samePrintText(now, printQueueName) || samePrintText(now, printLegacyQueueName) ? noted : now;
       // Another program may hold the note just written (a virus scanner); it says the same already, without the port.
       if (!access_.save(recordText(previous, binding->port)) && (noted.empty() || !samePrintText(previous, noted))) return fail(DefaultFailure::recordNotWritten);
       // Without the claim the note stays: the queue may be the default all the same, when Windows made it that itself.
@@ -105,7 +109,7 @@ class DefaultPrinterKeeper {
   // A record left by a crash, with the queue possibly gone.
   DefaultPrinterResult recover() noexcept { return finish(true); }
  private:
-  DefaultPrinterAccess access_; DefaultFailure failure_ = DefaultFailure::none; uint32_t win32_ = 0;
+  DefaultPrinterAccess access_; DefaultFailure failure_ = DefaultFailure::none; uint32_t win32_ = 0; std::wstring refused_;  // the printer Windows did not take
   DefaultPrinterResult fail(DefaultFailure why, uint32_t error = 0) { failure_ = why; win32_ = error; return DefaultPrinterResult::failed; }
   static std::string recordText(const std::wstring& previous, const std::wstring& port) {
     return "{\"v\":2,\"queue\":" + jsonQuote(utf8(printQueueName)) + ",\"port\":" + jsonQuote(utf8(port)) + ",\"previous\":" + jsonQuote(utf8(previous)) + "}";
@@ -164,7 +168,7 @@ class DefaultPrinterKeeper {
     else if (!samePrintText(now, previous)) {
       const auto current = ours ? live() : std::nullopt;
       if ((ours && (!current || !samePrintText(current->port, binding->port))) || !samePrintText(access_.named(), now)) why = DefaultFailure::changedSince;
-      else if (!access_.set(previous)) return fail(DefaultFailure::restoreRefused, access_.lastError ? access_.lastError() : 0);  // record kept for the next start
+      else if (!access_.set(previous)) { refused_ = previous; return fail(DefaultFailure::restoreRefused, access_.lastError ? access_.lastError() : 0); }  // record kept for the next start
     }
     if (!access_.save("")) return fail(DefaultFailure::recordNotWritten);
     failure_ = why; return why == DefaultFailure::none ? result : DefaultPrinterResult::kept;
@@ -186,6 +190,14 @@ inline bool printUserConnection(const std::wstring& name) {
   if (key.empty() || RegOpenKeyExW(HKEY_CURRENT_USER, key.c_str(), 0, KEY_QUERY_VALUE, &connection) != ERROR_SUCCESS) return false;
   RegCloseKey(connection); return true;
 }
+// Whether a printer that could not be opened is there; nullopt when nobody can say.
+inline std::optional<bool> printUnopened(const std::wstring& name, DWORD error, bool spooler) {
+  // Only this error says that there is none; a printer that refuses this user or whose server does not answer is there.
+  if (error == ERROR_INVALID_PRINTER_NAME) return false;
+  // Our own name: the queue of somebody else who uses this desktop, so this user has none.
+  if (samePrintText(name, printQueueName) || samePrintText(name, printLegacyQueueName)) return error == ERROR_ACCESS_DENIED ? std::optional<bool>(false) : std::nullopt;
+  return spooler ? std::optional<bool>(true) : std::nullopt;
+}
 inline DefaultPrinterAccess nativeDefaultPrinterAccess() {
   DefaultPrinterAccess access;
   access.current = [] {
@@ -205,9 +217,8 @@ inline DefaultPrinterAccess nativeDefaultPrinterAccess() {
   access.exists = [](const std::wstring& name) -> std::optional<bool> {
     std::wstring copy = name; PRINTER_DEFAULTSW defaults{nullptr, nullptr, PRINTER_ACCESS_USE}; HANDLE printer = nullptr;
     if (OpenPrinterW(copy.data(), &printer, &defaults)) { ClosePrinter(printer); return true; }
-    // Only this error says that there is none; a printer that refuses this user or whose server does not answer is there.
-    if (GetLastError() != ERROR_INVALID_PRINTER_NAME) return printSpoolerProcessId() ? std::optional<bool>(true) : std::nullopt;
-    return printUserConnection(name);
+    const DWORD error = GetLastError(); const auto there = printUnopened(name, error, printSpoolerProcessId() != 0);
+    return there == false ? printUserConnection(name) : there;
   };
   access.binding = [](const std::wstring& name) -> std::optional<PrintQueueBinding> {
     std::wstring copy = name; PRINTER_DEFAULTSW defaults{nullptr, nullptr, PRINTER_ACCESS_USE}; HANDLE printer = nullptr;
