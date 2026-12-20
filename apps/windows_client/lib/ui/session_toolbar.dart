@@ -1315,7 +1315,9 @@ class SessionToolbarState extends State<SessionToolbar> {
             padding: chrome.tooltipTheme.padding,
             child: Align(
               alignment: Alignment.topCenter,
+              // Of its own: otherwise the name lies on the whole picture.
               child: Semantics(
+                container: true,
                 button: true,
                 label: l10n.clickOpenToolbar(_summary),
                 onTap: _expand,

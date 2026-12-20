@@ -447,6 +447,22 @@ void main() {
         folded.where((control) => control.$2 && control.$1.contains('툴바 열기')),
         hasLength(1),
       );
+      // The name lies on the handle itself, not on the whole picture.
+      final handle = find.semantics.byPredicate(
+        (node) => node.getSemanticsData().label.contains('툴바 열기'),
+      );
+      final node = handle.evaluate().single;
+      var place = node.rect;
+      for (SemanticsNode? at = node; at != null; at = at.parent) {
+        if (at.transform != null) {
+          place = MatrixUtils.transformRect(at.transform!, place);
+        }
+      }
+      final ratio = tester.view.devicePixelRatio;
+      final drawn = tester.getRect(find.byKey(_handle));
+      expect(place.center.dx / ratio, closeTo(drawn.center.dx, 1));
+      expect(place.center.dy / ratio, closeTo(drawn.center.dy, 1));
+      expect(place.size / ratio, drawn.size);
     } finally {
       semantics.dispose();
       await view.close(tester);

@@ -77,12 +77,13 @@ const by = {}; for (const r of rows) { const b = by[r.name] ??= { times: 0, fail
 for (const b of Object.values(by)) { b.ms.sort((x, y) => x - y); const at = q => b.ms[Math.min(b.ms.length - 1, Math.floor(q * b.ms.length))]; b.ms = b.ms.length ? { half: at(.5), p95: at(.95), most: b.ms.at(-1) } : undefined; }
 const report = { minutes: Math.round((now() - began) / 60_000), seed, actions: rows.length, failed: rows.filter(r => !r.ok).length, by, growth: {}, grew: [] };
 const samples = existsSync(join(out, 'samples.csv')) ? readFileSync(join(out, 'samples.csv'), 'utf8').replace(/^\uFEFF/, '').trim().split(/\r?\n/).slice(1).map(l => l.split(',')) : [];
-// Windows' own window manager keeps about ten handles for every change of the display, with memory that stays flat.
+// Windows' own window manager keeps about ten handles for every change of the display and the process of the display
+// driver (a signed driver that is taken as it is) about one, both with memory that stays flat.
 const changes = [by.size, by.drag, by.again].reduce((sum, b) => sum + (b?.times ?? 0), 0);
 const quarter = (list, n) => { const from = Math.floor(list.length * (n - 1) / 4), part = list.slice(from, Math.floor(list.length * n / 4)).sort((a, b) => a - b); return part[part.length >> 1]; };
 for (const what of new Set(samples.map(s => s[1]))) for (const [column, name, ratio, least] of [[2, 'privateMB', 1.25, 25], [3, 'handles', 1.2, 150], [4, 'threads', 1.3, 10], [5, 'gdi', 1.3, 100], [6, 'user', 1.3, 100]]) {
   const list = samples.filter(s => s[1] === what).map(s => Number(s[column])); if (list.length < 40) continue;
-  const early = quarter(list, 2), late = quarter(list, 4); (report.growth[what] ??= {})[name] = [early, late]; if (late > early * ratio && late - early > (what === 'dwm' && name === 'handles' ? least + 25 * changes : least)) report.grew.push(`${what} ${name} ${early} -> ${late}`);
+  const early = quarter(list, 2), late = quarter(list, 4); (report.growth[what] ??= {})[name] = [early, late]; if (late > early * ratio && late - early > least + (name === 'handles' ? ({ dwm: 25, WUDFHost: 3 }[what] ?? 0) * changes : 0)) report.grew.push(`${what} ${name} ${early} -> ${late}`);
 }
 writeFileSync(join(out, 'soak.json'), JSON.stringify(report, null, 1)); console.log(JSON.stringify(report, null, 1));
 process.exit(report.failed || report.grew.length ? 1 : 0);

@@ -40,6 +40,8 @@ namespace Probe { public static class Over {
   [DllImport("user32.dll")] static extern bool IsWindowVisible(IntPtr window);
   [DllImport("user32.dll")] static extern bool GetWindowRect(IntPtr window, out Rect rect);
   [DllImport("user32.dll")] static extern bool SetWindowPos(IntPtr window, IntPtr after, int x, int y, int w, int h, uint flags);
+  [DllImport("user32.dll")] static extern IntPtr GetForegroundWindow();
+  public static string Front() { uint of; GetWindowThreadProcessId(GetForegroundWindow(), out of); try { return System.Diagnostics.Process.GetProcessById((int)of).ProcessName; } catch (Exception) { return "nothing"; } }
   // Another program's window lies over this place of the process's window: that one comes to the front. False: nothing in the way.
   public static bool Raise(int process, int x, int y) {
     uint owner; GetWindowThreadProcessId(GetAncestor(WindowFromPoint(new Point { X = x, Y = y }), 2), out owner); if (owner == process) return false;
