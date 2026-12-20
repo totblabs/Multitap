@@ -575,7 +575,7 @@ void leftovers() {
     FakeSpooler spooler; std::optional<PrintUser> user; std::wstring made = userSid; uint32_t answer = 0, reason = 0; int recovers = 0, waits = 0, documents = 0; bool thereAtRecovery = false, ending = false; std::function<void()> onWait;
     Left() { spooler.printers = {{L"Office", L"LPT1:", L"Other"}, {printQueueName, L"Multitap_Print_50000", printDriverName}}; spooler.ports = {L"LPT1:", L"Multitap_Print_50000"}; }
     PrintLeftoverAccess access() {
-      PrintLeftoverAccess value; value.spooler = spooler.access(); value.spooler.madeFor = [this](const std::wstring&, const std::wstring& sid) { return sid == made; };
+      PrintLeftoverAccess value; value.spooler = spooler.access(); value.spooler.madeFor = [this](const std::wstring&, const std::wstring& sid) { return made.empty() ? std::nullopt : std::optional<bool>(sid == made); };
       value.user = [this] { return user; }; value.recover = [this](DWORD) { ++recovers; thereAtRecovery = spooler.hasPrinter(printQueueName); printDefaultDetail().reason = reason; return answer; };
       value.documents = [this] { ++documents; return 0u; }; value.wait = [this](DWORD) { ++waits; if (onWait) onWait(); return ending; }; return value;
     }
@@ -590,23 +590,36 @@ void leftovers() {
     left.user = me; left.answer = code(DefaultPrinterResult::recovered); require(settlePrintLeftovers(left.access(), false) == L::settled && left.thereAtRecovery && left.gone() && left.documents == 1, "The printer stayed after the sign-in"); }
   // Somebody else signs in first: it waits on. With nothing written down the user's own printer goes as well.
   { Left left; left.user = somebody; require(settlePrintLeftovers(left.access(), true) == L::waiting && left.waiting(), "Another user's sign-in took the printer"); left.user = me; require(settlePrintLeftovers(left.access(), false) == L::settled && left.gone(), "A printer without a record stayed"); }
+  // This user's default came back, the printer there is somebody else's: it waits for them. One that names nobody goes with the record about it, and stays without.
+  { Left left; left.user = somebody; left.answer = code(DefaultPrinterResult::recovered); require(settlePrintLeftovers(left.access(), true) == L::waiting && left.recovers == 1 && left.waiting(), "Another user's printer went with this user's record"); left.user = me; require(settlePrintLeftovers(left.access(), false) == L::settled && left.gone(), "Its own user did not get rid of it"); }
+  for (const bool settled : {true, false}) { Left left; left.made.clear(); left.user = me; left.answer = settled ? code(DefaultPrinterResult::recovered) : 0; require(settlePrintLeftovers(left.access(), true) == (settled ? L::settled : L::waiting) && (settled ? left.gone() : left.waiting()), "A printer that names nobody"); }
+  {
+    PSECURITY_DESCRIPTOR made = nullptr; require(ConvertStringSecurityDescriptorToSecurityDescriptorW(printerSecurityDescriptor(userSid).c_str(), SDDL_REVISION_1, &made, nullptr), "The descriptor"); PACL dacl = nullptr; BOOL present = FALSE, defaulted = FALSE; GetSecurityDescriptorDacl(made, &present, &dacl, &defaulted);
+    const auto mine = printMadeFor(dacl, userSid), theirs = printMadeFor(dacl, other); LocalFree(made); require(mine == true && theirs == false && !printMadeFor(nullptr, userSid), "Whose printer it is");
+    require(ConvertStringSecurityDescriptorToSecurityDescriptorW(L"D:P(A;;SWRC;;;WD)(A;;LCSWSDRCWDWO;;;SY)", SDDL_REVISION_1, &made, nullptr), "The second descriptor"); GetSecurityDescriptorDacl(made, &present, &dacl, &defaulted); const auto nobody = printMadeFor(dacl, userSid); LocalFree(made); require(!nobody, "A printer for everyone has an owner");
+  }
   // A busy record is asked again; a refusal that stays does not keep the printer.
   { Left left; left.user = me; left.answer = code(DefaultPrinterResult::failed); left.reason = uint32_t(DefaultFailure::recordUnreadable); left.onWait = [&] { left.answer = code(DefaultPrinterResult::recovered); left.reason = 0; };
     require(settlePrintLeftovers(left.access(), false) == L::settled && left.recovers == 2 && left.gone(), "A busy record was not asked again"); }
-  { Left left; left.user = me; left.answer = code(DefaultPrinterResult::failed); left.reason = uint32_t(DefaultFailure::restoreRefused); require(settlePrintLeftovers(left.access(), false) == L::settled && left.recovers == 3 && left.gone(), "A refusal kept the printer for good"); }
+  { Left left; left.user = me; left.answer = code(DefaultPrinterResult::failed); left.reason = uint32_t(DefaultFailure::restoreRefused); require(settlePrintLeftovers(left.access(), false) == L::again && left.recovers == 3 && left.waiting(), "A refusal was not asked again later"); require(settlePrintLeftovers(left.access(), false, false) == L::settled && left.recovers == 6 && left.gone(), "A refusal kept the printer for good"); }
   // The user is just signing out: the next look finds nobody, and the printer waits. So it does when nobody can say what printers there are.
   { Left left; left.user = me; left.answer = code(DefaultPrinterResult::failed); left.reason = uint32_t(DefaultFailure::helperFailed); left.onWait = [&] { left.user.reset(); }; require(settlePrintLeftovers(left.access(), false) == L::nobody && left.waiting(), "A sign-out lost the printer"); }
-  { Left left; left.user = me; left.answer = code(DefaultPrinterResult::failed); left.reason = uint32_t(DefaultFailure::spoolerStopped); require(settlePrintLeftovers(left.access(), false) == L::waiting && left.waiting(), "A silent spooler lost the printer"); }
-  { Left left; left.user = me; left.answer = code(DefaultPrinterResult::failed); left.ending = true; require(settlePrintLeftovers(left.access(), false) == L::waiting && left.recovers == 1, "The end of the service was not noticed"); }
+  { Left left; left.user = me; left.answer = code(DefaultPrinterResult::failed); left.reason = uint32_t(DefaultFailure::spoolerStopped); for (const bool patient : {true, false}) require(settlePrintLeftovers(left.access(), false, patient) == L::again && left.waiting(), "A silent spooler lost the printer"); }
+  { Left left; left.user = me; left.answer = code(DefaultPrinterResult::failed); left.ending = true; require(settlePrintLeftovers(left.access(), false) == L::again && left.recovers == 1, "The end of the service was not noticed"); }
   // A printer nobody can take off its port does not stay on it. One somebody renamed goes as before.
   { Left left; left.spooler.quarantineError = ERROR_ACCESS_DENIED; require(settlePrintLeftovers(left.access(), true) == L::nobody && left.gone(), "A printer stayed on a port nobody listens on"); }
   { Left left; left.spooler.printers.back().name = L"Renamed"; require(settlePrintLeftovers(left.access(), true) == L::nobody && !left.spooler.hasPrinter(L"Renamed") && !left.spooler.hasPort(L"Multitap_Print_50000"), "A renamed printer waited"); }
-  // A session has its printer: nothing is left over.
-  { Left left; left.user = me; printQueueTurn().live = true; const auto seen = settlePrintLeftovers(left.access(), true); printQueueTurn().live = false; require(seen == L::settled && !left.recovers && left.spooler.hasPort(L"Multitap_Print_50000"), "A live printer was taken for a leftover"); }
+  // The settings have no home for a reason that does not pass: the printer goes at once.
+  { Left left; left.user = me; left.answer = code(DefaultPrinterResult::failed); left.reason = uint32_t(DefaultFailure::recordNotWritten); require(settlePrintLeftovers(left.access(), false) == L::settled && left.gone(), "A lasting failure kept the printer"); }
+  // When the next look comes: soon after a reason that passes, later when it lasts, by itself not at all otherwise.
+  for (const auto seen : {L::settled, L::live, L::nobody, L::waiting}) require(printLeftoverRest(seen, true, 1) == INFINITE, "A look nobody asked for");
+  require(printLeftoverRest(L::again, true, 1) == 15000 && printLeftoverRest(L::again, true, printLeftoverLooks) == 60000 && printLeftoverRest(L::again, false, 1) == 2000 && printLeftoverRest(L::again, false, 45) == 60000, "The time until the next look");
+  // A session has its printer: nothing is left over, and only documents that nobody has open go.
+  { Left left; left.user = me; printQueueTurn().live = true; const auto seen = settlePrintLeftovers(left.access(), true); printQueueTurn().live = false; require(seen == L::live && !left.recovers && left.documents == 1 && left.spooler.hasPort(L"Multitap_Print_50000"), "A live printer was taken for a leftover"); }
   // The session's own end with the user signed out: the printer waits, is looked at again, and the next session makes its own.
-  for (const auto reason : {DefaultFailure::noSession, DefaultFailure::helperFailed, DefaultFailure::restoreRefused}) {
+  for (const auto reason : {DefaultFailure::noSession, DefaultFailure::helperFailed, DefaultFailure::restoreRefused, DefaultFailure::recordNotWritten}) {
     HeldPrinter p; { std::lock_guard lock(p.mutex); p.released = {code(DefaultPrinterResult::failed), uint32_t(reason)}; } require(printQueueTurn().live, "A session's printer is not known"); printLeftoversDue() = false; (void)WaitForSingleObject(printLeftoversEvent(), 0);
-    p.printer.stop(); const bool waits = reason != DefaultFailure::restoreRefused; require(!printQueueTurn().live && printLeftoversDue() == waits && (WaitForSingleObject(printLeftoversEvent(), 0) == WAIT_OBJECT_0) == waits, "The later look");
+    p.printer.stop(); const bool waits = reason != DefaultFailure::recordNotWritten; require(!printQueueTurn().live && printLeftoversDue() == waits && (WaitForSingleObject(printLeftoversEvent(), 0) == WAIT_OBJECT_0) == waits, "The later look");
     require(p.spooler.hasPrinter(printQueueName) == waits && p.spooler.ports.empty() && (!waits || p.spooler.printers.back().port == L"nul:"), "The printer of a user who is signed out");
     PrintQueueKeeper next(p.spooler.access()); require(next.install(userSid, 51009) == PrintSetup::ready && p.spooler.printers.size() == 1 && p.spooler.printers.back().port == L"Multitap_Print_51009", "A waiting printer stopped the next session");
   }

@@ -2456,8 +2456,8 @@ the pair is ready the service (LocalSystem) prepares the queue and answers
   to its end waits a minute for that confirmation, or ten seconds when the
   next one needs its room. Printers on `Multitap_Print_<n>` ports, unused
   ports of that name and stale document files left by a crash or power loss
-  are removed at the next service start (after waiting up to 90 s for the
-  spooler) and before every install. Where the session's user is signed out
+  are removed at the next service start (as soon as the spooler runs), before
+  every install and with the Host. Where the session's user is signed out
   (a sign-out or a restart of Windows during the session) the printer waits,
   paused, empty and on `nul:`, until they sign in: their default printer goes
   back first, then the printer goes. Every other printer, port, driver and

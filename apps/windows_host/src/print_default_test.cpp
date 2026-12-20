@@ -123,7 +123,21 @@ void beforeTheQueue() {
   { FakeUser user; DefaultPrinterKeeper keeper(user.access()); (void)keeper.claim(); const auto record = user.record; user.spooler = false;
     require(keeper.release() == R::failed && keeper.failure() == F::spoolerStopped && user.record == record && user.def == ours, "A stopped spooler was taken for printers that are gone"); user.spooler = true;
     require(keeper.recover() == R::recovered && user.def == L"HP LaserJet" && user.record.empty(), "The record did not wait for the spooler"); }
-  require(printDefaultLater(uint32_t(R::failed), uint32_t(F::noSession)) && printDefaultLater(uint32_t(R::failed), uint32_t(F::spoolerStopped)) && !printDefaultLater(uint32_t(R::failed), uint32_t(F::restoreRefused)) && !printDefaultLater(uint32_t(R::kept), uint32_t(F::noSession)), "What is asked again later");
+  for (const auto passing : {F::noSession, F::helperFailed, F::recordUnreadable, F::restoreRefused, F::helperNotStarted, F::spoolerStopped}) require(printDefaultLater(uint32_t(R::failed), uint32_t(passing)) && !printDefaultLater(uint32_t(R::kept), uint32_t(passing)), "What is asked again later");
+  for (const auto lasting : {F::none, F::recordNotWritten, F::setRefused, F::unexpected, F::previousUnknown, F::previousGone, F::changedSince, F::recordUnusable}) require(!printDefaultLater(uint32_t(R::failed), uint32_t(lasting)), "What is not asked again");
+  // A network printer by the key Windows keeps the user's connection in.
+  require(printConnectionKey(LR"(\\server\Office 2)") == LR"(Printers\Connections\,,server,Office 2)" && printConnectionKey(LR"(\\server.example\a)") == LR"(Printers\Connections\,,server.example,a)", "The key of a network printer");
+  for (const auto* other : {L"", L"HP LaserJet", LR"(\\server)", LR"(\\server\)", LR"(\\\server\a)", LR"(\server\a)"}) require(printConnectionKey(other).empty() && !printUserConnection(other), "A local printer is not a network one");
+  // Their own printer cannot be the default now: the next session has its printer all the same, and gives it back at its end.
+  for (const bool gone : {false, true}) {
+    FakeUser user; (void)DefaultPrinterKeeper(user.access()).claim(); user.setFails = true; user.bindings[ours].port = L"nul:"; if (gone) user.printers.erase(ours);
+    DefaultPrinterKeeper next(user.access()); require(next.recover() == R::failed && next.failure() == F::restoreRefused, "A refused restore was not said");
+    require(next.prepare() == R::kept && next.failure() == F::restoreRefused && onlyNoted(user.record) && user.def == ours && !user.asked, "A printer that does not answer stopped the next session, or was forgotten");
+    user.setFails = false; user.printers.insert(ours); user.bindings[ours].port = L"Multitap_Print_50002"; DefaultPrinterKeeper session(user.access());
+    require(session.claim() == R::claimed && session.release() == R::restored && user.def == L"HP LaserJet" && user.record.empty(), "The printer did not come back after the next session"); }
+  // What an error of Windows says about a printer.
+  require(printUnopened(L"Office", ERROR_INVALID_PRINTER_NAME, true) == false && printUnopened(L"Office", ERROR_ACCESS_DENIED, true) == true && printUnopened(L"Office", RPC_S_SERVER_UNAVAILABLE, true) == true && !printUnopened(L"Office", RPC_S_SERVER_UNAVAILABLE, false), "A printer that does not open");
+  for (const auto& name : {std::wstring(printQueueName), std::wstring(printLegacyQueueName)}) require(printUnopened(name, ERROR_INVALID_PRINTER_NAME, true) == false && printUnopened(name, ERROR_ACCESS_DENIED, true) == false && !printUnopened(name, RPC_S_CALL_FAILED, true), "Another user's queue was taken for this user's");
   // The queue waits for its user, off its port: it is still the one that was claimed.
   { FakeUser user; DefaultPrinterKeeper keeper(user.access()); (void)keeper.claim(); user.bindings[ours].port = L"nul:";
     require(keeper.recover() == R::recovered && user.def == L"HP LaserJet" && user.record.empty(), "The waiting queue was taken for another printer"); }
