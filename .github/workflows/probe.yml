@@ -7,14 +7,19 @@ permissions:
 jobs:
   probe:
     runs-on: windows-2025
-    timeout-minutes: 6
+    timeout-minutes: 8
     steps:
       - uses: actions/checkout@v4
       - name: Build
         shell: cmd
+        working-directory: tools/probes/input
         run: |
           for /f "usebackq delims=" %%i in (`"C:\Program Files (x86)\Microsoft Visual Studio\Installer\vswhere.exe" -latest -products * -property installationPath`) do call "%%i\VC\Auxiliary\Build\vcvars64.bat"
-          cl /nologo /DNOMINMAX /DUNICODE /D_UNICODE /D_WIN32_WINNT=0x0A00 /EHsc /O2 /std:c++20 /utf-8 /MT tools\probes\hook.cpp /Fe:hook.exe user32.lib advapi32.lib
-      - name: Hook
+          cl /nologo /DNOMINMAX /DUNICODE /D_UNICODE /EHsc /O2 /std:c++17 /utf-8 /W4 /WX /permissive- /MT /I. remote_keyboard_test.cpp remote_input.cpp /Fe:dispatch.exe user32.lib || exit /b 1
+          cl /nologo /DNOMINMAX /DUNICODE /D_UNICODE /EHsc /O2 /std:c++17 /utf-8 /W4 /WX /permissive- /MT /I. remote_input_smoke.cpp remote_input.cpp /Fe:smoke.exe user32.lib || exit /b 1
+      - name: Keys and clicks of a busy window thread
         shell: cmd
-        run: hook.exe
+        working-directory: tools/probes/input
+        run: |
+          dispatch.exe || exit /b 1
+          for /l %%i in (1,1,15) do (smoke.exe --click || exit /b 1)
