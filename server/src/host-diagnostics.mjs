@@ -30,8 +30,11 @@ export const bootStageFields = ['configMs', 'brokerMs', 'virtualDisplayMs', 'log
 // service was held when the capture's build began: 0 no, 1 still being asked for, 2 held.
 export const mediaStartFields = ['mediaPreMs', 'mediaDeviceMs', 'mediaCaptureMs', 'mediaWgcMs', 'mediaEncoderMs', 'mediaSetupMs', 'mediaAudioMs', 'mediaWorkerMs', 'mediaWarm',
   'mediaCapGdiMs', 'mediaCapDeviceMs', 'mediaCapItemMs', 'mediaCapPoolMs', 'mediaCapSessionMs', 'mediaCapStartMs', 'mediaEncoderOpenMs', 'mediaEarly', 'mediaCapListMs', 'mediaCapHold'];
+// Host 1.1.92: inside displayMs of one output, its size change, the wait until Windows showed the layout and how often
+// that layout was applied (apps/windows_host/src/connect_stages.hpp).
+export const displayStartFields = ['displaySdkMs', 'displaySettleMs', 'displayRounds'];
 const logNumbers = new Set(['action', 'stage', 'runSeconds', 'monitors', 'width', 'height', 'error', 'expected', 'missing', 'missingOwned', 'fallback', 'stale', 'dropped', 'format', 'items', 'kib', 'cause', 'win32',
-  'admitMs', 'workerMs', 'displayMs', 'mediaMs', 'frameMs', ...mediaStartFields, 'uptimeMs', ...bootStageFields,
+  'admitMs', 'workerMs', 'displayMs', ...displayStartFields, 'mediaMs', 'frameMs', ...mediaStartFields, 'uptimeMs', ...bootStageFields,
   // windows-stop-v1: hostAction 286 (apps/windows_host/src/windows_stop_record.hpp), the graphics card at the start after a stop.
   'graphicsVendor', 'graphicsDevice', 'graphicsDriver']);
 const logBooleans = new Set(['ok', 'installed', 'started', 'active', 'owned', 'pending', 'recovery', 'reboot', 'remote', 'running', 'registered', 'online', 'changed', 'restartAttempted', 'consoleExpected', 'consoleActive', 'remapped']);

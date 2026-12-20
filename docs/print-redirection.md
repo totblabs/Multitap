@@ -35,10 +35,22 @@ VM app -> "Multitap 프린터 (PC)" (in-box Print To PDF driver, loopback RAW po
 * While the channel is open the queue is the session user's default printer,
   so an ordinary Print goes to the PC. The default is a per-user setting, so a
   helper started with that user's token (`MultitapHost.exe --print-default`)
-  saves the previous default in a per-user record, sets the queue and restores
-  the previous default when the channel ends, but only if the default is still
-  the Multitap queue: a default the user picked meanwhile stays. A record left by
-  a crash is settled at the next claim or Host start. "Windows가 기본 프린터
+  writes the user's default into a per-user record before the queue is made,
+  sets the queue and restores the saved default when the channel ends, but only
+  if the default is still the Multitap queue: a default the user picked meanwhile
+  stays. Windows is asked for the default only before the queue is there: for a
+  user without one, or with one whose printer is gone, it picks a printer itself,
+  and that must not be ours. A record left by a crash, a restart of Windows or a
+  sign-out during a session is settled at the next Host start, sign-in or
+  connection. Until then the queue stays, paused, empty and on `nul:`: with it
+  gone, the first program that asks for the default would make Windows pick
+  another one for good. The default goes back first, then the queue goes. Where that fails for a
+  reason that passes (the record is busy, their own network printer is not ready
+  yet), it is tried again every 15 s, ten times; then the queue goes all the same
+  and the record stays for the next start. A session that begins meanwhile gets
+  its printer; the user's own one stays written down and returns after it. A
+  queue that waits for one Windows account stays when another one signs in. Removing the Host takes the queue away
+  too. "Windows가 기본 프린터
   관리" (`LegacyDefaultPrinterMode`) is left as the user has it
   (`apps/windows_host/src/print_default.hpp`).
 * Layout settings are the PC printer's own defaults: paper source, colour and
@@ -65,8 +77,12 @@ hardening and is never changed.
 
 * Host: `hostAction 242` with a fixed `stage`
   (`apps/windows_host/src/print_redirection.hpp`, `PrintStage`). Stages 27-31
-  are the default-printer steps: 27 claimed, 28 restored, 29 kept (the user had
-  chosen another default), 30 failed, 31 recovered after a crash. For stage 30
+  are the default-printer steps: 27 claimed, 28 restored, 29 left as it is
+  (`error`: 9 no earlier default was known, 10 its printer is gone, 11 the
+  default is not our queue any more, 12 the record was unusable), 30 failed,
+  31 recovered after a crash. Stage 32 is a
+  printer that went on after a lost channel (`expected`: documents sent again),
+  33 a held printer whose time was over (`expected`: documents dropped). For stage 30
   `error` is the reason (`print_default.hpp`, `DefaultFailure`: 1 no Windows
   session, 2 helper did not answer, 3 record unreadable, 4 record not writable,
   5 Windows refused SetDefaultPrinter, 6 Windows refused the restore,
@@ -88,7 +104,8 @@ hardening and is never changed.
 | The Host's temporary storage is full or unusable | Read to its end and declined | `VM에 문서를 보관할 공간이 없어 받지 못했어요.` |
 | Spooler stopped, PDF driver or TCP port monitor missing | `print-v1` is not advertised (nothing is installed or started); the reason is said once | `이 VM에서는 PC로 인쇄할 수 없어요 · …` |
 | Another printer already has the name | Kept, never touched | `VM에 같은 이름의 다른 프린터가 있어 만들지 않았어요. …` |
-| The Host or session ends with a document in the spooler | The printer is removed (its documents purged); crash leftovers (printers on `Multitap_Print_<n>` ports, unused ports, stale document files) are removed at the next service start; the default is restored while the queue still exists | stages 2, 9, 28, 31 |
+| The Host or session ends with a document in the spooler | The printer is removed (its documents purged); crash leftovers (printers on `Multitap_Print_<n>` ports, unused ports, stale document files) are removed at the next service start; the user's default is restored then or at the next connection | stages 2, 9, 28, 31 |
+| The user signs out, or Windows restarts, during the session | The printer waits paused and empty until they sign in; then their default returns and the printer goes | stages 34, 31, 9 |
 
 ### On the PC
 
@@ -117,9 +134,11 @@ hardening and is never changed.
 
 | Case | What happens | Message |
 |---|---|---|
-| The channel ends while a document is arriving | The partial file is deleted | counted in the notice below |
+| The channel loses its transport (the stream goes on or comes back) | The VM printer and its documents stay for up to 45 s (`print-hold-v1`). The next channel gets every document the client has not confirmed, from its beginning; the client declines one it already has. A document sent to its end is kept without a confirmation for a minute, or for ten seconds when the next document needs the room. Documents waiting at the client wait for the next channel, too | none · stage 32 |
+| The channel is lost while a document is arriving | The partial file is deleted and the document comes again. If it does not come within 5 s of the printer being ready, it is said | `문서를 받지 못했어요. 데스크톱에서 다시 인쇄하세요.` |
+| One document is on its way in five channels that are lost | It is given up, so it cannot take every channel with it | the same |
 | The channel ends while a dialog is open | The document on screen stays on disk until the person finishes (print and save still work; the Host hears nothing) | none |
-| The channel ends with documents waiting | They can no longer be offered; the notice says how many | `프린터 연결이 끊겼어요. 아직 처리하지 않은 문서 N개는 받을 수 없게 됐어요. 다시 연결한 뒤 VM에서 다시 인쇄해 주세요.` |
+| The channel does not come back, or ends for another reason, with documents waiting or arriving | They can no longer be offered; the notice says how many | `프린터 연결이 끊겼어요. 아직 처리하지 않은 문서 N개는 받을 수 없게 됐어요. 다시 연결한 뒤 VM에서 다시 인쇄해 주세요.` |
 | The administrator removes `printers` | The channel closes, the Host removes its printer, the stream continues | `관리자가 프린터 사용을 해제했어요.` |
 | A stalled or hostile transfer | Idle 60 s at the broker or 90 s at the client, or 30 min for one document, closes the channel | `프린터 연결이 끊겼어요. 다시 연결하면 인쇄할 수 있어요.` |
 

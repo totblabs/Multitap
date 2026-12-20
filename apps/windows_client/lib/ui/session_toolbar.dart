@@ -704,7 +704,7 @@ class SessionToolbarState extends State<SessionToolbar> {
         onPressed();
         if (!keepOpen) _used();
       },
-      icon: Icon(icon),
+      icon: Icon(icon, semanticLabel: tooltip),
     ),
   );
 
@@ -908,7 +908,10 @@ class SessionToolbarState extends State<SessionToolbar> {
             _used();
           },
           style: style,
-          child: Icon(SessionTool.disconnect.icon),
+          child: Icon(
+            SessionTool.disconnect.icon,
+            semanticLabel: SessionTool.disconnect.label,
+          ),
         ),
       ),
     );
@@ -1303,13 +1306,24 @@ class SessionToolbarState extends State<SessionToolbar> {
               : null,
           child: Tooltip(
             message: l10n.clickOpenToolbar(_summary),
+            excludeFromSemantics: true,
             verticalOffset: 18,
             preferBelow: true,
             waitDuration: const Duration(milliseconds: 600),
             decoration: chrome.tooltipTheme.decoration,
             textStyle: chrome.tooltipTheme.textStyle,
             padding: chrome.tooltipTheme.padding,
-            child: Align(alignment: Alignment.topCenter, child: tongue),
+            child: Align(
+              alignment: Alignment.topCenter,
+              // Of its own: otherwise the name lies on the whole picture.
+              child: Semantics(
+                container: true,
+                button: true,
+                label: l10n.clickOpenToolbar(_summary),
+                onTap: _expand,
+                child: ExcludeSemantics(child: tongue),
+              ),
+            ),
           ),
         ),
       ),
@@ -1325,6 +1339,7 @@ class SessionToolbarState extends State<SessionToolbar> {
         type: MaterialType.transparency,
         child: Tooltip(
           message: l10n.foldToolbarEsc,
+          excludeFromSemantics: true,
           decoration: chrome.tooltipTheme.decoration,
           textStyle: chrome.tooltipTheme.textStyle,
           padding: chrome.tooltipTheme.padding,
@@ -1346,6 +1361,7 @@ class SessionToolbarState extends State<SessionToolbar> {
                 Icons.keyboard_arrow_up_rounded,
                 size: 13,
                 color: chrome.muted,
+                semanticLabel: l10n.foldToolbarEsc,
               ),
             ),
           ),

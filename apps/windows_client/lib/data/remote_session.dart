@@ -339,12 +339,39 @@ class NativeRemoteMedia
   ) async {
     // Android's own native bridge has no prestart.
     if (defaultTargetPlatform != TargetPlatform.windows) return;
+    _cardAsked = hardwareDecode;
     await _channel.invokeMethod<void>('prepareDecoder', {
       'width': width,
       'height': height,
       'fps': fps,
       'outputs': outputs,
+      'hardwareDecode': hardwareDecode,
     });
+  }
+
+  /// gpu-prepare-v1: [prepareDecoder] asked the runner to make ready what a
+  /// start needs of the graphics card (windows/runner/gpu_prepare.h).
+  bool _cardAsked = false;
+
+  /// The longest a start waits for that. A start that asks a busy card itself
+  /// holds the thread that draws every window of the app.
+  static const cardWait = Duration(seconds: 3);
+
+  /// False: the card is still not ready; this stream starts on the CPU.
+  Future<bool> _cardReady() async {
+    if (!_cardAsked) return true;
+    final waited = Stopwatch()..start();
+    while (true) {
+      try {
+        if (await _channel.invokeMethod<Object?>('gpuPrepared') != false) break;
+      } catch (_) {
+        break; // the start says what is wrong
+      }
+      if (waited.elapsed >= cardWait) return false;
+      await Future<void>.delayed(const Duration(milliseconds: 10));
+    }
+    _cardAsked = false;
+    return true;
   }
 
   @override
@@ -402,9 +429,14 @@ class NativeRemoteMedia
     final lease = _lease = ++_nextLease;
     _activeLease = lease;
     try {
+      final card = !_cardAsked || await _cardReady();
+      if (_activeLease != lease || generation != _generation) {
+        throw PlatformException(code: 'session_replaced');
+      }
       final response = await _channel.invokeMethod<Object?>(method, {
         'lease': lease,
         ...arguments,
+        if (!card) 'hardwareDecode': false,
       });
       final decoded = decode(response);
       if (_activeLease != lease || generation != _generation) {
@@ -778,6 +810,15 @@ class RemoteSession extends ChangeNotifier {
       );
     }
   }
+
+  /// A media engine's start, with a limit. Something that held the app's thread
+  /// for longer than the limit leaves both the limit and the engine's answer
+  /// waiting, and the limit is read first: the answer gets its turn before the
+  /// start counts as failed.
+  static Future<T> _startedMedia<T>(Future<T> start) => start.timeout(
+    const Duration(seconds: 5),
+    onTimeout: () => start.timeout(const Duration(seconds: 1)),
+  );
 
   void _videoConfiguration(int sw, int sh, int fps) {
     if (_media is NativeRemoteMedia) {
@@ -1289,6 +1330,14 @@ class RemoteSession extends ChangeNotifier {
   /// on a connection that had not changed (they are set again at once).
   int? wlanRearmsTick;
   int? wlanScanSetTick, wlanScanLocationTick, wlanScanLocationMsTick;
+
+  /// Told once, in the tick it became known: how long the WLAN service took to
+  /// answer this stream, how long the graphics card took to be made ready, and
+  /// the longest anything held the app's window thread (250 ms or more) with
+  /// what it was: a channel's call, or a window message and its number
+  /// (windows/runner/held_calls.h). Null: nothing new.
+  int? wlanAnswerMsTick, gpuPrepareMsTick;
+  int? heldCallMsTick, heldCallTick, heldMessageTick;
 
   /// This client's own cost in tenths of a percent (0..1000), read from the
   /// native/Android sampler: this process's CPU, the whole PC's CPU (null on
@@ -2278,7 +2327,13 @@ class RemoteSession extends ChangeNotifier {
     if (_closed) return;
     final print = printer, folders = drive, devices = usb;
     if (print != null) {
-      print.recovering = print.closed && _printRedial.recovering;
+      final recovering = print.closed && _printRedial.recovering;
+      // Nothing takes its place: what waited for the next channel is lost,
+      // and counted before the views hear of the end.
+      if (identical(print, _printSettled) && !recovering) {
+        unawaited(print.abandon());
+      }
+      print.recovering = recovering;
     }
     if (folders != null) {
       folders.recovering = folders.closed && _driveRedial.recovering;
@@ -2325,7 +2380,10 @@ class RemoteSession extends ChangeNotifier {
     final fresh = _printSession(
       url,
       '${connection.sessionId}-r${++_printDials}',
-    )..addListener(_printerChanged);
+    );
+    fresh
+      ..inherit(previous)
+      ..addListener(_printerChanged);
     printer = fresh;
     notifyListeners();
     // Let both views follow the new printer before the old one stops saying
@@ -3102,9 +3160,9 @@ class RemoteSession extends ChangeNotifier {
           outputs.primary.height,
           outputs.fps,
         );
-        final textures = await (_media as RemoteTrackMedia)
-            .startTracks(outputs.nativeConfiguration)
-            .timeout(const Duration(seconds: 5));
+        final textures = await _startedMedia(
+          (_media as RemoteTrackMedia).startTracks(outputs.nativeConfiguration),
+        );
         if (_closed) {
           try {
             await _media.stop().timeout(const Duration(seconds: 2));
@@ -3331,11 +3389,11 @@ class RemoteSession extends ChangeNotifier {
         if (media case final AudioFormatMedia player) {
           player.audioOpus = audioOpus;
         }
-        final texture =
-            await (pending?.heldTexture != null && media is HeldPictureMedia
-                    ? (media as HeldPictureMedia).startHolding(w, h)
-                    : media.start(w, h))
-                .timeout(const Duration(seconds: 5));
+        final texture = await _startedMedia(
+          pending?.heldTexture != null && media is HeldPictureMedia
+              ? (media as HeldPictureMedia).startHolding(w, h)
+              : media.start(w, h),
+        );
         pending?.decoderUs = _clock.elapsedMicroseconds;
         if (_closed) {
           try {
@@ -4375,6 +4433,11 @@ class RemoteSession extends ChangeNotifier {
     wlanScanSetTick = within('wlanScanSet', 0, 3);
     wlanScanLocationTick = within('wlanScanLocation', 0, 2);
     wlanScanLocationMsTick = within('wlanScanLocationMs', 0, 60000);
+    wlanAnswerMsTick = within('wlanAnswerMs', 0, 3600000);
+    gpuPrepareMsTick = within('gpuPrepareMs', 0, 3600000);
+    heldCallMsTick = within('heldCallMs', 0, 3600000);
+    heldCallTick = within('heldCall', 1, 99);
+    heldMessageTick = within('heldMessage', 1, 0xffff);
     appCpuPct10 = _tenths(stats['appCpuPct10']);
     systemCpuPct10 = _tenths(stats['systemCpuPct10']);
     gpuDecodePct10 = _tenths(stats['gpuDecodePct10']);
@@ -4511,6 +4574,11 @@ class RemoteSession extends ChangeNotifier {
         wlanScanSet: wlanScanSetTick,
         wlanScanLocation: wlanScanLocationTick,
         wlanScanLocationMs: wlanScanLocationMsTick,
+        wlanAnswerMs: wlanAnswerMsTick,
+        gpuPrepareMs: gpuPrepareMsTick,
+        heldCallMs: heldCallMsTick,
+        heldCall: heldCallTick,
+        heldMessage: heldMessageTick,
         mediaWaits: mediaWaitsTick,
         videoGapMaxMs: videoGapMaxMsTick,
         udpProbe: udpReport,

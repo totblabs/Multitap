@@ -20,8 +20,12 @@
 
 namespace host {
 // Before the encoder is made (it opens on the capture's device for the GPU
-// path): a few tries, at most about a second added to that start.
-inline constexpr std::array<std::chrono::milliseconds, 3> wgcStartRetries{std::chrono::milliseconds(150), std::chrono::milliseconds(300), std::chrono::milliseconds(600)};
+// path): close together at first, because Windows usually takes the display a
+// moment after it refused it (E_INVALIDARG right after a display came up, taken
+// at the first try 150 ms later), then further apart. At most about a second is
+// added to that start.
+inline constexpr std::array<std::chrono::milliseconds, 7> wgcStartRetries{std::chrono::milliseconds(20), std::chrono::milliseconds(40), std::chrono::milliseconds(70), std::chrono::milliseconds(120),
+                                                                          std::chrono::milliseconds(200), std::chrono::milliseconds(250), std::chrono::milliseconds(350)};
 
 // Records (the worker's stage N is hostAction 200 stage 200 + N):
 // 251 the capture is on GDI because WGC failed; error = wgcFailureCode.
