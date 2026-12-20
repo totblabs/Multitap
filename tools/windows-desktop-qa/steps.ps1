@@ -54,7 +54,7 @@ function Click-Words($ids, [string]$pattern, [int]$seconds, [switch]$Button) {
   $element = Wait-For "`"$pattern`" on the screen" $seconds { $e = Find-Words $ids $pattern -Button:$Button; if ($e -and $e.Current.IsEnabled) { $e } }
   $r = $element.Current.BoundingRectangle; $x = [int]($r.X + $r.Width / 2); $y = [int]($r.Y + $r.Height / 2)
   # A person brings the window to the front first when another one covers the place (this machine has a console window of its own).
-  if ([Probe.Over]::Raise($element.Current.ProcessId, $x, $y)) { Start-Sleep -Milliseconds 300 }
+  if ([Probe.Over]::Raise($element.Current.ProcessId, $x, $y)) { Start-Sleep -Milliseconds 300; Add-Content (Join-Path $Out 'raised.txt') "$((Get-Date).ToString('HH:mm:ss')) $pattern was behind another window" }
   [void][Probe.Mouse]::SetCursorPos($x, $y); Start-Sleep -Milliseconds 150
   [Probe.Mouse]::mouse_event(2, 0, 0, 0, [UIntPtr]::Zero); Start-Sleep -Milliseconds 60; [Probe.Mouse]::mouse_event(4, 0, 0, 0, [UIntPtr]::Zero); $element.Current.Name
 }

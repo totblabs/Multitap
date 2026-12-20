@@ -13,6 +13,9 @@
 //    Windows Graphics Capture, then opens and closes the loopback endpoint and,
 //    beside it, one small encoder on that device (encoder-warm-v1, media.hpp).
 //    None of this depends on the prepared display; nothing is captured.
+//    A graphics card may have room for one encoder only, so the two never stand
+//    beside each other: the stream's own open waits in awaitEncoder(), and no
+//    encoder is warmed for a capture already waiting in take().
 //  - keep(): a capture leaves its device for the next capture (a resize
 //    restart, an encode-scale rebuild) instead of releasing it.
 //  - take(): the next capture's device, handed out only when it was not
@@ -74,20 +77,26 @@ class CaptureDevices {
     creating_ = true; const uint64_t started = generation_;
     try {
       thread_ = std::thread([this, audio, started] {
-        Device created, encoding;
+        Device created; bool encoding = false;
         try { if (access_.create) created = access_.create(); } catch (...) { created.reset(); }
         try { if (access_.warmCapture && created) access_.warmCapture(created.get()); } catch (...) {}
         {
           std::lock_guard guard(mutex_);
           // A keep() or take() since the start wins; this device is dropped.
-          if (!device_ && generation_ == started) { if (access_.warmEncoder) encoding = created; device_ = std::move(created); }
+          if (!device_ && generation_ == started) { encoding = encoderWarming_ = created && access_.warmEncoder && !taking_; device_ = created; }
           creating_ = false;
         }
         ready_.notify_all();
-        created.reset();
-        // Both only load something; the capture and the stream's own encoder may already run beside them.
+        // Both only load something; the capture may already run beside them.
         std::thread encoder;
-        try { if (encoding) encoder = std::thread([this, &encoding] { try { access_.warmEncoder(encoding.get()); } catch (...) {} }); } catch (...) {}
+        auto warmEncoder = [this, device = encoding ? created : Device{}]() mutable {
+          try { access_.warmEncoder(device.get()); } catch (...) {}
+          device.reset();
+          { std::lock_guard guard(mutex_); encoderWarming_ = false; }
+          ready_.notify_all();
+        };
+        created.reset();
+        if (encoding) try { encoder = std::thread(std::move(warmEncoder)); } catch (...) { std::lock_guard guard(mutex_); encoderWarming_ = false; }
         try { if (audio && access_.warmAudio) access_.warmAudio(); } catch (...) {}
         if (encoder.joinable()) encoder.join();
       });
@@ -101,7 +110,7 @@ class CaptureDevices {
     Device device; bool finished = true;
     {
       std::unique_lock lock(mutex_);
-      finished = ready_.wait_for(lock, wait_, [this] { return !creating_; });
+      ++taking_; finished = ready_.wait_for(lock, wait_, [this] { return !creating_; }); --taking_;
       device = std::move(device_); device_.reset(); ++generation_;
     }
     if (!device) { lastTake_ = finished ? captureTakeNone : captureTakeLate; return {}; }
@@ -114,6 +123,13 @@ class CaptureDevices {
     lastTake_ = captureTakeHanded;
     return device;
   }
+  // Before the stream opens its own encoder: waits for the one being warmed to be closed again, within the same
+  // bound as take(). Opening beside it would gain nothing (the driver loads once), and on a card without room for
+  // both the stream would be left with the CPU's encoder.
+  bool awaitEncoder() {
+    std::unique_lock lock(mutex_);
+    return ready_.wait_for(lock, wait_, [this] { return !encoderWarming_; });
+  }
   // The most recent take()'s answer (captureTake*).
   uint32_t lastTake() const { return lastTake_; }
   void clear() { keep({}); }
@@ -123,7 +139,7 @@ class CaptureDevices {
  private:
   CaptureDeviceAccess access_; std::chrono::milliseconds wait_;
   std::mutex mutex_; std::condition_variable ready_;
-  Device device_; bool creating_ = false;
+  Device device_; bool creating_ = false, encoderWarming_ = false; int taking_ = 0;  // taking_: captures waiting in take()
   std::atomic<uint32_t> lastTake_{captureTakeNone};
   // Bumped by keep() and take(): a warm-up started before them does not store.
   uint64_t generation_ = 0;

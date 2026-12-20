@@ -1287,9 +1287,9 @@ class Agent {
          // encoder_early.hpp: with a device handed over, the encoder opens on it beside the capture's build, on a thread
          // of the worker's multithreaded apartment like this one. The values are this start's own, copied.
          // Two threads use the device from here on, so its context is serialized first (shareCaptureDevice).
-         if(warmDevice){shareCaptureDevice(warmDevice.get());const auto adapter=captureDeviceGpuAdapter(warmDevice.get());earlyEncoder.begin(adapter,warmDevice.get(),[&encoderSlot,width,height,fps,applied,adapter,device=warmDevice]{
+         if(warmDevice){shareCaptureDevice(warmDevice.get());const auto adapter=captureDeviceGpuAdapter(warmDevice.get());earlyEncoder.begin(adapter,warmDevice.get(),[this,&encoderSlot,width,height,fps,applied,adapter,device=warmDevice]{
            struct Apartment{HRESULT entered=CoInitializeEx(nullptr,COINIT_MULTITHREADED);~Apartment(){if(SUCCEEDED(entered))CoUninitialize();}}apartment;
-           encoderSlot.emplace(width, height, fps, applied,EncoderTuning{},EncoderBackend::automatic,adapter,device.get());});}
+           captureDevices_.awaitEncoder();encoderSlot.emplace(width, height, fps, applied,EncoderTuning{},EncoderBackend::automatic,adapter,device.get());});}
          mediaStages.capHold=captureService_.standing();captureSlot.emplace(width, height, source, std::move(warmDevice));mediaStages.captureMs=resizeStageMs(step,std::chrono::steady_clock::now());
          const auto built=captureSlot->buildStages();mediaStages.capGdiMs=built.gdiMs;mediaStages.capDeviceMs=built.deviceMs;mediaStages.capItemMs=built.itemMs;mediaStages.capPoolMs=built.poolMs;mediaStages.capSessionMs=built.sessionMs;mediaStages.capStartMs=built.startMs;mediaStages.capListMs=built.listMs;}
         Capture& capture=*captureSlot;
@@ -1318,7 +1318,7 @@ class Agent {
         // and opened as a start always did, where a failure is this start's encoder failure.
         failureReason="encoder_failed";captureStage=4;
         {mediaStages.early=earlyEncoder.settled(capture.adapterLuid(),capture.gpuDevice());mediaStages.encoderOpenMs=earlyEncoder.openMs();
-         if(mediaStages.early!=earlyOpenUsed){const auto openBegan=std::chrono::steady_clock::now();encoderSlot.reset();encoderSlot.emplace(width, height, fps, applied,EncoderTuning{},EncoderBackend::automatic,capture.adapterLuid(),capture.gpuDevice());mediaStages.encoderOpenMs=resizeStageMs(openBegan,std::chrono::steady_clock::now());}}
+         if(mediaStages.early!=earlyOpenUsed){const auto openBegan=std::chrono::steady_clock::now();encoderSlot.reset();captureDevices_.awaitEncoder();encoderSlot.emplace(width, height, fps, applied,EncoderTuning{},EncoderBackend::automatic,capture.adapterLuid(),capture.gpuDevice());mediaStages.encoderOpenMs=resizeStageMs(openBegan,std::chrono::steady_clock::now());}}
         Encoder& encoder=*encoderSlot;
         // path_frame_rate.hpp: with an encoder that can be told the paced rate, the frame rate follows the automatic
         // target and the rate's floor is that of the lowest frame rate. Any other encoder keeps its rate and floor.

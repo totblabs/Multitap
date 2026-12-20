@@ -3,6 +3,7 @@
 # the Host wrote down about the connection, and keeps a picture of the screen for each step. The mouse rests on the
 # small test picture: a movement over the desktop's window would come back through the Host and move on by itself.
 $events = Join-Path $env:ProgramData 'Multitap\Host\events.jsonl'
+Add-Type -Namespace Probe -Name Holds -MemberDefinition '[DllImport("user32.dll")] public static extern uint GetGuiResources(IntPtr process, uint flags);'
 # The Host's own rows since a moment, for one action.
 function Host-Rows([DateTime]$since, [int]$action) {
   $from = $since.ToUniversalTime().ToString('yyyy-MM-ddTHH:mm:ss.fffZ'); $stream = [IO.File]::Open($events, 'Open', 'Read', 'ReadWrite,Delete')
@@ -59,9 +60,32 @@ App-Step 'appAfterCuts' { Good-Picture (Get-Date) 150 }
 Set-Content (Join-Path $Out 'busy') 'busy'
 foreach ($way in 'clean', 'far', 'lossy', 'narrow', 'wireless', 'phone') { App-Step "line-$way" { Over-Line $way 15 } }
 Remove-Item (Join-Path $Out 'busy'); $null = Invoke-RestMethod -Method Post "$control/line/clean"
-App-Step 'appClose' {
-  [void][ProbeView]::PostMessage((Session-Window), 0x10, [IntPtr]::Zero, [IntPtr]::Zero); Start-Sleep 1; Save-Screen 'app-close-question'; [Probe.Keys]::Press(13, 0)
-  $null = Wait-For 'the end of the session' 15 { -not (Server-State).sessions }; $null = Wait-For 'the desktop list' 15 { Find-Words $apps '^Stream$' }; 'the desktop list is back'
+function Close-Desktop([string]$picture) {
+  [void][ProbeView]::PostMessage((Session-Window), 0x10, [IntPtr]::Zero, [IntPtr]::Zero); Start-Sleep 1; if ($picture) { Save-Screen $picture }; [Probe.Keys]::Press(13, 0)
+  $null = Wait-For 'the end of the session' 15 { -not (Server-State).sessions }; $null = Wait-For 'the desktop list' 15 { Find-Words $apps '^Stream$' }
 }
+App-Step 'appClose' { Close-Desktop 'app-close-question'; 'the desktop list is back' }
 App-Step 'appAgain' { Open-Desktop }
+# The same app for a long time: its desktop closed and opened again and again, with a lost connection in every fourth
+# round. One row for each round in rounds.jsonl; what the app holds may not grow with every window (the first five
+# rounds load what stays).
+if ($AppRounds -gt 0) {
+  function App-Holds { $id = @(App-Ids); if ($id.Count -ne 1) { throw "$($id.Count) processes of the app" }; $p = Get-Process -Id $id[0]; [ordered]@{ pid = $p.Id; privateMB = [int]($p.PrivateMemorySize64 / 1MB); handles = $p.HandleCount; threads = $p.Threads.Count; gdi = [Probe.Holds]::GetGuiResources($p.Handle, 0); user = [Probe.Holds]::GetGuiResources($p.Handle, 1) } }
+  App-Step 'appRounds' {
+    $first = $null; $last = $null; $slowest = 0; $whole = (App-Holds).pid
+    for ($round = 1; $round -le $AppRounds; $round++) {
+      Close-Desktop; Start-Sleep 1; $closed = App-Holds; if ($closed.pid -ne $whole) { throw "round ${round}: the app is another process" }
+      $opened = Open-Desktop; Start-Sleep (3 + $round % 5); $cutMs = $null
+      if ($round % 4 -eq 0) {
+        $id = (Server-State).sessions[0].id; $at = Get-Date; $null = Invoke-RestMethod -Method Post "$control/cut"; Start-Sleep -Milliseconds 100
+        $null = Wait-For 'the app again' 15 { (Server-State).sessions | Where-Object { $_.attached -and $_.ready -and $_.id -eq $id } }; $cutMs = [int]((Get-Date) - $at).TotalMilliseconds
+      }
+      $slowest = [Math]::Max($slowest, $opened.readyMs); $row = [ordered]@{ at = (Get-Date).ToUniversalTime().ToString('s'); round = $round; readyMs = $opened.readyMs; udpMs = $opened.udpMs; cutMs = $cutMs; closed = $closed; open = App-Holds }
+      Add-Content (Join-Path $Out 'rounds.jsonl') ($row | ConvertTo-Json -Compress -Depth 4); if ($round -eq 5) { $first = $closed }; $last = $closed
+    }
+    $said = [ordered]@{ rounds = $AppRounds; slowestReadyMs = $slowest; after5 = $first; last = $last }
+    if ($AppRounds -ge 20) { foreach ($limit in @('privateMB', 10), @('handles', 10), @('threads', 0.5), @('gdi', 1), @('user', 1)) { $grown = ($last[$limit[0]] - $first[$limit[0]]) / ($AppRounds - 5); if ($grown -gt $limit[1]) { throw "$($limit[0]) grows by $([Math]::Round($grown, 1)) with every window: $($said | ConvertTo-Json -Compress -Depth 4)" } } }
+    $said
+  }
+}
 App-Step 'appEnd' { App-Ids | ForEach-Object { Stop-Process -Id $_ -Force }; $null = Wait-For 'the end of the session' 60 { -not ((Server-State).sessions | Where-Object attached) }; 'ended' }

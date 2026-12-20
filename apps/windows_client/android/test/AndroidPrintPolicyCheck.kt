@@ -20,7 +20,7 @@ object AndroidPrintPolicyCheck {
                 writeText("%PDF-fixture")
             }
             val cached = document(cache, "print/session-one/job.pdf")
-            // Flutter 3.47.7's PathUtils uses getCodeCacheDir first. This was
+            // Flutter 3.47.9's PathUtils uses getCodeCacheDir first. This was
             // rejected by AndroidPrint's former cacheDir-only policy.
             val flutterTemp = document(codeCache, "print/session-two/job.pdf")
             verify(AndroidPrintPolicy.allowsDocument(cached, cache, codeCache), "cache print document")

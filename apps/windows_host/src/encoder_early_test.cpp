@@ -105,9 +105,11 @@ void callSites() {
   require(retried != std::string::npos && settled != std::string::npos && retried < settled && count(agent, "earlyEncoder.settled(") == 1,
     "The early open is not judged against the capture as it is after its WGC retries");
   // What does not stand is dropped and opened as before, with the capture's own values.
-  const auto again = at("encoderSlot.reset();encoderSlot.emplace(width, height, fps, applied,EncoderTuning{},EncoderBackend::automatic,capture.adapterLuid(),capture.gpuDevice());");
+  const auto again = at("encoderSlot.reset();captureDevices_.awaitEncoder();encoderSlot.emplace(width, height, fps, applied,EncoderTuning{},EncoderBackend::automatic,capture.adapterLuid(),capture.gpuDevice());");
   require(again != std::string::npos && settled < again && count(agent, "encoderSlot.emplace(width, height, fps, applied,EncoderTuning{},EncoderBackend::automatic,") == 2,
     "An early open that does not stand is not replaced by the open the start always made");
+  // media_warmup.hpp: neither of the two opens stands beside the encoder being warmed.
+  require(count(agent, "captureDevices_.awaitEncoder();encoderSlot.emplace(") == 2, "A start opens its encoder beside the one being warmed");
 }
 }  // namespace
 int main() {

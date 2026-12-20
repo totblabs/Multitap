@@ -1,14 +1,19 @@
 $ErrorActionPreference = 'Stop'
 $ProgressPreference = 'SilentlyContinue'
 $projectRoot = Split-Path -Parent $PSScriptRoot
-$sdkVersion = '3.50.3'
-$expectedSha256 = '83e0f5179acbef95a2f01db609753820296834fb7b4e15907a425726fb9963b3'
+# 3.50 is not for this app: its ANGLE ends a process with several engines (the app has one for each desktop window) in
+# an access violation, https://github.com/flutter/flutter/issues/197347. The stable version with the fix of issue 197238 is.
+$sdkVersion = '3.47.9'
+$expectedSha256 = 'd8e2b5977e09082c6440f89dc1aa887b94c8fbcc3b39222797046295a3f68a9e'
 $archiveName = "flutter_windows_$sdkVersion-stable.zip"
 $archivePath = Join-Path $projectRoot ".tools/downloads/$archiveName"
 $sdkPath = Join-Path $projectRoot '.tools/flutter'
 
 if (Test-Path -LiteralPath (Join-Path $sdkPath 'bin/flutter.bat')) {
-    Write-Output "Flutter already exists at $sdkPath"
+    $versionFile = Join-Path $sdkPath 'bin/cache/flutter.version.json'
+    $present = if (Test-Path -LiteralPath $versionFile) { (Get-Content -LiteralPath $versionFile -Raw | ConvertFrom-Json).frameworkVersion } else { 'of an unknown version' }
+    if ($present -ne $sdkVersion) { throw "$sdkPath is Flutter $present, but Multitap is built with $sdkVersion. Move that folder away and run this script again." }
+    Write-Output "Flutter $present already exists at $sdkPath"
     exit 0
 }
 

@@ -38,14 +38,16 @@ async function start() {
 }
 // A start without a picture after three seconds: what every thread of the Host, the display driver's process and the
 // window manager is doing at that moment (slow-*.dmp; read into slow-*.txt after the run). Six times at most.
+// A process named in `missed` did not answer within five seconds; the debugger ended then may have left it halted, so what
+// fails after that row is the tool's doing.
 const cdb = 'C:\\Program Files (x86)\\Windows Kits\\10\\Debuggers\\x64\\cdb.exe'; let slow = 0; const dumps = [];
 function stacks() {
-  if (!existsSync(cdb) || ++slow > 6) return; const at = new Date().toISOString();
+  if (!existsSync(cdb) || ++slow > 6) return; const at = new Date().toISOString(), missed = [];
   try {
     const list = execFileSync('tasklist.exe', ['/fo', 'csv', '/nh'], { encoding: 'utf8' }).split(/\r?\n/).map(l => l.split('","').map(v => v.replaceAll('"', ''))).filter(v => /^(MultitapHost.*|dwm|WUDFHost|csrss)\.exe$/i.test(v[0]));
-    for (const [name, pid] of list) { const file = join(out, `slow-${slow}-${name}-${pid}.dmp`); try { execFileSync(cdb, ['-pv', '-p', pid, '-c', `.dump /m ${file};q`], { stdio: 'ignore', timeout: 5000 }); if (existsSync(file)) dumps.push(file); } catch { } }
+    for (const [name, pid] of list) { const file = join(out, `slow-${slow}-${name}-${pid}.dmp`); try { execFileSync(cdb, ['-pv', '-p', pid, '-c', `.dump /m ${file};q`], { stdio: 'ignore', timeout: 5000 }); if (existsSync(file)) dumps.push(file); } catch { missed.push(name); } }
   } catch { }
-  appendFileSync(join(out, 'slow.jsonl'), JSON.stringify({ at, slow, tookMs: Date.now() - Date.parse(at) }) + '\n');
+  appendFileSync(join(out, 'slow.jsonl'), JSON.stringify({ at, slow, missed, tookMs: Date.now() - Date.parse(at) }) + '\n');
 }
 
 console.log(`soak: ${minutes} minutes, seed ${seed}${only.length ? `, only ${only}` : ''}`); await signIn(); stream = await start();
