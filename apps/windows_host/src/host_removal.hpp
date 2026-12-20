@@ -37,7 +37,9 @@
 //     (native_display_trust.hpp) and only when nothing on the machine needs
 //     the publisher any more (no device with the driver's hardware ID, no
 //     driver package naming it);
-//   - the provider selection and the display state records.
+//   - the provider selection and the display state records;
+//   - the Multitap printer and its ports, also one that waits for a user who is signed out (print_redirection.hpp): nobody
+//     would take it away any more.
 // Never touched: WinFsp (a separate product other programs may use), the Host's
 // registration and settings, Windows accounts and automatic login, any other
 // certificate, any Windows security setting. The signed driver files are only
@@ -119,6 +121,8 @@ class Access {
   virtual void closePrograms()=0;
   // The Host service is stopped or no longer registered; a stop under way is waited for, within limits.
   virtual bool serviceStopped()=0;
+  // Removes the Multitap printers and ports, waiting ones too; how many.
+  virtual unsigned removePrinters()=0;
   // No stream display layout waits to be restored (unknown counts as waiting).
   virtual bool displayAtRest()=0;
   // Nodes Multitap can prove are its own: the protected selection's node, the
@@ -159,6 +163,7 @@ struct Result {
   const char* certificate="none";
   unsigned certificateEntries=0;   // entries removed
   const char* state="kept";        // kept | removed | failed
+  unsigned printers=0;             // printers and ports removed
   bool foreignLock=false;          // a lock that is not ours was ignored (hostAction 285 `fallback`)
 };
 // A named lock Multitap checks before it removes anything. Only one that
@@ -210,6 +215,7 @@ inline Result cleanup(Access& access,const Request& request){
   const bool stopped=access.serviceStopped();access.closePrograms();
   const auto blocked=[&](const char* reason){out.outcome="blocked";out.reason=reason;return out;};
   if(!stopped)return blocked("service_running");
+  out.printers=access.removePrinters();
   if(!access.displayAtRest())return blocked("display_restore_pending");
 
   // 1. Device nodes. One removal request per node; the outcome is what Windows
@@ -286,6 +292,6 @@ inline std::string resultJson(const Result& value){
   return std::string("{\"kind\":\"host-removal-cleanup\",\"outcome\":\"")+value.outcome+"\",\"reason\":\""+reason+
     "\",\"nodes\":{\"removed\":"+number(value.nodesRemoved)+",\"gone\":"+number(value.nodesGone)+",\"pending\":"+number(value.nodesPending)+",\"unknown\":"+number(value.nodesUnknown)+",\"foreign\":"+number(value.nodesForeign)+
     "},\"packages\":{\"removed\":"+number(value.packagesRemoved)+",\"kept\":"+number(value.packagesKept)+",\"failed\":"+number(value.packagesFailed)+
-    "},\"certificate\":\""+value.certificate+"\",\"certificateEntries\":"+number(value.certificateEntries)+",\"state\":\""+value.state+"\"}";
+    "},\"certificate\":\""+value.certificate+"\",\"certificateEntries\":"+number(value.certificateEntries)+",\"state\":\""+value.state+"\",\"printers\":"+number(value.printers)+"}";
 }
 }  // namespace host::removal

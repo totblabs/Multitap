@@ -21,7 +21,7 @@ inline bool hostLogField(const std::string& name) {
     // hostAction 253 (clipboard_diagnostic.hpp): format, item count, KiB and the internal cause of a clipboard transfer.
     "format","items","kib","cause","win32",
     // hostAction 200 stage 10 (connect_stages.hpp): a stream start's stages in ms.
-    "admitMs","workerMs","displayMs","mediaMs","frameMs",
+    "admitMs","workerMs","displayMs","displaySdkMs","displaySettleMs","displayRounds","mediaMs","frameMs",
     // ... and inside mediaMs, the session worker's own steps (media_start_stages.hpp).
     "mediaPreMs","mediaDeviceMs","mediaCaptureMs","mediaWgcMs","mediaEncoderMs","mediaSetupMs","mediaAudioMs","mediaWorkerMs","mediaWarm",
     "mediaCapGdiMs","mediaCapDeviceMs","mediaCapItemMs","mediaCapPoolMs","mediaCapSessionMs","mediaCapStartMs","mediaEncoderOpenMs","mediaEarly","mediaCapListMs","mediaCapHold",
@@ -34,7 +34,7 @@ inline bool hostLogField(const std::string& name) {
   return allowed.count(name)!=0;
 }
 inline bool hostLogBoolean(const std::string& name) {
-  static const std::set<std::string> numbers{"action","stage","monitors","width","height","error","expected","missing","missingOwned","fallback","stale","dropped","format","items","kib","cause","win32","admitMs","workerMs","displayMs","mediaMs","frameMs",
+  static const std::set<std::string> numbers{"action","stage","monitors","width","height","error","expected","missing","missingOwned","fallback","stale","dropped","format","items","kib","cause","win32","admitMs","workerMs","displayMs","displaySdkMs","displaySettleMs","displayRounds","mediaMs","frameMs",
     "mediaPreMs","mediaDeviceMs","mediaCaptureMs","mediaWgcMs","mediaEncoderMs","mediaSetupMs","mediaAudioMs","mediaWorkerMs","mediaWarm",
     "mediaCapGdiMs","mediaCapDeviceMs","mediaCapItemMs","mediaCapPoolMs","mediaCapSessionMs","mediaCapStartMs","mediaEncoderOpenMs","mediaEarly","mediaCapListMs","mediaCapHold",
     "uptimeMs","configMs","brokerMs","virtualDisplayMs","logonMs","sessionWorkerMs","readyMs","runSeconds",

@@ -6,7 +6,10 @@
 //             stream's stop, a running display probe's end, admission)
 //   workerMs  -> the interactive worker launched and bound (tracks: after
 //             their tunnel)
-//   displayMs -> the start handed to the worker (display preparation)
+//   displayMs -> the start handed to the worker (display preparation); of one
+//             output's, the record also tells displaySdkMs (the output's size
+//             change), displaySettleMs (until Windows showed the layout) and
+//             displayRounds (how often that layout was applied)
 //   mediaMs   -> the worker's first stream.info (capture, encoder, audio)
 //   frameMs   -> the first video packet relayed (Host log only)
 // Fixed millisecond fields, diagnostics only: nothing decides on them. The

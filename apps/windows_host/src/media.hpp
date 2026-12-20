@@ -500,6 +500,11 @@ bool captureDeviceRemoved(ID3D11Device* device);
 // Like a Capture, it needs a process whose multithreaded apartment outlives
 // the call (the session worker's Runtime on its main thread).
 void warmCaptureRuntime(ID3D11Device* device);
+// encoder-warm-v1: opens and closes one small encoder on the device's GPU, so that the first one of this process, which
+// loads the maker's driver, is not the stream's. On a vGPU (2026-12-20) the first NVENC encoder took 94-179 ms to open
+// and every later one, of any size, 18-40 ms; a stream start in the field took 151-494 ms for it. Nothing happens
+// without a GPU or with the GPU encoder switched off. Another thread may use the device meanwhile (shareCaptureDevice).
+void warmGpuEncoder(ID3D11Device* device);
 // capture_service_hold.hpp: the primary monitor's capture item, which keeps Windows' capture service up until the
 // answer is let go. Nothing is captured. Empty when Windows gives none. May take as long as that service's start.
 std::shared_ptr<void> openCaptureService();

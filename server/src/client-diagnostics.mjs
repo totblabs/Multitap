@@ -44,7 +44,11 @@ const gamepadBounds = Object.freeze({ gamepadPads: 4 });
 // 2 one was going on; 0 neither). No network name, access point address or program name is ever sent.
 const wlanBounds = Object.freeze({ wlanChannel: 1000, wlanNegDbm: 200, wlanLinkMbps: 100000, wlanLinks: 100000, wlanHops: 100000, wlanRearms: 100000,
   wlanScanSet: 3, wlanScanLocation: 2, wlanScanLocationMs: 60000 });
-const diagnosticBounds = { ...observabilityDiagnosticBounds, ...udpProbeBounds, ...gamepadBounds, ...wlanBounds };
+// What could hold the Windows client's own thread, which draws its windows: how long the WLAN service took to answer a
+// stream's start and the graphics card to be made ready, and the longest anything held it (250 ms or more) with its kind
+// and, for a window message, the message's number (windows/runner/held_calls.h).
+const clientHoldBounds = Object.freeze({ wlanAnswerMs: 3600000, gpuPrepareMs: 3600000, heldCallMs: 3600000, heldCall: 99, heldMessage: 0xffff });
+const diagnosticBounds = { ...observabilityDiagnosticBounds, ...udpProbeBounds, ...gamepadBounds, ...wlanBounds, ...clientHoldBounds };
 // Host capture loop fields of streamStats rows and (summed or the largest over the covering windows) streamStall rows.
 const hostLoopNumeric = ['hostBackgroundTicks', 'hostBackgroundMs', 'hostSecureHoldTicks', 'hostSecureHoldMs', 'hostSecureNoticeTicks', 'hostSecureNoticeMs',
   'hostSecureHelperTicks', 'hostSecureHelperMs', 'hostFollows', 'hostFollowMs', 'hostOvershootMaxUs', 'hostTailMaxUs', 'hostPipeWriteMaxUs',
@@ -70,6 +74,8 @@ const streamStatsNumeric = [...Object.keys(observabilityDiagnosticBounds), 'samp
   'wlanMode', 'wlanError', 'wlanScans',
   // wlan-watch-v1 (see wlanBounds): the link while a Wi-Fi adapter is connected and what went with the window's scans.
   'wlanChannel', 'wlanNegDbm', 'wlanLinkMbps', 'wlanLinks', 'wlanHops', 'wlanRearms', 'wlanScanSet', 'wlanScanLocation', 'wlanScanLocationMs',
+  // See clientHoldBounds.
+  'wlanAnswerMs', 'gpuPrepareMs', 'heldCallMs', 'heldCall', 'heldMessage',
   // Per-stage maxima of the host pipeline (which stage a slow frame spent its time in).
   'topologyMaxUs', 'captureMaxUs', 'convertMaxUs', 'encodeMaxUs',
   // Backpressure that does not end the stream (video packets

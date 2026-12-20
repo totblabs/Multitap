@@ -3,12 +3,12 @@ package me.totb.multitap_client
 /**
  * OS-free decisions for the missing Android pen signals, not session readiness.
  *
- * Device identity deliberately matches the pinned Flutter 3.47.7 engine:
+ * Device identity deliberately matches the pinned Flutter 3.47.9 engine:
  * AndroidTouchProcessor.uniquePointerIdByType = (pointerId << 3) | toolType.
  * Android pointer IDs are 0..31; only TOOL_TYPE_STYLUS (2) and ERASER (4) enter
  * this adapter. Do not substitute MotionEvent.deviceId or Flutter kind values.
  * Recheck this contract whenever upgrading the Flutter embedding/SDK.
- * Source: https://raw.githubusercontent.com/flutter/flutter/3.47.7/engine/src/flutter/shell/platform/android/io/flutter/embedding/android/AndroidTouchProcessor.java
+ * Source: https://raw.githubusercontent.com/flutter/flutter/3.47.9/engine/src/flutter/shell/platform/android/io/flutter/embedding/android/AndroidTouchProcessor.java
  * Locally reviewed source SHA-256:
  * f47b5f7b4ba15aaf02c1a3e4fc763be4d2ed30eb33f2d9d11454287b06440dad.
  * Action/tool constants below are Android's public MotionEvent values, so this

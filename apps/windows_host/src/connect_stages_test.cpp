@@ -50,7 +50,7 @@ void startInfoMember() {
 }
 
 void hostLogKeepsStages() {
-  for (const char* name : {"admitMs", "workerMs", "displayMs", "mediaMs", "frameMs"})
+  for (const char* name : {"admitMs", "workerMs", "displayMs", "displaySdkMs", "displaySettleMs", "displayRounds", "mediaMs", "frameMs"})
     require(hostLogField(name) && !hostLogBoolean(name), "A stage is not a Host log number");
   const auto record = safeHostLogRecord(JsonParser::parse(R"({"time":"2026-11-02T23:00:00.000Z","event":"hostAction","values":{"action":200,"ok":true,"stage":10,"error":0,"admitMs":3,"workerMs":140,"displayMs":220,"mediaMs":95,"frameMs":42,"secret":"x"}})"));
   const auto parsed = JsonParser::parse(record);

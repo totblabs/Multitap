@@ -70,6 +70,20 @@ class DriveShare {
   // the change is requested, even when a previous close still holds the turn.
   Object _root = Object();
   Future<void>? _changing;
+
+  /// File calls of this folder that change something and still run on this PC,
+  /// of any channel. The Host sends a call again on the next channel when the
+  /// last one ended before its answer (drive-hold-v1): the first run must be
+  /// over by then, or it could land on top of what was written after it.
+  final _changes = <Future<void>>{};
+  void _track(Future<void> change) {
+    late final Future<void> done;
+    done = change
+        .then<void>((_) {}, onError: (Object _) {})
+        .whenComplete(() => _changes.remove(done));
+    _changes.add(done);
+  }
+
   Future<T> _changeRoot<T>(Future<T> Function() action) async {
     _root = Object();
     final previous = _changing;
@@ -120,6 +134,7 @@ class DriveSession extends ChangeNotifier {
     this.readyTimeout = const Duration(seconds: 20),
     this.snapshotLifetime = const Duration(seconds: 30),
     this.folderCheckInterval = const Duration(seconds: 2),
+    this.restoreWait = const Duration(seconds: 10),
     this.requestDeadline = const Duration(seconds: 40),
     ProductLog? log,
   }) : _dialer = dialer ?? _dial,
@@ -149,6 +164,10 @@ class DriveSession extends ChangeNotifier {
   /// The broker origin and VM the remembered folders belong to.
   final String? server, desktopId;
   final Duration readyTimeout, snapshotLifetime, folderCheckInterval;
+
+  /// How long the folders of a lost channel that are open again wait for the
+  /// others. The Host keeps its drives for 45 s after the loss.
+  final Duration restoreWait;
 
   /// How long one file request may take on this PC. The relay ends the whole
   /// pair when the Host's request is unanswered for 60 s, which would unmap
@@ -877,6 +896,7 @@ class DriveSession extends ChangeNotifier {
       owner.actualDone = true;
       _forgetReplyOwner(id, owner);
     });
+    if (!const {'stat', 'list', 'read'}.contains(op)) target._track(operation);
     try {
       await operation.timeout(requestDeadline);
       if (_ownsRoot(target, root)) target.stalls = 0;
@@ -1181,12 +1201,16 @@ class DriveSession extends ChangeNotifier {
     unawaited(_forgetRemembered());
     final inherited = _inherited.where((share) => share._chosen).toList();
     _inherited = const [];
-    // Batch quick opens into one offer. When a device is slow, publish
-    // already-open folders without waiting for its previous channel to drain.
+    // One offer for all of them: the Host keeps the drives of the lost channel
+    // (drive-hold-v1) until it hears the first one, and gives up those it does
+    // not name. When a device is slow, the folders that are open go ahead.
     Future<void> reopen(DriveShare share) async {
+      while (share._changes.isNotEmpty) {
+        await Future.wait(share._changes.toList());
+      }
       await _open(share);
       if (closed || !_shares.contains(share)) return;
-      _restoreReport ??= Timer(const Duration(milliseconds: 50), () {
+      _restoreReport ??= Timer(restoreWait, () {
         _restoreReport = null;
         if (closed) return;
         _sendShares();

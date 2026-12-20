@@ -51,6 +51,8 @@ class Machine final:public Access {
   // Never before the service was asked: its worker may be putting the display back.
   void closePrograms()override{check(stopAsked,"programs ended before the service had stopped");++programsClosed;}
   bool serviceStopped()override{++calls;stopAsked=true;return stopped;}
+  unsigned printers=2;        // a waiting printer and a port of ours
+  unsigned removePrinters()override{check(stopAsked&&programsClosed==1,"the printer went while a session could still have it");const auto removed=printers;printers=0;return removed;}
   bool displayAtRest()override{++calls;return atRest;}
   std::vector<Node> ownedNodes()override{++calls;return ledger;}
   Presence inspect(const Node& node)override{
@@ -140,16 +142,16 @@ void upgrades(){
     {L"--remove=",L"--upgrading=",L"--product="+Product},{L"--remove=ALL",L"--upgrading=",L"--product="+Newer},{},{L"--remove=ALL",L"--upgrading=",L"--product="+Product,L"--extra"}};
   for(const auto& arguments:refused){
     Machine m;const auto result=cleanup(m,parseRequest(arguments,Product));
-    check(text(result.outcome)=="skipped"&&m.calls==0&&m.untouched()&&!m.programsClosed&&!result.reason.empty(),"a run that is not a real removal neither asks nor changes anything");
+    check(text(result.outcome)=="skipped"&&m.calls==0&&m.untouched()&&!m.programsClosed&&m.printers==2&&!result.reason.empty(),"a run that is not a real removal neither asks nor changes anything");
   }
   {Machine m;const auto result=cleanup(m,parseRequest({L"--remove=ALL",L"--upgrading="+Newer,L"--product="+Product},Product));
-   check(result.reason=="upgrade"&&resultJson(result)=="{\"kind\":\"host-removal-cleanup\",\"outcome\":\"skipped\",\"reason\":\"upgrade\",\"nodes\":{\"removed\":0,\"gone\":0,\"pending\":0,\"unknown\":0,\"foreign\":0},\"packages\":{\"removed\":0,\"kept\":0,\"failed\":0},\"certificate\":\"none\",\"certificateEntries\":0,\"state\":\"kept\"}","an update reports that it was skipped as an update");}
+   check(result.reason=="upgrade"&&resultJson(result)=="{\"kind\":\"host-removal-cleanup\",\"outcome\":\"skipped\",\"reason\":\"upgrade\",\"nodes\":{\"removed\":0,\"gone\":0,\"pending\":0,\"unknown\":0,\"foreign\":0},\"packages\":{\"removed\":0,\"kept\":0,\"failed\":0},\"certificate\":\"none\",\"certificateEntries\":0,\"state\":\"kept\",\"printers\":0}","an update reports that it was skipped as an update");}
   // A default request is not a removal either.
   {Machine m;const auto result=cleanup(m,Request{});check(text(result.outcome)=="skipped"&&m.calls==0&&m.untouched(),"a request nobody parsed is refused");}
   // The Multitap installer is running (install or update): even a command line
   // that says removal changes nothing.
   {Machine m;m.installer=true;const auto result=cleanup(m,removal());
-   check(text(result.outcome)=="skipped"&&result.reason=="installer_running"&&m.calls==1&&m.untouched(),"nothing is cleaned while the Multitap installer runs");check(!m.programsClosed,"an install keeps its programs");}
+   check(text(result.outcome)=="skipped"&&result.reason=="installer_running"&&m.calls==1&&m.untouched()&&m.printers==2,"nothing is cleaned while the Multitap installer runs");check(!m.programsClosed,"an install keeps its programs");}
 }
 
 void removals(){
@@ -159,7 +161,7 @@ void removals(){
    check(m.devices.empty()&&m.store.empty()&&m.certificates.empty()&&m.trust.empty()&&!m.stateFiles&&m.ledger.empty(),"nothing of Multitap's is left");
    check(m.programsClosed==1,"the tray and Host settings end with the product");
    check(m.log==list({"node:ROOT\\DISPLAY\\0004","forget:ROOT\\DISPLAY\\0004","package:oem12.inf","certificate:Root","forget-trust:Root","certificate:TrustedPublisher","forget-trust:TrustedPublisher","state"}),"the node first, then its package, then the trust, then the records");
-   check(resultJson(result)=="{\"kind\":\"host-removal-cleanup\",\"outcome\":\"cleaned\",\"reason\":\"\",\"nodes\":{\"removed\":1,\"gone\":0,\"pending\":0,\"unknown\":0,\"foreign\":0},\"packages\":{\"removed\":1,\"kept\":0,\"failed\":0},\"certificate\":\"removed\",\"certificateEntries\":2,\"state\":\"removed\"}","result shape");}
+   check(resultJson(result)=="{\"kind\":\"host-removal-cleanup\",\"outcome\":\"cleaned\",\"reason\":\"\",\"nodes\":{\"removed\":1,\"gone\":0,\"pending\":0,\"unknown\":0,\"foreign\":0},\"packages\":{\"removed\":1,\"kept\":0,\"failed\":0},\"certificate\":\"removed\",\"certificateEntries\":2,\"state\":\"removed\",\"printers\":2}","result shape");}
   // A second recorded node (an interrupted earlier install) and both driver versions in the store.
   {Machine m;m.devices[Second]={OldPackage};m.ledger.push_back({Second,false});m.store.insert(OldPackage);const auto result=cleanup(m,removal());
    check(text(result.outcome)=="cleaned"&&result.nodesRemoved==2&&result.packagesRemoved==2&&m.devices.empty()&&m.store.empty()&&m.certificates.empty(),"every recorded node and every pinned package goes");}
@@ -194,10 +196,10 @@ void removals(){
 void blocked(){
   // A stream is running: the service has not stopped. Nothing is removed.
   {Machine m;m.stopped=false;const auto result=cleanup(m,removal());
-   check(text(result.outcome)=="blocked"&&result.reason=="service_running"&&m.untouched()&&m.calls==2,"nothing is removed while the Host service runs");check(m.programsClosed==1,"the files go even then, so the programs end");}
+   check(text(result.outcome)=="blocked"&&result.reason=="service_running"&&m.untouched()&&m.printers==2&&m.calls==2,"nothing is removed while the Host service runs");check(m.programsClosed==1,"the files go even then, so the programs end");}
   // The service stopped but the stream's display layout was not put back.
   {Machine m;m.atRest=false;const auto result=cleanup(m,removal());
-   check(text(result.outcome)=="blocked"&&result.reason=="display_restore_pending"&&m.untouched()&&m.calls==3,"nothing is removed while a display layout waits to be restored");}
+   check(text(result.outcome)=="blocked"&&result.reason=="display_restore_pending"&&m.untouched()&&m.calls==3&&!m.printers&&result.printers==2,"only the printer is removed while a display layout waits to be restored");}
   // Windows keeps the node until a restart: its driver, publisher and selection stay with it.
   {Machine m;m.devices[Ours].staysUntilRestart=true;const auto result=cleanup(m,removal());
    check(text(result.outcome)=="partial"&&result.nodesPending==1&&result.nodesRemoved==0&&text(result.certificate)=="nodes"&&text(result.state)=="kept","a node that is still there stops the cleanup");

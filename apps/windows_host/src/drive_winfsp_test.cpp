@@ -145,8 +145,13 @@ struct FakeFsp {
 struct Vol {
   FSP_FILE_SYSTEM* fs; const FSP_FILE_SYSTEM_INTERFACE* t;
   explicit Vol(FakeFsp& f) : fs(f.fs), t(f.table) {}
-  NTSTATUS open(const wchar_t* n, PVOID* c, FSP_FSCTL_FILE_INFO* i) { return t->Open(fs, const_cast<PWSTR>(n), 0, 0, c, i); }
-  NTSTATUS create(const wchar_t* n, bool dir, PVOID* c, FSP_FSCTL_FILE_INFO* i) { return t->Create(fs, const_cast<PWSTR>(n), dir ? FILE_DIRECTORY_FILE : FILE_NON_DIRECTORY_FILE, 0, 0, nullptr, 0, c, i); }
+  std::wstring name;  // the last Open or Create answered: the name Windows is told ("" none)
+  template <class F> NTSTATUS answered(F&& run, FSP_FSCTL_FILE_INFO* i) {
+    std::wstring text(FSP_FSCTL_TRANSACT_PATH_SIZEMAX / sizeof(WCHAR), L'\0'); FSP_FSCTL_OPEN_FILE_INFO all{}; all.NormalizedName = text.data(); all.NormalizedNameSize = FSP_FSCTL_TRANSACT_PATH_SIZEMAX;
+    const NTSTATUS status = run(&all.FileInfo); *i = all.FileInfo; text.resize(all.NormalizedNameSize == FSP_FSCTL_TRANSACT_PATH_SIZEMAX ? 0 : all.NormalizedNameSize / sizeof(WCHAR)); name = text; return status;
+  }
+  NTSTATUS open(const wchar_t* n, PVOID* c, FSP_FSCTL_FILE_INFO* i) { return answered([&](FSP_FSCTL_FILE_INFO* info) { return t->Open(fs, const_cast<PWSTR>(n), 0, 0, c, info); }, i); }
+  NTSTATUS create(const wchar_t* n, bool dir, PVOID* c, FSP_FSCTL_FILE_INFO* i) { return answered([&](FSP_FSCTL_FILE_INFO* info) { return t->Create(fs, const_cast<PWSTR>(n), dir ? FILE_DIRECTORY_FILE : FILE_NON_DIRECTORY_FILE, 0, 0, nullptr, 0, c, info); }, i); }
   NTSTATUS sec(const wchar_t* n, UINT32* attr) { std::vector<uint8_t> sd(512); SIZE_T size = sd.size(); return t->GetSecurityByName(fs, const_cast<PWSTR>(n), attr, sd.data(), &size); }
   NTSTATUS read(PVOID c, std::string& out, UINT64 off, ULONG len) { out.assign(len, '\0'); ULONG done = 0; const NTSTATUS s = t->Read(fs, c, out.data(), off, len, &done); out.resize(done); return s; }
   NTSTATUS write(PVOID c, const std::string& data, UINT64 off, FSP_FSCTL_FILE_INFO* i, bool end = false, bool constrained = false, ULONG* done = nullptr) { ULONG d = 0; std::string copy = data; const NTSTATUS s = t->Write(fs, c, copy.data(), off, ULONG(copy.size()), end, constrained, &d, i); if (done) *done = d; return s; }
@@ -341,7 +346,7 @@ void basicFlow() {
   CHECK_EQ(v.open(L"\\docs", &ctx, &info), 0); CHECK(info.FileAttributes == FILE_ATTRIBUTE_DIRECTORY && info.FileSize == 0); CHECK_EQ(v.read(ctx, text, 0, 4), STATUS_FILE_IS_A_DIRECTORY); v.close(ctx);
   CHECK_EQ(v.open(L"\\docs\\readme.txt", &ctx, &info), 0); ULONG used = 0; std::vector<uint8_t> buffer(512); CHECK_EQ(v.t->ReadDirectory(fsp.fs, ctx, nullptr, nullptr, buffer.data(), 512, &used), STATUS_NOT_A_DIRECTORY); v.close(ctx);
   CHECK_EQ(v.open(L"\\missing.txt", &ctx, &info), STATUS_OBJECT_NAME_NOT_FOUND);
-  // Create + write + flush on close.
+  // Create + write + close.
   CHECK_EQ(v.create(L"\\docs\\new.txt", false, &ctx, &info), 0); CHECK(mem.exists("docs/new.txt") && info.FileSize == 0);
   FSP_FSCTL_FILE_INFO winfo{}; CHECK_EQ(v.write(ctx, "abcdef", 0, &winfo), 0); CHECK_EQ(winfo.FileSize, 6u);
   CHECK_EQ(v.write(ctx, "XY", 2, &winfo), 0); CHECK(mem.content("docs/new.txt") == "abXYef" && winfo.FileSize == 6);
@@ -349,15 +354,14 @@ void basicFlow() {
   CHECK_EQ(v.write(ctx, "zzzzzz", 6, &winfo, false, true, &done), 0); CHECK(done == 2 && mem.content("docs/new.txt") == "abXYefzz");                    // constrained: not past the end
   CHECK_EQ(v.write(ctx, "q", 100, &winfo, false, true, &done), 0); CHECK(done == 0);
   CHECK_EQ(mem.flushes.load(), 0u);
-  v.cleanup(ctx, L"\\docs\\new.txt", 0); CHECK_EQ(mem.flushes.load(), 1u);                  // the save is on the PC when the program closes the file
-  v.cleanup(ctx, L"\\docs\\new.txt", 0); CHECK_EQ(mem.flushes.load(), 1u);                  // nothing dirty: no second flush
+  v.cleanup(ctx, L"\\docs\\new.txt", 0); CHECK_EQ(mem.flushes.load(), 0u);                  // whole on the PC already; its disk is waited for only when a program asks
   v.close(ctx);
   CHECK_EQ(v.create(L"\\docs\\new.txt", false, &ctx, &info), STATUS_OBJECT_NAME_COLLISION);
   CHECK_EQ(v.create(L"\\nodir\\x.txt", false, &ctx, &info), STATUS_OBJECT_PATH_NOT_FOUND);
   CHECK_EQ(v.create(L"\\docs\\sub", true, &ctx, &info), 0); CHECK((info.FileAttributes & FILE_ATTRIBUTE_DIRECTORY) != 0 && mem.exists("docs/sub")); v.close(ctx);
   // Explicit Flush.
   CHECK_EQ(v.open(L"\\docs\\new.txt", &ctx, &info), 0); CHECK_EQ(v.write(ctx, "1", 0, &winfo), 0);
-  FSP_FSCTL_FILE_INFO finfo{}; CHECK_EQ(v.t->Flush(fsp.fs, ctx, &finfo), 0); CHECK_EQ(mem.flushes.load(), 2u); CHECK_EQ(v.t->Flush(fsp.fs, nullptr, &finfo), 0); v.cleanup(ctx, L"\\docs\\new.txt", 0); CHECK_EQ(mem.flushes.load(), 2u);
+  FSP_FSCTL_FILE_INFO finfo{}; CHECK_EQ(v.t->Flush(fsp.fs, ctx, &finfo), 0); CHECK_EQ(mem.flushes.load(), 1u); CHECK_EQ(v.t->Flush(fsp.fs, nullptr, &finfo), 0); v.cleanup(ctx, L"\\docs\\new.txt", 0); CHECK_EQ(mem.flushes.load(), 1u);
   v.close(ctx);
   // Times: the last write time reaches the PC, other times are accepted and ignored.
   CHECK_EQ(v.open(L"\\docs\\new.txt", &ctx, &info), 0);
@@ -367,6 +371,44 @@ void basicFlow() {
   share.unmount();
 }
 
+// Windows is told how a name is spelled on the PC, whatever letters a program used.
+void trueNames() {
+  Mem mem; FakeFsp fsp; const auto api = fsp.api(); fs::ShareFs share(api, mem, options()); std::wstring l; CHECK_EQ(share.mount(l), 0); Vol v(fsp);
+  mem.dir("Work Files"); mem.dir("Work Files/Sub"); mem.file("Work Files/Sub/Report.docx", "x"); mem.file(utf8(L"Work Files/\uD55C\uAE00 \u00C9t\u00E9.txt"), "y"); mem.file("Top.txt", "z");
+  PVOID ctx = nullptr; FSP_FSCTL_FILE_INFO info{};
+  const auto opened = [&](const wchar_t* asked) { CHECK_EQ(v.open(asked, &ctx, &info), 0); v.cleanup(ctx, const_cast<PWSTR>(asked), 0); v.close(ctx); return v.name; };
+  const auto moved = [&](const wchar_t* from, const wchar_t* to) { CHECK_EQ(v.open(from, &ctx, &info), 0); CHECK_EQ(v.t->Rename(fsp.fs, ctx, const_cast<PWSTR>(from), const_cast<PWSTR>(to), FALSE), 0); v.close(ctx); };
+  CHECK(opened(L"\\").empty());                                                                  // the root has no name of its own
+  CHECK(opened(L"\\TOP.TXT") == L"\\Top.txt");
+  // Each folder on the way is asked for once.
+  size_t before = mem.count(Op::stat); const auto asked = [&] { const size_t now = mem.count(Op::stat), count = now - before; before = now; return count; };
+  CHECK(opened(L"\\WORK FILES\\sub\\REPORT.DOCX") == L"\\Work Files\\Sub\\Report.docx"); CHECK_EQ(asked(), 3u); share.setReadOnly(false);
+  CHECK(opened(L"\\work files\\SUB\\report.docx") == L"\\Work Files\\Sub\\Report.docx"); CHECK_EQ(asked(), 1u);
+  CHECK(opened(L"\\work files") == L"\\Work Files" && opened(L"\\WORK FILES\\SUB") == L"\\Work Files\\Sub"); CHECK_EQ(asked(), 2u);
+  CHECK(opened(L"\\WORK FILES\\SUB\\report.docx") == L"\\Work Files\\Sub\\Report.docx");
+  CHECK(opened(L"\\WORK FILES\\\uD55C\uAE00 \u00C9T\u00E9.TXT") == L"\\Work Files\\\uD55C\uAE00 \u00C9t\u00E9.txt");
+  // Only the letters change: the new ones are told at once. A moved folder is known by its new name, what was below it goes with it.
+  moved(L"\\Top.txt", L"\\TOP.txt"); CHECK(mem.nameOf("top.txt") == "TOP.txt" && opened(L"\\top.txt") == L"\\TOP.txt");
+  moved(L"\\Work Files", L"\\WORK files"); CHECK(opened(L"\\work files\\sub\\report.docx") == L"\\WORK files\\Sub\\Report.docx");
+  moved(L"\\work files\\sub", L"\\Moved"); CHECK(opened(L"\\MOVED\\REPORT.docx") == L"\\Moved\\Report.docx");
+  // Made here: as the program wrote it, in the folder's own letters.
+  CHECK_EQ(v.create(L"\\MOVED\\New One", true, &ctx, &info), 0); v.close(ctx); CHECK(v.name == L"\\Moved\\New One" && opened(L"\\moved\\NEW ONE") == L"\\Moved\\New One");
+  CHECK_EQ(v.create(L"\\moved\\new one\\a.TXT", false, &ctx, &info), 0); v.close(ctx); CHECK(v.name == L"\\Moved\\New One\\a.TXT");
+  CHECK_EQ(v.create(L"\\moved\\new one\\A.txt", false, &ctx, &info), STATUS_OBJECT_NAME_COLLISION); CHECK(v.name.empty());
+  // A folder deleted and made again has the letters of the new one.
+  mem.nodes.erase(lowerKey("Moved/New One/a.TXT")); CHECK_EQ(v.open(L"\\Moved\\New One", &ctx, &info), 0); v.cleanup(ctx, L"\\Moved\\New One", FspCleanupDelete); v.close(ctx); CHECK(!mem.exists("Moved/New One"));
+  CHECK_EQ(v.create(L"\\Moved\\NEW one", true, &ctx, &info), 0); v.close(ctx); CHECK(opened(L"\\moved\\new one") == L"\\Moved\\NEW one");
+  // Somebody changes a folder's letters on the PC: what is told stays the same while something in it is open here, or the
+  // windows that show it would miss its changes. Then the new ones count.
+  mem.dir("Plans"); mem.dir("Plans/Old"); mem.file("Plans/Old/a.txt", "a"); PVOID held = nullptr; CHECK_EQ(v.open(L"\\plans\\old", &held, &info), 0); CHECK(v.name == L"\\Plans\\Old");
+  mem.nodes[lowerKey("Plans")].name = "PLANS"; mem.nodes[lowerKey("Plans/Old")].name = "OLD"; share.setReadOnly(false);
+  CHECK(opened(L"\\plans") == L"\\Plans" && opened(L"\\plans\\old") == L"\\Plans\\Old" && opened(L"\\plans\\old\\A.TXT") == L"\\Plans\\Old\\a.txt");
+  v.close(held); CHECK(opened(L"\\plans") == L"\\PLANS" && opened(L"\\plans\\old\\a.txt") == L"\\PLANS\\OLD\\a.txt");
+  // An answer that is another name (a short 8.3 one) is not told. Too little room: nothing is, and nothing is written past it.
+  mem.nodes[lowerKey("LONGNA~1.TXT")] = mem.nodes[lowerKey("top.txt")]; mem.nodes[lowerKey("LONGNA~1.TXT")].name = "Long name.txt"; CHECK(opened(L"\\longna~1.txt") == L"\\longna~1.txt");
+  { wchar_t room[4]{L'q', L'q', L'q', L'q'}; FSP_FSCTL_OPEN_FILE_INFO all{}; all.NormalizedName = room; all.NormalizedNameSize = 3 * sizeof(WCHAR); CHECK_EQ(v.t->Open(fsp.fs, const_cast<PWSTR>(L"\\top.txt"), 0, 0, &ctx, &all.FileInfo), 0); v.close(ctx); CHECK(room[0] == L'q' && room[3] == L'q' && all.NormalizedNameSize == 3 * sizeof(WCHAR)); }
+  share.unmount();
+}
 void sizesAndTruncation() {
   Mem mem; FakeFsp fsp; const auto api = fsp.api(); fs::ShareFs share(api, mem, options()); std::wstring l; CHECK_EQ(share.mount(l), 0); Vol v(fsp);
   mem.file("f.bin", "0123456789"); PVOID ctx = nullptr; FSP_FSCTL_FILE_INFO info{};
@@ -694,7 +736,7 @@ void bridgeAndHelper() {
   // A read inside the VM goes helper -> service -> relay (the PC) and back.
   PVOID ctx = nullptr; FSP_FSCTL_FILE_INFO info{}; std::string text;
   CHECK_EQ(v.open(L"\\docs\\a.txt", &ctx, &info), 0); CHECK_EQ(v.read(ctx, text, 0, 64), 0); CHECK(text == "from the pc");
-  CHECK_EQ(v.write(ctx, "X", 0, &info), 0); CHECK(pc.content("docs/a.txt") == "Xrom the pc"); v.cleanup(ctx, L"\\docs\\a.txt", 0); CHECK(pc.flushes >= 1); v.close(ctx);
+  CHECK_EQ(v.write(ctx, "X", 0, &info), 0); CHECK(pc.content("docs/a.txt") == "Xrom the pc"); CHECK_EQ(v.t->Flush(fsp.fs, ctx, &info), 0); v.cleanup(ctx, L"\\docs\\a.txt", 0); CHECK_EQ(pc.flushes.load(), 1u); v.close(ctx);
   CHECK(bridge.served() >= 4);                                                                          // stat, read, write, flush
   const auto countOf = [&](const char* name) { const auto log = fsp.log(); return std::count(log.begin(), log.end(), std::string(name)); };
   // A second share with a failing mount (no letter) is reported and forgotten.
@@ -835,8 +877,10 @@ void flushDoesNotForgetConcurrentWrite() {
   // The first flush is pending while a later write has already completed.
   CHECK_EQ(v.write(ctx, "Y", 1, &info), 0); backend.release(); CHECK_EQ(pending.get(), 0);
   CHECK_EQ(pc.flushes.load(), 1u); CHECK(pc.content("a.txt") == "XYc");
-  v.cleanup(ctx, L"\\a.txt", 0); CHECK_EQ(pc.flushes.load(), 2u);
-  v.close(ctx); share.unmount();
+  // The later write is not marked as saved: a flush of the whole volume sends it once more.
+  CHECK_EQ(v.t->Flush(fsp.fs, nullptr, &info), 0); CHECK_EQ(pc.flushes.load(), 2u);
+  CHECK_EQ(v.t->Flush(fsp.fs, nullptr, &info), 0); CHECK_EQ(pc.flushes.load(), 2u);
+  v.cleanup(ctx, L"\\a.txt", 0); v.close(ctx); share.unmount();
 }
 
 void lateMountIsCancelled() {
@@ -1058,10 +1102,11 @@ void helperQueuesAreBounded() {
 // ---- the orchestrator with a fake WinFsp mounter ------------------------------------------
 class FakeLink final : public Link {
  public:
-  std::mutex mutex; std::condition_variable changed; std::vector<std::string> texts; bool aborted = false, started = false; Channel::Text text; Channel::Binary binary; Channel::Closed closed;
-  void start(const Credentials&, const std::string&, const std::string&, Channel::Text t, Channel::Binary b, Channel::Closed c) override { text = std::move(t); binary = std::move(b); closed = std::move(c); started = true; }
+  std::mutex mutex; std::condition_variable changed; std::vector<std::string> texts; bool aborted = false, started = false, refuse = false; int starts = 0; std::vector<std::vector<uint8_t>> binaries; Channel::Text text; Channel::Binary binary; Channel::Closed closed;
+  void start(const Credentials&, const std::string&, const std::string&, Channel::Text t, Channel::Binary b, Channel::Closed c) override { { std::lock_guard lock(mutex); aborted = false; texts.clear(); binaries.clear(); } text = std::move(t); binary = std::move(b); closed = std::move(c); started = true; ++starts; }
+  bool refused() const override { return refuse; }
   bool sendText(std::string value) override { std::lock_guard lock(mutex); if (aborted) return false; texts.push_back(std::move(value)); changed.notify_all(); return true; }
-  bool sendBinary(std::vector<uint8_t>) override { return !aborted; }
+  bool sendBinary(std::vector<uint8_t> value) override { std::lock_guard lock(mutex); if (aborted) return false; binaries.push_back(std::move(value)); changed.notify_all(); return true; }
   void abort() override { { std::lock_guard lock(mutex); aborted = true; } changed.notify_all(); }
   void stop() override { abort(); if (closed) closed(); }
   std::optional<std::string> wait(const std::function<bool(const std::string&)>& match, int ms = 5000) { std::unique_lock lock(mutex); std::optional<std::string> found; changed.wait_for(lock, std::chrono::milliseconds(ms), [&] { for (const auto& item : texts) if (match(item)) { found = item; return true; } return false; }); return found; }
@@ -1076,9 +1121,10 @@ class FakeMounter final : public Mounter {
 };
 class FakeFs final : public fs::FsMounter {
  public:
-  std::mutex mutex; bool usable = true; std::vector<std::vector<fs::FsShare>> mapped; std::vector<std::vector<std::string>> unmapped; std::vector<std::pair<std::string, bool>> readOnly; int stops = 0; Backend* backend = nullptr; char next = 'Z'; std::function<void()> lost;
+  std::mutex mutex; bool usable = true; std::vector<std::vector<fs::FsShare>> mapped; std::vector<std::vector<std::string>> unmapped; std::vector<std::pair<std::string, bool>> readOnly; int stops = 0; Backend* backend = nullptr; char next = 'Z'; std::function<void()> lost, mapping;
   bool available() override { return usable; }
   std::vector<fs::FsMountResult> map(DWORD, Backend& b, const std::vector<fs::FsShare>& shares) override {
+    std::function<void()> first; { std::lock_guard lock(mutex); first = mapping; } if (first) first();
     std::lock_guard lock(mutex); backend = &b; mapped.push_back(shares); std::vector<fs::FsMountResult> out;
     for (const auto& s : shares) { fs::FsMountResult r; r.token = s.token; if (s.label == "NoLetter") { r.error = "drive_letter_unavailable"; r.status = uint32_t(STATUS_NO_SUCH_DEVICE); } else if (s.label == "Broken") { r.error = "drive_map_failed"; r.status = uint32_t(STATUS_ACCESS_DENIED); } else r.letter = std::string(1, next--); out.push_back(r); }
     return out; }
@@ -1165,6 +1211,122 @@ void orchestrator() {
     std::function<void()> lost; { std::lock_guard lock(fsm.mutex); lost = fsm.lost; } CHECK(static_cast<bool>(lost));
     if (lost) lost(); CHECK(link.aborted);
     redirection.stop();
+  }
+}
+
+// ---- drive-hold-v1: the drives outlive a channel that only lost its transport ------------------
+void holds() {
+  Credentials credentials; credentials.origin = L"https://broker.example"; credentials.token = std::string(43, 'a');
+  const std::string session = "11111111-2222-3333-4444-555555555555", url = "wss://broker.example/api/v1/hosts/sessions/" + session + "/drive";
+  const std::string both = "{\"type\":\"drive.shares\",\"shares\":[{\"id\":\"docs\",\"name\":\"Documents\",\"readOnly\":false},{\"id\":\"pics\",\"name\":\"Pictures\",\"readOnly\":true}]}";
+  const std::string one = "{\"type\":\"drive.shares\",\"shares\":[{\"id\":\"docs\",\"name\":\"Documents\",\"readOnly\":true}]}";
+  struct Rig {
+    FakeLink* link; FakeFs* fs; FakeMounter* dav; std::unique_ptr<Redirection> drives; std::mutex mutex; std::vector<bool> ends;
+    Rig(bool listens = true) {
+      auto l = std::make_unique<FakeLink>(); auto m = std::make_unique<FakeMounter>(); auto f = std::make_unique<FakeFs>(); link = l.get(); fs = f.get(); dav = m.get();
+      drives = std::make_unique<Redirection>(std::move(l), std::move(m), std::chrono::milliseconds(3000), std::move(f));
+      if (listens) drives->onEnded([this](bool transient) { std::lock_guard lock(mutex); ends.push_back(transient); });
+    }
+    std::vector<bool> ended() { std::lock_guard lock(mutex); return ends; }
+    size_t unmapped() { std::lock_guard lock(fs->mutex); return fs->unmapped.size(); }
+    size_t mapped() { std::lock_guard lock(fs->mutex); return fs->mapped.size(); }
+    int stops() { std::lock_guard lock(fs->mutex); return fs->stops; }
+    size_t sent() { std::lock_guard lock(link->mutex); return link->binaries.size(); }
+    bool said(const std::string& text) { return link->wait([&](const std::string& item) { return item.find(text) != std::string::npos; }).has_value(); }
+    std::future<Result> write(const std::string& share, uint8_t value) { Call call; call.op = Op::write; call.share = share; call.path = "a.bin"; call.offset = 3; call.data = {value}; return fs->backend->submit(call); }
+    void done(uint32_t id) { link->text("{\"type\":\"drive.response\",\"id\":" + std::to_string(id) + ",\"ok\":true}"); }
+  };
+  const std::string letters = "{\"id\":\"docs\",\"state\":\"mapped\",\"letter\":\"Z\"},{\"id\":\"pics\",\"state\":\"mapped\",\"letter\":\"Y\"}";
+  const auto waits = [](std::future<Result>& future) { return future.wait_for(std::chrono::milliseconds(0)) == std::future_status::timeout; };
+  const auto begin = [&](Rig& rig) { rig.drives->start(credentials, session, url, 1, true); rig.link->text(readyJson(session)); rig.link->text(both); CHECK(rig.said(letters)); };
+  // 1. A copy over a lost channel: the write that had no answer is sent again, the drives never left.
+  {
+    Rig rig; begin(rig); const auto docs = rig.drives->token("docs"), pics = rig.drives->token("pics");
+    auto before = rig.write("docs", 7); CHECK(rig.sent() == 1);
+    rig.link->text("{\"type\":\"drive.error\",\"reason\":\"drive_stream_away\"}"); CHECK(rig.link->aborted); rig.link->closed();
+    CHECK(rig.ended() == std::vector<bool>{true} && rig.drives->held());
+    auto during = rig.write("docs", 8);
+    // A dial that fails changes nothing.
+    rig.drives->redial(); rig.link->closed(); CHECK(rig.ended() == (std::vector<bool>{true, true}) && rig.drives->held() && waits(before) && waits(during));
+    rig.drives->redial(); CHECK(rig.link->starts == 3);
+    // Nothing is asked before the client has offered its folders on this channel.
+    rig.link->text(readyJson(session)); Sleep(50); CHECK(rig.sent() == 0 && rig.drives->held());
+    rig.link->text(both); CHECK(!rig.drives->held() && rig.sent() == 2 && rig.said(letters));
+    { std::lock_guard lock(rig.link->mutex); CHECK(rig.link->binaries.size() == 2 && rig.link->binaries[0].back() == 7 && rig.link->binaries[1].back() == 8 && rig.link->binaries[0][1] == 3 && rig.link->binaries[1][1] == 4); }
+    rig.done(3); rig.done(4); CHECK(before.get().ok() && during.get().ok());
+    CHECK(rig.unmapped() == 0 && rig.mapped() == 1 && rig.stops() == 0 && rig.drives->token("docs") == docs && rig.drives->token("pics") == pics);
+    // The next loss is held again. A folder that is not offered any more goes, a mode that changed is applied.
+    rig.link->closed(); CHECK(rig.drives->held()); rig.drives->redial(); rig.link->text(readyJson(session)); rig.link->text(one);
+    CHECK(eventually([&] { std::lock_guard lock(rig.fs->mutex); return rig.fs->unmapped.size() == 1 && rig.fs->readOnly.size() == 1; }));
+    { std::lock_guard lock(rig.fs->mutex); CHECK(rig.fs->unmapped[0] == std::vector<std::string>{pics} && rig.fs->readOnly[0] == (std::pair<std::string, bool>{docs, true})); }
+    // The stream ends while the drives wait: at once as always.
+    rig.link->closed(); CHECK(rig.drives->held()); auto left = rig.write("docs", 9); const auto at = GetTickCount64(); rig.drives->stop();
+    CHECK(left.get().error == "drive_unavailable" && GetTickCount64() - at < 2000 && rig.unmapped() == 2 && rig.stops() == 1 && rig.ended().size() == 4);
+  }
+  // 2. No channel comes back in time: the drives end, what waited fails, and a later channel maps the folders as new.
+  {
+    Rig rig; rig.drives->holdFor(std::chrono::milliseconds(150)); begin(rig); auto waiting = rig.write("docs", 1); rig.link->closed();
+    CHECK(waiting.get().error == "drive_unavailable"); CHECK(eventually([&] { return rig.unmapped() == 1 && rig.stops() == 1; })); CHECK(!rig.drives->held());
+    { std::lock_guard lock(rig.fs->mutex); CHECK(rig.fs->unmapped[0].size() == 2); rig.fs->next = 'Z'; }
+    rig.drives->redial(); rig.link->text(readyJson(session)); rig.link->text(both); CHECK(rig.said(letters) && rig.mapped() == 2);
+    auto next = rig.write("docs", 2); rig.done(1); CHECK(next.get().ok()); rig.drives->stop();
+  }
+  // 3. The time ends while the next channel is on its way, before or after it is ready: it goes on as a fresh one.
+  for (const bool readyFirst : {false, true}) {
+    Rig rig; rig.drives->holdFor(std::chrono::milliseconds(150)); begin(rig); auto waiting = rig.write("docs", 1); rig.link->closed();
+    rig.drives->redial(); if (readyFirst) rig.link->text(readyJson(session));
+    CHECK(waiting.get().error == "drive_unavailable"); CHECK(eventually([&] { return rig.unmapped() >= 1; })); CHECK(!rig.link->aborted && rig.stops() == 0);
+    { std::lock_guard lock(rig.fs->mutex); rig.fs->next = 'Z'; }
+    if (!readyFirst) rig.link->text(readyJson(session));
+    rig.link->text(both); CHECK(rig.said(letters) && rig.mapped() == 2);
+    auto next = rig.write("docs", 2); CHECK(rig.sent() == 1); rig.done(2); CHECK(next.get().ok()); rig.drives->stop();
+  }
+  // 4. Ends that are final: a refusal of the next dial, a reason of the pair's own, the helper that ended, a PC that did not answer.
+  {
+    Rig rig; begin(rig); rig.link->closed(); CHECK(rig.drives->held()); rig.link->refuse = true; rig.drives->redial(); rig.link->closed();
+    CHECK(!rig.drives->held() && rig.ended() == (std::vector<bool>{true, false})); CHECK(eventually([&] { return rig.unmapped() == 1 && rig.stops() == 1; }));
+  }
+  {
+    Rig rig; begin(rig); rig.link->text("{\"type\":\"drive.error\",\"reason\":\"drive_policy_changed\"}"); rig.link->closed();
+    CHECK(!rig.drives->held() && rig.ended() == std::vector<bool>{false}); CHECK(eventually([&] { return rig.unmapped() == 1; }));
+  }
+  {
+    Rig rig; begin(rig); rig.link->closed(); CHECK(rig.drives->held()); auto waiting = rig.write("docs", 1);
+    std::function<void()> lost; { std::lock_guard lock(rig.fs->mutex); lost = rig.fs->lost; } lost();
+    CHECK(!rig.drives->held() && waiting.get().error == "drive_unavailable" && rig.ended() == (std::vector<bool>{true, false}));
+  }
+  {
+    Rig rig; begin(rig); rig.link->text("{\"type\":\"drive.error\",\"reason\":\"drive_timeout\"}"); rig.link->closed();
+    CHECK(!rig.drives->held() && rig.ended() == std::vector<bool>{true}); CHECK(eventually([&] { return rig.unmapped() == 1; }));
+  }
+  // 5. A session that does not dial again holds nothing, and neither does one whose only drives are WebDAV ones.
+  { Rig rig(false); begin(rig); rig.link->closed(); CHECK(!rig.drives->held()); CHECK(eventually([&] { return rig.unmapped() == 1; })); }
+  {
+    Rig rig; rig.fs->usable = false; rig.drives->start(credentials, session, url, 1, true); rig.link->text(readyJson(session)); rig.link->text(one); CHECK(rig.said("\"state\":\"mapped\""));
+    rig.link->closed(); CHECK(!rig.drives->held()); CHECK(eventually([&] { std::lock_guard lock(rig.dav->mutex); return rig.dav->unmapped.size() == 1; }));
+  }
+  // 6. A WebDAV drive beside a held one goes at once and is mapped again.
+  {
+    Rig rig; rig.drives->start(credentials, session, url, 1, true); rig.link->text(readyJson(session));
+    const std::string mixed = "{\"type\":\"drive.shares\",\"shares\":[{\"id\":\"docs\",\"name\":\"Documents\",\"readOnly\":false},{\"id\":\"dav\",\"name\":\"Broken\",\"readOnly\":false}]}";
+    rig.link->text(mixed); CHECK(rig.said("{\"id\":\"docs\",\"state\":\"mapped\"") && rig.said("{\"id\":\"dav\",\"state\":\"mapped\""));
+    const auto docs = rig.drives->token("docs"), dav = rig.drives->token("dav"); rig.link->closed(); CHECK(rig.drives->held());
+    CHECK(eventually([&] { std::lock_guard lock(rig.dav->mutex); return rig.dav->unmapped.size() == 1 && rig.dav->unmapped[0] == std::vector<std::string>{dav}; }));
+    rig.drives->redial(); rig.link->text(readyJson(session)); rig.link->text(mixed); CHECK(rig.said("{\"id\":\"dav\",\"state\":\"mapped\"")); CHECK(rig.drives->token("docs") == docs && rig.drives->token("dav") != dav && rig.unmapped() == 0);
+    rig.drives->stop();
+  }
+  // 7. A folder is being mapped when the channel is lost and is there before the next one is ready: the relay takes
+  // nothing from this side until then, so the client hears of it after its own offer.
+  {
+    Rig rig; rig.drives->start(credentials, session, url, 1, true); rig.link->text(readyJson(session)); rig.link->text(one); CHECK(rig.said("{\"id\":\"docs\",\"state\":\"mapped\",\"letter\":\"Z\"}"));
+    std::promise<void> entered, go; auto held = go.get_future().share(); std::atomic<bool> told{false};
+    { std::lock_guard lock(rig.fs->mutex); rig.fs->mapping = [&, held] { if (!told.exchange(true)) entered.set_value(); held.wait(); }; }
+    rig.link->text(both); CHECK(entered.get_future().wait_for(std::chrono::seconds(5)) == std::future_status::ready);
+    rig.link->closed(); CHECK(rig.drives->held()); rig.drives->redial(); go.set_value();
+    CHECK(eventually([&] { return rig.mapped() == 2; })); Sleep(50);
+    { std::lock_guard lock(rig.link->mutex); CHECK(rig.link->texts.empty() && !rig.link->aborted); }
+    rig.link->text(readyJson(session)); Sleep(50); { std::lock_guard lock(rig.link->mutex); CHECK(rig.link->texts.empty()); }
+    rig.link->text(both); CHECK(rig.said(letters) && rig.unmapped() == 0 && rig.mapped() == 2); rig.drives->stop();
   }
 }
 
@@ -1300,7 +1462,7 @@ void realWinFsp() {
 
 int main() {
   WSADATA data{}; WSAStartup(MAKEWORD(2, 2), &data);
-  const std::vector<std::pair<const char*, void (*)()>> sections{{"rules", rules}, {"wire", wireChecks}, {"mount", mountAndSecurity}, {"security", securityDescriptor}, {"basic", basicFlow}, {"sizes", sizesAndTruncation}, {"readahead", readAhead}, {"office", officePatterns}, {"directories", directories}, {"readonly", readOnlyShare}, {"failures", failuresAndRevocation}, {"caches", cachesAndIdentity}, {"listing-caches", listingCaches}, {"descriptors", openDescriptorsStayCurrent}, {"open-rename", openDescendantsFollowRename}, {"bounds-flush", boundsAndVolumeFlush}, {"bridge", bridgeAndHelper}, {"append-race", concurrentAppendsKeepBothWrites}, {"mutation-window", mutationGateKeepsChunkWindowAndBoundsWait}, {"flush-write-race", flushDoesNotForgetConcurrentWrite}, {"late-mount", lateMountIsCancelled}, {"helper", helperLossAndMissingWinFsp}, {"queued-bridge", queuedBridgeCalls}, {"startup-recovery", mounterStartupAndRecovery}, {"frame-serialization", helperFramesAreSerialized}, {"queue-bounds", helperQueuesAreBounded}, {"orchestrator", orchestrator}, {"installer", installer}, {"real", realWinFsp}};
+  const std::vector<std::pair<const char*, void (*)()>> sections{{"rules", rules}, {"wire", wireChecks}, {"mount", mountAndSecurity}, {"security", securityDescriptor}, {"basic", basicFlow}, {"names", trueNames}, {"sizes", sizesAndTruncation}, {"readahead", readAhead}, {"office", officePatterns}, {"directories", directories}, {"readonly", readOnlyShare}, {"failures", failuresAndRevocation}, {"caches", cachesAndIdentity}, {"listing-caches", listingCaches}, {"descriptors", openDescriptorsStayCurrent}, {"open-rename", openDescendantsFollowRename}, {"bounds-flush", boundsAndVolumeFlush}, {"bridge", bridgeAndHelper}, {"append-race", concurrentAppendsKeepBothWrites}, {"mutation-window", mutationGateKeepsChunkWindowAndBoundsWait}, {"flush-write-race", flushDoesNotForgetConcurrentWrite}, {"late-mount", lateMountIsCancelled}, {"helper", helperLossAndMissingWinFsp}, {"queued-bridge", queuedBridgeCalls}, {"startup-recovery", mounterStartupAndRecovery}, {"frame-serialization", helperFramesAreSerialized}, {"queue-bounds", helperQueuesAreBounded}, {"orchestrator", orchestrator}, {"holds", holds}, {"installer", installer}, {"real", realWinFsp}};
   try { for (const auto& [name, run] : sections) { try { std::cerr << "[" << name << "]\n"; run(); } catch (const std::exception& error) { ++failures; std::cerr << "FAIL exception in " << name << ": " << error.what() << "\n"; } } }
   catch (const std::exception& error) { ++failures; std::cerr << "FAIL exception: " << error.what() << "\n"; }
   std::cout << "winfsp drive backend checks: " << checks << ", failures: " << failures << "\n";

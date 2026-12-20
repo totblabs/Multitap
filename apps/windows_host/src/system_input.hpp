@@ -56,7 +56,7 @@ namespace host::sysinput {
 //  17 not injected because the input desktop was not the user's (secure desktop)
 //  18 the injector was started; value = worker level | reason << 4
 //     (reason 1 the worker is not elevated, 2 an elevated worker and UAC prompts
-//      on the user's desktop)
+//      on the user's desktop, 3 a window came that the worker cannot reach)
 //  19 the injector could not be started (the worker injects as before)
 //  20 written to the injector by the service    21 the service's write failed
 //  22 input the service gave the worker because no injector was alive
@@ -71,7 +71,9 @@ inline constexpr uint32_t record246Received = 11, record246Injected = 12, record
     record246StartFailed = 19, record246Routed = 20, record246WriteFailed = 21, record246FellBack = 22,
     record246TrackDropped = 23, record246TrackAsked = 24;
 
-// Why a stream gets the injector. Decided once, when the stream's relay starts.
+// Why a stream gets the injector when its relay starts. One that begins without it gets it for the rest of the
+// stream as soon as its worker meets a window it cannot reach (controlReach): an administrator's worker, and the
+// windows Windows itself shows on the user's desktop.
 //   worker below High (a standard user): always; no elevated window and no UAC
 //     prompt on the user's desktop can be operated by it;
 //   worker at High (an administrator's elevated token): only when Windows shows
@@ -92,6 +94,9 @@ inline constexpr Need systemInputNeed(uint32_t workerLevel, bool promptOnSecureD
 // The marker the service sets on an input it wrote to the injector, for the
 // worker. A client's own field of that name never reaches a worker.
 inline constexpr char workerMarker[] = "systemInput";
+// The worker tells the service that a window in front, or where the client points, is above it
+// (input_reach.hpp): this stream needs the injector although it began without one.
+inline constexpr char controlReach[] = "worker.input.reach";
 // The worker tells the service which rectangle of the desktop the stream's
 // picture is (it follows mode changes); the service hands it to the injector.
 inline constexpr char controlArea[] = "worker.input.area";
@@ -266,6 +271,7 @@ struct ServiceCounts { uint32_t routed = 0, writeFailed = 0, fellBack = 0, track
 class ServiceSystemInput {
  public:
   using Clock = std::chrono::steady_clock;
+  static constexpr uint32_t askLimit = 8;                            // injectors asked for by the worker of one stream
   static constexpr size_t pendingLimit = 512;                       // inputs waiting for the worker's placement
   static constexpr auto pendingAge = std::chrono::milliseconds(2000);  // a placement that takes longer is not waited for
 
@@ -310,6 +316,14 @@ class ServiceSystemInput {
     if (type.rfind(controlPrefix, 0) != 0) return false;
     if (session.empty() || value.get("sessionId").string() != session) return true;
     if (type == controlTrack) { placed(value); return true; }
+    if (type == controlReach) {
+      double worker = 0, window = 0;
+      if (!secure::detail::wholeNumber(value.get("worker"), 0, 15, worker) || !secure::detail::wholeNumber(value.get("window"), 0, 15, window) ||
+          !secure::inputUnreachable(uint32_t(worker), uint32_t(window))) return true;
+      std::lock_guard<std::mutex> lock(mutex_);
+      if (!closed_ && !(helper_ && !broken_ && helper_->alive()) && asks_ < askLimit) { ++asks_; ask_ = Reach{uint32_t(worker), uint32_t(window)}; }
+      return true;
+    }
     if (type != controlArea) return true;
     double edge[4] = {};
     const char* names[4] = {"left", "top", "right", "bottom"};
@@ -322,6 +336,10 @@ class ServiceSystemInput {
     if (helper_ && !broken_ && !helper_->send(area_)) broken_ = true;
     return true;
   }
+
+  // Relay thread, after consume(): the worker met a window it cannot reach and no injector is alive.
+  struct Reach { uint32_t worker, window; };
+  std::optional<Reach> takeAsk() { std::lock_guard<std::mutex> lock(mutex_); return std::exchange(ask_, std::nullopt); }
 
   // Control path (any thread). `command` is an input or input.reset on its way to
   // the worker. true: it was written to the injector, and `command` now carries
@@ -438,7 +456,8 @@ class ServiceSystemInput {
   std::deque<Pending> pending_;
   SecureSink secure_;
   ServiceCounts counts_;
-  uint32_t seq_ = 0;
+  uint32_t seq_ = 0, asks_ = 0;
+  std::optional<Reach> ask_;
   bool broken_ = false, closed_ = false, wanted_ = false, tracks_ = false;
 };
 }  // namespace host::sysinput

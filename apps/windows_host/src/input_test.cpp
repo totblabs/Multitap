@@ -169,6 +169,38 @@ void keypadFollowsTheClient() {
   require(events.size() == 2 && scanDown(events[0], 0x4b), "A keypad key without a reader was changed");
   std::cout << "{\"kind\":\"keypad-follows-client\",\"passed\":true}\n";
 }
+// Another process injects from now on (system_input.hpp): what was pressed here is let go of here when the user lets
+// go of it there, a finger that is down here ends, and what was never pressed here injects nothing.
+void handedOver() {
+  std::vector<INPUT> events; std::vector<std::vector<POINTER_TOUCH_INFO>> touches; bool refuse = false;
+  const TouchInjectionBackend fingers{[] { return true; }, [&](const std::vector<POINTER_TOUCH_INFO>& frame) { touches.push_back(frame); return DWORD(0); }};
+  RemoteInput input([&](INPUT& event) -> UINT { if (refuse) return 0; events.push_back(event); return 1; }, false, [] { return RECT{0, 0, 1000, 500}; }, fingers);
+  input.area(RECT{0, 0, 1000, 500});
+  const auto say = [](const char* text) { return JsonParser::parse(text); };
+  require(!input.aimed(), "A position before the client pointed anywhere");
+  require(input.apply(key(VK_LSHIFT, true, 0x2a)) && input.apply(key('A', true, 0x1e)) && input.apply(say(R"({"event":"button","button":"left","down":true,"x":0.5,"y":0.5})")), "The presses before the hand-over");
+  require(input.touch(say(R"({"type":"input","event":"touch","contacts":[{"id":7,"phase":"down","x":0,"y":1}]})")) && input.touchHeld() == 1, "The finger before the hand-over");
+  require(input.aimed() && input.aimed()->x == 0 && input.aimed()->y == 499, "A finger does not say where the client points");
+  require(input.pending() == 3, "The held input before the hand-over");
+  events.clear(); touches.clear();
+  input.injectedElsewhere(key('B', true, 0x30)); input.injectedElsewhere(key('B', false, 0x30)); input.injectedElsewhere(say(R"({"event":"button","button":"right","down":false})"));
+  input.injectedElsewhere(say(R"({"event":"move","x":0.1,"y":0.1})"));
+  require(events.empty() && input.pending() == 3, "Input of another process was injected here as well");
+  input.injectedElsewhere(key(VK_LSHIFT, false, 0x22a));
+  require(events.empty() && input.pending() == 3, "A Shift lifted around a keypad key counted as let go");
+  input.injectedElsewhere(key('A', false, 0x1e));
+  require(events.size() == 1 && events[0].ki.wScan == 0x1e && (events[0].ki.dwFlags & KEYEVENTF_KEYUP) && input.pending() == 2, "The key pressed here was not let go of here");
+  input.injectedElsewhere(say(R"({"event":"button","button":"left","down":false})"));
+  require(events.size() == 2 && events[1].type == INPUT_MOUSE && events[1].mi.dwFlags == MOUSEEVENTF_LEFTUP && input.pending() == 1, "The button pressed here was not let go of here");
+  input.injectedElsewhere(say(R"({"type":"input","event":"touch","contacts":[{"id":7,"phase":"move","x":0.1,"y":0.9}]})"));
+  require(touches.size() == 1 && touches[0].size() == 1 && (touches[0][0].pointerInfo.pointerFlags & (POINTER_FLAG_UP | POINTER_FLAG_CANCELED)) == (POINTER_FLAG_UP | POINTER_FLAG_CANCELED) && input.touchHeld() == 0, "The finger that was down here did not end");
+  input.injectedElsewhere(say(R"({"type":"input","event":"touch","contacts":[{"id":7,"phase":"up","x":0.1,"y":0.9}]})"));
+  require(touches.size() == 1, "A finger that had ended was ended again");
+  refuse = true; input.injectedElsewhere(key(VK_LSHIFT, false, 0x2a));
+  require(input.pending() == 1, "A release Windows refused was forgotten");
+  refuse = false; input.retry();
+  require(input.pending() == 0 && (events.back().ki.dwFlags & KEYEVENTF_KEYUP) && events.back().ki.wScan == 0x2a, "A release Windows refused was not tried again");
+}
 void idleReleaseRetry() {
   std::atomic<unsigned> calls{0}, releases{0};
   std::atomic<bool> deny{true};
@@ -346,7 +378,7 @@ class OwnWindowTest {
 }
 int wmain(int argc, wchar_t** argv) {
   try {
-    if (argc == 1) { simulated(); keypadFollowsTheClient(); idleReleaseRetry(); concurrentReleaseRetry(); return 0; }
+    if (argc == 1) { simulated(); keypadFollowsTheClient(); handedOver(); idleReleaseRetry(); concurrentReleaseRetry(); return 0; }
     if (argc == 2 && std::wstring(argv[1]) == L"--own-window-os") { check(OleInitialize(nullptr), "Own-window COM/IME initialization"); try { OwnWindowTest test; test.run(); } catch (...) { OleUninitialize(); throw; } OleUninitialize(); return 0; }
     if (argc == 2 && std::wstring(argv[1]) == L"--own-window-keypad") { check(OleInitialize(nullptr), "Own-window COM/IME initialization"); try { OwnWindowTest test; test.keypad(); } catch (...) { OleUninitialize(); throw; } OleUninitialize(); return 0; }
     std::cerr << "Use no argument for simulation, --own-window-os for the explicit native EDIT/IME test or --own-window-keypad for the keypad and NumLock in a real window.\n"; return 2;

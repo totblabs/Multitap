@@ -185,6 +185,54 @@ void main() {
     expect(next['textureWaitUs'], 4000);
   });
 
+  test('a window tells what could hold the app\'s thread, once', () {
+    final window = StreamStatsWindow(firstPeriod: const Duration(seconds: 10));
+    StreamStatsSample told({
+      int? wlan,
+      int? gpu,
+      int? held,
+      int? kind,
+      int? message,
+    }) => StreamStatsSample(
+          width: 1264,
+          height: 760,
+          decodedFps: 60,
+          wlanAnswerMs: wlan,
+          gpuPrepareMs: gpu,
+          heldCallMs: held,
+          heldCall: kind,
+          heldMessage: message,
+        );
+    window.add(told(gpu: 0, held: 640, kind: 1), 0);
+    window.add(told(wlan: 7400, held: 300, kind: 10, message: 15), 1000000);
+    window.add(told(), 2000000);
+    final report = window.take(10000000)!;
+    expect(report['wlanAnswerMs'], 7400);
+    expect(report['gpuPrepareMs'], 0);
+    expect(report['heldCallMs'], 640, reason: 'the longest');
+    expect(report['heldCall'], 1, reason: 'and its own kind');
+    expect(report.containsKey('heldMessage'), isFalse);
+    const keys = [
+      'wlanAnswerMs',
+      'gpuPrepareMs',
+      'heldCallMs',
+      'heldCall',
+      'heldMessage',
+    ];
+    expect(streamStatsFields, containsAll(keys));
+    final server = File('../../server/src/client-diagnostics.mjs').readAsStringSync();
+    for (final key in keys) {
+      expect(server, contains("'$key'"), reason: 'the broker keeps $key');
+    }
+    window.add(told(), 11000000);
+    final quiet = window.take(21000000)!;
+    for (final key in keys) {
+      expect(quiet.containsKey(key), isFalse, reason: key);
+    }
+    window.add(told(held: 300, kind: 10, message: 275), 22000000);
+    expect(window.take(32000000)!['heldMessage'], 275);
+  });
+
   test('wlan-watch-v1: a window reports the Wi-Fi link and what went with its scans', () {
     final window = StreamStatsWindow(firstPeriod: const Duration(seconds: 10));
     StreamStatsSample link({

@@ -4572,7 +4572,7 @@ class _AndroidRemoteViewState extends State<AndroidRemoteView>
       approved = await confirmDisconnect(
         context,
         machine: widget.name,
-        printsWaiting: session.printer?.pending.length ?? 0,
+        printsWaiting: session.printer?.waiting ?? 0,
       );
       _menuOpen = false;
     }

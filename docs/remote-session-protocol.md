@@ -921,7 +921,8 @@ stream that already shows pictures (`server/src/session-resume.mjs`).
   tokens, the stored permissions of that moment); any other end, or a
   permission taken away while the channel had no pair, is final for the
   session; a new dial of a role the broker still holds replaces that pair; new
-  pairs are bounded per channel and session (6 per minute). Nothing of an
+  pairs are bounded per channel and session (6 per minute while the stream
+  stays; the count starts over when it goes away). Nothing of an
   ended pair is kept by the broker or the Host: the client offers its folders
   and USB devices again on the new pair. For print, drive and USB both peers
   try three times (after 1, 2 and 4 s), spend nothing while the stream is away
@@ -2403,7 +2404,9 @@ Host -> client (exact fields, validated by the relay):
   `print_job_failed`).
 
 Client -> Host: `{"type":"print.ack","jobId","offset"}` after each chunk is
-written; `{"type":"print.result","jobId","result"}` once per ended document
+written, the last one (`offset` = `size`) only after `print.end`, once the
+document is verified: it tells the Host that this document need not be sent
+again; `{"type":"print.result","jobId","result"}` once per ended document
 (`printed`, `saved`, `cancelled`, `failed`; diagnostics only). Either side may
 send `{"type":"print.cancel","jobId"}` during a transfer; messages of a just
 ended or cancelled job still on their way are dropped, never applied to the
@@ -2445,22 +2448,32 @@ the pair is ready the service (LocalSystem) prepares the queue and answers
   its end (so the VM's queue completes) and reported as
   `print_job_too_large`.
 - The printer and its port are removed (pending documents purged) when the
-  channel or the session ends. Printers on `Multitap_Print_<n>` ports, unused
+  channel ends for good or the session ends. After a lost transport they stay
+  for up to 45 s (`print-hold-v1`) and the next pair of the session
+  (`channel-resume-v1`) gets every document the client has not confirmed
+  (its last acknowledgement, a result or a cancel), under the same `jobId` and
+  from its beginning; the client cancels one it already has. A document sent
+  to its end waits a minute for that confirmation, or ten seconds when the
+  next one needs its room. Printers on `Multitap_Print_<n>` ports, unused
   ports of that name and stale document files left by a crash or power loss
-  are removed at the next service start (after waiting up to 90 s for the
-  spooler) and before every install. Every other printer, port, driver and
+  are removed at the next service start (as soon as the spooler runs), before
+  every install and with the Host. Where the session's user is signed out
+  (a sign-out or a restart of Windows during the session) the printer waits,
+  paused, empty and on `nul:`, until they sign in: their default printer goes
+  back first, then the printer goes. Every other printer, port, driver and
   setting is left alone; a foreign printer with the same name is never
   touched (`print_name_conflict`).
 - While the queue is ready it is the session user's default printer: the Host
   saves the previous default in a per-user record (`MultitapHost.exe
   --print-default`, `print_default.hpp`) and puts it back when the channel
-  ends, unless the user picked another default meanwhile; after a crash the
-  next start restores it.
+  ends, unless the user picked another default meanwhile; after a crash, a
+  restart of Windows or a sign-out the next start or sign-in restores it.
 - Diagnostics: `hostAction` 242 with a fixed `stage` (1 installed, 2 removed,
   3 received, 4 delivered, 5 too large, 6/19 storage, 7 untrusted peer, 8
   cancelled, 9 leftovers removed, 11 driver missing, 13 name conflict, 14
   listener, 15 port, 16 printer, 17 security, 18 user, 20 spooler, 21-24 the
-  client's result, 25 channel closed, 26 read failure), `ok`, the Windows
+  client's result, 25 channel closed, 26 read failure, 27-31 the default
+  printer, 32/33 the hold, 34 the printer waits for its user), `ok`, the Windows
   `error` and a count in `expected`; never a document title, name or content.
 
 **Client** (`lib/data/print_session.dart`, `lib/ui/print_dialog.dart`,

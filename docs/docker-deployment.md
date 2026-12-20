@@ -261,7 +261,7 @@ node tools/release/github-release-bundle.mjs bundle <모은 폴더> server/relea
 - bind mount를 쓰려면 새 전용 디렉터리를 `1000:1000`, 0700으로 준비합니다. 컨테이너가 소유권을 바꾸지 않습니다.
 - 헬스체크는 컨테이너 안에서 브로커의 `/healthz`를 물어 서비스 이름, 상태, 인증 방식, 이미지 버전, 쓰고 있는 접속 설정의 일치를 봅니다. 접속 주소가 무엇이든 동작합니다. Proxmox 연결이나 원격 화면 검증은 아닙니다. `multitap` 명령은 서버가 떴는지를 이 결과와 이미지의 버전 라벨로 확인합니다.
 - 컨테이너의 메모리 한도는 512 MB입니다. 동시에 접속하는 사람이 많아 모자라면 `.env`에 `MULTITAP_MEMORY_LIMIT=1g`처럼 적고 `docker compose up -d`를 실행합니다.
-- 기반 이미지는 `node:24-bookworm-slim@sha256:55fb5f5a…d205`(Docker Hub 공식)로 고정합니다.
+- 기반 이미지는 `node:24-bookworm-slim@sha256:57701ab7…0202`(Docker Hub 공식, Node.js 24.24.0)로 고정합니다.
 
 ## 기존 systemd 설치를 옮길 때
 

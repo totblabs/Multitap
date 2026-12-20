@@ -161,6 +161,7 @@ int main() {
     FakeOutput frozen{0, {89}}; frozen.frozen = true;
     const auto finite = frozen.run();
     require(finite.expired && frozen.calls == 250 && frozen.paused == 250, "Frozen clock still has a finite attempt and pause budget");
+    require(!nvencNeedsEndOfStream(true, true, false) && !nvencNeedsEndOfStream(false, true, true) && !nvencNeedsEndOfStream(true, false, true) && nvencNeedsEndOfStream(true, true, true), "Only a session that had a picture is drained");
     require(nvencFlushAllowsRelease(false, false, false, false), "Unsubmitted partial construction can release its resources");
     require(nvencFlushAllowsRelease(true, true, true, true), "Accepted and completed async flush permits SDK free-before-destroy");
     require(!nvencFlushAllowsRelease(true, true, false, false), "Rejected EOS cannot justify resource release");
@@ -183,6 +184,9 @@ int main() {
     const auto completedDrain = [&]() -> NvencDrainResult { order.push_back(1); return {true, true, true, 17}; };
     const auto cleanClose = nvencCloseInSdkOrder(true, completedDrain, freeResources, destroy);
     require(cleanClose.released && order == std::vector<int>({1, 2, 3}), "Production teardown helper enforces completed EOS then free-before-destroy");
+    order.clear();
+    const auto unusedClose = nvencCloseInSdkOrder(false, [&]() -> NvencDrainResult { return {}; }, freeResources, destroy);
+    require(unusedClose.released && order == std::vector<int>({2, 3}), "A session without a picture is freed and destroyed without an end of stream");
     order.clear();
     const auto timeoutClose = nvencCloseInSdkOrder(true,
       [&]() -> NvencDrainResult { order.push_back(1); return {true, true, false, 258}; }, freeResources, destroy);

@@ -369,6 +369,49 @@ test('new pairs are bounded per channel and session', async t => {
   s.client.close(1000);
 });
 
+test('a line that keeps breaking does not use up the pairs: the count starts over with every outage', async t => {
+  const f = await fixture(t);
+  f.server.relay.channels.maxPairs = 2;
+  let control = await host(f);
+  const s = await streaming(f, control);
+  let all = await pairs(f, s), token = s.token.token, client = s.client;
+  for (let n = 0; n < 6; n++) {
+    if (n % 2) {
+      control.terminate(); await ended(all, '_stream_away'); await client.take(type('session.resuming'));
+      control = await host(f); control.json({ type: 'host.session.resume', sessions: [s.id] });
+      assert.equal((await control.take(type('session.channels'))).state, 'back');
+      await control.take(type('host.session.resumed')); await client.take(type('session.resumed'));
+    } else {
+      client.terminate(); await ended(all, '_stream_away'); assert.equal((await control.take(type('session.channels'))).state, 'away');
+      const back = await resumeClient(f, s, token); client = back.client; token = back.resumed.token;
+      assert.equal((await control.take(type('session.channels'))).state, 'back');
+    }
+    all = await pairs(f, s);
+  }
+  // Without an outage the bound stands.
+  all.usb.client.terminate(); await all.usb.host.take(type('usb.error')); await all.usb.host.ended;
+  const usb = await pair(f, s, 'usb'); usb.client.terminate(); await usb.host.take(type('usb.error')); await usb.host.ended;
+  assert.equal(await status(dialClient(f, s, 'usb')), 503);
+  client.close(1000);
+});
+
+test('a client that returns before the broker saw it go does not use up the pairs either', async t => {
+  const f = await fixture(t);
+  f.server.relay.channels.maxPairs = 2;
+  const control = await host(f);
+  const s = await streaming(f, control);
+  let token = s.token.token, client = s.client;
+  await pairs(f, s);
+  for (let n = 0; n < 5; n++) {
+    const back = await resumeClient(f, s, token); client = back.client; token = back.resumed.token;
+    await pairs(f, s);
+  }
+  // Without a return the bound stands.
+  await pair(f, s, 'usb');
+  assert.equal(await status(dialClient(f, s, 'usb')), 503);
+  client.close(1000);
+});
+
 // R7. The old desktop is still online and fully capable in both cases.
 // Only the current account's assignment may grant a side channel.
 const noClipboard = Object.fromEntries(clipboardPolicyKeys.map(key => [key, false]));

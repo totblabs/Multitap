@@ -28,9 +28,9 @@ struct FakeDevices {
   size_t index(ID3D11Device* device) { return size_t(reinterpret_cast<int*>(device) - objects.data()); }
 };
 struct World {
-  FakeDevices fakes; std::atomic<int> created{0}, warmedCapture{0}, warmedAudio{0};
+  FakeDevices fakes; std::atomic<int> created{0}, warmedCapture{0}, warmedAudio{0}, warmedEncoder{0};
   std::atomic<uint64_t> current{7}; std::vector<uint64_t> adapters = std::vector<uint64_t>(8, 7); std::vector<bool> removed = std::vector<bool>(8, false);
-  std::atomic<bool> block{false}, throwOnCreate{false}; std::atomic<ID3D11Device*> capturedWith{nullptr};
+  std::atomic<bool> block{false}, throwOnCreate{false}; std::atomic<ID3D11Device*> capturedWith{nullptr}, encodedWith{nullptr}; std::atomic<bool> holdEncoder{false}, throwInEncoder{false};
   CaptureDeviceAccess access() {
     CaptureDeviceAccess value;
     value.create = [this] { if (throwOnCreate) throw std::runtime_error("no device"); while (block) std::this_thread::sleep_for(std::chrono::milliseconds(1)); ++created; return fakes.device(5); };
@@ -39,6 +39,7 @@ struct World {
     value.removed = [this](ID3D11Device* device) { return bool(removed[fakes.index(device)]); };
     value.warmCapture = [this](ID3D11Device* device) { capturedWith = device; ++warmedCapture; };
     value.warmAudio = [this] { ++warmedAudio; };
+    value.warmEncoder = [this](ID3D11Device* device) { encodedWith = device; ++warmedEncoder; if (throwInEncoder) throw std::runtime_error("no encoder"); while (holdEncoder) std::this_thread::sleep_for(std::chrono::milliseconds(1)); };
     return value;
   }
 };
@@ -63,12 +64,12 @@ void wgcTriesKeepTheDevice() {
     require(early.settled(uint64_t(7), built.back()) == earlyOpenUsed && opens == 1, "The encoder opened beside the first build does not stand after the tries");
     require(w.created == 0 && !devices.holding() && notes == 3, "A try made a device, the keeper still holds one, or a build was not noted");
   }
-  {  // At most the three waits, in order, while the capture stays on GDI.
+  {  // At most the start's waits, in order, while the capture stays on GDI.
     World w; CaptureDevices devices(w.access());
     std::vector<std::chrono::milliseconds> waits; int builds = 0;
     retryWgcOnDevice(devices, w.fakes.device(1), [] { return true; }, running,
       [&](std::chrono::milliseconds wait) { waits.push_back(wait); }, [&](const std::shared_ptr<ID3D11Device>& given) { builds += given.get() == w.fakes.device(1).get(); }, [] {});
-    require(waits == std::vector<std::chrono::milliseconds>(wgcStartRetries.begin(), wgcStartRetries.end()) && builds == 3, "The tries are not the start's three waits on the same device");
+    require(waits == std::vector<std::chrono::milliseconds>(wgcStartRetries.begin(), wgcStartRetries.end()) && builds == int(wgcStartRetries.size()), "The tries are not the start's waits on the same device");
   }
   {  // A device removed meanwhile, or now on another adapter, is not built on again: the capture makes its own.
     World w; CaptureDevices devices(w.access());
@@ -134,6 +135,27 @@ void warmUp() {
     silent.warm(false); silent.join();
     require(quiet.created == 1 && quiet.warmedAudio == 0, "A stream without audio opened the loopback endpoint");
   }
+  {  // The encoder's warm-up has the stored device, holds neither the device nor the audio back, and may fail.
+    World w; w.holdEncoder = true; CaptureDevices devices(w.access());
+    devices.warm(true);
+    const auto limit = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+    while ((!w.warmedEncoder || !w.warmedAudio) && std::chrono::steady_clock::now() < limit) std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    require(w.warmedEncoder == 1 && w.warmedAudio == 1 && w.encodedWith.load() == w.fakes.device(5).get(), "The encoder was not warmed on the warm device, or the audio waited for it");
+    require(devices.take().get() == w.fakes.device(5).get() && devices.lastTake() == captureTakeHanded, "The first capture waited for the encoder's warm-up");
+    // The stream's own encoder does wait: a card may have room for one only.
+    std::atomic<bool> opened{false}; std::thread open([&] { (void)devices.awaitEncoder(); opened = true; });
+    std::this_thread::sleep_for(std::chrono::milliseconds(30));
+    require(!opened, "The stream's encoder opened beside the one being warmed");
+    w.holdEncoder = false; open.join(); require(devices.awaitEncoder(), "The warm-up's encoder stayed marked as open"); devices.join();
+    World hung; hung.holdEncoder = true; CaptureDevices bounded(hung.access(), std::chrono::milliseconds(20));
+    bounded.warm(false); while (!hung.warmedEncoder) std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    require(!bounded.awaitEncoder(), "A warm-up that does not end held the stream's encoder past the bound");
+    hung.holdEncoder = false; bounded.join();
+    World broken; broken.throwInEncoder = true; CaptureDevices failing(broken.access());
+    failing.warm(true); failing.join();
+    require(failing.awaitEncoder(), "An encoder that cannot open stayed marked as open");
+    require(broken.warmedEncoder == 1 && broken.warmedAudio == 1 && failing.take().get() == broken.fakes.device(5).get(), "An encoder that cannot open took the device or the audio with it");
+  }
   {  // A capture that arrives while the device is still being created waits for it.
     World w; w.block = true; CaptureDevices devices(w.access());
     devices.warm(false);
@@ -141,13 +163,14 @@ void warmUp() {
     std::this_thread::sleep_for(std::chrono::milliseconds(30));
     w.block = false; capture.join(); devices.join();
     require(taken.get() == w.fakes.device(5).get() && devices.lastTake() == captureTakeHanded, "A capture during the warm-up did not wait for its device");
+    require(w.warmedEncoder == 0 && devices.awaitEncoder(), "An encoder was warmed for a capture that was already waiting");
   }
   {  // ... but only within the bound; the late device is then dropped, not stored.
     World w; w.block = true; CaptureDevices devices(w.access(), std::chrono::milliseconds(20));
     devices.warm(false);
     require(!devices.take() && devices.lastTake() == captureTakeLate, "A capture waited past the bound or got an unfinished device");
     w.block = false; devices.join();
-    require(!devices.holding(), "A warm-up that finished after the capture gave up stored its device");
+    require(!devices.holding() && w.warmedEncoder == 0, "A warm-up that finished after the capture gave up stored its device, or opened an encoder beside the stream's cold start");
   }
   {  // A device kept while the warm-up still creates wins.
     World w; w.block = true; CaptureDevices devices(w.access());
@@ -160,7 +183,7 @@ void warmUp() {
     require(w.created == 0 && w.warmedAudio == 0, "A warm-up ran although a device was held");
     World broken; broken.throwOnCreate = true; CaptureDevices failing(broken.access());
     failing.warm(true); failing.join();
-    require(!failing.take() && failing.lastTake() == captureTakeNone && broken.warmedCapture == 0 && broken.warmedAudio == 1, "A failed device creation was not a plain cold start");
+    require(!failing.take() && failing.lastTake() == captureTakeNone && broken.warmedCapture == 0 && broken.warmedEncoder == 0 && broken.warmedAudio == 1, "A failed device creation was not a plain cold start");
   }
 }
 

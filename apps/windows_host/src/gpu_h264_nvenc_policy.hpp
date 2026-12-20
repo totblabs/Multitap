@@ -58,6 +58,11 @@ struct NvencProcessAdmission {
     return retained <= retentionLimit;
   }
 };
+// A session that never had a picture has nothing to drain: it is closed without
+// an end of stream, whose refusal or delay would fence NVENC for this process.
+inline constexpr bool nvencNeedsEndOfStream(bool initialized, bool flushRegistered, bool pictureSubmitted) noexcept {
+  return initialized && flushRegistered && pictureSubmitted;
+}
 inline constexpr bool nvencFlushAllowsRelease(bool pictureMayBePending,
     bool flushAttempted, bool flushAccepted, bool flushCompleted) noexcept {
   return !pictureMayBePending && !flushAttempted ? true : flushAccepted && flushCompleted;

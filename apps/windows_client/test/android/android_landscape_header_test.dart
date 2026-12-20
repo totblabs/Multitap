@@ -32,16 +32,17 @@ class _IdleBroker extends FakeBroker {
 }
 
 void main() {
+  // Before the tests: the engine tells the framework about a new font a moment later, which asks for a frame.
+  setUpAll(() async {
+    await (FontLoader('Pretendard')
+          ..addFont(rootBundle.load('assets/fonts/Pretendard-Regular.otf'))
+          ..addFont(rootBundle.load('assets/fonts/Pretendard-SemiBold.otf')))
+        .load();
+  });
   for (final enabled in [true, false]) {
     testWidgets(
       'actual idle policy $enabled fits small landscape at 200 percent with visible connect',
       (t) async {
-        await (FontLoader('Pretendard')
-              ..addFont(rootBundle.load('assets/fonts/Pretendard-Regular.otf'))
-              ..addFont(
-                rootBundle.load('assets/fonts/Pretendard-SemiBold.otf'),
-              ))
-            .load();
         final store = MemoryStore(
           origin: 'https://vdi.example',
           username: 'tester',

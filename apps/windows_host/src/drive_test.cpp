@@ -343,6 +343,72 @@ void requests() {
   CHECK(multiplexer.submit(stat).get().error == "drive_unavailable");
 }
 
+// ---- drive-hold-v1: calls wait for the session's next channel and are sent again ----
+void requestsHeld() {
+  std::mutex mutex; std::vector<std::string> texts; std::vector<std::vector<uint8_t>> binaries; bool up = true;
+  Requests calls([&](std::string text) { std::lock_guard lock(mutex); if (!up) return false; texts.push_back(std::move(text)); return true; },
+    [&](std::vector<uint8_t> data) { std::lock_guard lock(mutex); if (!up) return false; binaries.push_back(std::move(data)); return true; }, std::chrono::milliseconds(200));
+  calls.keep(true);
+  const auto make = [](Op op, std::string path) { Call call; call.op = op; call.share = "docs"; call.path = std::move(path); return call; };
+  const auto id = [](const std::string& text) { return int(JsonParser::parse(text).get("id").number(0)); };
+  const auto answer = [&](int at, const std::string& rest) { return calls.receive(JsonParser::parse("{\"type\":\"drive.response\",\"id\":" + std::to_string(at) + "," + rest + "}")); };
+  const auto waits = [](std::future<Result>& future) { return future.wait_for(std::chrono::milliseconds(0)) == std::future_status::timeout; };
+  const auto entry = [](bool dir, int size) { return "\"ok\":true,\"entry\":{\"name\":\"a\",\"dir\":" + std::string(dir ? "true" : "false") + ",\"size\":" + std::to_string(size) + ",\"modified\":1,\"created\":1,\"readOnly\":false}"; };
+  const std::string ok = "\"ok\":true", missing = "\"ok\":false,\"error\":\"drive_not_found\"", exists = "\"ok\":false,\"error\":\"drive_exists\"";
+  // Sent before the loss, and asked while no channel is there: both wait, and go out in order with fresh ids.
+  auto write = make(Op::write, "w"); write.offset = 5; write.data = {1, 2, 3};
+  auto first = calls.submit(write); auto second = calls.submit(make(Op::stat, "s"));
+  calls.park();
+  auto third = calls.submit(make(Op::flush, "w"));
+  CHECK(waits(first) && waits(second) && waits(third) && texts.size() == 1 && binaries.size() == 1 && calls.inFlight() == 3);
+  CHECK(calls.resume() == 2);
+  CHECK(texts.size() == 3 && binaries.size() == 2 && id(texts[1]) == 5 && id(texts[2]) == 6 && texts[2].find("\"op\":\"flush\"") != std::string::npos);
+  CHECK(binaries[1][1] == 4 && std::vector<uint8_t>(binaries[1].begin() + 5, binaries[1].end()) == std::vector<uint8_t>(binaries[0].begin() + 5, binaries[0].end()));
+  CHECK(!answer(1, ok));  // an id of the lost channel means nothing on this one
+  CHECK(answer(4, ok) && first.get().ok()); CHECK(answer(5, entry(false, 8)) && second.get().entry.size == 8); CHECK(answer(6, ok) && third.get().ok());
+  // Each case: asked, lost, sent again, then the PC's answers; done or the code the program gets.
+  const auto twice = [&](Call call, const std::vector<std::string>& answers, const std::string& expected, const std::string& question = {}) {
+    auto future = calls.submit(call); calls.park(); CHECK(calls.resume() == 1);
+    for (size_t i = 0; i < answers.size(); ++i) {
+      CHECK(waits(future));
+      if (i == 1) CHECK(texts.back().find("\"op\":\"stat\"") != std::string::npos && texts.back().find("\"path\":\"" + question + "\"") != std::string::npos);
+      CHECK(answer(id(texts.back()), answers[i]));
+    }
+    CHECK(!waits(future) && future.get().error == expected && calls.inFlight() == 0);
+  };
+  twice(make(Op::remove, "gone"), {missing}, "");
+  twice(make(Op::remove, "full"), {"\"ok\":false,\"error\":\"drive_not_empty\""}, "drive_not_empty");
+  auto folder = make(Op::create, "made"); folder.dir = true; auto file = make(Op::create, "file"); auto emptied = file; emptied.truncate = true;
+  twice(folder, {exists, entry(true, 0)}, "", "made"); twice(folder, {exists, entry(false, 0)}, "drive_exists", "made");
+  twice(file, {exists, entry(false, 0)}, "", "file"); twice(file, {exists, entry(false, 3)}, "drive_exists", "file"); twice(file, {exists, missing}, "drive_exists", "file");
+  twice(emptied, {ok}, "");
+  auto rename = make(Op::rename, "from"); rename.to = "to";
+  twice(rename, {missing, entry(false, 9)}, "", "to"); twice(rename, {missing, missing}, "drive_not_found", "to");
+  twice(rename, {exists, missing}, "", "from"); twice(rename, {exists, entry(false, 1)}, "drive_exists", "from");
+  twice(make(Op::stat, "s"), {missing}, "drive_not_found");
+  // Asked once and answered: the same codes mean what they say.
+  auto once = calls.submit(make(Op::remove, "gone")); CHECK(answer(id(texts.back()), missing) && once.get().error == "drive_not_found");
+  once = calls.submit(rename); CHECK(answer(id(texts.back()), missing) && once.get().error == "drive_not_found");
+  // Lost again while the PC was asked what became of it: the call itself is sent once more.
+  auto again = calls.submit(rename); calls.park(); CHECK(calls.resume() == 1); CHECK(answer(id(texts.back()), missing));
+  calls.park(); CHECK(waits(again) && calls.resume() == 1); CHECK(texts.back().find("\"op\":\"rename\"") != std::string::npos);
+  CHECK(answer(id(texts.back()), missing)); CHECK(answer(id(texts.back()), entry(false, 2)) && again.get().ok());
+  // A socket that is gone before anybody said so: the call waits too, and one that was never sent did not run.
+  up = false; auto unsent = calls.submit(make(Op::remove, "gone")); CHECK(waits(unsent)); up = true;
+  CHECK(calls.resume() == 0); CHECK(answer(id(texts.back()), missing) && unsent.get().error == "drive_not_found");
+  // Eight wait at most; more submitters wait for their turn as always.
+  calls.park(); std::vector<std::future<Result>> eight; for (int i = 0; i < 8; ++i) eight.push_back(calls.submit(make(Op::stat, "s")));
+  CHECK(calls.submit(make(Op::stat, "s")).get().error == "drive_timeout");
+  // No channel came: everything that waits fails, and so does what follows, until the next one.
+  calls.refuse(); for (auto& future : eight) CHECK(future.get().error == "drive_unavailable");
+  CHECK(calls.submit(make(Op::stat, "s")).get().error == "drive_unavailable");
+  CHECK(calls.resume() == 0); auto fresh = calls.submit(make(Op::stat, "s")); CHECK(waits(fresh) && answer(id(texts.back()), entry(false, 1)) && fresh.get().ok());
+  // A call its program gave up on is not sent again.
+  calls.keep(true, std::chrono::milliseconds(50)); auto old = calls.submit(write); calls.park(); Sleep(80); const auto sent = binaries.size();
+  CHECK(calls.resume() == 0 && binaries.size() == sent && old.get().error == "drive_timeout");
+  auto last = calls.submit(write); calls.park(); calls.close(); CHECK(last.get().error == "drive_unavailable"); calls.park(); CHECK(calls.resume() == 0 && calls.submit(write).get().error == "drive_unavailable");
+}
+
 void mounts() {
   const auto token = std::string(sharePrefix) + randomToken();
   const auto remote = remoteName(51234, token); CHECK(remote == L"\\\\localhost@51234\\" + wide(token));
@@ -646,7 +712,7 @@ void tooLarge() {
 
 int main() {
   WSADATA data{}; WSAStartup(MAKEWORD(2, 2), &data);
-  try { driveDiagnosticCodes(); names(); targets(); dav(); requests(); mounts(); webClient(); orchestrator(); redials(); tooLarge(); notices(); }
+  try { driveDiagnosticCodes(); names(); targets(); dav(); requests(); requestsHeld(); mounts(); webClient(); orchestrator(); redials(); tooLarge(); notices(); }
   catch (const std::exception& error) { ++failures; std::cerr << "FAIL exception: " << error.what() << "\n"; }
   std::cout << "drive-v1 host checks: " << checks << ", failures: " << failures << "\n";
   WSACleanup();

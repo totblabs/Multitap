@@ -100,6 +100,7 @@ class PrintSession extends ChangeNotifier {
     String? folderName,
     this.readyTimeout = const Duration(seconds: 15),
     this.idleTimeout = const Duration(seconds: 90),
+    this.resendTimeout = const Duration(seconds: 5),
   }) : _dialer = dialer ?? _dial,
        _folderName = folderName ?? sessionId,
        _storageRoot = storage;
@@ -125,6 +126,10 @@ class PrintSession extends ChangeNotifier {
   final String _folderName;
   final Duration readyTimeout, idleTimeout;
 
+  /// How long the Host's printer may be ready without sending the document
+  /// the lost channel interrupted, before that document counts as lost.
+  final Duration resendTimeout;
+
   /// The broker refused the dial (not a lost network): never dialled again.
   bool dialRefused = false;
 
@@ -144,6 +149,7 @@ class PrintSession extends ChangeNotifier {
   Future<void>? _starting, _closing;
   Completer<void>? _processing;
   bool _opening = false;
+  String? _openingId;
   Directory? _folder;
   Timer? _deadline;
   _Receiving? _receiving;
@@ -177,6 +183,30 @@ class PrintSession extends ChangeNotifier {
   /// Documents that were waiting or still arriving when the channel ended and
   /// are gone with it (the notice says how many).
   int lostDocuments = 0;
+
+  /// print-hold-v1: whole documents that waited here when the channel was
+  /// lost. The session's next channel offers them ([inherit]); [abandon]
+  /// deletes them once there will be none.
+  final _carried = <PrintDocument>[];
+
+  /// Documents whose Host side is an earlier channel: this one's relay does
+  /// not know them, so their result is not sent.
+  final _foreign = <PrintDocument>{};
+
+  /// The last documents that arrived whole in this session. The Host sends one
+  /// again when it did not hear that it had arrived; it is declined.
+  final _completed = <String>{};
+
+  /// The document the lost channel interrupted. A Host that keeps its printer
+  /// sends it again, first; one that does not never does.
+  String? _awaited;
+  Timer? _awaitedTimer;
+
+  /// Folders of this session's earlier channels, where carried documents lie.
+  final _earlier = <String>{};
+
+  /// Documents waiting for the person, here or for the next channel.
+  int get waiting => pending.length + _carried.length;
 
   /// The document arriving now (for a progress line), or null.
   String? get receivingTitle => _receiving?.title;
@@ -314,6 +344,7 @@ class PrintSession extends ChangeNotifier {
           _fields(value, ['type', 'state']);
           queueReady = true;
           queueReason = null;
+          _awaitResend();
         } else {
           _fields(value, ['type', 'state', 'reason']);
           _require(
@@ -323,6 +354,7 @@ class PrintSession extends ChangeNotifier {
           );
           queueReady = false;
           queueReason = value['reason'] as String;
+          _awaitedLost();
         }
         notifyListeners();
       case 'print.skipped':
@@ -384,7 +416,7 @@ class PrintSession extends ChangeNotifier {
     requirePlainUserDataPath(folder.path);
     await folder.create(recursive: true);
     requirePlainUserDataPath(folder.path);
-    await _sweep(root, folder);
+    await _sweep(root, {folder.path, ..._earlier});
     return _folder = folder;
   }
 
@@ -417,11 +449,11 @@ class PrintSession extends ChangeNotifier {
   }
 
   /// Folders of sessions that ended abnormally more than a day ago.
-  static Future<void> _sweep(Directory root, Directory keep) async {
+  static Future<void> _sweep(Directory root, Set<String> keep) async {
     try {
       final now = DateTime.now();
       await for (final entry in root.list(followLinks: false)) {
-        if (entry is! Directory || entry.path == keep.path) continue;
+        if (entry is! Directory || keep.contains(entry.path)) continue;
         if (!RegExp(r'^[A-Za-z0-9-]{1,80}$').hasMatch(_leaf(entry.path))) {
           continue;
         }
@@ -449,6 +481,18 @@ class PrintSession extends ChangeNotifier {
           title is String &&
           title.length <= maximumTitle,
     );
+    if (_completed.contains(jobId)) {
+      // It is here already (waiting, shown or done with).
+      _send({'type': 'print.cancel', 'jobId': jobId});
+      return;
+    }
+    // The interrupted document comes before any the client has not heard of.
+    if (jobId == _awaited) {
+      _awaited = null;
+      _awaitedTimer?.cancel();
+    } else {
+      _awaitedLost();
+    }
     if ((size as int) > _maxJobBytes || pending.length >= maximumPending) {
       // More than the user can still act on: refused, the VM is not blocked.
       _send({'type': 'print.cancel', 'jobId': jobId});
@@ -461,6 +505,7 @@ class PrintSession extends ChangeNotifier {
     final File file;
     final RandomAccessFile output;
     _opening = true;
+    _openingId = jobId as String;
     try {
       final folder = await _storage();
       if (closed) return;
@@ -482,7 +527,7 @@ class PrintSession extends ChangeNotifier {
       _opening = false;
     }
     _receiving = _Receiving(
-      jobId as String,
+      jobId,
       title as String,
       size,
       file,
@@ -529,11 +574,15 @@ class PrintSession extends ChangeNotifier {
     current.hash.add(bytes);
     current.received += bytes.length;
     current.at = DateTime.now();
-    _send({
-      'type': 'print.ack',
-      'jobId': current.jobId,
-      'offset': current.received,
-    });
+    // The last acknowledgement says that the document is here, whole: it
+    // waits for the end and its digest (_finishReceive).
+    if (current.received < current.size) {
+      _send({
+        'type': 'print.ack',
+        'jobId': current.jobId,
+        'offset': current.received,
+      });
+    }
     notifyListeners();
   }
 
@@ -578,6 +627,15 @@ class PrintSession extends ChangeNotifier {
       notifyListeners();
       return;
     }
+    _send({
+      'type': 'print.ack',
+      'jobId': current.jobId,
+      'offset': current.size,
+    });
+    _completed.add(current.jobId);
+    while (_completed.length > 64) {
+      _completed.remove(_completed.first);
+    }
     pending.add(
       PrintDocument(
         jobId: current.jobId,
@@ -609,19 +667,78 @@ class PrintSession extends ChangeNotifier {
     }
   }
 
+  /// Deletes [document]'s file and, where it was the last one, its folder
+  /// (Windows and Android keep a folder that still holds something).
+  static Future<void> _discard(PrintDocument document) async {
+    await _delete(document.file);
+    try {
+      final folder = document.file.parent;
+      requirePlainUserDataPath(folder.path);
+      await folder.delete();
+    } catch (_) {
+      /* Not empty, or gone. */
+    }
+  }
+
+  /// print-hold-v1: this channel takes the place of [previous], which was
+  /// lost. What waited there for the person waits here now.
+  void inherit(PrintSession previous) {
+    _completed.addAll(previous._completed);
+    _earlier.addAll(previous._earlier);
+    final folder = previous._folder;
+    if (folder != null) _earlier.add(folder.path);
+    pending.addAll(previous._carried);
+    _foreign.addAll(previous._carried);
+    previous._carried.clear();
+    _awaited = previous._awaited;
+    previous._awaited = null;
+  }
+
+  /// No channel will take the place of this one: the documents that waited
+  /// for it are counted as lost (before this returns) and deleted.
+  Future<void> abandon() async {
+    if (!closed) return;
+    final documents = List.of(_carried);
+    _carried.clear();
+    lostDocuments += documents.length + (_awaited == null ? 0 : 1);
+    _awaited = null;
+    for (final document in documents) {
+      await _discard(document);
+    }
+  }
+
+  /// The Host's printer is ready: the interrupted document comes now or never.
+  void _awaitResend() {
+    if (_awaited == null) return;
+    _awaitedTimer?.cancel();
+    _awaitedTimer = Timer(resendTimeout, () {
+      if (!closed) _awaitedLost();
+    });
+  }
+
+  void _awaitedLost() {
+    if (_awaited == null) return;
+    _awaited = null;
+    _awaitedTimer?.cancel();
+    skipped = 'print_job_failed';
+    notifyListeners();
+  }
+
   /// The user printed, saved or dismissed [document]: the Host is told (fixed
   /// outcome only) and the local copy is deleted.
   Future<void> finish(PrintDocument document, PrintOutcome outcome) async {
     final wasHeld = _held.remove(document);
+    final foreign = _foreign.remove(document);
     if (!pending.remove(document)) {
       // The channel ended while the person was still choosing: the document
       // they had in front of them is theirs to print or save to the end, and
       // is deleted only now (the Host is gone; nothing is sent).
-      if (wasHeld) {
-        await _delete(document.file);
-        final folder = _folder;
-        if (folder != null && _held.isEmpty) await _removeFolder(folder);
-      }
+      if (wasHeld) await _discard(document);
+      return;
+    }
+    if (foreign) {
+      await _discard(document);
+      notifyListeners();
       return;
     }
     _send({
@@ -656,15 +773,28 @@ class PrintSession extends ChangeNotifier {
     closed = true;
     error = code == 'session_ended' ? null : code;
     queueReady = false;
-    // Nothing is offered any more; the files go below, except the one a
-    // dialog is showing (it is finished by whoever holds it).
-    final documents = List.of(pending);
+    // Nothing is offered here any more. After a lost transport the documents
+    // wait for the next channel ([inherit], [abandon]); otherwise their files
+    // go below, except the one a dialog is showing (it is finished by whoever
+    // holds it).
+    final documents = [
+      for (final document in pending)
+        if (!_held.contains(document)) document,
+    ];
     pending.clear();
-    lostDocuments =
-        documents.where((document) => !_held.contains(document)).length +
-        (_opening || _receiving != null ? 1 : 0);
+    final interrupted = _opening ? _openingId : _receiving?.jobId;
+    if (!dialRefused && channelEndTransient('print', code)) {
+      _carried.addAll(documents);
+      documents.clear();
+      _awaited = interrupted ?? _awaited;
+    } else {
+      lostDocuments =
+          documents.length + ((interrupted ?? _awaited) == null ? 0 : 1);
+      _awaited = null;
+    }
     if (!_ready.isCompleted) _ready.complete();
     _deadline?.cancel();
+    _awaitedTimer?.cancel();
     final subscription = _subscription, socket = _socket;
     _subscription = null;
     _socket = null;
@@ -679,16 +809,22 @@ class PrintSession extends ChangeNotifier {
     await _processing?.future;
     await _abortReceive();
     for (final document in documents) {
-      if (!_held.contains(document)) await _delete(document.file);
+      await _discard(document);
     }
     final folder = _folder;
-    if (folder != null && _held.isEmpty) await _removeFolder(folder);
+    if (folder != null && _held.isEmpty && _carried.isEmpty) {
+      await _removeFolder(folder);
+    }
     notifyListeners();
   }
 
   /// Ends printing for this session (stream closed): unprinted documents are
   /// deleted with the session folder.
-  Future<void> close() => _end('session_ended');
+  Future<void> close() async {
+    await _end('session_ended');
+    // A channel that was lost before: nothing takes its place any more.
+    await abandon();
+  }
 }
 
 /// Documents that were arriving or waiting when the printer connection fell

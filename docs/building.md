@@ -21,7 +21,7 @@ The published image carries the Windows client and Host installers and the Andro
 ## Common setup on Windows
 
 1. Visual Studio 2022 Build Tools (C++): download `https://aka.ms/vs/17/release/vs_buildtools.exe` to `.tools\downloads\vs_BuildTools.exe` and run `Install-WindowsBuildTools.cmd` (installs into `.tools\visualstudio-buildtools`).
-2. Flutter: `powershell -File tools\setup-flutter.ps1` (installs Flutter 3.47.7 into `.tools\flutter`).
+2. Flutter: `powershell -File tools\setup-flutter.ps1` (installs Flutter 3.47.9 into `.tools\flutter`).
 3. For the Windows client installer, put the NSIS 3.13 zip at `.tools\nsis-download\nsis-3.13.zip` and unpack it in the same folder, and put 7-Zip's `7z.exe` in `.tools\7zip\`. `tools/build-windows-installer.ps1` checks the NSIS hash and unpacks the finished installer again with 7-Zip to inspect it.
 
 ## Windows client
@@ -140,7 +140,7 @@ docker compose -f compose.yaml -f compose.build.yaml up -d --build
 ### Windows 공통 준비
 
 1. Visual Studio 2022 Build Tools(C++): `https://aka.ms/vs/17/release/vs_buildtools.exe`를 `.tools\downloads\vs_BuildTools.exe`로 받고 `Install-WindowsBuildTools.cmd`를 실행합니다(`.tools\visualstudio-buildtools`에 설치).
-2. Flutter: `powershell -File tools\setup-flutter.ps1`(Flutter 3.47.7을 `.tools\flutter`에 설치).
+2. Flutter: `powershell -File tools\setup-flutter.ps1`(Flutter 3.47.9을 `.tools\flutter`에 설치).
 3. Windows 클라이언트 설치 파일을 만들려면 NSIS 3.13 zip을 `.tools\nsis-download\nsis-3.13.zip`에 두고 같은 폴더에 풀어 둡니다. 7-Zip의 `7z.exe`도 `.tools\7zip\`에 둡니다. `tools/build-windows-installer.ps1`이 NSIS 해시를 확인하고, 만든 설치 파일을 7-Zip으로 다시 풀어 검사합니다.
 
 ### Windows 클라이언트
