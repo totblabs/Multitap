@@ -44,6 +44,10 @@ on:
         description: Also install the Windows app of the same release and let it show this desktop through the Host
         type: boolean
         default: false
+      rounds:
+        description: With app, how often that app closes the desktop and opens it again (0 to 500)
+        type: number
+        default: 0
       wait:
         description: Seconds between the last connection and the removal
         type: number
@@ -59,7 +63,7 @@ on:
 permissions: {}
 
 concurrency:
-  group: windows-desktop-${{ github.ref }}-${{ inputs.draft }}-${{ inputs.soak || 0 }}-${{ inputs.seed || 1 }}-${{ inputs.only }}-${{ inputs.from }}-${{ inputs.wait || 0 }}-${{ inputs.app || false }}-${{ inputs.before }}-${{ inputs.windows }}
+  group: windows-desktop-${{ github.ref }}-${{ inputs.draft }}-${{ inputs.soak || 0 }}-${{ inputs.seed || 1 }}-${{ inputs.only }}-${{ inputs.from }}-${{ inputs.wait || 0 }}-${{ inputs.app || false }}-${{ inputs.rounds || 0 }}-${{ inputs.before }}-${{ inputs.windows }}
   cancel-in-progress: true
 
 jobs:
@@ -91,7 +95,7 @@ jobs:
     needs: candidate
     if: ${{ !cancelled() && needs.candidate.result != 'failure' }}
     runs-on: ${{ inputs.windows || 'windows-2025' }}
-    timeout-minutes: ${{ inputs.soak && 358 || 45 }}
+    timeout-minutes: ${{ (inputs.soak || inputs.rounds) && 358 || 45 }}
     permissions:
       contents: read
     steps:
@@ -132,6 +136,7 @@ jobs:
           ONLY: ${{ inputs.only }}
           WAIT: ${{ inputs.wait || 0 }}
           APP: ${{ inputs.app }}
+          ROUNDS: ${{ inputs.rounds || 0 }}
         run: |
           $installer = @(Get-ChildItem installer -Filter *.exe)
           if ($installer.Count -ne 1) { throw "$($installer.Count) installers" }
@@ -139,7 +144,7 @@ jobs:
           $more = @{}; if (Test-Path earlier) { $more.From = (Get-ChildItem earlier -Filter *.exe).FullName }
           if (Test-Path before) { $more.Before = (Get-ChildItem before -Filter *.exe).FullName }
           if ($env:APP -eq 'true') { $more.App = (Get-ChildItem installer\app -Filter *.exe).FullName }
-          & tools\windows-desktop-qa\run.ps1 -Installer $installer[0].FullName -Out desktop @more -SoakMinutes ([Math]::Min(330, [int]$env:SOAK)) -Seed ([int]$env:SEED) -SoakOnly "$env:ONLY" -RemoveAfter ([int]$env:WAIT)
+          & tools\windows-desktop-qa\run.ps1 -Installer $installer[0].FullName -Out desktop @more -SoakMinutes ([Math]::Min(330, [int]$env:SOAK)) -Seed ([int]$env:SEED) -SoakOnly "$env:ONLY" -RemoveAfter ([int]$env:WAIT) -AppRounds ([Math]::Min(500, [int]$env:ROUNDS))
           exit $LASTEXITCODE
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         if: always()

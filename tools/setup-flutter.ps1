@@ -8,7 +8,10 @@ $archivePath = Join-Path $projectRoot ".tools/downloads/$archiveName"
 $sdkPath = Join-Path $projectRoot '.tools/flutter'
 
 if (Test-Path -LiteralPath (Join-Path $sdkPath 'bin/flutter.bat')) {
-    Write-Output "Flutter already exists at $sdkPath"
+    $versionFile = Join-Path $sdkPath 'bin/cache/flutter.version.json'
+    $present = if (Test-Path -LiteralPath $versionFile) { (Get-Content -LiteralPath $versionFile -Raw | ConvertFrom-Json).frameworkVersion } else { 'of an unknown version' }
+    if ($present -ne $sdkVersion) { throw "$sdkPath is Flutter $present, but Multitap is built with $sdkVersion. Move that folder away and run this script again." }
+    Write-Output "Flutter $present already exists at $sdkPath"
     exit 0
 }
 

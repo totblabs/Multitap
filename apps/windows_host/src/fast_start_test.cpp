@@ -142,9 +142,18 @@ void warmUp() {
     while ((!w.warmedEncoder || !w.warmedAudio) && std::chrono::steady_clock::now() < limit) std::this_thread::sleep_for(std::chrono::milliseconds(1));
     require(w.warmedEncoder == 1 && w.warmedAudio == 1 && w.encodedWith.load() == w.fakes.device(5).get(), "The encoder was not warmed on the warm device, or the audio waited for it");
     require(devices.take().get() == w.fakes.device(5).get() && devices.lastTake() == captureTakeHanded, "The first capture waited for the encoder's warm-up");
-    w.holdEncoder = false; devices.join();
+    // The stream's own encoder does wait: a card may have room for one only.
+    std::atomic<bool> opened{false}; std::thread open([&] { (void)devices.awaitEncoder(); opened = true; });
+    std::this_thread::sleep_for(std::chrono::milliseconds(30));
+    require(!opened, "The stream's encoder opened beside the one being warmed");
+    w.holdEncoder = false; open.join(); require(devices.awaitEncoder(), "The warm-up's encoder stayed marked as open"); devices.join();
+    World hung; hung.holdEncoder = true; CaptureDevices bounded(hung.access(), std::chrono::milliseconds(20));
+    bounded.warm(false); while (!hung.warmedEncoder) std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    require(!bounded.awaitEncoder(), "A warm-up that does not end held the stream's encoder past the bound");
+    hung.holdEncoder = false; bounded.join();
     World broken; broken.throwInEncoder = true; CaptureDevices failing(broken.access());
     failing.warm(true); failing.join();
+    require(failing.awaitEncoder(), "An encoder that cannot open stayed marked as open");
     require(broken.warmedEncoder == 1 && broken.warmedAudio == 1 && failing.take().get() == broken.fakes.device(5).get(), "An encoder that cannot open took the device or the audio with it");
   }
   {  // A capture that arrives while the device is still being created waits for it.
@@ -154,6 +163,7 @@ void warmUp() {
     std::this_thread::sleep_for(std::chrono::milliseconds(30));
     w.block = false; capture.join(); devices.join();
     require(taken.get() == w.fakes.device(5).get() && devices.lastTake() == captureTakeHanded, "A capture during the warm-up did not wait for its device");
+    require(w.warmedEncoder == 0 && devices.awaitEncoder(), "An encoder was warmed for a capture that was already waiting");
   }
   {  // ... but only within the bound; the late device is then dropped, not stored.
     World w; w.block = true; CaptureDevices devices(w.access(), std::chrono::milliseconds(20));
