@@ -13,6 +13,7 @@
 // it fails unless the prestart at least halves the p50.
 // Built with MULTITAP_PRESTART_BASELINE (sources without decoder-prestart-v1)
 // only the "fresh" timing runs: the before measurement.
+#include "held_calls.h"
 #include "remote_media_session.h"
 #include <codecapi.h>
 #include <mferror.h>
@@ -303,6 +304,113 @@ std::string sessions() {
   gpuOwner.Close();
   return std::string("{\"case\":\"sessions\",\"legacy\":true,\"held\":true,\"tracks\":2,\"gpuTexture\":true,\"hardwareDecoder\":") + (hardware ? "true" : "false") + "}";
 }
+// gpu-prepare-v1: the graphics card's part of a start on a thread of its own.
+// A card that takes its time holds neither Prepare, nor a start on the CPU
+// path, nor Close; a card that is ready leaves the start nothing to make.
+std::string gpuPrepared() {
+  const auto units = encode(640, 360, 6);
+  const auto reference = decodeAll(units, 640, 360, {});
+  const auto until = [](const auto& ready, double limit) { const auto began = Clock::now(); while (!ready()) { if (ms(began) > limit) return false; std::this_thread::sleep_for(std::chrono::milliseconds(2)); } return true; };
+  Registrar registrar;
+  int64_t lease = 0, texture = -1;
+  double prepare = 0, start = 0, close = 0, fresh = 0, ready = 0, made = 0;
+  {
+    multitap::RemoteMediaSession owner(&registrar); owner.AllowSoftwareRenderForTests(true);
+    require(owner.GpuPrepared() && owner.TakeGpuPrepareMs() == -1, "Nothing asked: ready");
+    owner.Prepare(1920, 1080, 60, 1);
+    require(owner.GpuPrepared(), "A stream that never uses the card waits for nothing");
+    owner.BeforeGpuForTests([] { std::this_thread::sleep_for(std::chrono::milliseconds(1200)); });
+    auto began = Clock::now();
+    owner.Prepare(1920, 1080, 60, 1, true);
+    prepare = ms(began);
+    require(prepare < 100 && !owner.GpuPrepared() && owner.TakeGpuPrepareMs() == -1, "A slow card held Prepare");
+    owner.Prepare(1280, 720, 60, 1, true);
+    require(!owner.GpuPrepared(), "A second Prepare made the card look ready");
+    began = Clock::now();
+    check(owner.Start(++lease, 640, 360, false, texture, {}, false), "CPU start beside a slow card");
+    start = ms(began);
+    require(start < 400 && !owner.GpuPrepared(), "A slow card held a start on the CPU path");
+    for (const auto& unit : units) push(owner, lease, legacy(unit));
+    require(waitDecoded(owner, lease, int64_t(units.size())), "CPU decode beside a slow card");
+    require(until([&] { return owner.GpuPrepared(); }, 10000), "The slow card never became ready");
+    const auto took = owner.TakeGpuPrepareMs();
+    require(took >= 1100 && owner.TakeGpuPrepareMs() == -1, "The time the card took is told once");
+    // The next start of this window uses it.
+    check(owner.Start(++lease, 640, 360, false, texture, {}, true), "Start on the card");
+    for (const auto& unit : units) push(owner, lease, legacy(unit));
+    require(waitDecoded(owner, lease, int64_t(units.size())), "Decode on the card");
+    require(integer(stats(owner, lease), "texturePath") == multitap::RemoteEngine::kTexturePathGpuSurface, "The card was not used once it was ready");
+    // With a stream running nothing is made again.
+    owner.Prepare(640, 360, 60, 1, true);
+    require(owner.GpuPrepared(), "A resize waited for a card that is in use");
+    owner.Close();
+  }
+  {
+    multitap::RemoteMediaSession owner(&registrar); owner.AllowSoftwareRenderForTests(true);
+    owner.BeforeGpuForTests([] { std::this_thread::sleep_for(std::chrono::milliseconds(600)); throw std::runtime_error("a driver that fails"); });
+    owner.Prepare(1920, 1080, 60, 1, true);
+    const auto began = Clock::now();
+    owner.Close();
+    close = ms(began);
+    require(close < 100, "Close waited for a slow card");
+  }
+  {  // A card whose preparation failed: the start makes everything itself, as before.
+    multitap::RemoteMediaSession owner(&registrar); owner.AllowSoftwareRenderForTests(true);
+    owner.BeforeGpuForTests([] { throw std::runtime_error("a driver that fails"); });
+    owner.Prepare(1920, 1080, 60, 1, true);
+    require(until([&] { return owner.GpuPrepared(); }, 5000), "A failed preparation never ended");
+    check(owner.Start(++lease, 640, 360, false, texture, {}, true), "Start after a failed preparation");
+    for (const auto& unit : units) push(owner, lease, legacy(unit));
+    require(waitDecoded(owner, lease, int64_t(units.size())), "Decode after a failed preparation");
+    owner.Close();
+  }
+  // This PC's own card, where it has one: what is left for the start.
+  Microsoft::WRL::ComPtr<IDXGIFactory1> factory; check(CreateDXGIFactory1(IID_PPV_ARGS(&factory)), "DXGI");
+  Microsoft::WRL::ComPtr<IDXGIAdapter> card;
+  for (UINT index = 0;; ++index) {
+    Microsoft::WRL::ComPtr<IDXGIAdapter> found;
+    if (FAILED(factory->EnumAdapters(index, &found))) break;
+    if (!multitap::gpu::Describe(found.Get()).software) { card = found; break; }
+  }
+  if (card) {
+    const auto once = [&](bool prepared) {
+      multitap::RemoteMediaSession owner(&registrar, {}, card);
+      owner.Prepare(640, 360, 60, 1, prepared);
+      if (prepared) { const auto began = Clock::now(); require(until([&] { return owner.GpuPrepared(); }, 20000), "This PC's card never became ready"); made = ms(began); }
+      const auto began = Clock::now();
+      check(owner.Start(++lease, 640, 360, false, texture, {}, true), "Start on this PC's card");
+      const double took = ms(began);
+      for (const auto& unit : units) push(owner, lease, legacy(unit));
+      require(waitDecoded(owner, lease, int64_t(units.size())), "Decode on this PC's card");
+      require(integer(stats(owner, lease), "texturePath") == multitap::RemoteEngine::kTexturePathGpuSurface, "This PC's card did not present");
+      owner.Close();
+      return took;
+    };
+    once(true);  // the shaders are compiled once per process
+    fresh = once(false); ready = once(true);
+  }
+  // What held the window's thread (held_calls.h).
+  using Held = multitap::HeldCalls;
+  Held calls;
+  const auto spend = [](int time) { std::this_thread::sleep_for(std::chrono::milliseconds(time)); };
+  { Held::Span message(Held::kMessage, WM_PAINT, calls); spend(40); }
+  require(calls.Take().kind == Held::kNone, "A short message was noted");
+  { Held::Span message(Held::kMessage, WM_NULL, calls); { Held::Span call(Held::Media("startTracks"), 0, calls); spend(420); } { Held::Span call(Held::Media("stop"), 0, calls); spend(270); } spend(30); }
+  auto longest = calls.Take();
+  require(longest.kind == 2 && longest.ms >= 400 && longest.ms < 690 && longest.message == 0 && calls.Take().kind == Held::kNone, "The longest call of a message is told, once, in place of the message");
+  { Held::Span message(Held::kMessage, WM_TIMER, calls); { Held::Span call(Held::kUsb, 0, calls); spend(20); } spend(300); }
+  longest = calls.Take();
+  require(longest.kind == Held::kMessage && longest.message == WM_TIMER && longest.ms >= 290, "A message is told for what its calls did not take");
+  { Held::Span message(Held::kMessage, WM_NCLBUTTONDOWN, calls); calls.Modal(); spend(300); }
+  require(calls.Take().kind == Held::kNone, "A window being moved was noted");
+  { Held::Span message(Held::kMessage, WM_PAINT, calls); spend(300); }
+  require(calls.Take().kind == Held::kMessage, "A message after a moved window was not noted");
+  require(Held::Media("start") == 1 && Held::Media("stats") == 6 && Held::Media("anything") == 9, "The kinds in the records");
+  char text[300];
+  std::snprintf(text, sizeof(text), "{\"case\":\"gpuPrepared\",\"slowCard\":{\"prepareMs\":%.2f,\"cpuStartMs\":%.1f,\"closeMs\":%.2f},\"thisCard\":{\"present\":%s,\"madeMs\":%.1f,\"startUnpreparedMs\":%.1f,\"startPreparedMs\":%.1f}}",
+                prepare, start, close, card ? "true" : "false", made, fresh, ready);
+  return text;
+}
 #endif
 
 double percentile(std::vector<double> values, double fraction) {
@@ -384,8 +492,8 @@ int main(int argc, char** argv) {
     if (argc > 1 && std::string(argv[1]) == "--benchmark") code = benchmark(argc, argv);
     else {
 #ifndef MULTITAP_PRESTART_BASELINE
-      const auto a = sameAsNewDecoder(), b = rulesKept(), c = sessions();
-      std::cout << "{\"kind\":\"decoder-prestart\",\"checks\":" << checks << ",\"cases\":[" << a << ',' << b << ',' << c
+      const auto a = sameAsNewDecoder(), b = rulesKept(), c = sessions(), d = gpuPrepared();
+      std::cout << "{\"kind\":\"decoder-prestart\",\"checks\":" << checks << ",\"cases\":[" << a << ',' << b << ',' << c << ',' << d
                 << "],\"actualWindowsCpuDecoder\":true,\"flutterRegistrarFixture\":true,\"gpuAdapter\":\"warp\",\"actualVm\":false}" << std::endl;
 #else
       throw std::runtime_error("The baseline build only benchmarks");

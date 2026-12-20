@@ -47,7 +47,10 @@ at the one where the client last pointed (`input_reach.hpp`; Windows also drops 
 pointer movement over such a window, so the pointer's own place does not tell).
 As soon as one of them belongs to a process above the worker, the worker says so
 (`worker.input.reach`, levels only) and the service starts the injector, which
-then takes all input for the rest of the stream. What the worker had pressed is
+then takes all input for the rest of the stream. A press that is the first
+sign of such a window (it is not in front and nothing pointed at it in the
+100 ms before, as with a finger) still goes to the worker and is lost; the next
+one arrives. What the worker had pressed is
 let go of by both when the client lets go of it, and a finger that was down in
 the worker ends there. The
 worker asks again every 2 s while the input still comes to it unmarked; the

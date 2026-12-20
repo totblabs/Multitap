@@ -50,12 +50,16 @@ void main() {
   late FakeFiles files;
   late ProductLog log;
 
-  DriveSession drive(Future<WebSocket> Function() dial) => DriveSession(
+  DriveSession drive(
+    Future<WebSocket> Function() dial, {
+    Duration restoreWait = const Duration(seconds: 10),
+  }) => DriveSession(
     url: driveUrl,
     token: 'not-persisted',
     sessionId: sessionId,
     files: files,
     dialer: (_, _) => dial(),
+    restoreWait: restoreWait,
     log: log,
   );
 
@@ -70,7 +74,7 @@ void main() {
     files.pick = null;
   }
 
-  test('a slow reopen cannot hold back another shared folder', () async {
+  test('a slow reopen holds another folder back for the wait only', () async {
     final fs = _DelayedRoots();
     files = fs;
     final first = DriveSocket();
@@ -85,7 +89,10 @@ void main() {
     await flush();
 
     final second = DriveSocket();
-    final after = drive(() async => second)..inherit(before);
+    final after = drive(
+      () async => second,
+      restoreWait: const Duration(milliseconds: 100),
+    )..inherit(before);
     addTearDown(after.close);
     fs.holdOpen = Completer<void>();
     await after.start();

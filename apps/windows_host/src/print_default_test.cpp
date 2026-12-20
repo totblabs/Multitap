@@ -64,11 +64,11 @@ void userChoice() {
 }
 
 void crashRecovery() {
-  // A stale default name with its queue gone is not current ownership proof.
+  // The queue is gone (a Host update in the middle of a session) and nothing took its place as the default.
   FakeUser user; { DefaultPrinterKeeper keeper(user.access()); require(keeper.claim() == R::claimed, "Claim"); }
   user.printers.erase(ours);
   DefaultPrinterKeeper next(user.access());
-  require(next.recover() == R::kept && user.def == ours && user.record.empty(), "A missing queue was treated as a current owned default");
+  require(next.recover() == R::recovered && user.def == L"HP LaserJet" && user.record.empty(), "The user's default was lost with the queue");
   require(next.recover() == R::none, "Recovery without a record did something");
   // Crash, queue still there and the user chose another default: left alone.
   FakeUser chosen; { DefaultPrinterKeeper keeper(chosen.access()); (void)keeper.claim(); }
@@ -131,7 +131,9 @@ void migrationAndOwnership() {
   for (const auto& current : {std::wstring(L"Office"), std::wstring()}) {
     FakeUser gone; DefaultPrinterKeeper k(gone.access()); require(k.claim() == R::claimed, "Missing queue setup");
     gone.printers.erase(ours); gone.def = current; const auto sets = gone.sets;
-    require(k.recover() == R::kept && gone.def == current && gone.sets == sets, "A missing v2 queue invented attribution for a later default");
+    // Windows has no way to choose no default: then it is the saved one that is missing. Another one was chosen.
+    if (current.empty()) require(k.recover() == R::recovered && gone.def == L"HP LaserJet" && gone.record.empty(), "No default was left behind instead of the user's own");
+    else require(k.recover() == R::kept && gone.def == current && gone.sets == sets, "A missing queue overwrote a later default");
   }
   // A same-name queue with a different driver or port is never the saved lease.
   for (bool otherDriver : {false, true}) {

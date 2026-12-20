@@ -1265,7 +1265,7 @@ class ServiceBridge final : public AgentBridge {
     workerQuiescent_=false;worker_ = std::thread([this, request,trackSession,wantsProfile,initial,initialGroup,v2,encoderTicket,startLease=profileLease,startSnapshot=profileSnapshot,received] {
       struct UdpWorkerExit{std::shared_ptr<UdpTracksSession> session;~UdpWorkerExit(){if(session)session->close();}}udpExit{udpTracks_.load()};
       // connect_stages.hpp: where this start's time goes (diagnostics only).
-      ConnectStages stages;stages.received=received;stages.admitted=ConnectStages::Clock::now();bool firstVideo=false;std::optional<MediaStartStages> mediaStages;
+      ConnectStages stages;stages.received=received;stages.admitted=ConnectStages::Clock::now();bool firstVideo=false;std::optional<MediaStartStages> mediaStages;std::optional<DisplayV2RetryDiagnostic> displayStages;
       // This thread relays the stream (worker pipe -> send queue): keep the
       // relay ahead of normal-priority applications while it runs.
       StreamPriority streamPriority;
@@ -1338,7 +1338,7 @@ class ServiceBridge final : public AgentBridge {
             // identified, monitors = active other displays before the change.
             recordHostEvent("hostAction",{{"action",uint32_t(210)},{"ok",value.get("ok").boolean()},{"stage",uint32_t(stage)},{"error",uint32_t(error)},{"changed",value.get("consoleRemoved").boolean()},
               {"recovery",value.get("consoleProof").boolean()},{"active",value.get("consoleIdentified").boolean()},{"monitors",uint32_t(std::clamp(value.get("foreignCount").number(),0.0,64.0))}});
-            recordDisplayV2Retries(value);
+            recordDisplayV2Retries(value);displayStages=displayV2RetryDiagnostic(value);
             if(initial){
               std::lock_guard lock(resizeMutex_);const bool eligible=!stopped_&&!stopping_&&pendingResize_&&sameInteractiveConsole(session_)&&sessionUnlocked(session_)&&interactiveSession()==session_&&epochMedia_;
               if(value.get("type").string()!="worker.initial.result"||!pendingResize_||!pendingResize_->matches(value))break;
@@ -1640,6 +1640,7 @@ class ServiceBridge final : public AgentBridge {
           // Its flushed log record follows the first video instead of delaying it.
           if(firstVideo){firstVideo=false;recordHostEvent("hostAction",{{"action",uint32_t(200)},{"ok",true},{"stage",uint32_t(10)},{"error",uint32_t(0)},
             {"admitMs",ConnectStages::logged(stages.admitMs())},{"workerMs",ConnectStages::logged(stages.workerMs())},{"displayMs",ConnectStages::logged(stages.displayMs())},
+            {"displaySdkMs",displayStages?int64_t(displayStages->sdkMs):-1},{"displaySettleMs",displayStages?int64_t(displayStages->settleMs):-1},{"displayRounds",displayStages?int64_t(displayStages->settleRounds):-1},
             {"mediaMs",ConnectStages::logged(stages.mediaMs())},{"frameMs",ConnectStages::logged(stages.frameMs())},
             {"mediaPreMs",mediaStageLogged(mediaStages,&MediaStartStages::preMs)},{"mediaDeviceMs",mediaStageLogged(mediaStages,&MediaStartStages::deviceMs)},
             {"mediaCaptureMs",mediaStageLogged(mediaStages,&MediaStartStages::captureMs)},{"mediaWgcMs",mediaStageLogged(mediaStages,&MediaStartStages::wgcMs)},

@@ -338,6 +338,7 @@ void main() {
       List<int> pdf, {
       String title = '보고서.docx',
       int chunk = 1024,
+      bool whole = true,
     }) async {
       relay.send({
         'type': 'print.job',
@@ -355,19 +356,201 @@ void main() {
           'offset': offset,
           'data': base64.encode(pdf.sublist(offset, end)),
         });
+        offset = end;
+        // The last piece is acknowledged once the whole document is verified.
+        if (end == pdf.length) break;
         final ack = await relay.next(
           (v) => v['type'] == 'print.ack' && v['jobId'] == id,
         );
         expect(ack, {'type': 'print.ack', 'jobId': id, 'offset': end});
-        offset = end;
       }
+      expect(
+        relay.received.where(
+          (v) => v['type'] == 'print.ack' && v['jobId'] == id,
+        ),
+        isEmpty,
+      );
       relay.send({
         'type': 'print.end',
         'jobId': id,
         'sha256': sha256.convert(pdf).toString(),
       });
+      if (!whole) return pdf;
+      expect(
+        await relay.next((v) => v['type'] == 'print.ack' && v['jobId'] == id),
+        {'type': 'print.ack', 'jobId': id, 'offset': pdf.length},
+      );
       return pdf;
     }
+
+    // print-hold-v1: the channel is lost and the session's next one follows.
+    Future<void> lose([String reason = 'print_transport_closed']) async {
+      relay.send({'type': 'print.error', 'reason': reason});
+      await _until(() => session.closed);
+      await pumpEventQueue();
+    }
+
+    var dials = 0;
+    Future<void> next({bool queue = true}) async {
+      final previous = session, lost = relay;
+      relay = FakeRelay();
+      await relay.start();
+      final fresh = relay;
+      session = PrintSession(
+        url: previous.url,
+        token: 'print-token',
+        sessionId: _session,
+        folderName: '$_session-r${++dials}',
+        storage: storage,
+        resendTimeout: const Duration(milliseconds: 300),
+        dialer: (_, token) => WebSocket.connect(
+          'ws://127.0.0.1:${fresh.server.port}/print',
+          headers: {HttpHeaders.authorizationHeader: 'Bearer $token'},
+        ),
+      )..inherit(previous);
+      await lost.close();
+      await open();
+      if (queue) {
+        relay.send({'type': 'print.queue', 'state': 'ready'});
+        await _until(() => session.queueReady);
+      }
+    }
+
+    test('print-hold: waiting documents go on to the next channel, are finished there without a word to its Host, and leave no folder', () async {
+      await open();
+      final shown = await transfer('shown', _bytes(1500, 1));
+      final second = await transfer('second', _bytes(1200, 2));
+      await transfer('third', _bytes(50, 3));
+      final held = session.pending.first, old = session;
+      session.hold(held);
+      await lose();
+      expect(old.pending, isEmpty);
+      expect(old.waiting, 2);
+      expect(old.lostDocuments, 0);
+      // A dial that fails keeps them, too.
+      await next(queue: false);
+      expect(session.pending.map((d) => d.jobId), ['second', 'third']);
+      await lose('print_stream_away');
+      await next();
+      expect(session.pending.map((d) => d.jobId), ['second', 'third']);
+      expect(await held.file.readAsBytes(), shown);
+      expect(await session.pending.first.file.readAsBytes(), second);
+      // The Host did not hear that one had arrived: it comes again, declined.
+      relay.send({
+        'type': 'print.job',
+        'jobId': 'second',
+        'format': 'pdf',
+        'size': second.length,
+        'title': 'x',
+      });
+      expect(await relay.next((v) => v['type'] == 'print.cancel'), {
+        'type': 'print.cancel',
+        'jobId': 'second',
+      });
+      await transfer('new', _bytes(40, 4));
+      expect(session.pending, hasLength(3));
+      expect(session.skipped, isNull);
+      for (final document in List.of(session.pending)) {
+        await session.finish(document, PrintOutcome.printed);
+        expect(await document.file.exists(), isFalse);
+      }
+      expect(
+        await relay.next((v) => v['type'] == 'print.result'),
+        {'type': 'print.result', 'jobId': 'new', 'result': 'printed'},
+      );
+      expect(relay.received, isEmpty);
+      final first = Directory(
+        '${storage.path}${Platform.pathSeparator}$_session',
+      );
+      expect(first.existsSync(), isTrue, reason: 'one is still shown');
+      await old.finish(held, PrintOutcome.saved);
+      expect(first.existsSync(), isFalse);
+      await session.close();
+      expect(storage.listSync(), isEmpty);
+    });
+
+    test('print-hold: an interrupted document that comes again is whole and says nothing; one that does not is said once', () async {
+      await open();
+      Future<void> interrupted(String id) async {
+        relay.send({
+          'type': 'print.job',
+          'jobId': id,
+          'format': 'pdf',
+          'size': 5000,
+          'title': '',
+        });
+        relay.send({
+          'type': 'print.chunk',
+          'jobId': id,
+          'offset': 0,
+          'data': base64.encode(_bytes(1024, 4)),
+        });
+        await relay.next((v) => v['type'] == 'print.ack');
+        await lose();
+        expect(session.lostDocuments, 0);
+        expect(session.receiving, isFalse);
+      }
+
+      await interrupted('half');
+      await next();
+      final whole = await transfer('half', _bytes(5000, 5));
+      expect(await session.pending.single.file.readAsBytes(), whole);
+      await Future<void>.delayed(const Duration(milliseconds: 400));
+      expect(session.skipped, isNull);
+      // Never again: the printer is ready and nothing comes.
+      await interrupted('gone');
+      await next();
+      expect(session.skipped, isNull);
+      await _until(() => session.skipped != null);
+      expect(session.skipped, 'print_job_failed');
+      session.clearSkipped();
+      await Future<void>.delayed(const Duration(milliseconds: 400));
+      expect(session.skipped, isNull, reason: 'said once');
+      // Another document comes first: the interrupted one is not behind it.
+      await interrupted('gone2');
+      await next();
+      await transfer('later', _bytes(10, 6));
+      expect(session.skipped, 'print_job_failed');
+      session.clearSkipped();
+      // The VM cannot make the printer any more.
+      await interrupted('gone3');
+      await next(queue: false);
+      relay.send({
+        'type': 'print.queue',
+        'state': 'unavailable',
+        'reason': 'print_setup_failed',
+      });
+      await _until(() => session.skipped != null);
+      expect(session.pending.map((d) => d.jobId), ['half', 'later']);
+    });
+
+    test('print-hold: without a next channel the documents are counted as lost and deleted, at the end of the session, too', () async {
+      await open();
+      await transfer('one', _bytes(10, 1));
+      await transfer('two', _bytes(10, 2));
+      await lose();
+      final counted = session.abandon();
+      expect(session.lostDocuments, 2, reason: 'counted at once');
+      await counted;
+      expect(session.waiting, 0);
+      expect(storage.listSync(), isEmpty);
+      await session.abandon();
+      expect(session.lostDocuments, 2);
+      await next();
+      expect(session.pending, isEmpty);
+      await transfer('three', _bytes(10, 3));
+      await lose();
+      await session.close();
+      expect(session.lostDocuments, 1);
+      expect(storage.listSync(), isEmpty);
+      // A revoked permission keeps nothing.
+      await next();
+      await transfer('four', _bytes(10, 4));
+      await lose('print_policy_changed');
+      expect(session.waiting, 0);
+      expect(session.lostDocuments, 1);
+      await _until(() => storage.listSync().isEmpty);
+    });
 
     for (final phase in ['open', 'write', 'close']) {
       test('ending the session during PDF $phase joins the receiver', () async {
@@ -433,7 +616,7 @@ void main() {
       () async {
         final io = _PrintIo('close');
         await IOOverrides.runWithIOOverrides(open, io);
-        await transfer('same-job', _bytes(78, 1));
+        await transfer('same-job', _bytes(78, 1), whole: false);
         await io.blocked.future.timeout(const Duration(seconds: 5));
         final stopping = session.close();
         final replacement = FakeRelay();
@@ -679,6 +862,7 @@ void main() {
       relay.send({'type': 'print.error', 'reason': 'print_transport_closed'});
       await _until(() => session.closed);
       expect(session.pending, isEmpty);
+      await session.abandon();
       expect(session.lostDocuments, 1, reason: 'only the one not on screen');
       // `closed` is set before the shutdown closes the socket and deletes
       // the files, so wait for the deletion itself (a busy PC failed the
@@ -717,6 +901,7 @@ void main() {
         await relay.next((v) => v['type'] == 'print.ack');
         relay.send({'type': 'print.error', 'reason': 'print_transport_closed'});
         await _until(() => session.closed);
+        await session.abandon();
         expect(session.lostDocuments, 1);
       },
     );

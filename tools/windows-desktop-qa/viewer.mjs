@@ -17,6 +17,9 @@ export const api = async (path, body) => {
 };
 export const state = async () => (await fetch(control + '/state')).json();
 export const act = name => fetch(`${control}/${name}`, { method: 'POST' });
+// A Host from 1.1.91 on reaches the windows of SYSTEM processes.
+const reachesSystem = () => process.env.HOST_VERSION.split('.').reduce((sum, n) => sum * 1000 + Number(n), 0) >= 1_001_091;
+const task = name => new Promise((done, fail) => execFile('schtasks.exe', ['/run', '/tn', name], error => error ? fail(error) : done()));
 // What screen.ps1 wrote down at the desktop.
 export const seen = () => existsSync(join(out, 'screen-events.txt')) ? readFileSync(join(out, 'screen-events.txt'), 'utf8').trim().split('\n').filter(Boolean).map(v => JSON.parse(v)) : [];
 export async function until(what, ms, test, every = 20) { const began = now(); for (;;) { const value = await test(); if (value) return { value, ms: Math.round(now() - began) }; if (now() - began > ms) throw Error(`${what}: not within ${ms} ms`); await sleep(every); } }
@@ -79,23 +82,41 @@ class Stream {
   }
   // What an input at a place of the picture says besides itself.
   at(x, y) { const epoch = this.info.epoch ?? 0; return { ...(epoch ? { epoch } : {}), ...(x === undefined ? {} : { x, y }) }; }
-  // A window of a SYSTEM process is in front (above.ps1), as when Windows asks before it installs a driver. One click and
-  // one key, as a person gives them after reading it; then the desktop's own window gets its click and key as before.
+  // A window of a SYSTEM process is in front (above.ps1), as when Windows asks before it installs a driver. The pointer
+  // goes there, then one click and one key, as a person gives them after reading it; then the desktop's own window gets its click and key as before.
   async above() {
-    const version = process.env.HOST_VERSION, able = version.split('.').reduce((sum, n) => sum * 1000 + Number(n), 0) >= 1_001_091;
+    const version = process.env.HOST_VERSION, able = reachesSystem();
     const before = seen().length, got = event => seen().slice(before).filter(v => v.event === event), close = join(out, 'above-close'); rmSync(close, { force: true });
-    await new Promise((done, fail) => execFile('schtasks.exe', ['/run', '/tn', 'MultitapProbeAbove'], error => error ? fail(error) : done()));
+    await task('MultitapProbeAbove');
     const shown = (await until('the window above', 40_000, () => got('aboveShown')[0])).value; if (!shown.system) throw Error('its process is not SYSTEM');
-    await sleep(1500);
+    await sleep(1500); this.send({ type: 'input', event: 'move', ...this.at(0.62, 0.25) }); await sleep(600);
     for (const down of [true, false]) { this.send({ type: 'input', event: 'button', button: 'left', down, ...this.at(0.62, 0.25) }); await sleep(60); }
     await sleep(300);
     for (const down of [true, false]) { this.send({ type: 'input', event: 'key', vk: 73, scan: 23, down, extended: false, ...this.at() }); await sleep(60); }
     const taken = { button: () => got('aboveButton').some(v => v.down) && got('aboveButton').some(v => !v.down), key: () => got('aboveKey').some(v => v.code === 73 && v.down) && got('aboveKey').some(v => v.code === 73 && !v.down) };
     const reached = await until('the click and the key', 5000, () => taken.button() && taken.key()).then(v => v.ms, () => false);
     writeFileSync(close, ''); await until('the window above to close', 10_000, () => got('aboveClosed')[0]); await sleep(300);
-    if (!reached && able) throw Error(`the window of a SYSTEM process got${taken.button() ? '' : ' no click'}${taken.key() ? '' : ' no key'}`);
-    if (reached && !able) throw Error('a Host before 1.1.91 reached it: this test proves nothing');
+    if (reached === false && able) throw Error(`the window of a SYSTEM process got${taken.button() ? '' : ' no click'}${taken.key() ? '' : ' no key'}`);
+    if (reached !== false && !able) throw Error('a Host before 1.1.91 reached it: this test proves nothing');
     return { reached: reached !== false, version, after: await this.click() };
+  }
+  // The question itself: a SYSTEM process stores a driver (.inf) of a publisher this Windows does not trust yet, and
+  // Windows asks ("Would you like to install this device software?"). It is answered with a click on Install in the stream.
+  async question(driver) {
+    const able = reachesSystem(), before = seen().length, got = event => seen().slice(before).filter(v => v.event === event), answered = [], refuse = join(out, 'question-refuse'), close = join(out, 'question-close');
+    for (const file of [refuse, close]) rmSync(file, { force: true });
+    writeFileSync(join(out, 'question-driver.txt'), driver); await task('MultitapProbeQuestion'); await until('the watcher', 40_000, () => got('questionWatch')[0]);
+    for (;;) {
+      const n = answered.length; await until('a question or the end', 60_000, () => got('questionEnd')[0] || got('question').length > n, 100); const asks = got('question')[n]; if (!asks) break;
+      await sleep(1500); this.live(); const [px, py] = asks.buttons.Install, { sourceWidth, sourceHeight } = this.info, place = this.at(px / (sourceWidth - 1), py / (sourceHeight - 1));
+      this.send({ type: 'input', event: 'move', ...place }); await sleep(150); for (const down of [true, false]) { this.send({ type: 'input', event: 'button', button: 'left', down, ...place }); await sleep(60); }
+      const ms = await until('the answer', 8000, () => got('questionGone').length > n).then(v => v.ms, () => false);
+      answered.push({ process: asks.process, user: asks.user, reached: ms !== false, ms });
+      if (ms === false) { writeFileSync(refuse, ''); await until('the question to go away', 30_000, () => got('questionGone').length > n); }
+    }
+    writeFileSync(close, ''); const exit = got('questionEnd')[0]?.exit ?? null; if (!answered.length) throw Error(`Windows asked nothing (pnputil ended with ${exit})`); if (!answered.every(a => a.user === 'SYSTEM')) throw Error('not a window of SYSTEM: ' + JSON.stringify(answered));
+    const value = { exit, answered, after: await this.click() };
+    if (able && !answered.every(a => a.reached)) throw Error('the question did not take the click: ' + JSON.stringify(value)); if (!able && answered.some(a => a.reached)) throw Error('a Host before 1.1.91 reached it: this test proves nothing'); return value;
   }
   async size(width, height, keep) {
     const infos = this.info; if (keep) this.keep(keep, width, height, 60, infos.epoch ?? 0);

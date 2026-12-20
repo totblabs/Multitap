@@ -49,9 +49,9 @@ class DriveFolder {
   int get hashCode => Object.hash(path, label, readOnly);
 }
 
-/// The folders shared with each VM, per server: nothing is shared until the
-/// user picks a folder; the remembered ones are shared again on the next
-/// streaming connection to that VM. Paths stay on this PC (never sent).
+/// Folders an earlier version kept for each VM, per server. A folder is shared
+/// only after the user picks it in that streaming session, so what is found
+/// here is removed and never shared. Paths stay on this PC (never sent).
 abstract interface class DriveMemory {
   Future<List<DriveFolder>> load(String server, String desktopId);
   Future<void> save(String server, String desktopId, List<DriveFolder> folders);

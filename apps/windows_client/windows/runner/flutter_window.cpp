@@ -1,4 +1,5 @@
 #include "flutter_window.h"
+#include "held_calls.h"
 #include "stream_size_native.h"
 #include "console_browser_target.h"
 #include <shellapi.h>
@@ -121,6 +122,7 @@ const std::string* CredentialArgument(const flutter::EncodableMap& arguments,
 void HandleCredentials(
     const flutter::MethodCall<flutter::EncodableValue>& call,
     std::unique_ptr<flutter::MethodResult<flutter::EncodableValue>> result) {
+  const multitap::HeldCalls::Span held(multitap::HeldCalls::kCredentials);
   const auto* arguments =
       std::get_if<flutter::EncodableMap>(call.arguments());
   if (!arguments) {
@@ -482,6 +484,7 @@ void FlutterWindow::ConfigureSessionWindows() {
       flutter_controller_->engine()->messenger(), "multitap/session-windows",
       &flutter::StandardMethodCodec::GetInstance());
   sessions_channel_->SetMethodCallHandler([this](const auto& call, auto result) {
+    const multitap::HeldCalls::Span held(multitap::HeldCalls::kSessionWindows);
     if (call.method_name() == "bootstrap") {
       if (!session_owner_) { result->Success(); return; }
       if (session_bootstrapped_ || bootstrap_result_) { result->Error("already_bootstrapped", "Session bootstrap was already consumed."); return; }
@@ -800,6 +803,7 @@ bool FlutterWindow::OnCreate() {
       flutter_controller_->engine()->messenger(), "multitap/clipboard",
       &flutter::StandardMethodCodec::GetInstance());
   clipboard_channel_->SetMethodCallHandler([this](const auto& call, auto result) {
+    const multitap::HeldCalls::Span held(multitap::HeldCalls::kClipboard);
     if(call.method_name()=="watch") {
       using V=flutter::EncodableValue;using M=flutter::EncodableMap;
       const auto* args=std::get_if<M>(call.arguments());
@@ -821,6 +825,7 @@ bool FlutterWindow::OnCreate() {
       flutter_controller_->engine()->messenger(), "multitap/drive",
       &flutter::StandardMethodCodec::GetInstance());
   drive_channel_->SetMethodCallHandler([this](const auto& call, auto result) {
+    const multitap::HeldCalls::Span held(multitap::HeldCalls::kDrive);
     if (drive_worker_) drive_worker_->Handle(call, std::move(result));
     else result->Error("drive_unavailable", "The window is closing.");
   });
@@ -830,6 +835,7 @@ bool FlutterWindow::OnCreate() {
       flutter_controller_->engine()->messenger(), "multitap/usb",
       &flutter::StandardMethodCodec::GetInstance());
   usb_channel_->SetMethodCallHandler([this](const auto& call, auto result) {
+    const multitap::HeldCalls::Span held(multitap::HeldCalls::kUsb);
     if (usb_worker_) usb_worker_->Enqueue(call, std::move(result));
     else result->Error("usb_capture_failed", "USB capture is not available.");
   });
@@ -870,6 +876,7 @@ bool FlutterWindow::OnCreate() {
       transfer_notice_channel_->InvokeMethod("surface",std::make_unique<NoticeValue>(NoticeSurfacePacket(proof)));
     });
   transfer_notice_channel_->SetMethodCallHandler([this](const auto& call, auto result) {
+    const multitap::HeldCalls::Span held(multitap::HeldCalls::kNotice);
     using V=flutter::EncodableValue;using M=flutter::EncodableMap;
     const auto* args=std::get_if<M>(call.arguments());
     const auto text=[&](const char* key)->std::wstring{
@@ -974,6 +981,7 @@ bool FlutterWindow::OnCreate() {
       flutter_controller_->engine()->messenger(), "multitap/paste-target",
       &flutter::StandardMethodCodec::GetInstance());
   paste_target_channel_->SetMethodCallHandler([this](const auto& call, auto result) {
+    const multitap::HeldCalls::Span held(multitap::HeldCalls::kPaste);
     if (paste_target_worker_) paste_target_worker_->Handle(call, std::move(result));
     else result->Success(flutter::EncodableValue());
   });
@@ -983,6 +991,7 @@ bool FlutterWindow::OnCreate() {
       flutter_controller_->engine()->messenger(), "multitap/print",
       &flutter::StandardMethodCodec::GetInstance());
   print_channel_->SetMethodCallHandler([this](const auto& call, auto result) {
+    const multitap::HeldCalls::Span held(multitap::HeldCalls::kPrint);
     if (print_worker_) print_worker_->Handle(call, std::move(result));
     else result->Error("print_unavailable", "Printing is unavailable.");
   });
@@ -1044,7 +1053,10 @@ bool FlutterWindow::OnCreate() {
   stream_size_queries_=std::make_unique<multitap::StreamSizeQueryChannel>(GetHandle());
   remote_channel_->SetMethodCallHandler([this,render_adapter,render_adapter_id](const auto& call, auto result) {
     using V=flutter::EncodableValue;
+    const multitap::HeldCalls::Span held(multitap::HeldCalls::Media(call.method_name()));
     // decode-path-v1: null when Flutter's adapter could not be read.
+    // gpu-prepare-v1: whether a start that uses the graphics card finds it ready (gpu_prepare.h).
+    if (call.method_name() == "gpuPrepared") { result->Success(V(remote_media_->GpuPrepared())); return; }
     if (call.method_name() == "renderAdapter") { if (render_adapter_id.empty()) result->Success(); else result->Success(V(render_adapter_id)); return; }
     // Compatibility tuple is ABI-only, never a decoder-supported rectangle.
     // stream-size-v2 clients must validate their actual encoded shape(s).
@@ -1080,7 +1092,9 @@ bool FlutterWindow::OnCreate() {
          width<1||height<1||uint64_t(width)>UINT32_MAX||uint64_t(height)>UINT32_MAX||!multitap::ValidVideoSize(uint32_t(width),uint32_t(height))||fps<1||fps>240||outputs<1||outputs>2){
         result->Error("invalid_arguments","Expected stream size, frame rate and output count required.");return;
       }
-      remote_media_->Prepare(uint32_t(width),uint32_t(height),uint32_t(fps),size_t(outputs));result->Success();return;
+      const auto* hardwareField=multitap::MediaField(*args,"hardwareDecode");const auto* hardware=hardwareField?std::get_if<bool>(hardwareField):nullptr;
+      if(hardwareField&&!hardware){result->Error("invalid_arguments","Hardware decoding flag must be boolean.");return;}
+      remote_media_->Prepare(uint32_t(width),uint32_t(height),uint32_t(fps),size_t(outputs),hardware&&*hardware);result->Success();return;
     }
     int64_t lease=0;
     if(!multitap::MediaInteger(multitap::MediaField(*args,"lease"),lease)||lease<1){result->Error("invalid_arguments","Native media lease required.");return;}
@@ -1180,6 +1194,11 @@ bool FlutterWindow::OnCreate() {
           if(scan.location==multitap::LocationAtScan::kBegan)stats[V("wlanScanLocationMs")]=V(int64_t(scan.locationMs));
         }
       }
+      // What kept this thread, which draws the windows: the WLAN service's answer and the graphics card's
+      // preparation (both on threads of their own), and the longest anything held it since the last reading (held_calls.h).
+      if(const auto ms=wlan_streaming_.TakeAnswerMs();ms>=0)stats[V("wlanAnswerMs")]=V(ms);
+      if(const auto ms=remote_media_->TakeGpuPrepareMs();ms>=0)stats[V("gpuPrepareMs")]=V(ms);
+      if(const auto longest=multitap::HeldCalls::Get().Take();longest.kind){stats[V("heldCallMs")]=V(longest.ms);stats[V("heldCall")]=V(longest.kind);if(longest.message)stats[V("heldMessage")]=V(int64_t(longest.message));}
       stats[V("remoteSession")]=V(multitap::RemoteDesktopSession());
       result->Success(V(stats));return;
     }
@@ -1319,6 +1338,7 @@ bool FlutterWindow::OnCreate() {
   close_channel_ = std::make_unique<flutter::MethodChannel<flutter::EncodableValue>>(
       flutter_controller_->engine()->messenger(), "multitap/window/close", &flutter::StandardMethodCodec::GetInstance());
   close_channel_->SetMethodCallHandler([this](const auto& call, auto result) {
+    const multitap::HeldCalls::Span held(multitap::HeldCalls::kClose);
     using V = flutter::EncodableValue;
     if (call.method_name() == "update") {
       const auto* args = std::get_if<flutter::EncodableMap>(call.arguments());
@@ -1344,6 +1364,7 @@ bool FlutterWindow::OnCreate() {
       flutter_controller_->engine()->messenger(), "multitap/window", &flutter::StandardMethodCodec::GetInstance());
   update_worker_=std::make_unique<multitap::ProductUpdateTask>(GetHandle());
   window_channel_->SetMethodCallHandler([this](const auto& call, auto result) {
+    const multitap::HeldCalls::Span held(multitap::HeldCalls::kWindow);
     if(call.method_name()=="viewRefreshHz") {
       const auto* both=std::get_if<bool>(call.arguments());
       int rate=60;
@@ -1587,6 +1608,7 @@ bool FlutterWindow::OnCreate() {
       flutter_controller_->engine()->messenger(), "multitap/input",
       &flutter::StandardMethodCodec::GetInstance());
   input_channel_->SetMethodCallHandler([this](const auto& call, auto result) {
+    const multitap::HeldCalls::Span held(multitap::HeldCalls::kInput);
     if (call.method_name() == "inputMethodState") {
       // Asked when the sign-in ID field gets the focus: the bits of
       // PasswordIme::Observe, which also puts a missing input context back.
@@ -1827,6 +1849,8 @@ LRESULT
 FlutterWindow::MessageHandler(HWND hwnd, UINT const message,
                               WPARAM const wparam,
                               LPARAM const lparam) noexcept {
+  // A window being moved or sized, an open menu and a message box run a loop of their own.
+  if(message==WM_ENTERSIZEMOVE||message==WM_ENTERMENULOOP||message==WM_ENTERIDLE)multitap::HeldCalls::Get().Modal();
   if(!GetHandle()&&session_destroyed_)return 0;
   if(message==WM_TIMER && wparam==kAuthenticationIdleTimer){CheckAuthenticationDeadline();return 0;}
   if(message==WM_TIMER && wparam==kSpareWindowTimer){KillTimer(hwnd,kSpareWindowTimer);spare_dropped_=true;if(spare_)spare_->Destroy();return 0;}
@@ -2132,6 +2156,7 @@ void FlutterWindow::ConfigureTray() {
   tray_channel_ = std::make_unique<flutter::MethodChannel<flutter::EncodableValue>>(
       flutter_controller_->engine()->messenger(), "multitap/tray", &flutter::StandardMethodCodec::GetInstance());
   tray_channel_->SetMethodCallHandler([this](const auto& call, auto result) {
+    const multitap::HeldCalls::Span held(multitap::HeldCalls::kTray);
     using V = flutter::EncodableValue;
     if (call.method_name() == "balloon") {
       // Only while the window rests in the tray: a visible window needs no balloon.
@@ -2311,6 +2336,7 @@ void FlutterWindow::ConfigureRelativeMouse() {
         if (relative_channel_) relative_channel_->InvokeMethod("released", std::make_unique<V>(reason));
       });
   relative_channel_->SetMethodCallHandler([this](const auto& call, auto result) {
+    const multitap::HeldCalls::Span held(multitap::HeldCalls::kRelativeMouse);
     if (call.method_name() == "release") {
       if (relative_mouse_.engaged()) {
         relative_mouse_.Release();

@@ -120,8 +120,9 @@ class Device : public std::enable_shared_from_this<Device> {
 
   // `adapter` null with warp = the WARP software rasterizer (tests).
   static std::shared_ptr<Device> Create(IDXGIAdapter* adapter, bool warp = false, HRESULT* failure = nullptr,bool cacheDevice=true) {
-    static std::mutex mutex;
-    static std::map<uint64_t, std::weak_ptr<Device>> cache;
+    // Never destroyed: GpuPrepare's thread may still be in here when the process ends.
+    static auto& mutex = *new std::mutex;
+    static auto& cache = *new std::map<uint64_t, std::weak_ptr<Device>>;
     AdapterInfo info = adapter ? Describe(adapter) : AdapterInfo{};
     const uint64_t key = adapter ? (uint64_t(uint32_t(info.luid.HighPart)) << 32 | info.luid.LowPart) : ~uint64_t(0);
     std::unique_lock<std::mutex> lock(mutex,std::defer_lock);
@@ -301,8 +302,9 @@ inline ComPtr<ID3DBlob> CompileShader(const char* entry, const char* profile) {
     return module ? reinterpret_cast<Compile>(GetProcAddress(module, "D3DCompile")) : nullptr;
   }();
   // Compiled once per process: the engine restarts on every picture-size change.
-  static std::mutex mutex;
-  static std::map<std::string, ComPtr<ID3DBlob>> cache;
+  // Never destroyed, as the cache of devices above.
+  static auto& mutex = *new std::mutex;
+  static auto& cache = *new std::map<std::string, ComPtr<ID3DBlob>>;
   std::lock_guard<std::mutex> lock(mutex);
   const std::string key = std::string(entry) + "/" + profile;
   if (const auto found = cache.find(key); found != cache.end()) return found->second;

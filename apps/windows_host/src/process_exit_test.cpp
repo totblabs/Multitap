@@ -105,6 +105,9 @@ void workerExits() {
   const auto returned = runChild(L"exit 200 0", 30000);
   require(returned.ownExit && returned.code == 0, "A returning worker was misread");
   require(!sessionWorkerExit(returned, true) && sessionWorkerExit(returned, false) && !workerCrashExit(returned), "A normal worker exit was judged wrongly");
+  // Windows ended it with the user's session: a sign-out or a restart, nothing unexpected.
+  const auto signedOut = runChild(L"exit 200 40010004", 30000);
+  require(signedOut.ownExit && signedOut.code == processExitSessionEnd && !sessionWorkerExit(signedOut, false) && !sessionWorkerExit(signedOut, true) && !workerCrashExit(signedOut), "The end of the Windows session was recorded as an unexpected end");
   // A worker the Host ended (job closed after the grace period) is not unexpected.
   const auto ended = runChild(L"linger", 100);
   std::cout << "A worker ended by closing its job exits with code 0x" << std::hex << ended.code << std::dec << '\n';

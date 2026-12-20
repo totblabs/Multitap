@@ -9,6 +9,7 @@
 #include "client_print.h"
 #include "earlier_ends.h"
 #include "flutter_window.h"
+#include "held_calls.h"
 #include "utils.h"
 #include "single_instance.hpp"
 #include "product_update.hpp"
@@ -131,7 +132,10 @@ int APIENTRY wWinMain(_In_ HINSTANCE instance, _In_opt_ HINSTANCE prev,
   ::MSG msg;
   while (::GetMessage(&msg, nullptr, 0, 0) > 0) {
     ::TranslateMessage(&msg);
-    ::DispatchMessage(&msg);
+    {
+      const multitap::HeldCalls::Span held(multitap::HeldCalls::kMessage, msg.message);
+      ::DispatchMessage(&msg);
+    }
     // Never erase a child from its own callback or a nested message pump.
     window.CollectClosedSessionWindows();
   }

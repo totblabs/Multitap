@@ -7,9 +7,11 @@ import 'dart:async';
 import 'dart:convert';
 
 import 'package:flutter/material.dart';
+import 'package:flutter/semantics.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:multitap_client/data/broker_api.dart';
+import 'package:multitap_client/l10n/l10n.dart';
 import 'package:multitap_client/data/remote_session.dart';
 import 'package:multitap_client/data/session_guide_memory.dart';
 import 'package:multitap_client/data/session_windows.dart';
@@ -18,6 +20,7 @@ import 'package:multitap_client/ui/app_menu.dart';
 import 'package:multitap_client/ui/remote_view.dart';
 import 'package:multitap_client/ui/session_connection_panel.dart';
 import 'package:multitap_client/ui/session_toolbar.dart';
+import 'package:multitap_client/ui/session_tools.dart';
 
 import 'remote_session_test.dart'
     show SessionSocket, SessionMedia, info, packet;
@@ -397,6 +400,58 @@ void main() {
       }
     });
   }
+
+  testWidgets('Every control of the bar, and its handle, has a name for a '
+      'screen reader', (tester) async {
+    final semantics = tester.ensureSemantics();
+    final view = _View(store: _Store(), account: _account('account-A'));
+    await view.mount(tester);
+    // Name and role of everything that can be tapped, from the top.
+    List<(String, bool)> controls() {
+      final found = <(String, bool)>[];
+      void visit(SemanticsNode node) {
+        final data = node.getSemanticsData();
+        if (data.hasAction(SemanticsAction.tap)) {
+          found.add((data.label, data.flagsCollection.isButton));
+        }
+        node.visitChildren((child) {
+          visit(child);
+          return true;
+        });
+      }
+
+      visit(tester.binding.renderViews.first.owner!.semanticsOwner!
+          .rootSemanticsNode!);
+      return found;
+    }
+
+    try {
+      expect(find.byKey(_bar), findsOneWidget);
+      final open = controls();
+      expect(open.where((control) => control.$1.isEmpty), isEmpty);
+      for (final name in [
+        '화면',
+        '설정',
+        SessionTool.disconnect.label,
+        l10n.foldToolbarEsc,
+      ]) {
+        expect(open.where((control) => control.$1 == name), hasLength(1),
+            reason: name);
+      }
+      await tester.tap(find.byKey(_confirm));
+      await _frames(tester);
+      expect(find.byKey(_handle), findsOneWidget);
+      final folded = controls();
+      expect(folded.where((control) => control.$1.isEmpty), isEmpty);
+      expect(
+        folded.where((control) => control.$2 && control.$1.contains('툴바 열기')),
+        hasLength(1),
+      );
+    } finally {
+      semantics.dispose();
+      await view.close(tester);
+    }
+  });
 
   testWidgets('사용안내 and the hint are never up together: the hint goes '
       'before the guide appears, and stays gone', (tester) async {

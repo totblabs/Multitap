@@ -64,12 +64,12 @@ void wgcTriesKeepTheDevice() {
     require(early.settled(uint64_t(7), built.back()) == earlyOpenUsed && opens == 1, "The encoder opened beside the first build does not stand after the tries");
     require(w.created == 0 && !devices.holding() && notes == 3, "A try made a device, the keeper still holds one, or a build was not noted");
   }
-  {  // At most the three waits, in order, while the capture stays on GDI.
+  {  // At most the start's waits, in order, while the capture stays on GDI.
     World w; CaptureDevices devices(w.access());
     std::vector<std::chrono::milliseconds> waits; int builds = 0;
     retryWgcOnDevice(devices, w.fakes.device(1), [] { return true; }, running,
       [&](std::chrono::milliseconds wait) { waits.push_back(wait); }, [&](const std::shared_ptr<ID3D11Device>& given) { builds += given.get() == w.fakes.device(1).get(); }, [] {});
-    require(waits == std::vector<std::chrono::milliseconds>(wgcStartRetries.begin(), wgcStartRetries.end()) && builds == 3, "The tries are not the start's three waits on the same device");
+    require(waits == std::vector<std::chrono::milliseconds>(wgcStartRetries.begin(), wgcStartRetries.end()) && builds == int(wgcStartRetries.size()), "The tries are not the start's waits on the same device");
   }
   {  // A device removed meanwhile, or now on another adapter, is not built on again: the capture makes its own.
     World w; CaptureDevices devices(w.access());

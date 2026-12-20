@@ -25,6 +25,12 @@
 //   128 KiB chunks with an acknowledgement window and a SHA-256 the relay
 //   verifies. A document that cannot be kept is drained (so the VM queue
 //   completes) and reported to the client with a fixed reason.
+// - print-hold-v1: a channel that only lost its transport, in a session that
+//   dials again (channel-resume-v1), leaves the printer, the listener and the
+//   documents for up to `printHold`. The next channel gets every document the
+//   client did not confirm, from its beginning and under the same id; what is
+//   printed meanwhile waits here too. A refusal, the end of the session and
+//   the end of that time remove everything as before.
 // - The printer and its port are removed when the channel or the session ends,
 //   and any left by a crash are removed at the next service start and before
 //   the next install (identified by this product's port and exact driver;
@@ -63,6 +69,10 @@ inline constexpr uint64_t printMaxJobBytes = 256ull * 1024 * 1024;
 inline constexpr size_t printMaxQueuedJobs = 8;
 inline constexpr uint64_t printMaxQueuedBytes = 512ull * 1024 * 1024;
 inline constexpr size_t printMaxTitleUnits = 200;
+inline constexpr std::chrono::milliseconds printHold{45000};
+// How long a document that was sent to its end is kept without the client's word that it has it all. A dead channel
+// is noticed well within a minute. Past ten seconds it gives way when the spooler's next document needs the room.
+inline constexpr std::chrono::milliseconds printEndedKeep{60000}, printEndedYield{10000};
 
 // hostAction 242 stages (fixed codes; `expected` carries a count). Not 240,
 // which agent.hpp mediaDropped uses.
@@ -71,7 +81,8 @@ enum class PrintStage : uint32_t {
   driverMissing = 11, nameConflict = 13, listenerFailed = 14, portFailed = 15, printerFailed = 16, securityFailed = 17,
   userUnavailable = 18, storageUnavailable = 19, spoolerUnavailable = 20,
   resultPrinted = 21, resultSaved = 22, resultCancelled = 23, resultFailed = 24, channelClosed = 25, readFailed = 26,
-  defaultClaimed = 27, defaultRestored = 28, defaultKept = 29, defaultFailed = 30, defaultRecovered = 31 };
+  defaultClaimed = 27, defaultRestored = 28, defaultKept = 29, defaultFailed = 30, defaultRecovered = 31,
+  heldResumed = 32, heldOver = 33 };  // print-hold-v1: `expected` documents sent again; documents dropped
 // cause: the Windows error behind a failure, when known (default-printer steps).
 inline void recordPrintEvent(PrintStage stage, bool ok, uint32_t error = 0, uint32_t count = 0, uint32_t cause = 0) noexcept {
   if (cause) recordHostEvent("hostAction", {{"action", 242}, {"stage", int64_t(stage)}, {"ok", ok ? 1 : 0}, {"error", int64_t(error)}, {"expected", int64_t(count)}, {"cause", int64_t(cause)}});
@@ -695,7 +706,10 @@ struct PrintJob {
   std::string id, sha256, title; uint64_t size = 0;
   std::function<bool(uint64_t offset, uint8_t* out, size_t size)> read;
   std::shared_ptr<void> owner;  // keeps the file (and its budget share) alive
+  bool announced = false;       // the client heard of it
+  uint32_t losses = 0;          // channels that were lost while it was on its way
 };
+inline constexpr uint32_t printMaxLosses = 5;
 
 // --- Session logic (no transport, no spooler: tests drive it directly) --------
 // Relay messages in, print.* messages out. One document is offered at a time:
@@ -705,7 +719,7 @@ class PrintSessionCore {
  public:
   // false: the message could not be queued now (retried by pump()).
   using Send = std::function<bool(const std::string&)>;
-  struct Hooks { std::function<PrintSetup()> install; std::function<void()> remove; };
+  struct Hooks { std::function<PrintSetup()> install; std::function<void()> remove; std::function<bool()> full = {}; };  // full: no room for the next document
   PrintSessionCore(std::string sessionId, Send send, Hooks hooks) : sessionId_(std::move(sessionId)), send_(std::move(send)), hooks_(std::move(hooks)) {}
   ~PrintSessionCore() { closed(); }
   // A relay message. false: the channel must close.
@@ -719,7 +733,8 @@ class PrintSessionCore {
       const double chunk = limits.get("chunkBytes").number(-1), window = limits.get("windowChunks").number(-1), maximum = limits.get("maxJobBytes").number(-1);
       if (!integer(chunk, 1024, 131072) || !integer(window, 1, 64) || !integer(maximum, 1, 1ull << 40)) return false;
       chunkBytes_ = size_t(chunk); windowChunks_ = size_t(window); maxJobBytes_ = std::min<uint64_t>(uint64_t(maximum), printMaxJobBytes); ready_ = true;
-      const auto setup = hooks_.install ? hooks_.install() : PrintSetup::failed;
+      // Held over a lost channel (detach()): the printer is still there.
+      const auto setup = installed_ ? PrintSetup::ready : hooks_.install ? hooks_.install() : PrintSetup::failed;
       installed_ = setup == PrintSetup::ready;
       const std::string queue = installed_ ? "{\"type\":\"print.queue\",\"state\":\"ready\"}"
                                            : std::string("{\"type\":\"print.queue\",\"state\":\"unavailable\",\"reason\":\"") + printSetupReason(setup) + "\"}";
@@ -731,13 +746,16 @@ class PrintSessionCore {
     if (type == "print.ack") {
       const double offset = value.get("offset").number(-1);
       if (active_ && id == active_->id && std::isfinite(offset) && std::floor(offset) == offset && offset > double(acked_) && offset <= double(sent_)) acked_ = uint64_t(offset);
+      else confirmed(id, offset);
       return true;
     }
     if (type == "print.cancel") {
       if (active_ && id == active_->id) { recordPrintEvent(PrintStage::cancelled, true); active_.reset(); }
+      else confirmed(id);
       return true;
     }
     if (type == "print.result") {
+      confirmed(id);
       const auto result = value.get("result").string();
       const auto stage = result == "printed" ? PrintStage::resultPrinted : result == "saved" ? PrintStage::resultSaved : result == "cancelled" ? PrintStage::resultCancelled : PrintStage::resultFailed;
       recordPrintEvent(stage, stage == PrintStage::resultPrinted || stage == PrintStage::resultSaved);
@@ -759,6 +777,10 @@ class PrintSessionCore {
   // Sends what the window and the channel allow now.
   void pump() {
     if (!ready_ || !installed_) return;
+    for (const auto now = std::chrono::steady_clock::now(); !ended_.empty(); ended_.pop_front()) {
+      const auto age = now - ended_.front().at;
+      if (age < endedKeep && (age < endedYield || !hooks_.full || !hooks_.full())) break;
+    }
     while (!pendingNotices_.empty()) { if (!send_(pendingNotices_.front())) return; pendingNotices_.pop_front(); }
     std::vector<uint8_t> buffer;
     for (;;) {
@@ -768,7 +790,7 @@ class PrintSessionCore {
       }
       if (!headerSent_) {
         if (!send_("{\"type\":\"print.job\",\"jobId\":" + jsonQuote(active_->id) + ",\"format\":\"pdf\",\"size\":" + std::to_string(active_->size) + ",\"title\":" + jsonQuote(active_->title) + '}')) return;
-        headerSent_ = true;
+        headerSent_ = active_->announced = true;
       }
       while (sent_ < active_->size) {
         const size_t count = size_t(std::min<uint64_t>(chunkBytes_, active_->size - sent_));
@@ -783,21 +805,41 @@ class PrintSessionCore {
       if (!active_) continue;
       if (!send_("{\"type\":\"print.end\",\"jobId\":" + jsonQuote(active_->id) + ",\"sha256\":\"" + active_->sha256 + "\"}")) return;
       recordPrintEvent(PrintStage::delivered, true);
+      ended_.push_back({std::move(*active_), std::chrono::steady_clock::now()});
       active_.reset();
     }
+  }
+  // print-hold-v1: the channel is lost and the printer stays. Documents the client has not confirmed go again
+  // from their beginning, in the order they were printed, after the next print.ready. How many it had heard of.
+  size_t detach() {
+    // One document never takes channel after channel with it.
+    const auto back = [&](PrintJob job) { if (++job.losses < printMaxLosses) queue_.push_front(std::move(job)); else skipped("print_job_failed"); };
+    if (active_) back(std::move(*active_));
+    for (; !ended_.empty(); ended_.pop_back()) back(std::move(ended_.back().job));
+    active_.reset(); ready_ = headerSent_ = false; sent_ = acked_ = 0;
+    return size_t(std::count_if(queue_.begin(), queue_.end(), [](const PrintJob& job) { return job.announced; }));
   }
   // The channel ended (revocation, session end, failure): no printer remains.
   void closed() {
     if (installed_ && hooks_.remove) hooks_.remove();
     if (ready_) recordPrintEvent(PrintStage::channelClosed, true, 0, uint32_t(queue_.size() + (active_ ? 1 : 0)));
-    installed_ = false; ready_ = false; active_.reset(); queue_.clear(); pendingNotices_.clear();
+    installed_ = false; ready_ = false; active_.reset(); queue_.clear(); ended_.clear(); pendingNotices_.clear();
   }
+  std::chrono::milliseconds endedKeep = printEndedKeep, endedYield = printEndedYield;
   bool installed() const { return installed_; }
+  bool ready() const { return ready_; }
   bool busy() const { return active_.has_value() || !queue_.empty() || !pendingNotices_.empty(); }
   // channel-resume-v1: documents the client never heard of (waiting, or taken up but not announced yet).
   // The ones it heard of it counts itself when the pair ends.
-  size_t unsent() const { return queue_.size() + (active_ && !headerSent_ ? 1 : 0); }
+  size_t unsent() const { return size_t(std::count_if(queue_.begin(), queue_.end(), [](const PrintJob& job) { return !job.announced; })) + (active_ && !headerSent_ ? 1 : 0); }
  private:
+  // Sent to its end; kept until the client has it all (its last acknowledgement, a result or a cancel).
+  struct Ended { PrintJob job; std::chrono::steady_clock::time_point at; };
+  std::deque<Ended> ended_;
+  void confirmed(const std::string& id, double offset = -1) {
+    const auto found = std::find_if(ended_.begin(), ended_.end(), [&](const Ended& value) { return value.job.id == id; });
+    if (found != ended_.end() && (offset < 0 || offset == double(found->job.size))) ended_.erase(found);
+  }
   std::string sessionId_; Send send_; Hooks hooks_;
   bool ready_ = false, installed_ = false, headerSent_ = false;
   size_t chunkBytes_ = 131072, windowChunks_ = 8; uint64_t maxJobBytes_ = printMaxJobBytes;
@@ -986,12 +1028,14 @@ class PrintRedirection {
     // Claim / release / recover the default printer as the session user; a DefaultPrinterResult code.
     std::function<uint32_t(DWORD session, const char* op)> defaultPrinter = runPrintDefault;
     std::function<bool(SOCKET)> trusted = [](SOCKET socket) { return printTrustedSpooler(printLoopbackPeerProcess(socket)); };
+    std::chrono::milliseconds hold = printHold;
+    std::function<bool(const std::string&)> send;  // tests: takes the messages instead of the channel
   };
   ~PrintRedirection() { stop(); }
   void start(const Credentials& credentials, const std::string& sessionId, const std::string& url, DWORD windowsSession, Options options = {}) {
     std::lock_guard lifecycle(lifecycle_);
     stop();
-    { std::lock_guard lock(mutex_); inbox_.clear(); arrivals_.clear(); skips_.clear(); closed_ = false; finalError_ = false; }
+    { std::lock_guard lock(mutex_); inbox_.clear(); arrivals_.clear(); skips_.clear(); closed_ = held_ = false; finalError_ = timedOut_ = false; }
     credentials_ = credentials; url_ = url; if (!redialling_) carried_ = 0;
     options_ = std::move(options); sessionId_ = sessionId; windowsSession_ = windowsSession; stopped_ = false;
     channel_.start(credentials, sessionId, url, [this](const std::string& json) { receive(json); });
@@ -999,18 +1043,27 @@ class PrintRedirection {
   }
   void stop() {
     std::lock_guard lifecycle(lifecycle_);
-    stopped_ = true; wake_.notify_all();
+    { std::lock_guard lock(mutex_); stopped_ = true; }
+    wake_.notify_all();
     channel_.stop();
     if (controller_.joinable()) controller_.join();
   }
   bool active() const { return !stopped_; }
   // channel-resume-v1 (channel_redial.hpp): a fresh pair for the same session after the channel ended for a
-  // transport reason. The printer went with the ended pair (and the user's default printer was given back);
-  // the new pair makes it again. Documents the client never heard of were dropped with the pair: the new
-  // pair says so once (print.skipped), so nothing is lost silently.
+  // transport reason. A printer that is held goes on with its documents. Without a hold (its time is over) the
+  // new pair makes the printer again, and documents the client never heard of, dropped with the old one, are
+  // said once (print.skipped), so nothing is lost silently.
   void redial() {
     std::lock_guard lifecycle(lifecycle_);
     if (url_.empty()) throw std::runtime_error("print_not_started");
+    bool waiting; { std::lock_guard lock(mutex_); waiting = held_; }
+    // The old channel's last word comes before the new one's first.
+    if (waiting) channel_.stop();
+    if (waiting && attach()) {
+      try { channel_.start(credentials_, sessionId_, url_, [this](const std::string& json) { receive(json); }); }
+      catch (...) { receive("{\"type\":\"print.error\"}"); throw; }
+      return;
+    }
     const auto credentials = credentials_; const auto sessionId = sessionId_; const auto url = url_; auto options = options_;
     redialling_ = true;
     try { start(credentials, sessionId, url, windowsSession_, std::move(options)); } catch (...) { redialling_ = false; throw; }
@@ -1025,8 +1078,14 @@ class PrintRedirection {
   Options options_; std::string sessionId_; DWORD windowsSession_ = 0xffffffff;
   PrintChannel channel_; PrintListener listener_; std::thread controller_;
   std::mutex mutex_; std::condition_variable wake_; std::deque<Json> inbox_; std::deque<PrintJob> arrivals_; std::deque<const char*> skips_;
-  bool finalError_ = false;
+  // held_: the printer waits for the session's next channel. timedOut_: the PC took nothing for a minute; its
+  // document is not sent to it once more.
+  bool finalError_ = false, timedOut_ = false, held_ = false;
   std::atomic<bool> closed_{false}, stopped_{true};
+  bool attach() {
+    { std::lock_guard lock(mutex_); if (!held_ || stopped_) return false; held_ = closed_ = finalError_ = timedOut_ = false; inbox_.clear(); }
+    wake_.notify_all(); return true;
+  }
   friend struct PrintEndOrderTestAccess;  // Exercise the actual receiver and controller without a socket.
   void receive(const std::string& json) {
     Json value; try { value = JsonParser::parse(json); } catch (...) { value = JsonParser::parse("{\"type\":\"print.error\"}"); }
@@ -1036,7 +1095,9 @@ class PrintRedirection {
       // The receiver can report both the error and the close before the controller
       // wakes. Keep a final reason even when the ordinary inbox is full or discarded.
       if (type == "print.error") {
-        if (!channelEndTransient("print", value.get("reason").string())) finalError_ = true;
+        const auto reason = value.get("reason").string();
+        if (!channelEndTransient("print", reason)) finalError_ = true;
+        if (reason == "print_timeout") timedOut_ = true;
         closed_ = true;
       } else if (type == "print.channel.closed") closed_ = true;
       else if (!closed_) {
@@ -1046,6 +1107,8 @@ class PrintRedirection {
     }
     wake_.notify_all();
   }
+  // Says what the client has of a document; it counts even when the channel ended right behind it.
+  static bool confirms(const Json& message) { const auto type = message.get("type").string(); return type == "print.ack" || type == "print.cancel" || type == "print.result"; }
   static void defaultResult(uint32_t code) {
     if (code >= uint32_t(PrintStage::defaultClaimed) && code <= uint32_t(PrintStage::defaultRecovered)) {
       const bool failed = code == uint32_t(PrintStage::defaultFailed);
@@ -1083,39 +1146,67 @@ class PrintRedirection {
     // the queue if restoration fails; a later recovery cannot invent ownership
     // after that removal and may conservatively keep the user's later default.
     hooks.remove = [&] { defaultResult(options_.defaultPrinter ? options_.defaultPrinter(windowsSession_, "release") : 0); keeper.remove(); listener_.stop(); };
-    PrintSessionCore core(sessionId_, [this](const std::string& message) { return !closed_ && !stopped_ && channel_.trySend(message); }, std::move(hooks));
-    bool violated = false;
+    hooks.full = [&] { return !budget->room(); };
+    PrintSessionCore core(sessionId_, [this](const std::string& message) { return !closed_ && !stopped_ && (options_.send ? options_.send(message) : channel_.trySend(message)); }, std::move(hooks));
+    bool violated = false, over = false; std::optional<std::chrono::steady_clock::time_point> until; size_t again = 0;
+    const auto serve = [&] {
+      for (;;) {
+        std::deque<Json> messages; std::deque<PrintJob> jobs; std::deque<const char*> skips;
+        {
+          std::unique_lock lock(mutex_);
+          wake_.wait_for(lock, std::chrono::milliseconds(core.busy() ? 20 : 500), [this] { return stopped_ || closed_ || !inbox_.empty() || !arrivals_.empty() || !skips_.empty(); });
+          if (closed_ || stopped_) break;
+          messages.swap(inbox_); jobs.swap(arrivals_); skips.swap(skips_);
+        }
+        for (auto& message : messages) {
+          if (stopped_) break;
+          if (closed_ && !(core.ready() && confirms(message))) continue;
+          if (!core.message(message)) { violated = true; break; }
+        }
+        // What was taken from the lists above stays with the core, also when the channel just ended.
+        for (auto& job : jobs) core.offer(std::move(job));
+        for (const auto* reason : skips) core.skipped(reason);
+        if (violated || closed_ || stopped_) break;
+        if (until && core.ready()) { until.reset(); recordPrintEvent(PrintStage::heldResumed, true, 0, uint32_t(again)); }
+        // Documents dropped with the pair this one replaces, which the client never heard of: said once.
+        if (carried_ && core.installed()) { carried_ = 0; core.skipped("print_job_failed"); }
+        core.pump();
+      }
+    };
     for (;;) {
-      std::deque<Json> messages; std::deque<PrintJob> jobs; std::deque<const char*> skips;
+      serve();
+      // print-hold-v1: the channel is gone. The printer and its documents wait for the next one, if there may be one.
+      if (stopped_ || violated || !core.installed() || channel_.refused()) break;
+      std::function<void(bool)> lost; std::deque<Json> last;
       {
-        std::unique_lock lock(mutex_);
-        wake_.wait_for(lock, std::chrono::milliseconds(core.busy() ? 20 : 500), [this] { return stopped_ || closed_ || !inbox_.empty() || !arrivals_.empty() || !skips_.empty(); });
-        if (closed_ || stopped_) break;
-        messages.swap(inbox_); jobs.swap(arrivals_); skips.swap(skips_);
+        std::lock_guard lock(mutex_); const auto now = std::chrono::steady_clock::now();
+        if (finalError_ || timedOut_ || !ended_) break;
+        if (!until) until = now + options_.hold;
+        if (now >= *until) break;
+        held_ = true; lost = ended_; last.swap(inbox_);
       }
-      for (auto& message : messages) {
-        if (closed_ || stopped_) break;
-        if (!core.message(message)) { violated = true; break; }
-      }
-      if (violated || closed_ || stopped_) break;
-      // Documents dropped with the pair this one replaces, which the client never heard of: said once.
-      if (carried_ && core.installed()) { carried_ = 0; core.skipped("print_job_failed"); }
-      for (auto& job : jobs) core.offer(std::move(job));
-      for (const auto* reason : skips) core.skipped(reason);
-      core.pump();
+      // What the client still said about its documents counts: one it has is not sent again.
+      for (const auto& message : last) if (core.ready() && confirms(message)) (void)core.message(message);
+      again = core.detach();
+      lost(true);
+      std::unique_lock lock(mutex_);
+      wake_.wait_until(lock, *until, [this] { return stopped_ || !held_; });
+      if (stopped_) break;
+      if (held_) { held_ = false; over = true; break; }
     }
-    const bool own = stopped_;
+    if (over) recordPrintEvent(PrintStage::heldOver, false, 0, uint32_t(again + core.unsent()));
+    const bool own = stopped_ && !over;
     if (!own) carried_ += core.unsent();
     core.closed();
     listener_.stop();
     channel_.stop();
-    { std::lock_guard lock(mutex_); arrivals_.clear(); skips_.clear(); inbox_.clear(); }
+    { std::lock_guard lock(mutex_); if (!own) carried_ += arrivals_.size(); arrivals_.clear(); skips_.clear(); inbox_.clear(); }
     store.reset();
     // An end of its own (not stop()) is reported once everything is let go: a refused dial, a violation or a
     // reason of the pair's own is final.
     std::function<void(bool)> hook;
     bool transient = false;
-    if (!own && !stopped_) { std::lock_guard lock(mutex_); hook = ended_; transient = !violated && !channel_.refused() && !finalError_; }
+    if (!own && !over && !stopped_) { std::lock_guard lock(mutex_); hook = ended_; transient = !violated && !channel_.refused() && !finalError_; }
     if (hook) hook(transient);
   }
 };
