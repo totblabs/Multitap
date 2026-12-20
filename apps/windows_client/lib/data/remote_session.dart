@@ -1336,7 +1336,7 @@ class RemoteSession extends ChangeNotifier {
   /// the longest anything held the app's window thread (250 ms or more) with
   /// what it was: a channel's call, or a window message and its number
   /// (windows/runner/held_calls.h). Null: nothing new.
-  int? wlanAnswerMsTick, gpuPrepareMsTick;
+  int? wlanAnswerMsTick, gpuPrepareMsTick, keyWaitMsTick;
   int? heldCallMsTick, heldCallTick, heldMessageTick;
 
   /// This client's own cost in tenths of a percent (0..1000), read from the
@@ -4444,6 +4444,7 @@ class RemoteSession extends ChangeNotifier {
     wlanScanLocationMsTick = within('wlanScanLocationMs', 0, 60000);
     wlanAnswerMsTick = within('wlanAnswerMs', 0, 3600000);
     gpuPrepareMsTick = within('gpuPrepareMs', 0, 3600000);
+    keyWaitMsTick = within('keyWaitMs', 0, 3600000);
     heldCallMsTick = within('heldCallMs', 0, 3600000);
     heldCallTick = within('heldCall', 1, 99);
     heldMessageTick = within('heldMessage', 1, 0xffff);
@@ -4585,6 +4586,7 @@ class RemoteSession extends ChangeNotifier {
         wlanScanLocationMs: wlanScanLocationMsTick,
         wlanAnswerMs: wlanAnswerMsTick,
         gpuPrepareMs: gpuPrepareMsTick,
+        keyWaitMs: keyWaitMsTick,
         heldCallMs: heldCallMsTick,
         heldCall: heldCallTick,
         heldMessage: heldMessageTick,

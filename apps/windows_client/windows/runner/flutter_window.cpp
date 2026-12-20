@@ -1198,6 +1198,8 @@ bool FlutterWindow::OnCreate() {
       // preparation (both on threads of their own), and the longest anything held it since the last reading (held_calls.h).
       if(const auto ms=wlan_streaming_.TakeAnswerMs();ms>=0)stats[V("wlanAnswerMs")]=V(ms);
       if(const auto ms=remote_media_->TakeGpuPrepareMs();ms>=0)stats[V("gpuPrepareMs")]=V(ms);
+      // How long a key waited for this thread at most: 100 ms and more is told.
+      if(const auto ms=remote_input_?remote_input_->TakeLongestWait():0;ms>=100)stats[V("keyWaitMs")]=V(int64_t(ms));
       if(const auto longest=multitap::HeldCalls::Get().Take();longest.kind){stats[V("heldCallMs")]=V(longest.ms);stats[V("heldCall")]=V(longest.kind);if(longest.message)stats[V("heldMessage")]=V(int64_t(longest.message));}
       stats[V("remoteSession")]=V(multitap::RemoteDesktopSession());
       result->Success(V(stats));return;
@@ -1228,9 +1230,11 @@ bool FlutterWindow::OnCreate() {
       bool accepted=false;const HRESULT hr=remote_media_->Capture(lease,[&]{
         // Configure only the lease admitted by the media owner. A stale call
         // must never change another session's Unicode capture policy.
-        remote_input_->SetTextInputEnabled(*enabled && text_enabled && *text_enabled);
+        const bool text=*enabled && text_enabled && *text_enabled;
+        remote_input_->SetTextInputEnabled(text);
         const bool captured=remote_input_->Capture(flutter_controller_->view()->GetNativeWindow(),*enabled);
-        if(!captured)remote_input_->SetTextInputEnabled(false);
+        // Again: a capture that ended just before this one took the policy with it.
+        remote_input_->SetTextInputEnabled(captured && text);
         return captured;
       },accepted);
       if(cursor_presenter_)cursor_presenter_->Refresh();
