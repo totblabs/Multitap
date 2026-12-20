@@ -157,7 +157,14 @@ function Wait-Calm {
 }
 # The machine's own console can lie over an app that the setup opened: clicks and keys would go there.
 function Clear-View { Get-Process WindowsTerminal, conhost, OpenConsole -ErrorAction SilentlyContinue | ForEach-Object { foreach ($w in [ProbeView]::Windows($_.Id)) { [void][ProbeView]::ShowWindow($w.Key, 6) } }; Start-Sleep -Milliseconds 500 }
-function Sign-In { Clear-View; Type-Into 0 'probe'; Type-Into 1 'Probe-desk-1280'; $null = Click-Words $apps '^Sign in$' 15 }
+Add-Type -Name ProbeFront -Namespace '' -MemberDefinition '[DllImport("user32.dll")] public static extern IntPtr GetForegroundWindow(); [DllImport("user32.dll")] public static extern uint GetWindowThreadProcessId(IntPtr window, out int id);' -ErrorAction SilentlyContinue
+function Front { $w = [ProbeFront]::GetForegroundWindow(); $id = 0; [void][ProbeFront]::GetWindowThreadProcessId($w, [ref]$id); "$((Get-Process -Id $id -ErrorAction SilentlyContinue).ProcessName) ($id)" }
+function Sign-In {
+  Clear-View; $front = @(Front); Type-Into 0 'probe'; $front += Front; Type-Into 1 'Probe-desk-1280'; $front += Front; Save-Screen 'typed'
+  $null = Click-Words $apps '^Sign in$' 15; Start-Sleep 1
+  # What was typed did not reach the app: say which program had the keyboard, and keep the picture of it.
+  if (Find-Words $apps '^Enter your ID and password') { Copy-Item (Join-Path $Out 'typed.png') (Join-Path $Out 'typed-lost.png') -Force; throw "the app did not get what was typed; in front before, after the ID, after the password: $($front -join ', ')" }
+}
 # A step that fails also says which words the app has on the screen.
 function App-Step([string]$name, [scriptblock]$run, [switch]$Needed) {
   if ($script:stopped) { $steps.Add([ordered]@{ name = $name; ok = $false; skipped = $script:stopped }); return }

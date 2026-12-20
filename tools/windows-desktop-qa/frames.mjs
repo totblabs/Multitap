@@ -22,7 +22,8 @@ for (const [name, [w, h]] of files) {
     const at = (n, x, y) => { const o = n * size + (y * w + x) * 3; return [raw[o], raw[o + 1], raw[o + 2]]; }, places = new Set(); let worst = 0, first = null, early = '';
     // The desktop has the new size a moment before the picture on it is drawn anew. A picture that came before that, or
     // within 250 ms after it (the way to the viewer), may show the earlier one, or the taskbar that Windows moves; from the first right one on, all others must be right.
-    const drawn = painted.find(v => v.width === w && v.height === h)?.at, came = lines(name + '.at').map(Number);
+    // The size comes back in every round; the kept pictures are of the last one.
+    const came = lines(name + '.at').map(Number), drawn = painted.findLast(v => v.width === w && v.height === h && v.at <= came.at(-1))?.at;
     if (!drawn || came.length !== count) throw Error(`no time to compare: drawn ${drawn}, ${came.length} times for ${count} pictures`);
     for (let n = 0; n < count; n++) {
       let wrong = '', taskbar = true;
