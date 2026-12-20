@@ -24,6 +24,10 @@ on:
         description: An earlier release (vX.Y.Z) installed first and updated under a running stream; empty skips the update
         type: string
         default: ''
+      ask:
+        description: With from, the update is asked for at the server, as the administrator's button does; false runs the installer by hand
+        type: boolean
+        default: true
       before:
         description: An earlier release (vX.Y.Z) whose Host is installed and removed first; empty skips it
         type: string
@@ -71,7 +75,7 @@ on:
 permissions: {}
 
 concurrency:
-  group: windows-desktop-${{ github.ref }}-${{ inputs.draft }}-${{ inputs.soak || 0 }}-${{ inputs.seed || 1 }}-${{ inputs.only }}-${{ inputs.from }}-${{ inputs.wait || 0 }}-${{ inputs.app || false }}-${{ inputs.rounds || 0 }}-${{ inputs.devices }}-${{ inputs.before }}-${{ inputs.question || false }}-${{ inputs.windows }}
+  group: windows-desktop-${{ github.ref }}-${{ inputs.draft }}-${{ inputs.soak || 0 }}-${{ inputs.seed || 1 }}-${{ inputs.only }}-${{ inputs.from }}-${{ inputs.wait || 0 }}-${{ inputs.app || false }}-${{ inputs.rounds || 0 }}-${{ inputs.devices }}-${{ inputs.before }}-${{ inputs.question || false }}-${{ inputs.windows }}-${{ inputs.ask }}
   cancel-in-progress: true
 
 jobs:
@@ -91,6 +95,7 @@ jobs:
           [[ "$DRAFT" =~ ^[a-z0-9][a-z0-9.-]{0,60}$ ]]
           gh release download "$DRAFT" --repo "$GITHUB_REPOSITORY" --pattern 'Multitap-Host-*.exe' --dir installer
           gh release download "$DRAFT" --repo "$GITHUB_REPOSITORY" --pattern 'Multitap-[0-9]*-windows-x64.exe' --dir installer/app
+          gh release download "$DRAFT" --repo "$GITHUB_REPOSITORY" --pattern multitap-release-input.json --dir installer
           ls -lR installer; sha256sum installer/*.exe installer/app/*
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
@@ -127,7 +132,7 @@ jobs:
         run: |
           foreach ($v in $env:RELEASE, $env:FROM, $env:BEFORE) { if ($v -and $v -notmatch '^v\d+\.\d+\.\d+$') { throw "A release is vX.Y.Z, not $v" } }
           $tag = @(if ($env:RELEASE) { $env:RELEASE })
-          if (-not $env:DRAFT) { New-Item -ItemType Directory installer | Out-Null; gh release download @tag --repo $env:GITHUB_REPOSITORY --pattern 'Multitap-Host-*.exe' --dir installer }
+          if (-not $env:DRAFT) { New-Item -ItemType Directory installer | Out-Null; gh release download @tag --repo $env:GITHUB_REPOSITORY --pattern 'Multitap-Host-*.exe' --pattern multitap-release-input.json --dir installer }
           if ($env:FROM) { New-Item -ItemType Directory earlier | Out-Null; gh release download $env:FROM --repo $env:GITHUB_REPOSITORY --pattern 'Multitap-Host-*.exe' --dir earlier; Get-ChildItem earlier | Format-Table Name, Length }
           if ($env:BEFORE) { New-Item -ItemType Directory before | Out-Null; gh release download $env:BEFORE --repo $env:GITHUB_REPOSITORY --pattern 'Multitap-Host-*.exe' --dir before; Get-ChildItem before | Format-Table Name, Length }
           if (-not $env:DRAFT -and $env:APP -eq 'true') { gh release download @tag --repo $env:GITHUB_REPOSITORY --pattern 'Multitap-[0-9]*-windows-x64.exe' --dir installer/app }
@@ -156,11 +161,12 @@ jobs:
           APP: ${{ inputs.app }}
           ROUNDS: ${{ inputs.rounds || 0 }}
           DEVICES: ${{ inputs.devices }}
+          ASK: ${{ inputs.ask }}
         run: |
           $installer = @(Get-ChildItem installer -Filter *.exe)
           if ($installer.Count -ne 1) { throw "$($installer.Count) installers" }
           if ($env:ONLY -notmatch '^[A-Za-z,]*$') { throw 'Names of actions, separated by commas' }
-          $more = @{}; if (Test-Path earlier) { $more.From = (Get-ChildItem earlier -Filter *.exe).FullName }
+          $more = @{}; if (Test-Path earlier) { $more.From = (Get-ChildItem earlier -Filter *.exe).FullName; if ("$env:ASK" -ne 'false') { $more.Catalog = (Resolve-Path installer\multitap-release-input.json).Path } }
           if (Test-Path before) { $more.Before = (Get-ChildItem before -Filter *.exe).FullName }
           if ($env:APP -eq 'true') { $more.App = (Get-ChildItem installer\app -Filter *.exe).FullName; $more.Devices = "$env:DEVICES" }
           & tools\windows-desktop-qa\run.ps1 -Installer $installer[0].FullName -Out desktop @more -SoakMinutes ([Math]::Min(330, [int]$env:SOAK)) -Seed ([int]$env:SEED) -SoakOnly "$env:ONLY" -RemoveAfter ([int]$env:WAIT) -AppRounds ([Math]::Min(500, [int]$env:ROUNDS))
