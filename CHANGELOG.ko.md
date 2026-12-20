@@ -6,9 +6,9 @@ Multitap을 설치하고 쓰는 사람에게 달라지는 것을 적습니다. �
 
 ## [1.2.85](https://github.com/totblabs/Multitap/releases/tag/v1.2.85)
 
-서버 1.2.85, Windows 앱 1.1.80, Host 1.1.91입니다. Android 앱 1.1.53은 그대로입니다.
+서버 1.2.85, Windows 앱 1.1.80, Android 앱 1.1.54, Host 1.1.91입니다.
 
-- **Windows 앱의 메모리** 데스크톱 창을 닫을 때마다 약 50MB가 남아 앱을 완전히 종료할 때까지 쓰였습니다. 이제 거의 남지 않습니다. 창을 열 번 여닫은 뒤 늘어난 메모리가 480MB에서 60MB로 줄었습니다. Windows 앱을 업데이트하면 적용됩니다.
+- **보안: 위조 인증서 차단** 2026년 10월, 인증 기관 eMudhra의 인증서 일부가 약한 키로 만들어진 것이 드러났습니다. 사용자와 서버 사이의 네트워크에 있는 공격자가 이것으로 아무 주소의 인증서나 위조할 수 있었고, Windows 앱, Android 앱, Host 설정은 그것을 받아들였습니다. 이제 셋 다 거부합니다. 두 앱과 Host를 업데이트해 주세요([보안 공지](https://github.com/dart-lang/sdk/security/advisories/GHSA-frr6-h895-5pxp)).
 - **그래픽카드가 있는 데스크톱의 첫 화면** 그래픽카드의 영상 압축기는 처음 열 때 최대 0.5초가 걸리는데, 연결할 때마다 그만큼 기다려야 했습니다. 이제 Windows가 화면을 준비하는 동안 미리 열어 둡니다. 화면 두 개로 연결할 때는 전과 같습니다. Host를 업데이트하면 적용됩니다.
 
 ## [1.2.84](https://github.com/totblabs/Multitap/releases/tag/v1.2.84)

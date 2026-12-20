@@ -6,9 +6,9 @@ What changed for the people who install and use Multitap. A release is numbered 
 
 ## [1.2.85](https://github.com/totblabs/Multitap/releases/tag/v1.2.85)
 
-This release includes server 1.2.85, Windows app 1.1.80 and Host 1.1.91. The Android app stays at 1.1.53.
+This release includes server 1.2.85, Windows app 1.1.80, Android app 1.1.54 and Host 1.1.91.
 
-- **Memory of the Windows app.** Every desktop window you closed left about 50 MB in use until you closed the app itself. Almost none of it stays now: after ten windows the app used 60 MB more than at the start instead of 480 MB. This comes with the Windows app update.
+- **Security: forged certificates.** In October 2026, certificates of the authority eMudhra turned out to have weak keys. Someone on the network between you and your server could use them to forge a certificate for any address, and the Windows app, the Android app and Host settings accepted it. All three now refuse these certificates. Update both apps and the Hosts ([advisory](https://github.com/dart-lang/sdk/security/advisories/GHSA-frr6-h895-5pxp)).
 - **A faster first picture on desktops with a graphics card.** The first time a video encoder of a graphics card is opened takes up to half a second, and you waited for it on every connection. The Host now does that while Windows prepares the screen. Connections with two screens start as before. This comes with the Host update.
 
 ## [1.2.84](https://github.com/totblabs/Multitap/releases/tag/v1.2.84)
