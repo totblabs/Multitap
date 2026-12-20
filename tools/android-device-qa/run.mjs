@@ -160,6 +160,12 @@ const steps = {
     const p = await moving('after 6 s without a server', 25_000, () => true, 25_000); const after = await state();
     if (after.starts !== starts && since('1.1.51')) throw Error('a new session instead of the same one'); return { ...p, backAfterMs: Date.now() - at, sameSession: after.starts === starts, frames: after.frames - frames };
   },
+  // restart-resume-v1: the server is told to stop, and another one starts 3 s later.
+  async serverRestart() {
+    const { starts } = await state(), from = Date.now(); await act('restart'); await sleep(1000); const p = await moving('after a restart of the server', 25_000, () => true, 25_000), after = await state();
+    if (after.starts !== starts) throw Error('a new session instead of the same one: ' + JSON.stringify(after.restarts)); const udp = await until('video on UDP again', 10_000, async () => { const s = await state(); return s.path === 'udp' && s.udp.feedbacks > after.udp.feedbacks; });
+    return { ...p, backAfterMs: Date.now() - from, udpMs: udp.ms, restart: after.restarts.at(-1) };
+  },
   async crash() {
     sh('am', 'crash', app); await until('the app to end', 10_000, () => !running()); await sleep(1500); start(); await see(/^Sign in$/, 40_000); await signIn();
     const { value: next } = await see(/Probe desktop|^Sign out and sign in$/, 30_000), asked = /^Sign out/.test(next.label); if (asked) { tap(next.x, next.y); await see(/Probe desktop/, 30_000); }

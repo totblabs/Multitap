@@ -44,6 +44,7 @@ import { udpDirectProtocol, directCapability, udpPeerDirectAllowed } from './udp
 import { udpTracksProtocol, udpTracksCapability, requestedUdpTracks, negotiateUdpTracks, udpTrackScope, udpTrackKey, udpTrackLocal, udpTrackSignature, udpTrackFeedback } from './udp-tracks.mjs';
 import { udpMediaProtocol, udpMediaCapability, requestedUdpMedia, negotiateUdpMedia, udpMediaAllowed, udpGrantMessage, udpKeyMessage } from './udp-media.mjs';
 import { DesktopPreviews, desktopPreviewProtocol, thumbnailCaptureProtocol, thumbnailCaptureCapability } from './desktop-previews.mjs';
+import { carriedFrom, restoreCarried } from './session-carry.mjs';
 import { SessionResume, sessionResumeProtocol, hostResumeProtocol, trackResumeProtocol, resumeHeader, sessionResumeCapability, requestedSessionResume, negotiateSessionResume, hostResumeCapability, trackResumeCapability } from './session-resume.mjs';
 import { ChannelResume, channelResumeProtocol, channelResumeHeader, hostChannelResumeCapability } from './channel-resume.mjs';
 import { HostReadyWaits, hostReadyProtocol } from './host-ready-wait.mjs';
@@ -140,7 +141,7 @@ function signinInput(value, sessionId, textAllowed) {
 // Only a silent peer is pinged, so released Hosts are protected as well.
 
 export class Relay {
-  constructor({ store, vault, proxmox, publicOrigin, brokerVersion = null, heartbeatMs = 10000, authorizationMs = 250, resizeReadyMs = 15000, viewportReadyMs = 90000, trackMediaMs = 10000, displayReadyMs = 30000, consoleReadyMs = 25000, stopReadyMs = 45000, stopPollMs = 1000, consoleProofReadMs = 10000, clipboardOptions = {}, printOptions = {}, driveOptions = {}, usbOptions = {}, consoleOptions = {}, qemuConsoleOptions = {}, imeOptions = {}, udp = null, hostRoute = null, udpHostRoute = hostRoute, resumeGraceMs = 15000, hostResumeGraceMs = 30000, previewOptions = {}, hostReadyOptions = {}, signinOptions = null, takeoverContextOptions = {} }) {
+  constructor({ store, vault, proxmox, publicOrigin, brokerVersion = null, carried = null, heartbeatMs = 10000, authorizationMs = 250, resizeReadyMs = 15000, viewportReadyMs = 90000, trackMediaMs = 10000, displayReadyMs = 30000, consoleReadyMs = 25000, stopReadyMs = 45000, stopPollMs = 1000, consoleProofReadMs = 10000, clipboardOptions = {}, printOptions = {}, driveOptions = {}, usbOptions = {}, consoleOptions = {}, qemuConsoleOptions = {}, imeOptions = {}, udp = null, hostRoute = null, udpHostRoute = hostRoute, resumeGraceMs = 15000, hostResumeGraceMs = 30000, previewOptions = {}, hostReadyOptions = {}, signinOptions = null, takeoverContextOptions = {} }) {
     Object.assign(this, { store, vault, proxmox, publicOrigin, heartbeatMs, resizeReadyMs, viewportReadyMs, trackMediaMs, displayReadyMs, hostRoute, consoleProofReadMs });
     // Explicit constructor-injected qualification seam only. No environment,
     // version inference or ordinary readiness relaxation enables this feature.
@@ -194,6 +195,8 @@ export class Relay {
       }
       this.send(role === 'host' ? session.host.ws : session.ws, { type: 'udp.peer', protocol: udpDirectProtocol, sessionId: id, candidates });
     };
+    // restart-resume-v1: the streams the server before this one left to be gone on with.
+    this.carriedSessions = restoreCarried(this, carried);
     this.timer = setInterval(() => this.revalidate(), authorizationMs); this.timer.unref();
     this.heartbeat = setInterval(() => this.checkHeartbeat(), heartbeatMs); this.heartbeat.unref();
   }
@@ -1235,6 +1238,8 @@ export class Relay {
         // host-machine-v1: a named refusal the Host can read (X-Multitap-Host-Error).
         socket.end(`HTTP/1.1 ${status} ${reason}\r\n${code ? `X-Multitap-Host-Error: ${code}\r\n` : ''}Connection: close\r\nContent-Length: 0\r\n\r\n`);
       };
+      // A request that this stopping server still reads: not a refusal of the session, which the next one may hold.
+      if (this.stopping) return reject(503, 'Service Unavailable');
       try {
         const url = new URL(req.url, 'http://localhost');
         if (upgrade?.(req, socket, head, url, reject)) return;
@@ -2131,7 +2136,27 @@ export class Relay {
     });
     if(held)this.resume.trackResumed(session,held);
   }
+  // restart-resume-v1 (session-carry.mjs): this server stops and another one
+  // starts. The streams that can go on are handed to `save`, and their sockets
+  // end without a close frame, which both peers take for a short loss. Throws
+  // what `save` throws: then every stream ends as server_stopping (close).
+  carry(save) {
+    const value = carriedFrom(this);
+    if (!value.sessions.length) return 0;
+    save(value); this.stopping = true;
+    for (const { id, desktopId } of value.sessions) {
+      const session = this.sessions.get(id), { host } = session;
+      // Both peers wait for the side channels with the stream (channel-resume-v1).
+      try { this.channels.closePairs(session); } catch { /* it ends with its socket */ }
+      this.usage?.carried(session);
+      this.sessions.delete(id);
+      if (this.hosts.get(desktopId) === host) this.hosts.delete(desktopId);
+      session.ws?.terminate(); host.ws.terminate();
+    }
+    return value.sessions.length;
+  }
   close() {
+    this.stopping = true;
     clearInterval(this.timer); clearInterval(this.heartbeat);
     this.hostReadyWaits.close();
     for (const session of this.sessions.values()) this.stop(session, 'server_stopping');
