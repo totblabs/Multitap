@@ -872,9 +872,9 @@ class _AndroidRemoteViewState extends State<AndroidRemoteView>
       }
       if (!mounted || generation != _generation) return;
     }
+    final updateWait = widget.awaitHostUpdate;
     try {
       final restartWait = widget.awaitBrokerRestart;
-      final updateWait = widget.awaitHostUpdate;
       if (auto && updateWait != null && _hostUpdate) {
         // A Host update ended the stream: wait for it and for its Host
         // (host-ready) instead of connections it refuses.
@@ -1121,6 +1121,17 @@ class _AndroidRemoteViewState extends State<AndroidRemoteView>
             error.code == 'host_update') {
           // The update ran past its wait, or its Host stayed away after it.
           _giveUpReconnect(hostUpdate: true);
+        } else if (updateWait != null &&
+            error is BrokerException &&
+            error.code == 'host_update_in_progress') {
+          // Its Host is being updated: the same wait as after an update that
+          // ended the stream, then the connection opens by itself.
+          if (!_hostUpdate) {
+            _stopReconnecting();
+            _endPlannedRestart();
+            _beginHostUpdate();
+          }
+          _scheduleReconnect();
         } else if (error is BrokerException &&
             error.code == 'host_maintenance' &&
             failure.canRetry) {
@@ -1129,7 +1140,8 @@ class _AndroidRemoteViewState extends State<AndroidRemoteView>
             _reconnecting &&
             !_preparingAgain &&
             _retryable(failure) &&
-            !(error is BrokerException && error.windowsNotResponding) &&
+            !(error is BrokerException &&
+                (error.windowsNotResponding || error.desktopOff)) &&
             !androidReconnectRefusalFinal(error)) {
           // Still offline (or the old connection not released yet, or the
           // Host not back): the next attempt follows, within the budget.

@@ -80,12 +80,15 @@ bool recoveryMayOutwait(BrokerException error) =>
 /// while the update still runs ends as `host_update` (409).
 ///
 /// [hostAwayWait]: Windows restarted from inside the VM (Start → 다시 시작,
-/// an update, a crash) takes longer than the 30 s a Host restart gets
-/// (within those the window would give up while Windows is still
-/// starting). While recovering, the first read that finds the Host away with
-/// the VM still running extends this wait to [hostAwayWait] from then and
-/// waits like [restarting] (power task, Windows sign-in); [onHostAway] is
-/// told once. A VM that powers off ends the wait as before.
+/// an update, a crash) or from the desktop list (a power task) takes longer
+/// than the 30 s a Host restart gets (within those the window would give up
+/// while Windows is still starting). While recovering, the first read that
+/// finds the Host away with the VM still running, or a power task under way,
+/// extends this wait to [hostAwayWait] from then and waits like [restarting]
+/// (power task, Windows sign-in); [onHostAway] is told once.
+///
+/// A VM that is off ends a recovery at once as `host_offline` with the reason
+/// `desktop_off`: somebody shut Windows down.
 ///
 /// A Windows the broker calls not responding ends every wait at once as
 /// `host_offline` with the reason `windows_not_responding`: it needs a
@@ -149,7 +152,7 @@ Future<DesktopMachine> waitForStreamDisplayControl(
           // shut down is not waited for.
           : hostAway &&
                 (hostReturning(value) ||
-                    (value.hostOnline != true && value.powerBusy) ||
+                    value.powerBusy ||
                     (value.hostOnline == true &&
                         value.interactiveSession == false)));
 
@@ -195,7 +198,8 @@ Future<DesktopMachine> waitForStreamDisplayControl(
             !hostAway &&
             recovering &&
             !initialPreparation &&
-            hostReturning(fresh)) {
+            (hostReturning(fresh) ||
+                (fresh.powerBusy && !fresh.sessionCleanup.pending))) {
           hostAway = true;
           extendWait?.call(hostAwayWait);
           onHostAway?.call();
@@ -243,6 +247,13 @@ Future<DesktopMachine> waitForStreamDisplayControl(
           409,
           'windows_not_responding',
         );
+      }
+      if (recovering &&
+          !initialPreparation &&
+          !restarting &&
+          fresh.status == MachineStatus.poweredOff &&
+          !fresh.powerBusy) {
+        throw const BrokerException('host_offline', 409, 'desktop_off');
       }
       if (!waiting(fresh)) return fresh;
       // A Host that just reported is read again at the usual pace.
@@ -414,7 +425,11 @@ Future<DesktopMachine> prepareStreamDisplayCount(
   if (streamDisplayCountReady(machine, count)) return machine;
   // An offline Host says nothing about display support; report it as such.
   if (machine.hostOnline == false) {
-    throw const BrokerException('host_offline', 409);
+    throw BrokerException(
+      'host_offline',
+      409,
+      machine.status == MachineStatus.poweredOff ? 'desktop_off' : null,
+    );
   }
   if (!machine.virtualMonitorControl ||
       !machine.display.supported ||

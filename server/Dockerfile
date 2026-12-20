@@ -11,7 +11,7 @@ RUN chmod 0555 /bundle && find /bundle -mindepth 1 -maxdepth 1 -type f -exec chm
 
 FROM node:24-bookworm-slim@sha256:57701ab7c5e907b8a28c043c4ae5dad66156fc2016bc05602f07d688cf2c0202
 
-ARG MULTITAP_VERSION=1.2.87
+ARG MULTITAP_VERSION=1.2.88
 LABEL org.opencontainers.image.title="multitap-broker" \
       org.opencontainers.image.version="${MULTITAP_VERSION}" \
       org.opencontainers.image.licenses="AGPL-3.0-only"
