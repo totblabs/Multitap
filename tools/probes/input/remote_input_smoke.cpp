@@ -230,6 +230,24 @@ int wmain(int argc, wchar_t** argv) {
       std::cout << "order after a hold: " << order << '\n';
       Check(order == "duKkKkduKk", "Clicks and keys of a hold were told out of order");
 
+      // The same when the key itself waits for a moment only.
+      for (int round = 0; round < 3; ++round) {
+        Pump(); order.clear();
+        std::thread quick([&] {
+          Sleep(60); Click(window, true); Sleep(40); Click(window, false); Sleep(40);
+          INPUT f24{}; f24.type = INPUT_KEYBOARD; f24.ki.wVk = VK_F24;
+          SendInput(1, &f24, sizeof(INPUT));
+        });
+        Sleep(200);
+        quick.join();
+        const DWORD before = GetTickCount();
+        Wait([&] { return order.size() >= 3; }, 2000);
+        ReleaseF24();
+        Pump();
+        std::cout << "order after a short hold: " << order << " (" << GetTickCount() - before << " ms)\n";
+        Check(order.rfind("duK", 0) == 0, "A key that waited for a moment overtook the click before it");
+      }
+
       // With the mouse locked its movement comes raw: aim, click, key.
       RAWINPUTDEVICE mouse{1, 2, 0, window};
       Check(RegisterRawInputDevices(&mouse, 1, sizeof(mouse)) != FALSE, "Raw mouse registration failed");
