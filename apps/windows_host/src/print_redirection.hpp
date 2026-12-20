@@ -174,8 +174,8 @@ struct PrintSpoolerAccess {
   std::function<std::wstring(const std::wstring& name)> printingTitle;
   // Device nodes of our queues the spooler no longer has; empty in tests.
   std::function<uint32_t()> removeStaleDevices;
-  // Whether the queue was made for this user (its security says so).
-  std::function<bool(const std::wstring& name, const std::wstring& userSid)> madeFor;
+  // Whether the queue was made for this user (its security says so); nullopt when it names nobody.
+  std::function<std::optional<bool>(const std::wstring& name, const std::wstring& userSid)> madeFor;
 };
 
 // The one printer queue of a session and its port.
@@ -457,11 +457,32 @@ inline uint32_t printRemoveStaleQueueDevices() noexcept {
   }
   return removed;
 }
-inline bool printQueueMadeFor(const std::wstring& name, const std::wstring& userSid) {
+// The accounts that may print by this list (printerSecurityDescriptor): this one, another one, or none.
+inline std::optional<bool> printMadeFor(PACL dacl, const std::wstring& userSid) {
+  std::optional<bool> made;
+  for (DWORD i = 0; dacl && i < dacl->AceCount; ++i) {
+    void* raw = nullptr; if (!GetAce(dacl, i, &raw)) return std::nullopt;
+    const auto* ace = static_cast<const ACCESS_ALLOWED_ACE*>(raw);
+    if (ace->Header.AceType != ACCESS_ALLOWED_ACE_TYPE || (ace->Header.AceFlags & INHERIT_ONLY_ACE) || !(ace->Mask & (PRINTER_ACCESS_USE | GENERIC_ALL | GENERIC_EXECUTE))) continue;
+    LPWSTR text = nullptr; if (!ConvertSidToStringSidW(const_cast<DWORD*>(&ace->SidStart), &text)) continue;
+    const std::wstring sid(text); LocalFree(text);
+    if (sid == userSid) return true;
+    if (sid.rfind(L"S-1-5-21-", 0) == 0 || sid.rfind(L"S-1-12-1-", 0) == 0) made = false;  // Windows and domain accounts, Entra accounts
+  }
+  return made;
+}
+inline std::optional<bool> printQueueMadeFor(const std::wstring& name, const std::wstring& userSid) {
   std::wstring copy = name; PRINTER_DEFAULTSW defaults{nullptr, nullptr, PRINTER_ACCESS_USE | READ_CONTROL}; HANDLE printer = nullptr;
-  if (!OpenPrinterW(copy.data(), &printer, &defaults)) return false;
-  const bool made = printQueueSecured(printer, userSid);
-  ClosePrinter(printer); return made;
+  if (!OpenPrinterW(copy.data(), &printer, &defaults)) return std::nullopt;
+  struct Close { HANDLE value; ~Close() { ClosePrinter(value); } } close{printer};
+  DWORD needed = 0; GetPrinterW(printer, 3, nullptr, 0, &needed);
+  if (!needed || needed > 1024 * 1024) return std::nullopt;
+  std::vector<BYTE> buffer(needed);
+  if (!GetPrinterW(printer, 3, buffer.data(), needed, &needed)) return std::nullopt;
+  PACL dacl = nullptr; BOOL present = FALSE, defaulted = FALSE;
+  const auto* info = reinterpret_cast<const PRINTER_INFO_3*>(buffer.data());
+  if (!info->pSecurityDescriptor || !GetSecurityDescriptorDacl(info->pSecurityDescriptor, &present, &dacl, &defaulted) || !present) return std::nullopt;
+  return printMadeFor(dacl, userSid);
 }
 inline PrintSpoolerAccess nativePrintSpoolerAccess() {
   PrintSpoolerAccess access;
@@ -1277,9 +1298,9 @@ inline PrintLeftovers settlePrintLeftovers(const PrintLeftoverAccess& access, bo
         if (code >= uint32_t(PrintStage::defaultClaimed) && code <= uint32_t(PrintStage::defaultRecovered))
           recordPrintEvent(PrintStage(code), !failed, failed || code == uint32_t(PrintStage::defaultKept) ? printDefaultDetail().reason : 0, 0, failed ? printDefaultDetail().win32 : 0);
       }
-      // A settled record was about the printer that is there; without one only a printer made for this user goes.
+      // Only this user's printer goes. Where it names nobody, a settled record was about it.
       const bool settled = code == uint32_t(DefaultPrinterResult::recovered) || code == uint32_t(DefaultPrinterResult::kept);
-      const auto removed = keeper.removeLeftovers([&](const std::wstring& name) { return user && !later && (settled || !access.spooler.madeFor || access.spooler.madeFor(name, user->sid)); }, &waiting);
+      const auto removed = keeper.removeLeftovers([&](const std::wstring& name) { return user && !later && (!access.spooler.madeFor || access.spooler.madeFor(name, user->sid).value_or(settled)); }, &waiting);
       if (removed) recordPrintEvent(PrintStage::leftovers, true, 0, removed);
       if (waiting && serviceStart) recordPrintEvent(PrintStage::queueWaits, true);
       return !user ? PrintLeftovers::nobody : later ? PrintLeftovers::again : waiting ? PrintLeftovers::waiting : PrintLeftovers::settled;

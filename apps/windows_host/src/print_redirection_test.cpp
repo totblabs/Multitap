@@ -575,7 +575,7 @@ void leftovers() {
     FakeSpooler spooler; std::optional<PrintUser> user; std::wstring made = userSid; uint32_t answer = 0, reason = 0; int recovers = 0, waits = 0, documents = 0; bool thereAtRecovery = false, ending = false; std::function<void()> onWait;
     Left() { spooler.printers = {{L"Office", L"LPT1:", L"Other"}, {printQueueName, L"Multitap_Print_50000", printDriverName}}; spooler.ports = {L"LPT1:", L"Multitap_Print_50000"}; }
     PrintLeftoverAccess access() {
-      PrintLeftoverAccess value; value.spooler = spooler.access(); value.spooler.madeFor = [this](const std::wstring&, const std::wstring& sid) { return sid == made; };
+      PrintLeftoverAccess value; value.spooler = spooler.access(); value.spooler.madeFor = [this](const std::wstring&, const std::wstring& sid) { return made.empty() ? std::nullopt : std::optional<bool>(sid == made); };
       value.user = [this] { return user; }; value.recover = [this](DWORD) { ++recovers; thereAtRecovery = spooler.hasPrinter(printQueueName); printDefaultDetail().reason = reason; return answer; };
       value.documents = [this] { ++documents; return 0u; }; value.wait = [this](DWORD) { ++waits; if (onWait) onWait(); return ending; }; return value;
     }
@@ -590,6 +590,14 @@ void leftovers() {
     left.user = me; left.answer = code(DefaultPrinterResult::recovered); require(settlePrintLeftovers(left.access(), false) == L::settled && left.thereAtRecovery && left.gone() && left.documents == 1, "The printer stayed after the sign-in"); }
   // Somebody else signs in first: it waits on. With nothing written down the user's own printer goes as well.
   { Left left; left.user = somebody; require(settlePrintLeftovers(left.access(), true) == L::waiting && left.waiting(), "Another user's sign-in took the printer"); left.user = me; require(settlePrintLeftovers(left.access(), false) == L::settled && left.gone(), "A printer without a record stayed"); }
+  // This user's default came back, the printer there is somebody else's: it waits for them. One that names nobody goes with the record about it, and stays without.
+  { Left left; left.user = somebody; left.answer = code(DefaultPrinterResult::recovered); require(settlePrintLeftovers(left.access(), true) == L::waiting && left.recovers == 1 && left.waiting(), "Another user's printer went with this user's record"); left.user = me; require(settlePrintLeftovers(left.access(), false) == L::settled && left.gone(), "Its own user did not get rid of it"); }
+  for (const bool settled : {true, false}) { Left left; left.made.clear(); left.user = me; left.answer = settled ? code(DefaultPrinterResult::recovered) : 0; require(settlePrintLeftovers(left.access(), true) == (settled ? L::settled : L::waiting) && (settled ? left.gone() : left.waiting()), "A printer that names nobody"); }
+  {
+    PSECURITY_DESCRIPTOR made = nullptr; require(ConvertStringSecurityDescriptorToSecurityDescriptorW(printerSecurityDescriptor(userSid).c_str(), SDDL_REVISION_1, &made, nullptr), "The descriptor"); PACL dacl = nullptr; BOOL present = FALSE, defaulted = FALSE; GetSecurityDescriptorDacl(made, &present, &dacl, &defaulted);
+    const auto mine = printMadeFor(dacl, userSid), theirs = printMadeFor(dacl, other); LocalFree(made); require(mine == true && theirs == false && !printMadeFor(nullptr, userSid), "Whose printer it is");
+    require(ConvertStringSecurityDescriptorToSecurityDescriptorW(L"D:P(A;;SWRC;;;WD)(A;;LCSWSDRCWDWO;;;SY)", SDDL_REVISION_1, &made, nullptr), "The second descriptor"); GetSecurityDescriptorDacl(made, &present, &dacl, &defaulted); const auto nobody = printMadeFor(dacl, userSid); LocalFree(made); require(!nobody, "A printer for everyone has an owner");
+  }
   // A busy record is asked again; a refusal that stays does not keep the printer.
   { Left left; left.user = me; left.answer = code(DefaultPrinterResult::failed); left.reason = uint32_t(DefaultFailure::recordUnreadable); left.onWait = [&] { left.answer = code(DefaultPrinterResult::recovered); left.reason = 0; };
     require(settlePrintLeftovers(left.access(), false) == L::settled && left.recovers == 2 && left.gone(), "A busy record was not asked again"); }

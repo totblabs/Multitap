@@ -200,7 +200,7 @@ export class SessionResume {
     r.send(session.ws, { type: resumed ? 'session.resumed' : 'session.resume.token', sessionId: session.id, token: issueResumeToken(session), graceMs: this.clientGraceMs, retry: true, ...(session.channelResume === true ? { channelResumeProtocol } : {}) });
     if (!resumed) return this.ping(session);
     // channel-resume-v1: the Host may dial this session's side channels again.
-    if (detached) r.channels?.clientBack(session);
+    if (detached) r.channels?.clientBack(session); else r.channels?.restart(session);
     // What the client is not known to have: a rescaled encoder (stream-size-v1),
     // the cursor shapes it will refer to and where the cursor is.
     const { info, shapes, state } = unproven(session);

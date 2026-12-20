@@ -47,7 +47,9 @@ VM app -> "Multitap 프린터 (PC)" (in-box Print To PDF driver, loopback RAW po
   another one for good. The default goes back first, then the queue goes. Where that fails for a
   reason that passes (the record is busy, their own network printer is not ready
   yet), it is tried again every 15 s, ten times; then the queue goes all the same
-  and the record stays for the next start. Removing the Host takes the queue away
+  and the record stays for the next start. A session that begins meanwhile gets
+  its printer; the user's own one stays written down and returns after it. A
+  queue that waits for one Windows account stays when another one signs in. Removing the Host takes the queue away
   too. "Windows가 기본 프린터
   관리" (`LegacyDefaultPrinterMode`) is left as the user has it
   (`apps/windows_host/src/print_default.hpp`).

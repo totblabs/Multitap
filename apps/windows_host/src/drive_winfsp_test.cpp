@@ -380,14 +380,16 @@ void trueNames() {
   const auto moved = [&](const wchar_t* from, const wchar_t* to) { CHECK_EQ(v.open(from, &ctx, &info), 0); CHECK_EQ(v.t->Rename(fsp.fs, ctx, const_cast<PWSTR>(from), const_cast<PWSTR>(to), FALSE), 0); v.close(ctx); };
   CHECK(opened(L"\\").empty());                                                                  // the root has no name of its own
   CHECK(opened(L"\\TOP.TXT") == L"\\Top.txt");
-  // A folder nobody opened yet keeps the program's letters; from then on its own are known. Asking costs nothing extra.
-  CHECK(opened(L"\\WORK FILES\\sub\\REPORT.DOCX") == L"\\WORK FILES\\sub\\Report.docx");
-  CHECK(opened(L"\\work files") == L"\\Work Files"); const size_t asked = mem.count(Op::stat); CHECK(opened(L"\\WORK FILES\\SUB") == L"\\Work Files\\Sub"); CHECK(mem.count(Op::stat) - asked <= 1);
+  // Each folder on the way is asked for once.
+  size_t before = mem.count(Op::stat); const auto asked = [&] { const size_t now = mem.count(Op::stat), count = now - before; before = now; return count; };
+  CHECK(opened(L"\\WORK FILES\\sub\\REPORT.DOCX") == L"\\Work Files\\Sub\\Report.docx"); CHECK_EQ(asked(), 3u); share.setReadOnly(false);
+  CHECK(opened(L"\\work files\\SUB\\report.docx") == L"\\Work Files\\Sub\\Report.docx"); CHECK_EQ(asked(), 1u);
+  CHECK(opened(L"\\work files") == L"\\Work Files" && opened(L"\\WORK FILES\\SUB") == L"\\Work Files\\Sub"); CHECK_EQ(asked(), 2u);
   CHECK(opened(L"\\WORK FILES\\SUB\\report.docx") == L"\\Work Files\\Sub\\Report.docx");
   CHECK(opened(L"\\WORK FILES\\\uD55C\uAE00 \u00C9T\u00E9.TXT") == L"\\Work Files\\\uD55C\uAE00 \u00C9t\u00E9.txt");
   // Only the letters change: the new ones are told at once. A moved folder is known by its new name, what was below it goes with it.
   moved(L"\\Top.txt", L"\\TOP.txt"); CHECK(mem.nameOf("top.txt") == "TOP.txt" && opened(L"\\top.txt") == L"\\TOP.txt");
-  moved(L"\\Work Files", L"\\WORK files"); CHECK(opened(L"\\work files\\sub\\report.docx") == L"\\WORK files\\sub\\Report.docx");
+  moved(L"\\Work Files", L"\\WORK files"); CHECK(opened(L"\\work files\\sub\\report.docx") == L"\\WORK files\\Sub\\Report.docx");
   moved(L"\\work files\\sub", L"\\Moved"); CHECK(opened(L"\\MOVED\\REPORT.docx") == L"\\Moved\\Report.docx");
   // Made here: as the program wrote it, in the folder's own letters.
   CHECK_EQ(v.create(L"\\MOVED\\New One", true, &ctx, &info), 0); v.close(ctx); CHECK(v.name == L"\\Moved\\New One" && opened(L"\\moved\\NEW ONE") == L"\\Moved\\New One");
@@ -396,6 +398,12 @@ void trueNames() {
   // A folder deleted and made again has the letters of the new one.
   mem.nodes.erase(lowerKey("Moved/New One/a.TXT")); CHECK_EQ(v.open(L"\\Moved\\New One", &ctx, &info), 0); v.cleanup(ctx, L"\\Moved\\New One", FspCleanupDelete); v.close(ctx); CHECK(!mem.exists("Moved/New One"));
   CHECK_EQ(v.create(L"\\Moved\\NEW one", true, &ctx, &info), 0); v.close(ctx); CHECK(opened(L"\\moved\\new one") == L"\\Moved\\NEW one");
+  // Somebody changes a folder's letters on the PC: what is told stays the same while something in it is open here, or the
+  // windows that show it would miss its changes. Then the new ones count.
+  mem.dir("Plans"); mem.dir("Plans/Old"); mem.file("Plans/Old/a.txt", "a"); PVOID held = nullptr; CHECK_EQ(v.open(L"\\plans\\old", &held, &info), 0); CHECK(v.name == L"\\Plans\\Old");
+  mem.nodes[lowerKey("Plans")].name = "PLANS"; mem.nodes[lowerKey("Plans/Old")].name = "OLD"; share.setReadOnly(false);
+  CHECK(opened(L"\\plans") == L"\\Plans" && opened(L"\\plans\\old") == L"\\Plans\\Old" && opened(L"\\plans\\old\\A.TXT") == L"\\Plans\\Old\\a.txt");
+  v.close(held); CHECK(opened(L"\\plans") == L"\\PLANS" && opened(L"\\plans\\old\\a.txt") == L"\\PLANS\\OLD\\a.txt");
   // An answer that is another name (a short 8.3 one) is not told. Too little room: nothing is, and nothing is written past it.
   mem.nodes[lowerKey("LONGNA~1.TXT")] = mem.nodes[lowerKey("top.txt")]; mem.nodes[lowerKey("LONGNA~1.TXT")].name = "Long name.txt"; CHECK(opened(L"\\longna~1.txt") == L"\\longna~1.txt");
   { wchar_t room[4]{L'q', L'q', L'q', L'q'}; FSP_FSCTL_OPEN_FILE_INFO all{}; all.NormalizedName = room; all.NormalizedNameSize = 3 * sizeof(WCHAR); CHECK_EQ(v.t->Open(fsp.fs, const_cast<PWSTR>(L"\\top.txt"), 0, 0, &ctx, &all.FileInfo), 0); v.close(ctx); CHECK(room[0] == L'q' && room[3] == L'q' && all.NormalizedNameSize == 3 * sizeof(WCHAR)); }
