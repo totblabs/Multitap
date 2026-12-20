@@ -440,6 +440,8 @@ Map<String, Object?> _desktop(String id, {String? previewProtocol, String kind =
 };
 
 class _Headers extends Fake implements HttpHeaders {
+  @override
+  String? value(String name) => null;
   final values = <String, Object>{};
   @override
   ContentType? contentType;

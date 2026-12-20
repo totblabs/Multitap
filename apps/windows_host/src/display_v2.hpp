@@ -826,10 +826,19 @@ struct DisplayV2Result {
   // reply, and confirmation rounds (capture binding) that needed a re-plan.
   uint32_t sdkRetries=0,confirmRetries=0;
   // Diagnostics only (resize_stages.hpp): time in the single-output SDK size
-  // call and in Windows settling after it, summed over confirmation rounds.
-  uint64_t sdkMs=0,settleMs=0;
+  // call and in Windows settling after it, and how many plans that settling took,
+  // summed over confirmation rounds. settleWhy: what was last not right before it
+  // settled or failed (displayV2SettleWhy; 0: right at once).
+  uint64_t sdkMs=0,settleMs=0;uint32_t settleRounds=0,settleWhy=0;
   std::vector<NativeDisplayTarget> owned;std::optional<DisplayV2RestoreResult> restore;
 };
+// A fixed number for what was not right yet (DisplayV2Result::settleWhy, hostAction 202 stage 414 `cause`).
+inline uint32_t displayV2SettleWhy(std::string_view why){
+  constexpr std::string_view names[]{"display_v2_console_active","display_v2_owned_size_mismatch","display_v2_owned_refresh_mismatch","display_v2_owned_not_primary","display_v2_owned_inactive",
+    "display_v2_overlap","display_v2_mode_invalid","display_v2_hidden_active","display_v2_plan_failed","display_v2_query_failed","display_v2_apply_failed","display_v2_foreign_changed"};
+  for(uint32_t i=0;i<std::size(names);++i)if(why==names[i])return i+1;
+  return why.empty()?0u:63u;
+}
 // Adds the time from construction to destruction to `total` (access.now()).
 class DisplayV2Timer {
  public:
@@ -1289,25 +1298,25 @@ class DisplaySessionV2 {
     // kept so a final failure reports what differs (stage 8) instead of 7.
     std::optional<NativeCcdData> verified,streaming;LONG lastError=ERROR_SUCCESS;std::string why;
     const auto settled=[&](const NativeCcdData& ccd){
-      if(!displayV2StreamingSatisfied(ccd,target,console_,&why))return false;
-      if(hiddenActive(ccd,ours)){why="display_v2_hidden_active";streaming=ccd;return false;}
+      if(!displayV2StreamingSatisfied(ccd,target,console_,&why)){result.settleWhy=displayV2SettleWhy(why);return false;}
+      if(hiddenActive(ccd,ours)){why="display_v2_hidden_active";result.settleWhy=displayV2SettleWhy(why);streaming=ccd;return false;}
       if(displayV2SameForeign(displayV2Foreign(before,ours,console_,access_.hidden),displayV2Foreign(ccd,ours,console_,access_.hidden))){verified=ccd;return true;}
-      streaming=ccd;return false;
+      result.settleWhy=displayV2SettleWhy("display_v2_foreign_changed");streaming=ccd;return false;
     };
     for(int attempt=0;attempt<displayV2SettleAttempts&&!verified;++attempt){
       if(!eligible()){fail(result,displayV2Stage::ineligible,"display_v2_ineligible");return;}
       if(access_.now()>=deadline)break;
-      NativeCcdData fresh;
-      try{fresh=access_.query();}catch(const NativeTopologyWindowsError& error){lastError=LONG(error.code);continue;}
+      ++result.settleRounds;NativeCcdData fresh;
+      try{fresh=access_.query();}catch(const NativeTopologyWindowsError& error){lastError=LONG(error.code);result.settleWhy=displayV2SettleWhy("display_v2_query_failed");continue;}
       // A console that was inactive before (so not identifiable then) and that
       // Windows has just activated can be positively identified now.
       if(!console_&&identify_&&access_.identifyConsole)try{console_=access_.identifyConsole(fresh,ours);}catch(...){console_.reset();}
       if(settled(fresh))break;
       bool removed=false;NativeCcdData plan;
-      try{plan=planDisplayV2Streaming(fresh,before,target,ours,console_,&removed,access_.hidden);}catch(...){why="display_v2_plan_failed";access_.pause();continue;}
+      try{plan=planDisplayV2Streaming(fresh,before,target,ours,console_,&removed,access_.hidden);}catch(...){why="display_v2_plan_failed";result.settleWhy=displayV2SettleWhy(why);access_.pause();continue;}
       if(removed&&resizing)result.consoleReturned=true;
       LONG code=apply(plan,displayV2Supplied);if(code!=ERROR_SUCCESS)code=apply(plan,displayV2Supplied|SDC_ALLOW_CHANGES);
-      if(code!=ERROR_SUCCESS){lastError=code;access_.pause();continue;}
+      if(code!=ERROR_SUCCESS){lastError=code;result.settleWhy=displayV2SettleWhy("display_v2_apply_failed");access_.pause();continue;}
       // Settled only when the baseline displays are back as they were too;
       // otherwise the next attempt re-plans from what Windows did meanwhile.
       waitUntil(std::min(deadline,access_.now()+2000),settled);

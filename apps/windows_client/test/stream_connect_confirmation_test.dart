@@ -34,6 +34,7 @@ class _Fixture {
   final changed = ValueNotifier(0);
   int opens = 0, connects = 0;
   SessionDisplayMode? openedMode;
+  final prepared = <String?>[];
   Future<RemoteSession> connect(String id, {StreamOptions options = const StreamOptions()}) async {
     connects++;
     throw const BrokerException('host_unavailable');
@@ -55,6 +56,7 @@ class _Fixture {
           onSignOut: () {}, onRefresh: () {}, machines: machines,
           localMonitors: 1, onConnect: connect,
           onOpenWindow: detached ? open : null,
+          onPrepareWindow: (machine) => prepared.add(machine?.id),
         ),
       ),
     ));
@@ -119,6 +121,62 @@ void main() {
       } finally { await f.close(t); }
     });
   }
+
+  testWidgets('the window is made ahead only while the question waits, and goes away with a no', (t) async {
+    final f = _Fixture();
+    try {
+      await f.mount(t);
+      await t.tap(find.byKey(const Key('open-qa')));
+      await t.pump();
+      await t.pump(prepareWindowAfter - const Duration(milliseconds: 1));
+      expect(f.prepared, isEmpty, reason: 'the question comes up first');
+      await t.pump(const Duration(milliseconds: 1));
+      expect(f.prepared, ['qa']);
+      expect((f.opens, f.connects), (0, 0));
+      await t.pumpAndSettle();
+      await t.tap(find.byKey(const Key('cancel-connect-qa')));
+      await t.pumpAndSettle();
+      expect(f.prepared, ['qa', null]);
+      expect((f.opens, f.connects), (0, 0));
+
+      await f.enter(t, 'card-detached');
+      await acceptStreamConnect(t, 'qa');
+      await t.pump(const Duration(milliseconds: 350));
+      // After the window has opened there is nothing left to take away.
+      expect(f.prepared, ['qa', null, 'qa', null]);
+      expect((f.opens, f.connects), (1, 0));
+    } finally { await f.close(t); }
+  });
+
+  testWidgets('an answer given at once makes nothing ahead', (t) async {
+    final f = _Fixture();
+    try {
+      await f.mount(t);
+      await t.tap(find.byKey(const Key('open-qa')));
+      await t.pump();
+      await t.pump(const Duration(milliseconds: 200));
+      await t.tap(find.byKey(const Key('confirm-connect-qa')));
+      await t.pump();
+      await t.pump(const Duration(milliseconds: 350));
+      await t.pump(const Duration(seconds: 1));
+      expect(f.prepared, isEmpty);
+      expect((f.opens, f.connects), (1, 0));
+    } finally { await f.close(t); }
+  });
+
+  testWidgets('no window is made ahead inside this one or behind a pending cleanup', (t) async {
+    for (final f in [_Fixture(detached: false), _Fixture(pending: true)]) {
+      try {
+        await f.mount(t);
+        await f.enter(t, 'card-detached');
+        expect(find.byKey(const Key('connect-confirm-dialog')), findsOneWidget);
+        await t.pump(const Duration(seconds: 1));
+        expect(f.prepared, isEmpty);
+        await t.tap(find.byKey(const Key('cancel-connect-qa')));
+        await t.pump(const Duration(milliseconds: 350));
+      } finally { await f.close(t); }
+    }
+  });
 
   testWidgets('Windows pending confirmation cannot survive an owner/origin round trip', (t) async {
     final f = _Fixture();

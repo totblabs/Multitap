@@ -2,10 +2,10 @@
 # downloads, the finishing step of Host settings, the connection request and its approval, a real stream, an update
 # under a running stream (-From), the Windows app against this Host (-App) and the removal. -Before: an earlier Host is
 # installed and removed first.
-#   $env:MULTITAP_THROWAWAY_MACHINE = 'yes'; run.ps1 -Installer <MultitapHost-x.y.z.exe> -Out <folder> [-From <an earlier MultitapHost-x.y.z.exe>] [-App <Multitap-x.y.z.exe>] [-Before <an earlier MultitapHost-x.y.z.exe>] [-SoakMinutes n] [-Seed n] [-RemoveAfter seconds]
+#   $env:MULTITAP_THROWAWAY_MACHINE = 'yes'; run.ps1 -Installer <MultitapHost-x.y.z.exe> -Out <folder> [-From <an earlier MultitapHost-x.y.z.exe>] [-App <Multitap-x.y.z.exe>] [-Before <an earlier MultitapHost-x.y.z.exe>] [-SoakMinutes n] [-Seed n] [-SoakOnly <names of actions>] [-RemoveAfter seconds]
 # Writes <Out>\result.json (one row for each step) and pictures of the screen. Never run it on a machine somebody uses:
 # it installs a display driver and, with the Host's own consent step, the certificate that driver is signed with.
-param([Parameter(Mandatory)][string]$Installer, [Parameter(Mandatory)][string]$Out, [string]$From = '', [string]$App = '', [string]$Before = '', [int]$SoakMinutes = 0, [int]$Seed = 1, [int]$RemoveAfter = 0)
+param([Parameter(Mandatory)][string]$Installer, [Parameter(Mandatory)][string]$Out, [string]$From = '', [string]$App = '', [string]$Before = '', [int]$SoakMinutes = 0, [int]$Seed = 1, [string]$SoakOnly = '', [int]$RemoveAfter = 0)
 $ErrorActionPreference = 'Stop'
 # GitHub starts this below normal priority, and what it starts inherits that: not what a person gets.
 (Get-Process -Id $PID).PriorityClass = 'Normal'
@@ -64,7 +64,8 @@ function Remove-Host([string]$log) {
   # Windows and the Host's own programs may need a moment more; only what is left then counts.
   Start-Sleep 5; $still = @(Get-CimInstance Win32_Process -Filter "Name like 'Multitap%'" | ForEach-Object { "$($_.ProcessId) session $($_.SessionId) $($_.CommandLine -replace '^"[^"]*\\', '') [$($_.ExecutablePath)]" }); if ($still) { $left.programs = $still } elseif ($left.Contains('programs')) { $left.Remove('programs') }
   $events = @(Get-ChildItem (Join-Path $env:ProgramData 'Multitap') -Recurse -Filter 'events*.jsonl' -ErrorAction SilentlyContinue | Sort-Object LastWriteTime | ForEach-Object { [IO.File]::ReadAllLines($_.FullName) })
-  $events | Select-Object -Last 400 | Set-Content (Join-Path $Out "$log.events.jsonl") -Encoding UTF8
+  # The last rows, and every start and slow display of the hours before them.
+  @($events | Select-Object -SkipLast 400 | Where-Object { $_ -match '"action":202\b|"action":200\b.*"stage":10\b|"stage":10\b.*"action":200\b' }) + @($events | Select-Object -Last 400) | Set-Content (Join-Path $Out "$log.events.jsonl") -Encoding UTF8
   $cleanup = "$($events -match '"action":285' | Select-Object -Last 1)"; $after = & $look
   [ordered]@{ exit = $p.ExitCode; seconds = $took; looked = [int]((Get-Date) - $at).TotalSeconds - $took; left = $left; cleanup = $cleanup; before = $before; after = $after }
 }
@@ -82,7 +83,7 @@ $uuid = (Get-CimInstance Win32_ComputerSystemProduct).UUID.ToLowerInvariant()
 
 $broker = Start-Process node -ArgumentList (@("`"$here\server.mjs`"", $origin, $uuid, ([Uri]$control).Port) + @(if ($App) { 'line' })) -RedirectStandardOutput (Join-Path $Out 'server.log') -RedirectStandardError (Join-Path $Out 'server-errors.log') -PassThru -WindowStyle Hidden
 $broker.PriorityClass = 'High'
-$screen = $null; $sampler = $null
+$screen = $null; $sampler = $null; $waiting = $null
 try {
   $null = Step 'server' { (Wait-For 'the server' 30 { Invoke-RestMethod "$origin/healthz" }).version }
   # What an earlier version left behind when it was removed must not stay either (the last step looks).
@@ -147,8 +148,9 @@ try {
     }
     if ($SoakMinutes -gt 0) {
       $sampler = Start-Process powershell.exe -ArgumentList '-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', "`"$here\sampler.ps1`"", '-Out', "`"$Out`"", '-Broker', $broker.Id -PassThru -WindowStyle Hidden
+      $waiting = Start-Process powershell.exe -ArgumentList '-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', "`"$here\waiting.ps1`"", '-Out', "`"$Out`"" -PassThru -WindowStyle Hidden
       $null = Step 'soak' {
-        & node (Join-Path $here 'soak.mjs') $origin $control $Out $SoakMinutes $Seed | Write-Host
+        & node (Join-Path $here 'soak.mjs') $origin $control $Out $SoakMinutes $Seed $SoakOnly | Write-Host
         if ($LASTEXITCODE) { throw "soak exit $LASTEXITCODE" }; 'see soak.json'
       }
     }
@@ -167,7 +169,7 @@ try {
 } finally {
   if (-not (Test-Path (Join-Path $Out 'host-log.json'))) { try { (Invoke-Host @{ action = 'logs' } 30) | ConvertTo-Json -Depth 8 | Set-Content (Join-Path $Out 'host-log.json') -Encoding UTF8 } catch { "no Host log: $_" } }
   try { Invoke-RestMethod "$control/state" | ConvertTo-Json -Depth 10 | Set-Content (Join-Path $Out 'state-end.json') -Encoding UTF8 } catch { }
-  foreach ($p in $sampler, $screen, $broker) { if ($p -and -not $p.HasExited) { Stop-Process -Id $p.Id -Force } }
+  foreach ($p in $waiting, $sampler, $screen, $broker) { if ($p -and -not $p.HasExited) { Stop-Process -Id $p.Id -Force } }
   Get-ChildItem $env:TEMP -Directory -Filter 'MultitapHostSetup-*' -ErrorAction SilentlyContinue | ForEach-Object { Get-ChildItem $_.FullName -Filter *.log | Copy-Item -Destination $Out }
   Get-WinEvent -FilterHashtable @{ LogName = 'System', 'Application'; Level = 1, 2; StartTime = $began } -ErrorAction SilentlyContinue | Select-Object TimeCreated, ProviderName, Id, Message | ConvertTo-Json -Depth 3 | Set-Content (Join-Path $Out 'windows-errors.json') -Encoding UTF8
 }

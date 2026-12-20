@@ -31,6 +31,8 @@ Map<String, dynamic> powerResponse({
 };
 
 class ApiHeaders extends Fake implements HttpHeaders {
+  @override
+  String? value(String name) => null;
   final values = <String, Object>{};
   @override
   ContentType? contentType;
@@ -41,6 +43,8 @@ class ApiHeaders extends Fake implements HttpHeaders {
 }
 
 class ApiResponse extends Fake implements HttpClientResponse {
+  @override
+  final HttpHeaders headers = ApiHeaders();
   ApiResponse(this.statusCode, this.value);
   @override
   final int statusCode;
