@@ -37,6 +37,7 @@
 #include <chrono>
 #include <deque>
 #include <optional>
+#include <set>
 #include <string>
 #include <utility>
 
@@ -168,6 +169,17 @@ inline std::optional<Json> placeOnDesktop(const Json& message, const Area& deskt
   Json x; x.value = (px - desktop.left) / (width - 1); (*fields)["x"] = x;
   Json y; y.value = (py - desktop.top) / (height - 1); (*fields)["y"] = y;
   return placed;
+}
+
+// The same for an input that lets go of a key or a button and that nothing placed: it goes without a position,
+// because a key or a button that is never let go stays down for the user. nullopt: not such an input.
+inline std::optional<std::string> trackReleaseMessage(const Json& client) {
+  const auto event = client.get("event").string();
+  const auto* down = std::get_if<bool>(&client.get("down").value);
+  if ((event != "key" && event != "button") || !down || *down) return {};
+  Json released = client;
+  if (auto* fields = std::get_if<Json::Object>(&released.value)) fields->erase("track");
+  return trackInjectorMessage(released, std::nullopt);
 }
 
 struct Grants { bool relative = false, text = false, touch = false; };
@@ -368,8 +380,10 @@ class ServiceSystemInput {
   // input.reset on its way to the worker. true for an input: the service keeps
   // the client's event, and `command` now asks the worker to place it (marker
   // and sequence number); the worker answers with controlTrack and injects
-  // nothing. true for input.reset: it was written to the injector. false: the
-  // worker injects it, as before. The client's own marker fields never pass.
+  // nothing. true for input.reset: it was written to the injector, or is as
+  // soon as the inputs before it are answered (a key press that still waits
+  // would go down after it and stay down). false: the worker injects it, as
+  // before. The client's own marker fields never pass.
   bool routeTrack(Json& command, Clock::time_point now = Clock::now()) {
     auto* fields = std::get_if<Json::Object>(&command.value);
     if (!fields) return false;
@@ -378,22 +392,25 @@ class ServiceSystemInput {
     if (!secure::inputTypeAllowed(type)) return false;
     std::lock_guard<std::mutex> lock(mutex_);
     if (!tracks_) return false;
-    const bool secure = secure_.routing && secure_.send && secure_.routing();
-    const bool injector = wanted_ && helper_ && !broken_ && helper_->alive();
-    if (!secure && !injector) { if (wanted_) ++counts_.fellBack; return false; }
+    const bool secure = secureShown(), injector = injects();
+    if (!secure && !injector) {
+      // Nobody takes what waits any more: an injector that starts later must not get a press from before this reset.
+      if (type == "input.reset") forget();
+      if (wanted_) ++counts_.fellBack;
+      return false;
+    }
     Json marker; marker.value = true;
     if (type == "input.reset") {
       // Every side lets go of what it holds: the helper, the injector, and (unmarked) a worker that injects itself.
-      const auto text = jsonObject(command);
-      if (secure && secure_.reset && secure_.reset(text)) ++counts_.secureRouted;
+      expire(now);
+      if (!pending_.empty()) { if (!pending_.back().reset) pending_.push_back({seq_, command, now, true}); }
+      else if (!letGo(jsonObject(command))) return false;
       if (!injector) return false;
-      if (!helper_->send(text)) { broken_ = true; ++counts_.writeFailed; return false; }
-      ++counts_.routed;
       (*fields)[workerMarker] = std::move(marker);
       return true;
     }
-    // Placements the worker never answered are not waited for.
-    while (!pending_.empty() && (pending_.size() >= pendingLimit || now - pending_.front().at >= pendingAge)) { pending_.pop_front(); ++counts_.trackDropped; }
+    expire(now);
+    while (pending_.size() >= pendingLimit) dropFront();
     if (++seq_ == 0 || seq_ > 0x7fffffffu) seq_ = 1;
     pending_.push_back({seq_, command, now});
     ++counts_.trackAsked;
@@ -403,13 +420,24 @@ class ServiceSystemInput {
     return true;
   }
 
+  // Relay thread, at every packet of the worker: what waits for a placement it no longer gives is settled without
+  // it, also when the client sends nothing more. Not at the first packet that finds it old: after a pause of this
+  // thread or of the whole PC the answer is in the pipe, behind that packet.
+  static constexpr auto settleAfter = std::chrono::milliseconds(500);
+  void settle(Clock::time_point now = Clock::now()) {
+    std::lock_guard<std::mutex> lock(mutex_);
+    if (pending_.empty() || now - pending_.front().at < pendingAge) return;
+    if (lateSeq_ != pending_.front().seq) { lateSeq_ = pending_.front().seq; lateAt_ = now; return; }
+    if (now - lateAt_ >= settleAfter) expire(now);
+  }
+
   // Relay thread, at the end of the relay: ends the injector (it releases what
   // it holds first) and returns the service's counts.
   ServiceCounts close() {
     std::shared_ptr<secure::ServiceHelper> old;
     ServiceCounts counts;
     { std::lock_guard<std::mutex> lock(mutex_); closed_ = true; old = std::move(helper_); helper_.reset();
-      counts_.trackDropped += uint32_t(pending_.size()); pending_.clear(); counts = counts_; counts_ = {}; }
+      forget(); counts = counts_; counts_ = {}; }
     if (old) old->close();
     return counts;
   }
@@ -421,7 +449,50 @@ class ServiceSystemInput {
   size_t waiting() { std::lock_guard<std::mutex> lock(mutex_); return pending_.size(); }
 
  private:
-  struct Pending { uint32_t seq; Json command; Clock::time_point at; };
+  // reset: an input.reset that waits for the inputs before it. It is never the first one.
+  struct Pending { uint32_t seq; Json command; Clock::time_point at; bool reset = false; };
+  // Under mutex_, all of these.
+  bool secureShown() const { return secure_.routing && secure_.send && secure_.routing(); }
+  bool injects() const { return wanted_ && helper_ && !broken_ && helper_->alive(); }
+  // Placements the worker never answered are not waited for.
+  void expire(Clock::time_point now) { while (!pending_.empty() && now - pending_.front().at >= pendingAge) dropFront(); }
+  void forget() { for (const auto& waits : pending_) if (!waits.reset) ++counts_.trackDropped; pending_.clear(); }
+  // Every side that holds something lets go of it. false: the injector did not take it, or there is none.
+  bool letGo(const std::string& reset) {
+    buttons_.clear();
+    if (secureShown() && secure_.reset && secure_.reset(reset)) ++counts_.secureRouted;
+    if (!injects()) return false;
+    if (!helper_->send(reset)) { broken_ = true; ++counts_.writeFailed; return false; }
+    ++counts_.routed;
+    return true;
+  }
+  // The input that waited first is answered or given up: the resets that waited for it follow.
+  void takeFront() {
+    pending_.pop_front();
+    while (!pending_.empty() && pending_.front().reset) { const auto text = jsonObject(pending_.front().command); pending_.pop_front(); (void)letGo(text); }
+  }
+  // No placement for the first one. A key or a button it lets go of is let go of all the same; a button only where
+  // its press went (alone it would open a menu under the pointer, or go back a page).
+  void dropFront() {
+    const Json& client = pending_.front().command;
+    const auto message = client.get("event").string() == "button" && !buttons_.contains(client.get("button").string()) ? std::nullopt : trackReleaseMessage(client);
+    if (!message || !deliver(*message, {})) ++counts_.trackDropped;
+    else if (client.get("event").string() == "button") buttons_.erase(client.get("button").string());
+    takeFront();
+  }
+  bool deliver(const std::string& message, const std::optional<std::pair<int32_t, int32_t>>& desktop) {
+    if (message.size() > secure::ServiceSecure::inputLimit) return false;
+    // The secure desktop shows: the helper of the output the pixel is on, or nothing.
+    if (secureShown()) {
+      if (!secure_.send(message, desktop ? desktop->first : 0, desktop ? desktop->second : 0, desktop.has_value())) return false;
+      ++counts_.secureRouted;
+      return true;
+    }
+    if (!helper_ || broken_ || !helper_->alive()) return false;
+    if (!helper_->send(message)) { broken_ = true; ++counts_.writeFailed; return false; }
+    ++counts_.routed;
+    return true;
+  }
   // The worker placed (or refused) the input with this sequence number. Only the
   // next one expected counts: older waiting inputs were skipped by the worker and
   // are dropped; an answer for none that waits is ignored.
@@ -433,21 +504,15 @@ class ServiceSystemInput {
     double px = 0, py = 0;
     if (secure::detail::wholeNumber(value.get(placedX), -131072, 131072, px) && secure::detail::wholeNumber(value.get(placedY), -131072, 131072, py)) desktop = std::pair<int32_t, int32_t>{int32_t(px), int32_t(py)};
     std::lock_guard<std::mutex> lock(mutex_);
-    while (!pending_.empty() && pending_.front().seq < uint32_t(seq)) { pending_.pop_front(); ++counts_.trackDropped; }
+    while (!pending_.empty() && pending_.front().seq < uint32_t(seq)) dropFront();
     if (pending_.empty() || pending_.front().seq != uint32_t(seq)) return;
-    const Json client = std::move(pending_.front().command);
-    pending_.pop_front();
-    const auto message = ok && *ok ? trackInjectorMessage(client, desktop) : std::nullopt;
-    if (!message || message->size() > secure::ServiceSecure::inputLimit) { ++counts_.trackDropped; return; }
-    // The secure desktop shows: the helper of the output the pixel is on, or nothing.
-    if (secure_.routing && secure_.send && secure_.routing()) {
-      if (secure_.send(*message, desktop ? desktop->first : 0, desktop ? desktop->second : 0, desktop.has_value())) ++counts_.secureRouted;
-      else ++counts_.trackDropped;
-      return;
+    const auto message = ok && *ok ? trackInjectorMessage(pending_.front().command, desktop) : std::nullopt;
+    if (!message || !deliver(*message, desktop)) { dropFront(); return; }
+    if (const Json& client = pending_.front().command; client.get("event").string() == "button") {
+      const auto button = client.get("button").string();
+      if (client.get("down").boolean()) buttons_.insert(button); else buttons_.erase(button);
     }
-    if (!helper_ || broken_ || !helper_->alive()) { ++counts_.trackDropped; return; }
-    if (!helper_->send(*message)) { broken_ = true; ++counts_.writeFailed; ++counts_.trackDropped; return; }
-    ++counts_.routed;
+    takeFront();
   }
 
   std::mutex mutex_;
@@ -456,7 +521,9 @@ class ServiceSystemInput {
   std::deque<Pending> pending_;
   SecureSink secure_;
   ServiceCounts counts_;
-  uint32_t seq_ = 0, asks_ = 0;
+  std::set<std::string> buttons_;  // pressed through here and not let go of
+  uint32_t seq_ = 0, asks_ = 0, lateSeq_ = 0;
+  Clock::time_point lateAt_{};
   std::optional<Reach> ask_;
   bool broken_ = false, closed_ = false, wanted_ = false, tracks_ = false;
 };

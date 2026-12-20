@@ -402,11 +402,12 @@ class ClipboardPullManifestCancel extends ClipboardPullEvent {
   final String reason;
 }
 
-/// This side walks its deferred copy [offerId] for the peer's paste: [entries] walked so far.
+/// This side walks its deferred copy [offerId] for the peer's paste: [entries] walked so far, or, of copied virtual files (a zip's
+/// contents, mail attachments), [bytes] read so far.
 class ClipboardPullManifestProgress extends ClipboardPullEvent {
-  const ClipboardPullManifestProgress(this.offerId, this.entries) : super(0);
+  const ClipboardPullManifestProgress(this.offerId, this.entries, [this.bytes = 0]) : super(0);
   final String offerId;
-  final int entries;
+  final int entries, bytes;
 }
 
 abstract interface class ClipboardBridge {
@@ -949,7 +950,7 @@ class NativeClipboardBridge
         }
         final entries = number('index');
         if (entries == null) return null;
-        return ClipboardPullManifestProgress(offer, entries);
+        return ClipboardPullManifestProgress(offer, entries, number('offset') ?? 0);
     }
     return null;
   }

@@ -873,6 +873,8 @@ class _AndroidRemoteViewState extends State<AndroidRemoteView>
       if (!mounted || generation != _generation) return;
     }
     final updateWait = widget.awaitHostUpdate;
+    // The connection itself was asked for, after any wait for the Host.
+    var asked = false;
     try {
       final restartWait = widget.awaitBrokerRestart;
       if (auto && updateWait != null && _hostUpdate) {
@@ -989,6 +991,7 @@ class _AndroidRemoteViewState extends State<AndroidRemoteView>
               bitrateMode: viewportOptions.bitrateMode,
               monitor: 'all',
             );
+      asked = true;
       final pending = widget.load(
         options,
         () => mounted && generation == _generation && !_allowPop,
@@ -1121,11 +1124,14 @@ class _AndroidRemoteViewState extends State<AndroidRemoteView>
             error.code == 'host_update') {
           // The update ran past its wait, or its Host stayed away after it.
           _giveUpReconnect(hostUpdate: true);
-        } else if (updateWait != null &&
+        } else if (auto &&
+            updateWait != null &&
             error is BrokerException &&
             error.code == 'host_update_in_progress') {
           // Its Host is being updated: the same wait as after an update that
-          // ended the stream, then the connection opens by itself.
+          // ended the stream, then the connection opens by itself. A new
+          // connection says so instead: somebody else may be using the
+          // desktop and be about to come back.
           if (!_hostUpdate) {
             _stopReconnecting();
             _endPlannedRestart();
@@ -1141,11 +1147,20 @@ class _AndroidRemoteViewState extends State<AndroidRemoteView>
             !_preparingAgain &&
             _retryable(failure) &&
             !(error is BrokerException &&
-                (error.windowsNotResponding || error.desktopOff)) &&
+                (error.windowsNotResponding ||
+                    // Off for a while, not one read of a restart's stop.
+                    (error.desktopOff && !asked))) &&
             !androidReconnectRefusalFinal(error)) {
           // Still offline (or the old connection not released yet, or the
           // Host not back): the next attempt follows, within the budget.
           _lastReconnectFailure = failure;
+          if (_hostUpdate && asked && updateWait != null) {
+            // The update is over and something else refuses the connection
+            // (somebody else was faster): the ordinary tries from now.
+            _endHostUpdate();
+            _reconnectSince = DateTime.now();
+            _reconnectAttempts = 0;
+          }
           _offlineWait = androidReconnectOffline(error);
           // A broker restarting (502-504, a refused or reset port).
           final restart = error is BrokerException && error.serverRestarting;

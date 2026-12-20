@@ -22,11 +22,15 @@ class ClipboardProgress {
     this.asyncConsumer = false,
     this.topLevel = const [],
     this.listed,
+    this.listedBytes = 0,
   });
 
   /// A copy whose list is walked when it is pasted (deferred manifest): the number of items walked so far while that runs; null
   /// otherwise.
   final int? listed;
+
+  /// While this PC reads copied virtual files for the desktop's paste (a zip's contents, mail attachments): the bytes read so far.
+  final int listedBytes;
   final bool sending;
   final String format;
   final int fileCount, fileIndex, transferred, total, folderCount;

@@ -104,6 +104,7 @@ int wmain(int argc, wchar_t** argv) {
     ClipboardWorkerAccess access;
     access.read = [](HWND w, bool t, bool f) { return board.read(w, clip::ReadOptions{t, f, false, false}); };
     access.readFormats = [](HWND w, const clip::ReadOptions& o) { return board.read(w, o); };
+    access.stageVirtual = [](const clip::VirtualStageOptions& o) { return board.stageVirtual(o); };
     access.putText = [](HWND w, const std::wstring& t, std::optional<DWORD> e) { return board.putText(w, t, e); };
     access.putFiles = [](HWND w, const std::vector<std::filesystem::path>& f, std::optional<DWORD> e) { return board.putFiles(w, f, e); };
     access.publishOffer = [](const std::shared_ptr<clip::PullOffer>& o, std::optional<DWORD> e) { return board.publishOffer(o, e); };

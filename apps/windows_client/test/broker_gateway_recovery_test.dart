@@ -458,6 +458,8 @@ void main() {
       String power = 'running',
       bool busy = false,
       bool host = false,
+      bool stale = false,
+      String? action,
     }) => DesktopMachine(
       id: entryMachine(1).id,
       name: 'TESTER',
@@ -470,8 +472,10 @@ void main() {
       accent: Colors.blue,
       hostOnline: host,
       powerState: power,
-      powerStale: false,
+      powerStale: stale,
       powerBusy: busy,
+      powerAction: action,
+      powerTaskStatus: action == null ? null : 'running',
     );
 
     test('extends the wait past maxWait and tells once', () async {
@@ -520,17 +524,64 @@ void main() {
       });
     }
 
-    // Shut down inside Windows (the Host just goes away) or from the list.
-    for (final busy in [false, true]) {
-      test('a VM that was shut down is not waited for, and says so '
-          '(power task: $busy)', () async {
+    // A local PC has no power state at all, and a VM none while Proxmox does
+    // not answer: the Host away is all there is to go by.
+    for (final (name, gone) in [
+      ('a local PC', () => away(power: 'unknown')),
+      ('a VM whose power is not known now', () => away(stale: true)),
+    ]) {
+      test('$name that restarts is waited for', () async {
+        var reads = 0, told = 0;
+        final ready = await waitForStreamDisplayControl(
+          entryMachine(1),
+          refresh: () async => ++reads < 4 ? gone() : entryMachine(1),
+          current: () => true,
+          recovering: true,
+          refreshFirst: true,
+          retryGatewayErrors: true,
+          maxWait: const Duration(milliseconds: 700),
+          hostAwayWait: const Duration(seconds: 10),
+          onHostAway: () => told++,
+        );
+        expect(ready.id, entryMachine(1).id);
+        expect(told, 1);
+      });
+    }
+
+    test('a stop nobody announced is waited through: restarted in Proxmox', () async {
+      var reads = 0;
+      final ready = await waitForStreamDisplayControl(
+        entryMachine(1),
+        refresh: () async => switch (++reads) {
+          < 3 => away(),
+          < 5 => away(power: 'stopped'),
+          5 => away(),
+          _ => entryMachine(1),
+        },
+        current: () => true,
+        recovering: true,
+        refreshFirst: true,
+        retryGatewayErrors: true,
+        maxWait: const Duration(milliseconds: 700),
+        hostAwayWait: const Duration(seconds: 10),
+      );
+      expect(ready.id, entryMachine(1).id);
+      expect(reads, 6);
+    });
+
+    // Shut down inside Windows (the Host just goes away: said after
+    // [desktopOffAfter]) or in the list (at once).
+    for (final asked in [false, true]) {
+      test('a VM that was shut down ${asked ? 'in the list' : 'in Windows'} '
+          'is not waited for, and says so', () async {
         var reads = 0;
         final watch = Stopwatch()..start();
         await expectLater(
           waitForStreamDisplayControl(
             entryMachine(1),
-            refresh: () async =>
-                ++reads < 2 ? away(busy: busy) : away(power: 'stopped'),
+            refresh: () async => ++reads < 2
+                ? away(busy: asked, action: asked ? 'shutdown' : null)
+                : away(power: 'stopped'),
             current: () => true,
             recovering: true,
             refreshFirst: true,
@@ -549,8 +600,16 @@ void main() {
                 ),
           ),
         );
-        expect(reads, 2);
-        expect(watch.elapsed, lessThan(const Duration(seconds: 5)));
+        if (asked) {
+          expect(reads, 2);
+          expect(watch.elapsed, lessThan(const Duration(seconds: 5)));
+        } else {
+          expect(watch.elapsed, greaterThanOrEqualTo(desktopOffAfter));
+          expect(
+            watch.elapsed,
+            lessThan(desktopOffAfter + const Duration(seconds: 5)),
+          );
+        }
       });
     }
 

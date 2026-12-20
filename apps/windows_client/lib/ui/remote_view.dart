@@ -2586,6 +2586,8 @@ class _RemoteViewState extends State<RemoteView> with WidgetsBindingObserver {
   bool get _hostUpdating => _hostUpdateTimer?.isActive == true;
 
   void _beginHostUpdateWait() {
+    _plannedRestartUntil = _plannedRestartFrom = null;
+    _hostAwayRestart = false;
     _hostUpdateTimer?.cancel();
     _hostUpdateTimer = Timer(
       hostUpdateWait,
@@ -4033,9 +4035,11 @@ class _RemoteViewState extends State<RemoteView> with WidgetsBindingObserver {
       if (current()) {
         _clearInitialViewportEntry();
         // Its Host is being updated: the broker refuses a connection until
-        // that is over. The window waits as after an update that ended the
-        // stream, then the next try follows shortly.
-        if (widget.onRefreshDesktop != null &&
+        // that is over. A window that showed this desktop waits as after an
+        // update that ended the stream, then the next try follows shortly. A
+        // new window says so instead: somebody else may be using the desktop
+        // and be about to come back.
+        if ((_hostUpdating || _intentHasStreamed) &&
             error is BrokerException &&
             error.code == 'host_update_in_progress') {
           if (!_hostUpdating) _beginHostUpdateWait();
@@ -4087,6 +4091,8 @@ class _RemoteViewState extends State<RemoteView> with WidgetsBindingObserver {
         if (_hostUpdateTimer != null) {
           _endHostUpdateWait();
           if (error is BrokerException &&
+              !error.desktopOff &&
+              !error.windowsNotResponding &&
               const {
                 'host_update',
                 'host_update_in_progress',
@@ -4104,8 +4110,11 @@ class _RemoteViewState extends State<RemoteView> with WidgetsBindingObserver {
           _plannedRestartUntil = _plannedRestartFrom = null;
           _hostAwayRestart = false;
           _error = failure.message;
+          // Off is not a Host away: the Console does not help there.
           _requestErrorCode = error is BrokerException
-              ? error.code
+              ? error.desktopOff
+                    ? 'desktop_off'
+                    : error.code
               : failure.code;
           _retryAllowed = failure.canRetry;
           _takeoverAllowed = failure.takeover;

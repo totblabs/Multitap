@@ -1580,6 +1580,7 @@ class ServiceBridge final : public AgentBridge {
           if(const auto gap=relayGap.arrived(uint64_t(streamMonotonicMillis()),videoRelayed_.load()&&!stopping_&&resizeDeadline_.load()==0)){const auto now=GetTickCount64();if(const auto row=heldRelay.held(gap->gapMs,now,gap->handingMs))recordHeld(HeldStage::relayGap,*row);}
           struct Handed{RelayGapWatch& watch;~Handed(){watch.handed(uint64_t(streamMonotonicMillis()));}}handed{relayGap};
           uint32_t trackRecovery=0;
+          if(trackSession)systemInput->settle();
           const auto deadline=resizeDeadline_.load();if(deadline>0&&deadline<=streamMonotonicMillis()){relayFacts.ended(WorkerRelayCause::resizeExpired);break;}
           if (text && bytes.size() > 65536){relayFacts.ended(WorkerRelayCause::controlTooLarge);break;}
           bool handledControl=false;
