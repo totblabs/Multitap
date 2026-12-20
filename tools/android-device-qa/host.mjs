@@ -1,7 +1,7 @@
 // The real broker code with one made-up desktop and a stand-in Host that streams a test picture in the size the
 // app asks for, for the Android app on an emulator (run.mjs). Memory database and a throwaway account.
 //   node host.mjs <folder for the clips> <public origin> [port] [control port] [UDP port]
-// SERVER_CLOCK_BEHIND=<hours>: this server's clock is behind the machine's, as for an app on a PC whose clock is wrong.
+// SERVER_CLOCK_BEHIND=<hours> with node --import clock.mjs: this server's clock is behind the machine's.
 // The control port (loopback only) answers GET /state, /events and POST /do/<cut|refuse|accept|udpoff|udpon>.
 import { randomUUID, randomBytes } from 'node:crypto';
 import { createServer } from 'node:http';
@@ -19,8 +19,6 @@ import { accessUnits } from './clip.mjs';
 import { UdpHost } from './udp-host.mjs';
 const { WebSocket } = createRequire(new URL('../../server/package.json', import.meta.url))('ws');
 
-const behind = Number(process.env.SERVER_CLOCK_BEHIND || 0) * 3_600_000;
-if (behind) { const Real = Date; globalThis.Date = class extends Real { constructor(...a) { super(...(a.length ? a : [Real.now() - behind])); } static now() { return Real.now() - behind; } }; }
 const [folder, publicOrigin, port = '8080', controlPort = '8081', udpPort = '8082'] = process.argv.slice(2);
 const say = (...a) => console.log(new Date().toISOString().slice(11, 23), ...a);
 setTimeout(() => { say('time is up'); process.exit(3); }, 40 * 60_000).unref();

@@ -72,11 +72,15 @@ static void politeClose(unsigned& checks){
   for(const auto& path:{roots.programFiles,roots.localAppData,roots.desktop,roots.source})check(qa::makeDirectory(path),"close root");
   const auto folder=install::rootPath(roots),client=folder+L"\\Multitap.exe";
   check(qa::makeDirectory(folder)&&CopyFileW(MULTITAP_SETUP_CLOSE_QA_CLIENT,client.c_str(),TRUE),"stand-in client");marker(folder,L"multitap-client.json","Multitap","1.0.6");
-  const auto run=[&](const std::wstring& arguments,DWORD& code,ULONGLONG& waited){
+  // [closed]: the program of another account, which only SYSTEM can open (here: the same account's, with that right alone).
+  const auto run=[&](const std::wstring& arguments,DWORD& code,ULONGLONG& waited,bool closed=false){
+    PSECURITY_DESCRIPTOR only=nullptr;check(ConvertStringSecurityDescriptorToSecurityDescriptorW(L"D:P(A;;GA;;;SY)",SDDL_REVISION_1,&only,nullptr)!=FALSE,"a program only SYSTEM can open");
+    struct Free{PSECURITY_DESCRIPTOR value;~Free(){LocalFree(value);}}release{only};SECURITY_ATTRIBUTES rights{sizeof(rights),only,FALSE};
     const auto name=L"Local\\MultitapSetupCloseQa-"+std::to_wstring(GetCurrentProcessId());Handle ready(CreateEventW(nullptr,TRUE,FALSE,name.c_str()));check(bool(ready),"ready event");
     std::wstring command=L"\""+client+L"\" "+arguments+L" "+name;STARTUPINFOW startup{};startup.cb=sizeof(startup);PROCESS_INFORMATION process{};
-    check(CreateProcessW(client.c_str(),command.data(),nullptr,nullptr,FALSE,0,nullptr,nullptr,&startup,&process)!=FALSE,"start the stand-in client");
+    check(CreateProcessW(client.c_str(),command.data(),closed?&rights:nullptr,nullptr,FALSE,0,nullptr,nullptr,&startup,&process)!=FALSE,"start the stand-in client");
     Handle child(process.hProcess);CloseHandle(process.hThread);
+    if(closed){Handle opened(OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION,FALSE,process.dwProcessId));check(!opened&&GetLastError()==ERROR_ACCESS_DENIED,"the other account's program can be opened here");}
     // Never left running by a failed check (the throwaway tree is removed after).
     struct Reap{HANDLE value;~Reap(){if(WaitForSingleObject(value,0)==WAIT_TIMEOUT){TerminateProcess(value,1);WaitForSingleObject(value,5000);}}}reap{child.get()};
     check(WaitForSingleObject(ready.get(),10000)==WAIT_OBJECT_0,"the stand-in client is ready");
@@ -87,6 +91,20 @@ static void politeClose(unsigned& checks){
   run(L"new 6500",code,waited);check(code==7&&waited>=6000,"a client ending its remote windows was terminated");++checks;
   run(L"old 0",code,waited);check(code==8&&waited<3000,"an earlier client was not sent the plain WM_CLOSE at once");++checks;
   run(L"asks 0",code,waited);check(code==0&&waited>=4500&&waited<10000,"a client that only asks was not ended after the WM_CLOSE grace");++checks;
+  run(L"new 6500",code,waited,true);check(code==7&&waited>=6000,"another account's client was not asked and waited for");++checks;
+  run(L"old 0",code,waited,true);check(code==8&&waited<3000,"another account's earlier client was not sent the WM_CLOSE");++checks;
+  // One that stays: ended by Windows' session manager, or the setup says that it still runs. Never "gone" while it runs.
+  std::string told;try{run(L"asks 0",code,waited,true);check(code==0&&waited>=4500,"another account's client ended early");}catch(const Failure& failure){told=failure.code;check(told=="uninstall_client_still_running","a client that stays was not told as such");}++checks;
+  std::printf("{\"kind\":\"other-account-client\",\"stayed\":\"%s\"}\n",told.empty()?"ended":told.c_str());
+  {// A copy somewhere else, of another account: none of these roots' programs is in use, so it is left alone.
+    const auto elsewhere=tree/L"Elsewhere",copy=elsewhere+L"\\Multitap.exe";check(qa::makeDirectory(elsewhere)&&CopyFileW(MULTITAP_SETUP_CLOSE_QA_CLIENT,copy.c_str(),TRUE),"a copy elsewhere");
+    const auto name=L"Local\\MultitapSetupCloseQa-elsewhere-"+std::to_wstring(GetCurrentProcessId());Handle ready(CreateEventW(nullptr,TRUE,FALSE,name.c_str()));
+    PSECURITY_DESCRIPTOR only=nullptr;check(ConvertStringSecurityDescriptorToSecurityDescriptorW(L"D:P(A;;GA;;;SY)",SDDL_REVISION_1,&only,nullptr)!=FALSE,"rights elsewhere");SECURITY_ATTRIBUTES rights{sizeof(rights),only,FALSE};
+    std::wstring command=L"\""+copy+L"\" new 0 "+name;STARTUPINFOW startup{};startup.cb=sizeof(startup);PROCESS_INFORMATION process{};
+    const bool started=CreateProcessW(copy.c_str(),command.data(),&rights,nullptr,FALSE,0,nullptr,nullptr,&startup,&process)!=FALSE;LocalFree(only);check(started,"start the copy elsewhere");
+    Handle child(process.hProcess);CloseHandle(process.hThread);struct Reap{HANDLE value;~Reap(){TerminateProcess(value,1);WaitForSingleObject(value,5000);}}reap{child.get()};
+    check(WaitForSingleObject(ready.get(),10000)==WAIT_OBJECT_0,"the copy is ready");install::stopClientProcesses(roots);
+    check(WaitForSingleObject(child.get(),500)==WAIT_TIMEOUT,"a copy elsewhere was closed");++checks;}
 }
 // The running image is itself whatever name it was started by: Windows writes TEMP with short (8.3) names when the
 // account's name is longer than eight letters or has a space, and the setup runs from there. A file put in the place of

@@ -16,7 +16,11 @@ $origin = 'http://127.0.0.1:8080'; $control = 'http://127.0.0.1:8081'
 . (Join-Path $here '..\windows-desktop-qa\steps.ps1')
 . (Join-Path $here 'app.ps1')
 
-if ($Person) { if ($From) { throw '-Person and -From are two tests' }; $ordinary = New-Account $Person 'S-1-5-32-545'; $approver = New-Account 'approver' 'S-1-5-32-544' }
+if ($Person) {
+  $ordinary = New-Account $Person 'S-1-5-32-545'; $approver = New-Account 'approver' 'S-1-5-32-544'
+  # Signed in all the time, as at a real PC: without a program of theirs Windows would unload the account's registry.
+  $null = Start-Process powershell -Credential $ordinary -LoadUserProfile -WorkingDirectory 'C:\' -WindowStyle Hidden -ArgumentList '-NoProfile', '-Command', 'Start-Sleep 3600'
+}
 $room = [ProbeView]::LargestScreen(); Start-Sleep 2
 $os = Get-CimInstance Win32_OperatingSystem
 $windows = [ordered]@{ name = $os.Caption; build = $os.Version; display = @(Get-CimInstance Win32_VideoController | ForEach-Object { "$($_.Name) $($_.CurrentHorizontalResolution)x$($_.CurrentVerticalResolution)" }); screen = $room }
@@ -43,7 +47,7 @@ function Connect {
 }
 
 $env:MAKE_CLIP = Join-Path $env:ProgramFiles 'Git\bin\bash.exe'; $clips = Join-Path $Out 'clips'; New-Item -ItemType Directory -Force $clips | Out-Null; $env:SERVER_CLOCK_BEHIND = $ClockAhead
-$broker = Start-Process node -ArgumentList "`"$(Resolve-Path (Join-Path $here '..\android-device-qa\host.mjs'))`"", "`"$clips`"", $origin, '8080', '8081', '8082' -RedirectStandardOutput (Join-Path $Out 'server.log') -RedirectStandardError (Join-Path $Out 'server-errors.log') -PassThru -WindowStyle Hidden
+$broker = Start-Process node -ArgumentList '--import', ([Uri]"$(Resolve-Path (Join-Path $here '..\android-device-qa\clock.mjs'))").AbsoluteUri, "`"$(Resolve-Path (Join-Path $here '..\android-device-qa\host.mjs'))`"", "`"$clips`"", $origin, '8080', '8081', '8082' -RedirectStandardOutput (Join-Path $Out 'server.log') -RedirectStandardError (Join-Path $Out 'server-errors.log') -PassThru -WindowStyle Hidden
 $broker.PriorityClass = 'High'
 $load = Start-Process powershell -ArgumentList '-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', "`"$(Join-Path $here 'load.ps1')`"", '-Out', "`"$Out`"" -WindowStyle Hidden -PassThru
 try {
@@ -89,7 +93,12 @@ try {
     App-Step 'update' {
       $done = Run-Setup $Installer; $done.calmAfter = Wait-Calm; $done
     } -Needed
-    App-Step 'afterUpdate' { if (-not (App-Ids)) { Start-App }; $null = Wait-For 'the sign-in' 40 { Find-Words $apps '^Sign in$' }; Sign-In; $null = Wait-For 'the desktop list' 30 { Find-Words $apps 'Probe desktop' }; Connect }
+    App-Step 'afterUpdate' { if (-not (App-Ids)) { Start-App }; $null = Wait-For 'the sign-in' 40 { Find-Words $apps '^Sign in$' }; Sign-In
+      # An app before 1.1.74 left no note of its own sign-in: the new one asks about it once.
+      $asks = [version][regex]::Match((Split-Path $From -Leaf), '\d+\.\d+\.\d+').Value -lt [version]'1.1.74'
+      $next = Wait-For 'the desktop list' 30 { Find-Words $apps 'Probe desktop|^Sign out and sign in$' }; $asked = $next.Current.Name -match '^Sign out'
+      if ($asked) { if (-not $asks) { throw 'asked about the sign-in of its own earlier run' }; $null = Click-Words $apps '^Sign out and sign in$' 5; $null = Wait-For 'the desktop list' 30 { Find-Words $apps 'Probe desktop' } }
+      $c = Connect; $c.asked = $asked; $c }
   }
   # Ended from outside, as Task Manager does: the next run signs in without a question about the sign-in it left, and says so once.
   App-Step 'killed' {

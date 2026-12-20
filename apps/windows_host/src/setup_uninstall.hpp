@@ -6,6 +6,8 @@
 #include "../../../native/windows_admin/setup_close.hpp"
 #include <tlhelp32.h>
 #include <psapi.h>
+#include <wtsapi32.h>
+#include <algorithm>
 #include <filesystem>
 
 namespace multitap::installation {
@@ -178,19 +180,37 @@ inline void removeIcon(const Roots& roots,const std::wstring& folder){
 inline void removeOwnIcon(const Roots& roots){
   if(!roots.publicDesktop.empty()&&sameText(roots.desktop,roots.publicDesktop)&&plainFile(roots.desktop+L"\\Multitap.lnk"))removeIcon(roots,roots.ownDesktop);
 }
+// The running clients of these roots. Windows lets only the account that runs a program, and SYSTEM, open it. When
+// another account approved this setup (an administrator, for the person at the PC), that person's app cannot be opened
+// and its path not read: it is found by its name ([openable] false), and only while a program file of these roots is in use.
+struct RunningClient{DWORD pid;bool openable;};
+inline bool clientProgramInUse(const Roots& roots){
+  std::vector<std::wstring> files{clientExecutable(roots)};
+  WIN32_FIND_DATAW found{};const HANDLE search=FindFirstFileW((rootPath(roots)+L"\\*").c_str(),&found);
+  if(search!=INVALID_HANDLE_VALUE){do{if((found.dwFileAttributes&FILE_ATTRIBUTE_DIRECTORY)&&versionName(found.cFileName))files.push_back(rootPath(roots)+L"\\"+found.cFileName+L"\\Multitap.exe");}while(FindNextFileW(search,&found));FindClose(search);}
+  // Windows refuses to write to the file of a running program.
+  return std::any_of(files.begin(),files.end(),[](const auto& file){Handle write(CreateFileW(file.c_str(),FILE_WRITE_DATA,FILE_SHARE_READ|FILE_SHARE_WRITE|FILE_SHARE_DELETE,nullptr,OPEN_EXISTING,FILE_FLAG_OPEN_REPARSE_POINT,nullptr));return !write&&GetLastError()==ERROR_SHARING_VIOLATION;});
+}
+inline std::vector<RunningClient> runningClients(const Roots& roots){
+  std::vector<RunningClient> out,unknown;
+  Handle list(CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS,0));ensure(bool(list),"uninstall_process_list_failed");PROCESSENTRY32W e{};e.dwSize=sizeof(e);
+  for(BOOL next=Process32FirstW(list.get(),&e);next;next=Process32NextW(list.get(),&e)){
+    if(!sameText(e.szExeFile,L"Multitap.exe"))continue;
+    Handle process(OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION,FALSE,e.th32ProcessID));if(!process){if(GetLastError()==ERROR_ACCESS_DENIED)unknown.push_back({e.th32ProcessID,false});continue;}
+    std::wstring image(32768,L'\0');DWORD size=DWORD(image.size());if(!QueryFullProcessImageNameW(process.get(),0,image.data(),&size))continue;image.resize(size);
+    if(ownedClientTarget(image,clientShortcutRoots(roots)))out.push_back({e.th32ProcessID,true});
+  }
+  if(!unknown.empty()&&clientProgramInUse(roots))out.insert(out.end(),unknown.begin(),unknown.end());
+  return out;
+}
 // setup-close-v1 (native/windows_admin/setup_close.hpp): every running client of these roots is
 // asked to close the way its own update closes it. True when one accepted: it is ending its
 // remote windows through their normal cleanup. At most about 5 s for the asking itself.
 inline bool askClientsToClose(const Roots& roots){
   const UINT message=setup_close::Message();if(!message)return false;
   struct Ask{DWORD pid;UINT message;ULONGLONG until;bool accepted;}ask{0,message,GetTickCount64()+5000,false};bool accepted=false;
-  Handle list(CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS,0));PROCESSENTRY32W e{};e.dwSize=sizeof(e);
-  for(BOOL next=list?Process32FirstW(list.get(),&e):FALSE;next;next=Process32NextW(list.get(),&e)){
-    if(!sameText(e.szExeFile,L"Multitap.exe"))continue;
-    Handle process(OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION,FALSE,e.th32ProcessID));if(!process)continue;
-    std::wstring image(32768,L'\0');DWORD size=DWORD(image.size());if(!QueryFullProcessImageNameW(process.get(),0,image.data(),&size))continue;image.resize(size);
-    if(!ownedClientTarget(image,clientShortcutRoots(roots)))continue;
-    ask.pid=e.th32ProcessID;ask.accepted=false;
+  for(const auto& client:runningClients(roots)){
+    ask.pid=client.pid;ask.accepted=false;
     const auto each=[](HWND window,LPARAM raw)->BOOL{
       auto& ask=*reinterpret_cast<Ask*>(raw);DWORD pid=0;GetWindowThreadProcessId(window,&pid);if(pid!=ask.pid)return TRUE;if(GetTickCount64()>=ask.until)return FALSE;
       DWORD_PTR answer=0;if(SendMessageTimeoutW(window,ask.message,0,0,SMTO_ABORTIFHUNG|SMTO_BLOCK,2000,&answer)&&LRESULT(answer)==setup_close::kAccepted){ask.accepted=true;return FALSE;}
@@ -198,6 +218,9 @@ inline bool askClientsToClose(const Roots& roots){
     EnumWindows(each,LPARAM(&ask));accepted=accepted||ask.accepted;
   }
   return accepted;
+}
+inline bool clientsGone(const Roots& roots,DWORD waitMs){
+  for(const auto until=GetTickCount64()+waitMs;;Sleep(200)){if(runningClients(roots).empty())return true;if(GetTickCount64()>=until)return false;}
 }
 // [graceMs]: during a seamless update the app was already asked to close and is ending its remote
 // windows through their normal cleanup (mouse lock, cursor, pending clipboard, Host display);
@@ -207,29 +230,18 @@ inline bool askClientsToClose(const Roots& roots){
 // when it accepts, wait as long.
 inline void stopClientProcesses(const Roots& roots,DWORD graceMs=0){
   if(askClientsToClose(roots)&&graceMs<setup_close::kGraceMs)graceMs=setup_close::kGraceMs;
-  if(graceMs){
-    const auto until=GetTickCount64()+graceMs;
-    for(;;){
-      bool any=false;Handle list(CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS,0));PROCESSENTRY32W e{};e.dwSize=sizeof(e);
-      for(BOOL next=list?Process32FirstW(list.get(),&e):FALSE;next&&!any;next=Process32NextW(list.get(),&e)){
-        if(!sameText(e.szExeFile,L"Multitap.exe"))continue;
-        Handle process(OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION,FALSE,e.th32ProcessID));if(!process)continue;
-        std::wstring image(32768,L'\0');DWORD size=DWORD(image.size());if(!QueryFullProcessImageNameW(process.get(),0,image.data(),&size))continue;image.resize(size);
-        any=ownedClientTarget(image,clientShortcutRoots(roots));
-      }
-      if(!any||GetTickCount64()>=until)break;
-      Sleep(200);
-    }
+  if(graceMs&&clientsGone(roots,graceMs))return;
+  const auto clients=runningClients(roots);ensure(clients.size()<=128,"uninstall_too_many_processes");if(clients.empty())return;
+  for(const auto& client:clients){
+    const auto close=[](HWND window,LPARAM raw)->BOOL{DWORD pid=0;GetWindowThreadProcessId(window,&pid);if(pid==DWORD(raw))PostMessageW(window,WM_CLOSE,0,0);return TRUE;};EnumWindows(close,client.pid);
   }
-  Handle snapshot(CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS,0));ensure(bool(snapshot),"uninstall_process_list_failed");PROCESSENTRY32W entry{};entry.dwSize=sizeof(entry);unsigned count=0;const auto deadline=GetTickCount64()+30000;
-  for(BOOL next=Process32FirstW(snapshot.get(),&entry);next;next=Process32NextW(snapshot.get(),&entry)){
-    if(!sameText(entry.szExeFile,L"Multitap.exe"))continue;
-    Handle process(OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION|SYNCHRONIZE|PROCESS_TERMINATE,FALSE,entry.th32ProcessID));if(!process)continue;
-    std::wstring image(32768,L'\0');DWORD size=DWORD(image.size());if(!QueryFullProcessImageNameW(process.get(),0,image.data(),&size))continue;image.resize(size);
-    if(!ownedClientTarget(image,clientShortcutRoots(roots)))continue;ensure(++count<=128&&GetTickCount64()<deadline,"uninstall_too_many_processes");
-    const auto close=[](HWND window,LPARAM raw)->BOOL{DWORD pid=0;GetWindowThreadProcessId(window,&pid);if(pid==DWORD(raw))PostMessageW(window,WM_CLOSE,0,0);return TRUE;};EnumWindows(close,entry.th32ProcessID);
-    if(WaitForSingleObject(process.get(),5000)!=WAIT_OBJECT_0){ensure(TerminateProcess(process.get(),0)&&WaitForSingleObject(process.get(),5000)==WAIT_OBJECT_0,"uninstall_client_still_running");}
+  if(clientsGone(roots,5000))return;
+  for(const auto& client:runningClients(roots)){
+    // Another account's program: Windows' session manager ends it for an administrator.
+    if(!client.openable){WTSTerminateProcess(WTS_CURRENT_SERVER_HANDLE,client.pid,0);continue;}
+    Handle process(OpenProcess(PROCESS_TERMINATE,FALSE,client.pid));if(process)TerminateProcess(process.get(),0);
   }
+  ensure(clientsGone(roots,5000),"uninstall_client_still_running");
 }
 // All admissions complete before removal. A failure retains the ARP entry and
 // native uninstaller for a retry; unknown folders and all profile data stay.
