@@ -5597,11 +5597,11 @@ class AppLocalizationsEn extends AppLocalizations {
 
   @override
   String get connectedDesktopsDisconnectedUpdatedRight =>
-      'Connected desktops are disconnected and updated right away.\nWindows doesn\'t restart.';
+      'Connected desktops disconnect only during the install.\nWindows doesn\'t restart.';
 
   @override
   String get connectedDesktopsConnectionEndsUpdate =>
-      'Connected desktops update at once; your connection ends.\nIf another user is connected, it waits.';
+      'Connected desktops disconnect only during the install.\nIf another user is connected, it waits.';
 
   @override
   String get stopRemainingRequestsClose => 'Stop remaining requests and close';
@@ -6233,6 +6233,10 @@ class AppLocalizationsEn extends AppLocalizations {
   @override
   String get windowsSeemsFrozenRestartFromList =>
       'Windows seems frozen.\nTry restarting the desktop from the list.';
+
+  @override
+  String get desktopTurnedOffStartFromList =>
+      'The desktop is off.\nStart it from the list, then connect again.';
 
   @override
   String get hostNotResponding => 'Host not responding';
@@ -9045,7 +9049,7 @@ class AppLocalizationsEn extends AppLocalizations {
 
   @override
   String someoneConnectedNowUpdateWhen(Object kind) {
-    return 'Someone is connected to this $kind now.\n‘Update when done’ starts after the connection ends.\n‘Update now’ disconnects and starts right away.';
+    return 'Someone is connected to this $kind now.\n‘Update when done’ starts after the connection ends.\n‘Update now’ drops the connection during the install.';
   }
 
   @override
