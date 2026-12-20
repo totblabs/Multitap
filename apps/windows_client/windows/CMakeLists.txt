@@ -121,8 +121,9 @@ install(FILES "${AOT_LIBRARY}" DESTINATION "${INSTALL_BUNDLE_DATA_DIR}"
 # SHA-256 come from the pin (third_party/usbdk/upstream.json). Checked when the
 # bundle is installed, so the smoke and QA targets still configure without it:
 # a Release or Profile build stops without that exact file, a Debug build only
-# warns. Host settings (resource build 20000 or more) never carry it.
-if(FLUTTER_VERSION_BUILD LESS 20000)
+# warns. Host settings (resource build 20000 or more) and the session-window
+# fixture never carry it.
+if(FLUTTER_VERSION_BUILD LESS 20000 AND NOT MULTITAP_SESSION_WINDOWS_QA)
   file(READ "${CMAKE_CURRENT_SOURCE_DIR}/../third_party/usbdk/upstream.json" MULTITAP_USBDK_PIN)
   string(JSON MULTITAP_USBDK_RELEASE GET "${MULTITAP_USBDK_PIN}" release)
   string(JSON MULTITAP_USBDK_NAME GET "${MULTITAP_USBDK_PIN}" file name)

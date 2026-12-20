@@ -47,7 +47,7 @@ struct Resources {
   Com<ID3D11DeviceContext> context;
   std::array<Slot, 4> slots;
   HANDLE flushEvent = nullptr;
-  bool initialized = false, flushRegistered = false, pictureMayBePending = false;
+  bool initialized = false, flushRegistered = false, pictureSubmitted = false, pictureMayBePending = false;
   // gpu-capture-v1: the capture's NV12 textures registered with this session
   // and the one mapped for the picture in flight (released after the drain).
   NvencRegistrationCache<Com<ID3D11Texture2D>, NV_ENC_REGISTERED_PTR, 4> registrations;
@@ -75,7 +75,7 @@ NvencCloseResult closeResources(Resources& state) noexcept {
   const bool hadEncoder = state.encoder != nullptr;
   if (state.encoder) {
     const auto closed = nvencCloseInSdkOrder(state.pictureMayBePending, [&]() -> NvencDrainResult {
-      if (!state.initialized || !state.flushRegistered) return {};
+      if (!nvencNeedsEndOfStream(state.initialized, state.flushRegistered, state.pictureSubmitted)) return {};
       if (!ResetEvent(state.flushEvent)) return {true, false, false, GetLastError()};
       const NvencOutputDeadline deadline{GetTickCount64()};
       NV_ENC_PIC_PARAMS end{}; end.version = NV_ENC_PIC_PARAMS_VER;
@@ -363,7 +363,7 @@ class NvencEncoder final : public EncoderImplementation {
     auto& longTerm = picture.codecPicParams.h264PicParams;
     if (mark) { longTerm.ltrMarkFrame = 1; longTerm.ltrMarkFrameIdx = *mark; }
     if (from) { longTerm.ltrUseFrames = 1; longTerm.ltrUseFrameBitmap = uint32_t(1) << *from; }
-    state_->pictureMayBePending = true;
+    state_->pictureSubmitted = state_->pictureMayBePending = true;
     const NVENCSTATUS submitted = api.nvEncEncodePicture(state_->encoder, &picture);
     // Queued/delayed pictures cannot be replayed honestly by this synchronous
     // facade. Reject them before publication and retry this same input on CPU.

@@ -3,6 +3,7 @@ import 'dart:async';
 import 'package:flutter/material.dart';
 
 import '../data/notices.dart';
+import '../data/server_clock.dart';
 import 'app_dialog.dart' show AppButtons, AppTone, showAppConfirm;
 import 'app_menu.dart';
 import 'app_theme.dart';
@@ -252,7 +253,7 @@ class NoticeBanner extends StatefulWidget {
     this.onStream = false,
     this.active = true,
     this.maxWidth = 380,
-    this.clock = DateTime.now,
+    this.clock = serverNow,
     this.duration = noticeBannerDuration,
     this.fromBelow = false,
   });
@@ -433,7 +434,7 @@ class NoticeBell extends StatelessWidget {
     super.key,
     required this.center,
     this.style,
-    this.clock = DateTime.now,
+    this.clock = serverNow,
     this.iconSize = HeaderControl.icon,
     this.touch = false,
   });
@@ -543,7 +544,7 @@ class NoticeList extends StatelessWidget {
     super.key,
     required this.center,
     this.fresh = const {},
-    this.clock = DateTime.now,
+    this.clock = serverNow,
     this.touch = false,
   });
   final NoticeCenter center;

@@ -8,6 +8,7 @@ import 'package:flutter/services.dart'
 
 import 'broker_probe.dart';
 import 'same_pc.dart';
+import 'server_clock.dart';
 import 'mfa_auth.dart';
 export 'mfa_auth.dart';
 import 'mfa_account.dart';
@@ -3063,6 +3064,7 @@ class HttpBrokerApi
       );
       responseStatus = response.statusCode;
       onRequestId?.call(response.headers.value('x-request-id'));
+      noteServerTime(response.headers.value(HttpHeaders.dateHeader));
       final bytes = <int>[];
       await for (final chunk in response.timeout(const Duration(seconds: 15))) {
         if (bytes.length + chunk.length > 1048576) {

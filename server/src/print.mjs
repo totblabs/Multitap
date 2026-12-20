@@ -111,7 +111,7 @@ export class PrintRelay {
   attach(ws, session, role) {
     if (!this.available(session)) { ws.close(1008, 'redirect_unavailable'); return; }
     let pair = session.printPair;
-    if (!pair) { pair = { session, signinOwner: this.relay.signinRedirectOwner?.(session) ?? null, createdAt: Date.now(), ready: false, closed: false, transfer: null, seen: new Set(), ended: new Set(), cancelled: new Set() }; session.printPair = pair; this.pairs.add(pair); }
+    if (!pair) { pair = { session, signinOwner: this.relay.signinRedirectOwner?.(session) ?? null, createdAt: Date.now(), ready: false, closed: false, transfer: null, seen: new Set(), ended: new Map(), cancelled: new Set() }; session.printPair = pair; this.pairs.add(pair); }
     pair[role] = ws; pair[role + 'Alive'] = true;
     const rate = { at: Date.now(), messages: 0, bytes: 0 };
     ws.on('pong', () => { if (this.current(pair, role, ws)) pair[role + 'Alive'] = true; });
@@ -192,8 +192,8 @@ export class PrintRelay {
         require(exact(value, ['type', 'jobId', 'sha256']) && typeof value.sha256 === 'string' && /^[a-f0-9]{64}$/.test(value.sha256));
         require(transfer?.jobId === value.jobId && transfer.sent === transfer.size, 'print_out_of_order');
         require(transfer.hash.digest('hex') === value.sha256, 'print_hash_mismatch');
-        pair.transfer = null; pair.ended.add(value.jobId);
-        while (pair.ended.size > 64) pair.ended.delete(pair.ended.values().next().value);
+        pair.transfer = null; pair.ended.set(value.jobId, transfer);
+        while (pair.ended.size > 64) pair.ended.delete(pair.ended.keys().next().value);
         this.send(pair, 'client', value); return;
       }
       if (value.type === 'print.skipped') {
@@ -209,8 +209,15 @@ export class PrintRelay {
     }
     if (value.type === 'print.ack') {
       require(exact(value, ['type', 'jobId', 'offset']) && typeof value.jobId === 'string');
-      // Acknowledgements of a just ended or cancelled job are stale, not wrong.
-      if (transfer?.jobId !== value.jobId) { require(this.retired(pair, value.jobId), 'print_out_of_order'); return; }
+      // Acknowledgements of a just ended or cancelled job are stale, not wrong. Those of an ended one still go to
+      // the Host: the last one says that the client has the whole document, which then need not be sent again
+      // over the session's next pair (print-hold-v1).
+      if (transfer?.jobId !== value.jobId) {
+        require(this.retired(pair, value.jobId), 'print_out_of_order');
+        const ended = pair.ended.get(value.jobId);
+        if (!ended || !Number.isSafeInteger(value.offset) || value.offset <= ended.acked || value.offset > ended.size) return;
+        ended.acked = value.offset; this.send(pair, 'host', value); return;
+      }
       require(Number.isSafeInteger(value.offset) && value.offset > transfer.acked && value.offset <= transfer.sent, 'print_out_of_order');
       transfer.acked = value.offset; this.send(pair, 'host', value); return;
     }

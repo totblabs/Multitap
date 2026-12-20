@@ -36,6 +36,9 @@ class Win32Window {
   // |Show| is called. Returns true if the window was created successfully.
   bool Create(const std::wstring& title, const Point& origin, const Size& size);
 
+  // The same at exactly this frame: physical pixels of the whole desktop area.
+  bool CreateAt(const std::wstring& title, const RECT& frame);
+
   // Show the current window. Returns true if the window was successfully shown.
   bool Show();
 
@@ -43,7 +46,10 @@ class Win32Window {
   void Destroy();
 
   // Inserts |content| into the window tree.
-  void SetChildContent(HWND content);
+  // |focus|: the keyboard goes to the content at once. A window that its user
+  // does not see yet must not take it from the one in front.
+  void SetChildContent(HWND content, bool focus = true);
+  void FocusChildContent();
 
   // Returns the backing Window handle to enable clients to set icon and other
   // window properties. Returns nullptr if the window has been destroyed.

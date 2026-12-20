@@ -194,7 +194,6 @@ class _SessionWindowState extends State<SessionWindow> {
         // The launcher raised what was waiting at sign-in; this window raises
         // what is fresh.
         greeting: NoticeGreeting.recent,
-        clock: widget.clock,
       )..start();
     }
     final requested = widget.launch.requestedAt;
@@ -766,11 +765,7 @@ class _SessionWindowState extends State<SessionWindow> {
         window,
         NoticeCorner(
           top: 44,
-          child: NoticeBanner(
-            center: notices,
-            onStream: true,
-            clock: widget.clock,
-          ),
+          child: NoticeBanner(center: notices, onStream: true),
         ),
       ],
     );

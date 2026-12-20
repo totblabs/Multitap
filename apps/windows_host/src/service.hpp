@@ -1265,7 +1265,7 @@ class ServiceBridge final : public AgentBridge {
     workerQuiescent_=false;worker_ = std::thread([this, request,trackSession,wantsProfile,initial,initialGroup,v2,encoderTicket,startLease=profileLease,startSnapshot=profileSnapshot,received] {
       struct UdpWorkerExit{std::shared_ptr<UdpTracksSession> session;~UdpWorkerExit(){if(session)session->close();}}udpExit{udpTracks_.load()};
       // connect_stages.hpp: where this start's time goes (diagnostics only).
-      ConnectStages stages;stages.received=received;stages.admitted=ConnectStages::Clock::now();bool firstVideo=false;std::optional<MediaStartStages> mediaStages;
+      ConnectStages stages;stages.received=received;stages.admitted=ConnectStages::Clock::now();bool firstVideo=false;std::optional<MediaStartStages> mediaStages;std::optional<DisplayV2RetryDiagnostic> displayStages;
       // This thread relays the stream (worker pipe -> send queue): keep the
       // relay ahead of normal-priority applications while it runs.
       StreamPriority streamPriority;
@@ -1338,6 +1338,7 @@ class ServiceBridge final : public AgentBridge {
             // identified, monitors = active other displays before the change.
             recordHostEvent("hostAction",{{"action",uint32_t(210)},{"ok",value.get("ok").boolean()},{"stage",uint32_t(stage)},{"error",uint32_t(error)},{"changed",value.get("consoleRemoved").boolean()},
               {"recovery",value.get("consoleProof").boolean()},{"active",value.get("consoleIdentified").boolean()},{"monitors",uint32_t(std::clamp(value.get("foreignCount").number(),0.0,64.0))}});
+            recordDisplayV2Retries(value);displayStages=displayV2RetryDiagnostic(value);
             if(initial){
               std::lock_guard lock(resizeMutex_);const bool eligible=!stopped_&&!stopping_&&pendingResize_&&sameInteractiveConsole(session_)&&sessionUnlocked(session_)&&interactiveSession()==session_&&epochMedia_;
               if(value.get("type").string()!="worker.initial.result"||!pendingResize_||!pendingResize_->matches(value))break;
@@ -1475,7 +1476,7 @@ class ServiceBridge final : public AgentBridge {
         // administrator's elevated worker cannot operate that prompt either (consent.exe is at System integrity):
         // Windows drops such input without an error. For such a stream the client's input is written from
         // control() to a SYSTEM injector this service starts here, in the stream's own console session, for the
-        // whole stream. The worker only learns that an input was injected elsewhere. Independent outputs keep
+        // whole stream, or for the rest of it once the worker meets a window it cannot reach. The worker only learns that an input was injected elsewhere. Independent outputs keep
         // the worker's own injection (their coordinates are the worker's track plan). The injector ends with
         // this relay on every way out, and by itself on a lock, a sign-out or a session change.
         const auto systemInput=std::make_shared<sysinput::ServiceSystemInput>();
@@ -1498,20 +1499,25 @@ class ServiceBridge final : public AgentBridge {
           [secureTracks](const std::string& message,int32_t x,int32_t y,bool positional){return secureTracks->send(message,x,y,positional);},
           [secureTracks](const std::string& message){return secureTracks->reset(message);}});
         systemInput_.store(systemInput);
-        if(!stopped_&&!stopping_&&sameInteractiveConsole(session_)&&sessionUnlocked(session_))try{
+        // For the rest of this stream. why: record 246/18.
+        const auto startSystemInput=[&](uint32_t workerLevel,uint32_t why){
+          if(stopped_||stopping_||!sameInteractiveConsole(session_)||!sessionUnlocked(session_))return;
+          // Independent outputs take keys, positions, buttons and wheel, and 게임 마우스 by their own grant; text
+          // and touch are not part of their input (track_input.hpp), so the track plan refuses them.
+          const uint32_t grants=trackSession?(relativeMouseTrackSessionRequested(command)?1u:0u):(relativeMouseSessionRequested(command)?1u:0u)|(textInputSessionRequested(command)?2u:0u)|(touchInputSessionRequested(command)?4u:0u);
+          const auto sid=secure::processUserSid(child.process.value);
+          auto launch=sid?secure::launchSystemInput(executablePath(),session_,child.process.value,*sid,grants):std::nullopt;
+          const uint32_t detail=(workerLevel&15u)|(why<<4);
+          if(launch){systemInputCounts=launch->counts;systemInput->attach(launch->helper);inputRecord(sysinput::record246Started,detail);}
+          else inputRecord(sysinput::record246StartFailed,detail);
+        };
+        // A worker that met a window it cannot reach (input_reach.hpp): an administrator's, and a window Windows shows.
+        const auto systemInputAsked=[&]{const auto ask=systemInput->takeAsk();if(!ask)return;try{inputRecord(secure::input246Unreachable,(ask->worker&15u)|((ask->window&15u)<<4));startSystemInput(ask->worker,3);}catch(...){ }};
+        try{
           uint32_t workerLevel=secure::integrityUnknown;{HANDLE raw=nullptr;if(OpenProcessToken(child.process.value,TOKEN_QUERY,&raw)){WinHandle token(raw);workerLevel=secure::worker::tokenLevel(token.value);}}
           const auto policy=[](const wchar_t* name,DWORD fallback){DWORD value=fallback,size=sizeof(value);return RegGetValueW(HKEY_LOCAL_MACHINE,L"SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\Policies\\System",name,RRF_RT_REG_DWORD,nullptr,&value,&size)==ERROR_SUCCESS?value:fallback;};
           const auto need=sysinput::systemInputNeed(workerLevel,policy(L"PromptOnSecureDesktop",1)!=0,policy(L"ConsentPromptBehaviorAdmin",5));
-          if(need!=sysinput::Need::none){
-            // Independent outputs take keys, positions, buttons and wheel, and 게임 마우스 by their own grant; text
-            // and touch are not part of their input (track_input.hpp), so the track plan refuses them.
-            const uint32_t grants=trackSession?(relativeMouseTrackSessionRequested(command)?1u:0u):(relativeMouseSessionRequested(command)?1u:0u)|(textInputSessionRequested(command)?2u:0u)|(touchInputSessionRequested(command)?4u:0u);
-            const auto sid=secure::processUserSid(child.process.value);
-            auto launch=sid?secure::launchSystemInput(executablePath(),session_,child.process.value,*sid,grants):std::nullopt;
-            const uint32_t detail=(workerLevel&15u)|(uint32_t(need==sysinput::Need::workerNotElevated?1:2)<<4);
-            if(launch){systemInputCounts=launch->counts;systemInput->attach(launch->helper);inputRecord(sysinput::record246Started,detail);}
-            else inputRecord(sysinput::record246StartFailed,detail);
-          }
+          if(need!=sysinput::Need::none)startSystemInput(workerLevel,need==sysinput::Need::workerNotElevated?1:2);
         }catch(...){ }
         const auto sendCommand=[&](const std::string& line){if(workerCommand(pipe,line))return true;relayFacts.ended(WorkerRelayCause::commandWriteFailed);return false;};
         // Commands for the worker leave after a packet and, on a still screen
@@ -1591,7 +1597,7 @@ class ServiceBridge final : public AgentBridge {
               // Role::secure: request / active / stop, and anything else under worker.secure.*, end here.
               if(secureTracks?secureTracks->consume(value):secureService->consume(value))return ControlAction::handled;
               // System input: the worker's rectangle for the injector (worker.input.*), consumed whether or not one runs.
-              if(systemInput->consume(value,id_))return ControlAction::handled;
+              if(systemInput->consume(value,id_)){systemInputAsked();return ControlAction::handled;}
               if(value.get("type").string()=="worker.session.stopped"){if(!stopFence_.acknowledge(value))return ControlAction::invalid;return ControlAction::ended;}if(value.get("type").string()=="clip.diag"){recordClipboardWorkerDiagnostic(value,id_);return ControlAction::handled;}if(value.get("type").string()=="clip.packet"){if(value.get("sessionId").string()==id_)clipboard_.send(jsonObject(value.get("payload")),clipboardGenerationNumber(value.get("generation").number()));return ControlAction::handled;}
             if(value.get("type").string()=="worker.stream.failure"){const auto diagnostic=streamPreparationObservation(value,id_);if(!diagnostic)return ControlAction::invalid;preparationLog(streamObservationOk(diagnostic->first,diagnostic->second),200+diagnostic->first,diagnostic->second);observeGpuPath(diagnostic->first,diagnostic->second);return ControlAction::handled;}
             if(value.get("type").string()=="stream.unavailable"&&value.get("sessionId").string()==id_)preparationLog(false,90,streamPreparationReasonCode(value.get("reason").string()));
@@ -1634,6 +1640,7 @@ class ServiceBridge final : public AgentBridge {
           // Its flushed log record follows the first video instead of delaying it.
           if(firstVideo){firstVideo=false;recordHostEvent("hostAction",{{"action",uint32_t(200)},{"ok",true},{"stage",uint32_t(10)},{"error",uint32_t(0)},
             {"admitMs",ConnectStages::logged(stages.admitMs())},{"workerMs",ConnectStages::logged(stages.workerMs())},{"displayMs",ConnectStages::logged(stages.displayMs())},
+            {"displaySdkMs",displayStages?int64_t(displayStages->sdkMs):-1},{"displaySettleMs",displayStages?int64_t(displayStages->settleMs):-1},{"displayRounds",displayStages?int64_t(displayStages->settleRounds):-1},
             {"mediaMs",ConnectStages::logged(stages.mediaMs())},{"frameMs",ConnectStages::logged(stages.frameMs())},
             {"mediaPreMs",mediaStageLogged(mediaStages,&MediaStartStages::preMs)},{"mediaDeviceMs",mediaStageLogged(mediaStages,&MediaStartStages::deviceMs)},
             {"mediaCaptureMs",mediaStageLogged(mediaStages,&MediaStartStages::captureMs)},{"mediaWgcMs",mediaStageLogged(mediaStages,&MediaStartStages::wgcMs)},
@@ -2179,15 +2186,18 @@ class ServiceBridge final : public AgentBridge {
     else if(available&&secureDesktopSeen_.exchange(false))v2RecoveryRearm_=true;
   }
   bool v2Mode(){return nativeDisplay_&&nativeDisplay_->displayManagerV2();}
-  // What a v2 resize needed (fixed counts, display_v2_tracks.hpp): hostAction
+  // What a v2 resize or start needed (fixed counts, display_v2_tracks.hpp): hostAction
   // 202 stage 410 = session packets kept while an RPC waited (each one used to
   // fail the resize), 411 = SDK size calls asked again, 412 = capture
-  // confirmation rounds that re-planned. `ok` is the resize's own result.
+  // confirmation rounds that re-planned, 413 and 414 = where a slow one spent
+  // its time. `ok` is the change's own result.
   static void recordDisplayV2Retries(const Json& value){
     const auto retries=displayV2RetryDiagnostic(value);const bool ok=value.get("ok").boolean();
     if(retries.deferredPackets)recordHostEvent("hostAction",{{"action",uint32_t(202)},{"stage",uint32_t(410)},{"error",retries.deferredPackets},{"ok",ok}});
     if(retries.sdkRetries)recordHostEvent("hostAction",{{"action",uint32_t(202)},{"stage",uint32_t(411)},{"error",retries.sdkRetries},{"ok",ok}});
     if(retries.confirmRetries)recordHostEvent("hostAction",{{"action",uint32_t(202)},{"stage",uint32_t(412)},{"error",retries.confirmRetries},{"ok",ok}});
+    if(retries.sdkMs>=displayV2SlowMs)recordHostEvent("hostAction",{{"action",uint32_t(202)},{"stage",uint32_t(413)},{"error",retries.sdkMs},{"ok",ok}});
+    if(retries.settleMs>=displayV2SlowMs)recordHostEvent("hostAction",{{"action",uint32_t(202)},{"stage",uint32_t(414)},{"error",retries.settleMs},{"items",retries.settleRounds},{"cause",retries.settleWhy},{"ok",ok}});
   }
   // The state file for a worker that is not an administrator
   // (display_v2_state_rpc.hpp). `authorized` and `session` are the caller's:
@@ -3138,7 +3148,7 @@ inline int interactiveWorker(const std::wstring& pipeName, DWORD servicePid) {
       if(!ok){display.active=false;display.viewportProvisioning=false;}
       // Stage 8 carries the fixed foreign-difference code in nativeError.
       const auto fields=",\"ok\":"+std::string(ok?"true":"false")+",\"nativeStage\":"+std::to_string(ok?0u:std::min<uint32_t>(result.stage?result.stage:9u,9u))+",\"nativeError\":"+std::to_string(ok?DWORD(0):result.stage==displayV2Stage::foreign?DWORD(result.foreignDifference):result.error)+",\"consoleRemoved\":"+(result.consoleRemoved?"true":"false")+
-        ",\"consoleProof\":"+(result.consoleProof?"true":"false")+",\"consoleIdentified\":"+(result.consoleIdentified?"true":"false")+",\"foreignCount\":"+std::to_string(std::min<uint32_t>(result.foreignBefore,64))+",\"desktopAvailable\":"+(interactiveDesktopAvailable()?"true":"false")+",\"display\":"+workerDisplayJson(display);
+        ",\"consoleProof\":"+(result.consoleProof?"true":"false")+",\"consoleIdentified\":"+(result.consoleIdentified?"true":"false")+",\"foreignCount\":"+std::to_string(std::min<uint32_t>(result.foreignBefore,64))+",\"desktopAvailable\":"+(interactiveDesktopAvailable()?"true":"false")+displayV2RetryFields(result,0)+",\"display\":"+workerDisplayJson(display);
       const auto response=withV2Trace(request?"{\"type\":\"worker.initial.result\","+streamResizeFields(*request)+fields+",\"nativeReason\":0,\"unchanged\":false,\"command\":"+jsonObject(prepared)+'}':"{\"type\":\"worker.v2.started\",\"sessionId\":"+jsonQuote(initialSession)+fields+'}',1);
       if(!pipePacket(pipe.value,true,{response.begin(),response.end()},stopped,writeMutex)||!ok)break;
       v2Prepared=prepared;continue;

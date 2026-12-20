@@ -1,7 +1,11 @@
 #include "flutter_window.h"
+#include "held_calls.h"
 #include "stream_size_native.h"
 #include "console_browser_target.h"
 #include <shellapi.h>
+#ifdef MULTITAP_SESSION_WINDOWS_QA
+#include <psapi.h>
+#endif
 
 #include <optional>
 #include <climits>
@@ -45,6 +49,9 @@ constexpr UINT kThumbnailInterval = 60000;
 // first (QuietExit); the window closes anyway after this long.
 constexpr UINT_PTR kQuietExitTimer = 19046;
 constexpr UINT kQuietExitMs = 4000;
+// A session window made ahead (spare-window-v1) that nobody opened goes away.
+constexpr UINT_PTR kSpareWindowTimer = 19047;
+constexpr UINT kSpareWindowMs = 60000;
 // Windows ending the session waits this long at most for the app's quiet exit
 // (the ends of the open connections and of the sign-in).
 constexpr DWORD kSessionEndWaitMs = 2000;
@@ -115,6 +122,7 @@ const std::string* CredentialArgument(const flutter::EncodableMap& arguments,
 void HandleCredentials(
     const flutter::MethodCall<flutter::EncodableValue>& call,
     std::unique_ptr<flutter::MethodResult<flutter::EncodableValue>> result) {
+  const multitap::HeldCalls::Span held(multitap::HeldCalls::kCredentials);
   const auto* arguments =
       std::get_if<flutter::EncodableMap>(call.arguments());
   if (!arguments) {
@@ -179,8 +187,14 @@ FlutterWindow::FlutterWindow(const flutter::DartProject& project,
     : allow_session_windows_(false), session_owner_(owner),
       session_key_(std::move(key)), session_payload_(std::move(payload)),
       project_(project) {
+  waiting_for_launch_ = session_payload_.IsNull();
   // The native caption is protected even before the first Dart frame/handler.
   close_guard_.Update(false, true);
+  ResolveThumbnail();
+}
+
+void FlutterWindow::ResolveThumbnail() {
+  const FlutterWindow* owner = session_owner_;
   // The account key is a hash.
   const auto* launch = std::get_if<flutter::EncodableMap>(&session_payload_);
   const auto* account = launch ? CredentialArgument(*launch, "thumbnailKey") : nullptr;
@@ -194,6 +208,10 @@ FlutterWindow::FlutterWindow(const flutter::DartProject& project,
 
 FlutterWindow::~FlutterWindow() {
   Destroy();
+  if (spare_) {
+    spare_->session_owner_ = nullptr;
+    spare_->Destroy();
+  }
   for (auto& child : session_windows_) {
     child->session_owner_ = nullptr;
     child->Destroy();
@@ -271,6 +289,96 @@ void FlutterWindow::CollectClosedSessionWindows() {
         return child->session_destroyed_ && !child->GetHandle() &&
             !child->flutter_controller_ && !child->session_teardown_in_progress_;
       }), session_windows_.end());
+  if (spare_ && spare_->session_destroyed_ && !spare_->GetHandle() && !spare_->flutter_controller_ &&
+      !spare_->session_teardown_in_progress_) spare_.reset();
+}
+
+std::unique_ptr<FlutterWindow> FlutterWindow::MakeSessionWindow(const std::string& key, const std::wstring& title,
+                                                                flutter::EncodableValue payload) {
+  auto project = project_;
+  project.set_dart_entrypoint_arguments({"--remote-session-window"});
+  auto child = std::unique_ptr<FlutterWindow>(new FlutterWindow(project, this, key, std::move(payload)));
+  if (!child->waiting_for_launch_) child->authentication_owner_ = authentication_owner_;
+  child->SetQuitOnClose(false);
+  child->SetMinimumSize(Size(640, 420));
+  // Where its user left it, if that is still a place to see; otherwise over
+  // the launcher, below.
+  std::optional<RECT> left_at;
+  if (const auto place = multitap::session_place::Load(key)) {
+    MONITORINFO monitor{sizeof(monitor)};
+    const HMONITOR on = MonitorFromRect(&place->frame, MONITOR_DEFAULTTONULL);
+    if (on && GetMonitorInfoW(on, &monitor))
+      left_at = multitap::session_place::Frame(*place, monitor.rcWork, FlutterDesktopGetDpiForMonitor(on));
+  }
+  child->placed_by_user_ = left_at.has_value();
+  if (!(left_at ? child->CreateAt(title, *left_at) : child->Create(title, Point(90, 70), Size(1280, 800))) ||
+      !child->GetHandle()) return nullptr;
+  CentreSessionWindow(*child);
+  return child;
+}
+
+// Open over the launcher (on its monitor), not at a fixed screen corner.
+// The child is still hidden; Flutter shows it after its first frame.
+void FlutterWindow::CentreSessionWindow(FlutterWindow& child) {
+  if (child.placed_by_user_ || IsIconic(GetHandle())) return;
+  RECT owner{}, frame{}; MONITORINFO monitor{sizeof(monitor)};
+  if (GetWindowRect(GetHandle(), &owner) && GetWindowRect(child.GetHandle(), &frame) &&
+      GetMonitorInfoW(MonitorFromWindow(GetHandle(), MONITOR_DEFAULTTONEAREST), &monitor)) {
+    if (const auto centered = multitap::centeredWindowFrame(owner, monitor.rcWork, frame.right - frame.left, frame.bottom - frame.top))
+      SetWindowPos(child.GetHandle(), nullptr, centered->left, centered->top, centered->right - centered->left,
+          centered->bottom - centered->top, SWP_NOZORDER | SWP_NOACTIVATE);
+  }
+}
+
+bool FlutterWindow::SpareUsable() const {
+  return spare_ && !spare_dropped_ && !spare_->session_destroyed_ && spare_->flutter_controller_ != nullptr;
+}
+
+bool FlutterWindow::PrepareSpare(const std::string& key, const std::wstring& title) {
+  if (spare_ || sessions_closing_ || session_window_opening_ || session_ending_ || quiet_exit_pending_ ||
+      authentication_retired_ || (update_worker_ && update_worker_->Busy()) || OpenSessionWindowCount() >= 8) return false;
+  // An open window of this desktop only comes to the front.
+  for (const auto& child : session_windows_) if (child->session_key_ == key) return false;
+  // Not on a PC that is short of memory: the window may never be opened.
+  MEMORYSTATUSEX memory{sizeof(memory)};
+  if (!GlobalMemoryStatusEx(&memory) || memory.dwMemoryLoad >= 92 || memory.ullAvailPhys < (700ull << 20)) return false;
+  struct Opening { bool& flag; explicit Opening(bool& value) : flag(value) { flag = true; } ~Opening() { flag = false; } };
+  Opening opening(session_window_opening_);
+  spare_dropped_ = false;
+  spare_ = MakeSessionWindow(key, title, flutter::EncodableValue());
+  if (!spare_) return false;
+  if (sessions_closing_ || authentication_retired_) { DropSpareSoon(); return false; }
+  SetTimer(GetHandle(), kSpareWindowTimer, kSpareWindowMs, nullptr);
+  return true;
+}
+
+void FlutterWindow::DropSpareSoon(UINT after) {
+  if (!spare_ || !GetHandle()) return;
+  spare_dropped_ = true;
+  SetTimer(GetHandle(), kSpareWindowTimer, after, nullptr);
+}
+
+// Everything a window made for its own "open" had from the start.
+void FlutterWindow::GiveLaunch(const std::string& owner, flutter::EncodableValue payload) {
+  if (!waiting_for_launch_) return;
+  authentication_owner_ = owner;
+  session_payload_ = std::move(payload);
+  waiting_for_launch_ = false;
+  ResolveThumbnail();
+  BindThumbnail();
+  FocusChildContent();
+  if (auto result = std::move(bootstrap_result_)) {
+    session_bootstrapped_ = true;
+    result->Success(session_payload_);
+    session_payload_ = flutter::EncodableValue();
+  }
+  if (first_frame_completed_) ShowFirstFrame();
+}
+
+void FlutterWindow::ShowFirstFrame() {
+#ifndef MULTITAP_SESSION_WINDOWS_QA
+  if((session_owner_?session_owner_:this)->CheckAuthenticationDeadline() && !authentication_retired_) this->Show();
+#endif
 }
 
 FlutterWindow* FlutterWindow::visibility_owner_ = nullptr;
@@ -314,6 +422,7 @@ void FlutterWindow::RequestSessionWindowsClose(const std::string& reason, bool c
   close_parent_when_sessions_closed_ = close_parent;
   sessions_close_deadline_ = GetTickCount64() + 15000;
   if(console_webviews_)console_webviews_->CloseAll();
+  DropSpareSoon();
   // Retain C++ child objects until the outer message pump has unwound. Sending
   // the request only posts work; no child window is synchronously destroyed.
   for (const auto& child : session_windows_) {
@@ -375,9 +484,11 @@ void FlutterWindow::ConfigureSessionWindows() {
       flutter_controller_->engine()->messenger(), "multitap/session-windows",
       &flutter::StandardMethodCodec::GetInstance());
   sessions_channel_->SetMethodCallHandler([this](const auto& call, auto result) {
+    const multitap::HeldCalls::Span held(multitap::HeldCalls::kSessionWindows);
     if (call.method_name() == "bootstrap") {
       if (!session_owner_) { result->Success(); return; }
-      if (session_bootstrapped_) { result->Error("already_bootstrapped", "Session bootstrap was already consumed."); return; }
+      if (session_bootstrapped_ || bootstrap_result_) { result->Error("already_bootstrapped", "Session bootstrap was already consumed."); return; }
+      if (waiting_for_launch_) { bootstrap_result_ = std::move(result); return; }
       session_bootstrapped_ = true;
       result->Success(session_payload_);
       session_payload_ = V();
@@ -459,6 +570,8 @@ void FlutterWindow::ConfigureSessionWindows() {
             !authentication_retired_ && child->authentication_owner_ == authentication_owner_)
           ++show_eligible;
       }
+      PROCESS_MEMORY_COUNTERS_EX memory{sizeof(memory)};
+      GetProcessMemoryInfo(GetCurrentProcess(), reinterpret_cast<PROCESS_MEMORY_COUNTERS*>(&memory), sizeof(memory));
       result->Success(V(M{{V("childWindows"), V(windows)}, {V("engineCount"), V(engines)},
           {V("processId"), V(static_cast<int64_t>(GetCurrentProcessId()))},
           {V("dashboardAlive"), V(GetHandle() && IsWindow(GetHandle()))},
@@ -470,8 +583,21 @@ void FlutterWindow::ConfigureSessionWindows() {
           {V("updateRevealRequests"), V(qa_update_reveal_requests_)},
           {V("childAuthenticationRetired"), V(retired)},
           {V("childFirstFrames"), V(frames)},
-          {V("childShowEligible"), V(show_eligible)}}));
+          {V("childShowEligible"), V(show_eligible)},
+          {V("commitMb"), V(int64_t(memory.PrivateUsage >> 20))},
+          {V("spareWindow"), V(spare_ != nullptr)},
+          {V("spareWaiting"), V(spare_ && spare_->bootstrap_result_ != nullptr)},
+          {V("spareFirstFrame"), V(spare_ && spare_->first_frame_completed_)},
+          {V("focusOnDashboard"), V(GetFocus() != nullptr && GetAncestor(GetFocus(), GA_ROOT) == GetHandle())}}));
       return;
+    }
+    if (call.method_name() == "qaFocusDashboard") {
+      SetFocus(GetHandle());
+      result->Success(); return;
+    }
+    if (call.method_name() == "qaExpireSpare") {
+      SetTimer(GetHandle(), kSpareWindowTimer, 10, nullptr);
+      result->Success(); return;
     }
     if (call.method_name() == "qaRestoreUpdatePlacement") {
       WINDOWPLACEMENT placement{sizeof(WINDOWPLACEMENT)};
@@ -550,6 +676,22 @@ void FlutterWindow::ConfigureSessionWindows() {
       RequestSessionWindowsClose(*reason, false);
       return;
     }
+    if (call.method_name() == "prepare") {
+      const auto* key = CredentialArgument(*args, "key");
+      const auto* title = CredentialArgument(*args, "title");
+      const auto wide_title = title ? SessionWindowTitle(*title) : std::wstring();
+      if (!key || key->empty() || key->size() > 512 || key->find('\0') != std::string::npos || wide_title.empty()) {
+        result->Error("invalid_arguments", "A bounded key and title are required."); return;
+      }
+      bool prepared = false;
+      try { prepared = PrepareSpare(*key, wide_title); } catch (...) { DropSpareSoon(); }
+      result->Success(V(prepared)); return;
+    }
+    if (call.method_name() == "discardPrepared") {
+      // After the question has left the screen: an engine takes a moment to end.
+      DropSpareSoon(400);
+      result->Success(); return;
+    }
     if (call.method_name() != "open") { result->NotImplemented(); return; }
     if (sessions_closing_ || session_window_opening_ || (update_worker_ && update_worker_->Busy())) {
       result->Error("session_window_busy", "A session window or product update is being prepared."); return;
@@ -600,31 +742,26 @@ void FlutterWindow::ConfigureSessionWindows() {
     struct Opening { bool& flag; explicit Opening(bool& value) : flag(value) { flag = true; } ~Opening() { flag = false; } };
     try {
       Opening opening(session_window_opening_);
-      auto project = project_;
-      project.set_dart_entrypoint_arguments({"--remote-session-window"});
-      auto child = std::unique_ptr<FlutterWindow>(new FlutterWindow(project, this, *key, payload->second));
-      child->authentication_owner_=authentication_owner_;
-      child->SetQuitOnClose(false);
-      child->SetMinimumSize(Size(640, 420));
-      if (!child->Create(wide_title, Point(90, 70), Size(1280, 800)) || !child->GetHandle()) {
-        result->Error("session_window_failed", "The remote session window could not be created."); return;
+      std::unique_ptr<FlutterWindow> child;
+      const bool prepared = SpareUsable() && spare_->session_key_ == *key;
+      if (prepared) {
+        KillTimer(GetHandle(), kSpareWindowTimer);
+        child = std::move(spare_);
+        SetWindowTextW(child->GetHandle(), wide_title.c_str());
+        CentreSessionWindow(*child);
+      } else {
+        DropSpareSoon();
+        child = MakeSessionWindow(*key, wide_title, payload->second);
       }
-      // Open over the launcher (on its monitor), not at a fixed screen corner.
-      // The child is still hidden; Flutter shows it after its first frame.
-      if (!IsIconic(GetHandle())) {
-        RECT owner{}, frame{}; MONITORINFO monitor{sizeof(monitor)};
-        if (GetWindowRect(GetHandle(), &owner) && GetWindowRect(child->GetHandle(), &frame) &&
-            GetMonitorInfoW(MonitorFromWindow(GetHandle(), MONITOR_DEFAULTTONEAREST), &monitor)) {
-          if (const auto centered = multitap::centeredWindowFrame(owner, monitor.rcWork, frame.right - frame.left, frame.bottom - frame.top))
-            SetWindowPos(child->GetHandle(), nullptr, centered->left, centered->top, centered->right - centered->left,
-                centered->bottom - centered->top, SWP_NOZORDER | SWP_NOACTIVATE);
-        }
+      if (!child) {
+        result->Error("session_window_failed", "The remote session window could not be created."); return;
       }
       if (sessions_closing_) {
         child->session_close_reason_ = sessions_close_reason_;
         PostMessageW(child->GetHandle(), kSessionWindowClose, 0, 0);
       }
       session_windows_.push_back(std::move(child));
+      if (prepared) session_windows_.back()->GiveLaunch(authentication_owner_, payload->second);
       UpdateTrayTooltip();
       result->Success(V(M{{V("opened"), V(true)}}));
     } catch (...) {
@@ -666,6 +803,7 @@ bool FlutterWindow::OnCreate() {
       flutter_controller_->engine()->messenger(), "multitap/clipboard",
       &flutter::StandardMethodCodec::GetInstance());
   clipboard_channel_->SetMethodCallHandler([this](const auto& call, auto result) {
+    const multitap::HeldCalls::Span held(multitap::HeldCalls::kClipboard);
     if(call.method_name()=="watch") {
       using V=flutter::EncodableValue;using M=flutter::EncodableMap;
       const auto* args=std::get_if<M>(call.arguments());
@@ -687,6 +825,7 @@ bool FlutterWindow::OnCreate() {
       flutter_controller_->engine()->messenger(), "multitap/drive",
       &flutter::StandardMethodCodec::GetInstance());
   drive_channel_->SetMethodCallHandler([this](const auto& call, auto result) {
+    const multitap::HeldCalls::Span held(multitap::HeldCalls::kDrive);
     if (drive_worker_) drive_worker_->Handle(call, std::move(result));
     else result->Error("drive_unavailable", "The window is closing.");
   });
@@ -696,6 +835,7 @@ bool FlutterWindow::OnCreate() {
       flutter_controller_->engine()->messenger(), "multitap/usb",
       &flutter::StandardMethodCodec::GetInstance());
   usb_channel_->SetMethodCallHandler([this](const auto& call, auto result) {
+    const multitap::HeldCalls::Span held(multitap::HeldCalls::kUsb);
     if (usb_worker_) usb_worker_->Enqueue(call, std::move(result));
     else result->Error("usb_capture_failed", "USB capture is not available.");
   });
@@ -736,6 +876,7 @@ bool FlutterWindow::OnCreate() {
       transfer_notice_channel_->InvokeMethod("surface",std::make_unique<NoticeValue>(NoticeSurfacePacket(proof)));
     });
   transfer_notice_channel_->SetMethodCallHandler([this](const auto& call, auto result) {
+    const multitap::HeldCalls::Span held(multitap::HeldCalls::kNotice);
     using V=flutter::EncodableValue;using M=flutter::EncodableMap;
     const auto* args=std::get_if<M>(call.arguments());
     const auto text=[&](const char* key)->std::wstring{
@@ -840,6 +981,7 @@ bool FlutterWindow::OnCreate() {
       flutter_controller_->engine()->messenger(), "multitap/paste-target",
       &flutter::StandardMethodCodec::GetInstance());
   paste_target_channel_->SetMethodCallHandler([this](const auto& call, auto result) {
+    const multitap::HeldCalls::Span held(multitap::HeldCalls::kPaste);
     if (paste_target_worker_) paste_target_worker_->Handle(call, std::move(result));
     else result->Success(flutter::EncodableValue());
   });
@@ -849,6 +991,7 @@ bool FlutterWindow::OnCreate() {
       flutter_controller_->engine()->messenger(), "multitap/print",
       &flutter::StandardMethodCodec::GetInstance());
   print_channel_->SetMethodCallHandler([this](const auto& call, auto result) {
+    const multitap::HeldCalls::Span held(multitap::HeldCalls::kPrint);
     if (print_worker_) print_worker_->Handle(call, std::move(result));
     else result->Error("print_unavailable", "Printing is unavailable.");
   });
@@ -874,15 +1017,7 @@ bool FlutterWindow::OnCreate() {
   remote_media_ = std::make_unique<multitap::RemoteMediaSession>(remote_registrar_->texture_registrar(), multitap::RemoteMediaSession::FrameNotification{}, render_adapter);
   udp_media_ = std::make_unique<multitap::UdpMediaChannel>(flutter_controller_->engine()->messenger(), [this](const multitap::udp::TrackBinding& binding){return remote_media_?remote_media_->TrackPathGate(binding):nullptr;});
   remote_media_->UsePathGate(udp_media_->gate());
-  if (thumbnails_ && thumbnail_target_) {
-    thumbnail_ticket_=std::make_shared<multitap::ThumbnailWriter::Ticket>(thumbnails_->Own(*thumbnail_target_));
-    // Ordinary ends keep their last frame. A privacy revoke retires its exact
-    // ticket before this callback; stale/failure frames then cannot publish.
-    remote_media_->OnRetiredFrame([writer = thumbnails_, target = *thumbnail_target_,ticket=thumbnail_ticket_](auto frame) {
-      writer->Submit(target, std::move(frame),*ticket);
-    });
-    SetTimer(GetHandle(), kThumbnailTimer, kThumbnailInterval, nullptr);
-  }
+  BindThumbnail();
   remote_input_ = std::make_unique<multitap::RemoteInput>([this](flutter::EncodableMap event) {
     if(NoticeText(&event,"type")=="input" &&
         (NoticeText(&event,"event")=="key" || NoticeText(&event,"event")=="text")) AuthenticationHuman();
@@ -918,7 +1053,10 @@ bool FlutterWindow::OnCreate() {
   stream_size_queries_=std::make_unique<multitap::StreamSizeQueryChannel>(GetHandle());
   remote_channel_->SetMethodCallHandler([this,render_adapter,render_adapter_id](const auto& call, auto result) {
     using V=flutter::EncodableValue;
+    const multitap::HeldCalls::Span held(multitap::HeldCalls::Media(call.method_name()));
     // decode-path-v1: null when Flutter's adapter could not be read.
+    // gpu-prepare-v1: whether a start that uses the graphics card finds it ready (gpu_prepare.h).
+    if (call.method_name() == "gpuPrepared") { result->Success(V(remote_media_->GpuPrepared())); return; }
     if (call.method_name() == "renderAdapter") { if (render_adapter_id.empty()) result->Success(); else result->Success(V(render_adapter_id)); return; }
     // Compatibility tuple is ABI-only, never a decoder-supported rectangle.
     // stream-size-v2 clients must validate their actual encoded shape(s).
@@ -954,7 +1092,9 @@ bool FlutterWindow::OnCreate() {
          width<1||height<1||uint64_t(width)>UINT32_MAX||uint64_t(height)>UINT32_MAX||!multitap::ValidVideoSize(uint32_t(width),uint32_t(height))||fps<1||fps>240||outputs<1||outputs>2){
         result->Error("invalid_arguments","Expected stream size, frame rate and output count required.");return;
       }
-      remote_media_->Prepare(uint32_t(width),uint32_t(height),uint32_t(fps),size_t(outputs));result->Success();return;
+      const auto* hardwareField=multitap::MediaField(*args,"hardwareDecode");const auto* hardware=hardwareField?std::get_if<bool>(hardwareField):nullptr;
+      if(hardwareField&&!hardware){result->Error("invalid_arguments","Hardware decoding flag must be boolean.");return;}
+      remote_media_->Prepare(uint32_t(width),uint32_t(height),uint32_t(fps),size_t(outputs),hardware&&*hardware);result->Success();return;
     }
     int64_t lease=0;
     if(!multitap::MediaInteger(multitap::MediaField(*args,"lease"),lease)||lease<1){result->Error("invalid_arguments","Native media lease required.");return;}
@@ -1054,6 +1194,11 @@ bool FlutterWindow::OnCreate() {
           if(scan.location==multitap::LocationAtScan::kBegan)stats[V("wlanScanLocationMs")]=V(int64_t(scan.locationMs));
         }
       }
+      // What kept this thread, which draws the windows: the WLAN service's answer and the graphics card's
+      // preparation (both on threads of their own), and the longest anything held it since the last reading (held_calls.h).
+      if(const auto ms=wlan_streaming_.TakeAnswerMs();ms>=0)stats[V("wlanAnswerMs")]=V(ms);
+      if(const auto ms=remote_media_->TakeGpuPrepareMs();ms>=0)stats[V("gpuPrepareMs")]=V(ms);
+      if(const auto longest=multitap::HeldCalls::Get().Take();longest.kind){stats[V("heldCallMs")]=V(longest.ms);stats[V("heldCall")]=V(longest.kind);if(longest.message)stats[V("heldMessage")]=V(int64_t(longest.message));}
       stats[V("remoteSession")]=V(multitap::RemoteDesktopSession());
       result->Success(V(stats));return;
     }
@@ -1193,6 +1338,7 @@ bool FlutterWindow::OnCreate() {
   close_channel_ = std::make_unique<flutter::MethodChannel<flutter::EncodableValue>>(
       flutter_controller_->engine()->messenger(), "multitap/window/close", &flutter::StandardMethodCodec::GetInstance());
   close_channel_->SetMethodCallHandler([this](const auto& call, auto result) {
+    const multitap::HeldCalls::Span held(multitap::HeldCalls::kClose);
     using V = flutter::EncodableValue;
     if (call.method_name() == "update") {
       const auto* args = std::get_if<flutter::EncodableMap>(call.arguments());
@@ -1218,6 +1364,7 @@ bool FlutterWindow::OnCreate() {
       flutter_controller_->engine()->messenger(), "multitap/window", &flutter::StandardMethodCodec::GetInstance());
   update_worker_=std::make_unique<multitap::ProductUpdateTask>(GetHandle());
   window_channel_->SetMethodCallHandler([this](const auto& call, auto result) {
+    const multitap::HeldCalls::Span held(multitap::HeldCalls::kWindow);
     if(call.method_name()=="viewRefreshHz") {
       const auto* both=std::get_if<bool>(call.arguments());
       int rate=60;
@@ -1461,6 +1608,7 @@ bool FlutterWindow::OnCreate() {
       flutter_controller_->engine()->messenger(), "multitap/input",
       &flutter::StandardMethodCodec::GetInstance());
   input_channel_->SetMethodCallHandler([this](const auto& call, auto result) {
+    const multitap::HeldCalls::Span held(multitap::HeldCalls::kInput);
     if (call.method_name() == "inputMethodState") {
       // Asked when the sign-in ID field gets the focus: the bits of
       // PasswordIme::Observe, which also puts a missing input context back.
@@ -1480,13 +1628,11 @@ bool FlutterWindow::OnCreate() {
     result->Success();
   });
   ConfigureRelativeMouse();
-  SetChildContent(flutter_controller_->view()->GetNativeWindow());
+  SetChildContent(flutter_controller_->view()->GetNativeWindow(), !waiting_for_launch_);
 
   flutter_controller_->engine()->SetNextFrameCallback([&]() {
     first_frame_completed_ = true;
-#ifndef MULTITAP_SESSION_WINDOWS_QA
-    if((session_owner_?session_owner_:this)->CheckAuthenticationDeadline() && !authentication_retired_) this->Show();
-#endif
+    if (!waiting_for_launch_) ShowFirstFrame();
   });
 
   // Flutter can complete the first frame before the "show window" callback is
@@ -1496,6 +1642,26 @@ bool FlutterWindow::OnCreate() {
 
   session_started_ = true;
   return true;
+}
+
+void FlutterWindow::BindThumbnail() {
+  if (!thumbnails_ || !thumbnail_target_ || !remote_media_) return;
+  thumbnail_ticket_=std::make_shared<multitap::ThumbnailWriter::Ticket>(thumbnails_->Own(*thumbnail_target_));
+  // Ordinary ends keep their last frame. A privacy revoke retires its exact
+  // ticket before this callback; stale/failure frames then cannot publish.
+  remote_media_->OnRetiredFrame([writer = thumbnails_, target = *thumbnail_target_,ticket=thumbnail_ticket_](auto frame) {
+    writer->Submit(target, std::move(frame),*ticket);
+  });
+  SetTimer(GetHandle(), kThumbnailTimer, kThumbnailInterval, nullptr);
+}
+
+void FlutterWindow::NotePlace() {
+  if (presentation_.fullscreen()) return;
+  if (const auto now = multitap::session_place::Now(GetHandle())) place_.Moved(*now);
+}
+
+void FlutterWindow::SavePlace() {
+  if (const auto place = place_.Take()) multitap::session_place::Save(session_key_, *place);
 }
 
 void FlutterWindow::OnDestroy() {
@@ -1539,6 +1705,7 @@ void FlutterWindow::OnDestroy() {
     ~Teardown() { flag = false; }
   } teardown(session_teardown_in_progress_);
   const bool was_started = session_started_;
+  if (was_started) SavePlace();
   session_started_ = false;
   if (was_started) {
     session_destroyed_ = true;
@@ -1562,6 +1729,8 @@ void FlutterWindow::OnDestroy() {
   // Pictures still queued are written by the writer's last owner; only the
   // notifications to this closing window stop.
   if (thumbnails_ && !session_owner_) thumbnails_->Detach();
+  if (GetHandle()) KillTimer(GetHandle(), kSpareWindowTimer);
+  if (spare_) spare_->Destroy();
   for (const auto& child : session_windows_) child->Destroy();
   if (sessions_close_result_) {
     auto result = std::move(sessions_close_result_);
@@ -1570,6 +1739,7 @@ void FlutterWindow::OnDestroy() {
   if (sessions_channel_) sessions_channel_->SetMethodCallHandler(nullptr);
   sessions_channel_.reset();
   if (was_started) session_payload_ = flutter::EncodableValue();
+  if (auto result = std::move(bootstrap_result_)) result->Error("window_closed", "The window closed before it was opened.");
   if (close_channel_) close_channel_->SetMethodCallHandler(nullptr);
   close_channel_.reset();
   if(clipboard_worker_)clipboard_worker_->ForegroundLost();
@@ -1634,6 +1804,7 @@ void FlutterWindow::AuthenticationHuman() {
 
 void FlutterWindow::HideAuthentication() {
   authentication_retired_=true;
+  DropSpareSoon();
   if(GetHandle())KillTimer(GetHandle(),kAuthenticationIdleTimer);authentication_deadline_tick_=0;
   for(const auto& child:session_windows_) if(child->authentication_owner_==authentication_owner_) {
     child->authentication_retired_=true;
@@ -1678,8 +1849,11 @@ LRESULT
 FlutterWindow::MessageHandler(HWND hwnd, UINT const message,
                               WPARAM const wparam,
                               LPARAM const lparam) noexcept {
+  // A window being moved or sized, an open menu and a message box run a loop of their own.
+  if(message==WM_ENTERSIZEMOVE||message==WM_ENTERMENULOOP||message==WM_ENTERIDLE)multitap::HeldCalls::Get().Modal();
   if(!GetHandle()&&session_destroyed_)return 0;
   if(message==WM_TIMER && wparam==kAuthenticationIdleTimer){CheckAuthenticationDeadline();return 0;}
+  if(message==WM_TIMER && wparam==kSpareWindowTimer){KillTimer(hwnd,kSpareWindowTimer);spare_dropped_=true;if(spare_)spare_->Destroy();return 0;}
   if(message==WM_TIMER && wparam==kQuietExitTimer){KillTimer(hwnd,kQuietExitTimer);if(close_guard_.RequestClose())PostMessageW(hwnd,WM_CLOSE,0,0);return 0;}
   if(message==WM_ACTIVATE || message==WM_ACTIVATEAPP || message==WM_SHOWWINDOW)
     (session_owner_?session_owner_:this)->CheckAuthenticationDeadline();
@@ -1772,6 +1946,17 @@ FlutterWindow::MessageHandler(HWND hwnd, UINT const message,
     presentation_.Refresh(hwnd);
     if (window_sink_) window_sink_->Success(flutter::EncodableValue(
       flutter::EncodableMap{{flutter::EncodableValue("type"), flutter::EncodableValue("displayLayoutChanged")}}));
+    // Its place was chosen for the screens that were there.
+    DropSpareSoon();
+  }
+  if (session_owner_) {
+    if (message == WM_WINDOWPOSCHANGED) NotePlace();
+    if (message == WM_DISPLAYCHANGE) place_.DisplaysChanged();
+    if (message == WM_EXITSIZEMOVE) {
+      place_.Placed();
+      NotePlace();
+      SavePlace();
+    }
   }
   // A border/caption drag: the remote view asks for the final size once it
   // ends instead of renegotiating on every pause of the drag.
@@ -1971,6 +2156,7 @@ void FlutterWindow::ConfigureTray() {
   tray_channel_ = std::make_unique<flutter::MethodChannel<flutter::EncodableValue>>(
       flutter_controller_->engine()->messenger(), "multitap/tray", &flutter::StandardMethodCodec::GetInstance());
   tray_channel_->SetMethodCallHandler([this](const auto& call, auto result) {
+    const multitap::HeldCalls::Span held(multitap::HeldCalls::kTray);
     using V = flutter::EncodableValue;
     if (call.method_name() == "balloon") {
       // Only while the window rests in the tray: a visible window needs no balloon.
@@ -2033,6 +2219,7 @@ bool FlutterWindow::QuietExit() {
   const HWND window = GetHandle();
   if (!window || quiet_exit_pending_ || !close_guard_.Dirty() || !close_channel_) return false;
   quiet_exit_pending_ = true;
+  if (leaving_) leaving_();
   flutter::EncodableMap request{{flutter::EncodableValue("sessions"), flutter::EncodableValue(false)},
                                 {flutter::EncodableValue("quiet"), flutter::EncodableValue(true)}};
   close_channel_->InvokeMethod("requested", std::make_unique<flutter::EncodableValue>(std::move(request)));
@@ -2149,6 +2336,7 @@ void FlutterWindow::ConfigureRelativeMouse() {
         if (relative_channel_) relative_channel_->InvokeMethod("released", std::make_unique<V>(reason));
       });
   relative_channel_->SetMethodCallHandler([this](const auto& call, auto result) {
+    const multitap::HeldCalls::Span held(multitap::HeldCalls::kRelativeMouse);
     if (call.method_name() == "release") {
       if (relative_mouse_.engaged()) {
         relative_mouse_.Release();

@@ -23,6 +23,30 @@ public static class ProbeFiles {
     foreach (var row in found) if (!wanted.ContainsKey(row.Key)) said.Add("extra: " + row.Key);
     return said.Count == 0 ? "" : said.Count + " differences: " + string.Join("; ", said.GetRange(0, Math.Min(6, said.Count)).ToArray());
   }
+  // A program at work until told to stop: new folders, files saved under another name and moved into place, then changed,
+  // and old ones deleted. "<rounds> rounds, the longest step <ms> ms", or the step that failed.
+  public static string Work(string root, string stop) {
+    long longest = 0; int round = 0; var step = ""; var clock = new System.Diagnostics.Stopwatch();
+    Action<string, Action> run = (name, action) => { step = name + " " + round; clock.Restart(); action(); longest = Math.Max(longest, clock.ElapsedMilliseconds); };
+    try {
+      for (; !File.Exists(stop); round++) {
+        var folder = root + "\\" + round % 20; var name = folder + "\\" + round; var bytes = new byte[500 + round]; new Random(round).NextBytes(bytes);
+        if (round < 20) run("folder", () => { if (Directory.Exists(folder)) throw new Exception("there already"); Directory.CreateDirectory(folder); });
+        run("create", () => { using (var file = new FileStream(name + ".tmp", FileMode.CreateNew)) file.Write(bytes, 0, bytes.Length); });
+        run("move", () => File.Move(name + ".tmp", name + ".dat"));
+        run("append", () => { using (var file = new FileStream(name + ".dat", FileMode.Append)) file.Write(bytes, 0, 100); });
+        run("read", () => { if (new FileInfo(name + ".dat").Length != bytes.Length + 100) throw new Exception("another length"); });
+        if (round >= 40) run("delete", () => File.Delete(root + "\\" + (round - 40) % 20 + "\\" + (round - 40) + ".dat"));
+      }
+    } catch (Exception error) { return "failed at " + step + " after " + clock.ElapsedMilliseconds + " ms: " + error.GetBaseException().Message; }
+    // What has to be there now: the last 40 files, whole, and nothing else.
+    for (int i = Math.Max(0, round - 40); i < round; i++) {
+      var bytes = new byte[500 + i]; new Random(i).NextBytes(bytes); var got = File.ReadAllBytes(root + "\\" + i % 20 + "\\" + i + ".dat"); bool same = got.Length == bytes.Length + 100;
+      for (int n = 0; same && n < got.Length; n++) same = got[n] == bytes[n < bytes.Length ? n : n - bytes.Length]; if (!same) return "file " + i + " is another (" + got.Length + " bytes)";
+    }
+    int count = Directory.GetFiles(root, "*", SearchOption.AllDirectories).Length; if (count != Math.Min(round, 40)) return count + " files, not " + Math.Min(round, 40);
+    return round + " rounds, the longest step " + longest + " ms";
+  }
 }
 '@
 $korean = -join [char[]](0xD55C, 0xAE00, 0x20, 0xD30C, 0xC77C)  # "Korean file", in Korean
@@ -108,6 +132,16 @@ App-Step 'folderCase' {
   }
   foreach ($way in $ways.Keys) { if ($said[$way] -cnotmatch '^[A-Z]\w+\.TXT / [A-Z]\w+\.TXT$') { throw "a name keeps its letters: $($said | ConvertTo-Json -Compress)" } }; $said
 }
+# The same steps on the disk and on the drive: a name that was used a moment ago comes back in other letters.
+App-Step 'folderNames' {
+  $said = [ordered]@{}
+  foreach ($side in @('disk', $made), @('drive', $script:drive)) {
+    $there = "$($side[1])\names again"; $null = New-Item -ItemType Directory $there
+    [IO.File]::WriteAllText("$there\a.txt", 'one'); [IO.File]::WriteAllText("$there\~new.tmp", 'two'); [IO.File]::Replace("$there\~new.tmp", "$there\a.txt", "$there\a.bak"); $null = & cmd.exe /c "move /y `"$there\a.bak`" `"$there\a.txt`" 2>&1"
+    Rename-Item "$there\a.txt" 'A.TXT'; $said[$side[0]] = (Get-ChildItem $there).Name -join ', '
+  }
+  if ($said.disk -cne $said.drive) { throw "the drive keeps other names: $($said | ConvertTo-Json -Compress)" }; $said
+}
 # How long one operation takes: the average of 60, each on a file or folder of its own.
 App-Step 'folderSmall' {
   $there = "$script:drive\small"; $null = New-Item -ItemType Directory $there; $said = [ordered]@{}; $bytes = New-Object byte[] 3000
@@ -145,7 +179,7 @@ App-Step 'folderOutside' {
   $said.writing = Must-Fail 'writing through a junction' { [IO.File]::WriteAllText("$script:drive\way out\probe.txt", 'x'); 'written' }; if (Test-Path 'C:\Windows\System32\drivers\etc\probe.txt') { throw 'written outside the folder' }
   (Get-Item "$pc\way out").Delete(); (Get-Item "$pc\link.txt").Delete(); $said
 }
-# A big copy while the connection is lost. Whatever the copy says must be true, and the drive must work again.
+# A big copy while the connection is lost for a moment: it goes on, the drive stays, and the file is whole.
 function Copy-Over([string]$way) {
   $id = (Server-State).sessions[0].id; $target = "cut-$way.bin"
   $job = Start-Job { param($from, $to) try { [IO.File]::Copy($from, $to); 'copied' } catch { "refused: $($_.Exception.GetBaseException().Message)" } } -ArgumentList "$made-big.bin", "$script:drive\$target"
@@ -153,7 +187,13 @@ function Copy-Over([string]$way) {
   $null = Wait-Job $job -Timeout 180; if ($job.State -eq 'Running') { throw 'the copy stands still' }; $said = [ordered]@{ copy = (Receive-Job $job); copyMs = [int]((Get-Date) - $at).TotalMilliseconds }; Remove-Job $job
   $whole = (Test-Path "$pc\$target") -and [ProbeFiles]::Hash("$pc\$target") -eq [ProbeFiles]::Hash("$made-big.bin"); if ($said.copy -eq 'copied' -and -not $whole) { throw 'the copy says it is done, and the file is another' }
   $null = Wait-For 'the folder again' 60 { $d = Find-Drive; if ($d) { $script:drive = $d.RootDirectory.FullName.TrimEnd('\'); [IO.File]::WriteAllText("$script:drive\after-$way.txt", 'works'); [IO.File]::ReadAllText("$pc\after-$way.txt") -eq 'works' } }; $said.againMs = [int]((Get-Date) - $at).TotalMilliseconds; $said.drive = $script:drive
-  $said.sameConnection = [bool]((Server-State).sessions | Where-Object { $_.attached -and $_.ready -and $_.id -eq $id }); if ($said.copy -ne 'copied') { $said.left = if (Test-Path "$pc\$target") { (Get-Item "$pc\$target").Length } else { 'nothing' } }; $said
+  $said.sameConnection = [bool]((Server-State).sessions | Where-Object { $_.attached -and $_.ready -and $_.id -eq $id }); if ($said.copy -ne 'copied') { $said.left = if (Test-Path "$pc\$target") { (Get-Item "$pc\$target").Length } else { 'nothing' }; throw "the copy ended with the connection: $($said | ConvertTo-Json -Compress)" }; $said
+}
+# A program that creates, moves, changes and deletes small files while the connection is lost six times.
+App-Step 'folderCutWork' {
+  $null = New-Item -ItemType Directory "$script:drive\work"; $stop = "$made-stop"; if (Test-Path $stop) { Remove-Item $stop }; $run = [PowerShell]::Create().AddScript('param($a, $b) [ProbeFiles]::Work($a, $b)').AddArgument("$script:drive\work").AddArgument($stop); $going = $run.BeginInvoke()
+  $said = [ordered]@{}; try { Start-Sleep 2; foreach ($n in 1..6) { $null = Invoke-RestMethod -Method Post "$control/$(if ($n % 2) { 'cut' } else { 'cut-host' })"; Start-Sleep -Milliseconds (4000 + 700 * $n) } } finally { [IO.File]::WriteAllText($stop, 'stop') }
+  if (-not $going.AsyncWaitHandle.WaitOne(90000)) { throw 'the program stands still' }; $said.work = "$($run.EndInvoke($going))"; if ($said.work -notmatch '^\d+ rounds') { throw "the program ended with the connection: $($said.work)" }; $said
 }
 App-Step 'folderCut' { Copy-Over 'cut' }
 App-Step 'folderCutHost' { Copy-Over 'cut-host' }

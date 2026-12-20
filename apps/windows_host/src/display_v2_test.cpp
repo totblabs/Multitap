@@ -1436,6 +1436,12 @@ int stageTimingCases(){
   // An unchanged size makes no SDK call and settles at once.
   {World w;Memory m;DisplaySessionV2 session(access(w,m));require(session.start("s",1920,1080,true,deadline(w)).ok,"Fixture start failed");
     const auto same=session.resize(1920,1080,deadline(w));require(same.ok&&same.sdkMs==0&&same.settleMs==0,"An unchanged size reported SDK or settling time");++passed;}
+  // What the service logs of it (hostAction 202 stages 413 and 414): the times and the plans it took.
+  {DisplayV2Result slow;slow.sdkMs=120;slow.settleMs=8150;slow.settleRounds=5;slow.settleWhy=8;
+    const auto read=displayV2RetryDiagnostic(JsonParser::parse("{\"type\":\"x\""+displayV2RetryFields(slow,0)+"}"));
+    require(read.sdkMs==120&&read.settleMs==8150&&read.settleRounds==5&&read.settleWhy==displayV2SettleWhy("display_v2_hidden_active")&&!read.sdkRetries&&!read.confirmRetries&&!read.deferredPackets,"The times of a slow change were not told");++passed;}
+  {World w;Memory m;DisplaySessionV2 session(access(w,m));const auto started=session.start("s",1920,1080,true,deadline(w));
+    require(started.ok&&started.settleRounds>=1&&started.settleRounds<=2,"An ordinary start took more than two plans");++passed;}
   return passed;
 }
 // At rest (no stream, the service's probe): owned outputs beside another

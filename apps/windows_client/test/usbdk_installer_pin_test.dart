@@ -21,7 +21,8 @@ void main() {
 
   test('Every client build carries it, read from the pin; a release build stops without it; Host settings never carry it', () {
     final cmake = File('windows/CMakeLists.txt').readAsStringSync();
-    final start = cmake.indexOf('if(FLUTTER_VERSION_BUILD LESS 20000)');
+    // Nor does the session-window fixture (tools/session-windows-qa.ps1).
+    final start = cmake.indexOf('if(FLUTTER_VERSION_BUILD LESS 20000 AND NOT MULTITAP_SESSION_WINDOWS_QA)');
     expect(start, greaterThan(0), reason: 'the Client-only branch');
     final end = cmake.indexOf('\nendif()', start);
     expect(end, greaterThan(start));

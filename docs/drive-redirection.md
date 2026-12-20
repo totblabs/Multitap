@@ -43,6 +43,22 @@ PC: DriveSession (lib/data/drive_session.dart) ─ method channel ─ native wor
 * Shares last for one streaming session. Nothing is shared until the user picks
   a folder in that session, and nothing is shared again automatically on the
   next connection.
+* While the stream lives, a drive channel that was lost is dialled again by
+  itself and the same folders are offered again under the same ids
+  (channel-resume-v1, `lib/data/channel_redial.dart`).
+* A WinFsp drive outlives that loss (**drive-hold-v1**, `drive_redirection.hpp`,
+  `drive_requests.hpp`): for up to 45 s its letter and the programs' open
+  files stay and what they ask for waits. When the client has offered the
+  folder again, the calls that had no answer are sent once more and the copy
+  goes on. A call that may have been done already is read so: the same
+  read or write twice is the same; deleting what is gone is done; a new entry
+  that exists is done when it is a folder or an empty file; a rename whose
+  source is gone is done when the target is there. The client opens a folder
+  again only when the changes the last channel started are over on the PC. No
+  call is sent again after 60 s: its program was told of a failure by then.
+  A refusal, the end of the stream, a folder the client no longer offers and
+  the end of the 45 s remove the drive as before; so does a request the PC did
+  not answer for a minute. WebDAV drives are removed and mapped again.
 
 ## Permission and negotiation
 
@@ -234,7 +250,7 @@ sharing ended.
 | Read | aligned 256 KiB blocks via `read`, all blocks of one request in flight together; sequential reads prefetch up to 8 blocks; a 48-block (12 MiB) cache per share keyed by path, size and modified time, dropped on any write |
 | Write | 256 KiB `write` frames, up to 8 in flight; constrained I/O and write-to-end handled |
 | SetFileSize / Overwrite | `setsize` |
-| Flush, Cleanup of a written file | `flush` (`FlushAndPurgeOnCleanup`: the data is on the PC when the program closes the file) |
+| Flush (`FlushFileBuffers`) | `flush`: the PC's disk has the data. Closing a file sends nothing: every write was answered by the PC before the program heard of it, and as on a local disk only a program that asks waits for the disk |
 | SetBasicInfo | last write time → `touch`; other attributes and times are accepted and ignored |
 | Rename | `rename` with `replace` (also case-only) |
 | SetDelete / CanDelete + Cleanup | `list` (empty-folder check), then `delete` at cleanup |
@@ -418,7 +434,9 @@ started, 7 WebClient unavailable, 8 WebClient already running, 9 WebClient
 restarted for the caps, 10 old caps kept (other WebDAV use), 11 old caps kept
 (restart failed), 12 a file of 4 GiB or more seen, 13 WinFsp mounts done,
 14 WinFsp mount failed → WebDAV, 15 WinFsp unavailable at mount → WebDAV,
-16 helper ended; with `expected` (shares), `missing` (failures), `error` (a
+16 helper ended, 17 drives went on after a lost channel (`expected` drives,
+`missing` calls sent again), 18 no channel came back in time and they ended;
+with `expected` (shares), `missing` (failures), `error` (a
 fixed code, `drive_protocol.hpp diagnosticCode`) and `cause` (the Win32 error or
 NTSTATUS). Never names, paths or bytes.
 
@@ -532,10 +550,10 @@ the desktop and the app says which it was (`‘<name>’ 폴더를 열 권한이
 공유를 끝냈어요` / `… 찾을 수 없어서 …`). A folder renamed or moved on the device
 is "gone" (its document id is its path in Android's own storage provider).
 
-Without `driveFs` (the WebDAV fallback) there is no `flush`: a written
-document is closed after 2 s without a write, and a provider that keeps data
-only on close reports a failure there to nobody. With `driveFs` the Host's
-flush closes it and its failure reaches the program in the desktop.
+A written document is closed after 2 s without a write, and before a rename
+or a deletion; a provider that keeps data only on close reports a failure
+there to nobody. A program's own flush (`driveFs` only) closes it at once
+and its failure reaches the program in the desktop.
 
 Not tried on a device: the mapping is tested against a fake provider only.
 
@@ -562,7 +580,7 @@ Messages are the Korean strings of `lib/ui/drive_panel.dart`.
 | A file locked by a PC program | `drive_busy` (sharing violation / HTTP 423) | the VM program's own message |
 | Disk full on the PC | `drive_no_space` (disk full / HTTP 507) | the VM program's own message |
 | A save interrupted by a network drop or PC sleep | The file is written in place, so a half-written file can remain on the PC (as with a network share or RDP drive) | the connection-lost toast (next row) |
-| The PC sleeps or the network drops | The pair closes, the Host removes every drive; reconnect and share again | `공유 폴더 연결이 끊겼어요 · 다시 연결한 뒤 공유할 폴더를 선택해 주세요` |
+| The PC sleeps or the network drops | The pair closes and the Host removes every drive. When the stream goes on, the folders come back by themselves | none; when they cannot come back, `공유 폴더 연결이 끊겼어요 · 다시 연결한 뒤 공유할 폴더를 선택해 주세요` |
 | The administrator removes `drives` | The pair closes, the stream continues | `공유 폴더 연결이 끝났어요 · 관리자가 권한을 해제했어요` |
 | The VM user disconnects the mapped drive in Explorer | The panel keeps showing it until the session ends | none |
 

@@ -615,7 +615,6 @@ class _AndroidHomeState extends State<AndroidHome> with WidgetsBindingObserver {
           ? (NoticeCenter(
               api: api as NoticeBrokerApi,
               token: token,
-              clock: widget.clock,
               pushConnected: () => _watch?.connected == true,
             )..start())
           : null;

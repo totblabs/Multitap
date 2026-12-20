@@ -52,12 +52,19 @@ Future<void> main(List<String> arguments) async {
   final hostMode =
       arguments.contains('--host-settings') ||
       executableName == 'multitaphostsettings.exe';
-  if (Platform.isWindows) await StreamObservability.initWindows();
   SessionWindowLaunch? remoteWindow;
   final childWindow = arguments.contains('--remote-session-window');
   var bootstrapFailed = false;
+  if (Platform.isWindows) SessionWindows.listen();
+  runningClientBuild = await ClientBuildVersion.load();
+  // same-pc-v1: this PC's SMBIOS UUID, read before any desktop list is, in
+  // the launcher and in each session window (Host settings lists no desktop).
+  if (Platform.isWindows && !hostMode) await SamePc.load();
+  final adapter = Platform.isWindows ? await _renderAdapter() : null;
   if (Platform.isWindows) {
-    SessionWindows.listen();
+    // A session window made ahead (spare-window-v1) waits here until its user
+    // opens it: what belongs to this PC is read before this line, what the
+    // user can change after it.
     try {
       remoteWindow = await SessionWindows.bootstrap();
       bootstrapFailed = childWindow && remoteWindow == null;
@@ -67,16 +74,10 @@ Future<void> main(List<String> arguments) async {
       bootstrapFailed = true;
     }
   }
-  runningClientBuild = await ClientBuildVersion.load();
-  // same-pc-v1: this PC's SMBIOS UUID, read before any desktop list is, in
-  // the launcher and in each session window (Host settings lists no desktop).
-  if (Platform.isWindows && !hostMode) await SamePc.load();
   if (Platform.isWindows) {
+    await StreamObservability.initWindows();
     try {
-      await DecodeSettings.init(
-        DecodeSettings.windows(),
-        adapter: await _renderAdapter(),
-      );
+      await DecodeSettings.init(DecodeSettings.windows(), adapter: adapter);
     } catch (_) {
       // Hardware decoding stays on (the default) without a readable choice.
     }

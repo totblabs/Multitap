@@ -4,8 +4,17 @@
 // session user's drive letters. On drive.ready the endpoint starts; every
 // drive.shares list is applied (new share: fresh token + mapping; removed:
 // token revoked at once, then unmapped; read-only changes take effect at
-// once). When the channel ends for any reason (revocation, session end,
-// violation, network) every token is revoked first and every drive unmapped.
+// once). When the channel ends (revocation, session end, violation, network)
+// every token is revoked first and every drive unmapped.
+//
+// drive-hold-v1: a WinFsp drive outlives a channel that only lost its transport
+// in a session that dials again (channel-resume-v1). For up to `driveHold` the
+// letters and the programs' open files stay, what they ask for waits
+// (drive_requests.hpp), and the next channel of the same session goes on with
+// the folders the client offers again under the same ids: a copy continues
+// instead of failing halfway. Nothing is read or written without a channel, a
+// folder the client no longer offers goes as always, and a refusal, a stopped
+// session or the end of that time ends the drives as before.
 #include "drive_requests.hpp"
 #include "drive_channel.hpp"
 #include "drive_mount.hpp"
@@ -13,6 +22,8 @@
 #include "operational_log.hpp"
 
 namespace host::drive {
+// Shorter than a program's wait for one file operation (fs::Options::callTimeout).
+inline constexpr std::chrono::milliseconds driveHold{45000};
 struct MountResult { std::string token, letter, error; uint32_t win32 = 0; };  // win32: the Windows error behind a failed mapping (diagnostics only)
 class Link {
  public:
@@ -125,24 +136,33 @@ class Redirection {
     stop();
     credentials_ = credentials; url_ = url; fsWanted_ = fs;
     { std::lock_guard lock(mutex_); closeReason_.clear(); }
-    { std::lock_guard lock(mutex_); sessionId_ = sessionId; session_ = session; fsRequested_ = fs && fs_ != nullptr; shares_.clear(); removed_.clear(); pendingOpen_.reset(); lastOpenId_ = 0; openEnabled_ = false; ready_ = closed_ = stopping_ = prepared_ = notices_ = false; noticed_.clear(); prepareError_.clear(); dirty_ = false; }
+    bool holds;
+    { std::lock_guard lock(mutex_); sessionId_ = sessionId; session_ = session; fsRequested_ = fs && fs_ != nullptr; shares_.clear(); removed_.clear(); pendingOpen_.reset(); lastOpenId_ = 0; openEnabled_ = false; ready_ = closed_ = stopping_ = prepared_ = notices_ = false; noticed_.clear(); prepareError_.clear(); dirty_ = held_ = announce_ = false; linkUp_ = true; holds = fsRequested_ && ended_ != nullptr; }
     requests_ = std::make_unique<Requests>([this](std::string text) { return link_->sendText(std::move(text)); }, [this](std::vector<uint8_t> data) { return link_->sendBinary(std::move(data)); }, timeout_);
+    requests_->keep(holds);
     dav_ = std::make_unique<DavServer>(*requests_, timeout_);
     dav_->onTooLarge([this](const std::string&) { notice("drive_file_too_large", 12); });
     worker_ = std::thread([this] { work(); });
+    if (holds) holder_ = std::thread([this] { watchHold(); });
     running_ = true;
+    dial(credentials, sessionId, url);
+  }
+ private:
+  void dial(const Credentials& credentials, const std::string& sessionId, const std::string& url) {
     try { link_->start(credentials, sessionId, url, [this](std::string text) { receive(text); }, [this](std::vector<uint8_t> data) { if (!requests_->receiveBinary(data)) violation("drive_invalid_message"); }, [this] { closed(); }); }
     catch (...) { closed(); }
   }
+ public:
   // channel-resume-v1 (channel_redial.hpp): a fresh pair for the same session after the channel ended for a
-  // transport reason. Nothing of the ended pair is kept (its tokens were revoked and its drives unmapped when
-  // it ended); the client offers its folders again under the same ids and names and they are mapped as new.
+  // transport reason. The client offers its folders again under the same ids and names: drives that are held
+  // go on, and without a hold (its time is over, WebDAV drives) they are mapped as new.
   void redial() {
     std::lock_guard lifecycle(lifecycle_);
     if (url_.empty()) throw std::runtime_error("drive_not_started");
-    std::string sessionId; DWORD session;
-    { std::lock_guard lock(mutex_); sessionId = sessionId_; session = session_; }
+    std::string sessionId; DWORD session; bool held;
+    { std::lock_guard lock(mutex_); sessionId = sessionId_; session = session_; held = running_ && held_ && !closed_ && !stopping_; if (held) { linkUp_ = true; closeReason_.clear(); } }
     const auto credentials = credentials_; const auto url = url_;
+    if (held) { dial(credentials, sessionId, url); return; }
     start(credentials, sessionId, url, session, fsWanted_);
   }
   // Told when the channel ended by itself (never by stop()). `transient`: the same session may pair again.
@@ -157,6 +177,7 @@ class Redirection {
     link_->stop();
     closed();
     if (worker_.joinable()) worker_.join();
+    if (holder_.joinable()) holder_.join();
     if (dav_) dav_->stop();
     dav_.reset(); requests_.reset(); running_ = false;
   }
@@ -166,12 +187,15 @@ class Redirection {
     mounter_->releaseCleanupOwner();
   }
   uint16_t port() { std::lock_guard lock(mutex_); return port_; }
+  // Tests: a shorter hold, and whether the drives wait for the next channel.
+  void holdFor(std::chrono::milliseconds value) { std::lock_guard lock(mutex_); hold_ = value; }
+  bool held() { std::lock_guard lock(mutex_); return held_; }
   // Test observation: share id -> letter (mapped) or error.
   std::map<std::string, std::string> state() { std::lock_guard lock(mutex_); std::map<std::string, std::string> out; for (const auto& [id, share] : shares_) out[id] = share.state == State::mapped ? share.letter : share.state == State::failed ? share.error : "pending"; return out; }
   std::string token(const std::string& id) { std::lock_guard lock(mutex_); const auto found = shares_.find(id); return found == shares_.end() ? std::string() : found->second.token; }
  private:
   enum class State { pending, mapping, mapped, failed };
-  struct OpenJob { uint32_t id = 0; std::string share, token; bool started = false; };
+  struct OpenJob { uint32_t id = 0; std::string share, token; bool started = false, stale = false; };  // stale: asked on a channel that is gone
   std::optional<OpenJob> pendingOpen_; uint32_t lastOpenId_ = 0; bool openEnabled_ = false;
   struct Share { std::string id, label, token, letter, error; bool readOnly = false, viaFs = false, roApplied = false; State state = State::pending; };
   std::unique_ptr<Link> link_; std::unique_ptr<Mounter> mounter_; std::chrono::milliseconds timeout_; std::unique_ptr<fs::FsMounter> fs_; bool fsRequested_ = false;
@@ -180,6 +204,9 @@ class Redirection {
   std::string sessionId_; DWORD session_ = 0xffffffff; uint16_t port_ = 0;
   Credentials credentials_; std::string url_; bool fsWanted_ = false; std::function<void(bool)> ended_;  // channel-resume-v1: what redial() dials again, and who hears of an end
   std::map<std::string, Share> shares_; std::vector<std::string> removed_; // tokens to unmap
+  // drive-hold-v1: no channel takes requests, the drives wait until holdUntil_; linkUp_: one is being dialled or
+  // is there; announce_: the client of the new channel has not heard which drives are there.
+  bool held_ = false, linkUp_ = false, announce_ = false; std::chrono::steady_clock::time_point holdUntil_{}; std::chrono::milliseconds hold_ = driveHold; std::thread holder_;
   bool ready_ = false, closed_ = false, stopping_ = false, prepared_ = false, dirty_ = false, notices_ = false; std::set<std::string> noticed_; std::string prepareError_, closeReason_;
   // `cause`: the Windows error behind a failed mapping (WNetAddConnection2), when known.
   static void record(uint32_t stage, bool ok, int64_t expected = -1, int64_t missing = -1, const std::string& code = {}, uint32_t cause = 0) {
@@ -196,7 +223,12 @@ class Redirection {
     if (fresh && stage == 12) record(stage, false);
     if (send) link_->sendText("{\"type\":\"drive.notice\",\"code\":" + jsonQuote(code) + "}");
   }
-  void violation(const std::string& code) { { std::lock_guard lock(mutex_); if (closeReason_.empty()) closeReason_ = code; } link_->abort(); }
+  void violation(const std::string& code) {
+    bool waiting;
+    { std::lock_guard lock(mutex_); if (closeReason_.empty()) closeReason_ = code; waiting = held_ && !linkUp_; }
+    // Without a channel there is no end to wait for (the helper ended while its drives waited).
+    if (waiting) closed(); else link_->abort();
+  }
   void receive(const std::string& text) {
     Json value;
     try { value = JsonParser::parse(text); } catch (...) { violation("drive_invalid_message"); return; }
@@ -207,7 +239,8 @@ class Redirection {
       const auto& limits = value.get("limits");
       if (value.get("protocol").string() != protocol || limits.get("chunkBytes").number() != double(chunkBytes) || limits.get("maxInFlight").number() != double(maxInFlight)) { violation("drive_invalid_message"); return; }
       bool valid = false;
-      { std::lock_guard lock(mutex_); valid = !ready_ && value.get("sessionId").string() == sessionId_; ready_ = true; openEnabled_ = value.get("openProtocol").string() == openProtocol; if (const auto* flag = std::get_if<bool>(&value.get("notices").value)) notices_ = *flag; }
+      // Held drives go on when the client has offered their folders again, not before.
+      { std::lock_guard lock(mutex_); if (!ready_ && !held_ && !closed_) (void)requests_->resume(); valid = !ready_ && value.get("sessionId").string() == sessionId_; ready_ = true; openEnabled_ = value.get("openProtocol").string() == openProtocol; if (const auto* flag = std::get_if<bool>(&value.get("notices").value)) notices_ = *flag; }
       if (!valid) { violation("drive_invalid_message"); return; }
       try { const auto port = dav_->start(); std::lock_guard lock(mutex_); port_ = port; }
       catch (...) { violation("drive_server_failed"); return; }
@@ -244,11 +277,12 @@ class Redirection {
         if (!shareId(id) || !safeName(name, maxLabelUnits) || !readOnly || wanted.count(id)) { violation("drive_invalid_message"); return; }
         wanted[id] = {name, *readOnly};
       }
-      bool accepted = false;
+      bool accepted = false, resumed = false; size_t kept = 0, again = 0;
       {
         std::lock_guard lock(mutex_);
         accepted = ready_ && !closed_;
         if (accepted) {
+        resumed = held_; held_ = false; if (resumed) announce_ = true;
         for (auto it = shares_.begin(); it != shares_.end();) {
           if (wanted.count(it->first)) { ++it; continue; }
           // Access ends now; the letter goes with the next worker pass.
@@ -259,27 +293,74 @@ class Redirection {
           if (found == shares_.end()) { Share share; share.id = id; share.label = item.first; share.readOnly = item.second; share.token = std::string(sharePrefix) + randomToken(); found = shares_.emplace(id, std::move(share)).first; }
           found->second.readOnly = item.second;
           dav_->setShare(found->second.token, {id, item.second});
+          if (found->second.state == State::mapped) ++kept;
+          else if (resumed && found->second.state == State::failed) found->second.state = State::pending;  // it failed while no channel was there
         }
         dirty_ = true;
+        if (resumed) again = requests_->resume();
         }
       }
       if (!accepted) { violation("drive_invalid_message"); return; }
+      if (resumed) record(17, true, int64_t(kept), int64_t(again));
       wake_.notify_all(); return;
     }
     violation("drive_invalid_message");
   }
-  // The channel ended (or never started): revoke every token at once.
+  // The channel ended (or never started): revoke every token at once, or hold the drives for the next channel.
   void closed() {
-    std::string reason; std::function<void(bool)> hook;
-    { std::lock_guard lock(mutex_); if (closed_) return; closed_ = true; reason = closeReason_.empty() ? (stopping_ ? "session_ended" : "drive_transport_closed") : closeReason_; if (!stopping_) hook = ended_; }
-    if (fs_) fs_->cancelOpen();
-    if (requests_) requests_->close();
+    std::string reason; std::function<void(bool)> hook; const bool refused = link_->refused(); bool transient = false, holding = false;
+    {
+      std::lock_guard lock(mutex_); if (closed_) return;
+      reason = closeReason_.empty() ? (stopping_ ? "session_ended" : "drive_transport_closed") : closeReason_; if (!stopping_) hook = ended_;
+      transient = channelEndTransient("drive", reason) && !refused;
+      const bool first = !held_;
+      // drive_timeout: the PC did not answer a request for a minute; asking it the same again is no help.
+      holding = hook && transient && fsRequested_ && reason != "drive_timeout" &&
+        (held_ || std::any_of(shares_.begin(), shares_.end(), [](const auto& item) { return item.second.viaFs && item.second.state == State::mapped; }));
+      linkUp_ = false;
+      if (!holding) { closed_ = true; held_ = false; }
+      else {
+        if (first) holdUntil_ = std::chrono::steady_clock::now() + hold_;
+        held_ = true; ready_ = openEnabled_ = notices_ = false; lastOpenId_ = 0; closeReason_.clear();
+        if (pendingOpen_ && !pendingOpen_->started) pendingOpen_.reset();
+        else if (pendingOpen_) pendingOpen_->stale = true;
+        // WebDAV drives go at once as always: that client side fails by itself long before the hold is over.
+        for (auto it = shares_.begin(); it != shares_.end();) {
+          if (it->second.state != State::mapped || it->second.viaFs) { ++it; continue; }
+          removed_.push_back(it->second.token); it = shares_.erase(it); dirty_ = true;
+        }
+        requests_->park();  // under this lock: a hold and what waits for it change together
+      }
+    }
+    if (!holding) { if (fs_) fs_->cancelOpen(); if (requests_) requests_->close(); }
     if (dav_) dav_->clearShares();
     // A session that ended is the ordinary end, not a failure (otherwise every stream end reads as a failed drive share).
     record(5, reason == "session_ended", -1, -1, reason);
     wake_.notify_all();
     // channel-resume-v1: an end of its own (not stop()) is reported; a refused dial or a reason of the pair's own is final.
-    if (hook) hook(channelEndTransient("drive", reason) && !link_->refused());
+    if (hook) hook(transient);
+  }
+  // drive-hold-v1: ends a hold whose time is over. A thread of its own: the worker may be waiting for a call that is held.
+  void watchHold() {
+    std::unique_lock lock(mutex_);
+    for (;;) {
+      wake_.wait(lock, [this] { return held_ || closed_ || stopping_; });
+      while (held_ && !closed_ && !stopping_) {
+        const auto until = holdUntil_;
+        if (std::chrono::steady_clock::now() < until) { wake_.wait_until(lock, until); continue; }
+        const bool up = linkUp_; size_t given = 0;
+        held_ = false;
+        // A channel on its way goes on as a fresh one: the folders are mapped anew.
+        if (up) { for (auto it = shares_.begin(); it != shares_.end();) { if (it->second.state == State::mapped) { ++given; removed_.push_back(it->second.token); } it = shares_.erase(it); } dirty_ = true; requests_->refuse(); if (ready_) (void)requests_->resume(); }
+        else { given = shares_.size(); closed_ = true; }
+        lock.unlock();
+        if (!up) { fs_->cancelOpen(); requests_->close(); }
+        record(18, false, int64_t(given), int64_t(given));
+        wake_.notify_all();
+        lock.lock();
+      }
+      if (closed_ || stopping_) return;
+    }
   }
   std::string mountedJson() {
     std::string out = "{\"type\":\"drive.mounted\",\"shares\":[";
@@ -307,10 +388,11 @@ class Redirection {
         dirty_ = false; session = session_; port = port_; useFs = fsRequested_;
         unmap.swap(removed_);
         for (auto& [id, share] : shares_) {
+          if (held_) break;  // nothing new before the next channel
           if (share.state == State::pending) { share.state = State::mapping; map.emplace_back(share.token, share.label); fsShares.push_back({share.token, id, share.label, share.readOnly}); }
           else if (share.viaFs && share.state == State::mapped && share.roApplied != share.readOnly) { share.roApplied = share.readOnly; readOnlyUpdates.emplace_back(share.token, share.readOnly); }
         }
-        if (!map.empty()) announce = mountedJson();
+        if (!map.empty() || (announce_ && !held_)) { announce = mountedJson(); announce_ = false; }
       }
       // One current mapping action, outside every state/map mutex. The native
       // operation owns this slot until actual reply; a client deadline cannot replay it.
@@ -340,7 +422,7 @@ class Redirection {
         {
           std::lock_guard lock(mutex_);
           const auto found = shares_.find(opening->share);
-          reply = !closed_ && !stopping_ && pendingOpen_ && pendingOpen_->id == opening->id;
+          reply = !closed_ && !stopping_ && pendingOpen_ && pendingOpen_->id == opening->id && !pendingOpen_->stale;
           if (reply && (found == shares_.end() || found->second.token != opening->token || found->second.state != State::mapped)) error = "drive_share_unknown";
           pendingOpen_.reset(); // this native helper invocation actually returned
         }

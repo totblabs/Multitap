@@ -128,6 +128,19 @@ const streamStatsFields = <String>{
   'wlanScanSet',
   'wlanScanLocation',
   'wlanScanLocationMs',
+  // What could hold the app's thread, which draws its windows: how long the
+  // WLAN service took to answer the stream's start and the graphics card to be
+  // made ready (both on threads of their own), and the longest anything held
+  // it, 250 ms or more, with what it was: a call to the media engine (1 start,
+  // 2 start of independent outputs, 3 stop, 4 prepare, 5 packet, 6 statistics,
+  // 7 input capture, 8 release of a held picture, 9 another), a window message
+  // outside every call (10, with its number) or another channel's call
+  // (20 and up: windows/runner/held_calls.h).
+  'wlanAnswerMs',
+  'gpuPrepareMs',
+  'heldCallMs',
+  'heldCall',
+  'heldMessage',
   // Where H.264 decodes (0 CPU, 1 hardware on the render adapter, 2 another
   // adapter) and its PCI vendor id. Brokers before these fields drop them.
   'decodeTier',
@@ -378,6 +391,11 @@ class StreamStatsSample {
     this.wlanScanSet,
     this.wlanScanLocation,
     this.wlanScanLocationMs,
+    this.wlanAnswerMs,
+    this.gpuPrepareMs,
+    this.heldCallMs,
+    this.heldCall,
+    this.heldMessage,
     this.mediaWaits,
     this.videoGapMaxMs,
     this.audioDroppedFrames,
@@ -457,6 +475,9 @@ class StreamStatsSample {
   /// reading's new connections and channel changes, and its newest scan.
   final int? wlanChannel, wlanNegDbm, wlanLinkMbps, wlanLinks, wlanHops;
   final int? wlanScanSet, wlanScanLocation, wlanScanLocationMs, wlanRearms;
+
+  /// Told in the reading they became known in (see RemoteSession).
+  final int? wlanAnswerMs, gpuPrepareMs, heldCallMs, heldCall, heldMessage;
 
   /// Where H.264 decodes (0 CPU, 1 hardware on the render adapter, 2 on
   /// another one) and that adapter's PCI vendor id.
@@ -591,6 +612,8 @@ class StreamStatsWindow {
   var _wlanLinks = _Sum(), _wlanHops = _Sum(), _wlanRearms = _Sum();
   var _wlanNegDbm = _Max(), _wlanLinkMbps = _Min(), _wlanLocationMs = _Min();
   int? _wlanChannel, _wlanScanSet, _wlanLocation;
+  var _wlanAnswer = _Max(), _gpuPrepare = _Max();
+  int? _heldCallMs, _heldCall, _heldMessage;
   var _mediaWaits = _Sum(), _audioDropped = _Sum();
   var _decoderBusy = _Mean();
   var _appCpu = _Mean(), _systemCpu = _Mean(), _gpuDecode = _Mean();
@@ -656,6 +679,14 @@ class StreamStatsWindow {
       if (had == null || rank[location] > rank[had]) _wlanLocation = location;
     }
     _wlanLocationMs.add(sample.wlanScanLocationMs?.toDouble());
+    _wlanAnswer.add(sample.wlanAnswerMs?.toDouble());
+    _gpuPrepare.add(sample.gpuPrepareMs?.toDouble());
+    final heldMs = sample.heldCallMs;
+    if (heldMs != null && heldMs > (_heldCallMs ?? -1)) {
+      _heldCallMs = heldMs;
+      _heldCall = sample.heldCall;
+      _heldMessage = sample.heldMessage;
+    }
     _mediaWaits.add(sample.mediaWaits);
     _audioDropped.add(sample.audioDroppedFrames);
     _audio.add(sample.audio);
@@ -824,6 +855,11 @@ class StreamStatsWindow {
       'wlanScanSet': _wlanScanSet,
       'wlanScanLocation': _wlanLocation,
       'wlanScanLocationMs': _wlanLocation == 1 ? _wlanLocationMs.scaled(1) : null,
+      'wlanAnswerMs': _wlanAnswer.scaled(1),
+      'gpuPrepareMs': _gpuPrepare.scaled(1),
+      'heldCallMs': _heldCallMs,
+      'heldCall': _heldCall,
+      'heldMessage': _heldMessage,
       'remoteSession': last.remoteSession,
       'decodeTier': last.decodeTier,
       'decodeVendor': last.decodeVendor,
@@ -903,6 +939,9 @@ class StreamStatsWindow {
     _wlanLinkMbps = _Min();
     _wlanLocationMs = _Min();
     _wlanChannel = _wlanScanSet = _wlanLocation = null;
+    _wlanAnswer = _Max();
+    _gpuPrepare = _Max();
+    _heldCallMs = _heldCall = _heldMessage = null;
     _mediaWaits = _Sum();
     _audioDropped = _Sum();
     _decoderBusy = _Mean();

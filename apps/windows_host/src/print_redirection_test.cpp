@@ -36,6 +36,16 @@ struct PrintEndOrderTestAccess {
     printer.run();
     return result;
   }
+  // The controller on its own thread; frames, documents and the next channel come from the test (print-hold-v1).
+  static void begin(PrintRedirection& printer, const std::string& id, PrintRedirection::Options options) {
+    printer.sessionId_ = id; printer.options_ = std::move(options); printer.stopped_ = false;
+    printer.controller_ = std::thread([&printer] { printer.run(); });
+  }
+  static void receive(PrintRedirection& printer, const std::string& frame) { printer.receive(frame); }
+  static void print(PrintRedirection& printer, PrintJob job) { { std::lock_guard lock(printer.mutex_); printer.arrivals_.push_back(std::move(job)); } printer.wake_.notify_all(); }
+  static bool held(PrintRedirection& printer) { std::lock_guard lock(printer.mutex_); return printer.held_; }
+  static bool attach(PrintRedirection& printer) { return printer.attach(); }
+  static size_t carried(PrintRedirection& printer) { return printer.carried_; }
 };
 }  // namespace host
 
@@ -493,12 +503,99 @@ void probes() {
 }
 }  // namespace
 
+// print-hold-v1: which documents go again after a lost channel, and in which order.
+void holdCore() {
+  Wire wire; int installs = 0, removes = 0;
+  PrintSessionCore core(session, wire.send(), {[&] { ++installs; return PrintSetup::ready; }, [&] { ++removes; }});
+  const auto say = [&](const std::string& text) { require(core.message(JsonParser::parse(text)), "A message was refused"); };
+  const auto jobs = [&] { std::vector<std::string> out; for (const auto& value : wire.take()) if (value.get("type").string() == "print.job") out.push_back(value.get("jobId").string()); return out; };
+  const std::vector<uint8_t> brief(1500, 7), large(5000, 9);
+  say(ready(session, 1024, 2, 1 << 20));
+  // Sent to their ends: one confirmed by its last acknowledgement, one by a result, one declined, one not at all.
+  for (const auto* id : {"acked", "result", "cancelled", "open"}) core.offer(memoryJob(id, brief));
+  core.pump(); require(jobs() == std::vector<std::string>({"acked", "result", "cancelled", "open"}), "Four small documents were not sent");
+  say(R"({"type":"print.ack","jobId":"acked","offset":1500})"); say(R"({"type":"print.ack","jobId":"open","offset":1024})");
+  say(R"({"type":"print.result","jobId":"result","result":"saved"})"); say(R"({"type":"print.cancel","jobId":"cancelled"})");
+  core.offer(memoryJob("half", large)); core.offer(memoryJob("waiting", brief)); core.pump(); say(R"({"type":"print.ack","jobId":"half","offset":1024})"); core.pump();
+  require(jobs() == std::vector<std::string>({"half"}) && core.unsent() == 1, "A waiting document was announced early");
+  require(core.detach() == 2 && core.installed() && !core.ready() && core.unsent() == 1 && installs == 1 && removes == 0, "The printer did not stay, or the wrong documents wait");
+  core.pump(); require(wire.take().empty(), "Something was sent without a channel");
+  core.offer(memoryJob("meanwhile", brief));
+  say(ready(session, 1024, 8, 1 << 20)); core.pump(); require(installs == 1, "The printer was made twice");
+  auto sent = wire.take(); std::vector<std::string> order; std::map<std::string, std::vector<uint8_t>> bytes; unsigned queues = 0;
+  for (const auto& value : sent) {
+    const auto type = value.get("type").string(), id = value.get("jobId").string();
+    if (type == "print.queue") ++queues;
+    if (type == "print.job") order.push_back(id);
+    if (type == "print.chunk") { require(value.get("offset").number() == double(bytes[id].size()), "A document did not begin at its beginning"); const auto part = decode(value.get("data").string()); bytes[id].insert(bytes[id].end(), part.begin(), part.end()); }
+    if (type == "print.end") require(value.get("sha256").string() == sha256(bytes[id]), "Another document arrived");
+  }
+  require(queues == 1 && order == std::vector<std::string>({"open", "half", "waiting", "meanwhile"}) && bytes["half"] == large, "The documents did not go again in their order");
+  // Nothing confirms them (an earlier server keeps the last acknowledgement to itself): after a while they count as arrived.
+  core.endedKeep = std::chrono::milliseconds(40); Sleep(60); core.pump(); require(core.detach() == 0 && core.unsent() == 0, "Documents that arrived long ago would go again");
+  // A document that loses channel after channel is given up, and said.
+  say(ready(session, 1024, 2, 1 << 20)); wire.take(); core.offer(memoryJob("heavy", large));
+  for (uint32_t loss = 1; loss < printMaxLosses; ++loss) { core.pump(); require(core.detach() == 1, "A document was given up early"); say(ready(session, 1024, 2, 1 << 20)); }
+  core.pump(); require(core.detach() == 0 && core.busy(), "A document went on losing channels"); say(ready(session, 1024, 2, 1 << 20)); wire.take(); core.pump();
+  sent = wire.take(); require(sent.size() == 1 && sent[0].get("type").string() == "print.skipped" && sent[0].get("reason").string() == "print_job_failed", "The given-up document was not said");
+  core.closed(); require(removes == 1, "The printer stayed after the end");
+}
+// The controller over a lost channel: the printer stays, what is printed meanwhile waits, and every end still ends.
+struct HeldPrinter {
+  FakeSpooler spooler; std::mutex mutex; std::vector<Json> sent; std::vector<bool> ends; int claims = 0, releases = 0; PrintRedirection printer;
+  explicit HeldPrinter(std::chrono::milliseconds hold = printHold) {
+    PrintRedirection::Options options; options.spooler = spooler.access(); options.userSid = [](DWORD) { return std::optional<std::wstring>(userSid); };
+    options.storage = std::filesystem::temp_directory_path() / (L"multitap-print-hold-" + std::to_wstring(GetCurrentProcessId())); options.secureStorage = false; options.hold = hold;
+    options.defaultPrinter = [this](DWORD, const char* op) { std::lock_guard lock(mutex); if (!std::strcmp(op, "claim")) ++claims; if (!std::strcmp(op, "release")) ++releases; return uint32_t(0); };
+    options.send = [this](const std::string& text) { std::lock_guard lock(mutex); sent.push_back(JsonParser::parse(text)); return true; };
+    printer.onEnded([this](bool transient) { std::lock_guard lock(mutex); ends.push_back(transient); });
+    PrintEndOrderTestAccess::begin(printer, session, std::move(options)); say(ready(session, 1024, 2, 1 << 20)); require(saw("print.queue"), "The printer was not made");
+  }
+  void say(const std::string& frame) { PrintEndOrderTestAccess::receive(printer, frame); }
+  void print(const std::string& id, size_t size) { PrintEndOrderTestAccess::print(printer, memoryJob(id, std::vector<uint8_t>(size, 5))); }
+  static bool eventually(const std::function<bool()>& condition) { for (int i = 0; i < 400; ++i) { if (condition()) return true; Sleep(10); } return condition(); }
+  size_t count(const std::string& type, const std::string& id = {}) { std::lock_guard lock(mutex); return size_t(std::count_if(sent.begin(), sent.end(), [&](const Json& value) { return value.get("type").string() == type && (id.empty() || value.get("jobId").string() == id); })); }
+  bool saw(const std::string& type, const std::string& id = {}, size_t times = 1) { return eventually([&] { return count(type, id) == times; }); }
+  bool ended(const std::vector<bool>& wanted) { return eventually([&] { std::lock_guard lock(mutex); return ends == wanted; }); }
+  bool held() { return eventually([&] { return PrintEndOrderTestAccess::held(printer); }); }
+  bool attach() { return PrintEndOrderTestAccess::attach(printer); }
+  bool gone() { return eventually([&] { std::lock_guard lock(mutex); return releases == 1; }); }
+};
+void holdController() {
+  {
+    HeldPrinter p; p.print("long", 5000); require(p.saw("print.chunk", "long", 2), "The document did not begin");
+    p.say(printAway); p.say(printClosed); require(p.ended({true}) && p.held(), "The printer is not held");
+    p.print("later", 100); Sleep(60); require(p.count("print.job") == 1, "Something was sent without a channel");
+    // A dial that fails changes nothing.
+    require(p.attach(), "The next channel was not taken"); p.say(printClosed); require(p.ended({true, true}) && p.held(), "A failed dial ended the hold");
+    require(p.attach() && !p.attach(), "One channel was taken twice"); p.say(ready(session, 1024, 8, 1 << 20));
+    require(p.saw("print.end", "long") && p.saw("print.end", "later") && p.count("print.job", "long") == 2 && p.count("print.job", "later") == 1 && p.count("print.queue") == 2, "The documents did not go on");
+    // What the client said last counts, also when it came together with the end.
+    p.say(R"({"type":"print.ack","jobId":"long","offset":5000})"); p.say(R"({"type":"print.result","jobId":"later","result":"printed"})"); p.say(printClosed);
+    require(p.ended({true, true, true}) && p.held() && p.attach(), "The second loss was not held"); p.say(ready(session, 1024, 8, 1 << 20)); require(p.saw("print.queue", "", 3), "The second channel is not served"); Sleep(60);
+    require(p.count("print.job") == 3, "A document the client has went again");
+    { std::lock_guard lock(p.mutex); require(p.claims == 1 && p.releases == 0, "The default printer changed hands while the printer stayed"); }
+    require(p.spooler.hasPrinter(printQueueName), "The printer went with a channel");
+    // The session ends while the printer waits.
+    p.say(printClosed); require(p.held(), "The third loss was not held"); const auto at = GetTickCount64(); p.printer.stop();
+    require(GetTickCount64() - at < 2000 && p.gone() && !p.spooler.hasPrinter(printQueueName) && p.spooler.ports.empty() && p.ends.size() == 4, "The printer stayed after the session");
+  }
+  {
+    HeldPrinter p(std::chrono::milliseconds(120)); p.print("first", 5000); require(p.saw("print.job", "first"), "The document did not begin"); p.say(printClosed); require(p.held(), "The printer is not held"); p.print("second", 100);
+    require(p.gone() && p.ended({true}) && !p.attach(), "The hold did not end"); p.printer.stop(); require(!p.spooler.hasPrinter(printQueueName) && PrintEndOrderTestAccess::carried(p.printer) == 1, "A printer or a document's loss was left behind");
+  }
+  for (const auto& last : {std::pair<const char*, bool>{printRevoked, false}, {R"({"type":"print.error","reason":"print_timeout"})", true}, {R"({"type":"print.nonsense"})", true}}) {
+    HeldPrinter p; p.say(last.first); if (std::string(last.first).find("nonsense") != std::string::npos) { Sleep(30); p.say(printClosed); require(p.held(), "An unknown message ended the printer"); continue; }
+    require(p.ended({last.second}) && p.gone() && !PrintEndOrderTestAccess::held(p.printer), "A final end was held");
+  }
+}
+
 int main(int argc, char** argv) {
   const bool endOnly = argc == 2 && std::strcmp(argv[1], "--end-order-only") == 0;
   if (argc != 1 && !endOnly) return 2;
   WSADATA data{}; if (!endOnly && WSAStartup(MAKEWORD(2, 2), &data)) return 2;
   const struct { const char* name; void (*run)(); } cases[] = {{"grant", grant}, {"titles", titles}, {"security", security}, {"lifecycle", lifecycle}, {"session-core", sessionCore}, {"session-unsent", sessionUnsent},
-                                                                {"session-limits", sessionLimits}, {"storage", storage}, {"listener", listener}, {"probes", probes},
+                                                                {"session-limits", sessionLimits}, {"storage", storage}, {"listener", listener}, {"hold-core", holdCore}, {"hold-controller", holdController}, {"probes", probes},
                                                                 {"end-revoked", endRevoked}, {"end-sticky", endSticky}, {"end-transient", endTransient}, {"end-local", endLocal}};
   unsigned passed = 0, failed = 0;
   for (const auto& value : cases) {

@@ -207,6 +207,13 @@ test('A granted session carries print-v1 to the client and the Host; a job reach
   hostPrint.json({ type: 'print.chunk', jobId: 'job-2', offset: 0, data: small.toString('base64') });
   hostPrint.json({ type: 'print.end', jobId: 'job-2', sha256: digest(small) });
   await printClient.take(value => value.type === 'print.end' && value.jobId === 'job-2');
+  // The acknowledgement of a whole document comes after its end and still reaches the Host, once; a wrong or
+  // repeated one is dropped without closing anything.
+  for (const offset of [small.length + 1, -1, 1.5, small.length, small.length, 3]) printClient.json({ type: 'print.ack', jobId: 'job-2', offset });
+  assert.deepEqual(await hostPrint.take(value => value.type === 'print.ack'), { type: 'print.ack', jobId: 'job-2', offset: small.length });
+  printClient.json({ type: 'print.result', jobId: 'job-2', result: 'saved' });
+  const next = await hostPrint.take(value => value.type === 'print.ack' || value.type === 'print.result');
+  assert.deepEqual(next, { type: 'print.result', jobId: 'job-2', result: 'saved' });
   // The stream itself is untouched.
   controller.json({ type: 'ping', id: 'still-streaming' }); await host.take(value => value.type === 'ping');
 });

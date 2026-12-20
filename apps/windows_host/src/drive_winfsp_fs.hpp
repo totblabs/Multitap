@@ -252,14 +252,11 @@ class ShareFs {
       if (readOnly_) return;
       Call c; c.op = Op::remove; c.share = options_.shareId; c.path = file->path;
       (void)call(std::move(c)); clearCaches();
-      return;
     }
-    bool flush = false; uint64_t mutation; { std::lock_guard lock(file->mutex); flush = file->dirty; mutation = file->mutation; }
-    if (flush && !file->dir) {
-      Call c; c.op = Op::flush; c.share = options_.shareId; c.path = file->path;
-      const Result r = call(std::move(c));
-      if (r.ok()) { std::lock_guard lock(file->mutex); if (file->mutation == mutation) file->dirty = false; }
-    }
+    // Every write was answered by the PC before the program heard of it, so a
+    // closed file is whole there. As on a local disk, only a program that asks
+    // (FlushFileBuffers) waits for the PC's disk: waiting at every close took
+    // most of the time of a small file.
   }
   VOID close(File* file) {
     if (!file) return;

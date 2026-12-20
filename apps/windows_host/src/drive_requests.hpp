@@ -4,6 +4,17 @@
 // write) with a strictly increasing id, at most 8 in flight (the relay's
 // bound; more submitters wait), answered by the client's drive.response or
 // binary kind-1 read data. A closed channel answers drive_unavailable.
+//
+// keep(true), drive-hold-v1: a lost channel keeps the calls. They wait, and
+// resume() sends them again on the session's next channel with fresh ids. One
+// that had been sent may have been done already; its second answer is read so:
+//   * reads, writes (they name their offset), setsize, touch and flush give
+//     the same result twice;
+//   * deleting what is gone is done;
+//   * "exists" for a new entry is done when it is what was asked for: a
+//     folder, or a file that is still empty;
+//   * a rename whose source is gone is done when the target is there.
+// The last two ask the PC once more (a stat) before they answer.
 #include "drive_dav.hpp"
 
 namespace host::drive {
@@ -53,20 +64,18 @@ class Requests final : public Backend {
  public:
   using SendText = std::function<bool(std::string)>;
   using SendBinary = std::function<bool(std::vector<uint8_t>)>;
+  // A kept call older than this is answered as failed instead of sent again: its
+  // program was told so by then (fs::Options::callTimeout), and a write must not land after that.
+  static constexpr std::chrono::milliseconds resendLimit{60000};
   Requests(SendText text, SendBinary binary, std::chrono::milliseconds slotWait = std::chrono::seconds(65)) : text_(std::move(text)), binary_(std::move(binary)), slotWait_(slotWait) {}
   ~Requests() override { close(); }
   std::future<Result> submit(Call call) override {
     std::unique_lock lock(mutex_);
-    if (!slots_.wait_for(lock, slotWait_, [this] { return closed_ || pending_.size() < maxInFlight; })) return readyResult("drive_timeout");
-    if (closed_) return readyResult("drive_unavailable");
-    if (lastId_ == 0xffffffffu) return readyResult("drive_unavailable");
-    const uint32_t id = ++lastId_;
-    auto& pending = pending_[id];
-    pending.op = call.op; pending.length = call.length; pending.cursor = call.cursor; pending.root = call.path.empty();
+    if (!slots_.wait_for(lock, slotWait_, [this] { return closed_ || refusing_ || pending_.size() < maxInFlight; })) return readyResult("drive_timeout");
+    if (closed_ || refusing_ || lastId_ == 0xffffffffu) return readyResult("drive_unavailable");
+    Pending pending; pending.call = std::move(call); pending.since = std::chrono::steady_clock::now();
     auto future = pending.promise.get_future();
-    // Ids must reach the relay in order: assigned and queued under one lock.
-    const bool sent = call.op == Op::write ? binary_(writeFrame(id, call)) : text_(requestJson(id, call));
-    if (!sent) { Result result; result.error = "drive_unavailable"; pending.promise.set_value(std::move(result)); pending_.erase(id); slots_.notify_all(); }
+    if (parked_) pending_.emplace(++lastId_, std::move(pending)); else dispatch(std::move(pending));
     return future;
   }
   // false: a message outside the contract (the caller ends the channel).
@@ -76,20 +85,21 @@ class Requests final : public Backend {
     std::lock_guard lock(mutex_);
     const auto found = pending_.find(uint32_t(id.number()));
     if (found == pending_.end()) return false;
+    const auto& call = found->second.call; const Op op = found->second.question == Question::none ? call.op : Op::stat;
     Result result; const auto* ok = std::get_if<bool>(&value.get("ok").value);
     if (!ok) return false;
     if (!*ok) { result.error = value.get("error").string(); if (!errorCode(result.error)) return false; }
     else {
-      if (found->second.op == Op::read) return false;
-      if (found->second.op == Op::stat && !parseEntry(value.get("entry"), found->second.root, result.entry)) return false;
-      if (found->second.op == Op::list) {
+      if (op == Op::read) return false;
+      if (op == Op::stat && !parseEntry(value.get("entry"), call.path.empty(), result.entry)) return false;
+      if (op == Op::list) {
         const auto* entries = std::get_if<Json::Array>(&value.get("entries").value);
         if (!entries || entries->size() > 256) return false;
         for (const auto& item : *entries) { Entry entry; if (!parseEntry(item, false, entry)) return false; result.entries.push_back(std::move(entry)); }
-        if (std::holds_alternative<double>(value.get("next").value)) { if (!integerIn(value.get("next"), double(found->second.cursor) + 1, 4294967295.0)) return false; result.next = uint32_t(value.get("next").number()); }
+        if (std::holds_alternative<double>(value.get("next").value)) { if (!integerIn(value.get("next"), double(call.cursor) + 1, 4294967295.0)) return false; result.next = uint32_t(value.get("next").number()); }
       }
     }
-    found->second.promise.set_value(std::move(result)); pending_.erase(found); slots_.notify_all();
+    settle(found, std::move(result));
     return true;
   }
   bool receiveBinary(const std::vector<uint8_t>& data) {
@@ -97,21 +107,71 @@ class Requests final : public Backend {
     const uint32_t id = uint32_t(data[1]) | uint32_t(data[2]) << 8 | uint32_t(data[3]) << 16 | uint32_t(data[4]) << 24;
     std::lock_guard lock(mutex_);
     const auto found = pending_.find(id);
-    if (found == pending_.end() || found->second.op != Op::read || data.size() - 5 > found->second.length) return false;
+    if (found == pending_.end() || found->second.call.op != Op::read || data.size() - 5 > found->second.call.length) return false;
     Result result; result.data.assign(data.begin() + 5, data.end());
-    found->second.promise.set_value(std::move(result)); pending_.erase(found); slots_.notify_all();
+    settle(found, std::move(result));
     return true;
   }
-  void close() {
+  // For good: every call, waiting or later, is answered drive_unavailable.
+  void close() { std::lock_guard lock(mutex_); closed_ = true; failAll(); }
+  // drive-hold-v1. Whether a call that cannot be sent waits for the next channel.
+  void keep(bool value, std::chrono::milliseconds limit = resendLimit) { std::lock_guard lock(mutex_); keeps_ = value; limit_ = limit; }
+  // The channel is lost: calls wait from here on.
+  void park() { std::lock_guard lock(mutex_); if (!closed_ && !refusing_) parked_ = true; }
+  // The wait is over without a channel: what waits fails, and so does every call until resume().
+  void refuse() { std::lock_guard lock(mutex_); if (closed_) return; refusing_ = true; parked_ = false; failAll(); }
+  // The next channel takes requests: what waits is sent, in the order it was asked. How many had been sent before.
+  size_t resume() {
     std::lock_guard lock(mutex_);
-    closed_ = true;
-    for (auto& [id, pending] : pending_) { (void)id; Result result; result.error = "drive_unavailable"; pending.promise.set_value(std::move(result)); }
-    pending_.clear(); slots_.notify_all();
+    if (closed_) return 0;
+    parked_ = refusing_ = false;
+    std::map<uint32_t, Pending> waiting; waiting.swap(pending_);
+    const auto now = std::chrono::steady_clock::now(); size_t again = 0;
+    for (auto& [id, pending] : waiting) {
+      (void)id; pending.question = Question::none;
+      if (now - pending.since >= limit_) { Result result; result.error = "drive_timeout"; pending.promise.set_value(std::move(result)); continue; }
+      if (pending.sent) { pending.again = true; ++again; }
+      if (parked_) pending_.emplace(++lastId_, std::move(pending)); else dispatch(std::move(pending));
+    }
+    slots_.notify_all();
+    return again;
   }
   size_t inFlight() { std::lock_guard lock(mutex_); return pending_.size(); }
  private:
-  struct Pending { Op op = Op::stat; uint32_t length = 0, cursor = 0; bool root = false; std::promise<Result> promise; };
-  SendText text_; SendBinary binary_; std::chrono::milliseconds slotWait_;
-  std::mutex mutex_; std::condition_variable slots_; bool closed_ = false; uint32_t lastId_ = 0; std::map<uint32_t, Pending> pending_;
+  // What a second answer left open: is the target there, is the source still there.
+  enum class Question { none, target, source };
+  struct Pending { Call call; std::promise<Result> promise; std::chrono::steady_clock::time_point since; bool sent = false, again = false; Question question = Question::none; std::string error; };
+  SendText text_; SendBinary binary_; std::chrono::milliseconds slotWait_, limit_ = resendLimit;
+  std::mutex mutex_; std::condition_variable slots_; bool closed_ = false, keeps_ = false, parked_ = false, refusing_ = false; uint32_t lastId_ = 0; std::map<uint32_t, Pending> pending_;
+  // Ids must reach the relay in order: assigned and queued under one lock (the caller's).
+  void dispatch(Pending pending) {
+    const uint32_t id = ++lastId_; const auto& call = pending.call; bool sent;
+    if (pending.question != Question::none) { Call stat; stat.op = Op::stat; stat.share = call.share; stat.path = pending.question == Question::target && call.op == Op::rename ? call.to : call.path; sent = text_(requestJson(id, stat)); }
+    else sent = call.op == Op::write ? binary_(writeFrame(id, call)) : text_(requestJson(id, call));
+    if (!sent && !keeps_) { Result result; result.error = "drive_unavailable"; pending.promise.set_value(std::move(result)); slots_.notify_all(); return; }
+    if (sent) pending.sent = true; else parked_ = true;
+    pending_.emplace(id, std::move(pending));
+  }
+  void settle(std::map<uint32_t, Pending>::iterator found, Result result) {
+    Pending pending = std::move(found->second); pending_.erase(found);
+    const auto op = pending.call.op;
+    if (pending.question != Question::none) {
+      const bool done = pending.question == Question::source ? result.error == "drive_not_found"
+        : result.ok() && (op == Op::rename || (result.entry.dir == pending.call.dir && !result.entry.size));
+      Result answer; if (!done) answer.error = pending.error;
+      result = std::move(answer);
+    } else if (pending.again && !result.ok()) {
+      if (op == Op::remove && result.error == "drive_not_found") result.error.clear();
+      else if (op == Op::create && result.error == "drive_exists") pending.question = Question::target;
+      else if (op == Op::rename && result.error == "drive_not_found") pending.question = Question::target;
+      else if (op == Op::rename && result.error == "drive_exists") pending.question = Question::source;
+      if (pending.question != Question::none) { pending.error = result.error; dispatch(std::move(pending)); return; }
+    }
+    pending.promise.set_value(std::move(result)); slots_.notify_all();
+  }
+  void failAll() {
+    for (auto& [id, pending] : pending_) { (void)id; Result result; result.error = "drive_unavailable"; pending.promise.set_value(std::move(result)); }
+    pending_.clear(); slots_.notify_all();
+  }
 };
 }

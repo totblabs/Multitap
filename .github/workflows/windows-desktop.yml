@@ -175,7 +175,8 @@ jobs:
   pictures:
     name: The pictures
     needs: host
-    if: ${{ !cancelled() && needs.host.result != 'skipped' }}
+    # The shared folder and the printer are looked at through the app; nobody keeps the stream's own pictures then.
+    if: ${{ !cancelled() && !inputs.devices && needs.host.result != 'skipped' }}
     runs-on: ubuntu-24.04
     timeout-minutes: 10
     permissions:
