@@ -74,7 +74,7 @@ class RemoteInput {
   // On the window thread, without the lock. Not all: what was clicked before a
   // key that waited long comes first.
   void Deliver(bool all);
-  static bool MouseBefore(DWORD time);
+  bool InputBefore(DWORD time);
   static LRESULT CALLBACK MailProc(HWND window, UINT message, WPARAM wparam, LPARAM lparam);
 
   // Under the lock; captured_ is read without it.
@@ -93,7 +93,7 @@ class RemoteInput {
   HWND mail_ = nullptr;  // where the hook's thread says that something waits
 
   // Of the window thread alone.
-  int delivering_ = 0;
+  int delivering_ = 0;  // a key, or what was put in before it
   DWORD longest_wait_ = 0;
   Callback callback_;
 };

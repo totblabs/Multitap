@@ -34,6 +34,14 @@ struct RemoteInputTestPeer {
     key.flags = down ? 0 : LLKHF_UP;
     return Take(input, down ? WM_KEYDOWN : WM_KEYUP, key);
   }
+  // The same, made at a given time.
+  static bool LateAt(RemoteInput& input, DWORD time, UINT vk, UINT scan, bool down) {
+    { RemoteInput::Lock lock; input.key_time_ = time; }
+    const bool taken = Late(input, vk, scan, down);
+    RemoteInput::Lock lock;
+    input.key_time_ = 0;
+    return taken;
+  }
   static void Deliver(RemoteInput& input) { input.Deliver(true); }
   // A capture without a hook: what Windows has down is given.
   static void Begin(RemoteInput& input) { RemoteInput::Lock lock; input.Begin({}); }
@@ -512,6 +520,26 @@ void KeysThatWait() {
   Peer::Deliver(input);
   Check(events.size() == 6 && Down(events[2]) && !Down(events[3]) && Down(events[4]) && !Down(events[5]),
         "A second press during a pause was lost");
+
+  // Five seconds without an answer: from then on Windows gets the keys, except
+  // the release of one that the desktop has down.
+  events.clear();
+  Check(Peer::LateAt(input, 1000, 'A', 0x1e, true) && Peer::LateAt(input, 1100, 'A', 0x1e, false) &&
+        Peer::LateAt(input, 5999, 'B', 0x30, true), "A key was given up too early");
+  Check(!Peer::LateAt(input, 6000, VK_LMENU, 0x38, true) && !Peer::LateAt(input, 6100, VK_TAB, 0x0f, true) &&
+        !Peer::LateAt(input, 6200, VK_TAB, 0x0f, false) && !Peer::LateAt(input, 6300, VK_LMENU, 0x38, false),
+        "A window that does not answer kept Alt+Tab");
+  Check(Peer::LateAt(input, 6400, 'B', 0x30, false), "A release for the desktop went to Windows");
+  Check(!Peer::LateAt(input, 6500, VK_LSHIFT, 0x2a, true), "A window that does not answer kept Shift");
+  Peer::Deliver(input);
+  Check(events.size() == 4 && Number(events[0], "vk") == 'A' && Number(events[2], "vk") == 'B' && Down(events[2]) && !Down(events[3]),
+        "What was typed before the limit was not told");
+  // It answers again with Shift still down: the desktop hears of Shift with the next key.
+  Check(Peer::LateAt(input, 6600, 'C', 0x2e, true) && Peer::LateAt(input, 6700, 'C', 0x2e, false) &&
+        !Peer::LateAt(input, 6800, VK_LSHIFT, 0x2a, false), "The keyboard did not come back");
+  Peer::Deliver(input);
+  Check(events.size() == 8 && Number(events[4], "vk") == VK_LSHIFT && Down(events[4]) && Number(events[5], "vk") == 'C' &&
+        Number(events[7], "vk") == VK_LSHIFT && !Down(events[7]), "Shift held over a pause was lost");
 
   // Another window came to the front: what was typed here is told, then the end.
   events.clear();

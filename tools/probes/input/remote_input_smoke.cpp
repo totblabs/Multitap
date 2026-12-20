@@ -47,6 +47,11 @@ LRESULT CALLBACK WindowProc(HWND window, UINT message, WPARAM wparam, LPARAM lpa
   if (message == WM_KEYDOWN || message == WM_KEYUP) {
     if (wparam == VK_F24) ++received_f24;
   }
+  if (message == WM_INPUT) {
+    RAWINPUT raw{}; UINT size = sizeof(raw);
+    if (GetRawInputData(reinterpret_cast<HRAWINPUT>(lparam), RID_INPUT, &raw, &size, sizeof(RAWINPUTHEADER)) != UINT(-1) &&
+        raw.header.dwType == RIM_TYPEMOUSE && (raw.data.mouse.lLastX || raw.data.mouse.lLastY)) order += 'm';
+  }
   if (message == WM_LBUTTONDOWN) order += 'd';
   if (message == WM_LBUTTONUP) order += 'u';
   if (message == WM_ACTIVATEAPP && !wparam && current) {
@@ -224,6 +229,30 @@ int wmain(int argc, wchar_t** argv) {
       ReleaseF24();
       std::cout << "order after a hold: " << order << '\n';
       Check(order == "duKkKkduKk", "Clicks and keys of a hold were told out of order");
+
+      // With the mouse locked its movement comes raw: aim, click, key.
+      RAWINPUTDEVICE mouse{1, 2, 0, window};
+      Check(RegisterRawInputDevices(&mouse, 1, sizeof(mouse)) != FALSE, "Raw mouse registration failed");
+      Pump(); order.clear();
+      std::thread aim([&] {
+        Sleep(100);
+        INPUT move{}; move.type = INPUT_MOUSE; move.mi.dwFlags = MOUSEEVENTF_MOVE; move.mi.dx = 5;
+        SendInput(1, &move, sizeof(INPUT)); Sleep(60);
+        INPUT press{}; press.type = INPUT_MOUSE; press.mi.dwFlags = MOUSEEVENTF_LEFTDOWN; SendInput(1, &press, sizeof(INPUT)); Sleep(60);
+        press.mi.dwFlags = MOUSEEVENTF_LEFTUP; SendInput(1, &press, sizeof(INPUT)); Sleep(60);
+        for (const DWORD flags : {DWORD(0), DWORD(KEYEVENTF_KEYUP)}) {
+          INPUT f24{}; f24.type = INPUT_KEYBOARD; f24.ki.wVk = VK_F24; f24.ki.dwFlags = flags;
+          SendInput(1, &f24, sizeof(INPUT)); Sleep(60);
+        }
+      });
+      Sleep(900);
+      aim.join();
+      Wait([&] { return order.size() >= 5; }, 2000);
+      ReleaseF24();
+      mouse.dwFlags = RIDEV_REMOVE; mouse.hwndTarget = nullptr;
+      RegisterRawInputDevices(&mouse, 1, sizeof(mouse));
+      std::cout << "order of aim, click and key: " << order << '\n';
+      Check(order == "mduKk", "A click overtook the movement before it");
       input.TakeLongestWait();
     }
 
@@ -283,6 +312,32 @@ int wmain(int argc, wchar_t** argv) {
     Check(deactivations > 0 && events.size() == before_focus + 2 &&
           Type(events[before_focus]) == "input.reset" && Type(events.back()) == "capture.released", "Focus loss did not emit reset/release");
     Check(!input.Capture(window, true), "Background QA window acquired keyboard hook");
+
+    // A key, then another program comes to the front, all while this thread
+    // stands still: the key is told, then the end, once each.
+    SetForegroundWindow(window);
+    Check(Wait([&] { return GetForegroundWindow() == window; }), "QA window could not regain foreground");
+    capture();
+    const size_t before_switch = events.size();
+    std::thread switcher([&] {
+      Sleep(50);
+      for (const DWORD flags : {DWORD(0), DWORD(KEYEVENTF_KEYUP)}) {
+        INPUT f24{}; f24.type = INPUT_KEYBOARD; f24.ki.wVk = VK_F24; f24.ki.dwFlags = flags;
+        SendInput(1, &f24, sizeof(INPUT)); Sleep(30);
+      }
+      AllowSetForegroundWindow(child.dwProcessId);
+      PostMessageW(peer_window, WM_APP + 2, 0, 0);
+    });
+    Sleep(900);
+    switcher.join();
+    Check(events.size() == before_switch, "A key called back from another thread");
+    Check(Wait([&] { return events.size() >= before_switch + 4; }, 1500), "A key or the end was lost when another program took the front");
+    Pump();
+    ReleaseF24();
+    Check(GetForegroundWindow() == peer_window && events.size() == before_switch + 4 && !Peer::Installed(input) &&
+          Type(events[before_switch]) == "input" && Type(events[before_switch + 1]) == "input" &&
+          Type(events[before_switch + 2]) == "input.reset" && Type(events.back()) == "capture.released",
+          "A key before another program took the front was told wrong");
     PostMessageW(peer_window, WM_CLOSE, 0, 0);
     Check(Wait([&] { return WaitForSingleObject(child.hProcess, 0) == WAIT_OBJECT_0; }), "QA peer did not exit");
     SetForegroundWindow(window);
@@ -292,7 +347,7 @@ int wmain(int argc, wchar_t** argv) {
     std::cout << "PASS actualHookRegistration=1 injectedF24PassThrough=2 actualOwnProcessFocusRelease=1 "
                  "idempotentUnhook=1 simulatedKoreanVkScan=3 simulatedWinAltTabCtrlShiftEsc=1 "
                  "simulatedRepeat=4 simulatedTrackedModifierRelease=1 simulatedLoneCtrlAltKept=1 "
-                 "heldF24ReleaseToWindows=1 keysDuringHold=10 "
+                 "heldF24ReleaseToWindows=1 keysDuringHold=10 keysBeforeSwitch=2 "
                  "physicalKeysTested=0\n";
     CloseHandle(child.hThread); CloseHandle(child.hProcess);
     DestroyWindow(window); return 0;

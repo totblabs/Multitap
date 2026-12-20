@@ -6,6 +6,8 @@ using V = flutter::EncodableValue;
 namespace {
 constexpr UINT kSync = WM_APP + 1, kMail = WM_APP + 2;
 constexpr DWORD kLateMs = 100;
+// As Windows itself counts a window that does not answer.
+constexpr DWORD kStuckMs = 5000;
 }  // namespace
 
 // The hook and its thread, kept for the life of the process: the thread takes
@@ -26,13 +28,12 @@ class KeyboardHook {
         const ULONGLONG now = GetTickCount64();
         WaitForSingleObject(settled_event_, now < until ? static_cast<DWORD>(until - now) : 0);
         Lock lock;
-        if (settled_ >= serial && active_ == input) return true;
-        if (settled_ >= serial) break;
-        if (now >= until) break;
+        if (settled_ >= serial || now >= until) break;
       }
     }
     Lock lock;
-    if (wanted_ == input) { wanted_ = nullptr; ++serial_; }
+    if (active_ == input) return true;
+    Remove(input);
     return false;
   }
   // With the lock, on either thread. No key goes to `input` from here on.
@@ -137,7 +138,7 @@ bool RemoteInput::Capture(HWND window, bool enabled) {
   if (!enabled) {
     {
       Lock lock;
-      // Ended by what a key led to: the rest of it belongs to nobody.
+      // Ended by what a key or an earlier click led to: the rest belongs to nobody.
       if (delivering_) waiting_.erase(std::remove_if(waiting_.begin(), waiting_.end(), [](const Event& event) { return event.key; }), waiting_.end());
       Release();
     }
@@ -196,7 +197,7 @@ void RemoteInput::Emit(flutter::EncodableMap value, UINT held) {
   if (mail_) PostMessageW(mail_, kMail, 0, 0);
 }
 void RemoteInput::Deliver(bool all) {
-  ++delivering_;
+  bool late = false;  // and so are the keys after a late one
   for (;;) {
     DWORD time = 0;
     {
@@ -205,23 +206,45 @@ void RemoteInput::Deliver(bool all) {
       time = waiting_.front().time;
     }
     const DWORD waited = time ? GetTickCount() - time : 0;
-    if (!all && waited >= kLateMs && MouseBefore(time)) continue;
-    longest_wait_ = std::max(longest_wait_, waited);
+    late = late || waited >= kLateMs;
+    if (!all && time && late && InputBefore(time)) continue;
     Event event;
-    { Lock lock; event = std::move(waiting_.front()); waiting_.pop_front(); }
+    {
+      Lock lock;
+      // Looking at the mouse can end the capture and tell everything.
+      if (waiting_.empty()) break;
+      event = std::move(waiting_.front());
+      waiting_.pop_front();
+    }
+    longest_wait_ = std::max(longest_wait_, waited);
+    ++delivering_;
     callback_(std::move(event.value));
+    --delivering_;
+  }
+}
+// This thread was busy, and Windows hands out what was posted before what was
+// put in. A click made before the key goes before it: text belongs where the
+// click put it. The first and the last message are those of the mouse (its raw
+// movement too), pen and touch; what else lies between them is not input, which
+// PM_QS_INPUT leaves alone, or a key this hook did not take.
+bool RemoteInput::InputBefore(DWORD time) {
+  // A window moved or sized by its frame and an open menu read the mouse in a
+  // loop of their own, which must see each message itself.
+  GUITHREADINFO gui{};
+  gui.cbSize = sizeof(gui);
+  if (!GetGUIThreadInfo(GetCurrentThreadId(), &gui) ||
+      (gui.flags & (GUI_INMOVESIZE | GUI_INMENUMODE | GUI_SYSTEMMENUMODE | GUI_POPUPMENUMODE))) return false;
+  MSG input{};
+  // This can bring the news that another window is in front: what was typed
+  // before that is told (Capture).
+  if (!PeekMessageW(&input, nullptr, WM_INPUT, WM_POINTERROUTEDRELEASED, PM_NOREMOVE | PM_QS_INPUT) ||
+      static_cast<LONG>(time - input.time) <= 0) return false;
+  ++delivering_;
+  if (PeekMessageW(&input, nullptr, WM_INPUT, WM_POINTERROUTEDRELEASED, PM_REMOVE | PM_QS_INPUT)) {
+    TranslateMessage(&input);
+    DispatchMessageW(&input);
   }
   --delivering_;
-}
-// This thread was busy, and Windows hands out what was posted before what the
-// mouse did. A click made before the key goes before it: text belongs where
-// the click put it.
-bool RemoteInput::MouseBefore(DWORD time) {
-  MSG mouse{};
-  if (!PeekMessageW(&mouse, nullptr, WM_MOUSEFIRST, WM_MOUSELAST, PM_NOREMOVE | PM_QS_INPUT) ||
-      static_cast<LONG>(time - mouse.time) <= 0 ||
-      !PeekMessageW(&mouse, nullptr, WM_MOUSEFIRST, WM_MOUSELAST, PM_REMOVE | PM_QS_INPUT)) return false;
-  DispatchMessageW(&mouse);
   return true;
 }
 LRESULT CALLBACK RemoteInput::MailProc(HWND window, UINT message, WPARAM wparam, LPARAM lparam) {
@@ -241,6 +264,13 @@ bool RemoteInput::HandleKey(WPARAM message, const KBDLLHOOKSTRUCT& key, bool for
       message != WM_KEYUP && message != WM_SYSKEYUP) return false;
   if (!foreground) { Release(); return false; }
   const bool down = message == WM_KEYDOWN || message == WM_SYSKEYDOWN;
+  // The window thread does not answer: Windows gets the keyboard back, so that
+  // Alt+Tab and Ctrl+Shift+Esc work. A key the desktop has down comes up there.
+  if (!waiting_.empty() && waiting_.front().time && key_time_ - waiting_.front().time >= kStuckMs &&
+      (key.vkCode >= pressed_.size() || !pressed_[key.vkCode])) {
+    if (key.vkCode < outside_.size()) outside_[key.vkCode] = down;
+    return false;
+  }
   if (key.vkCode == VK_PACKET) return HandleTextPacket(key, down);
   // Ordinary editing/modifier keys interrupt a partial Unicode scalar.
   text_high_surrogate_ = 0;
