@@ -35,10 +35,14 @@ VM app -> "Multitap 프린터 (PC)" (in-box Print To PDF driver, loopback RAW po
 * While the channel is open the queue is the session user's default printer,
   so an ordinary Print goes to the PC. The default is a per-user setting, so a
   helper started with that user's token (`MultitapHost.exe --print-default`)
-  saves the previous default in a per-user record, sets the queue and restores
-  the previous default when the channel ends, but only if the default is still
-  the Multitap queue: a default the user picked meanwhile stays. A record left by
-  a crash is settled at the next claim or Host start. "Windows가 기본 프린터
+  writes the user's default into a per-user record before the queue is made,
+  sets the queue and restores the saved default when the channel ends, but only
+  if the default is still the Multitap queue: a default the user picked meanwhile
+  stays. Windows is asked for the default only before the queue is there: for a
+  user without one, or with one whose printer is gone, it picks a printer itself,
+  and that must not be ours. A record left by a crash or a Host update is settled
+  at the next Host start or connection: the saved default returns where the
+  setting still names the queue that is gone. "Windows가 기본 프린터
   관리" (`LegacyDefaultPrinterMode`) is left as the user has it
   (`apps/windows_host/src/print_default.hpp`).
 * Layout settings are the PC printer's own defaults: paper source, colour and
@@ -65,8 +69,10 @@ hardening and is never changed.
 
 * Host: `hostAction 242` with a fixed `stage`
   (`apps/windows_host/src/print_redirection.hpp`, `PrintStage`). Stages 27-31
-  are the default-printer steps: 27 claimed, 28 restored, 29 kept (the user had
-  chosen another default), 30 failed, 31 recovered after a crash. Stage 32 is a
+  are the default-printer steps: 27 claimed, 28 restored, 29 left as it is
+  (`error`: 9 no earlier default was known, 10 its printer is gone, 11 the
+  default is not our queue any more, 12 the record was unusable), 30 failed,
+  31 recovered after a crash. Stage 32 is a
   printer that went on after a lost channel (`expected`: documents sent again),
   33 a held printer whose time was over (`expected`: documents dropped). For stage 30
   `error` is the reason (`print_default.hpp`, `DefaultFailure`: 1 no Windows
@@ -90,7 +96,7 @@ hardening and is never changed.
 | The Host's temporary storage is full or unusable | Read to its end and declined | `VM에 문서를 보관할 공간이 없어 받지 못했어요.` |
 | Spooler stopped, PDF driver or TCP port monitor missing | `print-v1` is not advertised (nothing is installed or started); the reason is said once | `이 VM에서는 PC로 인쇄할 수 없어요 · …` |
 | Another printer already has the name | Kept, never touched | `VM에 같은 이름의 다른 프린터가 있어 만들지 않았어요. …` |
-| The Host or session ends with a document in the spooler | The printer is removed (its documents purged); crash leftovers (printers on `Multitap_Print_<n>` ports, unused ports, stale document files) are removed at the next service start; the default is restored while the queue still exists | stages 2, 9, 28, 31 |
+| The Host or session ends with a document in the spooler | The printer is removed (its documents purged); crash leftovers (printers on `Multitap_Print_<n>` ports, unused ports, stale document files) are removed at the next service start; the user's default is restored then or at the next connection | stages 2, 9, 28, 31 |
 
 ### On the PC
 

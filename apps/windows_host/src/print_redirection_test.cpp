@@ -549,11 +549,11 @@ void holdCore() {
 }
 // The controller over a lost channel: the printer stays, what is printed meanwhile waits, and every end still ends.
 struct HeldPrinter {
-  FakeSpooler spooler; std::mutex mutex; std::vector<Json> sent; std::vector<bool> ends; int claims = 0, releases = 0; PrintRedirection printer;
+  FakeSpooler spooler; std::mutex mutex; std::vector<Json> sent; std::vector<bool> ends; int claims = 0, releases = 0; bool asked = false; PrintRedirection printer;
   explicit HeldPrinter(std::chrono::milliseconds hold = printHold) {
     PrintRedirection::Options options; options.spooler = spooler.access(); options.userSid = [](DWORD) { return std::optional<std::wstring>(userSid); };
     options.storage = std::filesystem::temp_directory_path() / (L"multitap-print-hold-" + std::to_wstring(GetCurrentProcessId())); options.secureStorage = false; options.hold = hold;
-    options.defaultPrinter = [this](DWORD, const char* op) { std::lock_guard lock(mutex); if (!std::strcmp(op, "claim")) ++claims; if (!std::strcmp(op, "release")) ++releases; return uint32_t(0); };
+    options.defaultPrinter = [this](DWORD, const char* op) { std::lock_guard lock(mutex); if (!std::strcmp(op, "prepare")) asked = !spooler.hasPrinter(printQueueName); if (!std::strcmp(op, "claim")) ++claims; if (!std::strcmp(op, "release")) ++releases; return uint32_t(0); };
     options.send = [this](const std::string& text) { std::lock_guard lock(mutex); sent.push_back(JsonParser::parse(text)); return true; };
     printer.onEnded([this](bool transient) { std::lock_guard lock(mutex); ends.push_back(transient); });
     PrintEndOrderTestAccess::begin(printer, session, std::move(options)); say(ready(session, 1024, 2, 1 << 20)); require(saw("print.queue"), "The printer was not made");
@@ -581,7 +581,7 @@ void holdController() {
     p.say(R"({"type":"print.ack","jobId":"long","offset":5000})"); p.say(R"({"type":"print.result","jobId":"later","result":"printed"})"); p.say(printClosed);
     require(p.ended({true, true, true}) && p.held() && p.attach(), "The second loss was not held"); p.say(ready(session, 1024, 8, 1 << 20)); require(p.saw("print.queue", "", 3), "The second channel is not served"); Sleep(60);
     require(p.count("print.job") == 3, "A document the client has went again");
-    { std::lock_guard lock(p.mutex); require(p.claims == 1 && p.releases == 0, "The default printer changed hands while the printer stayed"); }
+    { std::lock_guard lock(p.mutex); require(p.asked, "The default was not asked for before the queue was there"); require(p.claims == 1 && p.releases == 0, "The default printer changed hands while the printer stayed"); }
     require(p.spooler.hasPrinter(printQueueName), "The printer went with a channel");
     // The session ends while the printer waits.
     p.say(printClosed); require(p.held(), "The third loss was not held"); const auto at = GetTickCount64(); p.printer.stop();

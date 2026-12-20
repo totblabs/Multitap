@@ -93,7 +93,7 @@ inline void recordPrintEvent(PrintStage stage, bool ok, uint32_t error = 0, uint
 inline bool acceptPrintRecovery(uint32_t code) {
   if (code == uint32_t(DefaultPrinterResult::none)) return true;
   if (code == uint32_t(DefaultPrinterResult::kept) || code == uint32_t(DefaultPrinterResult::recovered)) {
-    recordPrintEvent(PrintStage(code), true); return true;
+    recordPrintEvent(PrintStage(code), true, code == uint32_t(DefaultPrinterResult::kept) ? printDefaultDetail().reason : 0); return true;
   }
   const bool failed = code == uint32_t(DefaultPrinterResult::failed);
   recordPrintEvent(PrintStage::defaultFailed, false, failed ? printDefaultDetail().reason : uint32_t(DefaultFailure::unexpected), 0, failed ? printDefaultDetail().win32 : 0);
@@ -1112,8 +1112,8 @@ class PrintRedirection {
   static void defaultResult(uint32_t code) {
     if (code >= uint32_t(PrintStage::defaultClaimed) && code <= uint32_t(PrintStage::defaultRecovered)) {
       const bool failed = code == uint32_t(PrintStage::defaultFailed);
-      // A failure carries its reason (DefaultFailure) and Windows error.
-      recordPrintEvent(PrintStage(code), !failed, failed ? printDefaultDetail().reason : 0, 0, failed ? printDefaultDetail().win32 : 0);
+      // A failure carries its reason (DefaultFailure) and Windows error; a default that stayed as it is, why.
+      recordPrintEvent(PrintStage(code), !failed, failed || code == uint32_t(PrintStage::defaultKept) ? printDefaultDetail().reason : 0, 0, failed ? printDefaultDetail().win32 : 0);
     }
   }
   void run() {
@@ -1135,7 +1135,7 @@ class PrintRedirection {
           [this](const char* reason) { { std::lock_guard lock(mutex_); if (skips_.size() < 16) skips_.push_back(reason); } wake_.notify_all(); }, budget);
       if (!port) { recordPrintEvent(PrintStage::listenerFailed, false, DWORD(WSAGetLastError())); return PrintSetup::failed; }
       const auto setup = keeper.install(*sid, port, [&] {
-        const auto result = options_.defaultPrinter ? options_.defaultPrinter(windowsSession_, "recover") : 0;
+        const auto result = options_.defaultPrinter ? options_.defaultPrinter(windowsSession_, "prepare") : 0;
         return acceptPrintRecovery(result);
       });
       if (setup != PrintSetup::ready) listener_.stop();
@@ -1224,7 +1224,7 @@ inline void removePrintLeftovers(HANDLE stopping) noexcept {
       const auto code = runPrintDefault(session, "recover");
       if (code >= uint32_t(PrintStage::defaultClaimed) && code <= uint32_t(PrintStage::defaultRecovered)) {
         const bool failed = code == uint32_t(PrintStage::defaultFailed);
-        recordPrintEvent(PrintStage(code), !failed, failed ? printDefaultDetail().reason : 0, 0, failed ? printDefaultDetail().win32 : 0);
+        recordPrintEvent(PrintStage(code), !failed, failed || code == uint32_t(PrintStage::defaultKept) ? printDefaultDetail().reason : 0, 0, failed ? printDefaultDetail().win32 : 0);
       }
     }
     if (removed) recordPrintEvent(PrintStage::leftovers, true, 0, removed);

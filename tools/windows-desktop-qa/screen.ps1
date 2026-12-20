@@ -12,6 +12,7 @@ public class ProbeScreen : Form {
   [DllImport("user32.dll")] static extern bool SetProcessDpiAwarenessContext(IntPtr value);
   public static void Aware() { SetProcessDpiAwarenessContext(new IntPtr(-4)); }
   [DllImport("user32.dll")] static extern int GetSystemMetrics(int index);
+  [DllImport("user32.dll")] static extern bool SetWindowPos(IntPtr window, IntPtr after, int x, int y, int w, int h, uint flags);
   // Asked of Windows each time: Screen.PrimaryScreen keeps what it read and misses a change that comes while this program starts.
   static Rectangle Whole { get { return new Rectangle(0, 0, GetSystemMetrics(0), GetSystemMetrics(1)); } }
   readonly string file; readonly bool small; readonly System.Windows.Forms.Timer timer = new System.Windows.Forms.Timer(); int step; Size last; Bitmap busy; readonly string busyFile;
@@ -30,7 +31,9 @@ public class ProbeScreen : Form {
     using (var g = Graphics.FromImage(p)) using (var font = new Font("Segoe UI", 11)) for (int y = 8; y < 400; y += 24) for (int x = y % 48 * 4; x < 2560; x += 330) g.DrawString("The quick brown fox " + x + " jumps over " + y, font, (x / 330 + y / 24) % 2 == 0 ? Brushes.White : Brushes.Black, x, y);
     return p;
   }
-  void Fit() { if (small && step % 30 == 0 && File.Exists(busyFile) != (busy != null)) { if (busy == null) busy = Detail(); else { busy.Dispose(); busy = null; } Invalidate(); }
+  // The small picture stays above the windows that open later, whatever Windows did to its place meanwhile.
+  void Fit() { if (small && step % 30 == 0 && IsHandleCreated) SetWindowPos(Handle, new IntPtr(-1), 0, 0, 0, 0, 0x13);
+    if (small && step % 30 == 0 && File.Exists(busyFile) != (busy != null)) { if (busy == null) busy = Detail(); else { busy.Dispose(); busy = null; } Invalidate(); }
     var b = Whole; var at = busy != null ? new Rectangle(b.X, b.Y, 640, 400) : small ? new Rectangle(b.X, b.Y, 240, 160) : b; if (Bounds != at) Bounds = at; if (last != b.Size) { last = b.Size; Line("{\"event\":\"size\",\"width\":" + b.Width + ",\"height\":" + b.Height + ",\"screens\":" + GetSystemMetrics(80) + "}"); Invalidate(); } }
   void Write(string what, int code, bool down) { Line("{\"event\":\"" + what + "\",\"code\":" + code + ",\"down\":" + (down ? "true" : "false") + "}"); }
   void Press(MouseEventArgs e, bool down) { Line("{\"event\":\"button\",\"button\":\"" + e.Button + "\",\"x\":" + e.X + ",\"y\":" + e.Y + ",\"down\":" + (down ? "true" : "false") + "}"); }
