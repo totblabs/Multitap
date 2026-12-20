@@ -161,7 +161,7 @@ void main() {
           await tester.pump(const Duration(milliseconds: 800));
           clipboard.end(
             code: 'clipboard_disk_full',
-            message: '받는 쪽 디스크 공간이 부족해요. 공간을 확보한 뒤 다시 시도하세요.',
+            message: '디스크 공간이 부족해서 옮기지 못했어요. PC와 데스크톱의 남은 공간을 확인해 주세요.',
           );
           await tester.pump();
         },

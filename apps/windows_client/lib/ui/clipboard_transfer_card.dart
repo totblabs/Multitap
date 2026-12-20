@@ -549,8 +549,11 @@ class ClipboardTransferController extends ChangeNotifier {
           ].join(' · ')
         : '';
     final destination = _destination?.confirmed;
-    // A deferred copy's list is being walked: the number of items found so far (a real count, no percentage).
-    final what = progress.listed != null
+    // A deferred copy's list is being walked: the number of items found so far (a real count, no percentage), or how much of the copied
+    // virtual files has been read.
+    final what = progress.listedBytes > 0
+        ? l10n.readingCopied(clipboardBytes(progress.listedBytes))
+        : progress.listed != null
         ? l10n.listingItems(groupDigits(progress.listed!))
         : stage == TransferStage.preparing
         ? l10n.preparing2

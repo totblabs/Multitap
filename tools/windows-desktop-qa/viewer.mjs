@@ -140,13 +140,16 @@ class Stream {
     const before = seen().length, last = (event, mine) => seen().slice(before).findLast(v => v.event === event && mine(v))?.down, down = () => [last('key', v => v.code === 70), last('button', v => v.button === 'Left')];
     const tell = on => { this.send({ type: 'input', event: 'key', vk: 70, scan: 33, down: on, extended: false, ...this.at() }); this.send({ type: 'input', event: 'button', button: 'left', down: on, ...this.at(0.25, 0.75) }); };
     tell(true); await until('a held key and button at the desktop', 8000, () => down().every(v => v === true));
-    return { letGo: () => tell(false), up: async () => (await until('the key and the button up at the desktop', 8000, () => down().every(v => v === false))).ms };
+    return { letGo: () => tell(false), stays: () => { if (!down().every(v => v === true)) throw Error('what is still held was let go of'); }, up: async () => (await until('the key and the button up at the desktop', 8000, () => down().every(v => v === false))).ms };
   }
-  // The Host's line breaks. holding: while a key and a button are down, and the person lets go of them before the Host is back.
-  async cutHost(holding = false) {
-    const held = holding && await this.hold(), away = this.resumings ?? 0, was = this.resumed ?? 0, from = now(); await act('cut-host');
-    if (held) { await until('session.resuming', 5000, () => this.live() && (this.resumings ?? 0) > away); held.letGo(); }
-    await until('session.resumed', 40_000, () => this.live() && (this.resumed ?? 0) > was); const ms = Math.round(now() - from), upMs = held && await held.up(); await this.pictures(20, 15_000); return held ? { resumedAfterMs: ms, upMs } : ms;
+  // The Host's line breaks while a key and a button are down. holding: 'lets go', the person lets go of them before the
+  // Host is back; 'keeps', afterwards (a drag goes on). Nothing is held without it.
+  async cutHost(holding = null) {
+    const held = holding && await this.hold(), away = this.resumings ?? 0, was = this.resumed ?? 0; if (held) await sleep(2000); const from = now(); await act('cut-host');
+    if (holding === 'lets go') { await until('session.resuming', 5000, () => this.live() && (this.resumings ?? 0) > away); held.letGo(); }
+    await until('session.resumed', 40_000, () => this.live() && (this.resumed ?? 0) > was); const ms = Math.round(now() - from); if (!held) { await this.pictures(20, 15_000); return ms; }
+    if (holding === 'keeps') { await this.pictures(20, 15_000); await sleep(1000); held.stays(); held.letGo(); }
+    const upMs = await held.up(); await this.pictures(20, 15_000); return { resumedAfterMs: ms, upMs };
   }
   // The server stops and another one starts `away` ms later. The viewer asks again as the apps do; the stream is the same one.
   async restart(away = 3000) {

@@ -76,6 +76,8 @@ struct ClipboardWorkerAccess {
   std::function<bool(const std::shared_ptr<clip::PullOffer>&)> offerCurrent=[](const std::shared_ptr<clip::PullOffer>& offer){return clip::pullOfferIsCurrent(offer);};
   // Clears the clipboard when (and only when) that offer is still on it; returns the sequence after clearing it, 0 when nothing was touched.
   std::function<DWORD(const std::shared_ptr<clip::PullOffer>&)> withdrawOffer=[](const std::shared_ptr<clip::PullOffer>& offer){return clip::withdrawPullOffer(offer);};
+  // A paste on the PC of copied virtual files that were not read at copy time (clip::stageDeferred).
+  std::function<std::shared_ptr<clip::StagedSource>(const clip::VirtualStageOptions&)> stageVirtual=[](const clip::VirtualStageOptions& options){return clip::stageVirtualFiles(nullptr,options);};
   clip::ChangeWatchAccess watch;
   // Which kinds of content are on the clipboard (a bit mask, diagnostics only; no content is read).
   std::function<uint32_t()> formats=[]{return clip::availableFormats();};
@@ -463,14 +465,19 @@ class ClipboardWorker {
     // Virtual files (zip contents, mail attachments) are staged under the private transfer parent, for pairs with the formats profile.
     clip::ReadOptions readOptions{textToLocal_.load(),filesToLocal_.load(),textToLocal_.load(),filesToLocal_.load(),true};readOptions.richBytes=L.maxRichBytes;
     if(expected){readOptions.expectedSequence=expected;readOptions.textImageOnly=textImageOnly;}
-    if(L.formats&&!textImageOnly){clip::VirtualStageOptions stage;stage.parent=transferParent_.empty()?clipboardTransferParent():transferParent_;stage.bounds=L.bounds();readOptions.virtualFiles=std::move(stage);}
+    if(L.formats&&!textImageOnly){clip::VirtualStageOptions stage;stage.parent=transferParent_.empty()?clipboardTransferParent():transferParent_;stage.bounds=L.bounds();
+      // A pair that can ask for the list when something is pasted: only a small, quick copy is read now.
+      if(L.pull&&L.onPaste&&deferred_)stage.eager=clip::VirtualStageOptions::Eager{clip::eagerManifestEntries,clip::eagerManifestBytes,clip::eagerVirtualTime,clip::eagerSmallVirtualTime};
+      readOptions.virtualFiles=std::move(stage);}
     // Automatic sharing (a settled, sequence-bound read) skips a password manager's copy in the VM.
     if(boundRead&&!clip::ownDelayedContentIsCurrent()&&clip::sensitiveContentIsCurrent())throw std::runtime_error("clipboard_policy_denied");
     const auto snapshot=L.formats?access_.readFormats(owner_,readOptions):access_.read(owner_,textToLocal_,filesToLocal_);
     if(expected){if(textImageOnly)clip::validateSettledSelection(*expected,access_.watch.sequence(),access_.formats());if(snapshot.sequence!=*expected||access_.watch.sequence()!=*expected)throw std::runtime_error("clipboard_changed");if(textImageOnly&&(!snapshot.files.empty()||snapshot.staged))throw std::runtime_error("unsupported_clipboard_format");}
     // The paste-pull profile: a large copy of files and folders is offered by its manifest only; the peer pulls the bytes when pasted.
     // Deferred manifest: a copy of files that is not small is announced at once without walking it (like RDP); the list is walked when
-    // a paste asks for it. Staged virtual files (an archive's contents) are already local and keep their walked offer.
+    // a paste asks for it, which is also when virtual files (an archive's contents) are read. Small ones are already local and keep
+    // their walked offer.
+    if(snapshot.virtualLater){sendDeferred(id,{},snapshot.sequence);lastSent_.reset();reset();return;}
     if(L.pull&&L.onPaste&&deferred_&&!snapshot.files.empty()&&!snapshot.staged&&!clip::treeFitsWithin(snapshot.files,L.bounds(),clip::eagerManifestEntries,clip::eagerManifestBytes)){
       sendDeferred(id,snapshot.files,snapshot.sequence);lastSent_.reset();reset();return;}
     if(L.pull&&!snapshot.files.empty()){auto scan=clip::scanTree(snapshot.files,L.bounds());if(clip::shouldOffer(scan,L.onPaste)){auto offer=clip::SourceOffer::fromScan(id,std::move(scan));offer->keepAlive(snapshot.staged);sendOffer(id,std::move(offer),L,snapshot.sequence);lastSent_.reset();reset();return;}
@@ -496,10 +503,11 @@ class ClipboardWorker {
     else{note(ClipboardDiagnostic::readEmpty,0,access_.formats());error(id,"clipboard_empty");reset();return;}
     current();emit(fields("clipboard.commit",id)+'}');wait("clipboard.complete",id);noteEnd();lastSent_=std::move(sent);reset();
   }
-  // A deferred offer: only that files were copied. The copied paths and the clipboard sequence are kept for the paste's list request.
+  // A deferred offer: only that files were copied. The copied paths (none for virtual files) and the clipboard sequence are kept for the
+  // paste's list request.
   void sendDeferred(const std::string& id,const std::vector<std::filesystem::path>& files,DWORD sequence){
     textFormat_=false;permitted(true,false);noteBegin(true,6,0,0);
-    offers_.addDeferred(id,files,sequence);  // kept before the peer can ask
+    if(files.empty())offers_.addVirtual(id,sequence);else offers_.addDeferred(id,files,sequence);  // kept before the peer can ask
     emit(fields("clipboard.offer",id)+",\"format\":\"tree\",\"deferred\":true}");
     current();wait("clipboard.complete",id);noteEnd();
   }
@@ -510,6 +518,7 @@ class ClipboardWorker {
     if(what=="clipboard_path_too_long"||what=="clipboard_entry_count_limit"||what=="clipboard_depth_limit")return what=="clipboard_path_too_long"?"clipboard_path_too_long":what=="clipboard_entry_count_limit"?"clipboard_entry_count_limit":"clipboard_depth_limit";
     if(what=="clipboard_file_count_limit"||what=="clipboard_file_name_or_size_limit"||what=="clipboard_total_size_limit")return "clipboard_limits_exceeded";
     if(what=="clipboard_file_locked")return "clipboard_file_locked";
+    if(what=="clipboard_disk_full")return "clipboard_disk_full";
     if(what=="clipboard_busy")return "clipboard_busy";
     if(what=="clipboard_desktop_unavailable")return "no_interactive_session";
     if(what=="clipboard_policy_denied")return "clipboard_policy_denied";
@@ -535,9 +544,10 @@ class ClipboardWorker {
     if(!stub)throw std::runtime_error("clipboard_offer_expired");
     // Asked again for a copy already walked (the first answer was cut off or refused): the same list, without walking again. A list
     // being pasted stays served although the clipboard changed meanwhile (pasteHold), as its files are.
-    if(stub->listed&&(offers_.pasting(offerId)||access_.watch.sequence()==stub->sequence||clip::sameSelection(currentFiles(),stub->selection))){
+    const auto selected=[&]{return access_.watch.sequence()==stub->sequence||(!stub->virtualFiles()&&clip::sameSelection(currentFiles(),stub->selection));};
+    if(stub->listed&&(offers_.pasting(offerId)||selected())){
       offers_.listing(offerId);serveListed(id,offerId,*stub->listed);return;}
-    if(access_.watch.sequence()!=stub->sequence&&!clip::sameSelection(currentFiles(),stub->selection))throw std::runtime_error("clipboard_offer_expired");
+    if(!selected())throw std::runtime_error("clipboard_offer_expired");
     // The request is a paste: a copy made in the VM while this walk runs does not drop it.
     if(!offers_.listing(offerId))throw std::runtime_error("clipboard_offer_expired");
     auto last=Clock::now();
@@ -547,14 +557,19 @@ class ClipboardWorker {
       pump(0);require(!stopped_&&!cancelled_);
       const auto now=Clock::now();if(now-last<clip::manifestProgressEvery)return;last=now;
       current();if(!filesToLocal_.load())throw std::runtime_error("clipboard_policy_denied");
+      offers_.listing(offerId);  // a reading longer than OfferRegistry::pasteHold is still this paste
       emit(fields("clipboard.manifest.progress",id)+",\"entries\":"+std::to_string(entries)+'}');
     };
-    clip::TreeScanControl control;control.progress=alive;
-    auto scan=clip::scanTree(stub->selection,L.bounds(),control);
-    if(!clip::shouldOffer(scan,true))throw clip::PathTooLongError(scan.longestPath,clip::maxPasteChars);
-    // Recording every entry's identity follows the walk: the count shown stays the number walked while it runs.
-    const size_t walked=scan.entries.size();
-    std::shared_ptr<clip::SourceOffer> offer(clip::SourceOffer::fromScan(offerId,std::move(scan),[&](size_t){alive(walked);}));
+    std::shared_ptr<clip::SourceOffer> offer;
+    if(stub->virtualFiles())offer=clip::stageDeferred(offerId,*stub,transferParent_.empty()?clipboardTransferParent():transferParent_,L.bounds(),[&](size_t items,uint64_t){alive(items);},access_.stageVirtual);
+    else{
+      clip::TreeScanControl control;control.progress=alive;
+      auto scan=clip::scanTree(stub->selection,L.bounds(),control);
+      if(!clip::shouldOffer(scan,true))throw clip::PathTooLongError(scan.longestPath,clip::maxPasteChars);
+      // Recording every entry's identity follows the walk: the count shown stays the number walked while it runs.
+      const size_t walked=scan.entries.size();
+      offer=clip::SourceOffer::fromScan(offerId,std::move(scan),[&](size_t){alive(walked);});
+    }
     current();
     if(!filesToLocal_.load())throw std::runtime_error("clipboard_policy_denied");
     if(!offers_.materialize(offerId,offer))throw std::runtime_error("clipboard_offer_expired");
@@ -793,7 +808,10 @@ class ClipboardWorker {
       auto& in=found->second;offer=in.offer.lock();
       try{
         if(!offer)throw std::runtime_error("clipboard_offer_expired");
-        if(type=="clipboard.manifest.progress"){offer->manifestProgress();return true;}
+        if(type=="clipboard.manifest.progress"){
+          // The PC is at work on this list: the files other pastes asked for come after it, so their waits go on.
+          for(const auto& other:pullOffers_)if(other!=offer)other->laneAlive();
+          offer->manifestProgress();return true;}
         if(type=="clipboard.error"||type=="clipboard.cancel"){reason=type=="clipboard.error"?value.get("reason").string():"clipboard_cancelled";manifestIn_.erase(found);}
         else if(type=="clipboard.manifest.begin"){
           require(!in.begun&&value.get("offerId").string()==in.offerId);

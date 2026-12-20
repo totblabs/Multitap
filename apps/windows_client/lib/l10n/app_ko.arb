@@ -2052,7 +2052,7 @@
   "@cantReadCopiedFileCheck": {},
   "anotherProgramUsingFileSo": "다른 프로그램이 파일을 사용 중이라 읽을 수 없어요. 그 프로그램에서 파일을 닫은 뒤 다시 복사하세요.",
   "@anotherProgramUsingFileSo": {},
-  "notEnoughDiskSpaceReceiving": "받는 쪽 디스크 공간이 부족해요. 공간을 확보한 뒤 다시 시도하세요.",
+  "notEnoughDiskSpaceReceiving": "디스크 공간이 부족해서 옮기지 못했어요. PC와 데스크톱의 남은 공간을 확인해 주세요.",
   "@notEnoughDiskSpaceReceiving": {},
   "desktopDidntRespondTime": "데스크톱이 시간 안에 응답하지 않았어요.",
   "@desktopDidntRespondTime": {},
@@ -3861,6 +3861,14 @@
   "@image": {},
   "richText": "서식 있는 텍스트",
   "@richText": {},
+  "readingCopied": "복사한 내용 읽는 중 · {size}",
+  "@readingCopied": {
+    "placeholders": {
+      "size": {
+        "type": "String"
+      }
+    }
+  },
   "listingItems": "목록 확인 중 · {count}개",
   "@listingItems": {
     "placeholders": {

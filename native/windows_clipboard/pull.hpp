@@ -137,17 +137,22 @@ inline constexpr std::chrono::milliseconds manifestProgressEvery{1000};
 // A deferred offer is kept as its copied paths only (addDeferred) until a paste asks for its list. The request is a paste: the copy is
 // pasting from the moment its walk starts (listing), and materialize() puts the walked offer in its place. A later request for the same
 // copy (the first answer was cut off, or refused by the receiver) is answered from that list without walking again.
+// A copy of virtual files (an archive's contents, an attachment, a phone) that was too much to read at copy time has no paths either
+// (addVirtual): the paste's walk reads it into a private folder first (stageDeferred). It is the same copy as long as the clipboard
+// sequence is.
 class OfferRegistry {
  public:
   static constexpr std::chrono::milliseconds pasteHold{15 * 60 * 1000};
   using Clock = std::chrono::steady_clock;
   // The negotiated on-paste profile binds a source to the clipboard selection
   // captured with it. Older profiles leave this unset and keep their lifetime.
-  void add(std::shared_ptr<SourceOffer> offer, std::optional<DWORD> sequence = {});
+  // `scope`: the session the copy was offered in (clear).
+  void add(std::shared_ptr<SourceOffer> offer, std::optional<DWORD> sequence = {}, const std::string& scope = {});
   // A copy announced without its list: the copied paths and the clipboard sequence they were read at.
-  void addDeferred(const std::string& id, std::vector<std::filesystem::path> selection, DWORD sequence);
-  // `listed`: the offer walked for an earlier request of this copy (null while it has no list yet).
-  struct Deferred { std::vector<std::filesystem::path> selection; DWORD sequence = 0; std::shared_ptr<SourceOffer> listed; };
+  void addDeferred(const std::string& id, std::vector<std::filesystem::path> selection, DWORD sequence, const std::string& scope = {});
+  void addVirtual(const std::string& id, DWORD sequence, const std::string& scope = {});
+  // `listed`: the offer walked for an earlier request of this copy (null while it has no list yet). `selection` is empty for virtual files.
+  struct Deferred { std::vector<std::filesystem::path> selection; DWORD sequence = 0; std::shared_ptr<SourceOffer> listed; bool virtualFiles() const { return selection.empty(); } };
   // The copy `id` if it was announced deferred (with its list once walked); nothing for any other id.
   std::optional<Deferred> deferred(const std::string& id) const;
   // A paste asks for the list of deferred copy `id`: it is pasting from now on (a newer copy does not drop it while it is walked).
@@ -173,7 +178,8 @@ class OfferRegistry {
   // first, for the withdraw notice); a pasting one stays until it is quiet for pasteHold.
   std::vector<std::string> dropIdle();
   void remove(const std::string& id);
-  void clear();
+  // The offers of one session (`scope`), or all of them: a session that ends does not end the paste of the next one.
+  void clear(const std::string& scope = {});
   size_t size() const;
   std::vector<std::string> ids() const;
   // Tests: the clock the hold is measured with.
@@ -181,12 +187,19 @@ class OfferRegistry {
  private:
   // `offer` is null for a deferred copy, which has its `selection` instead.
   struct Kept { std::string id; std::shared_ptr<SourceOffer> offer; std::optional<DWORD> sequence; mutable std::optional<Clock::time_point> servedAt;
-                std::vector<std::filesystem::path> selection; bool deferred = false; };
+                std::vector<std::filesystem::path> selection; bool deferred = false; std::string scope; };
   bool pastingLocked(const Kept& kept) const;
   void trimLocked();
   mutable std::mutex mutex_; std::deque<Kept> offers_;
   std::function<Clock::time_point()> now_ = [] { return Clock::now(); };
 };
+
+// The paste of a deferred copy of virtual files: reads them into a private folder and lists that (its offer keeps the folder).
+// `alive(items, bytes)` is called on this thread about every 100 ms while it reads (the item being read counts), then at every step
+// of the walk; what it throws ends the paste and comes out of here. `stage` is stageVirtualFiles with the clipboard as its source.
+std::shared_ptr<SourceOffer> stageDeferred(const std::string& offerId, const OfferRegistry::Deferred& copy, const std::filesystem::path& parent, const Bounds& bounds,
+                                           const std::function<void(size_t items, uint64_t bytes)>& alive,
+                                           const std::function<std::shared_ptr<StagedSource>(const VirtualStageOptions&)>& stage);
 
 // ---- Receiving side -----------------------------------------------------------------------------------
 // What the application provides: how a pull is asked for and acknowledged. These hooks are called from the
@@ -280,6 +293,9 @@ class PullOffer : public std::enable_shared_from_this<PullOffer> {
   void failManifest(const std::string& reason);
   // The offering side is still walking (clipboard.manifest.progress): the idle clock restarts.
   void manifestProgress();
+  // The offering side is at work on another copy's list (clipboard.manifest.progress of that one): the relay serves one thing after the
+  // other, so what is read here waits behind it and its idle clock restarts.
+  void laneAlive();
   // Whether this offer still waits for its list.
   bool deferredPending() const;
   ~PullOffer();

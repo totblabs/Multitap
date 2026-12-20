@@ -54,7 +54,7 @@ class _ManifestServe {
   // `done`: the walk returned; a progress event that arrives after it (another platform message) is not sent any more: the relay
   // accepts progress only before the counts.
   bool cancelled = false, done = false;
-  int walked = 0, observation = 0;
+  int walked = 0, read = 0, observation = 0;
 }
 
 class ClipboardPullViolation implements Exception {
@@ -281,10 +281,11 @@ class ClipboardPulls {
   final _rangeObservations = <int, int>{};
   _Pull? _active;
 
-  /// When the peer last sent something for a paste on this side (a file's
-  /// bytes, a list's progress or pages). The desktop serves one transfer at a
-  /// time, so a copy of this side waits its turn there until that paste is
-  /// over (the session's deadline counts this).
+  /// When the desktop's one lane last moved for a paste: the peer sent
+  /// something for a paste on this side (a file's bytes, a list's progress or
+  /// pages), or this side told a paste in the desktop how far its list is. A
+  /// copy of this side waits its turn there until that paste is over (the
+  /// session's deadline counts this).
   DateTime? servedAt;
   // One native terminal callback owns finalization until its Future settles.
   // Other lifecycle paths may retire _active, but cannot admit a new range yet.
@@ -412,6 +413,7 @@ class ClipboardPulls {
         transferred: 0,
         total: 0,
         listed: listing is _ManifestIn ? listing.walked : (listing as _ManifestServe).walked,
+        listedBytes: listing is _ManifestServe ? listing.read : 0,
       );
     }
     final serve = _serve;
@@ -704,8 +706,11 @@ class ClipboardPulls {
         case ClipboardPullManifestProgress():
           final walking = _manifestServe;
           if (walking != null && walking.offerId == event.offerId && !walking.cancelled && !walking.done) {
-            walking.walked = event.entries;
+            walking
+              ..walked = event.entries
+              ..read = event.bytes;
             send({'type': 'clipboard.manifest.progress', 'requestId': walking.requestId, 'entries': event.entries});
+            servedAt = DateTime.now();
             changed();
           }
       }
@@ -1362,6 +1367,7 @@ class ClipboardPulls {
         if (page.length >= 200 || size > 40000) flush();
       }
       flush();
+      servedAt = DateTime.now();
       _sendingObservation.rangeEnded(observation);
       offerSent(offerId, items);
     } finally {

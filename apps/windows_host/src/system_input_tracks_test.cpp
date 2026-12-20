@@ -277,17 +277,19 @@ void workerCannot() {
     // The single-stream route leaves a stream of independent outputs alone.
     auto plain = JsonParser::parse(R"({"type":"input","event":"move","x":0.5,"y":0.5})");
     expect(!service.route(plain) && injector->sent.empty(), "the single-stream route is not used for independent outputs");
-    // input.reset goes to the injector at once (it holds the keys) and on to the worker, marked.
+    (void)service.consume(answer(1, true), kSession);
+    // With nothing waiting, input.reset goes to the injector at once (it holds the keys) and on to the worker, marked.
     auto reset = JsonParser::parse("{\"type\":\"input.reset\",\"sessionId\":\"" + kSession + "\"}");
-    expect(service.routeTrack(reset) && reset.get(workerMarker).boolean() && injector->sent.size() == 1 && JsonParser::parse(injector->sent[0]).get("type").string() == "input.reset", "input.reset reaches the injector");
+    expect(service.routeTrack(reset) && reset.get(workerMarker).boolean() && injector->sent.size() == 2 && JsonParser::parse(injector->sent[1]).get("type").string() == "input.reset", "input.reset reaches the injector");
+    const auto waits = ask(service, head(1) + R"("event":"key","vk":66,"scan":48,"down":true,"extended":false})");
     auto ping = JsonParser::parse(R"({"type":"ping","id":"1"})");
     expect(!service.routeTrack(ping) && !std::get_if<Json::Object>(&ping.value)->contains(workerMarker), "only input and input.reset are routed");
     // The injector is gone: the worker injects as before (unmarked), and placed answers that still arrive are dropped.
     injector->running = false;
     auto late = JsonParser::parse(head(1) + R"("event":"key","vk":65,"scan":30,"down":false,"extended":false})");
     expect(!service.routeTrack(late) && !std::get_if<Json::Object>(&late.value)->contains(workerMarker), "without a live injector the worker injects, unmarked");
-    (void)service.consume(JsonParser::parse("{\"type\":\"worker.input.track\",\"sessionId\":\"" + kSession + "\",\"seq\":1,\"ok\":true}"), kSession);
-    expect(injector->sent.size() == 1, "an answer for a dead injector injects nothing");
+    (void)service.consume(answer(waits, true), kSession);
+    expect(injector->sent.size() == 2, "an answer for a dead injector injects nothing");
     const auto counts = service.close();
     expect(counts.fellBack == 1 && counts.trackDropped == 1, "both are counted");
   }
@@ -301,6 +303,111 @@ void workerCannot() {
     expect(service.waiting() == 1, "placements older than 2 s are not waited for");
     const auto counts = service.close();
     expect(counts.trackAsked == ServiceSystemInput::pendingLimit + 41 && counts.trackDropped == ServiceSystemInput::pendingLimit + 41 && counts.routed == 0, "every unanswered input is counted as dropped");
+  }
+}
+
+// Nothing stays pressed: an input.reset never overtakes a press that still waits, and a key or a button the
+// client let go of is let go of even when nobody placed it.
+void letsGo() {
+  using Clock = ServiceSystemInput::Clock;
+  const auto answer = [](uint32_t seq, bool ok, const std::string& more = "") { return JsonParser::parse("{\"type\":\"worker.input.track\",\"sessionId\":\"" + kSession + "\",\"seq\":" + std::to_string(seq) + ",\"ok\":" + (ok ? "true" : "false") + more + "}"); };
+  const auto ask = [](ServiceSystemInput& service, const std::string& client, Clock::time_point now = Clock::now()) { auto command = JsonParser::parse(client); return service.routeTrack(command, now) ? uint32_t(command.get(workerSeq).number()) : 0u; };
+  const auto key = [](int vk, bool down) { return head(1) + "\"event\":\"key\",\"vk\":" + std::to_string(vk) + ",\"scan\":30,\"down\":" + (down ? "true" : "false") + ",\"extended\":false}"; };
+  const auto button = [](bool down) { return at(1, "button", 0, 1, 0.5, 0.5, std::string(",\"button\":\"left\",\"down\":") + (down ? "true" : "false")); };
+  const std::string resetText = "{\"type\":\"input.reset\",\"sessionId\":\"" + kSession + "\"}";
+  // What the injector got, in short: K65+ a key down, K65- up, L+ L- the left button (@ with a pixel), R a reset.
+  const auto story = [](const FakeHelper& injector) {
+    std::string out;
+    for (const auto& line : injector.sent) {
+      const auto value = JsonParser::parse(line); if (!out.empty()) out += ' ';
+      if (value.get("type").string() == "input.reset") { out += 'R'; continue; }
+      const bool placed = std::get_if<Json::Object>(&value.value)->contains(placedX);
+      if (value.get("event").string() == "key") out += "K" + std::to_string(int(value.get("vk").number())) + (value.get("down").boolean() ? "+" : "-");
+      else if (value.get("event").string() == "button") out += std::string("L") + (value.get("down").boolean() ? "+" : "-") + (placed ? "@" : "");
+      else out += value.get("event").string();
+    }
+    return out;
+  };
+  struct Rig { ServiceSystemInput service; std::shared_ptr<FakeHelper> injector = std::make_shared<FakeHelper>(); Rig() { service.tracks(true); service.attach(injector); } };
+  {
+    Rig rig;
+    const auto first = ask(rig.service, key(65, true)), second = ask(rig.service, button(true));
+    auto reset = JsonParser::parse(resetText);
+    expect(rig.service.routeTrack(reset) && reset.get(workerMarker).boolean() && rig.injector->sent.empty(), "an input.reset waits for the presses before it");
+    const auto later = ask(rig.service, key(66, true));
+    (void)rig.service.consume(answer(first, true), kSession);
+    expect(story(*rig.injector) == "K65+", "the reset still waits for the second press");
+    (void)rig.service.consume(answer(second, true, ",\"px\":10,\"py\":20"), kSession);
+    expect(story(*rig.injector) == "K65+ L+@ R", "the reset follows the last press before it at once");
+    (void)rig.service.consume(answer(later, true), kSession);
+    expect(story(*rig.injector) == "K65+ L+@ R K66+" && rig.service.waiting() == 0, "an input after the reset stays after it");
+    const auto counts = rig.service.close();
+    expect(counts.trackAsked == 3 && counts.routed == 4 && counts.trackDropped == 0, "counts: 3 asked, 3 and a reset injected");
+  }
+  {
+    // Answers that skip the press before the reset, and two resets in a row.
+    Rig rig;
+    (void)ask(rig.service, key(65, true));
+    for (int n = 0; n < 2; ++n) { auto reset = JsonParser::parse(resetText); (void)rig.service.routeTrack(reset); }
+    const auto later = ask(rig.service, key(66, true));
+    (void)rig.service.consume(answer(later, true), kSession);
+    expect(story(*rig.injector) == "R K66+", "a skipped press does not keep the reset, and two in a row are one");
+  }
+  {
+    // Nobody answers and the client sends nothing more: the relay's own pass settles it.
+    Rig rig; const auto t0 = Clock::now(), old = t0 + ServiceSystemInput::pendingAge;
+    (void)rig.service.consume(answer(ask(rig.service, button(true), t0), true, ",\"px\":10,\"py\":20"), kSession);
+    (void)ask(rig.service, key(65, true), t0); (void)ask(rig.service, key(16, false), t0); (void)ask(rig.service, button(false), t0); (void)ask(rig.service, button(false), t0);
+    auto reset = JsonParser::parse(resetText); (void)rig.service.routeTrack(reset, t0);
+    rig.service.settle(old - std::chrono::milliseconds(1)); rig.service.settle(old);
+    rig.service.settle(old + ServiceSystemInput::settleAfter - std::chrono::milliseconds(1));
+    expect(story(*rig.injector) == "L+@" && rig.service.waiting() == 5, "nothing is settled early");
+    rig.service.settle(old + ServiceSystemInput::settleAfter);
+    expect(story(*rig.injector) == "L+@ K16- L- R" && rig.service.waiting() == 0, "releases and the reset go without a placement; the press does not, nor a second release of the button");
+    const auto counts = rig.service.close();
+    expect(counts.trackAsked == 5 && counts.routed == 4 && counts.trackDropped == 2, "counts: 5 asked, 3 and a reset injected, 2 dropped");
+  }
+  {
+    // A pause: the answers are in the pipe, behind the packet that finds the inputs old.
+    Rig rig; const auto t0 = Clock::now(), back = t0 + std::chrono::seconds(5);
+    const auto press = ask(rig.service, button(true), t0), release = ask(rig.service, button(false), t0);
+    rig.service.settle(back); (void)rig.service.consume(answer(press, true, ",\"px\":10,\"py\":20"), kSession);
+    rig.service.settle(back + std::chrono::milliseconds(2)); (void)rig.service.consume(answer(release, true, ",\"px\":30,\"py\":40"), kSession);
+    expect(story(*rig.injector) == "L+@ L-@", "after a pause the late answers still count");
+  }
+  {
+    // Refused by the worker's plan (an old layout, an output that went away), skipped, or without a usable pixel.
+    Rig rig;
+    (void)rig.service.consume(answer(ask(rig.service, key(65, false)), false), kSession);
+    expect(story(*rig.injector) == "K65-", "a key is let go of without a placement");
+    (void)rig.service.consume(answer(ask(rig.service, button(false)), false), kSession);
+    expect(story(*rig.injector) == "K65-", "a button that was not pressed through here is not let go of alone");
+    for (const char* refused : {"", ",\"px\":\"x\",\"py\":1"}) {
+      (void)rig.service.consume(answer(ask(rig.service, button(true)), true, ",\"px\":10,\"py\":20"), kSession);
+      (void)rig.service.consume(answer(ask(rig.service, button(false)), *refused != 0, refused), kSession);
+    }
+    expect(story(*rig.injector) == "K65- L+@ L- L+@ L-", "a button that was is");
+    rig.injector->sent.clear();
+    (void)ask(rig.service, key(67, false)); (void)ask(rig.service, key(68, true));
+    (void)rig.service.consume(answer(ask(rig.service, at(1, "move", 0, 1, 0.1, 0.1)), true, ",\"px\":1,\"py\":1"), kSession);
+    expect(story(*rig.injector) == "K67- move", "of the skipped inputs only the release goes");
+    (void)rig.service.consume(answer(ask(rig.service, button(true)), false), kSession);
+    (void)rig.service.consume(answer(ask(rig.service, button(false)), false), kSession);
+    (void)rig.service.consume(answer(ask(rig.service, at(1, "move", 0, 1, 0.1, 0.1)), false), kSession);
+    (void)rig.service.consume(answer(ask(rig.service, at(1, "wheel", 0, 1, 0.5, 0.5, ",\"delta\":-120")), false), kSession);
+    expect(story(*rig.injector) == "K67- move", "a refused click, move or wheel stays refused");
+    (void)rig.service.consume(answer(ask(rig.service, button(true)), true, ",\"px\":10,\"py\":20"), kSession);
+    auto reset = JsonParser::parse(resetText); (void)rig.service.routeTrack(reset);
+    (void)rig.service.consume(answer(ask(rig.service, button(false)), false), kSession);
+    expect(story(*rig.injector) == "K67- move L+@ R", "after a reset the button is up already");
+  }
+  {
+    // The injector ended meanwhile: nothing to let go of there, and the next one gets no press from before the reset.
+    Rig rig; const auto press = ask(rig.service, key(65, true));
+    rig.injector->running = false; auto reset = JsonParser::parse(resetText);
+    expect(!rig.service.routeTrack(reset) && rig.injector->sent.empty() && rig.service.waiting() == 0, "an injector that ended gets nothing, and nothing waits");
+    const auto next = std::make_shared<FakeHelper>(); rig.service.attach(next); (void)rig.service.consume(answer(press, true), kSession);
+    expect(next->sent.empty() && rig.service.close().trackDropped == 1, "the injector after it does not get the old press");
   }
 }
 
@@ -333,6 +440,7 @@ int main() {
   gameMouse();
   planChanges();
   workerCannot();
+  letsGo();
   injectorPlacement();
   if (failures) { std::cerr << failures << " failure(s) of " << checks << " checks\n"; return 1; }
   std::cout << "system input tracks: ok (" << checks << " checks)\n";

@@ -955,7 +955,8 @@ final scenarios = <String, Scenario>{
           await rig.expectArrived(
             toVm: toVm,
             what: 'offer of the virtual files',
-            check: (b) => b['kind'] == 'offer' && b['files'] == 300,
+            // (a pair with the deferred manifest reads and lists them when they are pasted)
+            check: (b) => b['kind'] == 'offer' && b['files'] == (rig.session.deferredManifest ? 0 : 300),
           );
           final destination = rig.scratch('pasted');
           await rig.peer(!toVm).request({
@@ -1852,6 +1853,50 @@ final onPasteScenarios = <String, ({Scenario run, bool dropWaiting, int delayMs}
         await rig.peer(!toVm).request({'cmd': 'paste', 'dest': second.path});
         expect(await _digest(rig, !toVm, second), expected.join('|'));
         expect(_listMessages(rig), again);
+      }
+    },
+  ),
+  // A zip's contents, mail attachments, a phone: copying reads none of it when it is not small (no content is asked of the source), a
+  // paste does, and the next paste uses what was read.
+  'deferred: a virtual copy that is not small is read when it is pasted, both ways': (
+    dropWaiting: false,
+    delayMs: 0,
+    run: (rig) async {
+      for (final toVm in [true, false]) {
+        final items = [
+          _VItem('Archive\\', dir: true),
+          for (var i = 0; i < 300; i++)
+            _VItem('Archive\\sub${i % 7}\\f$i.txt', size: 900 + i, seed: 300 + i, declare: i.isEven),
+        ];
+        final mirror = await _mirrorOf(rig, items);
+        final expected = entryKeys(
+          await rig.peer(toVm).request({'cmd': 'describePaths', 'paths': mirror}) as Map,
+        );
+        final lists = _listMessages(rig), chunks = _chunks(rig);
+        await rig.transfer(toVm: toVm, copy: (source) => _copyVirtual(source, items));
+        await rig.expectArrived(
+          toVm: toVm,
+          what: 'the announced virtual copy',
+          check: (b) => b['kind'] == 'offer' && b['files'] == 0,
+        );
+        await Future<void>.delayed(const Duration(milliseconds: 400));
+        expect((await rig.board(toVm))['contentReads'], 0, reason: 'copying reads nothing');
+        expect(_listMessages(rig), lists);
+        expect(_chunks(rig), chunks);
+        for (final name in ['virtual-first', 'virtual-again']) {
+          final destination = rig.scratch(name);
+          await rig.peer(!toVm).request({'cmd': 'paste', 'dest': destination.path}, timeout: const Duration(seconds: 120));
+          expect(await _digest(rig, !toVm, destination), expected.join('|'));
+          expect((await rig.board(toVm))['contentReads'], 300, reason: 'read once, at the first paste');
+        }
+        expect(rig.session.error, isNull);
+        // Something else copied on that side before a paste: the virtual copy is gone, the new one pastes.
+        await rig.transfer(toVm: toVm, copy: (source) => _copyVirtual(source, items));
+        await rig.expectArrived(toVm: toVm, what: 'the second virtual copy', check: (b) => b['kind'] == 'offer' && b['files'] == 0);
+        await _onPasteOffer(rig, toVm, await _makeFiles(rig, {'after-virtual.bin': 4321}));
+        final destination = rig.scratch('virtual-newer');
+        await rig.peer(!toVm).request({'cmd': 'paste', 'dest': destination.path});
+        expect(await _digest(rig, !toVm, destination), contains('after-virtual.bin'));
       }
     },
   ),

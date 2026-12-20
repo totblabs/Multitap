@@ -4910,7 +4910,7 @@ abstract class AppLocalizations {
   /// No description provided for @notEnoughDiskSpaceReceiving.
   ///
   /// In ko, this message translates to:
-  /// **'받는 쪽 디스크 공간이 부족해요. 공간을 확보한 뒤 다시 시도하세요.'**
+  /// **'디스크 공간이 부족해서 옮기지 못했어요. PC와 데스크톱의 남은 공간을 확인해 주세요.'**
   String get notEnoughDiskSpaceReceiving;
 
   /// No description provided for @desktopDidntRespondTime.
@@ -9077,6 +9077,12 @@ abstract class AppLocalizations {
   /// In ko, this message translates to:
   /// **'서식 있는 텍스트'**
   String get richText;
+
+  /// No description provided for @readingCopied.
+  ///
+  /// In ko, this message translates to:
+  /// **'복사한 내용 읽는 중 · {size}'**
+  String readingCopied(String size);
 
   /// No description provided for @listingItems.
   ///
