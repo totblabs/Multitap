@@ -62,6 +62,7 @@ function Print-Over([string]$way) {
 }
 App-Step 'printCut' { Print-Over 'cut' }
 App-Step 'printCutHost' { Print-Over 'cut-host' }
+App-Step 'printRestart' { Print-Over 'restart' }
 App-Step 'printClose' {
   Close-Desktop; $at = Get-Date; $null = Wait-For 'the end of the printer' 20 { -not (Our-Queue) }; $gone = [int]((Get-Date) - $at).TotalMilliseconds; $null = Wait-For "the usual printer to be `"$($script:first)`" again" 10 { (Usual-Printer) -eq $script:first }
   [ordered]@{ goneMs = $gone; usual = Usual-Printer; ports = @(Get-PrinterPort | Where-Object { $_.Name -like 'Multitap*' }).Count }
