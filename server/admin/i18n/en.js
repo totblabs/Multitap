@@ -1606,6 +1606,7 @@ export default {
   "labels.hostInputLevelText.15": "Couldn't check",
   "labels.hostInputInjectorReasonText.1": "Worker process lacks administrator rights",
   "labels.hostInputInjectorReasonText.2": "Administrator worker process · prompt on the user desktop",
+  "labels.hostInputInjectorReasonText.3": "Administrator worker process · a window its input does not reach",
   "labels.hostFinishStepText.1": "Virtual display driver",
   "labels.hostFinishCodeText.confirmation_required": "Not confirmed, not done",
   "labels.hostFinishCodeText.certificate_trust_required": "Driver signature trust not accepted",

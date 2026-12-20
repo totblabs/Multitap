@@ -48,7 +48,8 @@ pointer movement over such a window, so the pointer's own place does not tell).
 As soon as one of them belongs to a process above the worker, the worker says so
 (`worker.input.reach`, levels only) and the service starts the injector, which
 then takes all input for the rest of the stream. What the worker had pressed is
-released by the injector when the client lets go, and the worker forgets it. The
+let go of by both when the client lets go of it, and a finger that was down in
+the worker ends there. The
 worker asks again every 2 s while the input still comes to it unmarked; the
 service starts at most eight injectors for one stream.
 

@@ -38,17 +38,25 @@ int TrayOwner(const wchar_t* scope,const wchar_t* first,const wchar_t* second){
   if(IsIconic(window))return 26;
   return 0;
 }
-// An instance that answers no more and ends three seconds later, as one that crashed: without a window, or with one.
+// An instance that ends three seconds later. It answers no more, as one that crashed (without a window, or with one),
+// or it still answers and has withdrawn its window: an app that ends its sign-in before it closes.
 int Ending(const wchar_t* scope,const wchar_t* ready,const wchar_t* shown){
   multitap::SingleInstance instance(scope,false);
   if(!instance.Acquire(false))return 30;
-  if(std::wstring(shown)==L"window"){
+  const std::wstring kind(shown);
+  if(kind!=L"none"){
     WNDCLASSW cls{};cls.lpfnWndProc=DefWindowProcW;cls.hInstance=GetModuleHandleW(nullptr);cls.lpszClassName=L"MULTITAP_CLIENT_WINDOW";RegisterClassW(&cls);
     HWND window=CreateWindowExW(0,cls.lpszClassName,L"Multitap",WS_OVERLAPPEDWINDOW,0,0,400,300,nullptr,nullptr,cls.hInstance,nullptr);
     if(!window)return 31;
     instance.Register(window);
+    if(kind==L"leaving")instance.Withdraw(window);
   }
   SetEvent(reinterpret_cast<HANDLE>(static_cast<ULONG_PTR>(std::wcstoull(ready,nullptr,16))));
+  if(kind==L"leaving"){
+    const ULONGLONG until=GetTickCount64()+3000;MSG msg;
+    while(GetTickCount64()<until){while(PeekMessageW(&msg,nullptr,0,0,PM_REMOVE)){TranslateMessage(&msg);DispatchMessageW(&msg);}Sleep(10);}
+    return 0;
+  }
   Sleep(3000);TerminateProcess(GetCurrentProcess(),0);return 0;
 }
 }
@@ -124,8 +132,8 @@ int wmain(int argc,wchar_t** argv){
     WaitForSingleObject(child.hProcess,15000);DWORD code=99;GetExitCodeProcess(child.hProcess,&code);
     CloseHandle(child.hThread);CloseHandle(child.hProcess);CloseHandle(ready);CloseHandle(prepared);
     if(code!=0)return 100+static_cast<int>(code);
-    // One that is about to end and answers no more: the next start waits for its end and then starts.
-    for(const wchar_t* shown:{L"none",L"window"}){
+    // One that is about to end: the next start waits for its end and then starts.
+    for(const wchar_t* shown:{L"none",L"window",L"leaving"}){
       ResetEvent(gone);
       const auto endingScope=scope+L".Ending."+shown;std::wstring line=L"\""+std::wstring(self)+L"\" --ending "+endingScope+L" "+hex(gone)+L" "+shown;PROCESS_INFORMATION ending{};
       if(!CreateProcessW(self,line.data(),nullptr,nullptr,TRUE,CREATE_NO_WINDOW,nullptr,nullptr,&startup,&ending))return 40;

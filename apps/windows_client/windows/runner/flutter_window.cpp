@@ -2194,6 +2194,7 @@ bool FlutterWindow::QuietExit() {
   const HWND window = GetHandle();
   if (!window || quiet_exit_pending_ || !close_guard_.Dirty() || !close_channel_) return false;
   quiet_exit_pending_ = true;
+  if (leaving_) leaving_();
   flutter::EncodableMap request{{flutter::EncodableValue("sessions"), flutter::EncodableValue(false)},
                                 {flutter::EncodableValue("quiet"), flutter::EncodableValue(true)}};
   close_channel_->InvokeMethod("requested", std::make_unique<flutter::EncodableValue>(std::move(request)));

@@ -267,7 +267,7 @@ export const hostInputKindText = { 1: t('labels.hostInputKindText.1'), 2: t('lab
   20: t('labels.hostInputKindText.20'), 21: t('labels.hostInputKindText.21'), 22: t('labels.hostInputKindText.22'), 23: t('labels.hostInputKindText.23'), 24: t('labels.hostInputKindText.24'),
   25: t('labels.hostInputKindText.25') };
 export const hostInputLevelText = { 2: t('labels.hostInputLevelText.2'), 3: t('labels.hostInputLevelText.3'), 4: t('labels.hostInputLevelText.4'), 15: t('labels.hostInputLevelText.15') };
-export const hostInputInjectorReasonText = { 1: t('labels.hostInputInjectorReasonText.1'), 2: t('labels.hostInputInjectorReasonText.2') };
+export const hostInputInjectorReasonText = { 1: t('labels.hostInputInjectorReasonText.1'), 2: t('labels.hostInputInjectorReasonText.2'), 3: t('labels.hostInputInjectorReasonText.3') };
 // hostAction 276 (apps/windows_host/src/settings_rpc.hpp): Host settings' finish of an install, one record per step.
 // stage 1: the virtual display driver; error = host_prerequisites.hpp errorNumber. stage 2: WinFsp; error =
 // settings_rpc.hpp winfspErrorNumber. Both tables are append only (99: a code not listed);

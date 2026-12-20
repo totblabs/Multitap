@@ -243,14 +243,29 @@ class RemoteInput {
   // The desktop pixel of the last position the client named, whether or not Windows took the input there
   // (it drops a movement over a window above this process, and the pointer stays where it was).
   std::optional<POINT> aimed() { std::lock_guard lock(mutex_); return aimed_; }
-  // Another process injected this input (system_input.hpp). What it lets go of is no longer held here.
+  // Another process injected this input (system_input.hpp). What it lets go of may have been pressed here, before
+  // that process took over, or a moment after: it is let go of here too (a second release does nothing). A finger
+  // that was put down here cannot go on there, so it ends.
   void injectedElsewhere(const Json& message) {
+    const auto kind = message.get("event").string();
+    if (kind == "touch") { touch_.release(); return; }
     const auto* down = std::get_if<bool>(&message.get("down").value);
     if (!down || *down) return;
     std::lock_guard lock(mutex_);
-    const auto kind = message.get("event").string();
-    if (kind == "key") { if (const double vk = message.get("vk").number(-1); vk >= 1 && vk <= 255) keys_.erase(WORD(vk)); }
-    else if (kind == "button") buttons_.erase(message.get("button").string());
+    if (kind == "key") {
+      const double vk = message.get("vk").number(-1), scan = message.get("scan").number(0);
+      // A Shift that Windows lifted around a keypad key on the client (0x200, see apply) is still held.
+      if (!(vk >= 1 && vk <= 255) || ((vk == VK_SHIFT || vk == VK_LSHIFT || vk == VK_RSHIFT) && scan >= 0 && scan <= 65535 && (WORD(scan) & 0x200))) return;
+      const auto held = keys_.find(WORD(vk));
+      if (held == keys_.end()) return;
+      INPUT input = keyInput(held->first, held->second, true);
+      if (inject_(input) == 1) keys_.erase(held); else releaseFailed();
+    } else if (kind == "button") {
+      const auto held = buttons_.find(message.get("button").string());
+      if (held == buttons_.end()) return;
+      INPUT input{}; input.type = INPUT_MOUSE; remotePointerButtonInput(input.mi, *held, false);
+      if (inject_(input) == 1) buttons_.erase(held); else releaseFailed();
+    }
   }
   bool apply(const Json& message) {
     std::lock_guard lock(mutex_);
@@ -363,6 +378,7 @@ class RemoteInput {
       if (releasePending_) resetLocked();
       if (releasePending_) return false;
       target = area_;
+      if (const auto at = touchInputPoint(frame->front().x, frame->front().y, area_)) aimed_ = *at;
     }
     return touch_.apply(*frame, target, std::chrono::steady_clock::now());
   }

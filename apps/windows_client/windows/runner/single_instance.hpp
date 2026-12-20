@@ -59,6 +59,8 @@ class SingleInstance {
     return !ActivateExisting(legacy_,true);
   }
   void Register(HWND window){SetPropW(window,property_.c_str(),reinterpret_cast<HANDLE>(ULONG_PTR(GetCurrentProcessId())));}
+  // This window is about to close for good: the next start waits for that and opens its own, instead of showing this one.
+  void Withdraw(HWND window){RemovePropW(window,property_.c_str());}
   bool PrivateNamespace()const{return private_;}
  private:
   static constexpr UINT answerMs=1000;
@@ -114,7 +116,9 @@ class SingleInstance {
     if(!search.found)return false;
     // A window whose process ends meanwhile also counts as an answer to SendMessageTimeout: it must still be there.
     if(DWORD_PTR ignored=0;!anyway&&(!SendMessageTimeoutW(search.found,WM_NULL,0,0,SMTO_ABORTIFHUNG,answerMs,&ignored)||!IsWindow(search.found)))return false;
-    ShowWindow(search.found,IsIconic(search.found)?SW_RESTORE:SW_SHOW);SetForegroundWindow(search.found);return true;
+    // ShowWindow would wait for a window that does not answer.
+    const int show=IsIconic(search.found)?SW_RESTORE:SW_SHOW;if(anyway)ShowWindowAsync(search.found,show);else ShowWindow(search.found,show);
+    SetForegroundWindow(search.found);return true;
   }
 };
 }
