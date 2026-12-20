@@ -68,6 +68,7 @@ public static class ProbeView {
   }
   // The window covers its whole screen.
   [DllImport("user32.dll")] static extern bool GetWindowRect(IntPtr window, out Rect rect);
+  public static string Frame(IntPtr window) { Rect r; return GetWindowRect(window, out r) ? r.Left + "," + r.Top + " " + (r.Right - r.Left) + "x" + (r.Bottom - r.Top) : ""; }
   public static bool FullScreen(IntPtr window) { Rect r; if (!GetWindowRect(window, out r)) return false; var b = System.Windows.Forms.Screen.FromHandle(window).Bounds; return r.Left <= b.Left && r.Top <= b.Top && r.Right >= b.Right && r.Bottom >= b.Bottom; }
   // The largest screen this machine offers up to 1920x1080: the app's windows need the room.
   public static string LargestScreen() {

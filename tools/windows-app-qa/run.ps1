@@ -86,8 +86,12 @@ try {
     $before = State; Act refuse; Act cut; Start-Sleep 6; Act accept; $at = Get-Date; $p = Moving 'after 6 s without a server' 25 { $true } 25
     $s = State; if ($s.starts -ne $before.starts) { throw 'a new session instead of the same one' }; $p.backAfterMs = [int]((Get-Date) - $at).TotalMilliseconds; $p
   }
-  App-Step 'close' { $before = State; [void][ProbeView]::PostMessage((Session-Window), 0x10, [IntPtr]::Zero, [IntPtr]::Zero); Start-Sleep 1; Save-Screen 'close-question'; [Probe.Keys]::Press(13, 0); $null = Wait-For 'session.stop at the Host' 10 { (State).stops -gt $before.stops }; $null = Wait-For 'the desktop list' 10 { Find-Words $apps '^Stream$' }; 'the desktop list is back' }
-  App-Step 'again' { Connect }
+  App-Step 'close' { $before = State; $script:left = [ProbeView]::Frame((Session-Window)); [void][ProbeView]::PostMessage((Session-Window), 0x10, [IntPtr]::Zero, [IntPtr]::Zero); Start-Sleep 1; Save-Screen 'close-question'; [Probe.Keys]::Press(13, 0); $null = Wait-For 'session.stop at the Host' 10 { (State).stops -gt $before.stops }; $null = Wait-For 'the desktop list' 10 { Find-Words $apps '^Stream$' }; 'the desktop list is back' }
+  # From 1.1.79 on the desktop's window opens where it was left, and the stream starts at that size.
+  App-Step 'again' {
+    $sizes = @((State).resizes).Count; $c = Connect; $c.left = $script:left; $c.place = [ProbeView]::Frame((Session-Window)); $c.sizes = @((State).resizes).Count - $sizes
+    if ([version]((Get-Item $app).VersionInfo.ProductVersion -replace '\+.*') -ge [version]'1.1.79' -and ($c.place -ne $c.left -or $c.sizes -ne 1)) { throw "not where it was left: $($c | ConvertTo-Json -Compress -Depth 6)" }; $c
+  }
   if ($From) {
     # The update with a desktop open: the app closes, the new one opens by itself.
     App-Step 'update' {
@@ -131,7 +135,7 @@ try {
   }
 } finally {
   if (-not $load.HasExited) { $load.Kill() }
-  try { State | ConvertTo-Json -Depth 8 | Set-Content (Join-Path $Out 'state-end.json') -Encoding UTF8; (Invoke-WebRequest "$control/events" -UseBasicParsing).Content | Set-Content (Join-Path $Out 'events.json') -Encoding UTF8 } catch { }
+  try { State | ConvertTo-Json -Depth 8 | Set-Content (Join-Path $Out 'state-end.json') -Encoding UTF8; [Text.Encoding]::UTF8.GetString((Invoke-WebRequest "$control/events" -UseBasicParsing).RawContentStream.ToArray()) | Set-Content (Join-Path $Out 'events.json') -Encoding UTF8 } catch { }
   [ordered]@{ windows = $windows; steps = $steps } | ConvertTo-Json -Depth 10 | Set-Content -LiteralPath (Join-Path $Out 'result.json') -Encoding UTF8
   if (-not $broker.HasExited) { Stop-Process -Id $broker.Id -Force }; Remove-Item -Recurse -Force $clips -ErrorAction SilentlyContinue
   $logs = Join-Path (App-Data) 'Logs'; if (Test-Path $logs) { Copy-Item -Recurse $logs (Join-Path $Out 'logs') }

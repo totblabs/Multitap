@@ -1,3 +1,5 @@
+import 'dart:io' show HttpDate;
+
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
@@ -7,6 +9,7 @@ import 'package:multitap_client/android/android_launcher.dart'
 import 'package:multitap_client/android/android_notices.dart';
 import 'package:multitap_client/android/android_session_keepalive.dart';
 import 'package:multitap_client/data/notices.dart';
+import 'package:multitap_client/data/server_clock.dart';
 import 'package:multitap_client/ui/app_theme.dart';
 
 import 'package:multitap_client/data/broker_api.dart' show BrokerException;
@@ -276,6 +279,49 @@ void main() {
     expect(await post(notice(1)), isFalse);
     messenger.setMockMethodCallHandler(AndroidSessionKeepalive.channel, null);
     expect(await post(notice(1)), isFalse);
+  });
+
+  testWidgets('the app times notices by the server, not by a phone clock that is hours ahead', (
+    t,
+  ) async {
+    messenger.setMockMethodCallHandler(_pen, (_) async => null);
+    messenger.setMockMethodCallHandler(
+      AndroidSessionKeepalive.channel,
+      (call) async => call.method == 'start' ? true : null,
+    );
+    addTearDown(() {
+      messenger.setMockMethodCallHandler(_pen, null);
+      messenger.setMockMethodCallHandler(AndroidSessionKeepalive.channel, null);
+    });
+    t.view.physicalSize = const Size(1080, 2400);
+    t.view.devicePixelRatio = 3;
+    addTearDown(t.view.resetPhysicalSize);
+    addTearDown(t.view.resetDevicePixelRatio);
+    MemoryStore(origin: 'https://vdi.example', username: 'tester').install();
+    final there = DateTime.now().toUtc().subtract(const Duration(hours: 3));
+    noteServerTime(HttpDate.format(there));
+    addTearDown(forgetServerTime);
+    final broker = NoticeBroker([vm()]);
+    broker.feed.list = [
+      BrokerNotice(
+        id: hex(1),
+        kind: NoticeKind.general,
+        title: '방금 온 공지',
+        body: '저장해 주세요.',
+        sentAt: there.subtract(const Duration(minutes: 1)),
+        expiresAt: there.add(const Duration(hours: 1)),
+      ),
+    ];
+    await t.pumpWidget(AndroidVdiApp(apiFactory: (_) => broker));
+    await t.pumpAndSettle();
+    await t.enterText(find.byKey(const Key('sign-in-password')), 'secret-pass');
+    await t.ensureVisible(find.byKey(const Key('login-submit')));
+    await t.tap(find.byKey(const Key('login-submit')));
+    await t.pumpAndSettle();
+    expect(find.byKey(const Key('notice-banner')), findsOneWidget);
+    expect(find.text('방금 온 공지'), findsOneWidget);
+    await t.pumpWidget(const SizedBox.shrink());
+    await t.pump();
   });
 
   testWidgets('the app: after sign-in the header has the bell, the banner rises, and signing out takes both away', (

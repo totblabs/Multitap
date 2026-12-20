@@ -60,20 +60,26 @@ inline std::optional<DisplayV2TracksStarted> parseDisplayV2TracksStarted(const J
     return result;
   }catch(...){return {};}
 }
-// What a v2 resize needed before it succeeded or failed (private worker ->
-// service fields, fixed counts only): SDK size calls asked again, capture
-// confirmation rounds that re-planned, and session packets kept while an RPC
-// waited (WorkerPipeBacklog). The service logs them as hostAction 202 stages
-// 410 (kept packets), 411 (SDK retries) and 412 (confirmation re-plans).
+// What a v2 resize, or the start of one output, needed before it succeeded or
+// failed (private worker -> service fields, fixed counts only): SDK size calls
+// asked again, capture confirmation rounds that re-planned, and session packets
+// kept while an RPC waited (WorkerPipeBacklog). The service logs them as
+// hostAction 202 stages 410 (kept packets), 411 (SDK retries) and 412
+// (confirmation re-plans), and where a slow change spent its time: 413 the SDK
+// size call and 414 Windows settling after it (milliseconds, with the plans it
+// took and what was last not right), each from displayV2SlowMs on.
+inline constexpr uint32_t displayV2SlowMs=1000;
 inline std::string displayV2RetryFields(const DisplayV2Result& result,uint32_t deferred){
-  return ",\"sdkRetries\":"+std::to_string(std::min<uint32_t>(result.sdkRetries,64))+",\"confirmRetries\":"+std::to_string(std::min<uint32_t>(result.confirmRetries,64))+",\"deferredPackets\":"+std::to_string(std::min<uint32_t>(deferred,1024));
+  return ",\"sdkRetries\":"+std::to_string(std::min<uint32_t>(result.sdkRetries,64))+",\"confirmRetries\":"+std::to_string(std::min<uint32_t>(result.confirmRetries,64))+",\"deferredPackets\":"+std::to_string(std::min<uint32_t>(deferred,1024))+
+    ",\"sdkMs\":"+std::to_string(std::min<uint64_t>(result.sdkMs,600000))+",\"settleMs\":"+std::to_string(std::min<uint64_t>(result.settleMs,600000))+",\"settleRounds\":"+std::to_string(std::min<uint32_t>(result.settleRounds,64))+",\"settleWhy\":"+std::to_string(std::min<uint32_t>(result.settleWhy,63));
 }
-struct DisplayV2RetryDiagnostic {uint32_t sdkRetries=0,confirmRetries=0,deferredPackets=0;};
+struct DisplayV2RetryDiagnostic {uint32_t sdkRetries=0,confirmRetries=0,deferredPackets=0,sdkMs=0,settleMs=0,settleRounds=0,settleWhy=0;};
 // Absent fields (a v1 worker) read as zero; malformed values as nothing.
 inline DisplayV2RetryDiagnostic displayV2RetryDiagnostic(const Json& value){
   DisplayV2RetryDiagnostic result;
   const auto read=[&](const char* name,double maximum,uint32_t& target){const auto number=value.get(name).number(0);if(nativeDisplayInteger(number,0,maximum))target=uint32_t(number);};
   read("sdkRetries",64,result.sdkRetries);read("confirmRetries",64,result.confirmRetries);read("deferredPackets",1024,result.deferredPackets);
+  read("sdkMs",600000,result.sdkMs);read("settleMs",600000,result.settleMs);read("settleRounds",64,result.settleRounds);read("settleWhy",63,result.settleWhy);
   return result;
 }
 // worker -> service: a v2 group resize result. The v1 fields plus the same
