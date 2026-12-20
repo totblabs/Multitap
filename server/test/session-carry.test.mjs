@@ -7,13 +7,12 @@ import { randomBytes } from 'node:crypto';
 import { spawn } from 'node:child_process';
 import { createSocket } from 'node:dgram';
 import { once } from 'node:events';
-import { createServer } from 'node:net';
+import { connect, createServer } from 'node:net';
 import { existsSync, mkdtempSync, readdirSync, rmSync, statSync, writeFileSync, readFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
 import { fileURLToPath } from 'node:url';
-import { WebSocket } from 'ws';
 import { Store } from '../src/store.mjs';
 import { Vault } from '../src/vault.mjs';
 import { buildServer } from '../src/http.mjs';
@@ -22,40 +21,8 @@ import { ackDatagram, bindDatagram, dataDatagram } from '../src/media-udp.mjs';
 import { devicePolicyKeys } from '../src/device-policy.mjs';
 import { clipboardPolicyKeys } from '../src/clipboard-policy.mjs';
 import { carryFile, saveCarried, takeCarried, unknownFields } from '../src/session-carry.mjs';
+import { capabilities, channelHeader, desktop, machine, marked, opening, picture, request, resuming, returning, streaming, type, until } from './session-carry-peers.mjs';
 
-const machine = '12345678-1234-1234-1234-123456789abc', desktop = 'pve-171';
-const monitors = [{ id: '0', width: 1920, height: 1080, primary: true, modes: [{ width: 1920, height: 1080, refreshRate: 60 }] }];
-// What a Host says today, of one picture (the names the real Host sends).
-const capabilities = { service: true, interactiveSession: true, streaming: true, virtualDisplayReady: true, monitors, dynamicResolution: true, viewportProvisioning: true, virtualMonitorControl: true,
-  resizeProtocol: 'epoch-v1', initialViewportProtocol: 'epoch-v1', viewportEncoderLimitsProtocol: 'separate-v1', streamSizeProtocol: 'stream-size-v1', streamSizeProtocols: ['stream-size-v1', 'stream-size-v2'], maxStreamFps: 120,
-  keyFrameProtocol: 'keyframe-v1', hostResumeProtocol: 'host-resume-v1', hostChannelResumeProtocol: 'channel-resume-v1', sessionStopProtocol: 'stop-v1',
-  clipboard: true, clipboardSync: true, printProtocol: 'print-v1', driveProtocol: 'drive-v1', driveFs: true, usbProtocol: 'usb-v1', udpMediaProtocol: 'udp-media-v1', audioCodecProtocol: 'audio-opus-v1',
-  inputLatencyProtocol: 'input-latency-v1', observabilityProtocol: 'stream-observability-v1', cursorProtocol: 'cursor-v1', cursorEchoProtocol: 'cursor-echo-v1', cursorComposeProtocol: 'cursor-compose-v1', backgroundVideoProtocol: 'background-video-v1',
-  gamepadProtocol: 'gamepad-v1', textInputProtocol: 'text-input-v1', displayScaleProtocol: 'display-scale-v1', touchInputProtocol: 'touch-input-v1', horizontalWheelProtocol: 'horizontal-wheel-v1', relativeMouseProtocol: 'relative-mouse-v1', caretProtocol: 'caret-v1', bitrateProtocol: 'bitrate-adaptive-v1', maxBitrate: 100000000 };
-// What the apps ask for.
-const request = { mode: 'stream', options: { maxWidth: 3840, maxHeight: 3840, fps: 60, bitrate: 20000000, bitrateMode: 'auto', audio: true, monitor: '0' }, resizeProtocol: 'epoch-v1', initialViewportProtocol: 'epoch-v1', initialViewport: { monitor: '0', fps: 60, width: 1920, height: 1080 }, viewportEncoderLimitsProtocol: 'separate-v1',
-  streamSizeProtocol: 'stream-size-v2', decoderLimits: { maxWidth: 3840, maxHeight: 3840, maxPixels: 8294400, maxPixelRate: 0 }, clipboardProtocol: 'clipboard-sync-v1', printProtocol: 'print-v1', driveProtocol: 'drive-v1', driveFs: true, usbProtocol: 'usb-v1',
-  udpMediaProtocol: 'udp-media-v1', audioCodecProtocol: 'audio-opus-v1', inputLatencyProtocol: 'input-latency-v1', observabilityProtocol: 'stream-observability-v1', cursorProtocol: 'cursor-v1', cursorEchoProtocol: 'cursor-echo-v1', cursorComposeProtocol: 'cursor-compose-v1',
-  backgroundVideoProtocol: 'background-video-v1', gamepadProtocol: 'gamepad-v1', textInputProtocol: 'text-input-v1', displayScaleProtocol: 'display-scale-v1', displayScale: 150, touchInputProtocol: 'touch-input-v1', relativeMouseProtocol: 'relative-mouse-v1', caretProtocol: 'caret-v1', sessionResumeProtocol: 'session-resume-v1' };
-const channelHeader = { 'X-Multitap-Channel-Resume': 'channel-resume-v1' };
-const type = name => value => !Buffer.isBuffer(value) && value.type === name;
-async function until(check, ms = 4000) { const end = Date.now() + ms; for (;;) { const value = check(); if (value) return value; assert.ok(Date.now() < end, 'fixture_timeout'); await delay(5); } }
-
-// What both peers do at `f.base`.
-function opening(f) {
-  f.call = async (path, method = 'GET', data) => { const answer = await fetch(`http://${f.base}/api/v1${path}`, { method, headers: { Authorization: 'Bearer ' + f.alice, ...(data ? { 'Content-Type': 'application/json' } : {}) }, body: data && JSON.stringify(data) }); return { status: answer.status, body: await answer.json() }; };
-  f.open = (path, authorization, headers = {}) => new Promise((done, fail) => {
-    const ws = new WebSocket(`ws://${f.base}${path}`, { headers: { Authorization: authorization, ...headers }, perMessageDeflate: false }); ws.messages = [];
-    ws.once('unexpected-response', (_req, answer) => { answer.resume(); fail(Object.assign(Error('refused'), { status: answer.statusCode })); }); ws.on('error', fail);
-    ws.ended = new Promise(end => ws.once('close', (closeCode, reason) => end({ code: closeCode, reason: String(reason) })));
-    ws.on('message', (data, binary) => ws.messages.push(binary ? data : JSON.parse(String(data))));
-    ws.json = value => ws.send(JSON.stringify(value));
-    ws.take = async (check, ms) => { const value = await until(() => ws.messages.find(check), ms); ws.messages.splice(ws.messages.indexOf(value), 1); return value; };
-    ws.once('open', () => { f.peers.push(ws); done(ws); });
-  });
-  f.host = async (value = capabilities) => { const ws = await f.open('/api/v1/hosts/channel', 'Host ' + f.hostToken, { 'X-Multitap-Host-Protocol': 'capabilities-v1' }); ws.json({ type: 'host.capabilities', capabilities: value }); assert.equal((await ws.take(type('host.capabilities.ack'))).accepted, true); return ws; };
-  f.client = (id, headers = channelHeader) => f.open('/api/v1/sessions/' + id, 'Bearer ' + f.alice, headers);
-}
 async function fixture(t, relayOptions = {}) {
   const directory = mkdtempSync(join(tmpdir(), 'multitap-carry-')), store = new Store(':memory:'), vault = new Vault(randomBytes(32)), peers = [];
   store.addUser({ name: 'alice', role: 'user', passwordHash: 'fixture-unused' });
@@ -82,22 +49,9 @@ async function fixture(t, relayOptions = {}) {
   await f.start();
   return f;
 }
-const picture = (epoch, key, marker) => { const bytes = Buffer.alloc(32); bytes[0] = 1; bytes[1] = key ? 1 : 0; bytes.writeUInt16LE(epoch, 2); bytes[12] = marker; return bytes; };
-const marked = marker => value => Buffer.isBuffer(value) && value[0] === 1 && value[12] === marker;
-// A stream that shows its first picture, as the apps ask for it.
-async function streaming(f, host, { body = request, headers = channelHeader } = {}) {
-  const answer = await f.call(`/desktops/${desktop}/connect`, 'POST', body); assert.equal(answer.status, 200, JSON.stringify(answer.body));
-  const id = answer.body.sessionId, client = await f.client(id, headers), asked = answer.body.initialViewport, epoch = asked.epoch; await host.take(type('session.start'));
-  host.json({ type: 'stream.info', codec: 'h264', ...asked, width: 1920, height: 1080, sourceWidth: 1920, sourceHeight: 1080, fpsTarget: 60, audio: { sampleRate: 48000, channels: 2, format: 's16le', available: true } });
-  await client.take(type('stream.info')); host.send(picture(epoch, true, 1)); await client.take(marked(1));
-  return { id, client, epoch, token: body.sessionResumeProtocol ? (await client.take(type('session.resume.token'))).token : null };
-}
 const audits = (f, event) => f.store.db.prepare('SELECT subject FROM audit_events WHERE event=? ORDER BY id').all(event).map(row => JSON.parse(row.subject));
 const history = f => f.store.db.prepare('SELECT session_id,ended_at,end_reason FROM usage_connections ORDER BY id').all().map(row => ({ ...row }));
-const resuming = token => ({ ...channelHeader, 'X-Multitap-Resume': token });
 const pad = buttons => ({ type: 'gamepad.state', pad: 2, buttons, lt: 0, rt: 0, lx: 0, ly: 0, rx: 0, ry: 0 });
-// The Host is back and offers the stream it kept.
-async function returning(f, s) { const host = await f.host(); host.json({ type: 'host.session.resume', sessions: [s.id] }); await host.take(type('host.session.resumed')); return host; }
 
 test('A stream goes on over a restart: the client and the Host come back to it, and it is the same connection', async t => {
   const f = await fixture(t, { heartbeatMs: 100 }), first = await f.host(), s = await streaming(f, first), before = f.server.relay.sessions.get(s.id);
@@ -243,6 +197,40 @@ test('What cannot go on ends as it always did: told, and at once', async t => {
   });
 });
 
+test('What the Host still reports of the time before the restart does not end the stream', async t => {
+  const f = await fixture(t), first = await f.host(), s = await streaming(f, first);
+  s.client.json({ type: 'input', event: 'key', vk: 65, scan: 30, down: true, extended: false, epoch: s.epoch, sample: 500 }); await first.take(type('input'));
+  await f.restart(); const host = await returning(f, s), client = await f.client(s.id, resuming(s.token)); await client.take(type('session.resumed')); await host.take(type('stream.keyframe'));
+  host.json({ type: 'input.ack', sessionId: s.id, sample: 500, ok: true, injectUs: 10, holdUs: 20 });
+  client.json({ type: 'input', event: 'key', vk: 65, scan: 30, down: false, extended: false, epoch: s.epoch, sample: 501 }); assert.equal((await host.take(type('input'))).sample, 501);
+  host.json({ type: 'input.ack', sessionId: s.id, sample: 501, ok: true, injectUs: 10, holdUs: 20 }); assert.equal((await client.take(type('input.ack'))).sample, 501); assert.equal(client.messages.some(type('input.ack')), false);
+});
+
+test('A client that asks the stopping server is told to ask again, not that its stream is gone', async t => {
+  const f = await fixture(t), s = await streaming(f, await f.host()), [address, port] = f.base.split(':'); s.client.terminate(); await until(() => f.server.relay.sessions.get(s.id).detached);
+  const socket = connect(Number(port), address); let answer = ''; socket.on('data', data => { answer += data; }); socket.on('error', () => {}); await new Promise(done => socket.once('connect', done)); await delay(50);
+  const stopping = f.stop();
+  socket.write(`GET /api/v1/sessions/${s.id} HTTP/1.1\r\nHost: ${f.base}\r\nConnection: Upgrade\r\nUpgrade: websocket\r\nSec-WebSocket-Version: 13\r\nSec-WebSocket-Key: ${randomBytes(16).toString('base64')}\r\nAuthorization: Bearer ${f.alice}\r\nX-Multitap-Resume: ${s.token}\r\n\r\n`);
+  await until(() => answer.includes('\r\n')); assert.match(answer, /^HTTP\/1\.1 503 /); assert.equal(await stopping, 1); socket.destroy();
+  await f.start(); await returning(f, s); await (await f.client(s.id, resuming(s.token))).take(type('session.resumed'));
+});
+
+test('The client has what is left of its own wait: a late start holds the desktop for nobody', async t => {
+  const later = async (f, ms) => { await f.stop(); const path = join(f.directory, carryFile), value = JSON.parse(readFileSync(path, 'utf8')); value.at -= ms; writeFileSync(path, JSON.stringify(value)); await f.start(); };
+  const f = await fixture(t), s = await streaming(f, await f.host()); await later(f, 10_000);
+  const left = f.server.relay.sessions.get(s.id).detached.until - Date.now(); assert.ok(left > 4000 && left <= 7000, String(left));
+  const g = await fixture(t), gone = await streaming(g, await g.host()); await later(g, 17_000);
+  assert.equal(g.server.relay.sessions.size, 0); assert.equal(history(g)[0].end_reason, 'server_restart'); const host = await g.host(); host.json({ type: 'host.session.resume', sessions: [gone.id] }); const stop = await host.take(type('session.stop')); host.json({ type: 'host.session.stopped', sessionId: gone.id, sessionStopProtocol: 'stop-v1', stopRequestId: stop.stopRequestId, workerQuiescent: true, profileRequired: true, profileRestored: true }); host.json({ type: 'host.capabilities', capabilities }); await host.take(type('host.capabilities.ack'));
+  assert.equal((await g.call(`/desktops/${desktop}/connect`, 'POST', request)).status, 200);
+});
+
+test('A request that does not end is ended when there are streams to hand over', async t => {
+  const f = await fixture(t), { server } = f, [address, port] = f.base.split(':'), socket = connect(Number(port), address); socket.on('error', () => {}); const ended = once(socket, 'close');
+  socket.write(`POST /api/v1/auth/login HTTP/1.1\r\nHost: ${f.base}\r\nContent-Type: application/json\r\nContent-Length: 100\r\n\r\n{`); await delay(100);
+  f.server = null; let closed = false; const closing = new Promise(done => server.close(() => { closed = true; done(); })); await delay(200); assert.equal(closed, false);
+  server.closeRequests(); await closing; await ended;
+});
+
 test('A connection that is only a ticket, and a Host without a stream, are not held up', async t => {
   const f = await fixture(t), host = await f.host(); assert.equal((await f.call(`/desktops/${desktop}/connect`, 'POST', request)).status, 200); assert.equal(await f.stop(), 0); assert.deepEqual(await host.ended, { code: 1012, reason: 'server_stopping' });
 });
@@ -286,6 +274,9 @@ test('The real entry point hands its streams over when it is told to stop', { sk
   assert.match(server.said, /"event":"streams_handed_over","streams":1/); assert.ok(gone < 1500, `the process needed ${gone} ms to end`); assert.equal(existsSync(join(directory, carryFile)), true);
   server = await start(); assert.match(server.said + await until(() => server.said.includes('streams_taken_over') && server.said), /"event":"streams_taken_over","streams":1/); assert.equal(existsSync(join(directory, carryFile)), false);
   const host = await returning(f, s), client = await f.client(s.id, resuming(s.token)); await client.take(type('session.resumed')); await host.take(type('stream.keyframe')); host.send(picture(s.epoch, true, 6)); await client.take(marked(6));
+  // A request that never ends keeps the process for 5 s at most, so that the clients are still waiting.
+  const slow = connect(port, '127.0.0.1'); slow.on('error', () => {}); slow.write('POST /api/v1/auth/login HTTP/1.1\r\nHost: 127.0.0.1:' + port + '\r\nContent-Type: application/json\r\nContent-Length: 100\r\n\r\n{'); await delay(100);
+  const asked = Date.now(); server.kill('SIGTERM'); const again = await client.ended; assert.equal(again.code, 1006); assert.deepEqual(await server.ended, [0, null]); const waited = Date.now() - asked; assert.ok(waited > 4500 && waited < 7000, `the process needed ${waited} ms to end`); server = await start();
   // Killed, it can hand nothing over: the streams end, as with any server that is suddenly gone.
   server.kill('SIGKILL'); await server.ended; server = await start(); assert.equal(server.said.includes('streams_taken_over'), false); await assert.rejects(f.client(s.id, resuming(s.token)), { status: 401 }); server.kill('SIGTERM'); await server.ended;
 });

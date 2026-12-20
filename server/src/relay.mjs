@@ -1238,6 +1238,8 @@ export class Relay {
         // host-machine-v1: a named refusal the Host can read (X-Multitap-Host-Error).
         socket.end(`HTTP/1.1 ${status} ${reason}\r\n${code ? `X-Multitap-Host-Error: ${code}\r\n` : ''}Connection: close\r\nContent-Length: 0\r\n\r\n`);
       };
+      // A request that this stopping server still reads: not a refusal of the session, which the next one may hold.
+      if (this.stopping) return reject(503, 'Service Unavailable');
       try {
         const url = new URL(req.url, 'http://localhost');
         if (upgrade?.(req, socket, head, url, reject)) return;
@@ -2141,7 +2143,7 @@ export class Relay {
   carry(save) {
     const value = carriedFrom(this);
     if (!value.sessions.length) return 0;
-    save(value);
+    save(value); this.stopping = true;
     for (const { id, desktopId } of value.sessions) {
       const session = this.sessions.get(id), { host } = session;
       // Both peers wait for the side channels with the stream (channel-resume-v1).
@@ -2154,6 +2156,7 @@ export class Relay {
     return value.sessions.length;
   }
   close() {
+    this.stopping = true;
     clearInterval(this.timer); clearInterval(this.heartbeat);
     this.hostReadyWaits.close();
     for (const session of this.sessions.values()) this.stop(session, 'server_stopping');

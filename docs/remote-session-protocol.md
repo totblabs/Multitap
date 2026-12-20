@@ -904,6 +904,24 @@ stream that already shows pictures (`server/src/session-resume.mjs`).
   262), where it used to end the stream as `worker_failed`.
 - Any resume restarts the picture at an IDR; the display is not prepared
   again. Resizes in flight and streams without a first picture still end.
+- `restart-resume-v1` (`server/src/session-carry.mjs`, server only): a broker
+  that is told to stop (an update, the console's restart, `SIGTERM`) writes
+  the streams that can go on to `restart-sessions.json` in its data folder and
+  ends their client and Host sockets without a close frame. Both peers take
+  that for a short loss and come back as above. The next broker reads the file
+  once, deletes it before it uses it, ignores one that is older than 60 s, and
+  starts with those sessions: both sides away, the client with what is left of
+  its grace since the stop (a start that took longer takes up nothing), and
+  the UDP relay bound to the two addresses each stream had. The stopping
+  broker answers an upgrade it still reads with 503, and ends requests that
+  are still running (downloads) after 5 s. Every
+  check of a resume applies, against the accounts and assignments as they are
+  then. The file holds hashes and negotiated settings, never a token or a
+  ticket. Not carried, and ended with `server_stopping` (1012) as before: a
+  ticket or a stream without a first picture, a picture size being changed,
+  two screens, a sign-in stream, a peer without session-resume-v1 or
+  host-resume-v1, a session with a side channel whose peers cannot pair again
+  (channel-resume-v1), and a session with a field the list does not know.
 - `channel-resume-v1` (`server/src/channel-resume.mjs`): the side channels
   (clipboard, print-v1, drive-v1, usb-v1) of a resumed stream pair again in
   the same session. A Host that redials advertises
