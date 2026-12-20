@@ -1,5 +1,6 @@
 # The picture on the test desktop: red, green / blue, yellow quarters and a white square that walks along the middle
-# line. It writes down what reaches it (keys, buttons) and its own size: <out>\screen-events.txt, one JSON line each.
+# line. It writes down what reaches it (keys, buttons), its own size and when it had drawn itself in that size
+# (milliseconds since 1970): <out>\screen-events.txt, one JSON line each.
 # -Small: 240 x 160 in the corner above, so that other windows have the rest; while <out>\busy exists 640 x 400 of a
 # detailed picture that slides by, which takes a real amount of data.
 param([Parameter(Mandatory)][string]$Out, [switch]$Small)
@@ -31,7 +32,12 @@ public class ProbeScreen : Form {
   void Write(string what, int code, bool down) { Line("{\"event\":\"" + what + "\",\"code\":" + code + ",\"down\":" + (down ? "true" : "false") + "}"); }
   void Press(MouseEventArgs e, bool down) { Line("{\"event\":\"button\",\"button\":\"" + e.Button + "\",\"x\":" + e.X + ",\"y\":" + e.Y + ",\"down\":" + (down ? "true" : "false") + "}"); }
   void Line(string value) { File.AppendAllText(file, value + "\n"); }
+  Size drawn;
   protected override void OnPaint(PaintEventArgs e) {
+    Draw(e); if (drawn == Size || small) return; drawn = Size;
+    BeginInvoke(new Action(() => Line("{\"event\":\"painted\",\"width\":" + drawn.Width + ",\"height\":" + drawn.Height + ",\"at\":" + DateTimeOffset.UtcNow.ToUnixTimeMilliseconds() + "}")));
+  }
+  void Draw(PaintEventArgs e) {
     int w = Width, h = Height; var g = e.Graphics;
     if (busy != null) { int from = step * 6 % busy.Width; g.CompositingMode = System.Drawing.Drawing2D.CompositingMode.SourceCopy; g.DrawImageUnscaled(busy, -from, 0); if (from > busy.Width - w) g.DrawImageUnscaled(busy, busy.Width - from, 0); return; }
     g.FillRectangle(Brushes.Red, 0, 0, w / 2, h / 2); g.FillRectangle(Brushes.Lime, w / 2, 0, w - w / 2, h / 2);
