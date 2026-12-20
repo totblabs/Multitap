@@ -15,6 +15,7 @@ package="system-images;android-$api;$image;x86_64"
 (yes 2>/dev/null || true) | sdkmanager --licenses > /dev/null
 sdkmanager --install emulator platform-tools "$package" > "$out/sdkmanager.log" 2>&1 || { tail -20 "$out/sdkmanager.log"; exit 1; }
 echo no | avdmanager create avd --force --name probe --package "$package" --device pixel_6 > "$out/avdmanager.log" 2>&1
+ulimit -c unlimited; sudo sysctl -q -w kernel.core_pattern=/tmp/core.%e.%p || true
 emulator -avd probe -no-window -no-audio -no-boot-anim -no-snapshot -gpu "$GPU" $args -memory 4096 -cores 4 > "$out/emulator.log" 2>&1 &
 emulator=$!
 trap 'kill $emulator ${host:-} 2>/dev/null || true' EXIT
@@ -33,6 +34,8 @@ for _ in $(seq 1 50); do curl -fsS http://127.0.0.1:8081/state > /dev/null 2>&1 
 node "$here/run.mjs" "$apk" "$out" ${STEPS:+--only=$STEPS} || {
   failed=$?
   # The emulator of API 34 ended by itself now and then (12-20): what the system says about it.
-  if ! kill -0 $emulator 2>/dev/null; then wait $emulator && ended=0 || ended=$?; { echo "the emulator ended with $ended"; sudo dmesg | tail -15; free -m; } | tee "$out/emulator-end.txt"; fi
+  if ! kill -0 $emulator 2>/dev/null; then wait $emulator && ended=0 || ended=$?; { echo "the emulator ended with $ended"; sudo dmesg | tail -15; free -m
+    core=$(ls -t /tmp/core.* 2>/dev/null | head -1); if [ -n "$core" ]; then sudo apt-get install -y -qq gdb > /dev/null 2>&1; program=$(file "$core" | sed -n "s/.*execfn: '\([^']*\)'.*/\1/p"); timeout 240 gdb -batch -ex 'bt 40' -ex 'info sharedlibrary' "$program" "$core" 2>&1 | grep -E '^#|signal|^0x' | cut -c1-220; fi
+  } | tee "$out/emulator-end.txt"; fi
   exit $failed
 }

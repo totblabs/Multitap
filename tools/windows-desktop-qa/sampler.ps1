@@ -1,4 +1,4 @@
-# Once a minute: what the Host's programs and Windows' own desktop programs hold. <Out>\samples.csv; stopped by run.ps1.
+# Once a minute: what the Host's programs, the app and Windows' own desktop programs hold. <Out>\samples.csv; stopped by run.ps1.
 param([Parameter(Mandatory)][string]$Out, [int]$Broker = 0)
 Add-Type -Namespace Probe -Name Gui -MemberDefinition '[DllImport("user32.dll")] public static extern uint GetGuiResources(IntPtr process, uint flags);'
 $file = Join-Path $Out 'samples.csv'; 'time,what,privateMB,handles,threads,gdi,user,count' | Set-Content -LiteralPath $file -Encoding ASCII
@@ -6,7 +6,7 @@ $service = (Get-CimInstance Win32_Service -Filter "Name='MultitapHost'").Process
 while ($true) {
   $time = (Get-Date).ToUniversalTime().ToString('s'); $all = Get-Process; $rows = @{ windows = @(0, 0, 0, 0, 0, 0) }
   foreach ($p in $all) {
-    $what = if ($p.Id -eq $service) { 'host-service' } elseif ($p.Id -eq $Broker) { 'server' } elseif ($p.ProcessName -eq 'MultitapHost') { 'host-workers' } elseif ($p.ProcessName -in 'explorer', 'dwm', 'WUDFHost', 'MultitapHostSettings') { $p.ProcessName } else { $null }
+    $what = if ($p.Id -eq $service) { 'host-service' } elseif ($p.Id -eq $Broker) { 'server' } elseif ($p.ProcessName -eq 'MultitapHost') { 'host-workers' } elseif ($p.ProcessName -in 'explorer', 'dwm', 'WUDFHost', 'MultitapHostSettings', 'Multitap') { $p.ProcessName } else { $null }
     # The arrays themselves: one taken out of an "if" would be a copy.
     $total = $rows['windows']
     $total[0] += $p.PrivateMemorySize64 / 1MB; $total[1] += $p.HandleCount; $total[2] += $p.Threads.Count; $total[5]++
