@@ -588,6 +588,10 @@ void FlutterWindow::ConfigureSessionWindows() {
           {V("focusOnDashboard"), V(GetFocus() != nullptr && GetAncestor(GetFocus(), GA_ROOT) == GetHandle())}}));
       return;
     }
+    if (call.method_name() == "qaFocusDashboard") {
+      SetFocus(GetHandle());
+      result->Success(); return;
+    }
     if (call.method_name() == "qaExpireSpare") {
       SetTimer(GetHandle(), kSpareWindowTimer, 10, nullptr);
       result->Success(); return;
@@ -1630,15 +1634,8 @@ void FlutterWindow::BindThumbnail() {
 }
 
 void FlutterWindow::NotePlace() {
-  const HWND window = GetHandle();
-  if (!window || presentation_.fullscreen() || !IsWindowVisible(window) || IsIconic(window) || IsZoomed(window) ||
-      (GetWindowLongPtrW(window, GWL_STYLE) & WS_CAPTION) != WS_CAPTION) return;
-  multitap::session_place::Place now;
-  MONITORINFO monitor{sizeof(monitor)};
-  if (!GetWindowRect(window, &now.frame) || !GetMonitorInfoW(MonitorFromWindow(window, MONITOR_DEFAULTTONEAREST), &monitor)) return;
-  now.work = monitor.rcWork;
-  now.dpi = GetDpiForWindow(window);
-  place_.Moved(now);
+  if (presentation_.fullscreen()) return;
+  if (const auto now = multitap::session_place::Now(GetHandle())) place_.Moved(*now);
 }
 
 void FlutterWindow::SavePlace() {
@@ -1933,6 +1930,7 @@ FlutterWindow::MessageHandler(HWND hwnd, UINT const message,
     if (message == WM_DISPLAYCHANGE) place_.DisplaysChanged();
     if (message == WM_EXITSIZEMOVE) {
       place_.Placed();
+      NotePlace();
       SavePlace();
     }
   }

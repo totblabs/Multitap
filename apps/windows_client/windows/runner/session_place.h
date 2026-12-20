@@ -6,6 +6,7 @@
 // Kept for this Windows user in the registry, one value for each desktop. Its
 // name is a hash of the server and the desktop; it holds only pixels.
 #include <windows.h>
+#include <shellscalingapi.h>
 
 #include <algorithm>
 #include <cstdint>
@@ -49,6 +50,33 @@ inline std::optional<RECT> Frame(const Place& place, const RECT& work, UINT dpi)
   const LONG height = std::min<LONG>(MulDiv(f.bottom - f.top, dpi, place.dpi), work.bottom - work.top);
   const LONG x = std::clamp<LONG>(f.left, work.left, work.right - width), y = std::clamp<LONG>(f.top, work.top, work.bottom - height);
   return RECT{x, y, x + width, y + height};
+}
+
+// Where a window stands now; nothing when it is not a plain window on the
+// screen (minimized, full screen, hidden). A maximized one answers with the
+// place it goes back to: dragged to the top edge, that is where it was before
+// the drag, and the places on the way there mean nothing.
+inline std::optional<Place> Now(HWND window) {
+  if (!window || !IsWindowVisible(window) || IsIconic(window) || (GetWindowLongPtrW(window, GWL_STYLE) & WS_CAPTION) != WS_CAPTION) return std::nullopt;
+  Place now;
+  MONITORINFO monitor{sizeof(monitor)};
+  now.dpi = GetDpiForWindow(window);
+  if (!IsZoomed(window)) {
+    if (!GetWindowRect(window, &now.frame) || !GetMonitorInfoW(MonitorFromWindow(window, MONITOR_DEFAULTTONEAREST), &monitor)) return std::nullopt;
+  } else {
+    WINDOWPLACEMENT placement{sizeof(placement)};
+    if (!GetWindowPlacement(window, &placement)) return std::nullopt;
+    now.frame = placement.rcNormalPosition;
+    const HMONITOR on = MonitorFromRect(&now.frame, MONITOR_DEFAULTTONEAREST);
+    if (!GetMonitorInfoW(on, &monitor)) return std::nullopt;
+    // Maximized on another monitor than the one it goes back to.
+    UINT across = 0, down = 0;
+    if (on != MonitorFromWindow(window, MONITOR_DEFAULTTONEAREST) && SUCCEEDED(GetDpiForMonitor(on, MDT_EFFECTIVE_DPI, &across, &down))) now.dpi = across;
+    // Counted from the corner of the work area (a taskbar at the top or left).
+    OffsetRect(&now.frame, monitor.rcWork.left - monitor.rcMonitor.left, monitor.rcWork.top - monitor.rcMonitor.top);
+  }
+  now.work = monitor.rcWork;
+  return Sane(now) ? std::optional<Place>(now) : std::nullopt;
 }
 
 inline std::wstring ValueName(std::string_view key) {
@@ -95,7 +123,7 @@ inline bool Save(std::string_view key, const Place& place, const wchar_t* store 
 // kept until the user moves or sizes the window again.
 class Keeper {
  public:
-  // Any move or size of the plain window (not minimized, not full screen).
+  // Any move or size of the window (Now).
   void Moved(const Place& now) {
     if (!opened_) opened_ = now;
     now_ = now;

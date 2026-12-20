@@ -142,7 +142,8 @@ void main() {
       await f.enter(t, 'card-detached');
       await acceptStreamConnect(t, 'qa');
       await t.pump(const Duration(milliseconds: 350));
-      expect(f.prepared, ['qa', null, 'qa'], reason: 'a yes uses it');
+      // After the window has opened there is nothing left to take away.
+      expect(f.prepared, ['qa', null, 'qa', null]);
       expect((f.opens, f.connects), (1, 0));
     } finally { await f.close(t); }
   });

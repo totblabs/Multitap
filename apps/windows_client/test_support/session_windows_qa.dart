@@ -282,7 +282,8 @@ Future<Map<String, Object?>> spareWindow() async {
     await SessionWindows.closeAll('logout');
     await waitCount(0);
 
-    final focus = (await snapshot())['focusOnDashboard'];
+    await SessionWindows.channel.invokeMethod<void>('qaFocusDashboard');
+    check((await snapshot())['focusOnDashboard'] == true, 'spare_focus_set');
     watch.reset();
     await prepare(149);
     made.add(watch.elapsedMilliseconds);
@@ -293,7 +294,7 @@ Future<Map<String, Object?>> spareWindow() async {
       'spare_is_no_session_window',
     );
     check(before['spareFirstFrame'] == false, 'spare_shows_nothing');
-    check(before['focusOnDashboard'] == focus, 'spare_leaves_the_keyboard');
+    check(before['focusOnDashboard'] == true, 'spare_leaves_the_keyboard');
     await prepare(150); // one at a time: the first one stays
     watch.reset();
     check(await openNamed(149) == true, 'spare_open');

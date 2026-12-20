@@ -67,6 +67,41 @@ void Keeping() {
   }
 }
 
+// Real windows, on a desktop of the test's own: nothing of them is seen.
+void Windows() {
+  const std::wstring name = L"MultitapPlaceTest" + std::to_wstring(GetCurrentProcessId());
+  const HDESK own = CreateDesktopW(name.c_str(), nullptr, nullptr, 0, GENERIC_ALL, nullptr);
+  Check(own && SetThreadDesktop(own), "a desktop of its own");
+  if (!own) return;
+  WNDCLASSW type{};
+  type.lpfnWndProc = DefWindowProcW;
+  type.hInstance = GetModuleHandleW(nullptr);
+  type.lpszClassName = L"MultitapPlaceTest";
+  RegisterClassW(&type);
+  const HWND window = CreateWindowExW(0, type.lpszClassName, L"", WS_OVERLAPPEDWINDOW, 120, 90, 700, 500, nullptr, nullptr, type.hInstance, nullptr);
+  Check(window && !place::Now(window), "a hidden window stands nowhere");
+  ShowWindow(window, SW_SHOWNORMAL);
+  const auto plain = place::Now(window);
+  Check(plain && plain->frame.left == 120 && plain->frame.top == 90 && plain->frame.right == 820 && plain->frame.bottom == 590, "a plain window: where it is");
+  ShowWindow(window, SW_MAXIMIZE);
+  const auto maximized = place::Now(window);
+  Check(IsZoomed(window) && maximized && EqualRect(&maximized->frame, &plain->frame) && EqualRect(&maximized->work, &plain->work) && maximized->dpi == plain->dpi, "a maximized one: where it goes back to");
+  // As a drag to the top edge: it passes other places and is maximized there.
+  place::Keeper keeper;
+  keeper.Moved(*plain);
+  keeper.Moved(At(130, -30, 830, 470));
+  keeper.Placed();
+  keeper.Moved(*maximized);
+  Check(!keeper.Take(), "dragged to the top edge: still the place from before the drag");
+  ShowWindow(window, SW_MINIMIZE);
+  Check(!place::Now(window), "a minimized one stands nowhere");
+  ShowWindow(window, SW_RESTORE);
+  ShowWindow(window, SW_SHOWNORMAL);
+  SetWindowLongPtrW(window, GWL_STYLE, GetWindowLongPtrW(window, GWL_STYLE) & ~WS_OVERLAPPEDWINDOW);
+  Check(!place::Now(window), "nor does a full screen one");
+  DestroyWindow(window);
+}
+
 void Registry() {
   const std::wstring own = L"Software\\MultitapSessionPlaceTest" + std::to_wstring(GetCurrentProcessId());
   const std::string a = "https://one.example|pve-101", b = "https://one.example|pve-102";
@@ -100,6 +135,7 @@ int main() {
   Frames();
   Keeping();
   Registry();
+  Windows();
   std::printf("session_place: %d checks, %d failed\n", checks, failures);
   return failures ? 1 : 0;
 }

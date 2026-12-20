@@ -263,7 +263,6 @@ class _MultitapAppState extends State<MultitapApp> with WidgetsBindingObserver {
     final center = NoticeCenter(
       api: api as NoticeBrokerApi,
       token: session.token,
-      clock: widget.clock,
       // While the live channel is up it says when to read; the timer is the
       // fallback (the window in the tray keeps no channel).
       pushConnected: () => _liveChannel.value,

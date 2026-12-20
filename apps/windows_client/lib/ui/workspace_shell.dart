@@ -1412,9 +1412,17 @@ class _WorkspaceShellState extends State<WorkspaceShell> {
     final onPrepare = onOpenWindow == null || _readiness(current).settling
         ? null
         : widget.onPrepareWindow;
+    var asked = false;
     final ahead = onPrepare == null
         ? null
-        : Timer(prepareWindowAfter, () => onPrepare(current));
+        : Timer(prepareWindowAfter, () {
+            asked = true;
+            onPrepare(current);
+          });
+    void leaveNoneBehind() {
+      if (asked) onPrepare?.call(null);
+    }
+
     _streamConnectPromptOpen = true;
     var accepted = false;
     try {
@@ -1434,7 +1442,7 @@ class _WorkspaceShellState extends State<WorkspaceShell> {
       ahead?.cancel();
     }
     if (!accepted || !owned()) {
-      onPrepare?.call(null);
+      leaveNoneBehind();
       return;
     }
     final latest = widget.machines
@@ -1443,7 +1451,7 @@ class _WorkspaceShellState extends State<WorkspaceShell> {
     if (latest == null || !eligible(latest)) {
       // The desktop's state changed while the question was open: said, the
       // same way as before the question.
-      onPrepare?.call(null);
+      leaveNoneBehind();
       messenger?.showSnackBar(
         SnackBar(content: KeepAllText(l10n.connectionReadinessChangedCheckList)),
       );
@@ -1452,6 +1460,8 @@ class _WorkspaceShellState extends State<WorkspaceShell> {
     // Agreed only for the state that was asked about: a screen that needs the
     // takeover only now gets its own question later.
     await connect(latest, asksHandover);
+    // Nor does a yes that opened nothing after all.
+    leaveNoneBehind();
   }
 
   /// The one question before a Windows screen held by RDP is taken over.
