@@ -466,7 +466,7 @@ void main() {
   );
 
   testWidgets(
-    'a new window whose desktop is being updated waits for the update too',
+    'a new window whose desktop is being updated says so: somebody else may be about to come back to it',
     (t) async {
       t.view.devicePixelRatio = 1;
       t.view.physicalSize = const Size(800, 600);
@@ -493,21 +493,12 @@ void main() {
       await t.pump();
       await t.pump();
       try {
-        expect(loads, 1);
-        expect(_wait, findsOneWidget);
-        expect(_retry, findsNothing);
         for (var n = 0; n < 12; n++) {
           await t.pump(const Duration(seconds: 5));
         }
-        expect(_wait, findsOneWidget);
         expect(loads, 1);
-        run.list = _updated;
-        await t.pump(hostUpdatePollInterval);
-        await t.pump(const Duration(milliseconds: 100));
-        expect(loads, 2);
-        await t.pump();
-        await run.fixtures.last.initialFrame(t);
         expect(_wait, findsNothing);
+        expect(_retry, findsOneWidget);
         expect(t.takeException(), isNull);
       } finally {
         await _dispose(t, run);

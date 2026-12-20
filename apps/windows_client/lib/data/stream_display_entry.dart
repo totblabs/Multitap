@@ -12,6 +12,10 @@ const restartPollInterval = Duration(milliseconds: 250);
 /// Host (downloading, installing): progress needs no 500 ms reads.
 const hostUpdatePollInterval = Duration(seconds: 2);
 
+/// How long a VM is seen off before a recovering window says so. A restart
+/// done in Proxmox, or one Windows was late for, is off for a few seconds.
+const desktopOffAfter = Duration(seconds: 15);
+
 /// Display states a Host passes through while it restores its outputs after
 /// its connection to the relay was lost (stream stop, console restore, fresh
 /// probe). States that need the user (locked, login, console, administrator,
@@ -79,16 +83,21 @@ bool recoveryMayOutwait(BrokerException error) =>
 /// (hostMissingAfterUpdate) ends the wait at once, and a wait that runs out
 /// while the update still runs ends as `host_update` (409).
 ///
-/// [hostAwayWait]: Windows restarted from inside the VM (Start → 다시 시작,
-/// an update, a crash) or from the desktop list (a power task) takes longer
-/// than the 30 s a Host restart gets (within those the window would give up
-/// while Windows is still starting). While recovering, the first read that
-/// finds the Host away with the VM still running, or a power task under way,
-/// extends this wait to [hostAwayWait] from then and waits like [restarting]
-/// (power task, Windows sign-in); [onHostAway] is told once.
+/// [hostAwayWait]: Windows restarted from inside the desktop (Start → 다시
+/// 시작, an update, a crash) or from the desktop list (a power task) takes
+/// longer than the 30 s a Host restart gets (within those the window would
+/// give up while Windows is still starting). While recovering, the first read
+/// that finds the Host away, or a power task under way, extends this wait to
+/// [hostAwayWait] from then and waits like [restarting] (power task, Windows
+/// sign-in); [onHostAway] is told once. Nothing says whether a local PC
+/// restarts or was shut down, nor a VM while Proxmox does not answer: they
+/// are waited for too.
 ///
-/// A VM that is off ends a recovery at once as `host_offline` with the reason
-/// `desktop_off`: somebody shut Windows down.
+/// A VM that stays off for [desktopOffAfter] ends a recovery as
+/// `host_offline` with the reason `desktop_off`: somebody shut Windows down.
+/// A restart done in Proxmox, or one that Windows was late for, passes
+/// through a stop nobody announces. A shutdown seen here as a power task of
+/// this account ends it with the first such read.
 ///
 /// A Windows the broker calls not responding ends every wait at once as
 /// `host_offline` with the reason `windows_not_responding`: it needs a
@@ -113,6 +122,11 @@ Future<DesktopMachine> waitForStreamDisplayControl(
   var retired = false;
   // Set once [hostAwayWait] took over: the wait is then a restart's.
   var hostAway = false;
+  final result = Completer<DesktopMachine>();
+  // Runs while the VM is off; and whether this account asked for that.
+  Timer? offTimer;
+  var askedOff = false;
+  const desktopOff = BrokerException('host_offline', 409, 'desktop_off');
   void check() {
     if (retired || !current()) {
       throw const BrokerException('operation_cancelled');
@@ -123,12 +137,15 @@ Future<DesktopMachine> waitForStreamDisplayControl(
   // capture failure, its own recovery) usually returns within seconds.
   // Production diagnostics: reconnecting in that gap failed at once as
   // display_not_supported, and the same retry seconds later succeeded.
+  // A recovering stream was alive a moment ago: there, only a desktop known to
+  // be off is not expected back.
   bool hostReturning(DesktopMachine value) =>
       value.hostOnline == false &&
       !value.sessionCleanup.pending &&
-      value.powerState == 'running' &&
-      !value.powerStale &&
-      !value.powerBusy;
+      !value.powerBusy &&
+      (recovering && !initialPreparation
+          ? value.status != MachineStatus.poweredOff
+          : value.powerState == 'running' && !value.powerStale);
 
   bool settled(DesktopMachine value) =>
       (!independentTracks || value.independentDisplayStreaming) &&
@@ -147,9 +164,8 @@ Future<DesktopMachine> waitForStreamDisplayControl(
                 value.powerBusy ||
                 value.powerState != 'running' ||
                 value.interactiveSession == false)
-          // Windows restarting by itself: the Host away while the VM runs
-          // or a power task runs, then Windows signing in. A VM that was
-          // shut down is not waited for.
+          // Windows restarting: the Host away or a power task running, then
+          // Windows signing in.
           : hostAway &&
                 (hostReturning(value) ||
                     value.powerBusy ||
@@ -248,14 +264,25 @@ Future<DesktopMachine> waitForStreamDisplayControl(
           'windows_not_responding',
         );
       }
-      if (recovering &&
+      if (fresh.powerBusy && fresh.powerTaskStatus != 'stopped') {
+        askedOff = const {'shutdown', 'stop'}.contains(fresh.powerAction);
+      }
+      final isOff =
+          recovering &&
           !initialPreparation &&
           !restarting &&
           fresh.status == MachineStatus.poweredOff &&
-          !fresh.powerBusy) {
-        throw const BrokerException('host_offline', 409, 'desktop_off');
+          !fresh.powerBusy;
+      if (isOff) {
+        if (askedOff) throw desktopOff;
+        offTimer ??= Timer(desktopOffAfter, () {
+          if (!result.isCompleted) result.completeError(desktopOff);
+        });
+      } else {
+        offTimer?.cancel();
+        offTimer = null;
+        if (!waiting(fresh)) return fresh;
       }
-      if (!waiting(fresh)) return fresh;
       // A Host that just reported is read again at the usual pace.
       Duration? pause =
           updatePending(fresh) && fresh.hostOnline == true && !answered
@@ -297,7 +324,9 @@ Future<DesktopMachine> waitForStreamDisplayControl(
                   latest.hostOnline == true &&
                   latest.interactiveSession == false
             ? 'no_interactive_session'
-            : hostReturning(latest) || restartPending(latest)
+            : hostReturning(latest) ||
+                  restartPending(latest) ||
+                  latest.status == MachineStatus.poweredOff
             ? 'host_offline'
             : independentTracks &&
                   latest.canConfigureDisplays &&
@@ -308,7 +337,6 @@ Future<DesktopMachine> waitForStreamDisplayControl(
       );
 
   // A deadline that [extendWait] can restart (Future.timeout's cannot).
-  final result = Completer<DesktopMachine>();
   Timer? deadline;
   void arm(Duration wait) {
     deadline?.cancel();
@@ -340,6 +368,7 @@ Future<DesktopMachine> waitForStreamDisplayControl(
     return await result.future;
   } finally {
     deadline?.cancel();
+    offTimer?.cancel();
     // A deadline cannot cancel an outstanding HTTP read. Its late result
     // must not schedule further reads or reach the caller's count mutation.
     retired = true;
@@ -428,7 +457,9 @@ Future<DesktopMachine> prepareStreamDisplayCount(
     throw BrokerException(
       'host_offline',
       409,
-      machine.status == MachineStatus.poweredOff ? 'desktop_off' : null,
+      machine.status == MachineStatus.poweredOff && !machine.powerBusy
+          ? 'desktop_off'
+          : null,
     );
   }
   if (!machine.virtualMonitorControl ||
