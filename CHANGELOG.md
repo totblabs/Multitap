@@ -13,7 +13,7 @@ This release includes server 1.2.88, Windows app 1.1.83, Android app 1.1.57 and 
 - **Taking over during an update.** Pressing "Disconnect and connect here" while the desktop's Host was being updated ended the other person's connection, and then nobody could connect. You are now told that the Host is being updated.
 - **Restarting a desktop from the list.** If you pressed "Restart" in the list while the desktop's window was open, the window gave up with "The desktop isn't responding". It now waits up to 3 minutes for Windows to start and connects by itself. This comes with the app updates.
 - **A desktop that was shut down.** When you shut a desktop down, its window said that it wasn't responding. It now says that the desktop is off. This comes with the app updates.
-- **Connecting while the Host is being updated.** This used to end with an error. The app now waits for the update and then connects by itself. This comes with the app updates.
+- **Connections that drop while the Host is being updated.** The app used to stop with an error when it was refused a new connection. It now waits for the update and then connects by itself. This comes with the app updates.
 
 ## [1.2.87](https://github.com/totblabs/Multitap/releases/tag/v1.2.87)
 

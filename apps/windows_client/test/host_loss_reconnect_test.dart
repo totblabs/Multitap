@@ -46,7 +46,11 @@ Future<
     int Function() reconnects,
   })
 >
-_hostAwayWait(WidgetTester tester, {bool powerBusy = false}) async {
+_hostAwayWait(
+  WidgetTester tester, {
+  bool powerBusy = false,
+  bool shutdown = false,
+}) async {
   tester.view.devicePixelRatio = 1;
   tester.view.physicalSize = const Size(800, 600);
   addTearDown(tester.view.resetPhysicalSize);
@@ -76,6 +80,8 @@ _hostAwayWait(WidgetTester tester, {bool powerBusy = false}) async {
     powerState: off ? 'stopped' : 'running',
     powerStale: false,
     powerBusy: powerBusy && !off,
+    powerAction: powerBusy ? (shutdown ? 'shutdown' : 'reboot') : null,
+    powerTaskStatus: powerBusy ? (off ? 'stopped' : 'running') : null,
     vmState: frozen ? 'host_lost' : null,
     vmStateReason: frozen ? 'windows_not_responding' : null,
   );
@@ -162,12 +168,26 @@ void main() {
     testWidgets(
       'A desktop shut down ${fromList ? 'in the list' : 'inside Windows'}: the wait ends and the card says it is off',
       (tester) async {
-        final run = await _hostAwayWait(tester, powerBusy: fromList);
+        final run = await _hostAwayWait(
+          tester,
+          powerBusy: fromList,
+          shutdown: fromList,
+        );
         try {
           expect(find.byKey(const Key('planned-restart-wait')), findsOneWidget);
           run.off();
           for (var n = 0; n < 4; n++) {
             await tester.pump(const Duration(milliseconds: 500));
+          }
+          if (!fromList) {
+            expect(
+              find.byKey(const Key('planned-restart-wait')),
+              findsOneWidget,
+              reason: 'it may be the stop of a restart',
+            );
+            for (var n = 0; n < 30; n++) {
+              await tester.pump(const Duration(milliseconds: 500));
+            }
           }
           expect(find.byKey(const Key('planned-restart-wait')), findsNothing);
           expect(find.textContaining('데스크톱이 꺼졌어요'), findsOneWidget);
@@ -177,7 +197,7 @@ void main() {
           );
           // Pressed while it is still off: the same answer.
           await tester.tap(find.byKey(const Key('retry-remote-connection')));
-          for (var n = 0; n < 4; n++) {
+          for (var n = 0; n < 40; n++) {
             await tester.pump(const Duration(milliseconds: 500));
           }
           expect(find.textContaining('데스크톱이 꺼졌어요'), findsOneWidget);

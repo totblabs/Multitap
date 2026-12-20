@@ -5280,6 +5280,14 @@ void main() {
     }
     expect(find.byKey(const Key('android-planned-restart')), findsOneWidget);
     broker.list = () => _restartDesktop(host: false, off: true);
+    for (var i = 0; i < 10; i++) {
+      await tester.pump(const Duration(seconds: 1));
+    }
+    expect(
+      find.byKey(const Key('android-planned-restart')),
+      findsOneWidget,
+      reason: 'it may be the stop of a restart',
+    );
     for (var i = 0; i < 15; i++) {
       await tester.pump(const Duration(seconds: 1));
     }
@@ -5287,6 +5295,50 @@ void main() {
     expect(find.textContaining('데스크톱이 꺼졌어요'), findsOneWidget);
     expect(find.byKey(const Key('android-retry')), findsOneWidget);
     expect(h.requested, hasLength(1), reason: 'nothing to connect to');
+    await _close(tester);
+  });
+
+  testWidgets('after a Host update a desktop somebody else has taken is said '
+      'so within the ordinary tries', (tester) async {
+    final broker = _HostReadyBroker()
+      ..list = () => _updateDesktop('downloading');
+    final h = await _open(tester, awaitHostUpdate: _updateWait(broker));
+    _hostUpdateEnd(h);
+    await tester.pump(const Duration(milliseconds: 50));
+    await tester.pump(const Duration(seconds: 3));
+    expect(find.byKey(const Key('android-host-update')), findsOneWidget);
+    h.loadFailures.addAll(
+      List.filled(40, const BrokerException('desktop_busy', 409)),
+    );
+    broker.list = () => _restartDesktop(host: true);
+    for (var i = 0; i < 5; i++) {
+      await tester.pump(const Duration(seconds: 1));
+    }
+    expect(find.byKey(const Key('android-host-update')), findsNothing);
+    for (var i = 0; i < 120; i++) {
+      await tester.pump(const Duration(seconds: 1));
+    }
+    expect(find.byKey(const Key('android-retry')), findsOneWidget);
+    await _close(tester);
+  });
+
+  testWidgets('a new connection to a desktop whose Host is being updated is '
+      'told so', (tester) async {
+    final broker = _HostReadyBroker()
+      ..list = () => _updateDesktop('downloading');
+    final h = await _open(tester, awaitHostUpdate: _updateWait(broker));
+    h.socket.incoming.add(
+      jsonEncode({'type': 'session.ended', 'reason': 'client_stopped'}),
+    );
+    await tester.pump(const Duration(milliseconds: 50));
+    h.loadFailures.add(const BrokerException('host_update_in_progress', 409));
+    await tester.tap(find.byKey(const Key('android-retry')));
+    for (var i = 0; i < 20; i++) {
+      await tester.pump(const Duration(seconds: 1));
+    }
+    expect(find.byKey(const Key('android-host-update')), findsNothing);
+    expect(find.byKey(const Key('android-retry')), findsOneWidget);
+    expect(h.requested, hasLength(2));
     await _close(tester);
   });
 
