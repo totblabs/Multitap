@@ -15,6 +15,7 @@ static LRESULT CALLBACK Hook(int code, WPARAM message, LPARAM data) {
 }
 static LRESULT CALLBACK Proc(HWND window, UINT message, WPARAM w, LPARAM l) {
   if (message == WM_KEYDOWN || message == WM_KEYUP) if (w >= 'A' && w <= 'Z') Note("window", UINT(w), message == WM_KEYDOWN, GetMessageTime());
+  if (message == WM_SYSCOMMAND && (w & 0xfff0) == SC_KEYMENU) return 0;  // the Alt below would open the menu and wait in it
   return DefWindowProcW(window, message, w, l);
 }
 static void Key(char vk, bool down) { INPUT i{}; i.type = INPUT_KEYBOARD; i.ki.wVk = WORD(vk); i.ki.wScan = WORD(MapVirtualKeyW(UINT(vk), MAPVK_VK_TO_VSC)); i.ki.dwFlags = down ? 0 : KEYEVENTF_KEYUP; SendInput(1, &i, sizeof i); }
@@ -26,6 +27,7 @@ static void Case(const char* name, DWORD hold, const std::string& keys, DWORD ga
   std::printf("%s: the thread stands still for %lu ms\n", name, hold); for (auto& r : sent) std::puts(r.c_str()); for (auto& r : rows) std::puts(r.c_str()); std::fflush(stdout);
 }
 int main() {
+  setvbuf(stdout, nullptr, _IONBF, 0);
   DWORD value = 0, size = sizeof value; const auto rc = RegGetValueW(HKEY_CURRENT_USER, L"Control Panel\\Desktop", L"LowLevelHooksTimeout", RRF_RT_ANY, nullptr, &value, &size); std::printf("LowLevelHooksTimeout: %ld %lu\n", rc, value);
   WNDCLASSW c{}; c.lpfnWndProc = Proc; c.hInstance = GetModuleHandleW(nullptr); c.lpszClassName = L"HookProbe"; RegisterClassW(&c);
   HWND w = CreateWindowExW(WS_EX_TOPMOST, L"HookProbe", L"hook", WS_OVERLAPPEDWINDOW | WS_VISIBLE, 50, 50, 500, 300, nullptr, nullptr, c.hInstance, nullptr);
