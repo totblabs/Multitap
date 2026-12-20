@@ -1,7 +1,8 @@
 // Hours of one person's use against the real Host: sizes, clicks, a viewer and a Host that lose their connections, ends
 // and new connections, in an order drawn from a seed. Every action must give pictures again in its time; a stream that
 // ends by itself, a picture that stands still and a process that keeps growing (samples.csv of run.ps1) are faults.
-//   node soak.mjs <origin> <control> <out folder> <minutes> [seed]
+// With names of actions ("again", "size,drag") only these are drawn: many more of a thing that goes wrong rarely.
+//   node soak.mjs <origin> <control> <out folder> <minutes> [seed] [names]
 import { appendFileSync, existsSync, readFileSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { act, connect, now, oneDisplay, out, signIn, signOut, sleep, state, until } from './viewer.mjs';
@@ -26,14 +27,15 @@ const actions = {
   cutHost: [2, async () => ({ ms: await stream.cutHost() })],
   again: [3, async () => { await stream.stop(); const { sessions } = await until('the session to be gone', 10_000, async () => { const s = await state(); return s.sessions.length === 0 && s; }).then(v => v.value); await sleep(roll(8000)); stream = await start(); return { firstPictureMs: stream.firstPictureMs, sessions: sessions.length }; }],
 };
-const draw = Object.entries(actions).flatMap(([name, [weight]]) => Array(weight).fill(name));
+const only = (process.argv[7] ?? '').split(',').filter(Boolean); for (const name of only) if (!actions[name]) throw Error(`no action ${name}`);
+const draw = Object.entries(actions).flatMap(([name, [weight]]) => Array(only.length && !only.includes(name) ? 0 : weight).fill(name));
 async function start() {
   const [w, h] = sizes[roll(sizes.length)].map(even);
   // The display count goes back to the person's own after an end; the apps look each time.
   await oneDisplay(); const s = await connect(w, h, { audio: roll(2) === 0 }); await s.pictures(20, 15_000); return s;
 }
 
-console.log(`soak: ${minutes} minutes, seed ${seed}`); await signIn(); stream = await start();
+console.log(`soak: ${minutes} minutes, seed ${seed}${only.length ? `, only ${only}` : ''}`); await signIn(); stream = await start();
 let nextLine = now() + 600_000;
 while (now() < end) {
   const name = draw[roll(draw.length)], at = now(), row = { at: new Date().toISOString(), name, ok: true };
@@ -57,10 +59,12 @@ const by = {}; for (const r of rows) { const b = by[r.name] ??= { times: 0, fail
 for (const b of Object.values(by)) { b.ms.sort((x, y) => x - y); const at = q => b.ms[Math.min(b.ms.length - 1, Math.floor(q * b.ms.length))]; b.ms = b.ms.length ? { half: at(.5), p95: at(.95), most: b.ms.at(-1) } : undefined; }
 const report = { minutes: Math.round((now() - began) / 60_000), seed, actions: rows.length, failed: rows.filter(r => !r.ok).length, by, growth: {}, grew: [] };
 const samples = existsSync(join(out, 'samples.csv')) ? readFileSync(join(out, 'samples.csv'), 'utf8').replace(/^\uFEFF/, '').trim().split(/\r?\n/).slice(1).map(l => l.split(',')) : [];
+// Windows' own window manager keeps about ten handles for every change of the display, with memory that stays flat.
+const changes = [by.size, by.drag, by.again].reduce((sum, b) => sum + (b?.times ?? 0), 0);
 const quarter = (list, n) => { const from = Math.floor(list.length * (n - 1) / 4), part = list.slice(from, Math.floor(list.length * n / 4)).sort((a, b) => a - b); return part[part.length >> 1]; };
 for (const what of new Set(samples.map(s => s[1]))) for (const [column, name, ratio, least] of [[2, 'privateMB', 1.25, 25], [3, 'handles', 1.2, 150], [4, 'threads', 1.3, 10], [5, 'gdi', 1.3, 100], [6, 'user', 1.3, 100]]) {
   const list = samples.filter(s => s[1] === what).map(s => Number(s[column])); if (list.length < 40) continue;
-  const early = quarter(list, 2), late = quarter(list, 4); (report.growth[what] ??= {})[name] = [early, late]; if (late > early * ratio && late - early > least) report.grew.push(`${what} ${name} ${early} -> ${late}`);
+  const early = quarter(list, 2), late = quarter(list, 4); (report.growth[what] ??= {})[name] = [early, late]; if (late > early * ratio && late - early > (what === 'dwm' && name === 'handles' ? least + 25 * changes : least)) report.grew.push(`${what} ${name} ${early} -> ${late}`);
 }
 writeFileSync(join(out, 'soak.json'), JSON.stringify(report, null, 1)); console.log(JSON.stringify(report, null, 1));
 process.exit(report.failed || report.grew.length ? 1 : 0);

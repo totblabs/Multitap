@@ -156,7 +156,8 @@ function Wait-Calm {
   [int]((Get-Date) - $at).TotalSeconds
 }
 # The machine's own console can lie over an app that the setup opened: clicks and keys would go there.
-function Clear-View { Get-Process WindowsTerminal, conhost, OpenConsole -ErrorAction SilentlyContinue | ForEach-Object { foreach ($w in [ProbeView]::Windows($_.Id)) { [void][ProbeView]::ShowWindow($w.Key, 6) } }; Start-Sleep -Milliseconds 500 }
+# So can Windows' own note about this machine's paging file.
+function Clear-View { Get-Process SystemProperties* -ErrorAction SilentlyContinue | Stop-Process -Force; Get-Process WindowsTerminal, conhost, OpenConsole -ErrorAction SilentlyContinue | ForEach-Object { foreach ($w in [ProbeView]::Windows($_.Id)) { [void][ProbeView]::ShowWindow($w.Key, 6) } }; Start-Sleep -Milliseconds 500 }
 Add-Type -Name ProbeFront -Namespace '' -MemberDefinition '[DllImport("user32.dll")] public static extern IntPtr GetForegroundWindow(); [DllImport("user32.dll")] public static extern uint GetWindowThreadProcessId(IntPtr window, out int id);' -ErrorAction SilentlyContinue
 function Front { $w = [ProbeFront]::GetForegroundWindow(); $id = 0; [void][ProbeFront]::GetWindowThreadProcessId($w, [ref]$id); "$((Get-Process -Id $id -ErrorAction SilentlyContinue).ProcessName) ($id)" }
 function Sign-In {
@@ -172,15 +173,20 @@ function App-Step([string]$name, [scriptblock]$run, [switch]$Needed) {
   if (-not $ok) { try { Write-Host "       on the screen: $((Words | Select-Object -First 60) -join ' | ')" } catch { }; if ($Needed) { $script:stopped = "$name failed" } }
 }
 
+# The icon is on the desktop the person sees: this account's own, or everyone's when another account approved. Setups before
+# 1.1.78 put it on the approver's desktop, and nothing in the Start menu.
+function Test-Icons {
+  $new = [version]((Get-Item $app).VersionInfo.ProductVersion -replace '\+.*') -ge [version]'1.1.78'
+  $icon = Join-Path ([Environment]::GetFolderPath($(if ($ordinary) { 'CommonDesktopDirectory' } else { 'Desktop' }))) 'Multitap.lnk'; if (($new -or -not $ordinary) -and (Link-Target $icon) -ne $app) { throw "$icon opens $(Link-Target $icon)" }
+  $menu = Join-Path ([Environment]::GetFolderPath('CommonPrograms')) 'Multitap.lnk'; if ($new -and (Link-Target $menu) -ne $app) { throw "$menu opens $(Link-Target $menu)" }; $icon
+}
 # The first start, the server's address and the sign-in.
 function First-Use {
   App-Step 'open' {
     # The setup opens the app by itself after a first installation. Closed and opened again from the desktop, as on the next day.
     $null = Wait-For 'the app opened by the setup' 20 { App-Ids }; $null = Wait-For 'its first screen' 40 { Find-Words $apps 'Server setup needed' }; Save-Screen 'first-screen'
     App-Ids | ForEach-Object { foreach ($w in [ProbeView]::Windows($_)) { [void][ProbeView]::PostMessage($w.Key, 0x10, [IntPtr]::Zero, [IntPtr]::Zero) } }; $null = Wait-For 'the app to end' 20 { -not (App-Ids) }
-    # The icon is on the desktop the person sees: this account's own, or everyone's when another account approved.
-    $icon = Join-Path ([Environment]::GetFolderPath($(if ($ordinary) { 'CommonDesktopDirectory' } else { 'Desktop' }))) 'Multitap.lnk'; if ((Link-Target $icon) -ne $app) { throw "$icon opens $(Link-Target $icon)" }
-    $menu = Join-Path ([Environment]::GetFolderPath('CommonPrograms')) 'Multitap.lnk'; if ([version]((Get-Item $app).VersionInfo.ProductVersion -replace '\+.*') -ge [version]'1.1.78' -and (Link-Target $menu) -ne $app) { throw "$menu opens $(Link-Target $menu)" }
+    $icon = Test-Icons
     $at = Get-Date; if ($ordinary) { Start-App } else { $null = Start-Process $icon }
     $null = Wait-For 'the first screen' 40 { Find-Words $apps 'Server setup needed' }; $took = [int]((Get-Date) - $at).TotalMilliseconds
     [ordered]@{ ms = $took; account = (Get-Process Multitap -IncludeUserName | Select-Object -First 1).UserName; files = App-Data }
