@@ -1,8 +1,8 @@
 $ErrorActionPreference = 'Stop'
 $ProgressPreference = 'SilentlyContinue'
 $projectRoot = Split-Path -Parent $PSScriptRoot
-$sdkVersion = '3.47.7'
-$expectedSha256 = 'c2c875da25a1a1448d18ee4e8f398b2f6fce888b4775d8f9130538e16d826cb4'
+$sdkVersion = '3.50.3'
+$expectedSha256 = '83e0f5179acbef95a2f01db609753820296834fb7b4e15907a425726fb9963b3'
 $archiveName = "flutter_windows_$sdkVersion-stable.zip"
 $archivePath = Join-Path $projectRoot ".tools/downloads/$archiveName"
 $sdkPath = Join-Path $projectRoot '.tools/flutter'

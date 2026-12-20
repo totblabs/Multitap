@@ -6,7 +6,7 @@ What changed for the people who install and use Multitap. A release is numbered 
 
 ## [1.2.84](https://github.com/totblabs/Multitap/releases/tag/v1.2.84)
 
-This release includes Windows app 1.1.79, Android app 1.1.53 and Host 1.1.90.
+This release includes server 1.2.84, Windows app 1.1.79 and Android app 1.1.53. The Host stays at 1.1.89.
 
 - **Windows stay where you put them.** Each desktop's window now opens at the place and size you last gave it, instead of a standard size over the desktop list. The desktop starts at that size, so there is no second change of resolution right after connecting. This comes with the Windows app update.
 - **The window opens as soon as you connect.** While the app asks whether to connect, it already prepares the window, so the window appears right after your answer instead of about a second later. Nothing is sent to the server before you answer.

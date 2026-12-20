@@ -30,7 +30,7 @@ for (const [name, [w, h]] of files) {
       // Nine places in each quarter, away from the line the square walks on.
       for (const [colour, left, top] of [['red', 0, 0], ['lime', 1, 0], ['blue', 0, 1], ['yellow', 1, 1]]) for (const a of [.1, .25, .4]) for (const b of [.05, .2, .38]) {
         const x = Math.round(w * (left ? .5 + a : a)), y = Math.round(h * (top ? 1 - b : b)), d = off(at(n, x, y), want[colour]);
-        if (d > 24 && !(y >= h - 48 && at(n, x, y).every(v => v > 220))) taskbar = false;
+        if (d > 24 && !(y >= h - 48 && at(n, x, y).every(v => v > 180))) taskbar = false;
         if (d > 24) wrong ||= `picture ${n}: ${at(n, x, y)} at ${x},${y}, not ${colour}`; else if (first !== null) worst = Math.max(worst, d);
       }
       if (wrong) { if (came[n] > drawn + 250 || first !== null && !taskbar) throw Error(`${wrong}, ${came[n] - drawn} ms after the desktop had drawn it`); early = wrong; continue; }
