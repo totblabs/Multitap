@@ -27,9 +27,35 @@ function Find-Words($ids, [string]$pattern, [switch]$Button) {
     }
   }
 }
+Add-Type @'
+using System; using System.Runtime.InteropServices;
+namespace Probe { public static class Over {
+  [StructLayout(LayoutKind.Sequential)] struct Point { public int X, Y; }
+  [StructLayout(LayoutKind.Sequential)] struct Rect { public int Left, Top, Right, Bottom; }
+  delegate bool Each(IntPtr window, IntPtr value);
+  [DllImport("user32.dll")] static extern IntPtr WindowFromPoint(Point at);
+  [DllImport("user32.dll")] static extern IntPtr GetAncestor(IntPtr window, uint which);
+  [DllImport("user32.dll")] static extern uint GetWindowThreadProcessId(IntPtr window, out uint process);
+  [DllImport("user32.dll")] static extern bool EnumWindows(Each each, IntPtr value);
+  [DllImport("user32.dll")] static extern bool IsWindowVisible(IntPtr window);
+  [DllImport("user32.dll")] static extern bool GetWindowRect(IntPtr window, out Rect rect);
+  [DllImport("user32.dll")] static extern bool SetWindowPos(IntPtr window, IntPtr after, int x, int y, int w, int h, uint flags);
+  // Another program's window lies over this place of the process's window: that one comes to the front. False: nothing in the way.
+  public static bool Raise(int process, int x, int y) {
+    uint owner; GetWindowThreadProcessId(GetAncestor(WindowFromPoint(new Point { X = x, Y = y }), 2), out owner); if (owner == process) return false;
+    IntPtr mine = IntPtr.Zero;
+    EnumWindows((w, _) => { uint of; Rect r; GetWindowThreadProcessId(w, out of); if (of != process || !IsWindowVisible(w) || !GetWindowRect(w, out r) || x < r.Left || x >= r.Right || y < r.Top || y >= r.Bottom) return true; mine = w; return false; }, IntPtr.Zero);
+    if (mine == IntPtr.Zero) return false;
+    SetWindowPos(mine, new IntPtr(-1), 0, 0, 0, 0, 0x13); SetWindowPos(mine, new IntPtr(-2), 0, 0, 0, 0, 0x13); return true;
+  }
+} }
+'@
 function Click-Words($ids, [string]$pattern, [int]$seconds, [switch]$Button) {
   $element = Wait-For "`"$pattern`" on the screen" $seconds { $e = Find-Words $ids $pattern -Button:$Button; if ($e -and $e.Current.IsEnabled) { $e } }
-  $r = $element.Current.BoundingRectangle; [void][Probe.Mouse]::SetCursorPos([int]($r.X + $r.Width / 2), [int]($r.Y + $r.Height / 2)); Start-Sleep -Milliseconds 150
+  $r = $element.Current.BoundingRectangle; $x = [int]($r.X + $r.Width / 2); $y = [int]($r.Y + $r.Height / 2)
+  # A person brings the window to the front first when another one covers the place (this machine has a console window of its own).
+  if ([Probe.Over]::Raise($element.Current.ProcessId, $x, $y)) { Start-Sleep -Milliseconds 300 }
+  [void][Probe.Mouse]::SetCursorPos($x, $y); Start-Sleep -Milliseconds 150
   [Probe.Mouse]::mouse_event(2, 0, 0, 0, [UIntPtr]::Zero); Start-Sleep -Milliseconds 60; [Probe.Mouse]::mouse_event(4, 0, 0, 0, [UIntPtr]::Zero); $element.Current.Name
 }
 
