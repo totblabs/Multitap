@@ -831,7 +831,7 @@ struct Capture::Modern {
     EnumDisplayMonitors(nullptr,nullptr,[](HMONITOR monitor,HDC,LPRECT bounds,LPARAM value)->BOOL{reinterpret_cast<decltype(monitors)*>(value)->push_back({monitor,*bounds});return TRUE;},reinterpret_cast<LPARAM>(&monitors));
     const auto factory=winrt::get_activation_factory<GraphicsCaptureItem,IGraphicsCaptureItemInterop>();
     uint64_t covered=0;
-    stages.itemMs=captureLapMs(lap);
+    stages.itemMs=stages.listMs=captureLapMs(lap);
     for(const auto& [monitor,bounds]:monitors){RECT overlap{};if(!IntersectRect(&overlap,&source,&bounds))continue;
       // Selected monitors must be complete; never capture a neighbouring display
       // through an overlapping or partially clipped topology.

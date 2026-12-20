@@ -871,6 +871,7 @@ inline LegacyResult RemoveOldClientVersions(const std::wstring& programFiles,con
 //   -6|shortcut-preflight-v1|client|<version>   (the desktop shortcut is this product's or absent)
 //   -6|shortcut-v1|client|<version>
 //   -6|shortcut-restore-v1|client
+//   -6|start-menu-v1|client|<version>      (every account's Start menu; the installation stands without it)
 //   -6|legacy-remove-v1|client|<version>   (after the new client is verified)
 //   -6|old-remove-v1|client|<version>|<replaced version>   (same, Program Files)
 //   -6|source-remove-v1|client             (the extracted package under %TEMP%)
@@ -880,7 +881,10 @@ inline LegacyResult RemoveOldClientVersions(const std::wstring& programFiles,con
 // version; the script names none of them. The client lives in
 // %ProgramFiles%\Multitap\Client; %LOCALAPPDATA% only for the old per-user
 // installation it replaces.
-struct Roots {std::wstring source,programFiles,localAppData,desktop;bool qa=false;};
+// [desktop] is where the icon goes: the desktop of the person at the screen, or [publicDesktop], everyone's, when another
+// account approved the installation (placeIcon). [ownDesktop] is the desktop of the account this setup runs as.
+// [startMenu] is every account's. Empty: not used.
+struct Roots {std::wstring source,programFiles,localAppData,desktop;bool qa=false;std::wstring publicDesktop,startMenu,ownDesktop;};
 inline std::vector<ClientShortcutRoot> clientShortcutRoots(const Roots& roots){
   std::vector<ClientShortcutRoot> out;
   for(const auto& base:std::vector<std::pair<std::wstring,bool>>{{roots.programFiles,!roots.qa},{roots.localAppData,false}}){
@@ -897,6 +901,15 @@ inline std::string clientShortcutPreflight(const Roots& roots){
       if(!ownedClientTarget(shortcutTarget(*bytes),clientShortcutRoots(roots)))return "shortcut_foreign";
     return {};
   }catch(const Failure& failure){return failure.code;}catch(...){return "shortcut_unavailable";}
+}
+// The icon goes where the person at the screen sees it, and once it is on everyone's desktop it stays there. A file of
+// another program under its name there is left alone: the icon then stays on this account's own desktop.
+inline void placeIcon(Roots& roots,bool approvedByAnotherAccount){
+  roots.desktop=roots.ownDesktop;if(roots.publicDesktop.empty())return;
+  try{
+    const auto icon=shortcutBytes(roots.publicDesktop+L"\\Multitap.lnk");
+    if(icon?ownedClientTarget(shortcutTarget(*icon),clientShortcutRoots(roots)):approvedByAnotherAccount)roots.desktop=roots.publicDesktop;
+  }catch(...){}
 }
 struct ServerStats {size_t requests=0,placed=0,kept=0,shortcuts=0,restores=0,failures=0,legacyRemoved=0,legacyKept=0;std::string lastCode;};
 inline bool validVersion(const std::string& value){
@@ -939,7 +952,8 @@ class Server {
       if(fields[3]!=version_){reply=error("payload_version_invalid");return true;}
       const auto code=clientShortcutPreflight(roots_);reply=code.empty()?"payload-v1|ok\n":error(code);return true;
     }
-    if(op=="shortcut-v1"&&fields.size()==4){reply=shortcut(fields[2],fields[3]);return true;}
+    if(op=="shortcut-v1"&&fields.size()==4){reply=shortcut(fields[2],fields[3],false);return true;}
+    if(op=="start-menu-v1"&&fields.size()==4){reply=shortcut(fields[2],fields[3],true);return true;}
     if(op=="legacy-remove-v1"&&fields.size()==4&&fields[2]=="client"){
       if(!validVersion(fields[3])||fields[3]!=version_){reply=error("payload_version_invalid");return true;}
       if(!canonicalPath(roots_.programFiles)||!canonicalPath(roots_.localAppData)){reply=error("payload_unavailable");return true;}
@@ -1010,20 +1024,21 @@ class Server {
     entry.sha256=*digest;entry.relative=*relative;plan_.entries.push_back(std::move(entry));
     return {};
   }
-  std::string shortcut(const std::string& kind,const std::string& version){
+  std::string shortcut(const std::string& kind,const std::string& version,bool menu){
     if(!validVersion(version)||version!=version_)return error("payload_version_invalid");
     const std::wstring wide(version.begin(),version.end());
     if(kind!="client")return error("payload_request_invalid");
     if(!canonicalPath(roots_.programFiles))return error("payload_unavailable");
+    const auto& folder=menu?roots_.startMenu:roots_.desktop;if(!canonicalPath(folder))return error("shortcut_unavailable");
     Shortcut link;const std::wstring directory=clientDirectory(wide);
-    link.path=roots_.desktop+L"\\Multitap.lnk";link.boundary=roots_.programFiles+L"\\Multitap\\Client";link.target=directory+L"\\Multitap.exe";
+    link.path=folder+L"\\Multitap.lnk";link.boundary=roots_.programFiles+L"\\Multitap\\Client";link.target=directory+L"\\Multitap.exe";
     link.directory=directory;link.icon=link.target;link.description=multitap::setup_text::text(multitap::setup_text::Id::ClientShortcutDescription);link.setArguments=false;
     // The roots include the per-user installation (an earlier layout): its shortcut moves here.
     link.clientRoots=clientShortcutRoots(roots_);
     const auto result=WriteShortcut(link);
     if(!result.ok)return error(result.code);
     // The first change of this run keeps what the desktop had before it.
-    if(!clientCaptured_){clientCaptured_=true;if(result.existed)clientPrevious_=result.previous;}
+    if(!menu&&!clientCaptured_){clientCaptured_=true;if(result.existed)clientPrevious_=result.previous;}
     ++stats_.shortcuts;
     return "payload-v1|ok\n";
   }

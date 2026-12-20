@@ -243,6 +243,11 @@ int main(){try{
     require(!worker.publicationTestKeyFrameRequested(),"Another session's keyframe request reached this encoder");
     worker.localControl(R"({"type":"stream.keyframe","sessionId":"00000000-0000-0000-0000-000000000001"})");
     require(worker.publicationTestKeyFrameRequested(),"The worker ignored its keyframe request");
+    // tiles-hold-v1.
+    worker.localControl(R"({"type":"stream.tiles.hold","sessionId":"00000000-0000-0000-0000-000000000002"})");
+    require(!worker.publicationTestTilesHeld(),"Another session held this one's tiles");
+    worker.localControl(R"({"type":"stream.tiles.hold","sessionId":"00000000-0000-0000-0000-000000000001"})");
+    require(worker.publicationTestTilesHeld(),"The worker did not hold its tiles");
     // udp-media-v1 LOSS: the oldest last good PTS wins, another session's is ignored, junk too.
     worker.localControl(R"({"type":"stream.recover","sessionId":"00000000-0000-0000-0000-000000000002","pts":5})");
     require(!worker.publicationTestRecoverRequested(),"Another session's LOSS reached this encoder");
