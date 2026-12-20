@@ -910,8 +910,11 @@ stream that already shows pictures (`server/src/session-resume.mjs`).
   ends their client and Host sockets without a close frame. Both peers take
   that for a short loss and come back as above. The next broker reads the file
   once, deletes it before it uses it, ignores one that is older than 60 s, and
-  starts with those sessions: both sides away, with their full grace from that
-  moment, and the UDP relay bound to the two addresses each stream had. Every
+  starts with those sessions: both sides away, the client with what is left of
+  its grace since the stop (a start that took longer takes up nothing), and
+  the UDP relay bound to the two addresses each stream had. The stopping
+  broker answers an upgrade it still reads with 503, and ends requests that
+  are still running (downloads) after 5 s. Every
   check of a resume applies, against the accounts and assignments as they are
   then. The file holds hashes and negotiated settings, never a token or a
   ticket. Not carried, and ended with `server_stopping` (1012) as before: a

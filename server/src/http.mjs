@@ -1188,6 +1188,8 @@ export async function buildServer({ store, vault, proxmox = new Proxmox(), publi
     for (const listener of others) listener.close(done);
     close(done); return server;
   };
+  // Ends the requests that server.close() still waits for (index.mjs).
+  server.closeRequests = () => { for (const listener of [server, ...additional]) listener.closeAllConnections(); };
   server.accessRuntime = accessRuntime;
   server.backup = backup; // tests drive the step after a restore through it
   server.relay = relay; // tests and the administration console read live sessions through it

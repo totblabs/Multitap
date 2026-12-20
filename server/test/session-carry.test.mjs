@@ -7,7 +7,7 @@ import { randomBytes } from 'node:crypto';
 import { spawn } from 'node:child_process';
 import { createSocket } from 'node:dgram';
 import { once } from 'node:events';
-import { createServer } from 'node:net';
+import { connect, createServer } from 'node:net';
 import { existsSync, mkdtempSync, readdirSync, rmSync, statSync, writeFileSync, readFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -197,6 +197,40 @@ test('What cannot go on ends as it always did: told, and at once', async t => {
   });
 });
 
+test('What the Host still reports of the time before the restart does not end the stream', async t => {
+  const f = await fixture(t), first = await f.host(), s = await streaming(f, first);
+  s.client.json({ type: 'input', event: 'key', vk: 65, scan: 30, down: true, extended: false, epoch: s.epoch, sample: 500 }); await first.take(type('input'));
+  await f.restart(); const host = await returning(f, s), client = await f.client(s.id, resuming(s.token)); await client.take(type('session.resumed')); await host.take(type('stream.keyframe'));
+  host.json({ type: 'input.ack', sessionId: s.id, sample: 500, ok: true, injectUs: 10, holdUs: 20 });
+  client.json({ type: 'input', event: 'key', vk: 65, scan: 30, down: false, extended: false, epoch: s.epoch, sample: 501 }); assert.equal((await host.take(type('input'))).sample, 501);
+  host.json({ type: 'input.ack', sessionId: s.id, sample: 501, ok: true, injectUs: 10, holdUs: 20 }); assert.equal((await client.take(type('input.ack'))).sample, 501); assert.equal(client.messages.some(type('input.ack')), false);
+});
+
+test('A client that asks the stopping server is told to ask again, not that its stream is gone', async t => {
+  const f = await fixture(t), s = await streaming(f, await f.host()), [address, port] = f.base.split(':'); s.client.terminate(); await until(() => f.server.relay.sessions.get(s.id).detached);
+  const socket = connect(Number(port), address); let answer = ''; socket.on('data', data => { answer += data; }); socket.on('error', () => {}); await new Promise(done => socket.once('connect', done)); await delay(50);
+  const stopping = f.stop();
+  socket.write(`GET /api/v1/sessions/${s.id} HTTP/1.1\r\nHost: ${f.base}\r\nConnection: Upgrade\r\nUpgrade: websocket\r\nSec-WebSocket-Version: 13\r\nSec-WebSocket-Key: ${randomBytes(16).toString('base64')}\r\nAuthorization: Bearer ${f.alice}\r\nX-Multitap-Resume: ${s.token}\r\n\r\n`);
+  await until(() => answer.includes('\r\n')); assert.match(answer, /^HTTP\/1\.1 503 /); assert.equal(await stopping, 1); socket.destroy();
+  await f.start(); await returning(f, s); await (await f.client(s.id, resuming(s.token))).take(type('session.resumed'));
+});
+
+test('The client has what is left of its own wait: a late start holds the desktop for nobody', async t => {
+  const later = async (f, ms) => { await f.stop(); const path = join(f.directory, carryFile), value = JSON.parse(readFileSync(path, 'utf8')); value.at -= ms; writeFileSync(path, JSON.stringify(value)); await f.start(); };
+  const f = await fixture(t), s = await streaming(f, await f.host()); await later(f, 10_000);
+  const left = f.server.relay.sessions.get(s.id).detached.until - Date.now(); assert.ok(left > 4000 && left <= 7000, String(left));
+  const g = await fixture(t), gone = await streaming(g, await g.host()); await later(g, 17_000);
+  assert.equal(g.server.relay.sessions.size, 0); assert.equal(history(g)[0].end_reason, 'server_restart'); const host = await g.host(); host.json({ type: 'host.session.resume', sessions: [gone.id] }); const stop = await host.take(type('session.stop')); host.json({ type: 'host.session.stopped', sessionId: gone.id, sessionStopProtocol: 'stop-v1', stopRequestId: stop.stopRequestId, workerQuiescent: true, profileRequired: true, profileRestored: true }); host.json({ type: 'host.capabilities', capabilities }); await host.take(type('host.capabilities.ack'));
+  assert.equal((await g.call(`/desktops/${desktop}/connect`, 'POST', request)).status, 200);
+});
+
+test('A request that does not end is ended when there are streams to hand over', async t => {
+  const f = await fixture(t), { server } = f, [address, port] = f.base.split(':'), socket = connect(Number(port), address); socket.on('error', () => {}); const ended = once(socket, 'close');
+  socket.write(`POST /api/v1/auth/login HTTP/1.1\r\nHost: ${f.base}\r\nContent-Type: application/json\r\nContent-Length: 100\r\n\r\n{`); await delay(100);
+  f.server = null; let closed = false; const closing = new Promise(done => server.close(() => { closed = true; done(); })); await delay(200); assert.equal(closed, false);
+  server.closeRequests(); await closing; await ended;
+});
+
 test('A connection that is only a ticket, and a Host without a stream, are not held up', async t => {
   const f = await fixture(t), host = await f.host(); assert.equal((await f.call(`/desktops/${desktop}/connect`, 'POST', request)).status, 200); assert.equal(await f.stop(), 0); assert.deepEqual(await host.ended, { code: 1012, reason: 'server_stopping' });
 });
@@ -240,6 +274,9 @@ test('The real entry point hands its streams over when it is told to stop', { sk
   assert.match(server.said, /"event":"streams_handed_over","streams":1/); assert.ok(gone < 1500, `the process needed ${gone} ms to end`); assert.equal(existsSync(join(directory, carryFile)), true);
   server = await start(); assert.match(server.said + await until(() => server.said.includes('streams_taken_over') && server.said), /"event":"streams_taken_over","streams":1/); assert.equal(existsSync(join(directory, carryFile)), false);
   const host = await returning(f, s), client = await f.client(s.id, resuming(s.token)); await client.take(type('session.resumed')); await host.take(type('stream.keyframe')); host.send(picture(s.epoch, true, 6)); await client.take(marked(6));
+  // A request that never ends keeps the process for 5 s at most, so that the clients are still waiting.
+  const slow = connect(port, '127.0.0.1'); slow.on('error', () => {}); slow.write('POST /api/v1/auth/login HTTP/1.1\r\nHost: 127.0.0.1:' + port + '\r\nContent-Type: application/json\r\nContent-Length: 100\r\n\r\n{'); await delay(100);
+  const asked = Date.now(); server.kill('SIGTERM'); const again = await client.ended; assert.equal(again.code, 1006); assert.deepEqual(await server.ended, [0, null]); const waited = Date.now() - asked; assert.ok(waited > 4500 && waited < 7000, `the process needed ${waited} ms to end`); server = await start();
   // Killed, it can hand nothing over: the streams end, as with any server that is suddenly gone.
   server.kill('SIGKILL'); await server.ended; server = await start(); assert.equal(server.said.includes('streams_taken_over'), false); await assert.rejects(f.client(s.id, resuming(s.token)), { status: 401 }); server.kill('SIGTERM'); await server.ended;
 });
