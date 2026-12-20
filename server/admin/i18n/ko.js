@@ -1607,6 +1607,7 @@ export default {
   "labels.hostInputLevelText.15": "확인 못 함",
   "labels.hostInputInjectorReasonText.1": "작업 프로세스가 관리자 권한이 아님",
   "labels.hostInputInjectorReasonText.2": "관리자 권한 작업 프로세스 · 확인 창이 사용자 바탕 화면에 뜸",
+  "labels.hostInputInjectorReasonText.3": "관리자 권한 작업 프로세스 · 입력이 닿지 않는 창을 만남",
   "labels.hostFinishStepText.1": "가상 화면 드라이버",
   "labels.hostFinishCodeText.confirmation_required": "확인하지 않아 진행하지 않음",
   "labels.hostFinishCodeText.certificate_trust_required": "드라이버 서명 신뢰에 동의하지 않음",

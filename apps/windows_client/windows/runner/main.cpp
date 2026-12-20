@@ -121,6 +121,7 @@ int APIENTRY wWinMain(_In_ HINSTANCE instance, _In_opt_ HINSTANCE prev,
   window.RestoreUpdatePlacement();
 #endif
   single_instance.Register(window.GetHandle());
+  window.SetOnLeaving([&single_instance, &window] { single_instance.Withdraw(window.GetHandle()); });
 #ifdef MULTITAP_WINDOW_LAYOUT_QA
   SetWindowTextW(window.GetHandle(),multitap::Tr(L"Multitap · 화면 배치 검사 · 자동 닫힘", L"Multitap · display layout check · closes by itself"));
   EnableWindow(window.GetHandle(),FALSE);

@@ -20,6 +20,7 @@
 #include "secure_desktop_ipc.hpp"
 #include "secure_desktop_transport.hpp"
 #include "signin_worker_native.hpp"  // native::observeConsole, observeWorker
+#include "stream_priority.hpp"
 #include "system_input.hpp"
 #include "touch_input.hpp"
 
@@ -71,6 +72,8 @@ inline int command(int argc, const wchar_t* const* argv) noexcept {
     auto* view = static_cast<uint8_t*>(MapViewOfFile(status.get(), FILE_MAP_WRITE, 0, 0, sizeof(secure::ipc::FrameHeader)));
     if (!view) return ERROR_INVALID_HANDLE;
     struct Unmap { uint8_t* p; ~Unmap() { UnmapViewOfFile(p); } } unmap{view};
+    // Input waits for no program of the user's, as in the stream worker.
+    const StreamPriority priority;
 
     InjectorConfig config;
     config.session = parsed->session;
@@ -93,6 +96,8 @@ inline int command(int argc, const wchar_t* const* argv) noexcept {
       }
       return sent;
     }, false, [&desktop] { return desktop.right > desktop.left ? desktop : remotePointerDesktopBounds(); }, nativeTouchInjection());
+    // The keypad follows the client's NumLock here as in the worker.
+    injector.numLock([] { return (GetKeyState(VK_NUMLOCK) & 1) != 0; });
 
     InjectorExit exit = InjectorExit::badConfig;
     {
