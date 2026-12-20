@@ -100,13 +100,14 @@ class Stream {
     if (reached && !able) throw Error('a Host before 1.1.91 reached it: this test proves nothing');
     return { reached: reached !== false, version, after: await this.click() };
   }
-  // The question itself: an installer brings drivers of a publisher this Windows does not trust yet, and Windows asks for
-  // each ("Would you like to install this device software?"). Every one is answered with a click on Install in the stream.
+  // The question itself: a driver (.inf) or an installer with drivers (.msi) of a publisher this Windows does not trust
+  // yet, and Windows asks for each ("Would you like to install this device software?"). Every one is answered with a
+  // click on Install in the stream.
   async question(installer) {
     const able = reachesSystem(), before = seen().length, got = event => seen().slice(before).filter(v => v.event === event), answered = [], refuse = join(out, 'question-refuse'), close = join(out, 'question-close');
     for (const file of [refuse, close]) rmSync(file, { force: true });
     await task('MultitapProbeQuestion'); await until('the watcher', 40_000, () => got('questionWatch')[0]);
-    let exit = null; const setup = spawn('msiexec.exe', ['/i', installer, '/passive', '/norestart', '/l*v', join(out, 'question-install.log')]); setup.on('exit', code => { exit = code; });
+    let exit = null; const setup = installer.endsWith('.inf') ? spawn('pnputil.exe', ['/add-driver', installer]) : spawn('msiexec.exe', ['/i', installer, '/passive', '/norestart', '/l*v', join(out, 'question-install.log')]); setup.on('exit', code => { exit = code; });
     for (;;) {
       const n = answered.length; await until('a question or the end of the installation', 180_000, () => exit !== null || got('question').length > n, 100); const asks = got('question')[n]; if (!asks) break;
       await sleep(1500); this.live(); const [px, py] = asks.buttons.Install, { sourceWidth, sourceHeight } = this.info, place = this.at(px / (sourceWidth - 1), py / (sourceHeight - 1));

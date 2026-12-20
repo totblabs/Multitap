@@ -49,7 +49,7 @@ on:
         type: number
         default: 0
       question:
-        description: Also answer Windows' own question before a driver is installed, in the stream (the drivers are Red Hat's for virtual machines)
+        description: Also answer Windows' own question before a driver is installed, in the stream (the driver is another project's virtual display, signed by a publisher Windows does not trust yet; it is only stored, never used)
         type: boolean
         default: false
       wait:
@@ -128,14 +128,16 @@ jobs:
           if ($env:BEFORE) { New-Item -ItemType Directory before | Out-Null; gh release download $env:BEFORE --repo $env:GITHUB_REPOSITORY --pattern 'Multitap-Host-*.exe' --dir before; Get-ChildItem before | Format-Table Name, Length }
           if (-not $env:DRAFT -and $env:APP -eq 'true') { gh release download @tag --repo $env:GITHUB_REPOSITORY --pattern 'Multitap-[0-9]*-windows-x64.exe' --dir installer/app }
           Get-ChildItem installer -Recurse | Format-Table Name, Length
-      - name: Drivers Windows asks about
+      - name: A driver Windows asks about
         if: inputs.question
         shell: pwsh
         run: |
-          $file = Join-Path $env:RUNNER_TEMP 'virtio-win-gt-x64.msi'
-          curl.exe --fail --silent --show-error --location --retry 3 -o $file https://fedorapeople.org/groups/virt/virtio-win/direct-downloads/archive-virtio/virtio-win-0.1.302-1/virtio-win-gt-x64.msi; if ($LASTEXITCODE) { exit $LASTEXITCODE }
-          $signed = Get-AuthenticodeSignature $file; "$($signed.Status) $($signed.SignerCertificate.Subject)"; (Get-FileHash $file).Hash
-          "QUESTION=$file" >> $env:GITHUB_ENV
+          $file = Join-Path $env:RUNNER_TEMP 'asked.zip'; $folder = Join-Path $env:RUNNER_TEMP 'asked'
+          curl.exe --fail --silent --show-error --location --retry 3 -o $file https://github.com/VirtualDrivers/Virtual-Display-Driver/releases/download/26.12.3/VirtualDisplayDriver-x64.Driver.Only.zip; if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          if ((Get-FileHash $file).Hash -ne '9238068C6288E05445381E7BFB111D71E1A554D44F5F9293D5156D181C83C066') { throw 'not the file this test was written for' }
+          Expand-Archive $file $folder; $inf = @(Get-ChildItem $folder -Recurse -Filter *.inf); $inf.FullName; if ($inf.Count -ne 1) { throw "$($inf.Count) drivers" }
+          $signed = Get-ChildItem $inf[0].DirectoryName -Filter *.cat | Get-AuthenticodeSignature; "$($signed.Status) $($signed.SignerCertificate.Subject)"; if ($signed.Status -ne 'Valid') { throw 'its signature is not valid here' }
+          "QUESTION=$($inf[0].FullName)" >> $env:GITHUB_ENV
       - name: The server's packages
         shell: pwsh
         run: cd server; npm ci --ignore-scripts --no-audit --no-fund
