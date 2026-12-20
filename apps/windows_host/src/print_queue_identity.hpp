@@ -31,4 +31,19 @@ inline bool printOwnedBinding(const PrintQueueBinding& binding) {
   // not cryptographic proof of who created a legacy queue.
   return printOwnedPort(binding.port) && samePrintText(binding.driver, printDriverName);
 }
+// Our queue after its session: paused, emptied and on "nul:". It stays where the user's default could not be given back yet.
+inline bool printRetiredBinding(const std::wstring& name, const PrintQueueBinding& binding) {
+  return (samePrintText(name, printQueueName) || samePrintText(name, printLegacyQueueName)) && samePrintText(binding.driver, printDriverName) && samePrintText(binding.port, L"nul:");
+}
+// 0: the Print Spooler does not run.
+inline DWORD printSpoolerProcessId() {
+  SC_HANDLE manager = OpenSCManagerW(nullptr, nullptr, SC_MANAGER_CONNECT); if (!manager) return 0;
+  DWORD pid = 0;
+  if (SC_HANDLE service = OpenServiceW(manager, L"Spooler", SERVICE_QUERY_STATUS)) {
+    SERVICE_STATUS_PROCESS status{}; DWORD needed = 0;
+    if (QueryServiceStatusEx(service, SC_STATUS_PROCESS_INFO, reinterpret_cast<BYTE*>(&status), sizeof(status), &needed) && status.dwCurrentState == SERVICE_RUNNING) pid = status.dwProcessId;
+    CloseServiceHandle(service);
+  }
+  CloseServiceHandle(manager); return pid;
+}
 }  // namespace host

@@ -85,7 +85,7 @@ class WlanStreaming {
     run_ = last_ = std::move(run);
   }
   // Every second while the stream runs: an adapter that connected since is set too.
-  void Touch() { if (run_ && run_->again_.exchange(false)) { run_->apply_ = true; SetEvent(run_->wake_); } }
+  void Touch() { if (run_ && run_->Move(kWanted, kAsked)) SetEvent(run_->wake_); }
   // The stream ended.
   void Release() {
     if (!run_) return;
@@ -133,6 +133,9 @@ class WlanStreaming {
   }
 
  private:
+  // Whether the settings are to be set again: no; from the next Touch on; that Touch came and this class' thread has
+  // not got to it yet. One value, so a sample that is being taken when the Touch comes counts nothing twice.
+  enum Again : int { kNo = 0, kWanted = 1, kAsked = 2 };
   // One stream's client of the WLAN service: what its thread does, and what the window's thread reads of it.
   // The thread holds it, so a window that closes waits for nothing.
   struct Run {
@@ -141,6 +144,7 @@ class WlanStreaming {
     Run& operator=(const Run&) = delete;
     ~Run() { if (wake_) CloseHandle(wake_); if (finished_) CloseHandle(finished_); }
 
+    bool Move(int from, int to) { return again_.compare_exchange_strong(from, to); }
     void Work() {
       if (before_) { WaitForSingleObject(before_->finished_, INFINITE); before_.reset(); }
       const ULONGLONG began = GetTickCount64();
@@ -221,7 +225,7 @@ class WlanStreaming {
       if (data->NotificationCode == wlan_notification_acm_scan_complete || data->NotificationCode == wlan_notification_acm_scan_fail) {
         ++self->scans_; self->scan_at_ = FileTimeNow();
       } else if (data->NotificationCode == wlan_notification_acm_connection_complete) {
-        self->again_ = true; ++self->links_;
+        self->Move(kNo, kWanted); ++self->links_;
       } else return;
       if (self->wake_) SetEvent(self->wake_);
     }
@@ -232,7 +236,7 @@ class WlanStreaming {
       uint32_t last = 0;  // the channel of the sample before
       unsigned lost = 0;  // times in a row the settings were set again and found off at the sample after
       while (!stop_.load()) {
-        if (apply_.exchange(false)) Apply(true);
+        if (Move(kAsked, kNo)) Apply(true);
         GUID adapter{};
         const bool connected = Connected(adapter);
         const int set = Sample(connected ? &adapter : nullptr, last, lost);
@@ -280,7 +284,7 @@ class WlanStreaming {
         // A driver that takes the call and still reports them off is asked kRearmsInARow times in a row and then
         // left alone, until a sample finds them in force again.
         if (set == 0) lost = 0;
-        else if (set > 0 && mode_ == kSet && lost < kRearmsInARow && !again_.exchange(true)) { ++rearms_; ++lost; }
+        else if (set > 0 && mode_ == kSet && lost < kRearmsInARow && Move(kNo, kWanted)) { ++rearms_; ++lost; }
       }
       return set;
     }
@@ -310,7 +314,7 @@ class WlanStreaming {
     std::shared_ptr<Run> before_;  // the stream before this one, until its client is closed
     HANDLE handle_ = nullptr;
     HANDLE wake_ = CreateEventW(nullptr, FALSE, FALSE, nullptr), finished_ = CreateEventW(nullptr, TRUE, FALSE, nullptr);
-    std::atomic<bool> stop_{false}, apply_{false}, open_{false}, answered_{false}, ended_{false};
+    std::atomic<bool> stop_{false}, open_{false}, answered_{false}, ended_{false};
     std::atomic<int64_t> answer_ms_{-1};
     std::atomic<int> mode_{kNoWifi};
     std::atomic<uint32_t> error_{0};
@@ -318,7 +322,7 @@ class WlanStreaming {
     std::atomic<uint64_t> scan_at_{0};  // when the newest scan completed, until the watching thread takes it
     std::atomic<uint64_t> record_{0};
     std::atomic<int> channel_{-1}, neg_dbm_{-1}, mbps_{-1};
-    std::atomic<bool> again_{false};
+    std::atomic<int> again_{kNo};
   };
   WlanFunctions api_;
   LocationReader location_ = [] { return ReadLocationUses(); };

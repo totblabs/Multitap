@@ -33,7 +33,10 @@
 //   * A new dial of a role the broker still holds replaces that pair: the same
 //     authenticated peer says its old socket is gone (a network change the
 //     broker has not noticed yet).
-//   * New pairs are bounded per channel and session (maxPairs per windowMs).
+//   * New pairs are bounded per channel and session (maxPairs per windowMs) while
+//     the stream stays. The count starts over when the stream goes away, as both
+//     peers' attempts do: a line that breaks every few seconds keeps its shared
+//     folders as long as it keeps its stream.
 // Nothing survives the session: stop() closes every channel for good.
 import { clipboardPolicyRestricted } from './clipboard-policy.mjs';
 
@@ -86,6 +89,7 @@ export class ChannelResume {
   closePairs(session) {
     if (!this.enabled(session)) return;
     const r = this.relay;
+    for (const state of Object.values(session.channelState ?? {})) state.pairs = [];
     if (session.clipboardPair) r.clipboard.closePair(session.clipboardPair, 'clipboard_stream_away');
     if (session.printPair && !session.printPair.closed) r.print.closePair(session.printPair, 'print_stream_away');
     if (session.drivePair) r.drive.closePair(session.drivePair, 'drive_stream_away');

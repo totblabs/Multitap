@@ -3723,6 +3723,8 @@ inline void WINAPI serviceMain(DWORD, LPWSTR*) {
 #endif
       loopPart(ServiceLoopPart::privateDiagnostic);
       if(event==WAIT_OBJECT_0+1){std::vector<SessionEvent> changes;{std::lock_guard lock(sessionEventsMutex);changes.swap(sessionEvents);}
+        // A printer that waits for its user (print_redirection.hpp, PrintLeftoverSweep).
+        if(std::any_of(changes.begin(),changes.end(),[](const auto& change){return change.type==WTS_SESSION_LOGON||change.type==WTS_CONSOLE_CONNECT;}))printUserSignedIn();
         serviceConfigurationChanges.processSessionChanges(!changes.empty(),[&]{loopGuard.run(ServiceLoopStep::reload,[&]{
 #ifdef MULTITAP_NATIVE_DISPLAY
           if(privateDiagnostics)privateDiagnostics->coordinator().cancelForward();
