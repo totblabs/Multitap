@@ -36,7 +36,7 @@ async function start() {
 }
 
 console.log(`soak: ${minutes} minutes, seed ${seed}${only.length ? `, only ${only}` : ''}`); await signIn(); stream = await start();
-let nextLine = now() + 600_000;
+let nextLine = now() + 600_000, nextInput = now() + 600_000;
 while (now() < end) {
   const name = draw[roll(draw.length)], at = now(), row = { at: new Date().toISOString(), name, ok: true };
   try { row.value = await actions[name][1](); } catch (error) { row.ok = false; row.error = String(error.message ?? error).slice(0, 500); row.closed = stream.closed; row.messages = stream.messages.slice(-8); }
@@ -50,6 +50,8 @@ while (now() < end) {
       if (again >= 3) break;
     }
   }
+  // The server signs out somebody who touches nothing for half an hour; the actions drawn may have no input in them.
+  if (now() > nextInput) { nextInput += 600_000; try { await stream.click(); } catch (error) { note({ at: new Date().toISOString(), name: 'input', ok: false, error: String(error.message ?? error).slice(0, 500) }); } }
   if (now() > nextLine) { nextLine += 600_000; console.log(`${Math.round((now() - began) / 60_000)} min: ${rows.length} actions, ${rows.filter(r => !r.ok).length} failed`); }
 }
 try { await stream.stop(); await signOut(); } catch { }
