@@ -116,9 +116,9 @@ try {
   # The same five times more: how long from the start to the desktop list, and that none stays at the sign-in.
   App-Step 'starts' {
     foreach ($round in 1..5) {
-      App-Ids | ForEach-Object { Stop-Process -Id $_ -Force }; Start-Sleep 1; $at = Get-Date; Start-App; $null = Wait-For "start $round, the sign-in" 40 { Find-Words $apps '^Sign in$' }; $seen = [int]((Get-Date) - $at).TotalMilliseconds
+      App-Ids | ForEach-Object { Stop-Process -Id $_ -Force }; Start-Sleep 1; $left = @(App-Ids).Count; $at = Get-Date; Start-App; $null = Wait-For "start $round ($left of the earlier run not gone yet), the sign-in" 40 { Find-Words $apps '^Sign in$' }; $seen = [int]((Get-Date) - $at).TotalMilliseconds
       Sign-In; $at = Get-Date; $next = Wait-For "start $round, the desktop list" 30 { Find-Words $apps '^Stream$|^Sign out and sign in$' }; if ($next.Current.Name -match '^Sign out') { throw "start $round asked about the sign-in of its own earlier run" }
-      [ordered]@{ signInMs = $seen; listMs = [int]((Get-Date) - $at).TotalMilliseconds }
+      [ordered]@{ earlierStillThere = $left; signInMs = $seen; listMs = [int]((Get-Date) - $at).TotalMilliseconds }
     }
   }
   App-Step 'afterKill' { Connect }
