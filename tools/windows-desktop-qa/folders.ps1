@@ -1,5 +1,5 @@
-# A shared folder from one end to the other (run.ps1 -App ... -Folders): a folder of the PC, remembered by the app for
-# this desktop, appears on the desktop as a drive through the real app, the server and the real Host. PC and desktop are
+# A shared folder from one end to the other (run.ps1 -App ... -Folders): a folder of the PC, chosen in the stream as a
+# person does, appears on the desktop as a drive through the real app, the server and the real Host. PC and desktop are
 # one machine here, so every file can be looked at from both sides: $pc is the folder itself, $drive the drive.
 $pc = 'C:\probe shared'; $made = 'C:\probe-made'; $script:drive = $null
 Add-Type -TypeDefinition @'
@@ -28,16 +28,16 @@ public static class ProbeFiles {
 $korean = -join [char[]](0xD55C, 0xAE00, 0x20, 0xD30C, 0xC77C)  # "Korean file", in Korean
 $picture = [char]::ConvertFromUtf32(0x1F4C1)                     # a letter outside the first 65,536
 function Same-Trees([string]$wanted, [string]$found) { $said = [ProbeFiles]::Differences([ProbeFiles]::Tree($wanted), [ProbeFiles]::Tree($found)); if ($said) { throw "$found is not $wanted`: $said" } }
-function Find-Drive { [IO.DriveInfo]::GetDrives() | Where-Object { $_.IsReady -and $_.VolumeLabel -like 'Probe*' } | Select-Object -First 1 }
+function Find-Drive { [IO.DriveInfo]::GetDrives() | Where-Object { $_.IsReady -and $_.VolumeLabel -like 'probe shared*' } | Select-Object -First 1 }
 function Wait-Drive([int]$seconds) { $at = Get-Date; $found = Wait-For 'the shared folder as a drive' $seconds { Find-Drive }; $script:drive = $found.RootDirectory.FullName.TrimEnd('\'); [int]((Get-Date) - $at).TotalMilliseconds }
 function Must-Fail([string]$what, [scriptblock]$run) { try { $got = & $run } catch { return ($_.Exception.GetBaseException().GetType().Name) }; throw "$what worked: $got" }
 function Rate([long]$bytes, [DateTime]$since) { [Math]::Round($bytes / 1MB / ((Get-Date) - $since).TotalSeconds, 1) }
 
-# Before the first connection: what the app has after "Choose folder" once (FileDriveMemory).
+# What an earlier version kept after a folder was chosen (FileDriveMemory). It may not share anything by itself.
 function Remember-Folder {
   $sha = [Security.Cryptography.SHA256]::Create(); $key = -join ($sha.ComputeHash([Text.Encoding]::UTF8.GetBytes("$origin`npve-60000")) | ForEach-Object { $_.ToString('x2') })
   $file = Join-Path (App-Data) "Client\drives\$($key.Substring(0, 32)).json"; New-Item -ItemType Directory -Force (Split-Path $file) | Out-Null
-  [IO.File]::WriteAllText($file, (@{ server = $origin; desktop = 'pve-60000'; folders = @(@{ path = $pc; label = 'Probe'; readOnly = $false }) } | ConvertTo-Json -Compress -Depth 4)); $file
+  [IO.File]::WriteAllText($file, (@{ server = $origin; desktop = 'pve-60000'; folders = @(@{ path = $pc; label = 'probe shared'; readOnly = $false }) } | ConvertTo-Json -Compress -Depth 4)); $file
 }
 function Make-Files {
   foreach ($root in $pc, $made) { if (Test-Path $root) { Remove-Item $root -Recurse -Force } }
@@ -50,11 +50,18 @@ function Make-Files {
   [ProbeFiles]::Fill("$pc\big.bin", 300MB, 7); [ProbeFiles]::Fill("$made-big.bin", 300MB, 8); "$(@(Get-ChildItem $pc -Recurse -File).Count) files"
 }
 
+# The toolbar, "Folders and USB", "Add folder", and Windows' own window to choose one.
+function Share-Folder {
+  $null = Click-Words $apps 'click to open toolbar' 15; $null = Click-Words $apps '^Folders and USB' 10; $null = Click-Words $apps '^Add folder' 10
+  $null = Wait-For 'the window to choose a folder' 15 { Find-Words $apps '^Select Folder$' }; Start-Sleep 1; [Probe.Keys]::Type($pc); Start-Sleep -Milliseconds 500; Save-Screen 'folder-chosen'; [Probe.Keys]::Press(13, 0); Start-Sleep 1
+  if (Find-Words $apps '^Select Folder$') { $null = Click-Words $apps '^Select Folder$' 5 }; $script:chosen = Get-Date; $ms = Wait-Drive 30; Save-Screen 'folder-shared'; $ms
+}
 App-Step 'folderMake' { Make-Files } -Needed
 App-Step 'folderRemember' { Remember-Folder } -Needed
 App-Step 'folderConnect' { Open-Desktop } -Needed
+App-Step 'folderNotByItself' { Start-Sleep 5; if (Find-Drive) { throw 'a folder nobody chose in this connection is shared' }; 'nothing shared' }
 App-Step 'folderAppears' {
-  $ms = Wait-Drive 30; $d = New-Object IO.DriveInfo $script:drive; $disk = New-Object IO.DriveInfo 'C'
+  $ms = Share-Folder; $d = New-Object IO.DriveInfo $script:drive; $disk = New-Object IO.DriveInfo 'C'
   if ([Math]::Abs($d.TotalFreeSpace - $disk.TotalFreeSpace) -gt 2GB) { throw "free: $($d.TotalFreeSpace), the PC has $($disk.TotalFreeSpace)" }
   [ordered]@{ afterMs = $ms; drive = $script:drive; label = $d.VolumeLabel; kind = "$($d.DriveType)"; format = $d.DriveFormat; freeGB = [int]($d.TotalFreeSpace / 1GB) }
 } -Needed
@@ -130,6 +137,6 @@ function Copy-Over([string]$way) {
 App-Step 'folderCut' { Copy-Over 'cut' }
 App-Step 'folderCutHost' { Copy-Over 'cut-host' }
 App-Step 'folderClose' { Close-Desktop; $at = Get-Date; $null = Wait-For 'the end of the drive' 20 { -not (Find-Drive) }; [int]((Get-Date) - $at).TotalMilliseconds }
-App-Step 'folderAgain' { $opened = Open-Desktop; $ms = Wait-Drive 30; if ([ProbeFiles]::Hash("$script:drive\big.bin") -ne [ProbeFiles]::Hash("$pc\big.bin")) { throw 'the big file differs' }; [ordered]@{ readyMs = $opened.readyMs; driveMs = $ms } }
+App-Step 'folderAgain' { $opened = Open-Desktop; Start-Sleep 3; if (Find-Drive) { throw 'the folder is shared before anybody chose it' }; $ms = Share-Folder; if ([ProbeFiles]::Hash("$script:drive\big.bin") -ne [ProbeFiles]::Hash("$pc\big.bin")) { throw 'the big file differs' }; [ordered]@{ readyMs = $opened.readyMs; driveMs = $ms } }
 App-Step 'folderEnd' { Close-Desktop; $rows = @(Host-Rows $began 247); ($rows | ForEach-Object { "$($_.values.stage)/$($_.values.error)" }) -join ' ' }
 App-Step 'appEnd' { App-Ids | ForEach-Object { Stop-Process -Id $_ -Force }; $null = Wait-For 'the end of the session' 60 { -not ((Server-State).sessions | Where-Object attached) }; 'ended' }
