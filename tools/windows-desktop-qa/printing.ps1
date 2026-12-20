@@ -33,12 +33,12 @@ function Wait-Queue([int]$seconds) { $at = Get-Date; $script:queue = (Wait-For '
 function Save-Document([string]$name) {
   $file = Join-Path $saved $name; $null = Click-Words $apps '^Save as PDF$' 15; $null = Wait-For 'the window for the file name' 15 { Find-Words $apps '^Save$' }; Start-Sleep 1
   [Probe.Keys]::Press(65, 17); [Probe.Keys]::Type($file); Start-Sleep -Milliseconds 500; Save-Screen "printed-$name"; [Probe.Keys]::Press(13, 0)
-  $null = Wait-For "$file" 30 { (Test-Path $file) -and (Get-Item $file).Length -gt 0 }; $title = [IO.Path]::GetFileNameWithoutExtension($name); $null = Wait-For "the end of the question about $title" 30 { -not (Find-Words $apps "^$title$") }; [ProbePrint]::Look($file)
+  $null = Wait-For "$file" 30 { (Test-Path $file) -and (Get-Item $file).Length -gt 0 }; $title = [IO.Path]::GetFileNameWithoutExtension($name); $null = Wait-For "the end of the question about $title" 30 { -not (Find-Words $apps "(?m)^$title\r?$") }; [ProbePrint]::Look($file)
 }
 # The document in the app, from the moment it was printed. The desktop's queue is empty by then.
 function Print-It([string]$title, [int]$pages, [int]$side, [int]$seconds) {
   $at = Get-Date; [ProbePrint]::Print($script:queue, $title, $pages, $side); $printed = [int]((Get-Date) - $at).TotalMilliseconds
-  $null = Wait-For "`"$title`" in the app" $seconds { (Find-Words $apps "^$title$") -and (Find-Words $apps '^Save as PDF$') }; [ordered]@{ printedMs = $printed; inAppMs = [int]((Get-Date) - $at).TotalMilliseconds; left = @(Get-PrintJob -PrinterName $script:queue).Count }
+  $null = Wait-For "`"$title`" in the app" $seconds { (Find-Words $apps "(?m)^$title\r?$") -and (Find-Words $apps '^Save as PDF$') }; [ordered]@{ printedMs = $printed; inAppMs = [int]((Get-Date) - $at).TotalMilliseconds; left = @(Get-PrintJob -PrinterName $script:queue).Count }
 }
 
 if (Test-Path $saved) { Remove-Item $saved -Recurse -Force }; $null = New-Item -ItemType Directory $saved
@@ -49,15 +49,15 @@ App-Step 'printBig' { $v = Print-It 'big' 8 2400 180; $v.pdf = Save-Document 'bi
 # Three at once: one question after the other, in the order they were printed.
 App-Step 'printThree' {
   foreach ($n in 1, 2, 4) { [ProbePrint]::Print($script:queue, "row$n", $n, 0) }
-  $null = Wait-For 'the first question' 60 { Find-Words $apps '^row1$' }; $said = [ordered]@{ first = Save-Document 'row1.pdf' }
-  $null = Wait-For 'the second question' 30 { Find-Words $apps '^row2$' }; Start-Sleep 1; $null = Click-Words $apps '^Cancel$' 10
-  $null = Wait-For 'the third question' 30 { Find-Words $apps '^row4$' }; $said.third = Save-Document 'row4.pdf'
+  $null = Wait-For 'the first question' 60 { Find-Words $apps '(?m)^row1\r?$' }; $said = [ordered]@{ first = Save-Document 'row1.pdf' }
+  $null = Wait-For 'the second question' 30 { Find-Words $apps '(?m)^row2\r?$' }; Start-Sleep 1; $null = Click-Words $apps '^Cancel$' 10
+  $null = Wait-For 'the third question' 30 { Find-Words $apps '(?m)^row4\r?$' }; $said.third = Save-Document 'row4.pdf'
   if ($said.first -notlike '1 pages*' -or $said.third -notlike '4 pages*') { throw "other documents: $($said | ConvertTo-Json -Compress)" }; $said
 }
 # The connection is lost while a document is on its way. A document the desktop printed after that must arrive.
 function Print-Over([string]$way) {
   $at = Get-Date; [ProbePrint]::Print($script:queue, "over-$way", 8, 2400); $null = Invoke-RestMethod -Method Post "$control/$way"; $said = [ordered]@{ printedMs = [int]((Get-Date) - $at).TotalMilliseconds }
-  $came = try { Wait-For 'it' 90 { Find-Words $apps "^over-$way$" } } catch { $null }; $said.it = if ($came) { Save-Document "over-$way.pdf" } else { 'lost' }; $said.itMs = [int]((Get-Date) - $at).TotalMilliseconds; $said.words = "$(Words | Where-Object { $_ -match 'rint' })"
+  $came = try { Wait-For 'it' 90 { Find-Words $apps "(?m)^over-$way\r?$" } } catch { $null }; $said.it = if ($came) { Save-Document "over-$way.pdf" } else { 'lost' }; $said.itMs = [int]((Get-Date) - $at).TotalMilliseconds; $said.words = "$(Words | Where-Object { $_ -match 'rint' })"
   $said.queueMs = Wait-Queue 60; $next = Print-It "after-$way" 2 0 60; $next.pdf = Save-Document "after-$way.pdf"; if ($next.pdf -notlike '2 pages*') { throw "another document: $($next.pdf)" }; $said.next = $next; $said
 }
 App-Step 'printCut' { Print-Over 'cut' }
