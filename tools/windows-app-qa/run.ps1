@@ -91,7 +91,7 @@ try {
   if ($From) {
     # The update with a desktop open: the app closes, the new one opens by itself.
     App-Step 'update' {
-      $done = Run-Setup $Installer; $done.calmAfter = Wait-Calm; $done
+      $done = Run-Setup $Installer; $done.calmAfter = Wait-Calm; $null = Test-Icons; $done
     } -Needed
     App-Step 'afterUpdate' { if (-not (App-Ids)) { Start-App }; $null = Wait-For 'the sign-in' 40 { Find-Words $apps '^Sign in$' }; Sign-In
       # An app before 1.1.74 left no note of its own sign-in: the new one asks about it once.
