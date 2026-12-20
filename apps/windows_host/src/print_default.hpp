@@ -10,8 +10,10 @@
 //    ends, before the queue is removed): the saved default returns only when the
 //    default is still our queue; a default the user picked meanwhile is left
 //    alone. Recover (next session start and Host start): a record left by a
-//    crash is settled only while the claimed queue binding is still known.
-//    A missing queue cannot identify which later default Windows/the user chose.
+//    crash or a Host update in the middle of a session is settled the same way.
+//    With the queue gone the saved default returns only where there is no
+//    default now (Windows picks none by itself and offers no way to choose
+//    none); another one was chosen since and stays.
 //  * Nothing else is changed: "Windows가 기본 프린터 관리"
 //    (LegacyDefaultPrinterMode) stays as the user has it.
 //  * The record is opened with the same link-hardened file code as the display
@@ -101,11 +103,12 @@ class DefaultPrinterKeeper {
     const auto now = access_.current();
     const auto binding = samePrintText(now, queue) && access_.binding ? access_.binding(queue) : std::nullopt;
     const bool ours = binding && printOwnedBinding(*binding) && (port.empty() || samePrintText(port, binding->port));
+    const bool vacant = now.empty() || (samePrintText(now, queue) && !access_.exists(queue));  // no default, or only the name of the queue that is gone
     auto result = crashed ? DefaultPrinterResult::recovered : DefaultPrinterResult::restored;
-    if (!ours || previous.empty() || !access_.exists(previous)) result = DefaultPrinterResult::kept;
+    if (!(ours || vacant) || previous.empty() || !access_.exists(previous)) result = DefaultPrinterResult::kept;
     else if (!samePrintText(now, previous)) {
-      const auto current = access_.binding(queue);
-      if (!current || !printOwnedBinding(*current) || !samePrintText(current->port, binding->port) || !samePrintText(access_.current(), now)) result = DefaultPrinterResult::kept;
+      const auto current = ours ? access_.binding(queue) : std::nullopt;
+      if ((ours && (!current || !printOwnedBinding(*current) || !samePrintText(current->port, binding->port))) || !samePrintText(access_.current(), now)) result = DefaultPrinterResult::kept;
       else if (!access_.set(previous)) return fail(DefaultFailure::restoreRefused, access_.lastError ? access_.lastError() : 0);  // record kept for the next start
     }
     return access_.save("") ? result : fail(DefaultFailure::recordNotWritten);

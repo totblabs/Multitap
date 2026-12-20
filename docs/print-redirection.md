@@ -66,7 +66,9 @@ hardening and is never changed.
 * Host: `hostAction 242` with a fixed `stage`
   (`apps/windows_host/src/print_redirection.hpp`, `PrintStage`). Stages 27-31
   are the default-printer steps: 27 claimed, 28 restored, 29 kept (the user had
-  chosen another default), 30 failed, 31 recovered after a crash. For stage 30
+  chosen another default), 30 failed, 31 recovered after a crash. Stage 32 is a
+  printer that went on after a lost channel (`expected`: documents sent again),
+  33 a held printer whose time was over (`expected`: documents dropped). For stage 30
   `error` is the reason (`print_default.hpp`, `DefaultFailure`: 1 no Windows
   session, 2 helper did not answer, 3 record unreadable, 4 record not writable,
   5 Windows refused SetDefaultPrinter, 6 Windows refused the restore,
@@ -117,9 +119,11 @@ hardening and is never changed.
 
 | Case | What happens | Message |
 |---|---|---|
-| The channel ends while a document is arriving | The partial file is deleted | counted in the notice below |
+| The channel loses its transport (the stream goes on or comes back) | The VM printer and its documents stay for up to 45 s (`print-hold-v1`). The next channel gets every document the client has not confirmed, from its beginning; the client declines one it already has. A document sent to its end is kept without a confirmation for a minute, or for ten seconds when the next document needs the room. Documents waiting at the client wait for the next channel, too | none · stage 32 |
+| The channel is lost while a document is arriving | The partial file is deleted and the document comes again. If it does not come within 5 s of the printer being ready, it is said | `문서를 받지 못했어요. 데스크톱에서 다시 인쇄하세요.` |
+| One document is on its way in five channels that are lost | It is given up, so it cannot take every channel with it | the same |
 | The channel ends while a dialog is open | The document on screen stays on disk until the person finishes (print and save still work; the Host hears nothing) | none |
-| The channel ends with documents waiting | They can no longer be offered; the notice says how many | `프린터 연결이 끊겼어요. 아직 처리하지 않은 문서 N개는 받을 수 없게 됐어요. 다시 연결한 뒤 VM에서 다시 인쇄해 주세요.` |
+| The channel does not come back, or ends for another reason, with documents waiting or arriving | They can no longer be offered; the notice says how many | `프린터 연결이 끊겼어요. 아직 처리하지 않은 문서 N개는 받을 수 없게 됐어요. 다시 연결한 뒤 VM에서 다시 인쇄해 주세요.` |
 | The administrator removes `printers` | The channel closes, the Host removes its printer, the stream continues | `관리자가 프린터 사용을 해제했어요.` |
 | A stalled or hostile transfer | Idle 60 s at the broker or 90 s at the client, or 30 min for one document, closes the channel | `프린터 연결이 끊겼어요. 다시 연결하면 인쇄할 수 있어요.` |
 

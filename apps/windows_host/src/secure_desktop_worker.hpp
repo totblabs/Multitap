@@ -46,11 +46,10 @@ inline uint32_t processLevel(HANDLE process) {
   WinHandle token(raw);
   return tokenLevel(token.value);
 }
-// The level of the process whose window is in front (what injected input goes
-// to). 0 when no window is in front; integrityUnknown when its process cannot be
-// read, which for a window of this session means it is above this process.
-inline uint32_t foregroundLevel() {
-  const HWND window = GetForegroundWindow();
+// The level of the process a window belongs to (what injected input to that
+// window goes to). 0 without a window; integrityUnknown when its process cannot
+// be read, which for a window of this session means it is above this process.
+inline uint32_t windowLevel(HWND window) {
   if (!window) return 0;
   DWORD pid = 0;
   if (!GetWindowThreadProcessId(window, &pid) || !pid) return integrityUnknown;

@@ -2403,7 +2403,9 @@ Host -> client (exact fields, validated by the relay):
   `print_job_failed`).
 
 Client -> Host: `{"type":"print.ack","jobId","offset"}` after each chunk is
-written; `{"type":"print.result","jobId","result"}` once per ended document
+written, the last one (`offset` = `size`) only after `print.end`, once the
+document is verified: it tells the Host that this document need not be sent
+again; `{"type":"print.result","jobId","result"}` once per ended document
 (`printed`, `saved`, `cancelled`, `failed`; diagnostics only). Either side may
 send `{"type":"print.cancel","jobId"}` during a transfer; messages of a just
 ended or cancelled job still on their way are dropped, never applied to the
@@ -2445,7 +2447,13 @@ the pair is ready the service (LocalSystem) prepares the queue and answers
   its end (so the VM's queue completes) and reported as
   `print_job_too_large`.
 - The printer and its port are removed (pending documents purged) when the
-  channel or the session ends. Printers on `Multitap_Print_<n>` ports, unused
+  channel ends for good or the session ends. After a lost transport they stay
+  for up to 45 s (`print-hold-v1`) and the next pair of the session
+  (`channel-resume-v1`) gets every document the client has not confirmed
+  (its last acknowledgement, a result or a cancel), under the same `jobId` and
+  from its beginning; the client cancels one it already has. A document sent
+  to its end waits a minute for that confirmation, or ten seconds when the
+  next one needs its room. Printers on `Multitap_Print_<n>` ports, unused
   ports of that name and stale document files left by a crash or power loss
   are removed at the next service start (after waiting up to 90 s for the
   spooler) and before every install. Every other printer, port, driver and

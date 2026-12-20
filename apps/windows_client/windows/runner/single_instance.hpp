@@ -25,7 +25,8 @@ class SingleInstance {
   // only this user and SYSTEM. The released Local\ name is used only if the
   // private namespace is unavailable. Older and newer clients still find each
   // other through the window property below.
-  bool Acquire(bool host) {
+  // endingMs: how long a start waits for an instance that shows no window, or one that does not answer.
+  bool Acquire(bool host,DWORD endingMs=15000) {
     host_=host;property_=scope_+(host?L".HostSettings":L".Client");
     HANDLE token=nullptr;DWORD size=0;
     if(!OpenProcessToken(GetCurrentProcess(),TOKEN_QUERY,&token))return false;
@@ -39,17 +40,30 @@ class SingleInstance {
     if(!ConvertStringSecurityDescriptorToSecurityDescriptorW((L"D:P(A;;GA;;;SY)(A;;GA;;;"+userSid+L")").c_str(),SDDL_REVISION_1,&descriptor,nullptr))return false;
     SECURITY_ATTRIBUTES security{sizeof(security),descriptor,FALSE};
     const auto name=OpenNamespace(user,security)?std::wstring(kAlias)+L"\\"+property_:std::wstring(L"Local\\")+property_+L"."+userSid;
-    mutex_=CreateMutexW(&security,FALSE,name.c_str());const DWORD created=GetLastError();LocalFree(descriptor);
-    SetLastError(created);if(!mutex_)return false;
-    const bool duplicate=GetLastError()==ERROR_ALREADY_EXISTS;
-    if(duplicate){for(int attempt=0;attempt<40;++attempt){if(ActivateExisting(false))break;Sleep(50);}return false;}
+    // The name is there as long as a process holds it. That may be one that has crashed or was ended and is not gone
+    // yet (Windows takes seconds over it on a busy PC): it answers no more, and this start waits for its end and goes
+    // on. The name is only held to look, so that two starts that wait do not see each other.
+    bool first=false;const ULONGLONG until=GetTickCount64()+endingMs;
+    for(;;){
+      mutex_=CreateMutexW(&security,FALSE,name.c_str());const DWORD created=GetLastError();
+      if(!mutex_)break;
+      if(created!=ERROR_ALREADY_EXISTS){first=true;break;}
+      CloseHandle(mutex_);mutex_=nullptr;
+      if(ActivateExisting(false,GetTickCount64()>=until)||GetTickCount64()>=until)break;
+      Sleep(50);
+    }
+    LocalFree(descriptor);
+    if(!first)return false;
     // Older installed releases did not own this mutex. Activate the existing
     // verified installed product instead of starting another version beside it.
-    return !ActivateExisting(legacy_);
+    return !ActivateExisting(legacy_,true);
   }
   void Register(HWND window){SetPropW(window,property_.c_str(),reinterpret_cast<HANDLE>(ULONG_PTR(GetCurrentProcessId())));}
+  // This window is about to close for good: the next start waits for that and opens its own, instead of showing this one.
+  void Withdraw(HWND window){RemovePropW(window,property_.c_str());}
   bool PrivateNamespace()const{return private_;}
  private:
+  static constexpr UINT answerMs=1000;
   static constexpr wchar_t kAlias[]=L"Multitap";
   HANDLE mutex_=nullptr,namespace_=nullptr;bool host_=false,private_=false;std::wstring scope_,property_;bool legacy_=true;
   // This user's private namespace for this session (created by the first
@@ -89,7 +103,8 @@ class SingleInstance {
     std::ifstream file(marker,std::ios::binary);const std::string text((std::istreambuf_iterator<char>(file)),{});
     return std::regex_search(text,std::regex("\"product\"\\s*:\\s*\"Multitap\""));
   }
-  bool ActivateExisting(bool legacy) {
+  // Brings the running instance's window to the front. One that does not answer is left alone unless [anyway].
+  bool ActivateExisting(bool legacy,bool anyway) {
     Search search{this,legacy};
     EnumWindows([](HWND window,LPARAM parameter)->BOOL{
       auto& search=*reinterpret_cast<Search*>(parameter);DWORD pid=0;GetWindowThreadProcessId(window,&pid);
@@ -99,7 +114,11 @@ class SingleInstance {
       search.found=window;return FALSE;
     },reinterpret_cast<LPARAM>(&search));
     if(!search.found)return false;
-    ShowWindow(search.found,IsIconic(search.found)?SW_RESTORE:SW_SHOW);SetForegroundWindow(search.found);return true;
+    // A window whose process ends meanwhile also counts as an answer to SendMessageTimeout: it must still be there.
+    if(DWORD_PTR ignored=0;!anyway&&(!SendMessageTimeoutW(search.found,WM_NULL,0,0,SMTO_ABORTIFHUNG,answerMs,&ignored)||!IsWindow(search.found)))return false;
+    // ShowWindow would wait for a window that does not answer.
+    const int show=IsIconic(search.found)?SW_RESTORE:SW_SHOW;if(anyway)ShowWindowAsync(search.found,show);else ShowWindow(search.found,show);
+    SetForegroundWindow(search.found);return true;
   }
 };
 }

@@ -451,7 +451,10 @@ test('Going over the byte budget pauses the sender instead of closing the pair',
 });
 
 test('A flood of tiny frames far past the message budget is still closed as abusive', async t => {
-  const f = await fixture(t, { driveOptions: { softMessages: 100 } }); f.allow('alice'); const host = await f.host(driveHost);
+  // One read of the socket (64 KiB, about 700 of these frames) goes past the
+  // hard budget of 200. With a larger one the pause between reads would keep
+  // the flood under it whenever a read and a new second fall together.
+  const f = await fixture(t, { driveOptions: { softMessages: 100, hardMessageFactor: 2 } }); f.allow('alice'); const host = await f.host(driveHost);
   const p = await f.pair(host, { shares: [{ id: 'docs', name: 'Documents', readOnly: false }] });
   const shares = JSON.stringify({ type: 'drive.shares', shares: [{ id: 'docs', name: 'Documents', readOnly: false }] });
   for (let n = 0; n < 3000 && p.client.readyState === WebSocket.OPEN; n++) p.client.send(shares);

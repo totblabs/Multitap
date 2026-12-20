@@ -29,6 +29,9 @@ struct ProcessExitRecord {
 // An NTSTATUS error (access violation 0xC0000005, fail-fast 0xC0000409, heap
 // corruption 0xC0000374, ...): the process crashed rather than returned.
 inline bool processExitCrashCode(uint32_t code) noexcept { return code >= 0xC0000000u; }
+// DBG_TERMINATE_PROCESS: Windows ends the programs of a session with this code
+// when the user signs out or Windows shuts down.
+inline constexpr uint32_t processExitSessionEnd = 0x40010004u;
 template<class Sink> void emitProcessExit(const ProcessExitRecord& record, Sink&& sink) noexcept {
   using Values = std::initializer_list<std::pair<const char*, int64_t>>;
   const auto stage = int64_t(record.process), cause = int64_t(record.cause), run = int64_t(std::min<uint64_t>(record.runSeconds, 4294967295ull));
@@ -45,11 +48,11 @@ inline std::optional<ProcessExitRecord> workerCrashExit(const OwnedWorkerExit& e
   return ProcessExitRecord{ExitedProcess::worker, ProcessExitCause::exited, exit.code, exit.runMs / 1000};
 }
 // A stream's session worker ended unexpectedly when it ended by itself (not by
-// the Host's job close) while no stop was asked for, or when it crashed even
-// while stopping. A worker that is still running or was ended by the Host is
+// the Host's job close) while no stop was asked for and the Windows session
+// went on, or when it crashed even while stopping. A worker that is still running or was ended by the Host is
 // covered by the relay record (hostAction 260) and the quiescence fence.
 inline std::optional<ProcessExitRecord> sessionWorkerExit(const OwnedWorkerExit& exit, bool stopRequested) noexcept {
-  if (!exit.observed || !exit.ownExit || (stopRequested && !processExitCrashCode(exit.code))) return std::nullopt;
+  if (!exit.observed || !exit.ownExit || exit.code == processExitSessionEnd || (stopRequested && !processExitCrashCode(exit.code))) return std::nullopt;
   return ProcessExitRecord{ExitedProcess::sessionWorker, ProcessExitCause::exited, exit.code, exit.runMs / 1000};
 }
 

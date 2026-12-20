@@ -62,6 +62,7 @@
 #include "secure_desktop_notice.hpp"
 #include "secure_desktop_scope.hpp"
 #include "secure_desktop_worker.hpp"
+#include "input_reach.hpp"
 #include "secure_desktop_tracks.hpp"
 #include "system_input.hpp"
 #include "system_input_tracks.hpp"
@@ -239,6 +240,33 @@ class RemoteInput {
   // A pointer button this injector pressed is still down (a drag in progress).
   bool buttonHeld() { std::lock_guard lock(mutex_); return !buttons_.empty(); }
   void area(RECT value) { std::lock_guard lock(mutex_); area_ = value; }
+  // The desktop pixel of the last position the client named, whether or not Windows took the input there
+  // (it drops a movement over a window above this process, and the pointer stays where it was).
+  std::optional<POINT> aimed() { std::lock_guard lock(mutex_); return aimed_; }
+  // Another process injected this input (system_input.hpp). What it lets go of may have been pressed here, before
+  // that process took over, or a moment after: it is let go of here too (a second release does nothing). A finger
+  // that was put down here cannot go on there, so it ends.
+  void injectedElsewhere(const Json& message) {
+    const auto kind = message.get("event").string();
+    if (kind == "touch") { touch_.release(); return; }
+    const auto* down = std::get_if<bool>(&message.get("down").value);
+    if (!down || *down) return;
+    std::lock_guard lock(mutex_);
+    if (kind == "key") {
+      const double vk = message.get("vk").number(-1), scan = message.get("scan").number(0);
+      // A Shift that Windows lifted around a keypad key on the client (0x200, see apply) is still held.
+      if (!(vk >= 1 && vk <= 255) || ((vk == VK_SHIFT || vk == VK_LSHIFT || vk == VK_RSHIFT) && scan >= 0 && scan <= 65535 && (WORD(scan) & 0x200))) return;
+      const auto held = keys_.find(WORD(vk));
+      if (held == keys_.end()) return;
+      INPUT input = keyInput(held->first, held->second, true);
+      if (inject_(input) == 1) keys_.erase(held); else releaseFailed();
+    } else if (kind == "button") {
+      const auto held = buttons_.find(message.get("button").string());
+      if (held == buttons_.end()) return;
+      INPUT input{}; input.type = INPUT_MOUSE; remotePointerButtonInput(input.mi, *held, false);
+      if (inject_(input) == 1) buttons_.erase(held); else releaseFailed();
+    }
+  }
   bool apply(const Json& message) {
     std::lock_guard lock(mutex_);
     if (releasePending_) resetLocked();
@@ -318,6 +346,7 @@ class RemoteInput {
         if(kind=="button"&&remotePointerButton(button)&&std::holds_alternative<bool>(message.get("down").value)&&!message.get("down").boolean()&&buttons_.contains(button))releaseFailed();
         return false;
       }
+      if(planned->input.mi.dwFlags&MOUSEEVENTF_ABSOLUTE)aimed_=POINT{LONG(std::lround(area_.left+message.get("x").number(0)*double(area_.right-area_.left-1))),LONG(std::lround(area_.top+message.get("y").number(0)*double(area_.bottom-area_.top-1)))};
       if(inject_(planned->input)==1){if(kind=="button"){if(planned->down)buttons_.insert(planned->button);else buttons_.erase(planned->button);}return true;}
       if(kind=="button"&&!planned->down&&buttons_.contains(planned->button))releaseFailed();
     }
@@ -349,6 +378,7 @@ class RemoteInput {
       if (releasePending_) resetLocked();
       if (releasePending_) return false;
       target = area_;
+      if (const auto at = touchInputPoint(frame->front().x, frame->front().y, area_)) aimed_ = *at;
     }
     return touch_.apply(*frame, target, std::chrono::steady_clock::now());
   }
@@ -393,7 +423,7 @@ class RemoteInput {
       lock.unlock(); retry(); lock.lock();
     }
   }
-  Injector inject_;SigninEnterBatch signinEnter_;bool enterTapAwaitingUp_=false;RemotePointerBounds bounds_; RemoteTouch touch_; bool releasePending_ = false; std::mutex mutex_; std::map<WORD, Key> keys_; std::set<std::string> buttons_; std::optional<WORD> textUnit_; RECT area_{};
+  Injector inject_;SigninEnterBatch signinEnter_;bool enterTapAwaitingUp_=false;RemotePointerBounds bounds_; RemoteTouch touch_; bool releasePending_ = false; std::mutex mutex_; std::optional<POINT> aimed_; std::map<WORD, Key> keys_; std::set<std::string> buttons_; std::optional<WORD> textUnit_; RECT area_{};
   std::condition_variable releaseWake_; bool releaseClosing_ = false; std::thread releaseWorker_;
   std::function<bool()> numLock_; bool shiftLifted_ = false;
 };
@@ -507,7 +537,7 @@ class Agent {
   void localTrackStart(const Json& command,TrackSourcePlan plan){
     if(!local_||bridge_||plan.sessionId!=command.get("sessionId").string()||plan.topology!=command.get("topologyEpoch").number())
       throw std::runtime_error("Invalid bound track session");
-    stopStream();sessionId_=plan.sessionId;observability_.configure(command);input_.area(plan.inputArea);
+    stopStream();sessionId_=plan.sessionId;observability_.configure(command);input_.area(plan.inputArea);systemInputNow_=false;watchReach(plan.sessionId);
     // relative-mouse-tracks-v1 / cursor-compose-v1: 게임 마우스 on independent outputs.
     auto input=std::make_shared<TrackSourceInput>(plan,relativeMouseTrackSessionRequested(command));trackInput_.store(input);
     cursorCompose_.configure(cursor::composeTrackSessionRequested(command),plan.sessionId);
@@ -840,7 +870,14 @@ class Agent {
   // itself and only keeps its bookkeeping (cursor mark, capture wake, latency sample). The marker comes from the
   // service's pipe only; the service removes a client's own field of that name. systemButtons_: the pointer
   // buttons such inputs hold (a drag, for the latency sample); control thread only.
-  std::atomic<bool> systemInputSeen_{false}; std::set<std::string> systemButtons_;
+  // systemInputNow_: the last input was such a one. reachWatch_ (input_reach.hpp) asks the service for that
+  // injector when a window comes that this worker cannot reach.
+  std::atomic<bool> systemInputNow_{false}; std::set<std::string> systemButtons_; inputreach::Watch reachWatch_;
+  void watchReach(const std::string& session) {
+    if (!local_ || bridge_ || !captureDiagnostic_ || session.empty()) return;
+    const uint32_t own = secure::worker::processLevel(GetCurrentProcess());
+    try { reachWatch_.start(own, [this] { return input_.aimed(); }, [this] { return systemInputNow_.load(); }, [this, session, own](uint32_t window) { text(inputreach::askJson(session, own, window)); }); } catch (...) {}
+  }
   // Independent outputs: the sequence number of an input the service asks this worker to place (its marker and
   // "systemSeq"). The answer is system_input_tracks.hpp's: ok and, for a positional event, the desktop pixel.
   std::optional<uint32_t> systemInputAsked(const Json& message) const {
@@ -1115,7 +1152,7 @@ class Agent {
   }
   void backgroundEnd(){streamBackground_=false;backgroundGranted_=false;backgroundSession_.clear();}
   void stopStream(bool stopBridge=true) {
-    resume_.clear();udpProbeEnd();active_ = false; streamStop_ = true;endRest();if(auto input=trackInput_.exchange({}))input->close();input_.reset();adaptive_.stop();inputLatency_.stop();observability_.reset();observedWriteKnown_=false;cursorSeparated_=false;cursorInput_.reset();
+    resume_.clear();udpProbeEnd();active_ = false; streamStop_ = true;reachWatch_.stop();endRest();if(auto input=trackInput_.exchange({}))input->close();input_.reset();adaptive_.stop();inputLatency_.stop();observability_.reset();observedWriteKnown_=false;cursorSeparated_=false;cursorInput_.reset();
     if (bridge_&&stopBridge) bridge_->stop();
     if (capture_.joinable()) capture_.join();
     finishHostObservationLog(sessionId_);
@@ -1192,7 +1229,7 @@ class Agent {
     const auto sourceNumber=[&](const char* key,double minimum,double maximum){const auto n=control.get(key).number(minimum-1);if(!std::isfinite(n)||n!=std::floor(n)||n<minimum||n>maximum)throw std::runtime_error("Validated virtual display geometry required");return int(n);};
     const LONG sourceLeft=LONG(sourceNumber("captureLeft",INT32_MIN,INT32_MAX)),sourceTop=LONG(sourceNumber("captureTop",INT32_MIN,INT32_MAX));const int sourceWidth=sourceNumber("captureWidth",16,INT32_MAX),sourceHeight=sourceNumber("captureHeight",16,INT32_MAX);
     if(!checkedFrameLayout(uint64_t(sourceWidth),uint64_t(sourceHeight),false)||!displayRectangleFits(sourceLeft,sourceTop,uint64_t(sourceWidth),uint64_t(sourceHeight)))throw std::runtime_error("Validated virtual display geometry required");
-    const RECT source{sourceLeft,sourceTop,sourceLeft+sourceWidth,sourceTop+sourceHeight};const auto selectedCapture=parseCaptureSelection(control,source);validateCaptureSelection(selectedCapture,currentCaptureMonitors());input_.area(source);systemInputSeen_=false;systemButtons_.clear();systemInputArea(control.get("sessionId").string(),source);const std::wstring device=wide(control.get("displayDeviceName").string());const bool audioRequested=control.get("audio").boolean(true),audioOpusRequested=opusAudioRequested(control);
+    const RECT source{sourceLeft,sourceTop,sourceLeft+sourceWidth,sourceTop+sourceHeight};const auto selectedCapture=parseCaptureSelection(control,source);validateCaptureSelection(selectedCapture,currentCaptureMonitors());input_.area(source);systemInputNow_=false;systemButtons_.clear();systemInputArea(control.get("sessionId").string(),source);watchReach(control.get("sessionId").string());const std::wstring device=wide(control.get("displayDeviceName").string());const bool audioRequested=control.get("audio").boolean(true),audioOpusRequested=opusAudioRequested(control);
     // speaker-mute-v1 (speaker_mute.hpp): only the session worker's stream of a command carrying the broker's marker (a physical PC).
     const bool speakerMute=local_&&speakerMuteSessionRequested(control);
     // cursor-v1: only a session.start carrying the granted marker separates it.
@@ -1548,7 +1585,6 @@ class Agent {
         // of the stream.
         secure::WorkerSwitch secureSwitch(secureSeq_.load());std::shared_ptr<secure::worker::Mapping> secureMapping;
         std::vector<uint8_t> helperScaled,helperNv12;bool secureOff=false;
-        const uint32_t workerLevel=secure::worker::processLevel(GetCurrentProcess());Clock::time_point reachRecordedAt{};bool reachBlocked=false;
         const bool secureCapable=bool(local_)&&!bridge_&&followable&&!session.empty();
         const auto secureSend=[&](const std::string& packet){if(secureCapable)try{text(packet);}catch(...){ }};
         // The desktop is back, or this capture loop ends: no helper is wanted any more.
@@ -1777,15 +1813,6 @@ class Agent {
           // encode follow the picture's pixels.
           if (scaler) { scaleWindow.busyMs += capture.lastCaptureMs() + capture.lastConvertMs() + encodeMs; if (capture.frameUpdated()) ++scaleWindow.captured; if (submitted) { ++scaleWindow.frames; if (!gpuPicture) ++scaleWindow.cpuFrames; scaleWindow.fixedMs += capture.lastCaptureMs(); scaleWindow.scalableMs += capture.lastConvertMs() + encodeMs; } }
           if (seconds >= 1.0) {
-            // hostAction 200 stage 246 kind 10: this worker injects the stream's input itself (no system injector)
-            // and the window in front belongs to a process above it, so Windows drops that input without an
-            // error (UIPI): a UAC prompt on the user's desktop, an elevated window of a standard user. Levels
-            // only, once when it comes to the front and then at most every 10 s.
-            if(local_&&!bridge_&&captureDiagnostic_&&!systemInputSeen_.load()){
-              const uint32_t front=secure::worker::foregroundLevel();const bool blocked=secure::inputUnreachable(workerLevel,front);
-              if(blocked&&(!reachBlocked||iteration-reachRecordedAt>=std::chrono::seconds(10))){reachRecordedAt=iteration;try{captureDiagnostic_(secure::inputRecordStage,secure::input246Reach(workerLevel,front));}catch(...){ }}
-              reachBlocked=blocked;
-            }
             std::ostringstream stats;
             stats << std::fixed << std::setprecision(2) << "{\"type\":\"stream.stats\",\"capturedFps\":" << double(captured) / seconds << ",\"encodedFps\":" << double(encoded) / seconds << ",\"bitrateKbps\":" << double(bytes) * 8 / seconds / 1000 << ",\"measuredMs\":" << seconds*1000 << epochFields;
             // The encoder's current CBR target (bitrateKbps above is its measured output).
@@ -1988,12 +2015,12 @@ class Agent {
         // its position, or with a refusal. Nothing is injected here, and the answer is written under the plan's
         // lock, so it is ordered with every change of the outputs.
         if(const auto asked=systemInputAsked(message)){
-          systemInputSeen_=true;
-          if(sysinput::answerTrackInput(input.get(),message,*asked,sessionId_,[this](const std::string& answer){try{text(answer);}catch(...){ }}))wakeCapture();
-        }else input->apply(message,[this](const Json& converted){if(input_.apply(converted))wakeCapture();});
+          systemInputNow_=true;
+          if(sysinput::answerTrackInput(input.get(),message,*asked,sessionId_,[this](const std::string& answer){try{text(answer);}catch(...){ }})){input_.injectedElsewhere(message);wakeCapture();}
+        }else systemInputNow_=false,input->apply(message,[this](const Json& converted){if(input_.apply(converted))wakeCapture();});
       }
       // Asked to place an input while no track plan runs (it just ended): refused, so the service drops it.
-      else if(const auto asked=systemInputAsked(message)){systemInputSeen_=true;(void)sysinput::answerTrackInput(nullptr,message,*asked,sessionId_,[this](const std::string& answer){try{text(answer);}catch(...){ }});}
+      else if(const auto asked=systemInputAsked(message)){systemInputNow_=true;(void)sysinput::answerTrackInput(nullptr,message,*asked,sessionId_,[this](const std::string& answer){try{text(answer);}catch(...){ }});}
       else {
         // text-input-v1 text never moves the pointer and is never sampled;
         // touch-input-v1 frames neither (Windows draws no cursor for touch).
@@ -2003,8 +2030,9 @@ class Agent {
         // injected here, the same grants decide whether it counts as injected.
         const auto* marker = std::get_if<bool>(&message.get(sysinput::workerMarker).value);
         const bool viaSystem = local_ && marker && *marker;
+        systemInputNow_ = viaSystem;
         if (viaSystem) {
-          systemInputSeen_ = true;
+          input_.injectedElsewhere(message);
           if (event == "button" && std::holds_alternative<bool>(message.get("down").value)) { const auto button = message.get("button").string(); if (message.get("down").boolean()) systemButtons_.insert(button); else systemButtons_.erase(button); }
         }
         const bool injected = viaSystem ? (textEvent ? textInput_.load() : touchEvent ? touchInput_.load() : (event != "moveRelative" || relativeMouse_))

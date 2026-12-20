@@ -296,7 +296,7 @@ target_include_directories(multitap_decoder_prestart_smoke PRIVATE "${CMAKE_CURR
 target_compile_definitions(multitap_decoder_prestart_smoke PRIVATE NOMINMAX)
 target_compile_features(multitap_decoder_prestart_smoke PRIVATE cxx_std_17)
 target_compile_options(multitap_decoder_prestart_smoke PRIVATE /W4 /WX /permissive- /EHsc /utf-8)
-target_link_libraries(multitap_decoder_prestart_smoke PRIVATE "mfplat.lib" "mf.lib" "mfuuid.lib" "wmcodecdspuuid.lib" "ole32.lib" "oleaut32.lib" "user32.lib" "pdh.lib")
+target_link_libraries(multitap_decoder_prestart_smoke PRIVATE "mfplat.lib" "mf.lib" "mfuuid.lib" "wmcodecdspuuid.lib" "ole32.lib" "oleaut32.lib" "user32.lib" "pdh.lib" "dxgi.lib" "d3d11.lib")
 set_target_properties(multitap_decoder_prestart_smoke PROPERTIES RUNTIME_OUTPUT_DIRECTORY_RELEASE "${CMAKE_BINARY_DIR}/qa")
 
 # Lossless tiles on the single-output engine with this PC's real GPU (hardware

@@ -38,15 +38,37 @@ int TrayOwner(const wchar_t* scope,const wchar_t* first,const wchar_t* second){
   if(IsIconic(window))return 26;
   return 0;
 }
+// An instance that ends three seconds later. It answers no more, as one that crashed (without a window, or with one),
+// or it still answers and has withdrawn its window: an app that ends its sign-in before it closes.
+int Ending(const wchar_t* scope,const wchar_t* ready,const wchar_t* shown){
+  multitap::SingleInstance instance(scope,false);
+  if(!instance.Acquire(false))return 30;
+  const std::wstring kind(shown);
+  if(kind!=L"none"){
+    WNDCLASSW cls{};cls.lpfnWndProc=DefWindowProcW;cls.hInstance=GetModuleHandleW(nullptr);cls.lpszClassName=L"MULTITAP_CLIENT_WINDOW";RegisterClassW(&cls);
+    HWND window=CreateWindowExW(0,cls.lpszClassName,L"Multitap",WS_OVERLAPPEDWINDOW,0,0,400,300,nullptr,nullptr,cls.hInstance,nullptr);
+    if(!window)return 31;
+    instance.Register(window);
+    if(kind==L"leaving")instance.Withdraw(window);
+  }
+  SetEvent(reinterpret_cast<HANDLE>(static_cast<ULONG_PTR>(std::wcstoull(ready,nullptr,16))));
+  if(kind==L"leaving"){
+    const ULONGLONG until=GetTickCount64()+3000;MSG msg;
+    while(GetTickCount64()<until){while(PeekMessageW(&msg,nullptr,0,0,PM_REMOVE)){TranslateMessage(&msg);DispatchMessageW(&msg);}Sleep(10);}
+    return 0;
+  }
+  Sleep(3000);TerminateProcess(GetCurrentProcess(),0);return 0;
+}
 }
 int wmain(int argc,wchar_t** argv){
   // Child mode: a second process of this user and session.
-  if(argc==3&&std::wstring(argv[1])==L"--child"){multitap::SingleInstance child(argv[2],false);return child.Acquire(false)?0:10;}
+  if(argc==3&&std::wstring(argv[1])==L"--child"){multitap::SingleInstance child(argv[2],false);return child.Acquire(false,500)?0:10;}
   if(argc==5&&std::wstring(argv[1])==L"--tray-owner")return TrayOwner(argv[2],argv[3],argv[4]);
+  if(argc==5&&std::wstring(argv[1])==L"--ending")return Ending(argv[2],argv[3],argv[4]);
   const auto scope=L"Multitap.QA.Instance."+std::to_wstring(GetCurrentProcessId())+L"."+std::to_wstring(GetTickCount64());
   {
     multitap::SingleInstance first(scope,false),second(scope,false),host(scope,false);
-    if(!first.Acquire(false)||second.Acquire(false)||!host.Acquire(true))return 1;
+    if(!first.Acquire(false)||second.Acquire(false,500)||!host.Acquire(true))return 1;
     if(!first.PrivateNamespace()||!host.PrivateNamespace())return 3;
   }
   multitap::SingleInstance reopened(scope,false);
@@ -93,7 +115,7 @@ int wmain(int argc,wchar_t** argv){
     HDESK desktop=CreateDesktopW(name.c_str(),nullptr,nullptr,0,GENERIC_ALL,nullptr);
     if(!desktop)return 10;
     SECURITY_ATTRIBUTES inherit{sizeof(inherit),nullptr,TRUE};
-    HANDLE ready=CreateEventW(&inherit,TRUE,FALSE,nullptr),prepared=CreateEventW(&inherit,TRUE,FALSE,nullptr);
+    HANDLE ready=CreateEventW(&inherit,TRUE,FALSE,nullptr),prepared=CreateEventW(&inherit,TRUE,FALSE,nullptr),gone=CreateEventW(&inherit,TRUE,FALSE,nullptr);
     wchar_t self[MAX_PATH]{};GetModuleFileNameW(nullptr,self,MAX_PATH);
     const auto hiddenScope=scope+L".Tray";
     const auto hex=[](HANDLE h){wchar_t text[32];swprintf_s(text,L"%llx",static_cast<unsigned long long>(reinterpret_cast<ULONG_PTR>(h)));return std::wstring(text);};
@@ -110,6 +132,18 @@ int wmain(int argc,wchar_t** argv){
     WaitForSingleObject(child.hProcess,15000);DWORD code=99;GetExitCodeProcess(child.hProcess,&code);
     CloseHandle(child.hThread);CloseHandle(child.hProcess);CloseHandle(ready);CloseHandle(prepared);
     if(code!=0)return 100+static_cast<int>(code);
+    // One that is about to end: the next start waits for its end and then starts.
+    for(const wchar_t* shown:{L"none",L"window",L"leaving"}){
+      ResetEvent(gone);
+      const auto endingScope=scope+L".Ending."+shown;std::wstring line=L"\""+std::wstring(self)+L"\" --ending "+endingScope+L" "+hex(gone)+L" "+shown;PROCESS_INFORMATION ending{};
+      if(!CreateProcessW(self,line.data(),nullptr,nullptr,TRUE,CREATE_NO_WINDOW,nullptr,nullptr,&startup,&ending))return 40;
+      if(WaitForSingleObject(gone,15000)!=WAIT_OBJECT_0)return 41;
+      const ULONGLONG began=GetTickCount64();multitap::SingleInstance next(endingScope,false);
+      const bool acquired=next.Acquire(false);const DWORD said=GetLastError();const ULONGLONG took=GetTickCount64()-began;
+      WaitForSingleObject(ending.hProcess,15000);CloseHandle(ending.hThread);CloseHandle(ending.hProcess);
+      if(!acquired||took<1500||took>8000){std::wcerr<<L"ending ("<<shown<<L") "<<acquired<<L" after "<<took<<L" ms, error "<<said<<L"\n";return 42;}
+    }
+    CloseHandle(gone);
   }
-  std::cout<<"{\"hiddenWindowRestored\":true,\"stableMutex\":true,\"duplicateRejected\":true,\"hostSettingsIndependent\":true,\"releasedOnExit\":true,\"privateNamespace\":true,\"secondProcessRejected\":true,\"squattedLegacyNameStillStarts\":true,\"foreignBoundaryRefused\":true,\"productionMutexUsed\":false,\"productProcessesClosed\":0}\n";
+  std::cout<<"{\"hiddenWindowRestored\":true,\"endingInstanceWaitedFor\":true,\"stableMutex\":true,\"duplicateRejected\":true,\"hostSettingsIndependent\":true,\"releasedOnExit\":true,\"privateNamespace\":true,\"secondProcessRejected\":true,\"squattedLegacyNameStillStarts\":true,\"foreignBoundaryRefused\":true,\"productionMutexUsed\":false,\"productProcessesClosed\":0}\n";
 }

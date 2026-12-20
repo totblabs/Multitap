@@ -9,6 +9,7 @@
 
 #include <memory>
 #include <atomic>
+#include <functional>
 #include <optional>
 #include <vector>
 
@@ -49,6 +50,8 @@ class FlutterWindow : public Win32Window, private multitap::tray::Delegate {
   virtual ~FlutterWindow();
   // The Host settings role updates the Host product; the dashboard the client.
   void SetHostSettings(bool host_settings) { host_settings_ = host_settings; }
+  // Runs once when this window starts to close for good while the app still ends its sign-in (QuietExit).
+  void SetOnLeaving(std::function<void()> leaving) { leaving_ = std::move(leaving); }
   // Reopens at the placement saved before an update, when the installer
   // relaunched exactly this version (update-handoff-v1). Call before showing.
   void RestoreUpdatePlacement();
@@ -161,6 +164,7 @@ class FlutterWindow : public Win32Window, private multitap::tray::Delegate {
   bool close_for_setup_ = false;
   // A quiet exit was handed to the app (QuietExit); a second quit request exits at once.
   bool quiet_exit_pending_ = false;
+  std::function<void()> leaving_;
   // WM_ENDSESSION: the wait ran (once), and while it waits the app's "close"
   // only ends the wait (Windows ends the process).
   bool session_end_started_ = false, session_end_waiting_ = false, session_end_answered_ = false;

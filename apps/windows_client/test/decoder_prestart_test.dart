@@ -4,8 +4,10 @@
 // NativeRemoteMedia sends it to the Windows runner only. Socket and decoder
 // are fixtures: no native decoder or timing is proved here (see
 // test/native/decoder_prestart_smoke.cpp).
+import 'dart:async';
 import 'dart:convert';
 
+import 'package:fake_async/fake_async.dart';
 import 'package:flutter/foundation.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
@@ -96,6 +98,146 @@ void main() {
       'height': 1440,
       'fps': 60,
       'outputs': 2,
+      'hardwareDecode': true,
     });
   });
+
+  group('gpu-prepare-v1', () {
+    const channel = MethodChannel('multitap/remote');
+    final calls = <MethodCall>[];
+    var ready = <Object?>[], answer = Duration.zero;
+    setUp(() {
+      calls.clear();
+      ready = [true];
+      answer = Duration.zero;
+      debugDefaultTargetPlatformOverride = TargetPlatform.windows;
+      TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger
+          .setMockMethodCallHandler(channel, (call) async {
+            calls.add(call);
+            switch (call.method) {
+              case 'gpuPrepared':
+                return ready.length > 1 ? ready.removeAt(0) : ready.single;
+              case 'start':
+                await Future<void>.delayed(answer);
+                return 41;
+              case 'startTracks':
+                return {'0': 41, '1': 42};
+              default:
+                return null;
+            }
+          });
+    });
+    tearDown(() {
+      debugDefaultTargetPlatformOverride = null;
+      TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger
+          .setMockMethodCallHandler(channel, null);
+    });
+    List<String> methods() => [for (final call in calls) call.method];
+    Map<Object?, Object?> arguments(String method) =>
+        calls.lastWhere((call) => call.method == method).arguments
+            as Map<Object?, Object?>;
+
+    test('a start waits until the card is ready, and asks only after a '
+        'preparation', () async {
+      final media = NativeRemoteMedia();
+      expect(await media.start(640, 360), 41);
+      expect(methods(), ['start'], reason: 'nothing was asked to be prepared');
+      await media.prepareDecoder(640, 360, 60, 1);
+      ready = [false, false, true];
+      expect(await media.start(640, 360), 41);
+      expect(methods(), [
+        'start',
+        'prepareDecoder',
+        'gpuPrepared',
+        'gpuPrepared',
+        'gpuPrepared',
+        'start',
+      ]);
+      expect(arguments('start')['hardwareDecode'], isTrue);
+      expect(await media.start(640, 360), 41);
+      expect(methods().where((m) => m == 'gpuPrepared'), hasLength(3));
+    });
+
+    test('a card that is not ready in time leaves this stream to the CPU; the '
+        'next start asks again', () async {
+      final media = NativeRemoteMedia();
+      await media.prepareDecoder(640, 360, 60, 1);
+      ready = [false];
+      final waited = Stopwatch()..start();
+      expect(await media.startTracks({'topology': 1}), {'0': 41, '1': 42});
+      expect(
+        waited.elapsed,
+        greaterThanOrEqualTo(NativeRemoteMedia.cardWait),
+      );
+      expect(waited.elapsed, lessThan(const Duration(milliseconds: 4500)));
+      expect(arguments('startTracks')['hardwareDecode'], isFalse);
+      ready = [true];
+      expect(await media.restart(640, 360), 41);
+      expect(arguments('start')['hardwareDecode'], isTrue);
+    });
+
+    test('a stream that never uses the card waits for nothing', () async {
+      final media = NativeRemoteMedia(hardwareDecode: false);
+      await media.prepareDecoder(640, 360, 60, 1);
+      expect(arguments('prepareDecoder')['hardwareDecode'], isFalse);
+      ready = [false];
+      expect(await media.start(640, 360), 41);
+      expect(methods(), ['prepareDecoder', 'start']);
+    });
+
+    test('a session closed while its start waits never starts', () async {
+      final media = NativeRemoteMedia();
+      await media.prepareDecoder(640, 360, 60, 1);
+      ready = [false];
+      final start = media.start(640, 360);
+      final refused = expectLater(
+        start,
+        throwsA(
+          isA<PlatformException>().having(
+            (error) => error.code,
+            'code',
+            'session_replaced',
+          ),
+        ),
+      );
+      await Future<void>.delayed(const Duration(milliseconds: 40));
+      await media.stop();
+      await refused;
+      expect(methods(), isNot(contains('start')));
+    });
+  });
+
+  for (final (late, starts) in [(5300, true), (7000, false)]) {
+    test('a start that answers after $late ms '
+        '${starts ? 'is used' : 'ends the connection'}', () {
+      fakeAsync((async) {
+        final socket = SessionSocket();
+        final media = LateMedia(Duration(milliseconds: late));
+        final session = RemoteSession(
+          connection: connection,
+          token: 'fixture-only',
+          media: media,
+          dialer: (_, _) async => socket,
+        );
+        unawaited(session.start());
+        async.flushMicrotasks();
+        socket.incoming.add(jsonEncode(startInfo));
+        async.elapse(const Duration(milliseconds: 6500));
+        expect(session.textureId, starts ? 41 : isNull);
+        unawaited(session.close());
+        async.elapse(const Duration(seconds: 5));
+      });
+    });
+  }
+}
+
+/// A media engine whose start answers after [late].
+class LateMedia extends HoldMedia {
+  LateMedia(this.late);
+  final Duration late;
+  @override
+  Future<int> start(int width, int height) async {
+    await Future<void>.delayed(late);
+    return super.start(width, height);
+  }
 }

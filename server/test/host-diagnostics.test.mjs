@@ -225,8 +225,8 @@ test('Actual production C++ diagnostic bytes cross the authenticated control soc
 });
 
 test('connect-timing-v1: hostAction 200 stage 10 keeps the start stages as numbers', () => {
-  const raw = report();raw.events = [{ time: new Date().toISOString(), event: 'hostAction', values: { action: 200, ok: true, stage: 10, error: 0, admitMs: 3, workerMs: 180, displayMs: 240, mediaMs: 120, frameMs: 41, startMs: 9, displayMsText: 'DO_NOT_SEND', mediaMsFlag: true } }];
-  assert.deepEqual(safeDiagnosticReport(raw).events[0].values, { action: 200, ok: true, stage: 10, error: 0, admitMs: 3, workerMs: 180, displayMs: 240, mediaMs: 120, frameMs: 41 });
+  const raw = report();raw.events = [{ time: new Date().toISOString(), event: 'hostAction', values: { action: 200, ok: true, stage: 10, error: 0, admitMs: 3, workerMs: 180, displayMs: 240, displaySdkMs: 31, displaySettleMs: 190, displayRounds: 1, mediaMs: 120, frameMs: 41, startMs: 9, displayMsText: 'DO_NOT_SEND', mediaMsFlag: true } }];
+  assert.deepEqual(safeDiagnosticReport(raw).events[0].values, { action: 200, ok: true, stage: 10, error: 0, admitMs: 3, workerMs: 180, displayMs: 240, displaySdkMs: 31, displaySettleMs: 190, displayRounds: 1, mediaMs: 120, frameMs: 41 });
 });
 
 test('Host 1.1.57: the first-video record keeps the session worker steps inside mediaMs', () => {

@@ -4,7 +4,10 @@
 //    settings, channel, signal and answers the cases set. It counts every call
 //    the class must not make ("strays"): a call on a closed handle, a query
 //    Windows ties to location consent (the current connection), a
-//    notification source other than auto configuration.
+//    notification source other than auto configuration, a second client beside
+//    one still open.
+//  - The class works on a thread of its own: Wlan below waits for what a case
+//    needs, and for that thread's end before the next case.
 //  - The location store is a tree this test writes under HKEY_CURRENT_USER and
 //    removes; the store Windows keeps is only read (counted, never listed).
 //  - The link speed reader runs against a real adapter of this PC.
@@ -64,7 +67,7 @@ struct Fake {
   DWORD channelResult = ERROR_SUCCESS, rssiResult = ERROR_SUCCESS, speedResult = NO_ERROR, settingResult = ERROR_SUCCESS, setResult = ERROR_SUCCESS;
   BOOL streaming = FALSE, scanning = TRUE;
   int sets = 0, queries = 0;
-  DWORD slowMs = 0;
+  DWORD slowMs = 0, slowSetMs = 0, slowOpenMs = 0;
   bool deaf = false;  // the driver takes a setting and does not hold it
   WLAN_NOTIFICATION_CALLBACK callback = nullptr; PVOID context = nullptr;
   void Reset() {
@@ -72,7 +75,7 @@ struct Fake {
     openResult = ERROR_SUCCESS; open = false; opened = closed = strays = leftSet = 0; present = connected = true;
     channel = 149; rssi = -52; receive = 866'700'000ull; transmit = 720'000'000ull;
     channelResult = rssiResult = settingResult = setResult = ERROR_SUCCESS; speedResult = NO_ERROR;
-    streaming = FALSE; scanning = TRUE; sets = queries = 0; slowMs = 0; deaf = false; callback = nullptr; context = nullptr;
+    streaming = FALSE; scanning = TRUE; sets = queries = 0; slowMs = slowSetMs = slowOpenMs = 0; deaf = false; callback = nullptr; context = nullptr;
   }
 } fake;
 template <typename Change> void With(Change&& change) { std::lock_guard<std::mutex> hold(fake.lock); change(); }
@@ -84,6 +87,7 @@ bool Live(HANDLE handle) {
   ++fake.strays; return false;
 }
 DWORD WINAPI FakeOpen(DWORD, PVOID, PDWORD version, PHANDLE handle) {
+  if (const DWORD slow = Seen([] { return fake.slowOpenMs; })) Sleep(slow);
   std::lock_guard<std::mutex> hold(fake.lock);
   if (fake.openResult != ERROR_SUCCESS) return fake.openResult;
   if (fake.open) ++fake.strays;
@@ -111,6 +115,7 @@ DWORD WINAPI FakeEnum(HANDLE handle, PVOID, PWLAN_INTERFACE_INFO_LIST* list) {
   return ERROR_SUCCESS;
 }
 DWORD WINAPI FakeSet(HANDLE handle, const GUID* adapter, WLAN_INTF_OPCODE opcode, DWORD size, const PVOID data, PVOID) {
+  if (const DWORD slow = Seen([] { return fake.slowSetMs; })) Sleep(slow);
   std::lock_guard<std::mutex> hold(fake.lock);
   if (!Live(handle)) return ERROR_INVALID_HANDLE;
   if (!adapter || !IsEqualGUID(*adapter, kAdapter) || size != sizeof(BOOL) || !data) { ++fake.strays; return ERROR_INVALID_PARAMETER; }
@@ -190,7 +195,17 @@ void SetUses(bool readable, std::vector<multitap::LocationUseSpan> spans, bool f
   std::lock_guard<std::mutex> hold(usesLock);
   uses.readable = readable; uses.spans = std::move(spans); usesThrow = fails;
 }
-using Wlan = multitap::WlanStreaming;
+struct Wlan : multitap::WlanStreaming {
+  using WlanStreaming::WlanStreaming;
+  ~Wlan() { Ended(); }
+  // Hold, and the service has answered.
+  bool Held() { Hold(); return Until([&] { return tried(); }); }
+  // Release, and the stream's thread is through.
+  bool Ended() { Release(); return Finished(10000); }
+  // Touch, and what it asked for is set.
+  bool Touched() { Touch(); return Until([] { return Seen([] { return fake.streaming == TRUE && fake.scanning == FALSE; }); }); }
+};
+double Ms(std::chrono::steady_clock::time_point began) { return std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - began).count(); }
 bool Recorded(Wlan& wlan, Wlan::ScanRecord& record) { return Until([&] { return wlan.TakeScanRecord(record); }); }
 
 void ServiceCases() {
@@ -198,41 +213,41 @@ void ServiceCases() {
     fake.Reset(); SetUses(true, {});
     With([] { fake.openResult = ERROR_SERVICE_NOT_ACTIVE; });
     Wlan wlan(Functions(), &ReadUses, 20);
-    wlan.Hold();
-    Check(!wlan.held() && wlan.tried() && wlan.error() == ERROR_SERVICE_NOT_ACTIVE && wlan.mode() == Wlan::kNoWifi, "no service: not held, the code kept");
+    wlan.Held();
+    Check(!wlan.held() && wlan.tried() && wlan.TakeAnswerMs() >= 0 && wlan.TakeAnswerMs() == -1 && wlan.error() == ERROR_SERVICE_NOT_ACTIVE && wlan.mode() == Wlan::kNoWifi, "no service: not held, the code kept");
     Sleep(60);
     const Wlan::Link link = wlan.link(); Wlan::ScanRecord record;
     Check(link.channel == -1 && link.negDbm == -1 && link.mbps == -1 && !wlan.TakeScanRecord(record), "no service: nothing read");
-    wlan.Release();
+    wlan.Ended();
     Check(Seen([] { return fake.opened == 0 && fake.closed == 0 && fake.queries == 0 && fake.strays == 0; }), "no service: no call after the refusal");
   }
   {  // No adapter, then one that is not connected.
     fake.Reset(); With([] { fake.present = false; });
     Wlan wlan(Functions(), &ReadUses, 20);
-    wlan.Hold(); Sleep(60);
+    wlan.Held(); Sleep(60);
     Check(wlan.held() && wlan.mode() == Wlan::kNoWifi && wlan.link().channel == -1, "no adapter: held, nothing set, nothing read");
     Check(Seen([] { return fake.sets == 0 && fake.queries == 0; }), "no adapter: no setting and no query");
-    wlan.Release();
+    wlan.Ended();
     Check(Seen([] { return fake.closed == 1 && fake.strays == 0; }), "no adapter: closed once");
   }
   {  // A connected adapter: set, sampled, set back.
     fake.Reset();
     Wlan wlan(Functions(), &ReadUses, 20);
-    wlan.Hold();
+    wlan.Held();
     Check(wlan.held() && wlan.mode() == Wlan::kSet && wlan.error() == 0, "connected: both settings taken");
     Check(Seen([] { return fake.streaming == TRUE && fake.scanning == FALSE; }), "connected: streaming mode on, background scans off");
     Check(Until([&] { return wlan.link().channel == 149; }), "connected: the channel is read");
     const Wlan::Link link = wlan.link();
     Check(link.negDbm == 52 && link.mbps == 867, "connected: the signal and the receive link speed");
     Check(wlan.TakeLinks() == 0 && wlan.TakeHops() == 0 && wlan.TakeScans() == 0, "connected: no event yet");
-    wlan.Hold();
+    wlan.Held();
     Check(Seen([] { return fake.opened == 1; }), "held again: one client");
-    wlan.Release();
+    wlan.Ended();
     Check(!wlan.held() && wlan.mode() == Wlan::kNoWifi && wlan.link().channel == -1, "released: nothing held, the sample gone");
     Check(Seen([] { return fake.closed == 1 && fake.leftSet == 0 && fake.strays == 0; }), "released: set back before the close, closed once");
-    wlan.Release();
+    wlan.Ended();
     Check(Seen([] { return fake.closed == 1; }), "released again: nothing");
-    wlan.Hold();
+    wlan.Held();
     Check(wlan.held() && Seen([] { return fake.opened == 2; }) && Until([&] { return wlan.link().channel == 149; }), "held after a release: a new client, sampled again");
   }
 }
@@ -241,7 +256,7 @@ void ScanCases() {
   {  // A scan that follows a use of location by seconds.
     fake.Reset();
     Wlan wlan(Functions(), &ReadUses, 20);
-    wlan.Hold();
+    wlan.Held();
     Check(Until([&] { return wlan.link().channel == 149; }), "scan: sampled first");
     const uint64_t now = Now();
     SetUses(true, {{now - 9000 * kSecond, now - 8990 * kSecond}, {now - 32 * kSecond / 10, 0}});
@@ -262,7 +277,7 @@ void ScanCases() {
   {  // What the location service was doing: nothing, in use, unreadable, no memory.
     fake.Reset();
     Wlan wlan(Functions(), &ReadUses, 20);
-    wlan.Hold();
+    wlan.Held();
     Wlan::ScanRecord record;
     SetUses(true, {});
     Fire(wlan_notification_acm_scan_complete);
@@ -282,7 +297,7 @@ void ScanCases() {
   {  // Whether the settings were still in force.
     fake.Reset();
     Wlan wlan(Functions(), &ReadUses, 20);
-    wlan.Hold();
+    wlan.Held();
     Wlan::ScanRecord record;
     With([] { fake.streaming = FALSE; });
     Fire(wlan_notification_acm_scan_complete);
@@ -293,12 +308,12 @@ void ScanCases() {
     With([] { fake.streaming = FALSE; });
     Fire(wlan_notification_acm_scan_complete);
     Check(Recorded(wlan, record) && record.set == 3, "settings: both lost");
-    wlan.Touch();
+    wlan.Touched();
     Check(Seen([] { return fake.streaming == TRUE && fake.scanning == FALSE; }), "settings: what a scan found lost is set again at the next Touch");
     Fire(wlan_notification_acm_scan_complete);
     Check(Recorded(wlan, record) && record.set == 0, "settings: in force again at the scan after");
     const int sets = Seen([] { return fake.sets; });
-    wlan.Touch();
+    wlan.Touch(); Sleep(60);
     Check(Seen([] { return fake.sets; }) == sets, "settings: a scan that found them in force sets nothing");
     With([] { fake.settingResult = ERROR_ACCESS_DENIED; });
     Fire(wlan_notification_acm_scan_complete);
@@ -307,35 +322,33 @@ void ScanCases() {
   {  // Settings lost between scans, on a connection that did not change: found at the next sample, set again, counted once.
     fake.Reset();
     Wlan wlan(Functions(), &ReadUses, 20);
-    wlan.Hold();
+    wlan.Held();
     Check(Until([&] { return wlan.link().channel == 149; }) && wlan.TakeRearms() == 0, "rearm: nothing lost at first");
     With([] { fake.streaming = FALSE; });
     Check(Until([&] { return wlan.TakeRearms() == 1; }), "rearm: a lost setting is found without a scan");
     Sleep(100);
     Check(wlan.TakeRearms() == 0 && Seen([] { return fake.streaming == FALSE; }), "rearm: counted once while it waits for the Touch");
-    wlan.Touch();
-    Check(Seen([] { return fake.streaming == TRUE && fake.scanning == FALSE; }), "rearm: set again at the Touch");
+    Check(wlan.Touched(), "rearm: set again at the Touch");
     Sleep(100);
     Check(wlan.TakeRearms() == 0, "rearm: in force again, nothing more counted");
     With([] { fake.scanning = TRUE; });
     Check(Until([&] { return wlan.TakeRearms() == 1; }), "rearm: background scans found on again");
-    wlan.Touch();
-    Check(Seen([] { return fake.scanning == FALSE; }), "rearm: and turned off again");
+    Check(wlan.Touched(), "rearm: and turned off again");
   }
   {  // What Windows refused at the start was never taken: not a loss, and not asked for again every sample.
     fake.Reset(); With([] { fake.setResult = ERROR_ACCESS_DENIED; });
     Wlan wlan(Functions(), &ReadUses, 20);
-    wlan.Hold();
+    wlan.Held();
     Check(wlan.mode() == Wlan::kRefused && wlan.error() == ERROR_ACCESS_DENIED, "refused: the mode and the code say so");
     Check(Until([&] { return wlan.link().channel == 149; }), "refused: the link is still read");
     Sleep(100);
-    wlan.Touch();
+    wlan.Touch(); Sleep(60);
     Check(wlan.TakeRearms() == 0 && Seen([] { return fake.sets == 2; }), "refused: no rearm counted, nothing asked again");
   }
   {  // A driver that takes the calls and does not hold the settings: set again three times in a row, then left alone.
     fake.Reset(); With([] { fake.deaf = true; });
     Wlan wlan(Functions(), &ReadUses, 20);
-    wlan.Hold();
+    wlan.Held();
     Check(wlan.mode() == Wlan::kSet, "not held: the calls were taken");
     uint64_t rearms = 0;
     Check(Until([&] { wlan.Touch(); rearms += wlan.TakeRearms(); return rearms >= 3; }), "not held: set again three times in a row");
@@ -348,8 +361,7 @@ void ScanCases() {
     // The settings hold again (here: after a new connection): the count starts over.
     With([] { fake.deaf = false; });
     Fire(wlan_notification_acm_connection_complete);
-    wlan.Touch();
-    Check(Seen([] { return fake.streaming == TRUE && fake.scanning == FALSE; }), "held again: set at the connection's Touch");
+    Check(wlan.Touched(), "held again: set at the connection's Touch");
     Sleep(100);
     Check(wlan.TakeRearms() == 0, "held again: nothing counted");
     With([] { fake.streaming = FALSE; });
@@ -358,20 +370,19 @@ void ScanCases() {
   {  // A new connection drops both settings: that is the connection's Touch, not a rearm.
     fake.Reset();
     Wlan wlan(Functions(), &ReadUses, 60000);
-    wlan.Hold();
+    wlan.Held();
     Check(Until([&] { return wlan.link().channel == 149; }, 1000), "reconnect: sampled first");
     const int before = Seen([] { return fake.queries; });
     With([] { fake.streaming = FALSE; fake.scanning = TRUE; });
     Fire(wlan_notification_acm_connection_complete);
     Check(Until([&] { return Seen([] { return fake.queries; }) >= before + 4; }, 1000), "reconnect: sampled at once");
     Check(wlan.TakeLinks() == 1 && wlan.TakeRearms() == 0, "reconnect: a new connection, not a rearm");
-    wlan.Touch();
-    Check(Seen([] { return fake.streaming == TRUE && fake.scanning == FALSE; }) && wlan.mode() == Wlan::kSet, "reconnect: set at the Touch");
+    Check(wlan.Touched() && wlan.mode() == Wlan::kSet, "reconnect: set at the Touch");
   }
   {  // A scan of an adapter that is not connected: counted as before, no record.
     fake.Reset(); With([] { fake.connected = false; });
     Wlan wlan(Functions(), &ReadUses, 20);
-    wlan.Hold();
+    wlan.Held();
     Check(wlan.mode() == Wlan::kNoWifi, "not connected: nothing set");
     Fire(wlan_notification_acm_scan_complete);
     Sleep(80);
@@ -383,9 +394,8 @@ void ScanCases() {
     Check(wlan.TakeLinks() == 1, "a new connection is counted");
     Check(Until([&] { return wlan.link().channel == 149; }), "a new connection is sampled at once");
     Check(Seen([] { return fake.streaming == FALSE; }), "a new connection is not set before the Touch");
-    wlan.Touch();
-    Check(wlan.mode() == Wlan::kSet && Seen([] { return fake.streaming == TRUE && fake.scanning == FALSE; }), "a new connection is set at the Touch");
-    wlan.Touch();
+    Check(wlan.Touched() && Until([&] { return wlan.mode() == Wlan::kSet; }), "a new connection is set at the Touch");
+    wlan.Touch(); Sleep(60);
     Check(Seen([] { return fake.sets == 2; }), "a second Touch sets nothing again");
   }
 }
@@ -394,7 +404,7 @@ void LinkCases() {
   {  // What a driver does not say stays unknown.
     fake.Reset(); With([] { fake.rssiResult = ERROR_NOT_SUPPORTED; });
     Wlan wlan(Functions(), &ReadUses, 20);
-    wlan.Hold();
+    wlan.Held();
     Check(Until([&] { return wlan.link().channel == 149; }) && wlan.link().negDbm == -1 && wlan.link().mbps == 867, "no signal from the driver: the rest is read");
     With([] { fake.rssiResult = ERROR_SUCCESS; fake.rssi = 0; });
     Sleep(80);
@@ -414,7 +424,7 @@ void LinkCases() {
   {  // Another channel: another access point or band.
     fake.Reset();
     Wlan wlan(Functions(), &ReadUses, 20);
-    wlan.Hold();
+    wlan.Held();
     Check(Until([&] { return wlan.link().channel == 149; }), "hops: sampled first");
     With([] { fake.channel = 36; });
     Check(Until([&] { return wlan.link().channel == 36; }), "hops: the new channel");
@@ -431,20 +441,45 @@ void LinkCases() {
   {  // Release does not wait longer than the call in flight, and nothing is called after the close.
     fake.Reset(); With([] { fake.slowMs = 60; });
     Wlan wlan(Functions(), &ReadUses, 20);
-    wlan.Hold();
+    wlan.Held();
     Sleep(15);
     const auto began = std::chrono::steady_clock::now();
     wlan.Release();
-    const auto took = std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - began).count();
-    std::printf("release under a slow driver: %lld ms\n", static_cast<long long>(took));
-    Check(took < 1000, "release under a slow driver returns");
-    Sleep(150);
+    const double took = Ms(began);
+    std::printf("release under a slow driver: %.2f ms\n", took);
+    Check(took < 40, "release under a slow driver returns at once");
+    Check(wlan.Finished(5000), "release under a slow driver: its thread ends by itself");
     Check(Seen([] { return fake.closed == 1 && fake.strays == 0 && fake.leftSet == 0; }), "release under a slow driver: no call after the close");
+  }
+  {  // A driver that takes a second for every setting, and a service that takes one to open: the window's thread never waits.
+    fake.Reset(); With([] { fake.slowSetMs = 1000; fake.slowOpenMs = 500; });
+    Wlan wlan(Functions(), &ReadUses, 20);
+    auto began = std::chrono::steady_clock::now();
+    wlan.Hold();
+    const double held = Ms(began);
+    Check(held < 40 && !wlan.held() && !wlan.tried() && wlan.TakeAnswerMs() == -1, "slow settings: Hold returns at once, nothing claimed yet");
+    wlan.Touch(); wlan.TakeScans(); wlan.link();
+    Check(Ms(began) < 60, "slow settings: nor do Touch and the readers wait");
+    Check(Until([&] { return wlan.tried(); }, 5000) && wlan.held() && wlan.mode() == Wlan::kSet, "slow settings: taken in the end");
+    const int64_t answer = wlan.TakeAnswerMs();
+    Check(answer >= 2300 && answer < 5000, "slow settings: the time the service took is known");
+    // The stream ends and the next one starts while the settings are still being put back.
+    began = std::chrono::steady_clock::now();
+    wlan.Release(); wlan.Hold();
+    const double again = Ms(began);
+    Check(again < 40 && Seen([] { return fake.opened == 1 && fake.closed == 0; }), "slow settings: the next stream does not wait for the last one's end either");
+    With([] { fake.slowSetMs = 0; fake.slowOpenMs = 0; });
+    Check(Until([&] { return wlan.tried(); }, 8000) && wlan.mode() == Wlan::kSet && Seen([] { return fake.opened == 2 && fake.closed == 1 && fake.strays == 0 && fake.streaming == TRUE && fake.scanning == FALSE; }), "slow settings: one client after the other, and the new one's settings stand");
+    std::printf("slow settings: hold %.2f ms, the service answered after %lld ms, release and hold %.2f ms\n", held, static_cast<long long>(answer), again);
+    // A window closed while the service has not answered: its thread ends by itself.
+    With([] { fake.slowSetMs = 300; });
+    { multitap::WlanStreaming closing(Functions(), &ReadUses, 20); }
+    Check(wlan.Ended() && Seen([] { return fake.closed == 2 && fake.leftSet == 0 && fake.strays == 0; }), "slow settings: ended, set back, closed");
   }
   {  // The app's own pace (seconds between samples): a scan, a new connection and a release do not wait for it.
     fake.Reset(); SetUses(true, {});
     Wlan wlan(Functions(), &ReadUses, 60000);
-    wlan.Hold();
+    wlan.Held();
     Check(Until([&] { return wlan.link().channel == 149; }, 1000), "long period: the first sample comes at once");
     Fire(wlan_notification_acm_scan_complete);
     Wlan::ScanRecord record;
@@ -453,9 +488,8 @@ void LinkCases() {
     Fire(wlan_notification_acm_connection_complete);
     Check(Until([&] { return wlan.link().channel == 44; }, 1000) && wlan.TakeHops() == 1, "long period: a new connection is sampled at once");
     const auto began = std::chrono::steady_clock::now();
-    wlan.Release();
-    const auto took = std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - began).count();
-    Check(took < 1000, "long period: a release does not wait for the next sample");
+    wlan.Ended();
+    Check(Ms(began) < 1000, "long period: a release does not wait for the next sample");
     Check(Seen([] { return fake.closed == 1 && fake.strays == 0 && fake.leftSet == 0; }), "long period: closed once, set back");
   }
   {  // Streams starting and ending while Windows notifies.
@@ -468,16 +502,18 @@ void LinkCases() {
     Wlan wlan(Functions(), &ReadUses, 1);
     uint64_t scans = 0, records = 0;
     for (int cycle = 0; cycle < 300; ++cycle) {
-      wlan.Hold();
+      if (cycle % 2) wlan.Held(); else wlan.Hold();
       if (cycle % 3 == 0) Sleep(1);
       wlan.Touch();
       scans += wlan.TakeScans(); wlan.TakeLinks(); wlan.TakeHops();
       Wlan::ScanRecord record; if (wlan.TakeScanRecord(record)) ++records;
-      wlan.Release();
+      if (cycle % 5) wlan.Release(); else wlan.Ended();
     }
+    Check(wlan.Finished(20000), "churn: the last stream's thread ends");
     done = true; windows.join();
     std::printf("churn: 300 streams, %llu scans counted, %llu records\n", static_cast<unsigned long long>(scans), static_cast<unsigned long long>(records));
-    Check(Seen([] { return fake.opened == 300 && fake.closed == 300; }), "churn: every client closed");
+    std::printf("churn: %d clients opened (a stream that ended before its thread came to it opens none)\n", Seen([] { return fake.opened; }));
+    Check(Seen([] { return fake.opened >= 150 && fake.opened <= 300 && fake.closed == fake.opened; }), "churn: every client closed");
     Check(Seen([] { return fake.strays == 0; }), "churn: no stray call");
     Check(Seen([] { return fake.leftSet == 0; }), "churn: settings set back every time");
     Check(scans > 0, "churn: scans were counted");
@@ -580,7 +616,11 @@ void LinkSpeedCase() {
 // The class as the app builds it, against this PC's WLAN service.
 void RealService() {
   Wlan wlan;
+  const auto began = std::chrono::steady_clock::now();
   wlan.Hold();
+  const double returned = Ms(began);
+  Check(Until([&] { return wlan.tried(); }, 10000), "real service: answered");
+  std::printf("this PC's WLAN service: Hold returned after %.2f ms, the service answered after %lld ms\n", returned, static_cast<long long>(wlan.TakeAnswerMs()));
   Sleep(400);
   const Wlan::Link link = wlan.link();
   std::printf("this PC's WLAN service: held %d, mode %d, code %lu, channel %d, signal below zero %d dBm, link %d Mbps\n", wlan.held() ? 1 : 0, wlan.mode(),
@@ -588,7 +628,7 @@ void RealService() {
   Check(wlan.tried(), "real service: tried");
   Check(wlan.held() || wlan.mode() == Wlan::kNoWifi, "real service: nothing set without a client");
   Check(wlan.mode() != Wlan::kNoWifi || (link.channel == -1 && link.negDbm == -1 && link.mbps == -1), "real service: no sample without a connected adapter");
-  wlan.Release();
+  wlan.Ended();
   Check(!wlan.held(), "real service: released");
 }
 }  // namespace
