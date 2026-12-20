@@ -82,14 +82,14 @@ class Stream {
   }
   // What an input at a place of the picture says besides itself.
   at(x, y) { const epoch = this.info.epoch ?? 0; return { ...(epoch ? { epoch } : {}), ...(x === undefined ? {} : { x, y }) }; }
-  // A window of a SYSTEM process is in front (above.ps1), as when Windows asks before it installs a driver. One click and
-  // one key, as a person gives them after reading it; then the desktop's own window gets its click and key as before.
+  // A window of a SYSTEM process is in front (above.ps1), as when Windows asks before it installs a driver. The pointer
+  // goes there, then one click and one key, as a person gives them after reading it; then the desktop's own window gets its click and key as before.
   async above() {
     const version = process.env.HOST_VERSION, able = reachesSystem();
     const before = seen().length, got = event => seen().slice(before).filter(v => v.event === event), close = join(out, 'above-close'); rmSync(close, { force: true });
     await task('MultitapProbeAbove');
     const shown = (await until('the window above', 40_000, () => got('aboveShown')[0])).value; if (!shown.system) throw Error('its process is not SYSTEM');
-    await sleep(1500);
+    await sleep(1500); this.send({ type: 'input', event: 'move', ...this.at(0.62, 0.25) }); await sleep(600);
     for (const down of [true, false]) { this.send({ type: 'input', event: 'button', button: 'left', down, ...this.at(0.62, 0.25) }); await sleep(60); }
     await sleep(300);
     for (const down of [true, false]) { this.send({ type: 'input', event: 'key', vk: 73, scan: 23, down, extended: false, ...this.at() }); await sleep(60); }
@@ -113,10 +113,10 @@ class Stream {
       await sleep(1500); this.live(); const [px, py] = asks.buttons.Install, { sourceWidth, sourceHeight } = this.info, place = this.at(px / (sourceWidth - 1), py / (sourceHeight - 1));
       this.send({ type: 'input', event: 'move', ...place }); await sleep(150); for (const down of [true, false]) { this.send({ type: 'input', event: 'button', button: 'left', down, ...place }); await sleep(60); }
       const ms = await until('the answer', 8000, () => got('questionGone').length > n).then(v => v.ms, () => false);
-      answered.push({ process: asks.process, user: asks.user, says: asks.says, reached: ms !== false, ms });
+      answered.push({ process: asks.process, user: asks.user, reached: ms !== false, ms });
       if (ms === false) { writeFileSync(refuse, ''); await until('the question to go away', 30_000, () => got('questionGone').length > n); }
     }
-    writeFileSync(close, ''); if (!answered.length) throw Error(`Windows asked nothing (the installer ended with ${exit})`);
+    writeFileSync(close, ''); if (!answered.length) throw Error(`Windows asked nothing (the installer ended with ${exit})`); if (!answered.every(a => a.user === 'SYSTEM')) throw Error('not a window of SYSTEM: ' + JSON.stringify(answered));
     const value = { exit, answered, after: await this.click() };
     if (able && !answered.every(a => a.reached)) throw Error('a question did not take the click: ' + JSON.stringify(value)); return value;
   }
