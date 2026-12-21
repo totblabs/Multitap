@@ -1132,7 +1132,8 @@ class ClipboardSession extends ChangeNotifier {
   /// read, 4 an automatic transfer could not start, 5 a change announced
   /// within the 2 s grace after the user left the window was accepted (ok),
   /// 6 gave up after retries, 7 a change on this PC replaced a VM copy that
-  /// was still arriving);
+  /// was still arriving, 8 a VM copy could not take this PC's clipboard, which
+  /// had changed unseen, and the watch of the VM started over for it);
   /// error (stage 4) = 1 busy, 2 unavailable, 3 not permitted, 4 other;
   /// error (stage 7) = how the PC change was seen: 1 a change notification,
   /// 2 the clipboard as found when the window became active again, 3 the
@@ -1990,6 +1991,7 @@ class ClipboardSession extends ChangeNotifier {
                   )
                 : null,
             armRemote: _pendingClipboard?.arm,
+            remoteArmed: () => _pendingClipboard?.active ?? true,
             onLocalChange: (via) {
               final transfer = _transfer;
               if ((transfer != null &&
@@ -2005,6 +2007,8 @@ class ClipboardSession extends ChangeNotifier {
                     .catchError((Object _) {}),
               );
             },
+            onLocalRendered: (from, to) =>
+                _pendingClipboard?.localRendered(from, to),
             waitIdle: _waitIdle,
             watchRemote: _watchRemote,
             onIgnored: (reason, remote) => _logIgnored(reason, remote),
@@ -2083,10 +2087,22 @@ class ClipboardSession extends ChangeNotifier {
         // when the Host withdraws it after its copy settles (250 ms later). A
         // paste made meanwhile never takes the previous copy's files.
         if (kind == 'other') _retirePeerOffers();
-        await pending.source(sourceSequence, kind as String, sourceEpoch);
+        try {
+          await pending.source(sourceSequence, kind as String, sourceEpoch);
+        } on PlatformException {
+          // The placeholder could not be written (another program held this
+          // PC's clipboard at that moment). The channel is not at fault: the
+          // copy asks for its placeholder again when its data is announced.
+        }
         final published = pending.publicationSequence;
         if (pending.accepts(sourceEpoch) && published != null) {
           _sync?.appliedLocal(published);
+        }
+        // Its placeholder was refused: this PC's clipboard is not the one the
+        // watch started from. The watch starts over, and the Host announces a
+        // copy that is still settling again under the new watch.
+        if (pending.accepts(sourceEpoch) && pending.refused(sourceSequence)) {
+          _sync?.remoteRefused(sourceSequence);
         }
         return;
       }
@@ -3477,8 +3493,11 @@ class ClipboardSession extends ChangeNotifier {
 ///
 /// The reason a pair ended ([code], this app's own or the relay's) is one the
 /// connection outlives: the transport, a pair that never got ready, a stream
-/// that is away (channel-resume-v1), the relay's own "not now".
+/// that is away (channel-resume-v1), the relay's own "not now", and a pair
+/// the relay ended while a copy was being confirmed (whatever ended it, the
+/// relay then names only the unconfirmed copy).
 bool clipboardEndRetryable(String code) =>
+    code == 'clipboard_commit_uncertain' ||
     code == 'clipboard_transport_closed' ||
     code == 'clipboard_pair_timeout' ||
     code == 'clipboard_stream_away' ||

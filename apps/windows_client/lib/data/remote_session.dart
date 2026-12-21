@@ -2043,11 +2043,11 @@ class RemoteSession extends ChangeNotifier {
     _latency?.resetFrames();
     _pictureChanging = true;
     final media = _media;
-    final texture =
-        await (media is PictureChangeMedia
-                ? (media as PictureChangeMedia).restart(w, h)
-                : media.start(w, h))
-            .timeout(const Duration(seconds: 5));
+    final texture = await _startedMedia(
+      media is PictureChangeMedia
+          ? (media as PictureChangeMedia).restart(w, h)
+          : media.start(w, h),
+    );
     if (_closed) {
       try {
         await _media.stop().timeout(const Duration(seconds: 2));
@@ -4923,6 +4923,10 @@ class RemoteSession extends ChangeNotifier {
   void _channelsAfterResume() {
     _clipboardAfterResume();
     if (_closed || resuming) return;
+    _udp?.resumed();
+    for (final leg in _udpTracks.values) {
+      leg.resumed();
+    }
     // channel-resume-v1: printing, folders and USB that fell with the stream
     // (or ran out of attempts during the outage) are dialled again.
     _printRedial.resumed();
@@ -5025,11 +5029,15 @@ class RemoteSession extends ChangeNotifier {
       return true;
     }
     final beganUs = _clock.elapsedMicroseconds;
+    // [resuming] again after each wait: a change recorded while the connection
+    // is resumed never reaches the Host, and 15 s later it would end the
+    // session that came back (as in [resizeTracks]).
     await capture(false);
     if (isCurrent?.call() == false ||
         _clipboardTransferBlocked ||
         _closed ||
-        resizing) {
+        resizing ||
+        resuming) {
       return false;
     }
     DecoderLimits? limits;
@@ -5053,6 +5061,7 @@ class RemoteSession extends ChangeNotifier {
           _clipboardTransferBlocked ||
           _closed ||
           resizing ||
+          resuming ||
           _socket == null) {
         _clipboardAfterResize();
         return false;

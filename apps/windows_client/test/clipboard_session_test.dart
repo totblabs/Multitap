@@ -421,6 +421,7 @@ void main() {
         ('clipboard_pair_timeout', true),
         ('clipboard_transport_closed', true),
         ('clipboard_timeout', true),
+        ('clipboard_commit_uncertain', true),
         ('clipboard_policy_changed', false),
         ('authorization_revoked', false),
         ('session_ended', false),

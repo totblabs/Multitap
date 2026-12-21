@@ -197,7 +197,14 @@ inline std::vector<RunningClient> runningClients(const Roots& roots){
   for(BOOL next=Process32FirstW(list.get(),&e);next;next=Process32NextW(list.get(),&e)){
     if(!sameText(e.szExeFile,L"Multitap.exe"))continue;
     Handle process(OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION,FALSE,e.th32ProcessID));if(!process){if(GetLastError()==ERROR_ACCESS_DENIED)unknown.push_back({e.th32ProcessID,false});continue;}
-    std::wstring image(32768,L'\0');DWORD size=DWORD(image.size());if(!QueryFullProcessImageNameW(process.get(),0,image.data(),&size))continue;image.resize(size);
+    std::wstring image(32768,L'\0');DWORD size=DWORD(image.size());
+    if(!QueryFullProcessImageNameW(process.get(),0,image.data(),&size)){
+      // A program that is ending no longer tells its path (measured: access denied, for 1 to 5 ms, 400 of 400
+      // times) while its files are still in use: not gone before Windows has ended it.
+      if(GetLastError()==ERROR_ACCESS_DENIED){Handle ending(OpenProcess(SYNCHRONIZE,FALSE,e.th32ProcessID));if(ending&&WaitForSingleObject(ending.get(),0)==WAIT_TIMEOUT)out.push_back({e.th32ProcessID,true});}
+      continue;
+    }
+    image.resize(size);
     if(ownedClientTarget(image,clientShortcutRoots(roots)))out.push_back({e.th32ProcessID,true});
   }
   if(!unknown.empty()&&clientProgramInUse(roots))out.insert(out.end(),unknown.begin(),unknown.end());
