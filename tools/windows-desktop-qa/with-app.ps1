@@ -35,11 +35,14 @@ function Over-Line([string]$name, [int]$fps) {
   $rows = @(Host-Rows $at 271); $v.pathRows = @($rows | ForEach-Object { "$($_.values.stage)/$($_.values.error)" }) -join ' '; $said = $v | ConvertTo-Json -Compress
   if (-not ((Server-State).sessions | Where-Object { $_.attached -and $_.ready -and $_.id -eq $id })) { throw "the connection is not the one it was: $said" }; if ($v.decodeFps10 -lt $fps * 10) { throw "fewer than $fps pictures a second: $said" }; $v
 }
+# The card's button. From app 1.1.87 on a desktop left in full screen opens in full screen and its button says so; this
+# test fills the screen in every connection, so every one after the first is such a card.
+$card = '^Stream$|^Streaming . full screen$'
 function Open-Desktop {
-  $null = Click-Words $apps '^Stream$' 30; $null = Wait-For 'the question' 15 { Find-Words $apps '^Connect to Probe desktop' }; $null = Click-Words $apps '^Connect$' 10; $script:asked = Get-Date; Rest-Mouse
-  $null = Wait-For 'the stream' 30 { (Server-State).sessions | Where-Object { $_.attached -and $_.ready } }; $ready = [int]((Get-Date) - $asked).TotalMilliseconds; Fill-Screen
+  $null = Click-Words $apps $card 30; $null = Wait-For 'the question' 15 { Find-Words $apps '^Connect to Probe desktop' }; $null = Click-Words $apps '^Connect$' 10; $script:asked = Get-Date; Rest-Mouse
+  $null = Wait-For 'the stream' 30 { (Server-State).sessions | Where-Object { $_.attached -and $_.ready } }; $ready = [int]((Get-Date) - $asked).TotalMilliseconds; $full = [bool][ProbeView]::FullScreen((Session-Window)); Fill-Screen
   $udp = Wait-For 'video on UDP' 15 { Host-Rows $asked 271 | Where-Object { $_.values.stage -eq 1 } | Select-Object -First 1 }
-  [ordered]@{ readyMs = $ready; udpMs = [int]([DateTime]::Parse($udp.time).ToUniversalTime() - $asked.ToUniversalTime()).TotalMilliseconds; start = (Host-Rows $asked 200 | Where-Object { $_.values.stage -eq 10 } | Select-Object -Last 1).values }
+  [ordered]@{ readyMs = $ready; openedFull = $full; udpMs = [int]([DateTime]::Parse($udp.time).ToUniversalTime() - $asked.ToUniversalTime()).TotalMilliseconds; start = (Host-Rows $asked 200 | Where-Object { $_.values.stage -eq 10 } | Select-Object -Last 1).values }
 }
 
 # Everything the app's windows say.
@@ -56,7 +59,7 @@ App-Step 'appInstall' { Run-Setup $appInstaller } -Needed
 First-Use
 function Close-Desktop([string]$picture) {
   [void][ProbeView]::PostMessage((Session-Window), 0x10, [IntPtr]::Zero, [IntPtr]::Zero); Start-Sleep 1; if ($picture) { Save-Screen $picture }; [Probe.Keys]::Press(13, 0)
-  $null = Wait-For 'the end of the session' 15 { -not (Server-State).sessions }; $null = Wait-For 'the desktop list' 15 { Find-Words $apps '^Stream$' }
+  $null = Wait-For 'the end of the session' 15 { -not (Server-State).sessions }; $null = Wait-For 'the desktop list' 15 { Find-Words $apps $card }
 }
 function End-App { $script:stopped = $null; App-Step 'appEnd' { App-Ids | ForEach-Object { Stop-Process -Id $_ -Force }; $null = Wait-For 'the end of the session' 60 { -not ((Server-State).sessions | Where-Object attached) }; 'ended' } }
 if ($Devices) { foreach ($name in $Devices -split ',') { . (Join-Path $here "$name.ps1") }; End-App; return }
@@ -90,7 +93,10 @@ Set-Content (Join-Path $Out 'busy') 'busy'
 foreach ($way in 'clean', 'far', 'lossy', 'narrow', 'wireless', 'phone') { App-Step "line-$way" { Over-Line $way 15 } }
 Remove-Item (Join-Path $Out 'busy'); $null = Invoke-RestMethod -Method Post "$control/line/clean"
 App-Step 'appClose' { Close-Desktop 'app-close-question'; 'the desktop list is back' }
-App-Step 'appAgain' { Open-Desktop }
+App-Step 'appAgain' {
+  $again = Open-Desktop
+  if ([version]((Get-Item $app).VersionInfo.ProductVersion -replace '\+.*') -ge [version]'1.1.87' -and -not $again.openedFull) { throw "left in full screen, opened in a window: $($again | ConvertTo-Json -Compress -Depth 4)" }; $again
+}
 # The same app for a long time: its desktop closed and opened again and again, with a lost connection in every fourth
 # round. One row for each round in rounds.jsonl; what the app holds may not grow with every window (the first five
 # rounds load what stays).
