@@ -851,6 +851,10 @@ class _SessionWindowState extends State<SessionWindow> {
                         !machine.independentDisplayStreaming
                     ? SessionDisplayMode.fullscreen
                     : widget.launch.mode,
+                // session-mode-v1: the launcher opens this desktop the way
+                // its user leaves this window.
+                onDisplayMode: (mode) =>
+                    unawaited(SessionWindows.reportDisplayMode(mode)),
                 windowActions: _actions,
                 pointerMemory: widget.preferences,
               ),

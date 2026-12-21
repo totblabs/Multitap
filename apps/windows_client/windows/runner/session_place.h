@@ -14,6 +14,7 @@
 #include <optional>
 #include <string>
 #include <string_view>
+#include <utility>
 
 namespace multitap::session_place {
 constexpr wchar_t kKey[] = L"Software\\Multitap\\SessionWindows";
@@ -77,6 +78,20 @@ inline std::optional<Place> Now(HWND window) {
   }
   now.work = monitor.rcWork;
   return Sane(now) ? std::optional<Place>(now) : std::nullopt;
+}
+
+// The server and the desktop a window's key names ("<server origin>|<desktop id>", as the app's
+// SessionWindows makes it); nothing for any other text. session-mode-v1 tells the launcher with it
+// which desktop's window its user put in full screen.
+inline std::optional<std::pair<std::string_view, std::string_view>> Named(std::string_view key) {
+  const auto split = key.rfind('|');
+  if (split == std::string_view::npos || split == 0) return std::nullopt;
+  const auto desktop = key.substr(split + 1);
+  if (desktop.empty() || desktop.size() > 128 || !std::all_of(desktop.begin(), desktop.end(), [](char c) {
+        return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '-' || c == '_' || c == '.';
+      }))
+    return std::nullopt;
+  return std::make_pair(key.substr(0, split), desktop);
 }
 
 inline std::wstring ValueName(std::string_view key) {

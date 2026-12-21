@@ -137,6 +137,8 @@ The confirmation window appears before every new connection, and if you click **
 In a narrow window, the button is shortened to **Connect**.
 
 The desktop screen opens in a separate window, and the list stays open.
+Each desktop's window opens where you left it, at the size it had. A desktop you used in full screen opens in full screen, and the button on its card reads **Streaming · full screen**.
+To open it in a window, choose **Windowed** from **▾**. Switching to **Windowed** in **Screen** during a connection also makes it open in a window from then on.
 When you close the window, you are asked **Disconnect?**. Only the connection is closed; the desktop's power and work stay as they are.
 
 ### When someone else is using it

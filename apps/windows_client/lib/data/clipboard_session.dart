@@ -1132,7 +1132,8 @@ class ClipboardSession extends ChangeNotifier {
   /// read, 4 an automatic transfer could not start, 5 a change announced
   /// within the 2 s grace after the user left the window was accepted (ok),
   /// 6 gave up after retries, 7 a change on this PC replaced a VM copy that
-  /// was still arriving);
+  /// was still arriving, 8 a VM copy could not take this PC's clipboard, which
+  /// had changed unseen, and the watch of the VM started over for it);
   /// error (stage 4) = 1 busy, 2 unavailable, 3 not permitted, 4 other;
   /// error (stage 7) = how the PC change was seen: 1 a change notification,
   /// 2 the clipboard as found when the window became active again, 3 the
@@ -1990,6 +1991,7 @@ class ClipboardSession extends ChangeNotifier {
                   )
                 : null,
             armRemote: _pendingClipboard?.arm,
+            remoteArmed: () => _pendingClipboard?.active ?? true,
             onLocalChange: (via) {
               final transfer = _transfer;
               if ((transfer != null &&
