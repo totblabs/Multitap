@@ -88,11 +88,21 @@ test('a browser receives the download-first landing page: newest file per produc
   assert.equal(result.headers.get('referrer-policy'), 'no-referrer');
   assert.equal(result.headers.get('vary'), 'Accept, User-Agent, Accept-Language');
   const document = page(result);
-  // Only the apps the people who connect install: the PC client, then the Android app. The Host is for
-  // administrators (admin console downloads, /get/host), not on this page. Each card is the product's
+  // The cards are only the apps the people who connect install: the PC client, then the Android app. The
+  // Host is never a card (2026-11-17); administrators get it from one line at the end of the section
+  // (2026-12-21), from the admin console's downloads and from /get/host. Each card is the product's
   // name and one plain line (no amber eyebrow, no icon tile, no highlighted first card).
   assert.deepEqual(cards(document), ['client', 'android']);
-  assert.equal(html.includes('Multitap Host'), false); assert.equal(html.includes('/get/host'), false);
+  assert.equal(document.querySelector('.dl-card[data-product="host"]'), null); assert.equal(html.includes('/get/host'), false);
+  // That line: the newest Host installer (0.2.61, not 0.2.7), said to be for administrators.
+  const admin = document.querySelector('p.dl-admin'), hostLink = admin.querySelector('a');
+  assert.equal(admin.textContent, '관리자용 · 데스크톱에 설치하는 Multitap Host 0.2.61 받기 · 17.9 MB');
+  assert.equal(hostLink.textContent, 'Multitap Host 0.2.61 받기');
+  assert.equal(hostLink.getAttribute('href'), '/downloads/Multitap-Host-0.2.61-windows-x64.exe'); assert.equal(hostLink.hasAttribute('download'), true);
+  assert.equal(hostLink.getAttribute('aria-label'), 'Multitap Host 0.2.61 다운로드 (17.9 MB)');
+  assert.equal(document.querySelectorAll('.dl-admin').length, 1);
+  assert.equal(document.querySelector('#downloads').lastElementChild, admin, 'after the cards, the help line and the server address');
+  assert.equal(admin.closest('.dl-grid,.dl-card'), null);
   assert.deepEqual([...document.querySelectorAll('.dl-card')].map(node => [node.querySelector('.dl-title').textContent, node.querySelector('.dl-text').textContent]),
     [['Windows 클라이언트', '데스크톱에 접속할 PC에 설치해요.'], ['Android 앱', '휴대폰과 태블릿에서 데스크톱에 접속해요.']]);
   assert.equal(document.querySelector('.dl-where,.dl-icon,.dl-head,.hero-eyebrow,.dl-card.is-primary,a.dl-button.primary'), null);
@@ -105,7 +115,7 @@ test('a browser receives the download-first landing page: newest file per produc
   assert.equal(document.querySelector('.dl-card[data-product=android] .dl-badge'), null);
   assert.doesNotMatch(document.querySelector('.dl-card[data-product=android]').textContent, /미리보기/);
   // Version, size and date compactly; the SHA-256 behind 검증 값.
-  assert.match(html, /50\.0 MB/); assert.equal(html.includes('17.9 MB'), false); assert.match(html, /2026-10-25/);
+  assert.match(html, /50\.0 MB/); assert.ok([...document.querySelectorAll('.dl-card')].every(node => !node.innerHTML.includes('17.9 MB')), 'the Host\'s size is in no card'); assert.match(html, /2026-10-25/);
   assert.equal(html.includes('0.4.9'), false); assert.equal(html.includes('preview.2'), false);
   assert.ok([...document.querySelectorAll('details.dl-verify')].every(node => node.querySelector('summary').textContent === '검증 값' && !node.hasAttribute('open')));
   assert.ok(document.querySelector('.dl-card[data-product=client] details.dl-verify').textContent.includes(sha));
@@ -262,9 +272,10 @@ test('the landing page lists only what the catalog has and escapes catalog text'
   assert.equal(pageText.includes('/downloads/'), false); assert.equal(pageText.includes('/get/'), false);
   assert.equal(document.querySelector('a.dl-button'), null);
   const hostOnly = parseHTML(renderLanding({ version: '1.2.3', publicOrigin: origin, releases: [publishedRelease(release('host', '0.2.61'))] })).document;
-  // A published Host is not offered here (admin console downloads and /get/host keep it).
+  // A published Host is not a card or a button here; the administrators' line carries it.
   assert.equal(hostOnly.querySelectorAll('.dl-card:not(.is-empty)').length, 0);
   assert.equal(hostOnly.querySelector('a.dl-button'), null);
+  assert.equal(hostOnly.querySelector('.dl-admin a').getAttribute('href'), '/downloads/Multitap-Host-0.2.61-windows-x64.exe');
   assert.deepEqual(downloadChoices([publishedRelease(release('host', '0.2.61'))]).map(choice => choice.key), ['client', 'host'], 'the admin console still lists the Host');
   const hostile = renderLanding({ version: '<b>1</b>', publicOrigin: 'https://x.example"><script>', releases: [], userAgent: '<script>' });
   assert.equal(hostile.includes('<b>1</b>'), false); assert.equal(hostile.includes('"><script>'), false);
@@ -273,6 +284,36 @@ test('the landing page lists only what the catalog has and escapes catalog text'
   const foreign = downloadChoices([{ product: 'client', version: '9.9.9', filename: 'x.exe', url: 'javascript:alert(1)', format: 'installer' }, { product: 'host', version: '1.0.0', filename: 'Multitap-Host-1.0.0-windows-x64.exe', url: 'https://elsewhere.example/x.exe', format: 'installer' }]);
   assert.ok(foreign.every(choice => choice.file === null));
   assert.deepEqual(latestWindowsReleases([]), { client: null, host: null });
+});
+
+test('the administrators\' Host line: only where a Host can be installed, only a published installer, both languages', async t => {
+  const releases = catalog.map(publishedRelease).filter(Boolean);
+  const line = options => parseHTML(renderLanding({ version: '1.2.3', publicOrigin: origin, releases, ...options })).document.querySelector('.dl-admin');
+  // A PC browser, a Linux browser and an unknown caller see it; a phone, a tablet and a Mac do not.
+  for (const userAgent of [agents.windows, 'Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 Chrome/130.0.0.0 Safari/537.36', '', undefined]) assert.ok(line({ userAgent }), String(userAgent).slice(0, 30));
+  for (const userAgent of [agents.android, agents.iphone, 'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 Version/18.0 Safari/605.1.15', 'Mozilla/5.0 (iPad; CPU OS 18_0 like Mac OS X) AppleWebKit/605.1.15 Mobile/15E148'])
+    assert.equal(line({ userAgent }), null, userAgent.slice(0, 40));
+  // The same line on /download, and over HTTP from the server itself.
+  assert.equal(parseHTML(renderDownloadPage({ version: '1.2.3', publicOrigin: origin, releases, userAgent: agents.windows })).document.querySelector('.dl-admin a').getAttribute('href'), '/downloads/Multitap-Host-0.2.61-windows-x64.exe');
+  const f = await fixture(t, catalog);
+  for (const path of ['/', '/download']) assert.equal(page(await f.get(path, browser, { agent: agents.windows })).querySelector('.dl-admin a').textContent, 'Multitap Host 0.2.61 받기', path);
+  assert.equal(page(await f.get('/', browser, { agent: agents.android })).querySelector('.dl-admin'), null);
+  assert.deepEqual(cards(page(await f.get('/', browser, { agent: agents.android }))), ['android', 'client'], 'a phone still sees its two apps and nothing else');
+  // English.
+  const english = line({ userAgent: agents.windows, lang: 'en' });
+  assert.equal(english.textContent, 'For administrators · to install on each desktop: Get Multitap Host 0.2.61 · 17.9 MB');
+  assert.equal(english.querySelector('a').getAttribute('aria-label'), 'Download Multitap Host 0.2.61 (17.9 MB)');
+  // No Host published: no line (the cards say what is missing; /get/host answers by itself).
+  const without = list => parseHTML(renderLanding({ version: '1.2.3', publicOrigin: origin, releases: list, userAgent: agents.windows })).document.querySelector('.dl-admin');
+  assert.equal(without([]), null); assert.equal(without(releases.filter(entry => entry.product !== 'host')), null);
+  // An archive is offered when no installer of that version exists; a size that is not known is left out.
+  const archive = without([publishedRelease(release('host', '0.3.0', 'zip'))]);
+  assert.equal(archive.querySelector('a').getAttribute('href'), '/downloads/Multitap-Host-0.3.0-windows-x64.zip');
+  const unsized = without([{ ...publishedRelease(release('host', '0.3.0')), size: 0 }]);
+  assert.equal(unsized.textContent, '관리자용 · 데스크톱에 설치하는 Multitap Host 0.3.0 받기');
+  // Only this server's own download paths become the link; catalog text is escaped.
+  assert.equal(without([{ product: 'host', version: '1.0.0', filename: 'Multitap-Host-1.0.0-windows-x64.exe', url: 'https://elsewhere.example/x.exe', format: 'installer' }]), null);
+  assert.equal(without([{ product: 'host', version: '1.0.0"><script>', filename: 'Multitap-Host-1.0.0-windows-x64.exe', url: '/downloads/Multitap-Host-1.0.0-windows-x64.exe', format: 'installer' }]), null);
 });
 
 test('The newest Android preview gets one card: ARM64 first, the other ABIs as links', () => {
