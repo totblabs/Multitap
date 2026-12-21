@@ -546,6 +546,36 @@ test('What the client let go of while the Host was away does not stay pressed th
   let back; assert.equal(await away(client, async () => { client.terminate(); back = await socket(url, 'Bearer ' + f.alice, { 'X-Multitap-Resume': token }); t.after(() => back.terminate()); await back.take(type('session.resumed')); await back.take(type('session.resuming')); }), 1);
 });
 
+test('What the client lets go of while the Host\'s line is closing, its close not handled yet, does not stay pressed either', async t => {
+  const key = (vk, down) => ({ type: 'input', event: 'key', vk, scan: 30, down, extended: false });
+  const f = await fixture(t, { hostResumeGraceMs: 3000, resumeGraceMs: 3000 });
+  let hostWs = await host(f, resumeCapabilities); const { id, client } = await streaming(f, hostWs), { relay } = f.server, session = relay.sessions.get(id);
+  client.json(key(65, true)); await hostWs.take(type('input'));
+  // Nothing was let go of lately.
+  session.releasedAt = Date.now() - 5000;
+  const line = session.host.ws;
+  Object.defineProperty(line, 'readyState', { get: () => WebSocket.CLOSING, configurable: true });
+  client.json(key(65, false)); await delay(60);
+  delete line.readyState;
+  assert.ok(relay.sessions.get(id) === session);
+  hostWs.terminate(); await client.take(type('session.resuming'), 3000);
+  hostWs = await host(f, resumeCapabilities); hostWs.json({ type: 'host.session.resume', sessions: [id] });
+  await hostWs.take(type('input.reset')); await hostWs.take(type('host.session.resumed'));
+});
+
+test('What a closing Host line still delivers does not end the session as a revoked Host', async t => {
+  const f = await fixture(t, { hostResumeGraceMs: 3000 });
+  let hostWs = await host(f, resumeCapabilities); const { id, client } = await streaming(f, hostWs), { relay } = f.server, session = relay.sessions.get(id);
+  const line = session.host.ws;
+  Object.defineProperty(line, 'readyState', { get: () => WebSocket.CLOSING, configurable: true });
+  line.emit('message', Buffer.from('{"type":"host.heartbeat"}'), false);
+  delete line.readyState;
+  await client.take(type('session.resuming'), 3000);
+  assert.ok(relay.sessions.get(id) === session);
+  hostWs = await host(f, resumeCapabilities); hostWs.json({ type: 'host.session.resume', sessions: [id] }); await client.take(type('session.resumed'), 3000);
+  assert.equal(JSON.parse(audits(f, 'session_resumed').at(-1)).reason, 'host_disconnected');
+});
+
 test('A Host that returns without the session, closes deliberately, cannot resume or misses the window ends it', async t => {
   {
     const f = await fixture(t, { hostResumeGraceMs: 3000 });

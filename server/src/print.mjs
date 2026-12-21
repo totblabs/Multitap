@@ -78,7 +78,7 @@ export class PrintRelay {
   }
   unavailableReason(session) {
     // channel-resume-v1: the stream waits for a side; the channel may be dialled again.
-    if (this.relay.channels?.away(session)) return 'print_stream_away';
+    if (this.relay.channels?.waiting(session)) return 'print_stream_away';
     return !this.relay.current(session) || !this.relay.authorized(session) ? 'authorization_revoked' : !this.permitted(session) ? 'print_policy_changed' : 'print_unavailable';
   }
   upgrade(req, socket, head, url, reject) {
@@ -150,7 +150,9 @@ export class PrintRelay {
   send(pair, role, value) {
     if (pair.closed) return false;
     const ws = pair[role], encoded = JSON.stringify(value), size = Buffer.byteLength(encoded);
-    if (ws?.readyState !== WebSocket.OPEN || size > maxMessage || ws.bufferedAmount + size > this.maxQueue) { this.closePair(pair, 'print_backpressure'); return false; }
+    // A line that ended is a transport end (the pair may be dialled again), not a peer that fell behind.
+    if (ws?.readyState !== WebSocket.OPEN) { this.closePair(pair, 'print_transport_closed'); return false; }
+    if (size > maxMessage || ws.bufferedAmount + size > this.maxQueue) { this.closePair(pair, 'print_backpressure'); return false; }
     ws.send(encoded, error => { if (error) this.closePair(pair, 'print_transport_closed'); }); return true;
   }
   other(role) { return role === 'host' ? 'client' : 'host'; }

@@ -354,6 +354,36 @@ test('a pair that ended for a reason of its own stays closed, a transport end ma
   for (const kind of kinds) assert.equal(await status(dialClient(f, s, kind)), 401, kind);
 });
 
+test('a channel that meets a line already closing has lost a line, not its place: every pair may be dialled again', async t => {
+  const f = await fixture(t);
+  const hostWs = await host(f);
+  const s = await streaming(f, hostWs);
+  const { relay } = f.server, session = relay.sessions.get(s.id);
+  // The broker's side of a socket whose end has begun and whose close has not been handled yet.
+  const closing = ws => Object.defineProperty(ws, 'readyState', { get: () => WebSocket.CLOSING, configurable: true });
+  // A message for a peer whose own socket of the pair is closing.
+  for (const kind of kinds) {
+    const one = await pair(f, s, kind), held = session[kind + 'Pair'];
+    closing(held.client);
+    relay[kind].send(held, 'client', { type: kind + '.fixture' });
+    assert.equal((await one.host.take(type(kind + '.error'))).reason, kind + '_transport_closed', kind);
+    await one.client.ended; await one.host.ended;
+  }
+  // The stream's own line to the client, then to the Host, is closing: a dial and the sweep meet it.
+  for (const side of ['client', 'host']) {
+    const all = await pairs(f, s), line = side === 'client' ? session.ws : session.host.ws;
+    closing(line);
+    for (const kind of kinds) assert.equal(relay.channels.refusal(session, kind), 503, side + ' ' + kind);
+    relay.clipboard.revalidate(); relay.print.revalidate(); relay.drive.revalidate(); relay.usb.revalidate();
+    delete line.readyState;
+    assert.ok(relay.sessions.get(s.id) === session, 'The session goes on: ' + side);
+    await ended(all, '_stream_away');
+  }
+  await pairs(f, s);
+  s.client.close(1000);
+  await hostWs.take(type('session.stop'));
+});
+
 test('new pairs are bounded per channel and session', async t => {
   const f = await fixture(t);
   f.server.relay.channels.maxPairs = 2;
