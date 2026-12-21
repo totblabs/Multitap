@@ -186,7 +186,8 @@ struct FakeTunnelBroker {
     return INVALID_SOCKET;
   }
   static void text(SOCKET socket,const std::string& value){require(value.size()<126,"Fake frame size");write(socket,std::string{static_cast<char>(uint8_t(0x81)),static_cast<char>(uint8_t(value.size()))}+value);}
-  static void close(SOCKET socket){const uint8_t frame[]{0x88,2,0x03,0xe8};write(socket,std::string(reinterpret_cast<const char*>(frame),sizeof(frame)));}
+  // The broker's close frame: 1000 is its stop of the session (relay.mjs), any other status is not.
+  static void close(SOCKET socket,uint16_t status=1000){const uint8_t frame[]{0x88,2,uint8_t(status>>8),uint8_t(status&255)};write(socket,std::string(reinterpret_cast<const char*>(frame),sizeof(frame)));}
   // A transport loss: the connection resets without a close frame.
   static void reset(SOCKET socket){linger value{1,0};setsockopt(socket,SOL_SOCKET,SO_LINGER,reinterpret_cast<const char*>(&value),sizeof(value));closesocket(socket);}
   // The next text message from the Host (masked, as every client frame).
@@ -210,7 +211,10 @@ void liveTunnelResume(){
   const auto url="ws://127.0.0.1:"+std::to_string(broker.port)+"/api/v1/hosts/sessions/"+testSession+"/tracks";
   std::mutex mutex;std::condition_variable changed;std::vector<std::string> received;unsigned lost=0,closed=0;
   const auto until=[&](auto predicate){std::unique_lock lock(mutex);return changed.wait_for(lock,std::chrono::seconds(10),predicate);};
+  // peer-stop-v1: the wait after the broker's stop close; short here except where it is what is looked at.
+  DWORD grace=200;
   const auto start=[&](host::TrackSourceTunnel& tunnel,bool resumable,bool udp=false){
+    tunnel.peerStopGrace(grace);
     const auto request=host::JsonParser::parse(udp?R"({"udpTracksProtocol":"udp-tracks-v1"})":"{}");
     tunnel.start(credentials,testSession,url,[&](const std::string& value){std::lock_guard lock(mutex);received.push_back(value);changed.notify_all();},
       [&]{std::lock_guard lock(mutex);++closed;changed.notify_all();},&request,resumable,[&]{std::lock_guard lock(mutex);++lost;changed.notify_all();});};
@@ -256,7 +260,41 @@ void liveTunnelResume(){
     FakeTunnelBroker::text(peer,"{\"type\":\"udp.tracks.grant\",\"sessionId\":"+host::jsonQuote(testSession)+'}');
     require(until([&]{return closed==1;})&&received.empty(),"Unnegotiated UDP track control reached the service");tunnel.stop();closesocket(peer);
   }
-  std::cout<<"{\"kind\":\"track-tunnel-resume\",\"actualWinHttp\":true,\"broker\":\"loopback fake\",\"redialled\":1,\"keyframeAllowed\":true}\n";
+  // peer-stop-v1: after the broker's close of status 1000 the tunnel waits for the service's stop. Media is dropped
+  // meanwhile (not refused, not queued), and the close is told when the stop comes or the wait ends. A close of another
+  // status is told at once.
+  {
+    {std::lock_guard lock(mutex);received.clear();lost=closed=0;}grace=4000;
+    std::atomic<unsigned> overflowed{0};
+    host::TrackSourceTunnel tunnel;tunnel.observe(std::make_shared<const host::TrackSourceTunnel::Observer>(host::TrackSourceTunnel::Observer{{},{},[&](size_t,size_t){++overflowed;}}));start(tunnel,true);
+    const SOCKET peer=broker.tunnel(15000);require(peer!=INVALID_SOCKET&&tunnel.waitReady(5000),"Peer stop fixture did not connect");
+    FakeTunnelBroker::close(peer);Sleep(600);
+    {std::lock_guard lock(mutex);require(closed==0,"The broker's stop close ended the tunnel before the service's stop could come");}
+    for(int n=0;n<300;++n)require(tunnel.send(false,std::vector<uint8_t>(1000,uint8_t(n))),"Media after the broker's stop close was refused instead of dropped");
+    require(overflowed==0,"Media after the broker's stop close was queued until the queue was full");
+    const auto stopAt=GetTickCount64();tunnel.cancel();
+    require(until([&]{return closed==1;})&&GetTickCount64()-stopAt<2000,"The service's stop did not end the wait at once");
+    tunnel.stop();closesocket(peer);
+  }
+  {
+    {std::lock_guard lock(mutex);lost=closed=0;}grace=800;
+    host::TrackSourceTunnel tunnel;start(tunnel,true);
+    const SOCKET peer=broker.tunnel(15000);require(peer!=INVALID_SOCKET&&tunnel.waitReady(5000),"Peer stop fixture did not connect a second time");
+    const auto closeAt=GetTickCount64();FakeTunnelBroker::close(peer);
+    require(until([&]{return closed==1;}),"A stop close without the service's stop never ended the tunnel");
+    require(GetTickCount64()-closeAt>=750,"The wait for the service's stop ended early");
+    require(!tunnel.send(true,{'x'}),"A tunnel that had told its close still took media");
+    tunnel.stop();closesocket(peer);
+  }
+  {
+    {std::lock_guard lock(mutex);lost=closed=0;}grace=4000;
+    host::TrackSourceTunnel tunnel;start(tunnel,true);
+    const SOCKET peer=broker.tunnel(15000);require(peer!=INVALID_SOCKET&&tunnel.waitReady(5000),"Peer stop fixture did not connect a third time");
+    const auto closeAt=GetTickCount64();FakeTunnelBroker::close(peer,1008);
+    require(until([&]{return closed==1;})&&GetTickCount64()-closeAt<2000,"A close that was not the broker's stop waited for a stop");
+    tunnel.stop();closesocket(peer);
+  }
+  std::cout<<"{\"kind\":\"track-tunnel-resume\",\"actualWinHttp\":true,\"broker\":\"loopback fake\",\"redialled\":1,\"keyframeAllowed\":true,\"peerStopWait\":true}\n";
 }
 // audio-opus-tracks-v1: a granted command binds Opus, the metadata states what
 // is sent, and the gate, the service and the wire take an Opus payload of any
@@ -655,6 +693,8 @@ int wmain(int argc,wchar_t** argv){
   try{host::Runtime runtime;
     if(argc==2&&std::wstring(argv[1])==L"--benchmark"){benchmark();return 0;}
     if(argc==2&&std::wstring(argv[1])==L"--follow-only"){followsOutputs();std::cout<<"{\"kind\":\"track-follow\",\"checks\":"<<checks<<"}\n";return 0;}
+    // The tunnel alone (loopback WinHTTP against the fake broker): no encoder, decoder or capture.
+    if(argc==2&&std::wstring(argv[1])==L"--tunnel-only"){tunnelContracts();liveTunnelResume();return 0;}
     contracts();relativeInput();tunnelContracts();liveTunnelResume();opusAndKeyFrames();retrySecondaryCapture();concurrentOutputs();cursorShownSize();cursorRecords();followsOutputs();restartsTiles();const std::array<Phase,2> phases{pipeline(1),pipeline(2)};
     if(argc==3&&std::wstring(argv[1])==L"--fixture-output")exportPhases(argv[2],phases);else if(argc==3&&std::wstring(argv[1])==L"--broker")liveRejectedTunnel(argv[2]);else require(argc==1,"Unknown source QA arguments");
     std::cout<<"{\"checks\":"<<checks<<",\"actualSourceEncoders\":4,\"actualClientDecoders\":4,\"gpuPathIdenticalPixels\":true,\"nativeSourcePackets\":32,\"sourceCapture\":\"synthetic owned-output fixture\",\"inputInjection\":\"recorded callback only\",\"actualWindowsCapture\":false,\"actualPhysicalPresentation\":false,\"windowsDisplayChanges\":0}\n";return 0;
