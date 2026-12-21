@@ -18,6 +18,16 @@ import '../l10n/l10n.dart';
 bool validAuthenticationOwner(Object? value) =>
     value is String && RegExp(r'^[a-f0-9]{32}$').hasMatch(value);
 
+/// session-mode-v1: the user of the session window of [desktopId] on the
+/// server [origin] put it in [mode] (the 화면 panel, maximize, Esc, ❐ on the
+/// bar or the release key). Never sent for the mode a window was opened in,
+/// nor when a window closes while in full screen.
+typedef SessionModeNotice = ({
+  String origin,
+  String desktopId,
+  SessionDisplayMode mode,
+});
+
 /// Only crosses native messengers in this process. Never written to a file,
 /// command line, preferences, or log. The server remains the authorization gate.
 class SessionWindowLaunch {
@@ -238,6 +248,36 @@ class SessionWindows {
   /// Only the folder key and desktop id cross; never the picture itself.
   static Stream<ThumbnailUpdate> get thumbnailUpdates => _thumbnails.stream;
 
+  static final _displayModes = StreamController<SessionModeNotice>.broadcast();
+
+  /// session-mode-v1: the user of a session window put it in a window, in
+  /// full screen or over all monitors. The launcher opens that desktop the
+  /// same way the next time.
+  static Stream<SessionModeNotice> get displayModes => _displayModes.stream;
+
+  /// What [displayModes] takes from the runner; anything else is dropped.
+  static SessionModeNotice? displayModeFrom(Object? value) {
+    if (value is! Map) return null;
+    final origin = value['origin'], desktop = value['desktopId'];
+    final name = value['mode'];
+    if (origin is! String || origin.isEmpty || origin.length > 512) return null;
+    if (desktop is! String || !_desktopId.hasMatch(desktop)) return null;
+    final mode = SessionDisplayMode.values
+        .where((mode) => mode.name == name)
+        .firstOrNull;
+    return mode == null
+        ? null
+        : (origin: origin, desktopId: desktop, mode: mode);
+  }
+
+  static final _desktopId = RegExp(r'^[A-Za-z0-9._-]{1,128}$');
+
+  /// From a session window: its user put it in [mode]. The runner adds which
+  /// desktop and server the window was opened for. Never an error: the
+  /// desktop then opens as it did before.
+  static Future<void> reportDisplayMode(SessionDisplayMode mode) =>
+      _quiet(channel.invokeMethod<void>('displayMode', {'mode': mode.name}));
+
   static void listen({ProductLog? log}) {
     channel.setMethodCallHandler((call) async {
       if (call.method == 'authenticationEvent') {
@@ -302,6 +342,9 @@ class SessionWindows {
             ),
           );
         }
+      } else if (call.method == 'displayModeChanged') {
+        final left = displayModeFrom(call.arguments);
+        if (left != null) _displayModes.add(left);
       } else if (call.method == 'consoleRequested') {
         // A session window asked to open the Console of its VM (signed out or
         // locked Windows): the launcher opens it after its own checks.

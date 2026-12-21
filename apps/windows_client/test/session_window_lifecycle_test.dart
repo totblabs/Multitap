@@ -1,6 +1,7 @@
 import 'dart:async';
 
 import 'package:flutter/material.dart';
+import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:multitap_client/data/broker_api.dart';
 import 'package:multitap_client/data/desktop_mapping.dart';
@@ -249,6 +250,89 @@ void main() {
       await t.pump();
     },
   );
+
+  testWidgets(
+    'session-mode-v1: a window tells the runner the mode its user puts it in, and a runner that refuses changes nothing',
+    (t) async {
+      final calls = <MethodCall>[];
+      var refuse = false;
+      messenger.setMockMethodCallHandler(SessionWindows.channel, (call) async {
+        calls.add(call);
+        if (refuse && call.method == 'displayMode') {
+          throw PlatformException(code: 'not_session_window');
+        }
+        return null;
+      });
+      await t.pumpWidget(
+        MaterialApp(
+          home: SessionWindow(launch: launch(), api: _Api(), guard: _Guard()),
+        ),
+      );
+      await t.pump();
+      await t.pump();
+      final told = t.widget<RemoteView>(find.byType(RemoteView)).onDisplayMode;
+      expect(told, isNotNull);
+      List<Object?> sent() => [
+        for (final call in calls)
+          if (call.method == 'displayMode') call.arguments,
+      ];
+      expect(sent(), isEmpty, reason: 'Opening is no change of its user.');
+      told!(SessionDisplayMode.fullscreen);
+      told(SessionDisplayMode.windowed);
+      told(SessionDisplayMode.allMonitors);
+      await t.pump();
+      // Only the mode: the runner knows which desktop the window is of.
+      expect(sent(), [
+        {'mode': 'fullscreen'},
+        {'mode': 'windowed'},
+        {'mode': 'allMonitors'},
+      ]);
+      refuse = true;
+      told(SessionDisplayMode.fullscreen);
+      await t.pump();
+      expect(t.takeException(), isNull);
+      await t.pumpWidget(const SizedBox());
+      await t.pump();
+    },
+  );
+
+  test('session-mode-v1: only a server, a desktop id and a mode are a notice', () {
+    final notice = SessionWindows.displayModeFrom({
+      'origin': 'https://fixture.example',
+      'desktopId': 'pve-149',
+      'mode': 'fullscreen',
+      'more': 1,
+    });
+    expect(notice?.origin, 'https://fixture.example');
+    expect(notice?.desktopId, 'pve-149');
+    expect(notice?.mode, SessionDisplayMode.fullscreen);
+    for (final mode in SessionDisplayMode.values) {
+      expect(
+        SessionWindows.displayModeFrom({
+          'origin': 'https://fixture.example',
+          'desktopId': 'pc-6f.b_0',
+          'mode': mode.name,
+        })?.mode,
+        mode,
+      );
+    }
+    for (final bad in <Object?>[
+      null,
+      'fullscreen',
+      <Object?, Object?>{},
+      {'origin': 'https://fixture.example', 'desktopId': 'pve-149'},
+      {'origin': 'https://fixture.example', 'mode': 'fullscreen'},
+      {'desktopId': 'pve-149', 'mode': 'fullscreen'},
+      {'origin': '', 'desktopId': 'pve-149', 'mode': 'fullscreen'},
+      {'origin': 'a' * 513, 'desktopId': 'pve-149', 'mode': 'fullscreen'},
+      {'origin': 'https://fixture.example', 'desktopId': 'pve 149', 'mode': 'fullscreen'},
+      {'origin': 'https://fixture.example', 'desktopId': 'a' * 129, 'mode': 'fullscreen'},
+      {'origin': 'https://fixture.example', 'desktopId': 'pve-149', 'mode': 'Fullscreen'},
+      {'origin': 'https://fixture.example', 'desktopId': 'pve-149', 'mode': 1},
+    ]) {
+      expect(SessionWindows.displayModeFrom(bad), isNull, reason: '$bad');
+    }
+  });
 
   testWidgets(
     'PC raw group capability selects ordinary tracks on first request while VM keeps profile negotiation',

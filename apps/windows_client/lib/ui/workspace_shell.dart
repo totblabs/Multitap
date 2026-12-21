@@ -327,6 +327,11 @@ class _WorkspaceShellState extends State<WorkspaceShell> {
   Timer? _ticker;
   final _thumbnails = <String, DesktopThumbnail>{};
   StreamSubscription<String>? _thumbnailUpdates;
+
+  /// session-mode-v1: how the users of this sign-in's remote windows leave
+  /// them, and what arrived before the saved preferences were read.
+  StreamSubscription<SessionModeNotice>? _windowModes;
+  final _modesBeforeLoad = <String, SessionDisplayMode>{};
   Timer? _thumbnailClock;
   int _thumbnailGeneration = 0;
   final _thumbnailReads = <String, int>{};
@@ -748,6 +753,9 @@ class _WorkspaceShellState extends State<WorkspaceShell> {
     _searchFocus.addListener(_searchFocusChanged);
     HardwareKeyboard.instance.addHandler(_launcherKey);
     unawaited(_loadPrefs());
+    if (!widget.isDemo) {
+      _windowModes = SessionWindows.displayModes.listen(_windowModeChanged);
+    }
     _bindThumbnails();
     // Back on screen (restored, shown, focused): fresh pictures at once.
     _previewLifecycle = AppLifecycleListener(
@@ -1031,6 +1039,9 @@ class _WorkspaceShellState extends State<WorkspaceShell> {
     }
     _prefsLoaded = true;
     if (_viewEdited) _savePreferences(_prefs);
+    final early = Map.of(_modesBeforeLoad);
+    _modesBeforeLoad.clear();
+    if (mounted) early.forEach(_leftIn);
     if (mounted) {
       _bindThumbnails();
       _normalizeChip();
@@ -1038,21 +1049,36 @@ class _WorkspaceShellState extends State<WorkspaceShell> {
     }
   }
 
-  void _remember(DesktopMachine machine) {
+  void _remember(DesktopMachine machine, SessionDisplayMode mode) {
     if (widget.isDemo) return;
-    final next = LauncherPreferences(
-      lastDesktop: machine.id,
-      organize: _prefs.organize,
-      view: _prefs.view,
-      showPreviews: _prefs.showPreviews,
-      smallCards: _prefs.smallCards,
-    );
+    final next = _prefs.opened(machine.id, mode);
     setState(() => _prefs = next);
     _savePreferences(next);
   }
 
-  // The launcher always starts windowed. Explicit menu choices belong only to
-  // that connection attempt; an active remote window owns its later changes.
+  /// session-mode-v1: a remote window of this server was put in a window or
+  /// in full screen by its user.
+  void _windowModeChanged(SessionModeNotice notice) {
+    if (!mounted || widget.isDemo || notice.origin != widget.serverOrigin) {
+      return;
+    }
+    if (_prefsLoaded) {
+      _leftIn(notice.desktopId, notice.mode);
+    } else {
+      _modesBeforeLoad[notice.desktopId] = notice.mode;
+    }
+  }
+
+  void _leftIn(String desktopId, SessionDisplayMode mode) {
+    final next = _prefs.left(desktopId, mode);
+    if (identical(next, _prefs)) return;
+    setState(() => _prefs = next);
+    _savePreferences(next);
+  }
+
+  // session-mode-v1: the ordinary connection opens a desktop the way its
+  // window was left, full screen or a window (LauncherPreferences.modes). A
+  // menu choice is that connection's mode, and what is remembered from then.
   SessionDisplayMode _modeFor(DesktopMachine machine) =>
       _prefs.modeFor(machine.id);
 
@@ -1200,6 +1226,7 @@ class _WorkspaceShellState extends State<WorkspaceShell> {
     _searchFocus.dispose();
     _thumbnailGeneration++;
     unawaited(_thumbnailUpdates?.cancel());
+    unawaited(_windowModes?.cancel());
     _thumbnailClock?.cancel();
     _previews.stop();
     _previewLifecycle?.dispose();
@@ -1822,7 +1849,7 @@ class _WorkspaceShellState extends State<WorkspaceShell> {
       );
       return;
     }
-    if (!isDemo) _remember(target);
+    if (!isDemo) _remember(target, mode);
     if (!isDemo &&
         !target.isReady &&
         target.canRecoverConsole &&
