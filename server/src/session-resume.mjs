@@ -272,12 +272,15 @@ export class SessionResume {
     if (session.resume === true && session.ws && session.unproven.shapes.length && data[session.trackState ? 28 : 12] === 2) this.ping(session);
   }
   // While the Host is away only the client's own stop counts.
+  // A Host line that is closing, its close not handled yet, is about to be held: what the client lets go of in that
+  // moment is lost with the line, and hostLost (next) owes the reset for it.
   heldClientMessage(session, data, binary) {
-    if (!session.hostHeld || binary || data.length > 8192) return;
+    const closing = !session.hostHeld && this.relay.lineClosing(session);
+    if ((!session.hostHeld && !closing) || binary || data.length > 8192) return;
     try {
       const value = JSON.parse(data.toString('utf8'));
-      if (value?.type === 'session.stop') this.relay.stop(session, clientStopReason(value));
-      else if (letsGo(value?.type === 'input.direct' ? value.input : value)) session.resetOwed = true;
+      if (value?.type === 'session.stop') { if (session.hostHeld) this.relay.stop(session, clientStopReason(value)); }
+      else if (letsGo(value?.type === 'input.direct' ? value.input : value)) { if (closing) session.releasedAt = Date.now(); else session.resetOwed = true; }
     } catch { /* ignored */ }
   }
   // dropHost: keep the session for a Host that comes back. Deliberate closes,

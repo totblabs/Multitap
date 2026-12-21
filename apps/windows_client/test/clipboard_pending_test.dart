@@ -242,6 +242,28 @@ void main() {
     expect(b.owned, isFalse);
     await c.close();
   });
+  test('a PC copy its owner fills in while it is read keeps its anchor; another number moves nothing', () async {
+    final b = _Bridge();
+    final c = ClipboardPending('scope', b);
+    await c.arm();
+    // Two promised formats were rendered for the read of the copy the anchor names.
+    b.sequence += 2;
+    c.localRendered(10, 12);
+    await c.source(41, 'text', c.epoch);
+    expect(b.begins, [12]);
+    expect(c.refused(41), isFalse);
+    await c.close();
+    final other = _Bridge();
+    final d = ClipboardPending('scope', other);
+    await d.arm();
+    // A read of some other copy: this anchor is not that copy's.
+    other.sequence += 3;
+    d.localRendered(11, 13);
+    await d.source(41, 'text', d.epoch);
+    expect(other.begins, [10]);
+    expect(d.refused(41), isTrue);
+    await d.close();
+  });
   test('own render sequence increments are accepted only through the exact owned chain', () async {
     final b = _Bridge();
     final c = ClipboardPending('scope', b);

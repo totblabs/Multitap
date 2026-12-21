@@ -2005,6 +2005,8 @@ class ClipboardSession extends ChangeNotifier {
                     .catchError((Object _) {}),
               );
             },
+            onLocalRendered: (from, to) =>
+                _pendingClipboard?.localRendered(from, to),
             waitIdle: _waitIdle,
             watchRemote: _watchRemote,
             onIgnored: (reason, remote) => _logIgnored(reason, remote),
@@ -2083,10 +2085,22 @@ class ClipboardSession extends ChangeNotifier {
         // when the Host withdraws it after its copy settles (250 ms later). A
         // paste made meanwhile never takes the previous copy's files.
         if (kind == 'other') _retirePeerOffers();
-        await pending.source(sourceSequence, kind as String, sourceEpoch);
+        try {
+          await pending.source(sourceSequence, kind as String, sourceEpoch);
+        } on PlatformException {
+          // The placeholder could not be written (another program held this
+          // PC's clipboard at that moment). The channel is not at fault: the
+          // copy asks for its placeholder again when its data is announced.
+        }
         final published = pending.publicationSequence;
         if (pending.accepts(sourceEpoch) && published != null) {
           _sync?.appliedLocal(published);
+        }
+        // Its placeholder was refused: this PC's clipboard is not the one the
+        // watch started from. The watch starts over, and the Host announces a
+        // copy that is still settling again under the new watch.
+        if (pending.accepts(sourceEpoch) && pending.refused(sourceSequence)) {
+          _sync?.remoteRefused(sourceSequence);
         }
         return;
       }
@@ -3477,8 +3491,11 @@ class ClipboardSession extends ChangeNotifier {
 ///
 /// The reason a pair ended ([code], this app's own or the relay's) is one the
 /// connection outlives: the transport, a pair that never got ready, a stream
-/// that is away (channel-resume-v1), the relay's own "not now".
+/// that is away (channel-resume-v1), the relay's own "not now", and a pair
+/// the relay ended while a copy was being confirmed (whatever ended it, the
+/// relay then names only the unconfirmed copy).
 bool clipboardEndRetryable(String code) =>
+    code == 'clipboard_commit_uncertain' ||
     code == 'clipboard_transport_closed' ||
     code == 'clipboard_pair_timeout' ||
     code == 'clipboard_stream_away' ||
