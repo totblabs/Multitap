@@ -36,8 +36,9 @@ function Moving([string]$what, [int]$seconds, [scriptblock]$fits = { $true }, [i
   [ordered]@{ ms = $seen; movedMs = [int]((Get-Date) - $at).TotalMilliseconds; x = $next.x; y = $next.y; width = $next.width; height = $next.height }
 }
 
-function Connect {
-  $before = State; $null = Click-Words $apps '^Stream$' 30; $null = Wait-For 'the question' 15 { Find-Words $apps '^Connect to Probe desktop' }
+# -Button: the words on the card's button (a desktop left in full screen says so there).
+function Connect([string]$Button = '^Stream$') {
+  $before = State; $null = Click-Words $apps $Button 30; $null = Wait-For 'the question' 15 { Find-Words $apps '^Connect to Probe desktop' }
   $null = Click-Words $apps '^Connect$' 10; $at = Get-Date
   $null = Wait-For 'session.start at the Host' 20 { (State).starts -gt $before.starts }; $started = [int]((Get-Date) - $at).TotalMilliseconds
   $p = Moving 'connect' 20; $s = State
@@ -133,6 +134,26 @@ try {
     }
   }
   App-Step 'afterKill' { Connect }
+  # From 1.1.87 on a desktop opens the way its window was left: in full screen after full screen, with the stream started
+  # at that size (one size asked for, not the window's and then the screen's), and in a window again after its user went
+  # back to one. Maximize is full screen for a desktop's window; Ctrl+Alt+Shift+F12 leaves it.
+  App-Step 'fullScreen' {
+    if ([version]((Get-Item $app).VersionInfo.ProductVersion -replace '\+.*') -lt [version]'1.1.87') { return 'an app before 1.1.87' }
+    $window = Session-Window; if (-not $window) { throw 'no window of the desktop' }; $placed = [ProbeView]::Frame($window); $across = [Windows.Forms.Screen]::FromHandle($window).Bounds.Width
+    $wide = { param($p) $p.width -gt $across * 0.9 }
+    $shut = { $was = State; [void][ProbeView]::PostMessage((Session-Window), 0x10, [IntPtr]::Zero, [IntPtr]::Zero); Start-Sleep 1; [Probe.Keys]::Press(13, 0); $null = Wait-For 'session.stop at the Host' 10 { (State).stops -gt $was.stops } }
+    $before = State; [void][ProbeView]::ShowWindow($window, 3); $null = Wait-For 'the whole screen' 10 { [ProbeView]::FullScreen((Session-Window)) }
+    $entered = Moving 'full screen' 15 $wide; if ((State).starts -ne $before.starts) { throw 'a new session instead of the same one' }
+    & $shut; $null = Wait-For 'a card that opens in full screen' 10 { Find-Words $apps '^Streaming . full screen$' }; Save-Screen 'full-screen-card'
+    $sizes = @((State).resizes).Count; $full = Connect '^Streaming . full screen$'; $full.sizes = @((State).resizes).Count - $sizes; $full.covers = [ProbeView]::FullScreen((Session-Window)); $full.across = $across
+    if (-not $full.covers -or $full.sizes -ne 1 -or -not (& $wide $full.picture)) { throw "not in full screen from the start: $($full | ConvertTo-Json -Compress -Depth 6)" }
+    [Probe.Keys]::Chord(123, @(17, 18, 16)); $null = Wait-For 'a window again' 10 { -not [ProbeView]::FullScreen((Session-Window)) }; Start-Sleep 1; $back = [ProbeView]::Frame((Session-Window))
+    if ($back -ne $placed) { throw "back at $back, not at $placed" }
+    & $shut; $null = Wait-For 'a card that opens in a window' 10 { Find-Words $apps '^Stream$' }
+    $sizes = @((State).resizes).Count; $plain = Connect; $plain.sizes = @((State).resizes).Count - $sizes; $plain.place = [ProbeView]::Frame((Session-Window))
+    if ([ProbeView]::FullScreen((Session-Window)) -or $plain.place -ne $placed -or $plain.sizes -ne 1) { throw "not a window where it was left ($placed): $($plain | ConvertTo-Json -Compress -Depth 6)" }
+    [ordered]@{ entered = $entered; fullScreen = $full; window = $plain }
+  }
   # What "Uninstall" in Windows settings runs.
   App-Step 'remove' {
     $entry = Get-ItemProperty 'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall\MultitapClient'; if ($entry.UninstallString -notmatch '^"([^"]+)"\s*(.*)$') { throw $entry.UninstallString }

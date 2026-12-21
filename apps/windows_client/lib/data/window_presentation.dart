@@ -18,6 +18,11 @@ class WindowPresentation extends ChangeNotifier {
   /// while [maximizeToFullscreen] is on; the view decides to go fullscreen.
   VoidCallback? onMaximizeRequested;
 
+  /// session-mode-v1: the user left full screen with the release key
+  /// (Ctrl+Alt+Shift+F12), which the runner handles by itself. Not called
+  /// when the window is restored because it closes or its view goes away.
+  VoidCallback? onRestoredByUser;
+
   /// The user drags the window's border or caption (Windows' size/move
   /// loop); the remote view asks for the final size once it ends.
   bool sizeMoving = false;
@@ -53,6 +58,11 @@ class WindowPresentation extends ChangeNotifier {
           event is Map &&
           event['type'] == 'maximizeRequested') {
         onMaximizeRequested?.call();
+      } else if (!_disposed &&
+          _active == _lease &&
+          event is Map &&
+          event['type'] == 'restoredByUser') {
+        onRestoredByUser?.call();
       } else if (!_disposed &&
           _active == _lease &&
           event is Map &&
@@ -106,6 +116,7 @@ class WindowPresentation extends ChangeNotifier {
   void dispose() {
     _disposed = true;
     onMaximizeRequested = null;
+    onRestoredByUser = null;
     onSizeMove = null;
     unawaited(_subscription?.cancel());
     if (_active == _lease) {

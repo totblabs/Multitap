@@ -294,6 +294,15 @@ void pathRule() {
     require(r.gate.view().fallbacks == 1, "The return to WSS was not counted");
     require(r.over(media(1, false, 1, 50)) == Delivery::dropped && r.engine.count() == 4, "A UDP P-frame passed after WSS took over");
     require(r.wss(media(1, false, 1, 50)) == MediaPushResult::accepted && r.engine.count() == 5, "WSS stopped after its key frame"); }
+  // A stream run or a decoder that begins on WSS did not return to it: only leaving UDP in the middle of a run counts.
+  { Rig r; r.over(media(1, true, 1, 10)); r.gate.Stream(2, 2); r.gate.Attach(r.engine.offer());
+    require(r.wss(media(1, true, 2, 5)) == MediaPushResult::accepted && r.gate.view().active == 0 && !r.gate.view().fallbacks, "A new stream run that began on WSS was counted as a return to it");
+    require(r.over(media(1, true, 2, 6)) == Delivery::accepted && r.gate.view().active == 1, "UDP after the new run's first key frame");
+    require(r.wss(media(1, true, 2, 7)) == MediaPushResult::accepted && r.gate.view().active == 0 && r.gate.view().fallbacks == 1, "A return to WSS inside the new run was not counted"); }
+  { Rig r; r.over(media(1, true, 1, 10)); r.gate.Stream(1, 2); r.gate.Attach(r.engine.offer());
+    require(r.wss(media(1, true, 1, 5)) == MediaPushResult::accepted && r.gate.view().active == 0 && !r.gate.view().fallbacks, "A new decoder that began on WSS was counted as a return to it"); }
+  { Rig r; r.over(media(1, true, 1, 10)); r.gate.Stream(2, 2);
+    require(r.wss(media(1, true, 2, 5)) == MediaPushResult::accepted && r.gate.view().active == 0 && !r.gate.view().fallbacks, "A new epoch that began on WSS was counted as a return to it"); }
   // PTS must be newer than the last delivered, on either path, key frames included.
   { Rig r; require(r.over(media(1, true, 1, 100)) == Delivery::accepted, "First key");
     require(r.over(media(1, true, 1, 100)) == Delivery::dropped, "A repeat of the same PTS passed");

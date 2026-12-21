@@ -181,6 +181,7 @@ class RemoteView extends StatefulWidget {
     this.onConfigureDisplays,
     this.initialOptions = StreamOptions.recommended,
     this.initialDisplayMode = SessionDisplayMode.fullscreen,
+    this.onDisplayMode,
     this.pointerElapsed,
     this.windowActions,
     this.prepareDisplaysOnEntry = false,
@@ -269,6 +270,13 @@ class RemoteView extends StatefulWidget {
   final Future<void> Function()? onOpenConsole;
   final StreamOptions initialOptions;
   final SessionDisplayMode initialDisplayMode;
+
+  /// session-mode-v1: the user put this view in a window, in full screen or
+  /// over all monitors (the 화면 panel, maximize, Esc, ❐ on the bar, the
+  /// release key). Never called for [initialDisplayMode], nor when the view
+  /// goes away while in full screen: the launcher opens the desktop the same
+  /// way the next time.
+  final ValueChanged<SessionDisplayMode>? onDisplayMode;
   @visibleForTesting
   final Duration Function()? pointerElapsed;
   final SessionWindowActions? windowActions;
@@ -1068,6 +1076,7 @@ class _RemoteViewState extends State<RemoteView> with WidgetsBindingObserver {
         _allMonitorsAvailable = true;
       }
       _displayMode = target;
+      widget.onDisplayMode?.call(target);
       _presentationReady = true;
       _entryDisplaysPrepared = false;
       if (!dual) {
@@ -1152,6 +1161,7 @@ class _RemoteViewState extends State<RemoteView> with WidgetsBindingObserver {
       _displayMode = fullscreen
           ? SessionDisplayMode.fullscreen
           : SessionDisplayMode.windowed;
+      widget.onDisplayMode?.call(_displayMode);
       // Explicit mode selection retries a previously refused size. Wait for
       // native WM_SIZE/DPI metrics; do not resize to the old window's bounds.
       await WidgetsBinding.instance.endOfFrame;
@@ -3144,6 +3154,7 @@ class _RemoteViewState extends State<RemoteView> with WidgetsBindingObserver {
     GestureBinding.instance.pointerRouter.addGlobalRoute(_globalPointer);
     _presentation.addListener(_presentationChanged);
     _presentation.onMaximizeRequested = _maximizeRequested;
+    _presentation.onRestoredByUser = _restoredByUser;
     _presentation.onSizeMove = _sizeMoveChanged;
     if (_pointerControl) unawaited(_forgetPointerConfinement());
     if (_displayMode != SessionDisplayMode.allMonitors) {
@@ -4505,6 +4516,14 @@ class _RemoteViewState extends State<RemoteView> with WidgetsBindingObserver {
       return;
     }
     unawaited(_setDisplayMode(true));
+  }
+
+  /// The release key (Ctrl+Alt+Shift+F12) took the window out of full screen
+  /// in the runner; the window is restored there, not through
+  /// [_setDisplayMode].
+  void _restoredByUser() {
+    if (!mounted || _closingWindow) return;
+    widget.onDisplayMode?.call(SessionDisplayMode.windowed);
   }
 
   void _presentationChanged() {

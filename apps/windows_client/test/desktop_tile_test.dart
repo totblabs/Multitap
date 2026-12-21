@@ -639,8 +639,9 @@ void main() {
       await t.pumpAndSettle();
       await t.tap(find.byKey(const Key('stream-modes-pve-149')));
       await t.pumpAndSettle();
-      // Choosing a normal connection mode asks before opening and does not change
-      // the launcher's saved default for its ordinary main action.
+      // Choosing a connection mode asks before opening. session-mode-v1: the
+      // desktop then opens that way from its main button too.
+      expect(find.text('스트리밍 연결'), findsOneWidget);
       await t.tap(find.byKey(const Key('stream-mode-fullscreen')));
       await acceptStreamConnect(t, 'pve-149');
       await t.pumpAndSettle();
@@ -648,10 +649,24 @@ void main() {
       expect(find.byKey(const Key('connect-confirm-dialog')), findsNothing);
       expect(
         (await f.memory.load('https://vdi.example.com')).modeFor('pve-149'),
-        SessionDisplayMode.windowed,
+        SessionDisplayMode.fullscreen,
       );
-      expect(f.opened.single.toString(), 'pve-149:fullscreen');
+      expect(find.text('스트리밍 · 전체 화면'), findsOneWidget);
+      expect(find.text('스트리밍 연결'), findsNothing);
+      await t.tap(find.byKey(const Key('open-pve-149')));
+      await acceptStreamConnect(t, 'pve-149');
+      await t.pumpAndSettle();
+      expect(f.opened, hasLength(2));
+      expect(f.opened.last.mode, SessionDisplayMode.fullscreen);
+      // 창 모드 from the menu: a window, and from the main button again too.
+      await t.tap(find.byKey(const Key('stream-modes-pve-149')));
+      await t.pumpAndSettle();
+      await t.tap(find.byKey(const Key('stream-mode-windowed')));
+      await acceptStreamConnect(t, 'pve-149');
+      await t.pumpAndSettle();
+      expect(f.opened.last.toString(), 'pve-149:windowed');
       expect(find.text('스트리밍 연결'), findsOneWidget);
+      expect(find.text('스트리밍 · 전체 화면'), findsNothing);
       expect(
         (await f.memory.load('https://vdi.example.com')).modeFor('pve-149'),
         SessionDisplayMode.windowed,
@@ -659,7 +674,7 @@ void main() {
       await t.tap(find.byKey(const Key('open-pve-149')));
       await acceptStreamConnect(t, 'pve-149');
       await t.pumpAndSettle();
-      expect(find.text('스트리밍 · 전체 화면'), findsNothing);
+      expect(f.opened, hasLength(4));
       expect(f.opened.last.mode, SessionDisplayMode.windowed);
       // A right click shows both parts.
       await t.tapAt(
@@ -675,7 +690,7 @@ void main() {
       await t.tap(find.byKey(const Key('stream-mode-fullscreen')));
       await acceptStreamConnect(t, 'pve-149');
       await t.pumpAndSettle();
-      expect(f.opened, hasLength(3));
+      expect(f.opened, hasLength(5));
       expect(find.byKey(const Key('connect-confirm-dialog')), findsNothing);
       expect(f.opened.last.toString(), 'pve-149:fullscreen');
     },
