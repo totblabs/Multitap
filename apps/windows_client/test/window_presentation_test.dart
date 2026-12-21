@@ -21,8 +21,9 @@ void main() {
         messenger.setMockMethodCallHandler(events, null);
       });
       final presentation = WindowPresentation();
-      var requested = 0;
+      var requested = 0, restored = 0;
       presentation.onMaximizeRequested = () => requested++;
+      presentation.onRestoredByUser = () => restored++;
       await presentation.enter(fullscreen: false);
       await presentation.maximizeToFullscreen(true);
       expect(
@@ -42,6 +43,16 @@ void main() {
       await t.pump();
       expect(presentation.fullscreen, isTrue);
       expect(requested, 1);
+      // session-mode-v1: the window left full screen. Only the runner's own
+      // word says that its user did it with the release key.
+      await emit(false);
+      await t.pump();
+      expect(presentation.fullscreen, isFalse);
+      expect(restored, 0);
+      await emit({'type': 'restoredByUser'});
+      await t.pump();
+      expect(restored, 1);
+      expect(requested, 1);
       presentation.dispose();
       await t.pump();
       expect(
@@ -51,6 +62,9 @@ void main() {
       await emit({'type': 'maximizeRequested'});
       await t.pump();
       expect(requested, 1, reason: 'a disposed presentation ignores requests');
+      await emit({'type': 'restoredByUser'});
+      await t.pump();
+      expect(restored, 1, reason: 'and what the runner says of its window');
     },
   );
 }

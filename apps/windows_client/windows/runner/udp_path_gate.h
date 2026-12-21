@@ -40,7 +40,10 @@ class PathRule {
     return udp::acceptVideo(next, from, epoch, key, pts);
   }
   void commit(const udp::PathState& next) {
-    if (state_.active == udp::Path::udp && next.active == udp::Path::wss) ++fallbacks_;
+    // A return to WSS is the Host leaving UDP in the middle of a stream run. A new run
+    // and a new decoder begin on WSS by the contract: counted, each change of the window's
+    // size read as video lost on its way (11 of 30 stall rows in the field, 2026-12).
+    if (state_.delivered && next.epoch == state_.epoch && state_.active == udp::Path::udp && next.active == udp::Path::wss) ++fallbacks_;
     state_ = next;
   }
   // Audio has no path: it needs only a decoder that took this epoch's key frame.

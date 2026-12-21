@@ -201,6 +201,7 @@ Future<void> _mount(
   Future<Object?> Function(MethodCall call)? window,
   Future<RemoteSession> Function(StreamOptions options)? onReconnect,
   SessionWindowActions? windowActions,
+  ValueChanged<SessionDisplayMode>? onDisplayMode,
 }) async {
   tester.view.devicePixelRatio = 1;
   tester.view.physicalSize = size;
@@ -219,6 +220,7 @@ Future<void> _mount(
       home: RemoteView(
         machine: machine(1),
         initialDisplayMode: mode,
+        onDisplayMode: onDisplayMode,
         load: () async => stream.session,
         onReconnect: onReconnect,
         windowActions: windowActions,
@@ -601,6 +603,82 @@ void main() {
       } finally {
         await _unmount(tester, [stream]);
       }
+    },
+  );
+
+  testWidgets(
+    'session-mode-v1: the modes its user puts the view in are told; the one it opened in, a refused one and its end are not',
+    (tester) async {
+      final stream = _Stream(viewport: false);
+      final told = <SessionDisplayMode>[];
+      var refuse = false;
+      await _mount(
+        tester,
+        stream,
+        mode: SessionDisplayMode.windowed,
+        onDisplayMode: told.add,
+        window: (call) async => call.method != 'fullscreen'
+            ? null
+            : refuse
+            ? !(call.arguments as bool)
+            : call.arguments,
+      );
+      try {
+        await stream.firstFrame(tester);
+        expect(told, isEmpty, reason: 'The mode it opened in is no change.');
+        // Maximize (button, caption double-click, Win+Up).
+        await _native(tester, {'type': 'maximizeRequested'});
+        await tester.pump();
+        await tester.pump();
+        expect(told, [SessionDisplayMode.fullscreen]);
+        // 창 모드 in the 화면 panel.
+        await _openBar(tester);
+        await tester.tap(find.byKey(const Key('stream-menu-화면')));
+        await tester.pumpAndSettle();
+        await tester.tap(find.byKey(const Key('stream-windowed')));
+        await tester.pumpAndSettle();
+        expect(told, [
+          SessionDisplayMode.fullscreen,
+          SessionDisplayMode.windowed,
+        ]);
+        // A change the window refused is not one.
+        refuse = true;
+        await _native(tester, {'type': 'maximizeRequested'});
+        await tester.pump();
+        await tester.pump();
+        expect(told, hasLength(2));
+        refuse = false;
+        await tester.pump(const Duration(seconds: 5));
+        // Full screen again, then the release key: the runner restores the
+        // window by itself and says that its user did it.
+        await _native(tester, {'type': 'maximizeRequested'});
+        await tester.pump();
+        await tester.pump();
+        expect(told.last, SessionDisplayMode.fullscreen);
+        await _native(tester, false);
+        expect(told, hasLength(3), reason: 'A restore alone says nothing.');
+        await _native(tester, {'type': 'restoredByUser'});
+        expect(told, [
+          SessionDisplayMode.fullscreen,
+          SessionDisplayMode.windowed,
+          SessionDisplayMode.fullscreen,
+          SessionDisplayMode.windowed,
+        ]);
+        // Left in full screen: the restore of a closing window is not told.
+        await _native(tester, {'type': 'maximizeRequested'});
+        await tester.pump();
+        await tester.pump();
+        expect(told.last, SessionDisplayMode.fullscreen);
+        expect(told, hasLength(5));
+        expect(tester.takeException(), isNull);
+      } finally {
+        await _native(tester, false);
+        await _unmount(tester, [stream]);
+        await _native(tester, false);
+        await _native(tester, {'type': 'restoredByUser'});
+      }
+      expect(told, hasLength(5));
+      expect(told.last, SessionDisplayMode.fullscreen);
     },
   );
 
