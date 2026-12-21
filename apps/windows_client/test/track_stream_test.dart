@@ -147,6 +147,19 @@ class TrackMedia extends SessionMedia implements RemoteTrackMedia {
 
 Future<void> flush() => Future<void>.delayed(const Duration(milliseconds: 10));
 
+/// Waits until [done] holds, at most [limit]. For work that runs on real
+/// timers: on a busy machine a retry due within 60 ms and a tick due every
+/// second came later than a fixed wait (GitHub, 2026-12-22).
+Future<void> until(
+  bool Function() done, {
+  Duration limit = const Duration(seconds: 10),
+}) async {
+  final watch = Stopwatch()..start();
+  while (!done() && watch.elapsed < limit) {
+    await Future<void>.delayed(const Duration(milliseconds: 5));
+  }
+}
+
 void main() {
   test('Explicit HTTP track negotiation sends only the assigned desktop request and never retries as composite', () async {
     final client = ApiClient()..responses.add((200, response()));
@@ -744,7 +757,10 @@ void main() {
       isEmpty,
     );
     media.currentStats = trackStats();
-    await Future<void>.delayed(const Duration(milliseconds: 1050));
+    // The next statistics tick (one a second, on a real timer) sends it.
+    await until(
+      () => socket.sent.any((e) => e['type'] == 'stream.tracks.ready'),
+    );
     expect(
       socket.sent.where((e) => e['type'] == 'stream.tracks.ready'),
       hasLength(1),

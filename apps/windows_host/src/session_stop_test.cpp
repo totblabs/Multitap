@@ -15,15 +15,16 @@ struct SessionStopTestAccess {
   }
   // A track control sent while the stream's worker pipe is `pipe` (the tunnel's receiving thread).
   static void trackControl(ServiceBridge& bridge,HANDLE pipe,const std::string& id){
-    bridge.id_=id;bridge.stopped_=false;bridge.stopping_=false;bridge.pipe_=pipe;
+    bridge.id_=id;bridge.stopped_=false;bridge.stopping_=false;WorkerPipeUse::Published published(bridge.pipe_,pipe);
     bridge.trackControl("{\"type\":\"input.reset\",\"sessionId\":"+jsonQuote(id)+'}',id,true);
-    bridge.pipe_=nullptr;
   }
-  // A running stream whose worker's pipe is `pipe`, with the stream's own command queue or without one.
+  // A running stream whose worker's pipe is `pipe`, with the stream's own command queue or without one. One at a time:
+  // what the stream's thread holds while it runs (pipe-withdrawn-v1) is kept here between the two calls.
+  static inline std::unique_ptr<WorkerPipeUse::Published> published_;
   static void commandsBegin(ServiceBridge& bridge,HANDLE pipe,const std::string& id,bool queued){
-    bridge.id_=id;bridge.stopped_=false;bridge.stopping_=false;bridge.streaming_=true;bridge.pipe_=pipe;if(queued)bridge.commandsBegin(pipe,false);
+    bridge.id_=id;bridge.stopped_=false;bridge.stopping_=false;bridge.streaming_=true;published_=std::make_unique<WorkerPipeUse::Published>(bridge.pipe_,pipe);if(queued)bridge.commandsBegin(pipe,false);
   }
-  static void commandsEnd(ServiceBridge& bridge){bridge.commandsEnd();bridge.pipe_=nullptr;bridge.streaming_=false;bridge.stopped_=true;}
+  static void commandsEnd(ServiceBridge& bridge){bridge.commandsEnd();published_.reset();bridge.streaming_=false;bridge.stopped_=true;}
   static bool relayCommand(ServiceBridge& bridge,HANDLE pipe,const std::string& line){return bridge.workerCommand(pipe,line);}
   static bool clipboardCommand(ServiceBridge& bridge,HANDLE pipe,const std::string& line){return bridge.clipboardCommand(pipe,line);}
   static void stopping(ServiceBridge& bridge){bridge.stopping_=true;}
@@ -178,6 +179,9 @@ void serviceCases(){
   SessionStopTestAccess::state(service,otherId,true);
   const auto rejected=service.stopSession(stopSessionId);
   stopCheck(rejected.workerQuiescent&&rejected.profileRestored&&SessionStopTestAccess::sameCurrent(service,otherId),"Unstarted rejection stranded its reservation");
+  // refused-stop-v1: a refused start that named the session this service had started does not hide that session.
+  {ServiceBridge started(Credentials{});SessionStopTestAccess::v2Stream(started,stopSessionId,true);SessionStopTestAccess::rejected(started,stopSessionId);
+    stopCheck(started.stopSession(stopSessionId).profileRequired&&started.stoppedSession(stopSessionId).profileRequired,"A refused repeat of a start hid the session this service had started");}
   // boot-ready-v1: a readiness change wakes the service loop at once (it used to
   // wait for the loop's next one-second pass before announcing capabilities).
   {ServiceBridge woken(Credentials{});WinHandle wake(CreateEventW(nullptr,FALSE,FALSE,nullptr));stopCheck(wake.value!=nullptr,"Own wake event unavailable");woken.readinessWake(wake.value);
@@ -295,6 +299,13 @@ void qemuHoldModelCases(){
     Json packet;const auto send=[&](bool text,std::vector<uint8_t> bytes){stopCheck(text,"QEMU model packet was not text");packet=JsonParser::parse(std::string(bytes.begin(),bytes.end()));};
     bridge.start(JsonParser::parse("{\"type\":\"session.start\",\"mode\":\"stream\",\"sessionId\":"+jsonQuote(stopSessionId)+'}'),send);
     stopCheck(packet.get("type").string()=="stream.unavailable"&&packet.get("reason").string()=="host_maintenance","Pending or held QEMU admitted a stream before release");
+    // held-end-v1: the refusal is kept for a Broker whose channel went at that moment, under its own session only.
+    {AgentBridge& asked=bridge;const auto kept=asked.ownEnd(stopSessionId);stopCheck(kept&&JsonParser::parse(*kept).get("type").string()=="stream.unavailable"&&JsonParser::parse(*kept).get("sessionId").string()==stopSessionId&&JsonParser::parse(*kept).get("reason").string()=="host_maintenance"&&!asked.ownEnd(otherId),"A refused start's word was not kept for the Broker that takes the session back");}
+    // refused-stop-v1: the Broker's stop of that refused session, and its later question, are answered as a session
+    // that never ran here: quiet as soon as the console's own worker is. Answered as an unknown one (never quiescent),
+    // the Broker held its cleanup barrier after the console had gone.
+    for(const auto& stopped:{bridge.stopSession(stopSessionId),bridge.stoppedSession(stopSessionId)})
+      stopCheck(stopped.workerQuiescent==finished&&!stopped.profileRequired&&stopped.profileRestored==finished,"The stop of a start refused under a QEMU console did not follow the console's worker");
     if(finished){
       const auto deadline=SessionStopTestAccess::holdDeadline(bridge);bridge.qemuConsoleControl(command("host.qemu-console.status",key),send);
       stopCheck(packet.get("ok").boolean()&&packet.get("workerQuiescent").boolean()&&SessionStopTestAccess::holding(bridge),"Finished/quiet worker lost its active display hold");
@@ -308,6 +319,7 @@ void qemuHoldModelCases(){
       stopCheck(bridge.hostUpdateSessionActive(),"Pending cancelled worker was treated as quiescent");SessionStopTestAccess::completeQemuModel(bridge);
       bridge.qemuConsoleControl(command("host.qemu-console.status",key),send);
       stopCheck(packet.get("workerQuiescent").boolean()&&packet.get("reason").string()=="qemu_console_cancelled","Exact late model completion did not provide release proof");
+      {const auto later=bridge.stoppedSession(stopSessionId);stopCheck(later.workerQuiescent&&!later.profileRequired&&later.profileRestored,"The stop of the refused start stayed open after the console's worker had gone");}
     }
     stopCheck(!bridge.hostUpdateSessionActive(),"Quiet release left the Host update/idle gate latched");
     bridge.start(JsonParser::parse("{\"type\":\"session.start\",\"mode\":\"stream\",\"sessionId\":"+jsonQuote(stopSessionId)+'}'),send);
