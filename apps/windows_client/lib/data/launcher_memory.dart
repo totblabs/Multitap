@@ -23,9 +23,6 @@ enum LauncherView {
       values.where((view) => view.name == value).firstOrNull ?? cards;
 }
 
-/// Per-user launcher conveniences: the last desktop opened on each server and
-/// local view choices. Connection modes are never remembered for the next open.
-/// Never keeps credentials, tokens or screen content.
 /// The 분류 chip, the 상태 and 구분 filters and the sort one account last
 /// chose (never the search text), and the group sections it folded.
 class OrganizePreference {
@@ -80,6 +77,9 @@ class OrganizePreference {
   }
 }
 
+/// Per-user launcher conveniences: the last desktop opened on each server, the
+/// desktops whose window was left in full screen (session-mode-v1) and local
+/// view choices. Never keeps credentials, tokens or screen content.
 class LauncherPreferences {
   const LauncherPreferences({
     this.lastDesktop,
@@ -90,8 +90,17 @@ class LauncherPreferences {
     this.smallCards = false,
   }) : _legacyView = view;
   final String? lastDesktop;
-  // Legacy constructor input only; never used as a connection default or saved.
+
+  /// session-mode-v1: how each desktop's window was left, by desktop id. A
+  /// desktop opens that way again, so its stream starts at the size its user
+  /// works at: in the field half of all connections were put in full screen
+  /// within seconds, and each of those started the stream a second time
+  /// (about a second without a moving picture). Only full screen counts
+  /// ([modeFor]); anything else opens in a window.
   final Map<String, SessionDisplayMode> modes;
+
+  /// More desktops than one person opens; beyond it the oldest is forgotten.
+  static const mostModes = 256;
   // Keep old serialized names/API inputs readable, while every launcher uses
   // the one responsive card layout selected by the user.
   final LauncherView _legacyView;
@@ -131,16 +140,57 @@ class LauncherPreferences {
         smallCards: smallCards,
       );
 
-  SessionDisplayMode modeFor(String desktopId) => SessionDisplayMode.windowed;
+  /// What the ordinary connection opens [desktopId] in: full screen or a
+  /// window, whichever of the two its window was in last. "모든 모니터" is
+  /// never the answer and changes nothing here: it needs two monitors and a
+  /// Host that streams two outputs, which the launcher checks when it is
+  /// chosen, so it stays a choice of its own each time.
+  SessionDisplayMode modeFor(String desktopId) =>
+      modes[desktopId] == SessionDisplayMode.fullscreen
+      ? SessionDisplayMode.fullscreen
+      : SessionDisplayMode.windowed;
 
+  /// The user opened [desktopId] in [mode].
   LauncherPreferences opened(String desktopId, SessionDisplayMode mode) =>
-      LauncherPreferences(
-        lastDesktop: desktopId,
-        organize: organize,
-        view: view,
-        showPreviews: showPreviews,
-        smallCards: smallCards,
-      );
+      _with(lastDesktop: desktopId, modes: _left(desktopId, mode));
+
+  /// The user put the open window of [desktopId] in [mode]. The same object
+  /// when that changes nothing to remember.
+  LauncherPreferences left(String desktopId, SessionDisplayMode mode) =>
+      mode == SessionDisplayMode.allMonitors || modeFor(desktopId) == mode
+      ? this
+      : _with(lastDesktop: lastDesktop, modes: _left(desktopId, mode));
+
+  Map<String, SessionDisplayMode> _left(
+    String desktopId,
+    SessionDisplayMode mode,
+  ) {
+    final next = {
+      for (final entry in modes.entries)
+        if (entry.value == SessionDisplayMode.fullscreen &&
+            (entry.key != desktopId || mode == SessionDisplayMode.allMonitors))
+          entry.key: entry.value,
+    };
+    if (mode == SessionDisplayMode.fullscreen) {
+      next[desktopId] = SessionDisplayMode.fullscreen;
+    }
+    while (next.length > mostModes) {
+      next.remove(next.keys.first);
+    }
+    return Map.unmodifiable(next);
+  }
+
+  LauncherPreferences _with({
+    required String? lastDesktop,
+    required Map<String, SessionDisplayMode> modes,
+  }) => LauncherPreferences(
+    lastDesktop: lastDesktop,
+    modes: modes,
+    organize: organize,
+    view: view,
+    showPreviews: showPreviews,
+    smallCards: smallCards,
+  );
 }
 
 abstract class LauncherMemory {
@@ -346,8 +396,22 @@ class FileLauncherMemory
         ).migrated();
       }
     }
+    // session-mode-v1: the ids of the desktops left in full screen. The
+    // `modes` key of clients before 2026-11 is not read: what it held was the
+    // mode a desktop was opened in, long ago.
+    final modes = <String, SessionDisplayMode>{};
+    final rawFullscreen = entry['fullscreen'];
+    if (rawFullscreen is List) {
+      for (final id in rawFullscreen) {
+        if (id is String && _id.hasMatch(id)) {
+          modes[id] = SessionDisplayMode.fullscreen;
+        }
+        if (modes.length >= LauncherPreferences.mostModes) break;
+      }
+    }
     return LauncherPreferences(
       lastDesktop: last is String && _id.hasMatch(last) ? last : null,
+      modes: modes,
       organize: organize,
       view: LauncherView.fromName(entry['view']),
       showPreviews: entry['showPreviews'] != false,
@@ -364,6 +428,13 @@ class FileLauncherMemory
       if (preferences.smallCards) 'cards': 'small',
       if (preferences.lastDesktop != null)
         'lastDesktop': preferences.lastDesktop,
+      if (preferences.modes.values.contains(SessionDisplayMode.fullscreen))
+        'fullscreen': [
+          for (final entry in preferences.modes.entries)
+            if (entry.value == SessionDisplayMode.fullscreen &&
+                _id.hasMatch(entry.key))
+              entry.key,
+        ],
       if (preferences.organize.isNotEmpty)
         'organize': {
           for (final entry in preferences.organize.entries)

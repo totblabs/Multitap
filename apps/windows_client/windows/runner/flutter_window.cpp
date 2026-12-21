@@ -536,6 +536,27 @@ void FlutterWindow::ConfigureSessionWindows() {
       result->Success(V(true));
       return;
     }
+    if (call.method_name() == "displayMode") {
+      // session-mode-v1: how its user left this remote window, for the
+      // launcher's next ordinary connection. The desktop and the server are
+      // the ones this window was opened for (its key), never a name its own
+      // engine sends.
+      const auto* args = std::get_if<M>(call.arguments());
+      if (!session_owner_ || !session_bootstrapped_ || !session_owner_->GetHandle() ||
+          !session_owner_->sessions_channel_ || session_owner_->authentication_retired_) {
+        result->Error("not_session_window", "A live session owner is required."); return;
+      }
+      const auto* mode = args ? CredentialArgument(*args, "mode") : nullptr;
+      const auto named = multitap::session_place::Named(session_key_);
+      if (!mode || (*mode != "windowed" && *mode != "fullscreen" && *mode != "allMonitors") || !named) {
+        result->Error("invalid_arguments", "A display mode is required."); return;
+      }
+      session_owner_->sessions_channel_->InvokeMethod("displayModeChanged", std::make_unique<V>(M{
+          {V("origin"), V(std::string(named->first))}, {V("desktopId"), V(std::string(named->second))},
+          {V("mode"), V(*mode)}}));
+      result->Success();
+      return;
+    }
     if (call.method_name()=="humanActivity" || call.method_name()=="authenticationEnded") {
       const auto* args=std::get_if<M>(call.arguments());
       const auto* owner=args?CredentialArgument(*args,"owner"):nullptr;
@@ -2066,7 +2087,14 @@ FlutterWindow::MessageHandler(HWND hwnd, UINT const message,
   if ((message == WM_HOTKEY && wparam == 4312) || message == WM_APP + 180) {
     if (remote_input_) remote_input_->Capture(nullptr, false);
     if (cursor_presenter_) cursor_presenter_->Refresh();
+    // session-mode-v1: only here did the user leave full screen; the restore
+    // of a closing window says nothing about how they want it next time.
+    const bool left_fullscreen = presentation_.fullscreen();
     RestorePresentation();
+    if (left_fullscreen && !presentation_.fullscreen() && window_sink_) {
+      using V = flutter::EncodableValue;
+      window_sink_->Success(V(flutter::EncodableMap{{V("type"), V("restoredByUser")}}));
+    }
     return 0;
   }
   if (message == WM_ACTIVATEAPP && flutter_controller_) {
