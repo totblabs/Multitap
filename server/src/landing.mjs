@@ -34,6 +34,7 @@ const words = {
     skip: '본문으로 건너뛰기', shortcuts: '바로 가기', admin: '관리자 페이지',
     getTitle: 'Multitap 앱 받기', getLead: '이 서버에 접속할 앱을 받으세요. 아이디와 비밀번호는 관리자에게 받으세요.',
     helpBefore: '설치할 때 Windows 경고가 뜨면: ', help: '설치 도움말', helpUrl: 'https://multitap.me/ko/install#edge',
+    adminBefore: '관리자용 · 데스크톱에 설치하는 ', hostGet: (title, version) => `${title} ${version} 받기`,
     aboutBefore: 'Multitap 소개와 설치 안내: ', aboutUrl: 'https://multitap.me',
     downloadTitle: '다운로드 · Multitap', downloadDescription: '이 Multitap 서버에 게시된 Windows 클라이언트, Host와 Android 앱의 최신 설치 파일이에요.',
     missingTitle: '아직 게시된 파일이 없어요', missingLead: title => `이 서버에 ${title} 설치 파일이 아직 게시되지 않았어요.<br>서버 관리자에게 문의하세요.`,
@@ -49,6 +50,7 @@ const words = {
     skip: 'Skip to content', shortcuts: 'Shortcuts', admin: 'Admin console',
     getTitle: 'Get the Multitap apps', getLead: 'Get the apps to connect to this server. Your administrator gives you a username and password.',
     helpBefore: 'Windows warning while installing? ', help: 'Install help', helpUrl: 'https://multitap.me/en/install#edge',
+    adminBefore: 'For administrators · to install on each desktop: ', hostGet: (title, version) => `Get ${title} ${version}`,
     aboutBefore: 'About Multitap and install guides: ', aboutUrl: 'https://multitap.me/en',
     downloadTitle: 'Download · Multitap', downloadDescription: 'The newest installers of the Windows client, Host and Android app published on this Multitap server.',
     missingTitle: 'No file published yet', missingLead: title => `The ${title} installer is not published on this server yet.<br>Ask your server administrator.`,
@@ -115,6 +117,17 @@ function addressTransport(origin, w) {
   } catch { return ''; }
 }
 
+// One line for administrators under the apps: the newest Host installer. The cards stay the two apps the
+// people who connect install (2026-11-17: three cards left them guessing which one was theirs); an
+// administrator setting up a desktop gets the Host here without signing in (2026-12-21). Not on a phone,
+// a tablet or a Mac, where nobody installs a Host, and absent while no Host is published.
+function hostLine(releases, platform, lang, w) {
+  const file = platform === 'android' || platform === 'apple' ? null : latestWindows(releases, 'host');
+  if (!file) return '';
+  const title = productsFor(lang).host.title, size = formatSize(file.size);
+  return `<p class="dl-help dl-admin" data-product="host">${icon('lock')}<span>${w.adminBefore}<a href="${escapeHtml(file.url)}" download aria-label="${escapeHtml(w.downloadLabel(title, file.version, size))}">${escapeHtml(w.hostGet(title, file.version))}</a>${size ? ` · ${escapeHtml(size)}` : ''}</span></p>`;
+}
+
 function downloadSection(releases, origin, platform, lang = 'ko') {
   const w = say(lang), choices = downloadChoices(releases, { platform, lang, apps: true });
   const note = platform === 'android' && !choices.some(choice => choice.key === 'android') ? w.androidMissing : platform === 'apple' || platform === 'other' ? w[platform] : '';
@@ -125,6 +138,7 @@ function downloadSection(releases, origin, platform, lang = 'ko') {
     </div></div>
     <p class="dl-help">${icon('info')}<span>${w.helpBefore}<a href="${w.helpUrl}">${w.help}</a></span></p>
     <div class="dl-server">${icon('link')}<span class="dl-server-label">${w.serverAddress}</span><span class="dl-server-transport">${escapeHtml(addressTransport(origin, w))}</span><span class="dl-server-box"><code>${escapeHtml(origin)}</code>${copyButton(origin, w.copyAddress, w)}</span></div>
+    ${hostLine(releases, platform, lang, w)}
   </section>`;
 }
 
@@ -163,7 +177,7 @@ const hero = ({ title, lead, compact = false }) => `    <section class="hero${co
     </section>`;
 // GET / and GET /download for browsers: the apps for the people who use this
 // server, newest published file per product, its short link and the server
-// address to type. Public: product, version, this server's address and the
+// address to type, then one line with the Host for administrators. Public: product, version, this server's address and the
 // published release catalog only. No account, VM, session, credential or
 // deployment detail. What Multitap is lives on multitap.me.
 function downloadPage({ title, version, publicOrigin, releases, userAgent, lang }) {
