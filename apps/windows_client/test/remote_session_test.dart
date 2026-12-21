@@ -99,6 +99,19 @@ const info = {
   'height': 720,
 };
 Future<void> flush() => Future<void>.delayed(const Duration(milliseconds: 5));
+
+/// Waits until [done] holds, at most [limit]. For work that runs on real
+/// timers: on a busy machine a retry due within 60 ms and a tick due every
+/// second came later than a fixed wait (GitHub, 2026-12-22).
+Future<void> until(
+  bool Function() done, {
+  Duration limit = const Duration(seconds: 10),
+}) async {
+  final watch = Stopwatch()..start();
+  while (!done() && watch.elapsed < limit) {
+    await Future<void>.delayed(const Duration(milliseconds: 5));
+  }
+}
 Uint8List packet() =>
     Uint8List.fromList([1, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 0x65]);
 
@@ -486,7 +499,8 @@ void main() {
     socket.incoming
       ..add(first)
       ..add(second);
-    await Future<void>.delayed(const Duration(milliseconds: 60));
+    // The retries wait 1, 2 and 4 ms on real timers (up to 16 ms each on Windows).
+    await until(() => media.packets.length == 2);
     expect(media.fullAnswers, 3);
     expect(media.packets, [first, second]);
     expect(session.closed, isFalse);

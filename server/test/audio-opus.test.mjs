@@ -73,11 +73,17 @@ async function fixture(t) {
     const start = await hostSocket.take(value => value.type === 'session.start');
     return { response, controller, start, sessionId: response.body.sessionId };
   }
-  return { call, alice, host, connect, stream };
+  // A Host channel that has said nothing yet. A Host that knows capabilities-v1 names it when it dials.
+  async function channel(headers = {}) {
+    const enrolled = await call('/hosts/enroll', { method: 'POST', data: { code, hostname: 'Fixture VM', machineUuid, version: '1.1.96' } });
+    assert.equal(enrolled.status, 201);
+    return socket(wsUrl('/api/v1/hosts/channel'), 'Host ' + enrolled.body.hostToken, headers);
+  }
+  return { call, alice, host, channel, connect, stream };
 }
-async function socket(url, authorization) {
+async function socket(url, authorization, headers = {}) {
   return new Promise((resolve, reject) => {
-    const ws = new WebSocket(url, { headers: { Authorization: authorization }, perMessageDeflate: false });
+    const ws = new WebSocket(url, { headers: { Authorization: authorization, ...headers }, perMessageDeflate: false });
     ws.once('error', reject);
     ws.once('open', () => {
       const queue = [], waiters = [];
@@ -98,6 +104,8 @@ async function socket(url, authorization) {
   });
 }
 const closed = ws => new Promise(resolve => { if (ws.readyState === WebSocket.CLOSED) resolve(); else ws.once('close', resolve); });
+// The same with a limit: a channel that wrongly stays open fails its test instead of holding the run.
+const closedSoon = (ws, ms = 3000) => new Promise((resolve, reject) => { const timer = setTimeout(() => reject(new Error('the channel stayed open')), ms); closed(ws).then(() => { clearTimeout(timer); resolve(); }); });
 async function barrier(host, controller, id) { host.json({ type: 'pong', id }); await controller.take(value => value.type === 'pong' && value.id === id); }
 const audioPackets = controller => controller.queue.filter(value => Buffer.isBuffer(value) && value[0] === 2);
 
@@ -176,7 +184,7 @@ test('A PCM session refuses Opus stream info', async t => {
   const f = await f_host(t, opusHost);
   const { controller } = await f.stream(f.hostSocket, {});
   f.hostSocket.json(info('opus'));
-  await closed(f.hostSocket);
+  await closedSoon(f.hostSocket);
   assert.equal((await controller.take(value => value.type === 'session.ended')).reason, 'invalid_stream_info');
 });
 
@@ -191,7 +199,42 @@ test('A released Host: not granted, and its audio is still held to whole PCM fra
   f.hostSocket.json(info('s16le')); await controller.take(value => value.type === 'stream.info');
   f.hostSocket.send(video()); await controller.take(value => Buffer.isBuffer(value) && value[0] === 1);
   f.hostSocket.send(opus(0, 2000));
-  await closed(f.hostSocket);
+  await closedSoon(f.hostSocket);
+});
+
+// A Host's worker goes on streaming through a lost channel (host-resume-v1). On the new channel a sound packet can
+// leave before the Host's capabilities do, and the broker dropped the channel for it: the Host had to dial once more.
+const named = { 'X-Multitap-Host-Protocol': 'capabilities-v1' };
+test('A sound packet that leaves before the capabilities of a new channel does not close it', async t => {
+  const f = await fixture(t);
+  const ws = await f.channel(named);
+  ws.send(opus(0, 1000)); ws.send(pcm(1010)); ws.send(video());
+  ws.json({ type: 'host.capabilities', capabilities: opusHost });
+  assert.equal((await ws.take(value => value.type === 'host.capabilities.ack')).accepted, true, 'the channel read all three and is still there');
+  // The same channel then streams Opus as granted.
+  const { response, controller } = await f.stream(ws, asked);
+  assert.equal(response.body.audioCodecProtocol, 'audio-opus-v1');
+  ws.json(info('opus')); await controller.take(value => value.type === 'stream.info');
+  ws.send(video()); await controller.take(value => Buffer.isBuffer(value) && value[0] === 1);
+  ws.send(opus(1, 2000));
+  assert.equal((await controller.take(value => Buffer.isBuffer(value) && value[0] === 2)).length, 12 + 163);
+});
+
+test('A Host that names no capabilities protocol is not waited for: whole PCM frames only, from its first packet', async t => {
+  const f = await fixture(t);
+  const released = await f.channel();
+  released.send(pcm(1000)); released.send(opus(0, 1010));
+  await closedSoon(released);
+});
+
+test('Once the capabilities are known they decide, also on a channel that was waited for', async t => {
+  const f = await fixture(t);
+  const pcmOnly = await f.channel(named);
+  pcmOnly.send(opus(0, 1000));
+  pcmOnly.json({ type: 'host.capabilities', capabilities: releasedHost });
+  assert.equal((await pcmOnly.take(value => value.type === 'host.capabilities.ack')).accepted, true);
+  pcmOnly.send(opus(1, 1010));
+  await closedSoon(pcmOnly);
 });
 
 test('Other values of the connect field are neither refused nor granted', async t => {

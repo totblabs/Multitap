@@ -1222,6 +1222,7 @@ export default {
   "labels.clientCodes.authorization_revoked": "권한 해제됨",
   "labels.clientCodes.relay_closed": "중계 연결 끊김",
   "labels.clientCodes.host_timeout": "Host 응답 시간 초과",
+  "labels.clientCodes.host_redial": "응답 없던 연결을 새 연결로 바꿈",
   "labels.clientCodes.loopback_error": "로컬 연결 오류",
   "labels.clientCodes.client_backpressure": "클라이언트 전송 지연",
   "labels.clientCodes.viewport_frame_timeout": "해상도 화면 시간 초과",
