@@ -223,12 +223,21 @@ class _PendingNative extends Fake implements NativeClipboardBridge {
 
   /// Remote arms that fail before one succeeds.
   int armFailures = 0;
+
+  /// While set, a remote arm waits here inside its native call; [arming]
+  /// counts the ones that got this far.
+  Completer<void>? armGate;
+  int arming = 0;
   @override
   Future<int> observePendingSequence(String owner, {required int epoch}) async {
     this.owner = owner;
     if (armFailures > 0) {
       armFailures--;
       throw PlatformException(code: 'clipboard_busy');
+    }
+    if (armGate case final gate?) {
+      arming++;
+      await gate.future;
     }
     return sequence;
   }
@@ -993,6 +1002,103 @@ void main() {
       ];
       expect(epochs.last, greaterThan(f.epoch));
       await observe(tester, f.socket, epochs.last, sequence: 42);
+      await until(tester, () => sent(f.socket, 'clipboard.read').isNotEmpty);
+      expect(f.bridge.lease?.sourceSequence, 42);
+    },
+    variant: TargetPlatformVariant.only(TargetPlatform.windows),
+  );
+  pendingTestWidgets(
+    'a second change of this PC\'s clipboard while the watch is starting over does not leave the watch off',
+    (tester) async {
+      final f = await connect(tester, toRemote: true);
+      await until(tester, () => f.bridge.captures.isNotEmpty);
+      await tester.pump(const Duration(milliseconds: 10));
+      // A program writes this PC's clipboard in two steps. The second arrives
+      // while the watch of the desktop is starting over for the first.
+      final gate = f.bridge.armGate = Completer<void>();
+      f.bridge.copyLocal();
+      f.bridge.changesController.add(
+        ClipboardChange(f.bridge.owner!, f.bridge.sequence),
+      );
+      await until(tester, () => f.bridge.arming == 1);
+      f.bridge.copyLocal();
+      f.bridge.changesController.add(
+        ClipboardChange(f.bridge.owner!, f.bridge.sequence),
+      );
+      f.bridge.armGate = null;
+      gate.complete();
+      List<int> epochs() => [
+        for (final watch in sent(f.socket, 'clipboard.watch'))
+          if (watch['enabled'] == true) watch['watchEpoch'] as int,
+      ];
+      await until(tester, () => epochs().last > f.epoch);
+      expect(f.session.error, isNot('clipboard_watch_unavailable'));
+      // The start the second change ended was never told to the Host.
+      expect(epochs(), hasLength(2));
+      await observe(tester, f.socket, epochs().last, sequence: 42);
+      await until(tester, () => sent(f.socket, 'clipboard.read').isNotEmpty);
+      expect(f.bridge.lease?.sourceSequence, 42);
+    },
+    variant: TargetPlatformVariant.only(TargetPlatform.windows),
+  );
+  pendingTestWidgets(
+    'a change of this PC\'s clipboard seen while the window comes back does not leave the watch off',
+    (tester) async {
+      final f = await connect(tester, toRemote: true);
+      await until(tester, () => f.bridge.captures.isNotEmpty);
+      await f.session.setSharingActive(false);
+      // Past the grace: the watch went off, and coming back starts a new one.
+      await tester.pump(const Duration(seconds: 3));
+      final gate = f.bridge.armGate = Completer<void>();
+      final back = f.session.setSharingActive(true);
+      await until(tester, () => f.bridge.arming == 1);
+      f.bridge.copyLocal();
+      f.bridge.changesController.add(
+        ClipboardChange(f.bridge.owner!, f.bridge.sequence),
+      );
+      f.bridge.armGate = null;
+      gate.complete();
+      await back;
+      List<int> epochs() => [
+        for (final watch in sent(f.socket, 'clipboard.watch'))
+          if (watch['enabled'] == true) watch['watchEpoch'] as int,
+      ];
+      await until(tester, () => epochs().last > f.epoch);
+      expect(f.session.error, isNot('clipboard_watch_unavailable'));
+      await observe(tester, f.socket, epochs().last, sequence: 42);
+      await until(tester, () => sent(f.socket, 'clipboard.read').isNotEmpty);
+      expect(f.bridge.lease?.sourceSequence, 42);
+    },
+    variant: TargetPlatformVariant.only(TargetPlatform.windows),
+  );
+  pendingTestWidgets(
+    'a watch that was starting over when the window was left is told to the Host, and coming back keeps it',
+    (tester) async {
+      final f = await connect(tester, toRemote: true);
+      await until(tester, () => f.bridge.captures.isNotEmpty);
+      await tester.pump(const Duration(milliseconds: 10));
+      f.bridge.captures.clear();
+      final gate = f.bridge.armGate = Completer<void>();
+      f.bridge.copyLocal();
+      f.bridge.changesController.add(
+        ClipboardChange(f.bridge.owner!, f.bridge.sequence),
+      );
+      await until(tester, () => f.bridge.arming == 1);
+      // The copy itself was read to be sent meanwhile.
+      await until(tester, () => f.bridge.captures.isNotEmpty);
+      final left = f.session.setSharingActive(false);
+      f.bridge.armGate = null;
+      gate.complete();
+      await left;
+      List<int> epochs() => [
+        for (final watch in sent(f.socket, 'clipboard.watch'))
+          if (watch['enabled'] == true) watch['watchEpoch'] as int,
+      ];
+      // Within the grace the watch is still on: the Host learns the one that waits now.
+      await until(tester, () => epochs().last > f.epoch);
+      await f.session.setSharingActive(true);
+      await tester.pump(const Duration(milliseconds: 20));
+      await observe(tester, f.socket, epochs().last, sequence: 42);
       await until(tester, () => sent(f.socket, 'clipboard.read').isNotEmpty);
       expect(f.bridge.lease?.sourceSequence, 42);
     },

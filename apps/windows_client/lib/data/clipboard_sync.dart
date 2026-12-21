@@ -18,7 +18,8 @@ abstract final class ClipboardIgnored {
       notStarted = 4,
       readAfterLeaving = 5,
       gaveUp = 6,
-      superseded = 7;
+      superseded = 7,
+      refused = 8;
 }
 
 /// Only sequence metadata is observed. Content capture remains serialized by
@@ -38,6 +39,7 @@ class ClipboardSync {
     this.receiveSettledRemote,
     this.receiveObservedRemote,
     this.armRemote,
+    this.remoteArmed,
     this.onLocalCopy,
     this.onLocalChange,
     this.onLocalRendered,
@@ -275,6 +277,13 @@ class ClipboardSync {
   final Future<void> Function(int expectedSequence, bool settled)?
   receiveObservedRemote;
   final Future<void> Function()? armRemote;
+
+  /// Whether the watch [armRemote] started is still the one that waits. False:
+  /// something newer ended that start before it had armed anything (a copy of
+  /// this PC seen meanwhile, or a watch being turned off). Nothing failed, and
+  /// the Host is not told a watch that does not wait. Without it every start
+  /// that returns counts as armed.
+  final bool Function()? remoteArmed;
   final void Function()? onLocalCopy;
 
   /// Before [onLocalCopy], with how the change was seen (see _changedLocal):
@@ -418,11 +427,18 @@ class ClipboardSync {
                 (!_initializationRecovery || remoteWasReady))) {
           initializationStage = 2;
           final wanted = _rearmWanted;
+          // Until the Host is told the new watch, the one it runs is not the
+          // one this PC waits for: coming back keeps a watch only if it is.
+          _remoteArmReady = false;
           await armRemote?.call();
           if (!active || generation != _generation) return;
-          _rearmDone = wanted;
-          _remoteArmReady = true;
-          watchRemote(true);
+          // A copy of this PC seen while the watch was starting ended that
+          // start. Its own request, queued behind this one, starts it again.
+          if (remoteArmed?.call() != false) {
+            _rearmDone = wanted;
+            _remoteArmReady = true;
+            watchRemote(true);
+          }
         }
         if (_initializationRecovery && active &&
             generation == _generation && initializationReady) {
@@ -505,8 +521,17 @@ class ClipboardSync {
       }
       try {
         final covered = _rearmWanted;
+        // Until the Host is told the new watch, the one it runs is not the
+        // one this PC waits for (see setActive).
+        _remoteArmReady = false;
         await arm();
-        if (!active || generation != _generation) return;
+        // The window was left meanwhile: within the grace the watch is still
+        // on, and the Host is told the one that waits now. After it, the
+        // watch was turned off and nothing is armed.
+        if (_closed || !_receiving) return;
+        // Another copy of this PC seen meanwhile ended this start. Its own
+        // request, queued behind this one, starts the watch again.
+        if (remoteArmed?.call() == false) return;
         _rearmDone = covered;
         _remoteArmReady = true;
         watchRemote(true);
@@ -526,7 +551,9 @@ class ClipboardSync {
   /// promised format). The watch starts over; once for one copy.
   void remoteRefused(int sequence) {
     if (!_sequence(sequence) || _refusedRemote == sequence) return;
-    if (_rearmRemote()) _refusedRemote = sequence;
+    if (!_rearmRemote()) return;
+    _refusedRemote = sequence;
+    onIgnored?.call(ClipboardIgnored.refused, true);
   }
 
   void remoteChanged(int sequence, {bool settled = false}) {
