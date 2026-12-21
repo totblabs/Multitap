@@ -246,7 +246,7 @@ export class ClipboardRelay{
   policy(session,stored=this.relay.store.clipboardPolicy(session.userId,session.desktopId)){return intersectClipboardPolicy(session.clipboardPolicy,stored);}
   available(session,stored,signinOwner=null){return session.mode==='stream'&&session.clipboardEnabled&&session.host.capabilities?.clipboard===true&&(!session.clipboardSync||session.host.capabilities?.clipboardSync===true)&&this.relay.current(session)&&session.ws?.readyState===WebSocket.OPEN&&this.relay.authorized(session)&&!clipboardPolicyRestricted(session.clipboardPolicy,stored??=this.relay.store.clipboardPolicy(session.userId,session.desktopId))&&anyClipboardAllowed(this.policy(session,stored))&&(!session.signinPolicy||this.relay.signinRedirectAvailable?.(session,signinOwner)===true);}
   // channel-resume-v1: while the stream waits for a side the channel may be dialled again.
-  unavailableReason(session){return this.relay.channels?.away(session)?'clipboard_stream_away':!this.relay.current(session)||!this.relay.authorized(session)?'authorization_revoked':clipboardPolicyRestricted(session.clipboardPolicy,this.relay.store.clipboardPolicy(session.userId,session.desktopId))?'clipboard_policy_changed':'clipboard_unavailable';}
+  unavailableReason(session){return this.relay.channels?.waiting(session)?'clipboard_stream_away':!this.relay.current(session)||!this.relay.authorized(session)?'authorization_revoked':clipboardPolicyRestricted(session.clipboardPolicy,this.relay.store.clipboardPolicy(session.userId,session.desktopId))?'clipboard_policy_changed':'clipboard_unavailable';}
   // clipboard-redial-v1: what the session's own, authenticated peer hears when its dial cannot pair. Its peers
   // keep the clipboard for as long as the session lives, so the answer says whether to come again:
   //   401  the session is over for this peer (no session is answered the same, before any credential is read);
@@ -449,7 +449,9 @@ export class ClipboardRelay{
     // socket is behind, the sending peer is no longer read until it has caught up (its TCP window then stops it), instead of the pair
     // ending. The queue may grow to four times the bound meanwhile (messages already read keep arriving); beyond that the pair ends.
     const soft=pair.deferredProfile===true;
-    if(ws?.readyState!==WebSocket.OPEN||size>maxMessage||ws.bufferedAmount+size>(soft?queue*4:queue)){this.closePair(pair,'clipboard_backpressure');return false;}
+    // A line that ended is a transport end (both peers dial again), not a peer that fell behind.
+    if(ws?.readyState!==WebSocket.OPEN){this.closePair(pair,'clipboard_transport_closed');return false;}
+    if(size>maxMessage||ws.bufferedAmount+size>(soft?queue*4:queue)){this.closePair(pair,'clipboard_backpressure');return false;}
     ws.send(encoded,error=>{if(error)this.closePair(pair,'clipboard_transport_closed');});
     if(soft&&ws.bufferedAmount>queue)this.holdSender(pair,role,queue);
     return true;
@@ -870,7 +872,8 @@ export class ClipboardRelay{
         // Login expiry can cross its deadline after Relay's main media check
         // earlier in this sweep. Retire this same controller now; do not leave
         // an apparently live stream after both clipboard peers have closed.
-        if(reason==='authorization_revoked'&&this.relay.sessions.get(pair.session.id)===pair.session&&!this.relay.resume?.held(pair.session))this.relay.stop(pair.session,this.relay.revokedReason(pair.session));
+        // A line that is only closing is no expired login: its own close holds or ends the session.
+        if(reason==='authorization_revoked'&&this.relay.sessions.get(pair.session.id)===pair.session&&!this.relay.resume?.held(pair.session)&&!this.relay.lineClosing(pair.session))this.relay.stop(pair.session,this.relay.revokedReason(pair.session));
         else this.closePair(pair,reason);
         continue;
       }

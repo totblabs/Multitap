@@ -1042,6 +1042,12 @@ export class Relay {
     return { released: sessions.length > 0, sessionCleanup: this.sessionStop.view(desktopId) };
   }
   stop(session, reason = 'disconnected', detail, observe = true) {
+    // A message met a track tunnel (or, while the tunnel is away, the Host's channel) that was already closing: the Host did
+    // not fall behind. That line's own close, which knows how it ended, holds the session or ends it.
+    if (reason === 'tracks_host_backpressure') {
+      const line = session.trackTunnel ?? session.host?.ws;
+      if (line && !line.full && line.readyState !== WebSocket.OPEN) return;
+    }
     // session-resume-v1: a client that missed its heartbeat or fell behind its
     // send bound may come back on a new socket.
     if ((reason === 'client_timeout' || reason === 'client_backpressure') && this.resume.detachClient(session, reason)) return;
@@ -1095,6 +1101,13 @@ export class Relay {
   }
   current(session) {
     return this.sessions.get(session.id) === session && this.hosts.get(session.desktopId) === session.host && this.hostAuthenticated(session.host);
+  }
+  // The session's own line to its client or to its Host is closing and that close has not been handled yet (it is, a loop
+  // turn from now: the session then waits for that side or ends). What meets the closing line meanwhile has met a lost
+  // line: not a peer that fell behind, and not a permission that was taken away.
+  lineClosing(session) {
+    const closing = ws => !!ws && ws.readyState !== WebSocket.OPEN;
+    return this.sessions.get(session.id) === session && (closing(session.ws) || (this.hosts.get(session.desktopId) === session.host && closing(session.host.ws)));
   }
   // keyframe-v1: media (kinds 1 and 2) for a client that fell behind. Video
   // stops at the first packet past the skip bound and resumes only at an IDR
@@ -1348,7 +1361,8 @@ export class Relay {
     ws.on('message', (data, binary) => {
       // Check before media, capabilities, heartbeat or completion can act for
       // a VM whose authoritative UUID changed since this socket attached.
-      if (!this.hostAuthenticated(host)) return this.dropHost(host, 'host_revoked');
+      // What a closing line still delivers is not a revoked Host: its close ends or holds the sessions.
+      if (!this.hostAuthenticated(host)) return this.dropHost(host, ws.readyState === WebSocket.OPEN ? 'host_revoked' : 'host_disconnected');
       host.traffic = true; host.heardAt = Date.now();
       if (Date.now() - host.windowStart >= 1000) { host.windowStart = Date.now(); host.messages = 0; host.bytes = 0; }
       if (++host.messages > 1000 || (host.bytes += data.length) > 32 * 1024 * 1024) return this.dropHost(host, 'host_rate_limit');

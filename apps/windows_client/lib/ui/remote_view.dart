@@ -1321,8 +1321,10 @@ class _RemoteViewState extends State<RemoteView> with WidgetsBindingObserver {
         _failInitialViewportEntry();
       }
       // Input resumes by itself once the new picture is up; it used to wait
-      // for a click into the picture after every window resize.
-      if (applied &&
+      // for a click into the picture after every window resize. Also when the
+      // connection went away before the size could be asked for: it is asked
+      // for again once the connection is back, and that keeps the input then.
+      if ((applied || session.resuming) &&
           wasCaptured &&
           restoreInputIntent == _captureIntentRevision &&
           mounted &&
@@ -1630,6 +1632,8 @@ class _RemoteViewState extends State<RemoteView> with WidgetsBindingObserver {
       }
       if (_groupLayoutNeeded) _scheduleGroupLayout();
       if (mounted) _printChanged();
+      // The connection may have ended while the transfer still stood.
+      if (mounted) _watchEnd();
     }
     _syncPointer();
   }
@@ -3895,8 +3899,12 @@ class _RemoteViewState extends State<RemoteView> with WidgetsBindingObserver {
         // Native sizing completes before connection and one Flutter frame
         // receives the resulting viewport. Actual output resize still needs
         // the host's negotiated viewport capability and fresh media evidence.
-        await WidgetsBinding.instance.endOfFrame;
-        if (!current()) return;
+        // A window minimized while it waited for the desktop draws no frame
+        // until it is restored: it connects all the same.
+        if (WidgetsBinding.instance.framesEnabled) {
+          await WidgetsBinding.instance.endOfFrame;
+          if (!current()) return;
+        }
         _presentationReady = true;
         // A separate remote window treats maximize as fullscreen.
         if (widget.windowActions != null) {
@@ -4176,7 +4184,7 @@ class _RemoteViewState extends State<RemoteView> with WidgetsBindingObserver {
     _initialPreparationSource = session;
     final attempt = _connectionAttempt, intent = _connectionIntent;
     final desktopId = _machine.id;
-    WidgetsBinding.instance.addPostFrameCallback((_) {
+    _afterThisFrame(() {
       if (!mounted ||
           _closingWindow ||
           _reconnecting ||
@@ -4211,8 +4219,10 @@ class _RemoteViewState extends State<RemoteView> with WidgetsBindingObserver {
   /// that the Host disconnected. This avoids a failure card and a retry that
   /// fails as display_not_supported while the Host is still recovering.
   /// A second loss within a minute leaves the ordinary card; its 재연결
-  /// still waits quietly.
+  /// still waits quietly. While a transfer blocks the view a reconnect does
+  /// nothing ([_load]): the end is handled when the transfer is over.
   void _watchHostLoss() {
+    if (_transferBlocked) return;
     final session = _session;
     // A Host update ended it: wait for the update and the Host within
     // [hostUpdateWait], then reconnect. Any other end keeps its own rule.
@@ -4309,6 +4319,7 @@ class _RemoteViewState extends State<RemoteView> with WidgetsBindingObserver {
     if (!session.closed ||
         !session.endedByDisplayChange ||
         identical(_displayChangeHandled, session) ||
+        _transferBlocked ||
         _closingWindow ||
         _reconnecting) {
       return;
@@ -4324,7 +4335,7 @@ class _RemoteViewState extends State<RemoteView> with WidgetsBindingObserver {
       session.diagnosticCode,
       {'ok': false, 'recovery': true},
     );
-    WidgetsBinding.instance.addPostFrameCallback((_) {
+    _afterThisFrame(() {
       if (!mounted || _closingWindow || !identical(session, _session)) return;
       _showToast(
         l10n.couldNotChangeScreenSize,
@@ -4335,6 +4346,13 @@ class _RemoteViewState extends State<RemoteView> with WidgetsBindingObserver {
     });
   }
 
+  /// What an ended connection starts by itself.
+  void _watchEnd() {
+    _watchInitialPreparation();
+    _watchDisplayChange();
+    _watchHostLoss();
+  }
+
   void _changed() {
     _syncPointerScope();
     _syncRelativeMouse();
@@ -4342,9 +4360,7 @@ class _RemoteViewState extends State<RemoteView> with WidgetsBindingObserver {
     _watchPrinter();
     _watchDrive();
     _watchUsb();
-    _watchInitialPreparation();
-    _watchDisplayChange();
-    _watchHostLoss();
+    _watchEnd();
     // Say once why there is no sound instead of a silent "waiting" status.
     final session = _session;
     final entry = _initialViewportEntry;
