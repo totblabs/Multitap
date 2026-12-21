@@ -5,7 +5,6 @@ namespace multitap {
 using V = flutter::EncodableValue;
 namespace {
 constexpr UINT kSync = WM_APP + 1, kMail = WM_APP + 2;
-constexpr DWORD kLateMs = 100;
 // As Windows itself counts a window that does not answer.
 constexpr DWORD kStuckMs = 5000;
 }  // namespace
@@ -197,7 +196,6 @@ void RemoteInput::Emit(flutter::EncodableMap value, UINT held) {
   if (mail_) PostMessageW(mail_, kMail, 0, 0);
 }
 void RemoteInput::Deliver(bool all) {
-  bool late = false;  // and so are the keys after a late one
   for (;;) {
     DWORD time = 0;
     {
@@ -206,8 +204,7 @@ void RemoteInput::Deliver(bool all) {
       time = waiting_.front().time;
     }
     const DWORD waited = time ? GetTickCount() - time : 0;
-    late = late || waited >= kLateMs;
-    if (!all && time && late && InputBefore(time)) continue;
+    if (!all && time && InputBefore(time)) continue;
     Event event;
     {
       Lock lock;

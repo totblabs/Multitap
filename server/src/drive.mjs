@@ -132,7 +132,7 @@ export class DriveRelay {
   allowed(session) { return this.relay.store.devicePolicy(session.userId, session.desktopId)?.drives === true; }
   available(session, signinOwner = null) { return session.mode === 'stream' && session.driveEnabled === true && this.relay.current(session) && session.ws?.readyState === WebSocket.OPEN && this.relay.authorized(session) && this.allowed(session) && (!session.signinPolicy || this.relay.signinRedirectAvailable?.(session, signinOwner) === true); }
   // channel-resume-v1: while the stream waits for a side the channel may be dialled again.
-  unavailableReason(session) { return this.relay.channels?.away(session) ? 'drive_stream_away' : !this.relay.current(session) || !this.relay.authorized(session) ? 'authorization_revoked' : !this.allowed(session) ? 'drive_policy_changed' : 'drive_unavailable'; }
+  unavailableReason(session) { return this.relay.channels?.waiting(session) ? 'drive_stream_away' : !this.relay.current(session) || !this.relay.authorized(session) ? 'authorization_revoked' : !this.allowed(session) ? 'drive_policy_changed' : 'drive_unavailable'; }
   upgrade(req, socket, head, url, reject) {
     const hostId = /^\/api\/v1\/hosts\/sessions\/([^/]+)\/drive$/.exec(url.pathname)?.[1];
     const clientId = /^\/api\/v1\/sessions\/([^/]+)\/drive$/.exec(url.pathname)?.[1];
@@ -215,7 +215,9 @@ export class DriveRelay {
   send(pair, role, value, binary = false) {
     if (pair.closed) return false;
     const ws = pair[role], payload = binary ? value : JSON.stringify(value), size = binary ? value.length : Buffer.byteLength(payload);
-    if (ws?.readyState !== WebSocket.OPEN || size > maxMessage || ws.bufferedAmount + size > this.maxQueue) { this.closePair(pair, 'drive_backpressure'); return false; }
+    // A line that ended is a transport end (the pair may be dialled again), not a peer that fell behind.
+    if (ws?.readyState !== WebSocket.OPEN) { this.closePair(pair, 'drive_transport_closed'); return false; }
+    if (size > maxMessage || ws.bufferedAmount + size > this.maxQueue) { this.closePair(pair, 'drive_backpressure'); return false; }
     ws.send(payload, { binary }, error => { if (error) this.closePair(pair, 'drive_transport_closed'); });
     return true;
   }

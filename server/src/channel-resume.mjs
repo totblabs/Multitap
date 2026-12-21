@@ -58,6 +58,9 @@ export class ChannelResume {
   enabled(session) { return session?.channelResume === true; }
   // The stream itself waits for its client or its Host.
   away(session) { return this.enabled(session) && !!(session.detached || session.hostHeld); }
+  // It waits, or is about to: its own line to a side is closing and that close has not been handled yet. A channel that
+  // meets the closing line has lost its stream for the moment, not its permission.
+  waiting(session) { return this.away(session) || (this.enabled(session) && this.relay.lineClosing(session)); }
   state(session, kind) { const all = session.channelState ??= {}; return all[kind] ??= { final: false, pairs: [] }; }
   final(session, kind) { return this.enabled(session) && this.state(session, kind).final; }
   // A pair (or the whole channel) ended with `reason`. True: the same session
@@ -73,7 +76,7 @@ export class ChannelResume {
   refusal(session, kind) {
     if (!this.enabled(session)) return 0;
     if (this.state(session, kind).final) return 409;
-    return this.away(session) ? 503 : 0;
+    return this.waiting(session) ? 503 : 0;
   }
   // A dial that starts a new pair. False: too many in this window.
   admit(session, kind, now = Date.now()) {

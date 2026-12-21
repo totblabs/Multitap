@@ -920,6 +920,22 @@ void repairSpare() {
     for (const auto* n : {&nack, &older, &third}) sender.control(n->data(), n->size(), now);
     require(sender.stats().refused > 0 && double(sender.waitingRepairs() * maxDatagram) <= double(target) / 8 * repairShare * double(repairWindowUs) / 1e6 + double(maxDatagram), "A full stream was repaired past its budget");
   }
+  // What waits here goes once, however often it is asked for before it could have come, and takes the budget once.
+  {
+    auto sender = provenSender(); Plain p; uint64_t now = 1000; sender.video(video(1, 200000), false); for (; now < 100000; now += 500) while (sender.next(now, p)) {}
+    const auto nack = nackFor(1, 3, 10); for (int k = 0; k < 4; ++k) sender.control(nack.data(), nack.size(), now);
+    const auto wider = nackFor(1, 0, 20); sender.control(wider.data(), wider.size(), now);
+    require(sender.waitingRepairs() == 20 && !sender.stats().refused, "A fragment that waits was queued again");
+    for (const uint64_t end = now + 20000; now < end; now += 500) while (sender.next(now, p)) {}
+    sender.control(nack.data(), nack.size(), now); require(sender.stats().repairs == 20 && sender.waitingRepairs() == 10, "A repair that went could not be asked for again");
+  }
+  // The picture went on WSS before: whether the stream is quiet shows after a second on UDP.
+  for (const uint64_t after : {uint64_t(900000), uint64_t(1100000)}) {
+    auto sender = provenSender(target); Plain p; uint64_t now = 3000000; sender.begins(now); sender.video(video(now, 20000, true), true); for (const uint64_t end = now + after - 60000; now < end; now += 500) while (sender.next(now, p)) {}
+    sender.video(video(now, 500000), false); for (const uint64_t end = now + 60000; now < end; now += 500) while (sender.next(now, p)) {}
+    const auto nack = nackFor(2, 0, 300); sender.control(nack.data(), nack.size(), now);
+    require((sender.stats().refused == 0) == (after > 1000000), "A stream was called quiet before a second of it was seen, or not after it");
+  }
   // However much a client asks for, all that leaves stays within the target and the budget on top, second by second.
   auto sender = provenSender(target); Plain p; uint64_t now = 1000, windowStart = now, wireAt = 0, most = 0; uint32_t id = 0; bool key = true;
   for (; now < 10000000; now += 500) {
@@ -1268,17 +1284,17 @@ void lossRecovery() {
   {  // Host: an answer's repairs may borrow one window's budget; no other repair may, and none
      // goes until it is paid back. A refused entry does not stop the answer's in the same NACK.
     auto sender = provenSender(); Plain p; uint64_t now = 1000; sender.spareRepairs(false);
-    const auto older = video(1, 90000), answer = video(2, 30000);
+    const auto older = video(1, 90000), answer = video(2, 30000), next = video(3, 60000);
     sender.video(older, false); for (; now < 100000; now += 500) while (sender.next(now, p)) {}
-    sender.recovering(now); sender.video(answer, false, true); for (; now < 200000; now += 500) while (sender.next(now, p)) {}
+    for (const auto& one : {answer, next}) { sender.recovering(now); sender.video(one, false, true); for (const uint64_t end = now + 50000; now < end; now += 500) while (sender.next(now, p)) {} }
     Bytes both(2 + 2 * nackEntryBytes); both[0] = kindNack; both[1] = 2;
     put32(&both[2], 1); put16(&both[8], uint16_t(maxFragments)); put32(&both[10], 2); put16(&both[16], uint16_t(maxFragments));
     sender.control(both.data(), both.size(), now);
     const auto refused = sender.stats().refused;
     require(refused > 0 && sender.waitingRepairs() == fragmentCount(older.size()) - refused + fragmentCount(answer.size()), "The answer's repairs were refused with the older frame's");
-    const auto one = nackFor(1, 0, 1); sender.control(one.data(), one.size(), now);
+    const auto one = nackFor(1, uint16_t(fragmentCount(older.size()) - 1), 1); sender.control(one.data(), one.size(), now);
     require(sender.stats().refused == refused + 1, "A P-frame repair went on borrowed budget");
-    const auto again = nackFor(2, 0, uint16_t(maxFragments)); for (int k = 0; k < 2; ++k) sender.control(again.data(), again.size(), now);
+    const auto third = nackFor(3, 0, uint16_t(maxFragments)); sender.control(third.data(), third.size(), now);
     require(sender.stats().refused > refused + 1, "An answer borrowed more than one window's budget");
     const auto paid = sender.stats().refused; sender.control(one.data(), one.size(), now + 2 * repairWindowUs);
     require(sender.stats().refused == paid, "The borrowed budget was never paid back");

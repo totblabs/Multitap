@@ -160,7 +160,7 @@ export class UsbRelay {
   }
   unavailableReason(session) {
     // channel-resume-v1: the stream waits for a side; the channel may be dialled again.
-    if (this.relay.channels?.away(session)) return 'usb_stream_away';
+    if (this.relay.channels?.waiting(session)) return 'usb_stream_away';
     return !this.relay.current(session) || !this.relay.authorized(session) ? 'authorization_revoked' : !this.permitted(session) ? 'usb_policy_changed' : 'usb_unavailable';
   }
   upgrade(req, socket, head, url, reject) {
@@ -234,7 +234,9 @@ export class UsbRelay {
   sendRaw(pair, role, payload, binary) {
     if (pair.closed) return false;
     const ws = pair[role];
-    if (ws?.readyState !== WebSocket.OPEN || ws.bufferedAmount + payload.length > this.maxQueue) { this.closePair(pair, 'usb_backpressure'); return false; }
+    // A line that ended is a transport end (the pair may be dialled again), not a peer that fell behind.
+    if (ws?.readyState !== WebSocket.OPEN) { this.closePair(pair, 'usb_transport_closed'); return false; }
+    if (ws.bufferedAmount + payload.length > this.maxQueue) { this.closePair(pair, 'usb_backpressure'); return false; }
     ws.send(payload, { binary }, error => { if (error) this.closePair(pair, 'usb_transport_closed'); }); return true;
   }
   send(pair, role, value) { return this.sendRaw(pair, role, JSON.stringify(value), false); }

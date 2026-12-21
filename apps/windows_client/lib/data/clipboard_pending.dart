@@ -367,6 +367,16 @@ class ClipboardPending {
     if (active && sequence != null && _sequence(sequence)) _anchor = sequence;
   }
 
+  /// This PC's copy was read to be sent to the desktop, and the reading moved
+  /// the clipboard's number from [from] to [to]: its owner filled in a format
+  /// it had only promised, with the clipboard held open, so it is the same
+  /// copy. The anchor that names that copy follows it; any other anchor stays.
+  void localRendered(int from, int to) {
+    if (active && _lease == null && _anchor == from && _sequence(to)) {
+      _anchor = to;
+    }
+  }
+
   void publishedBinding(ClipboardPendingBinding binding, int? sequence) {
     if (acceptsBinding(binding)) published(sequence);
   }
