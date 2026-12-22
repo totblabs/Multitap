@@ -76,6 +76,8 @@ const maxShapes = 32, maxShapeBytes = 2 * 1024 * 1024;
 // An input that lets go of something: a lost one leaves a key, a button or a finger down at the desktop.
 export const letsGo = input => input?.type === 'input.reset' || (input?.type === 'input' && (input.down === false || input.event === 'touch'));
 const hostLosses = new Set(['host_timeout', 'host_backpressure']);
+// host-redial-v1 (relay.mjs hostRedial): the detail of a channel that fell silent and gave way to its Host's new dial.
+export const hostRedialDetail = 'host_redial';
 
 // The client marker in the desktop list: the Host can restart the picture.
 export function sessionResumeCapability(capabilities) {
@@ -289,7 +291,7 @@ export class SessionResume {
     const r = this.relay;
     if (session.hostHeld) return true; // ws reports an error and then its close
 
-    const transport = hostLosses.has(reason) || (reason === 'host_disconnected' && detail === undefined) || (reason === 'host_error' && detail === 'host_transport_error');
+    const transport = hostLosses.has(reason) || (reason === 'host_disconnected' && (detail === undefined || detail === hostRedialDetail)) || (reason === 'host_error' && detail === 'host_transport_error');
     if (!transport || !resumable(session) || !hostResumeCapability(session.host.capabilities) || (session.trackState && !trackResumeCapability(session.host.capabilities)) || r.powerBusy(session.desktopId)) return false;
     const now = Date.now();
     session.trackState?.suspend();

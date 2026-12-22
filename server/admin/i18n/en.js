@@ -1221,6 +1221,7 @@ export default {
   "labels.clientCodes.authorization_revoked": "Permission revoked",
   "labels.clientCodes.relay_closed": "Relay connection closed",
   "labels.clientCodes.host_timeout": "Host response timed out",
+  "labels.clientCodes.host_redial": "Silent connection replaced by a new one",
   "labels.clientCodes.loopback_error": "Local connection error",
   "labels.clientCodes.client_backpressure": "Client send delayed",
   "labels.clientCodes.viewport_frame_timeout": "Resolution frame timed out",

@@ -45,7 +45,7 @@ import { udpTracksProtocol, udpTracksCapability, requestedUdpTracks, negotiateUd
 import { udpMediaProtocol, udpMediaCapability, requestedUdpMedia, negotiateUdpMedia, udpMediaAllowed, udpGrantMessage, udpKeyMessage } from './udp-media.mjs';
 import { DesktopPreviews, desktopPreviewProtocol, thumbnailCaptureProtocol, thumbnailCaptureCapability } from './desktop-previews.mjs';
 import { carriedFrom, restoreCarried } from './session-carry.mjs';
-import { SessionResume, sessionResumeProtocol, hostResumeProtocol, trackResumeProtocol, resumeHeader, sessionResumeCapability, requestedSessionResume, negotiateSessionResume, hostResumeCapability, trackResumeCapability, letsGo } from './session-resume.mjs';
+import { hostRedialDetail, SessionResume, sessionResumeProtocol, hostResumeProtocol, trackResumeProtocol, resumeHeader, sessionResumeCapability, requestedSessionResume, negotiateSessionResume, hostResumeCapability, trackResumeCapability, letsGo } from './session-resume.mjs';
 import { ChannelResume, channelResumeProtocol, channelResumeHeader, hostChannelResumeCapability } from './channel-resume.mjs';
 import { HostReadyWaits, hostReadyProtocol } from './host-ready-wait.mjs';
 import { ImeState, imeStateProtocol, imeStateCapability } from './ime-state.mjs';
@@ -141,8 +141,8 @@ function signinInput(value, sessionId, textAllowed) {
 // Only a silent peer is pinged, so released Hosts are protected as well.
 
 export class Relay {
-  constructor({ store, vault, proxmox, publicOrigin, brokerVersion = null, carried = null, heartbeatMs = 10000, authorizationMs = 250, resizeReadyMs = 15000, viewportReadyMs = 90000, trackMediaMs = 10000, displayReadyMs = 30000, consoleReadyMs = 25000, stopReadyMs = 45000, stopPollMs = 1000, consoleProofReadMs = 10000, clipboardOptions = {}, printOptions = {}, driveOptions = {}, usbOptions = {}, consoleOptions = {}, qemuConsoleOptions = {}, imeOptions = {}, udp = null, hostRoute = null, udpHostRoute = hostRoute, resumeGraceMs = 15000, hostResumeGraceMs = 30000, previewOptions = {}, hostReadyOptions = {}, signinOptions = null, takeoverContextOptions = {} }) {
-    Object.assign(this, { store, vault, proxmox, publicOrigin, heartbeatMs, resizeReadyMs, viewportReadyMs, trackMediaMs, displayReadyMs, hostRoute, consoleProofReadMs });
+  constructor({ store, vault, proxmox, publicOrigin, brokerVersion = null, carried = null, heartbeatMs = 10000, authorizationMs = 250, resizeReadyMs = 15000, viewportReadyMs = 90000, trackMediaMs = 10000, displayReadyMs = 30000, consoleReadyMs = 25000, stopReadyMs = 45000, stopPollMs = 1000, consoleProofReadMs = 10000, clipboardOptions = {}, printOptions = {}, driveOptions = {}, usbOptions = {}, consoleOptions = {}, qemuConsoleOptions = {}, imeOptions = {}, udp = null, hostRoute = null, udpHostRoute = hostRoute, resumeGraceMs = 15000, hostResumeGraceMs = 30000, previewOptions = {}, hostReadyOptions = {}, signinOptions = null, takeoverContextOptions = {}, hostRedialMs = 700 }) {
+    Object.assign(this, { store, vault, proxmox, publicOrigin, heartbeatMs, resizeReadyMs, viewportReadyMs, trackMediaMs, displayReadyMs, hostRoute, consoleProofReadMs, hostRedialMs });
     // Explicit constructor-injected qualification seam only. No environment,
     // version inference or ordinary readiness relaxation enables this feature.
     this.signinEnabled = signinOptions?.enabled === true && signinOptions?.qualifiedService === true;
@@ -1129,6 +1129,22 @@ export class Relay {
     session.keyFrameRequestedAt = now;
     if (!this.send(session.host.ws, { type: 'stream.keyframe', sessionId: session.id })) this.dropHost(session.host, 'host_backpressure');
   }
+  // host-redial-v1. A Host keeps one channel and dials again only after its own end of the earlier one is gone. The
+  // broker may not have seen that end: a path that broke says nothing, and the heartbeat needs 10 to 30 s to notice.
+  // Until then every dial of the Host was refused (409) and nobody could connect to its desktop.
+  // Only the machine the Host was approved on is believed (host-machine-v1), on the registration and with the token
+  // the held channel came with. Its first dial makes the broker ask the held channel at once: a ping, which may come
+  // at any time because every Host that names its machine sends its messages in small frames (websocket_send.hpp).
+  // A channel that answers or says anything stays, and the dial is refused as before: a live channel is never
+  // replaced. A dial that comes hostRedialMs or more after the question, with nothing heard since, takes the held
+  // channel's place (true): its sessions wait for the new one (host-resume-v1) as after any lost connection.
+  hostRedial(held, identity, hash, machine) {
+    if (typeof machine !== 'string' || held.identity.id !== identity.id || held.tokenHash !== hash) return false;
+    if (machine.toLowerCase() !== this.store.hostMachineUuid(identity.id)) return false;
+    const now = Date.now();
+    if (held.redialAt === undefined) { held.redialAt = now; held.ws.ping(); return false; }
+    return now - held.redialAt >= this.hostRedialMs;
+  }
   dropHost(host, reason, detail) {
     // A message met a line that was already closing: the Host did not fall behind, its connection ended.
     if (reason === 'host_backpressure' && !host.ws.full) reason = 'host_disconnected';
@@ -1286,10 +1302,14 @@ export class Relay {
             const registered = this.store.hostMachineUuid(identity.id);
             if (registered && machine.toLowerCase() !== registered) { this.hostMachineChanged(identity); return reject(403, 'Forbidden', 'host_machine_changed'); }
           }
-          if (this.hosts.has(identity.desktop_id)) return reject(409, 'Conflict');
-          if (this.hosts.size >= 500) return reject(503, 'Unavailable');
+          // host-redial-v1 (hostRedial above): the Host dials again while the broker still holds its earlier channel.
+          const held = this.hosts.get(identity.desktop_id);
+          const replaces = held !== undefined && this.hostRedial(held, identity, tokenHash(token), machine);
+          if (held && !replaces) return reject(409, 'Conflict');
+          if (!held && this.hosts.size >= 500) return reject(503, 'Unavailable');
           const protocol = req.headers['x-multitap-host-protocol'];
           if (protocol !== undefined && protocol !== 'capabilities-v1') return reject(400, 'Bad Request');
+          if (replaces) this.dropHost(held, 'host_disconnected', hostRedialDetail);
           this.wss.handleUpgrade(req, socket, head, ws => this.attachHost(ws, identity, tokenHash(token), protocol === 'capabilities-v1', origin, req.brokerTls ?? observabilityTls(req)));
           return;
         }
@@ -1349,7 +1369,7 @@ export class Relay {
     this.hostEvent(identity.desktop_id, 'connected');
     const seen = version => {
       if (!this.hostAuthenticated(host)) { this.dropHost(host, 'host_revoked'); return; }
-      host.alive = true; host.lastSeen = Date.now();
+      host.alive = true; host.lastSeen = Date.now(); host.redialAt = undefined; // host-redial-v1: it answered
       const versionChanged = version !== undefined && version !== host.identity.version;
       if (version !== undefined) host.identity.version = version;
       if (versionChanged) this.hostEvent(identity.desktop_id, 'version');
@@ -1363,7 +1383,7 @@ export class Relay {
       // a VM whose authoritative UUID changed since this socket attached.
       // What a closing line still delivers is not a revoked Host: its close ends or holds the sessions.
       if (!this.hostAuthenticated(host)) return this.dropHost(host, ws.readyState === WebSocket.OPEN ? 'host_revoked' : 'host_disconnected');
-      host.traffic = true; host.heardAt = Date.now();
+      host.traffic = true; host.heardAt = Date.now(); host.redialAt = undefined;
       if (Date.now() - host.windowStart >= 1000) { host.windowStart = Date.now(); host.messages = 0; host.bytes = 0; }
       if (++host.messages > 1000 || (host.bytes += data.length) > 32 * 1024 * 1024) return this.dropHost(host, 'host_rate_limit');
       const session = this.hostSession(host);
@@ -1387,7 +1407,13 @@ export class Relay {
           else this.resume.cursorSent(session, data);
           return;
         }
-        if (!validMediaEnvelope(data, audioOpusCapability(host.capabilities))) return this.dropHost(host, 'invalid_media');
+        // A Host's worker goes on streaming through a lost channel (host-resume-v1), and on the new channel a sound
+        // packet can leave before the Host's capabilities do. Until they arrive the broker cannot know the sound's
+        // format, and the Opus packet of a Host that will say so was "invalid media": the new channel was dropped and
+        // the Host had to dial once more. Before the capabilities of a capabilities-v1 channel both lengths are a
+        // valid envelope; no session is bound to the channel yet, so the packet goes nowhere.
+        const opus = audioOpusCapability(host.capabilities) || (host.capabilities === undefined && host.capabilitiesPending === true);
+        if (!validMediaEnvelope(data, opus)) return this.dropHost(host, 'invalid_media');
         if (session?.trackState) return;
         // Frames already in transit may arrive after reset/stop, or before a
         // fresh stream.info following reconnect. They belong to no decoder.

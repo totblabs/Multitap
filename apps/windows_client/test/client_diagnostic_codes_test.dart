@@ -87,6 +87,22 @@ void main() {
     expect(streamStallFields.where((field) => !accepted.contains(field)), isEmpty);
   });
 
+  // Server 1.2.94 added host_redial and the app's list did not have it: such an
+  // end would have been recorded as unknown_failure.
+  test('Every reason the broker gives for a Host connection that ended is a code the app records', () {
+    final server = File(
+      '../../server/src/client-diagnostics.mjs',
+    ).readAsStringSync();
+    final list = RegExp(
+      r'export const hostEndDetails = \[([^\]]*)\];',
+    ).firstMatch(server);
+    expect(list, isNotNull);
+    final details = RegExp(r"'([a-z0-9_]+)'").allMatches(list![1]!).map((m) => m[1]!).toList();
+    expect(details, contains('host_service_stopping'));
+    expect(details.where((detail) => !diagnosticCodes.contains(detail)), isEmpty);
+    expect(relayEndCode('host_disconnected', 'host_disconnected', 'host_redial'), 'host_redial');
+  });
+
   test('Every client diagnostic code is one the broker keeps (not unknown_failure)', () {
     final server = File(
       '../../server/src/client-diagnostics.mjs',

@@ -163,6 +163,10 @@ class AgentBridge {
   // it again (clipboard_reconnect.hpp). Any Agent thread; neither blocks.
   virtual void clipboardAway() {}
   virtual void clipboardResumed() {}
+  // held-end-v1: what the stream of this session said when it ended by itself (its stream.unavailable), nothing
+  // while it runs. With the broker channel away, or going, that word is dropped with the closed send queue; the Agent
+  // says it again to the Broker that takes the kept session back. Any Agent thread; never blocks.
+  virtual std::optional<std::string> ownEnd(const std::string&) { return std::nullopt; }
   // channel-resume-v1 (channel_redial.hpp): the Broker says the session's client left (its socket is being
   // replaced) or is back. The side channels wait for it as they wait for this Host's own channel, and start
   // again when both are there. Any Agent thread; neither blocks.
@@ -456,7 +460,8 @@ class Agent {
   bool cursorTestResend()const{return cursorResend_;}
   bool cursorTestSeparated()const{return cursorSeparated_;}
 #endif
-  ~Agent() { stop(); speakerMute_.end(); }
+  // late-answer-v1: first of all nothing answers through this Agent any more (lateSend_).
+  ~Agent() { {std::lock_guard lock(lateSend_->mutex);lateSend_->agent=nullptr;} stop(); speakerMute_.end(); }
   // speaker-mute-v1 (speaker_mute.hpp), the session worker only. What the worker's start restored (an
   // earlier worker's leftovers) is journalled with this session's first stream; the session's end gives
   // back whatever this worker muted, before the worker reports its stop.
@@ -916,11 +921,18 @@ class Agent {
       if (on && keep) control += R"(,"keep":true)";
       bridge_->control(JsonParser::parse(control + '}')); return;
     }
-    std::lock_guard lock(losslessMutex_);
-    // A pause says nothing about moves; an opt-in says which entries the client takes.
-    if (losslessSession_ != sessionId_) { losslessMoves_ = losslessKeep_ = false; losslessResync_ = 0; losslessAfter_ = 0; }
-    losslessSession_ = sessionId_; losslessOn_ = on; if (on) { losslessMoves_ = moves; losslessKeep_ = keep; }
-    if (on && resync) ++losslessResync_;
+    {
+      std::lock_guard lock(losslessMutex_);
+      // A pause says nothing about moves; an opt-in says which entries the client takes.
+      if (losslessSession_ != sessionId_) { losslessMoves_ = losslessKeep_ = false; losslessResync_ = 0; losslessAfter_ = 0; }
+      losslessSession_ = sessionId_; losslessOn_ = on; if (on) { losslessMoves_ = moves; losslessKeep_ = keep; }
+      if (!on || !resync) return;
+      ++losslessResync_;
+    }
+    // rest-resync-v1: the client shows poisoned tiles until they start again, so a resting loop (still_repaint.hpp)
+    // starts them now and not at its next tick (150 ms measured before, 40 ms now, as without a rest). After the
+    // count is stored, as endRest() asks.
+    endRest();
   }
 #ifdef MULTITAP_TRACK_SOURCE_TEST
   TrackSourcePipeline::Monitors trackMonitors_;TrackSourcePipeline::CaptureFactory trackCapture_;std::optional<TrackDesktop> trackDesktop_;
@@ -1019,6 +1031,12 @@ class Agent {
     const auto admitted=queue_.admit({true,{value.begin(),value.end()},false,Clock::now()},0);
     if(!admitted.queued)return false;queueCondition_.notify_all();return true;
   }
+  // late-answer-v1: an IME answer comes later, from the bridge's IME thread, and that thread outlives this Agent: at a
+  // service stop or reload the service lets go of the Agent first and stops the IME thread last. The answer used to
+  // capture the Agent itself and called enqueue on freed memory. It now goes through this slot, which the Agent
+  // empties before anything of it goes (an answer on its way is waited for; enqueue never blocks for long).
+  struct LateSend{explicit LateSend(Agent* owner):agent(owner){}std::mutex mutex;Agent* agent;};
+  std::shared_ptr<LateSend> lateSend_=std::make_shared<LateSend>(this);
   void enqueue(Outgoing packet) {
     if (!bridge_ && !packet.text) stampMediaEpoch(packet.bytes,mediaEpoch_.load());
     if (local_) { const auto began=Clock::now(); if(!bridge_&&!packet.capabilities)local_(packet.text,std::move(packet.bytes));else (void)publishOutgoing(packet,[this](bool text,const std::vector<uint8_t>& bytes){local_(text,bytes);return true;}); if(!bridge_)pipeWriteMax_.observe(Clock::now()-began); return; }
@@ -1759,7 +1777,10 @@ class Agent {
             if(rate.adaptive){settings=LosslessSettings::forTargetRate([&tileShare]{return tileShare.load();});settings.minimumRateBytesPerSecond=62500;settings.linkBytesPerSecond=[&applied]{return size_t(std::max(applied,0))/8;};}
             settings.moves=losslessMoves(session);
             // The encoder's picture (width x height) anchors the tiles (lossless_tile_source.hpp).
-            lossless=std::make_unique<LosslessTileSource>(uint32_t(sourceWidth),uint32_t(sourceHeight),settings,uint32_t(width),uint32_t(height),losslessAfter(session));losslessHelper=std::make_unique<ParallelWork>();losslessRetired=false;}
+            lossless=std::make_unique<LosslessTileSource>(uint32_t(sourceWidth),uint32_t(sourceHeight),settings,uint32_t(width),uint32_t(height),losslessAfter(session));losslessHelper=std::make_unique<ParallelWork>();losslessRetired=false;
+            // rest-resync-v1: a new source sends its first packet two or three ticks later. Those ticks come at the
+            // full rate, also where the loop rested (still_repaint.hpp) and no input woke it.
+            stillRepaint.wake(iteration);}
           bool submitted=false,changedTick=false,sentMore=false;  // sentMore: more than an unchanged picture's once-a-second refresh
           // Tile packet (pts T-1) strictly before this tick's video (pts T). No
           // longer wanted: one packet drops every tile with this tick's video.
@@ -1907,10 +1928,11 @@ class Agent {
           HANDLE wakeEvents[2]; DWORD wakeCount = 0; if (frameEvent) wakeEvents[wakeCount++] = frameEvent; if (inputWake_.handle) wakeEvents[wakeCount++] = inputWake_.handle;
           if (const auto inputs = inputWakes_.load(std::memory_order_relaxed); inputs != inputWakesSeen) { inputWakesSeen = inputs; stillRepaint.wake(iteration); }
           // still-repaint-v1: resting, only an input or a request (endRest) starts the next tick before its time. A new
-          // frame is taken from the capture and kept unread.
+          // frame is taken from the capture and kept unread. A request stored before this loop said that it rests is
+          // seen here: a picture asked for, and tiles to start again (rest-resync-v1).
           if (stillRepaint.resting(iteration)) {
             const auto until = StillRepaint::until(iteration, now); captureResting_ = true;
-            while (!pictureAsked() && pacer.wait(until, std::span<const HANDLE>(wakeEvents, wakeCount), Clock::now())) {
+            while (!pictureAsked() && losslessResync(session) == losslessResyncSeen && pacer.wait(until, std::span<const HANDLE>(wakeEvents, wakeCount), Clock::now())) {
               if (inputWakes_.load(std::memory_order_relaxed) != inputWakesSeen || !capture.holdFrames()) break;
               if (Clock::now() >= until) break;
             }
@@ -1950,7 +1972,7 @@ class Agent {
       return;
     }
     if(type=="host.ime.query"){
-      if(bridge_)bridge_->imeQuery(message,[this](bool isText,std::vector<uint8_t> data){enqueue({isText,std::move(data)});});
+      if(bridge_)bridge_->imeQuery(message,[late=lateSend_](bool isText,std::vector<uint8_t> data){std::lock_guard lock(late->mutex);if(late->agent)late->agent->enqueue({isText,std::move(data)});});
       return;
     }
     if(type=="host.console.prepare"||type=="host.console.cancel"){
@@ -1973,7 +1995,12 @@ class Agent {
       if(brokerRoute().offer(message.get("hostRoute").string())&&!routed_&&!active_&&!brokerRoute().current(GetTickCount64()).empty())closeTransport();
       return;}
     // host-resume-v1: the Broker took the kept stream back; it restarts at an IDR.
-    if(type=="host.session.resumed"){if(resume_.resumed(message.get("sessionId").string(),sessionId_)&&bridge_){bridge_->cursorResend();bridge_->keyFrame();bridge_->clipboardResumed();}return;}
+    // held-end-v1: a kept stream that ended by itself meanwhile is not continued (the Broker had taken it back as
+    // running, and the client kept a frozen picture). The Broker hears the stream's own word now and ends the
+    // session with its reason; its session.stop then lets go of the rest here. hostAction 300 tells of it.
+    if(type=="host.session.resumed"){if(resume_.resumed(message.get("sessionId").string(),sessionId_)&&bridge_){
+      if(const auto ended=bridge_->ownEnd(sessionId_)){recordHostEvent("hostAction",{{"action",uint32_t(300)},{"stage",uint32_t(1)},{"ok",false}});text(*ended);}
+      else{bridge_->cursorResend();bridge_->keyFrame();bridge_->clipboardResumed();}}return;}
     // channel-resume-v1: whether the current session's client is there (only sent for a session that negotiated it).
     if(type=="session.channels"){if(bridge_&&!sessionId_.empty()&&message.get("sessionId").string()==sessionId_){const auto state=message.get("state").string();if(state=="away")bridge_->peerAway();else if(state=="back")bridge_->peerBack();}return;}
     if(type=="host.diagnostics.request"){diagnosticSchedule_.Request();return;}

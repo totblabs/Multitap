@@ -486,7 +486,9 @@ void callSites() {
   const auto worker = service.find("inline int interactiveWorker("), recover = service.find("speakerRecovered=speakerMuteRecover();", worker), loop = service.find("\"worker.probe\"", recover);
   const auto tail = service.find("worker.suspendStreaming();scaling.settle();{std::atomic<bool> speakerStopped{false};diagnosticStop=&speakerStopped;worker.speakerMuteEnd();", loop), reported = service.find("nativeStreamStoppedPacket(streamSession", tail);
   require(worker != none && recover != none && loop != none && tail != none && reported != none, "the worker no longer restores at its start and at its session's end, before it reports the stop");
-  require(count(agent, "~Agent() { stop(); speakerMute_.end(); }") == 1, "a worker that ends without its tail no longer restores");
+  // The destructor may let go of other things first (late-answer-v1); it still stops and then restores, last.
+  const auto destructor = agent.find("~Agent() {"), restores = agent.find("stop(); speakerMute_.end(); }", destructor);
+  require(destructor != none && count(agent, "~Agent() {") == 1 && restores != none && agent.find('\n', destructor) > restores && count(agent, "stop(); speakerMute_.end(); }") == 1, "a worker that ends without its tail no longer restores");
 }
 }
 

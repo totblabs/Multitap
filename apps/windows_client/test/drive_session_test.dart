@@ -36,6 +36,13 @@ const ready = {
 
 class DriveSocket extends Fake implements WebSocket {
   final incoming = StreamController<dynamic>();
+
+  /// Every time the session set it (channel_liveness.dart).
+  final pingIntervals = <Duration?>[];
+  @override
+  Duration? get pingInterval => pingIntervals.isEmpty ? null : pingIntervals.last;
+  @override
+  set pingInterval(Duration? value) => pingIntervals.add(value);
   final sent = <Map<String, dynamic>>[];
   final binary = <Uint8List>[];
   final sizes = <int>[];

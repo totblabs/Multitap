@@ -49,6 +49,8 @@ Map<String, dynamic> _connected({
 
 class _QuietSocket extends Fake implements WebSocket {
   final incoming = StreamController<dynamic>();
+  @override
+  Duration? pingInterval;
   bool wasClosed = false;
   @override
   StreamSubscription<dynamic> listen(
