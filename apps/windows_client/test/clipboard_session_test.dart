@@ -1033,9 +1033,11 @@ void main() {
       ClipboardIgnored.duplicate,
       ClipboardIgnored.readAfterLeaving,
       ClipboardIgnored.superseded,
+      ClipboardIgnored.refused,
     ]) {
       expect(ClipboardSession.ignoredIsOk(reason, 0), isTrue, reason: '$reason');
     }
+    expect(ClipboardSession.ignoredIsOk(ClipboardIgnored.refusedUnread, 0), isFalse);
     expect(ClipboardSession.ignoredIsOk(ClipboardIgnored.notStarted, 3), isTrue);
     for (final error in [1, 2, 4]) {
       expect(ClipboardSession.ignoredIsOk(ClipboardIgnored.notStarted, error), isFalse);

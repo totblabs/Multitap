@@ -317,7 +317,7 @@ const diagnosticCodes = {
   'drive_webclient_old_limit',
   'drive_file_too_large',
   // The relay's `detail` of a Host connection that ended (server relay.mjs
-  // hostErrorDetail, host-closing-v1): why `host_error`/`host_disconnected`.
+  // hostErrorDetail, host-closing-v1, host-redial-v1): why `host_error`/`host_disconnected`.
   'host_frame_invalid',
   'host_message_too_large',
   'host_text_invalid',
@@ -326,6 +326,7 @@ const diagnosticCodes = {
   'host_service_stopping',
   'host_protocol_rejected',
   'host_closing',
+  'host_redial',
   // The broker's own refusals of a connect or a request (server relay.mjs, http.mjs): fixed codes, so a
   // failed reconnect says why. On 2026-11-16 a window stopped reconnecting after a server update and the
   // record said only unknown_failure.

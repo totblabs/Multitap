@@ -43,7 +43,10 @@ internal class UdpPathRule {
         return if (Udp.acceptVideo(next, from, epoch, key, pts)) next else null
     }
     fun commit(next: UdpPathState) {
-        if (state.active == Udp.PATH_UDP && next.active == Udp.PATH_WSS) ++fallbacks
+        // A return to WSS is the Host leaving UDP in the middle of a stream run. A new run
+        // (the picture's size changed: a fold opened, the device turned) and a new decoder
+        // begin on WSS by the contract: counted, each of them read as a path that failed.
+        if (state.delivered && next.epoch == state.epoch && state.active == Udp.PATH_UDP && next.active == Udp.PATH_WSS) ++fallbacks
         state = next
     }
     /** Audio has no path: it needs only a decoder that took this epoch's key frame. */

@@ -52,9 +52,11 @@ RemoteSession resumable(
   Stopwatch? clock,
   bool cursor = false,
   bool scale = false,
+  BrokerSessionReservation? reservation,
 }) => RemoteSession(
   connection: BrokerConnection(
     sessionId: sessionId,
+    reservation: reservation,
     webSocketUrl: Uri.parse(
       'wss://cloud.example.com/api/v1/sessions/$sessionId',
     ),
@@ -262,6 +264,61 @@ void main() {
       expect(session.closed, isFalse);
       expect(session.transportResumes, 2);
       await session.close();
+      await settle(t);
+    },
+  );
+
+  testWidgets(
+    'A window closed while its socket is being replaced still tells the broker over HTTP',
+    (t) async {
+      // The stop message has no socket to travel on at that moment. Without
+      // the HTTP release the broker keeps the session, and the desktop, for
+      // the whole resume window as if the line had only dropped.
+      final first = SessionSocket(), dials = Dials()..gate = Completer<void>();
+      var releases = 0;
+      final session = resumable(
+        first,
+        dials,
+        reservation: BrokerSessionReservation(() async => releases++),
+      );
+      await streaming(t, session, first, token: tokenA);
+      unawaited(first.incoming.close());
+      await settle(t);
+      expect(session.resuming, isTrue, reason: session.diagnosticCode);
+      expect(dials.calls, isEmpty, reason: 'The new socket is not there yet');
+      await session.close();
+      await settle(t);
+      expect(session.closed, isTrue);
+      expect(releases, 1);
+      // The held dial comes through afterwards: nothing is resumed, its
+      // socket does not stay open and the broker is not told twice.
+      dials.gate!.complete();
+      await settle(t);
+      expect(releases, 1);
+      expect(session.transportResumes, 0);
+      expect(dials.sockets.every((socket) => socket.wasClosed), isTrue);
+    },
+  );
+
+  testWidgets(
+    'A failed stream that is closed while its socket is being replaced is not released as the user\'s own stop',
+    (t) async {
+      // close(notifyHost: false) is the app's path for a session the broker
+      // already ended: it must stay without the release.
+      final first = SessionSocket(), dials = Dials()..gate = Completer<void>();
+      var releases = 0;
+      final session = resumable(
+        first,
+        dials,
+        reservation: BrokerSessionReservation(() async => releases++),
+      );
+      await streaming(t, session, first, token: tokenA);
+      unawaited(first.incoming.close());
+      await settle(t);
+      await session.close(notifyHost: false);
+      await settle(t);
+      expect(releases, 0);
+      dials.gate!.complete();
       await settle(t);
     },
   );

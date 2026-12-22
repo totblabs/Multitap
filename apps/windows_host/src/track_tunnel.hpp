@@ -46,6 +46,13 @@ inline TrackTunnelAdmission trackTunnelAdmission(bool text,size_t size,size_t qu
   if(queuedPackets>=trackTunnelQueuePackets||queuedBytes+size>trackTunnelQueueBytes)return TrackTunnelAdmission::full;
   return TrackTunnelAdmission::queued;
 }
+// peer-stop-v1: the Broker ends a session with session.stop on the Host's channel and, right after it, a close frame
+// of status 1000 on this tunnel (server/src/relay.mjs, stop; nothing else there closes a tunnel with 1000). They are
+// two connections, so the close frame could be acted on first: the stream then ended as a failure (worker_failed,
+// the worker cut off before its orderly stop) a moment before the stop arrived. After such a close the tunnel waits
+// this long for the service to stop it, drops media meanwhile as in a hold, and only then tells that it closed.
+// Every other end is told at once, as before.
+inline constexpr DWORD trackTunnelPeerStopGraceMs=3000;
 class TrackTunnelHold {
  public:
   // Longer than the broker's detection (two heartbeats) plus its 30 s window.
@@ -78,6 +85,8 @@ class TrackSourceTunnel {
   // (packets, bytes) before its connection ends as lost. Set before start.
   struct Observer{std::function<void(uint64_t,size_t,size_t)> queued;std::function<void(size_t)> written;std::function<void(size_t,size_t)> overflowed;};
   void observe(std::shared_ptr<const Observer> observer){observer_.store(std::move(observer));}
+  // peer-stop-v1: how long a tunnel the Broker closed as stopped waits for the service's stop. Set before start.
+  void peerStopGrace(DWORD ms){peerStopGraceMs_=ms;}
   ~TrackSourceTunnel(){stop();}
   DWORD httpStatus()const{return status_.load();}
   bool waitReady(DWORD timeoutMs){std::unique_lock lock(mutex_);condition_.wait_for(lock,std::chrono::milliseconds(timeoutMs),[this]{return stopped_||socket_.load()!=nullptr;});return !stopped_&&socket_.load()!=nullptr;}
@@ -108,14 +117,18 @@ class TrackSourceTunnel {
   // held loss begins (the service releases the worker's input then).
   void start(const Credentials& credentials,const std::string& sessionId,const std::string& url,Receive receive,Closed closed,const Json* observationRequest=nullptr,bool resumable=false,Closed lost={}){
     const auto path=trackTunnelPath(credentials,sessionId,url);
-    std::lock_guard lifecycle(lifecycle_);stop();receive_=std::move(receive);closed_=std::move(closed);lost_=std::move(lost);stopped_=false;holding_=false;status_=0;udpTracks_=observationRequest&&observationRequest->get("udpTracksProtocol").string()=="udp-tracks-v1";adaptive_=observationRequest&&trackTunnelAdaptive(*observationRequest);
+    std::lock_guard lifecycle(lifecycle_);stop();receive_=std::move(receive);closed_=std::move(closed);lost_=std::move(lost);stopped_=false;holding_=false;peerStop_=false;status_=0;udpTracks_=observationRequest&&observationRequest->get("udpTracksProtocol").string()=="udp-tracks-v1";adaptive_=observationRequest&&trackTunnelAdaptive(*observationRequest);
     if(observationRequest)observability_.configure(*observationRequest);else observability_.reset();
     thread_=std::thread([this,credentials,sessionId,path,resumable]{
       TrackTunnelHold hold;
       for(;;){
         const auto ended=connection(credentials,sessionId,path,hold);
         const bool first=!hold.holding();
-        if(!hold.ended(resumable,ended,GetTickCount64()))break;
+        if(!hold.ended(resumable,ended,GetTickCount64())){
+          // peer-stop-v1 (above): the service's stop ends this wait (close()).
+          if(ended==TrackTunnelHold::Ended::closed&&peerStop_){std::unique_lock lock(mutex_);holding_=true;queue_.clear();queued_=0;condition_.wait_for(lock,std::chrono::milliseconds(peerStopGraceMs_.load()),[this]{return stopped_.load();});}
+          break;
+        }
         if(first){{std::lock_guard lock(mutex_);holding_=true;queue_.clear();queued_=0;}if(lost_)try{lost_();}catch(...){ }}
         std::unique_lock lock(mutex_);if(condition_.wait_for(lock,std::chrono::milliseconds(hold.wait()),[this]{return stopped_.load();}))break;
       }
@@ -171,7 +184,8 @@ class TrackSourceTunnel {
       while(!stopped_){const auto web=socket_.load();DWORD count=0;WINHTTP_WEB_SOCKET_BUFFER_TYPE type{};
         if(!web)break;
         if(WinHttpWebSocketReceive(web,buffer.data(),DWORD(buffer.size()),&count,&type)!=NO_ERROR)break;
-        if(type==WINHTTP_WEB_SOCKET_CLOSE_BUFFER_TYPE){ended=Ended::closed;break;}
+        if(type==WINHTTP_WEB_SOCKET_CLOSE_BUFFER_TYPE){ended=Ended::closed;USHORT closeStatus=0;DWORD reasonLength=0;char reason[124]{};
+          peerStop_=WinHttpWebSocketQueryCloseStatus(web,&closeStatus,reason,sizeof(reason)-1,&reasonLength)==NO_ERROR&&closeStatus==WINHTTP_WEB_SOCKET_SUCCESS_CLOSE_STATUS;break;}
         if((type!=WINHTTP_WEB_SOCKET_UTF8_FRAGMENT_BUFFER_TYPE&&type!=WINHTTP_WEB_SOCKET_UTF8_MESSAGE_BUFFER_TYPE)||json.size()+count>8192){ended=Ended::closed;throw std::runtime_error("Invalid track control");}
         json.append(buffer.data(),count);
         if(type==WINHTTP_WEB_SOCKET_UTF8_MESSAGE_BUFFER_TYPE){const auto value=JsonParser::parse(json);
@@ -189,7 +203,7 @@ class TrackSourceTunnel {
   void dropSocket()noexcept{if(const auto web=socket_.exchange(nullptr))WinHttpCloseHandle(web);{std::lock_guard lock(mutex_);queue_.clear();queued_=0;}condition_.notify_all();}
   StreamObservability observability_;
   std::atomic<bool> stopped_{true};std::atomic<HINTERNET> socket_{nullptr};
-  std::atomic<DWORD> status_{0};
+  std::atomic<DWORD> status_{0},peerStopGraceMs_{trackTunnelPeerStopGraceMs};std::atomic<bool> peerStop_{false};
   std::thread thread_;Receive receive_;Closed closed_,lost_;std::mutex mutex_;std::recursive_mutex lifecycle_;
   std::condition_variable condition_;std::deque<Packet> queue_;size_t queued_=0;bool holding_=false,udpTracks_=false;std::atomic<bool> adaptive_{false};
   std::atomic<std::shared_ptr<const Observer>> observer_;

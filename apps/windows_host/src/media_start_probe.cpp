@@ -16,7 +16,9 @@
 //      instead of four, and prints every record of that time.
 //   6. (once, still=1, off unless asked: it covers the primary monitor with one colour for about a minute) a desktop
 //      that is drawn again and again without changing is read less often: see stillRepaint below.
-//   MultitapHostMediaStartProbe [runs=N] [wait=ms] [warm=0|1] [audio=0|1] [trace=0|1] [tiles=0|1] [rate=0|1|seconds] [still=0|1]
+// Every part needs the displays to stay as they are while it runs (DisplayWatch below); displays=N starts nothing and
+// only says whether they did for N seconds.
+//   MultitapHostMediaStartProbe [runs=N] [wait=ms] [warm=0|1] [audio=0|1] [trace=0|1] [tiles=0|1] [rate=0|1|seconds] [still=0|1] [displays=seconds]
 #include "agent.hpp"
 #include "media_start_stages.hpp"
 #include <dwmapi.h>
@@ -74,6 +76,43 @@ Monitor primaryMonitor() {
   for (const auto& monitor : currentCaptureMonitors()) if (monitor.primary) return {utf8(monitor.name), utf8(monitor.identity), monitor.bounds};
   throw std::runtime_error("This session lists no primary monitor");
 }
+// A session that starts or ends on this desktop switches its displays (the Host's virtual display comes or goes), so
+// the monitor a part began on is no longer the one it reads, and its checks fail for a reason that is not the
+// worker's. Seen 2026-12-22: a phone connected during one run of stillRepaint and left during another, and the
+// failures spoke of a colour that brought no video and of tiles that did not start again (a capture that followed its
+// display sends no tiles, agent.hpp). A part's failure therefore says when the displays switched under it. Read every
+// 50 ms from what Windows keeps ready for every program (no display query, which could hold a composition up): a
+// session's display stays for seconds.
+struct DisplayWatch {
+  struct Seen { HMONITOR primary = nullptr; std::string text; bool operator==(const Seen& other) const { return primary == other.primary && text == other.text; } };
+  static Seen read() {
+    Seen seen; seen.primary = MonitorFromPoint(POINT{0, 0}, MONITOR_DEFAULTTOPRIMARY);
+    MONITORINFOEXW info{}; info.cbSize = sizeof(info);
+    if (!seen.primary || !GetMonitorInfoW(seen.primary, &info)) { seen.text = "no primary monitor"; return seen; }
+    seen.text = utf8(std::wstring(info.szDevice)) + ' ' + std::to_string(info.rcMonitor.right - info.rcMonitor.left) + 'x' + std::to_string(info.rcMonitor.bottom - info.rcMonitor.top)
+              + " (monitors: " + std::to_string(GetSystemMetrics(SM_CMONITORS)) + ", desktop " + std::to_string(GetSystemMetrics(SM_CXVIRTUALSCREEN)) + 'x' + std::to_string(GetSystemMetrics(SM_CYVIRTUALSCREEN)) + ')';
+    return seen;
+  }
+  const std::chrono::steady_clock::time_point began = std::chrono::steady_clock::now();
+  std::atomic<bool> stop{false}; std::mutex mutex; std::string first; unsigned switches = 0; std::thread thread;
+  DisplayWatch() {
+    thread = std::thread([this, seen = read()]() mutable {
+      while (!stop) {
+        Sleep(50);
+        auto now = read(); if (now == seen) continue;
+        std::lock_guard lock(mutex);
+        if (!switches++) first = std::to_string(std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - began).count()) + " ms after it began, from " + seen.text + " to " + now.text;
+        seen = std::move(now);
+      }
+    });
+  }
+  ~DisplayWatch() { stop = true; if (thread.joinable()) thread.join(); }
+  bool switched() { std::lock_guard lock(mutex); return switches != 0; }
+  // What it saw; empty while the displays stayed as they were.
+  std::string seen() { std::lock_guard lock(mutex); return switches ? std::to_string(switches) + " time" + (switches == 1 ? "" : "s") + ", first " + first : std::string(); }
+  // For a failure's line.
+  std::string note() { const auto saw = seen(); return saw.empty() ? saw : " [the displays switched under this part (" + saw + "): a session started or ended here, so this failure says nothing about the worker]"; }
+};
 // A stream start of the primary monitor as the worker receives it. `resize`: the request fields that an initial
 // viewport and a resize restart both carry.
 // `automaticAt`: an automatic bitrate that starts and stays at this many bits a second (nothing here reports a
@@ -420,10 +459,14 @@ void encoderRate(const Options& options) {
 // wanted.
 // A key frame asked for while it rests (the client lost a picture) starts a tick at once: 20 of them, the middle one
 // within 30 ms. Waiting for the rest to end would take 33 ms more on average.
+// Tiles asked for again while it rests (the client's are poisoned, rest-resync-v1) start again as they do where the
+// loop never rests: a new source (it counts from 1) sends its first packet two or three ticks after it is made, 44 to
+// 46 ms measured. 20 times: the middle one within 80 ms and 19 of them within 100 ms. Before, each of those ticks
+// waited for a rest to end: 150 ms.
 void stillRepaint(const Options& options, bool rule) {
   const auto monitor = primaryMonitor(); const std::string session = std::string("media-start-probe-still-") + (rule ? "on-" : "off-") + std::to_string(GetCurrentProcessId());
   StillRepaint::costlyMs = rule ? 0 : 1e9;
-  Sent sent; TileWatch watch; std::vector<double> late, last, keys; std::vector<std::pair<double, double>> seconds;
+  Sent sent; TileWatch watch; std::vector<double> late, last, keys, tiles; std::vector<std::pair<double, double>> seconds;
   {
     ProbeWindow still(monitor.bounds, int(monitor.bounds.right - monitor.bounds.left), int(monitor.bounds.bottom - monitor.bounds.top), -1);
     Agent worker([&](const std::wstring& status) { sent.status(status); }, nullptr, [&](bool text, std::vector<uint8_t> bytes) {
@@ -454,17 +497,27 @@ void stillRepaint(const Options& options, bool rule) {
       watch.await([&](const std::vector<Media>& media) { for (auto m = media.rbegin(); m != media.rend() && m->at >= asked; ++m) if (m->key) return true; return false; }, 5, "still: no key frame within 5 s of asking");
       std::lock_guard lock(watch.mutex); for (const auto& m : watch.media) if (m.key && m.at >= asked) { keys.push_back(double(msBetween(asked, m.at))); break; }
     }
+    for (int n = 0; n < (rule ? 20 : 5); ++n) {
+      std::this_thread::sleep_for(std::chrono::milliseconds(700 + 13 * n));
+      const auto asked = std::chrono::steady_clock::now(); worker.localControl(R"({"type":"stream.lossless","protocol":"tiles-v1","moves":true,"resync":true})");
+      const auto restarted = [&](const Media& m) { return m.tile && m.sequence == 1 && m.at >= asked; };
+      watch.await([&](const std::vector<Media>& media) { return std::any_of(media.begin(), media.end(), restarted); }, 5, "still: no new tile source within 5 s of asking for the tiles again");
+      std::lock_guard lock(watch.mutex); for (const auto& m : watch.media) if (restarted(m)) { tiles.push_back(double(msBetween(asked, m.at))); break; }
+    }
   }
   { std::lock_guard lock(sent.mutex); for (const auto& text : sent.texts) try { const auto message = JsonParser::parse(text.body); if (message.get("type").string() == "stream.stats") seconds.push_back({message.get("capturedFps").number(-1), message.get("encodedFps").number(-1)}); } catch (...) { } }
   StillRepaint::costlyMs = 5;
   double fewest = 1e9, most = 0; std::string shown = "[";
   for (const auto& [captured, encoded] : seconds) { fewest = std::min(fewest, captured); most = std::max(most, captured); shown += (shown.size() > 1 ? ",[" : "[") + std::to_string(int(captured)) + ',' + std::to_string(int(encoded)) + ']'; }
   shown += ']'; const double worst = late.empty() ? 1e9 : *std::max_element(late.begin(), late.end());
-  std::sort(keys.begin(), keys.end()); std::sort(last.begin(), last.end()); const auto inTime = std::count_if(last.begin(), last.end(), [](double ms) { return ms <= 150; });
+  std::sort(keys.begin(), keys.end()); std::sort(tiles.begin(), tiles.end()); std::sort(last.begin(), last.end()); const auto inTime = std::count_if(last.begin(), last.end(), [](double ms) { return ms <= 150; });
   std::cout << R"({"kind":"media-start-probe","start":"still","rule":)" << (rule ? "true" : "false") << R"(,"fewestFrames":)" << fewest << R"(,"mostFrames":)" << most << R"(,"changeSeenMs":)" << worst << R"(,"lastChanges":)" << last.size() << R"(,"inTime":)" << inTime << R"(,"lastMedianMs":)" << (last.empty() ? -1 : last[last.size() / 2]) << R"(,"lastWorstMs":)" << (last.empty() ? -1 : last.back()) << R"(,"framesAndSent":)" << shown << "}" << std::endl;
   std::cout << R"({"kind":"media-start-probe","start":"still-key","rule":)" << (rule ? "true" : "false") << R"(,"asked":)" << keys.size() << R"(,"medianMs":)" << keys[keys.size() / 2] << R"(,"worstMs":)" << keys.back() << "}" << std::endl;
+  std::cout << R"({"kind":"media-start-probe","start":"still-tiles","rule":)" << (rule ? "true" : "false") << R"(,"asked":)" << tiles.size() << R"(,"medianMs":)" << tiles[tiles.size() / 2] << R"(,"worstMs":)" << tiles.back() << R"(,"within100Ms":)" << std::count_if(tiles.begin(), tiles.end(), [](double ms) { return ms <= 100; }) << "}" << std::endl;
   require(seconds.size() >= 5, "still: fewer than five statistics");
   if (rule) require(keys[keys.size() / 2] <= 30, "still: a key frame asked for came after " + std::to_string(keys[keys.size() / 2]) + " ms");
+  const auto tilesInTime = std::count_if(tiles.begin(), tiles.end(), [](double ms) { return ms <= 100; });
+  if (rule) require(tiles.size() == 20 && tiles[tiles.size() / 2] <= 80 && tilesInTime >= 19, "still: tiles asked for again started after " + std::to_string(tiles[tiles.size() / 2]) + " ms for the middle one, " + std::to_string(tilesInTime) + " of 20 within 100 ms");
   if (rule) { require(fewest <= 18, "still: no second with at most 18 frames: the loop did not rest"); require(worst <= 150, "still: a change came " + std::to_string(worst) + " ms after it was drawn"); require(last.size() == 20 && inTime >= 19, "still: only " + std::to_string(inTime) + " of 20 last changes came within 150 ms"); }
   else require(fewest >= 25, "still: without the rule the loop took only " + std::to_string(fewest) + " frames in a second, so this desktop shows nothing");
 }
@@ -476,7 +529,7 @@ int main(int argc, char** argv) {
   // apartment ends with each capture thread and the next one calls a WinRT factory that C++/WinRT still caches
   // (an access violation in the capture's constructor, seen here before this line was added).
   Runtime runtime;
-  Options options;
+  Options options; int watchSeconds = 0;
   for (int i = 1; i < argc; ++i) {
     const std::string argument = argv[i]; const auto split = argument.find('=');
     const auto key = argument.substr(0, split); const int value = split == std::string::npos ? -1 : std::atoi(argument.c_str() + split + 1);
@@ -488,17 +541,33 @@ int main(int argc, char** argv) {
     else if (key == "tiles" && (value == 0 || value == 1)) options.tiles = value == 1;
     else if (key == "rate" && value >= 0 && value <= 600) { options.rate = value != 0; options.rateSeconds = std::max(value, 4); }
     else if (key == "still" && (value == 0 || value == 1)) options.still = value == 1;
-    else { std::cerr << "MultitapHostMediaStartProbe [runs=N] [wait=ms] [warm=0|1] [audio=0|1] [trace=0|1] [tiles=0|1] [rate=0|1|seconds] [still=0|1]\n"; return 2; }
+    else if (key == "displays" && value >= 1 && value <= 3600) watchSeconds = value;
+    else { std::cerr << "MultitapHostMediaStartProbe [runs=N] [wait=ms] [warm=0|1] [audio=0|1] [trace=0|1] [tiles=0|1] [rate=0|1|seconds] [still=0|1] [displays=seconds]\n"; return 2; }
+  }
+  if (watchSeconds) {
+    DisplayWatch displays; std::cout << "displays: " << DisplayWatch::read().text << std::endl;
+    std::this_thread::sleep_for(std::chrono::seconds(watchSeconds));
+    const auto saw = displays.seen(); std::cout << "displays: " << (saw.empty() ? "no switch in " + std::to_string(watchSeconds) + " s" : "switched " + saw) << std::endl;
+    return 0;
   }
   tracing = options.trace; if (tracing) AddVectoredExceptionHandler(1, crashNote);
-  unsigned failed = 0;
+  unsigned failed = 0, switched = 0;
+  // Each part under its own watch of the displays (DisplayWatch): a failure names a switch under it, and the last
+  // line counts the parts that saw one, failed or not.
+  const auto part = [&](const std::string& name, const std::function<void()>& run) {
+    DisplayWatch displays;
+    try { run(); } catch (const std::exception& error) { ++failed; std::cerr << name << ": " << error.what() << displays.note() << std::endl; }
+    if (displays.switched()) ++switched;
+  };
   for (int run = 1; run <= options.runs; ++run) {
-    try { viewportStartThenResize(options, run); } catch (const std::exception& error) { ++failed; std::cerr << "viewport start, run " << run << ": " << error.what() << '\n'; }
-    try { plainStart(options, run); } catch (const std::exception& error) { ++failed; std::cerr << "plain start, run " << run << ": " << error.what() << '\n'; }
+    part("viewport start, run " + std::to_string(run), [&] { viewportStartThenResize(options, run); });
+    part("plain start, run " + std::to_string(run), [&] { plainStart(options, run); });
   }
-  if (options.tiles) for (const bool keep : {true, false}) try { tilesAfterLoss(options, keep); } catch (const std::exception& error) { ++failed; std::cerr << (keep ? "tiles kept: " : "tiles of a client that does not keep them: ") << error.what() << std::endl; }
-  if (options.rate) try { encoderRate(options); } catch (const std::exception& error) { ++failed; std::cerr << "encoder rate: " << error.what() << std::endl; }
-  if (options.still) for (const bool rule : {false, true}) try { stillRepaint(options, rule); } catch (const std::exception& error) { ++failed; std::cerr << (rule ? "still desktop: " : "still desktop without the rule: ") << error.what() << std::endl; }
-  std::cout << "{\"kind\":\"media-start-probe\",\"runs\":" << options.runs << ",\"failed\":" << failed << ",\"checks\":" << checks << ",\"tiles\":" << (options.tiles ? "true" : "false") << ",\"rate\":" << (options.rate ? "true" : "false") << ",\"captureStarted\":true,\"displayChanged\":false,\"realSession\":false}\n";
+  if (options.tiles) for (const bool keep : {true, false}) part(keep ? "tiles kept" : "tiles of a client that does not keep them", [&] { tilesAfterLoss(options, keep); });
+  if (options.rate) part("encoder rate", [&] { encoderRate(options); });
+  if (options.still) for (const bool rule : {false, true}) part(rule ? "still desktop" : "still desktop without the rule", [&] { stillRepaint(options, rule); });
+  // displayChanged: this probe changes no display. partsWithADisplaySwitch: parts during which the desktop's displays
+  // switched all the same (another session's doing).
+  std::cout << "{\"kind\":\"media-start-probe\",\"runs\":" << options.runs << ",\"failed\":" << failed << ",\"checks\":" << checks << ",\"tiles\":" << (options.tiles ? "true" : "false") << ",\"rate\":" << (options.rate ? "true" : "false") << ",\"captureStarted\":true,\"displayChanged\":false,\"partsWithADisplaySwitch\":" << switched << ",\"realSession\":false}\n";
   return failed ? 1 : 0;
 }
