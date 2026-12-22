@@ -298,6 +298,18 @@ class ClipboardSession extends ChangeNotifier {
   bool _intentProtocol = false;
   ClipboardPending? _pendingClipboard;
 
+  /// The desktop's latest copy announced under a watch that refused a copy
+  /// and started over for it: its sequence and that watch. The Host announces
+  /// such a copy again under the new watch only while the copy is still
+  /// settling there (250 ms). One that settled first has its data announced
+  /// under the watch that refused it, where nothing reads it: this PC keeps
+  /// its previous clipboard until the next copy. Each such copy leaves a
+  /// record (action 9, stage 9). It is not read under the new watch here: the
+  /// refusal does not tell a clipboard that another program held for a moment
+  /// from one that changed unseen, and after the second a copy this old may be
+  /// older than what this PC holds.
+  ({int sequence, int epoch})? _refusedCopy;
+
   /// The relay's pull queue builds on the on-paste revision; only a bridge whose platform asks for files ahead announces it.
   bool get _pullQueueSupported {
     final bridge = _bridge;
@@ -1133,7 +1145,10 @@ class ClipboardSession extends ChangeNotifier {
   /// within the 2 s grace after the user left the window was accepted (ok),
   /// 6 gave up after retries, 7 a change on this PC replaced a VM copy that
   /// was still arriving, 8 a VM copy could not take this PC's clipboard, which
-  /// had changed unseen, and the watch of the VM started over for it);
+  /// had changed unseen, and the watch of the VM started over for it, 9 such
+  /// a copy had settled on the Host before the new watch got there, so its
+  /// data was announced under the watch that refused it and nothing read it:
+  /// this PC kept its previous clipboard until the next copy (a failure));
   /// error (stage 4) = 1 busy, 2 unavailable, 3 not permitted, 4 other;
   /// error (stage 7) = how the PC change was seen: 1 a change notification,
   /// 2 the clipboard as found when the window became active again, 3 the
@@ -1165,6 +1180,7 @@ class ClipboardSession extends ChangeNotifier {
   @visibleForTesting
   static bool ignoredIsOk(int reason, int error) =>
       reason != ClipboardIgnored.gaveUp &&
+      reason != ClipboardIgnored.refusedUnread &&
       (reason != ClipboardIgnored.notStarted || error == 3);
 
   void _logNotStarted(bool sending, bool automatic, int error) {
@@ -1848,6 +1864,7 @@ class ClipboardSession extends ChangeNotifier {
             _owner,
             native as ClipboardPendingBridge,
           );
+          _refusedCopy = null;
         }
         _pullQueue = value.containsKey('clipboardPullQueue');
         _require(
@@ -2002,6 +2019,9 @@ class ClipboardSession extends ChangeNotifier {
               }
             },
             onLocalCopy: () {
+              // What was copied on this PC is newer than a refused copy of
+              // the desktop: that one goes unread by design.
+              _refusedCopy = null;
               unawaited(
                 (_pendingClipboard?.localCopy() ?? Future<void>.value())
                     .catchError((Object _) {}),
@@ -2079,6 +2099,16 @@ class ClipboardSession extends ChangeNotifier {
         final pending = _pendingClipboard!;
         final sourceEpoch = epoch as int, sourceSequence = sequence as int;
         _require(sourceEpoch <= pending.epoch);
+        final refusedBefore = _refusedCopy;
+        if (refusedBefore != null) {
+          // Copied again on the desktop under the watch that refused a copy
+          // (a program that writes its copy in steps): that is the copy whose
+          // data may go unread. Announced under the watch that runs now: none
+          // is.
+          _refusedCopy = sourceEpoch == refusedBefore.epoch
+              ? (sequence: sourceSequence, epoch: sourceEpoch)
+              : null;
+        }
         if (!pending.accepts(sourceEpoch)) return;
         _sync?.remoteIntent(sourceSequence);
         // Text and images get a placeholder that waits for them. Anything else
@@ -2102,7 +2132,9 @@ class ClipboardSession extends ChangeNotifier {
         // watch started from. The watch starts over, and the Host announces a
         // copy that is still settling again under the new watch.
         if (pending.accepts(sourceEpoch) && pending.refused(sourceSequence)) {
-          _sync?.remoteRefused(sourceSequence);
+          if (_sync?.remoteRefused(sourceSequence) == true) {
+            _refusedCopy = (sequence: sourceSequence, epoch: sourceEpoch);
+          }
         }
         return;
       }
@@ -2133,8 +2165,19 @@ class ClipboardSession extends ChangeNotifier {
           _require(
             epoch is int && epoch > 0 && epoch <= _pendingClipboard!.epoch,
           );
+          final refusedCopy = _refusedCopy;
+          final ofRefused =
+              refusedCopy != null &&
+              refusedCopy.sequence == sequence &&
+              refusedCopy.epoch == epoch;
           if (!_pendingClipboard!.accepts(epoch as int) ||
               _pendingClipboard!.refused(sequence as int)) {
+            // The data of the copy this PC refused, announced under the watch
+            // that refused it: nothing reads it (see [_refusedCopy]).
+            if (ofRefused) {
+              _refusedCopy = null;
+              _logIgnored(ClipboardIgnored.refusedUnread, true);
+            }
             return;
           }
         }
@@ -2996,14 +3039,29 @@ class ClipboardSession extends ChangeNotifier {
     unawaited(cancelTransfer());
   }
 
+  /// The user cancels what the user waits for. A paste that pulls files and a
+  /// transfer can be under way together (a copy of this PC still crossing
+  /// while files of the desktop are pasted here): the cancel used to take the
+  /// transfer and leave the paste, so the view stayed blocked until a second
+  /// press. The paste ends first; the transfer ends with it only when somebody
+  /// waits for it too (a manual one, or a paste in the desktop held for it).
   Future<void> cancelTransfer() async {
     final transfer = _transfer;
-    if (transfer == null &&
-        ((_pulls?.userWaiting ?? false) || (_pulls?.active ?? false))) {
-      await _pulls!.cancel();
+    final pulls = _pulls;
+    final pasting =
+        pulls != null &&
+        (pulls.userWaiting || (transfer == null && pulls.active));
+    final awaited =
+        transfer != null &&
+        (!pasting || !transfer.automatic || _pasteWaiters > 0);
+    if (pasting) await pulls.cancel();
+    // It may have ended while the paste was being cancelled.
+    if (transfer == null ||
+        !awaited ||
+        !identical(_transfer, transfer) ||
+        transfer.cancelled) {
       return;
     }
-    if (transfer == null || transfer.cancelled) return;
     if (transfer.stage == 'capture') {
       // Reserve the terminal result before notifying any reentrant listener.
       await _finish(transfer, 'clipboard_cancelled');

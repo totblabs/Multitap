@@ -12,6 +12,7 @@
 #include <flutter/method_result_functions.h>
 #include "../../../../tools/clipboard-e2e-qa/virtual_source.hpp"
 #include <shlobj.h>
+#include <winioctl.h>
 #include <fstream>
 #include <iostream>
 #include <stdexcept>
@@ -570,6 +571,114 @@ void channelCloseStopsStaging(const fs::path& root){
   require(closing<std::chrono::milliseconds(1000)&&answered&&code=="clipboard_cancelled");
   DestroyWindow(reply);require(stageDropped(root/L"stage-channel"));source->Release();fs::remove_all(root/L"stage-channel");
 }
+// The window closing does not wait for a read of the PC's files that does not return by itself (a share that stopped answering, a
+// cloud file still being fetched): the channel's destructor, on the platform thread every window shares, cancels the read and
+// returns. Two such reads, each with a channel of its own. One is the open of a file the desktop pastes, on the serve thread: here it
+// waits for another handle's exclusive oplock as it would for a share, and the clipboard thread waits for the serve thread on its way
+// out. The other is a read inside the walk of a copy that is read at paste, on the walk's thread (an empty pipe stands for the file).
+void channelCloseOverAStalledRead(const fs::path& root){
+  const auto parent=root/L"stalled-channel";write(root/L"stalled.bin",{1,2,3,4});
+  for(const bool walk:{false,true}){
+    auto* source=slowVirtualCopy(false);
+    HANDLE pipeRead=nullptr,pipeWrite=nullptr;require(CreatePipe(&pipeRead,&pipeWrite,nullptr,0));
+    std::atomic<bool> reading{false};std::atomic<DWORD> readEnded{ERROR_SUCCESS};
+    multitap::ClientClipboardAccess access;
+    access.readFormats=[&](HWND,const clip::ReadOptions& options){
+      clip::Snapshot board;board.sequence=7;board.owner=reinterpret_cast<HWND>(static_cast<uintptr_t>(0x20));
+      if(!walk){board.files={root/L"stalled.bin"};return board;}
+      if(!options.virtualFiles)throw std::runtime_error("unsupported_clipboard_format");
+      try{clip::stageVirtualFiles(source,*options.virtualFiles);}catch(const clip::VirtualCopyLater&){board.virtualLater=true;}
+      return board;
+    };
+    access.read=[](HWND,bool,bool)->clip::Snapshot{throw std::runtime_error("unsupported_clipboard_format");};
+    access.stageVirtual=[&](const clip::VirtualStageOptions&)->std::shared_ptr<clip::StagedSource>{
+      char byte=0;DWORD got=0;reading=true;
+      readEnded=ReadFile(pipeRead,&byte,1,&got,nullptr)?DWORD(ERROR_SUCCESS):GetLastError();
+      throw std::runtime_error("clipboard_selected_file_unavailable");
+    };
+    access.sequence=[]{return DWORD(7);};access.owner=[]{return HWND(nullptr);};
+    clip::ChangeWatchAccess quiet;quiet.add=[](HWND){return true;};quiet.remove=[](HWND){};quiet.sequence=[]{return DWORD(0);};quiet.owner=[]{return HWND(nullptr);};
+    const HWND reply=messageWindow(L"QA stalled replies");
+    auto channel=std::make_unique<multitap::ClientClipboardChannel>(reply,quiet,[]{return false;},access,parent);
+    struct Answer{bool done=false,ok=false;std::string code;};
+    const auto send=[&](const char* method,M fields,Answer& answer){
+      fields[V("owner")]=V(std::string("qa-stalled"));
+      channel->Enqueue(flutter::MethodCall<V>(method,std::make_unique<V>(fields)),std::make_unique<flutter::MethodResultFunctions<V>>(
+          [&answer](const V*){answer.done=true;answer.ok=true;},
+          [&answer](const std::string& code,const std::string&,const V*){answer.done=true;answer.code=code;},
+          [&answer]{answer.done=true;answer.code="not_implemented";}));
+    };
+    const auto settle=[&](Answer& answer,std::chrono::milliseconds limit){
+      const auto end=std::chrono::steady_clock::now()+limit;
+      while(!answer.done&&std::chrono::steady_clock::now()<end){channel->DeliverPullEvents();channel->Complete();if(!answer.done)Sleep(5);}
+      return answer.done;
+    };
+    Answer copied,stalled;
+    send("capture",M{{V("formats"),V(true)},{V("pull"),V(true)},{V("onPaste"),V(true)},{V("deferred"),V(true)},{V("offerId"),V(std::string("qa-stalled-copy"))}},copied);
+    require(settle(copied,std::chrono::milliseconds(3000))&&copied.ok);
+    HANDLE held=INVALID_HANDLE_VALUE;OVERLAPPED broken{};broken.hEvent=CreateEventW(nullptr,TRUE,FALSE,nullptr);require(broken.hEvent!=nullptr);
+    if(walk){
+      send("manifestWalk",M{{V("offerId"),V(std::string("qa-stalled-copy"))},{V("walk"),V(std::string("w1"))}},stalled);
+      for(int i=0;i<400&&!reading;++i)Sleep(5);
+      require(reading);
+    }else{
+      // The exclusive oplock: the next open of the file for its data waits until this handle answers or closes. It is granted once
+      // nothing else has the file open (a scanner may, just after the file was made).
+      for(int i=0;i<60&&held==INVALID_HANDLE_VALUE;++i){
+        held=CreateFileW((root/L"stalled.bin").c_str(),GENERIC_READ,FILE_SHARE_READ|FILE_SHARE_WRITE|FILE_SHARE_DELETE,nullptr,OPEN_EXISTING,FILE_FLAG_OVERLAPPED,nullptr);
+        require(held!=INVALID_HANDLE_VALUE);
+        if(DeviceIoControl(held,FSCTL_REQUEST_OPLOCK_LEVEL_1,nullptr,0,nullptr,0,nullptr,&broken)||GetLastError()!=ERROR_IO_PENDING){CloseHandle(held);held=INVALID_HANDLE_VALUE;Sleep(50);}
+      }
+      require(held!=INVALID_HANDLE_VALUE);
+      send("pullOpen",M{{V("offerId"),V(std::string("qa-stalled-copy"))},{V("index"),V(int64_t(0))},{V("offset"),V(int64_t(0))}},stalled);
+      require(WaitForSingleObject(broken.hEvent,5000)==WAIT_OBJECT_0);  // an open has reached the oplock
+    }
+    require(!settle(stalled,std::chrono::milliseconds(400)));  // the read does not return
+    // What the read waits for ends six seconds from here: a build that waits for the read fails the bound below and does not hang.
+    std::atomic<bool> left{false};
+    std::thread rescue([&]{for(int i=0;i<60&&!left;++i)Sleep(100);if(held!=INVALID_HANDLE_VALUE)CloseHandle(held);const char byte=1;DWORD put=0;WriteFile(pipeWrite,&byte,1,&put,nullptr);});
+    const auto leaving=std::chrono::steady_clock::now();channel.reset();const auto took=std::chrono::steady_clock::now()-leaving;
+    left=true;rescue.join();
+    if(!walk)require(took<std::chrono::milliseconds(1500));  // the open on the serve thread was cancelled
+    else require(took<std::chrono::milliseconds(1500)&&readEnded==DWORD(ERROR_OPERATION_ABORTED));  // the read on the walk's thread was
+    require(stalled.done&&!stalled.ok);
+    CloseHandle(pipeRead);CloseHandle(pipeWrite);CloseHandle(broken.hEvent);DestroyWindow(reply);source->Release();fs::remove_all(parent);
+  }
+  fs::remove(root/L"stalled.bin");
+}
+// The window thread can handle the notification of a write of the clipboard thread before that write has said its number (the files
+// of the peer's offer, published as a data object, were taken for a copy made on the PC). What a window of the clipboard thread owns
+// is this client's own all the same: not announced, and found as own. Another program's copy and an ownerless clipboard are announced.
+void channelOwnWriteBeforeItsNumber(const fs::path& root){
+  write(root/L"own.bin",{1});
+  std::atomic<DWORD> sequence{7};std::atomic<HWND> owner{nullptr},writer{nullptr},other{nullptr};
+  multitap::ClientClipboardAccess access;
+  // Runs on the clipboard thread: its own window, and another window of that thread (as the OLE window of a data object is).
+  access.readFormats=[&](HWND window,const clip::ReadOptions&){
+    writer=window;if(!other.load())other=CreateWindowExW(0,L"STATIC",L"QA window of the clipboard thread",0,0,0,0,0,HWND_MESSAGE,nullptr,GetModuleHandleW(nullptr),nullptr);
+    clip::Snapshot board;board.sequence=sequence;board.owner=reinterpret_cast<HWND>(static_cast<uintptr_t>(0x20));board.files={root/L"own.bin"};return board;
+  };
+  access.read=[](HWND,bool,bool)->clip::Snapshot{throw std::runtime_error("unsupported_clipboard_format");};
+  access.sequence=[&]{return sequence.load();};access.owner=[]{return HWND(nullptr);};
+  clip::ChangeWatchAccess seen;seen.add=[](HWND){return true;};seen.remove=[](HWND){};seen.sequence=[&]{return sequence.load();};seen.owner=[&]{return owner.load();};
+  const HWND reply=messageWindow(L"QA own write replies");
+  auto channel=std::make_unique<multitap::ClientClipboardChannel>(reply,seen,[]{return true;},access,root/L"own-channel");
+  std::vector<DWORD> announced;channel->SetChanged([&](const std::string&,DWORD changed){announced.push_back(changed);});
+  bool answered=false;
+  channel->Enqueue(flutter::MethodCall<V>("capture",std::make_unique<V>(M{{V("owner"),V(std::string("qa-own"))},{V("formats"),V(true)}})),
+      std::make_unique<flutter::MethodResultFunctions<V>>([&](const V*){answered=true;},[&](const std::string&,const std::string&,const V*){answered=true;},[&]{answered=true;}));
+  for(int i=0;i<600&&!answered;++i){channel->Complete();if(!answered)Sleep(5);}
+  require(answered&&writer.load()&&other.load()&&other.load()!=writer.load());
+  DWORD process=0;require(GetWindowThreadProcessId(other.load(),&process)==GetWindowThreadProcessId(writer.load(),nullptr)&&GetWindowThreadProcessId(other.load(),nullptr)!=GetCurrentThreadId());
+  require(channel->Watch("qa-own",true)==7);
+  // Another program's copy (here: a window of this thread, which is not the clipboard thread).
+  sequence=8;owner=reply;channel->ClipboardChanged();require(announced==std::vector<DWORD>{8}&&!channel->WatchFoundOwn());
+  // The clipboard thread's data object, its number not said yet.
+  sequence=9;owner=other.load();channel->ClipboardChanged();require(announced==std::vector<DWORD>{8}&&channel->WatchFoundOwn());
+  // Nobody owns the clipboard (a program emptied it and left).
+  sequence=10;owner=nullptr;channel->ClipboardChanged();require((announced==std::vector<DWORD>{8,10})&&!channel->WatchFoundOwn());
+  channel.reset();DestroyWindow(reply);fs::remove_all(root/L"own-channel");fs::remove(root/L"own.bin");
+}
 // Its session stops a capture (stopCapture, answered at once on the platform thread): the one staging virtual files ends within a
 // second and its copy is deleted, one still queued reads nothing, another session's stop touches none of them (nor its queued
 // capture), and a capture asked for after a stop runs as usual.
@@ -811,6 +920,8 @@ int wmain(int argc,wchar_t** argv){try{
   channelVirtualCopy(root);
   pullWaitsBehindAList();
   channelCloseStopsStaging(root);
+  channelCloseOverAStalledRead(root);
+  channelOwnWriteBeforeItsNumber(root);
   channelStopCapture(root);
   pendingPasteOutlivesTimeout();
   // MULTITAP_CLIPBOARD_QA_SUBSTITUTED_ONLY=1: the scenarios above run on substituted clipboards, so a normal user (no window-station
@@ -866,6 +977,13 @@ int wmain(int argc,wchar_t** argv){try{
     // A virtual copy (a zip folder, a phone) replaced while it is staged: the read stops at once with clipboard_changed (the staging
     // went on to the end of the copy before the check refused it). This thread serves the data object (its apartment) meanwhile.
     {require(SUCCEEDED(OleInitialize(nullptr)));
+      // A data object set by a thread, and its emptying, are owned by a window of that thread (ClientClipboardChannel knows its own
+      // writes by this), which is none of the windows the thread made itself.
+      {auto* object=slowVirtualCopy();require(SUCCEEDED(OleSetClipboard(object)));object->Release();
+        HWND holder=GetClipboardOwner();DWORD process=0;
+        require(holder&&holder!=own.owner&&GetWindowThreadProcessId(holder,&process)==GetCurrentThreadId()&&process==GetCurrentProcessId());
+        require(OleSetClipboard(nullptr)==S_OK);holder=GetClipboardOwner();process=0;
+        require(holder&&GetWindowThreadProcessId(holder,&process)==GetCurrentThreadId()&&process==GetCurrentProcessId());}
       auto* slow=slowVirtualCopy();require(SUCCEEDED(OleSetClipboard(slow)));slow->Release();
       clip::ReadOptions staging;staging.virtualFiles=clip::VirtualStageOptions{};staging.virtualFiles->parent=root/L"stage-read";staging.virtualFiles->bounds=clip::Bounds::scale();
       std::string failure;std::atomic<bool> done{false};std::chrono::steady_clock::duration took{};

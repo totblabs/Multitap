@@ -116,6 +116,22 @@ class UdpPathGateTest {
         assertTrue(r.wss(mediaPacket(1, false, 1, 50)) == ok && r.engine.count() == 5)
     }
 
+    // A stream run or a decoder that begins on WSS did not return to it: only leaving UDP
+    // in the middle of a run counts (udp_media_leg_test.cpp pathRule has the same three).
+    @Test fun aRunThatBeginsOnWssIsNoReturn() {
+        val r = Rig()
+        r.over(mediaPacket(1, true, 1, 10)); r.gate.stream(2, 2); r.gate.attach(TEST_LEASE, r.engine.offer)
+        assertTrue("A new stream run that began on WSS was counted as a return to it", r.wss(mediaPacket(1, true, 2, 5)) == ok && r.gate.view().active == 0 && r.gate.view().fallbacks == 0L)
+        assertTrue("UDP after the new run's first key frame", r.over(mediaPacket(1, true, 2, 6)) == accepted && r.gate.view().active == 1)
+        assertTrue("A return to WSS inside the new run was not counted", r.wss(mediaPacket(1, true, 2, 7)) == ok && r.gate.view().active == 0 && r.gate.view().fallbacks == 1L)
+        val decoder = Rig()
+        decoder.over(mediaPacket(1, true, 1, 10)); decoder.gate.stream(1, 2); decoder.gate.attach(TEST_LEASE, decoder.engine.offer)
+        assertTrue("A new decoder that began on WSS was counted as a return to it", decoder.wss(mediaPacket(1, true, 1, 5)) == ok && decoder.gate.view().active == 0 && decoder.gate.view().fallbacks == 0L)
+        val epoch = Rig()
+        epoch.over(mediaPacket(1, true, 1, 10)); epoch.gate.stream(2, 2)
+        assertTrue("A new epoch that began on WSS was counted as a return to it", epoch.wss(mediaPacket(1, true, 2, 5)) == ok && epoch.gate.view().active == 0 && epoch.gate.view().fallbacks == 0L)
+    }
+
     @Test fun newerPtsOnEitherPath() {
         val r = Rig()
         assertEquals(accepted, r.over(mediaPacket(1, true, 1, 100)))

@@ -32,6 +32,7 @@ Replace `vdi.example.com` in the example with the real server address from your 
 For an HTTP server, download from `http://<server IP>:18480/get/client`.
 
 Windows may show a **Windows protected your PC** or **Unknown publisher** warning, because the installer has no purchased code signing certificate ([Troubleshooting](09-troubleshooting.md#defender-or-smartscreen-blocks-the-install)).
+You can check yourself that the downloaded installer is the published one ([Security](10-security.md#checking-a-downloaded-installer-yourself)).
 
 The app runs without administrator rights.
 Windows asks for administrator approval only when you install, update or install the USB driver.

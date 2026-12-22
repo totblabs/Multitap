@@ -19,7 +19,8 @@ abstract final class ClipboardIgnored {
       readAfterLeaving = 5,
       gaveUp = 6,
       superseded = 7,
-      refused = 8;
+      refused = 8,
+      refusedUnread = 9;
 }
 
 /// Only sequence metadata is observed. Content capture remains serialized by
@@ -548,12 +549,14 @@ class ClipboardSync {
   /// The desktop's copy [sequence] could not take this PC's clipboard: it is
   /// not the clipboard the watch started from, changed by something this sync
   /// did not see (copies of this PC are not watched, or a program filled in a
-  /// promised format). The watch starts over; once for one copy.
-  void remoteRefused(int sequence) {
-    if (!_sequence(sequence) || _refusedRemote == sequence) return;
-    if (!_rearmRemote()) return;
+  /// promised format). The watch starts over; once for one copy. Returns
+  /// whether it starts over for this copy.
+  bool remoteRefused(int sequence) {
+    if (!_sequence(sequence) || _refusedRemote == sequence) return false;
+    if (!_rearmRemote()) return false;
     _refusedRemote = sequence;
     onIgnored?.call(ClipboardIgnored.refused, true);
+    return true;
   }
 
   void remoteChanged(int sequence, {bool settled = false}) {

@@ -6,7 +6,9 @@
 // Two sources, both read by the launcher and neither needing any setting:
 //  * RunMark, a volatile registry key the run writes at its start and deletes
 //    at its ordinary end. Windows drops a volatile key at sign-out, shutdown
-//    and restart, so a mark that is still there means the app alone went away.
+//    and restart, so a mark whose run is gone means the app alone went away.
+//    Each run has a mark of its own: one user can have the app open in two
+//    Windows sessions (a terminal server), and neither is the other's lost run.
 //  * Windows' own Application log, which every user may read: the events
 //    "Application Error" 1000 (a crash) and "Application Hang" 1002 (ended
 //    while not answering) of this app's executable.
@@ -251,37 +253,118 @@ inline bool KeepProductKey(const std::wstring& product) {
   return status == ERROR_SUCCESS;
 }
 
-// The run's own mark (see the top of the file). Begin: when the run before
-// this one began (Unix ms, 0 unknown) if it left its mark behind, no value if
-// it ended by itself. End: this run's ordinary end.
+// When a process began, as Windows counts it. With its number that names one
+// run for good: Windows gives a number again once its process is gone.
+inline uint64_t ProcessCreated(HANDLE process) {
+  FILETIME created{}, exited{}, kernel{}, user{};
+  return GetProcessTimes(process, &created, &exited, &kernel, &user) ? (uint64_t(created.dwHighDateTime) << 32) | created.dwLowDateTime : 0;
+}
+// Whether the run that wrote a mark is still there: a process of that number
+// that began at that moment and has not ended. A process that may not be
+// opened is another account's: this user's app, in any of their sessions, may.
+inline bool RunLives(DWORD process, uint64_t created) {
+  if (!process || !created) return false;
+  const HANDLE handle = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION | SYNCHRONIZE, FALSE, process);
+  if (!handle) return false;
+  const bool lives = ProcessCreated(handle) == created && WaitForSingleObject(handle, 0) == WAIT_TIMEOUT;
+  CloseHandle(handle);
+  return lives;
+}
+
+// The run's own mark (see the top of the file): a key named by its process
+// below the user's "Running" key, with the time the run began and the moment
+// Windows made its process. Begin: when the newest run that left its mark
+// behind began (Unix ms, 0 unknown), no value if none did. A mark whose run
+// still lives is another session's app and stays. End: this run's ordinary end.
 class RunMark {
  public:
-  explicit RunMark(std::wstring product = kProductKey) : product_(std::move(product)), key_(product_ + kRunningKey) {}
+  explicit RunMark(std::wstring product = kProductKey)
+      : product_(std::move(product)), key_(product_ + kRunningKey), own_(key_ + L"\\" + std::to_wstring(GetCurrentProcessId())) {}
   std::optional<int64_t> Begin() {
+    std::optional<int64_t> lost;
+    const auto tell = [&lost](uint64_t started) {
+      if (!lost || int64_t(started) > *lost) lost = int64_t(started);
+    };
+    // Apps 1.1.72 to 1.1.87 kept one mark for the user in the key itself. Their
+    // run is over (an update closes the app first): what is left was lost.
     DWORD process = 0, size = sizeof(process);
-    const bool left = RegGetValueW(HKEY_CURRENT_USER, key_.c_str(), L"Process", RRF_RT_REG_DWORD, nullptr, &process, &size) == ERROR_SUCCESS;
-    uint64_t started = 0, now = uint64_t(NowMs());
-    size = sizeof(started);
-    if (RegGetValueW(HKEY_CURRENT_USER, key_.c_str(), L"Started", RRF_RT_REG_QWORD, nullptr, &started, &size) != ERROR_SUCCESS) started = 0;
-    const auto lost = left ? std::optional<int64_t>(int64_t(started)) : std::nullopt;
+    if (RegGetValueW(HKEY_CURRENT_USER, key_.c_str(), L"Process", RRF_RT_REG_DWORD, nullptr, &process, &size) == ERROR_SUCCESS) {
+      tell(Number(key_, L"Started"));
+      RegDeleteKeyValueW(HKEY_CURRENT_USER, key_.c_str(), L"Process");
+      RegDeleteKeyValueW(HKEY_CURRENT_USER, key_.c_str(), L"Started");
+    }
+    const DWORD self = GetCurrentProcessId();
+    const uint64_t self_created = ProcessCreated(GetCurrentProcess());
+    for (const std::wstring& name : Marks()) {
+      const DWORD number = ProcessNumber(name);
+      const std::wstring mark = key_ + L"\\" + name;
+      const uint64_t created = Number(mark, L"Created");
+      // Not a mark, or one a run is writing at this moment: neither told nor removed.
+      if (!number || !created) continue;
+      if (number == self && created == self_created) continue;
+      if (RunLives(number, created)) continue;
+      tell(Number(mark, L"Started"));
+      RegDeleteKeyExW(HKEY_CURRENT_USER, mark.c_str(), 0, 0);
+    }
     // Only below a key that lasts: no mark is better than an app that cannot be updated.
     HKEY key = nullptr;
-    if (!KeepProductKey(product_) ||
-        RegCreateKeyExW(HKEY_CURRENT_USER, key_.c_str(), 0, nullptr, REG_OPTION_VOLATILE, KEY_SET_VALUE, nullptr, &key, nullptr) != ERROR_SUCCESS)
+    if (!self_created || !KeepProductKey(product_) ||
+        RegCreateKeyExW(HKEY_CURRENT_USER, own_.c_str(), 0, nullptr, REG_OPTION_VOLATILE, KEY_SET_VALUE, nullptr, &key, nullptr) != ERROR_SUCCESS)
       return lost;
-    const DWORD self = GetCurrentProcessId();
+    const uint64_t now = uint64_t(NowMs());
     RegSetValueExW(key, L"Started", 0, REG_QWORD, reinterpret_cast<const BYTE*>(&now), sizeof(now));
-    begun_ = RegSetValueExW(key, L"Process", 0, REG_DWORD, reinterpret_cast<const BYTE*>(&self), sizeof(self)) == ERROR_SUCCESS;
+    begun_ = RegSetValueExW(key, L"Created", 0, REG_QWORD, reinterpret_cast<const BYTE*>(&self_created), sizeof(self_created)) == ERROR_SUCCESS;
     RegCloseKey(key);
     return lost;
   }
   void End() {
-    if (begun_) RegDeleteKeyExW(HKEY_CURRENT_USER, key_.c_str(), 0, 0);
+    if (!begun_) return;
     begun_ = false;
+    RegDeleteKeyExW(HKEY_CURRENT_USER, own_.c_str(), 0, 0);
+    // The key goes with its last mark. Windows refuses while another run's mark
+    // is below it; a value in it is the mark of an app before 1.1.88.
+    HKEY key = nullptr;
+    if (RegOpenKeyExW(HKEY_CURRENT_USER, key_.c_str(), 0, KEY_QUERY_VALUE, &key) != ERROR_SUCCESS) return;
+    DWORD values = 0;
+    const bool empty = RegQueryInfoKeyW(key, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, &values, nullptr, nullptr, nullptr, nullptr) == ERROR_SUCCESS && !values;
+    RegCloseKey(key);
+    if (empty) RegDeleteKeyExW(HKEY_CURRENT_USER, key_.c_str(), 0, 0);
   }
 
  private:
-  std::wstring product_, key_;
+  static uint64_t Number(const std::wstring& key, const wchar_t* value) {
+    uint64_t number = 0;
+    DWORD size = sizeof(number);
+    return RegGetValueW(HKEY_CURRENT_USER, key.c_str(), value, RRF_RT_REG_QWORD, nullptr, &number, &size) == ERROR_SUCCESS ? number : 0;
+  }
+  // A mark's name is its process number in decimal digits; 0: no mark.
+  static DWORD ProcessNumber(const std::wstring& name) {
+    if (name.empty() || name.size() > 10) return 0;
+    uint64_t number = 0;
+    for (const wchar_t c : name) {
+      if (c < L'0' || c > L'9') return 0;
+      number = number * 10 + uint64_t(c - L'0');
+    }
+    return number <= 0xffffffffull ? DWORD(number) : 0;
+  }
+  // The names below the key, read before any is removed.
+  std::vector<std::wstring> Marks() const {
+    std::vector<std::wstring> names;
+    HKEY key = nullptr;
+    if (RegOpenKeyExW(HKEY_CURRENT_USER, key_.c_str(), 0, KEY_ENUMERATE_SUB_KEYS, &key) != ERROR_SUCCESS) return names;
+    for (DWORD index = 0; names.size() < 64; ++index) {
+      wchar_t name[64]{};
+      DWORD length = 64;
+      const LSTATUS status = RegEnumKeyExW(key, index, name, &length, nullptr, nullptr, nullptr, nullptr);
+      if (status == ERROR_NO_MORE_ITEMS) break;
+      if (status == ERROR_SUCCESS) names.emplace_back(name, length);
+      else if (status != ERROR_MORE_DATA) break;
+    }
+    RegCloseKey(key);
+    return names;
+  }
+
+  std::wstring product_, key_, own_;
   bool begun_ = false;
 };
 
