@@ -107,6 +107,24 @@ Operators should check the official release source and the version the admin con
 
 </details>
 
+## Checking a downloaded installer yourself
+
+On a first install the app does not check the file for you.
+You can see for yourself that a downloaded file is the one the project published, by its SHA-256 value.
+
+1. On [GitHub Releases](https://github.com/totblabs/Multitap/releases), open the record file with the same name as the file you downloaded: `<file name>.json` for a Windows installer, `<file name>.verification.json` for an Android APK.
+2. Find the `sha256` value near the top of the record file.
+3. Open PowerShell in the folder with the downloaded file and compute its value.
+
+   ```powershell
+   Get-FileHash .\Multitap-*.exe, .\Multitap-*.apk -Algorithm SHA256 | Format-List Hash, Path
+   ```
+
+4. If the two values are the same, the file is the published one. Upper and lower case do not matter.
+
+If the values differ, do not install the file, and tell the administrator.
+Check an Android APK on a PC with the same command. `signerSha256` in the record file is the SHA-256 fingerprint of the certificate that signed the APK.
+
 ## Passwords, backups and logs
 
 The Windows client saves your password in the current Windows user's Credential Manager only when you choose **Remember password**.

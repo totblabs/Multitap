@@ -865,7 +865,8 @@ struct ClientClipboardChannel::State {
   struct Job { std::string method; M args; std::unique_ptr<flutter::MethodResult<V>> result; V value; std::string error; std::string detail; std::function<void()> work; bool stopCapture=false; };
   static std::string JobOwner(const M& args){const auto found=args.find(V("owner"));const auto* owner=found==args.end()?nullptr:std::get_if<std::string>(&found->second);return owner?*owner:std::string();}
   HWND window;
-  explicit State(HWND window,clip::ChangeWatchAccess access,std::function<bool()> foreground,ClientClipboardAccess state_access,std::filesystem::path state_parent): window(window), watch(
+  std::function<HWND()> clipboardOwner;  // as the watch reads it (declared before the watch: the access is moved into it)
+  explicit State(HWND window,clip::ChangeWatchAccess access,std::function<bool()> foreground,ClientClipboardAccess state_access,std::filesystem::path state_parent): window(window), clipboardOwner(access.owner), watch(
       [this,foreground]{return !stopped&&this->window&&(foreground?foreground():GetAncestor(GetForegroundWindow(),GA_ROOT)==GetAncestor(this->window,GA_ROOT));},
       [this](const std::string& owner,DWORD sequence){if(onChanged)onChanged(owner,sequence);},std::move(access)), core(std::move(state_parent),std::move(state_access)), thread([this]{Work();}), serveThread([this]{Serve();}),pendingThread([this]{DeliverPending();}) {
     // The virtual files published for the peer's offer are an OLE data object: no window of ours owns the
@@ -881,7 +882,17 @@ struct ClientClipboardChannel::State {
       {std::lock_guard lock(mutex);if(stopped||pendingJobs.size()>=8)return false;Job job;job.work=std::move(work);pendingJobs.push_back(std::move(job));}
       pendingChanged.notify_one();return true;
     });
-    watch.ownContent([this](DWORD sequence){ const DWORD own=ownSequence.load(); return own!=0&&own==sequence; });
+    // The number is not enough. The window thread can handle the notification of such a write before the write has said its number:
+    // the peer's files were then taken for a copy made on the PC (7 of the 57 file copies in the field records of 2026-11-22..12-22),
+    // and the emptying of a withdrawn offer could be. So what a window of the clipboard thread owns is this client's own as well: the
+    // data object and its emptying belong to the OLE window of the thread that set them, and nothing a user copies is owned by it.
+    watch.ownContent([this](DWORD sequence){
+      const DWORD own=ownSequence.load(); if(own!=0&&own==sequence)return true;
+      try {
+        const DWORD worker=workThread.load(); const HWND owner=worker&&clipboardOwner?clipboardOwner():nullptr; DWORD process=0;
+        return owner&&GetWindowThreadProcessId(owner,&process)==worker&&process==GetCurrentProcessId();
+      } catch(...) { return false; }
+    });
     core.SetPullNotify([this]{ PostMessageW(this->window,ClientClipboardChannel::pull_message,0,0); });
   }
   clip::ChangeWatch watch;
@@ -891,6 +902,7 @@ struct ClientClipboardChannel::State {
   HANDLE wake=CreateEventW(nullptr,FALSE,FALSE,nullptr);
   std::condition_variable serveChanged,pendingChanged;
   std::atomic<DWORD> ownSequence{0};
+  std::atomic<DWORD> workThread{0};  // the clipboard thread (Work), once it runs
   // The session (owner) whose capture the clipboard thread runs now, and whether that session stopped it (stopCapture). Under mutex,
   // but captureStop is also read by the staging wait.
   std::string runningCapture; std::atomic<bool> captureStop{false};
@@ -907,6 +919,7 @@ struct ClientClipboardChannel::State {
   // The thread that owns the clipboard: an STA with a message loop, because the virtual files published for a
   // paste are an OLE data object that Explorer calls into for as long as they are on the clipboard.
   void Work() {
+    workThread=GetCurrentThreadId();
     const HRESULT ole=OleInitialize(nullptr);
     const HWND owner=CreateWindowExW(0,L"STATIC",L"Multitap Clipboard",0,0,0,0,0,HWND_MESSAGE,nullptr,GetModuleHandleW(nullptr),nullptr);
     // Received content is published with this window; the change listener
@@ -996,13 +1009,29 @@ struct ClientClipboardChannel::State {
   }
 };
 ClientClipboardChannel::ClientClipboardChannel(HWND window,clip::ChangeWatchAccess access,std::function<bool()> foreground,ClientClipboardAccess state_access,std::filesystem::path state_parent):state_(std::make_unique<State>(window,std::move(access),std::move(foreground),std::move(state_access),std::move(state_parent))){}
+// Waits for a thread of the channel that was told to stop. The threads in `readers` read this PC's files for the desktop's paste
+// (the serve thread, the walks of a copy): one of them may be inside a read that does not return by itself, of a share that stopped
+// answering or a cloud file still being fetched, and such a read ends when the other end does, which can take a minute. The window
+// thread waited for exactly that, and every window of the application stood still with it. Each time the awaited thread has not left,
+// what the readers wait in is cancelled: the read ends as cancelled, the reader sees the stop and leaves. Most threads leave within
+// the first wait and nothing is cancelled; cancelling at once could also end a file operation of a reader's own tidying.
+static void LeaveThread(std::thread& thread,const std::vector<std::thread*>& readers) {
+  if(!thread.joinable())return;
+  const HANDLE handle=thread.native_handle();
+  for(DWORD wait=50;WaitForSingleObject(handle,wait)==WAIT_TIMEOUT;wait=100)
+    for(auto* reader:readers) if(reader->joinable())CancelSynchronousIo(reader->native_handle());
+  thread.join();
+}
 ClientClipboardChannel::~ClientClipboardChannel() {
   state_->watch.close(); {std::lock_guard lock(state_->mutex);state_->stopped=true;} SetEvent(state_->wake); state_->serveChanged.notify_all();state_->pendingChanged.notify_all();state_->core.StopPending();
   // Anything waiting for the peer must end now so the clipboard thread can leave.
   state_->core.Pull("pullShutdown",M{{V("reason"),V("clipboard_transport_closed")}});
-  CancelSynchronousIo(state_->thread.native_handle()); if(state_->thread.joinable())state_->thread.join(); if(state_->serveThread.joinable())state_->serveThread.join();if(state_->pendingThread.joinable())state_->pendingThread.join();
-  // (stopped: no walk starts any more)
-  for(auto& walk:state_->walks)walk.thread.join();
+  // (stopped: no walk starts any more, and walks are only joined by this thread)
+  std::vector<std::thread*> readers{&state_->serveThread};for(auto& walk:state_->walks)readers.push_back(&walk.thread);
+  // The clipboard thread first, as before; it can itself wait for a reader (CloseOffers takes the lock a read of the serve thread holds).
+  CancelSynchronousIo(state_->thread.native_handle());LeaveThread(state_->thread,readers);
+  for(auto* reader:readers)LeaveThread(*reader,{reader});
+  if(state_->pendingThread.joinable())state_->pendingThread.join();
   Complete();
 }
 DWORD ClientClipboardChannel::Watch(const std::string& owner,bool enabled) {
