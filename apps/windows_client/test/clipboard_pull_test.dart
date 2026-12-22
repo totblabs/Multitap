@@ -878,6 +878,66 @@ void main() {
       expect(session.ready, isTrue);
     });
 
+    test('one cancel ends a paste beside a copy that nobody waits for, and the copy goes on', () async {
+      await connect();
+      final id = await published();
+      bridge.platform(ClipboardPullRequest(1, id, 0, 0));
+      await socket.nextMessage('clipboard.pull');
+      // A copy of this PC crosses beside the paste, by itself.
+      await session.setSharingActive(true);
+      Object? end;
+      final copying = session.sendLocal(automatic: true).then<void>(
+        (_) => end = 'sent',
+        onError: (Object failure) => end = failure,
+      );
+      final copy = (await socket.nextMessage('clipboard.begin'))['requestId'];
+      final chunk = await socket.nextMessage('clipboard.chunk');
+      expect(session.busy && session.pulling, isTrue);
+      await session.cancelTransfer();
+      // The paste is what the user waited for: it ended with the first press (it used to take a second one).
+      expect(bridge.failedRanges, [(1, 'clipboard_cancelled')]);
+      expect(session.pulling, isFalse);
+      expect(
+        socket.sent.where((message) => message['type'] == 'clipboard.cancel').map((message) => message['requestId']),
+        ['pullc-1'],
+        reason: 'only the paste was cancelled',
+      );
+      // The copy ends as a copy does.
+      expect(end, isNull);
+      socket.emit({'type': 'clipboard.chunk.ack', 'requestId': copy, 'index': 0, 'offset': base64Decode(chunk['data'] as String).length});
+      await socket.nextMessage('clipboard.item.end');
+      socket.emit({'type': 'clipboard.item.ack', 'requestId': copy, 'index': 0});
+      await socket.nextMessage('clipboard.commit');
+      socket.emit({'type': 'clipboard.complete', 'requestId': copy});
+      await copying.timeout(const Duration(seconds: 5));
+      expect(end, 'sent');
+      expect(session.error, isNull);
+    });
+
+    test('one cancel ends a paste and the transfer the user asked for beside it', () async {
+      await connect();
+      final id = await published();
+      bridge.platform(ClipboardPullRequest(1, id, 0, 0));
+      await socket.nextMessage('clipboard.pull');
+      // A send the user started: somebody waits for it as well.
+      Object? end;
+      final copying = session.sendLocal().then<void>(
+        (_) => end = 'sent',
+        onError: (Object failure) => end = failure,
+      );
+      final copy = (await socket.nextMessage('clipboard.begin'))['requestId'];
+      await session.cancelTransfer();
+      expect(bridge.failedRanges, [(1, 'clipboard_cancelled')]);
+      expect(session.pulling, isFalse);
+      expect(
+        socket.sent.where((message) => message['type'] == 'clipboard.cancel').map((message) => message['requestId']).toSet(),
+        {'pullc-1', copy},
+      );
+      socket.emit({'type': 'clipboard.error', 'requestId': copy, 'reason': 'clipboard_cancelled'});
+      await copying.timeout(const Duration(seconds: 5));
+      expect(end, isA<ClipboardTransferException>().having((e) => e.code, 'code', 'clipboard_cancelled'));
+    });
+
     test('closing the session shuts the pulls down and retires the offers', () async {
       await connect();
       final id = await published();
