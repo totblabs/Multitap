@@ -129,9 +129,21 @@ void Registry() {
   Check(values == place::kMost && place::Save(a, At(1, 1, 901, 701), own.c_str()), "a full key stays at its limit and still follows the desktops it knows");
   RegDeleteTreeW(HKEY_CURRENT_USER, own.c_str());
 }
+void Names() {
+  const auto named = place::Named("https://one.example:8443|pve-205");
+  Check(named && named->first == "https://one.example:8443" && named->second == "pve-205", "a key names its server and its desktop");
+  const auto piped = place::Named("https://one.example/a|b|pc-6f.b_0");
+  Check(piped && piped->first == "https://one.example/a|b" && piped->second == "pc-6f.b_0", "the desktop is what follows the last bar");
+  Check(!place::Named("pve-205") && !place::Named("|pve-205") && !place::Named("https://one.example|"), "a text without both is no key");
+  Check(!place::Named("https://one.example|pve 205") && !place::Named("https://one.example|pve:205") &&
+            !place::Named("https://one.example|" + std::string(129, 'a')),
+        "nor one whose desktop is no desktop id");
+  Check(place::Named("https://one.example|" + std::string(128, 'a')).has_value(), "the longest desktop id");
+}
 }  // namespace
 
 int main() {
+  Names();
   Frames();
   Keeping();
   Registry();

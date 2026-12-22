@@ -7,6 +7,7 @@ import 'dart:math';
 
 import 'package:flutter/foundation.dart';
 
+import 'channel_liveness.dart';
 import 'channel_redial.dart';
 import 'client_diagnostic_codes.dart';
 import 'drive_files.dart';
@@ -136,6 +137,7 @@ class DriveSession extends ChangeNotifier {
     this.folderCheckInterval = const Duration(seconds: 2),
     this.restoreWait = const Duration(seconds: 10),
     this.requestDeadline = const Duration(seconds: 40),
+    this.silence = const Duration(seconds: 10),
     ProductLog? log,
   }) : _dialer = dialer ?? _dial,
        _log = log ?? ProductLog.instance;
@@ -173,6 +175,11 @@ class DriveSession extends ChangeNotifier {
   /// pair when the Host's request is unanswered for 60 s, which would unmap
   /// every shared drive because one folder (a dead network share) hangs.
   final Duration requestDeadline;
+
+  /// How long the socket may stay silent before the line is asked whether it
+  /// still answers (channel_liveness.dart).
+  final Duration silence;
+  ChannelLiveness? _liveness;
   final String _token;
   final DriveDialer _dialer;
   final ProductLog _log;
@@ -379,6 +386,7 @@ class DriveSession extends ChangeNotifier {
       return;
     }
     _socket = socket;
+    _liveness = ChannelLiveness(socket, silence: silence);
     _subscription = socket.listen(
       _receive,
       onError: (Object _) => _close('drive_transport_closed'),
@@ -425,6 +433,7 @@ class DriveSession extends ChangeNotifier {
 
   void _receive(dynamic data) {
     if (closed) return;
+    _liveness?.heard();
     try {
       if (data is String) {
         if (data.length > 288 * 1024) throw const FormatException();

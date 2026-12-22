@@ -536,6 +536,27 @@ void FlutterWindow::ConfigureSessionWindows() {
       result->Success(V(true));
       return;
     }
+    if (call.method_name() == "displayMode") {
+      // session-mode-v1: how its user left this remote window, for the
+      // launcher's next ordinary connection. The desktop and the server are
+      // the ones this window was opened for (its key), never a name its own
+      // engine sends.
+      const auto* args = std::get_if<M>(call.arguments());
+      if (!session_owner_ || !session_bootstrapped_ || !session_owner_->GetHandle() ||
+          !session_owner_->sessions_channel_ || session_owner_->authentication_retired_) {
+        result->Error("not_session_window", "A live session owner is required."); return;
+      }
+      const auto* mode = args ? CredentialArgument(*args, "mode") : nullptr;
+      const auto named = multitap::session_place::Named(session_key_);
+      if (!mode || (*mode != "windowed" && *mode != "fullscreen" && *mode != "allMonitors") || !named) {
+        result->Error("invalid_arguments", "A display mode is required."); return;
+      }
+      session_owner_->sessions_channel_->InvokeMethod("displayModeChanged", std::make_unique<V>(M{
+          {V("origin"), V(std::string(named->first))}, {V("desktopId"), V(std::string(named->second))},
+          {V("mode"), V(*mode)}}));
+      result->Success();
+      return;
+    }
     if (call.method_name()=="humanActivity" || call.method_name()=="authenticationEnded") {
       const auto* args=std::get_if<M>(call.arguments());
       const auto* owner=args?CredentialArgument(*args,"owner"):nullptr;
@@ -1198,6 +1219,8 @@ bool FlutterWindow::OnCreate() {
       // preparation (both on threads of their own), and the longest anything held it since the last reading (held_calls.h).
       if(const auto ms=wlan_streaming_.TakeAnswerMs();ms>=0)stats[V("wlanAnswerMs")]=V(ms);
       if(const auto ms=remote_media_->TakeGpuPrepareMs();ms>=0)stats[V("gpuPrepareMs")]=V(ms);
+      // How long a key waited for this thread at most: 100 ms and more is told.
+      if(const auto ms=remote_input_?remote_input_->TakeLongestWait():0;ms>=100)stats[V("keyWaitMs")]=V(int64_t(ms));
       if(const auto longest=multitap::HeldCalls::Get().Take();longest.kind){stats[V("heldCallMs")]=V(longest.ms);stats[V("heldCall")]=V(longest.kind);if(longest.message)stats[V("heldMessage")]=V(int64_t(longest.message));}
       stats[V("remoteSession")]=V(multitap::RemoteDesktopSession());
       result->Success(V(stats));return;
@@ -1228,9 +1251,11 @@ bool FlutterWindow::OnCreate() {
       bool accepted=false;const HRESULT hr=remote_media_->Capture(lease,[&]{
         // Configure only the lease admitted by the media owner. A stale call
         // must never change another session's Unicode capture policy.
-        remote_input_->SetTextInputEnabled(*enabled && text_enabled && *text_enabled);
+        const bool text=*enabled && text_enabled && *text_enabled;
+        remote_input_->SetTextInputEnabled(text);
         const bool captured=remote_input_->Capture(flutter_controller_->view()->GetNativeWindow(),*enabled);
-        if(!captured)remote_input_->SetTextInputEnabled(false);
+        // Again: a capture that ended just before this one took the policy with it.
+        remote_input_->SetTextInputEnabled(captured && text);
         return captured;
       },accepted);
       if(cursor_presenter_)cursor_presenter_->Refresh();
@@ -2062,7 +2087,14 @@ FlutterWindow::MessageHandler(HWND hwnd, UINT const message,
   if ((message == WM_HOTKEY && wparam == 4312) || message == WM_APP + 180) {
     if (remote_input_) remote_input_->Capture(nullptr, false);
     if (cursor_presenter_) cursor_presenter_->Refresh();
+    // session-mode-v1: only here did the user leave full screen; the restore
+    // of a closing window says nothing about how they want it next time.
+    const bool left_fullscreen = presentation_.fullscreen();
     RestorePresentation();
+    if (left_fullscreen && !presentation_.fullscreen() && window_sink_) {
+      using V = flutter::EncodableValue;
+      window_sink_->Success(V(flutter::EncodableMap{{V("type"), V("restoredByUser")}}));
+    }
     return 0;
   }
   if (message == WM_ACTIVATEAPP && flutter_controller_) {

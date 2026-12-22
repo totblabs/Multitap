@@ -4,6 +4,7 @@ import 'dart:io';
 
 import 'package:flutter/foundation.dart';
 
+import 'channel_liveness.dart';
 import 'channel_redial.dart';
 import 'client_diagnostic_codes.dart';
 import 'product_log.dart';
@@ -840,6 +841,7 @@ class UsbSession extends ChangeNotifier {
     this.cleanupWait = const Duration(seconds: 5),
     this.stuckCancel = const Duration(seconds: 3),
     this.moveWait = const Duration(seconds: 8),
+    this.silence = const Duration(seconds: 10),
   }) : _dialer = dialer ?? _dial,
        clock = clock ?? DateTime.now;
 
@@ -849,6 +851,11 @@ class UsbSession extends ChangeNotifier {
   /// long 이 창으로 옮기기 waits for the other window to let the device go.
   final Duration captureTimeout, prepareTimeout, cleanupWait, stuckCancel;
   final Duration moveWait;
+
+  /// How long the socket may stay silent before the line is asked whether it
+  /// still answers (channel_liveness.dart).
+  final Duration silence;
+  ChannelLiveness? _liveness;
 
   /// Devices this session gave to another remote window on its request, and
   /// that window's VM name (the session window says so once per move).
@@ -980,6 +987,7 @@ class UsbSession extends ChangeNotifier {
         return;
       }
       _socket = socket;
+      _liveness = ChannelLiveness(socket, silence: silence);
       _subscription = socket.listen(
         _receive,
         onDone: () => unawaited(_end('usb_transport_closed')),
@@ -1665,6 +1673,7 @@ class UsbSession extends ChangeNotifier {
 
   void _receive(dynamic data) {
     if (_closed) return;
+    _liveness?.heard();
     try {
       if (data is String) {
         final value = jsonDecode(data);

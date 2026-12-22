@@ -114,10 +114,15 @@ struct StageJob {
   std::atomic<bool> cancelled{false};
   std::atomic<uint64_t> bytes{0}, ticks{0}; std::atomic<size_t> done{0}, total{0};
   std::shared_ptr<StagedSource> result; std::string failure;
+  std::atomic<bool> later{false};  // more than VirtualStageOptions::eager allows
+  std::atomic<bool> knownSmall{false};  // every file says its size, and all of it is within VirtualStageOptions::eager
   IDataObject* source = nullptr;  // AddRef'd by the caller; released by the worker
   VirtualStageOptions options;
   void step() { ticks.fetch_add(1); }
   void check() const { require(!cancelled.load(), "clipboard_cancelled"); }
+  void within(size_t entries, uint64_t size) {
+    if (options.eager && (entries > options.eager->entries || size > options.eager->bytes)) { later.store(true); throw VirtualCopyLater(); }
+  }
 };
 
 bool formatMissing(HRESULT hr) {
@@ -159,6 +164,7 @@ uint64_t stageOneFile(IDataObject* data, UINT contentsFormat, const StageEntry& 
     size += more;
     require(size <= bounds.fileBytes, "clipboard_file_name_or_size_limit");
     require(size <= bounds.totalBytes - totalSoFar, "clipboard_total_size_limit");
+    job.within(0, totalSoFar + size);
   };
   if (medium.value.tymed == TYMED_ISTREAM && medium.value.pstm) {
     // Read to the end: a declared size is only a hint, an unknown size is the normal case for a streaming source.
@@ -209,6 +215,8 @@ std::shared_ptr<StagedSource> stageFrom(IDataObject* data, StageJob& job) {
   uint64_t declared = 0;
   auto entries = parseDescriptors(descriptorBytes, options.bounds, declared);
   job.total = entries.size();
+  job.within(entries.size(), declared);
+  job.knownSmall = std::all_of(entries.begin(), entries.end(), [](const StageEntry& entry) { return entry.directory || entry.sizeKnown; });
 
   require(options.parent.is_absolute(), "clipboard_transfer_parent_not_absolute");
   { Storage ensure(options.parent); }  // creates the private parent when missing and refuses an untrusted one
@@ -277,6 +285,7 @@ void runStage(std::shared_ptr<StageJob> job) {
       }
       require(hr != CLIPBRD_E_CANT_OPEN, "clipboard_busy");
       require(SUCCEEDED(hr) && fromClipboard, "clipboard_read_failed");
+      require(!job->options.expectedSequence || *job->options.expectedSequence == GetClipboardSequenceNumber(), "clipboard_offer_expired");
       data = fromClipboard.Get();
     }
     job->result = stageFrom(data, *job);
@@ -311,7 +320,7 @@ std::shared_ptr<StagedSource> stageVirtualFiles(IDataObject* source, const Virtu
   try { std::thread([job] { runStage(job); }).detach(); }
   catch (...) { if (source) source->Release(); throw std::runtime_error("clipboard_read_failed"); }
   using Clock = std::chrono::steady_clock;
-  uint64_t lastTicks = 0, reported = UINT64_MAX; auto lastChange = Clock::now();
+  uint64_t lastTicks = 0, reported = UINT64_MAX; auto lastChange = Clock::now(); const auto began = lastChange;
   std::unique_lock lock(job->m);
   while (!job->finished) {
     job->cv.wait_for(lock, std::chrono::milliseconds(100));
@@ -323,6 +332,8 @@ std::shared_ptr<StagedSource> stageVirtualFiles(IDataObject* source, const Virtu
       lock.lock();
       if (stopNow) { job->cancelled.store(true); throw std::runtime_error("clipboard_cancelled"); }
     }
+    if (job->finished) break;
+    if (options.eager && Clock::now() - began > (job->knownSmall.load() ? options.eager->smallTime : options.eager->time)) { job->cancelled.store(true); throw VirtualCopyLater(); }
     const uint64_t ticks = job->ticks.load();
     if (ticks != lastTicks) { lastTicks = ticks; lastChange = Clock::now(); }
     else if (Clock::now() - lastChange > options.idle) { job->cancelled.store(true); throw std::runtime_error("clipboard_busy"); }
@@ -334,6 +345,7 @@ std::shared_ptr<StagedSource> stageVirtualFiles(IDataObject* source, const Virtu
       lock.lock();
     }
   }
+  if (job->later) throw VirtualCopyLater();
   if (!job->failure.empty()) throw std::runtime_error(job->failure);
   return std::move(job->result);
 }

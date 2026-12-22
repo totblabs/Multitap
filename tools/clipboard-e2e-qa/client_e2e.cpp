@@ -162,6 +162,7 @@ int wmain(int argc, wchar_t** argv) {
     namespace clip = multitap::clipboard;
     access.read = [](HWND w, bool t, bool f) { return board.read(w, clip::ReadOptions{t, f, false, false}); };
     access.readFormats = [](HWND w, const clip::ReadOptions& o) { return board.read(w, o); };
+    access.stageVirtual = [](const clip::VirtualStageOptions& o) { return board.stageVirtual(o); };
     access.sequence = [] { return board.sequence(); };
     access.owner = [] { return board.owner(); };
     access.putText = [](HWND w, const std::wstring& t, std::optional<DWORD> e) { return board.putText(w, t, e); };

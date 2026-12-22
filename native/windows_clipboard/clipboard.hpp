@@ -123,7 +123,18 @@ struct VirtualStageOptions {
   // Asked on the waiting thread about every 100 ms: true ends the wait at once (clipboard_cancelled), and the copy is dropped when
   // its current source call returns. The caller's way out: its window closing, the copy no longer wanted.
   std::function<bool()> stop;
+  // At copy time, for a pair that can ask for the list when something is pasted (manifest-on-paste-v1): only a copy that is
+  // small and quick is read. One with more items or bytes than this (declared or met while reading), or not read in time, ends
+  // as VirtualCopyLater: it is announced, and read when it is pasted. A copy whose files all say their size and are small gets
+  // `smallTime`, any other one `time`: only a copy read now can be pasted into a program that takes nothing but file paths.
+  struct Eager { size_t entries; uint64_t bytes; std::chrono::milliseconds time, smallTime; };
+  std::optional<Eager> eager;
+  // The copy announced earlier, by its clipboard sequence: another one in its place is clipboard_offer_expired.
+  std::optional<DWORD> expectedSequence;
 };
+// How long a copy of virtual files may be read at copy time (VirtualStageOptions::eager): one of unknown size, one known to be small.
+inline constexpr std::chrono::milliseconds eagerVirtualTime{1000}, eagerSmallVirtualTime{5000};
+struct VirtualCopyLater : std::runtime_error { VirtualCopyLater() : std::runtime_error("clipboard_virtual_later") {} };
 // The materialised copy. Destroying the last reference deletes the folder, so whoever still reads the files (an offer, a send)
 // keeps it alive through Snapshot::staged.
 struct StagedSource {
@@ -181,6 +192,8 @@ struct Snapshot {
   HWND owner = nullptr;
   // Virtual files staged for `files`: whoever still reads those files (a send, a pull offer) must keep this alive.
   std::shared_ptr<StagedSource> staged;
+  // Virtual files were copied and not read (VirtualStageOptions::eager): `files` is empty.
+  bool virtualLater = false;
 };
 Snapshot read(HWND owner);
 Snapshot read(HWND owner, bool allowText, bool allowFiles);

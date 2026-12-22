@@ -73,7 +73,11 @@ const sessionPattern = /^[0-9a-f-]{36}$/;
 // Cursor shapes not known to have reached the client: the newest ones, bounded.
 const maxShapes = 32, maxShapeBytes = 2 * 1024 * 1024;
 // Transport losses only. Everything a peer said or did on purpose ends the session.
+// An input that lets go of something: a lost one leaves a key, a button or a finger down at the desktop.
+export const letsGo = input => input?.type === 'input.reset' || (input?.type === 'input' && (input.down === false || input.event === 'touch'));
 const hostLosses = new Set(['host_timeout', 'host_backpressure']);
+// host-redial-v1 (relay.mjs hostRedial): the detail of a channel that fell silent and gave way to its Host's new dial.
+export const hostRedialDetail = 'host_redial';
 
 // The client marker in the desktop list: the Host can restart the picture.
 export function sessionResumeCapability(capabilities) {
@@ -150,6 +154,8 @@ export class SessionResume {
     // Nothing the client held stays pressed while nobody is there (independent
     // outputs take input on their track tunnel).
     const reset = { type: 'input.reset', sessionId: session.id };
+    // Not while the Host is away: it goes when the Host is back (hostResume).
+    session.resetOwed = !session.trackState && !!session.hostHeld; session.releasedAt = Date.now();
     if (session.trackState) { if (session.trackTunnel) r.send(session.trackTunnel, reset); }
     else if (!session.hostHeld) {
       if (!r.send(session.host.ws, reset)) return r.dropHost(session.host, 'host_backpressure');
@@ -208,11 +214,11 @@ export class SessionResume {
     for (const shape of shapes) r.send(session.ws, shape.data, true);
     if (state) r.send(session.ws, state.data, true);
     this.ping(session);
+    this.record('session_resumed', session, 'client', detached);
     if (session.hostHeld || session.trackHeld) { r.send(session.ws, { type: 'session.resuming', sessionId: session.id }); return; }
     // gamepad-v1: each pad's latest rumble (one changed while the client was away never reached it).
     for (const [pad, level] of session.gamepad ? session.gamepadRumble ?? [] : []) r.send(session.ws, { type: 'gamepad.rumble', pad, low: level.low, high: level.high });
     this.restartVideo(session);
-    this.record('session_resumed', session, 'client', detached);
   }
   // keyframe-v1's skip: no video until the IDR the Host is asked for (again while it is late).
   // Independent outputs: every output waits for its own IDR (tracks-resume-v1).
@@ -268,9 +274,16 @@ export class SessionResume {
     if (session.resume === true && session.ws && session.unproven.shapes.length && data[session.trackState ? 28 : 12] === 2) this.ping(session);
   }
   // While the Host is away only the client's own stop counts.
+  // A Host line that is closing, its close not handled yet, is about to be held: what the client lets go of in that
+  // moment is lost with the line, and hostLost (next) owes the reset for it.
   heldClientMessage(session, data, binary) {
-    if (!session.hostHeld || binary || data.length > 8192) return;
-    try { const value = JSON.parse(data.toString('utf8')); if (value?.type === 'session.stop') this.relay.stop(session, clientStopReason(value)); } catch { /* ignored */ }
+    const closing = !session.hostHeld && this.relay.lineClosing(session);
+    if ((!session.hostHeld && !closing) || binary || data.length > 8192) return;
+    try {
+      const value = JSON.parse(data.toString('utf8'));
+      if (value?.type === 'session.stop') { if (session.hostHeld) this.relay.stop(session, clientStopReason(value)); }
+      else if (letsGo(value?.type === 'input.direct' ? value.input : value)) { if (closing) session.releasedAt = Date.now(); else session.resetOwed = true; }
+    } catch { /* ignored */ }
   }
   // dropHost: keep the session for a Host that comes back. Deliberate closes,
   // protocol errors, revocation and VM power actions end it as before.
@@ -278,11 +291,13 @@ export class SessionResume {
     const r = this.relay;
     if (session.hostHeld) return true; // ws reports an error and then its close
 
-    const transport = hostLosses.has(reason) || (reason === 'host_disconnected' && detail === undefined) || (reason === 'host_error' && detail === 'host_transport_error');
+    const transport = hostLosses.has(reason) || (reason === 'host_disconnected' && (detail === undefined || detail === hostRedialDetail)) || (reason === 'host_error' && detail === 'host_transport_error');
     if (!transport || !resumable(session) || !hostResumeCapability(session.host.capabilities) || (session.trackState && !trackResumeCapability(session.host.capabilities)) || r.powerBusy(session.desktopId)) return false;
     const now = Date.now();
     session.trackState?.suspend();
     session.hostHeld = { reason, detail, at: now, until: now + this.hostGraceMs };
+    // What the client let go of in the line's last moments may have been lost with it.
+    if (session.releasedAt > (session.host.heardAt ?? 0) - 1500) session.resetOwed = true;
     // gamepad-v1: a rumble the game changes while the Host is away never reaches the broker, so the levels kept
     // are no longer known to be current (the Host sends its own again once back; the client stops its motors).
     session.gamepadRumble?.clear();
@@ -312,9 +327,9 @@ export class SessionResume {
       // channel-resume-v1: first whether the client is there, so the Host's side channels wait or dial.
       r.channels?.tell(session, host);
       r.send(host.ws, { type: 'host.session.resumed', sessionId: session.id });
-      // The client went away while the Host was away too: its input.reset (and the pads' neutral states) could not
-      // be sent then, so they go now.
-      if (!session.ws && session.detached) { this.resetInput(session); if (r.sessions.get(session.id) !== session) continue; }
+      // A key or a button the client let go of, or a client that went away, while nothing could be passed on:
+      // the Host lets go of everything now. What the client still holds (a drag) otherwise goes on.
+      if (session.resetOwed) { this.resetInput(session); if (r.sessions.get(session.id) !== session || session.hostHeld) continue; }
       // A track tunnel still away restarts the picture when it is back.
       if (session.ws && !session.trackHeld) { r.send(session.ws, { type: 'session.resumed', sessionId: session.id }); this.restartVideo(session); }
       this.record('session_resumed', session, 'host', held);

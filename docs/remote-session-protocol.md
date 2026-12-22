@@ -80,6 +80,25 @@ side `apps/windows_client/lib/data/` and `apps/windows_client/windows/runner/`.
   session control (`session.start`, `session.stop`, `input.reset`, input)
   reaches it on this channel. Independent outputs and the redirection channels
   use their own per-session sockets under `/api/v1/hosts/sessions/:id/`.
+- A Host that dials while the broker still holds its earlier channel (host-redial-v1,
+  broker 1.2.94): the Host dials again only after its own end of that channel is
+  gone, but a path that broke tells the broker nothing, and its heartbeat needs 10
+  to 30 s to notice. A dial with `X-Multitap-Host-Machine` equal to the machine
+  the Host was approved on, with the token the held channel came with, is still
+  answered 409, and the broker pings the held channel at once. A channel that
+  answers or sends anything stays, and later dials ask it again. A dial that comes
+  700 ms or more after the ping, with nothing heard since, takes the channel: the
+  held one is closed as `host_disconnected` with the detail `host_redial`, and its
+  sessions wait for the new channel like after any lost connection
+  (host-resume-v1). The Host's dials come about 0.25, 0.75 and 1.75 s after it
+  lost the channel, so the third is the one admitted. A dial that names no machine
+  is refused until the heartbeat ends the held channel, as before.
+- Sound before the capabilities: on a `capabilities-v1` channel a kind-2 packet of
+  any length is a valid envelope until the Host's first capabilities arrive (it
+  reaches no session). A Host that streamed through a lost channel can send an
+  Opus packet on the new one before it says that it sends Opus; brokers up to
+  1.2.93 dropped the new channel for it (`invalid_media`) and the Host dialled
+  once more.
 
 ### Host capabilities
 
@@ -892,7 +911,13 @@ stream that already shows pictures (`server/src/session-resume.mjs`).
   advertises `hostResumeProtocol`; its first message on the new channel is
   `{type:'host.session.resume', sessions:[id]}`, answered with
   `host.session.resumed` or `session.stop`. The grace is 30 s; meanwhile the
-  client hears `session.resuming` and then `session.resumed`.
+  client hears `session.resuming` and then `session.resumed`. A stream that
+  ended on the Host while the channel was away (its `stream.unavailable`
+  reached nobody, or its start was refused as the channel went) is not taken
+  up: the Host answers `host.session.resumed` with that same
+  `stream.unavailable` and waits for the `session.stop` (held-end-v1, Host
+  1.1.96; hostAction 300). Earlier Hosts went on, and the client kept a still
+  picture.
 - `tracks-resume-v1`: for independent outputs, only from a Host that
   advertises `trackResumeProtocol`. Its track socket accepts
   `{type:'stream.keyframe', sessionId}` (an IDR on every output, and after
@@ -901,7 +926,11 @@ stream that already shows pictures (`server/src/session-resume.mjs`).
   never saw is passed on: the shape went with the lost socket, the client shows
   its ordinary arrow until the next one, and the stream goes on. A send queue that stays full (128 packets or
   8 MiB: the path stalled) counts as a lost socket (Host 1.1.32; hostAction
-  262), where it used to end the stream as `worker_failed`.
+  262), where it used to end the stream as `worker_failed`. A track socket
+  that the broker closes with status 1000 is the broker's stop: its
+  `session.stop` travels on the Host channel and may arrive after the close.
+  The Host waits up to 3 s for it, drops the media meanwhile and reports no
+  failure (peer-stop-v1, Host 1.1.96).
 - Any resume restarts the picture at an IDR; the display is not prepared
   again. Resizes in flight and streams without a first picture still end.
 - `restart-resume-v1` (`server/src/session-carry.mjs`, server only): a broker
@@ -1096,6 +1125,13 @@ ended session the Host had started: `session.stop` carries a
 `host.session.stopped {sessionId, sessionStopProtocol, stopRequestId,
 workerQuiescent, profileRequired, profileRestored}` and a fresh capability
 update follows. A closed socket or a timeout is never taken as a clean stop.
+A start that the Host refused is a session that did not run there: its
+`session.stop` is answered with `profileRequired:false` and with
+`workerQuiescent` as the Host finds it at that moment. Up to Host 1.1.95 the
+earliest refusals (a console that was still closing, a private diagnostic, a
+sign-in start not taken) were answered as an unknown session, which is never
+quiescent, and the barrier stayed until the Host's channel was replaced
+(refused-stop-v1, Host 1.1.96).
 
 ## Relative mouse (relative-mouse-v1)
 
@@ -2203,8 +2239,19 @@ announced without walking it, and its list is walked when a paste asks for it.
   offer CF_HDROP and any application can paste it). Anything larger is offered
   as `clipboard.offer {requestId, format:'tree', deferred:true}` (exactly these
   keys): the receiver publishes the virtual files at once without a list and
-  answers `clipboard.applied`. Virtual-file sources staged at copy time and pairs
-  without the profile keep the walked offer.
+  answers `clipboard.applied`. Pairs without the profile keep the walked offer.
+- **Virtual files.** A copy without paths (an archive's contents, a mail
+  attachment, a phone) has to be read to be offered. On a deferred pair it is
+  read at copy time only when it is small and quick: within the same bounds
+  (declared by its descriptors or met while reading) and within one second.
+  Anything else is announced as the deferred offer above and read into a private
+  folder when a paste asks for the list: `clipboard.manifest.progress` counts the
+  items read so far, and the folder is kept with the offer, so a later paste uses
+  it. It is the same copy only while the clipboard sequence is the one it was
+  announced at.
+- **What waits behind it.** The relay serves the pulls of a pair one after the
+  other, so files asked for after a list request wait until it is answered. Each
+  `clipboard.manifest.progress` restarts the idle clock of those waits too.
 - **The list on paste.** The first `GetData` of `FileGroupDescriptorW` (or of a
   file) waits, pumping COM calls, while the receiver asks with
   `clipboard.manifest {requestId: pullc-<n>|pullh-<n>, offerId}`. The request is

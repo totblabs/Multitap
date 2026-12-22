@@ -108,3 +108,5 @@
 .dl-help{display:flex;align-items:center;gap:8px;margin:14px 0 0;color:var(--muted);font-size:13px}
 .dl-help .icon{color:var(--blue);flex:none}
 .dl-help a{color:var(--amber-ink);font-weight:500}
+/* The last line of the public page: the Host, for administrators. Quieter than the help line above. */
+.dl-admin .icon{color:var(--muted)}

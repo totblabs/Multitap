@@ -297,7 +297,7 @@ class UdpMediaPath {
   void apply(const Change& change,uint64_t nowUs){
     const bool back=change.onUdp&&returning_;
     onUdp_=change.onUdp;silentRetries_=0;holding_=patient_=returning_=false;pause_.reset();
-    if(change.onUdp)switchedAt_=nowUs;
+    if(change.onUdp){switchedAt_=nowUs;sender_->begins(nowUs);}
     else if(change.reason!=udpPathNewStream){++fallbacks_;backoff_.failed(nowUs);leftAt_=nowUs;if(change.reason==udpPathSilent&&change.cause==1)late_.left(nowUs);}
     if(change.needsKey)askKeyFrame();
     {std::lock_guard lock(hookMutex_);if(hooks_.path)if(const int target=hooks_.path(change.onUdp);target>0)sender_->setTarget(target,nowUs);pace();}

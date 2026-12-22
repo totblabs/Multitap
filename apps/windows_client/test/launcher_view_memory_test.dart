@@ -6,21 +6,92 @@ import 'package:multitap_client/data/launcher_memory.dart';
 import 'package:multitap_client/models/session_display_mode.dart';
 
 void main() {
-  test(
-    'Old fullscreen and all-monitor defaults never select the next mode',
-    () {
-      for (final mode in [
-        SessionDisplayMode.fullscreen,
-        SessionDisplayMode.allMonitors,
-      ]) {
-        final legacy = LauncherPreferences(modes: {'pve-149': mode});
-        expect(legacy.modeFor('pve-149'), SessionDisplayMode.windowed);
-        final next = legacy.opened('pve-149', mode);
-        expect(next.modeFor('pve-149'), SessionDisplayMode.windowed);
-        expect(next.modes, isEmpty);
+  group('session-mode-v1', () {
+    const windowed = SessionDisplayMode.windowed;
+    const fullscreen = SessionDisplayMode.fullscreen;
+    const allMonitors = SessionDisplayMode.allMonitors;
+
+    test('A desktop opens the way its window was left', () {
+      const fresh = LauncherPreferences();
+      expect(fresh.modeFor('pve-149'), windowed);
+      // Opened in full screen from the menu: the next ordinary connection too.
+      final opened = fresh.opened('pve-149', fullscreen);
+      expect(opened.lastDesktop, 'pve-149');
+      expect(opened.modeFor('pve-149'), fullscreen);
+      expect(opened.modeFor('pve-170'), windowed);
+      // Its user took the window out of full screen, and put it back.
+      final restored = opened.left('pve-149', windowed);
+      expect(restored.modeFor('pve-149'), windowed);
+      expect(restored.modes, isEmpty);
+      expect(restored.lastDesktop, 'pve-149');
+      final again = restored.left('pve-149', fullscreen);
+      expect(again.modeFor('pve-149'), fullscreen);
+      // A window of another desktop changes only its own.
+      final both = again.left('pve-170', fullscreen).left('pve-149', windowed);
+      expect(both.modeFor('pve-170'), fullscreen);
+      expect(both.modeFor('pve-149'), windowed);
+      expect(both.lastDesktop, 'pve-149');
+      // Opened in a window from the menu: a window the next time.
+      expect(
+        both.opened('pve-170', windowed).modeFor('pve-170'),
+        windowed,
+      );
+    });
+
+    test('Nothing to remember gives the same preferences back', () {
+      final left = const LauncherPreferences().left('pve-149', fullscreen);
+      expect(identical(left.left('pve-149', fullscreen), left), isTrue);
+      expect(identical(left.left('pve-170', windowed), left), isTrue);
+      expect(identical(left.left('pve-170', allMonitors), left), isTrue);
+      expect(identical(left.left('pve-149', allMonitors), left), isTrue);
+      expect(identical(left.left('pve-149', windowed), left), isFalse);
+    });
+
+    test('모든 모니터 is never what the ordinary connection opens', () {
+      // It needs two monitors here and a Host that streams two outputs.
+      const saved = LauncherPreferences(modes: {'pve-149': allMonitors});
+      expect(saved.modeFor('pve-149'), windowed);
+      expect(saved.opened('pve-170', windowed).modes, isEmpty);
+      // Using it says nothing about a window or full screen: what was
+      // remembered of the two stays.
+      const fresh = LauncherPreferences();
+      expect(fresh.opened('pve-149', allMonitors).modeFor('pve-149'), windowed);
+      expect(fresh.opened('pve-149', allMonitors).lastDesktop, 'pve-149');
+      expect(fresh.left('pve-149', allMonitors).modeFor('pve-149'), windowed);
+      final full = fresh.opened('pve-149', fullscreen);
+      expect(full.opened('pve-149', allMonitors).modeFor('pve-149'), fullscreen);
+      expect(full.left('pve-149', allMonitors).modeFor('pve-149'), fullscreen);
+    });
+
+    test('Beyond the limit the desktop left longest ago is forgotten', () {
+      var prefs = const LauncherPreferences();
+      for (var i = 0; i < LauncherPreferences.mostModes; i++) {
+        prefs = prefs.left('pve-${1000 + i}', fullscreen);
       }
-    },
-  );
+      expect(prefs.modes, hasLength(LauncherPreferences.mostModes));
+      // Left in full screen once more: it is the newest again.
+      prefs = prefs.left('pve-1000', windowed).left('pve-1000', fullscreen);
+      prefs = prefs.left('pve-9000', fullscreen);
+      expect(prefs.modes, hasLength(LauncherPreferences.mostModes));
+      expect(prefs.modeFor('pve-1001'), windowed);
+      expect(prefs.modeFor('pve-1000'), fullscreen);
+      expect(prefs.modeFor('pve-9000'), fullscreen);
+    });
+
+    test('The view and the filters keep what was remembered', () {
+      final prefs = const LauncherPreferences()
+          .left('pve-149', fullscreen)
+          .withView(LauncherView.cards, smallCards: true)
+          .withOrganize('tester', const OrganizePreference(sort: 'name'));
+      expect(prefs.modeFor('pve-149'), fullscreen);
+      expect(prefs.smallCards, isTrue);
+      expect(
+        prefs.left('pve-149', windowed).organizeFor('tester').sort,
+        'name',
+      );
+      expect(prefs.left('pve-149', windowed).smallCards, isTrue);
+    });
+  });
 
   test(
     'Legacy view inputs become cards without changing other conveniences',
@@ -41,8 +112,9 @@ void main() {
       expect(changed.view, LauncherView.cards);
       expect(changed.showPreviews, isFalse);
       expect(changed.lastDesktop, 'pve-170');
-      expect(changed.modeFor('pve-149'), SessionDisplayMode.windowed);
-      expect(changed.modes, isEmpty);
+      expect(changed.modeFor('pve-149'), SessionDisplayMode.fullscreen);
+      expect(changed.modeFor('pve-170'), SessionDisplayMode.windowed);
+      expect(changed.modes, {'pve-149': SessionDisplayMode.fullscreen});
       expect(changed.organizeFor('tester').sort, 'name');
       expect(
         changed.withOrganize('other', const OrganizePreference()).view,
@@ -131,6 +203,105 @@ void main() {
       },
     );
 
+    test('The desktops left in full screen are kept for each server', () async {
+      final memory = FileLauncherMemory(file);
+      await memory.save(
+        'https://one.example',
+        const LauncherPreferences(showPreviews: false)
+            .left('pve-149', SessionDisplayMode.fullscreen)
+            .left('pc-6f.b_0', SessionDisplayMode.fullscreen),
+      );
+      await memory.save(
+        'https://two.example',
+        const LauncherPreferences().left(
+          'pve-149',
+          SessionDisplayMode.windowed,
+        ),
+      );
+      final one = await FileLauncherMemory(file).load('https://one.example');
+      expect(one.modes.keys, ['pve-149', 'pc-6f.b_0']);
+      expect(one.modeFor('pve-149'), SessionDisplayMode.fullscreen);
+      expect(one.modeFor('pc-6f.b_0'), SessionDisplayMode.fullscreen);
+      expect(one.modeFor('pve-170'), SessionDisplayMode.windowed);
+      expect(one.showPreviews, isFalse);
+      final two = await FileLauncherMemory(file).load('https://two.example');
+      expect(two.modeFor('pve-149'), SessionDisplayMode.windowed);
+      final raw = jsonDecode(await file.readAsString()) as Map;
+      expect((raw['https://one.example'] as Map)['fullscreen'], [
+        'pve-149',
+        'pc-6f.b_0',
+      ]);
+      expect(
+        (raw['https://two.example'] as Map).containsKey('fullscreen'),
+        isFalse,
+      );
+      // Out of full screen again: the list goes with its last desktop.
+      await memory.save(
+        'https://one.example',
+        one
+            .left('pve-149', SessionDisplayMode.windowed)
+            .left('pc-6f.b_0', SessionDisplayMode.windowed),
+      );
+      expect(
+        ((jsonDecode(await file.readAsString()) as Map)['https://one.example']
+                as Map)
+            .containsKey('fullscreen'),
+        isFalse,
+      );
+    });
+
+    test('Only desktop ids are read from the saved list', () async {
+      for (final raw in <Object?>[
+        'pve-149',
+        {'pve-149': true},
+        7,
+        null,
+      ]) {
+        await file.writeAsString(
+          jsonEncode({
+            'https://one.example': {'fullscreen': raw},
+          }),
+        );
+        expect(
+          (await FileLauncherMemory(file).load('https://one.example')).modes,
+          isEmpty,
+          reason: '$raw',
+        );
+      }
+      await file.writeAsString(
+        jsonEncode({
+          'https://one.example': {
+            'fullscreen': [
+              'pve-149',
+              7,
+              null,
+              'two words',
+              '',
+              'a' * 129,
+              ['pve-170'],
+              'pve-149',
+              'pve-171',
+            ],
+          },
+        }),
+      );
+      expect(
+        (await FileLauncherMemory(file).load('https://one.example')).modes.keys,
+        ['pve-149', 'pve-171'],
+      );
+      await file.writeAsString(
+        jsonEncode({
+          'https://one.example': {
+            'fullscreen': [for (var i = 0; i < 400; i++) 'pve-${1000 + i}'],
+          },
+        }),
+      );
+      final many = await FileLauncherMemory(file).load('https://one.example');
+      expect(many.modes, hasLength(LauncherPreferences.mostModes));
+      expect(many.modeFor('pve-1000'), SessionDisplayMode.fullscreen);
+      expect(many.modeFor('pve-1399'), SessionDisplayMode.windowed);
+    });
+
     test('Older or invalid values retain the default card view and visible previews', () async {
       for (final raw in <Map<String, Object?>>[
         {},
@@ -178,6 +349,11 @@ void main() {
                       as Map)['https://one.example']
                   as Map;
           expect(entry.containsKey('modes'), isFalse);
+          expect(entry['fullscreen'], ['pve-149']);
+          expect(
+            (await memory.load('https://one.example')).modeFor('pve-149'),
+            SessionDisplayMode.fullscreen,
+          );
           expect(entry['lastDesktop'], 'pve-149');
           expect(entry['showPreviews'], isFalse);
           expect(

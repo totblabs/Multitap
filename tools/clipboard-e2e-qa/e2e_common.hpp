@@ -198,7 +198,9 @@ class Board {
     }
     if (data) {
       struct Release { IDataObject* d; ~Release() { d->Release(); } } release{data};
-      auto copy = clip::stageVirtualFiles(data, *options.virtualFiles);
+      // As clip::read: a copy that is too much to read at copy time (VirtualStageOptions::eager) is announced only.
+      std::shared_ptr<clip::StagedSource> copy;
+      try { copy = clip::stageVirtualFiles(data, *options.virtualFiles); } catch (const clip::VirtualCopyLater&) { staged.virtualLater = true; return staged; }
       if (!copy) throw std::runtime_error("unsupported_clipboard_format");
       staged.files = copy->tops; staged.staged = std::move(copy); return staged;
     }
@@ -217,6 +219,17 @@ class Board {
       if (options.files && !options.images && image_) throw std::runtime_error("unsupported_clipboard_format");
     }
     return s;
+  }
+  // The paste of such a copy (clip::stageVirtualFiles with the clipboard as its source).
+  std::shared_ptr<clip::StagedSource> stageVirtual(const clip::VirtualStageOptions& options) {
+    IDataObject* data = nullptr;
+    {
+      std::lock_guard lock(m_);
+      if (!virtual_ || (options.expectedSequence && *options.expectedSequence != seq_)) throw std::runtime_error("clipboard_offer_expired");
+      data = virtual_; data->AddRef();
+    }
+    struct Release { IDataObject* d; ~Release() { d->Release(); } } release{data};
+    return clip::stageVirtualFiles(data, options);
   }
   DWORD sequence() { std::lock_guard lock(m_); return seq_; }
   HWND owner() { std::lock_guard lock(m_); return owner_; }
@@ -276,7 +289,7 @@ class Board {
   JV describe() {
     std::unique_lock lock(m_); JObject o;
     o.emplace_back("sequence", int64_t(seq_));
-    if (virtual_) { o.emplace_back("kind", "virtual"); return JV(std::move(o)); }
+    if (virtual_) { o.emplace_back("kind", "virtual"); o.emplace_back("contentReads", int64_t(virtual_->contentCalls.load())); return JV(std::move(o)); }
     if (tree_ && seq_ == offerSeq_) { o.emplace_back("kind", "localTree"); return JV(std::move(o)); }
     if (offer_ && seq_ == offerSeq_) { o.emplace_back("kind", "offer"); o.emplace_back("offerFormat", offer_->format()); o.emplace_back("files", int64_t(offer_->fileCount())); o.emplace_back("bytes", int64_t(offer_->totalBytes())); return JV(std::move(o)); }
     if (!files_.empty()) {
@@ -327,7 +340,7 @@ class Board {
   std::mutex m_; DWORD seq_ = 1; HWND owner_ = nullptr; DWORD offerSeq_ = 0;
   std::optional<std::wstring> text_; std::optional<std::vector<uint8_t>> html_; std::optional<clip::Image> image_; std::vector<fs::path> files_;
   std::shared_ptr<clip::PullOffer> offer_;
-  IDataObject* virtual_ = nullptr;
+  vsrc::Source* virtual_ = nullptr;
   IDataObject* tree_ = nullptr;
 };
 

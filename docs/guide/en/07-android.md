@@ -35,6 +35,8 @@ Start with the default **Pointer** mode, and try **Touch** once you are used to 
 11. If you want, turn on **Remember password**.
 12. Tap **Sign in**.
 
+You can check yourself that the downloaded APK is the published one ([Security](10-security.md#checking-a-downloaded-installer-yourself)).
+
 The first time you sign in with a password an administrator set, **Set a new password** opens. Enter the password you will use from now on twice and tap **Change and sign in**.
 
 To change the server, tap the address at the top of the sign-in screen.

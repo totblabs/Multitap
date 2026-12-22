@@ -435,6 +435,9 @@ class UdpMedia {
   Map<String, int> report = const {};
   Timer? _timer;
   bool _closed = false, _reading = false, _hostKey = false, _keySent = false;
+  // A key went out at least once: the Host's answer to it is taken even after
+  // [resumed] cleared [_keySent] to send it again.
+  bool _keyOffered = false;
   Uint8List? _publicKey;
   int _generation = 0;
 
@@ -464,7 +467,7 @@ class UdpMedia {
   /// first. True means both paths now follow the path rule. [hasKeyFrame]:
   /// this decoder already took a key frame on WebSocket.
   bool hostKey(Map<String, dynamic> event, {required bool hasKeyFrame}) {
-    if (_closed || !_keySent || _hostKey) return false;
+    if (_closed || !_keyOffered || _hostKey) return false;
     final key = UdpGrant._decoded(event['publicKey'], _publicKeyBytes);
     if (key == null || event['protocol'] != udpMediaProtocol) return false;
     _hostKey = true;
@@ -476,11 +479,24 @@ class UdpMedia {
   /// marker: without it the session stays on the probe.
   void _sendKey() {
     final key = _publicKey;
-    if (_closed || _keySent || !mediaAllowed || !_grant.keys || key == null) {
+    if (_closed ||
+        _keySent ||
+        _hostKey ||
+        !mediaAllowed ||
+        !_grant.keys ||
+        key == null) {
       return;
     }
-    _keySent = true;
+    _keySent = _keyOffered = true;
     sendKey(key);
+  }
+
+  /// The connection was lost and came back (session-resume-v1): a key sent
+  /// meanwhile may have gone with it, and the session would stay on WebSocket.
+  /// Without an answer it goes again, with the next reading; a Host that had
+  /// the first takes no second, and its late answer to the first still counts.
+  void resumed() {
+    if (!_hostKey) _keySent = false;
   }
 
   Future<void> _read() async {

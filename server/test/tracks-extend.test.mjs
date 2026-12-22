@@ -310,6 +310,21 @@ test('A lost track tunnel keeps the session; the Host dials it again and every o
   assert.equal(record.side, 'tracks'); assert.equal(record.reason, 'tracks_host_disconnected');
 });
 
+test('Input that meets a track tunnel already closing does not end the session: the tunnel\'s own close holds it', async t => {
+  const f = await fixture(t, { hostResumeGraceMs: 3000 });
+  const hostWs = await host(f, resumeHost), s = await tracks(f, hostWs, resume);
+  await ready(s); await s.client.take(type('session.resume.token'));
+  const session = f.server.relay.sessions.get(s.id), line = session.trackTunnel;
+  Object.defineProperty(line, 'readyState', { get: () => WebSocket.CLOSING, configurable: true });
+  s.client.json(keyboard());
+  assert.deepEqual(await s.client.take(type('session.resuming')), { type: 'session.resuming', sessionId: s.id });
+  delete line.readyState;
+  await s.client.none(type('session.ended'));
+  const again = await socket(s.tunnelUrl, 'Host ' + f.hostToken);
+  assert.equal((await again.take(type('stream.keyframe'))).sessionId, s.id);
+  assert.deepEqual(await s.client.take(type('session.resumed')), { type: 'session.resumed', sessionId: s.id });
+});
+
 test('A Host tunnel the broker still holds is replaced by the Host\'s next one', async t => {
   const f = await fixture(t, { hostResumeGraceMs: 3000 });
   const hostWs = await host(f, resumeHost), s = await tracks(f, hostWs, resume);
@@ -351,6 +366,11 @@ test('host-resume-v1 for tracks: a lost Host channel keeps the session and its t
   await s.client.take(type('session.resumed'));
   await restartsAtIdr(s.tunnel, s.client, 50);
   s.client.json(keyboard()); assert.equal((await s.tunnel.take(type('input'))).event, 'key');
+  // Nothing was let go of meanwhile, so nothing is reset. A key that was: on the tunnel, where the input goes.
+  assert.equal(s.tunnel.messages.filter(type('input.reset')).length, 0);
+  f.server.relay.sessions.get(s.id).releasedAt = 0; second.terminate(); await s.client.take(type('session.resuming')); s.client.json({ ...keyboard(), down: false }); await delay(50);
+  const third = await host(f, resumeHost); third.json({ type: 'host.session.resume', sessions: [s.id] });
+  assert.deepEqual(await s.tunnel.take(type('input.reset')), { type: 'input.reset', sessionId: s.id }); await s.client.take(type('session.resumed'));
 });
 
 test('Tracks keep the released ending: a deliberate tunnel close, no grant, a released Host, a resize in flight and a missed window', async t => {

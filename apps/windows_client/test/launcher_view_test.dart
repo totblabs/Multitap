@@ -179,6 +179,15 @@ class _DelayedMemory extends SessionLauncherMemory {
   }
 }
 
+class _CountedMemory extends SessionLauncherMemory {
+  int saves = 0;
+  @override
+  Future<void> save(String server, LauncherPreferences preferences) {
+    saves++;
+    return super.save(server, preferences);
+  }
+}
+
 class _SlowWrites extends SessionLauncherMemory {
   final gate = Completer<void>();
   final started = <LauncherPreferences>[];
@@ -313,7 +322,7 @@ void main() {
   });
 
   testWidgets(
-    'Preview choice before a slow read preserves cards and ignores saved fullscreen',
+    'Preview choice before a slow read preserves cards and the desktop left in full screen',
     (t) async {
       final memory = _DelayedMemory();
       await showLauncherView(t, memory: memory, machines: [viewMachine(101)]);
@@ -330,16 +339,25 @@ void main() {
       expect(find.byType(DesktopRow), findsNothing);
       expect(memory.lastSaved?.view, LauncherView.cards);
       expect(memory.lastSaved?.showPreviews, isFalse);
-      expect(memory.lastSaved?.modeFor('pve-101'), SessionDisplayMode.windowed);
+      expect(
+        memory.lastSaved?.modeFor('pve-101'),
+        SessionDisplayMode.fullscreen,
+      );
+      expect(find.text('스트리밍 · 전체 화면'), findsOneWidget);
     },
   );
 
+  // session-mode-v1: a desktop left in full screen opens in full screen from
+  // its button and its picture. 모든 모니터 is no saved choice: a window.
   for (final savedMode in [
     SessionDisplayMode.fullscreen,
     SessionDisplayMode.allMonitors,
   ]) {
+    final expected = savedMode == SessionDisplayMode.fullscreen
+        ? SessionDisplayMode.fullscreen
+        : SessionDisplayMode.windowed;
     testWidgets(
-      'Saved $savedMode cannot change button, picture, Enter or reopened defaults',
+      'Saved $savedMode opens $expected from the button and the picture; no key connects',
       (t) async {
         final memory = SessionLauncherMemory();
         await memory.save(
@@ -354,15 +372,19 @@ void main() {
           memory: memory,
           machines: [viewMachine(101)],
         );
+        expect(t.widget<DesktopTile>(find.byType(DesktopTile)).mode, expected);
         expect(
-          t.widget<DesktopTile>(find.byType(DesktopTile)).mode,
-          SessionDisplayMode.windowed,
+          find.text(
+            expected == SessionDisplayMode.fullscreen
+                ? '스트리밍 · 전체 화면'
+                : '스트리밍 연결',
+          ),
+          findsOneWidget,
         );
-        expect(find.text('스트리밍 연결'), findsOneWidget);
         Future<void> expectWindowedOpen() async {
           await t.pumpAndSettle();
           expect(find.byKey(const Key('connect-confirm-dialog')), findsNothing);
-          expect(f.opens.last, ('pve-101', SessionDisplayMode.windowed));
+          expect(f.opens.last, ('pve-101', expected));
         }
 
         await t.tap(find.byKey(const Key('open-pve-101')));
@@ -393,7 +415,12 @@ void main() {
           expect(find.byKey(const Key('connect-confirm-dialog')), findsNothing);
         }
         expect(f.opens.length, 2);
-        expect((await memory.load(viewOrigin)).modes, isEmpty);
+        expect(
+          (await memory.load(viewOrigin)).modes,
+          expected == SessionDisplayMode.fullscreen
+              ? {'pve-101': SessionDisplayMode.fullscreen}
+              : isEmpty,
+        );
 
         await t.pumpWidget(const SizedBox());
         final reopened = await showLauncherView(
@@ -404,11 +431,139 @@ void main() {
         await t.tap(find.byKey(const Key('open-pve-101')));
       await acceptStreamConnect(t, 'pve-101');
         await t.pumpAndSettle();
-        expect(reopened.opens, [('pve-101', SessionDisplayMode.windowed)]);
+        expect(reopened.opens, [('pve-101', expected)]);
         expect(t.takeException(), isNull);
       },
     );
   }
+
+  group('session-mode-v1: how a remote window was left', () {
+    // What the runner sends the launcher when a remote window's user changed
+    // its mode, through the app's own handler (SessionWindows.listen).
+    Future<void> runnerSays(WidgetTester t, Object? arguments) async {
+      await t.binding.defaultBinaryMessenger.handlePlatformMessage(
+        SessionWindows.channel.name,
+        SessionWindows.channel.codec.encodeMethodCall(
+          MethodCall('displayModeChanged', arguments),
+        ),
+        (_) {},
+      );
+      await t.pumpAndSettle();
+    }
+
+    Map<String, Object?> left(
+      String desktop,
+      String mode, {
+      String origin = viewOrigin,
+    }) => {'origin': origin, 'desktopId': desktop, 'mode': mode};
+
+    setUp(SessionWindows.listen);
+    tearDown(() => SessionWindows.channel.setMethodCallHandler(null));
+
+    testWidgets('Full screen there is full screen from the card the next time', (
+      t,
+    ) async {
+      final memory = _CountedMemory();
+      final f = await showLauncherView(
+        t,
+        memory: memory,
+        machines: [viewMachine(101), viewMachine(102)],
+      );
+      expect(find.text('스트리밍 연결'), findsNWidgets(2));
+      await runnerSays(t, left('pve-101', 'fullscreen'));
+      expect(find.text('스트리밍 · 전체 화면'), findsOneWidget);
+      expect(find.text('스트리밍 연결'), findsOneWidget);
+      expect(memory.saves, 1);
+      expect(
+        (await memory.load(viewOrigin)).modeFor('pve-101'),
+        SessionDisplayMode.fullscreen,
+      );
+      expect(
+        (await memory.load(viewOrigin)).modeFor('pve-102'),
+        SessionDisplayMode.windowed,
+      );
+      await t.tap(find.byKey(const Key('open-pve-101')));
+      await acceptStreamConnect(t, 'pve-101');
+      await t.pumpAndSettle();
+      expect(f.opens, [('pve-101', SessionDisplayMode.fullscreen)]);
+      await t.tap(find.byKey(const Key('open-pve-102')));
+      await acceptStreamConnect(t, 'pve-102');
+      await t.pumpAndSettle();
+      expect(f.opens.last, ('pve-102', SessionDisplayMode.windowed));
+      // Its user takes the window out of full screen: a window the next time.
+      await runnerSays(t, left('pve-101', 'windowed'));
+      expect(find.text('스트리밍 · 전체 화면'), findsNothing);
+      expect(
+        (await memory.load(viewOrigin)).modeFor('pve-101'),
+        SessionDisplayMode.windowed,
+      );
+      // The same once more, and 모든 모니터, change nothing to save.
+      final saves = memory.saves;
+      await runnerSays(t, left('pve-101', 'windowed'));
+      await runnerSays(t, left('pve-102', 'allMonitors'));
+      expect(memory.saves, saves);
+      expect(t.takeException(), isNull);
+    });
+
+    testWidgets('Only a remote window of this server and a real mode count', (
+      t,
+    ) async {
+      final memory = _CountedMemory();
+      await showLauncherView(t, memory: memory, machines: [viewMachine(101)]);
+      for (final arguments in <Object?>[
+        left('pve-101', 'fullscreen', origin: 'https://other.example'),
+        left('pve-101', 'fullscreen', origin: ''),
+        left('pve-101', 'maximized'),
+        left('pve 101', 'fullscreen'),
+        left('', 'fullscreen'),
+        {'origin': viewOrigin, 'desktopId': 101, 'mode': 'fullscreen'},
+        {'origin': 7, 'desktopId': 'pve-101', 'mode': 'fullscreen'},
+        {'desktopId': 'pve-101', 'mode': 'fullscreen'},
+        'pve-101',
+        null,
+      ]) {
+        await runnerSays(t, arguments);
+        expect(find.text('스트리밍 연결'), findsOneWidget, reason: '$arguments');
+      }
+      expect(memory.saves, 0);
+      // A desktop that is not in the list now is remembered all the same:
+      // it may be back with the next read of the list.
+      await runnerSays(t, left('pve-900', 'fullscreen'));
+      expect(
+        (await memory.load(viewOrigin)).modeFor('pve-900'),
+        SessionDisplayMode.fullscreen,
+      );
+      expect(t.takeException(), isNull);
+    });
+
+    testWidgets('What arrives before the saved choices are read is kept', (
+      t,
+    ) async {
+      final memory = _DelayedMemory();
+      await showLauncherView(t, memory: memory, machines: [viewMachine(101)]);
+      await runnerSays(t, left('pve-101', 'fullscreen'));
+      await runnerSays(t, left('pve-102', 'fullscreen'));
+      await runnerSays(t, left('pve-102', 'windowed'));
+      expect(memory.lastSaved, isNull);
+      expect(find.text('스트리밍 연결'), findsOneWidget);
+      memory.ready.complete(
+        const LauncherPreferences(
+          lastDesktop: 'pve-102',
+          showPreviews: false,
+          modes: {'pve-103': SessionDisplayMode.fullscreen},
+        ),
+      );
+      await t.pumpAndSettle();
+      expect(find.text('스트리밍 · 전체 화면'), findsOneWidget);
+      expect(memory.lastSaved?.modes, {
+        'pve-103': SessionDisplayMode.fullscreen,
+        'pve-101': SessionDisplayMode.fullscreen,
+      });
+      expect(memory.lastSaved?.lastDesktop, 'pve-102');
+      expect(memory.lastSaved?.showPreviews, isFalse);
+      expect(t.takeException(), isNull);
+    });
+  });
 
   for (final view in LauncherView.values) {
     testWidgets(

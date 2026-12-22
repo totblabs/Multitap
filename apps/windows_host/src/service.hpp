@@ -42,6 +42,7 @@
 #include "service_loop_guard.hpp"
 #include "held_record.hpp"
 #include "worker_commands.hpp"
+#include "worker_pipe_use.hpp"
 #include "service_configuration_change.hpp"
 #include "host_diagnostics.hpp"
 #include "encoder_diagnostics.hpp"
@@ -1179,37 +1180,46 @@ class ServiceBridge final : public AgentBridge {
   void start(const Json& request, Send send) override {
     const auto received=ConnectStages::Clock::now();
     std::lock_guard lifecycle(lifecycleMutex_);
+    // refused-stop-v1: until this start is taken, its session is one this service refused, and the Broker's stop of it
+    // is answered so (stopSession). The mark used to be set further down: a start refused before that (a console that
+    // was still closing, a private diagnostic, a sign-in start not taken) was answered as an unknown session, never
+    // quiescent, and the Broker kept its cleanup barrier (session_cleanup_pending for every later start of this
+    // desktop) until this Host's channel was replaced.
+    rejectedStream_=request.get("sessionId").string();
+    // held-end-v1: a refusal is kept like a stream's own end (ownEnd). The Agent counts the session as its own from
+    // this start on, so a channel that went at this moment offered the refused session to the next one, and a Broker
+    // that took it back heard nothing more.
+    const auto refuse=[&](const char* reason){const auto session=request.get("sessionId").string();const auto message="{\"type\":\"stream.unavailable\",\"sessionId\":"+jsonQuote(session)+",\"reason\":\""+reason+"\"}";ownEndSaid(session,message);send(true,{message.begin(),message.end()});};
     if(signin::broker::SigninBridge::requested(request)){
       // hostAction 293: the service refused a sign-in start before admission.
       // Bits: 1 no sign-in runtime, 2 previous worker not quiescent, 4 a stream
       // is running, 8 private diagnostic busy.
-      if(!signinRuntime_||!workerQuiescentNow()||(!stopped_&&streaming_)||privateDiagnosticBusy()){recordHostEvent("hostAction",{{"action",293},{"ok",false},{"error",int64_t((!signinRuntime_?1:0)|(!workerQuiescentNow()?2:0)|((!stopped_&&streaming_)?4:0)|(privateDiagnosticBusy()?8:0))}});const auto denied="{\"type\":\"stream.unavailable\",\"sessionId\":"+jsonQuote(request.get("sessionId").string())+",\"reason\":\"signin_stream_unavailable\"}";send(true,{denied.begin(),denied.end()});return;}
+      if(!signinRuntime_||!workerQuiescentNow()||(!stopped_&&streaming_)||privateDiagnosticBusy()){recordHostEvent("hostAction",{{"action",293},{"ok",false},{"error",int64_t((!signinRuntime_?1:0)|(!workerQuiescentNow()?2:0)|((!stopped_&&streaming_)?4:0)|(privateDiagnosticBusy()?8:0))}});refuse("signin_stream_unavailable");return;}
       const auto credentials=credentials_;auto* maintenance=maintenance_;auto* display=nativeDisplay_;
       const bool accepted=signinRuntime_->start(request,send,[credentials,maintenance,display]{auto inner=std::make_unique<ServiceBridge>(credentials,maintenance,display);inner->observeSigninWorker();auto* exact=inner.get();signin::broker::SigninBridge::DesktopLane lane;lane.workerQuery=[exact]{return exact->signinWorkerQuery();};lane.fullOriginalRestored=[exact]{return exact->signinOriginalRestored();};lane.bridge=std::move(inner);return lane;});
-      if(accepted){ownsSignin_=true;signinOwnedSession_=request.get("sessionId").string();return;}const auto denied="{\"type\":\"stream.unavailable\",\"sessionId\":"+jsonQuote(request.get("sessionId").string())+",\"reason\":\"signin_stream_unavailable\"}";send(true,{denied.begin(),denied.end()});return;
+      if(accepted){rejectedStream_.reset();ownsSignin_=true;signinOwnedSession_=request.get("sessionId").string();return;}refuse("signin_stream_unavailable");return;
     }
     // The Host has no RDP. A broker or client that still asks is refused before
     // anything stops or starts, with the reason released clients already
     // explain; Windows' own Remote Desktop settings are left as they are.
     if(request.get("mode").string()=="rdp"){const auto bytes="{\"type\":\"session.unavailable\",\"sessionId\":"+jsonQuote(request.get("sessionId").string())+",\"reason\":\"rdp_not_supported\"}";send(true,{bytes.begin(),bytes.end()});return;}
-    if(privateDiagnosticBusy()){const auto bytes="{\"type\":\"stream.unavailable\",\"sessionId\":"+jsonQuote(request.get("sessionId").string())+",\"reason\":\"host_maintenance\"}";send(true,{bytes.begin(),bytes.end()});return;}
-    if(!qemuConsoleQuiescent()||consoleRunning_){const auto bytes=std::string("{\"type\":\"stream.unavailable\"")+",\"sessionId\":"+jsonQuote(request.get("sessionId").string())+",\"reason\":\"host_maintenance\"}";send(true,{bytes.begin(),bytes.end()});return;}
+    if(privateDiagnosticBusy()){refuse("host_maintenance");return;}
+    if(!qemuConsoleQuiescent()||consoleRunning_){refuse("host_maintenance");return;}
 #ifdef MULTITAP_SESSION_STOP_TEST
     if(qemuAdmissionModel_){++qemuStreamAdmissions_;return;}
 #endif
-    rejectedStream_=request.get("sessionId").string();
-    if(profileRecoveryRunning_){recordHostEvent("hostAction",{{"action",uint32_t(220)},{"stage",uint32_t(4)},{"ok",false}});const auto message=std::string("{\"type\":\"stream.unavailable\"")+",\"sessionId\":"+jsonQuote(request.get("sessionId").string())+",\"reason\":\"host_maintenance\"}";send(true,{message.begin(),message.end()});return;}
+    if(profileRecoveryRunning_){recordHostEvent("hostAction",{{"action",uint32_t(220)},{"stage",uint32_t(4)},{"ok",false}});refuse("host_maintenance");return;}
     auto activity=maintenance_?maintenance_->reserveSession():std::shared_ptr<CatalogActivity>{};
-    if(maintenance_&&!activity){recordHostEvent("hostAction",{{"action",uint32_t(220)},{"stage",uint32_t(5)},{"ok",false}});const auto message=std::string("{\"type\":\"stream.unavailable\"")+",\"sessionId\":"+jsonQuote(request.get("sessionId").string())+",\"reason\":\"host_maintenance\"}";send(true,{message.begin(),message.end()});return;}
+    if(maintenance_&&!activity){recordHostEvent("hostAction",{{"action",uint32_t(220)},{"stage",uint32_t(5)},{"ok",false}});refuse("host_maintenance");return;}
     stop();
-    if(!workerQuiescentNow()){recordHostEvent("hostAction",{{"action",uint32_t(220)},{"stage",uint32_t(3)},{"ok",false}});const auto message=std::string("{\"type\":\"stream.unavailable\"")+",\"sessionId\":"+jsonQuote(request.get("sessionId").string())+",\"reason\":\"host_maintenance\"}";send(true,{message.begin(),message.end()});return;}
+    if(!workerQuiescentNow()){recordHostEvent("hostAction",{{"action",uint32_t(220)},{"stage",uint32_t(3)},{"ok",false}});refuse("host_maintenance");return;}
     std::unique_lock<std::mutex> nativeProbeLock(probeMutex_,std::defer_lock);bool nativeReady=true;std::string profileLease;Json profileSnapshot;
     if(nativeDisplaySelected()){
       nativeProbeLock.lock();probeStopped_=true;if(probe_.joinable())probe_.join();
       try{const auto snapshot=nativeDisplayLeaseSnapshot();profileSnapshot=snapshot;profileLease=nativeDisplayLeaseKey(snapshot);nativeReady=nativeActivationPublished(snapshot)&&nativeActivationGate_.readinessAllowed(std::to_string(interactiveSession())+":"+profileLease);}catch(...){nativeReady=false;}
     }
     refreshProbe_.yieldToStream();
-    videoRelayed_=false;pendingBitrate_=0;pendingScale_=0;pendingCaret_=0;pendingCursorEcho_=0;pendingCursorCompose_=0;pendingBackground_=0;pendingKeyFrame_=false;commandRefused_=false;commands_.store(nullptr);pendingCursorResend_=false;pendingRecover_=0;pendingTilesLost_=0;pendingTilesHold_=false;send_ = std::move(send); id_ = request.get("sessionId").string(); streaming_ = true;sessionModeIsStream_=streaming_;rejectedStream_.reset();workerCreatedForSession_=false;sessionHadProfile_=false;v2Session_=false;nativeStopGuard_=sessionModeIsStream_&&nativeDisplaySelected();nativeStopInstance_=profileSnapshot.get("deviceInstanceId").string();if(sessionModeIsStream_)lastSessionStop_.reset();epochMedia_=request.get("resizeProtocol").string()=="epoch-v1";streamSizesV2_=streamSizeV2(request);streamMonitor_=request.get("monitor").string();currentEpoch_=0;
+    {std::lock_guard lock(ownEndMutex_);ownEndSession_.clear();ownEnd_.clear();}videoRelayed_=false;pendingBitrate_=0;pendingScale_=0;pendingCaret_=0;pendingCursorEcho_=0;pendingCursorCompose_=0;pendingBackground_=0;pendingKeyFrame_=false;commandRefused_=false;commands_.store(nullptr);pendingCursorResend_=false;pendingRecover_=0;pendingTilesLost_=0;pendingTilesHold_=false;send_ = std::move(send); id_ = request.get("sessionId").string(); streaming_ = true;sessionModeIsStream_=streaming_;rejectedStream_.reset();workerCreatedForSession_=false;sessionHadProfile_=false;v2Session_=false;nativeStopGuard_=sessionModeIsStream_&&nativeDisplaySelected();nativeStopInstance_=profileSnapshot.get("deviceInstanceId").string();if(sessionModeIsStream_)lastSessionStop_.reset();epochMedia_=request.get("resizeProtocol").string()=="epoch-v1";streamSizesV2_=streamSizeV2(request);streamMonitor_=request.get("monitor").string();currentEpoch_=0;
     sessionActivity_=std::move(activity);
     try{pendingEncoderLimits_.reset();encoderLimits_=viewportEncoderLimits(request);if(encoderLimits_&&!hasInitialViewport(request))throw std::runtime_error("initial_viewport_invalid");}catch(...){unavailable("virtual_display_required");return;}
     if(!nativeReady){unavailable("virtual_display_required");return;}
@@ -1294,7 +1304,9 @@ class ServiceBridge final : public AgentBridge {
       try {
         if(stopped_){relayFacts.ended(WorkerRelayCause::stopRequested);relayFacts.requested=true;if(trackSession)tracks_.stop();return;}
         if(trackSession&&!tracks_.waitReady(15000)){relayFacts.ended(WorkerRelayCause::scopeExit);relayFacts.requested=stopped_||stopping_;tracks_.stop();stopped_=true;streaming_=false;unavailable("worker_failed");return;}
-        UserWorker child(session_,stopped_,&workerExited,&workerCreated,&unexitedWorker,&workerExit);const HANDLE pipe=child.pipe.value;pipe_=pipe;prepareStage=2;
+        // pipe-withdrawn-v1: `publishedPipe` comes right after `child`, so on every way out of this scope no other
+        // thread has the handle when `child` closes it. A start that failed left it published for seconds.
+        UserWorker child(session_,stopped_,&workerExited,&workerCreated,&unexitedWorker,&workerExit);const HANDLE pipe=child.pipe.value;WorkerPipeUse::Published publishedPipe(pipe_,pipe);prepareStage=2;
         if(signinWorkerObservation_){HANDLE query=nullptr;if(!DuplicateHandle(GetCurrentProcess(),child.process.value,GetCurrentProcess(),&query,PROCESS_QUERY_LIMITED_INFORMATION|SYNCHRONIZE,FALSE,0))throw std::runtime_error("signin_worker_identity_unavailable");std::lock_guard held(signinWorkerMutex_);signinWorkerQuery_=WinHandle(query);}stages.worker=ConnectStages::Clock::now();
         struct SourceGuard{TrackSourceTunnel* source;~SourceGuard(){if(source)source->stop();}}sourceGuard{trackSession?&tracks_:nullptr};
         WorkerRelayProbe relayProbe(relayFacts,child.process.value,stopped_,stopping_);
@@ -1442,7 +1454,7 @@ class ServiceBridge final : public AgentBridge {
         // channel-resume-v1 (channel_redial.hpp): before the channels start, so no end of theirs is missed. Only a
         // session whose Broker named the protocol dials print, drives and USB again; the clipboard channel does by itself.
         channelRedials(!stopped_&&request.get("channelResumeProtocol").string()==channelResumeProtocol);
-        if(!stopped_&&!request.get("clipboardUrl").string().empty())try{clipboard_.start(credentials_,id_,request.get("clipboardUrl").string(),[this,expected=id_](const std::string& payload){const auto pipe=pipe_.load();if(!pipe||stopped_)return;(void)clipboardCommand(pipe,"{\"type\":\"clip.packet\",\"sessionId\":"+jsonQuote(expected)+",\"generation\":"+std::to_string(clipboard_.generation())+",\"payload\":"+payload+'}');});}catch(...){/* The clipboard channel did not start: record it (hostAction 253, stage watchFailed) instead of losing it. */recordHostEvent("hostAction",{{"action",clipboardDiagnosticAction},{"stage",ClipboardDiagnostic::watchFailed},{"ok",0}});}
+        if(!stopped_&&!request.get("clipboardUrl").string().empty())try{clipboard_.start(credentials_,id_,request.get("clipboardUrl").string(),[this,expected=id_](const std::string& payload){if(stopped_)return;(void)pipe_.use([&](HANDLE pipe){(void)clipboardCommand(pipe,"{\"type\":\"clip.packet\",\"sessionId\":"+jsonQuote(expected)+",\"generation\":"+std::to_string(clipboard_.generation())+",\"payload\":"+payload+'}');});});}catch(...){/* The clipboard channel did not start: record it (hostAction 253, stage watchFailed) instead of losing it. */recordHostEvent("hostAction",{{"action",clipboardDiagnosticAction},{"stage",ClipboardDiagnostic::watchFailed},{"ok",0}});}
         // print-v1: the broker granted this session's printers permission.
         if(!stopped_){const auto printUrl=printSessionUrl(request,id_);if(!printUrl.empty())try{print_.start(credentials_,id_,printUrl,session_);}catch(...){recordPrintEvent(PrintStage::channelClosed,false);}}
         // drive-v1: only a session the broker granted it (its own channel; file data never uses this pipe).
@@ -1580,6 +1592,7 @@ class ServiceBridge final : public AgentBridge {
           if(const auto gap=relayGap.arrived(uint64_t(streamMonotonicMillis()),videoRelayed_.load()&&!stopping_&&resizeDeadline_.load()==0)){const auto now=GetTickCount64();if(const auto row=heldRelay.held(gap->gapMs,now,gap->handingMs))recordHeld(HeldStage::relayGap,*row);}
           struct Handed{RelayGapWatch& watch;~Handed(){watch.handed(uint64_t(streamMonotonicMillis()));}}handed{relayGap};
           uint32_t trackRecovery=0;
+          if(trackSession)systemInput->settle();
           const auto deadline=resizeDeadline_.load();if(deadline>0&&deadline<=streamMonotonicMillis()){relayFacts.ended(WorkerRelayCause::resizeExpired);break;}
           if (text && bytes.size() > 65536){relayFacts.ended(WorkerRelayCause::controlTooLarge);break;}
           bool handledControl=false;
@@ -1616,7 +1629,7 @@ class ServiceBridge final : public AgentBridge {
             if(v2){const auto sized=displayV2Packet(value,v2Rpc_.load(),session_);if(sized.handled){if(sized.response.empty()||!pipePacket(pipe,true,{sized.response.begin(),sized.response.end()},stopped_,writeMutex_))return ControlAction::invalid;return ControlAction::handled;}}
             // A v2 tracks stream never runs the v1 track transaction RPCs.
             if(!(v2&&trackSession)){const auto native=trackSession?nativeTrackViewportPacket(value):nativeViewportPacket(value);if(native.handled){if(native.response.empty()||!pipePacket(pipe,true,{native.response.begin(),native.response.end()},stopped_,writeMutex_))return ControlAction::invalid;return ControlAction::handled;}}
-            const auto action=trackSession?trackResizePacket(value,lastVideo):resizePacket(value,lastVideo);if(action==1)return ControlAction::handled;if(action<0){unavailable("worker_failed");return ControlAction::invalid;}terminal=action==2||(value.get("type").string()=="stream.unavailable"&&value.get("sessionId").string()==id_);
+            const auto action=trackSession?trackResizePacket(value,lastVideo):resizePacket(value,lastVideo);if(action==1)return ControlAction::handled;if(action<0){unavailable("worker_failed");return ControlAction::invalid;}const bool ownWord=value.get("type").string()=="stream.unavailable"&&value.get("sessionId").string()==id_;if(ownWord)ownEndSaid(id_,std::string(bytes.begin(),bytes.end()));terminal=action==2||ownWord;
             observeEncoderStats(value,encoderTicket);
             // Extra encoder details are private on the released exact-shape
             // dual wire; current-worker diagnostics retain them above.
@@ -1664,8 +1677,9 @@ class ServiceBridge final : public AgentBridge {
         // stopped with nobody having asked (its own stop packet, or its pipe ending) sent no such packet: the
         // Broker is told here. Field 2026-11-26: it was not, and a client waited out its resize (90 s).
         const bool wasStopped=stopped_.exchange(true);const bool unexpected=!wasStopped&&!stopping_;streaming_=false;if(unexpected){invalidateDisplay();if(!terminal)if(const auto reason=unaskedWorkerEnd([process=child.process.value,ended=workerPipeFailed(relayFacts.cause)](DWORD ms){return ended?heldWorkerExitCode(process,ms):std::nullopt;}))unavailable(reason);}
-        pipe_=nullptr;
-      } catch (...) { relayFacts.ended(WorkerRelayCause::exception);if(!relayFacts.captured)relayFacts.requested=stopped_||stopping_;preparationLog(false,prepareStage);if(trackSession)tracks_.stop();endChannelRedials();clipboard_.stop();print_.stop();drives_.stop();usb_.stop();gamepadsEnd();pipe_=nullptr;const bool wasStopped=stopped_.exchange(true);const bool unexpected=!wasStopped&&!stopping_;streaming_=false;if(unexpected){invalidateDisplay();if(const auto reason=initialFallback?"host_maintenance":initialSdkUnsupported?"unsupported_display_mode":unaskedWorkerEnd([&workerExit](DWORD){return workerExit.observed?std::optional<DWORD>(workerExit.code):std::nullopt;}))unavailable(reason);} }
+        publishedPipe.withdraw();
+        // In the handler below no pipe is published either: `publishedPipe` went before `child` closed it.
+      } catch (...) { relayFacts.ended(WorkerRelayCause::exception);if(!relayFacts.captured)relayFacts.requested=stopped_||stopping_;preparationLog(false,prepareStage);if(trackSession)tracks_.stop();endChannelRedials();clipboard_.stop();print_.stop();drives_.stop();usb_.stop();gamepadsEnd();const bool wasStopped=stopped_.exchange(true);const bool unexpected=!wasStopped&&!stopping_;streaming_=false;if(unexpected){invalidateDisplay();if(const auto reason=initialFallback?"host_maintenance":initialSdkUnsupported?"unsupported_display_mode":unaskedWorkerEnd([&workerExit](DWORD){return workerExit.observed?std::optional<DWORD>(workerExit.code):std::nullopt;}))unavailable(reason);} }
       v2Rpc_=false;
       if(nativeDisplay_)nativeDisplay_->cancelViewportSession(id_);
     });
@@ -1741,7 +1755,7 @@ class ServiceBridge final : public AgentBridge {
     std::lock_guard lifecycle(lifecycleMutex_);
     // host-held-v1 stage 6: the service's loop and the session's stop wait for this lock.
     struct HeldControl{HeldGate& gate;uint64_t began=GetTickCount64();uint32_t part=1;~HeldControl(){const auto now=GetTickCount64();if(now-began>=WorkerCommandQueue::heldMs)if(const auto row=gate.held(now-began,now,0,part))recordHeld(HeldStage::control,*row);}}held{heldControl_};
-    if(signinRuntime_&&signinRuntime_->control(value))return;const auto pipe=pipe_.load();if(!pipe||stopped_||stopping_)return;
+    if(signinRuntime_&&signinRuntime_->control(value))return;if(!pipe_.open()||stopped_||stopping_)return;
     auto command=value;
     const auto type=value.get("type").string();held.part=type=="stream.resize"?2:type=="input"||type=="input.reset"?3:type.rfind("gamepad.",0)==0?4:5;
     // display-scale-v1: only the latest request is kept and handed to the
@@ -1774,7 +1788,7 @@ class ServiceBridge final : public AgentBridge {
     // System input: an input this service writes to its SYSTEM injector goes on to the worker marked, so the
     // worker does not inject it again; a marker of the client's own never passes.
     if(type=="input"||type=="input.reset"){if(auto* fields=std::get_if<Json::Object>(&command.value)){fields->erase(sysinput::workerMarker);fields->erase(sysinput::workerSeq);}if(const auto system=systemInput_.load())(void)system->route(command);}
-    (void)workerCommand(pipe,jsonObject(command));
+    const auto line=jsonObject(command);(void)pipe_.use([&](HANDLE pipe){(void)workerCommand(pipe,line);});
   }
   void stop() override {
     std::lock_guard lifecycle(lifecycleMutex_);if(ownsSignin_&&signinRuntime_)signinRuntime_->stop(signinOwnedSession_);stopping_=true;encoderDiagnostics_.retire();
@@ -1783,17 +1797,19 @@ class ServiceBridge final : public AgentBridge {
     {std::lock_guard lock(consoleMutex_);if(consoleOperation_){consoleOperation_->cancelled=true;consoleOperation_->hold.release();consoleOperation_->result.ok=false;consoleOperation_->result.reason="qemu_console_cancelled";}}if(consoleWorker_.joinable())consoleWorker_.join();consoleRunning_=!qemuConsoleQuiescent();
     {std::lock_guard lock(resizeMutex_);encoderDiagnosticEpoch_=0;pendingResize_.reset();pendingEncoderLimits_.reset();pendingTrack_.reset();currentTrack_.reset();initialCompletion_={};initialGroupCompletion_={};resizeVerified_=false;trackMedia_=trackMetadataReady_=trackResizeVerified_=initialTrack_=false;resizeDeadline_=0;}
     {std::lock_guard lock(displayOperationMutex_);if(displayOperation_)displayOperation_->cancelled=true;}if(displayOperationWorker_.joinable())displayOperationWorker_.join();endChannelRedials();clipboard_.stop();print_.stop();drives_.stop();usb_.stop();
-    if(const auto pipe=pipe_.load();pipe&&!stopped_){const auto command="{\"type\":\"session.stop\",\"sessionId\":"+jsonQuote(id_)+'}';(void)workerCommand(pipe,command);}
+    if(!stopped_){const auto command="{\"type\":\"session.stop\",\"sessionId\":"+jsonQuote(id_)+'}';(void)pipe_.use([&](HANDLE pipe){(void)workerCommand(pipe,command);});}
     // No pipe-reader mutex is held here. Keep reads alive until the capture has
     // stopped and the worker has durably restored its exact profile, or timed out.
     if(worker_.joinable()&&!stopped_)stopFence_.wait(std::chrono::seconds(15));
-    stopped_=true;tracks_.cancel();if(const auto pipe=pipe_.load())CancelIoEx(pipe,nullptr);if(worker_.joinable())worker_.join();tracks_.stop();
-    pipe_=nullptr;streaming_=false;profileSession_=false;session_=UINT32_MAX;sessionActivity_.reset();
+    stopped_=true;tracks_.cancel();(void)pipe_.use([](HANDLE pipe){CancelIoEx(pipe,nullptr);});if(worker_.joinable())worker_.join();tracks_.stop();
+    streaming_=false;profileSession_=false;session_=UINT32_MAX;sessionActivity_.reset();
   }
   SessionStopEvidence stopSession(const std::string& session) override {
     std::lock_guard lifecycle(lifecycleMutex_);
     if(signinRuntime_&&signinRuntime_->owns(session)){signinRuntime_->stop(session);return signinRuntime_->stoppedSession(session);}
-    if(rejectedStream_&&*rejectedStream_==session){const bool quiet=workerQuiescentNow();return {quiet,false,quiet};}
+    // A refused start that named the session this service had started does not hide that session: its stop still
+    // ends it and tells what it left (session!=id_).
+    if(session!=id_&&rejectedStream_&&*rejectedStream_==session){const bool quiet=workerQuiescentNow();return {quiet,false,quiet};}
     if(session!=id_)return {};
     const auto instance=nativeStopInstance_;
     stop();
@@ -1805,7 +1821,7 @@ class ServiceBridge final : public AgentBridge {
   SessionStopEvidence stoppedSession(const std::string& session) override {
     std::lock_guard lifecycle(lifecycleMutex_);
     if(signinRuntime_&&signinRuntime_->owns(session))return signinRuntime_->stoppedSession(session);
-    if(rejectedStream_&&*rejectedStream_==session){const bool quiet=workerQuiescentNow();return {quiet,false,quiet};}
+    if(session!=id_&&rejectedStream_&&*rejectedStream_==session){const bool quiet=workerQuiescentNow();return {quiet,false,quiet};}
     // A late exit of this session's worker completes its stop evidence.
     (void)workerQuiescentNow();
     if(!lastSessionStop_||lastSessionStop_->session!=session)return {};
@@ -1944,11 +1960,11 @@ class ServiceBridge final : public AgentBridge {
     // The broker closes the track socket when it sends session.stop. The
     // worker pipe must stay open until its display restoration is acknowledged.
     if(stopping_||stopped_.exchange(true))return;
-    if(const auto pipe=pipe_.load())CancelIoEx(pipe,nullptr);
+    (void)pipe_.use([](HANDLE pipe){CancelIoEx(pipe,nullptr);});
     unavailable("worker_failed");
   }
   void trackControl(const std::string& message,const std::string& expected,bool ordered=false){
-    const auto value=JsonParser::parse(message);const auto pipe=pipe_.load();if(value.get("sessionId").string()!=expected||!pipe||stopped_||stopping_||commandRefused_)return;auto command=value;const auto type=value.get("type").string();
+    const auto value=JsonParser::parse(message);if(value.get("sessionId").string()!=expected||!pipe_.open()||stopped_||stopping_||commandRefused_)return;auto command=value;const auto type=value.get("type").string();
     // Role::secure: worker.secure.* exists only between this service and its worker. A client's tunnel never
     // carries one to the worker (its worker.secure.ready names handles the worker would adopt).
     if(secure::secureControlConsumed(type)||type.rfind(sysinput::controlPrefix,0)==0||type=="worker.tracks.repair")return;
@@ -1979,7 +1995,7 @@ class ServiceBridge final : public AgentBridge {
     // before the relay's loop (the stream's preparation), which has no wake.
     // With the stream's queue its own refusal does the same (commandsBegin): there is a relay then, and its wake.
     const auto line=jsonObject(command);if(const auto commands=commands_.load())(void)commands->send(line);
-    else if(!pipePacket(pipe,true,{line.begin(),line.end()},stopped_,writeMutex_)){commandRefused_=true;SetEvent(relayWake_.value);CancelIoEx(pipe,nullptr);}
+    else (void)pipe_.use([&](HANDLE pipe){if(!pipePacket(pipe,true,{line.begin(),line.end()},stopped_,writeMutex_)){commandRefused_=true;SetEvent(relayWake_.value);CancelIoEx(pipe,nullptr);}});
   }
   NativeViewportDispatch nativeTrackViewportPacket(const Json& value){
     NativeTrackViewportContext context;
@@ -2080,7 +2096,7 @@ class ServiceBridge final : public AgentBridge {
     if(type=="stream.resize.failed"&&!failure)recordHostEvent("hostAction",{{"action",uint32_t(202)},{"stage",uint32_t(430)},{"error",uint32_t(value.get("reason").string()=="unsupported_display_mode"?4:1)},{"ok",false},{"width",uint32_t(pendingResize_->width)},{"height",uint32_t(pendingResize_->height)}});
     pendingResize_.reset();pendingEncoderLimits_.reset();resizeVerified_=false;resizeDeadline_=0;lastVideo=Clock::now();return failure;
   }
-  Credentials credentials_; Send send_; std::string id_; std::atomic<DWORD> session_{0xffffffff}; std::atomic<bool> stopped_{true}; std::atomic<HANDLE> pipe_{nullptr}; std::thread worker_; std::mutex writeMutex_; ClipboardChannel clipboard_;PrintRedirection print_;UsbRedirection usb_; std::atomic<bool> streaming_{false};std::recursive_mutex lifecycleMutex_;
+  Credentials credentials_; Send send_; std::string id_; std::atomic<DWORD> session_{0xffffffff}; std::atomic<bool> stopped_{true}; WorkerPipeUse pipe_; std::thread worker_; std::mutex writeMutex_; ClipboardChannel clipboard_;PrintRedirection print_;UsbRedirection usb_; std::atomic<bool> streaming_{false};std::recursive_mutex lifecycleMutex_;
   // drive-v1 (docs/drive-redirection.md): its own relay channel, loopback
   // WebDAV endpoint and drive letters, beside (never inside) the worker pipe.
   drive::Redirection drives_{std::make_unique<drive::ChannelLink>(), std::make_unique<drive::WindowsMounter>(), std::chrono::seconds(65), std::make_unique<drive::fs::WinFspMounter>()};
@@ -2640,7 +2656,12 @@ class ServiceBridge final : public AgentBridge {
     access.signedIn=[]{return sessionUnlocked(interactiveSession());};
     try{return workerEndReason(reportWorkerEnd(access));}catch(...){return "worker_failed";}
   }
-  void unavailable(const char* reason, bool stream = true) { if (!send_) return;if(stream)recordHostEvent("hostAction",{{"action",uint32_t(200)},{"stage",uint32_t(50)},{"error",streamPreparationReasonCode(reason)},{"ok",false}}); const std::string message = "{\"type\":" + jsonQuote(stream ? "stream.unavailable" : "session.unavailable") + ",\"sessionId\":" + jsonQuote(id_) + ",\"reason\":" + jsonQuote(reason) + '}'; send_(true, {message.begin(), message.end()}); }
+  void unavailable(const char* reason, bool stream = true) { if (!send_) return;if(stream)recordHostEvent("hostAction",{{"action",uint32_t(200)},{"stage",uint32_t(50)},{"error",streamPreparationReasonCode(reason)},{"ok",false}}); const std::string message = "{\"type\":" + jsonQuote(stream ? "stream.unavailable" : "session.unavailable") + ",\"sessionId\":" + jsonQuote(id_) + ",\"reason\":" + jsonQuote(reason) + '}'; if(stream)ownEndSaid(id_,message); send_(true, {message.begin(), message.end()}); }
+  // held-end-v1 (AgentBridge::ownEnd): the stream.unavailable of this session, kept for a Broker that may not have
+  // heard it. Said by this service (unavailable, or a start it refused) or by the worker itself (the relay passes it on).
+  void ownEndSaid(const std::string& session,const std::string& message){std::lock_guard lock(ownEndMutex_);ownEndSession_=session;ownEnd_=message;}
+  std::optional<std::string> ownEnd(const std::string& session) override {std::lock_guard lock(ownEndMutex_);if(session.empty()||session!=ownEndSession_||ownEnd_.empty())return std::nullopt;return ownEnd_;}
+  std::mutex ownEndMutex_;std::string ownEndSession_,ownEnd_;
 };
 
 struct WorkerDisplayAccess {

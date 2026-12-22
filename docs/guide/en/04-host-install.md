@@ -36,6 +36,7 @@ Replace the example domain with your real server address.
 For HTTP on an internal network, use `http://<server IP>:18480/get/host`.
 
 Windows may show a **Windows protected your PC** or **Unknown publisher** warning, because the installer has no purchased code signing certificate ([Troubleshooting](09-troubleshooting.md#defender-or-smartscreen-blocks-the-install)).
+You can check yourself that the downloaded installer is the published one ([Security](10-security.md#checking-a-downloaded-installer-yourself)).
 
 Host installs like any other Windows program. Later you can repair or remove it from **Apps** in Windows Settings.
 

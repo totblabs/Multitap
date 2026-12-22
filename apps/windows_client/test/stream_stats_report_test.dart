@@ -190,6 +190,7 @@ void main() {
     StreamStatsSample told({
       int? wlan,
       int? gpu,
+      int? wait,
       int? held,
       int? kind,
       int? message,
@@ -199,22 +200,25 @@ void main() {
           decodedFps: 60,
           wlanAnswerMs: wlan,
           gpuPrepareMs: gpu,
+          keyWaitMs: wait,
           heldCallMs: held,
           heldCall: kind,
           heldMessage: message,
         );
-    window.add(told(gpu: 0, held: 640, kind: 1), 0);
-    window.add(told(wlan: 7400, held: 300, kind: 10, message: 15), 1000000);
+    window.add(told(gpu: 0, held: 640, kind: 1, wait: 640), 0);
+    window.add(told(wait: 120, wlan: 7400, held: 300, kind: 10, message: 15), 1000000);
     window.add(told(), 2000000);
     final report = window.take(10000000)!;
     expect(report['wlanAnswerMs'], 7400);
     expect(report['gpuPrepareMs'], 0);
+    expect(report['keyWaitMs'], 640, reason: 'the longest');
     expect(report['heldCallMs'], 640, reason: 'the longest');
     expect(report['heldCall'], 1, reason: 'and its own kind');
     expect(report.containsKey('heldMessage'), isFalse);
     const keys = [
       'wlanAnswerMs',
       'gpuPrepareMs',
+      'keyWaitMs',
       'heldCallMs',
       'heldCall',
       'heldMessage',

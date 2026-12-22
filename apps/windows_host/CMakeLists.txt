@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.20)
-project(MultitapHost VERSION 1.1.93 LANGUAGES CXX)
+project(MultitapHost VERSION 1.1.96 LANGUAGES CXX)
 # No build-machine folder in the programs (__FILE__, std::source_location); before any target.
 include(../../native/cmake/msvc-source-paths.cmake)
 option(MULTITAP_SIGNIN_BACKEND "Compile the broker-admitted signin backend (machine preference defaults ON)" OFF)
@@ -291,6 +291,11 @@ target_compile_options(MultitapHostHeldRecordTest PRIVATE /W4 /WX /permissive- /
 add_executable(MultitapHostWorkerCommandsTest EXCLUDE_FROM_ALL src/worker_commands_test.cpp)
 target_link_libraries(MultitapHostWorkerCommandsTest PRIVATE host_engine)
 target_compile_options(MultitapHostWorkerCommandsTest PRIVATE /W4 /WX /permissive- /EHsc /utf-8)
+# pipe-withdrawn-v1: no thread of the service has the worker pipe's handle once its owner closes it (a failed start
+# left it behind for seconds), on the product's pipe and beside the way it was. Takes about five seconds.
+add_executable(MultitapHostWorkerPipeUseTest EXCLUDE_FROM_ALL src/worker_pipe_use_test.cpp)
+target_link_libraries(MultitapHostWorkerPipeUseTest PRIVATE host_engine)
+target_compile_options(MultitapHostWorkerPipeUseTest PRIVATE /W4 /WX /permissive- /EHsc /utf-8)
 # channel-resume-v1: which ends of a print, drive or USB channel are dialled again, whether the stream is away,
 # and the bounded redial after a resume or after a pair that lived.
 add_executable(MultitapHostChannelRedialTest EXCLUDE_FROM_ALL src/channel_redial_test.cpp)

@@ -18,7 +18,9 @@ abstract final class ClipboardIgnored {
       notStarted = 4,
       readAfterLeaving = 5,
       gaveUp = 6,
-      superseded = 7;
+      superseded = 7,
+      refused = 8,
+      refusedUnread = 9;
 }
 
 /// Only sequence metadata is observed. Content capture remains serialized by
@@ -38,8 +40,10 @@ class ClipboardSync {
     this.receiveSettledRemote,
     this.receiveObservedRemote,
     this.armRemote,
+    this.remoteArmed,
     this.onLocalCopy,
     this.onLocalChange,
+    this.onLocalRendered,
     this.remoteQuiet = const Duration(milliseconds: 300),
     this.remoteDebounced = false,
     this.onIgnored,
@@ -274,11 +278,23 @@ class ClipboardSync {
   final Future<void> Function(int expectedSequence, bool settled)?
   receiveObservedRemote;
   final Future<void> Function()? armRemote;
+
+  /// Whether the watch [armRemote] started is still the one that waits. False:
+  /// something newer ended that start before it had armed anything (a copy of
+  /// this PC seen meanwhile, or a watch being turned off). Nothing failed, and
+  /// the Host is not told a watch that does not wait. Without it every start
+  /// that returns counts as armed.
+  final bool Function()? remoteArmed;
   final void Function()? onLocalCopy;
 
   /// Before [onLocalCopy], with how the change was seen (see _changedLocal):
   /// diagnostics only.
   final void Function(int via)? onLocalChange;
+
+  /// Reading this PC's copy to send it moved the clipboard's number from the
+  /// first to the second: the program that owns the copy filled in a format it
+  /// had only promised. It is still the same copy.
+  final void Function(int from, int to)? onLocalRendered;
   final void Function(bool) watchRemote;
   final void Function() onFailure;
   StreamSubscription<ClipboardChange>? _subscription;
@@ -411,10 +427,19 @@ class ClipboardSync {
             !(resumed && policy.toRemote && !copiedHere &&
                 (!_initializationRecovery || remoteWasReady))) {
           initializationStage = 2;
+          final wanted = _rearmWanted;
+          // Until the Host is told the new watch, the one it runs is not the
+          // one this PC waits for: coming back keeps a watch only if it is.
+          _remoteArmReady = false;
           await armRemote?.call();
           if (!active || generation != _generation) return;
-          _remoteArmReady = true;
-          watchRemote(true);
+          // A copy of this PC seen while the watch was starting ended that
+          // start. Its own request, queued behind this one, starts it again.
+          if (remoteArmed?.call() != false) {
+            _rearmDone = wanted;
+            _remoteArmReady = true;
+            watchRemote(true);
+          }
         }
         if (_initializationRecovery && active &&
             generation == _generation && initializationReady) {
@@ -467,6 +492,70 @@ class ClipboardSync {
     _local = sequence;
     cancelOlder?.call();
     _schedule();
+    // Found when the window became active again (2): setActive arms itself.
+    if (via != 2) _rearmRemote();
+    return true;
+  }
+
+  // Requests to start the watch of the desktop over, and how many of them the
+  // last arming came after.
+  int _rearmWanted = 0, _rearmDone = 0;
+  int? _refusedRemote;
+
+  /// This PC's clipboard is no longer the one the watch of the desktop started
+  /// from, while the window stays in front (another program wrote it). The
+  /// watch starts over from the clipboard as it is, as it does when the window
+  /// comes back with a copy made meanwhile: otherwise every later copy of the
+  /// desktop is measured against the clipboard of before, and refused.
+  bool _rearmRemote() {
+    final arm = armRemote;
+    // Away from the window the clipboard of this PC is the user's own again:
+    // nothing of the desktop's replaces what was copied here meanwhile.
+    if (arm == null || !policy.toLocal || !active) return false;
+    final generation = _generation, wanted = ++_rearmWanted;
+    _watchTail = _watchTail.catchError((Object _) {}).then((_) async {
+      // An arming that started after this request has done it. A failed one is
+      // tried again by its own retry.
+      if (!active || generation != _generation || _rearmDone >= wanted ||
+          _initializationFailed) {
+        return;
+      }
+      try {
+        final covered = _rearmWanted;
+        // Until the Host is told the new watch, the one it runs is not the
+        // one this PC waits for (see setActive).
+        _remoteArmReady = false;
+        await arm();
+        // The window was left meanwhile: within the grace the watch is still
+        // on, and the Host is told the one that waits now. After it, the
+        // watch was turned off and nothing is armed.
+        if (_closed || !_receiving) return;
+        // Another copy of this PC seen meanwhile ended this start. Its own
+        // request, queued behind this one, starts the watch again.
+        if (remoteArmed?.call() == false) return;
+        _rearmDone = covered;
+        _remoteArmReady = true;
+        watchRemote(true);
+      } catch (error) {
+        if (active && generation == _generation) {
+          _remoteArmReady = false;
+          _initializationFailure(2, error);
+        }
+      }
+    });
+    return true;
+  }
+
+  /// The desktop's copy [sequence] could not take this PC's clipboard: it is
+  /// not the clipboard the watch started from, changed by something this sync
+  /// did not see (copies of this PC are not watched, or a program filled in a
+  /// promised format). The watch starts over; once for one copy. Returns
+  /// whether it starts over for this copy.
+  bool remoteRefused(int sequence) {
+    if (!_sequence(sequence) || _refusedRemote == sequence) return false;
+    if (!_rearmRemote()) return false;
+    _refusedRemote = sequence;
+    onIgnored?.call(ClipboardIgnored.refused, true);
     return true;
   }
 
@@ -520,8 +609,16 @@ class ClipboardSync {
 
   void capturedLocal(int? sequence) {
     if (sequence == null || !_sequence(sequence)) return;
+    final from = _sentLocal;
     if (sequence != _sentLocal) _sentLocalEnd = null;
     _sentLocal = sequence;
+    if (from != null && from != sequence) {
+      try {
+        onLocalRendered?.call(from, sequence);
+      } catch (_) {
+        // The send itself goes on.
+      }
+    }
   }
 
   /// The send of [sequence] ended without arriving, with [code]. Null: an

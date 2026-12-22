@@ -47,7 +47,7 @@ const wlanBounds = Object.freeze({ wlanChannel: 1000, wlanNegDbm: 200, wlanLinkM
 // What could hold the Windows client's own thread, which draws its windows: how long the WLAN service took to answer a
 // stream's start and the graphics card to be made ready, and the longest anything held it (250 ms or more) with its kind
 // and, for a window message, the message's number (windows/runner/held_calls.h).
-const clientHoldBounds = Object.freeze({ wlanAnswerMs: 3600000, gpuPrepareMs: 3600000, heldCallMs: 3600000, heldCall: 99, heldMessage: 0xffff });
+const clientHoldBounds = Object.freeze({ wlanAnswerMs: 3600000, gpuPrepareMs: 3600000, keyWaitMs: 3600000, heldCallMs: 3600000, heldCall: 99, heldMessage: 0xffff });
 const diagnosticBounds = { ...observabilityDiagnosticBounds, ...udpProbeBounds, ...gamepadBounds, ...wlanBounds, ...clientHoldBounds };
 // Host capture loop fields of streamStats rows and (summed or the largest over the covering windows) streamStall rows.
 const hostLoopNumeric = ['hostBackgroundTicks', 'hostBackgroundMs', 'hostSecureHoldTicks', 'hostSecureHoldMs', 'hostSecureNoticeTicks', 'hostSecureNoticeMs',
@@ -75,7 +75,7 @@ const streamStatsNumeric = [...Object.keys(observabilityDiagnosticBounds), 'samp
   // wlan-watch-v1 (see wlanBounds): the link while a Wi-Fi adapter is connected and what went with the window's scans.
   'wlanChannel', 'wlanNegDbm', 'wlanLinkMbps', 'wlanLinks', 'wlanHops', 'wlanRearms', 'wlanScanSet', 'wlanScanLocation', 'wlanScanLocationMs',
   // See clientHoldBounds.
-  'wlanAnswerMs', 'gpuPrepareMs', 'heldCallMs', 'heldCall', 'heldMessage',
+  'wlanAnswerMs', 'gpuPrepareMs', 'keyWaitMs', 'heldCallMs', 'heldCall', 'heldMessage',
   // Per-stage maxima of the host pipeline (which stage a slow frame spent its time in).
   'topologyMaxUs', 'captureMaxUs', 'convertMaxUs', 'encodeMaxUs',
   // Backpressure that does not end the stream (video packets
@@ -279,8 +279,8 @@ for (const code of ['host_update', 'invalid_console_result']) codes.add(code);
 // the same sets for the relay.
 for (const code of ['drive_not_found', 'drive_exists', 'drive_not_empty', 'drive_read_only', 'drive_denied', 'drive_link_refused', 'drive_invalid_path', 'drive_share_unknown', 'drive_busy', 'drive_no_space', 'drive_is_directory', 'drive_not_directory', 'drive_io_failed', 'drive_webclient_unavailable', 'drive_letter_unavailable', 'drive_map_failed', 'drive_invalid_message', 'drive_limits_exceeded', 'drive_out_of_order', 'drive_rate_limit', 'drive_backpressure', 'drive_timeout', 'drive_pair_timeout', 'drive_transport_closed', 'drive_policy_changed', 'drive_unavailable', 'drive_user_unavailable', 'drive_invalid_url', 'drive_session_closed', 'drive_webclient_old_limit', 'drive_file_too_large']) codes.add(code);
 // The relay's `detail` of a Host connection that ended
-// (relay.mjs hostErrorDetail / host-closing-v1), recorded instead of host_error.
-export const hostEndDetails = ['host_frame_invalid', 'host_message_too_large', 'host_text_invalid', 'host_message_fragmented', 'host_transport_error', 'host_service_stopping', 'host_protocol_rejected', 'host_closing'];
+// (relay.mjs hostErrorDetail / host-closing-v1 / host-redial-v1), recorded instead of host_error.
+export const hostEndDetails = ['host_frame_invalid', 'host_message_too_large', 'host_text_invalid', 'host_message_fragmented', 'host_transport_error', 'host_service_stopping', 'host_protocol_rejected', 'host_closing', 'host_redial'];
 for (const code of hostEndDetails) codes.add(code);
 const time = value => typeof value === 'string' && value.length <= 32 && /^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d\.\d{3}(?:\d{3})?Z$/.test(value) && Number.isFinite(Date.parse(value)) && new Date(value).toISOString().slice(0, 23) === value.slice(0, 23);
 export const clientDiagnosticRetentionMs = 7 * 86400000;

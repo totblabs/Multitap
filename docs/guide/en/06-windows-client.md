@@ -32,6 +32,7 @@ Replace `vdi.example.com` in the example with the real server address from your 
 For an HTTP server, download from `http://<server IP>:18480/get/client`.
 
 Windows may show a **Windows protected your PC** or **Unknown publisher** warning, because the installer has no purchased code signing certificate ([Troubleshooting](09-troubleshooting.md#defender-or-smartscreen-blocks-the-install)).
+You can check yourself that the downloaded installer is the published one ([Security](10-security.md#checking-a-downloaded-installer-yourself)).
 
 The app runs without administrator rights.
 Windows asks for administrator approval only when you install, update or install the USB driver.
@@ -137,6 +138,8 @@ The confirmation window appears before every new connection, and if you click **
 In a narrow window, the button is shortened to **Connect**.
 
 The desktop screen opens in a separate window, and the list stays open.
+Each desktop's window opens where you left it, at the size it had. A desktop you used in full screen opens in full screen, and the button on its card reads **Streaming · full screen**.
+To open it in a window, choose **Windowed** from **▾**. Switching to **Windowed** in **Screen** during a connection also makes it open in a window from then on.
 When you close the window, you are asked **Disconnect?**. Only the connection is closed; the desktop's power and work stay as they are.
 
 ### When someone else is using it

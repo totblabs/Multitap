@@ -1,7 +1,9 @@
 // How earlier runs of the app ended (windows/runner/earlier_ends.h): the
 // fields of Windows' own crash and hang events, the run's mark in a volatile
 // key of the test's own, and (with --live) a real crash of a copy of this test
-// read back from the Application log.
+// read back from the Application log. Other runs of the app are real processes
+// (this program again, with --mark): one that ends, one that goes away, one
+// that still lives beside this one, as the same user's app in another session.
 //   multitap_earlier_ends_test [--live | --read <program.exe>]
 #include <windows.h>
 
@@ -59,29 +61,207 @@ void Numbers() {
   for (const auto& [name, kind] : kinds) Check(ends::ModuleKindOf(name) == kind, "the module's kind");
 }
 
+// Another run of the app: this program with --mark <key> <end|leave|hold|wait>.
+//   end: its mark, then its ordinary end.   leave: its mark, then gone without the end (code 3).
+//   hold: its mark, the "ready" event, then it stays until it is ended.   wait: no mark, it only stays.
+struct Other {
+  HANDLE process = nullptr;
+  DWORD number = 0;
+  ~Other() {
+    if (!process) return;
+    TerminateProcess(process, 9);
+    WaitForSingleObject(process, 10000);
+    CloseHandle(process);
+  }
+  DWORD Wait() const {
+    DWORD code = 99;
+    if (WaitForSingleObject(process, 20000) == WAIT_OBJECT_0) GetExitCodeProcess(process, &code);
+    return code;
+  }
+  void EndFromOutside() const {
+    TerminateProcess(process, 9);
+    WaitForSingleObject(process, 10000);
+  }
+};
+std::wstring ReadyName(DWORD parent) { return L"Local\\MultitapEarlierEndsReady" + std::to_wstring(parent); }
+void Start(Other& other, const std::wstring& key, const wchar_t* mode) {
+  wchar_t self[MAX_PATH]{};
+  GetModuleFileNameW(nullptr, self, MAX_PATH);
+  const HANDLE ready = CreateEventW(nullptr, TRUE, FALSE, ReadyName(GetCurrentProcessId()).c_str());
+  std::wstring command = L"\"" + std::wstring(self) + L"\" --mark \"" + key + L"\" " + mode + L" " + std::to_wstring(GetCurrentProcessId());
+  STARTUPINFOW startup{sizeof(startup)};
+  PROCESS_INFORMATION process{};
+  if (CreateProcessW(self, command.data(), nullptr, nullptr, FALSE, CREATE_NO_WINDOW, nullptr, nullptr, &startup, &process)) {
+    CloseHandle(process.hThread);
+    other.process = process.hProcess;
+    other.number = process.dwProcessId;
+    if (!wcscmp(mode, L"hold") || !wcscmp(mode, L"wait")) Check(WaitForSingleObject(ready, 20000) == WAIT_OBJECT_0, "the other run is there");
+  } else {
+    Check(false, "the other run starts");
+  }
+  if (ready) CloseHandle(ready);
+}
+int OtherRun(const std::wstring& key, const wchar_t* mode, DWORD parent) {
+  ends::RunMark mark(key);
+  if (wcscmp(mode, L"wait")) mark.Begin();
+  if (!wcscmp(mode, L"end")) { mark.End(); return 0; }
+  if (!wcscmp(mode, L"leave")) return 3;
+  if (const HANDLE ready = OpenEventW(EVENT_MODIFY_STATE, FALSE, ReadyName(parent).c_str())) {
+    SetEvent(ready);
+    CloseHandle(ready);
+  }
+  Sleep(60000);  // ended from outside long before; by itself if the test went away
+  mark.End();
+  return 0;
+}
+
+bool Exists(const std::wstring& key) {
+  HKEY found = nullptr;
+  const bool there = RegOpenKeyExW(HKEY_CURRENT_USER, key.c_str(), 0, KEY_READ, &found) == ERROR_SUCCESS;
+  if (found) RegCloseKey(found);
+  return there;
+}
+// A mark as a run of process `number` wrote it; created 0: the key without its values.
+void WriteMark(const std::wstring& running, const std::wstring& name, uint64_t created, uint64_t started) {
+  HKEY key = nullptr;
+  if (RegCreateKeyExW(HKEY_CURRENT_USER, (running + L"\\" + name).c_str(), 0, nullptr, REG_OPTION_VOLATILE, KEY_SET_VALUE, nullptr, &key, nullptr) != ERROR_SUCCESS) {
+    Check(false, "a mark can be written");
+    return;
+  }
+  if (created) {
+    RegSetValueExW(key, L"Started", 0, REG_QWORD, reinterpret_cast<const BYTE*>(&started), sizeof(started));
+    RegSetValueExW(key, L"Created", 0, REG_QWORD, reinterpret_cast<const BYTE*>(&created), sizeof(created));
+  }
+  RegCloseKey(key);
+}
+uint64_t CreatedOf(HANDLE process) { return ends::ProcessCreated(process); }
+
 void Mark() {
   const std::wstring key = L"Software\\MultitapEarlierEndsTest" + std::to_wstring(GetCurrentProcessId()), running = key + ends::kRunningKey;
   {
     ends::RunMark first(key);
     Check(!first.Begin(), "the first run finds no mark");
+    Check(Exists(running + L"\\" + std::to_wstring(GetCurrentProcessId())), "its own mark is there while it runs");
     first.End();
+    Check(!Exists(running), "an ordinary end removes the mark");
   }
   {
-    ends::RunMark second(key);
-    Check(!second.Begin(), "a run that ended by itself leaves none");
-  }  // gone without End, as a crash
-  const int64_t now = ends::NowMs();
-  ends::RunMark third(key);
-  const auto lost = third.Begin();
-  Check(lost.has_value(), "a run that did not is found by the next");
-  Check(lost && *lost <= now && *lost > now - 60000, "with the time it began");
-  third.End();
-  ends::RunMark fourth(key);
-  Check(!fourth.Begin(), "and is found once");
-  fourth.End();
-  HKEY left = nullptr;
-  Check(RegOpenKeyExW(HKEY_CURRENT_USER, running.c_str(), 0, KEY_READ, &left) == ERROR_FILE_NOT_FOUND, "an ordinary end removes the mark");
-  if (left) RegCloseKey(left);
+    Other ended;
+    Start(ended, key, L"end");
+    Check(ended.Wait() == 0, "a run that ends by itself");
+    ends::RunMark next(key);
+    Check(!next.Begin(), "leaves none");
+    next.End();
+  }
+  {
+    const int64_t before = ends::NowMs();
+    Other gone;
+    Start(gone, key, L"leave");
+    Check(gone.Wait() == 3, "a run that goes away without its end");
+    // Its process is over, though this test still holds it: an app that crashed can stay like that for seconds.
+    ends::RunMark third(key);
+    const auto lost = third.Begin();
+    Check(lost.has_value(), "is found by the next");
+    Check(lost && *lost >= before - 1000 && *lost <= ends::NowMs(), "with the time it began");
+    third.End();
+    ends::RunMark fourth(key);
+    Check(!fourth.Begin(), "and is found once");
+    fourth.End();
+    Check(!Exists(running), "and nothing is left of it");
+  }
+  // One user, two Windows sessions: the other session's app is a run that still lives.
+  {
+    const int64_t before = ends::NowMs();
+    Other other;
+    Start(other, key, L"hold");
+    const std::wstring theirs = running + L"\\" + std::to_wstring(other.number);
+    Check(Exists(theirs), "the other run's mark is there");
+    {
+      ends::RunMark beside(key);
+      Check(!beside.Begin(), "a run that still lives is not told as lost");
+      Check(Exists(theirs), "and its mark stays");
+      beside.End();
+      Check(Exists(theirs), "the end of one run leaves the other's mark");
+    }
+    other.EndFromOutside();
+    ends::RunMark after(key);
+    const auto lost = after.Begin();
+    Check(lost && *lost >= before - 1000 && *lost <= ends::NowMs(), "ended from outside, it is told by the next run with its time");
+    Check(!Exists(theirs), "and its mark is removed");
+    after.End();
+    ends::RunMark once(key);
+    Check(!once.Begin(), "told once");
+    once.End();
+    Check(!Exists(running), "nothing is left");
+  }
+  // Windows gives a process number again: the number alone does not make a run live.
+  {
+    Other stranger;
+    Start(stranger, key, L"wait");
+    const std::wstring name = std::to_wstring(stranger.number);
+    const uint64_t created = CreatedOf(stranger.process);
+    Check(created != 0, "a process has the moment it began");
+    WriteMark(running, name, created + 1, 5000);
+    {
+      ends::RunMark next(key);
+      const auto lost = next.Begin();
+      Check(lost && *lost == 5000, "a mark whose number now belongs to another process is a lost run");
+      Check(!Exists(running + L"\\" + name), "and is removed");
+      next.End();
+    }
+    WriteMark(running, name, created, 6000);
+    {
+      ends::RunMark next(key);
+      Check(!next.Begin(), "the same number and the same beginning: that run lives");
+      next.End();
+      Check(Exists(running + L"\\" + name), "and keeps its mark");
+    }
+    RegDeleteTreeW(HKEY_CURRENT_USER, running.c_str());
+  }
+  // Two runs went away before the next one started: the newest is told, both marks go.
+  {
+    Other one, two;
+    Start(one, key, L"end");
+    Start(two, key, L"end");
+    Check(one.Wait() == 0 && two.Wait() == 0, "two runs that are over");
+    WriteMark(running, std::to_wstring(one.number), 1, 7000);
+    WriteMark(running, std::to_wstring(two.number), 1, 9000);
+    ends::RunMark next(key);
+    const auto lost = next.Begin();
+    Check(lost && *lost == 9000, "of two lost runs the newest is told");
+    next.End();
+    Check(!Exists(running), "and both marks are removed");
+  }
+  // What is no mark is left alone: a name that is no number, a key a run is still writing.
+  {
+    WriteMark(running, L"notes", 1, 1);
+    WriteMark(running, L"4", 0, 0);
+    ends::RunMark next(key);
+    Check(!next.Begin(), "what is no mark is not told");
+    next.End();
+    Check(Exists(running + L"\\notes") && Exists(running + L"\\4"), "and not removed");
+    RegDeleteTreeW(HKEY_CURRENT_USER, running.c_str());
+  }
+  // An app before 1.1.88 left its mark (in the key itself) while another run lives.
+  {
+    Other other;
+    Start(other, key, L"hold");
+    HKEY old = nullptr;
+    Check(RegOpenKeyExW(HKEY_CURRENT_USER, running.c_str(), 0, KEY_SET_VALUE, &old) == ERROR_SUCCESS, "the key of the marks");
+    const DWORD process = 4;
+    const uint64_t started = 4000;
+    RegSetValueExW(old, L"Process", 0, REG_DWORD, reinterpret_cast<const BYTE*>(&process), sizeof(process));
+    RegSetValueExW(old, L"Started", 0, REG_QWORD, reinterpret_cast<const BYTE*>(&started), sizeof(started));
+    RegCloseKey(old);
+    ends::RunMark next(key);
+    const auto lost = next.Begin();
+    Check(lost && *lost == 4000, "an older app's mark is told");
+    next.End();
+    Check(Exists(running + L"\\" + std::to_wstring(other.number)), "the living run keeps its mark");
+    ends::RunMark again(key);
+    Check(!again.Begin(), "and the older mark is told once");
+    again.End();
+  }
   RegDeleteTreeW(HKEY_CURRENT_USER, key.c_str());
 
   const std::wstring product = key + L"Product";
@@ -189,6 +369,7 @@ int wmain(int argc, wchar_t** argv) {
     *nowhere = 1;
     return 1;
   }
+  if (argc > 4 && !wcscmp(argv[1], L"--mark")) return OtherRun(argv[2], argv[3], DWORD(wcstoul(argv[4], nullptr, 10)));
   if (argc > 2 && !wcscmp(argv[1], L"--read")) {
     const auto start = GetTickCount64();
     const auto list = ends::Read(argv[2], 0);

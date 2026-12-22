@@ -1,6 +1,7 @@
 #pragma once
 #include <algorithm>
 #include <array>
+#include <bitset>
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
@@ -46,6 +47,19 @@ constexpr uint64_t probeBackoffFirstUs = 30000000, probeBackoffMaximumUs = 30000
 // leave at once, as WSS sends it: with 2 ms, UDP input-to-video p50 was 15.7 ms against
 // WSS 14.0 ms in the same load (measured); a key frame is still paced.
 constexpr double pacerFactor = 3, queueFactor = 1.25, repairShare = 0.25;
+// repair-spare-v1. The repair budget, a quarter of the target over repairWindowUs, is for a stream that fills its target:
+// more on top of that is load on a path that has just lost. A desktop hardly ever fills it. A page is a few pictures
+// of a quarter megabyte and then little, and a run of a hundred datagrams lost of one of them was past the budget
+// (field 2026-12-20, 2100x1286 at 44 to 60 Mbps: 461 to 737 repairs refused, five times in two minutes, while the path had
+// nothing else to carry: what was lost came 0.26 to 0.88 s late, three times the sharp tiles of a still page, twice the video). So a repair first takes what the last
+// spareSlots of spareSlotUs left of the target, and then the budget: video and repairs together stay within the target,
+// the budget on top as before. Only while the stream is quiet: the last quietSlots carried less than quietShare of
+// the target. Closed loop (udp_rate_loop_test --flips), 25 runs each, pictures of a page more than 0.1 s late: a 62 Mbps link with a
+// 20 ms queue 83 to 25, 25 ms gone twice a second 134 to 25 (200 Mbps) and 195 to 97 (62 Mbps). Without the quiet rule a game
+// on a link with an 8 ms queue that halves had 94.5 % of its frames for 97.
+constexpr uint64_t spareSlotUs = 20000;
+constexpr size_t spareSlots = 10, quietSlots = 50;
+constexpr double quietShare = 0.5;
 // Memory bounds, the contract's own limits aside. Receiver: messages behind the
 // next one to deliver, their bytes, recorded gaps, and NACK datagrams per tick.
 constexpr size_t videoWindow = 64, maxVideoBytes = 16 * 1024 * 1024, maxGaps = 4096, maxNacksPerTick = 8;
@@ -670,6 +684,11 @@ class Sender {
   // The most a burst may leave at (bits a second), when the path was measured to carry less than the pacer's own
   // rate, which stays the target times pacerFactor; 0: nothing known (bitrate_controller.hpp, pace).
   void setPace(int paceBps) { paceCap_ = double(std::max(paceBps, 0)) / 8e6; }
+  // The picture goes this way from now on. What it needed while it went on WSS was not counted here, so a full second
+  // of it passes before the stream can be called quiet (repair-spare-v1).
+  void begins(uint64_t nowUs) { begunAt_ = nowUs; }
+  // false: a Host before 1.1.95 (repair-spare-v1), for the closed loop test.
+  void spareRepairs(bool on) { spareOn_ = on; }
   bool proven() const { return proven_; }
   uint64_t rttUs() const { return rtt_; }
   // When the last authenticated FEEDBACK came, stale echo or not; 0 before the first.
@@ -775,7 +794,7 @@ class Sender {
       if (!item) { repairs_.pop_front(); continue; }
       writeFragment(out, item->recovery ? classRecovery : classVideo, repair.id, item->bytes, repair.index);
       if (!charge(out.size)) return false;
-      repairs_.pop_front(); ++stats_.repairs; stats_.repairBytes += out.size + headerBytes + tagBytes;
+      repairs_.pop_front(); ++stats_.repairs; stats_.repairBytes += out.size + headerBytes + tagBytes; carried(out, nowUs);
       return emitted(out);
     }
     if (queue_.empty()) return false;
@@ -784,7 +803,7 @@ class Sender {
     if (item.sent == item.count) {  // its parity, right behind it
       writeParity(out, cls, item.id, item.bytes, item.paritySent, item.parity);
       if (!charge(out.size)) return false;
-      ++stats_.parities; stats_.parityBytes += out.size + headerBytes + tagBytes;
+      ++stats_.parities; stats_.parityBytes += out.size + headerBytes + tagBytes; carried(out, nowUs);
       if (++item.paritySent == item.parity) finish(nowUs);
       return emitted(out);
     }
@@ -799,7 +818,7 @@ class Sender {
         if (tileIds_.size() > maxTileIds) { tileIds_.pop_front(); tileIdsCut_ = true; }
       }
     }
-    stats_.videoBytes += out.size + headerBytes + tagBytes;
+    stats_.videoBytes += out.size + headerBytes + tagBytes; carried(out, nowUs);
     if (++item.sent == item.count && !item.parity) finish(nowUs);
     return emitted(out);
   }
@@ -878,6 +897,26 @@ class Sender {
   double creditLimit() const { return std::max(double(maxDatagram) * 2, paceRate() * double(pacerBurstUs)); }
   double paceRate() const { const double own = bytesPerUs_ * pacerFactor; return paceCap_ > 0 ? std::min(own, paceCap_) : own; }
   double budgetLimit() const { return bytesPerUs_ * repairShare * double(repairWindowUs); }
+  // repair-spare-v1: the video, parity and repairs that went on the wire, by slots of time.
+  void turnSlots(uint64_t nowUs) {
+    const uint64_t slot = nowUs / spareSlotUs;
+    if (slot <= slot_) return;
+    if (slot - slot_ >= quietSlots) slots_.fill(0);
+    else for (uint64_t n = slot_ + 1; n <= slot; ++n) slots_[size_t(n % quietSlots)] = 0;
+    slot_ = slot;
+  }
+  void carried(const Plain& out, uint64_t nowUs) { turnSlots(nowUs); slots_[size_t(slot_ % quietSlots)] += double(out.size + headerBytes + tagBytes); }
+  // What they, and the repairs that wait here, left of the target; nothing (0 or less) of a stream that is not quiet.
+  double spare(uint64_t nowUs) {
+    if (!spareOn_ || nowUs < begunAt_ + quietSlots * spareSlotUs) return 0;
+    turnSlots(nowUs);
+    double used = double(repairs_.size() * maxDatagram), lately = 0;
+    for (size_t n = 0; n < quietSlots; ++n) {
+      if (n == spareSlots) lately = used;
+      used += slots_[size_t((slot_ + quietSlots - n) % quietSlots)];
+    }
+    return std::min(bytesPerUs_ * double(spareSlotUs * spareSlots) - lately, bytesPerUs_ * quietShare * double(spareSlotUs * quietSlots) - used);
+  }
   void refill(uint64_t nowUs) {
     const double elapsed = double(nowUs - at_); at_ = nowUs;
     credit_ = std::min(credit_ + elapsed * paceRate(), creditLimit());
@@ -945,6 +984,7 @@ class Sender {
     for (size_t n = 0; n < entries; ++n) if (!get16(plain + 2 + n * nackEntryBytes + 6)) return;
     lossShown(nowUs);
     refill(nowUs); expire(nowUs);
+    double unused = spare(nowUs);
     for (size_t n = 0; n < entries; ++n) {
       const uint8_t* entry = plain + 2 + n * nackEntryBytes;
       const Item* item = find(get32(entry));
@@ -953,18 +993,25 @@ class Sender {
       // A key or recovery frame ends the client's wait; without it the client asks again and
       // waits for another. Its repairs may borrow one window's budget, paid back before any
       // other repair goes. Field 2026-11-20: a repair was refused in nearly every 0.6 s freeze.
+      // All of them take what the stream left of its target first (repair-spare-v1).
       const double floor = item->key || item->recovery ? -budgetLimit() : 0;
+      // What waits here from an earlier request goes once, however often the client asks before it can have come.
+      std::bitset<maxFragments> waits;
+      for (const Repair& repair : repairs_) if (repair.id == item->id) waits.set(repair.index);
       for (unsigned index = first; index < end; ++index) {
+        if (waits[index]) continue;
         // The budget, like the pacer, only ever counts what goes on the wire.
         const double wire = double(std::min(fragmentPayload, item->bytes.size() - size_t(index) * fragmentPayload) + fragmentHeaderBytes + headerBytes + tagBytes);
-        if (budget_ - wire < floor || repairs_.size() >= maxRepairs) { stats_.refused += end - index; break; }
-        budget_ -= wire; repairs_.push_back({item->id, uint16_t(index)});
+        if ((unused < wire && budget_ - wire < floor) || repairs_.size() >= maxRepairs) { stats_.refused += end - index; break; }
+        if (unused >= wire) unused -= wire; else budget_ -= wire;
+        repairs_.push_back({item->id, uint16_t(index)});
       }
     }
   }
 
   std::function<uint64_t()> random_;
   uint64_t at_, alive_, proofAt_, challengeAt_, challenge_, previous_ = 0, rtt_ = 0;
+  bool spareOn_ = true; uint64_t begunAt_ = 0, slot_ = 0; std::array<double, quietSlots> slots_{};  // repair-spare-v1
   double bytesPerUs_ = 0, paceCap_ = 0, credit_ = 0, budget_ = 0, wire_ = wireClumpBytes;
   bool proven_ = false, awaitingKey_ = false, stopped_ = false, arriving_ = true, staleEcho_ = false;  // as the last FEEDBACK showed
   uint32_t videoId_ = 1, audioId_ = 1;  // given when a message starts, so a dropped one leaves no gap

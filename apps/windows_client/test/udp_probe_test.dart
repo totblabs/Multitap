@@ -554,6 +554,7 @@ void main() {
       bool epochMedia = false,
       bool inputLatency = false,
       bool firstKey = true,
+      bool resume = false,
       UdpLegFactory? factory,
       StreamStatsSink? stats,
       Stopwatch? clock,
@@ -575,6 +576,7 @@ void main() {
           epochMedia: epochMedia,
           viewportProvisioning: epochMedia,
           inputLatency: inputLatency,
+          sessionResume: resume,
         ),
         token: 'not-persisted',
         media: media,
@@ -862,8 +864,9 @@ void main() {
       Future<RemoteSession> granted(
         Object? marker, {
         bool adaptive = true,
+        bool resume = false,
       }) async {
-        final session = await open(adaptive: adaptive);
+        final session = await open(adaptive: adaptive, resume: resume);
         await control({..._event(), 'keys': ?marker});
         legs.single.reading = UdpLegReading(
           report: const {'udpProbe': udpProbeReachable},
@@ -946,6 +949,55 @@ void main() {
         await reading();
         expect(legs.single.keys, hasLength(1), reason: 'once per grant');
         expect(keysSent(), hasLength(1));
+        await finish(session);
+      });
+
+      // session-resume-v1: the key can go out on a connection that is already
+      // lost, or while the Host is away and the server drops it.
+      for (final answered in [false, true]) {
+        test('the Host came back ${answered ? 'with the answer here: no second key' : 'without an answer: the key goes again'}', () async {
+          final session = await granted(true, resume: true);
+          if (answered) await control(hostKey);
+          Map<String, dynamic> about(String type) => {
+            'type': type,
+            'sessionId': 'resize-session',
+          };
+          await control(about('session.resuming'));
+          expect(session.resuming, isTrue);
+          await reading();
+          expect(keysSent(), hasLength(1));
+          await control(about('session.resumed'));
+          expect(session.resuming, isFalse);
+          await reading();
+          await reading();
+          expect(keysSent(), hasLength(answered ? 1 : 2));
+          expect(keysSent().last, keysSent().first);
+          if (!answered) await control(hostKey);
+          expect(legs.single.keys, hasLength(1));
+          await reading();
+          expect(keysSent(), hasLength(answered ? 1 : 2));
+          expectUntouched(session);
+          await finish(session);
+        });
+      }
+
+      // The Host answers one key only: its answer to the first one may come
+      // after the resume, before the next reading sends the key again.
+      test('the Host\'s late answer after a resume still counts', () async {
+        final session = await granted(true, resume: true);
+        Map<String, dynamic> about(String type) => {
+          'type': type,
+          'sessionId': 'resize-session',
+        };
+        await control(about('session.resuming'));
+        await control(about('session.resumed'));
+        expect(session.resuming, isFalse);
+        await control(hostKey);
+        expect(legs.single.keys, hasLength(1));
+        await reading();
+        await reading();
+        expect(keysSent(), hasLength(1));
+        expectUntouched(session);
         await finish(session);
       });
 

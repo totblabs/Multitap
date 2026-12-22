@@ -9,6 +9,10 @@ struct Bridge final:host::AgentBridge {
   Send output;int reads=0,keyFrames=0,starts=0,stops=0;bool primary=false,ready=true,throwRead=false,credentialsConfigured=false;std::vector<host::Json> controls;std::vector<int> rates;
   void bitrate(const std::string& session,int value)override{require(session=="00000000-0000-0000-0000-000000000001","Adaptive target for another session");rates.push_back(value);}
   void keyFrame()override{++keyFrames;}
+  Send imeSend;
+  void imeQuery(const host::Json&,Send send)override{imeSend=std::move(send);}
+  std::optional<std::string> ownEndWord;
+  std::optional<std::string> ownEnd(const std::string& session)override{require(session=="00000000-0000-0000-0000-000000000001","The own end of another session was asked for");return ownEndWord;}
   void start(const host::Json&,Send send)override{++starts;output=std::move(send);}
   void control(const host::Json& value)override{controls.push_back(value);}
   void stop()override{++stops;}
@@ -24,6 +28,8 @@ struct Bridge final:host::AgentBridge {
   void text(const std::string& bytes){require(bool(output),"Missing actual Agent bridge callback");output(true,{bytes.begin(),bytes.end()});}
   void info(int epoch=1){text("{\"type\":\"stream.info\",\"codec\":\"h264\",\"sessionId\":\"00000000-0000-0000-0000-000000000001\",\"epoch\":"+std::to_string(epoch)+"}");}
 };
+// late-answer-v1: runs `call`; true when it touched memory it may not (the Agent's, made unreadable after its end).
+bool faults(void(*call)(void*),void* context){__try{call(context);return false;}__except(EXCEPTION_EXECUTE_HANDLER){return true;}}
 struct Fixture {
   Bridge bridge;host::Agent agent;std::vector<host::Json> sent;int binary=0;
   explicit Fixture(const std::string& start=R"({"type":"session.start","mode":"stream","sessionId":"00000000-0000-0000-0000-000000000001","resizeProtocol":"epoch-v1","epoch":0,"monitor":"0"})"):agent([](const std::wstring&){},&bridge){agent.publicationTestOpen();agent.localControl(start);}
@@ -329,6 +335,35 @@ int main(){try{
       f.agent.publicationTestChannelLost("transport_closed");f.agent.publicationTestNewChannel();f.agent.localControl(ack);
       f.agent.localControl(R"({"type":"session.stop","sessionId":"00000000-0000-0000-0000-000000000001","reason":"resume_refused"})");
       require(f.bridge.stops==stops+1,"A refused resume kept the stream");++checks;}
+    // late-answer-v1: an IME answer that comes after the Agent has gone uses nothing of it. The Agent lives in pages of
+    // its own here, made unreadable once it has gone, so a use of it faults instead of passing by luck.
+    {Bridge bridge;const SIZE_T size=(sizeof(host::Agent)+0xFFFF)&~SIZE_T(0xFFFF);
+      void* memory=VirtualAlloc(nullptr,size,MEM_COMMIT|MEM_RESERVE,PAGE_READWRITE);require(memory!=nullptr,"No pages for the Agent");
+      auto* agent=new(memory)host::Agent([](const std::wstring&){},&bridge);agent->publicationTestOpen();
+      agent->localControl(R"({"type":"host.ime.query","queryId":"00000000-0000-0000-0000-000000000009"})");
+      require(bool(bridge.imeSend),"The IME query did not reach the bridge");
+      const auto answer=[](void* context){const std::string packet=R"({"type":"host.ime.state","queryId":"00000000-0000-0000-0000-000000000009","mode":"unknown"})";(*static_cast<host::AgentBridge::Send*>(context))(true,{packet.begin(),packet.end()});};
+      std::vector<std::string> types;
+      require(!faults(answer,&bridge.imeSend)&&agent->publicationTestDrain([&](bool text,const std::vector<uint8_t>& bytes){if(text)types.push_back(host::JsonParser::parse(std::string(bytes.begin(),bytes.end())).get("type").string());return true;})&&types==std::vector<std::string>{"host.ime.state"},"An IME answer did not leave through the living Agent");
+      agent->~Agent();DWORD before=0;require(VirtualProtect(memory,size,PAGE_NOACCESS,&before)!=FALSE,"The Agent's pages could not be closed");
+      require(!faults(answer,&bridge.imeSend),"A late IME answer used the Agent after it had gone");
+      bridge.imeSend={};VirtualFree(memory,0,MEM_RELEASE);++checks;}
+    // held-end-v1: the kept stream ended by itself while the channel was away, and its word went nowhere (the send
+    // queue was closed). The Broker that takes the session back hears that word; no picture is asked of a stream
+    // that is gone, and only the Broker's stop lets go of it.
+    {Fixture f;f.agent.localControl(ack);require(f.drain(),"Drain failed");const int stops=f.bridge.stops;f.sent.clear();
+      f.agent.publicationTestChannelLost("transport_closed");
+      const std::string word=R"({"type":"stream.unavailable","sessionId":"00000000-0000-0000-0000-000000000001","reason":"worker_failed"})";
+      f.bridge.text(word);f.bridge.ownEndWord=word;
+      require(f.drain()&&f.sent.empty(),"The word of a stream that ended without a channel was sent");
+      f.agent.publicationTestNewChannel();f.agent.localControl(ack);
+      require(f.drain()&&offer(f.sent)==std::vector<std::string>{"00000000-0000-0000-0000-000000000001"},"The session of a stream that ended meanwhile was not offered");
+      f.sent.clear();const int keys=f.bridge.keyFrames;
+      f.agent.localControl(R"({"type":"host.session.resumed","sessionId":"00000000-0000-0000-0000-000000000001"})");
+      require(f.drain()&&f.sent.size()==1&&f.sent[0].get("type").string()=="stream.unavailable"&&f.sent[0].get("reason").string()=="worker_failed"&&f.sent[0].get("sessionId").string()=="00000000-0000-0000-0000-000000000001","The Broker that took the session back did not hear why its stream had ended");
+      require(f.bridge.keyFrames==keys&&f.bridge.stops==stops,"A stream that had ended was asked for a picture, or was stopped before the Broker answered");
+      f.agent.localControl(R"({"type":"session.stop","sessionId":"00000000-0000-0000-0000-000000000001","reason":"resume_refused"})");
+      require(f.bridge.stops==stops+1,"The Broker's stop did not let go of the ended stream");++checks;}
     // A write waiting when the network went dark fails before run() closes the channel: the stream is still
     // kept, and after the resume a resize still reaches the worker (field 12-06: it was stopped instead).
     {Fixture f;f.agent.localControl(ack);require(f.drain(),"Drain failed");const int stops=f.bridge.stops;
