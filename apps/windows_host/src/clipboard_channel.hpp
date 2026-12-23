@@ -2,6 +2,7 @@
 #include "machine.hpp"
 #include "websocket_send.hpp"
 #include "clipboard_reconnect.hpp"
+#include "broker_route_dial.hpp"
 #include <condition_variable>
 #include <deque>
 #include <functional>
@@ -95,8 +96,9 @@ class ClipboardChannel {
       // A fresh attempt repeats authenticated capability negotiation. No old
       // message or transfer survives it; released relays ignore unknown headers.
       const auto authorization=L"Authorization: Host "+wide(credentials.token)+L"\r\nX-Multitap-Clipboard-Limits: 2\r\nX-Multitap-Clipboard-Formats: 2\r\nX-Multitap-Clipboard-Pull: 1\r\nX-Multitap-Clipboard-Scale: 1\r\nX-Multitap-Clipboard-OnPaste: 1\r\nX-Multitap-Clipboard-Settled: 1\r\nX-Multitap-Clipboard-Intent: 1\r\nX-Multitap-Clipboard-PullQueue: 1\r\nX-Multitap-Clipboard-Deferred: 1\r\n";
+      RoutedSideDial dial(request.handle,RouteSide::clipboard,&quitting_);
       checked(WinHttpSendRequest(request.handle,authorization.c_str(),DWORD(-1),WINHTTP_NO_REQUEST_DATA,0,0,0),"Clipboard relay connect");
-      checked(WinHttpReceiveResponse(request.handle,nullptr),"Clipboard relay response");
+      checked(WinHttpReceiveResponse(request.handle,nullptr),"Clipboard relay response");dial.answered();
       DWORD status=0,length=sizeof(status);
       checked(WinHttpQueryHeaders(request.handle,WINHTTP_QUERY_STATUS_CODE|WINHTTP_QUERY_FLAG_NUMBER,WINHTTP_HEADER_NAME_BY_INDEX,&status,&length,WINHTTP_NO_HEADER_INDEX),"Clipboard relay status");
       if(status!=101){retryAllowed_=ClipboardReconnect::retryStatus(status);throw std::runtime_error("Clipboard relay unavailable");}

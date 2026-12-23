@@ -47,6 +47,7 @@
 #include "operational_log.hpp"
 #include "print_default.hpp"
 #include "channel_redial.hpp"
+#include "broker_route_dial.hpp"
 #include "websocket_send.hpp"
 #include <winspool.h>
 #include <tcpxcv.h>
@@ -1000,8 +1001,9 @@ class PrintChannel {
         DWORD redirects = WINHTTP_OPTION_REDIRECT_POLICY_NEVER; winCheck(WinHttpSetOption(request.handle, WINHTTP_OPTION_REDIRECT_POLICY, &redirects, sizeof(redirects)), "Print relay redirects");
         winCheck(WinHttpSetOption(request.handle, WINHTTP_OPTION_UPGRADE_TO_WEB_SOCKET, nullptr, 0), "Print relay WebSocket");
         const auto authorization = L"Authorization: Host " + wide(credentials.token) + L"\r\n";
+        RoutedSideDial dial(request.handle, RouteSide::print, &stopped_);
         winCheck(WinHttpSendRequest(request.handle, authorization.c_str(), DWORD(-1), WINHTTP_NO_REQUEST_DATA, 0, 0, 0), "Print relay connect");
-        winCheck(WinHttpReceiveResponse(request.handle, nullptr), "Print relay response");
+        winCheck(WinHttpReceiveResponse(request.handle, nullptr), "Print relay response"); dial.answered();
         DWORD status = 0, length = sizeof(status);
         winCheck(WinHttpQueryHeaders(request.handle, WINHTTP_QUERY_STATUS_CODE | WINHTTP_QUERY_FLAG_NUMBER, WINHTTP_HEADER_NAME_BY_INDEX, &status, &length, WINHTTP_NO_HEADER_INDEX), "Print relay status");
         status_ = status;
