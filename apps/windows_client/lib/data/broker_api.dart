@@ -21,6 +21,8 @@ import 'track_stream.dart';
 import 'initial_viewport.dart';
 import 'stream_size.dart';
 import 'stream_capacity.dart';
+import 'decode_settings.dart';
+import 'show_rate_settings.dart';
 import 'input_latency.dart';
 import 'remote_cursor.dart';
 import 'background_video.dart';
@@ -1210,6 +1212,7 @@ class BrokerConnection {
     this.streamSize,
     this.streamSizeV2 = false,
     this.hardwareDecode,
+    this.rateFacts = const {},
     this.printWebSocketUrl,
     this.usbWebSocketUrl,
     this.printRequested = false,
@@ -1251,6 +1254,7 @@ class BrokerConnection {
     DecoderLimits? requestedStreamSize,
     bool requestedStreamSizeV2 = false,
     bool? requestedHardwareDecode,
+    Map<String, int> requestedRateFacts = const {},
     bool requestedPrint = false,
     bool requestedUsb = false,
     bool requestedUdpMedia = false,
@@ -1660,6 +1664,7 @@ class BrokerConnection {
           : null,
       streamSizeV2: data['streamSizeProtocol'] == streamSizeProtocolV2,
       hardwareDecode: requestedHardwareDecode,
+      rateFacts: requestedRateFacts,
       printWebSocketUrl: printUrl,
       usbWebSocketUrl: usbUrl,
       printRequested: requestedPrint && mode == 'stream',
@@ -1756,6 +1761,10 @@ class BrokerConnection {
   final DecoderLimits? streamSize;
   final bool streamSizeV2;
   final bool? hardwareDecode;
+
+  /// Why this connection asks the rate it asks (connectRateFields,
+  /// stream_capacity.dart), for its first streamReady record.
+  final Map<String, int> rateFacts;
 
   /// The broker granted print-v1: this session's print socket, where the
   /// Host offers what is printed to its VM printer (see print_session.dart).
@@ -2361,8 +2370,16 @@ class HttpBrokerApi
     final displayHz = ceiling > 60 && preference != 30 && cap != 60
         ? await viewRefreshRate(sources.length > 1)
         : 60;
+    // show-rate-v1: with the frame rate left automatic, not faster than this
+    // PC was measured to show on the decode path this connection takes.
+    var learned = 0;
+    if (cap == 0 && displayHz > 60) {
+      await DecodeSettings.refresh();
+      await ShowRateSettings.refresh();
+      learned = ShowRateSettings.cap(hardwarePath: DecodeSettings.useHardware);
+    }
     try {
-      return await admitDisplayRefresh(sources, preference, ceiling, displayHz, streamAdmission, cap: cap);
+      return await admitDisplayRefresh(sources, preference, ceiling, displayHz, streamAdmission, cap: cap, learned: learned);
     } on StreamCapacityException catch (error) {
       throw BrokerException("decoder_${error.reason}", 409);
     }
@@ -3528,6 +3545,7 @@ class HttpBrokerApi
       requestedStreamSize: size,
       requestedStreamSizeV2: v2,
       requestedHardwareDecode: admission?.hardwareDecode,
+      requestedRateFacts: admission?.facts ?? const {},
       requestedDrive: drive,
       requestedUsb: usb,
       requestedUdpMedia: udp,
@@ -3649,6 +3667,7 @@ class HttpBrokerApi
       requestedStreamSize: size,
       requestedStreamSizeV2: v2,
       requestedHardwareDecode: admission?.hardwareDecode,
+      requestedRateFacts: admission?.facts ?? const {},
       requestedProfileTracks: true,
       requestedDrive: drive,
       requestedUsb: usb,
@@ -4590,6 +4609,7 @@ class HttpBrokerApi
           requestedStreamSize: size,
           requestedStreamSizeV2: v2,
           requestedHardwareDecode: admission?.hardwareDecode,
+          requestedRateFacts: admission?.facts ?? const {},
           requestedPrint: print,
           requestedUsb: usb,
           requestedUdpMedia: udp,
@@ -4640,6 +4660,7 @@ class HttpBrokerApi
           requestedStreamSize: size,
           requestedStreamSizeV2: v2,
           requestedHardwareDecode: admission?.hardwareDecode,
+          requestedRateFacts: admission?.facts ?? const {},
           requestedPrint: print,
           requestedUsb: usb,
           requestedUdpMedia: udp,

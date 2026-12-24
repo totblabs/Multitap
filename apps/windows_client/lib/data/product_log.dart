@@ -197,10 +197,10 @@ const viewportStageFields = <String>{
   'hostAudioStartMs',
 };
 
-/// [logFields] and the connect-timing-v1 stages of a streamReady record
-/// (connect_timing.dart), joined at run time so that a name both lists carry
+/// [logFields], the connect-timing-v1 stages of a streamReady record
+/// (connect_timing.dart) and its rate facts (stream_capacity.dart), joined at run time so that a name both lists carry
 /// never breaks the constant set.
-final _keptFields = {...logFields, ...connectTimingFields};
+final _keptFields = {...logFields, ...connectTimingFields, ...connectRateFields};
 
 class ProductLogEntry {
   const ProductLogEntry(this.time, this.event, this.values, {

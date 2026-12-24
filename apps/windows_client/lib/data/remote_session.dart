@@ -23,6 +23,9 @@ import 'connect_race.dart';
 import 'clipboard_session.dart';
 import 'decode_path_choice.dart';
 import 'decode_settings.dart';
+import 'frame_watch.dart';
+import 'show_rate.dart';
+import 'show_rate_settings.dart';
 import 'display_scale.dart';
 import 'print_session.dart';
 import 'drive_session.dart';
@@ -1294,6 +1297,11 @@ class RemoteSession extends ChangeNotifier {
     return reason.hardware == media.hardwareDecode ? reason.code : null;
   }
 
+  /// show-rate-v1: the rate this PC's measured drawing held this connection
+  /// to (it asked the desktop for fewer pictures than the monitor shows);
+  /// null when it did not.
+  int? get heldRate => heldShowRate(connection.rateFacts);
+
   int? clientQueuePackets, skippedDecodedFrames;
 
   /// texture-pacing-v1 (per statistics tick): mean decoded -> taken by
@@ -1301,6 +1309,23 @@ class RemoteSession extends ChangeNotifier {
   /// waiting one and frames skipped in the tick. Null from older engines.
   double? textureWaitMs, textureUploadMs;
   int? textureQueuedFrames, skippedFramesTick;
+
+  /// show-rate-v1 (per statistics tick): what the presenter did with the
+  /// pictures (null from an engine that does not count it), how the rule
+  /// judged the reading (null when it says nothing about this PC), the
+  /// present queue's depth, and Flutter's own frame costs as reported since
+  /// the last reading.
+  ShowTick? showTick;
+  ShowReading? showReading;
+  int? presentDepth;
+  FrameTally? frameTick;
+  final _showCounters = ShowCounters();
+  FrameTally? _frameTally;
+
+  /// When this session last sent input (the stream's clock, microseconds),
+  /// and the presenter's pace of the reading before.
+  int? _lastInputUs;
+  int? _showHz;
 
   /// How this client renders the picture: a hardware GPU (false: WARP /
   /// basic render driver), the texture path (0 = CPU pixel buffer), the
@@ -1783,6 +1808,10 @@ class RemoteSession extends ChangeNotifier {
     }
     _send(message);
     _gamepadTally.message(message, taken: true);
+    // A state goes only when the pad changed: its user is at the stream.
+    if (message['type'] == 'gamepad.state') {
+      _lastInputUs = _clock.elapsedMicroseconds;
+    }
     return true;
   }
 
@@ -2065,6 +2094,9 @@ class RemoteSession extends ChangeNotifier {
     clientQueuePackets = skippedDecodedFrames = null;
     textureWaitMs = textureUploadMs = null;
     textureQueuedFrames = skippedFramesTick = null;
+    showTick = null;
+    showReading = null;
+    _showCounters.reset();
     appCpuPct10 = systemCpuPct10 = gpuDecodePct10 = gpu3dPct10 = null;
     _lastTextures = _lastDecodeCalls = 0;
     _lastDecodeTotalMs = _lastDecodeBusyMs = 0;
@@ -2566,6 +2598,7 @@ class RemoteSession extends ChangeNotifier {
     // monitors = independent outputs ("모든 모니터"), so a failing
     // all-monitor session is distinguishable in the diagnostics.
     connectTiming.mark('start', _clock.elapsedMicroseconds);
+    connectTiming.facts.addAll(connection.rateFacts);
     ProductLog.instance.record(LogEvent.streamStart, {
       if (connection.trackPlan != null)
         'monitors': connection.trackPlan!.outputs.length,
@@ -2630,6 +2663,7 @@ class RemoteSession extends ChangeNotifier {
         const Duration(seconds: 1),
         (_) => unawaited(_poll()),
       );
+      _frameTally ??= FrameWatch.open();
       if (adaptiveBitrate) {
         _feedbackSinceUs = _clock.elapsedMicroseconds;
         _feedbackTimer = Timer.periodic(
@@ -3366,6 +3400,9 @@ class RemoteSession extends ChangeNotifier {
         clientQueuePackets = skippedDecodedFrames = null;
         textureWaitMs = textureUploadMs = null;
         textureQueuedFrames = skippedFramesTick = null;
+        showTick = null;
+        showReading = null;
+        _showCounters.reset();
         _lastTextures = _lastDecodeCalls = 0;
         _lastDecodeTotalMs = _lastDecodeBusyMs = 0;
         _lastGpuConvertMs = _lastGpuWaitMs = _lastPublishDelayMs = 0;
@@ -4215,6 +4252,7 @@ class RemoteSession extends ChangeNotifier {
             ? (textures - _lastTextures) * 1000000 / elapsed
             : null;
         _samplePacing(stats, textures);
+        _sampleShowing(stats, elapsed);
         _sampleBackpressure(stats);
         _sampleStalls(stats, statsAt);
         if (textures is int && textures >= 0) _lastTextures = textures;
@@ -4364,6 +4402,56 @@ class RemoteSession extends ChangeNotifier {
       delayMs: delay,
       frameMs: 1000 / fps,
       decoderBusy: decoderBusyNow,
+    );
+  }
+
+  /// show-rate-v1: what the presenter did with the pictures of this reading,
+  /// and, while the stream runs near the rate it asked for, one more entry in
+  /// this PC's record of that rate (ShowRateSettings.observe). [elapsed]:
+  /// microseconds since the last reading. A hidden, held or resizing picture
+  /// is no measure of what the PC shows, and neither is one nobody is at: a
+  /// window under another program's, a locked PC or a monitor that went to
+  /// sleep can draw slower, so a reading counts only while the user sent the
+  /// stream input (keys, pointer, touch, a pad) in the last
+  /// [ShowRateRule.presentSeconds]. Called after
+  /// [_samplePacing] (which reads the presenter's pace).
+  void _sampleShowing(Map<String, dynamic> stats, num elapsed) {
+    frameTick = _frameTally?.take();
+    final depth = stats['presentDepth'];
+    presentDepth = depth is int && depth > 0 && depth <= 64 ? depth : null;
+    final tick = showTick = _showCounters.read(stats);
+    showReading = null;
+    if (tick == null || elapsed <= 0) return;
+    if (!frameReady || resizing || _pictureChanging) return;
+    if (stats['hidden'] == true) return;
+    // A pace that changed inside the reading (another monitor, a dynamic
+    // refresh rate) is neither's.
+    final paced = _showHz;
+    _showHz = displayHz;
+    if (paced != displayHz) return;
+    if (!ShowRateRule.present(_lastInputUs, _clock.elapsedMicroseconds)) return;
+    final path = stats['texturePath'], tier = stats['decodeTier'];
+    // The whole hardware path or the whole CPU path; a mix is neither record's.
+    final hardwarePath = path == 1 && (tier == 1 || tier == 2);
+    if (!hardwarePath && !(path == 0 && tier == 0)) return;
+    final rate = appliedFps ?? connection.options.fps;
+    final seconds = elapsed / 1000000;
+    final reading = showReading = ShowRateRule.read(
+      rate: rate,
+      displayHz: displayHz,
+      seconds: seconds,
+      pictures: tick.pictures,
+      lost: tick.lost,
+      takes: tick.takes,
+      timed: tick.timed,
+      timedMs: tick.timedMs,
+    );
+    if (reading == null) return;
+    ShowRateSettings.observe(
+      hardwarePath: hardwarePath,
+      rate: rate,
+      seconds: seconds,
+      reading: reading,
     );
   }
 
@@ -4564,6 +4652,10 @@ class RemoteSession extends ChangeNotifier {
         textureUploadMs: textureUploadMs,
         textureQueuedFrames: textureQueuedFrames,
         skippedFrames: skippedFramesTick,
+        show: showTick,
+        showReading: showReading,
+        presentDepth: presentDepth,
+        frames: frameTick,
         stalls: stalls.$1,
         stallMaxMs: stalls.$2,
         fpsTarget: hostFpsTarget,
@@ -4801,6 +4893,7 @@ class RemoteSession extends ChangeNotifier {
 
   void _sendInput(Map<String, dynamic> event) {
     if (event['type'] == 'input' && !SessionHumanSource.inputAllowed) return;
+    if (event['type'] == 'input') _lastInputUs = _clock.elapsedMicroseconds;
     // Recheck at send time too: clipboard preparation can defer a packet.
     if (event['event'] == 'text' &&
         (!textInput ||
@@ -5310,6 +5403,10 @@ class RemoteSession extends ChangeNotifier {
     if (_closed) return;
     // decode-path-v1: what this session measured goes to this PC's records.
     unawaited(DecodeSettings.remember());
+    // show-rate-v1: and what it measured of the rates this PC shows.
+    unawaited(ShowRateSettings.remember());
+    FrameWatch.close(_frameTally);
+    _frameTally = null;
     final ordinaryDisconnect =
         diagnosticCode == null && error == null && notifyHost;
     Future<void>? thumbnailRevocation;
