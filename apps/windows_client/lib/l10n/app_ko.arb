@@ -8474,5 +8474,18 @@
   "closedMinutesAgo": "꺼진 지(분)",
   "closedVersion": "꺼진 버전",
   "faultModule": "오류 모듈",
-  "faultOffset": "오류 위치"
+  "faultOffset": "오류 위치",
+  "frameRateMatched": "FPS 맞춤",
+  "frameRateMatchedValue": "PC가 그리는 속도에 맞춤 ({rate})",
+  "@frameRateMatchedValue": {
+    "placeholders": {
+      "rate": {}
+    }
+  },
+  "frameRateLearnedHint": "자동은 PC가 그리는 속도에 맞춰 {top} fps까지 올려요.",
+  "@frameRateLearnedHint": {
+    "placeholders": {
+      "top": {}
+    }
+  }
 }

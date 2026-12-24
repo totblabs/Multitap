@@ -6,7 +6,7 @@ import { Store } from '../src/store.mjs';
 import { Vault } from '../src/vault.mjs';
 import { buildServer } from '../src/http.mjs';
 import { newToken, tokenHash } from '../src/security.mjs';
-import { safeClientDiagnosticReport, receiveClientDiagnostics, clientDiagnostics, clientDiagnosticEvidence, clientDiagnosticRetentionMs, clientDiagnosticBatchesPerUser as PER, clientDiagnosticBatchesTotal as TOTAL, clientDiagnosticNewestKept as KEPT, viewportStageNumeric, connectTimingNumeric } from '../src/client-diagnostics.mjs';
+import { safeClientDiagnosticReport, receiveClientDiagnostics, clientDiagnostics, clientDiagnosticEvidence, clientDiagnosticRetentionMs, clientDiagnosticBatchesPerUser as PER, clientDiagnosticBatchesTotal as TOTAL, clientDiagnosticNewestKept as KEPT, viewportStageNumeric, connectTimingNumeric, connectRateNumeric } from '../src/client-diagnostics.mjs';
 
 const operationId = '614c03e4-5595-4d77-a075-f6a61cfc4e8b';
 const report = () => ({ protocol: 'client-diagnostics-v1', runId: 'a'.repeat(32), sequence: 1, version: '0.4.38+52', events: [{ time: new Date().toISOString(), event: 'displayConfigure', desktopId: 'pve-149', operationId, requestId: operationId, mode: 'stream', code: 'display_configuration_failed', values: { ok: false, action: 1, monitors: 2, elapsedMs: 7354 } }] });
@@ -455,6 +455,20 @@ test('gamepad-v1 counts are kept on streamStats (pads within four, the grant a b
   assert.equal(dropped.decodeFps10,598,'the rest of the row survives');
 });
 
+test('show-rate-v1: what the presenter did is kept on streamStats, and why a connection asked for its rate on its first streamReady',()=>{
+  const sent=statsReport(1),shown={shownPictures:4230,presentLostDepth:12,presentLostBacklog:310,presentLostStale:2,presentReplaced:40,republishedFrames:55,backlogTakes:1100,takeIntervals:990,takeIntervalUs:7700,
+    showReadings:30,showBehind:28,presentDepth:3,rasterFrames:3900,rasterUs:7400,rasterMaxUs:41000,frameSpanUs:9100,frameSpanMaxUs:52000};
+  Object.assign(sent.events[0].values,shown,{showAdapter:'PRIVATE_SENTINEL',takeIntervalMs:7.7,showBehindShare:-1});
+  const values=safeClientDiagnosticReport(sent).events[0].values;
+  for(const [key,value] of Object.entries(shown))assert.equal(values[key],value,key);
+  assert.equal(values.showAdapter,undefined);assert.equal(values.takeIntervalMs,undefined);assert.equal(values.showBehindShare,undefined);assert.equal(values.decodeFps10,598);
+  // The Windows result code of a refusal is an unsigned 32-bit number, kept whole.
+  const facts={rateDisplay:180,rateCeiling:240,rateCap:0,rateLearned:120,rateAsked:120,rateRefused:180,rateRefusedReason:11,rateRefusedHr:0xc00d36b4,rateRefusedStage:12,rateShrunk:1};
+  const ready=report();ready.events=[{time:new Date().toISOString(),event:'streamReady',desktopId:'pve-149',mode:'stream',sessionId:operationId,values:{ok:true,width:1920,height:1080,...facts,rateRefusedText:'PRIVATE_SENTINEL',rateOther:5}}];
+  const kept=safeClientDiagnosticReport(ready).events[0].values;
+  assert.deepEqual(kept,{ok:true,width:1920,height:1080,...facts});
+  assert.deepEqual([...connectRateNumeric].sort(),Object.keys(facts).sort(),'the list names exactly the client facts');
+});
 test('What a resume took is kept on streamStats as numbers',()=>{
   const sent=statsReport(1),took={resumes:2,resumeGapMs:2410,resumeDials:3,resumeConnects:2,resumeConnectMs:1180};Object.assign(sent.events[0].values,took,{resumeToken:'PRIVATE_SENTINEL'});
   const values=safeClientDiagnosticReport(sent).events[0].values;

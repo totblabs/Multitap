@@ -62,6 +62,8 @@ class _MetricSession extends ChangeNotifier implements RemoteSession {
   @override
   final streamSize = false;
   @override
+  final int? heldRate = null;
+  @override
   HostStreamTelemetry? hostTelemetry = const HostStreamTelemetry(
     capturedFps: 29.8,
     encodedFps: 29.7,
