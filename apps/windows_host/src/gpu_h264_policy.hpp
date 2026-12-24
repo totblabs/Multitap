@@ -46,6 +46,12 @@ inline constexpr bool pictureFits(const Limits& limits, uint32_t width, uint32_t
   // not provide this optional limit, not an invented product-level ceiling.
   return !limits.maximumMacroblocksPerSecond || macroblocks <= limits.maximumMacroblocksPerSecond / fps;
 }
+// encoder-rate-v1: whether a picture at this rate is more than the macroblock throughput a driver states (0: none
+// stated). The same arithmetic as pictureFits. The stated figure is no limit of its own: gpu_h264_nvenc.cpp.
+inline constexpr bool aboveStatedRate(uint64_t stated, uint32_t width, uint32_t height, uint32_t fps) {
+  if (!stated || !fps) return false;
+  return ((uint64_t(width) + 15) / 16) * ((uint64_t(height) + 15) / 16) > stated / fps;
+}
 struct AccessUnit {
   bool valid = false, idr = false, sps = false, pps = false;
   uint8_t spsProfile = 0, spsLevel = 0;

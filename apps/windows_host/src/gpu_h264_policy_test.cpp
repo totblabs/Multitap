@@ -30,6 +30,17 @@ int main() {
     tight = observed; tight.maximumMacroblocksPerSecond = 100;
     require(!pictureFits(tight, 1920, 1080, 60), "Actual queried throughput limit ignored");
     require(!pictureFits({}, 1920, 1080, 60), "Unobserved capability was treated as supported");
+    // encoder-rate-v1: the stated figure of the cards seen (983,040) and the three field pictures it once held back.
+    const uint64_t stated = 983040;
+    require(!aboveStatedRate(stated, 1920, 1080, 120) && aboveStatedRate(stated, 1920, 1080, 121) && aboveStatedRate(stated, 1920, 1080, 144), "1920x1080 is above the stated figure from 121 a second");
+    require(!aboveStatedRate(stated, 1580, 952, 165) && aboveStatedRate(stated, 1580, 952, 180), "1580x952 is above the stated figure from 166 a second");
+    require(!aboveStatedRate(stated, 2708, 1340, 60) && aboveStatedRate(stated, 2708, 1340, 75), "2708x1340 is above the stated figure from 69 a second");
+    require(!aboveStatedRate(0, 3840, 2160, 240) && !aboveStatedRate(stated, 1920, 1080, 0), "No stated figure, or no rate, is above nothing");
+    require(aboveStatedRate(stated, UINT32_MAX, UINT32_MAX, UINT32_MAX), "Stated-rate arithmetic overflowed");
+    for (const uint32_t fps : {60u, 120u, 121u, 144u, 240u}) {
+      Limits limit = observed; limit.maximumMacroblocksPerSecond = stated;
+      require(pictureFits(limit, 1920, 1080, fps) == !aboveStatedRate(stated, 1920, 1080, fps), "aboveStatedRate and pictureFits disagree on the same figure");
+    }
     const std::vector<uint8_t> key{0,0,0,1,0x67,0x42,0x00,0x1e,0,0,1,0x68,0xc0,0,0,0,1,0x65,0x88};
     const auto first = inspectAnnexB(key, 1024);
     require(first.valid && first.idr && first.sps && first.pps && first.spsProfile == 66 && first.spsLevel == 30, "SPS/PPS IDR access unit or actual profile/level rejected");
