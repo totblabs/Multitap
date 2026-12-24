@@ -11,6 +11,13 @@ import '../l10n/l10n.dart';
 
 const hostUpdateProtocol = 'host-update-v1';
 
+/// One request for several assigned desktops (POST /api/v1/host-updates).
+/// A broker that has it names it beside each desktop's Host update view.
+const hostUpdateBatchProtocol = 'host-update-batch-v1';
+
+/// The most desktops one such request may name.
+const hostUpdateBatchLimit = 256;
+
 final _version = RegExp(r'^[0-9]{1,6}\.[0-9]{1,6}\.[0-9]{1,6}$');
 bool _validVersion(String value) =>
     value.length <= 20 && _version.stringMatch(value) == value;
@@ -82,6 +89,7 @@ class HostUpdateState {
     this.available = false,
     this.sessionActive = false,
     this.operation,
+    this.batch = false,
   });
   static const absent = HostUpdateState();
 
@@ -90,6 +98,10 @@ class HostUpdateState {
   final bool connected, supported, newer, available, sessionActive;
   final String? version, latestVersion;
   final HostUpdateOperation? operation;
+
+  /// The broker takes one request for several desktops
+  /// ([hostUpdateBatchProtocol]).
+  final bool batch;
 
   factory HostUpdateState.fromJson(dynamic data) {
     if (data is! Map || data['protocol'] != hostUpdateProtocol) return absent;
@@ -105,6 +117,7 @@ class HostUpdateState {
       available: data['available'] == true,
       sessionActive: data['sessionActive'] == true,
       operation: HostUpdateOperation.fromJson(data['operation']),
+      batch: data['batchProtocol'] == hostUpdateBatchProtocol,
     );
   }
 
@@ -218,6 +231,27 @@ class HostUpdateState {
       operation != null &&
       ['failed', 'rejected', 'unknown', 'expired'].contains(operation!.status);
   bool get completed => operation?.status == 'completed';
+}
+
+/// One desktop's answer in a batch request: the Host update view of a
+/// request the broker stored, or the code it refused that desktop with
+/// (and desktop_busy's reason).
+class HostUpdateBatchResult {
+  const HostUpdateBatchResult.started(
+    HostUpdateState this.state, {
+    this.waitsForOtherUser = false,
+  }) : code = null,
+       reason = null;
+  const HostUpdateBatchResult.refused(String this.code, [this.reason])
+    : state = null,
+      waitsForOtherUser = false;
+  final HostUpdateState? state;
+  final String? code, reason;
+
+  /// Another account is connected and this account may not end that
+  /// connection: the broker stored the request without ending it
+  /// (waitsFor "other_user"), and the desktop is updated when it ends.
+  final bool waitsForOtherUser;
 }
 
 /// The broker's hostMissingAfterUpdate: this desktop's Host went away with

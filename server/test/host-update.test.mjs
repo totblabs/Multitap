@@ -450,3 +450,103 @@ test('confirmed administrator bulk update ends active relay sessions and leaves 
   await released.none(value => value.type === 'host.update.start' || value.type === 'session.stop');
   viewer.close();
 });
+
+// host-update-batch-v1: one client request for several assigned desktops.
+test('One request starts the Host update of every named desktop, and the list names the protocol', async t => {
+  const f = await fixture(t); f.store.assign('alice', 'pve-150');
+  const first = await f.host('pve-149'), second = await f.host('pve-150');
+  const listed = (await f.client('alice', 'GET', '/desktops')).body.desktops;
+  assert.deepEqual(listed.map(desktop => desktop.hostUpdate.batchProtocol), ['host-update-batch-v1', 'host-update-batch-v1']);
+  assert.equal((await f.client('alice', 'GET', '/desktops/pve-149')).body.desktop.hostUpdate.batchProtocol, 'host-update-batch-v1');
+  // The administrator console's own view is as it was.
+  assert.equal('batchProtocol' in await f.view(), false);
+  const answer = await f.client('alice', 'POST', '/host-updates', { version: '0.2.60', disconnectSessions: true, desktopIds: ['pve-149', 'pve-150'] });
+  assert.equal(answer.status, 202); assert.equal(answer.body.protocol, 'host-update-batch-v1'); assert.equal(answer.body.version, '0.2.60');
+  assert.deepEqual(answer.body.results.map(result => [result.desktopId, result.started, result.hostUpdate.operation.status, result.hostUpdate.operation.targetVersion]),
+    [['pve-149', true, 'dispatched', '0.2.60'], ['pve-150', true, 'dispatched', '0.2.60']]);
+  // Both Hosts have their request before either has answered: nothing waits for the other.
+  const starts = await Promise.all([first.take(v => v.type === 'host.update.start'), second.take(v => v.type === 'host.update.start')]);
+  assert.deepEqual(starts.map(start => start.version), ['0.2.60', '0.2.60']); assert.notEqual(starts[0].requestId, starts[1].requestId);
+  const requested = f.store.auditLog().filter(row => row.event === 'host_update_requested');
+  assert.deepEqual(requested.map(row => row.subject).sort(), ['pve-149:0.2.58>0.2.60:client:disconnect', 'pve-150:0.2.58>0.2.60:client:disconnect']);
+  assert.ok(requested.every(row => row.actor === f.store.findUser('alice').id));
+  // A second request while they run: each is refused by itself.
+  const again = await f.client('alice', 'POST', '/host-updates', { version: '0.2.60', disconnectSessions: true, desktopIds: ['pve-150', 'pve-149'] });
+  assert.deepEqual(again.body.results, [{ desktopId: 'pve-150', started: false, code: 'host_update_in_progress' }, { desktopId: 'pve-149', started: false, code: 'host_update_in_progress' }]);
+});
+
+test('A desktop that cannot start in a batch is answered by itself and leaves the others alone', async t => {
+  const f = await fixture(t, { releases: [release('0.2.58'), release('0.2.60')] }), host = await f.host('pve-149');
+  // pve-150 is not this account's: the same answer as a desktop that does not exist.
+  const mixed = await f.client('alice', 'POST', '/host-updates', { version: '0.2.60', desktopIds: ['pve-150', 'pve-999', 'pve-149'] });
+  assert.equal(mixed.status, 202);
+  assert.deepEqual(mixed.body.results.slice(0, 2), [{ desktopId: 'pve-150', started: false, code: 'desktop_not_found' }, { desktopId: 'pve-999', started: false, code: 'desktop_not_found' }]);
+  assert.equal(mixed.body.results[2].started, true); await host.take(v => v.type === 'host.update.start');
+  assert.equal(f.store.auditLog().filter(row => row.event === 'host_update_requested').length, 1);
+  // Assigned now, but its Host is not connected; and an older release is not offered to a client.
+  f.store.assign('alice', 'pve-150');
+  assert.deepEqual((await f.client('alice', 'POST', '/host-updates', { version: '0.2.60', desktopIds: ['pve-150'] })).body.results, [{ desktopId: 'pve-150', started: false, code: 'host_offline' }]);
+  const second = await f.host('pve-150', { version: '0.2.60' });
+  assert.deepEqual((await f.client('alice', 'POST', '/host-updates', { version: '0.2.60', desktopIds: ['pve-150'] })).body.results, [{ desktopId: 'pve-150', started: false, code: 'host_update_current' }]);
+  assert.deepEqual((await f.client('alice', 'POST', '/host-updates', { version: '0.2.58', desktopIds: ['pve-150'] })).body.results, [{ desktopId: 'pve-150', started: false, code: 'host_release_unavailable' }]);
+  await second.none(v => v.type === 'host.update.start');
+});
+
+test('A batch from an ordinary account does not end another account\'s connection: the same request stores that desktop as waiting for it', async t => {
+  const f = await fixture(t); f.store.assign('alice', 'pve-150');
+  const first = await f.host('pve-149'), second = await f.host('pve-150');
+  const connect = await f.client('owner', 'POST', '/desktops/pve-149/connect', {}); assert.equal(connect.status, 200);
+  const viewer = new WebSocket(connect.body.webSocketUrl.replace(origin.replace('https:', 'wss:'), f.base.replace('http:', 'ws:')), { headers: { Authorization: 'Bearer ' + f.tokens.owner } });
+  await once(viewer, 'open'); await first.take(v => v.type === 'session.start');
+  const answer = await f.client('alice', 'POST', '/host-updates', { version: '0.2.60', disconnectSessions: true, desktopIds: ['pve-149', 'pve-150'] });
+  // Nothing is left for the app to ask a second time: closing its window right after this request loses nothing.
+  const waiting = answer.body.results[0];
+  assert.equal(waiting.desktopId, 'pve-149'); assert.equal(waiting.started, true); assert.equal(waiting.waitsFor, 'other_user');
+  assert.equal(waiting.hostUpdate.operation.status, 'waiting'); assert.equal(waiting.hostUpdate.operation.code, 'session_active'); assert.equal(waiting.hostUpdate.operation.disconnectSessions, false);
+  assert.equal(answer.body.results[1].started, true); assert.equal(answer.body.results[1].waitsFor, undefined); assert.equal(answer.body.results[1].hostUpdate.operation.disconnectSessions, true);
+  await second.take(v => v.type === 'host.update.start');
+  await first.none(v => v.type === 'host.update.start' || v.type === 'session.stop', 120);
+  // The desktop is not held for the other account meanwhile, and a second request for it is refused as one under way.
+  assert.deepEqual((await f.client('alice', 'POST', '/host-updates', { version: '0.2.60', disconnectSessions: true, desktopIds: ['pve-149'] })).body.results, [{ desktopId: 'pve-149', started: false, code: 'host_update_in_progress' }]);
+  viewer.close(); await first.take(v => v.type === 'session.stop');
+  await first.take(v => v.type === 'host.update.start');
+});
+
+test('An administrator\'s batch ends another account\'s connection, as the single request does', async t => {
+  const f = await fixture(t);
+  const first = await f.host('pve-149');
+  const connect = await f.client('alice', 'POST', '/desktops/pve-149/connect', {}); assert.equal(connect.status, 200);
+  const viewer = new WebSocket(connect.body.webSocketUrl.replace(origin.replace('https:', 'wss:'), f.base.replace('http:', 'ws:')), { headers: { Authorization: 'Bearer ' + f.tokens.alice } });
+  await once(viewer, 'open'); await first.take(v => v.type === 'session.start');
+  const answer = await f.client('owner', 'POST', '/host-updates', { version: '0.2.60', disconnectSessions: true, desktopIds: ['pve-149'] });
+  assert.equal(answer.body.results[0].started, true); assert.equal(answer.body.results[0].waitsFor, undefined); assert.equal(answer.body.results[0].hostUpdate.operation.disconnectSessions, true);
+  await first.take(v => v.type === 'session.stop'); await first.take(v => v.type === 'host.update.start');
+});
+
+test('A batch request is checked as a whole before any desktop starts, and costs one attempt', async t => {
+  const f = await fixture(t), host = await f.host('pve-149');
+  const post = body => f.client('alice', 'POST', '/host-updates', body);
+  assert.equal((await f.client('alice', 'GET', '/host-updates')).status, 405);
+  for (const body of [{ version: '0.2.60' }, { version: '0.2.60', desktopIds: [] }, { version: '0.2.60', desktopIds: 'pve-149' }, { version: '0.2.60', desktopIds: ['pve-149', 'pve-149'] },
+    { version: '0.2.60', desktopIds: ['pve-149', '../x'] }, { version: '0.2.60', desktopIds: ['pve-149', 7] }, { version: '0.2.60', desktopIds: ['pve-149'], disconnectSessions: 'yes' },
+    { version: '0.2.60', desktopIds: Array.from({ length: 257 }, (_, index) => 'pve-' + (1000 + index)) }]) {
+    const refused = await post(body); assert.equal(refused.status, 400, JSON.stringify(body).slice(0, 80)); assert.equal(refused.body.error.code, 'invalid_host_update_request');
+  }
+  for (const version of ['latest', '0.2', 7, undefined]) assert.equal((await post({ version, desktopIds: ['pve-149'] })).body.error.code, 'invalid_host_update_version');
+  assert.equal((await post({ version: '0.2.60', desktopIds: ['pve-149'], allowDowngrade: true })).body.error.code, 'unexpected_field');
+  await host.none(v => v.type === 'host.update.start', 60);
+  assert.equal(f.store.auditLog().some(row => row.event === 'host_update_requested'), false);
+  // None of the refusals above took an attempt: twenty requests pass, each naming the full 256 desktops.
+  const many = ['pve-149', ...Array.from({ length: 255 }, (_, index) => 'pve-' + (1000 + index))];
+  const full = await post({ version: '0.2.60', disconnectSessions: true, desktopIds: many });
+  assert.equal(full.status, 202); assert.equal(full.body.results.length, 256); assert.equal(full.body.results[0].started, true);
+  assert.ok(full.body.results.slice(1).every(result => result.started === false && result.code === 'desktop_not_found'));
+  await host.take(v => v.type === 'host.update.start');
+  for (let index = 1; index < 20; index++) assert.equal((await post({ version: '0.2.60', desktopIds: ['pve-149'] })).status, 202);
+  const limited = await post({ version: '0.2.60', desktopIds: ['pve-149'] });
+  assert.equal(limited.status, 429); assert.equal(limited.body.error.code, 'too_many_host_update_attempts');
+  // An ended sign-in is refused as one, not answered with a list.
+  const other = await fixture(t);
+  other.store.db.prepare('DELETE FROM sessions').run();
+  assert.equal((await other.client('alice', 'POST', '/host-updates', { version: '0.2.60', desktopIds: ['pve-149'] })).status, 401);
+});

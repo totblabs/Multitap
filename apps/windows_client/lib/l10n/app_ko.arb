@@ -3810,6 +3810,8 @@
   "@checkProgress": {},
   "requestServerAcceptedIsntFinished": "서버 접수는 설치 완료가 아니에요.\n각 데스크톱의 결과를 확인하세요.",
   "@requestServerAcceptedIsntFinished": {},
+  "installsContinueAfterClosing": "창을 닫아도 설치는 계속돼요.\n다시 열면 진행 상태가 보여요.",
+  "@installsContinueAfterClosing": {},
   "windowsRestartNeededCheckingResults": "Windows 다시 시작 필요 {rebootCount}대 · 결과 확인 {checkingCount}대",
   "@windowsRestartNeededCheckingResults": {
     "placeholders": {
