@@ -456,7 +456,7 @@ test('gamepad-v1 counts are kept on streamStats (pads within four, the grant a b
 });
 
 test('show-rate-v1: what the presenter did is kept on streamStats, and why a connection asked for its rate on its first streamReady',()=>{
-  const sent=statsReport(1),shown={shownPictures:4230,presentLostDepth:12,presentLostBacklog:310,presentLostStale:2,presentReplaced:40,republishedFrames:55,backlogTakes:1100,takeIntervals:990,takeIntervalUs:7700,
+  const sent=statsReport(1),shown={shownPictures:4230,presentLostDepth:12,presentLostBacklog:310,presentLostStood:7,presentLostStale:2,presentReplaced:40,republishedFrames:55,backlogTakes:1100,takeIntervals:990,takeIntervalUs:7700,
     showReadings:30,showBehind:28,presentDepth:3,rasterFrames:3900,rasterUs:7400,rasterMaxUs:41000,frameSpanUs:9100,frameSpanMaxUs:52000};
   Object.assign(sent.events[0].values,shown,{showAdapter:'PRIVATE_SENTINEL',takeIntervalMs:7.7,showBehindShare:-1});
   const values=safeClientDiagnosticReport(sent).events[0].values;

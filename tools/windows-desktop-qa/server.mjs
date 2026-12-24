@@ -5,7 +5,8 @@
 // The control port (loopback only) answers GET /state, GET /events (what the app reported), POST /approve, POST /cut (every client socket), POST /cut-host, POST /cut-tracks
 // and POST /restart?away=<ms>: the server stops as a process told to, is away for so long, and the next one starts (restart-resume-v1).
 // PROBE_DOWNLOADS: a folder with releases.json and the Host installer in it. POST /update?version=<x.y.z> asks for the update of every
-// Host as the administrator's button does, GET /update says how far it is and when it got there.
+// Host as the administrator's button does, GET /update says how far it is and when it got there. With &via=app the request is the one
+// the apps send from "Host 일괄 업데이트": an administrator signed in to the app names the desktops in one request (host-update-batch-v1).
 // With "line" everything but the Host's and the administrator's own connections goes over a line that can be made bad: POST /line/<name>, GET /line (line.mjs).
 import { randomBytes } from 'node:crypto';
 import { createServer } from 'node:http';
@@ -79,7 +80,15 @@ setInterval(() => {
   const key = [operation.status, operation.code, connected, sessions].join(); if (update.key === key) return;
   update.key = key; const row = { ms: Math.round(performance.now() - update.since), status: operation.status, code: operation.code, host: connected, sessions }; update.steps.push(row); say('host update', JSON.stringify(row));
 }, 10).unref();
-async function updateHosts(version) {
+async function updateHosts(version, via) {
+  if (via === 'app') {
+    const app = async (path, token, body) => { const answer = await fetch(publicOrigin + path, { method: body ? 'POST' : 'GET', body: body && JSON.stringify(body), headers: { ...(body ? { 'Content-Type': 'application/json' } : {}), ...(token ? { Authorization: 'Bearer ' + token } : {}) } }); return { status: answer.status, body: await answer.json().catch(() => null) }; };
+    const login = await app('/api/v1/auth/login', null, { username: 'chief', password: 'Probe-admin-1280' }); if (login.status !== 200) return { step: 'login', status: login.status, body: login.body };
+    const token = login.body.sessionToken, list = await app('/api/v1/desktops', token); if (list.status !== 200) return { step: 'list', status: list.status, body: list.body };
+    // The app takes this way only when the list says the server knows it.
+    const named = list.body.desktops.find(d => d.id === 'pve-60000')?.hostUpdate?.batchProtocol ?? null; if (named !== 'host-update-batch-v1') return { step: 'list', status: list.status, named };
+    update.since = performance.now(); const asked = await app('/api/v1/host-updates', token, { version, disconnectSessions: true, desktopIds: ['pve-60000'] }); return { status: asked.status, body: asked.body, via, named };
+  }
   const { login, headers } = await signIn(); if (login.status !== 200) return { step: 'login', status: login.status, body: login.body };
   update.since = performance.now(); const asked = await call('/api/v1/admin/host-updates/all', { method: 'POST', headers, body: JSON.stringify({ version }) }); return { status: asked.status, body: asked.body };
 }
@@ -98,7 +107,7 @@ createServer(async (q, r) => {
     if (q.method === 'GET' && q.url === '/state') return answer(200, state());
     if (q.method === 'GET' && q.url === '/events') return answer(200, events());
     if (q.method === 'POST' && q.url === '/approve') return answer(200, await approve());
-    if (q.method === 'POST' && q.url.startsWith('/update')) return answer(200, await updateHosts(new URL(q.url, publicOrigin).searchParams.get('version')));
+    if (q.method === 'POST' && q.url.startsWith('/update')) return answer(200, await updateHosts(new URL(q.url, publicOrigin).searchParams.get('version'), new URL(q.url, publicOrigin).searchParams.get('via')));
     if (q.method === 'GET' && q.url === '/update') return answer(200, update);
     if (q.method === 'POST' && q.url === '/cut') { let n = 0; for (const s of server.relay.sessions.values()) if (s.ws) { s.ws._socket?.destroy(); n++; } return answer(200, { cut: n }); }
     if (q.method === 'POST' && q.url === '/cut-host') { const h = server.relay.hosts.get('pve-60000'); h?.ws?._socket?.destroy(); return answer(200, { cut: h ? 1 : 0 }); }

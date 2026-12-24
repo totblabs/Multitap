@@ -5,7 +5,7 @@
 #   $env:MULTITAP_THROWAWAY_MACHINE = 'yes'; run.ps1 -Installer <MultitapHost-x.y.z.exe> -Out <folder> [-From <an earlier MultitapHost-x.y.z.exe>] [-App <Multitap-x.y.z.exe> [-AppRounds n | -Devices folders,printing]] [-Before <an earlier MultitapHost-x.y.z.exe>] [-SoakMinutes n] [-Seed n] [-SoakOnly <names of actions>] [-RemoveAfter seconds]
 # Writes <Out>\result.json (one row for each step) and pictures of the screen. Never run it on a machine somebody uses:
 # it installs a display driver and, with the Host's own consent step, the certificate that driver is signed with.
-param([Parameter(Mandatory)][string]$Installer, [Parameter(Mandatory)][string]$Out, [string]$From = '', [string]$Catalog = '', [string]$App = '', [int]$AppRounds = 0, [string]$Before = '', [int]$SoakMinutes = 0, [int]$Seed = 1, [string]$SoakOnly = '', [int]$RemoveAfter = 0, [ValidatePattern('^((folders|printing|defaults)(,(folders|printing|defaults))*)?$')][string]$Devices = '')
+param([Parameter(Mandatory)][string]$Installer, [Parameter(Mandatory)][string]$Out, [string]$From = '', [string]$Catalog = '', [ValidateSet('console', 'app')][string]$Via = 'console', [string]$App = '', [int]$AppRounds = 0, [string]$Before = '', [int]$SoakMinutes = 0, [int]$Seed = 1, [string]$SoakOnly = '', [int]$RemoveAfter = 0, [ValidatePattern('^((folders|printing|defaults)(,(folders|printing|defaults))*)?$')][string]$Devices = '')
 $ErrorActionPreference = 'Stop'
 # GitHub starts this below normal priority, and what it starts inherits that: not what a person gets.
 (Get-Process -Id $PID).PriorityClass = 'Normal'
@@ -148,11 +148,11 @@ try {
       $null = Step 'update' {
         $null = Wait-For 'the stream to watch' 60 { Test-Path (Join-Path $Out 'watch-ready') }
         if ($offered) {
-          $asked = Invoke-RestMethod -Method Post "$control/update?version=$($offered[0].version)"; if ($asked.status -ne 202 -or -not $asked.body.results[0].started) { throw ($asked | ConvertTo-Json -Compress -Depth 6) }
+          $asked = Invoke-RestMethod -Method Post "$control/update?version=$($offered[0].version)&via=$Via"; if ($asked.status -ne 202 -or -not $asked.body.results[0].started) { throw ($asked | ConvertTo-Json -Compress -Depth 6) }
           $done = Wait-For 'the end of the update' 300 { $v = Invoke-RestMethod "$control/update"; if ($v.steps -and $v.steps[-1].status -in 'completed', 'failed', 'rejected', 'unknown', 'expired') { $v } }
           $installing = @($done.steps | Where-Object status -eq 'installing'); $gone = @($installing | Where-Object { -not $_.host })[0]; $last = $done.steps[-1]
           if ($last.status -ne 'completed' -or $last.code) { throw ($done.steps | ConvertTo-Json -Compress) }
-          return [ordered]@{ asked = $true; downloadedMs = $installing[0].ms; goneMs = $gone.ms; backMs = $last.ms; watchedAtInstall = $installing[0].sessions; version = (Get-Item (Join-Path $bin 'MultitapHost.exe')).VersionInfo.ProductVersion; driver = (Invoke-Host @{ action = 'prerequisiteStatus' }).prerequisites.display.state; steps = $done.steps }
+          return [ordered]@{ asked = $true; via = $Via; downloadedMs = $installing[0].ms; goneMs = $gone.ms; backMs = $last.ms; watchedAtInstall = $installing[0].sessions; version = (Get-Item (Join-Path $bin 'MultitapHost.exe')).VersionInfo.ProductVersion; driver = (Invoke-Host @{ action = 'prerequisiteStatus' }).prerequisites.display.state; steps = $done.steps }
         }
         $at = Get-Date; $setup = Start-Process $Installer -PassThru; if (-not $setup.WaitForExit(600000)) { Save-Screen 'update-waiting'; $setup.Kill(); throw 'the installer did not end within 10 minutes' }
         $took = [int]((Get-Date) - $at).TotalSeconds; if ($setup.ExitCode -ne 0) { throw "exit code $($setup.ExitCode)" }

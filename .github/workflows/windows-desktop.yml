@@ -28,6 +28,11 @@ on:
         description: With from, the update is asked for at the server, as the administrator's button does; false runs the installer by hand
         type: boolean
         default: true
+      via:
+        description: With from and ask, who asks; console is the administrator's button, app is the one request the apps send for several desktops
+        type: choice
+        options: [console, app]
+        default: console
       before:
         description: An earlier release (vX.Y.Z) whose Host is installed and removed first; empty skips it
         type: string
@@ -75,7 +80,7 @@ on:
 permissions: {}
 
 concurrency:
-  group: windows-desktop-${{ github.ref }}-${{ inputs.draft }}-${{ inputs.soak || 0 }}-${{ inputs.seed || 1 }}-${{ inputs.only }}-${{ inputs.from }}-${{ inputs.wait || 0 }}-${{ inputs.app || false }}-${{ inputs.rounds || 0 }}-${{ inputs.devices }}-${{ inputs.before }}-${{ inputs.question || false }}-${{ inputs.windows }}-${{ inputs.ask }}
+  group: windows-desktop-${{ github.ref }}-${{ inputs.draft }}-${{ inputs.soak || 0 }}-${{ inputs.seed || 1 }}-${{ inputs.only }}-${{ inputs.from }}-${{ inputs.wait || 0 }}-${{ inputs.app || false }}-${{ inputs.rounds || 0 }}-${{ inputs.devices }}-${{ inputs.before }}-${{ inputs.question || false }}-${{ inputs.windows }}-${{ inputs.ask }}-${{ inputs.via }}
   cancel-in-progress: true
 
 jobs:
@@ -162,11 +167,12 @@ jobs:
           ROUNDS: ${{ inputs.rounds || 0 }}
           DEVICES: ${{ inputs.devices }}
           ASK: ${{ inputs.ask }}
+          VIA: ${{ inputs.via || 'console' }}
         run: |
           $installer = @(Get-ChildItem installer -Filter *.exe)
           if ($installer.Count -ne 1) { throw "$($installer.Count) installers" }
           if ($env:ONLY -notmatch '^[A-Za-z,]*$') { throw 'Names of actions, separated by commas' }
-          $more = @{}; if (Test-Path earlier) { $more.From = (Get-ChildItem earlier -Filter *.exe).FullName; if ("$env:ASK" -ne 'false') { $more.Catalog = (Resolve-Path installer\multitap-release-input.json).Path } }
+          $more = @{}; if (Test-Path earlier) { $more.From = (Get-ChildItem earlier -Filter *.exe).FullName; if ("$env:ASK" -ne 'false') { $more.Catalog = (Resolve-Path installer\multitap-release-input.json).Path; $more.Via = "$env:VIA" } }
           if (Test-Path before) { $more.Before = (Get-ChildItem before -Filter *.exe).FullName }
           if ($env:APP -eq 'true') { $more.App = (Get-ChildItem installer\app -Filter *.exe).FullName; $more.Devices = "$env:DEVICES" }
           & tools\windows-desktop-qa\run.ps1 -Installer $installer[0].FullName -Out desktop @more -SoakMinutes ([Math]::Min(330, [int]$env:SOAK)) -Seed ([int]$env:SEED) -SoakOnly "$env:ONLY" -RemoveAfter ([int]$env:WAIT) -AppRounds ([Math]::Min(500, [int]$env:ROUNDS))

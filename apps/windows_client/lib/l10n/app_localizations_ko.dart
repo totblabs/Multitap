@@ -5219,6 +5219,10 @@ class AppLocalizationsKo extends AppLocalizations {
       '서버 접수는 설치 완료가 아니에요.\n각 데스크톱의 결과를 확인하세요.';
 
   @override
+  String get installsContinueAfterClosing =>
+      '창을 닫아도 설치는 계속돼요.\n다시 열면 진행 상태가 보여요.';
+
+  @override
   String windowsRestartNeededCheckingResults(
     Object rebootCount,
     Object checkingCount,
