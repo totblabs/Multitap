@@ -13,8 +13,8 @@ import { compareReleaseVersions } from './downloads.mjs';
 // - One desktop first. Until that Host has run the new version, connected
 //   without a break, for settleMs, nobody else is asked. If its installer was
 //   started and it does not get there within proofMs, the version stops.
-//   A request to it that ended without an answer leaves it the first as well:
-//   whether its Host began is not known until that Host shows it.
+//   A request to it that ended without an answer leaves it the first as well,
+//   for proofMs: whether its Host began is not known until that Host shows it.
 // - After that proof up to `parallel` at a time; after the first failure one
 //   at a time; `failures` failures stop the version. Stopped until an
 //   administrator turns the switch off and on, or a newer Host is published.
@@ -221,9 +221,10 @@ export class HostAutoUpdates {
         if (runs && seen && now - seen.since >= this.settleMs) { round.proven = true; this.proofSince = null; dirty = true; }
         else if (!round.stopped) { this.proofSince ??= now; if (now - this.proofSince >= this.proofMs) { this.fail(id, 'host_not_returned'); dirty = true; } }
       } else if (this.unsure?.id === id) {
-        // Still not known. Connected and silent for its idle time: nothing runs there. Away for proofMs: nothing
-        // more will be learnt. Then a desktop may go first again, this one or another.
-        if (view?.connected ? now - used(id) >= this.idleMs + this.tickMs : now - this.unsure.since >= this.proofMs) { round.first = null; this.unsure = null; dirty = true; }
+        // Still not known after proofMs: a Host that had the request would have answered by now, and nothing more
+        // will be learnt of one that is away. Then a desktop may go first again, this one or another. (By the time
+        // alone: somebody connected to that desktop all day does not hold the others.)
+        if (now - this.unsure.since >= this.proofMs) { round.first = null; this.unsure = null; dirty = true; }
       // Only asked, and that request is gone (the broker restarted before its installer began): another may go first.
       } else { round.first = null; dirty = true; }
     }
