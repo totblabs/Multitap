@@ -1143,6 +1143,8 @@ export class Store {
     const proxmoxRequired = this.setting('proxmox_initialized') !== '1';
     return { credentialsRequired, proxmoxRequired, complete: !credentialsRequired && !proxmoxRequired, stage: credentialsRequired ? 'credentials' : proxmoxRequired ? 'proxmox' : 'complete' };
   }
+  // A setting without an audit row of its own: bookkeeping, or a change its caller records in its own words.
+  keepSetting(key, value) { this.db.prepare('INSERT INTO settings(key,value) VALUES(?,?) ON CONFLICT(key) DO UPDATE SET value=excluded.value').run(key, value); }
   saveSetting(key, value, actor) {
     this.transaction(() => { this.db.prepare('INSERT INTO settings(key,value) VALUES(?,?) ON CONFLICT(key) DO UPDATE SET value=excluded.value').run(key, value); this.audit('integration_updated', actor, key); });
   }

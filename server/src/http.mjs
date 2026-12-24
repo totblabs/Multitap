@@ -31,6 +31,7 @@ import { CatalogWatch } from './catalog-watch.mjs';
 import { HostRequests } from './host-requests.mjs';
 import { receiveClientDiagnostics } from './client-diagnostics.mjs';
 import { HostUpdates, hostUpdateBatchProtocol, hostUpdateBatchLimit } from './host-update.mjs';
+import { HostAutoUpdates } from './host-auto-update.mjs';
 import { InitialSetupCode } from './initial-setup.mjs';
 import { resolveRequestAccess, bootstrapPath, legacyProxyHealthProbe } from './request-origin.mjs';
 import { observabilityTls } from './stream-observability.mjs';
@@ -137,7 +138,7 @@ function accessFailure(error) {
 
 // When a sign-in ends, and how long that is from now: the clock of a PC can be hours off this server's.
 const sessionEnd = at => ({ expiresAt: new Date(at).toISOString(), expiresInMs: Math.max(0, at - Date.now()) });
-export async function buildServer({ store, vault, proxmox = new Proxmox(), publicOrigin, allowInsecureHttp = false, tls = null, accessConfig = undefined, accessRevision = null, accessInstallationId = null, accessIdentityFile = null, accessIdentityRead = null, accessOperationId = null, legacyAdminOrigin = null, bootstrap = false, setupOrigin = null, accessClient = null, restoreClient = null, backupDir = null, backupOptions = {}, deploymentKind = 'unknown', serverAddress = null, dataDir = null, downloadDir, serverUpdate = null, restartServer = null, sessionTtlMs = 8 * 60 * 60 * 1000, sessionMaxLifetimeMs = 7 * 24 * 60 * 60 * 1000, loginLimit = 8, addressLimit = 60, trustedProxies: proxies, initialSetupOptions = {}, relayOptions = {}, browserConsoleOptions = {}, powerOptions = {}, relocationOptions = {}, resourceOptions = {}, pcPowerOptions = {}, desktopEventOptions = {}, vmStateOptions = {}, catalogWatchOptions = {}, hostRequestOptions = {}, hostUpdateOptions = {}, sessionAccessOptions = {}, mfaOptions = {}, proxmoxReadMs = undefined, certificateMonitor = null, logger = console }) {
+export async function buildServer({ store, vault, proxmox = new Proxmox(), publicOrigin, allowInsecureHttp = false, tls = null, accessConfig = undefined, accessRevision = null, accessInstallationId = null, accessIdentityFile = null, accessIdentityRead = null, accessOperationId = null, legacyAdminOrigin = null, bootstrap = false, setupOrigin = null, accessClient = null, restoreClient = null, backupDir = null, backupOptions = {}, deploymentKind = 'unknown', serverAddress = null, dataDir = null, downloadDir, serverUpdate = null, restartServer = null, sessionTtlMs = 8 * 60 * 60 * 1000, sessionMaxLifetimeMs = 7 * 24 * 60 * 60 * 1000, loginLimit = 8, addressLimit = 60, trustedProxies: proxies, initialSetupOptions = {}, relayOptions = {}, browserConsoleOptions = {}, powerOptions = {}, relocationOptions = {}, resourceOptions = {}, pcPowerOptions = {}, desktopEventOptions = {}, vmStateOptions = {}, catalogWatchOptions = {}, hostRequestOptions = {}, hostUpdateOptions = {}, hostAutoUpdateOptions = {}, sessionAccessOptions = {}, mfaOptions = {}, proxmoxReadMs = undefined, certificateMonitor = null, logger = console }) {
   const strictAccess = accessConfig !== undefined || bootstrap;
   // A fresh installation has only its management listener, not a fabricated
   // public domain. Legacy direct API callers retain their negotiated profile.
@@ -265,11 +266,14 @@ export async function buildServer({ store, vault, proxmox = new Proxmox(), publi
     power.submit = async (authorize, actor, action, options) => {
       let id = null;
       const result = await submit(() => { const desktop = authorize(); id = desktop.id; return desktop; }, actor, action, options);
-      if (id) { vmStates.powerEvent(id); vmAudio.markDue(id); }
+      // A desktop somebody just started, restarted or shut down is in use (host-auto-update.mjs).
+      if (id) { vmStates.powerEvent(id); vmAudio.markDue(id); relay.hostAutoUpdate?.used(id); }
       return result;
     };
   }
   relay.hostUpdate = new HostUpdates(relay, { downloadDir, onChange: () => desktopEvents?.notify(), ...hostUpdateOptions });
+  // host-auto-update-v1: off unless an administrator turns it on (host-auto-update.mjs).
+  relay.hostAutoUpdate = new HostAutoUpdates(relay, relay.hostUpdate, hostAutoUpdateOptions);
   // A save of the server access settings is no longer refused while a Host
   // update runs: the engine waits for one already sent to its Host, shows
   // that on the page and can be cancelled (server-access-engine.mjs). One
@@ -1224,7 +1228,7 @@ export async function buildServer({ store, vault, proxmox = new Proxmox(), publi
   server.close = callback => {
     checks.close();
     clearInterval(idleSweep); clearInterval(lateStarts);
-    usage.close(); backup.close(); accessRuntime.close(); vmStates.close(); catalogWatch.close(); desktopEvents.close(); relay.hostUpdate.close(); pcPower.close(); retention.close(); certificateMonitor?.close();
+    usage.close(); backup.close(); accessRuntime.close(); vmStates.close(); catalogWatch.close(); desktopEvents.close(); relay.hostUpdate.close(); relay.hostAutoUpdate.close(); pcPower.close(); retention.close(); certificateMonitor?.close();
     const others = [...additional]; let waiting = others.length + 1;
     // A connection whose request was still running at close() stays open after
     // its answer for the keep-alive time (Node: up to 5 s), and the process
