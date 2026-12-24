@@ -62,6 +62,9 @@ export class HostUpdates {
   }
   close() { clearInterval(this.timer); }
   changed() { try { this.onChange(); } catch { /* A watcher cannot fail maintenance bookkeeping. */ } }
+  // Every state a request takes after it was made, told at once to the module that follows its own requests
+  // (onOperation, set by host-auto-update.mjs). It may end the request it is told about.
+  moved(operation) { try { this.onOperation?.(operation); } catch { /* A watcher cannot fail an update state change. */ } }
   // Latest published Host installer of this installation, briefly cached.
   async releases() {
     const now = this.now();
@@ -201,6 +204,7 @@ export class HostUpdates {
     this.audit(auditEvents[status], operation.actor, `${operation.desktopId}:${operation.fromVersion}>${operation.targetVersion}:${operation.code || '-'}${operation.rebootRequired ? ':restart_required' : ''}`);
     this.remember(this.outcomes, operation.desktopId, status, operation.code, operation.fromVersion, operation.targetVersion, operation.checkedAt);
     this.relay.hostReadyWaits?.wake(operation.desktopId);
+    this.moved(operation);
     this.changed();
   }
   remember(outcomes, desktopId, status, code, fromVersion, targetVersion, endedAt) {
@@ -282,10 +286,10 @@ export class HostUpdates {
       case 'accepted': case 'downloading': case 'verifying': case 'installing':
         operation.status = value.state; operation.code = code; operation.checkedAt = now;
         operation.progress = value.state === 'downloading' && value.received !== undefined ? Math.floor(value.received * 100 / operation.release.size) : value.state === 'downloading' ? 0 : value.state === 'accepted' ? null : 100;
-        this.changed(); return;
+        this.moved(operation); this.changed(); return;
       case 'deferred':
         operation.status = 'waiting'; operation.code = 'session_active'; operation.checkedAt = now; operation.retryAt = now + this.retryMs; operation.progress = null;
-        this.changed(); return;
+        this.moved(operation); this.changed(); return;
       case 'completed':
         // Completion means the reporting Host now runs the requested version.
         if (value.version !== operation.targetVersion) { this.finish(operation, 'failed', code || 'install_failed'); return; }

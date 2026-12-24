@@ -29,9 +29,9 @@ on:
         type: boolean
         default: true
       via:
-        description: With from and ask, who asks; console is the administrator's button, app is the one request the apps send for several desktops
+        description: With from and ask, who asks; console is the administrator's button, app is the one request the apps send for several desktops, auto is the server itself with "Host 자동 업데이트" on (10 minutes after the watcher left)
         type: choice
-        options: [console, app]
+        options: [console, app, auto]
         default: console
       before:
         description: An earlier release (vX.Y.Z) whose Host is installed and removed first; empty skips it
@@ -113,7 +113,7 @@ jobs:
     needs: candidate
     if: ${{ !cancelled() && needs.candidate.result != 'failure' }}
     runs-on: ${{ inputs.windows || 'windows-2025' }}
-    timeout-minutes: ${{ (inputs.soak || inputs.rounds) && 358 || 45 }}
+    timeout-minutes: ${{ (inputs.soak || inputs.rounds) && 358 || inputs.via == 'auto' && 65 || 45 }}
     permissions:
       contents: read
     steps:

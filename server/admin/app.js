@@ -298,6 +298,8 @@ function startPolling() {
     // 서버 접속 설정 back to the Proxmox step.
     if (!setupRequired()) for (const name of ['hosts', 'hostRequests']) void load(name);
     if (newVersion) followServerVersion(newVersion);
+    // "Host 자동 업데이트" moves by itself (a stop names no Host that left): its line is read again while 업데이트 shows it.
+    if (state.route.page === 'updates' && state.data.hostUpdates?.auto?.enabled === true) scheduleHostUpdatePoll();
     if (serverLost || Date.now() - serverInfoAt >= 30000) void loadServerInfo();
   }, 5000);
   pollTimer.unref?.();

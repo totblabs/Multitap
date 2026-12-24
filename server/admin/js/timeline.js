@@ -25,7 +25,9 @@ export function auditEntry(e, usersById, desktopsById) {
     else if (!entry.userId && usersById.has(token)) { entry.userId = token; entry.account = usersById.get(token).username; }
   }
   const rest = tokens.slice(1);
-  if (e.event.startsWith('host_update_') && rest[0]?.includes('>')) { const [from, to] = rest[0].split('>'); entry.detail.push(`${from} → ${to}`); if (rest[1] && rest[1] !== '-' && rest[1] !== 'admin' && rest[1] !== 'client') { entry.code = rest[1]; entry.codeLabel = own(hostUpdateCodeText, rest[1]); } if (rest[1] === 'client') entry.detail.push(t('timeline.8')); if (rest.includes('disconnect')) entry.detail.push(t('timeline.9')); if (rest.includes('restart_required')) entry.detail.push(t('timeline.10')); }
+  if (e.event.startsWith('host_update_') && rest[0]?.includes('>')) { const [from, to] = rest[0].split('>'); entry.detail.push(`${from} → ${to}`); if (rest[1] && rest[1] !== '-' && rest[1] !== 'admin' && rest[1] !== 'client' && rest[1] !== 'auto') { entry.code = rest[1]; entry.codeLabel = own(hostUpdateCodeText, rest[1]); } if (rest[1] === 'client') entry.detail.push(t('timeline.8')); if (rest[1] === 'auto') entry.detail.push(t('timeline.autoUpdate')); if (rest.includes('disconnect')) entry.detail.push(t('timeline.9')); if (rest.includes('restart_required')) entry.detail.push(t('timeline.10')); }
+  // desktopId:version:code (server/src/host-auto-update.mjs): the desktop whose failure stopped the version, and why.
+  else if (e.event === 'host_auto_update_stopped' && /^\d{1,6}\.\d{1,6}\.\d{1,6}$/.test(rest[0] ?? '')) { entry.detail.push('Host ' + rest[0]); if (rest[1] && rest[1] !== '-') { entry.code = rest[1]; entry.codeLabel = own(hostUpdateCodeText, rest[1]) ?? null; } }
   else if (e.event.startsWith('power_') && own(powerActions, rest[0])) entry.detail.push(own(powerActions, rest[0]));
   else if (e.event === 'display_requested' && rest[0]) entry.detail.push(t('timeline.11', { value: rest[0] }));
   // desktopId:reason:detail:ended sessions (server/src/relay.mjs dropHost).
