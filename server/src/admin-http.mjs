@@ -20,8 +20,9 @@ function vmsPrivilege(permissions, privilege) {
 // (user x VM); account responses list them per assigned VM instead.
 const publicUser = u => ({ id: u.id, username: u.username, displayName: u.username, notes: u.notes, isPrimaryAdmin: !!u.is_primary_admin, role: u.role, mustChangeCredentials: !!u.must_change_credentials, passwordChangeRequired: !!u.password_change_required });
 // Catalog metadata of the latest Host installer plus each VM's update view.
-function hostUpdateSummary({ latest, desktops }) {
-  return { latest: latest ? { version: latest.version, filename: latest.filename, size: latest.size, sha256: latest.sha256, changelog: latest.changelog ?? '', ...(latest.releasedAt ? { releasedAt: latest.releasedAt } : {}) } : null, desktops };
+// `auto` is the state of host-auto-update-v1 (host-auto-update.mjs), when this broker has it.
+function hostUpdateSummary({ latest, desktops }, auto) {
+  return { latest: latest ? { version: latest.version, filename: latest.filename, size: latest.size, sha256: latest.sha256, changelog: latest.changelog ?? '', ...(latest.releasedAt ? { releasedAt: latest.releasedAt } : {}) } : null, desktops, ...(auto ? { auto } : {}) };
 }
 function confirmedPassword(input) {
   if (typeof input.password !== 'string' || typeof input.passwordConfirmation !== 'string' || input.password !== input.passwordConfirmation) throw new HttpError(400, 'password_confirmation_mismatch');
@@ -322,7 +323,7 @@ export function adminRoutes({ store, vault, proxmox, proxmoxReadMs = 15000, rela
         inventory.desktops = inventory.desktops.filter(d => registered.has(d.id));
         if (relay) inventory.desktops = relay.decorate(inventory.desktops);
         const ids = new Set(inventory.desktops.map(d => d.id)); inventory.assignments = inventory.assignments.filter(a => ids.has(a.desktop_id));
-        const hostUpdates = relay?.hostUpdate ? hostUpdateSummary(await relay.hostUpdate.views([...ids])) : undefined;
+        const hostUpdates = relay?.hostUpdate ? hostUpdateSummary(await relay.hostUpdate.views([...ids]), relay.hostAutoUpdate?.view()) : undefined;
         send(200, { ...inventory, ...(hostUpdates ? { hostUpdates } : {}), ...(relay?.previews ? { desktopPreviews: { enabled: relay.previews.enabled() } } : {}), proxmox: metadata(), onboarding: store.onboarding(user), preservedUnavailableAssignments: inventory.users.reduce((sum, account) => sum + account.unavailableAssignmentCount, 0), audit: store.auditLog() }); return true;
       }
       if (store.onboarding(user).proxmoxRequired && !['/api/v1/admin/proxmox', '/api/v1/admin/proxmox/status', '/api/v1/admin/proxmox/sync', '/api/v1/admin/proxmox/vms'].includes(path)) throw new HttpError(428, 'proxmox_setup_required');
@@ -481,12 +482,21 @@ export function adminRoutes({ store, vault, proxmox, proxmoxReadMs = 15000, rela
       if (path === '/api/v1/admin/desktops' && req.method === 'POST') {
         throw new HttpError(405, 'proxmox_import_required');
       }
+      // host-auto-update-v1 switch (Host 자동 업데이트); off unless turned on.
+      if (path === '/api/v1/admin/host-updates/auto') {
+        if (req.method !== 'PUT') throw new HttpError(405, 'method_not_allowed');
+        if (!relay?.hostAutoUpdate) throw new HttpError(503, 'host_update_unavailable');
+        const input = await body(req, 256); fields(input, ['enabled']);
+        if (typeof input.enabled !== 'boolean') throw new HttpError(400, 'invalid_host_auto_update');
+        const current = currentAdmin();
+        send(200, await relay.hostAutoUpdate.setEnabled(input.enabled, current.id)); return true;
+      }
       if (path === '/api/v1/admin/host-updates' || path === '/api/v1/admin/host-updates/all' || /^\/api\/v1\/admin\/desktops\/[A-Za-z0-9_-]+\/host-update$/.test(path)) {
         if (!relay?.hostUpdate) throw new HttpError(503, 'host_update_unavailable');
         const managedIds = () => [...store.registeredHostIds()];
         if (path === '/api/v1/admin/host-updates') {
           if (req.method !== 'GET') throw new HttpError(405, 'method_not_allowed');
-          send(200, hostUpdateSummary(await relay.hostUpdate.views(managedIds()))); return true;
+          send(200, hostUpdateSummary(await relay.hostUpdate.views(managedIds()), relay.hostAutoUpdate?.view())); return true;
         }
         if (req.method !== 'POST') throw new HttpError(405, 'method_not_allowed');
         const input = await body(req, 1024);

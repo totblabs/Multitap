@@ -67,6 +67,40 @@ function serverUpdate(ctx) {
     ...(!connected ? [panel({ title: deploymentLabels[kind] + t('system.46'), actions: [copy] }, stepsList)] : [])] };
 }
 
+// Host 자동 업데이트 (server/src/host-auto-update.mjs, host-auto-update-v1): the switch and one line that says where
+// it stands. A server without it (an older one behind a newer page) shows no row.
+const minutes = ms => Math.max(1, Math.round(ms / 60000));
+export function hostAutoText(auto, nameOf) {
+  if (!auto?.enabled) return t('system.autoOff');
+  // A desktop that is no longer in the list is named by its id; a line never names nothing.
+  const name = id => (typeof id === 'string' && id ? nameOf(id) ?? id : null);
+  const failed = name(auto.failed?.at(-1)?.desktopId), first = name(auto.first);
+  const line = auto.state === 'stopped' ? (failed ? t('system.autoStopped', { name: failed }) : t('system.autoStoppedAny'))
+    : auto.state === 'first' ? (first ? t('system.autoFirst', { name: first }) : t('system.autoStarting'))
+    : auto.state === 'checking' ? (first ? t('system.autoChecking', { name: first, minutes: minutes(auto.settleMs) }) : t('system.autoCheckingAny', { minutes: minutes(auto.settleMs) }))
+    : auto.state === 'updating' ? t('system.autoUpdating', { updating: auto.updating, remaining: auto.remaining })
+    : auto.state === 'waiting' ? t('system.autoWaiting', { remaining: auto.remaining, minutes: minutes(auto.idleMs) })
+    : auto.state === 'current' ? t('system.autoCurrent')
+    : auto.state === 'none' ? t('system.54') : t('system.autoStarting');
+  // A stop already names its desktop; the other counts are the ones a person does.
+  return line + (auto.needsPerson && auto.state !== 'stopped' ? t('system.autoNeedsPerson', { count: auto.needsPerson }) : '') + (auto.localPcs ? t('system.autoLocalPcs', { count: auto.localPcs }) : '');
+}
+function hostAutoRow(ctx, row) {
+  const auto = ctx.state.data?.hostUpdates?.auto;
+  if (!auto) return null;
+  const set = async event => {
+    const input = event.target, enabled = input.checked === true;
+    input.disabled = true;
+    try { const view = await ctx.api('/host-updates/auto', 'PUT', { enabled }); if (ctx.state.data?.hostUpdates) ctx.state.data.hostUpdates.auto = view; }
+    catch (error) { ctx.notice(error.message, true); }
+    ctx.render();
+  };
+  const toggle = el('label', { class: 'switch-label' },
+    el('input', { type: 'checkbox', role: 'switch', class: 'switch-input', checked: auto.enabled === true, 'aria-label': t('system.autoTitle'), 'data-focus': 'host-auto-update', 'data-host-auto-update': '', onchange: set }),
+    el('span', { class: 'switch-track', 'aria-hidden': 'true' }));
+  return row('refresh', auto.state === 'stopped' ? 'bad' : '', t('system.autoTitle'), hostAutoText(auto, id => ctx.state.data.desktops.find(d => d.id === id)?.name), [toggle]);
+}
+
 // Desktops whose Host can be updated from here (hosts.js), with the bulk
 // update and the ones that failed last time.
 function hostUpdates(ctx) {
@@ -86,7 +120,7 @@ function hostUpdates(ctx) {
     .map(({ d, view }) => row('alert', 'bad', t('system.56', { name: d.name }), hostUpdateCodeText[view.operation.code] ?? t('system.57'), [hostUpdateButton(ctx, d, 'secondary small')]));
   if (views.some(({ view }) => ['waiting', 'dispatched', 'accepted', 'downloading', 'verifying', 'installing'].includes(view?.operation?.status))) ctx.scheduleHostUpdatePoll();
   const batch = ctx.state.ui.hostBatch ? hostBatchPanel(ctx, ctx.state.ui.hostBatch, () => { ctx.state.ui.hostBatch = null; ctx.render(); }) : null;
-  return [panel({ title: t('common.33'), className: 'settings-updates' }, el('div', { class: 'row-list' }, hostRow, failedRows)), batch];
+  return [panel({ title: t('common.33'), className: 'settings-updates' }, el('div', { class: 'row-list' }, hostRow, failedRows, hostAutoRow(ctx, row))), batch];
 }
 // How many things 업데이트 can apply now: a newer server (0 or 1) and the
 // desktops whose Host can be updated. The sidebar badge shows the sum.

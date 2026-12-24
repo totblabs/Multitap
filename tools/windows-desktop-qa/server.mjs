@@ -7,6 +7,8 @@
 // PROBE_DOWNLOADS: a folder with releases.json and the Host installer in it. POST /update?version=<x.y.z> asks for the update of every
 // Host as the administrator's button does, GET /update says how far it is and when it got there. With &via=app the request is the one
 // the apps send from "Host 일괄 업데이트": an administrator signed in to the app names the desktops in one request (host-update-batch-v1).
+// With &via=auto nothing is asked for: the administrator turns "Host 자동 업데이트" on and the server asks by itself when nobody has
+// been connected for its idle time (host-auto-update-v1); GET /update then also says where that stands and when the desktop was last watched.
 // With "line" everything but the Host's and the administrator's own connections goes over a line that can be made bad: POST /line/<name>, GET /line (line.mjs).
 import { randomBytes } from 'node:crypto';
 import { createServer } from 'node:http';
@@ -76,9 +78,12 @@ async function approve() {
 // Every state of a Host update with the time since it was asked for, and whether the desktop was being watched then.
 const update = { since: 0, steps: [] };
 setInterval(() => {
-  const operation = server?.relay.hostUpdate.operations.get('pve-60000'), connected = !!server?.relay.hosts.get('pve-60000'), sessions = server?.relay.sessions.size ?? 0; if (!operation) return;
+  const operation = server?.relay.hostUpdate.operations.get('pve-60000'), connected = !!server?.relay.hosts.get('pve-60000'), sessions = server?.relay.sessions.size ?? 0;
+  // When the desktop was last watched: what the server asks for by itself must come its idle time after that.
+  if (sessions) update.watchedMs = Math.round(performance.now() - update.since);
+  if (!operation) return;
   const key = [operation.status, operation.code, connected, sessions].join(); if (update.key === key) return;
-  update.key = key; const row = { ms: Math.round(performance.now() - update.since), status: operation.status, code: operation.code, host: connected, sessions }; update.steps.push(row); say('host update', JSON.stringify(row));
+  update.key = key; const row = { ms: Math.round(performance.now() - update.since), status: operation.status, code: operation.code, source: operation.source ?? null, host: connected, sessions }; update.steps.push(row); say('host update', JSON.stringify(row));
 }, 10).unref();
 async function updateHosts(version, via) {
   if (via === 'app') {
@@ -90,6 +95,8 @@ async function updateHosts(version, via) {
     update.since = performance.now(); const asked = await app('/api/v1/host-updates', token, { version, disconnectSessions: true, desktopIds: ['pve-60000'] }); return { status: asked.status, body: asked.body, via, named };
   }
   const { login, headers } = await signIn(); if (login.status !== 200) return { step: 'login', status: login.status, body: login.body };
+  // The switch of the administrator console's 업데이트 page; the server answers with where it stands.
+  if (via === 'auto') { update.since = performance.now(); const turned = await call('/api/v1/admin/host-updates/auto', { method: 'PUT', headers, body: JSON.stringify({ enabled: true }) }); return { status: turned.status, body: turned.body, via }; }
   update.since = performance.now(); const asked = await call('/api/v1/admin/host-updates/all', { method: 'POST', headers, body: JSON.stringify({ version }) }); return { status: asked.status, body: asked.body };
 }
 const state = () => {
@@ -108,7 +115,7 @@ createServer(async (q, r) => {
     if (q.method === 'GET' && q.url === '/events') return answer(200, events());
     if (q.method === 'POST' && q.url === '/approve') return answer(200, await approve());
     if (q.method === 'POST' && q.url.startsWith('/update')) return answer(200, await updateHosts(new URL(q.url, publicOrigin).searchParams.get('version'), new URL(q.url, publicOrigin).searchParams.get('via')));
-    if (q.method === 'GET' && q.url === '/update') return answer(200, update);
+    if (q.method === 'GET' && q.url === '/update') return answer(200, { ...update, auto: server?.relay.hostAutoUpdate?.view() ?? null });
     if (q.method === 'POST' && q.url === '/cut') { let n = 0; for (const s of server.relay.sessions.values()) if (s.ws) { s.ws._socket?.destroy(); n++; } return answer(200, { cut: n }); }
     if (q.method === 'POST' && q.url === '/cut-host') { const h = server.relay.hosts.get('pve-60000'); h?.ws?._socket?.destroy(); return answer(200, { cut: h ? 1 : 0 }); }
     // Two monitors: the Host's own socket for their pictures.
