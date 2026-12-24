@@ -446,8 +446,10 @@ export class Relay {
     if (host.capabilitiesPending) return 'capabilities_pending';
     const caps = host.capabilities;
     if (caps?.viewportFailureReason === 'host_maintenance') return 'host_maintenance';
-    if (caps && !caps.virtualDisplayReady) return 'virtual_display_required';
+    // Nobody signed in (or Windows locked) comes before the display: such a Host reads no display at all and
+    // reports it not ready too, and what helps there is the Console, not a look at the virtual display.
     if (caps && !caps.interactiveSession) return 'no_interactive_session';
+    if (caps && !caps.virtualDisplayReady) return 'virtual_display_required';
     return 'streaming_unavailable';
   }
   authorized(session) {

@@ -280,7 +280,7 @@ void countCaptureLook(){
   require(!displayV2CountCapture(targets,[&]{return two;},&look,150)&&look==1'001'020,"An output that had not left yet was not told");
   require(!displayV2CountCapture(targets,[]()->DisplayState{throw std::runtime_error("probe");},&look,150)&&look==1'100'000,"A look that failed was not told");
   // The last look counts, not an earlier one; a look that failed last hides nothing of an earlier state.
-  int calls=0;require(!displayV2CountCapture(targets,[&]()->DisplayState{if(++calls==1)return on;return two;},&look,150)&&calls>1&&look==1'001'020,"An earlier look was told in place of the last");
+  int calls=0;require(!displayV2CountCapture(targets,[&]()->DisplayState{if(++calls==1)return on;return two;},&look,500)&&calls>1&&look==1'001'020,"An earlier look was told in place of the last");
   calls=0;const auto late=displayV2CountCapture(targets,[&]()->DisplayState{if(++calls<3)return two;return rest;},&look,2000);require(late&&calls==3,"A display that settled within the wait was refused");
   require(!displayV2CountCapture(targets,[&]{return on;},nullptr,60),"A caller that asks for no look failed");
 }

@@ -3646,6 +3646,9 @@ class _RemoteViewState extends State<RemoteView> with WidgetsBindingObserver {
     });
     var abandoned = false;
     var preparationStage = 1;
+    // What the list said last in this attempt, for the row of a preparation
+    // that fails: a wait that runs out returns nothing to keep.
+    DesktopMachine? listed;
     // connect-timing-v1: each preparation step's time, given to the session.
     final stageWatch = Stopwatch()..start();
     var stageMark = 0;
@@ -3706,7 +3709,14 @@ class _RemoteViewState extends State<RemoteView> with WidgetsBindingObserver {
         }
         if (!current()) return;
       }
-      final refresh = widget.onRefreshDesktop;
+      final readDesktop = widget.onRefreshDesktop;
+      final refresh = readDesktop == null
+          ? null
+          : () async {
+              final value = await readDesktop();
+              if (value.id == _machine.id) listed = value;
+              return value;
+            };
       if (refresh != null) {
         _transitionStage(ScreenTransitionStage.hostReady);
         preparationStage = 2;
@@ -4089,7 +4099,12 @@ class _RemoteViewState extends State<RemoteView> with WidgetsBindingObserver {
               : failure.code == 'connection_timeout'
               ? 'network_error'
               : failure.code,
-          {'ok': false, 'stage': preparationStage},
+          // What the list said of the desktop at that moment.
+          {
+            'ok': false,
+            'stage': preparationStage,
+            'error': desktopStateCode(listed ?? _machine),
+          },
         );
         final wait = _serverRestart.next(error);
         if (wait != null) {

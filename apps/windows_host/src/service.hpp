@@ -190,7 +190,11 @@ inline DisplayState boundedWorkerViewportProbe(DWORD timeoutMs, const WorkerView
   catch(...){display.active=false;display.viewportProvisioning=false;display.error="viewport_probe_failed";}
   return display;
 }
-inline std::string viewportFailureReason(const DisplayState& display,bool interactive,bool capture,bool console) {
+// `observed` false: nobody has read the display yet (the readiness cache is emptied at every stream start and
+// stop and by a session change, until the next probe answers). That is a check under way, not a display that is
+// not ready: for the half second after a stream ended the list said "not ready", and an app that asked for a
+// connection then was refused where it waits for a check.
+inline std::string viewportFailureReason(const DisplayState& display,bool interactive,bool capture,bool console,bool observed=true) {
   // The actual devnode requirement remains actionable even in an RDP or
   // locked session. A console check must not hide a required driver restart.
   if(display.rebootRequired)return "reboot_required";
@@ -198,6 +202,7 @@ inline std::string viewportFailureReason(const DisplayState& display,bool intera
   if(!console)return "interactive_console_required";
   if(!display.error.empty())return safeViewportFailure(display.error);
   if(display.recoveryRequired)return "viewport_recovery_required";
+  if(!observed)return "viewport_probe_pending";
   if(!display.streamable())return "owned_virtual_display_not_ready";
   if(!capture)return "viewport_probe_pending";
   if(display.streamable()&&display.viewportProvisioning)return "";
@@ -767,7 +772,7 @@ class ServiceBridge final : public AgentBridge {
     try{profileTracks=nativeStreamProfileTracksCapability(display,nativeDisplayConfig(),nativeDisplaySelected(),viewport,
       nativeStreamProfileTracksActive(profileSession_,v2Session_,stopped_,streaming_),leaseSnapshot?*leaseSnapshot:nativeDisplayLeaseSnapshot(),GetCurrentProcessId());}catch(...){ }
 #endif
-    const auto maintenanceReason=privateDiagnosticBusy()||recovering?std::string("host_maintenance"):(maintenance_?maintenance_->reason():"");const auto viewportReason=maintenanceReason.empty()?viewportFailureReason(display,interactive,captureAvailable,console):safeViewportFailure(maintenanceReason);
+    const auto maintenanceReason=privateDiagnosticBusy()||recovering?std::string("host_maintenance"):(maintenance_?maintenance_->reason():"");const auto viewportReason=maintenanceReason.empty()?viewportFailureReason(display,interactive,captureAvailable,console,sampled):safeViewportFailure(maintenanceReason);
     StreamConsolePlan consolePlan;bool consoleRecovery=false;
 #ifdef MULTITAP_NATIVE_DISPLAY
     // The device facts are read now; the Windows identities come from the cache.

@@ -111,6 +111,22 @@ test('Unready native outputs retain their cause for the assigned client and admi
   assert.deepEqual(ready.connectionModes, { stream: true });
 });
 
+test('A Host with nobody signed in is refused as that, though it reports no virtual display either', async t => {
+  const f = await fixture(t);
+  const none = { ...capabilities(), streaming: false, virtualDisplayReady: false, monitors: [] };
+  // What a Host sends while Windows is signed out or locked: no session, and with it no display read.
+  assert.equal(await f.advertise({ ...none, interactiveSession: false, viewportFailureReason: 'no_interactive_session' }), true);
+  const signedOut = await f.connect('stream');
+  assert.equal(signedOut.status, 409);
+  assert.equal(signedOut.body.error.details.reason, 'no_interactive_session');
+  // Somebody signed in and no virtual display: the display is what is missing.
+  assert.equal(await f.advertise({ ...none, viewportFailureReason: 'owned_virtual_display_not_ready' }), true);
+  assert.equal((await f.connect('stream')).body.error.details.reason, 'virtual_display_required');
+  // A Host that is setting its display up says so before both.
+  assert.equal(await f.advertise({ ...none, interactiveSession: false, viewportFailureReason: 'host_maintenance' }), true);
+  assert.equal((await f.connect('stream')).body.error.details.reason, 'host_maintenance');
+});
+
 test('Heartbeat replaces or clears viewport diagnostics and legacy omission does not preserve a stale error', async t => {
   const f = await fixture(t), original = capabilities();
   assert.equal(await f.advertise({ ...original, viewportFailureReason: 'viewport_probe_timeout' }), true);
