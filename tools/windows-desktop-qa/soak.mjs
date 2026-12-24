@@ -12,7 +12,7 @@ import { act, connect, now, oneDisplay, out, signIn, signOut, sleep, state, twoD
 const minutes = Number(process.argv[5]), seed = Number(process.argv[6] ?? 1); if (!(minutes > 0)) throw Error('how many minutes?');
 let random = seed >>> 0; const roll = n => { random = (Math.imul(random, 1664525) + 1013904223) >>> 0; return Math.floor(random / 2 ** 32 * n); };
 const sizes = [[1600, 900], [1280, 800], [1920, 1080], [1366, 768], [1080, 1920], [2560, 1440], [1024, 768], [1920, 1200], [800, 600], [2160, 1350]];
-const began = now(), end = began + minutes * 60_000, rows = []; let stream, files = 0;
+const began = now(), end = began + minutes * 60_000, rows = []; let stream, files = 0, countAt = -1e9;
 const note = row => { rows.push(row); appendFileSync(join(out, 'soak.jsonl'), JSON.stringify(row) + '\n'); if (!row.ok) console.log('FAIL', JSON.stringify(row)); };
 const even = v => v - v % 2;
 
@@ -31,7 +31,8 @@ const actions = {
   again: [3, async () => { await stream.stop(); const { sessions } = await until('the session to be gone', 10_000, async () => { const s = await state(); return s.sessions.length === 0 && s; }).then(v => v.value); await sleep(roll(8000)); stream = await start(); return { firstPictureMs: stream.firstPictureMs, sessions: sessions.length }; }],
   // The count of virtual monitors with nobody connected: two, then one again (somebody who used two windows and comes
   // back with one). The desktop is at rest both times, its own screens on; the new connection after it must show pictures.
-  count: [0, async () => { await stream.stop(); await until('the session to be gone', 10_000, async () => (await state()).sessions.length === 0); const two = await twoDisplays(), one = await oneDisplay(); stream = await start(); return { twoMs: two.ms, ms: one.ms, firstPictureMs: stream.firstPictureMs }; }],
+  // The server takes ten such requests a minute from one account and this makes two: one every 13 s at most.
+  count: [0, async () => { await stream.stop(); await until('the session to be gone', 10_000, async () => (await state()).sessions.length === 0); await sleep(Math.max(0, countAt + 13_000 - now())); countAt = now(); const two = await twoDisplays(), one = await oneDisplay(); stream = await start(); return { twoMs: two.ms, ms: one.ms, firstPictureMs: stream.firstPictureMs }; }],
 };
 const only = (process.argv[7] ?? '').split(',').filter(Boolean); for (const name of only) if (!actions[name]) throw Error(`no action ${name}`);
 const draw = Object.entries(actions).flatMap(([name, [weight]]) => Array(only.includes(name) ? weight || 1 : only.length ? 0 : weight).fill(name));
