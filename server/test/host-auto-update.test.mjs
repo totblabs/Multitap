@@ -250,9 +250,11 @@ test('a newer Host while a request is under way: what the old request is put off
   assert.deepEqual(w.sent.filter(message => message.type === 'host.update.start' && message.to === 'a').map(message => message.value.version), ['2.0.0']);
 });
 
-test('a silent first desktop that stayed connected gives way after its idle time; what stopped the version is named, not what failed later', async t => {
+test('a silent first desktop gives way after ten minutes, somebody connected to it or not; what stopped the version is named, not what failed later', async t => {
   const w = world({ desktops: five, settings: on }); t.after(w.close);
   await w.idle(); let view = await w.step(31000); assert.deepEqual(w.asked(), ['a']);
+  // Somebody connects to a and stays: that does not hold the others.
+  w.use('a');
   await w.step(10 * minute - look); assert.deepEqual(w.asked(), ['a']);
   // Nothing runs at a: a desktop goes first again, the one that has waited longest. a keeps its second try for later.
   view = await w.step(2 * look); assert.deepEqual(w.asked(), ['a', 'b']); assert.equal(view.first, 'b');
@@ -264,7 +266,7 @@ test('a silent first desktop that stayed connected gives way after its idle time
   view = await w.step(look); assert.equal(view.state, 'stopped'); assert.deepEqual(view.stoppedBy, { desktopId: 'd', code: 'hash_mismatch' });
   w.say('e', 'failed', { code: 'install_failed' }); view = await w.step(look);
   assert.deepEqual(view.failed.map(item => item.desktopId), ['c', 'd', 'e']); assert.deepEqual(view.stoppedBy, { desktopId: 'd', code: 'hash_mismatch' });
-  assert.deepEqual(w.asked(), ['a', 'b', 'c', 'd', 'e'], 'a keeps its second try for after the stop');
+  assert.deepEqual(w.asked(), ['a', 'b', 'c', 'd', 'e'], 'a, in use, keeps its second try');
   assert.deepEqual(w.own(), [{ event: 'host_auto_update_stopped', actor: 'server', subject: 'd:2.0.0:hash_mismatch' }]);
   assert.deepEqual(JSON.parse(w.settings.get(hostAutoUpdateRoundSetting)).stoppedBy, { desktopId: 'd', code: 'hash_mismatch' });
   // Read back by a broker that starts again, and gone when an administrator turns the switch off and on.
