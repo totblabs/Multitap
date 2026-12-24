@@ -166,15 +166,18 @@ void main() {
     await session.start();
     await peer.accepted;
     peer.send(drive_fixture.ready);
-    expect(await _until(() => session.ready, const Duration(seconds: 5)), isTrue);
-    // From here the far end says nothing and answers nothing.
+    // From here the far end says nothing and answers nothing. The clock starts with the last word sent, not
+    // once this test has seen the session ready: on a busy machine that came 90 ms later, and the time left
+    // until the end then read as shorter than the rule allows (GitHub, 2026-12-25: 308 ms).
     final sinceQuiet = Stopwatch()..start();
+    expect(await _until(() => session.ready, const Duration(seconds: 5)), isTrue);
     expect(
       await _until(() => session.closed, const Duration(seconds: 10)),
       isTrue,
       reason: 'the socket stayed open on a dead line',
     );
-    // Asked after one silence, given up after another: never sooner.
+    // Asked after one silence, given up after another: never sooner. (A word heard within a quarter of the
+    // silence does not start the wait over, so the least is one and three quarters: 350 ms here.)
     expect(sinceQuiet.elapsed, greaterThan(silence * 2 - const Duration(milliseconds: 60)));
     expect(session.error, 'drive_transport_closed');
     // The end is one a session dials again after (channel_redial.dart).
