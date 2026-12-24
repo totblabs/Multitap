@@ -80,6 +80,23 @@ class _BulkHostUpdateDialogState extends State<BulkHostUpdateDialog> {
   Timer? _poll;
   bool _loading = true, _refreshing = false, _observationFailed = false;
   int _observationRevision = 0;
+
+  /// Where each row stands in the list: desktops that can be updated or are
+  /// being updated first, the others ("대상 아님") after them. A row's place
+  /// is decided the first time it is seen and kept, so nothing moves while
+  /// the updates run (a finished row stays where it was).
+  final _front = <String, bool>{};
+  List<BulkHostUpdateRow> _ordered(Iterable<BulkHostUpdateRow> rows) {
+    final first = <BulkHostUpdateRow>[], rest = <BulkHostUpdateRow>[];
+    for (final row in rows) {
+      final front = _front.putIfAbsent(
+        row.id,
+        () => row.phase != BulkHostPhase.unavailable,
+      );
+      (front ? first : rest).add(row);
+    }
+    return [...first, ...rest];
+  }
   bool get _observed =>
       widget.liveMachines != null || widget.refreshAssigned != null;
 
@@ -189,9 +206,9 @@ class _BulkHostUpdateDialogState extends State<BulkHostUpdateDialog> {
   @override
   Widget build(BuildContext context) {
     final p = AppPalette.of(context), controller = _controller;
-    final visibleRows =
-        controller?.rows.where((row) => row.assigned).toList() ??
-        const <BulkHostUpdateRow>[];
+    final visibleRows = controller == null
+        ? const <BulkHostUpdateRow>[]
+        : _ordered(controller.rows.where((row) => row.assigned));
     // By finger on a short screen (a phone on its side, very large text)
     // the title, the note and the buttons leave the list no room: the whole
     // dialog scrolls there, as the Android update panel does.
@@ -269,7 +286,9 @@ class _BulkHostUpdateDialogState extends State<BulkHostUpdateDialog> {
             // turn: it does not come and go between two requests (the rows
             // under it would move each time).
             if (controller.pacing ||
-                (controller.submitting && controller.pendingCount > 0))
+                (controller.submitting &&
+                    !controller.batching &&
+                    controller.pendingCount > 0))
               _notice(
                 p,
                 l10n.waitingNextRequestLeft(controller.pendingCount),
@@ -323,13 +342,21 @@ class _BulkHostUpdateDialogState extends State<BulkHostUpdateDialog> {
               ),
             ],
             // Not beside "모두 끝났어요": every request has its result then.
+            // The line that says closing is fine is shown once the broker
+            // has answered and nothing is left to send. Before that, closing
+            // could still lose something: desktops waiting their turn (a
+            // broker without the batch request), or a request the broker's
+            // limiter has not taken yet.
             if (controller.requestedCount > 0 &&
                 !(controller.finished &&
                     !controller.hasServerWork &&
                     controller.checkingCount == 0))
               AppDialog.message(
                 context,
-                l10n.requestServerAcceptedIsntFinished,
+                controller.submitting
+                    ? l10n.requestServerAcceptedIsntFinished
+                    : l10n.installsContinueAfterClosing,
+                key: const Key('bulk-host-continues'),
               ),
             if (controller.rebootCount > 0 || controller.checkingCount > 0)
               Padding(
@@ -366,10 +393,10 @@ class _BulkHostUpdateDialogState extends State<BulkHostUpdateDialog> {
             onPressed: _close,
             style: AppButtons.quiet(p),
             child: KeepAllText(
-              controller?.submitting == true ? l10n.stopRemainingRequestsClose : l10n.close,
+              controller?.stoppable == true ? l10n.stopRemainingRequestsClose : l10n.close,
             ),
           ),
-          if (controller?.submitting == true)
+          if (controller?.stoppable == true)
             OutlinedButton(
               key: const Key('bulk-host-stop'),
               onPressed: controller!.stopped ? null : controller.stopPending,

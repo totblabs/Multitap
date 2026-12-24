@@ -8961,6 +8961,12 @@ abstract class AppLocalizations {
   /// **'서버 접수는 설치 완료가 아니에요.\n각 데스크톱의 결과를 확인하세요.'**
   String get requestServerAcceptedIsntFinished;
 
+  /// No description provided for @installsContinueAfterClosing.
+  ///
+  /// In ko, this message translates to:
+  /// **'창을 닫아도 설치는 계속돼요.\n다시 열면 진행 상태가 보여요.'**
+  String get installsContinueAfterClosing;
+
   /// No description provided for @windowsRestartNeededCheckingResults.
   ///
   /// In ko, this message translates to:

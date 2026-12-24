@@ -46,6 +46,9 @@ Future<void> openBulk(
   bool administrator = false,
   BulkHostUpdateController Function(ProductRelease, List<DesktopMachine>)?
   controllerFactory,
+  // A row that is being updated shows a bar that never stops moving: such a
+  // window is given a fixed time instead of being waited for.
+  bool settle = true,
 }) async {
   await loadBulkFonts(tester);
   tester.view.devicePixelRatio = 1;
@@ -101,7 +104,12 @@ Future<void> openBulk(
     ),
   );
   await tester.tap(find.byKey(const Key('open-bulk')));
-  await tester.pumpAndSettle();
+  if (settle) {
+    await tester.pumpAndSettle();
+  } else {
+    await tester.pump();
+    await tester.pump(const Duration(milliseconds: 600));
+  }
 }
 
 /// Selects every available row and presses the button. The note above it
@@ -532,12 +540,17 @@ void main() {
       expect(api.calls, hasLength(1));
       expect(find.byKey(const Key('bulk-host-queue-wait')), findsOneWidget);
       expect(find.text('다음 요청을 기다리는 중 · 남은 1대'), findsOneWidget);
+      // A desktop still waits its turn in this window: closing would stop it.
+      expect(find.textContaining('서버 접수는 설치 완료가 아니에요'), findsOneWidget);
+      expect(find.textContaining('창을 닫아도 설치는 계속돼요'), findsNothing);
       first.complete(bulkState(operation: bulkOperation('accepted')));
       await tester.pump();
       await tester.pump();
       expect(api.calls, hasLength(2));
       expect(find.byKey(const Key('bulk-host-queue-wait')), findsNothing);
-      expect(find.textContaining('서버 접수는 설치 완료가 아니에요'), findsOneWidget);
+      // Every request has left: the line now says closing is fine.
+      expect(find.textContaining('서버 접수는 설치 완료가 아니에요'), findsNothing);
+      expect(find.textContaining('창을 닫아도 설치는 계속돼요'), findsOneWidget);
       machines.value = [
         for (final id in ['pve-149', 'pve-170'])
           bulkMachine(
@@ -555,6 +568,7 @@ void main() {
       expect(find.textContaining('→'), findsNothing);
       expect(find.textContaining('모두 끝났어요'), findsOneWidget);
       expect(find.textContaining('서버 접수는 설치 완료가 아니에요'), findsNothing);
+      expect(find.textContaining('창을 닫아도 설치는 계속돼요'), findsNothing);
       await tester.tap(find.byKey(const Key('bulk-host-close')));
       await tester.pumpAndSettle();
       expect(tester.takeException(), isNull);

@@ -296,6 +296,7 @@ void main() {
       int depth = 0,
       int backlog = 0,
       int stale = 0,
+      int? stood,
       int replaced = 0,
       int republished = 0,
       int backlogTakes = 0,
@@ -308,6 +309,7 @@ void main() {
       'presentLostDepth': depth,
       'presentLostBacklog': backlog,
       'presentLostStale': stale,
+      'presentLostStood': ?stood,
       'presentReplaced': replaced,
       'republishedFrames': republished,
       'backlogTakes': backlogTakes,
@@ -322,6 +324,7 @@ void main() {
       expect(first.pictures, 144, reason: 'a republish is the same picture again');
       expect(first.takes, 127);
       expect(first.lost, 14);
+      expect(first.lostStood, 0, reason: 'a runner that does not count it');
       expect(first.timed, 33);
       expect(first.timedMs, 254);
       final second = counters.read(totals(decoded: 300, hidden: 10, taken: 250, depth: 5, backlog: 21, stale: 1, replaced: 4, republished: 8, backlogTakes: 85, timed: 70, timedMs: 540.5))!;
@@ -333,6 +336,10 @@ void main() {
       expect(second.backlogTakes, 45);
       expect(second.timed, 37);
       expect(second.timedMs, closeTo(286.5, 1e-9));
+      // Of the standing backlog, what a queue cost that stood under takes on time: part of it, never added to it.
+      final stood = ShowCounters()..read(totals(backlog: 5, stood: 2));
+      final third = stood.read(totals(backlog: 12, stood: 5))!;
+      expect((third.lostBacklog, third.lostStood, third.lost), (7, 3, 7));
     });
 
     test('a new engine starts its totals again', () {
@@ -833,7 +840,7 @@ void main() {
       final window = StreamStatsWindow(firstPeriod: const Duration(seconds: 10));
       StreamStatsSample second({ShowTick? show, ShowReading? reading, FrameTally? frames, int? depth}) =>
           StreamStatsSample(width: 1920, height: 1080, show: show, showReading: reading, frames: frames, presentDepth: depth);
-      const full = ShowTick(pictures: 141, takes: 127, lostDepth: 2, lostBacklog: 11, lostStale: 1, replaced: 0, republished: 3, backlogTakes: 40, timed: 33, timedMs: 254.1);
+      const full = ShowTick(pictures: 141, takes: 127, lostDepth: 2, lostBacklog: 11, lostStale: 1, replaced: 0, republished: 3, backlogTakes: 40, timed: 33, timedMs: 254.1, lostStood: 4);
       const free = ShowTick(pictures: 144, takes: 144, lostDepth: 0, lostBacklog: 0, lostStale: 0, replaced: 1, republished: 0, backlogTakes: 10, timed: 9, timedMs: 50);
       final busy = FrameTally()..add(frame(0, 7700, 8000))..add(frame(8000, 7300, 9000));
       window.add(second(show: full, reading: const ShowReading(true, 129.9, 127), frames: busy, depth: 3), 1000000);
@@ -845,6 +852,7 @@ void main() {
       expect(report['shownPictures'], 426);
       expect(report['presentLostDepth'], 4);
       expect(report['presentLostBacklog'], 22);
+      expect(report['presentLostStood'], 8, reason: 'of the 22');
       expect(report['presentLostStale'], 2);
       expect(report['presentReplaced'], 1);
       expect(report['republishedFrames'], 6);
@@ -862,7 +870,7 @@ void main() {
       expect(report.keys.every(streamStatsFields.contains), isTrue);
       // The broker keeps every one of them.
       final server = File('../../server/src/client-diagnostics.mjs').readAsStringSync();
-      for (final key in ['shownPictures', 'presentLostDepth', 'presentLostBacklog', 'presentLostStale', 'presentReplaced', 'republishedFrames', 'backlogTakes', 'takeIntervals', 'takeIntervalUs', 'showReadings', 'showBehind', 'presentDepth', 'rasterFrames', 'rasterUs', 'rasterMaxUs', 'frameSpanUs', 'frameSpanMaxUs']) {
+      for (final key in ['shownPictures', 'presentLostDepth', 'presentLostBacklog', 'presentLostStood', 'presentLostStale', 'presentReplaced', 'republishedFrames', 'backlogTakes', 'takeIntervals', 'takeIntervalUs', 'showReadings', 'showBehind', 'presentDepth', 'rasterFrames', 'rasterUs', 'rasterMaxUs', 'frameSpanUs', 'frameSpanMaxUs']) {
         expect(server, contains("'$key'"), reason: 'the broker keeps $key');
         expect(streamStatsFields, contains(key));
         expect(report.containsKey(key), isTrue, reason: key);

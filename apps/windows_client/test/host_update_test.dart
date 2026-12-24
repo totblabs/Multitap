@@ -296,6 +296,141 @@ void main() {
   );
 
   test(
+    'The batch request names every desktop once and reads each answer by itself',
+    () async {
+      Map<String, Object?> view(String status) => {
+        'protocol': 'host-update-v1',
+        'batchProtocol': 'host-update-batch-v1',
+        'connected': true,
+        'supported': true,
+        'version': '0.2.58',
+        'latestVersion': '0.2.59',
+        'newer': true,
+        'available': false,
+        'sessionActive': false,
+        'operation': {'status': status, 'code': '', 'targetVersion': '0.2.59'},
+      };
+      final client = _ApiClient()
+        ..responses.add((
+          202,
+          {
+            'protocol': 'host-update-batch-v1',
+            'version': '0.2.59',
+            'results': [
+              {'desktopId': 'pve-149', 'started': true, 'hostUpdate': view('dispatched')},
+              {'desktopId': 'pve-150', 'started': false, 'code': 'desktop_busy', 'reason': 'other_user'},
+              {'desktopId': 'pve-151', 'started': false, 'code': 'host_offline'},
+              // Not answers: a desktop that was not asked, a second answer,
+              // free text, a view of another version, no word either way.
+              {'desktopId': 'pve-999', 'started': true, 'hostUpdate': view('dispatched')},
+              {'desktopId': 'pve-149', 'started': false, 'code': 'host_offline'},
+              {'desktopId': 'pve-152', 'started': false, 'code': 'Host said: no'},
+              {
+                'desktopId': 'pve-153',
+                'started': true,
+                'hostUpdate': {
+                  ...view('dispatched'),
+                  'operation': {'status': 'dispatched', 'targetVersion': '0.2.58'},
+                },
+              },
+              {'desktopId': 'pve-154'},
+              'pve-155',
+              // Stored without ending another account's connection.
+              {
+                'desktopId': 'pve-156',
+                'started': true,
+                'waitsFor': 'other_user',
+                'hostUpdate': view('waiting'),
+              },
+              // Any other word there says nothing.
+              {
+                'desktopId': 'pve-157',
+                'started': true,
+                'waitsFor': 'somebody',
+                'hostUpdate': view('waiting'),
+              },
+            ],
+          },
+        ))
+        ..responses.add((202, {'protocol': 'host-update-v1', 'version': '0.2.59', 'results': []}))
+        ..responses.add((
+          429,
+          {
+            'error': {'code': 'too_many_host_update_attempts', 'message': 'x'},
+          },
+        ));
+      final api = HttpBrokerApi(
+        origin: Uri.parse('https://cloud.example.com'),
+        client: client,
+      );
+      expect(api.hostUpdateBatch, isTrue);
+      final ids = [for (var id = 149; id <= 157; id++) 'pve-$id'];
+      final answers = await api.requestHostUpdates(
+        'qa-token',
+        ids,
+        '0.2.59',
+        disconnectSessions: true,
+      );
+      final request = client.requests.single;
+      expect(request.method, 'POST');
+      expect(request.uri.path, '/api/v1/host-updates');
+      expect(jsonDecode(request.body.toString()), {
+        'version': '0.2.59',
+        'disconnectSessions': true,
+        'desktopIds': ids,
+      });
+      expect(
+        request.headers.values[HttpHeaders.authorizationHeader],
+        'Bearer qa-token',
+      );
+      expect(answers.keys, ['pve-149', 'pve-150', 'pve-151', 'pve-156', 'pve-157']);
+      expect(
+        [for (final answer in answers.values) answer.waitsForOtherUser],
+        [false, false, false, true, false],
+      );
+      expect(answers['pve-156']!.state!.operation!.status, 'waiting');
+      expect(answers['pve-149']!.state!.operation!.status, 'dispatched');
+      expect(answers['pve-149']!.state!.batch, isTrue);
+      expect(answers['pve-149']!.code, isNull);
+      expect(
+        (answers['pve-150']!.state, answers['pve-150']!.code, answers['pve-150']!.reason),
+        (null, 'desktop_busy', 'other_user'),
+      );
+      expect((answers['pve-151']!.code, answers['pve-151']!.reason), ('host_offline', null));
+      // An answer that does not name the protocol is not read as a list.
+      await expectLater(
+        api.requestHostUpdates('qa-token', ['pve-149'], '0.2.59'),
+        throwsA(isA<BrokerException>().having((e) => e.code, 'code', 'invalid_response')),
+      );
+      await expectLater(
+        api.requestHostUpdates('qa-token', ['pve-149'], '0.2.59'),
+        throwsA(
+          isA<BrokerException>()
+              .having((e) => e.status, 'status', 429)
+              .having((e) => e.code, 'code', 'too_many_host_update_attempts'),
+        ),
+      );
+      // Nothing is sent for a list the broker would refuse whole.
+      expect(client.requests.length, 3);
+      for (final bad in [
+        <String>[],
+        ['pve-149', 'pve-149'],
+        [for (var id = 0; id < 257; id++) 'pve-$id'],
+      ]) {
+        await expectLater(
+          api.requestHostUpdates('qa-token', bad, '0.2.59'),
+          throwsA(isA<BrokerException>()),
+        );
+      }
+      await expectLater(
+        api.requestHostUpdates('qa-token', ['pve-149'], 'latest'),
+        throwsA(isA<BrokerException>()),
+      );
+      expect(client.requests.length, 3);
+    },
+  );
+
+  test(
     'The favourite call is a PUT of the flag and returns the saved value',
     () async {
       final client = _ApiClient()

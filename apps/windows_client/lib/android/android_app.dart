@@ -437,7 +437,8 @@ class _StartFlow {
 
 /// Host 일괄 업데이트's requests: none once the sign-in that opened the
 /// dialog is no longer the current one. The broker authorizes each request.
-class _OwnedHostUpdateApi implements HostUpdateBrokerApi {
+class _OwnedHostUpdateApi
+    implements HostUpdateBrokerApi, HostUpdateBatchBrokerApi {
   _OwnedHostUpdateApi(this.api, this.owner);
   final HostUpdateBrokerApi api;
   final bool Function() owner;
@@ -452,6 +453,32 @@ class _OwnedHostUpdateApi implements HostUpdateBrokerApi {
     return api.requestHostUpdate(
       token,
       desktopId,
+      version,
+      disconnectSessions: disconnectSessions,
+    );
+  }
+
+  @override
+  bool get hostUpdateBatch {
+    final Object inner = api;
+    return inner is HostUpdateBatchBrokerApi && inner.hostUpdateBatch;
+  }
+
+  @override
+  Future<Map<String, HostUpdateBatchResult>> requestHostUpdates(
+    String token,
+    List<String> desktopIds,
+    String version, {
+    bool disconnectSessions = false,
+  }) async {
+    if (!owner()) throw const BrokerException('session_expired', 401);
+    final Object inner = api;
+    if (inner is! HostUpdateBatchBrokerApi || !inner.hostUpdateBatch) {
+      throw const BrokerException('not_found', 404);
+    }
+    return inner.requestHostUpdates(
+      token,
+      desktopIds,
       version,
       disconnectSessions: disconnectSessions,
     );

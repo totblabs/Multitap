@@ -71,12 +71,13 @@ const streamStatsNumeric = [...Object.keys(observabilityDiagnosticBounds), 'samp
   'textureWaitUs', 'textureUploadUs', 'queuedFrames', 'skippedFrames', 'texturePath', 'displayHz',
   // show-rate-v1 (client lib/data/show_rate.dart), counts of the window unless said: real pictures that arrived for
   // showing; those never shown, by the rule that dropped them (a full queue, a standing backlog, a wait over 0.1 s);
+  // (presentLostStood: of presentLostBacklog, those a queue cost that stood a quarter second under takes on time);
   // waiting frames a lossless republish replaced or that were one, and publications that were a republish; takes that
   // left a picture waiting, takes that followed such a one without a pause and the mean time between the two (us; its
   // inverse is the most pictures a second the PC drew); readings the rule judged and those it found the PC behind in;
   // the present queue's depth. Then Flutter's own frames as its engine reported them: how many, the raster thread's
   // mean and longest time for one, and the mean and longest time from a frame's start to its end (us).
-  'shownPictures', 'presentLostDepth', 'presentLostBacklog', 'presentLostStale', 'presentReplaced', 'republishedFrames', 'backlogTakes', 'takeIntervals', 'takeIntervalUs',
+  'shownPictures', 'presentLostDepth', 'presentLostBacklog', 'presentLostStood', 'presentLostStale', 'presentReplaced', 'republishedFrames', 'backlogTakes', 'takeIntervals', 'takeIntervalUs',
   'showReadings', 'showBehind', 'presentDepth', 'rasterFrames', 'rasterUs', 'rasterMaxUs', 'frameSpanUs', 'frameSpanMaxUs',
   // The client PC's Wi-Fi while the stream runs: 0 no connected Wi-Fi adapter, 1 streaming mode on and
   // background scans off, 2 one of the two, 3 neither; the Win32 code of a refusal; scans in the window.
