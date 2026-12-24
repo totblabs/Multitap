@@ -922,7 +922,8 @@ class ServiceBridge final : public AgentBridge {
       std::string caps;
       try { caps = capabilities(); } catch (...) { ok = false; reason = "worker_failed"; caps = "{\"service\":true,\"interactiveSession\":false,\"streaming\":false,\"rdpSupported\":false,\"rdpEnabled\":false,\"virtualDisplayReady\":false,\"virtualMonitorControl\":false,\"monitors\":[]}"; }
       // v2 count detail (fixed codes, like action 210 for a stream start):
-      // stage = raw v2 stage, error = displayV2ForeignCode at stage 8,
+      // stage = raw v2 stage, error = displayV2ForeignCode at stage 8 and, from
+      // 1000000 on at stage 7, the capture check's last look (displayV2CaptureCode),
       // monitors = active other displays before the change (console included),
       // active = console positively identified, changed = Windows activated a
       // display that was inactive before, recovery = the snapshot was restored
@@ -2707,11 +2708,14 @@ inline DisplayV2Access windowsDisplayV2CountAccess(HANDLE pipe,std::atomic<bool>
 }
 // Bounded wait (no display change) until GDI/capture lists exactly the owned
 // outputs at their SDK sizes, output 0 primary, each one selectable alone.
-inline std::optional<DisplayState> displayV2CountCapture(std::span<const NativeDisplayTarget> targets,const std::function<DisplayState()>& probe){
-  const auto until=GetTickCount64()+2500;
+// [look]: what the last look saw when none was right (displayV2CaptureCode).
+inline std::optional<DisplayState> displayV2CountCapture(std::span<const NativeDisplayTarget> targets,const std::function<DisplayState()>& probe,uint32_t* look=nullptr,uint64_t waitMs=2500){
+  const auto until=GetTickCount64()+waitMs;DisplayV2CaptureLook last;
   for(;;){
     try{
+      last=DisplayV2CaptureLook{};
       const auto display=probe();
+      last=DisplayV2CaptureLook{true,display.installed&&display.deviceReady,display.standby,display.active,display.configurationPending,display.recoveryRequired,display.standbyMiss,display.monitors.size(),display.error};
       // A count at rest (DisplaySessionV2::countAtRest) leaves the outputs off:
       // standby with exactly the new outputs at their sizes; nothing to capture.
       if(display.standby&&!display.active&&display.monitors.size()==targets.size()&&std::all_of(targets.begin(),targets.end(),[&](const auto& target){
@@ -2726,7 +2730,7 @@ inline std::optional<DisplayState> displayV2CountCapture(std::span<const NativeD
         if(all)return display;
       }
     }catch(...){ }
-    if(GetTickCount64()>=until)return {};Sleep(50);
+    if(GetTickCount64()>=until){if(look)*look=displayV2CaptureCode(last);return {};}Sleep(50);
   }
 }
 inline void configureWorkerDisplays(HANDLE pipe, const Json& request, std::atomic<bool>& stopped, std::mutex& writeMutex, WorkerDisplayAccess access = nativeWorkerDisplayAccess()) {
@@ -2756,16 +2760,16 @@ inline void configureWorkerDisplays(HANDLE pipe, const Json& request, std::atomi
           nativeApplied=true;
           const int64_t remaining=workerResizeDeadline(request,streamMonotonicMillis())-streamMonotonicMillis();
           const auto eligible=[&]{return !stopped&&access.interactive()&&access.privileged();};
-          std::optional<DisplayState> confirmed;
+          std::optional<DisplayState> confirmed;uint32_t captureLook=0;
           auto v2=windowsDisplayV2CountAccess(pipe,stopped,writeMutex,eligible,5000);
-          v2.usable=[&](std::span<const NativeDisplayTarget> targets){confirmed=displayV2CountCapture(targets,access.probe);return confirmed.has_value();};
+          v2.usable=[&](std::span<const NativeDisplayTarget> targets){captureLook=0;confirmed=displayV2CountCapture(targets,access.probe,&captureLook);return confirmed.has_value();};
           DisplayV2Result changed;
           try{
             // Budget: change, then the previous SDK count (RPC) and a restore.
             DisplaySessionV2 session(std::move(v2));
             changed=session.count("count-"+key.id,size_t(count),false,GetTickCount64()+uint64_t(std::max<int64_t>(remaining-15000,1000)),10000);
           }catch(...){changed.ok=false;if(!changed.stage)changed.stage=displayV2Stage::internal;}
-          const auto diagnostic=displayV2CountDiagnostic(changed);
+          const auto diagnostic=displayV2CountDiagnostic(changed,captureLook);
           ok=changed.ok;reason=ok?"":"display_configuration_failed";nativeStage=diagnostic.stage;nativeError=diagnostic.error;v2Fields=displayV2CountDiagnosticFields(diagnostic);
           display=ok&&confirmed?*confirmed:access.probe();
         }else if(access.nativeProvider()){
