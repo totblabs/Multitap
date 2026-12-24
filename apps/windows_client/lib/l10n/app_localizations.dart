@@ -19878,8 +19878,14 @@ abstract class AppLocalizations {
   /// No description provided for @frameRateAutoHint.
   ///
   /// In ko, this message translates to:
-  /// **'자동은 보는 모니터의 주사율까지 올려요.'**
-  String get frameRateAutoHint;
+  /// **'자동은 모니터 주사율 {top} Hz까지 올려요.'**
+  String frameRateAutoHint(Object top);
+
+  /// No description provided for @frameRateDesktopTop.
+  ///
+  /// In ko, this message translates to:
+  /// **'이 데스크톱은 {top} fps까지 보내요.'**
+  String frameRateDesktopTop(Object top);
 
   /// No description provided for @appClosedUnexpectedly.
   ///

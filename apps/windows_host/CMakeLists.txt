@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.20)
-project(MultitapHost VERSION 1.1.96 LANGUAGES CXX)
+project(MultitapHost VERSION 1.1.98 LANGUAGES CXX)
 # No build-machine folder in the programs (__FILE__, std::source_location); before any target.
 include(../../native/cmake/msvc-source-paths.cmake)
 option(MULTITAP_SIGNIN_BACKEND "Compile the broker-admitted signin backend (machine preference defaults ON)" OFF)
@@ -191,6 +191,12 @@ add_executable(MultitapHostEncoderBenchmark EXCLUDE_FROM_ALL src/encoder_benchma
 target_include_directories(MultitapHostEncoderBenchmark PRIVATE ../windows_client/windows/runner)
 target_link_libraries(MultitapHostEncoderBenchmark PRIVATE host_engine)
 target_compile_options(MultitapHostEncoderBenchmark PRIVATE /W4 /WX /permissive- /EHsc /utf-8)
+# encoder-rate-v1: what the GPU encoder answers to a size and a frame rate, what it holds, and whether the app's
+# decoder takes the stream; measurement only, not a test.
+add_executable(MultitapHostEncoderRateProbe EXCLUDE_FROM_ALL src/encoder_rate_probe.cpp ../windows_client/windows/runner/remote_decoder.cpp)
+target_include_directories(MultitapHostEncoderRateProbe PRIVATE ../windows_client/windows/runner)
+target_link_libraries(MultitapHostEncoderRateProbe PRIVATE host_engine)
+target_compile_options(MultitapHostEncoderRateProbe PRIVATE /W4 /WX /permissive- /EHsc /utf-8)
 # connect-timing-v1: one-time stream setup costs (encoder, client decoder, process launch).
 add_executable(MultitapHostConnectStartBenchmark EXCLUDE_FROM_ALL src/connect_start_benchmark.cpp ../windows_client/windows/runner/remote_decoder.cpp)
 target_include_directories(MultitapHostConnectStartBenchmark PRIVATE ../windows_client/windows/runner)
@@ -668,6 +674,10 @@ target_compile_options(MultitapHostUdpProbeLoopbackTest PRIVATE /W4 /WX /permiss
 # host-route-v1: the Broker's in-network address offer, parsing and the fallback to DNS.
 add_executable(MultitapHostBrokerRouteTest EXCLUDE_FROM_ALL src/broker_route_test.cpp)
 target_compile_options(MultitapHostBrokerRouteTest PRIVATE /W4 /WX /permissive- /EHsc /utf-8)
+# host-route-v2: a side channel's WinHTTP dial through the route, against a listener on this PC.
+add_executable(MultitapHostBrokerRouteDialTest EXCLUDE_FROM_ALL src/broker_route_dial_test.cpp)
+target_link_libraries(MultitapHostBrokerRouteDialTest PRIVATE host_engine winhttp crypt32 advapi32 shell32 normaliz ws2_32)
+target_compile_options(MultitapHostBrokerRouteDialTest PRIVATE /W4 /WX /permissive- /EHsc /utf-8)
 # UDP media core (native/windows_video/udp_media*.hpp): vectors, framing, repair logic and a simulated link. No sockets.
 add_executable(MultitapHostUdpMediaTest EXCLUDE_FROM_ALL src/udp_media_test.cpp)
 # The UDP media core and the bitrate controller in one loop over a modelled link (a rate, a queue, a round trip).

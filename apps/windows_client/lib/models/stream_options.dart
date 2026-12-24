@@ -19,7 +19,14 @@ enum StreamBitrateMode { fixed, auto }
 bool validStreamFps(int fps) => fps == 30 || (fps >= 60 && fps <= 240);
 
 /// The frame rates a connection can be held to (StreamOptions.rateCap).
-const streamRateCaps = [120, 90, 60];
+const streamRateCaps = [165, 144, 120, 90, 60];
+
+/// The highest frame rate a connection shown on a monitor of [viewHz] can run
+/// at on a desktop whose Host takes [hostFps] (DesktopMachine.maxStreamFps):
+/// what 자동 goes up to, and the highest [streamRateCaps] value that can be
+/// chosen there.
+int streamRateTop(int viewHz, int hostFps) =>
+    (viewHz < hostFps ? viewHz : hostFps).clamp(60, 240);
 
 class StreamOptions {
   // Product name; existing stream/media-epoch-v1 negotiation stays compatible.
@@ -64,7 +71,7 @@ class StreamOptions {
 
   /// The user's ceiling on the frame rate, never sent: 0 lets a connection go
   /// up to the viewing display's rate where the Host and the decoder take it
-  /// (the default); 60, 90 or 120 holds it there. [fps] is what the request
+  /// (the default); a value of [streamRateCaps] holds it there. [fps] is what the request
   /// carries: 30, 60, or the rate a connection was admitted at.
   final int rateCap;
 

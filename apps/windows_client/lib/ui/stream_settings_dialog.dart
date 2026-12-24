@@ -3,6 +3,8 @@ import 'dart:async';
 import 'package:flutter/material.dart';
 
 import '../data/decode_settings.dart';
+import '../data/stream_capacity.dart'
+    show fastestRefreshRate, viewRefreshRate;
 import '../models/desktop_machine.dart';
 import '../models/stream_options.dart';
 import 'app_dialog.dart';
@@ -115,8 +117,27 @@ class _StreamSettingsBodyState extends State<StreamSettingsBody> {
   late final StreamOptions _base = widget.initialOptions.forMonitors(
     widget.machine.monitors,
   );
-  // The frame rate choice: 0 (the monitor's rate), 120, 90, 60 or 30.
+  // The frame rate choice: 0 (the monitor's rate), a streamRateCaps value or 30.
   late int _rate = widget.initialOptions.rateChoice;
+  // The refresh rate the picture can be shown at; null until the window
+  // answered. A connection's own panel asks for its window's monitor. Before
+  // a connection the desktop's window is not there yet and can open on
+  // another monitor than the launcher's, so the PC's fastest monitor counts.
+  int? _viewHz;
+  // What a connection from here can run at: a higher value cannot be chosen.
+  int get _top => streamRateTop(_viewHz ?? 60, widget.machine.maxStreamFps);
+
+  @override
+  void initState() {
+    super.initState();
+    (widget.connected
+            ? viewRefreshRate(_base.monitor == 'all')
+            : fastestRefreshRate())
+        .then((hz) {
+          if (mounted) setState(() => _viewHz = hz);
+        });
+  }
+
   // What the summary says of it: the rate this connection runs at while the
   // choice is its own, else the choice.
   String get _rateText => widget.connected && _rate == _base.rateChoice
@@ -262,13 +283,14 @@ class _StreamSettingsBodyState extends State<StreamSettingsBody> {
           ),
           const SizedBox(height: 8),
           // 자동 is the monitor's rate; a number holds the stream at that many
-          // frames a second at most. Five choices in the panel's width: the
-          // unit is in the label above, and the sides are narrower.
+          // frames a second at most. A number the monitor or the desktop does
+          // not take cannot be pressed. Seven choices in the panel's width:
+          // the unit is in the label above, and the sides are narrower.
           SegmentedButton<int>(
             key: const Key('stream-rate'),
             style: choiceStyle.copyWith(
               padding: const WidgetStatePropertyAll(
-                EdgeInsets.symmetric(horizontal: 4, vertical: 10),
+                EdgeInsets.symmetric(horizontal: 2, vertical: 10),
               ),
             ),
             expandedInsets: EdgeInsets.zero,
@@ -281,6 +303,7 @@ class _StreamSettingsBodyState extends State<StreamSettingsBody> {
               for (final rate in const [...streamRateCaps, 30])
                 ButtonSegment(
                   value: rate,
+                  enabled: rate <= _top,
                   label: KeepAllText('$rate', key: Key('stream-rate-$rate')),
                 ),
             ],
@@ -289,7 +312,11 @@ class _StreamSettingsBodyState extends State<StreamSettingsBody> {
           ),
           const SizedBox(height: 6),
           KeepAllText(
-            l10n.frameRateAutoHint,
+            // Which side sets the top: the desktop where its Host takes less
+            // than the monitor shows.
+            widget.machine.maxStreamFps < (_viewHz ?? 60)
+                ? l10n.frameRateDesktopTop(_top)
+                : l10n.frameRateAutoHint(_top),
             key: const Key('stream-rate-hint'),
             style: uiText(size: 12, height: 1.5, color: p.muted),
           ),
