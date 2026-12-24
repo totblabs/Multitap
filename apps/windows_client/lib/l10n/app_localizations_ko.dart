@@ -5219,6 +5219,10 @@ class AppLocalizationsKo extends AppLocalizations {
       '서버 접수는 설치 완료가 아니에요.\n각 데스크톱의 결과를 확인하세요.';
 
   @override
+  String get installsContinueAfterClosing =>
+      '창을 닫아도 설치는 계속돼요.\n다시 열면 진행 상태가 보여요.';
+
+  @override
   String windowsRestartNeededCheckingResults(
     Object rebootCount,
     Object checkingCount,
@@ -11500,7 +11504,14 @@ class AppLocalizationsKo extends AppLocalizations {
   String get frameRateMonitor => '모니터 주사율';
 
   @override
-  String get frameRateAutoHint => '자동은 보는 모니터의 주사율까지 올려요.';
+  String frameRateAutoHint(Object top) {
+    return '자동은 모니터 주사율 $top Hz까지 올려요.';
+  }
+
+  @override
+  String frameRateDesktopTop(Object top) {
+    return '이 데스크톱은 $top fps까지 보내요.';
+  }
 
   @override
   String get appClosedUnexpectedly => '앱이 갑자기 꺼졌던 기록';
@@ -11516,4 +11527,17 @@ class AppLocalizationsKo extends AppLocalizations {
 
   @override
   String get faultOffset => '오류 위치';
+
+  @override
+  String get frameRateMatched => 'FPS 맞춤';
+
+  @override
+  String frameRateMatchedValue(Object rate) {
+    return 'PC가 그리는 속도에 맞춤 ($rate)';
+  }
+
+  @override
+  String frameRateLearnedHint(Object top) {
+    return '자동은 PC가 그리는 속도에 맞춰 $top fps까지 올려요.';
+  }
 }

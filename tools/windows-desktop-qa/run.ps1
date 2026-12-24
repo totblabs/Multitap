@@ -5,7 +5,7 @@
 #   $env:MULTITAP_THROWAWAY_MACHINE = 'yes'; run.ps1 -Installer <MultitapHost-x.y.z.exe> -Out <folder> [-From <an earlier MultitapHost-x.y.z.exe>] [-App <Multitap-x.y.z.exe> [-AppRounds n | -Devices folders,printing]] [-Before <an earlier MultitapHost-x.y.z.exe>] [-SoakMinutes n] [-Seed n] [-SoakOnly <names of actions>] [-RemoveAfter seconds]
 # Writes <Out>\result.json (one row for each step) and pictures of the screen. Never run it on a machine somebody uses:
 # it installs a display driver and, with the Host's own consent step, the certificate that driver is signed with.
-param([Parameter(Mandatory)][string]$Installer, [Parameter(Mandatory)][string]$Out, [string]$From = '', [string]$Catalog = '', [string]$App = '', [int]$AppRounds = 0, [string]$Before = '', [int]$SoakMinutes = 0, [int]$Seed = 1, [string]$SoakOnly = '', [int]$RemoveAfter = 0, [ValidatePattern('^((folders|printing|defaults)(,(folders|printing|defaults))*)?$')][string]$Devices = '')
+param([Parameter(Mandatory)][string]$Installer, [Parameter(Mandatory)][string]$Out, [string]$From = '', [string]$Catalog = '', [ValidateSet('console', 'app')][string]$Via = 'console', [string]$App = '', [int]$AppRounds = 0, [string]$Before = '', [int]$SoakMinutes = 0, [int]$Seed = 1, [string]$SoakOnly = '', [int]$RemoveAfter = 0, [ValidatePattern('^((folders|printing|defaults)(,(folders|printing|defaults))*)?$')][string]$Devices = '')
 $ErrorActionPreference = 'Stop'
 # GitHub starts this below normal priority, and what it starts inherits that: not what a person gets.
 (Get-Process -Id $PID).PriorityClass = 'Normal'
@@ -96,7 +96,7 @@ if ($From -and $Catalog) {
 }
 $env:PROBE_DEVICES = $Devices; $broker = Start-Process node -ArgumentList (@("`"$here\server.mjs`"", $origin, $uuid, ([Uri]$control).Port) + @(if ($App) { 'line' })) -RedirectStandardOutput (Join-Path $Out 'server.log') -RedirectStandardError (Join-Path $Out 'server-errors.log') -PassThru -WindowStyle Hidden
 $broker.PriorityClass = 'High'
-$screen = $null; $sampler = $null; $waiting = $null
+$screen = $null; $sampler = $null; $waiting = $null; $loads = $null
 try {
   $null = Step 'server' { (Wait-For 'the server' 30 { Invoke-RestMethod "$origin/healthz" }).version }
   # What an earlier version left behind when it was removed must not stay either (the last step looks).
@@ -148,11 +148,11 @@ try {
       $null = Step 'update' {
         $null = Wait-For 'the stream to watch' 60 { Test-Path (Join-Path $Out 'watch-ready') }
         if ($offered) {
-          $asked = Invoke-RestMethod -Method Post "$control/update?version=$($offered[0].version)"; if ($asked.status -ne 202 -or -not $asked.body.results[0].started) { throw ($asked | ConvertTo-Json -Compress -Depth 6) }
+          $asked = Invoke-RestMethod -Method Post "$control/update?version=$($offered[0].version)&via=$Via"; if ($asked.status -ne 202 -or -not $asked.body.results[0].started) { throw ($asked | ConvertTo-Json -Compress -Depth 6) }
           $done = Wait-For 'the end of the update' 300 { $v = Invoke-RestMethod "$control/update"; if ($v.steps -and $v.steps[-1].status -in 'completed', 'failed', 'rejected', 'unknown', 'expired') { $v } }
           $installing = @($done.steps | Where-Object status -eq 'installing'); $gone = @($installing | Where-Object { -not $_.host })[0]; $last = $done.steps[-1]
           if ($last.status -ne 'completed' -or $last.code) { throw ($done.steps | ConvertTo-Json -Compress) }
-          return [ordered]@{ asked = $true; downloadedMs = $installing[0].ms; goneMs = $gone.ms; backMs = $last.ms; watchedAtInstall = $installing[0].sessions; version = (Get-Item (Join-Path $bin 'MultitapHost.exe')).VersionInfo.ProductVersion; driver = (Invoke-Host @{ action = 'prerequisiteStatus' }).prerequisites.display.state; steps = $done.steps }
+          return [ordered]@{ asked = $true; via = $Via; downloadedMs = $installing[0].ms; goneMs = $gone.ms; backMs = $last.ms; watchedAtInstall = $installing[0].sessions; version = (Get-Item (Join-Path $bin 'MultitapHost.exe')).VersionInfo.ProductVersion; driver = (Invoke-Host @{ action = 'prerequisiteStatus' }).prerequisites.display.state; steps = $done.steps }
         }
         $at = Get-Date; $setup = Start-Process $Installer -PassThru; if (-not $setup.WaitForExit(600000)) { Save-Screen 'update-waiting'; $setup.Kill(); throw 'the installer did not end within 10 minutes' }
         $took = [int]((Get-Date) - $at).TotalSeconds; if ($setup.ExitCode -ne 0) { throw "exit code $($setup.ExitCode)" }
@@ -168,6 +168,8 @@ try {
       Stop-Process -Id $screen.Id -Force
       $screen = Start-Process powershell.exe -ArgumentList '-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', "`"$here\screen.ps1`"", '-Out', "`"$Out`"", '-Small' -PassThru -WindowStyle Hidden -RedirectStandardError (Join-Path $Out 'screen-errors.txt')
       if ($AppRounds -gt 0) { $sampler = Start-Process powershell.exe -ArgumentList '-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', "`"$here\sampler.ps1`"", '-Out', "`"$Out`"", '-Broker', $broker.Id -PassThru -WindowStyle Hidden }
+      # Which programs take the processor while the devices are used (load.txt, every two seconds): a step that is slow here says so by itself, not why.
+      if ($Devices) { $loads = Start-Process powershell.exe -ArgumentList '-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', "`"$here\..\windows-app-qa\load.ps1`"", '-Out', "`"$Out`"" -PassThru -WindowStyle Hidden }
       . (Join-Path $here '..\windows-app-qa\app.ps1'); . (Join-Path $here 'with-app.ps1')
     }
     if ($SoakMinutes -gt 0) {
@@ -204,7 +206,7 @@ try {
 } finally {
   if (-not (Test-Path (Join-Path $Out 'host-log.json'))) { try { (Invoke-Host @{ action = 'logs' } 30) | ConvertTo-Json -Depth 8 | Set-Content (Join-Path $Out 'host-log.json') -Encoding UTF8 } catch { "no Host log: $_" } }
   try { Invoke-RestMethod "$control/state" | ConvertTo-Json -Depth 10 | Set-Content (Join-Path $Out 'state-end.json') -Encoding UTF8 } catch { }
-  foreach ($p in $waiting, $sampler, $screen, $broker) { if ($p -and -not $p.HasExited) { Stop-Process -Id $p.Id -Force } }
+  foreach ($p in $waiting, $sampler, $loads, $screen, $broker) { if ($p -and -not $p.HasExited) { Stop-Process -Id $p.Id -Force } }
   Get-ChildItem $env:TEMP -Directory -Filter 'MultitapHostSetup-*' -ErrorAction SilentlyContinue | ForEach-Object { Get-ChildItem $_.FullName -Filter *.log | Copy-Item -Destination $Out }
   Get-WinEvent -FilterHashtable @{ LogName = 'System', 'Application'; Level = 1, 2; StartTime = $began } -ErrorAction SilentlyContinue | Select-Object TimeCreated, ProviderName, Id, Message | ConvertTo-Json -Depth 3 | Set-Content (Join-Path $Out 'windows-errors.json') -Encoding UTF8
 }

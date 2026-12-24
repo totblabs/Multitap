@@ -20,13 +20,18 @@ function Fill-Screen { $null = Wait-For 'the whole screen' 15 { $w = Session-Win
 # The picture as the app saw it over half a minute.
 function Measure-Picture([DateTime]$since, [int]$seconds) {
   $row = Wait-For 'what the app says about its picture' $seconds { App-Rows $since | Where-Object { $_.values.windowMs -ge 20000 -and [string]::CompareOrdinal($_.time, $since.ToUniversalTime().AddMilliseconds($_.values.windowMs).ToString('yyyy-MM-ddTHH:mm:ss.fffZ')) -ge 0 } | Select-Object -Last 1 }
-  $v = $row.values; $short = [ordered]@{}; foreach ($n in 'windowMs', 'width', 'height', 'decodeFps10', 'textureFps10', 'captureFps10', 'receiveKbps', 'targetKbps', 'rttMs', 'rttMaxMs', 'videoGapMaxMs', 'hostWorkUs', 'encodeUs', 'decodeUs', 'publishDelayUs', 'udpProbe', 'udpRttP50Ms', 'udpLossPct', 'udpActivePath', 'udpFallbacks', 'udpGaps', 'udpKeyRequests', 'losslessTiles', 'appCpuPct10', 'systemCpuPct10') { if ($null -ne $v.$n) { $short[$n] = $v.$n } }
+  $v = $row.values; $short = [ordered]@{}; foreach ($n in 'windowMs', 'width', 'height', 'decodeFps10', 'textureFps10', 'captureFps10', 'receiveKbps', 'targetKbps', 'rttMs', 'rttMaxMs', 'videoGapMaxMs', 'hostWorkUs', 'encodeUs', 'decodeUs', 'publishDelayUs', 'udpProbe', 'udpRttP50Ms', 'udpLossPct', 'udpActivePath', 'udpFallbacks', 'udpGaps', 'udpKeyRequests', 'losslessTiles', 'appCpuPct10', 'systemCpuPct10', 'fpsTarget', 'displayHz', 'presentDepth', 'shownPictures', 'presentLostDepth', 'presentLostBacklog', 'presentLostStood', 'presentLostStale', 'presentReplaced', 'republishedFrames', 'backlogTakes', 'takeIntervals', 'takeIntervalUs', 'showReadings', 'showBehind', 'rasterFrames', 'rasterUs', 'rasterMaxUs', 'frameSpanUs', 'frameSpanMaxUs') { if ($null -ne $v.$n) { $short[$n] = $v.$n } }
+  # Why the connection asked its rate (app 1.1.90 on): the monitor, the desktop's limit, what this PC learned.
+  $ready = Invoke-RestMethod "$control/events" | ForEach-Object { $_ } | Where-Object { $_.event -eq 'streamReady' -and $null -ne $_.values.rateAsked } | Select-Object -Last 1
+  if ($ready) { $short['rate'] = "asked $($ready.values.rateAsked), monitor $($ready.values.rateDisplay), desktop $($ready.values.rateCeiling), fixed $($ready.values.rateCap), learned $($ready.values.rateLearned)" }
   $short
 }
 # At least 10 new pictures a second, on UDP.
 function Good-Picture([DateTime]$since, [int]$seconds) {
   $v = Measure-Picture $since $seconds; $said = $v | ConvertTo-Json -Compress
-  if ($v.decodeFps10 -lt 100) { throw "too few pictures: $said" }; if ($v.udpActivePath -ne 1) { throw "not on UDP: $said" }; $v
+  if ($v.decodeFps10 -lt 100) { throw "too few pictures: $said" }; if ($v.udpActivePath -ne 1) { throw "not on UDP: $said" }
+  # From app 1.1.90 the app counts the pictures it showed, and the server keeps the count.
+  if ([version]((Get-Item $app).VersionInfo.ProductVersion -replace '\+.*') -ge [version]'1.1.90' -and -not ($v.shownPictures -gt 0)) { throw "no count of shown pictures: $said" }; $v
 }
 # The same over a bad line, with a picture that needs real data. The connection must stay the one it was.
 function Over-Line([string]$name, [int]$fps) {

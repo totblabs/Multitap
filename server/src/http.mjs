@@ -30,7 +30,7 @@ import { DesktopEvents } from './desktop-events.mjs';
 import { CatalogWatch } from './catalog-watch.mjs';
 import { HostRequests } from './host-requests.mjs';
 import { receiveClientDiagnostics } from './client-diagnostics.mjs';
-import { HostUpdates } from './host-update.mjs';
+import { HostUpdates, hostUpdateBatchProtocol, hostUpdateBatchLimit } from './host-update.mjs';
 import { InitialSetupCode } from './initial-setup.mjs';
 import { resolveRequestAccess, bootstrapPath, legacyProxyHealthProbe } from './request-origin.mjs';
 import { observabilityTls } from './stream-observability.mjs';
@@ -285,7 +285,7 @@ export async function buildServer({ store, vault, proxmox = new Proxmox(), publi
     const { desktops: views } = await relay.hostUpdate.views(desktops.map(desktop => desktop.id));
     return desktops.map(desktop => {
       const missing = relay.hostUpdate.missingAfterUpdate(desktop);
-      return { ...desktop, hostUpdate: views[desktop.id], ...(missing ? { hostMissingAfterUpdate: missing } : {}), ...(desktop.kind === 'vm' ? { vmAudioProtocol, soundCardAddAllowed: false, ...withAudio(desktop.id, viewer) } : {}) };
+      return { ...desktop, hostUpdate: { ...views[desktop.id], batchProtocol: hostUpdateBatchProtocol }, ...(missing ? { hostMissingAfterUpdate: missing } : {}), ...(desktop.kind === 'vm' ? { vmAudioProtocol, soundCardAddAllowed: false, ...withAudio(desktop.id, viewer) } : {}) };
     });
   }
   // vm-audio-v1 state for the list; omitted while unknown (a client shows no badge).
@@ -1066,6 +1066,54 @@ export async function buildServer({ store, vault, proxmox = new Proxmox(), publi
         if (!store.assignedDesktop(user.id, id)) throw new HttpError(404, 'desktop_not_found');
         if (!takeoverAttempts.take(user.id, Date.now())) throw new HttpError(429, 'too_many_takeover_attempts');
         send(200, { released: relay.console.release(user, id) }); return;
+      }
+      // host-update-batch-v1: the request below for several desktops at once.
+      // The app's Host bulk update sent one request per desktop, 3 s apart
+      // (the limiter's pace), and its window had to stay open until the last
+      // one had left. One call starts them all; one limiter take. A desktop
+      // that cannot start is answered with its own code and leaves the others
+      // alone; the account and each assignment are checked again per desktop.
+      // With disconnectSessions, a desktop that another account is connected
+      // to (which this account may not disconnect) is stored without it in
+      // the same call and waits for that connection: waitsFor 'other_user'.
+      // Nothing is left for the app to ask a second time.
+      if (path === '/api/v1/host-updates') {
+        if (req.method !== 'POST') throw new HttpError(405, 'method_not_allowed');
+        const input = await body(req, 32768); fields(input, ['version', 'disconnectSessions', 'desktopIds']);
+        if (typeof input.version !== 'string' || !/^\d{1,6}\.\d{1,6}\.\d{1,6}$/.test(input.version)) throw new HttpError(400, 'invalid_host_update_version');
+        if (input.disconnectSessions !== undefined && typeof input.disconnectSessions !== 'boolean') throw new HttpError(400, 'invalid_host_update_request');
+        if (!Array.isArray(input.desktopIds) || !input.desktopIds.length || input.desktopIds.length > hostUpdateBatchLimit) throw new HttpError(400, 'invalid_host_update_request');
+        const ids = new Set();
+        for (const value of input.desktopIds) { try { ids.add(desktopId(value)); } catch { throw new HttpError(400, 'invalid_host_update_request'); } }
+        if (ids.size !== input.desktopIds.length) throw new HttpError(400, 'invalid_host_update_request');
+        if (!hostUpdateAttempts.take(user.id, Date.now())) throw new HttpError(429, 'too_many_host_update_attempts');
+        const authorize = id => {
+          const viewer = store.authenticate(hash);
+          if (!viewer || viewer.id !== user.id || viewer.must_change_credentials) throw new HttpError(401, 'session_expired');
+          if (!store.assignedDesktop(viewer.id, id)) throw new HttpError(404, 'desktop_not_found');
+          return { ownSessionsOnly: viewer.role === 'admin' ? undefined : viewer.id };
+        };
+        // An account that is no longer signed in gets the ordinary refusal, not a list.
+        { const viewer = store.authenticate(hash); if (!viewer || viewer.id !== user.id || viewer.must_change_credentials) throw new HttpError(401, 'session_expired'); }
+        const results = [];
+        const ask = (id, disconnectSessions) => { const { ownSessionsOnly } = authorize(id); return relay.hostUpdate.request({ actor: user.id, desktopId: id, version: input.version, disconnectSessions, source: 'client', ownSessionsOnly, authorize: () => authorize(id) }); };
+        for (const id of ids) {
+          // 256 desktops in one stretch would hold everything else this process does.
+          if (results.length) await new Promise(next => setImmediate(next));
+          try {
+            let hostUpdate, waitsFor;
+            try { hostUpdate = await ask(id, input.disconnectSessions ?? false); }
+            catch (error) {
+              if (!(error instanceof HttpError) || error.code !== 'desktop_busy' || error.details?.reason !== 'other_user') throw error;
+              hostUpdate = await ask(id, false); waitsFor = 'other_user';
+            }
+            results.push({ desktopId: id, started: true, ...(waitsFor ? { waitsFor } : {}), hostUpdate });
+          } catch (error) {
+            if (!(error instanceof HttpError)) throw error;
+            results.push({ desktopId: id, started: false, code: error.code, ...(typeof error.details?.reason === 'string' ? { reason: error.details.reason } : {}) });
+          }
+        }
+        send(202, { protocol: hostUpdateBatchProtocol, version: input.version, results }); return;
       }
       const hostUpdateMatch = /^\/api\/v1\/desktops\/([^/]+)\/host-update$/.exec(path);
       if (hostUpdateMatch) {

@@ -244,8 +244,12 @@ class BulkHostUpdateRow {
   }
 }
 
-/// One request at a time; only a known pre-accept limiter rejection permits a
-/// bounded repeat. Accepted/uncertain VMs are never automatically requested twice. Server
+/// Every chosen desktop goes in one request where the broker takes it
+/// (host-update-batch-v1): all of them start together and nothing is left
+/// for this window to send, so closing it stops nothing. A broker without
+/// it gets one request per desktop, one at a time at its limiter's pace.
+/// Only a known pre-accept limiter rejection permits a bounded repeat.
+/// Accepted/uncertain VMs are never automatically requested twice. Server
 /// observations drive installation results; a POST acknowledgement is not one.
 class BulkHostUpdateController extends ChangeNotifier {
   BulkHostUpdateController({
@@ -274,6 +278,9 @@ class BulkHostUpdateController extends ChangeNotifier {
   Duration? _lastPostAt;
   Completer<void>? _pauseCancelled;
   bool pacing = false;
+
+  /// The chosen desktops are going in one request (nothing waits its turn).
+  bool batching = false;
   String _token;
   final _rows = <String, BulkHostUpdateRow>{};
   bool submitting = false,
@@ -365,6 +372,12 @@ class BulkHostUpdateController extends ChangeNotifier {
           BulkHostPhase.uncertain,
         }.contains(r.phase),
   );
+  /// Requests that have not left yet can still be stopped: desktops waiting
+  /// their turn (a broker without the batch request), a batch held back by
+  /// the broker's limiter, or the later parts of a batch too long for one
+  /// request.
+  bool get stoppable => submitting && (!batching || pacing || _unsentParts);
+  bool _unsentParts = false;
   bool get authenticated => _token.isNotEmpty;
   bool get canSubmit =>
       authenticated &&
@@ -445,21 +458,36 @@ class BulkHostUpdateController extends ChangeNotifier {
     if (queue.isEmpty) return;
     submitting = true;
     stopped = false;
+    final Object broker = api;
+    final batch =
+        broker is HostUpdateBatchBrokerApi &&
+            broker.hostUpdateBatch &&
+            queue.every((row) => row.machine.hostUpdate.batch)
+        ? broker
+        : null;
+    batching = batch != null;
     for (final row in queue) {
       row._submission = _Submission.queued;
     }
-    _notify();
+    // In one request no desktop waits its turn: the first thing a listener
+    // sees is every row being requested (_postPart).
+    if (batch == null) _notify();
     try {
-      for (final row in queue) {
-        if (_disposed || stopped) break;
-        if (!row.eligible) {
-          row._submission = _Submission.none;
-          continue;
+      if (batch != null) {
+        await _submitBatch(batch, queue);
+      } else {
+        for (final row in queue) {
+          if (_disposed || stopped) break;
+          if (!row.eligible) {
+            row._submission = _Submission.none;
+            continue;
+          }
+          await _submitRow(row);
+          _notify();
         }
-        await _submitRow(row);
-        _notify();
       }
     } finally {
+      batching = false;
       submitting = false;
       for (final row in queue) {
         if (row._submission == _Submission.queued) {
@@ -501,6 +529,163 @@ class BulkHostUpdateController extends ChangeNotifier {
       _notify();
     }
     return !stopped && !_disposed;
+  }
+
+  /// All of [queue] in one request (in parts of [hostUpdateBatchLimit]).
+  /// Like [_submitRow] it asks to end connections. A desktop another account
+  /// is connected to is stored by the broker in the same request, without
+  /// ending that connection: once the request has left, nothing is left to
+  /// send, and closing the window loses nothing.
+  Future<void> _submitBatch(
+    HostUpdateBatchBrokerApi broker,
+    List<BulkHostUpdateRow> queue,
+  ) async {
+    try {
+      for (
+        var start = 0;
+        start < queue.length;
+        start += hostUpdateBatchLimit
+      ) {
+        _unsentParts = start + hostUpdateBatchLimit < queue.length;
+        final part = queue.skip(start).take(hostUpdateBatchLimit).toList();
+        if (!await _postPart(broker, part)) return;
+      }
+    } finally {
+      _unsentParts = false;
+    }
+  }
+
+  /// False when nothing more may be sent (stopped, or an answer that ends
+  /// the run).
+  Future<bool> _postPart(
+    HostUpdateBatchBrokerApi broker,
+    List<BulkHostUpdateRow> rows,
+  ) async {
+    var part = rows;
+    void all(_Submission submission, [String? code]) {
+      for (final row in part) {
+        row._submission = submission;
+        row._localCode = code;
+      }
+    }
+
+    for (var retry = 0; ;) {
+      if (stopped || _disposed) return false;
+      // Looked at again before every send, as [_submitRow] does at each
+      // turn: a desktop that stopped being requestable while the request
+      // was held back (updated another way, no longer assigned) is left out.
+      final ready = <BulkHostUpdateRow>[];
+      for (final row in part) {
+        if (row._canRequest) {
+          ready.add(row);
+        } else {
+          row._submission = _Submission.none;
+          row._localCode = null;
+        }
+      }
+      part = ready;
+      if (part.isEmpty) return true;
+      for (final row in part) {
+        row._baseline = row.observed.operation;
+        row.attempted = true;
+        row._posts++;
+      }
+      all(_Submission.requesting);
+      _lastPostAt = _now;
+      _notify();
+      try {
+        final pending = broker.requestHostUpdates(
+          _token,
+          [for (final row in part) row.id],
+          release.version,
+          disconnectSessions: true,
+        );
+        _postPending = true;
+        unawaited(
+          pending.then<void>(
+            (_) {
+              _postPending = false;
+              _notify();
+            },
+            onError: (Object _, StackTrace _) {
+              _postPending = false;
+              _notify();
+            },
+          ),
+        );
+        final answers = await pending.timeout(requestTimeout);
+        for (final row in part) {
+          final answer = answers[row.id], state = answer?.state;
+          final code = answer?.code;
+          if (state != null) {
+            if (!state.present ||
+                state.operation?.targetVersion != release.version) {
+              row._submission = _Submission.uncertain;
+              continue;
+            }
+            row._submission = _Submission.acknowledged;
+            row.otherUser = answer!.waitsForOtherUser;
+            row._observe(state);
+            if (state.latestVersion != null &&
+                state.latestVersion != release.version) {
+              catalogChanged = true;
+            }
+          } else if (code == null) {
+            // No answer for this desktop: its request may have been stored.
+            row._submission = _Submission.uncertain;
+          } else if (code == 'session_expired') {
+            row._submission = _Submission.failed;
+            row._localCode = 'permission_denied';
+            authorizationStopped = true;
+          } else {
+            row._submission = _Submission.failed;
+            row._localCode = code;
+            if (code == 'host_release_unavailable') catalogChanged = true;
+          }
+        }
+        if (authorizationStopped || catalogChanged) {
+          stopPending();
+          return false;
+        }
+        _notify();
+        return true;
+      } on TimeoutException {
+        all(_Submission.uncertain);
+        stopPending(); // Underlying POST may still exist: no overlap or replay.
+        return false;
+      } on BrokerException catch (error) {
+        if (error.status == 429 &&
+            error.code == 'too_many_host_update_attempts') {
+          // Refused before any desktop was looked at: a bounded retry is safe.
+          for (final row in part) {
+            row.attempted = false;
+          }
+          if (retry++ < maxRateLimitRetries) {
+            all(_Submission.rateLimited);
+            _notify();
+            if (!await _pause(rateLimitBackoff)) return false;
+            continue;
+          }
+          all(_Submission.failed, error.code);
+        } else if (error.status == 401 || error.status == 403) {
+          all(_Submission.failed, 'permission_denied');
+          authorizationStopped = true;
+          stopPending();
+          return false;
+        } else if (error.status >= 400 &&
+            error.status < 500 &&
+            error.status != 408) {
+          // The whole request was refused before any desktop was started.
+          all(_Submission.failed, error.code);
+        } else {
+          all(_Submission.uncertain);
+        }
+      } catch (_) {
+        all(_Submission.uncertain);
+      }
+      _notify();
+      return true;
+    }
   }
 
   /// Each request ends the desktop's connections now (a bulk update does

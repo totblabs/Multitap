@@ -36,6 +36,30 @@ const connectTimingFields = {
   'hostAdmitMs', 'hostWorkerMs', 'hostDisplayMs', 'hostMediaMs',
 };
 
+/// The fields admitDisplayRefresh (stream_capacity.dart) adds to a connection's first streamReady
+/// record (product_log.dart keeps them; the broker's client-diagnostics.mjs
+/// accepts them). Record only: they say why a connection asked for its rate.
+///
+/// rateDisplay: the monitor's rate; rateCeiling: the desktop's; rateCap: the
+/// user's (0 automatic); rateLearned: what this PC was measured to show
+/// (show-rate-v1, 0 none); rateAsked: the rate asked for. When a faster rate
+/// was tried and refused: rateRefused (the fastest such rate),
+/// rateRefusedReason (capacityReasonCode), rateRefusedHr (the Windows result
+/// code, unsigned), rateRefusedStage (decoderStageCode) and rateShrunk (1:
+/// the rate was only admitted with smaller pictures).
+const connectRateFields = {
+  'rateDisplay',
+  'rateCeiling',
+  'rateCap',
+  'rateLearned',
+  'rateAsked',
+  'rateRefused',
+  'rateRefusedReason',
+  'rateRefusedHr',
+  'rateRefusedStage',
+  'rateShrunk',
+};
+
 int? connectStageMs(int microseconds) =>
     microseconds < 0 || microseconds > connectStageMaxMs * 1000
     ? null
@@ -45,6 +69,10 @@ class ConnectTiming {
   /// Stages measured before the session existed (the window and the view
   /// fill them in ms before it starts).
   final before = <String, int>{};
+
+  /// Why the connection asks the rate it asks ([connectRateFields]): fixed
+  /// numbers of its decoder check, not times.
+  final facts = <String, int>{};
   final _marksUs = <String, int>{};
   Map<String, int> _host = const {};
   bool _reported = false;
@@ -90,6 +118,11 @@ class ConnectTiming {
       'keyFrameMs': ?between('decoder', 'keyFrame'),
       'firstFrameMs': ?between('keyFrame', null),
       ..._host,
+      for (final entry in facts.entries)
+        if (connectRateFields.contains(entry.key) &&
+            entry.value >= 0 &&
+            entry.value <= 0xffffffff)
+          entry.key: entry.value,
     };
   }
 }

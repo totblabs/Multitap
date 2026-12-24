@@ -328,6 +328,11 @@ void main() {
     expect(rows(software)['앱 CPU'], '45%');
     expect(rows(software)['GPU 영상 디코딩'], 'CPU 디코더');
     expect(rows(gpu)['화면 전달 방식'], 'GPU 표면');
+    // show-rate-v1: a line only when this PC's measured drawing held the rate.
+    expect(rows(gpu).containsKey('FPS 맞춤'), isFalse);
+    expect(rows(null).containsKey('FPS 맞춤'), isFalse);
+    final held = _Session(gpuHardware: true, texturePath: 1)..heldRate = 120;
+    expect(rows(held)['FPS 맞춤'], 'PC가 그리는 속도에 맞춤 (120)');
   });
 }
 
@@ -383,6 +388,8 @@ class _Session extends ChangeNotifier implements RemoteSession {
   final cursorSeparated = false;
   @override
   final streamSize = false;
+  @override
+  int? heldRate;
   @override
   dynamic noSuchMethod(Invocation invocation) => super.noSuchMethod(invocation);
 }

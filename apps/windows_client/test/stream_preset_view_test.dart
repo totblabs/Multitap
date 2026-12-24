@@ -2,6 +2,9 @@
 // Android 스트리밍 화질 dialog. Keys and text only, so the same file runs
 // (and fails) against a client without the modes. Broker, store and
 // windows are fixtures; no real VM, display or input is involved.
+import 'dart:convert';
+import 'dart:io';
+
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
@@ -9,6 +12,8 @@ import 'package:multitap_client/android/android_app.dart';
 import 'package:multitap_client/android/android_session_keepalive.dart';
 import 'package:multitap_client/android/android_store.dart';
 import 'package:multitap_client/data/broker_api.dart';
+import 'package:multitap_client/data/show_rate_settings.dart';
+import 'package:multitap_client/data/stream_capacity.dart';
 import 'package:multitap_client/models/desktop_machine.dart';
 import 'package:multitap_client/models/stream_options.dart';
 import 'package:multitap_client/ui/app_theme.dart';
@@ -23,7 +28,10 @@ import 'android/android_stream_preparation_test.dart'
 
 import 'helpers/stream_connect_consent.dart';
 
-DesktopMachine _machine({int? maxBitrate = 100000000}) => DesktopMachine(
+DesktopMachine _machine({
+  int? maxBitrate = 100000000,
+  int maxStreamFps = 60,
+}) => DesktopMachine(
   id: 'pve-149',
   name: 'Preset fixture',
   description: '',
@@ -33,7 +41,27 @@ DesktopMachine _machine({int? maxBitrate = 100000000}) => DesktopMachine(
   accent: Colors.blue,
   hostOnline: true,
   maxBitrate: maxBitrate,
+  maxStreamFps: maxStreamFps,
 );
+
+/// The monitor the settings window is on, and the fastest monitor of the PC
+/// (the same one unless given), for one test.
+void _monitor(int hz, {int? fastest}) {
+  final before = viewRefreshRate, beforeFastest = fastestRefreshRate;
+  viewRefreshRate = (_) async => hz;
+  fastestRefreshRate = () async => fastest ?? hz;
+  addTearDown(() {
+    viewRefreshRate = before;
+    fastestRefreshRate = beforeFastest;
+  });
+}
+
+/// Whether the frame rate choice [rate] can be pressed.
+bool _rateEnabled(WidgetTester tester, int rate) => tester
+    .widget<SegmentedButton<int>>(find.byType(SegmentedButton<int>))
+    .segments
+    .singleWhere((segment) => segment.value == rate)
+    .enabled;
 
 class _Broker extends fixture.FakeBroker {
   _Broker() : super([preparation.desktop()]);
@@ -78,6 +106,7 @@ void main() {
       WidgetTester tester, {
       DesktopMachine? machine,
       StreamOptions initial = StreamOptions.recommended,
+      bool reconnect = false,
     }) async {
       tester.view.devicePixelRatio = 1;
       tester.view.physicalSize = const Size(1280, 1000);
@@ -94,6 +123,7 @@ void main() {
                   builder: (_) => StreamSettingsDialog(
                     machine: machine ?? _machine(),
                     initialOptions: initial,
+                    reconnect: reconnect,
                   ),
                 ),
               ),
@@ -118,14 +148,16 @@ void main() {
       tester,
     ) async {
       // What a 작업 connection carries once it was admitted at the monitor rate.
+      _monitor(144);
       final results = await open(
         tester,
+        machine: _machine(maxStreamFps: 240),
         initial: StreamOptions.recommended.withFps(144),
       );
       expect(_plain(tester, 'stream-preset-label'), '화질 모드  작업');
       expect(_windowsMode(tester), 'work');
       expect(_windowsFps(tester), {0});
-      for (final rate in const [0, 120, 90, 60, 30]) {
+      for (final rate in const [0, 165, 144, 120, 90, 60, 30]) {
         expect(find.byKey(Key('stream-rate-$rate')), findsOneWidget);
       }
       await tester.tap(find.byKey(const Key('stream-rate-90')));
@@ -139,6 +171,143 @@ void main() {
       expect(results.single!.rateCap, 90);
       expect(results.single!.rateChoice, 90);
       expect(results.single!.toJson().containsKey('rateCap'), isFalse);
+    });
+
+    testWidgets('Only a frame rate the monitor and the desktop take can be pressed', (
+      tester,
+    ) async {
+      // A 144 Hz monitor and a Host that takes 240: 165 is more than the
+      // monitor shows.
+      _monitor(144);
+      final results = await open(tester, machine: _machine(maxStreamFps: 240));
+      expect(
+        {for (final rate in const [165, 144, 120, 90, 60, 30]) rate: _rateEnabled(tester, rate)},
+        {165: false, 144: true, 120: true, 90: true, 60: true, 30: true},
+      );
+      expect(_rateEnabled(tester, 0), isTrue);
+      expect(_plain(tester, 'stream-rate-hint'), '자동은 모니터 주사율 144 Hz까지 올려요.');
+      // Pressing the one that cannot be chosen changes nothing.
+      await tester.tap(find.byKey(const Key('stream-rate-165')), warnIfMissed: false);
+      await tester.pump();
+      expect(_windowsFps(tester), {0});
+      await tester.tap(find.byKey(const Key('stream-rate-144')));
+      await tester.pump();
+      expect(_windowsFps(tester), {144});
+      await apply(tester);
+      expect(results.single!.rateCap, 144);
+      expect(results.single!.fps, 60);
+    });
+
+    testWidgets('A PC measured to draw fewer says so: Auto goes that far, and a faster rate is still the user\'s to choose', (
+      tester,
+    ) async {
+      _monitor(144);
+      // On record, on either decode path: 144 asked, 122 a second shown in
+      // ten minutes of it.
+      final dir = Directory.systemTemp.createTempSync('show-rate-dialog');
+      final at = DateTime.now().millisecondsSinceEpoch ~/ 1000;
+      final slow = {'144': {'seconds': 600, 'behind': 600, 'drawn': 78000, 'shown': 73200, 'at': at}};
+      addTearDown(() => ShowRateSettings.adapter = null);
+      await tester.runAsync(() async {
+        final store = ShowRateSettings(File('${dir.path}/showing.json'));
+        store.file.writeAsStringSync(jsonEncode({
+          'shows': {'1002:164e': {'hardware': slow, 'cpu': slow}},
+        }));
+        await ShowRateSettings.init(store, adapter: '1002:164e');
+      });
+      final results = await open(tester, machine: _machine(maxStreamFps: 240));
+      expect(_plain(tester, 'stream-rate-hint'), '자동은 PC가 그리는 속도에 맞춰 120 fps까지 올려요.');
+      expect(_windowsFps(tester), {0});
+      // What the monitor and the desktop take can still be chosen.
+      expect(
+        {for (final rate in const [165, 144, 120]) rate: _rateEnabled(tester, rate)},
+        {165: false, 144: true, 120: true},
+      );
+      await tester.tap(find.byKey(const Key('stream-rate-144')));
+      await tester.pump();
+      await apply(tester);
+      expect(results.single!.rateCap, 144);
+      await tester.runAsync(() async {
+        await ShowRateSettings.init(ShowRateSettings(File('${dir.path}/none.json')));
+        // The window's own read of the file is still open here (a test's
+        // clock does not run it to its end): the folder goes when it can.
+        try {
+          dir.deleteSync(recursive: true);
+        } on FileSystemException {
+          // Left in the temporary folder.
+        }
+      });
+    });
+
+    testWidgets('A desktop that sends 60 offers no more on a fast monitor, and says so', (
+      tester,
+    ) async {
+      _monitor(180);
+      await open(tester);
+      expect(
+        {for (final rate in const [165, 144, 120, 90, 60, 30]) rate: _rateEnabled(tester, rate)},
+        {165: false, 144: false, 120: false, 90: false, 60: true, 30: true},
+      );
+      expect(_plain(tester, 'stream-rate-hint'), '이 데스크톱은 60 fps까지 보내요.');
+      await tester.tap(find.byKey(const Key('stream-rate-120')), warnIfMissed: false);
+      await tester.pump();
+      expect(_windowsFps(tester), {0});
+    });
+
+    testWidgets('A fast monitor and a fast desktop offer every rate, each label whole in its own part', (
+      tester,
+    ) async {
+      _monitor(240);
+      await open(tester, machine: _machine(maxStreamFps: 240));
+      for (final rate in const [165, 144, 120, 90, 60, 30]) {
+        expect(_rateEnabled(tester, rate), isTrue, reason: '$rate');
+      }
+      expect(_plain(tester, 'stream-rate-hint'), '자동은 모니터 주사율 240 Hz까지 올려요.');
+      // Seven parts in the panel's width: no label is cut or runs into the next.
+      final row = tester.getRect(find.byType(SegmentedButton<int>));
+      final part = row.width / 7;
+      var left = row.left;
+      for (final rate in const [0, 165, 144, 120, 90, 60, 30]) {
+        final label = tester.getRect(find.byKey(Key('stream-rate-$rate')));
+        expect(label.left, greaterThanOrEqualTo(left), reason: '$rate starts in its part');
+        expect(label.right, lessThanOrEqualTo(left + part + 0.5), reason: '$rate ends in its part');
+        expect(label.height, lessThan(24), reason: '$rate is one line');
+        left += part;
+      }
+    });
+
+    testWidgets('Before connecting the fastest monitor of the PC counts; a connection asks its own window', (
+      tester,
+    ) async {
+      // The launcher on a 60 Hz panel, a 144 Hz monitor beside it: the
+      // desktop's window can open there, so 144 can be chosen beforehand.
+      _monitor(60, fastest: 144);
+      await open(tester, machine: _machine(maxStreamFps: 240));
+      expect(_rateEnabled(tester, 144), isTrue);
+      expect(_rateEnabled(tester, 165), isFalse);
+      expect(_plain(tester, 'stream-rate-hint'), '자동은 모니터 주사율 144 Hz까지 올려요.');
+      await tester.tap(find.text('취소'));
+      await tester.pumpAndSettle();
+      // The same PC, in the panel of a connection shown on the 60 Hz panel.
+      await open(tester, machine: _machine(maxStreamFps: 240), reconnect: true);
+      expect(_rateEnabled(tester, 60), isTrue);
+      expect(_rateEnabled(tester, 90), isFalse);
+      expect(_plain(tester, 'stream-rate-hint'), '자동은 모니터 주사율 60 Hz까지 올려요.');
+    });
+
+    testWidgets('A window that answers the monitor question with no number counts as 60', (
+      tester,
+    ) async {
+      // What every other test's window channel does: it answers `true` to any
+      // call. The first whole run of this change failed 16 tests on that.
+      const channel = MethodChannel('multitap/window');
+      messenger.setMockMethodCallHandler(channel, (_) async => true);
+      addTearDown(() => messenger.setMockMethodCallHandler(channel, null));
+      await open(tester, machine: _machine(maxStreamFps: 240));
+      expect(tester.takeException(), isNull);
+      expect(_rateEnabled(tester, 60), isTrue);
+      expect(_rateEnabled(tester, 90), isFalse);
+      expect(_plain(tester, 'stream-rate-hint'), '자동은 모니터 주사율 60 Hz까지 올려요.');
     });
 
     testWidgets('A connection held at 60 shows 60 lit, and 자동 gives the monitor rate back', (

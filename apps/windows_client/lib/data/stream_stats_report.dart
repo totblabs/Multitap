@@ -1,6 +1,8 @@
 import 'audio_stats.dart';
+import 'frame_watch.dart';
 import 'gamepad.dart';
 import 'host_loop_stats.dart';
+import 'show_rate.dart';
 import 'stream_telemetry.dart';
 import 'stream_observability.dart';
 
@@ -98,6 +100,39 @@ const streamStatsFields = <String>{
   'textureUploadUs',
   'queuedFrames',
   'skippedFrames',
+  // show-rate-v1 (show_rate.dart), counts of this window unless said: real
+  // pictures that arrived for showing; those never shown, by the rule that
+  // dropped them (a full queue, a standing backlog, a wait over 0.1 s), and
+  // of the standing backlog those a queue cost that stood a quarter second
+  // under takes on time;
+  // waiting frames a lossless republish replaced or that were one, and
+  // publications that were a republish; takes that left a picture waiting,
+  // takes that followed such a one without a pause and the mean time
+  // between the two (us; its inverse is the most pictures a second the PC
+  // drew); readings the rule judged and those it found the PC behind in;
+  // the present queue's depth (latest).
+  'shownPictures',
+  'presentLostDepth',
+  'presentLostBacklog',
+  'presentLostStood',
+  'presentLostStale',
+  'presentReplaced',
+  'republishedFrames',
+  'backlogTakes',
+  'takeIntervals',
+  'takeIntervalUs',
+  'showReadings',
+  'showBehind',
+  'presentDepth',
+  // Flutter's own frames as its engine reported them in this window: how
+  // many, the raster thread's mean and longest time for one (drawing and
+  // presenting, us), and the mean and longest time from a frame's start to
+  // its end (us).
+  'rasterFrames',
+  'rasterUs',
+  'rasterMaxUs',
+  'frameSpanUs',
+  'frameSpanMaxUs',
   // How the client renders: hardware GPU (false = WARP / basic render
   // driver), texture path (0 = CPU pixel buffer, 1 = GPU surface), the
   // composition rate Flutter paces frames at, client in a Remote Desktop session.
@@ -376,6 +411,10 @@ class StreamStatsSample {
     this.textureUploadMs,
     this.textureQueuedFrames,
     this.skippedFrames,
+    this.show,
+    this.showReading,
+    this.presentDepth,
+    this.frames,
     this.gpuHardware,
     this.remoteSession,
     this.texturePath,
@@ -465,6 +504,12 @@ class StreamStatsSample {
   /// texture-pacing-v1 values of this 1 s reading (means and counts).
   final double? textureWaitMs, textureUploadMs;
   final int? textureQueuedFrames, skippedFrames;
+
+  /// show-rate-v1 values of this 1 s reading (see RemoteSession).
+  final ShowTick? show;
+  final ShowReading? showReading;
+  final int? presentDepth;
+  final FrameTally? frames;
 
   /// Render facts of the client (see RemoteSession).
   final bool? gpuHardware, remoteSession;
@@ -583,6 +628,67 @@ class _Sum {
 
 int _bounded(double value) => value.round().clamp(0, 0xffffffff);
 
+/// show-rate-v1 values of a window: sums of the readings' counts, and times
+/// as means over what they timed (not over readings).
+class _Showing {
+  final _pictures = _Sum(), _lostDepth = _Sum(), _lostBacklog = _Sum();
+  final _lostStale = _Sum(), _replaced = _Sum(), _republished = _Sum();
+  final _lostStood = _Sum();
+  final _backlogTakes = _Sum(), _timed = _Sum();
+  final _readings = _Sum(), _behind = _Sum(), _frames = _Sum();
+  final _rasterMax = _Max(), _spanMax = _Max();
+  double _timedMs = 0, _rasterUs = 0, _spanUs = 0;
+
+  void add(ShowTick? tick, ShowReading? reading, FrameTally? frames) {
+    if (tick != null) {
+      _pictures.add(tick.pictures);
+      _lostDepth.add(tick.lostDepth);
+      _lostBacklog.add(tick.lostBacklog);
+      _lostStood.add(tick.lostStood);
+      _lostStale.add(tick.lostStale);
+      _replaced.add(tick.replaced);
+      _republished.add(tick.republished);
+      _backlogTakes.add(tick.backlogTakes);
+      _timed.add(tick.timed);
+      if (tick.timedMs.isFinite && tick.timedMs > 0) _timedMs += tick.timedMs;
+    }
+    if (reading != null) {
+      _readings.add(1);
+      _behind.add(reading.behind ? 1 : 0);
+    }
+    if (frames != null && frames.frames > 0) {
+      _frames.add(frames.frames);
+      _rasterUs += frames.rasterUs;
+      _spanUs += frames.spanUs;
+      _rasterMax.add(frames.rasterMaxUs.toDouble());
+      _spanMax.add(frames.spanMaxUs.toDouble());
+    }
+  }
+
+  Map<String, int?> report() {
+    final timed = _timed.value ?? 0, frames = _frames.value ?? 0;
+    return {
+      'shownPictures': _pictures.value,
+      'presentLostDepth': _lostDepth.value,
+      'presentLostBacklog': _lostBacklog.value,
+      'presentLostStood': _lostStood.value,
+      'presentLostStale': _lostStale.value,
+      'presentReplaced': _replaced.value,
+      'republishedFrames': _republished.value,
+      'backlogTakes': _backlogTakes.value,
+      'takeIntervals': _timed.value,
+      'takeIntervalUs': timed > 0 ? _bounded(_timedMs * 1000 / timed) : null,
+      'showReadings': _readings.value,
+      'showBehind': _behind.value,
+      'rasterFrames': _frames.value,
+      'rasterUs': frames > 0 ? _bounded(_rasterUs / frames) : null,
+      'rasterMaxUs': _rasterMax.scaled(1),
+      'frameSpanUs': frames > 0 ? _bounded(_spanUs / frames) : null,
+      'frameSpanMaxUs': _spanMax.scaled(1),
+    };
+  }
+}
+
 /// Averages (and a few extremes) of a session's statistics over a reporting
 /// window, so one diagnostic row stands for e.g. 30 s of streaming rather
 /// than a single noisy 1 s reading. Holds no pixels, input or text.
@@ -612,6 +718,7 @@ class StreamStatsWindow {
   var _convertMax = _Max(), _encodeMax = _Max();
   var _wait = _Mean(), _upload = _Mean();
   var _queued = _Sum(), _skipped = _Sum(), _wlanScans = _Sum();
+  var _showing = _Showing();
   var _wlanLinks = _Sum(), _wlanHops = _Sum(), _wlanRearms = _Sum();
   var _wlanNegDbm = _Max(), _wlanLinkMbps = _Min(), _wlanLocationMs = _Min();
   int? _wlanChannel, _wlanScanSet, _wlanLocation;
@@ -664,6 +771,7 @@ class StreamStatsWindow {
     _upload.add(sample.textureUploadMs);
     _queued.add(sample.textureQueuedFrames);
     _skipped.add(sample.skippedFrames);
+    _showing.add(sample.show, sample.showReading, sample.frames);
     _wlanScans.add(sample.wlanScans);
     _wlanLinks.add(sample.wlanLinks);
     _wlanHops.add(sample.wlanHops);
@@ -844,6 +952,8 @@ class StreamStatsWindow {
       'textureUploadUs': _upload.scaled(1000),
       'queuedFrames': _queued.value,
       'skippedFrames': _skipped.value,
+      ..._showing.report(),
+      'presentDepth': last.presentDepth,
       'gpuHardware': last.gpuHardware,
       'texturePath': last.texturePath,
       'displayHz': last.displayHz,
@@ -936,6 +1046,7 @@ class StreamStatsWindow {
     _upload = _Mean();
     _queued = _Sum();
     _skipped = _Sum();
+    _showing = _Showing();
     _wlanScans = _Sum();
     _wlanLinks = _Sum();
     _wlanHops = _Sum();

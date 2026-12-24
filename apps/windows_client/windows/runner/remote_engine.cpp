@@ -24,23 +24,33 @@ std::shared_ptr<DecodedFrame> RemoteEngine::TakeForFlutter(const std::shared_ptr
     std::lock_guard<std::mutex> lock(frames->mutex);
     auto& pending = frames->pending;
     if (!pending.empty()) {
-      // Frames still waiting from the previous take (a standing backlog)
-      // or a frame kept while Flutter drew nothing: show the newest.
+      const auto ms = [](std::chrono::steady_clock::duration time) { return std::chrono::duration<double, std::milli>(time).count(); };
+      const bool took = frames->last_take != std::chrono::steady_clock::time_point{};
+      const double gap_ms = ms(taken - frames->last_take);
+      // Frames still waiting from the previous take, or a frame kept while Flutter
+      // drew nothing: the oldest is shown unless TakeCut gives a reason for the newest.
       uint32_t skipped = 0;
-      if (pending.size() > 1 && (frames->backlog + 1 >= frames->depth || taken - pending.front().published > kStaleFrame)) {
+      const TakeCut cut = ChooseTakeCut(pending.size(), frames->backlog, frames->depth, took ? gap_ms : 0, frames->refresh_ms,
+          frames->standing_since != std::chrono::steady_clock::time_point{} ? ms(taken - frames->standing_since) : 0, ms(taken - pending.front().published), frames->arrival.ms);
+      if (cut != TakeCut::kNone) {
         skipped = uint32_t(pending.size() - 1);
         frames->skipped += pending.size() - 1;
+        auto& lost = cut == TakeCut::kStale ? frames->lost_stale : frames->lost_backlog;
+        for (auto it = pending.begin(); it != pending.end() - 1; ++it) if (!it->replaceable) { ++lost; if (cut == TakeCut::kStood) ++frames->lost_stood; }
         pending.erase(pending.begin(), pending.end() - 1);
       }
-      const double wait_ms = std::chrono::duration<double, std::milli>(taken - pending.front().published).count();
+      const double wait_ms = ms(taken - pending.front().published);
       // A take gap the waiting frame spent most of: Flutter did not take it (kind 2).
       // A frame published just now was late itself, which kind 1 records.
-      const double gap_ms = std::chrono::duration<double, std::milli>(taken - frames->last_take).count();
-      if (frames->last_take != std::chrono::steady_clock::time_point{} && taken - frames->last_take >= kStall && wait_ms * 2 >= gap_ms) {
+      if (took && taken - frames->last_take >= kStall && wait_ms * 2 >= gap_ms) {
         Stall stall; stall.serial = ++frames->present_serial; stall.kind = 2; stall.at = taken; stall.gap_ms = gap_ms; stall.wait_ms = wait_ms;
         stall.pending = uint32_t(pending.size()); stall.skipped = skipped;
         frames->present_stalls.push_back(stall);
         while (frames->present_stalls.size() > kStallRecords) frames->present_stalls.pop_front();
+      }
+      // show-rate-v1: the last take left a frame waiting, so Flutter was asked for this one at once.
+      if (frames->backlog > 0 && took && taken - frames->last_take < kTakeHold) {
+        frames->backlog_interval_ms += gap_ms; ++frames->backlog_intervals;
       }
       frames->last_take = taken;
       frames->wait_total_ms += wait_ms;
@@ -49,6 +59,9 @@ std::shared_ptr<DecodedFrame> RemoteEngine::TakeForFlutter(const std::shared_ptr
       ++frames->texture_frames;
       remark = !pending.empty();
       frames->backlog = remark ? frames->backlog + 1 : 0;
+      if (!remark) frames->standing_since = {};
+      else if (frames->standing_since == std::chrono::steady_clock::time_point{}) frames->standing_since = taken;
+      if (remark) ++frames->backlog_takes;
     } else {
       // Nothing new: Flutter redraws the newest frame.
       frame = frames->latest;
@@ -255,10 +268,13 @@ flutter::EncodableMap RemoteEngine::Stats() {
   const auto load = ProcessLoadSampler::Instance().Latest();  // timer thread's last reading; never waits
   std::lock_guard<std::mutex> lock(mutex_);
   uint64_t decoded=0,texture=0,skipped=0,queued=0,uploads=0,present_packets=0,present_depth=0;
-  double wait_ms=0,upload_ms=0,present_age_ms=0;
+  uint64_t republished=0,replaced=0,lost_depth=0,lost_backlog=0,lost_stood=0,lost_stale=0,backlog_takes=0,backlog_intervals=0;
+  double wait_ms=0,upload_ms=0,present_age_ms=0,backlog_interval_ms=0;
   if (frames_) { std::lock_guard<std::mutex> frame_lock(frames_->mutex); decoded=frames_->published; texture=frames_->texture_frames; skipped=frames_->skipped;
     queued=frames_->queued; present_depth=frames_->depth; uploads=frames_->uploads; wait_ms=frames_->wait_total_ms; upload_ms=frames_->upload_total_ms;
     present_packets=frames_->pending.size();
+    republished=frames_->republished; replaced=frames_->replaced; lost_depth=frames_->lost_depth; lost_backlog=frames_->lost_backlog; lost_stood=frames_->lost_stood; lost_stale=frames_->lost_stale; backlog_takes=frames_->backlog_takes;
+    backlog_intervals=frames_->backlog_intervals; backlog_interval_ms=frames_->backlog_interval_ms;
     if (!frames_->pending.empty()) present_age_ms=std::max(0.0,std::chrono::duration<double,std::milli>(std::chrono::steady_clock::now()-frames_->pending.front().published).count()); }
   const double queue_age = queue_.empty() ? 0 : std::chrono::duration<double,std::milli>(std::chrono::steady_clock::now()-queue_.front().enqueued).count();
   // A hidden window's pictures kept unconverted are decoded pictures too.
@@ -281,6 +297,21 @@ flutter::EncodableMap RemoteEngine::Stats() {
       {V("textureUploads"), V(static_cast<int64_t>(uploads))},
       {V("textureUploadTotalMs"), V(upload_ms)},
       {V("textureRemarks"), V(static_cast<int64_t>(texture_remarks_))},
+      // show-rate-v1: what skippedDecodedFrames is made of (Frames in remote_engine.h). Pictures never handed
+      // to Flutter in a shown window, by the rule that dropped them; publications that were a lossless
+      // republish, waiting frames one replaced or that were one; takes that left a frame waiting.
+      {V("presentLostDepth"), V(static_cast<int64_t>(lost_depth))},
+      {V("presentLostBacklog"), V(static_cast<int64_t>(lost_backlog))},
+      // Of presentLostBacklog: cut because the queue had stood for kStandHold under takes that came on time.
+      {V("presentLostStood"), V(static_cast<int64_t>(lost_stood))},
+      {V("presentLostStale"), V(static_cast<int64_t>(lost_stale))},
+      {V("presentReplaced"), V(static_cast<int64_t>(replaced))},
+      {V("republishedFrames"), V(static_cast<int64_t>(republished))},
+      {V("backlogTakes"), V(static_cast<int64_t>(backlog_takes))},
+      // Takes that followed one which left a frame waiting, and the time between the two, summed: how
+      // often Flutter draws when asked without a pause.
+      {V("backlogIntervals"), V(static_cast<int64_t>(backlog_intervals))},
+      {V("backlogIntervalMs"), V(backlog_interval_ms)},
       {V("decodeCalls"), V(static_cast<int64_t>(decode_calls_))},
       {V("decodeTotalMs"), V(decode_total_ms_)},
       {V("decodeMaxMs"), V(decode_max_ms_)},
@@ -610,11 +641,12 @@ void RemoteEngine::Publish(DecodedFrame&& frame, bool replaceable) {
     } catch (...) {}
   });
   // The screen's rate can change in a session (another monitor, another mode).
-  size_t depth = 0;
+  size_t depth = 0; double refresh_ms = 0;
   if (const auto now = std::chrono::steady_clock::now(); now - depth_checked_ >= std::chrono::seconds(1)) {
     depth_checked_ = now;
     const int64_t forced = test_refresh_hz;
-    depth = PresentDepth(forced > 0 ? forced : CompositionRefreshHz());
+    const int64_t hz = forced > 0 ? forced : CompositionRefreshHz();
+    depth = PresentDepth(hz); refresh_ms = hz > 0 ? 1000.0 / double(hz) : 0;
   }
   std::shared_ptr<DecodedFrame> previous;
   std::deque<Frames::Pending> dropped;  // released outside the lock
@@ -624,18 +656,24 @@ void RemoteEngine::Publish(DecodedFrame&& frame, bool replaceable) {
   {
     std::lock_guard<std::mutex> lock(frames_->mutex);
     auto& pending = frames_->pending;
-    if (depth) frames_->depth = depth;
-    if (hidden) { frames_->skipped += pending.size(); dropped.swap(pending); }
+    if (depth) { frames_->depth = depth; frames_->refresh_ms = refresh_ms; }
+    if (hidden) { frames_->skipped += pending.size(); dropped.swap(pending); frames_->arrival = {}; }
+    // present-pace-v1: how fast pictures come for showing, one whole window at a time.
+    else if (!replaceable) {
+      const int64_t window = test_arrival_window_ms;
+      frames_->arrival.Came(std::chrono::steady_clock::now(), window > 0 ? std::chrono::milliseconds(window) : kArrivalWindow);
+    }
     // The newest waiting frame is always `latest`. A lossless republish is a
     // copy of it plus exact tiles, and a frame after a republish has all of
     // that republish's tiles: either one replaces the waiting frame.
-    if (!pending.empty() && (replaceable || pending.back().replaceable)) { dropped.push_back(std::move(pending.back())); pending.pop_back(); ++frames_->skipped; }
+    if (!pending.empty() && (replaceable || pending.back().replaceable)) { dropped.push_back(std::move(pending.back())); pending.pop_back(); ++frames_->skipped; ++frames_->replaced; }
     // An earlier frame still waits for Flutter: queue behind it (it would
     // have been replaced, never shown, before texture-pacing-v1).
     if (!pending.empty()) ++frames_->queued;
-    while (pending.size() >= frames_->depth) { dropped.push_back(std::move(pending.front())); pending.pop_front(); ++frames_->skipped; }
+    while (pending.size() >= frames_->depth) { if (!pending.front().replaceable) ++frames_->lost_depth; dropped.push_back(std::move(pending.front())); pending.pop_front(); ++frames_->skipped; }
     if (!hidden) pending.push_back({next, std::chrono::steady_clock::now(), replaceable});
     previous = std::move(frames_->latest); frames_->latest = std::move(next); ++frames_->published;
+    if (replaceable) ++frames_->republished;
     waiting = uint32_t(pending.size()); skipped_total = frames_->skipped;
   }
   // Kind 1 stall: what the engine saw since the last decoded picture. A lossless

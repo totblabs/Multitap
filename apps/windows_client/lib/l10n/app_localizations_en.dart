@@ -5588,6 +5588,10 @@ class AppLocalizationsEn extends AppLocalizations {
       'A request the server accepted isn\'t a finished install.\nCheck the result for each desktop.';
 
   @override
+  String get installsContinueAfterClosing =>
+      'Installs continue after you close this.\nReopen it to see the progress.';
+
+  @override
   String windowsRestartNeededCheckingResults(
     Object rebootCount,
     Object checkingCount,
@@ -12353,8 +12357,14 @@ class AppLocalizationsEn extends AppLocalizations {
   String get frameRateMonitor => 'Monitor rate';
 
   @override
-  String get frameRateAutoHint =>
-      'Auto goes up to the refresh rate of your monitor.';
+  String frameRateAutoHint(Object top) {
+    return 'Auto goes up to your monitor\'s $top Hz.';
+  }
+
+  @override
+  String frameRateDesktopTop(Object top) {
+    return 'This desktop sends up to $top fps.';
+  }
 
   @override
   String get appClosedUnexpectedly => 'The app closed unexpectedly';
@@ -12370,4 +12380,17 @@ class AppLocalizationsEn extends AppLocalizations {
 
   @override
   String get faultOffset => 'Fault offset';
+
+  @override
+  String get frameRateMatched => 'FPS match';
+
+  @override
+  String frameRateMatchedValue(Object rate) {
+    return 'Matched to what the PC draws ($rate)';
+  }
+
+  @override
+  String frameRateLearnedHint(Object top) {
+    return 'Auto goes up to $top fps, matched to what the PC draws.';
+  }
 }

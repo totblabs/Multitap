@@ -156,6 +156,8 @@ class _StatsSession extends ChangeNotifier implements RemoteSession {
   @override
   final streamSize = false;
   @override
+  final int? heldRate = null;
+  @override
   bool? gpuHardware;
   @override
   int? texturePath;

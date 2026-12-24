@@ -8961,6 +8961,12 @@ abstract class AppLocalizations {
   /// **'서버 접수는 설치 완료가 아니에요.\n각 데스크톱의 결과를 확인하세요.'**
   String get requestServerAcceptedIsntFinished;
 
+  /// No description provided for @installsContinueAfterClosing.
+  ///
+  /// In ko, this message translates to:
+  /// **'창을 닫아도 설치는 계속돼요.\n다시 열면 진행 상태가 보여요.'**
+  String get installsContinueAfterClosing;
+
   /// No description provided for @windowsRestartNeededCheckingResults.
   ///
   /// In ko, this message translates to:
@@ -19878,8 +19884,14 @@ abstract class AppLocalizations {
   /// No description provided for @frameRateAutoHint.
   ///
   /// In ko, this message translates to:
-  /// **'자동은 보는 모니터의 주사율까지 올려요.'**
-  String get frameRateAutoHint;
+  /// **'자동은 모니터 주사율 {top} Hz까지 올려요.'**
+  String frameRateAutoHint(Object top);
+
+  /// No description provided for @frameRateDesktopTop.
+  ///
+  /// In ko, this message translates to:
+  /// **'이 데스크톱은 {top} fps까지 보내요.'**
+  String frameRateDesktopTop(Object top);
 
   /// No description provided for @appClosedUnexpectedly.
   ///
@@ -19910,6 +19922,24 @@ abstract class AppLocalizations {
   /// In ko, this message translates to:
   /// **'오류 위치'**
   String get faultOffset;
+
+  /// No description provided for @frameRateMatched.
+  ///
+  /// In ko, this message translates to:
+  /// **'FPS 맞춤'**
+  String get frameRateMatched;
+
+  /// No description provided for @frameRateMatchedValue.
+  ///
+  /// In ko, this message translates to:
+  /// **'PC가 그리는 속도에 맞춤 ({rate})'**
+  String frameRateMatchedValue(Object rate);
+
+  /// No description provided for @frameRateLearnedHint.
+  ///
+  /// In ko, this message translates to:
+  /// **'자동은 PC가 그리는 속도에 맞춰 {top} fps까지 올려요.'**
+  String frameRateLearnedHint(Object top);
 }
 
 class _AppLocalizationsDelegate

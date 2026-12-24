@@ -22,6 +22,7 @@ import 'package:multitap_client/data/decode_settings.dart';
 import 'package:multitap_client/data/desktop_mapping.dart';
 import 'package:multitap_client/data/initial_viewport.dart';
 import 'package:multitap_client/data/remote_session.dart';
+import 'package:multitap_client/data/show_rate_settings.dart';
 import 'package:multitap_client/data/stream_size.dart';
 import 'package:multitap_client/data/stream_capacity.dart';
 import 'package:multitap_client/data/stream_stats_report.dart';
@@ -71,13 +72,13 @@ Map<String, dynamic> _desktop(Map<String, Object> capabilities) => {
   'canConnect': true,
   'host': {'connected': true, 'capabilities': capabilities},
 };
-InitialViewport _viewport(int width, int height) => InitialViewport(
+InitialViewport _viewport(int width, int height, [int fps = 60]) => InitialViewport(
   width: width,
   height: height,
-  fps: 60,
+  fps: fps,
   preserveEncoderLimits: true,
 );
-Map<String, dynamic> _preparation(int width, int height) => {
+Map<String, dynamic> _preparation(int width, int height, [int fps = 60]) => {
   'protocol': 'epoch-v1',
   'sessionId': _session,
   'requestId': 'bbbbbbbb-bbbb-bbbb-bbbb-bbbbbbbbbbbb',
@@ -85,7 +86,7 @@ Map<String, dynamic> _preparation(int width, int height) => {
   'monitor': '0',
   'width': width,
   'height': height,
-  'fps': 60,
+  'fps': fps,
   'epoch': 1,
 };
 Map<String, dynamic> _response(
@@ -93,6 +94,7 @@ Map<String, dynamic> _response(
   int height, {
   bool granted = true,
   StreamOptions? options,
+  int fps = 60,
 }) => {
   'sessionId': _session,
   'webSocketUrl': 'wss://fixture.invalid/api/v1/sessions/$_session',
@@ -101,7 +103,7 @@ Map<String, dynamic> _response(
   'resizeProtocol': 'epoch-v1',
   'viewportProvisioning': true,
   'initialViewportProtocol': 'epoch-v1',
-  'initialViewport': _preparation(width, height),
+  'initialViewport': _preparation(width, height, fps),
   'viewportEncoderLimitsProtocol': 'separate-v1',
   'options': (options ?? _box).toJson(),
   if (granted) 'streamSizeProtocol': 'stream-size-v1',
@@ -111,36 +113,49 @@ BrokerConnection _connection(
   int height, {
   bool granted = true,
   DecoderLimits limits = _windows,
+  int fps = 60,
 }) => BrokerConnection.fromJson(
   _response(
     width,
     height,
     granted: granted,
-    options: granted ? _box : _quality.withCodecCeiling(),
+    options: (granted ? _box : _quality.withCodecCeiling()).withFps(fps),
+    fps: fps,
   ),
   Uri.parse(_origin),
-  requestedOptions: granted ? _box : _quality.withCodecCeiling(),
-  requestedInitialViewport: _viewport(width, height),
+  requestedOptions: (granted ? _box : _quality.withCodecCeiling()).withFps(fps),
+  requestedInitialViewport: _viewport(width, height, fps),
   requestedStreamSize: limits,
 );
-Map<String, dynamic> _info(int width, int height, int sourceW, int sourceH) => {
+Map<String, dynamic> _info(
+  int width,
+  int height,
+  int sourceW,
+  int sourceH, [
+  int fps = 60,
+]) => {
   'type': 'stream.info',
-  ..._preparation(sourceW, sourceH),
+  ..._preparation(sourceW, sourceH, fps),
   'codec': 'h264',
   'width': width,
   'height': height,
   'sourceWidth': sourceW,
   'sourceHeight': sourceH,
-  'fpsTarget': 60,
+  'fpsTarget': fps,
 };
 
 class _PictureMedia extends ResizeMedia implements PictureChangeMedia {
   final restarts = <List<int>>[];
   Map<String, dynamic> extra = {};
+
+  /// More statistics for one reading, by how many were read before it.
+  Map<String, dynamic> Function(int poll)? more;
+  int polls = 0;
   @override
   Future<Map<String, dynamic>> stats() async => {
     ...await super.stats(),
     ...extra,
+    ...?more?.call(polls++),
   };
   @override
   Future<int> restart(int width, int height) async {
@@ -503,6 +518,82 @@ void main() {
     expect((request['options'] as Map)['fps'], 120);
     expect((request['initialViewport'] as Map)['fps'], 120);
     expect(connection.options.fps, 120);
+  }, skip: !Platform.isWindows);
+
+  test('show-rate-v1: an automatic connection asks the rate this PC was measured to show; a chosen one is the user\'s', () async {
+    const channel = MethodChannel('multitap/window');
+    final messenger =
+        TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger;
+    messenger.setMockMethodCallHandler(channel, (call) async => 180);
+    addTearDown(() => messenger.setMockMethodCallHandler(channel, null));
+    // On record, on either decode path: 180 asked, 150 a second drawn and
+    // shown in ten minutes of it.
+    final dir = Directory.systemTemp.createTempSync('show-rate-connect');
+    final store = ShowRateSettings(File('${dir.path}/showing.json'));
+    final at = DateTime.now().millisecondsSinceEpoch ~/ 1000;
+    final slow = {'180': {'seconds': 600, 'behind': 600, 'drawn': 90000, 'shown': 90000, 'at': at}};
+    store.file.writeAsStringSync(jsonEncode({
+      'shows': {'1002:164e': {'hardware': slow, 'cpu': slow}},
+    }));
+    // The launcher read the file before the record was there: the connection reads it again.
+    await ShowRateSettings.init(ShowRateSettings(File('${dir.path}/none.json')), adapter: '1002:164e');
+    await ShowRateSettings.init(store, adapter: '1002:164e');
+    addTearDown(() async {
+      await ShowRateSettings.init(ShowRateSettings(File('${dir.path}/none.json')));
+      dir.deleteSync(recursive: true);
+    });
+    final caps = {
+      ..._caps(),
+      'streamSizeProtocols': ['stream-size-v1', 'stream-size-v2'],
+      'maxStreamFps': 240,
+    };
+    Future<(BrokerConnection, List<int>, Map)> connect(StreamOptions quality, int granted) async {
+      final asked = <int>[];
+      final client = ApiClient()
+        ..responses.add((
+          200,
+          {
+            'desktops': [_desktop(caps)],
+          },
+        ))
+        ..responses.add((
+          200,
+          {
+            ..._response(1920, 1080, options: _box.withFps(granted)),
+            'streamSizeProtocol': 'stream-size-v2',
+            'initialViewport': {..._preparation(1920, 1080), 'fps': granted},
+          },
+        ));
+      final api = HttpBrokerApi(
+        origin: Uri.parse(_origin),
+        client: client,
+        streamAdmission: (sources, fps) async {
+          asked.add(fps);
+          return DecoderAdmission(_windows, sources);
+        },
+      );
+      await api.desktops('fixture');
+      final connection = await api.connectViewport('fixture', 'pve-149', _viewport(1920, 1080), quality);
+      return (connection, asked, jsonDecode(client.requests.last.body.toString()) as Map);
+    }
+
+    final (held, asked, request) = await connect(_quality, 144);
+    expect(asked, [144], reason: 'not the monitor\'s 180: the PC showed 150 of them');
+    expect((request['options'] as Map)['fps'], 144);
+    expect((request['initialViewport'] as Map)['fps'], 144);
+    expect(held.options.fps, 144);
+    expect(held.rateFacts, {'rateDisplay': 180, 'rateCeiling': 240, 'rateCap': 0, 'rateLearned': 144, 'rateAsked': 144});
+    expect(heldShowRate(held.rateFacts), 144);
+    // A rate the user chose is asked as chosen.
+    final (chosen, fixed, _) = await connect(_quality.withRateChoice(165), 165);
+    expect(fixed, [165]);
+    expect(chosen.rateFacts['rateLearned'], 0);
+    expect(heldShowRate(chosen.rateFacts), isNull);
+    // Without the record the monitor's rate is asked.
+    store.file.deleteSync();
+    final (free, monitor, _) = await connect(_quality, 180);
+    expect(monitor, [180]);
+    expect(heldShowRate(free.rateFacts), isNull);
   }, skip: !Platform.isWindows);
 
   test('Windows physical requests preserve portrait and square source pixels; legacy compatibility stays separate', () {
@@ -981,6 +1072,112 @@ void main() {
         await DecodeSettings.init(DecodeSettings(File('${dir.path}/none.json')));
         dir.deleteSync(recursive: true);
         expect(DecodePathRule.fastFps, 50);
+      },
+    );
+
+    test(
+      'show-rate-v1: a stream near its rate is measured into this PC\'s record of that rate',
+      () async {
+        final dir = Directory.systemTemp.createTempSync('show-rate-session');
+        final store = ShowRateSettings(File('${dir.path}/showing.json'));
+        await ShowRateSettings.init(store, adapter: '1002:164e');
+        final (session, _, media, running) = await open(
+          _connection(1080, 2400, fps: 144),
+          _info(1080, 2400, 1080, 2400, 144),
+        );
+        expect(session.appliedFps, 144);
+        expect(session.showTick, isNull, reason: 'the engine said none');
+        expect(session.showReading, isNull);
+        // 144 a second asked on a presenter paced at 180 that draws 130: each
+        // 0.1 s, 14 pictures arrive, 13 are taken, one is dropped, and three
+        // takes follow one that left a picture waiting, 7.7 ms apart.
+        var beats = 0, arrived = 0, taken = 0, lost = 0;
+        var perBeat = 14, hidden = false, playing = false;
+        final feed = Timer.periodic(const Duration(milliseconds: 100), (_) {
+          if (playing) session.input({'type': 'input', 'event': 'move', 'x': .2, 'y': .3});
+          beats++;
+          arrived += perBeat;
+          taken += perBeat - 1;
+          lost++;
+          media.extra = {
+            'decodedFrames': arrived,
+            'hiddenDeferredFrames': 0,
+            'textureFrames': taken,
+            'presentLostDepth': 0,
+            'presentLostBacklog': lost,
+            'presentLostStale': 0,
+            'presentReplaced': 0,
+            'republishedFrames': 0,
+            'backlogTakes': beats * 4,
+            'backlogIntervals': beats * 3,
+            'backlogIntervalMs': beats * 3 * 7.7,
+            'presentDepth': 3,
+            'displayHz': 180,
+            'texturePath': 1,
+            'decodeTier': 1,
+            'hidden': hidden,
+          };
+        });
+        // Nobody is at the stream yet (its window may lie under another, the
+        // PC may be locked): the presenter's counts are reported, and say
+        // nothing about what this PC shows.
+        await Future<void>.delayed(const Duration(milliseconds: 3300));
+        expect(session.presentDepth, 3);
+        expect(session.showTick!.lost, greaterThan(0));
+        expect(session.showReading, isNull);
+        await ShowRateSettings.remember();
+        expect(ShowRateSettings.record(144, hardwarePath: true), isNull);
+        // The user plays.
+        await session.capture(true);
+        expect(session.captured, isTrue);
+        playing = true;
+        await Future<void>.delayed(const Duration(milliseconds: 3300));
+        expect(session.showReading!.behind, isTrue);
+        expect(session.showReading!.capacity, closeTo(129.87, 0.01));
+        expect(session.showReading!.shown, inInclusiveRange(104, 143));
+        await ShowRateSettings.remember();
+        final fast = ShowRateSettings.record(144, hardwarePath: true)!;
+        expect(fast.seconds, greaterThan(1.5));
+        expect(fast.behindShare, 1);
+        expect(fast.capacity, closeTo(129.87, 0.01));
+        // 13 of every 14 pictures: about 130 a second by the test's own clock.
+        expect(fast.shownRate, inInclusiveRange(110, 150));
+        expect(ShowRateSettings.record(144, hardwarePath: false), isNull);
+        expect(ShowRateSettings.cap(hardwarePath: true), 0, reason: 'seconds, not five minutes');
+        // A game that renders fewer says nothing about 144.
+        perBeat = 5;
+        await Future<void>.delayed(const Duration(milliseconds: 2400));
+        expect(session.showTick, isNotNull);
+        expect(session.showReading, isNull);
+        // Nor does a window that is not shown.
+        perBeat = 14;
+        hidden = true;
+        await Future<void>.delayed(const Duration(milliseconds: 2400));
+        expect(session.showReading, isNull);
+        await ShowRateSettings.remember();
+        expect(
+          ShowRateSettings.record(144, hardwarePath: true)!.seconds,
+          lessThan(fast.seconds + 2.5),
+          reason: 'at most the readings around the two changes',
+        );
+        // Nor does a presenter whose pace is another in every reading (a
+        // window between two monitors, a refresh rate that follows the load).
+        final before = ShowRateSettings.record(144, hardwarePath: true)!.seconds;
+        media.more = (poll) => {'displayHz': 181 + poll % 50};
+        hidden = false;
+        await Future<void>.delayed(const Duration(milliseconds: 2400));
+        expect(session.showTick, isNotNull);
+        expect(session.showReading, isNull);
+        await ShowRateSettings.remember();
+        expect(ShowRateSettings.record(144, hardwarePath: true)!.seconds, before);
+        feed.cancel();
+        await session.close();
+        await running;
+        await media.events.close();
+        final written = jsonDecode(await store.file.readAsString()) as Map;
+        expect((written['shows']['1002:164e'] as Map).keys, ['hardware']);
+        await ShowRateSettings.init(ShowRateSettings(File('${dir.path}/none.json')));
+        dir.deleteSync(recursive: true);
       },
     );
 

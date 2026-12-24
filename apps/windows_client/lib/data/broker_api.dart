@@ -1,10 +1,6 @@
 import 'broker_transport.dart';
 
 import 'dart:async';
-import 'dart:ui' show PlatformDispatcher;
-
-import 'package:flutter/services.dart'
-    show MethodChannel, PlatformException, MissingPluginException;
 
 import 'broker_probe.dart';
 import 'same_pc.dart';
@@ -25,6 +21,8 @@ import 'track_stream.dart';
 import 'initial_viewport.dart';
 import 'stream_size.dart';
 import 'stream_capacity.dart';
+import 'decode_settings.dart';
+import 'show_rate_settings.dart';
 import 'input_latency.dart';
 import 'remote_cursor.dart';
 import 'background_video.dart';
@@ -1214,6 +1212,7 @@ class BrokerConnection {
     this.streamSize,
     this.streamSizeV2 = false,
     this.hardwareDecode,
+    this.rateFacts = const {},
     this.printWebSocketUrl,
     this.usbWebSocketUrl,
     this.printRequested = false,
@@ -1255,6 +1254,7 @@ class BrokerConnection {
     DecoderLimits? requestedStreamSize,
     bool requestedStreamSizeV2 = false,
     bool? requestedHardwareDecode,
+    Map<String, int> requestedRateFacts = const {},
     bool requestedPrint = false,
     bool requestedUsb = false,
     bool requestedUdpMedia = false,
@@ -1664,6 +1664,7 @@ class BrokerConnection {
           : null,
       streamSizeV2: data['streamSizeProtocol'] == streamSizeProtocolV2,
       hardwareDecode: requestedHardwareDecode,
+      rateFacts: requestedRateFacts,
       printWebSocketUrl: printUrl,
       usbWebSocketUrl: usbUrl,
       printRequested: requestedPrint && mode == 'stream',
@@ -1760,6 +1761,10 @@ class BrokerConnection {
   final DecoderLimits? streamSize;
   final bool streamSizeV2;
   final bool? hardwareDecode;
+
+  /// Why this connection asks the rate it asks (connectRateFields,
+  /// stream_capacity.dart), for its first streamReady record.
+  final Map<String, int> rateFacts;
 
   /// The broker granted print-v1: this session's print socket, where the
   /// Host offers what is printed to its VM printer (see print_session.dart).
@@ -1886,6 +1891,20 @@ abstract interface class HostUpdateBrokerApi {
   Future<HostUpdateState> requestHostUpdate(
     String token,
     String desktopId,
+    String version, {
+    bool disconnectSessions = false,
+  });
+}
+
+/// host-update-batch-v1: the same request for several assigned desktops in
+/// one call. The broker authorizes, starts and answers each desktop by
+/// itself; a desktop missing from the answer has no known result.
+abstract interface class HostUpdateBatchBrokerApi {
+  /// False where this object stands before an API without the request.
+  bool get hostUpdateBatch;
+  Future<Map<String, HostUpdateBatchResult>> requestHostUpdates(
+    String token,
+    List<String> desktopIds,
     String version, {
     bool disconnectSessions = false,
   });
@@ -2175,6 +2194,7 @@ class HttpBrokerApi
         InputMethodDiagnosticsBrokerApi,
         ConsoleRecoveryApi,
         HostUpdateBrokerApi,
+        HostUpdateBatchBrokerApi,
         FavoriteBrokerApi,
         DesktopGroupBrokerApi,
         TrackBrokerApi,
@@ -2363,29 +2383,21 @@ class HttpBrokerApi
     final ceiling = _inventoryToken == token ? _refreshCeilings[desktopId] ?? 60 : 60;
     // A ceiling of 60 the user chose needs no look at the display.
     final displayHz = ceiling > 60 && preference != 30 && cap != 60
-        ? await _viewRefreshRate(sources.length > 1)
+        ? await viewRefreshRate(sources.length > 1)
         : 60;
+    // show-rate-v1: with the frame rate left automatic, not faster than this
+    // PC was measured to show on the decode path this connection takes.
+    var learned = 0;
+    if (cap == 0 && displayHz > 60) {
+      await DecodeSettings.refresh();
+      await ShowRateSettings.refresh();
+      learned = ShowRateSettings.cap(hardwarePath: DecodeSettings.useHardware);
+    }
     try {
-      return await admitDisplayRefresh(sources, preference, ceiling, displayHz, streamAdmission, cap: cap);
+      return await admitDisplayRefresh(sources, preference, ceiling, displayHz, streamAdmission, cap: cap, learned: learned);
     } on StreamCapacityException catch (error) {
       throw BrokerException("decoder_${error.reason}", 409);
     }
-  }
-
-  Future<int> _viewRefreshRate(bool both) async {
-    if (Platform.isWindows) {
-      try {
-        return await const MethodChannel('multitap/window')
-                .invokeMethod<int>('viewRefreshHz', both) ??
-            60;
-      } on MissingPluginException {
-        return 60;
-      } on PlatformException {
-        return 60;
-      }
-    }
-    final rate = PlatformDispatcher.instance.implicitView?.display.refreshRate;
-    return rate != null && rate.isFinite ? rate.round() : 60;
   }
 
   /// Ask for print-v1 where the inventory advertises it (a client that prints
@@ -3405,6 +3417,72 @@ class HttpBrokerApi
   }
 
   @override
+  bool get hostUpdateBatch => true;
+
+  @override
+  Future<Map<String, HostUpdateBatchResult>> requestHostUpdates(
+    String token,
+    List<String> desktopIds,
+    String version, {
+    bool disconnectSessions = false,
+  }) async {
+    if (!RegExp(r'^[0-9]{1,6}\.[0-9]{1,6}\.[0-9]{1,6}$').hasMatch(version)) {
+      throw const BrokerException('invalid_host_update_version');
+    }
+    final asked = desktopIds.toSet();
+    if (asked.isEmpty ||
+        asked.length != desktopIds.length ||
+        asked.length > hostUpdateBatchLimit) {
+      throw const BrokerException('invalid_host_update_request');
+    }
+    final value = await _request(
+      '/api/v1/host-updates',
+      method: 'POST',
+      token: token,
+      data: {
+        'version': version,
+        'disconnectSessions': disconnectSessions,
+        'desktopIds': desktopIds,
+      },
+    );
+    final results = value['results'];
+    if (value['protocol'] != hostUpdateBatchProtocol ||
+        value['version'] != version ||
+        results is! List) {
+      throw const BrokerException('invalid_response');
+    }
+    // An entry that does not read as an answer for a desktop that was
+    // asked is left out: that desktop's result is not known.
+    final answers = <String, HostUpdateBatchResult>{};
+    final codes = RegExp(r'^[a-z_]{1,48}$');
+    for (final item in results) {
+      if (item is! Map) continue;
+      final id = item['desktopId'];
+      if (id is! String || !asked.contains(id) || answers.containsKey(id)) {
+        continue;
+      }
+      if (item['started'] == true) {
+        final state = HostUpdateState.fromJson(item['hostUpdate']);
+        if (state.present && state.operation?.targetVersion == version) {
+          answers[id] = HostUpdateBatchResult.started(
+            state,
+            waitsForOtherUser: item['waitsFor'] == 'other_user',
+          );
+        }
+      } else if (item['started'] == false) {
+        final code = item['code'], reason = item['reason'];
+        if (code is String && codes.hasMatch(code)) {
+          answers[id] = HostUpdateBatchResult.refused(
+            code,
+            reason is String && codes.hasMatch(reason) ? reason : null,
+          );
+        }
+      }
+    }
+    return answers;
+  }
+
+  @override
   Future<bool> setFavorite(
     String token,
     String desktopId,
@@ -3548,6 +3626,7 @@ class HttpBrokerApi
       requestedStreamSize: size,
       requestedStreamSizeV2: v2,
       requestedHardwareDecode: admission?.hardwareDecode,
+      requestedRateFacts: admission?.facts ?? const {},
       requestedDrive: drive,
       requestedUsb: usb,
       requestedUdpMedia: udp,
@@ -3669,6 +3748,7 @@ class HttpBrokerApi
       requestedStreamSize: size,
       requestedStreamSizeV2: v2,
       requestedHardwareDecode: admission?.hardwareDecode,
+      requestedRateFacts: admission?.facts ?? const {},
       requestedProfileTracks: true,
       requestedDrive: drive,
       requestedUsb: usb,
@@ -4610,6 +4690,7 @@ class HttpBrokerApi
           requestedStreamSize: size,
           requestedStreamSizeV2: v2,
           requestedHardwareDecode: admission?.hardwareDecode,
+          requestedRateFacts: admission?.facts ?? const {},
           requestedPrint: print,
           requestedUsb: usb,
           requestedUdpMedia: udp,
@@ -4660,6 +4741,7 @@ class HttpBrokerApi
           requestedStreamSize: size,
           requestedStreamSizeV2: v2,
           requestedHardwareDecode: admission?.hardwareDecode,
+          requestedRateFacts: admission?.facts ?? const {},
           requestedPrint: print,
           requestedUsb: usb,
           requestedUdpMedia: udp,

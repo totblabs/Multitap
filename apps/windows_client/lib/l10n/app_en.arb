@@ -1474,6 +1474,7 @@
   "noDesktopsAssigned2": "No desktops assigned.",
   "checkProgress": "Check progress",
   "requestServerAcceptedIsntFinished": "A request the server accepted isn't a finished install.\nCheck the result for each desktop.",
+  "installsContinueAfterClosing": "Installs continue after you close this.\nReopen it to see the progress.",
   "windowsRestartNeededCheckingResults": "Windows restart needed: {rebootCount} · checking results: {checkingCount}",
   "connectedDesktopsDisconnectedUpdatedRight": "Connected desktops disconnect only during the install.\nWindows doesn't restart.",
   "connectedDesktopsConnectionEndsUpdate": "Connected desktops disconnect only during the install.\nIf another user is connected, it waits.",
@@ -3290,10 +3291,14 @@
   "changeAndSignIn": "Change and sign in",
   "targetFrameRateFps": "Target frame rate (fps)",
   "frameRateMonitor": "Monitor rate",
-  "frameRateAutoHint": "Auto goes up to the refresh rate of your monitor.",
+  "frameRateAutoHint": "Auto goes up to your monitor's {top} Hz.",
+  "frameRateDesktopTop": "This desktop sends up to {top} fps.",
   "appClosedUnexpectedly": "The app closed unexpectedly",
   "closedMinutesAgo": "Minutes ago",
   "closedVersion": "Closed version",
   "faultModule": "Fault module",
-  "faultOffset": "Fault offset"
+  "faultOffset": "Fault offset",
+  "frameRateMatched": "FPS match",
+  "frameRateMatchedValue": "Matched to what the PC draws ({rate})",
+  "frameRateLearnedHint": "Auto goes up to {top} fps, matched to what the PC draws."
 }
