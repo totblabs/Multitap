@@ -107,15 +107,17 @@ test('A Host that names its networks is told the broker reads them; one that nam
   await broken.none(v => v.type === 'host.wake.ready');
   assert.equal(f.store.db.prepare('SELECT count(*) n FROM pc_wake WHERE desktop_id=?').get(pcs.two.id).n, 0);
   told.close(); await f.until(f.listed, d => d?.host?.connected === false, 'the tower offline');
-  // On the tower's network now: nobody (one is old, two's hello was not read).
+  // On the tower's network now: nobody (one is old, two's hello was not read). The tower named its network, so
+  // the list says that what is missing is a Host on it.
   assert.equal((await f.listed()).pcPower.wakeSender, 'none');
+  assert.equal((await f.listed()).pcPower.wakeNetwork, 'known');
 });
 
 test('A broker that cannot send asks a connected Host on the PC\'s network: the list names who sends, the Host gets the address and the shared network, and its answer is what "sent" means', async t => {
   const f = await fixture(t);
   await f.sleep();
   // Nobody on its network yet: the broker itself cannot send, and the list says nobody would.
-  assert.deepEqual((await f.listed()).pcPower, { protocol: 'pc-power-v1', actions: ['start'], wake: true, wakeSender: 'none', busy: false });
+  assert.deepEqual((await f.listed()).pcPower, { protocol: 'pc-power-v1', actions: ['start'], wake: true, wakeSender: 'none', wakeNetwork: 'known', busy: false });
   const stranger = await f.relay('two', [office, other]);
   assert.equal((await f.listed()).pcPower.wakeSender, 'none', 'a Host on another network does not help');
   // Asked all the same, it ends at once as before: nothing reaches the Host on the other network.
@@ -244,4 +246,42 @@ test('The administrator sees how the wake signal would leave now', async t => {
   relay.close();
   await f.until(route, value => value.relays === 1, 'one relay left');
   assert.deepEqual((await f.inventory()).desktops.find(d => d.id === pcs.three.id).wake.route, { server: false, relays: 0, network: 'none' }, 'a PC whose Host names networks, and none of its own so far, has no relay');
+});
+
+test('The list tells a client why nobody would send: the PC\'s Host is too old to name its network, has named none yet, or no Host on it is connected', async t => {
+  const f = await fixture(t);
+  const power = async () => (await f.listed()).pcPower;
+  // A Host from before wake-relay-v1 told the wake address and went off. Hosts that would send are connected, on
+  // networks the broker cannot match with a PC that named none: nothing is asked, and the list says why.
+  const old = await f.host('tower', { type: 'host.power.hello', protocol: 'pc-power-v1', actions: ['shutdown', 'reboot'], wake: [{ mac, wakeEnabled: true, magicPacket: true }] });
+  await f.until(async () => f.store.db.prepare('SELECT count(*) n FROM pc_wake WHERE desktop_id=?').get(tower).n, n => n === 1, 'the wake report');
+  old.close(); await f.until(f.listed, d => d?.host?.connected === false, 'the tower offline');
+  const relay = await f.relay('one', [home]);
+  assert.deepEqual(await power(), { protocol: 'pc-power-v1', actions: ['start'], wake: true, wakeSender: 'none', wakeNetwork: 'untold', busy: false });
+  const refused = await f.start();
+  assert.deepEqual([refused.body.powerTask.status, refused.body.powerTask.exitStatus], ['stopped', 'wake_send_failed']);
+  await relay.none(v => v.type === 'host.wake.request');
+  // Its new Host tells networks, and none of the PC's own so far (no cable, or no router).
+  const bare = await f.host('tower', hello([], []));
+  await bare.take(v => v.type === 'host.wake.ready');
+  bare.close(); await f.until(f.listed, d => d?.host?.connected === false, 'the tower offline again');
+  assert.equal((await power()).wakeNetwork, 'none');
+  assert.equal((await power()).wakeSender, 'none');
+  // It names its network: a connected Host on it sends, and the list no longer carries a reason.
+  await f.sleep();
+  // (The start refused above stays in the list as this account's last task.)
+  const { task, ...offered } = await power();
+  assert.equal(task.exitStatus, 'wake_send_failed');
+  assert.deepEqual(offered, { protocol: 'pc-power-v1', actions: ['start'], wake: true, wakeSender: 'host', busy: false });
+  // Without that Host the network is known and nobody is on it.
+  relay.close();
+  assert.equal((await f.until(power, value => value.wakeSender === 'none', 'the relay gone')).wakeNetwork, 'known');
+});
+
+test('A broker that sends by itself names no reason beside the sender', async t => {
+  const f = await fixture(t, { blocked: false, sendWake: async () => {} });
+  const old = await f.host('tower', { type: 'host.power.hello', protocol: 'pc-power-v1', actions: ['shutdown', 'reboot'], wake: [{ mac, wakeEnabled: true, magicPacket: true }] });
+  await f.until(async () => f.store.db.prepare('SELECT count(*) n FROM pc_wake WHERE desktop_id=?').get(tower).n, n => n === 1, 'the wake report');
+  old.close(); await f.until(f.listed, d => d?.host?.connected === false, 'the tower offline');
+  assert.deepEqual((await f.listed()).pcPower, { protocol: 'pc-power-v1', actions: ['start'], wake: true, wakeSender: 'server', busy: false });
 });

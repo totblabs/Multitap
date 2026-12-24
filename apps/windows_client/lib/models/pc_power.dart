@@ -12,6 +12,7 @@ class PcPowerState {
     this.actions = const {},
     this.wake = false,
     this.wakeSender,
+    this.wakeNetwork,
   });
 
   /// A broker before pc-power-v1, or a VM: no PC power at all.
@@ -33,13 +34,25 @@ class PcPowerState {
   /// it, which sends by itself or fails when asked.
   final String? wakeSender;
 
+  /// Beside a [wakeSender] of 'none', what the PC told the server of its own
+  /// network: 'known' (no connected Host is on it now), 'none' (its Host has
+  /// named no network yet: no cable, or no router) or 'untold' (its Host is
+  /// from before wake-relay-v1). Null from a server that does not say.
+  final String? wakeNetwork;
+
   /// Why 켜기 cannot work now, known before asking: no wake address, or
-  /// nobody to send the signal. Null: ask the server.
+  /// nobody to send the signal, and then why nobody (the PC's Host is too
+  /// old to name its network, has named none yet, or no desktop on that
+  /// network is on). Null: ask the server.
   String? get wakeRefusal => !wake
       ? 'pc_wake_unavailable'
-      : wakeSender == 'none'
-      ? 'pc_wake_no_sender'
-      : null;
+      : wakeSender != 'none'
+      ? null
+      : wakeNetwork == 'untold'
+      ? 'pc_wake_host_old'
+      : wakeNetwork == 'none'
+      ? 'pc_wake_no_network'
+      : 'pc_wake_no_sender';
 
   /// Lenient like the other optional list fields: anything unexpected is
   /// [absent], so the PC simply shows no power actions.
@@ -61,6 +74,10 @@ class PcPowerState {
       wakeSender:
           const {'server', 'host', 'none'}.contains(data['wakeSender'])
           ? data['wakeSender'] as String
+          : null,
+      wakeNetwork:
+          const {'known', 'none', 'untold'}.contains(data['wakeNetwork'])
+          ? data['wakeNetwork'] as String
           : null,
     );
   }
@@ -85,6 +102,8 @@ const pcPowerTaskCodes = {
 String? pcWakeFailure(String? code) => switch (code) {
   'pc_wake_unavailable' => l10n.serverHasntReceivedLocalPcs,
   'pc_wake_no_sender' => l10n.noDesktopOnNetworkSendsWake,
+  'pc_wake_host_old' => l10n.localPcsHostTooOldWake,
+  'pc_wake_no_network' => l10n.serverDoesntKnowLocalPcsNetwork,
   'wake_timeout' => l10n.wakeSignalWasSentBut,
   'wake_send_failed' => l10n.serverCouldntSendWakeSignal,
   _ => null,
