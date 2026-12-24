@@ -322,6 +322,8 @@ export function adminRoutes({ store, vault, proxmox, proxmoxReadMs = 15000, rela
         const registered = store.registeredHostIds();
         inventory.desktops = inventory.desktops.filter(d => registered.has(d.id));
         if (relay) inventory.desktops = relay.decorate(inventory.desktops);
+        // wake-relay-v1: how a PC's wake packet would leave now (pc-power.mjs wakeRoute).
+        if (relay?.pcPower) inventory.desktops = inventory.desktops.map(d => d.kind === 'pc' && d.wake ? { ...d, wake: { ...d.wake, route: relay.pcPower.wakeRoute(d.id) } } : d);
         const ids = new Set(inventory.desktops.map(d => d.id)); inventory.assignments = inventory.assignments.filter(a => ids.has(a.desktop_id));
         const hostUpdates = relay?.hostUpdate ? hostUpdateSummary(await relay.hostUpdate.views([...ids]), relay.hostAutoUpdate?.view()) : undefined;
         send(200, { ...inventory, ...(hostUpdates ? { hostUpdates } : {}), ...(relay?.previews ? { desktopPreviews: { enabled: relay.previews.enabled() } } : {}), proxmox: metadata(), onboarding: store.onboarding(user), preservedUnavailableAssignments: inventory.users.reduce((sum, account) => sum + account.unavailableAssignmentCount, 0), audit: store.auditLog() }); return true;

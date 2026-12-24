@@ -127,7 +127,17 @@ int wmain(int argc, wchar_t** argv) {
   PROCESS_INFORMATION child{};
   HHOOK observer = nullptr;
   try {
+    // Windows lets a program started in the background take the foreground only while its lock has run out, and
+    // on a PC where that lock never runs out (ForegroundLockTimeout at its largest, as on the development PC)
+    // this window stayed behind whenever the taskbar or another program had been used last: the test then
+    // failed without having sent anything (2026-12-24, 2026-12-25). Joined to the input of the thread that owns
+    // the foreground window, this thread may move the foreground, as that thread itself may. Nothing is typed
+    // or clicked for it.
+    const HWND front = GetForegroundWindow();
+    const DWORD front_thread = front ? GetWindowThreadProcessId(front, nullptr) : 0;
+    const bool joined = front_thread && front_thread != GetCurrentThreadId() && AttachThreadInput(GetCurrentThreadId(), front_thread, TRUE);
     ShowWindow(window, SW_SHOW); SetForegroundWindow(window);
+    if (joined) AttachThreadInput(GetCurrentThreadId(), front_thread, FALSE);
     if (!Wait([&] { return GetForegroundWindow() == window; })) {
       DWORD foreground_pid = 0;
       GetWindowThreadProcessId(GetForegroundWindow(), &foreground_pid);

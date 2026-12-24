@@ -1485,7 +1485,7 @@ export class Relay {
       // Host program update (host-update-v1); see host-update.mjs.
       if (value.type === 'host.update.hello' || value.type === 'host.update.status') { this.hostUpdate?.message(host, value); return; }
       // PC power (pc-power-v1); see pc-power.mjs.
-      if (value.type === 'host.power.hello' || value.type === 'host.power.result') { this.pcPower?.message(host, value); return; }
+      if (value.type === 'host.power.hello' || value.type === 'host.power.result' || value.type === 'host.wake.result') { this.pcPower?.message(host, value); return; }
       // host-resume-v1: the sessions a returning Host kept (session-resume.mjs).
       if (value.type === 'host.session.resume') { this.resume.hostResume(host, value); return; }
       if (!session) return;

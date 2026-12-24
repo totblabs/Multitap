@@ -5147,6 +5147,10 @@ class AppLocalizationsEn extends AppLocalizations {
       'The server couldn\'t send the wake signal.';
 
   @override
+  String get noDesktopOnNetworkSendsWake =>
+      'No desktop can send the wake signal for the server right now.';
+
+  @override
   String get localPcMustConnectedBy =>
       'The local PC must be connected by wired Ethernet.';
 
@@ -5160,7 +5164,7 @@ class AppLocalizationsEn extends AppLocalizations {
 
   @override
   String get localPcMustSameNetwork =>
-      'The local PC must be on the same network as the server (same router or switch).';
+      'The server, or another desktop that is on, must be on the same network as the local PC (same router or switch).';
 
   @override
   String get installLatestHostLocalPc =>

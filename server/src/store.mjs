@@ -338,6 +338,9 @@ export class Store {
     this.db.exec(`CREATE TABLE IF NOT EXISTS pc_wake (
       desktop_id TEXT PRIMARY KEY REFERENCES desktops(id) ON DELETE CASCADE,
       host_id TEXT NOT NULL, adapters TEXT NOT NULL, reported_at INTEGER NOT NULL)`);
+    // wake-relay-v1: the network keys of the PC's wake adapters as a JSON list (pc-power.mjs); empty text until
+    // the PC's Host has told its networks once. Additive: an older broker neither reads nor writes the column.
+    if (!this.db.prepare('PRAGMA table_info(pc_wake)').all().some(column => column.name === 'networks')) this.db.exec("ALTER TABLE pc_wake ADD COLUMN networks TEXT NOT NULL DEFAULT ''");
     // Rolling Host event history (host-diagnostics.mjs recordHostEventHistory).
     // Additive like the table above: older brokers ignore it, no version change.
     this.db.exec(`CREATE TABLE IF NOT EXISTS host_diagnostic_events (
