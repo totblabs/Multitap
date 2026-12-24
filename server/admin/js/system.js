@@ -74,29 +74,36 @@ export function hostAutoText(auto, nameOf) {
   if (!auto?.enabled) return t('system.autoOff');
   // A desktop that is no longer in the list is named by its id; a line never names nothing.
   const name = id => (typeof id === 'string' && id ? nameOf(id) ?? id : null);
-  const failed = name(auto.failed?.at(-1)?.desktopId), first = name(auto.first);
+  // The desktop that stopped it (a later failure of one that was still under way is not the reason).
+  const failed = name(auto.stoppedBy?.desktopId ?? auto.failed?.at(-1)?.desktopId), first = name(auto.first);
   const line = auto.state === 'stopped' ? (failed ? t('system.autoStopped', { name: failed }) : t('system.autoStoppedAny'))
     : auto.state === 'first' ? (first ? t('system.autoFirst', { name: first }) : t('system.autoStarting'))
     : auto.state === 'checking' ? (first ? t('system.autoChecking', { name: first, minutes: minutes(auto.settleMs) }) : t('system.autoCheckingAny', { minutes: minutes(auto.settleMs) }))
     : auto.state === 'updating' ? t('system.autoUpdating', { updating: auto.updating, remaining: auto.remaining })
     : auto.state === 'waiting' ? t('system.autoWaiting', { remaining: auto.remaining, minutes: minutes(auto.idleMs) })
     : auto.state === 'current' ? t('system.autoCurrent')
+    : auto.state === 'behind' && auto.version ? t('system.autoBehind', { version: auto.version })
     : auto.state === 'none' ? t('system.54') : t('system.autoStarting');
-  // A stop already names its desktop; the other counts are the ones a person does.
-  return line + (auto.needsPerson && auto.state !== 'stopped' ? t('system.autoNeedsPerson', { count: auto.needsPerson }) : '') + (auto.localPcs ? t('system.autoLocalPcs', { count: auto.localPcs }) : '');
+  if (auto.state === 'behind' || auto.state === 'none') return line;
+  // A stop already names its desktop; the other counts are the ones a person does, and the VMs nothing is known of yet.
+  return line + (auto.needsPerson && auto.state !== 'stopped' ? t('system.autoNeedsPerson', { count: auto.needsPerson }) : '') + (auto.offline && auto.state !== 'stopped' ? t('system.autoOffline', { count: auto.offline }) : '')
+    + (auto.localPcs ? t('system.autoLocalPcs', { count: auto.localPcs }) : '');
 }
 function hostAutoRow(ctx, row) {
   const auto = ctx.state.data?.hostUpdates?.auto;
   if (!auto) return null;
+  // While it is being set the switch shows what was asked for and takes no other press, whatever redraws the page meanwhile.
+  const setting = ctx.state.ui.hostAutoSetting;
   const set = async event => {
     const input = event.target, enabled = input.checked === true;
-    input.disabled = true;
+    input.disabled = true; ctx.state.ui.hostAutoSetting = enabled;
     try { const view = await ctx.api('/host-updates/auto', 'PUT', { enabled }); if (ctx.state.data?.hostUpdates) ctx.state.data.hostUpdates.auto = view; }
     catch (error) { ctx.notice(error.message, true); }
+    ctx.state.ui.hostAutoSetting = undefined;
     ctx.render();
   };
   const toggle = el('label', { class: 'switch-label' },
-    el('input', { type: 'checkbox', role: 'switch', class: 'switch-input', checked: auto.enabled === true, 'aria-label': t('system.autoTitle'), 'data-focus': 'host-auto-update', 'data-host-auto-update': '', onchange: set }),
+    el('input', { type: 'checkbox', role: 'switch', class: 'switch-input', checked: typeof setting === 'boolean' ? setting : auto.enabled === true, disabled: typeof setting === 'boolean', 'aria-label': t('system.autoTitle'), 'data-focus': 'host-auto-update', 'data-host-auto-update': '', onchange: set }),
     el('span', { class: 'switch-track', 'aria-hidden': 'true' }));
   return row('refresh', auto.state === 'stopped' ? 'bad' : '', t('system.autoTitle'), hostAutoText(auto, id => ctx.state.data.desktops.find(d => d.id === id)?.name), [toggle]);
 }
