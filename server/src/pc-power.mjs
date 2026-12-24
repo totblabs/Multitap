@@ -313,12 +313,15 @@ export class PcPower {
   // or nobody ('none': 켜기 would end as wake_send_failed, and a client can say
   // so before asking). The address itself goes only to the administrator
   // console and to such a Host, which broadcasts it on the PC's own network.
+  // wakeNetwork, only beside 'none': why nobody would send, as what the PC told of its own network ('known': no
+  // connected Host is on it now; 'none': its Host has named no network yet; 'untold': its Host is from before
+  // wake-relay-v1). A state only, never a network key.
   listView(desktopId, actor) {
     const online = this.relay.hostConnected(desktopId), host = this.relay.hosts.get(desktopId), operation = this.operations.get(desktopId);
     const wake = this.adapters(desktopId).length > 0;
     const actions = online ? hostActions.filter(action => host.pcPower?.has(action)) : wake ? ['start'] : [];
     const wakeSender = !wake ? null : !this.blocked() ? 'server' : this.relays(desktopId).length ? 'host' : 'none';
-    return { protocol: pcPowerProtocol, actions, wake, ...(wakeSender ? { wakeSender } : {}), busy: active(operation), ...(operation && operation.actor === actor ? { task: this.taskPublic(operation) } : {}) };
+    return { protocol: pcPowerProtocol, actions, wake, ...(wakeSender ? { wakeSender } : {}), ...(wakeSender === 'none' ? { wakeNetwork: this.network(desktopId) } : {}), busy: active(operation), ...(operation && operation.actor === actor ? { task: this.taskPublic(operation) } : {}) };
   }
   // The VM power answer's shape (power, powerTask, powerBusy, canForceStop).
   view(desktopId, actor, operation = this.operations.get(desktopId)) {

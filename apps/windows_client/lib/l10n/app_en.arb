@@ -1361,6 +1361,8 @@
   "wakeSignalWasSentBut": "The wake signal was sent, but the PC didn't start within 4 minutes.",
   "serverCouldntSendWakeSignal": "The server couldn't send the wake signal.",
   "noDesktopOnNetworkSendsWake": "No desktop can send the wake signal for the server right now.",
+  "localPcsHostTooOldWake": "The local PC's Host is too old. Start the PC by hand once and update its Host.",
+  "serverDoesntKnowLocalPcsNetwork": "The server doesn't know the local PC's network yet. Start it by hand once, wired to the network.",
   "localPcMustConnectedBy": "The local PC must be connected by wired Ethernet.",
   "wakeLanMustBiosUefi": "Wake-on-LAN must be on in the BIOS/UEFI settings.",
   "deviceManagerNetworkAdapterPower": "In Device Manager → network adapter → Power Management / Advanced, ‘Wake on Magic Packet’ must be on.",
