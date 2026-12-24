@@ -99,6 +99,8 @@ class RemoteEngine {
   // Tests only: every GPU picture is waited for before the next packet, as before gpu-pipeline.
   static inline std::atomic<bool> test_no_gpu_pipeline{false};
   static constexpr std::chrono::milliseconds kStaleFrame{100};
+  // show-rate-v1: a longer time between two takes is a pause of the presenter, not its drawing rate.
+  static constexpr std::chrono::milliseconds kTakeHold{50};
   // 0 = CPU pixel buffer (glTexImage2D upload by Flutter's raster thread),
   // 1 = GPU surface (DXGI shared handle of a BGRA texture, no CPU copy).
   static constexpr int64_t kTexturePathPixelBuffer = 0, kTexturePathGpuSurface = 1;
@@ -136,6 +138,20 @@ class RemoteEngine {
     // How many frames may wait (PresentDepth of the screen, kept current by the worker).
     size_t depth = kPresentQueue;
     uint64_t published = 0, texture_frames = 0, skipped = 0, queued = 0, uploads = 0;
+    // What `skipped` is made of (show-rate-v1). A picture that came and was never
+    // handed to Flutter while the window was shown: the queue was full when the
+    // next one came (lost_depth), it still waited after `depth` takes in a row
+    // (lost_backlog), or it had waited kStaleFrame (lost_stale). A lossless
+    // republish is the same picture again and counts in none of them: of all
+    // publications `republished` were such, and `replaced` waiting frames gave
+    // way to one or were one. backlog_takes: takes that left a frame waiting.
+    uint64_t republished = 0, replaced = 0, lost_depth = 0, lost_backlog = 0, lost_stale = 0, backlog_takes = 0;
+    // How often Flutter draws when it is asked without a pause: the time from a take that left a frame
+    // waiting to the next take (the worker asked for that one at once), summed over such takes. A free
+    // presenter answers in one refresh; one that cannot draw that often takes longer, and that time is
+    // the most pictures a second the PC shows. A wait of kTakeHold or more is a pause, not a rate.
+    uint64_t backlog_intervals = 0;
+    double backlog_interval_ms = 0;
     // Published -> taken by Flutter; Flutter's callback -> buffer release
     // (the raster thread's texture upload). Lifetime totals since Start.
     double wait_total_ms = 0, upload_total_ms = 0;
