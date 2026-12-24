@@ -100,6 +100,10 @@ struct EncoderHardwareInfo {
   bool initialized = false, hardwareVerified = false;
   uint64_t adapterLuid = 0;
   uint32_t vendorId = 0, deviceId = 0, gpuFallbackCode = encoderGpuNone;
+  // encoder-rate-v1 (NVENC): the macroblocks a second the driver states (0: none), and the level_idc of the first SPS
+  // this encoder coded (0 before it).
+  uint64_t statedMacroblockRate = 0;
+  uint8_t level = 0;
   std::string adapterName;
   EncoderGpuFailure gpuFailure;
 };

@@ -73,6 +73,8 @@ DesktopMachine machineFromBroker(
     consolePreparation: desktop.consolePreparation,
     sessionCleanup: desktop.sessionCleanup,
     maxBitrate: desktop.maxBitrate,
+    // As a connection reads it (BrokerApi._refreshCeilings).
+    maxStreamFps: desktop.streamSizeV2 ? desktop.maxStreamFps : 60,
     hostUpdate: desktop.hostUpdate,
     hostMissingAfterUpdate: desktop.hostMissingAfterUpdate,
     use: desktop.use,

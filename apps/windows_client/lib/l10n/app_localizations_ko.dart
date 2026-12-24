@@ -11500,7 +11500,14 @@ class AppLocalizationsKo extends AppLocalizations {
   String get frameRateMonitor => '모니터 주사율';
 
   @override
-  String get frameRateAutoHint => '자동은 보는 모니터의 주사율까지 올려요.';
+  String frameRateAutoHint(Object top) {
+    return '자동은 모니터 주사율 $top Hz까지 올려요.';
+  }
+
+  @override
+  String frameRateDesktopTop(Object top) {
+    return '이 데스크톱은 $top fps까지 보내요.';
+  }
 
   @override
   String get appClosedUnexpectedly => '앱이 갑자기 꺼졌던 기록';

@@ -1,4 +1,6 @@
+import 'dart:io' show Platform;
 import 'dart:math' as math;
+import 'dart:ui' show PlatformDispatcher;
 
 import 'package:flutter/services.dart';
 
@@ -7,6 +9,50 @@ import 'stream_size.dart';
 import 'video_geometry.dart';
 import '../l10n/l10n.dart';
 import '../models/stream_options.dart';
+
+/// The refresh rate of the monitor this window is on (Windows: of the slower
+/// of the two monitors with [both], the 모든 모니터 사용 view); 60 where it is
+/// not known. Tests replace it.
+Future<int> Function(bool both) viewRefreshRate = _viewRefreshRate;
+Future<int> _viewRefreshRate(bool both) async {
+  if (Platform.isWindows) {
+    try {
+      // Anything but a number is no answer (a window that does not know the
+      // call): 60, as where the call is missing.
+      final rate = await const MethodChannel(
+        'multitap/window',
+      ).invokeMethod<Object?>('viewRefreshHz', both);
+      return rate is int ? rate : 60;
+    } on MissingPluginException {
+      return 60;
+    } on PlatformException {
+      return 60;
+    }
+  }
+  final rate = PlatformDispatcher.instance.implicitView?.display.refreshRate;
+  return rate != null && rate.isFinite ? rate.round() : 60;
+}
+
+/// The refresh rate of the fastest of this PC's monitors: the most a desktop
+/// opened from the launcher can be shown at, because its window can open on
+/// another monitor than the launcher's. Where the PC cannot say (no such
+/// call), the rate of the window's own monitor. Tests replace it.
+Future<int> Function() fastestRefreshRate = _fastestRefreshRate;
+Future<int> _fastestRefreshRate() async {
+  if (Platform.isWindows) {
+    try {
+      final rate = await const MethodChannel(
+        'multitap/window',
+      ).invokeMethod<Object?>('fastestRefreshHz');
+      if (rate is int) return rate;
+    } on MissingPluginException {
+      // The window's own monitor, below.
+    } on PlatformException {
+      // The same.
+    }
+  }
+  return viewRefreshRate(false);
+}
 
 class StreamSourceSize {
   const StreamSourceSize(this.width, this.height);
