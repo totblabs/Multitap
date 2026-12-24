@@ -70,6 +70,7 @@ class DesktopMachine {
     this.consolePreparation = const ConsolePreparationState(),
     this.sessionCleanup = const SessionCleanupState(),
     this.maxBitrate,
+    this.maxStreamFps = 60,
     this.hostUpdate = HostUpdateState.absent,
     this.hostMissingAfterUpdate,
     this.use = DesktopUse.idle,
@@ -172,6 +173,11 @@ class DesktopMachine {
   /// bitrate-adaptive-v1 ceiling (automatic and manual up to it), or null for
   /// a released broker/host (manual 4-20 Mbps).
   final int? maxBitrate;
+
+  /// The highest frame rate this desktop's Host says its encoder takes
+  /// (refresh-ceiling-v1), 60 where it says none: a desktop without a
+  /// graphics card, or an older Host.
+  final int maxStreamFps;
   int get bitrateCeiling => maxBitrate ?? StreamOptions.legacyMaximumBitrate;
 
   /// Administrator accounts only; [HostUpdateState.absent] for everyone else.
@@ -359,6 +365,7 @@ class DesktopMachine {
     profileTracks: profileTracks,
     resources: resources,
     maxBitrate: maxBitrate,
+    maxStreamFps: maxStreamFps,
     hostUpdate: hostUpdate,
     hostMissingAfterUpdate: hostMissingAfterUpdate,
     use: use,
@@ -415,6 +422,7 @@ class DesktopMachine {
     profileTracks: profileTracks,
     resources: resources,
     maxBitrate: maxBitrate,
+    maxStreamFps: maxStreamFps,
     hostUpdate: hostUpdate,
     hostMissingAfterUpdate: hostMissingAfterUpdate,
     use: use,
@@ -471,6 +479,7 @@ class DesktopMachine {
     profileTracks: profileTracks,
     resources: sample,
     maxBitrate: maxBitrate,
+    maxStreamFps: maxStreamFps,
     hostUpdate: hostUpdate,
     hostMissingAfterUpdate: hostMissingAfterUpdate,
     use: use,
@@ -527,6 +536,7 @@ class DesktopMachine {
     profileTracks: profileTracks,
     resources: resources,
     maxBitrate: maxBitrate,
+    maxStreamFps: maxStreamFps,
     hostUpdate: hostUpdate,
     hostMissingAfterUpdate: hostMissingAfterUpdate,
     use: use,
@@ -583,6 +593,7 @@ class DesktopMachine {
     consolePreparation: consolePreparation,
     sessionCleanup: sessionCleanup,
     maxBitrate: maxBitrate,
+    maxStreamFps: maxStreamFps,
     hostUpdate: state,
     hostMissingAfterUpdate: hostMissingAfterUpdate,
     use: use,

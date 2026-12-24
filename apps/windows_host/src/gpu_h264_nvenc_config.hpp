@@ -11,6 +11,15 @@ namespace host::gpu {
 // NV_ENC_CAPS answers the configuration depends on.
 struct NvencCaps { int longTermFrames = 0; };  // NV_ENC_CAPS_NUM_MAX_LTR_FRAMES
 
+// encoder-rate-v1: what nvEncInitializeEncoder answers when it does not take the parameters it was given. Only the two
+// answers that are about the parameters: the callers take "unsupported rate" as final (the rate is stepped down for
+// the encoder's life, a retry of the GPU is given up, the Host's top rate is saved lower), so an answer that a busy
+// driver can also give (an internal error, a call out of order, no memory, no device) must stay a failure that is
+// tried again.
+inline constexpr bool nvencRefusedConfiguration(NVENCSTATUS status) {
+  return status == NV_ENC_ERR_INVALID_PARAM || status == NV_ENC_ERR_UNSUPPORTED_PARAM;
+}
+
 // CBR at the target with a one-frame VBV (a frame never waits for the buffer to drain).
 inline void nvencRate(NV_ENC_CONFIG& config, int bitrate, int fps) {
   const uint32_t target = uint32_t(std::max(bitrate, 1));

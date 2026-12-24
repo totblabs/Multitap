@@ -12353,8 +12353,14 @@ class AppLocalizationsEn extends AppLocalizations {
   String get frameRateMonitor => 'Monitor rate';
 
   @override
-  String get frameRateAutoHint =>
-      'Auto goes up to the refresh rate of your monitor.';
+  String frameRateAutoHint(Object top) {
+    return 'Auto goes up to your monitor\'s $top Hz.';
+  }
+
+  @override
+  String frameRateDesktopTop(Object top) {
+    return 'This desktop sends up to $top fps.';
+  }
 
   @override
   String get appClosedUnexpectedly => 'The app closed unexpectedly';

@@ -234,8 +234,18 @@ class NvencEncoder final : public EncoderImplementation {
       if (value < 0) throw Failure(encoderGpuCapabilityUnsupported, "GPU H264 capability is invalid");
       return uint32_t(value);
     };
+    // encoder-rate-v1: NV_ENC_CAPS_MB_PER_SEC_MAX is a figure the driver states, 983,040 on the cards seen (the
+    // macroblock rate of H.264 level 5.1). Taken as a limit it held a 1920x1080 stream at 120 pictures a second,
+    // and a larger window at 60, on a card that codes such a picture in a few ms. It is no refusal here any more:
+    // the card answers for itself when the encoder is initialized below. A configuration above the stated figure
+    // whose parameters the card refuses is reported as an unsupported rate, so the caller tries the next lower rate
+    // (media.cpp, stream_refresh.hpp) and the stream stays on the GPU; any other failure there is what it was
+    // (tried again, or the CPU encoder). Whether a rate the card took is also held is the capture loop's to measure
+    // (EncodeScaleController lowers the rate of a Host or a viewer that falls behind, as it did up to 120).
+    const uint64_t statedRate = cap(NV_ENC_CAPS_MB_PER_SEC_MAX, true);
+    const bool aboveStated = aboveStatedRate(statedRate, uint32_t(width), uint32_t(height), uint32_t(fps));
     Limits limits{cap(NV_ENC_CAPS_WIDTH_MIN, true), cap(NV_ENC_CAPS_HEIGHT_MIN, true), cap(NV_ENC_CAPS_WIDTH_MAX), cap(NV_ENC_CAPS_HEIGHT_MAX),
-      cap(NV_ENC_CAPS_MB_NUM_MAX, true), cap(NV_ENC_CAPS_MB_PER_SEC_MAX, true)};
+      cap(NV_ENC_CAPS_MB_NUM_MAX, true), 0};
     if (!pictureFits(limits, uint32_t(width), uint32_t(height), uint32_t(fps)) || !cap(NV_ENC_CAPS_ASYNC_ENCODE_SUPPORT) || !cap(NV_ENC_CAPS_SUPPORT_CUSTOM_VBV_BUF_SIZE))
       throw Failure(encoderGpuCapabilityUnsupported, "Selected GPU cannot satisfy the requested low-latency H264 picture");
     dynamicBitrate_ = cap(NV_ENC_CAPS_SUPPORT_DYN_BITRATE_CHANGE, true) != 0;
@@ -262,8 +272,11 @@ class NvencEncoder final : public EncoderImplementation {
     init_.frameRateNum = uint32_t(fps); init_.frameRateDen = 1; init_.enableEncodeAsync = 1; init_.enablePTD = 1;
     init_.maxEncodeWidth = uint32_t(width); init_.maxEncodeHeight = uint32_t(height);
     init_.tuningInfo = NV_ENC_TUNING_INFO_ULTRA_LOW_LATENCY; init_.encodeConfig = &config_;
-    requireNv(api.nvEncInitializeEncoder(state_->encoder, &init_), encoderGpuInitializationFailed, "Initialize selected GPU H264 encoder");
-    state_->initialized = true;
+    const auto initialized = api.nvEncInitializeEncoder(state_->encoder, &init_);
+    if (aboveStated && nvencRefusedConfiguration(initialized))
+      throw Failure(encoderGpuCapabilityUnsupported, "Selected GPU did not take the requested H264 rate", failureDetail(EncoderGpuFailureSite::nvencInitialize, uint32_t(initialized)));
+    requireNv(initialized, encoderGpuInitializationFailed, "Initialize selected GPU H264 encoder");
+    state_->initialized = true; info_.statedMacroblockRate = statedRate;
     state_->flushEvent = CreateEventW(nullptr, FALSE, FALSE, nullptr);
     if (!state_->flushEvent) throw Failure(encoderGpuAllocationFailed, "Allocate GPU flush event",
       failureDetail(EncoderGpuFailureSite::nvencEndOfStream, GetLastError()));
@@ -409,7 +422,7 @@ class NvencEncoder final : public EncoderImplementation {
         failureDetail(EncoderGpuFailureSite::nvencOutputBaseline));
       honored = nvencRecoveryHonored(from, unit.idr, marking);
       // The level the encoder was opened at: its DPB holds what that level allows (widenReferences).
-      if (unit.sps && !level_) level_ = unit.spsLevel;
+      if (unit.sps && !level_) { level_ = unit.spsLevel; info_.level = unit.spsLevel; }
       frame.bytes.assign(bytes.begin(), bytes.end()); frame.ptsUs = ptsUs; frame.key = unit.idr;
     } catch (...) { api.nvEncUnlockBitstream(state_->encoder, slot.output); throw; }
     requireNv(api.nvEncUnlockBitstream(state_->encoder, slot.output), encoderGpuOutputContract, "Release GPU H264 output", EncoderGpuFailureSite::nvencOutputUnlock);
