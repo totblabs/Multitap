@@ -476,7 +476,7 @@ class Agent {
   // the destructor after a reload stop leaves the next connection's alone.
   // closing_: this stop ends the channel on purpose (the relay drops a Host that sent host.closing without a close frame, and
   // WinHTTP reports that as 12152): it is not recorded as a lost channel (hostAction 241), which every clean stop did before.
-  void stop(bool reload = false) { closing_ = true; closingNotice("service_stopping");if(bridge_)bridge_->stopMainAdapters(); caretEnd(); cursorEchoEnd(); const bool running = !stopped_.exchange(true); if(brokerStatus_&&running){if(reload)brokerStatus_->preparing();else brokerStatus_->stop();}streamStop_ = true; input_.reset(); closeTransport(); if (worker_.joinable()) worker_.join(); joinDiagnostics(); stopStream(); if (updater_) updater_->stop(); for (int i = 0; i < 10 && input_.pending(); i++) { input_.retry(); std::this_thread::sleep_for(std::chrono::milliseconds(10)); } }
+  void stop(bool reload = false) { closing_ = true; closingNotice("service_stopping");if(bridge_)bridge_->stopMainAdapters(); caretEnd(); cursorEchoEnd(); const bool running = !stopped_.exchange(true); if(brokerStatus_&&running){if(reload)brokerStatus_->preparing();else brokerStatus_->stop();}streamStop_ = true; input_.reset(); closeTransport(); if (worker_.joinable()) worker_.join(); joinDiagnostics(); stopStream(); if (updater_) updater_->stop(); if (power_) power_->stop(); for (int i = 0; i < 10 && input_.pending(); i++) { input_.retry(); std::this_thread::sleep_for(std::chrono::milliseconds(10)); } }
   // Service mode only (set before start): remote Host program update over
   // this authenticated channel, downloading from the configured origin.
   void enableHostUpdate(std::function<HostUpdateEnvironment(const std::wstring& origin)> environment) { hostUpdateEnvironment_ = std::move(environment); }
@@ -2010,6 +2010,9 @@ class Agent {
     if(type=="host.update.start"){if(updater_)updater_->start(message);return;}
     if(type=="host.update.hello.ack"||type=="host.update.status.ack"){if(updater_)updater_->acknowledged(message);return;}
     if(type=="host.power.request"){if(power_)power_->request(message);return;}
+    // wake-relay-v1: only a broker that read this Host's relay networks asks.
+    if(type=="host.wake.ready"){if(power_)power_->ready();return;}
+    if(type=="host.wake.request"){if(power_)power_->wake(message);return;}
     if (type == "stream.resize" && bridge_) {
       if (!active_) return;
       if(auto input=directInput_.load())input->pause();

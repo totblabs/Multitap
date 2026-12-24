@@ -1081,47 +1081,74 @@ void main() {
         final dir = Directory.systemTemp.createTempSync('show-rate-session');
         final store = ShowRateSettings(File('${dir.path}/showing.json'));
         await ShowRateSettings.init(store, adapter: '1002:164e');
-        final (session, _, media, running) = await open(
+        final (session, socket, media, running) = await open(
           _connection(1080, 2400, fps: 144),
           _info(1080, 2400, 1080, 2400, 144),
         );
         expect(session.appliedFps, 144);
         expect(session.showTick, isNull, reason: 'the engine said none');
         expect(session.showReading, isNull);
-        // 144 a second asked on a presenter paced at 180 that draws 130: each
-        // 0.1 s, 14 pictures arrive, 13 are taken, one is dropped, and three
-        // takes follow one that left a picture waiting, 7.7 ms apart.
-        var beats = 0, arrived = 0, taken = 0, lost = 0;
-        var perBeat = 14, hidden = false, playing = false;
-        final feed = Timer.periodic(const Duration(milliseconds: 100), (_) {
-          if (playing) session.input({'type': 'input', 'event': 'move', 'x': .2, 'y': .3});
-          beats++;
-          arrived += perBeat;
-          taken += perBeat - 1;
-          lost++;
-          media.extra = {
-            'decodedFrames': arrived,
+        // 144 a second asked on a presenter paced at 180 that draws 130: of
+        // every 14 pictures one is dropped, and three takes follow one that
+        // left a picture waiting, 7.7 ms apart. The counts are worked out when
+        // the session reads them, from the time since it read them last: a
+        // machine that runs the test late reads more pictures, not a slower
+        // stream (a timer of 0.1 s that fired late read as fewer than 85 % of
+        // the rate, and the reading was none). What arrives is the kind in
+        // force at the reading, for the whole of its time.
+        final watch = Stopwatch()..start();
+        var readAt = 0, window = 0.0, arrived = 0.0;
+        var perSecond = 140, hidden = false, playing = false;
+        Map<String, dynamic> Function(int poll)? pace;
+        media.more = (poll) {
+          final now = watch.elapsedMicroseconds;
+          window = (now - readAt) / 1000000;
+          arrived += perSecond * window;
+          readAt = now;
+          final pictures = arrived.floor(), lost = pictures ~/ 14;
+          return {
+            'decodedFrames': pictures,
             'hiddenDeferredFrames': 0,
-            'textureFrames': taken,
+            'textureFrames': pictures - lost,
             'presentLostDepth': 0,
             'presentLostBacklog': lost,
             'presentLostStale': 0,
             'presentReplaced': 0,
             'republishedFrames': 0,
-            'backlogTakes': beats * 4,
-            'backlogIntervals': beats * 3,
-            'backlogIntervalMs': beats * 3 * 7.7,
+            'backlogTakes': lost * 4,
+            'backlogIntervals': lost * 3,
+            'backlogIntervalMs': lost * 3 * 7.7,
             'presentDepth': 3,
             'displayHz': 180,
             'texturePath': 1,
             'decodeTier': 1,
             'hidden': hidden,
+            ...?pace?.call(poll),
           };
+        };
+        // The stream goes on arriving for as long as the test takes (a session
+        // whose pictures stopped for 15 s ends by itself), and the user's hand
+        // is on it once they play.
+        void touch() => session.input({'type': 'input', 'event': 'move', 'x': .2, 'y': .3});
+        final hand = Timer.periodic(const Duration(milliseconds: 100), (_) {
+          socket.incoming.add(packet()..[2] = 1);
+          if (playing) touch();
         });
+        // So many more readings, however late the machine takes them; the
+        // session has dealt with each by the time this returns.
+        Future<void> readings(int count) async {
+          final until = media.polls + count;
+          while (media.polls < until) {
+            expect(session.error, isNull, reason: 'the session ended');
+            await Future<void>.delayed(const Duration(milliseconds: 20));
+          }
+          await Future<void>.delayed(const Duration(milliseconds: 20));
+        }
+
         // Nobody is at the stream yet (its window may lie under another, the
         // PC may be locked): the presenter's counts are reported, and say
         // nothing about what this PC shows.
-        await Future<void>.delayed(const Duration(milliseconds: 3300));
+        await readings(3);
         expect(session.presentDepth, 3);
         expect(session.showTick!.lost, greaterThan(0));
         expect(session.showReading, isNull);
@@ -1131,46 +1158,47 @@ void main() {
         await session.capture(true);
         expect(session.captured, isTrue);
         playing = true;
-        await Future<void>.delayed(const Duration(milliseconds: 3300));
+        touch();
+        await readings(3);
         expect(session.showReading!.behind, isTrue);
         expect(session.showReading!.capacity, closeTo(129.87, 0.01));
-        expect(session.showReading!.shown, inInclusiveRange(104, 143));
+        // 13 of every 14 pictures: 130 a second of the reading's own time.
+        expect(session.showReading!.shown / window, inInclusiveRange(122, 138));
         await ShowRateSettings.remember();
         final fast = ShowRateSettings.record(144, hardwarePath: true)!;
         expect(fast.seconds, greaterThan(1.5));
         expect(fast.behindShare, 1);
         expect(fast.capacity, closeTo(129.87, 0.01));
-        // 13 of every 14 pictures: about 130 a second by the test's own clock.
-        expect(fast.shownRate, inInclusiveRange(110, 150));
+        expect(fast.shownRate, inInclusiveRange(122, 138));
         expect(ShowRateSettings.record(144, hardwarePath: false), isNull);
         expect(ShowRateSettings.cap(hardwarePath: true), 0, reason: 'seconds, not five minutes');
         // A game that renders fewer says nothing about 144.
-        perBeat = 5;
-        await Future<void>.delayed(const Duration(milliseconds: 2400));
+        perSecond = 50;
+        await readings(3);
         expect(session.showTick, isNotNull);
         expect(session.showReading, isNull);
         // Nor does a window that is not shown.
-        perBeat = 14;
+        perSecond = 140;
         hidden = true;
-        await Future<void>.delayed(const Duration(milliseconds: 2400));
+        await readings(3);
         expect(session.showReading, isNull);
         await ShowRateSettings.remember();
         expect(
           ShowRateSettings.record(144, hardwarePath: true)!.seconds,
           lessThan(fast.seconds + 2.5),
-          reason: 'at most the readings around the two changes',
+          reason: 'at most a reading that was under way when the record was read',
         );
         // Nor does a presenter whose pace is another in every reading (a
         // window between two monitors, a refresh rate that follows the load).
         final before = ShowRateSettings.record(144, hardwarePath: true)!.seconds;
-        media.more = (poll) => {'displayHz': 181 + poll % 50};
+        pace = (poll) => {'displayHz': 181 + poll % 50};
         hidden = false;
-        await Future<void>.delayed(const Duration(milliseconds: 2400));
+        await readings(3);
         expect(session.showTick, isNotNull);
         expect(session.showReading, isNull);
         await ShowRateSettings.remember();
         expect(ShowRateSettings.record(144, hardwarePath: true)!.seconds, before);
-        feed.cancel();
+        hand.cancel();
         await session.close();
         await running;
         await media.events.close();

@@ -131,8 +131,9 @@ Replacing disconnects the existing Host.
 **Register as local PC** appears on requests for which the server found no matching VM in Proxmox.
 
 Local PCs have no Console.
-To start a local PC, the PC needs Wake-on-LAN set up and the server needs access to its LAN.
-A server installed with Docker cannot start a local PC yet: Docker's network does not pass the signal on to the PC's network.
+To start a local PC, the PC needs Wake-on-LAN set up. The server sends the wake signal when it is on the PC's network.
+A server installed with Docker cannot send the wake signal itself. Another desktop that is on and on the PC's network (Host 1.1.99 or later) sends it instead.
+With no such desktop the PC cannot be started, and the app and the admin console say so. The PC's own Host must also have connected once as 1.1.99 or later.
 
 **Check:** What you approved shows as **Available** in the **Desktops** list, and Host shows the approval too.
 Check again that you registered the right VM or PC.

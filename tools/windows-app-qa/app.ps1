@@ -140,14 +140,28 @@ function Words { foreach ($id in App-Ids) { $of = New-Object Windows.Automation.
 function Session-Window { foreach ($id in App-Ids) { foreach ($w in [ProbeView]::Windows($id)) { if ($w.Value -like 'Probe desktop*') { return $w.Key } } } }
 
 # The setup paints its headings; its buttons say how it ended: "Close" alone after a success, "Try again" beside it otherwise.
+# From app 1.1.92 on the setup ends by itself once the app it started shows a window (within 60 s): nobody presses Close then (closedItself).
 function Run-Setup([string]$file) {
   $at = Get-Date; $setup = Start-Approved $file; $ids = { @($setup.Id) + @(Get-CimInstance Win32_Process -Filter "ParentProcessId=$($setup.Id)" | ForEach-Object { [int]$_.ProcessId }) }
   $null = Click-Words $ids '^Start install$' 60 -Button; $null = Click-Words $ids '^Install$' 10 -Button; $asked = Get-Date
-  $null = Wait-For 'the end of the installation' 180 { $b = Find-Words $ids '^Close$|^Try again$' -Button; if ($b -and $b.Current.IsEnabled) { $b } }; $took = [int]((Get-Date) - $asked).TotalSeconds; Save-Screen 'setup-end'
-  if (Find-Words $ids '^Try again$' -Button) { throw "the setup could not install (its log: $(Get-Content (Join-Path $env:LOCALAPPDATA 'Multitap\Logs\Installer\install-client.log') -Tail 1 -ErrorAction SilentlyContinue))" }
-  $null = Click-Words $ids '^Close$' 10 -Button; if (-not $setup.WaitForExit(30000)) { throw 'the setup window stays after Close' }
+  $ended = Wait-For 'the end of the installation' 180 { if ($setup.HasExited) { 'gone' } else { $b = Find-Words $ids '^Close$|^Try again$' -Button; if ($b -and $b.Current.IsEnabled) { $b } } }; $took = [int]((Get-Date) - $asked).TotalSeconds; Save-Screen 'setup-end'
+  $itself = $ended -is [string]
+  # A setup that is gone without having finished (it crashed, or was ended) is not one that closed itself.
+  if ($itself -and $setup.ExitCode -ne 0) { throw "the setup ended with exit $($setup.ExitCode) (its log: $(Get-Content (Join-Path $env:LOCALAPPDATA 'Multitap\Logs\Installer\install-client.log') -Tail 1 -ErrorAction SilentlyContinue))" }
+  if (-not $itself -and (Find-Words $ids '^Try again$' -Button)) { throw "the setup could not install (its log: $(Get-Content (Join-Path $env:LOCALAPPDATA 'Multitap\Logs\Installer\install-client.log') -Tail 1 -ErrorAction SilentlyContinue))" }
+  $version = (Get-Item $app).VersionInfo.ProductVersion
+  if (-not $itself) {
+    if ([version]($version -replace '\+.*') -ge [version]'1.1.92') {
+      # A setup that leaves its window behind the app it opened is the fault this looks for.
+      if (-not $setup.WaitForExit(70000)) { Save-Screen 'setup-stayed'; throw 'the setup window stayed after it opened the app' }
+      if ($setup.ExitCode -ne 0) { throw "the setup ended with exit $($setup.ExitCode)" }
+      $itself = $true
+    } else {
+      $null = Click-Words $ids '^Close$' 10 -Button; if (-not $setup.WaitForExit(30000)) { throw 'the setup window stays after Close' }
+    }
+  }
   $entry = Get-ItemProperty 'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall\MultitapClient'
-  [ordered]@{ exit = $setup.ExitCode; version = (Get-Item $app).VersionInfo.ProductVersion; listed = $entry.DisplayVersion; seconds = $took; temp = $env:TEMP; running = @(App-Ids).Count }
+  [ordered]@{ exit = $setup.ExitCode; version = $version; listed = $entry.DisplayVersion; seconds = $took; closedItself = $itself; temp = $env:TEMP; running = @(App-Ids).Count }
 }
 # Right after an installation this machine is busy for a while, and the server runs on it too: checking a password, which
 # takes two seconds here, took thirteen, and more than the fifteen the app waits. So first wait until it is calm.

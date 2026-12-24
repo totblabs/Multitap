@@ -2,7 +2,8 @@ import '../l10n/l10n.dart';
 
 /// Power of an approved physical PC (pc-power-v1, broker pc-power.mjs):
 /// 종료 and 다시 시작 through the PC's
-/// Host, 켜기 by Wake-on-LAN from the server. No 정지 for a PC.
+/// Host, 켜기 by Wake-on-LAN from the server or from a connected Host on the
+/// PC's network (wake-relay-v1). No 정지 for a PC.
 const pcPowerProtocol = 'pc-power-v1';
 
 class PcPowerState {
@@ -10,6 +11,7 @@ class PcPowerState {
     this.supported = false,
     this.actions = const {},
     this.wake = false,
+    this.wakeSender,
   });
 
   /// A broker before pc-power-v1, or a VM: no PC power at all.
@@ -25,6 +27,19 @@ class PcPowerState {
 
   /// The server knows a wake address of this PC (never the address itself).
   final bool wake;
+
+  /// Who would send the wake signal now (wake-relay-v1): 'server', 'host' (a
+  /// connected Host on the PC's network) or 'none'. Null from a server before
+  /// it, which sends by itself or fails when asked.
+  final String? wakeSender;
+
+  /// Why 켜기 cannot work now, known before asking: no wake address, or
+  /// nobody to send the signal. Null: ask the server.
+  String? get wakeRefusal => !wake
+      ? 'pc_wake_unavailable'
+      : wakeSender == 'none'
+      ? 'pc_wake_no_sender'
+      : null;
 
   /// Lenient like the other optional list fields: anything unexpected is
   /// [absent], so the PC simply shows no power actions.
@@ -43,6 +58,10 @@ class PcPowerState {
             action as String,
       },
       wake: data['wake'] as bool,
+      wakeSender:
+          const {'server', 'host', 'none'}.contains(data['wakeSender'])
+          ? data['wakeSender'] as String
+          : null,
     );
   }
 }
@@ -65,6 +84,7 @@ const pcPowerTaskCodes = {
 /// dialog; null for any other code (the generic power message applies).
 String? pcWakeFailure(String? code) => switch (code) {
   'pc_wake_unavailable' => l10n.serverHasntReceivedLocalPcs,
+  'pc_wake_no_sender' => l10n.noDesktopOnNetworkSendsWake,
   'wake_timeout' => l10n.wakeSignalWasSentBut,
   'wake_send_failed' => l10n.serverCouldntSendWakeSignal,
   _ => null,

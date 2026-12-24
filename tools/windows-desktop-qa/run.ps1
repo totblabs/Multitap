@@ -136,6 +136,21 @@ try {
     if (-not $connected) { (Invoke-RestMethod "$control/state" | ConvertTo-Json -Depth 8) | Set-Content (Join-Path $Out 'state.json') }
     $screen = Start-Process powershell.exe -ArgumentList '-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', "`"$here\screen.ps1`"", '-Out', "`"$Out`"" -PassThru -WindowStyle Hidden -RedirectStandardError (Join-Path $Out 'screen-errors.txt')
     & (Join-Path $here 'above.ps1') -Out $Out -Register
+    # wake-relay-v1 (a Host from 1.1.99 on): the server here sends no wake packet itself, as a Docker install. The real Host names its
+    # network, and sends the packets for a made-up PC that is off when an administrator starts it (server.mjs /wake).
+    # The version is read from the installed program. (A step gives back only whether it passed, so the version was
+    # never in $connected or $installed: read from there the comparison was false and this step was left out without
+    # a word, then it stopped the whole run on an empty text; 2026-12-25.)
+    $hostVersion = [version]("$((Get-Item (Join-Path $bin 'MultitapHost.exe')).VersionInfo.ProductVersion)" -replace '[^0-9.].*$', '')
+    if ($connected -and -not $From -and $hostVersion -ge [version]'1.1.99') { $null = Step 'wake' {
+      $until = (Get-Date).AddSeconds(60)
+      while ($true) {
+        $v = Invoke-RestMethod -Method Post "$control/wake"; if ($v.step -eq 'wake') { break }
+        if ((Get-Date) -gt $until) { throw "the Host named no network: $($v | ConvertTo-Json -Compress -Depth 6)" }; Start-Sleep 2
+      }
+      if ($v.listed.wakeSender -ne 'host' -or $v.status -ne 'running' -or @($v.audit) -notcontains "pc_wake_sent:pc-5a5a5a5a-0000-4000-8000-000000000001:host:pve-60000") { throw "the Host did not send: $($v | ConvertTo-Json -Compress -Depth 6)" }
+      [ordered]@{ networks = $v.networks; sender = $v.listed.wakeSender; status = $v.status; listeners = $v.listeners; heard = $v.heard }
+    } }
     # The tests of folders and printing stream through the app only.
     if (-not $Devices) { $null = Step 'stream' {
       $env:HOST_VERSION = (Get-Item (Join-Path $bin 'MultitapHost.exe')).VersionInfo.ProductVersion

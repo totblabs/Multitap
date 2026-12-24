@@ -8,7 +8,9 @@ import { HttpError } from './errors.mjs';
 // 종료 and 다시 시작 go to the PC's Host over its authenticated
 // channel, which asks Windows for an ordinary (never forced) shutdown. 켜기
 // is a Wake-on-LAN magic packet this broker broadcasts on its own networks,
-// so it reaches only a PC in the broker's broadcast domain. No 정지: a PC has
+// so it reaches only a PC in the broker's broadcast domain, and that a
+// connected Host on the PC's own network sends too (wake-relay-v1, below):
+// the only way for a broker that is not on that network. No 정지: a PC has
 // no hypervisor to cut its power, and a forced Windows shutdown closes apps
 // without asking. Authorization is the VM rule: the account's assignment.
 export const pcPowerProtocol = 'pc-power-v1';
@@ -16,6 +18,28 @@ const hostActions = ['shutdown', 'reboot'];
 // The Host's fixed refusal codes (apps/windows_host/src/host_power.hpp).
 export const pcPowerRefusals = new Set(['invalid_request', 'shutdown_in_progress', 'privilege_unavailable', 'other_users_signed_in', 'machine_locked', 'shutdown_failed']);
 const uuid = /^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/;
+
+// wake-relay-v1 (apps/windows_host/src/host_power.hpp). A Host's power hello names, beside its wake list, the
+// networks it can send on and those of its own wake adapters, each as a key every Host computes alike from the
+// IPv4 network and its gateway (32 hex digits; this broker only compares them). A PC's own keys are kept with its
+// wake addresses. To wake it, every connected Host that named one of them (three at most) is asked to send the
+// packet (host.wake.request {requestId, macs, networks}) and answers how many its network took
+// (host.wake.result {requestId, sent, code}). A Host is asked only after it named its networks, so a released
+// Host never sees the request.
+export const wakeRelayProtocol = 'wake-relay-v1';
+// How many Hosts one wake asks.
+const wakeRelayAsked = 3;
+const relayKey = /^[0-9a-f]{32}$/;
+const relayKeys = value => Array.isArray(value) && value.length <= 8 && value.every(key => typeof key === 'string' && relayKey.test(key)) && new Set(value).size === value.length ? value : null;
+// { networks, own } of a hello's relay field, or null when it is not exactly that.
+export function wakeRelay(value) {
+  if (!value || typeof value !== 'object' || Array.isArray(value) || Object.keys(value).some(key => !['protocol', 'networks', 'own'].includes(key)) || value.protocol !== wakeRelayProtocol) return null;
+  const networks = relayKeys(value.networks), own = relayKeys(value.own);
+  if (!networks || !own || own.some(key => !networks.includes(key))) return null;
+  return { networks, own };
+}
+// The Host's fixed codes for a send that took no packet.
+export const wakeRelayCodes = new Set(['invalid_request', 'networks_unavailable', 'no_network', 'send_failed']);
 const iso = value => new Date(value).toISOString();
 
 // A Host's wake report: at most 8 wired adapters, each a unicast MAC and
@@ -133,8 +157,8 @@ export async function sendWakePackets(macs, { targets = broadcastTargets(), port
 const active = operation => !!operation && ['submitted', 'running'].includes(operation.status);
 
 export class PcPower {
-  constructor(relay, { now = Date.now, tickMs = 1000, replyMs = 15000, wakeMs = 240000, rebootMs = 300000, sendWake = sendWakePackets, wakeBlocked = () => null, onChange = () => {} } = {}) {
-    Object.assign(this, { relay, now, replyMs, wakeMs, rebootMs, sendWake, wakeBlocked, onChange });
+  constructor(relay, { now = Date.now, tickMs = 1000, replyMs = 15000, wakeMs = 240000, rebootMs = 300000, relayMs = 5000, sendWake = sendWakePackets, wakeBlocked = () => null, onChange = () => {} } = {}) {
+    Object.assign(this, { relay, now, replyMs, wakeMs, rebootMs, relayMs, sendWake, wakeBlocked, onChange });
     this.operations = new Map();
     this.timer = setInterval(() => this.tick(), tickMs); this.timer.unref();
   }
@@ -160,11 +184,39 @@ export class PcPower {
     try { const row = this.store.db.prepare('SELECT adapters FROM pc_wake WHERE desktop_id=?').get(desktopId); return row ? wakeAdapters(JSON.parse(row.adapters)) ?? [] : []; }
     catch { return []; }
   }
+  // The network keys this PC's wake adapters last named; none from a Host before wake-relay-v1.
+  networks(desktopId) {
+    try { const row = this.store.db.prepare('SELECT networks FROM pc_wake WHERE desktop_id=?').get(desktopId); return row?.networks ? relayKeys(JSON.parse(row.networks)) ?? [] : []; }
+    catch { return []; }
+  }
+  // Whether this PC named a network of its own: 'known'; 'none' (its Host tells networks, and its wake adapters
+  // were on none so far: no cable, or no gateway); 'untold' (a Host before wake-relay-v1).
+  network(desktopId) {
+    if (this.networks(desktopId).length) return 'known';
+    try { return this.store.db.prepare('SELECT networks FROM pc_wake WHERE desktop_id=?').get(desktopId)?.networks ? 'none' : 'untold'; }
+    catch { return 'untold'; }
+  }
+  // The connected Hosts on one of this PC's networks, with the keys they share (never the PC's own Host).
+  relays(desktopId) {
+    const own = this.networks(desktopId), out = [];
+    if (!own.length) return out;
+    for (const [id, host] of this.relay.hosts) {
+      if (id === desktopId || !host.wakeRelay || !this.relay.hostConnected(id)) continue;
+      const shared = own.filter(key => host.wakeRelay.has(key));
+      if (shared.length) out.push({ id, host, networks: shared });
+    }
+    return out;
+  }
+  blocked() { try { return this.wakeBlocked(); } catch { return 'unknown'; } }
+  // How a wake packet would leave now, for the administrator console: whether this broker sends on its own
+  // networks, how many connected Hosts on the PC's network would be asked to, and whether the PC named its network.
+  wakeRoute(desktopId) { return { server: !this.blocked(), relays: Math.min(wakeRelayAsked, this.relays(desktopId).length), network: this.network(desktopId) }; }
   message(host, value) {
     try {
       if (this.relay.hosts.get(host.identity.desktop_id) !== host) return;
       if (value.type === 'host.power.hello') this.hello(host, value);
       else if (value.type === 'host.power.result') this.result(host, value);
+      else if (value.type === 'host.wake.result') this.wakeResult(host, value);
     } catch { /* Optional power reporting cannot break the control channel. */ }
   }
   hello(host, value) {
@@ -172,14 +224,44 @@ export class PcPower {
     // No list: the Host could not read its adapters; the last report stays.
     const adapters = value.wake === undefined ? undefined : wakeAdapters(value.wake);
     if (adapters === null) return;
+    // wake-relay-v1. No field: a Host before it (a Host that cannot read its networks now names none).
+    const relay = value.relay === undefined ? undefined : wakeRelay(value.relay);
+    if (relay === null) return;
     host.pcPower = new Set(value.actions);
+    host.wakeRelay = relay ? new Set(relay.networks) : null;
     const id = host.identity.desktop_id;
     // Only an approved PC keeps wake data; a VM is started through Proxmox.
     if (adapters && this.store.db.prepare("SELECT 1 FROM desktops WHERE id=? AND kind='pc'").get(id)) {
       this.store.db.prepare('INSERT INTO pc_wake(desktop_id,host_id,adapters,reported_at) VALUES(?,?,?,?) ON CONFLICT(desktop_id) DO UPDATE SET host_id=excluded.host_id,adapters=excluded.adapters,reported_at=excluded.reported_at')
         .run(id, host.identity.id, JSON.stringify(adapters), this.now());
+      // The PC's own networks stay as last named while a hello names none: what a Host reads in the moment its
+      // adapter is down (going to sleep, a cable out) must not make the PC one that cannot be started. Until a
+      // first network is named, '[]' marks that this Host tells them.
+      if (relay) this.store.db.prepare(relay.own.length ? 'UPDATE pc_wake SET networks=? WHERE desktop_id=?' : "UPDATE pc_wake SET networks=? WHERE desktop_id=? AND networks=''").run(JSON.stringify(relay.own), id);
     }
+    // The Host tells its networks again when they change, only to a broker that said it reads them.
+    if (relay) this.relay.send(host.ws, { type: 'host.wake.ready', protocol: wakeRelayProtocol });
     this.changed();
+  }
+  // A relay Host's answer to this wake: the first one whose network took packets is what "sent" means.
+  wakeResult(host, value) {
+    if (typeof value.requestId !== 'string' || !Number.isInteger(value.sent) || value.sent < 0 || value.sent > 100000) return;
+    const from = host.identity.desktop_id;
+    for (const operation of this.operations.values()) {
+      if (operation.id !== value.requestId || operation.action !== 'start' || !operation.asked?.has(from)) continue;
+      operation.asked.delete(from);
+      if (!active(operation)) return;
+      if (value.sent > 0) {
+        if (!operation.sent) { operation.sent = true; this.audit('pc_wake_sent', operation.actor, `${operation.desktopId}:host:${from}`); }
+        if (operation.status === 'submitted') { operation.status = 'running'; operation.checkedAt = this.now(); this.changed(); }
+      } else if (operation.relayOnly && operation.status === 'submitted' && !operation.asked.size) this.wakeUnsent(operation, wakeRelayCodes.has(value.code) ? `RELAY_${value.code.toUpperCase()}` : 'RELAY_FAILED');
+      return;
+    }
+  }
+  // No packet left for this wake, by any way.
+  wakeUnsent(operation, reason) {
+    this.finish(operation, 'stopped', 'wake_send_failed');
+    this.audit('pc_wake_failed', operation.actor, `${operation.desktopId}:${wakeFailureReason({ reason })}`);
   }
   result(host, value) {
     const operation = this.operations.get(host.identity.desktop_id);
@@ -212,6 +294,8 @@ export class PcPower {
     const now = this.now();
     for (const operation of this.operations.values()) {
       if (operation.action !== 'start' && operation.status === 'submitted' && now - operation.submittedAt > this.replyMs) this.finish(operation, 'unknown', 'host_no_response');
+      // Only relay Hosts were asked and none answered that a packet left.
+      else if (operation.action === 'start' && operation.relayOnly && operation.status === 'submitted' && now - operation.submittedAt > this.relayMs) this.wakeUnsent(operation, 'RELAY_NO_ANSWER');
       else if (operation.action === 'start' && active(operation) && now - operation.submittedAt > this.wakeMs) {
         this.finish(operation, 'stopped', 'wake_timeout');
         this.audit('pc_wake_timeout', operation.actor, operation.desktopId);
@@ -224,12 +308,17 @@ export class PcPower {
   }
   // What a client may do now. Online: the actions the Host announced (none
   // for a Host before pc-power-v1). Offline: 켜기 when a wake address is known.
-  // The address itself never leaves the server and the administrator console.
+  // wakeSender (wake-relay-v1), with a known address: who would send the packet
+  // now, this broker ('server'), a connected Host on the PC's network ('host')
+  // or nobody ('none': 켜기 would end as wake_send_failed, and a client can say
+  // so before asking). The address itself goes only to the administrator
+  // console and to such a Host, which broadcasts it on the PC's own network.
   listView(desktopId, actor) {
     const online = this.relay.hostConnected(desktopId), host = this.relay.hosts.get(desktopId), operation = this.operations.get(desktopId);
     const wake = this.adapters(desktopId).length > 0;
     const actions = online ? hostActions.filter(action => host.pcPower?.has(action)) : wake ? ['start'] : [];
-    return { protocol: pcPowerProtocol, actions, wake, busy: active(operation), ...(operation && operation.actor === actor ? { task: this.taskPublic(operation) } : {}) };
+    const wakeSender = !wake ? null : !this.blocked() ? 'server' : this.relays(desktopId).length ? 'host' : 'none';
+    return { protocol: pcPowerProtocol, actions, wake, ...(wakeSender ? { wakeSender } : {}), busy: active(operation), ...(operation && operation.actor === actor ? { task: this.taskPublic(operation) } : {}) };
   }
   // The VM power answer's shape (power, powerTask, powerBusy, canForceStop).
   view(desktopId, actor, operation = this.operations.get(desktopId)) {
@@ -260,26 +349,34 @@ export class PcPower {
     this.operations.set(id, operation);
     this.audit('power_submitted', actor, `${id}:${action}`);
     if (action === 'start') {
-      // A broker that cannot reach the PC's network says so now (dockerWakeBlock).
-      let blocked = null;
-      try { blocked = this.wakeBlocked(); } catch { blocked = 'unknown'; }
-      if (blocked) {
+      const macs = adapters.map(adapter => adapter.mac);
+      // wake-relay-v1: the connected Hosts on the PC's network send too, three at most.
+      operation.asked = new Set(); operation.sent = false;
+      for (const relay of this.relays(id).slice(0, wakeRelayAsked)) {
+        if (this.relay.send(relay.host.ws, { type: 'host.wake.request', requestId: operation.id, macs, networks: relay.networks })) operation.asked.add(relay.id);
+      }
+      // A broker that cannot reach the PC's network sends nothing itself (dockerWakeBlock).
+      const blocked = this.blocked();
+      let failure = blocked ? wakeFailureReason({ reason: blocked }) : null;
+      if (!blocked) {
+        try { await this.sendWake(macs); }
+        catch (error) { failure = wakeFailureReason(error); }
+      }
+      // An answer, or the PC itself, may have come while the packets went out.
+      if (!active(operation)) return this.view(id, actor, operation);
+      if (failure && !operation.asked.size && !operation.sent) {
         this.finish(operation, 'stopped', 'wake_send_failed');
-        this.audit('pc_wake_failed', actor, `${id}:${wakeFailureReason({ reason: blocked })}`);
+        this.audit('pc_wake_failed', actor, `${id}:${failure}`);
         return this.view(id, actor, operation);
       }
-      try { await this.sendWake(adapters.map(adapter => adapter.mac)); }
-      catch (error) {
-        this.finish(operation, 'stopped', 'wake_send_failed');
-        this.audit('pc_wake_failed', actor, `${id}:${wakeFailureReason(error)}`);
-        return this.view(id, actor, operation);
-      }
-      // The Host may already be back (a PC that was only offline).
-      if (active(operation)) {
+      if (!failure) {
+        // The Host may already be back (a PC that was only offline).
         if (this.relay.hostConnected(id)) this.finish(operation, 'stopped', 'OK');
         else { operation.status = 'running'; operation.checkedAt = this.now(); }
         this.audit('pc_wake_sent', actor, id);
       }
+      // Otherwise only Hosts were asked: 'submitted' until one answers that packets left (relayMs).
+      else if (operation.status === 'submitted') operation.relayOnly = true;
     } else if (!this.relay.send(host.ws, { type: 'host.power.request', requestId: operation.id, action })) {
       this.relay.dropHost(host, 'host_backpressure');
       this.finish(operation, 'unknown', 'host_disconnected');

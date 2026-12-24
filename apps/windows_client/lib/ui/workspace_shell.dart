@@ -1684,12 +1684,12 @@ class _WorkspaceShellState extends State<WorkspaceShell> {
     if (!clientVmPowerActions.contains(action)) {
       throw const BrokerException('invalid_power_action');
     }
-    // An offline PC the server cannot wake: the reason, not a question.
-    if (pc && action == 'start' && !machine.pcPower.wake) {
-      await showPcWakeHelp(
-        context,
-        reason: pcWakeFailure('pc_wake_unavailable')!,
-      );
+    // An offline PC the server cannot wake now: the reason, not a question.
+    final wakeRefusal = pc && action == 'start'
+        ? machine.pcPower.wakeRefusal
+        : null;
+    if (wakeRefusal != null) {
+      await showPcWakeHelp(context, reason: pcWakeFailure(wakeRefusal)!);
       return;
     }
     // The same words as the tile menu and the attention button.

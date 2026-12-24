@@ -187,18 +187,30 @@ function peoplePanel(ctx, desktop) {
       : el('p', { class: 'panel-empty' }, t('desktops.41')));
 }
 
+// How the wake signal leaves now (wake.route, wake-relay-v1): whether the server sends on its own networks, how many
+// connected Hosts on the PC's network send for it, and whether the PC named its network ('known', 'none' so far,
+// or 'untold' by a Host before 1.1.99). Without the field (an older server answer) the words are the ones of a
+// server that sends itself.
+export function wakeRouteText(route) {
+  if (!route) return t('desktops.49');
+  if (route.relays) return t(route.server ? 'desktops.wakeRouteBoth' : 'desktops.wakeRouteHosts', { count: route.relays });
+  if (route.server) return t('desktops.49');
+  return t(route.network === 'known' ? 'desktops.wakeRouteNoRelay' : route.network === 'none' ? 'desktops.wakeRouteNoOwn' : 'desktops.wakeRouteNoNetwork');
+}
 // Wake-on-LAN: the wired adapters the PC's Host last reported (administrator
 // only; clients learn only whether 켜기 is possible).
 // 원격 켜기 of a local PC in a few words (가능 and the network card's address); each card's settings, when the Host
-// reported them and that the PC must be on the server's network are its title.
-function wakeFacts(wake) {
+// reported them and how the signal leaves are its title. A server that cannot send, with no Host on the PC's
+// network connected, cannot start the PC now: the words say that in place of 가능.
+export function wakeFacts(wake) {
   if (!wake) return el('span', { title: t('desktops.42') }, t('desktops.wakeUnknown'));
   if (!wake.adapters.length) return el('span', { title: t('desktops.43') }, t('desktops.wakeNone'));
   const flag = (value, on, off) => value === true ? on : value === false ? off : null;
   const ready = wake.adapters.some(a => a.wakeEnabled === true && a.magicPacket === true);
   const title = [...wake.adapters.map(a => [a.mac, flag(a.wakeEnabled, t('desktops.44'), t('desktops.45')), flag(a.magicPacket, t('desktops.46'), t('desktops.47'))].filter(Boolean).join(' · ')),
-    t('desktops.48', { when: relative(wake.reportedAt) }), t('desktops.49')].join('\n');
-  return el('span', { class: 'wake-fact', title }, `${ready ? t('desktops.wakeReady') : t('desktops.wakeOff')} · ${wake.adapters.map(a => a.mac).join(', ')}`);
+    t('desktops.48', { when: relative(wake.reportedAt) }), wakeRouteText(wake.route)].join('\n');
+  const unsent = ready && wake.route && !wake.route.server && !wake.route.relays;
+  return el('span', { class: 'wake-fact', title }, `${unsent ? t(wake.route.network === 'known' ? 'desktops.wakeNoRelay' : wake.route.network === 'none' ? 'desktops.wakeNoOwn' : 'desktops.wakeNoNetwork') : ready ? t('desktops.wakeReady') : t('desktops.wakeOff')} · ${wake.adapters.map(a => a.mac).join(', ')}`);
 }
 // 화면 보기 (Console) opens the VM's own screen in the browser Console, which
 // serves the VMs assigned to the account that signs in there.

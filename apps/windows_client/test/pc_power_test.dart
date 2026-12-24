@@ -41,6 +41,7 @@ BrokerDesktop pc({
   Set<String> actions = const {'shutdown', 'reboot'},
   bool wake = true,
   bool supported = true,
+  String? wakeSender,
 }) => BrokerDesktop(
   id: pcId,
   name: 'TOWER-PC',
@@ -52,7 +53,12 @@ BrokerDesktop pc({
   localPcApproved: true,
   hostConnected: online,
   pcPower: supported
-      ? PcPowerState(supported: true, actions: actions, wake: wake)
+      ? PcPowerState(
+          supported: true,
+          actions: actions,
+          wake: wake,
+          wakeSender: wakeSender,
+        )
       : PcPowerState.absent,
 );
 
@@ -273,6 +279,104 @@ void main() {
       await pumpWork(tester);
       expect(find.textContaining('Wake-on-LAN'), findsOneWidget);
       expect(api.requested, isEmpty, reason: 'Nothing is sent.');
+    },
+  );
+
+  test(
+    'wake-relay-v1: the list names who would send the wake signal, and "nobody" is known before asking',
+    () {
+      PcPowerState state(Object? sender) => BrokerDesktop.fromJson(
+        pcJson(
+          online: false,
+          pcPower: {
+            'protocol': 'pc-power-v1',
+            'actions': ['start'],
+            'wake': true,
+            'wakeSender': ?sender,
+            'busy': false,
+          },
+        ),
+      ).pcPower;
+      expect(
+        [for (final sender in ['server', 'host', 'none']) state(sender).wakeSender],
+        ['server', 'host', 'none'],
+      );
+      for (final other in <Object?>[null, 'router', 7, true]) {
+        expect(state(other).wakeSender, isNull, reason: '$other');
+        expect(state(other).supported, isTrue, reason: '$other');
+      }
+      // A server before wake-relay-v1 names nobody: it is asked, as before.
+      expect(
+        [for (final sender in <Object?>['server', 'host', null]) state(sender).wakeRefusal],
+        [null, null, null],
+      );
+      expect(state('none').wakeRefusal, 'pc_wake_no_sender');
+      expect(
+        const PcPowerState(supported: true, wakeSender: 'server').wakeRefusal,
+        'pc_wake_unavailable',
+        reason: 'No wake address comes first.',
+      );
+      final nobody = machineFromBroker(
+        pc(online: false, actions: const {'start'}, wakeSender: 'none'),
+      );
+      expect(nobody.canStart, isTrue, reason: '켜기 stays, and answers with why.');
+      expect(nobody.pcPowerRefusal('start'), 'pc_wake_no_sender');
+      final relayed = machineFromBroker(
+        pc(online: false, actions: const {'start'}, wakeSender: 'host'),
+      );
+      expect(relayed.pcPowerRefusal('start'), isNull);
+    },
+  );
+
+  testWidgets(
+    '켜기 with nobody to send the signal explains why and asks the server nothing',
+    (tester) async {
+      final api = PcBroker()
+        ..assigned = [
+          pc(online: false, actions: const {'start'}, wakeSender: 'none'),
+        ];
+      await login(tester, api);
+      await tester.tap(find.byKey(const Key('desktop-power-$pcId')));
+      await pumpWork(tester);
+      await tester.tap(find.byKey(const Key('power-start-$pcId')));
+      await pumpWork(tester);
+      expect(find.text('로컬 PC를 켤까요?'), findsNothing);
+      expect(find.text('로컬 PC를 켜지 못했어요'), findsOneWidget);
+      expect(
+        find.text('지금은 켜기 신호를 대신 보내 줄 데스크톱이 없어요.'),
+        findsOneWidget,
+      );
+      await tester.tap(find.byKey(const Key('pc-wake-details')));
+      await pumpWork(tester);
+      // The points are one list in the dialog, each behind its mark.
+      expect(
+        find.textContaining(
+          '서버나 켜져 있는 다른 데스크톱이 로컬 PC와 같은 네트워크(같은 공유기·스위치)에 있어야 해요.',
+        ),
+        findsOneWidget,
+      );
+      expect(api.requested, isEmpty, reason: 'Nothing is sent.');
+    },
+  );
+
+  testWidgets(
+    '켜기 through a Host on the PC\'s network asks as usual',
+    (tester) async {
+      final api = PcBroker()
+        ..assigned = [
+          pc(online: false, actions: const {'start'}, wakeSender: 'host'),
+        ];
+      await login(tester, api);
+      await tester.tap(find.byKey(const Key('desktop-power-$pcId')));
+      await pumpWork(tester);
+      await tester.tap(find.byKey(const Key('power-start-$pcId')));
+      await pumpWork(tester);
+      expect(find.text('로컬 PC를 켤까요?'), findsOneWidget);
+      await tester.tap(find.byKey(const Key('confirm-power-start-$pcId')));
+      await tester.pump();
+      expect(api.requested, ['start']);
+      await tester.pump(const Duration(seconds: 1));
+      await pumpWork(tester);
     },
   );
 

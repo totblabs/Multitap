@@ -53,4 +53,21 @@ test('a PC wake that sent nothing says why in 기록, not "원인 미확인"', a
   // A Docker broker on a bridge network refuses before sending (pc-power.mjs dockerWakeBlock).
   const docker = auditEntry({ id: 10, created_at: Date.now(), event: 'pc_wake_failed', actor: 'u1', subject: 'pc-fixture:NO_LAN_SENDER' }, new Map(), desktops);
   assert.equal(causeCell(docker), '켜기 신호를 보내지 못함 (Docker 서버는 PC 네트워크로 보낼 수 없음)');
+  // wake-relay-v1: a Host on the PC's network was asked and did not answer, or could not send.
+  const silent = auditEntry({ id: 11, created_at: Date.now(), event: 'pc_wake_failed', actor: 'u1', subject: 'pc-fixture:RELAY_NO_ANSWER' }, new Map(), desktops);
+  assert.equal(causeCell(silent), '켜기 신호를 보내지 못함 (같은 네트워크의 Host가 답하지 않음)');
+  const unsent = auditEntry({ id: 12, created_at: Date.now(), event: 'pc_wake_failed', actor: 'u1', subject: 'pc-fixture:RELAY_SEND_FAILED' }, new Map(), desktops);
+  assert.equal(causeCell(unsent), '켜기 신호를 보내지 못함 (같은 네트워크의 Host가 보내지 못함: send_failed)');
+});
+
+test('a PC wake that a Host sent names the desktop of that Host in 기록', async () => {
+  const { auditEntry } = await import('../admin/js/timeline.js');
+  const desktops = new Map([['pc-fixture', { id: 'pc-fixture', name: 'PC' }], ['pve-101', { id: 'pve-101', name: '사무실 VM' }]]);
+  const relayed = auditEntry({ id: 13, created_at: Date.now(), event: 'pc_wake_sent', actor: 'u1', subject: 'pc-fixture:host:pve-101' }, new Map(), desktops);
+  assert.equal(relayed.desktopId, 'pc-fixture'); assert.ok(relayed.detail.includes('사무실 VM의 Host가 보냄'), JSON.stringify(relayed.detail));
+  // The server's own send has no such line, and neither has a Host that is no longer listed.
+  const own = auditEntry({ id: 14, created_at: Date.now(), event: 'pc_wake_sent', actor: 'u1', subject: 'pc-fixture' }, new Map(), desktops);
+  assert.ok(!own.detail.some(line => line.includes('Host가 보냄')), JSON.stringify(own.detail));
+  const gone = auditEntry({ id: 15, created_at: Date.now(), event: 'pc_wake_sent', actor: 'u1', subject: 'pc-fixture:host:pve-999' }, new Map(), desktops);
+  assert.equal(gone.desktopId, 'pc-fixture'); assert.ok(!gone.detail.some(line => line.includes('Host가 보냄')), JSON.stringify(gone.detail));
 });
