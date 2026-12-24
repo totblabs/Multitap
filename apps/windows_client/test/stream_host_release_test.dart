@@ -7,6 +7,7 @@ import 'package:flutter_test/flutter_test.dart';
 import 'package:multitap_client/data/broker_api.dart';
 import 'package:multitap_client/data/stream_display_entry.dart';
 import 'package:multitap_client/models/desktop_machine.dart';
+import 'package:multitap_client/models/session_cleanup.dart';
 import 'package:multitap_client/models/stream_preparation.dart';
 
 import 'stream_display_entry_test.dart' show entryMachine;
@@ -19,6 +20,8 @@ DesktopMachine pending({
   StreamPreparation? reason,
   String power = 'unknown',
   bool powerBusy = false,
+  bool? displayReady,
+  bool cleanup = false,
 }) => DesktopMachine(
   id: id,
   name: 'TESTER',
@@ -29,6 +32,8 @@ DesktopMachine pending({
   accent: Colors.blue,
   hostOnline: online,
   interactiveSession: interactive,
+  virtualDisplayReady: displayReady,
+  sessionCleanup: SessionCleanupState(pending: cleanup),
   streamPreparation: reason,
   display: VirtualDisplayState(busy: busy),
   powerState: power,
@@ -211,13 +216,195 @@ void main() {
     );
   });
 
-  test('offline, locked, recovery and concurrent operations are returned immediately', () async {
+  // 2026-12-24, two connections: one asked for 0.9 s after this window's own
+  // stream had ended met the Host's half second without outputs, one asked for
+  // as a restarted desktop came back met its first seconds. Both ended at once
+  // as display_not_supported and connected a second later.
+  testWidgets(
+    'A Host working on its display after a stream or its start is waited for',
+    (t) async {
+      for (final states in [
+        [StreamPreparation.display, StreamPreparation.display],
+        [StreamPreparation.recovery, StreamPreparation.display],
+        [StreamPreparation.checking, StreamPreparation.recovery],
+      ]) {
+        var reads = 0;
+        DesktopMachine? ready;
+        unawaited(
+          waitForStreamDisplayControl(
+            pending(reason: states[0]),
+            refresh: () async =>
+                ++reads < 2 ? pending(reason: states[1]) : entryMachine(1),
+            current: () => true,
+          ).then((value) => ready = value),
+        );
+        await t.pump(const Duration(milliseconds: 500));
+        await t.pump();
+        expect(reads, 1, reason: '$states');
+        expect(ready, isNull, reason: '$states');
+        await t.pump(const Duration(milliseconds: 500));
+        await t.pump();
+        expect(reads, 2, reason: '$states');
+        expect(ready?.canConfigureDisplays, isTrue, reason: '$states');
+      }
+    },
+  );
+
+  // A display that stays not ready, or one that needs a repair, is not a Host
+  // being set up: the wait says what the list says of that Host.
+  testWidgets(
+    'A Host that stays in its display work ends the wait with its real reason',
+    (t) async {
+      for (final state in [
+        StreamPreparation.display,
+        StreamPreparation.recovery,
+      ]) {
+        final stuck = pending(reason: state, displayReady: false);
+        Object? failure;
+        unawaited(
+          waitForStreamDisplayControl(
+            stuck,
+            refresh: () async => stuck,
+            current: () => true,
+          ).catchError((Object error) {
+            failure = error;
+            return pending();
+          }),
+        );
+        await t.pump(const Duration(seconds: 14));
+        expect(failure, isNull, reason: '$state');
+        await t.pump(const Duration(seconds: 2));
+        expect(
+          failure,
+          isA<BrokerException>()
+              .having((e) => e.code, 'code', 'virtual_display_required')
+              .having((e) => e.status, 'status', 409),
+          reason: '$state',
+        );
+      }
+      // A Host that checks or sets up for all that time is still that.
+      for (final state in [
+        StreamPreparation.checking,
+        StreamPreparation.maintenance,
+      ]) {
+        final busy = pending(reason: state, displayReady: false);
+        Object? failure;
+        unawaited(
+          waitForStreamDisplayControl(
+            busy,
+            refresh: () async => busy,
+            current: () => true,
+          ).catchError((Object error) {
+            failure = error;
+            return pending();
+          }),
+        );
+        await t.pump(const Duration(seconds: 16));
+        expect(
+          failure,
+          isA<BrokerException>().having(
+            (e) => e.code,
+            'code',
+            'host_maintenance',
+          ),
+          reason: '$state',
+        );
+      }
+      // A recovering window keeps its own wait and text.
+      final stuck = pending(
+        reason: StreamPreparation.display,
+        displayReady: false,
+      );
+      Object? failure;
+      unawaited(
+        waitForStreamDisplayControl(
+          stuck,
+          refresh: () async => stuck,
+          current: () => true,
+          recovering: true,
+        ).catchError((Object error) {
+          failure = error;
+          return pending();
+        }),
+      );
+      await t.pump(const Duration(seconds: 29));
+      expect(failure, isNull);
+      await t.pump(const Duration(seconds: 2));
+      expect(
+        failure,
+        isA<BrokerException>().having(
+          (e) => e.code,
+          'code',
+          'host_maintenance',
+        ),
+      );
+    },
+  );
+
+  testWidgets(
+    'A cleanup that ended while the wait ran is not what the wait ran out on',
+    (t) async {
+      final cleaning = pending(cleanup: true);
+      final stuck = pending(
+        reason: StreamPreparation.display,
+        displayReady: false,
+      );
+      for (final (after, code) in [
+        (stuck, 'virtual_display_required'),
+        (cleaning, 'session_cleanup_pending'),
+      ]) {
+        var reads = 0;
+        Object? failure;
+        unawaited(
+          waitForStreamDisplayControl(
+            cleaning,
+            refresh: () async => ++reads < 3 ? cleaning : after,
+            current: () => true,
+          ).catchError((Object error) {
+            failure = error;
+            return pending();
+          }),
+        );
+        await t.pump(const Duration(seconds: 44));
+        expect(failure, isNull, reason: code);
+        await t.pump(const Duration(seconds: 2));
+        expect(
+          failure,
+          isA<BrokerException>().having((e) => e.code, 'code', code),
+          reason: code,
+        );
+      }
+    },
+  );
+
+  test(
+    'A count somebody is changing is not waited for, whatever the Host states',
+    () async {
+      for (final state in [null, StreamPreparation.display]) {
+        final machine = pending(busy: true, reason: state);
+        expect(
+          await waitForStreamDisplayControl(
+            machine,
+            refresh: () async => throw StateError('A busy count was polled'),
+            current: () => true,
+          ),
+          same(machine),
+        );
+      }
+    },
+  );
+
+  test('offline, locked and concurrent operations are returned immediately', () async {
     for (final machine in [
       pending(online: false),
       pending(interactive: false),
       pending(reason: StreamPreparation.locked),
       pending(reason: StreamPreparation.resume),
-      pending(reason: StreamPreparation.recovery),
+      pending(reason: StreamPreparation.login),
+      pending(reason: StreamPreparation.administrator),
+      pending(reason: StreamPreparation.configuration),
+      pending(reason: StreamPreparation.verification),
+      pending(reason: StreamPreparation.restart),
       pending(busy: true),
     ]) {
       expect(

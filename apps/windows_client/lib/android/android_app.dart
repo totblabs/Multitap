@@ -3412,12 +3412,12 @@ class _AndroidHomeState extends State<AndroidHome> with WidgetsBindingObserver {
         _serverRevision == server;
     final label = powerActionLabel(action);
     final pc = desktop.kind == 'pc';
-    // An offline PC the server cannot wake: the reason, not a question.
-    if (pc && action == 'start' && !desktop.pcPower.wake) {
-      await showPcWakeHelp(
-        context,
-        reason: pcWakeFailure('pc_wake_unavailable')!,
-      );
+    // An offline PC the server cannot wake now: the reason, not a question.
+    final wakeRefusal = pc && action == 'start'
+        ? desktop.pcPower.wakeRefusal
+        : null;
+    if (wakeRefusal != null) {
+      await showPcWakeHelp(context, reason: pcWakeFailure(wakeRefusal)!);
       return;
     }
     if (!await confirmPowerAction(

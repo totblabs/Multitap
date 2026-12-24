@@ -8,15 +8,26 @@
 #include <devguid.h>
 #include <powrprof.h>
 #include <reason.h>
+#include <bcrypt.h>
+#include <algorithm>
+#include <array>
+#include <cctype>
+#include <chrono>
+#include <condition_variable>
 #include <cstdio>
+#include <cstring>
 #include <cwctype>
 #include <functional>
+#include <mutex>
 #include <optional>
+#include <thread>
 #ifdef _MSC_VER
 #pragma comment(lib, "iphlpapi.lib")
 #pragma comment(lib, "setupapi.lib")
 #pragma comment(lib, "powrprof.lib")
 #pragma comment(lib, "wtsapi32.lib")
+#pragma comment(lib, "bcrypt.lib")
+#pragma comment(lib, "ws2_32.lib")
 #pragma comment(lib, "advapi32.lib")
 #endif
 
@@ -29,7 +40,78 @@
 namespace host {
 inline constexpr const char* hostPowerProtocol = "pc-power-v1";
 
-struct WakeAdapter { std::string mac; std::optional<bool> wakeEnabled, magicPacket; };
+// name: Windows' adapter name (its GUID, lower case), for this file only; never sent.
+struct WakeAdapter { std::string mac; std::optional<bool> wakeEnabled, magicPacket; std::string name; };
+
+// wake-relay-v1 (server/src/pc-power.mjs): a broker that cannot broadcast on a PC's network (a Docker install
+// sits on its own bridge) asks a Host on that network to send the Wake-on-LAN packet. A network is named by a
+// key that every Host computes alike and that tells nothing by itself: the first 32 hex digits of
+// SHA-256("wake-relay-v1\n<network>/<prefix>\n<gateway MAC>"). Two machines share a key only when they sit on
+// the same IPv4 network behind the same gateway. The gateway's address comes from Windows' neighbour table
+// (nothing is asked on the wire) and is neither sent nor recorded.
+inline constexpr const char* wakeRelayProtocol = "wake-relay-v1";
+using Ipv4 = std::array<uint8_t, 4>;
+using Mac = std::array<uint8_t, 6>;
+// adapter: Windows' adapter name as in WakeAdapter::name. broadcast: the network's own broadcast address.
+// mac: that adapter's own address as WakeAdapter::mac writes one (for this file only; never sent).
+struct RelayNetwork { std::string key, adapter; Ipv4 address{}, broadcast{}; std::string mac; };
+// What the hello tells: the networks this Host can send on, and those of its own wake adapters.
+struct WakeRelay { std::vector<std::string> networks, own; bool operator==(const WakeRelay&) const = default; };
+// Append only: the index is hostAction 288's error number (server/admin/js/labels.js).
+inline const std::array<const char*, 5> wakeRelayCodes{"", "invalid_request", "networks_unavailable", "no_network", "send_failed"};
+
+inline std::string wakeRelayKey(const Ipv4& address, unsigned prefix, const Mac& gateway) {
+  if (prefix < 8 || prefix > 30) return {};
+  const uint32_t mask = ~uint32_t(0) << (32 - prefix), network = (uint32_t(address[0]) << 24 | uint32_t(address[1]) << 16 | uint32_t(address[2]) << 8 | uint32_t(address[3])) & mask;
+  char text[96]{};
+  const int length = std::snprintf(text, sizeof(text), "%s\n%u.%u.%u.%u/%u\n%02X:%02X:%02X:%02X:%02X:%02X", wakeRelayProtocol, unsigned(network >> 24), unsigned(network >> 16 & 255), unsigned(network >> 8 & 255), unsigned(network & 255), prefix,
+    unsigned(gateway[0]), unsigned(gateway[1]), unsigned(gateway[2]), unsigned(gateway[3]), unsigned(gateway[4]), unsigned(gateway[5]));
+  if (length <= 0 || size_t(length) >= sizeof(text)) return {};
+  BCRYPT_ALG_HANDLE algorithm = nullptr; BCRYPT_HASH_HANDLE hash = nullptr; std::array<UCHAR, 32> digest{};
+  if (BCryptOpenAlgorithmProvider(&algorithm, BCRYPT_SHA256_ALGORITHM, nullptr, 0) < 0) return {};
+  NTSTATUS status = BCryptCreateHash(algorithm, &hash, nullptr, 0, nullptr, 0, 0);
+  if (status >= 0) status = BCryptHashData(hash, reinterpret_cast<PUCHAR>(text), ULONG(length), 0);
+  if (status >= 0) status = BCryptFinishHash(hash, digest.data(), ULONG(digest.size()), 0);
+  if (hash) BCryptDestroyHash(hash);
+  BCryptCloseAlgorithmProvider(algorithm, 0);
+  if (status < 0) return {};
+  std::string key; constexpr char digits[] = "0123456789abcdef";
+  for (size_t i = 0; i < 16; ++i) { key += digits[digest[i] >> 4]; key += digits[digest[i] & 15]; }
+  return key;
+}
+inline bool wakeRelayKeyValid(const std::string& key) { return key.size() == 32 && key.find_first_not_of("0123456789abcdef") == std::string::npos; }
+// At most eight keys each, every one once. own: the networks of the adapters that can wake this machine, and of
+// an adapter that carries such an adapter's address: a virtual switch, a bridge or a team takes the wired
+// adapter's address together with its IPv4 configuration, and the wake packet is addressed to that address.
+inline WakeRelay wakeRelayOf(const std::vector<RelayNetwork>& networks, const std::optional<std::vector<WakeAdapter>>& adapters) {
+  WakeRelay relay;
+  const auto add = [](std::vector<std::string>& list, const std::string& key) { if (list.size() < 8 && std::find(list.begin(), list.end(), key) == list.end()) list.push_back(key); };
+  for (const auto& network : networks) {
+    if (!wakeRelayKeyValid(network.key)) continue;
+    add(relay.networks, network.key);
+    if (adapters) for (const auto& adapter : *adapters) if ((!network.adapter.empty() && adapter.name == network.adapter) || (!network.mac.empty() && adapter.mac == network.mac)) add(relay.own, network.key);
+  }
+  return relay;
+}
+// The Wake-on-LAN packet: six FF bytes, then the address sixteen times.
+inline std::array<uint8_t, 102> wakeMagicPacket(const Mac& mac) {
+  std::array<uint8_t, 102> packet{}; std::fill(packet.begin(), packet.begin() + 6, uint8_t(0xff));
+  for (size_t i = 0; i < 16; ++i) std::copy(mac.begin(), mac.end(), packet.begin() + 6 + i * 6);
+  return packet;
+}
+// "AA:BB:CC:DD:EE:FF" as the broker writes one (upper case, colons): one adapter's own address, or nothing.
+inline std::optional<Mac> wakeMac(const std::string& text) {
+  if (text.size() != 17) return std::nullopt;
+  Mac mac{}; bool any = false;
+  for (size_t i = 0; i < 6; ++i) {
+    const auto digit = [](char c) { return c >= '0' && c <= '9' ? c - '0' : c >= 'A' && c <= 'F' ? c - 'A' + 10 : -1; };
+    const int high = digit(text[i * 3]), low = digit(text[i * 3 + 1]);
+    if (high < 0 || low < 0 || (i < 5 && text[i * 3 + 2] != ':')) return std::nullopt;
+    mac[i] = uint8_t(high << 4 | low); any = any || mac[i] != 0;
+  }
+  if (!any || (mac[0] & 1)) return std::nullopt;  // All zero, or a group address: never one adapter.
+  return mac;
+}
 
 // Append only: the index is hostAction 281's error number (server/admin/js/labels.js).
 inline const std::array<const char*, 7> hostPowerCodes{"", "invalid_request", "shutdown_in_progress", "privilege_unavailable", "other_users_signed_in", "machine_locked", "shutdown_failed"};
@@ -50,9 +132,13 @@ struct HostPowerEnvironment {
   // Asks Windows to restart (true) or shut down (false); returns its Win32 answer.
   std::function<DWORD(bool restart)> shutdown;
   std::function<std::vector<WakeAdapter>()> adapters;
+  // wake-relay-v1: this machine's networks now, and the packets for these addresses sent on one of them
+  // (returns how many the network took).
+  std::function<std::vector<RelayNetwork>()> networks;
+  std::function<int(const RelayNetwork&, const std::vector<Mac>&)> broadcast;
 };
 
-inline std::string hostPowerHello(const std::optional<std::vector<WakeAdapter>>& adapters) {
+inline std::string hostPowerHello(const std::optional<std::vector<WakeAdapter>>& adapters, const std::optional<WakeRelay>& relay = std::nullopt) {
   const auto flag = [](const std::optional<bool>& value) { return value ? (*value ? "true" : "false") : "null"; };
   std::string message = std::string("{\"type\":\"host.power.hello\",\"protocol\":\"") + hostPowerProtocol + "\",\"actions\":[\"shutdown\",\"reboot\"]";
   // No list when the adapters could not be read: the broker keeps the last one.
@@ -64,18 +150,94 @@ inline std::string hostPowerHello(const std::optional<std::vector<WakeAdapter>>&
     }
     message += ']';
   }
+  // wake-relay-v1, beside the list and never inside it: a released broker reads only the fields it knows here,
+  // but refuses a wake entry with a key it does not know. Left out when the networks could not be read.
+  if (relay) {
+    const auto list = [](const std::vector<std::string>& keys) { std::string text = "["; for (size_t i = 0; i < keys.size(); ++i) text += std::string(i ? "," : "") + jsonQuote(keys[i]); return text + ']'; };
+    message += std::string(",\"relay\":{\"protocol\":\"") + wakeRelayProtocol + "\",\"networks\":" + list(relay->networks) + ",\"own\":" + list(relay->own) + '}';
+  }
   return message + '}';
 }
 
 class HostPower {
  public:
   using Send = std::function<void(const std::string&)>;
-  HostPower(HostPowerEnvironment environment, Send send) : environment_(std::move(environment)), send_(std::move(send)) {}
+  // watch: how often the networks are looked at again once a broker reads them (wake-relay-v1).
+  HostPower(HostPowerEnvironment environment, Send send, std::chrono::milliseconds watch = std::chrono::seconds(10)) : environment_(std::move(environment)), send_(std::move(send)), watch_(watch) {}
+  ~HostPower() { stop(); }
+  HostPower(const HostPower&) = delete;
+  HostPower& operator=(const HostPower&) = delete;
+  // Ends the watcher (the owner calls this before what the watcher sends through goes away). Final.
+  void stop() {
+    { std::lock_guard lock(relayMutex_); stopping_ = true; }
+    watchWake_.notify_all();
+    if (watcher_.joinable()) watcher_.join();
+  }
   // First power message of every channel (after host.update.hello).
   std::string hello() {
     std::optional<std::vector<WakeAdapter>> adapters;
     try { if (environment_.adapters) adapters = environment_.adapters(); } catch (...) { adapters.reset(); }
-    return hostPowerHello(adapters);
+    auto relay = readRelay(adapters);
+    // Networks that could not be read now are told as none: the broker answers, and the watcher tells them
+    // once they can be read. (A Host that leaves the field out is one from before wake-relay-v1 to the broker.)
+    if (!relay && environment_.networks) relay = WakeRelay{};
+    std::lock_guard lock(relayMutex_);
+    adapters_ = adapters; relay_ = relay; told_ = true; ready_ = false; ++channel_;
+    return hostPowerHello(adapters_, relay_);
+  }
+  // host.wake.ready: this channel's broker read the relay networks. Only such a broker is told again: one from
+  // before pc-power-v1 takes a hello in the middle of a session for a broken control message and drops the Host.
+  // From then on a thread of its own looks at the networks (the read asks Windows for every adapter, which must
+  // not hold the thread that sends the stream's messages).
+  void ready() {
+    std::lock_guard lock(relayMutex_);
+    ready_ = told_;
+    if (ready_ && !stopping_ && !watcher_.joinable() && watch_.count() > 0) watcher_ = std::thread([this] { watch(); });
+  }
+  // The hello once more when this machine's networks are no longer the ones it told (a cable moved, an address
+  // renewed, or Windows did not know the gateway yet at the first hello). Networks that cannot be read now
+  // change nothing, and neither does a look that a new channel's hello overtook.
+  std::optional<std::string> again() {
+    std::optional<std::vector<WakeAdapter>> adapters; uint64_t channel = 0;
+    { std::lock_guard lock(relayMutex_); if (!told_ || !ready_) return std::nullopt; adapters = adapters_; channel = channel_; }
+    const auto relay = readRelay(adapters);
+    std::lock_guard lock(relayMutex_);
+    if (!relay || relay == relay_ || !ready_ || channel != channel_) return std::nullopt;
+    relay_ = relay;
+    return hostPowerHello(adapters_, relay_);
+  }
+  // host.wake.request {requestId, macs, networks}: the packets for these addresses on each of this machine's
+  // networks the broker named. Always answered: how many packets the network took, and a fixed code when none.
+  void wake(const Json& message) {
+    const auto id = message.get("requestId").string();
+    if (id.size() != 36 || id.find_first_not_of("0123456789abcdef-") != std::string::npos) return;  // Nothing correlatable to answer.
+    std::vector<Mac> macs; std::vector<std::string> keys; bool valid = true;
+    const auto* macList = std::get_if<Json::Array>(&message.get("macs").value);
+    const auto* keyList = std::get_if<Json::Array>(&message.get("networks").value);
+    if (!macList || macList->empty() || macList->size() > 8 || !keyList || keyList->empty() || keyList->size() > 8) valid = false;
+    if (valid) for (const auto& entry : *macList) { const auto mac = wakeMac(entry.string()); if (!mac) { valid = false; break; } macs.push_back(*mac); }
+    if (valid) for (const auto& entry : *keyList) { if (!wakeRelayKeyValid(entry.string())) { valid = false; break; } keys.push_back(entry.string()); }
+    int sent = 0; std::string code;
+    if (!valid) code = "invalid_request";
+    else {
+      std::optional<std::vector<RelayNetwork>> networks;
+      try { if (environment_.networks) networks = environment_.networks(); } catch (...) { networks.reset(); }
+      if (!networks) code = "networks_unavailable";
+      else {
+        bool matched = false; std::vector<std::string> used;
+        for (const auto& network : *networks) {
+          // One send for each network: two addresses of one adapter in the same network share a key.
+          if (std::find(keys.begin(), keys.end(), network.key) == keys.end() || std::find(used.begin(), used.end(), network.key) != used.end()) continue;
+          matched = true; used.push_back(network.key);
+          try { if (environment_.broadcast) sent += std::max(0, environment_.broadcast(network, macs)); } catch (...) { }
+        }
+        if (!sent) code = matched ? "send_failed" : "no_network";
+      }
+    }
+    uint32_t index = 0;
+    for (size_t i = 0; i < wakeRelayCodes.size(); ++i) if (code == wakeRelayCodes[i]) index = uint32_t(i);
+    recordHostEvent("hostAction", {{"action", 288}, {"stage", uint32_t(std::min(sent, 999))}, {"error", index}, {"ok", sent > 0}});
+    try { send_("{\"type\":\"host.wake.result\",\"requestId\":" + jsonQuote(id) + ",\"sent\":" + std::to_string(sent) + ",\"code\":" + jsonQuote(code) + '}'); } catch (...) { }
   }
   void request(const Json& message) {
     const auto id = message.get("requestId").string(), action = message.get("action").string();
@@ -99,7 +261,23 @@ class HostPower {
   }
 
  private:
+  std::optional<WakeRelay> readRelay(const std::optional<std::vector<WakeAdapter>>& adapters) {
+    try { if (environment_.networks) return wakeRelayOf(environment_.networks(), adapters); } catch (...) { }
+    return std::nullopt;
+  }
+  void watch() {
+    std::unique_lock lock(relayMutex_);
+    while (!watchWake_.wait_for(lock, watch_, [this] { return stopping_; })) {
+      lock.unlock();
+      try { if (const auto message = again()) send_(*message); } catch (...) { }
+      lock.lock();
+    }
+  }
   HostPowerEnvironment environment_; Send send_; std::mutex mutex_;
+  // What the last hello of this channel told (hello, ready, again and the watcher run on different threads).
+  // channel_ counts the hellos, so a look that began before a new channel's hello tells nothing.
+  std::mutex relayMutex_; std::optional<std::vector<WakeAdapter>> adapters_; std::optional<WakeRelay> relay_; bool told_ = false, ready_ = false, stopping_ = false; uint64_t channel_ = 0;
+  std::chrono::milliseconds watch_; std::condition_variable watchWake_; std::thread watcher_;
 };
 
 // Read only: wired adapters on a hardware bus (PCI or USB), their MAC, whether
@@ -159,9 +337,79 @@ inline std::vector<WakeAdapter> windowsWakeAdapters() {
     if (device == devices.end()) continue;
     const auto* a = adapter->PhysicalAddress;
     char mac[18]{}; std::snprintf(mac, sizeof(mac), "%02X:%02X:%02X:%02X:%02X:%02X", a[0], a[1], a[2], a[3], a[4], a[5]);
-    adapters.push_back({mac, armed ? std::optional<bool>(armed->count(device->second.name) > 0) : std::nullopt, device->second.magicPacket});
+    std::string name(adapter->AdapterName); for (auto& c : name) c = char(std::tolower(static_cast<unsigned char>(c)));
+    adapters.push_back({mac, armed ? std::optional<bool>(armed->count(device->second.name) > 0) : std::nullopt, device->second.magicPacket, name});
   }
   return adapters;
+}
+
+// Read only (wake-relay-v1): each IPv4 network of a connected wired or wireless adapter whose gateway Windows
+// already knows. An adapter without a gateway, or whose gateway is not in the neighbour table yet, names no
+// network; the watcher looks again (HostPower::again).
+inline std::vector<RelayNetwork> windowsRelayNetworks() {
+  ULONG bytes = 16384; std::vector<BYTE> buffer; ULONG result = ERROR_BUFFER_OVERFLOW;
+  for (int attempt = 0; attempt < 4 && result == ERROR_BUFFER_OVERFLOW; ++attempt) {
+    buffer.assign(bytes, 0);
+    result = GetAdaptersAddresses(AF_INET, GAA_FLAG_INCLUDE_GATEWAYS | GAA_FLAG_SKIP_ANYCAST | GAA_FLAG_SKIP_MULTICAST | GAA_FLAG_SKIP_DNS_SERVER, nullptr, reinterpret_cast<IP_ADAPTER_ADDRESSES*>(buffer.data()), &bytes);
+  }
+  if (result == ERROR_NO_DATA) return {};
+  if (result != NO_ERROR) throw std::runtime_error("relay_networks_unavailable");
+  const auto bytesOf = [](const SOCKET_ADDRESS& entry) -> std::optional<Ipv4> {
+    if (!entry.lpSockaddr || entry.lpSockaddr->sa_family != AF_INET || entry.iSockaddrLength < int(sizeof(sockaddr_in))) return std::nullopt;
+    Ipv4 value{}; std::memcpy(value.data(), &reinterpret_cast<const sockaddr_in*>(entry.lpSockaddr)->sin_addr, 4); return value;
+  };
+  const auto number = [](const Ipv4& value) { return uint32_t(value[0]) << 24 | uint32_t(value[1]) << 16 | uint32_t(value[2]) << 8 | uint32_t(value[3]); };
+  std::vector<RelayNetwork> networks;
+  for (auto* adapter = reinterpret_cast<IP_ADAPTER_ADDRESSES*>(buffer.data()); adapter && networks.size() < 8; adapter = adapter->Next) {
+    if ((adapter->IfType != IF_TYPE_ETHERNET_CSMACD && adapter->IfType != IF_TYPE_IEEE80211) || adapter->OperStatus != IfOperStatusUp || !adapter->AdapterName) continue;
+    std::string name(adapter->AdapterName); for (auto& c : name) c = char(std::tolower(static_cast<unsigned char>(c)));
+    char own[18]{};
+    if (adapter->PhysicalAddressLength == 6) { const auto* a = adapter->PhysicalAddress; std::snprintf(own, sizeof(own), "%02X:%02X:%02X:%02X:%02X:%02X", a[0], a[1], a[2], a[3], a[4], a[5]); }
+    for (auto* gateway = adapter->FirstGatewayAddress; gateway; gateway = gateway->Next) {
+      const auto via = bytesOf(gateway->Address);
+      if (!via) continue;
+      MIB_IPNET_ROW2 row{}; row.InterfaceLuid = adapter->Luid; row.Address.Ipv4.sin_family = AF_INET; std::memcpy(&row.Address.Ipv4.sin_addr, via->data(), 4);
+      if (GetIpNetEntry2(&row) != NO_ERROR || row.PhysicalAddressLength != 6 || row.State == NlnsUnreachable || row.State == NlnsIncomplete) continue;
+      Mac mac{}; std::memcpy(mac.data(), row.PhysicalAddress, 6);
+      if (std::all_of(mac.begin(), mac.end(), [](uint8_t byte) { return byte == 0; })) continue;
+      for (auto* unicast = adapter->FirstUnicastAddress; unicast && networks.size() < 8; unicast = unicast->Next) {
+        const auto address = bytesOf(unicast->Address); const unsigned prefix = unicast->OnLinkPrefixLength;
+        if (!address || prefix < 8 || prefix > 30) continue;
+        const uint32_t mask = ~uint32_t(0) << (32 - prefix);
+        if ((number(*address) & mask) != (number(*via) & mask)) continue;  // Another network's gateway.
+        const auto key = wakeRelayKey(*address, prefix, mac);
+        if (key.empty()) continue;
+        const uint32_t last = number(*address) | ~mask;
+        networks.push_back({key, name, *address, Ipv4{uint8_t(last >> 24), uint8_t(last >> 16), uint8_t(last >> 8), uint8_t(last)}, own});
+      }
+    }
+  }
+  return networks;
+}
+
+// UDP port 9 (discard), three rounds, from this machine's own address on that network: to the network's
+// broadcast address and to the limited broadcast (as the broker does on its own networks, server/src/pc-power.mjs).
+// Returns the packets the network took.
+inline int windowsWakeBroadcast(const RelayNetwork& network, const std::vector<Mac>& macs) {
+  WSADATA data{};
+  if (WSAStartup(MAKEWORD(2, 2), &data) != 0) return 0;
+  struct Started { ~Started() { WSACleanup(); } } started;
+  const SOCKET handle = ::socket(AF_INET, SOCK_DGRAM, IPPROTO_UDP);
+  if (handle == INVALID_SOCKET) return 0;
+  struct Closed { SOCKET value; ~Closed() { closesocket(value); } } closed{handle};
+  const BOOL on = TRUE;
+  if (setsockopt(handle, SOL_SOCKET, SO_BROADCAST, reinterpret_cast<const char*>(&on), sizeof(on)) != 0) return 0;
+  sockaddr_in local{}; local.sin_family = AF_INET; std::memcpy(&local.sin_addr, network.address.data(), 4);
+  if (bind(handle, reinterpret_cast<const sockaddr*>(&local), sizeof(local)) != 0) return 0;
+  int sent = 0;
+  for (int round = 0; round < 3; ++round) for (const auto& mac : macs) {
+    const auto packet = wakeMagicPacket(mac);
+    for (const Ipv4& target : {network.broadcast, Ipv4{255, 255, 255, 255}}) {
+      sockaddr_in to{}; to.sin_family = AF_INET; to.sin_port = htons(9); std::memcpy(&to.sin_addr, target.data(), 4);
+      if (sendto(handle, reinterpret_cast<const char*>(packet.data()), int(packet.size()), 0, reinterpret_cast<const sockaddr*>(&to), sizeof(to)) == int(packet.size())) ++sent;
+    }
+  }
+  return sent;
 }
 
 #ifndef MULTITAP_HOST_POWER_TEST
@@ -203,6 +451,6 @@ inline DWORD initiateWindowsShutdown(bool restart) {
   if (const DWORD error = enableShutdownPrivilege(token.value); error != ERROR_SUCCESS) return error;
   return InitiateShutdownW(nullptr, message, 0, flags, reason);
 }
-inline HostPowerEnvironment serviceHostPowerEnvironment() { return {initiateWindowsShutdown, windowsWakeAdapters}; }
+inline HostPowerEnvironment serviceHostPowerEnvironment() { return {initiateWindowsShutdown, windowsWakeAdapters, windowsRelayNetworks, windowsWakeBroadcast}; }
 #endif
 }  // namespace host

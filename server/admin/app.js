@@ -298,6 +298,8 @@ function startPolling() {
     // 서버 접속 설정 back to the Proxmox step.
     if (!setupRequired()) for (const name of ['hosts', 'hostRequests']) void load(name);
     if (newVersion) followServerVersion(newVersion);
+    // "Host 자동 업데이트" moves by itself (a stop names no Host that left): its line is read again while 업데이트 shows it.
+    if (state.route.page === 'updates' && state.data.hostUpdates?.auto?.enabled === true) scheduleHostUpdatePoll();
     if (serverLost || Date.now() - serverInfoAt >= 30000) void loadServerInfo();
   }, 5000);
   pollTimer.unref?.();
@@ -608,8 +610,11 @@ function scheduleHostUpdatePoll() {
     try {
       const view = await api('/host-updates');
       if (!sessionCurrent(owner) || !state.data) return;
+      const before = JSON.stringify(state.data.hostUpdates ?? null);
       state.data.hostUpdates = view;
-      render();
+      // An update under way is drawn at every answer. Read again only because "Host 자동 업데이트" is on, the page is
+      // drawn when the answer differs: a redraw every 5 s clears a text selection and puts a switch that is being set back.
+      if (hostUpdatesActive() || JSON.stringify(view) !== before) render();
     } catch { if (sessionCurrent(owner)) scheduleHostUpdatePoll(); }
   }, 2000);
   hostUpdateTimer.unref?.();

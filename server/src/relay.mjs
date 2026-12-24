@@ -446,8 +446,10 @@ export class Relay {
     if (host.capabilitiesPending) return 'capabilities_pending';
     const caps = host.capabilities;
     if (caps?.viewportFailureReason === 'host_maintenance') return 'host_maintenance';
-    if (caps && !caps.virtualDisplayReady) return 'virtual_display_required';
+    // Nobody signed in (or Windows locked) comes before the display: such a Host reads no display at all and
+    // reports it not ready too, and what helps there is the Console, not a look at the virtual display.
     if (caps && !caps.interactiveSession) return 'no_interactive_session';
+    if (caps && !caps.virtualDisplayReady) return 'virtual_display_required';
     return 'streaming_unavailable';
   }
   authorized(session) {
@@ -638,7 +640,7 @@ export class Relay {
       verifyHostFrame: (_host, value, context) => session.signinVerifiedFrame === value.firstFrameId && (!context.previousWorkerExitRequired || session.signinPreviousExit === value.transitionId),
       validateInput: value => signinInput(value, id, session.textInput) });
     session.signinLease = new SigninServiceLease({ host, sessionId: id, serviceInstance: host.signinServiceInstance, isCurrentHost: value => value === host && this.hostAuthenticated(value) && host.signinNegotiated && host.signinServiceInstance === session.signinServiceInstance, authorized: () => this.current(session) && this.authorized(session), acceptsBinding: value => isDeepStrictEqual(value, session.signinPolicy.binding) || !!session.signinResize && isDeepStrictEqual(value, session.signinResize.previousBinding) });
-    this.sessions.set(id, session); this.activityAt = Date.now(); this.previews.forget(desktopId);
+    this.sessions.set(id, session); this.activityAt = Date.now(); this.previews.forget(desktopId); this.hostAutoUpdate?.used(desktopId);
     try { this.store.markUsed(user.id, desktopId); } catch {}
     return { sessionId: id, mode, webSocketUrl: brokerWebSocketOrigin(clientOrigin)+'/api/v1/sessions/'+id, transport: 'media-epoch-v1', resizeProtocol: 'epoch-v1', options, clipboardPolicy, signin: binding, sessionCancellationProtocol: 'session-cancel-v1', ...(session.textInput ? { textInputProtocol } : {}), ...(limits ? { streamSizeProtocol: request.streamSizeProtocol } : {}), ...(session.initialViewport ? { initialViewportProtocol, initialViewport: session.initialViewport, viewportProvisioning: true, ...(request.viewportEncoderLimitsProtocol ? { viewportEncoderLimitsProtocol } : {}) } : {}) };
   }
@@ -944,6 +946,7 @@ export class Relay {
     // The session grant exists now: remember the use (a convenience that never
     // blocks a connection).
     try { this.store.markUsed(user.id, desktopId); } catch { /* optional */ }
+    this.hostAutoUpdate?.used(desktopId);
     this.sessions.get(id).clientOrigin = clientOrigin;
     prefetchStreamConsoleIdentity(this, this.sessions.get(id));
     return { ...(udpTracks ? {udpTracksProtocol} : {}), sessionCancellationProtocol: 'session-cancel-v1', ...(resume ? { sessionResumeProtocol, resumeGraceMs: this.resume.clientGraceMs } : {}), ...(audioOpus ? { audioCodecProtocol: audioOpusProtocol } : {}), ...(observability ? { observabilityProtocol, observabilityPath: { clientTls: safeObservabilityTls(clientTls), hostTls: safeObservabilityTls(host.tls) }, observabilityVersions: { broker: this.brokerVersion, host: safeObservabilityVersion(host.identity.version) } } : {}), ...(bitrateAdaptive ? { bitrateProtocol, ...(tracks ? { bitrateTracksProtocol } : {}) } : {}), ...(inputLatency ? { inputLatencyProtocol } : {}), ...(cursor ? { cursorProtocol, ...(cursorTracks ? { cursorTracksProtocol } : {}), ...(cursorEcho ? { cursorEchoProtocol } : {}), ...(cursorCompose ? { cursorComposeProtocol } : {}) } : {}), ...(backgroundVideo ? { backgroundVideoProtocol } : {}), ...(gamepad ? { gamepadProtocol } : {}), ...(textInput ? { textInputProtocol } : {}), ...(displayScaleControl ? { displayScaleProtocol, ...(displayScaleOutputs ? { displayScaleOutputsProtocol } : {}), ...(displayScale !== null ? { displayScale } : {}) } : {}), ...(touchInput ? { touchInputProtocol } : {}), ...(horizontalWheel ? { horizontalWheelProtocol } : {}), ...(relativeMouse ? { relativeMouseProtocol } : {}), ...(caret ? { caretProtocol } : {}), ...(usb ? { usbProtocol, ...(tracks ? { usbTracksProtocol } : {}), usbWebSocketUrl: brokerWebSocketOrigin(clientOrigin) + '/api/v1/sessions/' + id + '/usb' } : {}), ...(streamSize ? { streamSizeProtocol:streamSizeVersion } : {}), ...(print ? { printProtocol, printWebSocketUrl: brokerWebSocketOrigin(clientOrigin) + '/api/v1/sessions/' + id + '/print' } : {}), ...(profileTracks?{streamProfileTracksProtocol:profileTracksProtocol}:{}), ...(viewportEncoderLimits ? { viewportEncoderLimitsProtocol } : {}), ...(initialViewport ? { initialViewportProtocol, initialViewport } : {}), sessionId: id, webSocketUrl: brokerWebSocketOrigin(clientOrigin) + '/api/v1/sessions/' + id, mode, transport: tracks ? trackTransport : epochMedia ? 'media-epoch-v1' : 'media-v1', ...(tracks ? {mediaProtocol:trackProtocol,tracks,trackViewportProvisioning:true} : {}), ...(mode === 'stream' ? { clipboardPolicy } : {}), ...(clipboardProtocol ? { clipboardProtocol, clipboardSync } : {}), ...(options ? { options } : {}), ...(epochMedia ? { resizeProtocol: 'epoch-v1', viewportProvisioning: host.capabilities.viewportProvisioning === true } : {}), ...(clipboardEnabled ? { clipboardWebSocketUrl: brokerWebSocketOrigin(clientOrigin) + '/api/v1/sessions/' + id + '/clipboard' } : {}), ...(driveEnabled ? { driveProtocol, ...(driveFsRequested && driveFsCapability(host.capabilities) ? { driveFs: true } : {}), driveWebSocketUrl: brokerWebSocketOrigin(clientOrigin) + '/api/v1/sessions/' + id + '/drive' } : {}) };
@@ -1484,7 +1487,7 @@ export class Relay {
       // Host program update (host-update-v1); see host-update.mjs.
       if (value.type === 'host.update.hello' || value.type === 'host.update.status') { this.hostUpdate?.message(host, value); return; }
       // PC power (pc-power-v1); see pc-power.mjs.
-      if (value.type === 'host.power.hello' || value.type === 'host.power.result') { this.pcPower?.message(host, value); return; }
+      if (value.type === 'host.power.hello' || value.type === 'host.power.result' || value.type === 'host.wake.result') { this.pcPower?.message(host, value); return; }
       // host-resume-v1: the sessions a returning Host kept (session-resume.mjs).
       if (value.type === 'host.session.resume') { this.resume.hostResume(host, value); return; }
       if (!session) return;

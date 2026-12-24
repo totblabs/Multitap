@@ -1,12 +1,17 @@
 // PC power (pc-power-v1): hello, request decisions and fixed refusal codes
 // with a substituted Windows call. This fixture is compiled with
 // MULTITAP_HOST_POWER_TEST, so the real shutdown path does not even exist in
-// it: nothing here can restart or shut down a machine. The only Windows read
-// is the read-only wired-adapter listing at the end.
+// it: nothing here can restart or shut down a machine. The Windows reads are
+// the read-only wired-adapter and network listings at the end; the one thing
+// sent is a wake packet for an address no adapter has, on this machine's own
+// network, to see that the real send leaves (wake-relay-v1).
 #include "host_power.hpp"
+#include <chrono>
 #include <fstream>
 #include <iostream>
+#include <mutex>
 #include <regex>
+#include <thread>
 
 namespace {
 int failures = 0, checks = 0;
@@ -24,6 +29,26 @@ struct Fixture {
 std::string result(const std::string& state, const std::string& code) {
   return "{\"type\":\"host.power.result\",\"requestId\":\"" + id + "\",\"state\":\"" + state + "\",\"code\":\"" + code + "\"}";
 }
+// wake-relay-v1
+const std::string keyA = "373c0959a77596d8e3462cc7cf80156f", keyB = "1aff818e6d051510df9dea12a67f978f";
+const host::Mac gatewayA{0xAA, 0xBB, 0xCC, 0xDD, 0xEE, 0xFF}, gatewayB{0x00, 0x1B, 0x21, 0x0A, 0x0B, 0x0C};
+struct Relay {
+  std::vector<host::RelayNetwork> networks{{keyA, "{wired}", {192, 168, 0, 5}, {192, 168, 0, 255}}, {keyB, "{wifi}", {10, 100, 3, 4}, {10, 100, 255, 255}}};
+  bool unreadable = false; int taken = 6;
+  std::vector<std::pair<std::string, std::vector<host::Mac>>> broadcasts; std::vector<std::string> sent;
+  host::HostPower power{{[](bool) -> DWORD { return ERROR_SUCCESS; },
+                         [] { return std::vector<host::WakeAdapter>{{"D8:BB:C1:12:34:56", true, true, "{wired}"}}; },
+                         [this] { if (unreadable) throw std::runtime_error("fixture"); return networks; },
+                         [this](const host::RelayNetwork& network, const std::vector<host::Mac>& macs) { broadcasts.push_back({network.key, macs}); return taken; }},
+                        [this](const std::string& message) { sent.push_back(message); }};
+};
+host::Json wake(const std::string& macs, const std::string& networks, const std::string& requestId = id) {
+  return host::JsonParser::parse("{\"type\":\"host.wake.request\",\"requestId\":\"" + requestId + "\",\"macs\":" + macs + ",\"networks\":" + networks + "}");
+}
+std::string woke(int sent, const std::string& code) {
+  return "{\"type\":\"host.wake.result\",\"requestId\":\"" + id + "\",\"sent\":" + std::to_string(sent) + ",\"code\":\"" + code + "\"}";
+}
+const std::string helloStart = "{\"type\":\"host.power.hello\",\"protocol\":\"pc-power-v1\",\"actions\":[\"shutdown\",\"reboot\"],\"wake\":[{\"mac\":\"D8:BB:C1:12:34:56\",\"wakeEnabled\":true,\"magicPacket\":true}]";
 }  // namespace
 
 int main() {
@@ -84,6 +109,160 @@ int main() {
     for (const auto* flag : {"SHUTDOWN_FORCE_OTHERS", "SHUTDOWN_FORCE_SELF", "SHUTDOWN_GRACE_OVERRIDE", "SHUTDOWN_INSTALL_UPDATES", "EWX_FORCE"}) require(code.find(flag) == std::string::npos, flag);
     require(code.find("restart ? SHUTDOWN_RESTART : SHUTDOWN_POWEROFF") != std::string::npos, "only restart or power off");
     require(code.find("SHTDN_REASON_FLAG_PLANNED") != std::string::npos, "a planned reason code");
+  }
+  {
+    // wake-relay-v1: the key of a network. The values are SHA-256 of the text the comment in host_power.hpp gives,
+    // computed apart from this code.
+    require(host::wakeRelayKey({192, 168, 0, 5}, 24, gatewayA) == keyA, "the key of a network is the fixed digest of network, prefix and gateway");
+    require(host::wakeRelayKey({192, 168, 0, 200}, 24, gatewayA) == keyA, "two addresses of one network share its key");
+    require(host::wakeRelayKey({10, 100, 3, 4}, 16, gatewayB) == keyB, "another network, another key");
+    require(host::wakeRelayKey({192, 168, 0, 5}, 24, gatewayB) != keyA, "the same network numbers behind another gateway are another network");
+    require(host::wakeRelayKey({192, 168, 0, 5}, 25, gatewayA) != keyA && host::wakeRelayKey({192, 168, 1, 5}, 24, gatewayA) != keyA, "another prefix or another network is another key");
+    require(host::wakeRelayKey({192, 168, 0, 5}, 31, gatewayA).empty() && host::wakeRelayKey({192, 168, 0, 5}, 7, gatewayA).empty() && host::wakeRelayKey({192, 168, 0, 5}, 0, gatewayA).empty(), "a prefix that names no ordinary network has no key");
+    require(host::wakeRelayKeyValid(keyA) && !host::wakeRelayKeyValid(keyA.substr(1)) && !host::wakeRelayKeyValid("373C0959A77596D8E3462CC7CF80156F") && !host::wakeRelayKeyValid(keyA + "0"), "a key is 32 lower-case hex digits");
+    const auto packet = host::wakeMagicPacket({0xD8, 0xBB, 0xC1, 0x12, 0x34, 0x56});
+    bool shaped = packet.size() == 102;
+    for (size_t i = 0; i < 6; ++i) shaped = shaped && packet[i] == 0xff;
+    for (size_t i = 0; i < 16; ++i) shaped = shaped && packet[6 + i * 6] == 0xD8 && packet[6 + i * 6 + 5] == 0x56;
+    require(shaped, "the wake packet is six FF bytes and the address sixteen times");
+    require(host::wakeMac("D8:BB:C1:12:34:56") == host::Mac{0xD8, 0xBB, 0xC1, 0x12, 0x34, 0x56}, "an address as the broker writes it");
+    for (const auto* bad : {"d8:bb:c1:12:34:56", "D8-BB-C1-12-34-56", "D8:BB:C1:12:34", "D8:BB:C1:12:34:56:", "00:00:00:00:00:00", "01:00:5E:00:00:01", "FF:FF:FF:FF:FF:FF", "", "D8:BB:C1:12:34:5G"})
+      require(!host::wakeMac(bad), bad);
+  }
+  {
+    // What the hello tells of the networks: every network once, and as its own those of the adapters that wake it.
+    Relay f;
+    require(f.power.hello() == helloStart + ",\"relay\":{\"protocol\":\"wake-relay-v1\",\"networks\":[\"" + keyA + "\",\"" + keyB + "\"],\"own\":[\"" + keyA + "\"]}}", "the hello names the networks and the wake adapter's own");
+    f.networks.push_back({keyA, "{wired}", {192, 168, 0, 6}, {192, 168, 0, 255}});
+    f.networks.push_back({"not-a-key", "{wired}", {}, {}});
+    const auto relay = host::wakeRelayOf(f.networks, std::vector<host::WakeAdapter>{{"D8:BB:C1:12:34:56", true, true, "{wired}"}});
+    require(relay.networks == std::vector<std::string>{keyA, keyB} && relay.own == std::vector<std::string>{keyA}, "a second address in one network and a broken key add nothing");
+    require(host::wakeRelayOf(f.networks, std::nullopt).own.empty(), "unreadable wake adapters have no network of their own");
+    std::vector<host::RelayNetwork> many;
+    for (int i = 0; i < 12; ++i) many.push_back({host::wakeRelayKey({10, uint8_t(i), 0, 1}, 24, gatewayA), "{wired}", {}, {}});
+    require(host::wakeRelayOf(many, std::nullopt).networks.size() == 8, "at most eight networks");
+    Relay empty; empty.networks.clear();
+    require(empty.power.hello() == helloStart + ",\"relay\":{\"protocol\":\"wake-relay-v1\",\"networks\":[],\"own\":[]}}", "no network with a known gateway is an empty list");
+    Relay unreadable; unreadable.unreadable = true;
+    require(unreadable.power.hello() == helloStart + ",\"relay\":{\"protocol\":\"wake-relay-v1\",\"networks\":[],\"own\":[]}}", "networks that cannot be read at the hello are told as none, so the broker answers and they are told later");
+    unreadable.power.ready(); unreadable.unreadable = false;
+    const auto later = unreadable.power.again();
+    require(later && *later == helloStart + ",\"relay\":{\"protocol\":\"wake-relay-v1\",\"networks\":[\"" + keyA + "\",\"" + keyB + "\"],\"own\":[\"" + keyA + "\"]}}", "and are told once they can be read");
+    Fixture plain;
+    require(plain.power.hello().find("\"relay\"") == std::string::npos, "a Host without the network read names no relay at all");
+    // A virtual switch, a bridge or a team: the IPv4 network is on an adapter of another name that carries the
+    // wired adapter's own address.
+    const std::vector<host::RelayNetwork> switched{{keyB, "{switch}", {10, 100, 3, 4}, {10, 100, 255, 255}, "D8:BB:C1:12:34:56"}, {keyA, "{other}", {192, 168, 0, 5}, {192, 168, 0, 255}, "00:15:5D:00:00:01"}};
+    const auto carried = host::wakeRelayOf(switched, std::vector<host::WakeAdapter>{{"D8:BB:C1:12:34:56", true, true, "{wired}"}});
+    require(carried.networks == std::vector<std::string>{keyB, keyA} && carried.own == std::vector<std::string>{keyB}, "the network of an adapter that carries the wake adapter's address is its own; another adapter's is not");
+  }
+  {
+    // The hello again, only to a broker that said it reads the networks and only when they changed.
+    Relay f;
+    require(!f.power.again(), "nothing is told again before the first hello");
+    (void)f.power.hello();
+    f.networks.pop_back();
+    require(!f.power.again(), "a broker that did not answer the networks is never told again");
+    f.power.ready();
+    const auto again = f.power.again();
+    require(again && *again == helloStart + ",\"relay\":{\"protocol\":\"wake-relay-v1\",\"networks\":[\"" + keyA + "\"],\"own\":[\"" + keyA + "\"]}}", "changed networks are told with the whole hello");
+    require(!f.power.again(), "unchanged networks are not told twice");
+    f.unreadable = true;
+    require(!f.power.again(), "networks that cannot be read now change nothing");
+    f.unreadable = false; f.networks.clear();
+    require(f.power.again().has_value(), "losing every network is told");
+    (void)f.power.hello(); f.networks.push_back({keyB, "{wifi}", {}, {}});
+    require(!f.power.again(), "a new channel's broker must answer again first");
+    Relay early; early.power.ready(); (void)early.power.hello(); early.networks.clear();
+    require(!early.power.again(), "an answer from before this hello does not count");
+  }
+  {
+    // The watcher: once the broker answered, changed networks are told without anybody asking (here every 20 ms).
+    std::mutex guard; std::vector<host::RelayNetwork> networks{{keyA, "{wired}", {192, 168, 0, 5}, {192, 168, 0, 255}}}; std::vector<std::string> sent;
+    const auto count = [&] { std::lock_guard lock(guard); return sent.size(); };
+    {
+      host::HostPower power{{[](bool) -> DWORD { return ERROR_SUCCESS; }, [] { return std::vector<host::WakeAdapter>{{"D8:BB:C1:12:34:56", true, true, "{wired}"}}; },
+                             [&] { std::lock_guard lock(guard); return networks; }, [](const host::RelayNetwork&, const std::vector<host::Mac>&) { return 0; }},
+                            [&](const std::string& message) { std::lock_guard lock(guard); sent.push_back(message); }, std::chrono::milliseconds(20)};
+      (void)power.hello();
+      std::this_thread::sleep_for(std::chrono::milliseconds(120));
+      require(count() == 0, "the watcher does not run before the broker answered");
+      power.ready();
+      std::this_thread::sleep_for(std::chrono::milliseconds(120));
+      require(count() == 0, "unchanged networks are not told by the watcher");
+      { std::lock_guard lock(guard); networks.push_back({keyB, "{wifi}", {10, 100, 3, 4}, {10, 100, 255, 255}}); }
+      for (int i = 0; i < 250 && count() == 0; ++i) std::this_thread::sleep_for(std::chrono::milliseconds(20));
+      std::this_thread::sleep_for(std::chrono::milliseconds(120));
+      bool told = false;
+      { std::lock_guard lock(guard); told = sent.size() == 1 && sent[0] == helloStart + ",\"relay\":{\"protocol\":\"wake-relay-v1\",\"networks\":[\"" + keyA + "\",\"" + keyB + "\"],\"own\":[\"" + keyA + "\"]}}"; }
+      require(told, "changed networks are told by the watcher, once");
+      power.stop();
+      { std::lock_guard lock(guard); networks.clear(); }
+      std::this_thread::sleep_for(std::chrono::milliseconds(120));
+      require(count() == 1, "a stopped watcher tells nothing");
+      power.ready();
+      std::this_thread::sleep_for(std::chrono::milliseconds(120));
+      require(count() == 1, "and does not start again");
+    }
+  }
+  {
+    // host.wake.request: the packets on the named networks of this machine, each network once.
+    Relay f;
+    f.networks.push_back({keyA, "{wired}", {192, 168, 0, 6}, {192, 168, 0, 255}});
+    f.power.wake(wake("[\"D8:BB:C1:12:34:56\",\"00:11:22:33:44:54\"]", "[\"" + keyA + "\"]"));
+    require(f.broadcasts.size() == 1 && f.broadcasts[0].first == keyA && f.broadcasts[0].second == std::vector<host::Mac>{{0xD8, 0xBB, 0xC1, 0x12, 0x34, 0x56}, {0x00, 0x11, 0x22, 0x33, 0x44, 0x54}}, "one send on the named network with both addresses");
+    require(f.sent == std::vector<std::string>{woke(6, "")}, "the answer counts the packets the network took");
+    f.power.wake(wake("[\"D8:BB:C1:12:34:56\"]", "[\"" + keyB + "\",\"" + keyA + "\"]"));
+    require(f.broadcasts.size() == 3 && f.sent.back() == woke(12, ""), "two named networks are two sends");
+    const auto other = host::wakeRelayKey({172, 16, 0, 1}, 24, gatewayA);
+    f.power.wake(wake("[\"D8:BB:C1:12:34:56\"]", "[\"" + other + "\"]"));
+    require(f.broadcasts.size() == 3 && f.sent.back() == woke(0, "no_network"), "a network this machine is not on sends nothing");
+    f.taken = 0; f.power.wake(wake("[\"D8:BB:C1:12:34:56\"]", "[\"" + keyA + "\"]"));
+    require(f.broadcasts.size() == 4 && f.sent.back() == woke(0, "send_failed"), "a network that took no packet is a failure");
+    f.taken = -3; f.power.wake(wake("[\"D8:BB:C1:12:34:56\"]", "[\"" + keyA + "\"]"));
+    require(f.sent.back() == woke(0, "send_failed"), "a negative count is no packet");
+    f.taken = 6; f.unreadable = true; f.power.wake(wake("[\"D8:BB:C1:12:34:56\"]", "[\"" + keyA + "\"]"));
+    require(f.broadcasts.size() == 5 && f.sent.back() == woke(0, "networks_unavailable"), "unreadable networks send nothing");
+    f.unreadable = false;
+    const size_t before = f.broadcasts.size(), answers = f.sent.size();
+    const std::string nine = "[\"02:00:00:00:00:01\",\"02:00:00:00:00:02\",\"02:00:00:00:00:03\",\"02:00:00:00:00:04\",\"02:00:00:00:00:05\",\"02:00:00:00:00:06\",\"02:00:00:00:00:07\",\"02:00:00:00:00:08\",\"02:00:00:00:00:09\"]";
+    const std::string keys9 = "[\"" + keyA + "\",\"" + keyA + "\",\"" + keyA + "\",\"" + keyA + "\",\"" + keyA + "\",\"" + keyA + "\",\"" + keyA + "\",\"" + keyA + "\",\"" + keyA + "\"]";
+    for (const auto& [macs, networks] : std::vector<std::pair<std::string, std::string>>{{"[]", "[\"" + keyA + "\"]"}, {"[\"D8:BB:C1:12:34:56\"]", "[]"}, {"[\"d8:bb:c1:12:34:56\"]", "[\"" + keyA + "\"]"},
+           {"[\"FF:FF:FF:FF:FF:FF\"]", "[\"" + keyA + "\"]"}, {"[\"D8:BB:C1:12:34:56\",7]", "[\"" + keyA + "\"]"}, {"[\"D8:BB:C1:12:34:56\"]", "[\"192.168.0.0/24\"]"}, {"\"D8:BB:C1:12:34:56\"", "[\"" + keyA + "\"]"},
+           {"[\"D8:BB:C1:12:34:56\"]", "\"" + keyA + "\""}, {nine, "[\"" + keyA + "\"]"}, {"[\"D8:BB:C1:12:34:56\"]", keys9}})
+      f.power.wake(wake(macs, networks));
+    require(f.broadcasts.size() == before && f.sent.size() == answers + 10 && std::all_of(f.sent.begin() + std::ptrdiff_t(answers), f.sent.end(), [](const std::string& text) { return text == woke(0, "invalid_request"); }), "a request that is not exactly addresses and keys sends nothing and says so");
+    f.power.wake(wake("[\"D8:BB:C1:12:34:56\"]", "[\"" + keyA + "\"]", "not-a-request-id"));
+    require(f.broadcasts.size() == before && f.sent.size() == answers + 10, "a request without a valid id is neither run nor answered");
+    Fixture plain; plain.power.wake(wake("[\"D8:BB:C1:12:34:56\"]", "[\"" + keyA + "\"]"));
+    require(plain.sent == std::vector<std::string>{woke(0, "networks_unavailable")}, "a Host that cannot read its networks answers so");
+  }
+  {
+    // Read only: this machine's networks, then one real send on each for an address no adapter has (locally
+    // administered 02:..): the packets must leave through Windows.
+    const auto networks = host::windowsRelayNetworks();
+    bool valid = networks.size() <= 8;
+    for (const auto& network : networks) valid = valid && host::wakeRelayKeyValid(network.key) && !network.adapter.empty() && network.address != host::Ipv4{} && network.broadcast != host::Ipv4{} && network.address != network.broadcast;
+    require(valid, "real networks are at most eight, each with a key, an adapter and a broadcast address");
+    std::cout << "networks with a known gateway on this machine: " << networks.size() << '\n';
+    const auto wired = host::windowsWakeAdapters();
+    const auto told = host::wakeRelayOf(networks, wired);
+    std::cout << "of them the wake adapters' own: " << told.own.size() << '\n';
+    // HostPower::again reads the networks with each heartbeat on the thread that sends: what one read costs here.
+    double longest = 0, total = 0; const int reads = 50;
+    for (int i = 0; i < reads; ++i) {
+      const auto started = std::chrono::steady_clock::now();
+      const auto again = host::windowsRelayNetworks();
+      const double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - started).count();
+      longest = std::max(longest, ms); total += ms;
+      if (i == 0) require(again.size() == networks.size(), "a second read names as many networks");
+    }
+    std::cout << "one read of the networks: " << total / reads << " ms on average, " << longest << " ms at most (" << reads << " reads)\n";
+    for (const auto& network : networks) {
+      const int taken = host::windowsWakeBroadcast(network, {host::Mac{0x02, 0x00, 0x00, 0x00, 0x00, 0x01}});
+      std::cout << "real send: " << taken << " of 6 packets\n";
+      require(taken == 6, "the real send hands all six packets to the network");
+    }
   }
   {
     // Read only: this machine's wired adapters (no setting is changed).

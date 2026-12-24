@@ -1007,6 +1007,8 @@ class Setup {
   // --- Seamless update (update-handoff-v1) state.
   std::optional<multitap::relaunch::Record> handoff_;multitap::relaunch::Store store_;UpdateSplash splash_;HANDLE readyEvent_=nullptr;
   bool seamless_=false,ready_=false,relaunched_=false,seamlessWindowFallback_=false;std::string earlyCode_;
+  // The program file of the app this setup started after a manual installation, and how often its window was looked for.
+  std::wstring openedApp_;int openedLooks_=0;
   // Seamless QA (cases 7, 8 and 15): recorded evidence.
   int qaSeamless_=0,qaReadyStage_=-1;HANDLE qaEvent_=nullptr;bool qaSplashGeometry_=false,qaWindowShown_=false,qaVerdict_=false;
   std::vector<std::string> qaLaunches_;std::string qaOutcome_,qaCode_;DWORD qaStage_=0;
@@ -1037,10 +1039,26 @@ class Setup {
     // started with this setup's elevated token: the shell opens it and
     // Windows asks for approval, exactly as when the user starts it.
     if(!(app->elevated?multitap::relaunch::Launch(*app):shellLaunchUnelevated(app->executable.wstring(),app->arguments,app->directory.wstring())))return false;
-    relaunched_=true;return true;
+    openedApp_=app->executable.wstring();relaunched_=true;return true;
 #else
     return false;
 #endif
+  }
+  // A window on the screen that belongs to the app this setup started (told by its program file).
+  bool appWindowShown()const{
+    struct Look{const std::wstring* path;bool found;} look{&openedApp_,false};
+    EnumWindows([](HWND window,LPARAM value)->BOOL{
+      auto& seen=*reinterpret_cast<Look*>(value);
+      RECT r{};if(!IsWindowVisible(window)||GetWindow(window,GW_OWNER)||!GetWindowRect(window,&r)||r.right<=r.left||r.bottom<=r.top)return TRUE;
+      DWORD pid=0;GetWindowThreadProcessId(window,&pid);if(!pid)return TRUE;
+      const HANDLE process=OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION,FALSE,pid);if(!process)return TRUE;
+      wchar_t path[1024]{};DWORD size=DWORD(std::size(path));
+      const bool same=QueryFullProcessImageNameW(process,0,path,&size)&&_wcsicmp(path,seen.path->c_str())==0;
+      CloseHandle(process);
+      if(same)seen.found=true;
+      return same?FALSE:TRUE;
+    },reinterpret_cast<LPARAM>(&look));
+    return look.found;
   }
   void exitSeamless(){if(selfTest_)return;DestroyWindow(window_);}
   // A person must read a result the app cannot show: the full installer
@@ -1531,11 +1549,17 @@ class Setup {
     // Seamless: answer the app, relaunch it, and show a window only when
     // a person must act (update-handoff-v1).
     if(seamless_){finishSeamless();if(selfTest_)SetTimer(window_,3,200,nullptr);return;}
-    if(result_==0&&!selfTest_&&!launchApp(false)){
-      message_+=tx(S::ClientOpenFailed);update();
+    bool opened=false;
+    if(result_==0&&!selfTest_){
+      opened=launchApp(false);
+      if(!opened){message_+=tx(S::ClientOpenFailed);update();}
     }
     // A plain successful update closes itself.
     if(autoUpdate_&&result_==0){if(selfTest_)autoClosed_=true;else{DestroyWindow(window_);return;}}
+    // So does an installation whose app was started with nothing left to read, once that app shows a window: the
+    // app in front is the answer, and the window that stayed behind it had to be found and closed. An app that
+    // does not come up within 60 s leaves this result to read (timer 8, every 250 ms).
+    if(opened&&!openedApp_.empty()&&notes().empty()){openedLooks_=0;SetTimer(window_,8,250,nullptr);}
     if(selfTest_)SetTimer(window_,3,200,nullptr);
   }
   LRESULT message(UINT message,WPARAM wp,LPARAM lp){
@@ -1594,6 +1618,7 @@ class Setup {
         if(wp==7&&starting_&&startDone_){startFinished();return 0;}
         if(wp==7){spin_+=.022;if(spin_>=1)spin_-=1;const double target=double(completed_)/TotalSteps;if(std::abs(target-shown_)>.001)shown_+=(target-shown_)*.18;else shown_=target;InvalidateRect(window_,nullptr,FALSE);return 0;}
         if(wp==5){KillTimer(window_,5);SetWindowTextW(copy_,tx(S::CopyDiagnostic));return 0;}
+        if(wp==8){if(appWindowShown()){KillTimer(window_,8);DestroyWindow(window_);}else if(++openedLooks_>=240)KillTimer(window_,8);return 0;}
         if(wp==4){KillTimer(window_,4);if(previewNotice_)Confirmation::notice(window_,InstallingTitle(),InstallingNotice());else confirm();return 0;}
         if(wp==2){KillTimer(window_,2);view_=View::Welcome;launch();if(!process_&&!starting_){result_=1;DestroyWindow(window_);}}
         else if(wp==3){
