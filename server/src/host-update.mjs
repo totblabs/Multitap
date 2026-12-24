@@ -55,16 +55,16 @@ export class HostUpdates {
   constructor(relay, { downloadDir, catalog, now = Date.now, tickMs = 1000, dispatchMs = 30000, progressMs = 5 * 60000, installMs = 20 * 60000, waitMs = 24 * 3600000, retryMs = 30000, catalogMs = 10000, missingMs = 3 * 60000, linkMs = 10 * 60000, onChange = () => {} } = {}) {
     Object.assign(this, { relay, now, dispatchMs, progressMs, installMs, waitMs, retryMs, catalogMs, missingMs, linkMs, onChange });
     this.catalog = catalog ?? (() => readReleases(downloadDir));
-    this.operations = new Map(); this.cache = null;
+    this.operations = new Map(); this.cache = null; this.watchers = new Set();
     // The last finished attempt per desktop, as long as it was the last one.
     this.outcomes = this.restore();
     this.timer = setInterval(() => this.tick(), tickMs); this.timer.unref();
   }
   close() { clearInterval(this.timer); }
   changed() { try { this.onChange(); } catch { /* A watcher cannot fail maintenance bookkeeping. */ } }
-  // Every state a request takes after it was made, told at once to the module that follows its own requests
-  // (onOperation, set by host-auto-update.mjs). It may end the request it is told about.
-  moved(operation) { try { this.onOperation?.(operation); } catch { /* A watcher cannot fail an update state change. */ } }
+  // Every state a request takes after it was made, told at once to the modules that follow their own requests
+  // (watchers, host-auto-update.mjs). One may end the request it is told about.
+  moved(operation) { for (const watch of [...this.watchers]) { try { watch(operation); } catch { /* A watcher cannot fail an update state change. */ } } }
   // Latest published Host installer of this installation, briefly cached.
   async releases() {
     const now = this.now();

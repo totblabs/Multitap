@@ -272,6 +272,7 @@ It is off at first.
 - One desktop is updated first. Once its Host has stayed connected on the new version for 2 minutes without a break, the rest follow three at a time. If that does not happen within 10 minutes, it stops.
 - If the first desktop fails, it stops. After that, one failure slows it to one desktop at a time and a second one stops it. A stop names the failed desktop beside the switch.
 - Check it, then turn the switch off and on to go on with the rest. A failed desktop is not tried again: update it yourself.
+- One desktop is asked at most twice. A desktop that was in use both times or whose Host did not answer, and an old Host that cannot be updated remotely, are counted beside the switch: update them yourself.
 - The Host of a PC that is not a VM is never updated automatically.
 
 Turning the switch on and off, each update the server asked for, and a stop are listed under **Logs → Admin actions**.

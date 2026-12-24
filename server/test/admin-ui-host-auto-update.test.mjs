@@ -68,15 +68,24 @@ test('each state has one plain line, in Korean and in English', async () => {
   assert.equal(line({ state: 'checking' }), '새 Host가 잘 도는지 2분 동안 본 뒤 나머지를 올려요.');
   assert.equal(line({ state: 'updating', updating: 3, remaining: 7 }), '3대 올리는 중 · 7대 남음');
   assert.equal(line({ state: 'stopped', failed: [{ desktopId: 'pve-149', code: 'install_failed' }], needsPerson: 1 }), '멈췄어요: TESTER에서 실패했어요. 확인한 뒤 껐다 켜면 나머지를 이어서 올려요.');
+  // The desktop that stopped it is named, not one that failed after the stop.
+  assert.equal(line({ state: 'stopped', stoppedBy: { desktopId: 'pve-149', code: 'install_failed' }, failed: [{ desktopId: 'pve-149', code: 'install_failed' }, { desktopId: 'pve-150', code: 'install_failed' }], offline: 3 }), '멈췄어요: TESTER에서 실패했어요. 확인한 뒤 껐다 켜면 나머지를 이어서 올려요.');
+  // The last ones are under way: none is left.
+  assert.equal(line({ state: 'updating', updating: 1, remaining: 0 }), '1대 올리는 중 · 0대 남음');
+  // VMs whose Host is not connected: nothing is known of them yet.
+  assert.equal(line({ state: 'current', remaining: 0, offline: 4 }), '켜짐 · 올릴 VM이 없어요. Host가 연결되지 않은 VM 4대는 연결되면 확인해요.');
+  // A catalogue behind the version it was updating to.
+  assert.equal(line({ state: 'behind', version: '0.2.59', remaining: undefined, offline: 2, localPcs: 1 }), '게시된 Host 0.2.59이 올리던 버전보다 낮아서 기다려요. 껐다 켜면 이 버전으로 올려요.');
+  assert.equal(line({ state: 'behind', version: undefined }), '확인하고 있어요.');
   // A line never names nothing (a view without the desktop it is about).
   assert.equal(line({ state: 'first', first: null, updating: 1 }), '확인하고 있어요.');
   assert.equal(line({ state: 'stopped', failed: [] }), '멈췄어요. 확인한 뒤 껐다 켜면 나머지를 이어서 올려요.');
-  for (const state of ['first', 'checking', 'stopped', 'updating', 'waiting', 'current', 'none', 'starting']) assert.doesNotMatch(line({ state, first: null, failed: [] }), /null|undefined|NaN|\{/, state);
+  for (const state of ['first', 'checking', 'stopped', 'updating', 'waiting', 'current', 'none', 'behind', 'starting']) assert.doesNotMatch(line({ state, first: null, failed: [], stoppedBy: null }), /null|undefined|NaN|\{/, state);
   // A desktop the page does not know by name is still named, by its id.
   assert.equal(line({ state: 'first', first: 'pve-777' }), '한 대를 먼저 올리는 중이에요: pve-777');
   assert.equal(line({ state: 'current', remaining: 0, needsPerson: 2, localPcs: 1 }), '켜짐 · 올릴 VM이 없어요. 자동으로 올리지 못한 2대는 직접 올려야 해요. 로컬 PC 1대는 직접 올려요.');
   const ko = (await import('../admin/i18n/ko.js')).default, en = (await import('../admin/i18n/en.js')).default;
-  const ids = ['system.autoTitle', 'system.autoOff', 'system.autoStarting', 'system.autoCurrent', 'system.autoWaiting', 'system.autoFirst', 'system.autoChecking', 'system.autoCheckingAny', 'system.autoUpdating', 'system.autoStopped', 'system.autoStoppedAny', 'system.autoNeedsPerson', 'system.autoLocalPcs',
+  const ids = ['system.autoTitle', 'system.autoOff', 'system.autoStarting', 'system.autoCurrent', 'system.autoWaiting', 'system.autoFirst', 'system.autoChecking', 'system.autoCheckingAny', 'system.autoUpdating', 'system.autoStopped', 'system.autoStoppedAny', 'system.autoNeedsPerson', 'system.autoLocalPcs', 'system.autoOffline', 'system.autoBehind',
     'labels.eventNames.host_auto_update_on', 'labels.eventNames.host_auto_update_off', 'labels.eventNames.host_auto_update_stopped', 'timeline.autoUpdate'];
   for (const id of ids) { assert.equal(typeof ko[id], 'string', id); assert.ok(en[id], id); assert.doesNotMatch(JSON.stringify(en[id]), /[가-힣]/, id); }
   // The same placeholders in both languages.
@@ -97,4 +106,39 @@ test('기록: a request the server made itself says 자동 업데이트 under �
     const entry = auditEntry({ id: 3, created_at: Date.now(), event, actor: 'owner', subject: '' }, new Map([['owner', { id: 'owner', username: 'owner' }]]), desktops);
     assert.deepEqual({ title: entry.title, actor: entry.actor, failure: entry.failure }, { title, actor: 'owner', failure: false });
   }
+});
+
+test('while the switch is on the page asks every 5 s and is drawn again only when the answer differs; a switch that is being set stays as asked', async t => {
+  t.mock.timers.enable({ apis: ['setTimeout', 'setInterval', 'Date'], now: Date.parse('2026-12-24T07:00:00.000Z') });
+  let reads = 0, answer = on({}), put = null;
+  const summary = () => ({ ...inventory.hostUpdates, auto: answer });
+  const inventory = fixture(on({}));
+  const f = await loadAdmin(t, 'host-auto-update-poll', user, inventory, { respond: (url, options) => {
+    if (url.endsWith('/host-updates/auto') && options.method === 'PUT') return new Promise(resolve => { put = () => resolve({ ok: true, status: 200, json: async () => answer }); });
+    if (url.endsWith('/host-updates') && (options.method ?? 'GET') === 'GET') { reads++; return { ok: true, status: 200, json: async () => summary() }; }
+    return null;
+  } });
+  f.navigate('updates'); await f.settle();
+  const row = autoRow(f.content); assert.equal(row.querySelector('small').textContent, '켜짐 · 2대 남음. 10분 동안 쓰지 않은 VM부터 올려요.');
+  // The poll, and the read it starts two seconds later: the same answer leaves the page as it is (the very same nodes).
+  const poll = async () => { t.mock.timers.tick(5000); await f.settle(); t.mock.timers.tick(2000); await f.settle(); };
+  await poll(); await poll();
+  assert.ok(reads >= 2, 'the line is read again while the page shows it'); assert.equal(autoRow(f.content), row, 'not drawn again');
+  // The server stopped: the next answer is drawn.
+  answer = on({ state: 'stopped', stoppedBy: { desktopId: 'pve-149', code: 'install_failed' }, failed: [{ desktopId: 'pve-149', code: 'install_failed' }], remaining: 1, needsPerson: 1 });
+  await poll();
+  assert.notEqual(autoRow(f.content), row); assert.equal(autoRow(f.content).querySelector('small').textContent, '멈췄어요: TESTER에서 실패했어요. 확인한 뒤 껐다 켜면 나머지를 이어서 올려요.');
+  // Turned off, and the answer to that is on its way while the page is drawn again for another reason: the switch shows what was asked and takes no press.
+  f.change(autoRow(f.content).querySelector('input[data-host-auto-update]'), false); await f.settle();
+  assert.equal(typeof put, 'function');
+  answer = on({ state: 'stopped', stoppedBy: { desktopId: 'pve-149', code: 'install_failed' }, failed: [{ desktopId: 'pve-149', code: 'install_failed' }], remaining: 0, needsPerson: 2 });
+  await poll();
+  let input = autoRow(f.content).querySelector('input[data-host-auto-update]');
+  assert.equal(input.checked === true || input.hasAttribute('checked'), false, 'as asked: off'); assert.equal(input.disabled === true || input.hasAttribute('disabled'), true);
+  answer = off; put(); await f.settle();
+  input = autoRow(f.content).querySelector('input[data-host-auto-update]');
+  assert.equal(input.hasAttribute('checked'), false); assert.equal(input.disabled === true || input.hasAttribute('disabled'), false);
+  assert.equal(autoRow(f.content).querySelector('small').textContent, '켜 두면 새 Host가 나올 때 쓰지 않는 VM부터 서버가 올려요. 한 대를 먼저 올려 보고 나머지를 올리며, 연결은 끊지 않아요.');
+  // Off: the page no longer asks for that line.
+  const before = reads; await poll(); await poll(); assert.equal(reads, before);
 });

@@ -2642,6 +2642,8 @@ export default {
   "system.autoStopped": "Stopped: the update failed on {name}. Check it, then turn this off and on to go on with the rest.",
   "system.autoNeedsPerson": {"one":" 1 VM that could not be updated automatically has to be updated by hand.","other":" {count} VMs that could not be updated automatically have to be updated by hand."},
   "system.autoLocalPcs": {"one":" 1 local PC is updated by hand.","other":" {count} local PCs are updated by hand."},
+  "system.autoOffline": {"one":" 1 VM whose Host is not connected is checked when it connects.","other":" {count} VMs whose Host is not connected are checked when they connect."},
+  "system.autoBehind": "The published Host {version} is older than the version this was updating to, so it waits. Turn this off and on to update to it.",
   "system.59": "Check for new server and desktop versions. For the server, the commands are shown and you apply them on the server yourself.",
   "system.61": "How to update",
   "system.62": "Run these in order in the folder with the Compose file.",

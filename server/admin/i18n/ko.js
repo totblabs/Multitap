@@ -2643,6 +2643,8 @@ export default {
   "system.autoStopped": "멈췄어요: {name}에서 실패했어요. 확인한 뒤 껐다 켜면 나머지를 이어서 올려요.",
   "system.autoNeedsPerson": " 자동으로 올리지 못한 {count}대는 직접 올려야 해요.",
   "system.autoLocalPcs": " 로컬 PC {count}대는 직접 올려요.",
+  "system.autoOffline": " Host가 연결되지 않은 VM {count}대는 연결되면 확인해요.",
+  "system.autoBehind": "게시된 Host {version}이 올리던 버전보다 낮아서 기다려요. 껐다 켜면 이 버전으로 올려요.",
   "system.59": "서버와 데스크톱의 새 버전을 확인해요. 서버는 명령을 보여 주고, 적용은 서버에서 직접 해요.",
   "system.61": "업데이트 방법",
   "system.62": "Compose 파일이 있는 폴더에서 차례로 실행하세요.",
