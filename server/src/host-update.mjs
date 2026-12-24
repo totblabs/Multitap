@@ -9,6 +9,12 @@ import { readReleases, compareReleaseVersions } from './downloads.mjs';
 // unattended. Released hosts never announce the protocol and are left alone.
 export const hostUpdateProtocol = 'host-update-v1';
 export const hostUpdateMinimumVersion = '0.2.59';
+// host-update-batch-v1: one client request names several assigned desktops
+// (POST /api/v1/host-updates). Every desktop is authorized, started and
+// answered by itself, as its own request would be; the list a client reads
+// names the protocol beside each desktop's view.
+export const hostUpdateBatchProtocol = 'host-update-batch-v1';
+export const hostUpdateBatchLimit = 256;
 // Hosts that announce this in host.update.hello verify the project's release
 // signature and receive it with each request; older Hosts accept exactly the
 // unsigned field set and never see it. The ack names it so such a Host knows

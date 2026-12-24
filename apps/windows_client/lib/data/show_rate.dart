@@ -340,6 +340,7 @@ class ShowTick {
     required this.backlogTakes,
     required this.timed,
     required this.timedMs,
+    this.lostStood = 0,
   });
 
   /// Pictures that arrived for showing (a lossless republish is none) and
@@ -349,6 +350,11 @@ class ShowTick {
   /// Pictures never shown, by the rule that dropped them: a full queue, a
   /// standing backlog, a wait too long.
   final int lostDepth, lostBacklog, lostStale;
+
+  /// Of [lostBacklog]: dropped because the queue had stood a quarter of a
+  /// second under takes that came on time (pictures as fast as the screen),
+  /// not because the PC or the screen was behind.
+  final int lostStood;
 
   /// Waiting frames a lossless republish replaced or that were one, and
   /// publications that were a republish.
@@ -382,6 +388,9 @@ class ShowCounters {
   ];
   static const _time = 'backlogIntervalMs';
 
+  /// Counted by the runner from app 1.1.91 on.
+  static const _stood = 'presentLostStood';
+
   void reset() => _last.clear();
 
   /// Null from an engine that does not count these (an older runner, the
@@ -397,6 +406,8 @@ class ShowCounters {
     final time = stats[_time];
     if (time is! num || !time.isFinite || time < 0) return null;
     now[_time] = time;
+    final stood = stats[_stood];
+    if (stood is int && stood >= 0) now[_stood] = stood;
     var back = _last.isEmpty;
     final since = <String, num>{};
     now.forEach((key, value) {
@@ -423,6 +434,7 @@ class ShowCounters {
       backlogTakes: whole('backlogTakes'),
       timed: whole('backlogIntervals'),
       timedMs: since[_time]!.toDouble(),
+      lostStood: (since[_stood] ?? 0).toInt(),
     );
   }
 }

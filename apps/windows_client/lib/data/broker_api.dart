@@ -1896,6 +1896,20 @@ abstract interface class HostUpdateBrokerApi {
   });
 }
 
+/// host-update-batch-v1: the same request for several assigned desktops in
+/// one call. The broker authorizes, starts and answers each desktop by
+/// itself; a desktop missing from the answer has no known result.
+abstract interface class HostUpdateBatchBrokerApi {
+  /// False where this object stands before an API without the request.
+  bool get hostUpdateBatch;
+  Future<Map<String, HostUpdateBatchResult>> requestHostUpdates(
+    String token,
+    List<String> desktopIds,
+    String version, {
+    bool disconnectSessions = false,
+  });
+}
+
 /// Desktop organising: this account's favourite mark for one assigned desktop
 /// (PUT /api/v1/desktops/:id/favorite). A broker before it answers 404.
 abstract interface class FavoriteBrokerApi {
@@ -2180,6 +2194,7 @@ class HttpBrokerApi
         InputMethodDiagnosticsBrokerApi,
         ConsoleRecoveryApi,
         HostUpdateBrokerApi,
+        HostUpdateBatchBrokerApi,
         FavoriteBrokerApi,
         DesktopGroupBrokerApi,
         TrackBrokerApi,
@@ -3399,6 +3414,72 @@ class HttpBrokerApi
       throw const BrokerException('invalid_response');
     }
     return state;
+  }
+
+  @override
+  bool get hostUpdateBatch => true;
+
+  @override
+  Future<Map<String, HostUpdateBatchResult>> requestHostUpdates(
+    String token,
+    List<String> desktopIds,
+    String version, {
+    bool disconnectSessions = false,
+  }) async {
+    if (!RegExp(r'^[0-9]{1,6}\.[0-9]{1,6}\.[0-9]{1,6}$').hasMatch(version)) {
+      throw const BrokerException('invalid_host_update_version');
+    }
+    final asked = desktopIds.toSet();
+    if (asked.isEmpty ||
+        asked.length != desktopIds.length ||
+        asked.length > hostUpdateBatchLimit) {
+      throw const BrokerException('invalid_host_update_request');
+    }
+    final value = await _request(
+      '/api/v1/host-updates',
+      method: 'POST',
+      token: token,
+      data: {
+        'version': version,
+        'disconnectSessions': disconnectSessions,
+        'desktopIds': desktopIds,
+      },
+    );
+    final results = value['results'];
+    if (value['protocol'] != hostUpdateBatchProtocol ||
+        value['version'] != version ||
+        results is! List) {
+      throw const BrokerException('invalid_response');
+    }
+    // An entry that does not read as an answer for a desktop that was
+    // asked is left out: that desktop's result is not known.
+    final answers = <String, HostUpdateBatchResult>{};
+    final codes = RegExp(r'^[a-z_]{1,48}$');
+    for (final item in results) {
+      if (item is! Map) continue;
+      final id = item['desktopId'];
+      if (id is! String || !asked.contains(id) || answers.containsKey(id)) {
+        continue;
+      }
+      if (item['started'] == true) {
+        final state = HostUpdateState.fromJson(item['hostUpdate']);
+        if (state.present && state.operation?.targetVersion == version) {
+          answers[id] = HostUpdateBatchResult.started(
+            state,
+            waitsForOtherUser: item['waitsFor'] == 'other_user',
+          );
+        }
+      } else if (item['started'] == false) {
+        final code = item['code'], reason = item['reason'];
+        if (code is String && codes.hasMatch(code)) {
+          answers[id] = HostUpdateBatchResult.refused(
+            code,
+            reason is String && codes.hasMatch(reason) ? reason : null,
+          );
+        }
+      }
+    }
+    return answers;
   }
 
   @override

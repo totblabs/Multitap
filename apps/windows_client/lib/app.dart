@@ -2966,7 +2966,8 @@ class _HostBatchScope {
   }
 }
 
-class _BoundHostUpdateApi implements HostUpdateBrokerApi {
+class _BoundHostUpdateApi
+    implements HostUpdateBrokerApi, HostUpdateBatchBrokerApi {
   _BoundHostUpdateApi({
     required this.api,
     required this.token,
@@ -3006,6 +3007,69 @@ class _BoundHostUpdateApi implements HostUpdateBrokerApi {
       );
       scope.requireCurrent();
       return result;
+    } on BrokerException catch (error) {
+      if (error.status == 401 ||
+          pcLoginTerminalCode(error.code, error.status) != null) {
+        expired(error);
+      }
+      rethrow;
+    }
+  }
+
+  @override
+  bool get hostUpdateBatch {
+    final Object inner = api;
+    return inner is HostUpdateBatchBrokerApi && inner.hostUpdateBatch;
+  }
+
+  /// As for one desktop: only desktops of this sign-in's list, at the
+  /// release the list names; the broker authorizes each one again.
+  @override
+  Future<Map<String, HostUpdateBatchResult>> requestHostUpdates(
+    String requestToken,
+    List<String> desktopIds,
+    String version, {
+    bool disconnectSessions = false,
+  }) async {
+    scope.requireCurrent();
+    if (requestToken != token) {
+      throw const BrokerException('permission_denied', 403);
+    }
+    final Object inner = api;
+    if (inner is! HostUpdateBatchBrokerApi || !inner.hostUpdateBatch) {
+      throw const BrokerException('not_found', 404);
+    }
+    final listed = {
+      for (final machine in scope.machines.value) machine.id: machine,
+    };
+    final answers = <String, HostUpdateBatchResult>{};
+    final ask = <String>[];
+    for (final id in desktopIds) {
+      final machine = listed[id];
+      if (machine == null) {
+        answers[id] = const HostUpdateBatchResult.refused('desktop_not_found');
+      } else if (machine.hostUpdate.latestVersion != version) {
+        answers[id] = const HostUpdateBatchResult.refused(
+          'host_release_unavailable',
+        );
+      } else {
+        ask.add(id);
+      }
+    }
+    if (ask.isEmpty) return answers;
+    try {
+      final result = await inner.requestHostUpdates(
+        token,
+        ask,
+        version,
+        disconnectSessions: disconnectSessions,
+      );
+      scope.requireCurrent();
+      // The broker found this sign-in ended while it went through the list.
+      if (result.values.any((answer) => answer.code == 'session_expired')) {
+        expired(const BrokerException('session_expired', 401));
+      }
+      return {...answers, ...result};
     } on BrokerException catch (error) {
       if (error.status == 401 ||
           pcLoginTerminalCode(error.code, error.status) != null) {

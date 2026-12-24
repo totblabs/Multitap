@@ -5588,6 +5588,10 @@ class AppLocalizationsEn extends AppLocalizations {
       'A request the server accepted isn\'t a finished install.\nCheck the result for each desktop.';
 
   @override
+  String get installsContinueAfterClosing =>
+      'Installs continue after you close this.\nReopen it to see the progress.';
+
+  @override
   String windowsRestartNeededCheckingResults(
     Object rebootCount,
     Object checkingCount,

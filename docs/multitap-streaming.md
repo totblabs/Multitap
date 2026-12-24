@@ -41,7 +41,7 @@ Host 서비스가 브로커에 연결되어 있다는 것과 로그인·잠금·
 
 Flutter는 화면 갱신마다 프레임을 하나만 가져간다. 새 프레임이 기다리던 프레임을 바로 덮어쓰면, 한 갱신 간격 안에 두 프레임이 도착할 때 앞 프레임이 한 번도 보이지 않는다. 그래서 Windows 클라이언트(`windows/runner/remote_engine.h`)는 이렇게 한다.
 
-- 기다리는 프레임이 있으면 새 프레임은 뒤에 줄을 선다(최대 2개). 두 번 연속 가져갈 때마다 대기가 남아 있거나(계속 밀림), 100 ms보다 오래된 프레임이면 가장 새 프레임만 보여 준다. 순간적으로 몰릴 때만 한 프레임이 최대 한 갱신 간격 늦게 보인다.
+- 기다리는 프레임이 있으면 새 프레임은 뒤에 줄을 선다(모니터 주사율에 따라 최대 2~4개). 가져갈 때는 가장 오래 기다린 프레임을 보여 주고, 다음 셋 가운데 하나일 때만 가장 새 프레임으로 건너뛴다(present-pace-v1, `ChooseTakeCut`). (1) 못 따라감: 줄의 깊이보다 하나 적은 횟수만큼 연속으로 프레임을 남기고 가져갔고, 화면이 그 프레임을 다 보여 줄 수 없다. 이번에 가져간 것이 화면 갱신 간격의 1.5배보다 늦었거나(PC가 그리는 속도가 오는 속도에 못 미침), 프레임이 화면 주사율보다 1.5% 넘게 빨리 온다(50 Hz 화면의 60프레임 등, 최근 4초의 평균 간격으로 잼). 이때 줄은 지연만 더한다. 주사율을 모를 때도 여기에 든다. (2) 서 있음: 화면 속도대로 가져갔는데도 0.25초 동안 줄이 한 번도 비지 않았다. 오는 속도와 화면 속도가 같아 그 지연이 그대로 남는 경우다. (3) 가장 오래된 프레임이 100 ms 넘게 기다렸다. 화면 속도대로 가져가는 동안 생기는 줄은 그림 두 장이 한 갱신 사이에 함께 온 것이므로, 그림이 없는 다음 갱신에 스스로 빈다. 그때까지 기다리는 프레임만큼 늦게 보인다: 176 Hz까지는 한 갱신 간격, 235 Hz까지는 많게는 둘, 그 위는 많게는 셋(240 Hz에서 12.5 ms)이고 길어도 0.25초다.
 - 무손실 타일 재게시는 기다리는 프레임을 대신하고, 다음 영상 프레임이 다시 대신한다.
 - 텍스처는 CPU 픽셀 버퍼(`texturePath` 0) 또는 GPU 표면(`texturePath` 1)이다.
 - 연결 통계에는 디코딩부터 Flutter가 가져갈 때까지의 대기(`textureWaitUs`), 업로드 시간, 대기·건너뛴 프레임 수, GPU 여부, 화면 주기(`displayHz`), 클라이언트가 원격 데스크톱 세션 안에서 실행 중인지(`remoteSession`)를 숫자와 참/거짓으로만 보낸다. 어댑터 이름이나 ID는 보내지 않는다. 원격 데스크톱 세션 안에서는 화면 주기가 낮을 수 있고(예: 32 Hz), Flutter도 그보다 빨리 그리지 않는다.
@@ -60,7 +60,7 @@ Flutter는 화면 갱신마다 프레임을 하나만 가져간다. 새 프레�
 - 한 주 동안 더해지지 않은 기록은 잊는다. 시계보다 10분 넘게 앞선 시각이 찍힌 기록도 잊는다(시계를 되돌린 PC). 카드나 드라이버가 바뀌었거나 스트림을 하나만 보게 된 PC는 다시 잰다.
 - 적용된 연결의 통계 창에는 "FPS 맞춤" 줄이 보이고, 설정의 목표 프레임 아래 한 줄은 "자동은 PC가 그리는 속도에 맞춰 … fps까지"로 바뀐다.
 
-연결 통계에는 보여 주려고 온 그림 수(`shownPictures`), 보이지 못한 그림 수를 이유별로(`presentLostDepth` 줄이 가득 참, `presentLostBacklog` 계속 밀림, `presentLostStale` 0.1초 넘게 기다림), 같은 그림을 다시 보낸 것과 그것이 바꿔 넣은 수(`republishedFrames`, `presentReplaced`), 줄의 깊이(`presentDepth`), 그림을 남기고 가져간 횟수(`backlogTakes`), 그 바로 다음에 가져간 횟수와 평균 간격(`takeIntervals`, `takeIntervalUs`), 규칙이 판정한 횟수와 못 따라간 횟수(`showReadings`, `showBehind`), Flutter가 그린 프레임 수와 한 프레임을 그리는 데 걸린 시간(`rasterFrames`, `rasterUs`, `rasterMaxUs`, `frameSpanUs`, `frameSpanMaxUs`)을 숫자로만 보낸다. 연결의 첫 준비 기록에는 그 장수를 요청한 이유를 남긴다: 모니터 주사율(`rateDisplay`), 데스크톱 한도(`rateCeiling`), 사용자가 정한 값(`rateCap`), PC가 그린 장수로 정한 값(`rateLearned`), 요청한 값(`rateAsked`), 더 빠른 값이 거절됐으면 그 값과 이유(`rateRefused`, `rateRefusedReason`, `rateRefusedHr`, `rateRefusedStage`, `rateShrunk`).
+연결 통계에는 보여 주려고 온 그림 수(`shownPictures`), 보이지 못한 그림 수를 이유별로(`presentLostDepth` 줄이 가득 참, `presentLostBacklog` 서 있는 줄을 건너뜀(못 따라감 또는 0.25초 동안 서 있음, 그 가운데 0.25초 동안 서 있어서 건너뛴 것은 `presentLostStood`), `presentLostStale` 0.1초 넘게 기다림), 같은 그림을 다시 보낸 것과 그것이 바꿔 넣은 수(`republishedFrames`, `presentReplaced`), 줄의 깊이(`presentDepth`), 그림을 남기고 가져간 횟수(`backlogTakes`), 그 바로 다음에 가져간 횟수와 평균 간격(`takeIntervals`, `takeIntervalUs`), 규칙이 판정한 횟수와 못 따라간 횟수(`showReadings`, `showBehind`), Flutter가 그린 프레임 수와 한 프레임을 그리는 데 걸린 시간(`rasterFrames`, `rasterUs`, `rasterMaxUs`, `frameSpanUs`, `frameSpanMaxUs`)을 숫자로만 보낸다. 연결의 첫 준비 기록에는 그 장수를 요청한 이유를 남긴다: 모니터 주사율(`rateDisplay`), 데스크톱 한도(`rateCeiling`), 사용자가 정한 값(`rateCap`), PC가 그린 장수로 정한 값(`rateLearned`), 요청한 값(`rateAsked`), 더 빠른 값이 거절됐으면 그 값과 이유(`rateRefused`, `rateRefusedReason`, `rateRefusedHr`, `rateRefusedStage`, `rateShrunk`).
 
 ## 하지 않는 것
 

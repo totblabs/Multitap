@@ -102,7 +102,9 @@ const streamStatsFields = <String>{
   'skippedFrames',
   // show-rate-v1 (show_rate.dart), counts of this window unless said: real
   // pictures that arrived for showing; those never shown, by the rule that
-  // dropped them (a full queue, a standing backlog, a wait over 0.1 s);
+  // dropped them (a full queue, a standing backlog, a wait over 0.1 s), and
+  // of the standing backlog those a queue cost that stood a quarter second
+  // under takes on time;
   // waiting frames a lossless republish replaced or that were one, and
   // publications that were a republish; takes that left a picture waiting,
   // takes that followed such a one without a pause and the mean time
@@ -112,6 +114,7 @@ const streamStatsFields = <String>{
   'shownPictures',
   'presentLostDepth',
   'presentLostBacklog',
+  'presentLostStood',
   'presentLostStale',
   'presentReplaced',
   'republishedFrames',
@@ -630,6 +633,7 @@ int _bounded(double value) => value.round().clamp(0, 0xffffffff);
 class _Showing {
   final _pictures = _Sum(), _lostDepth = _Sum(), _lostBacklog = _Sum();
   final _lostStale = _Sum(), _replaced = _Sum(), _republished = _Sum();
+  final _lostStood = _Sum();
   final _backlogTakes = _Sum(), _timed = _Sum();
   final _readings = _Sum(), _behind = _Sum(), _frames = _Sum();
   final _rasterMax = _Max(), _spanMax = _Max();
@@ -640,6 +644,7 @@ class _Showing {
       _pictures.add(tick.pictures);
       _lostDepth.add(tick.lostDepth);
       _lostBacklog.add(tick.lostBacklog);
+      _lostStood.add(tick.lostStood);
       _lostStale.add(tick.lostStale);
       _replaced.add(tick.replaced);
       _republished.add(tick.republished);
@@ -666,6 +671,7 @@ class _Showing {
       'shownPictures': _pictures.value,
       'presentLostDepth': _lostDepth.value,
       'presentLostBacklog': _lostBacklog.value,
+      'presentLostStood': _lostStood.value,
       'presentLostStale': _lostStale.value,
       'presentReplaced': _replaced.value,
       'republishedFrames': _republished.value,

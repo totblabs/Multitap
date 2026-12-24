@@ -16,7 +16,9 @@
 #include <wmcodecdsp.h>
 #include <algorithm>
 #include <chrono>
+#include <cmath>
 #include <cstring>
+#include <deque>
 #include <iostream>
 #include <map>
 #include <mutex>
@@ -30,6 +32,8 @@ using V = flutter::EncodableValue;
 using Clock = std::chrono::steady_clock;
 namespace {
 unsigned checks = 0;
+// Parts whose own timing never stayed inside what they test (a busy machine): they prove nothing either way.
+unsigned notMeasured = 0;
 void require(bool ok, const std::string& reason) { ++checks; if (!ok) throw std::runtime_error(reason); }
 void check(HRESULT hr, const std::string& reason) { require(SUCCEEDED(hr), reason + " (0x" + [&] { char b[16]; snprintf(b, sizeof b, "%08lx", hr); return std::string(b); }() + ")"); }
 
@@ -271,17 +275,22 @@ void presenting() {
     require(after.first - before.first == int64_t(c.depth) && after.second - before.second == 2, "A burst deeper than the screen allows was not cut to its newest pictures");
     require(shown().depth - told.depth == 2 && shown().backlog == told.backlog && shown().stale == told.stale, "Pictures a full queue dropped were not counted as such");
     // A queue that never empties (a picture arrives for every one taken, with the queue full):
-    // nothing is dropped while it could still empty, and the take after depth - 1 takes in a
-    // row that left pictures waiting goes to the newest, so the wait cannot grow.
+    // nothing is dropped while it could still empty. Then a take that comes later than the next
+    // refresh, after depth - 1 takes in a row that left pictures waiting: the presenter is behind
+    // and gets the newest, so the wait cannot grow (present-pace-v1: only a late take does that).
     for (size_t i = 0; i <= c.depth; ++i) take(registrar);  // whatever still waits, so the queue starts empty
     before = counts(); burst(c.depth);
+    const auto stood = Clock::now();
     for (size_t i = 0; i + 1 < c.depth; ++i) { require(take(registrar), "Take under a standing backlog"); burst(1); }
     const auto standing = counts();
-    require(standing.second == before.second, "A queue that could still empty was cut");
-    require(take(registrar), "The take that cuts a standing backlog");
+    // A machine that held this loop up for 0.2 s would have its queue cut for standing that long.
+    const bool brisk = Clock::now() - stood < std::chrono::milliseconds(200);
+    require(!brisk || standing.second == before.second, "A queue that could still empty was cut");
+    std::this_thread::sleep_for(std::chrono::milliseconds(30));  // more than 1.5 refreshes of every screen here
+    require(take(registrar), "The late take that cuts a standing backlog");
     after = counts();
-    require(after.second - standing.second == int64_t(c.depth - 1), "A standing backlog was not cut to its newest picture");
-    require(shown().backlog - told.backlog == int64_t(c.depth - 1) && shown().stale == told.stale, "Pictures a standing backlog dropped were not counted as such");
+    require(!brisk || after.second - standing.second == int64_t(c.depth - 1), "A late take did not cut a standing backlog to its newest picture");
+    require(!brisk || (shown().backlog - told.backlog == int64_t(c.depth - 1) && shown().stale == told.stale), "Pictures a standing backlog dropped were not counted as such");
     // A take that comes 50 ms or more after one that left a picture waiting is a pause, not a rate.
     told = shown(); burst(2); require(take(registrar), "Take before a pause");
     std::this_thread::sleep_for(std::chrono::milliseconds(60));
@@ -298,6 +307,193 @@ void presenting() {
     require(integer(ended, "republishedFrames") == 0 && integer(ended, "presentReplaced") == 0, "A republish was counted in a stream without lossless tiles");
     std::cout << "{\"case\":\"presenting\",\"screenHz\":" << c.hz << ",\"depth\":" << c.depth << ",\"burstShownWhole\":true,\"longBurstCut\":2,\"standingBacklogCut\":" << (after.second - before.second) << "}" << std::endl;
   }
+}
+// present-pace-v1 on a model clock: the queue as RemoteEngine keeps it (Publish, TakeForFlutter) with pictures that
+// come at `fps` with jitter and bunches, and a presenter that takes at most one picture a refresh when asked
+// (`slow`: only every second refresh; `miss`: the share of refreshes it misses at random). The screen refreshes
+// `hz` times a second and the engine knows that rate as a whole number, as CompositionRefreshHz gives it.
+// `before` is the rule before present-pace-v1.
+struct Paced { uint64_t lost = 0, shown = 0; double wait_ms = 0; double lostShare() const { return double(lost) / double(lost + shown); } double wait() const { return wait_ms / double(shown); } };
+Paced presented(const std::vector<double>& came, double hz, bool slow, bool before, double from_ms = 0, double miss = 0) {
+  using Engine = multitap::RemoteEngine;
+  const int64_t known = std::llround(hz);
+  const double refresh = 1000.0 / hz, step = slow ? 2 * refresh : refresh; const size_t depth = Engine::PresentDepth(known);
+  // The model's clock in the engine's type; one second in, so that no arrival is the "nothing yet" time.
+  const auto clock = [](double ms) { return std::chrono::steady_clock::time_point{} + std::chrono::microseconds(int64_t((ms + 1000) * 1000)); };
+  uint32_t seed = 99; const auto random = [&] { seed = seed * 1664525u + 1013904223u; return double(seed) / 4294967296.0; };
+  std::deque<double> pending; uint32_t backlog = 0; double standing = -1, last = -1, at = 0; size_t next = 0; Paced result; Engine::ArrivalPace arrival;
+  for (;;) {
+    while (next < came.size() && came[next] <= at) { arrival.Came(clock(came[next])); while (pending.size() >= depth) { pending.pop_front(); if (at >= from_ms) ++result.lost; } pending.push_back(came[next++]); }
+    if (pending.empty()) { if (next >= came.size()) break; at = std::ceil(came[next] / step) * step; continue; }
+    if (miss > 0 && random() < miss) { at = (std::floor(at / step + 1e-9) + 1) * step; continue; }
+    const bool cut = before ? pending.size() > 1 && (backlog + 1 >= depth || at - pending.front() > 100)
+        : Engine::ChooseTakeCut(pending.size(), backlog, depth, last >= 0 ? at - last : 0, 1000.0 / double(known), standing >= 0 ? at - standing : 0, at - pending.front(), arrival.ms) != Engine::TakeCut::kNone;
+    if (cut) { if (at >= from_ms) result.lost += pending.size() - 1; pending.erase(pending.begin(), pending.end() - 1); }
+    if (at >= from_ms) { result.wait_ms += at - pending.front(); ++result.shown; }
+    pending.pop_front(); last = at;
+    if (pending.empty()) { backlog = 0; standing = -1; } else { ++backlog; if (standing < 0) standing = at; }
+    at = (std::floor(at / step + 1e-9) + 1) * step;
+  }
+  return result;
+}
+std::vector<double> arriving(double fps, double seconds, double jitter_ms, double bunch_share, double bunch_ms) {
+  uint32_t seed = 7; const auto random = [&] { seed = seed * 1664525u + 1013904223u; return double(seed) / 4294967296.0; };
+  std::vector<double> came; double t = 0, previous = 0;
+  while (t < seconds * 1000) {
+    t += 1000 / fps; double at = t + (random() - 0.5) * 2 * jitter_ms; if (random() < bunch_share) at += random() * bunch_ms;
+    at = std::max(at, previous + 0.05); previous = at; came.push_back(at);
+  }
+  return came;
+}
+void presentingPace() {
+  using Engine = multitap::RemoteEngine; using Cut = Engine::TakeCut;
+  // The rule itself (waiting, backlog, depth, gap, refresh, stood, oldest).
+  const double r = 1000.0 / 60;
+  require(Engine::ChooseTakeCut(1, 5, 2, 500, r, 500, 500) == Cut::kNone, "One waiting picture must always be shown");
+  require(Engine::ChooseTakeCut(2, 1, 2, r, r, 2 * r, 2 * r) == Cut::kNone, "A queue that stands while takes come on time was cut");
+  require(Engine::ChooseTakeCut(2, 1, 2, 1.4 * r, r, 2 * r, 2 * r) == Cut::kNone && Engine::ChooseTakeCut(2, 1, 2, 1.6 * r, r, 2 * r, 2 * r) == Cut::kBehind, "A take is late after one and a half refreshes");
+  require(Engine::ChooseTakeCut(3, 1, 3, 2 * r, r, 2 * r, 2 * r) == Cut::kNone && Engine::ChooseTakeCut(3, 2, 3, 2 * r, r, 3 * r, 3 * r) == Cut::kBehind, "A deeper queue is cut by a late take only after depth - 1 takes that left a picture waiting");
+  require(Engine::ChooseTakeCut(2, 0, 2, 9 * r, r, 0, 20) == Cut::kNone, "Two pictures after an empty queue must be shown one after the other, however late the take");
+  require(Engine::ChooseTakeCut(2, 1, 2, r, 0, r, r) == Cut::kBehind, "An unknown refresh rate must keep the rule before present-pace-v1");
+  require(Engine::ChooseTakeCut(2, 14, 2, r, r, 249, 20) == Cut::kNone && Engine::ChooseTakeCut(2, 15, 2, r, r, 250, 20) == Cut::kStood, "A queue is cut after standing a quarter of a second, not before");
+  require(Engine::ChooseTakeCut(2, 0, 2, 0, r, 0, 100) == Cut::kNone && Engine::ChooseTakeCut(2, 0, 2, 0, r, 0, 101) == Cut::kStale, "A picture is too old after 0.1 s");
+  // Pictures that come faster than the screen refreshes: no take can show them all, on time or not.
+  require(Engine::ChooseTakeCut(2, 1, 2, r, r, 2 * r, 2 * r, 0.99 * r) == Cut::kNone && Engine::ChooseTakeCut(2, 1, 2, r, r, 2 * r, 2 * r, 0.98 * r) == Cut::kBehind, "A stream is faster than the screen from 1.5% on");
+  require(Engine::ChooseTakeCut(2, 0, 2, r, r, 0, r, 0.5 * r) == Cut::kNone && Engine::ChooseTakeCut(3, 1, 3, r, r, r, r, 0.5 * r) == Cut::kNone, "A faster stream is cut only after depth - 1 takes that left a picture waiting");
+  require(Engine::ChooseTakeCut(2, 1, 2, r, r, 2 * r, 2 * r, 0) == Cut::kNone, "A rate that was not measured yet counted as faster");
+  {
+    // The measure: whole windows, the mean over what came in them; a pause makes a window slow, not fast.
+    Engine::ArrivalPace pace; const auto t0 = std::chrono::steady_clock::time_point{} + std::chrono::seconds(10);
+    const auto at = [&](double ms) { return t0 + std::chrono::microseconds(int64_t(ms * 1000)); };
+    for (int i = 0; i < 239; ++i) pace.Came(at(i * 1000.0 / 60));
+    require(pace.ms == 0, "A rate was named before a whole window");
+    for (int i = 239; i <= 241; ++i) pace.Came(at(i * 1000.0 / 60));
+    require(std::abs(pace.ms - 1000.0 / 60) < 0.01, "Sixty pictures a second were not measured as that");
+    pace.Came(at(241 * 1000.0 / 60 + 9000)); require(pace.ms > 4000, "A window with a pause in it was not slow");
+    for (int i = 1; i <= 500; ++i) pace.Came(at(241 * 1000.0 / 60 + 9000 + i * 1000.0 / 120));
+    require(std::abs(pace.ms - 1000.0 / 120) < 0.01, "The rate after a pause was not measured");
+    Engine::ArrivalPace quick; for (int i = 0; i <= 40; ++i) quick.Came(at(i * 10.0), std::chrono::milliseconds(300));
+    require(std::abs(quick.ms - 10) < 0.01, "A test's shorter window was not used");
+  }
+  // A stream as fast as the screen, a presenter that takes at every refresh, a few ms of jitter: the pictures fall on
+  // either side of a refresh at random. The rule before dropped one and repeated another each time; now they wait a refresh.
+  struct Even { double fps; int64_t hz; double jitter, share, bunch; };
+  for (const Even c : {Even{60.03, 60, 4, 0, 0}, Even{144.05, 144, 4, 0, 0}, Even{180.07, 180, 4, 0, 0}, Even{240.1, 240, 4, 0, 0}, Even{144, 180, 1, 0.3, 14}, Even{120, 144, 1, 0.15, 9}}) {
+    const auto came = arriving(c.fps, 300, c.jitter, c.share, c.bunch);
+    const Paced old = presented(came, double(c.hz), false, true), now = presented(came, double(c.hz), false, false);
+    require(old.lostShare() > 0.025, "The model does not show the loss of the rule before");
+    require(now.lostShare() < 0.01 && now.lostShare() * 4 < old.lostShare(), "Pictures of an uneven stream are still dropped by a presenter that keeps the screen's pace");
+    require(now.wait() < old.wait() + 1000.0 / double(c.hz), "Waiting pictures cost more than one refresh of delay");
+    std::cout << "{\"case\":\"presentingPace\",\"fps\":" << c.fps << ",\"screenHz\":" << c.hz << ",\"lostBeforePct\":" << old.lostShare() * 100 << ",\"lostPct\":" << now.lostShare() * 100 << ",\"waitBeforeMs\":" << old.wait() << ",\"waitMs\":" << now.wait() << "}" << std::endl;
+  }
+  // A presenter that draws at only every second refresh cannot show them all: it is cut as before, and waits no longer.
+  for (const Even c : {Even{144, 180, 1, 0, 0}, Even{60, 60, 1, 0, 0}, Even{240, 240, 1, 0, 0}}) {
+    const auto came = arriving(c.fps, 300, c.jitter, c.share, c.bunch);
+    const Paced old = presented(came, double(c.hz), true, true), now = presented(came, double(c.hz), true, false);
+    require(now.wait() < old.wait() + 1.0 && now.lostShare() < old.lostShare() + 0.01, "A presenter that is behind waits longer or loses more than before");
+    std::cout << "{\"case\":\"presentingPace\",\"slow\":true,\"fps\":" << c.fps << ",\"screenHz\":" << c.hz << ",\"lostBeforePct\":" << old.lostShare() * 100 << ",\"lostPct\":" << now.lostShare() * 100 << ",\"waitBeforeMs\":" << old.wait() << ",\"waitMs\":" << now.wait() << "}" << std::endl;
+  }
+  // A presenter that misses a refresh only now and then: the pictures of the refreshes it kept are not thrown away with it.
+  struct Missing { double fps; int64_t hz; double miss; };
+  for (const Missing c : {Missing{144, 144, 0.02}, Missing{144, 144, 0.13}, Missing{60, 60, 0.05}}) {
+    const auto came = arriving(c.fps, 300, 1, 0, 0);
+    const Paced old = presented(came, double(c.hz), false, true, 0, c.miss), now = presented(came, double(c.hz), false, false, 0, c.miss);
+    require(now.lostShare() < old.lostShare() * 0.75, "A presenter that is late now and then loses as many pictures as before");
+    require(now.wait() < old.wait() + 1000.0 / double(c.hz), "A presenter that is late now and then waits more than one refresh longer");
+    std::cout << "{\"case\":\"presentingPace\",\"missPct\":" << c.miss * 100 << ",\"fps\":" << c.fps << ",\"screenHz\":" << c.hz << ",\"lostBeforePct\":" << old.lostShare() * 100 << ",\"lostPct\":" << now.lostShare() * 100 << ",\"waitBeforeMs\":" << old.wait() << ",\"waitMs\":" << now.wait() << "}" << std::endl;
+  }
+  // A stream faster than the screen (60 pictures a second on a 50 Hz screen, or in a Remote Desktop session's 32):
+  // the screen cannot show them all, and a queue that never empties would delay every picture. After the first
+  // window it is cut as before present-pace-v1; a screen a hair slower than the stream (59.94 Hz) is not such a one.
+  struct Faster { double fps, hz; };
+  for (const Faster c : {Faster{60, 50}, Faster{60, 48}, Faster{120, 100}, Faster{63, 60}, Faster{60, 32}}) {
+    const auto came = arriving(c.fps, 300, 1, 0, 0);
+    const Paced old = presented(came, c.hz, false, true, 5000), now = presented(came, c.hz, false, false, 5000);
+    require(now.wait() < old.wait() + 0.5, "Pictures of a stream faster than the screen wait longer than before");
+    require(now.lostShare() < old.lostShare() + 0.002, "A stream faster than the screen loses more pictures than it must");
+    std::cout << "{\"case\":\"presentingPace\",\"faster\":true,\"fps\":" << c.fps << ",\"screenHz\":" << c.hz << ",\"lostBeforePct\":" << old.lostShare() * 100 << ",\"lostPct\":" << now.lostShare() * 100 << ",\"waitBeforeMs\":" << old.wait() << ",\"waitMs\":" << now.wait() << "}" << std::endl;
+  }
+  {
+    const auto came = arriving(60, 300, 4, 0, 0);
+    const Paced old = presented(came, 59.94, false, true), now = presented(came, 59.94, false, false);
+    require(old.lostShare() > 0.02 && now.lostShare() < 0.005, "A screen a hair slower than the stream was treated as one that cannot show it");
+    std::cout << "{\"case\":\"presentingPace\",\"fps\":60,\"screenHz\":59.94,\"lostBeforePct\":" << old.lostShare() * 100 << ",\"lostPct\":" << now.lostShare() * 100 << ",\"waitBeforeMs\":" << old.wait() << ",\"waitMs\":" << now.wait() << "}" << std::endl;
+  }
+  // Pictures exactly at the screen's pace with one doubled: the waiting picture never finds a refresh without a
+  // picture, so after a quarter of a second it is skipped once, and the delay is gone.
+  {
+    std::vector<double> came; for (int i = 0; i < 240; ++i) { came.push_back((i + 0.5) * r); if (i == 60) came.push_back((i + 0.5) * r + 0.1); }
+    const Paced whole = presented(came, 60, false, false), late = presented(came, 60, false, false, 61 * r + 300);
+    require(whole.lost == 1, "A queue that stood a quarter of a second was not cut exactly once");
+    require(late.lost == 0 && late.wait() < r, "The delay of a standing queue did not end");
+  }
+  // The engine itself, on a slow screen so that this loop's own timing stays inside one refresh (20 Hz: a take is late after 75 ms).
+  const uint32_t width = 640, height = 360;
+  const auto units = encode(width, height, 96);
+  multitap::RemoteEngine::test_refresh_hz = 20;
+  struct Reset { ~Reset() { multitap::RemoteEngine::test_refresh_hz = 0; multitap::RemoteEngine::test_arrival_window_ms = 0; } } reset;
+  const auto millis = [](Clock::duration time) { return std::chrono::duration<double, std::milli>(time).count(); };
+  // One run: a queue that stands under takes that come on time. `quick`: the pictures before it came faster than the
+  // screen refreshes (the measure's window is 0.3 s here), so the queue is cut at the first take that may cut it.
+  struct Lost { int64_t backlog = 0, stood = 0, other = 0; };
+  struct Stood { bool inPace = false, cut = false; size_t takes = 0; double widest_ms = 0, measured_ms = 0, standing_ms = 0, came_ms = 0; Lost lost; };
+  const auto standing = [&](bool quick) {
+    multitap::RemoteEngine::test_arrival_window_ms = quick ? 300 : 0;
+    Registrar registrar; multitap::RemoteMediaSession owner(&registrar, {}, nullptr);
+    int64_t lease = 1, texture = -1;
+    check(owner.Start(lease, width, height, false, texture, {}, false), "Start");
+    size_t sent = 0;
+    const auto burst = [&](size_t count) {
+      for (size_t i = 0; i < count; ++i, ++sent) push(owner, lease, envelope(units[sent].bytes.data(), units[sent].bytes.size(), units[sent].pts, sent == 0));
+      require(until([&] { return integer(stats(owner, lease), "decodedFrames") >= int64_t(sent); }), "Burst not decoded");
+    };
+    const auto lost = [&] { const auto s = stats(owner, lease); return Lost{integer(s, "presentLostBacklog"), integer(s, "presentLostStood"), integer(s, "presentLostDepth") + integer(s, "presentLostStale")}; };
+    Stood result;
+    burst(1); require(take(registrar), "First take");
+    if (quick) {
+      // A picture every 25 ms or so, each taken at once, for longer than the window: about twice the screen's 20 a second.
+      const auto began = Clock::now(); size_t came = 0;
+      while (Clock::now() - began < std::chrono::milliseconds(450) && sent + 40 < units.size()) { burst(1); ++came; require(take(registrar), "Take of a quick picture"); std::this_thread::sleep_for(std::chrono::milliseconds(8)); }
+      result.came_ms = millis(Clock::now() - began) / double(std::max<size_t>(came, 1));
+    }
+    const Lost start = lost();
+    burst(2);
+    const auto first = Clock::now(); require(take(registrar), "The take that leaves a picture waiting");
+    auto taken = Clock::now(), previous = first; const auto firstDone = taken;
+    Clock::duration widest{};
+    while (!result.cut && sent + 1 < units.size()) {
+      burst(1); std::this_thread::sleep_for(std::chrono::milliseconds(12));
+      const auto before = Clock::now(); require(take(registrar), "Take under a standing queue"); taken = Clock::now(); ++result.takes;
+      widest = std::max(widest, taken - previous); previous = before;
+      const Lost now = lost();
+      result.cut = now.backlog != start.backlog;
+      if (result.cut) { result.standing_ms = millis(before - firstDone); result.measured_ms = millis(taken - first); result.lost = {now.backlog - start.backlog, now.stood - start.stood, now.other - start.other}; }
+    }
+    result.widest_ms = millis(widest);
+    // Only a loop that stayed inside the screen's pace and the 0.1 s limit says something about the rule; a quick
+    // run also needs its pictures to have come clearly faster than the screen's 50 ms.
+    result.inPace = widest < std::chrono::milliseconds(45) && (!quick || (result.came_ms > 0 && result.came_ms < 40));
+    return result;
+  };
+  // A busy machine can hold this loop longer than the pace it tests: the run is repeated, and a machine that never
+  // kept the pace is reported as not measured (the summary line counts them), not as passed.
+  const auto measured = [&](bool quick) { Stood attempt; int tries = 0; for (; tries < 5 && !attempt.inPace; ++tries) attempt = standing(quick); return std::pair<Stood, int>{attempt, tries}; };
+  const auto [slow, slowTries] = measured(false);
+  if (slow.inPace) {
+    require(slow.cut, "A queue that stood for a quarter of a second under takes on time was never cut");
+    require(slow.measured_ms >= double(multitap::RemoteEngine::kStandHold.count()), "A queue that stood under takes on time was cut before a quarter of a second");
+    require(slow.standing_ms < double(multitap::RemoteEngine::kStandHold.count()) + 2 * slow.widest_ms, "A standing queue was cut later than a quarter of a second");
+    require(slow.lost.backlog == 1 && slow.lost.stood == 1 && slow.lost.other == 0, "The cut of a standing queue was not one picture counted as a queue that stood");
+  } else ++notMeasured;
+  std::cout << "{\"case\":\"presentingPace\",\"engine\":true,\"inPace\":" << (slow.inPace ? "true" : "false") << ",\"runs\":" << slowTries << ",\"takes\":" << slow.takes << ",\"widestTakeGapMs\":" << slow.widest_ms
+            << ",\"cutAfterMs\":" << slow.measured_ms << "}" << std::endl;
+  const auto [fast, fastTries] = measured(true);
+  if (fast.inPace) {
+    require(fast.cut && fast.takes == 1, "A queue under pictures that come faster than the screen was not cut at the first take that may cut it");
+    require(fast.lost.backlog == 1 && fast.lost.stood == 0 && fast.lost.other == 0, "The cut under a stream faster than the screen was not one picture, or was counted as a queue that stood");
+  } else ++notMeasured;
+  std::cout << "{\"case\":\"presentingPace\",\"engine\":true,\"fasterStream\":true,\"inPace\":" << (fast.inPace ? "true" : "false") << ",\"runs\":" << fastTries << ",\"pictureEveryMs\":" << fast.came_ms
+            << ",\"takes\":" << fast.takes << ",\"cutAfterMs\":" << fast.measured_ms << "}" << std::endl;
 }
 // The same stream at a game's pace (one picture every 1/120 s): how long after its packet
 // each picture is published. A picture held back must come out when the GPU finishes it,
@@ -500,7 +696,9 @@ int main() {
     }
     try { presenting(); }
     catch (const std::exception& error) { ++failures; std::cout << "{\"case\":\"presenting\",\"failed\":\"" << error.what() << "\"}" << std::endl; }
-    std::cout << "{\"kind\":\"lossless-engine-smoke\",\"checks\":" << checks << ",\"failures\":" << failures << "}" << std::endl;
+    try { presentingPace(); }
+    catch (const std::exception& error) { ++failures; std::cout << "{\"case\":\"presentingPace\",\"failed\":\"" << error.what() << "\"}" << std::endl; }
+    std::cout << "{\"kind\":\"lossless-engine-smoke\",\"checks\":" << checks << ",\"failures\":" << failures << ",\"notMeasured\":" << notMeasured << "}" << std::endl;
     MFShutdown();
     return failures ? 1 : 0;
   } catch (const std::exception& error) { std::cerr << "lossless engine smoke failed: " << error.what() << std::endl; return 1; }

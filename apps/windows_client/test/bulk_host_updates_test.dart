@@ -29,6 +29,7 @@ HostUpdateState bulkState({
   bool available = true,
   bool sessionActive = false,
   HostUpdateOperation? operation,
+  bool batch = false,
 }) => HostUpdateState(
   present: present,
   connected: connected,
@@ -39,6 +40,7 @@ HostUpdateState bulkState({
   available: available,
   sessionActive: sessionActive,
   operation: operation,
+  batch: batch,
 );
 HostUpdateOperation bulkOperation(
   String status, {
