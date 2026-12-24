@@ -138,7 +138,9 @@ try {
     & (Join-Path $here 'above.ps1') -Out $Out -Register
     # wake-relay-v1 (a Host from 1.1.99 on): the server here sends no wake packet itself, as a Docker install. The real Host names its
     # network, and sends the packets for a made-up PC that is off when an administrator starts it (server.mjs /wake).
-    if ($connected -and -not $From -and [version]$connected.version -ge [version]'1.1.99') { $null = Step 'wake' {
+    # The version is the installed program's: the server knows a Host's version only from its first heartbeat on, so
+    # the state read at the connection holds none, and with it this step was left out without a word (2026-12-25).
+    if ($connected -and -not $From -and [version]("$($installed.version)" -replace '[^0-9.].*$', '') -ge [version]'1.1.99') { $null = Step 'wake' {
       $until = (Get-Date).AddSeconds(60)
       while ($true) {
         $v = Invoke-RestMethod -Method Post "$control/wake"; if ($v.step -eq 'wake') { break }
