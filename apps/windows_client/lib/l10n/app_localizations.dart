@@ -8283,6 +8283,18 @@ abstract class AppLocalizations {
   /// **'지금은 켜기 신호를 대신 보내 줄 데스크톱이 없어요.'**
   String get noDesktopOnNetworkSendsWake;
 
+  /// No description provided for @localPcsHostTooOldWake.
+  ///
+  /// In ko, this message translates to:
+  /// **'로컬 PC의 Host가 오래됐어요. 직접 한 번 켜서 Host를 업데이트해 주세요.'**
+  String get localPcsHostTooOldWake;
+
+  /// No description provided for @serverDoesntKnowLocalPcsNetwork.
+  ///
+  /// In ko, this message translates to:
+  /// **'서버가 로컬 PC의 네트워크를 아직 몰라요. 유선 랜에 연결한 채 직접 한 번 켜 주세요.'**
+  String get serverDoesntKnowLocalPcsNetwork;
+
   /// No description provided for @localPcMustConnectedBy.
   ///
   /// In ko, this message translates to:

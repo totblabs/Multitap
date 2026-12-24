@@ -42,6 +42,7 @@ BrokerDesktop pc({
   bool wake = true,
   bool supported = true,
   String? wakeSender,
+  String? wakeNetwork,
 }) => BrokerDesktop(
   id: pcId,
   name: 'TOWER-PC',
@@ -58,6 +59,7 @@ BrokerDesktop pc({
           actions: actions,
           wake: wake,
           wakeSender: wakeSender,
+          wakeNetwork: wakeNetwork,
         )
       : PcPowerState.absent,
 );
@@ -327,6 +329,93 @@ void main() {
       expect(relayed.pcPowerRefusal('start'), isNull);
     },
   );
+
+  test(
+    'Why nobody would send is told as the server tells it: the PC\'s Host is too old, its network is not known yet, or no desktop on it is on',
+    () {
+      PcPowerState state(Object? sender, Object? network) => BrokerDesktop.fromJson(
+        pcJson(
+          online: false,
+          pcPower: {
+            'protocol': 'pc-power-v1',
+            'actions': ['start'],
+            'wake': true,
+            'wakeSender': ?sender,
+            'wakeNetwork': ?network,
+            'busy': false,
+          },
+        ),
+      ).pcPower;
+      expect(
+        [
+          for (final network in <Object?>['untold', 'none', 'known', null, 'lan', 3])
+            state('none', network).wakeRefusal,
+        ],
+        [
+          'pc_wake_host_old',
+          'pc_wake_no_network',
+          'pc_wake_no_sender',
+          'pc_wake_no_sender',
+          'pc_wake_no_sender',
+          'pc_wake_no_sender',
+        ],
+        reason: 'A server that does not say why, or says something else, reads as nobody to send.',
+      );
+      // The reason counts only while nobody would send.
+      for (final sender in <Object?>['server', 'host', null]) {
+        expect(state(sender, 'untold').wakeRefusal, isNull, reason: '$sender');
+      }
+      expect(
+        const PcPowerState(supported: true, wakeSender: 'none', wakeNetwork: 'untold').wakeRefusal,
+        'pc_wake_unavailable',
+        reason: 'No wake address comes first.',
+      );
+      final old = machineFromBroker(
+        pc(online: false, actions: const {'start'}, wakeSender: 'none', wakeNetwork: 'untold'),
+      );
+      expect(old.pcPowerRefusal('start'), 'pc_wake_host_old');
+      // Each reason has its own line, in both languages.
+      final lines = {
+        for (final code in ['pc_wake_no_sender', 'pc_wake_host_old', 'pc_wake_no_network', 'pc_wake_unavailable'])
+          pcWakeFailure(code),
+      };
+      expect(lines.length, 4);
+      expect(lines.contains(null), isFalse);
+    },
+  );
+
+  for (final (network, line) in [
+    ('untold', '로컬 PC의 Host가 오래됐어요. 직접 한 번 켜서 Host를 업데이트해 주세요.'),
+    ('none', '서버가 로컬 PC의 네트워크를 아직 몰라요. 유선 랜에 연결한 채 직접 한 번 켜 주세요.'),
+  ]) {
+    testWidgets(
+      '켜기 on a PC whose network the server cannot use ($network) says what to do and asks the server nothing',
+      (tester) async {
+        final api = PcBroker()
+          ..assigned = [
+            pc(
+              online: false,
+              actions: const {'start'},
+              wakeSender: 'none',
+              wakeNetwork: network,
+            ),
+          ];
+        await login(tester, api);
+        await tester.tap(find.byKey(const Key('desktop-power-$pcId')));
+        await pumpWork(tester);
+        await tester.tap(find.byKey(const Key('power-start-$pcId')));
+        await pumpWork(tester);
+        expect(find.text('로컬 PC를 켤까요?'), findsNothing);
+        expect(find.text('로컬 PC를 켜지 못했어요'), findsOneWidget);
+        expect(find.text(line), findsOneWidget);
+        expect(
+          find.text('지금은 켜기 신호를 대신 보내 줄 데스크톱이 없어요.'),
+          findsNothing,
+        );
+        expect(api.requested, isEmpty, reason: 'Nothing is sent.');
+      },
+    );
+  }
 
   testWidgets(
     '켜기 with nobody to send the signal explains why and asks the server nothing',

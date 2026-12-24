@@ -4826,6 +4826,14 @@ class AppLocalizationsKo extends AppLocalizations {
   String get noDesktopOnNetworkSendsWake => '지금은 켜기 신호를 대신 보내 줄 데스크톱이 없어요.';
 
   @override
+  String get localPcsHostTooOldWake =>
+      '로컬 PC의 Host가 오래됐어요. 직접 한 번 켜서 Host를 업데이트해 주세요.';
+
+  @override
+  String get serverDoesntKnowLocalPcsNetwork =>
+      '서버가 로컬 PC의 네트워크를 아직 몰라요. 유선 랜에 연결한 채 직접 한 번 켜 주세요.';
+
+  @override
   String get localPcMustConnectedBy => '로컬 PC가 유선 랜으로 연결돼 있어야 해요.';
 
   @override
