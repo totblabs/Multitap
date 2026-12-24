@@ -120,6 +120,13 @@ List<SessionMetricSection> streamMetricSections(
         l10n.targetFps,
         l10n.requestedApplied(options.fps, session?.appliedFps ?? '—'),
       ),
+      // show-rate-v1: the desktop was asked for fewer pictures than the
+      // monitor shows, because this PC was measured to draw that many.
+      if (session?.heldRate != null)
+        SessionMetric(
+          l10n.frameRateMatched,
+          l10n.frameRateMatchedValue(session!.heldRate!),
+        ),
       SessionMetric(
         l10n.targetBitrate,
         adaptive

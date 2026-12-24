@@ -12376,4 +12376,17 @@ class AppLocalizationsEn extends AppLocalizations {
 
   @override
   String get faultOffset => 'Fault offset';
+
+  @override
+  String get frameRateMatched => 'FPS match';
+
+  @override
+  String frameRateMatchedValue(Object rate) {
+    return 'Matched to what the PC draws ($rate)';
+  }
+
+  @override
+  String frameRateLearnedHint(Object top) {
+    return 'Auto goes up to $top fps, matched to what the PC draws.';
+  }
 }

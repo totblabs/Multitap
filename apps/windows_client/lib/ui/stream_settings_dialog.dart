@@ -3,6 +3,7 @@ import 'dart:async';
 import 'package:flutter/material.dart';
 
 import '../data/decode_settings.dart';
+import '../data/show_rate_settings.dart';
 import '../data/stream_capacity.dart'
     show fastestRefreshRate, viewRefreshRate;
 import '../models/desktop_machine.dart';
@@ -126,6 +127,9 @@ class _StreamSettingsBodyState extends State<StreamSettingsBody> {
   int? _viewHz;
   // What a connection from here can run at: a higher value cannot be chosen.
   int get _top => streamRateTop(_viewHz ?? 60, widget.machine.maxStreamFps);
+  // show-rate-v1: the rate "Auto" is held to by what this PC was measured
+  // to draw, 0 for none. A rate chosen here is not held.
+  int _learned = 0;
 
   @override
   void initState() {
@@ -136,7 +140,17 @@ class _StreamSettingsBodyState extends State<StreamSettingsBody> {
         .then((hz) {
           if (mounted) setState(() => _viewHz = hz);
         });
+    // What is loaded, then the file again (a session window may have added
+    // to it since).
+    _learned = _held();
+    ShowRateSettings.refresh().then((_) {
+      final learned = _held();
+      if (mounted && learned != _learned) setState(() => _learned = learned);
+    });
   }
+
+  int _held() =>
+      ShowRateSettings.cap(hardwarePath: DecodeSettings.useHardware);
 
   // What the summary says of it: the rate this connection runs at while the
   // choice is its own, else the choice.
@@ -312,9 +326,12 @@ class _StreamSettingsBodyState extends State<StreamSettingsBody> {
           ),
           const SizedBox(height: 6),
           KeepAllText(
-            // Which side sets the top: the desktop where its Host takes less
-            // than the monitor shows.
-            widget.machine.maxStreamFps < (_viewHz ?? 60)
+            // Which side sets the top: this PC where it was measured to draw
+            // less, the desktop where its Host takes less than the monitor
+            // shows.
+            _learned > 0 && _learned < _top
+                ? l10n.frameRateLearnedHint(_learned)
+                : widget.machine.maxStreamFps < (_viewHz ?? 60)
                 ? l10n.frameRateDesktopTop(_top)
                 : l10n.frameRateAutoHint(_top),
             key: const Key('stream-rate-hint'),

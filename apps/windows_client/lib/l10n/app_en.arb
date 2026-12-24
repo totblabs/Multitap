@@ -3296,5 +3296,8 @@
   "closedMinutesAgo": "Minutes ago",
   "closedVersion": "Closed version",
   "faultModule": "Fault module",
-  "faultOffset": "Fault offset"
+  "faultOffset": "Fault offset",
+  "frameRateMatched": "FPS match",
+  "frameRateMatchedValue": "Matched to what the PC draws ({rate})",
+  "frameRateLearnedHint": "Auto goes up to {top} fps, matched to what the PC draws."
 }

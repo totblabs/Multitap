@@ -60,16 +60,114 @@ class StreamSourceSize {
 }
 
 class DecoderAdmission {
-  const DecoderAdmission(this.limits, this.pictures, {this.hardwareDecode});
+  const DecoderAdmission(
+    this.limits,
+    this.pictures, {
+    this.hardwareDecode,
+    this.refusal,
+    this.facts = const {},
+  });
   final DecoderLimits limits;
   final List<StreamSourceSize> pictures;
   final bool? hardwareDecode;
+
+  /// What refused the pictures at their own size, when they were admitted
+  /// smaller.
+  final StreamRefusal? refusal;
+
+  /// Why the connection asks the rate it asks (connectRateFields,
+  /// connect_timing.dart), for its first streamReady record.
+  final Map<String, int> facts;
+
+  DecoderAdmission withFacts(Map<String, int> facts) => DecoderAdmission(
+    limits,
+    pictures,
+    hardwareDecode: hardwareDecode,
+    refusal: refusal,
+    facts: facts,
+  );
+}
+
+/// One refusal of the PC's decoder check: the reason, the Windows result
+/// code and the step of the check that gave it (the runner's `hresult` and
+/// `stage`), where it said them.
+class StreamRefusal {
+  const StreamRefusal(this.reason, {this.hresult, this.stage});
+  final String reason;
+  final int? hresult;
+  final String? stage;
 }
 
 class StreamCapacityException implements Exception {
-  const StreamCapacityException(this.reason);
+  const StreamCapacityException(this.reason, {this.refusal});
   final String reason;
+  final StreamRefusal? refusal;
 }
+
+const _reasonCodes = [
+  'invalid_request',
+  'unsupported_size',
+  'unsupported_rate',
+  'unsupported_profile',
+  'insufficient_instances',
+  'memory_budget',
+  'capability_unknown',
+  'engine_closed',
+  'session_replaced',
+  'decoder_unavailable',
+  'decoder_unsupported',
+  'gpu_unsupported',
+  'resource_unavailable',
+];
+
+/// The rate a connection asked because this PC's measured drawing held it
+/// (show-rate-v1), from its rate facts; null when that did not hold it: none
+/// learned, a rate the user fixed, or a monitor or desktop that is not
+/// faster anyway. The rate asked can be under the learned one (the decoder
+/// refused that one).
+int? heldShowRate(Map<String, int> facts) {
+  final learned = facts['rateLearned'] ?? 0;
+  final display = facts['rateDisplay'], ceiling = facts['rateCeiling'];
+  final asked = facts['rateAsked'];
+  if (learned <= 0 || display == null || ceiling == null || asked == null) {
+    return null;
+  }
+  return learned < display && learned < ceiling && asked <= learned
+      ? asked
+      : null;
+}
+
+/// The diagnostics value of a capacity reason (1..), 0 for an unknown one.
+int capacityReasonCode(String reason) => _reasonCodes.indexOf(reason) + 1;
+
+/// The steps of the runner's decoder check (RemoteDecoder's validation
+/// stage), in its order.
+const _decoderStages = [
+  'not_queried',
+  'arguments',
+  'hardware_budget',
+  'create_mft',
+  'codec_interface',
+  'codec_low_latency',
+  'hardware_attributes',
+  'hardware_d3d_aware',
+  'hardware_manager',
+  'hardware_manager_attach',
+  'input_media_type',
+  'input_type',
+  'output_enumerate',
+  'output_nv12_missing',
+  'output_dimensions',
+  'output_type',
+  'output_current_type',
+  'output_colour_matrix',
+  'output_colour_range',
+  'types_negotiated',
+];
+
+/// The diagnostics value of a decoder check step (1..), 0 for an unknown one.
+int decoderStageCode(String? stage) =>
+    stage == null ? 0 : _decoderStages.indexOf(stage) + 1;
 
 typedef ExactStreamProbe = Future<Object?> Function(
   Map<String, Object> request,
@@ -119,13 +217,38 @@ const _reasonAliases = {
 /// Try the viewing display's rate at the original resolution before accepting
 /// a lower rate. Only a definitive format rejection allows another probe.
 /// [cap]: the user's ceiling on the frame rate (StreamOptions.rateCap), 0 for none.
+/// [learned]: the rate this PC was measured to show (show-rate-v1), 0 for
+/// none; it holds a connection only where the user set no ceiling.
+/// The admission returned carries the connectRateFields (connect_timing.dart).
 Future<(int, DecoderAdmission)> admitDisplayRefresh(
   List<StreamSourceSize> sources, int preference, int maximum, int displayHz,
   StreamAdmissionQuery query, {
   int cap = 0,
+  int learned = 0,
 }) async {
   final base = preference == 30 ? 30 : 60;
-  final top = math.min(math.min(displayHz, maximum), cap > 0 ? cap : 240).clamp(60, 240);
+  final limit = cap > 0 ? cap : learned > 0 ? learned : 240;
+  final top = math.min(math.min(displayHz, maximum), limit).clamp(60, 240);
+  final facts = <String, int>{
+    'rateDisplay': displayHz,
+    'rateCeiling': maximum,
+    'rateCap': cap,
+    'rateLearned': cap > 0 ? 0 : learned,
+  };
+  // The fastest refused rate is the one worth knowing: the next ones are
+  // refused for less.
+  void refused(int hz, StreamRefusal? refusal, String reason, bool shrunk) {
+    if (facts.containsKey('rateRefused')) return;
+    facts['rateRefused'] = hz;
+    facts['rateRefusedReason'] = capacityReasonCode(refusal?.reason ?? reason);
+    final hresult = refusal?.hresult;
+    if (hresult != null) facts['rateRefusedHr'] = hresult & 0xffffffff;
+    facts['rateRefusedStage'] = decoderStageCode(refusal?.stage);
+    if (shrunk) facts['rateShrunk'] = 1;
+  }
+
+  (int, DecoderAdmission) asked(int hz, DecoderAdmission admission) =>
+      (hz, admission.withFacts({...facts, 'rateAsked': hz}));
   if (base == 60 && top > 60) {
     for (final hz in [top, 165, 144, 120, 90, 75].toSet()) {
       if (hz > top) continue;
@@ -133,14 +256,16 @@ Future<(int, DecoderAdmission)> admitDisplayRefresh(
         final fast = await query(sources, hz);
         if (fast.pictures.length == sources.length && sources.indexed.every((entry) =>
             fast.pictures[entry.$1].width == entry.$2.width &&
-            fast.pictures[entry.$1].height == entry.$2.height)) return (hz, fast);
+            fast.pictures[entry.$1].height == entry.$2.height)) return asked(hz, fast);
+        refused(hz, fast.refusal, 'unsupported_size', true);
       } on StreamCapacityException catch (error) {
         if (!const {'unsupported_rate','unsupported_size','decoder_unsupported',
                     'gpu_unsupported','memory_budget'}.contains(error.reason)) rethrow;
+        refused(hz, error.refusal, error.reason, false);
       }
     }
   }
-  return (base, await query(sources, base));
+  return asked(base, await query(sources, base));
 }
 
 /// Every returned picture was accepted by the actual selected decoder at the
@@ -178,6 +303,8 @@ Future<DecoderAdmission> nativeStreamAdmission(
   var lower = 0.0, upper = 1.0, scale = 1.0;
   List<StreamSourceSize>? accepted;
   String lastReason = 'capability_unknown';
+  // What refused the pictures at their own size (the first try).
+  StreamRefusal? fullSize;
   final seen = <String>{};
   for (var attempt = 0; attempt < 12; attempt++) {
     final pictures = [
@@ -244,6 +371,13 @@ Future<DecoderAdmission> nativeStreamAdmission(
       lastReason = reason is String && _capacityReasons.contains(reason)
           ? reason
           : 'capability_unknown';
+      final hresult = response['hresult'], stage = response['stage'];
+      final refusal = StreamRefusal(
+        lastReason,
+        hresult: hresult is int ? hresult : null,
+        stage: stage is String && stage.isNotEmpty ? stage : null,
+      );
+      if (attempt == 0) fullSize = refusal;
       if (!{
         'unsupported_size',
         'unsupported_rate',
@@ -251,14 +385,18 @@ Future<DecoderAdmission> nativeStreamAdmission(
         'decoder_unsupported',
         'gpu_unsupported',
       }.contains(lastReason)) {
-        throw StreamCapacityException(lastReason);
+        throw StreamCapacityException(lastReason, refusal: refusal);
       }
-      if (fullSizeOnly) throw StreamCapacityException(lastReason);
+      if (fullSizeOnly) {
+        throw StreamCapacityException(lastReason, refusal: refusal);
+      }
       upper = scale;
       scale = lower == 0 ? scale / 2 : (lower + upper) / 2;
     }
   }
-  if (accepted == null) throw StreamCapacityException(lastReason);
+  if (accepted == null) {
+    throw StreamCapacityException(lastReason, refusal: fullSize);
+  }
   var width = 16, height = 16, pixels = 256;
   for (final p in accepted) {
     width = math.max(width, p.width);
@@ -280,5 +418,6 @@ Future<DecoderAdmission> nativeStreamAdmission(
     ),
     List.unmodifiable(accepted),
     hardwareDecode: useHardware,
+    refusal: fullSize,
   );
 }

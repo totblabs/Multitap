@@ -2,6 +2,9 @@
 // Android 스트리밍 화질 dialog. Keys and text only, so the same file runs
 // (and fails) against a client without the modes. Broker, store and
 // windows are fixtures; no real VM, display or input is involved.
+import 'dart:convert';
+import 'dart:io';
+
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
@@ -9,6 +12,7 @@ import 'package:multitap_client/android/android_app.dart';
 import 'package:multitap_client/android/android_session_keepalive.dart';
 import 'package:multitap_client/android/android_store.dart';
 import 'package:multitap_client/data/broker_api.dart';
+import 'package:multitap_client/data/show_rate_settings.dart';
 import 'package:multitap_client/data/stream_capacity.dart';
 import 'package:multitap_client/models/desktop_machine.dart';
 import 'package:multitap_client/models/stream_options.dart';
@@ -192,6 +196,47 @@ void main() {
       await apply(tester);
       expect(results.single!.rateCap, 144);
       expect(results.single!.fps, 60);
+    });
+
+    testWidgets('A PC measured to draw fewer says so: Auto goes that far, and a faster rate is still the user\'s to choose', (
+      tester,
+    ) async {
+      _monitor(144);
+      // On record, on either decode path: 144 asked, 122 a second shown in
+      // ten minutes of it.
+      final dir = Directory.systemTemp.createTempSync('show-rate-dialog');
+      final at = DateTime.now().millisecondsSinceEpoch ~/ 1000;
+      final slow = {'144': {'seconds': 600, 'behind': 600, 'drawn': 78000, 'shown': 73200, 'at': at}};
+      addTearDown(() => ShowRateSettings.adapter = null);
+      await tester.runAsync(() async {
+        final store = ShowRateSettings(File('${dir.path}/showing.json'));
+        store.file.writeAsStringSync(jsonEncode({
+          'shows': {'1002:164e': {'hardware': slow, 'cpu': slow}},
+        }));
+        await ShowRateSettings.init(store, adapter: '1002:164e');
+      });
+      final results = await open(tester, machine: _machine(maxStreamFps: 240));
+      expect(_plain(tester, 'stream-rate-hint'), '자동은 PC가 그리는 속도에 맞춰 120 fps까지 올려요.');
+      expect(_windowsFps(tester), {0});
+      // What the monitor and the desktop take can still be chosen.
+      expect(
+        {for (final rate in const [165, 144, 120]) rate: _rateEnabled(tester, rate)},
+        {165: false, 144: true, 120: true},
+      );
+      await tester.tap(find.byKey(const Key('stream-rate-144')));
+      await tester.pump();
+      await apply(tester);
+      expect(results.single!.rateCap, 144);
+      await tester.runAsync(() async {
+        await ShowRateSettings.init(ShowRateSettings(File('${dir.path}/none.json')));
+        // The window's own read of the file is still open here (a test's
+        // clock does not run it to its end): the folder goes when it can.
+        try {
+          dir.deleteSync(recursive: true);
+        } on FileSystemException {
+          // Left in the temporary folder.
+        }
+      });
     });
 
     testWidgets('A desktop that sends 60 offers no more on a fast monitor, and says so', (
