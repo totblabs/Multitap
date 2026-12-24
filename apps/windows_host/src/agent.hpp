@@ -2233,8 +2233,8 @@ class Agent {
         // Restart recovery (broker_reconnect.hpp): in a fast sequence a connection request without an answer gives way to the next dial.
         if(DWORD connectMs=reconnectWait_.connectMs();connectMs!=BrokerReconnectWait::normalConnectMs)WinHttpSetOption(request.handle,WINHTTP_OPTION_CONNECT_TIMEOUT,&connectMs,sizeof(connectMs));
         // host-route-v1: the request keeps the public name; only the address it resolves changes.
-        routed_=false;
-        if(const auto route=brokerRoute().current(GetTickCount64());!route.empty())routed_=WinHttpSetOption(request.handle,WINHTTP_OPTION_RESOLUTION_HOSTNAME,const_cast<wchar_t*>(route.c_str()),DWORD(route.size()*sizeof(wchar_t)))!=FALSE;
+        routed_=false;std::wstring routeUsed;
+        if(auto route=brokerRoute().current(GetTickCount64());!route.empty()){routed_=WinHttpSetOption(request.handle,WINHTTP_OPTION_RESOLUTION_HOSTNAME,const_cast<wchar_t*>(route.c_str()),DWORD(route.size()*sizeof(wchar_t)))!=FALSE;if(routed_)routeUsed=std::move(route);}
         // host-machine-v1 (credential_binding.hpp): the SMBIOS UUID of this Windows, when one could be read.
         const std::wstring authorization = L"Authorization: Host " + wide(credentials_.token) + L"\r\n" + (bridge_ ? L"X-Multitap-Host-Protocol: capabilities-v1\r\n" : L"") + (credentialMachineUuid(credentials_.machineUuid) ? L"X-Multitap-Host-Machine: " + wide(credentials_.machineUuid) + L"\r\n" : L"");
         const auto channelCheck=[&](BOOL ok,const char* operation){if(!ok){const auto error=GetLastError();if(error==ERROR_WINHTTP_SECURE_FAILURE||error==ERROR_WINHTTP_CLIENT_AUTH_CERT_NEEDED)failure="tls_failed";SetLastError(error);winCheck(FALSE,operation);}};
@@ -2244,6 +2244,8 @@ class Agent {
         reconnectWait_.connected();
         if(brokerStatus_)brokerStatus_->upgraded(attempt);failure="transport_closed";
         if(bridge_)boot_->mark(BootStage::broker);
+        // host-route-v2: while this channel lives, the session's side channels dial the address it went through.
+        brokerRoute().channel(routeUsed);
         if(routed_)recordHostEvent("hostAction",{{"action",brokerRouteAction},{"stage",uint32_t(1)},{"ok",true}});
         { std::lock_guard lock(queueMutex_); queueClosed_ = false; sending_ = false; firstClose_ = nullptr; queue_.clear(); }
         diagnosticSchedule_.Reset();closingNegotiated_=false;resourcesUptime_=false;signinNegotiated_=false;channelState();
@@ -2269,6 +2271,8 @@ class Agent {
       // Anything else a control handler throws also ends only this channel and
       // reconnects; escaping run() would terminate the boot service.
       catch (...) { if (!stopped_) report(L"연결 대기"); }
+      // host-route-v2: no live channel, no proof of the route for the side channels.
+      brokerRoute().channel({});
       // A control message the Host refused: tell a broker that accepts it why.
       if (!stopped_ && std::string_view(failure) == "protocol_rejected") closingNotice("protocol_rejected");
       // A routed attempt that could not reach or trust the route: DNS for the next ones.

@@ -1,10 +1,6 @@
 import 'broker_transport.dart';
 
 import 'dart:async';
-import 'dart:ui' show PlatformDispatcher;
-
-import 'package:flutter/services.dart'
-    show MethodChannel, PlatformException, MissingPluginException;
 
 import 'broker_probe.dart';
 import 'same_pc.dart';
@@ -2363,29 +2359,13 @@ class HttpBrokerApi
     final ceiling = _inventoryToken == token ? _refreshCeilings[desktopId] ?? 60 : 60;
     // A ceiling of 60 the user chose needs no look at the display.
     final displayHz = ceiling > 60 && preference != 30 && cap != 60
-        ? await _viewRefreshRate(sources.length > 1)
+        ? await viewRefreshRate(sources.length > 1)
         : 60;
     try {
       return await admitDisplayRefresh(sources, preference, ceiling, displayHz, streamAdmission, cap: cap);
     } on StreamCapacityException catch (error) {
       throw BrokerException("decoder_${error.reason}", 409);
     }
-  }
-
-  Future<int> _viewRefreshRate(bool both) async {
-    if (Platform.isWindows) {
-      try {
-        return await const MethodChannel('multitap/window')
-                .invokeMethod<int>('viewRefreshHz', both) ??
-            60;
-      } on MissingPluginException {
-        return 60;
-      } on PlatformException {
-        return 60;
-      }
-    }
-    final rate = PlatformDispatcher.instance.implicitView?.display.refreshRate;
-    return rate != null && rate.isFinite ? rate.round() : 60;
   }
 
   /// Ask for print-v1 where the inventory advertises it (a client that prints

@@ -1402,6 +1402,13 @@ bool FlutterWindow::OnCreate() {
       }else rate=multitap::localMonitorRefresh(MonitorFromWindow(GetHandle(),MONITOR_DEFAULTTONEAREST));
       result->Success(flutter::EncodableValue(rate));return;
     }
+    if(call.method_name()=="fastestRefreshHz") {
+      // The fastest of this PC's monitors: a desktop's window can open on another monitor than the one that asks.
+      int rate=0;
+      for(const auto& monitor:multitap::LocalMonitorLayout())rate=std::max(rate,multitap::localMonitorRefresh(MonitorFromRect(&monitor.bounds,MONITOR_DEFAULTTONULL)));
+      if(!rate)rate=multitap::localMonitorRefresh(MonitorFromWindow(GetHandle(),MONITOR_DEFAULTTONEAREST));
+      result->Success(flutter::EncodableValue(rate));return;
+    }
     if(call.method_name()=="monitorLayout") {
       using V=flutter::EncodableValue;
       const auto monitors=multitap::LocalMonitorLayout();

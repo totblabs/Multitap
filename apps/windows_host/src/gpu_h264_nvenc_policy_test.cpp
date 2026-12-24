@@ -137,6 +137,14 @@ void longTermReferences() {
   LongTermReferences empty(0); require(!empty.due(0, true) && !empty.recover(0), "No slots, yet one answered");
 }
 int main() {
+  // encoder-rate-v1: the answers of nvEncInitializeEncoder that refuse the configuration, and those that do not.
+  static_assert(host::gpu::nvencRefusedConfiguration(NV_ENC_ERR_INVALID_PARAM) && host::gpu::nvencRefusedConfiguration(NV_ENC_ERR_UNSUPPORTED_PARAM));
+  // What a busy driver can answer too is no refusal of the rate: it stays a failure that is tried again.
+  static_assert(!host::gpu::nvencRefusedConfiguration(NV_ENC_ERR_GENERIC) && !host::gpu::nvencRefusedConfiguration(NV_ENC_ERR_INVALID_CALL) && !host::gpu::nvencRefusedConfiguration(NV_ENC_ERR_UNIMPLEMENTED));
+  static_assert(!host::gpu::nvencRefusedConfiguration(NV_ENC_SUCCESS) && !host::gpu::nvencRefusedConfiguration(NV_ENC_ERR_OUT_OF_MEMORY) && !host::gpu::nvencRefusedConfiguration(NV_ENC_ERR_ENCODER_BUSY) &&
+    !host::gpu::nvencRefusedConfiguration(NV_ENC_ERR_DEVICE_NOT_EXIST) && !host::gpu::nvencRefusedConfiguration(NV_ENC_ERR_INVALID_ENCODERDEVICE) && !host::gpu::nvencRefusedConfiguration(NV_ENC_ERR_INVALID_DEVICE) &&
+    !host::gpu::nvencRefusedConfiguration(NV_ENC_ERR_INVALID_VERSION) && !host::gpu::nvencRefusedConfiguration(NV_ENC_ERR_INCOMPATIBLE_CLIENT_KEY) && !host::gpu::nvencRefusedConfiguration(NV_ENC_ERR_NO_ENCODE_DEVICE) &&
+    !host::gpu::nvencRefusedConfiguration(NV_ENC_ERR_UNSUPPORTED_DEVICE));
   try {
     using namespace host::gpu;
     streamingConfig(); referenceHistory(); longTermReferences();
