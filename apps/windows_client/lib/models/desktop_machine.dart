@@ -278,8 +278,8 @@ class DesktopMachine {
       : !pcPower.supported ||
             !const {'start', 'shutdown', 'reboot'}.contains(action)
       ? 'invalid_power_action'
-      : action == 'start' && hostOnline != true && !pcPower.wake
-      ? 'pc_wake_unavailable'
+      : action == 'start' && hostOnline != true && pcPower.wakeRefusal != null
+      ? pcPower.wakeRefusal
       : !_pcCan(action)
       ? 'invalid_power_state'
       : null;

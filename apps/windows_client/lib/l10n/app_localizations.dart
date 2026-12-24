@@ -8277,6 +8277,12 @@ abstract class AppLocalizations {
   /// **'서버가 켜기 신호를 보내지 못했어요.'**
   String get serverCouldntSendWakeSignal;
 
+  /// No description provided for @noDesktopOnNetworkSendsWake.
+  ///
+  /// In ko, this message translates to:
+  /// **'지금은 켜기 신호를 대신 보내 줄 데스크톱이 없어요.'**
+  String get noDesktopOnNetworkSendsWake;
+
   /// No description provided for @localPcMustConnectedBy.
   ///
   /// In ko, this message translates to:
@@ -8298,7 +8304,7 @@ abstract class AppLocalizations {
   /// No description provided for @localPcMustSameNetwork.
   ///
   /// In ko, this message translates to:
-  /// **'로컬 PC가 서버와 같은 네트워크(같은 공유기·스위치)에 있어야 해요.'**
+  /// **'서버나 켜져 있는 다른 데스크톱이 로컬 PC와 같은 네트워크(같은 공유기·스위치)에 있어야 해요.'**
   String get localPcMustSameNetwork;
 
   /// No description provided for @installLatestHostLocalPc.

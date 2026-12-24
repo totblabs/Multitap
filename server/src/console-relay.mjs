@@ -140,7 +140,7 @@ export class ConsoleRelay {
     // Counted only once the desktop is free: a refusal above (console_busy while a stream ends) does no Proxmox
     // work, and the page asks again every second until the stream's cleanup is over ('스트리밍 끊고 연결').
     if (!bucket) this.attempts.set(user.id, { started: now, count: 1 }); else ++bucket.count;
-    this.grants.set(value.id, value); this.r.activityAt = Date.now();
+    this.grants.set(value.id, value); this.r.activityAt = Date.now(); this.r.hostAutoUpdate?.used(value.desktopId);
     const abort = () => this.retire(value, 'console_cancelled');
     signal?.addEventListener('abort', abort, { once: true });
     try {

@@ -25,7 +25,9 @@ export function auditEntry(e, usersById, desktopsById) {
     else if (!entry.userId && usersById.has(token)) { entry.userId = token; entry.account = usersById.get(token).username; }
   }
   const rest = tokens.slice(1);
-  if (e.event.startsWith('host_update_') && rest[0]?.includes('>')) { const [from, to] = rest[0].split('>'); entry.detail.push(`${from} → ${to}`); if (rest[1] && rest[1] !== '-' && rest[1] !== 'admin' && rest[1] !== 'client') { entry.code = rest[1]; entry.codeLabel = own(hostUpdateCodeText, rest[1]); } if (rest[1] === 'client') entry.detail.push(t('timeline.8')); if (rest.includes('disconnect')) entry.detail.push(t('timeline.9')); if (rest.includes('restart_required')) entry.detail.push(t('timeline.10')); }
+  if (e.event.startsWith('host_update_') && rest[0]?.includes('>')) { const [from, to] = rest[0].split('>'); entry.detail.push(`${from} → ${to}`); if (rest[1] && rest[1] !== '-' && rest[1] !== 'admin' && rest[1] !== 'client' && rest[1] !== 'auto') { entry.code = rest[1]; entry.codeLabel = own(hostUpdateCodeText, rest[1]); } if (rest[1] === 'client') entry.detail.push(t('timeline.8')); if (rest[1] === 'auto') entry.detail.push(t('timeline.autoUpdate')); if (rest.includes('disconnect')) entry.detail.push(t('timeline.9')); if (rest.includes('restart_required')) entry.detail.push(t('timeline.10')); }
+  // desktopId:version:code (server/src/host-auto-update.mjs): the desktop whose failure stopped the version, and why.
+  else if (e.event === 'host_auto_update_stopped' && /^\d{1,6}\.\d{1,6}\.\d{1,6}$/.test(rest[0] ?? '')) { entry.detail.push('Host ' + rest[0]); if (rest[1] && rest[1] !== '-') { entry.code = rest[1]; entry.codeLabel = own(hostUpdateCodeText, rest[1]) ?? null; } }
   else if (e.event.startsWith('power_') && own(powerActions, rest[0])) entry.detail.push(own(powerActions, rest[0]));
   else if (e.event === 'display_requested' && rest[0]) entry.detail.push(t('timeline.11', { value: rest[0] }));
   // desktopId:reason:detail:ended sessions (server/src/relay.mjs dropHost).
@@ -50,7 +52,9 @@ export function auditEntry(e, usersById, desktopsById) {
   // record has no subject, its event is its reason.
   else if (e.event === 'backup_reauthentication_failed') { entry.code = 'current_password_incorrect'; entry.codeLabel = t('timeline.backupPasswordWrong'); }
   // desktopId:code (server/src/pc-power.mjs): why no wake packet left, the system's error code (EPERM...) or unknown.
-  else if (e.event === 'pc_wake_failed' && /^[A-Za-z][A-Za-z0-9_]{0,31}$/.test(rest[0] ?? '')) { entry.code = rest[0]; entry.codeLabel = rest[0] === 'unknown' ? t('timeline.wakeFailedUnknown') : rest[0] === 'NO_LAN_SENDER' ? t('timeline.wakeFailedNoLan') : t('timeline.wakeFailedCode', { code: rest[0] }); }
+  else if (e.event === 'pc_wake_failed' && /^[A-Za-z][A-Za-z0-9_]{0,31}$/.test(rest[0] ?? '')) { entry.code = rest[0]; entry.codeLabel = rest[0] === 'unknown' ? t('timeline.wakeFailedUnknown') : rest[0] === 'NO_LAN_SENDER' ? t('timeline.wakeFailedNoLan') : rest[0] === 'RELAY_NO_ANSWER' ? t('timeline.wakeFailedRelayNoAnswer') : rest[0].startsWith('RELAY_') ? t('timeline.wakeFailedRelay', { code: rest[0].slice(6).toLowerCase() }) : t('timeline.wakeFailedCode', { code: rest[0] }); }
+  // desktopId:host:relayDesktopId (wake-relay-v1): the desktop whose Host sent the packet (a server that can send has a row of its own).
+  else if (e.event === 'pc_wake_sent' && rest[0] === 'host' && desktopsById.has(rest[1])) entry.detail.push(t('timeline.wakeVia', { name: desktopsById.get(rest[1]).name }));
   else if (e.event === 'integration_updated') entry.detail.push(own(settingNames, e.subject) ?? e.subject);
   else if (e.event === 'proxmox_synchronized') entry.detail.push(t('timeline.16', { subject: e.subject }));
   // threshold:expiry date:fingerprint prefix (certificate-expiry.mjs).

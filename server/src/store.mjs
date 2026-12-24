@@ -338,6 +338,9 @@ export class Store {
     this.db.exec(`CREATE TABLE IF NOT EXISTS pc_wake (
       desktop_id TEXT PRIMARY KEY REFERENCES desktops(id) ON DELETE CASCADE,
       host_id TEXT NOT NULL, adapters TEXT NOT NULL, reported_at INTEGER NOT NULL)`);
+    // wake-relay-v1: the network keys of the PC's wake adapters as a JSON list (pc-power.mjs); empty text until
+    // the PC's Host has told its networks once. Additive: an older broker neither reads nor writes the column.
+    if (!this.db.prepare('PRAGMA table_info(pc_wake)').all().some(column => column.name === 'networks')) this.db.exec("ALTER TABLE pc_wake ADD COLUMN networks TEXT NOT NULL DEFAULT ''");
     // Rolling Host event history (host-diagnostics.mjs recordHostEventHistory).
     // Additive like the table above: older brokers ignore it, no version change.
     this.db.exec(`CREATE TABLE IF NOT EXISTS host_diagnostic_events (
@@ -1143,6 +1146,8 @@ export class Store {
     const proxmoxRequired = this.setting('proxmox_initialized') !== '1';
     return { credentialsRequired, proxmoxRequired, complete: !credentialsRequired && !proxmoxRequired, stage: credentialsRequired ? 'credentials' : proxmoxRequired ? 'proxmox' : 'complete' };
   }
+  // A setting without an audit row of its own: bookkeeping, or a change its caller records in its own words.
+  keepSetting(key, value) { this.db.prepare('INSERT INTO settings(key,value) VALUES(?,?) ON CONFLICT(key) DO UPDATE SET value=excluded.value').run(key, value); }
   saveSetting(key, value, actor) {
     this.transaction(() => { this.db.prepare('INSERT INTO settings(key,value) VALUES(?,?) ON CONFLICT(key) DO UPDATE SET value=excluded.value').run(key, value); this.audit('integration_updated', actor, key); });
   }

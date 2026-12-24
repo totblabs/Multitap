@@ -76,7 +76,7 @@ test('A Host before pc-power-v1 is offered no PC power and receives no request',
 test('다시 시작 goes to the assigned PC Host once, its acceptance ends the task, and no client sees the MAC', async t => {
   const f = await fixture(t), host = await f.host();
   const listed = await f.until(f.pc, d => d.pcPower.actions.length === 2, 'announced actions');
-  assert.deepEqual(listed.pcPower, { protocol: 'pc-power-v1', actions: ['shutdown', 'reboot'], wake: true, busy: false });
+  assert.deepEqual(listed.pcPower, { protocol: 'pc-power-v1', actions: ['shutdown', 'reboot'], wake: true, wakeSender: 'server', busy: false });
   const listing = await f.client('alice', 'GET', '/desktops');
   assert.doesNotMatch(listing.text, /D8[:-]BB|d8[:-]bb/i);
   // Not assigned: the ordinary 404, nothing reaches the Host.

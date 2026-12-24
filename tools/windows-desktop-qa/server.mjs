@@ -7,17 +7,23 @@
 // PROBE_DOWNLOADS: a folder with releases.json and the Host installer in it. POST /update?version=<x.y.z> asks for the update of every
 // Host as the administrator's button does, GET /update says how far it is and when it got there. With &via=app the request is the one
 // the apps send from "Host 일괄 업데이트": an administrator signed in to the app names the desktops in one request (host-update-batch-v1).
+// With &via=auto nothing is asked for: the administrator turns "Host 자동 업데이트" on and the server asks by itself when nobody has
+// been connected for its idle time (host-auto-update-v1); GET /update then also says where that stands and when the desktop was last watched.
+// POST /wake (wake-relay-v1): this server sends no wake packet itself, as a Docker install. A made-up PC that is off, on the network the
+// real Host named, is started as an administrator's app does it: the real Host must send the packets. Listeners on this machine's own
+// addresses (UDP port 9) say how many of them Windows gave back to a program here.
 // With "line" everything but the Host's and the administrator's own connections goes over a line that can be made bad: POST /line/<name>, GET /line (line.mjs).
-import { randomBytes } from 'node:crypto';
+import { randomBytes, randomUUID } from 'node:crypto';
+import { createSocket } from 'node:dgram';
 import { createServer } from 'node:http';
 import { once } from 'node:events';
 import { mkdtempSync } from 'node:fs';
-import { tmpdir } from 'node:os';
+import { networkInterfaces, tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { Vault } from '../../server/src/vault.mjs';
 import { Store } from '../../server/src/store.mjs';
 import { buildServer, VERSION } from '../../server/src/http.mjs';
-import { hashPassword } from '../../server/src/security.mjs';
+import { hashPassword, newToken, tokenHash } from '../../server/src/security.mjs';
 import { saveCarried, takeCarried } from '../../server/src/session-carry.mjs';
 import { Line, seeded } from './line.mjs';
 
@@ -41,7 +47,7 @@ const proxmox = { inventory: async () => [vm], machineIdentity: async () => ({ m
 const port = Number(new URL(publicOrigin).port || 80), line = withLine === 'line' ? new Line(seeded(1)) : null, inner = line ? port + 10 : port;
 const directory = mkdtempSync(join(tmpdir(), 'multitap-probe-')); let server;
 async function start() {
-const next = await buildServer({ store, vault, proxmox, publicOrigin, allowInsecureHttp: true, downloadDir: process.env.PROBE_DOWNLOADS || undefined,
+const next = await buildServer({ store, vault, proxmox, publicOrigin, allowInsecureHttp: true, downloadDir: process.env.PROBE_DOWNLOADS || undefined, pcPowerOptions: { wakeBlocked: () => 'NO_LAN_SENDER' },
   relayOptions: { carried: takeCarried(directory), udp: { host: '127.0.0.1', port: port + 2, media: true, logger: console,
     relays: { host: [{ host: '127.0.0.1', port: port + 2 }], client: [{ host: '127.0.0.1', port: line ? port + 3 : port + 2 }] } } },
   logger: { error: (...a) => say('broker error', ...a) } });
@@ -76,9 +82,12 @@ async function approve() {
 // Every state of a Host update with the time since it was asked for, and whether the desktop was being watched then.
 const update = { since: 0, steps: [] };
 setInterval(() => {
-  const operation = server?.relay.hostUpdate.operations.get('pve-60000'), connected = !!server?.relay.hosts.get('pve-60000'), sessions = server?.relay.sessions.size ?? 0; if (!operation) return;
+  const operation = server?.relay.hostUpdate.operations.get('pve-60000'), connected = !!server?.relay.hosts.get('pve-60000'), sessions = server?.relay.sessions.size ?? 0;
+  // When the desktop was last watched: what the server asks for by itself must come its idle time after that.
+  if (sessions) update.watchedMs = Math.round(performance.now() - update.since);
+  if (!operation) return;
   const key = [operation.status, operation.code, connected, sessions].join(); if (update.key === key) return;
-  update.key = key; const row = { ms: Math.round(performance.now() - update.since), status: operation.status, code: operation.code, host: connected, sessions }; update.steps.push(row); say('host update', JSON.stringify(row));
+  update.key = key; const row = { ms: Math.round(performance.now() - update.since), status: operation.status, code: operation.code, source: operation.source ?? null, host: connected, sessions }; update.steps.push(row); say('host update', JSON.stringify(row));
 }, 10).unref();
 async function updateHosts(version, via) {
   if (via === 'app') {
@@ -90,7 +99,42 @@ async function updateHosts(version, via) {
     update.since = performance.now(); const asked = await app('/api/v1/host-updates', token, { version, disconnectSessions: true, desktopIds: ['pve-60000'] }); return { status: asked.status, body: asked.body, via, named };
   }
   const { login, headers } = await signIn(); if (login.status !== 200) return { step: 'login', status: login.status, body: login.body };
+  // The switch of the administrator console's 업데이트 page; the server answers with where it stands.
+  if (via === 'auto') { update.since = performance.now(); const turned = await call('/api/v1/admin/host-updates/auto', { method: 'PUT', headers, body: JSON.stringify({ enabled: true }) }); return { status: turned.status, body: turned.body, via }; }
   update.since = performance.now(); const asked = await call('/api/v1/admin/host-updates/all', { method: 'POST', headers, body: JSON.stringify({ version }) }); return { status: asked.status, body: asked.body };
+}
+const sleeper = { id: 'pc-5a5a5a5a-0000-4000-8000-000000000001', uuid: '5a5a5a5a-0000-4000-8000-000000000001', mac: '02:00:00:00:00:01' };
+async function wake() {
+  const host = server.relay.hosts.get('pve-60000'), keys = [...(host?.wakeRelay ?? [])];
+  // Nothing to ask yet: the Host tells its networks with its hello, and again when Windows learns the gateway.
+  if (!keys.length) return { step: 'networks', told: !!host?.wakeRelay };
+  const now = Date.now(), hostId = randomUUID();
+  store.db.prepare("INSERT INTO desktops(id,name,kind,description,os,enabled,created_at) VALUES(?,?,'pc','made up','Windows',1,?)").run(sleeper.id, 'Sleeper', now);
+  store.db.prepare('INSERT INTO hosts(id,desktop_id,token_hash,hostname,machine_uuid,version,created_at) VALUES(?,?,?,?,?,?,?)').run(hostId, sleeper.id, tokenHash(newToken()), 'SLEEPER', sleeper.uuid, host.version ?? '', now);
+  store.db.prepare('INSERT INTO local_pc_approvals(desktop_id,host_id,machine_uuid,approved_at,actor) VALUES(?,?,?,?,?)').run(sleeper.id, hostId, sleeper.uuid, now, 'chief');
+  store.db.prepare('INSERT INTO pc_wake(desktop_id,host_id,adapters,reported_at,networks) VALUES(?,?,?,?,?)').run(sleeper.id, hostId, JSON.stringify([{ mac: sleeper.mac, wakeEnabled: true, magicPacket: true }]), now, JSON.stringify(keys));
+  const packet = Buffer.concat([Buffer.alloc(6, 0xff), ...Array.from({ length: 16 }, () => Buffer.from(sleeper.mac.split(':').map(byte => parseInt(byte, 16))))]);
+  let heard = 0; const listeners = [];
+  for (const list of Object.values(networkInterfaces())) for (const entry of list ?? []) {
+    if (entry.family !== 'IPv4' || entry.internal) continue;
+    const socket = createSocket({ type: 'udp4', reuseAddr: true }); socket.on('message', message => { if (message.equals(packet)) heard++; });
+    if (await new Promise(done => { socket.once('error', () => done(false)); socket.bind(9, entry.address, () => done(true)); })) listeners.push(socket); else socket.close();
+  }
+  try {
+    const app = async (path, token, body) => { const answer = await fetch(publicOrigin + path, { method: body ? 'POST' : 'GET', body: body && JSON.stringify(body), headers: { ...(body ? { 'Content-Type': 'application/json' } : {}), ...(token ? { Authorization: 'Bearer ' + token } : {}) } }); return { status: answer.status, body: await answer.json().catch(() => null) }; };
+    const login = await app('/api/v1/auth/login', null, { username: 'chief', password: 'Probe-admin-1280' }); if (login.status !== 200) return { step: 'login', status: login.status, body: login.body };
+    const token = login.body.sessionToken, list = await app('/api/v1/desktops', token), listed = list.body?.desktops?.find(d => d.id === sleeper.id)?.pcPower ?? null;
+    const asked = await app(`/api/v1/desktops/${sleeper.id}/power`, token, { action: 'start' }); let task = asked.body?.powerTask ?? null;
+    for (let i = 0; i < 80 && task?.status === 'submitted'; i++) { await new Promise(done => setTimeout(done, 100)); task = (await app(`/api/v1/desktops/${sleeper.id}/power/tasks/${task.id}`, token)).body?.powerTask ?? task; }
+    // The packets come back to a listener here, if at all, within the moment they leave.
+    await new Promise(done => setTimeout(done, 500));
+    const audit = store.db.prepare("SELECT event,subject FROM audit_events WHERE subject LIKE ? ORDER BY created_at").all(sleeper.id + '%').map(row => row.event + ':' + row.subject);
+    return { step: 'wake', networks: keys.length, listed, asked: asked.status, status: task?.status ?? null, exitStatus: task?.exitStatus ?? null, audit, listeners: listeners.length, heard };
+  } finally {
+    for (const socket of listeners) socket.close();
+    // The made-up PC goes again: the steps after this one see the server as before.
+    server.relay.pcPower.operations.delete(sleeper.id); store.db.prepare('DELETE FROM desktops WHERE id=?').run(sleeper.id);
+  }
 }
 const state = () => {
   if (!server) return { version: VERSION, host: { connected: false }, sessions: [], events: [], hostRows: [] };
@@ -107,8 +151,9 @@ createServer(async (q, r) => {
     if (q.method === 'GET' && q.url === '/state') return answer(200, state());
     if (q.method === 'GET' && q.url === '/events') return answer(200, events());
     if (q.method === 'POST' && q.url === '/approve') return answer(200, await approve());
+    if (q.method === 'POST' && q.url === '/wake') return answer(200, await wake());
     if (q.method === 'POST' && q.url.startsWith('/update')) return answer(200, await updateHosts(new URL(q.url, publicOrigin).searchParams.get('version'), new URL(q.url, publicOrigin).searchParams.get('via')));
-    if (q.method === 'GET' && q.url === '/update') return answer(200, update);
+    if (q.method === 'GET' && q.url === '/update') return answer(200, { ...update, auto: server?.relay.hostAutoUpdate?.view() ?? null });
     if (q.method === 'POST' && q.url === '/cut') { let n = 0; for (const s of server.relay.sessions.values()) if (s.ws) { s.ws._socket?.destroy(); n++; } return answer(200, { cut: n }); }
     if (q.method === 'POST' && q.url === '/cut-host') { const h = server.relay.hosts.get('pve-60000'); h?.ws?._socket?.destroy(); return answer(200, { cut: h ? 1 : 0 }); }
     // Two monitors: the Host's own socket for their pictures.

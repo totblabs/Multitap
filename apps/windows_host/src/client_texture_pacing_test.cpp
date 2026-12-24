@@ -121,9 +121,14 @@ std::vector<std::vector<uint8_t>> flatPackets(int frames) {
   return packets;
 }
 std::string pacing(const multitap::RemoteEngine::Options& options, bool gpuPath) {
+  // present-pace-v1: the take rule compares the time between two takes with the screen's refresh. A stated
+  // 10 Hz screen (100 ms, a late take after 150 ms, two waiting pictures) makes both sides of it certain here,
+  // whatever screen this machine has; the arrival rate is not measured within this case.
+  multitap::RemoteEngine::test_refresh_hz = 10; multitap::RemoteEngine::test_arrival_window_ms = 3'600'000;
+  struct Reset { ~Reset() { multitap::RemoteEngine::test_refresh_hz = 0; multitap::RemoteEngine::test_arrival_window_ms = 0; } } reset;
   Flutter flutter; multitap::RemoteEngine engine(&flutter, options);
   require(engine.Start(kWidth, kHeight, false) > 0, "Engine start");
-  const auto packets = flatPackets(12);
+  const auto packets = flatPackets(15);
   int64_t published = 0;
   const auto push = [&](std::initializer_list<int> frames) {
     for (const int frame : frames) require(engine.Push(packets[size_t(frame)]), "Queue rejected a packet");
@@ -157,29 +162,41 @@ std::string pacing(const multitap::RemoteEngine::Options& options, bool gpuPath)
   stats = push({3, 4, 5});
   require(integer(stats, "skippedDecodedFrames") == 1, "The queue is not bounded to kPresentQueue frames");
   require(identify(flutter.take()) == 4 && identify(flutter.take()) == 5, "Bounded queue order");
-  // A standing backlog (a frame still waiting from the previous take) shows the newest.
+  // A standing backlog (a frame still waiting from the previous take) under takes that come at the screen's
+  // pace: every frame is shown, in order (present-pace-v1; before it the waiting frame was dropped).
   push({6, 7});
   require(identify(flutter.take()) == 6, "Backlog start");
-  stats = push({8});
-  require(identify(flutter.take()) == 8, "A standing backlog was not trimmed to the newest frame");
-  require(integer(engine.Stats(), "skippedDecodedFrames") == 2, "Backlog trim accounting");
-  // Frames kept while Flutter drew nothing (hidden window): the newest is shown.
+  push({8});
+  require(identify(flutter.take()) == 7, "A standing backlog was trimmed though the take came on time");
+  require(identify(flutter.take()) == 8, "The frame behind a standing backlog was not shown next");
+  stats = engine.Stats();
+  require(integer(stats, "skippedDecodedFrames") == 1 && integer(stats, "presentLostBacklog") == 0, "A take on time dropped a frame");
+  // The same backlog under a take that comes later than one and a half refreshes: the newest is shown.
   push({9, 10});
-  std::this_thread::sleep_for(multitap::RemoteEngine::kStaleFrame + 30ms);
-  require(identify(flutter.take()) == 10, "A stale waiting frame was shown before the newest");
+  require(identify(flutter.take()) == 9, "Late backlog start");
   push({11});
-  require(identify(flutter.take()) == 11, "Final frame");
+  std::this_thread::sleep_for(180ms);
+  require(identify(flutter.take()) == 11, "A standing backlog was not trimmed to the newest frame by a late take");
+  stats = engine.Stats();
+  require(integer(stats, "skippedDecodedFrames") == 2 && integer(stats, "presentLostBacklog") == 1 && integer(stats, "presentLostStood") == 0 && integer(stats, "presentLostStale") == 0, "Backlog trim accounting");
+  // Frames kept while Flutter drew nothing (hidden window): the newest is shown.
+  push({12, 13});
+  std::this_thread::sleep_for(multitap::RemoteEngine::kStaleFrame + 30ms);
+  require(identify(flutter.take()) == 13, "A stale waiting frame was shown before the newest");
+  require(integer(engine.Stats(), "presentLostStale") == 1, "Stale frame accounting");
+  push({14});
+  require(identify(flutter.take()) == 14, "Final frame");
   stats = engine.Stats();
   const int64_t taken = integer(stats, "textureFrames");
-  require(integer(stats, "decodedFrames") == 12 && taken + integer(stats, "skippedDecodedFrames") == 12, "Every published frame is either taken or counted as skipped");
+  require(integer(stats, "decodedFrames") == 15 && taken + integer(stats, "skippedDecodedFrames") == 15, "Every published frame is either taken or counted as skipped");
   require(integer(stats, "textureUploads") == taken + 1 && real(stats, "textureUploadTotalMs") > 0, "Uploads (including the redraw) were not measured");
   require(real(stats, "textureWaitTotalMs") >= double(multitap::RemoteEngine::kStaleFrame.count()), "Publish -> take wait was not measured");
-  require(integer(stats, "texturePath") == (gpuPath ? multitap::RemoteEngine::kTexturePathGpuSurface : multitap::RemoteEngine::kTexturePathPixelBuffer) && integer(stats, "textureNotifyCalls") == 12, "Path or publication accounting");
+  require(integer(stats, "texturePath") == (gpuPath ? multitap::RemoteEngine::kTexturePathGpuSurface : multitap::RemoteEngine::kTexturePathPixelBuffer) && integer(stats, "textureNotifyCalls") == 15, "Path or publication accounting");
   if (gpuPath) require(real(stats, "gpuConvertTotalMs") > 0, "GPU conversion was not measured");
   require(integer(stats, "decodeTier") >= 0 && integer(stats, "decodeTier") <= 2 && (integer(stats, "decodeTier") != 0) == std::get<bool>(stats.at(V("hardwareDecode"))), "Decode tier and hardware flag disagree");
   engine.Stop();
   std::ostringstream out;
-  out << "{\"case\":\"pacing\",\"path\":\"" << (gpuPath ? "gpu" : "cpu") << "\",\"hardwareDecode\":" << (std::get<bool>(stats.at(V("hardwareDecode"))) ? "true" : "false") << ",\"decoded\":12,\"taken\":" << taken << ",\"skipped\":" << integer(stats, "skippedDecodedFrames") << ",\"queued\":" << integer(stats, "textureQueued") << ",\"remarks\":" << integer(stats, "textureRemarks") << '}';
+  out << "{\"case\":\"pacing\",\"path\":\"" << (gpuPath ? "gpu" : "cpu") << "\",\"hardwareDecode\":" << (std::get<bool>(stats.at(V("hardwareDecode"))) ? "true" : "false") << ",\"decoded\":15,\"taken\":" << taken << ",\"skipped\":" << integer(stats, "skippedDecodedFrames") << ",\"queued\":" << integer(stats, "textureQueued") << ",\"remarks\":" << integer(stats, "textureRemarks") << '}';
   return out.str();
 }
 
