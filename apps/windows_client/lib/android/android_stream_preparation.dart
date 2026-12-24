@@ -6,6 +6,7 @@ import 'package:flutter/widgets.dart' show Size;
 
 import '../data/broker_api.dart';
 import '../data/initial_viewport.dart';
+import '../data/stream_display_entry.dart' show streamPreparationTransient;
 import '../data/stream_size.dart';
 import '../data/track_stream.dart';
 import '../models/session_cleanup.dart';
@@ -373,19 +374,26 @@ class AndroidStreamPreparation {
       desktop.monitors.length == 1 &&
       desktop.monitors.single.id == '0';
 
-  /// The host is up and count-capable but its display report is not fresh yet
-  /// (just after a previous session or a Host restart).
+  /// The Host is up but its display report is not fresh yet, or it is working
+  /// on its display (just after a previous session or a Host restart). A
+  /// Host that has just ended a stream lists no output for about half a
+  /// second, and one whose service has just started needs some seconds: it
+  /// offers no count then and says why (streamPreparationTransient); a
+  /// connection asked for at that moment waits, as on Windows.
   bool _settling(BrokerDesktop desktop) =>
       desktop.hostConnected == true &&
-      desktop.virtualMonitorControl &&
-      desktop.display.supported &&
       !desktop.powerBusy &&
       !_oneReady(desktop) &&
-      (desktop.display.busy ||
-          desktop.display.stale ||
-          desktop.display.checkedAt == null ||
-          desktop.streamPreparation == StreamPreparation.maintenance ||
-          desktop.streamPreparation == StreamPreparation.checking);
+      (desktop.virtualMonitorControl && desktop.display.supported
+          ? desktop.display.busy ||
+                desktop.display.stale ||
+                desktop.display.checkedAt == null ||
+                desktop.streamPreparation == StreamPreparation.maintenance ||
+                desktop.streamPreparation == StreamPreparation.checking
+          : desktop.interactiveSession != false &&
+                !desktop.display.busy &&
+                desktop.streamPreparation != null &&
+                streamPreparationTransient(desktop.streamPreparation));
 
   Future<BrokerDesktop> _observe(
     String token,
@@ -459,14 +467,30 @@ class AndroidStreamPreparation {
       );
     }
     if (_settling(desktop)) {
-      desktop = await _observe(
-        token,
-        desktopId,
-        desktop,
-        _settling,
-        settleTimeout,
-        'host_maintenance',
-      );
+      // The last read, for a wait that runs out on a Host still working on
+      // its display: that one is told by what the list says of it (below),
+      // not as a Host being set up, which the view would wait for again.
+      var last = desktop;
+      try {
+        desktop = await _observe(
+          token,
+          desktopId,
+          desktop,
+          (value) {
+            last = value;
+            return _settling(value);
+          },
+          settleTimeout,
+          'host_maintenance',
+        );
+      } on BrokerException catch (error) {
+        if (error.code != 'host_maintenance' ||
+            !(last.streamPreparation == StreamPreparation.display ||
+                last.streamPreparation == StreamPreparation.recovery)) {
+          rethrow;
+        }
+        desktop = last;
+      }
     }
     final deadline = now().add(timeout);
     if (!_oneReady(desktop)) {
@@ -490,7 +514,22 @@ class AndroidStreamPreparation {
       if (!desktop.virtualMonitorControl ||
           !desktop.display.supported ||
           desktop.display.stale) {
-        throw const BrokerException('display_not_supported');
+        // The broker's own order for a Host it refuses a stream to (as
+        // streamDisplayRefusal on Windows; nobody signed in comes before the
+        // display, which such a Host reports not ready too): only a Host
+        // that could stream and still offers no count is one without count
+        // control.
+        throw BrokerException(
+          desktop.streamPreparation == StreamPreparation.maintenance
+              ? 'host_maintenance'
+              : desktop.interactiveSession == false
+              ? 'no_interactive_session'
+              : desktop.virtualDisplayReady == false
+              ? 'virtual_display_required'
+              : !desktop.canStream
+              ? 'streaming_unavailable'
+              : 'display_not_supported',
+        );
       }
       var state = await _read(
         () => api.configureDisplays(token, desktopId, 1),

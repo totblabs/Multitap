@@ -13,6 +13,7 @@ import 'package:multitap_client/data/initial_viewport.dart';
 import 'package:multitap_client/data/track_stream.dart';
 import 'package:multitap_client/models/session_cleanup.dart';
 import 'package:multitap_client/models/stream_options.dart';
+import 'package:multitap_client/models/stream_preparation.dart';
 
 import 'android_takeover_context_test.dart' show androidOffer;
 
@@ -508,6 +509,121 @@ void main() {
       }
     },
   );
+
+  // 2026-12-24 on Windows: a connection asked for in the Host's half second
+  // without outputs after a stream, or in its first seconds, ended at once as
+  // display_not_supported. The same list is read here.
+  test('a Host working on its display is waited for, then connected', () async {
+    BrokerDesktop working(StreamPreparation state) => BrokerDesktop(
+      id: 'pve-149',
+      name: 'TESTER',
+      kind: 'vm',
+      description: '',
+      os: 'Windows',
+      status: 'online',
+      canConnect: false,
+      canStream: false,
+      hostConnected: true,
+      interactiveSession: true,
+      virtualDisplayReady: false,
+      streamPreparation: state,
+      display: const VirtualDisplayState(stale: true),
+    );
+    for (final state in [
+      StreamPreparation.display,
+      StreamPreparation.recovery,
+    ]) {
+      var now = DateTime.utc(2026, 12, 24), reads = 0;
+      final api = FakeApi()
+        ..inventory = () async => [++reads < 3 ? working(state) : desktop()];
+      await AndroidStreamPreparation(
+        api: api,
+        authorized: () => true,
+        now: () => now,
+        wait: (duration) async => now = now.add(duration),
+      ).connect('token', 'pve-149', options);
+      expect(reads, 3, reason: '$state');
+      expect(api.calls.last, 'connect', reason: '$state');
+      expect(
+        api.calls.where((call) => call.startsWith('count')),
+        isEmpty,
+        reason: '$state',
+      );
+    }
+    // One that stays so is told, after the wait, by what the list says of
+    // it: a display that stays not ready or needs a repair is not a Host
+    // being set up (which the view would wait for again). One that checks
+    // all that time still is.
+    for (final (state, code) in [
+      (StreamPreparation.display, 'virtual_display_required'),
+      (StreamPreparation.recovery, 'virtual_display_required'),
+      (StreamPreparation.checking, 'host_maintenance'),
+    ]) {
+      var now = DateTime.utc(2026, 12, 24);
+      final began = now;
+      final api = FakeApi()..inventory = () async => [working(state)];
+      await expectLater(
+        AndroidStreamPreparation(
+          api: api,
+          authorized: () => true,
+          now: () => now,
+          wait: (duration) async => now = now.add(duration),
+        ).connect('token', 'pve-149', options),
+        throwsA(isA<BrokerException>().having((e) => e.code, 'code', code)),
+        reason: '$state',
+      );
+      expect(now.difference(began), const Duration(seconds: 15), reason: '$state');
+      expect(api.calls.contains('connect'), isFalse, reason: '$state');
+      expect(
+        api.calls.where((call) => call.startsWith('count')),
+        isEmpty,
+        reason: '$state',
+      );
+    }
+  });
+
+  test('a desktop that offers no count is told by its real reason', () async {
+    BrokerDesktop without({
+      bool canStream = false,
+      bool? interactive = true,
+      bool? ready = true,
+      StreamPreparation? state,
+    }) => BrokerDesktop(
+      id: 'pve-149',
+      name: 'TESTER',
+      kind: 'vm',
+      description: '',
+      os: 'Windows',
+      status: 'online',
+      canConnect: canStream,
+      canStream: canStream,
+      hostConnected: true,
+      interactiveSession: interactive,
+      virtualDisplayReady: ready,
+      streamPreparation: state,
+      display: const VirtualDisplayState(stale: true),
+    );
+    for (final (target, code) in [
+      (without(state: StreamPreparation.locked), 'streaming_unavailable'),
+      (without(ready: false, state: StreamPreparation.verification), 'virtual_display_required'),
+      (without(interactive: false, state: StreamPreparation.session), 'no_interactive_session'),
+      // What a Host sends while Windows is signed out or locked.
+      (without(interactive: false, ready: false), 'no_interactive_session'),
+      (without(interactive: false, ready: false, state: StreamPreparation.locked), 'no_interactive_session'),
+      (without(canStream: true), 'display_not_supported'),
+    ]) {
+      final api = FakeApi()..inventory = () async => [target];
+      await expectLater(
+        AndroidStreamPreparation(
+          api: api,
+          authorized: () => true,
+        ).connect('token', 'pve-149', options),
+        throwsA(isA<BrokerException>().having((e) => e.code, 'code', code)),
+        reason: code,
+      );
+      expect(api.calls, ['inventory'], reason: code);
+    }
+  });
 
   // An offline Host says nothing about display support (as on Windows,
   // prepareStreamDisplayCount): the card says the desktop does not answer.
