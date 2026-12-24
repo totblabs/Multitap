@@ -325,6 +325,7 @@ class BrokerException implements Exception {
     // PC power (pc-power-v1): the broker's and the PC Host's fixed codes.
     'pc_power_unsupported' => l10n.localPcsHostDoesntSupport,
     'pc_wake_unavailable' ||
+    'pc_wake_no_sender' ||
     'wake_timeout' ||
     'wake_send_failed' => l10n.couldntStartLocalPc,
     'machine_locked' => l10n.localPcLockedSoWindows,
