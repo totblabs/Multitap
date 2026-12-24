@@ -19916,6 +19916,24 @@ abstract class AppLocalizations {
   /// In ko, this message translates to:
   /// **'오류 위치'**
   String get faultOffset;
+
+  /// No description provided for @frameRateMatched.
+  ///
+  /// In ko, this message translates to:
+  /// **'FPS 맞춤'**
+  String get frameRateMatched;
+
+  /// No description provided for @frameRateMatchedValue.
+  ///
+  /// In ko, this message translates to:
+  /// **'PC가 그리는 속도에 맞춤 ({rate})'**
+  String frameRateMatchedValue(Object rate);
+
+  /// No description provided for @frameRateLearnedHint.
+  ///
+  /// In ko, this message translates to:
+  /// **'자동은 PC가 그리는 속도에 맞춰 {top} fps까지 올려요.'**
+  String frameRateLearnedHint(Object top);
 }
 
 class _AppLocalizationsDelegate

@@ -19,6 +19,7 @@ import 'data/product_log.dart';
 import 'data/product_updates.dart' show newerProductVersion;
 import 'data/client_build_version.dart';
 import 'data/session_windows.dart';
+import 'data/show_rate_settings.dart';
 import 'data/same_pc.dart';
 import 'data/update_handoff.dart';
 import 'data/window_close_guard.dart';
@@ -80,6 +81,11 @@ Future<void> main(List<String> arguments) async {
       await DecodeSettings.init(DecodeSettings.windows(), adapter: adapter);
     } catch (_) {
       // Hardware decoding stays on (the default) without a readable choice.
+    }
+    try {
+      await ShowRateSettings.init(ShowRateSettings.windows(), adapter: adapter);
+    } catch (_) {
+      // No rate is held without readable records.
     }
   }
   final appearanceSettings = AppearanceSettings.windows();

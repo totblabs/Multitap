@@ -243,19 +243,33 @@ void presenting() {
       require(until([&] { return integer(stats(owner, lease), "decodedFrames") >= int64_t(sent); }), "Burst not decoded");
     };
     const auto counts = [&] { const auto s = stats(owner, lease); return std::pair<int64_t, int64_t>{integer(s, "textureFrames"), integer(s, "skippedDecodedFrames")}; };
+    // show-rate-v1: why a picture was never shown, and how often takes followed a take that left one waiting.
+    struct Shown { int64_t depth, backlog, stale, takes, intervals; double ms; };
+    const auto shown = [&] { const auto s = stats(owner, lease); return Shown{integer(s, "presentLostDepth"), integer(s, "presentLostBacklog"), integer(s, "presentLostStale"), integer(s, "backlogTakes"), integer(s, "backlogIntervals"), number(s, "backlogIntervalMs")}; };
+    const auto start = shown(); const auto startCounts = counts();
     // The first picture, taken: nothing waits.
     burst(1); require(take(registrar), "First take");
     require(integer(stats(owner, lease), "presentDepth") == int64_t(c.depth), "The engine did not take the screen's depth");
     // A burst exactly as deep as the screen allows: every picture is shown, one a take.
     auto before = counts(); burst(c.depth);
+    const auto took = Clock::now();
     for (size_t i = 0; i < c.depth; ++i) require(take(registrar), "Take of a burst");
+    // A take is timed when it follows the one before within 50 ms; a machine that held this loop up that long times fewer.
+    const bool prompt = Clock::now() - took < std::chrono::milliseconds(40);
     auto after = counts();
     require(after.first - before.first == int64_t(c.depth) && after.second == before.second, "A burst the screen can catch up on lost a picture");
+    // All but the last of those takes left a picture waiting, and each take after such a one is timed.
+    auto told = shown();
+    require(told.takes - start.takes == int64_t(c.depth - 1) && told.intervals - start.intervals <= int64_t(c.depth - 1), "Takes that left a picture waiting were not counted");
+    require(!prompt || told.intervals - start.intervals == int64_t(c.depth - 1), "Takes that followed one which left a picture waiting were not timed");
+    require(told.ms - start.ms < 50.0 * double(c.depth - 1) && (!prompt || told.ms > start.ms), "The time between takes under a backlog is not a time of this run");
+    require(told.depth == start.depth && told.backlog == start.backlog && told.stale == start.stale, "A picture was counted as lost though all were shown");
     // Two more than that: the two oldest are dropped, the rest shown.
     before = counts(); burst(c.depth + 2);
     for (size_t i = 0; i < c.depth; ++i) require(take(registrar), "Take of a long burst");
     after = counts();
     require(after.first - before.first == int64_t(c.depth) && after.second - before.second == 2, "A burst deeper than the screen allows was not cut to its newest pictures");
+    require(shown().depth - told.depth == 2 && shown().backlog == told.backlog && shown().stale == told.stale, "Pictures a full queue dropped were not counted as such");
     // A queue that never empties (a picture arrives for every one taken, with the queue full):
     // nothing is dropped while it could still empty, and the take after depth - 1 takes in a
     // row that left pictures waiting goes to the newest, so the wait cannot grow.
@@ -267,6 +281,21 @@ void presenting() {
     require(take(registrar), "The take that cuts a standing backlog");
     after = counts();
     require(after.second - standing.second == int64_t(c.depth - 1), "A standing backlog was not cut to its newest picture");
+    require(shown().backlog - told.backlog == int64_t(c.depth - 1) && shown().stale == told.stale, "Pictures a standing backlog dropped were not counted as such");
+    // A take that comes 50 ms or more after one that left a picture waiting is a pause, not a rate.
+    told = shown(); burst(2); require(take(registrar), "Take before a pause");
+    std::this_thread::sleep_for(std::chrono::milliseconds(60));
+    require(take(registrar), "Take after a pause");
+    require(shown().takes - told.takes == 1 && shown().intervals == told.intervals && shown().ms == told.ms, "A pause was counted as a drawing rate");
+    // Two pictures that waited more than 0.1 s: the older one is too old to show.
+    told = shown(); burst(2);
+    std::this_thread::sleep_for(std::chrono::milliseconds(130));
+    require(take(registrar), "Take of an old picture");
+    require(shown().stale - told.stale == 1 && shown().depth == told.depth && shown().backlog == told.backlog, "A picture that waited too long was not counted as such");
+    // Every skipped picture has exactly one of the three reasons (no lossless republish in this stream).
+    const auto end = shown(); const auto ended = stats(owner, lease);
+    require((end.depth - start.depth) + (end.backlog - start.backlog) + (end.stale - start.stale) == counts().second - startCounts.second, "The reasons do not add up to the skipped pictures");
+    require(integer(ended, "republishedFrames") == 0 && integer(ended, "presentReplaced") == 0, "A republish was counted in a stream without lossless tiles");
     std::cout << "{\"case\":\"presenting\",\"screenHz\":" << c.hz << ",\"depth\":" << c.depth << ",\"burstShownWhole\":true,\"longBurstCut\":2,\"standingBacklogCut\":" << (after.second - before.second) << "}" << std::endl;
   }
 }

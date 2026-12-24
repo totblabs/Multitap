@@ -11523,4 +11523,17 @@ class AppLocalizationsKo extends AppLocalizations {
 
   @override
   String get faultOffset => '오류 위치';
+
+  @override
+  String get frameRateMatched => 'FPS 맞춤';
+
+  @override
+  String frameRateMatchedValue(Object rate) {
+    return 'PC가 그리는 속도에 맞춤 ($rate)';
+  }
+
+  @override
+  String frameRateLearnedHint(Object top) {
+    return '자동은 PC가 그리는 속도에 맞춰 $top fps까지 올려요.';
+  }
 }
