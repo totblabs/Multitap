@@ -219,16 +219,17 @@ try {
     # the Host's service, and the streams above are to run on the process that lived through the installation. The
     # real Host asks Windows not to go to sleep by itself (powercfg lists the request under SYSTEM with the Host's
     # reason), keeps the choice over a restart of its service without anybody asking again, gives the request back
-    # when the switch is turned off, and takes a choice made in Host settings without a restart.
+    # when the switch is turned off, and takes a choice made in Host settings without a restart. The removal below
+    # then follows a restarted service in this run; the runs with an update remove the process that streamed.
     if ($connected -and -not $From -and $hostVersion -ge [version]'1.1.101') { $null = Step 'awake' {
       $listed = { @(@(& powercfg.exe /requests) -match 'Multitap Host') }
       $file = Join-Path $env:ProgramData 'Multitap\Host\private\host-awake.json'
-      # The Host appends to its record while this reads it: opened so that both may.
-      $lines = { param($path) $stream = New-Object IO.FileStream $path, 'Open', 'Read', 'ReadWrite'; try { (New-Object IO.StreamReader $stream).ReadToEnd() -split "`n" } finally { $stream.Dispose() } }
+      # The Host appends to its record and renames a full one while this reads it: opened so that it may.
+      $lines = { param($path) $stream = New-Object IO.FileStream $path, 'Open', 'Read', 'ReadWrite,Delete'; try { (New-Object IO.StreamReader $stream).ReadToEnd() -split "`n" } finally { $stream.Dispose() } }
       $rows = { @(Get-ChildItem (Join-Path $env:ProgramData 'Multitap') -Recurse -Filter 'events*.jsonl' -ErrorAction SilentlyContinue | ForEach-Object { & $lines $_.FullName } | Where-Object { $_ -match '"action":289\b' }) }
       # The question as the server asks it. One that got no answer within the server's 5 s is asked again and counted.
       $asks = @{ on = 0; off = 0 }
-      $ask = { param($want) $word = if ($want) { 'on' } else { 'off' }; Wait-For "the Host's answer to $word" 40 { $asks[$word]++; $v = Invoke-RestMethod -Method Post "$control/awake?on=$([int]$want)"; if ($v.step -eq 'awake' -and $v.answer) { $v } } }
+      $ask = { param($want) $word = if ($want) { 'on' } else { 'off' }; Wait-For "the Host's answer to $word" 40 { $v = Invoke-RestMethod -Method Post "$control/awake?on=$([int]$want)"; if ($v.step -eq 'awake') { $asks[$word]++; if ($v.answer) { $v } } } }
       $told = { param($want, $what) Wait-For $what 40 { $v = Invoke-RestMethod "$control/awake"; if ($v.connected -and $v.told -eq $want) { $v } } }
       $before = & $listed; if ($before) { throw "a request before anybody asked: $($before -join ' | ')" }
       $on = & $ask $true
@@ -257,8 +258,9 @@ try {
       if ($unset.keepAwake.enabled -ne $false -or $unset.keepAwake.serviceTold -ne $true) { throw "Host settings did not turn it off: $($unset | ConvertTo-Json -Compress -Depth 6)" }
       $null = Wait-For 'the request given back' 30 { -not (& $listed) }
       $null = & $told $false 'the server told that it is off'
+      $null = Wait-For 'the row of the change back at the PC' 20 { $v = @(& $rows | Where-Object { $_ -match '"stage":4\b' }); if ($v) { $v } }
       $saved = [IO.File]::ReadAllText($file); if ($saved -ne '{"awake":false}') { throw "the file says: $saved" }
-      [ordered]@{ held = @($held).Count; afterRestart = @($again).Count; fromSettings = @($local).Count; told = $back.told; asksOn = $asks.on; asksOff = $asks.off; rows = @(& $rows).Count; request = "$($held | Select-Object -First 1)" }
+      [ordered]@{ held = @($held).Count; afterRestart = @($again).Count; fromSettings = @($local).Count; told = $back.told; asksOn = $asks.on; asksOff = $asks.off; rows = $(try { @(& $rows).Count } catch { -1 }); request = "$($held | Select-Object -First 1)" }
     } }
     # Read before the removal takes them away.
     try { (Invoke-Host @{ action = 'logs' } 30) | ConvertTo-Json -Depth 8 | Set-Content (Join-Path $Out 'host-log.json') -Encoding UTF8 } catch { "no Host log: $_" }

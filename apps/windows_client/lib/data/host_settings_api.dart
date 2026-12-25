@@ -318,6 +318,8 @@ String hostTransportFailure(String value) {
     'broker_health_failed' ||
     'broker_health_too_large' ||
     'broker_incompatible' => l10n.couldntVerifyMultitapServerResponse,
+    // 절전하지 않기: the choice could not be written (host_awake_store.hpp).
+    'host_awake_save_failed' => l10n.couldntSaveKeepAwake,
     _ => value,
   };
 }

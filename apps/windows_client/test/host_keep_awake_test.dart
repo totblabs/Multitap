@@ -27,7 +27,12 @@ class _Host extends FakeHostSettings {
   ]) async {
     if (action != 'setKeepAwake') return super.request(action, fields);
     requests.add({'action': action, ...fields});
-    if (refuse) throw const HostSettingsException('host_awake_save_failed');
+    // The helper's error as the real transport hands it on (NativeHostSettingsApi).
+    if (refuse) {
+      throw HostSettingsException(
+        hostTransportFailure('host_awake_save_failed'),
+      );
+    }
     final reply =
         answer ?? {'enabled': fields['enabled'], 'serviceTold': true};
     // The next status says what the file holds, as the real helper's does.
@@ -142,6 +147,9 @@ void main() {
     await t.tap(find.byKey(toggle));
     await t.pumpAndSettle();
     expect(find.byKey(const Key('host-result-dialog')), findsOneWidget);
+    // In words, not as the helper's code.
+    expect(find.textContaining('절전하지 않기를 저장하지 못했어요'), findsWidgets);
+    expect(find.textContaining('host_awake_save_failed'), findsNothing);
     expect(shown(t), '켜짐');
     expect(label(t), '끄기');
   });
