@@ -329,7 +329,8 @@ internal class AndroidSaveStore(private val context: android.content.Context, pr
     @androidx.annotation.RequiresApi(29)
     private inner class Stored(path: String, private val name: String) : SaveTarget {
         private val resolver = context.contentResolver
-        // The media store numbers a name that is taken, up to (31); from there on the time makes it another one.
+        // The media store numbers a name that is taken, up to (31); from there on the time makes it another one. Android 10 gives the name
+        // here, a later one as the file is finished.
         private val place: Uri = (try { insert(path, name) } catch (_: Exception) { null }) ?: insert(path, stamped(name)) ?: throw SharedFailure("clipboard_write_failed")
         private val out: OutputStream = try { resolver.openOutputStream(place, "w") ?: throw SharedFailure("clipboard_write_failed") }
             catch (failure: Exception) { remove(); throw failure }
@@ -345,7 +346,11 @@ internal class AndroidSaveStore(private val context: android.content.Context, pr
         override fun discard() { try { out.close() } catch (_: Exception) {}; remove() }
         override fun finish(): SavedFile {
             out.close()
-            if (resolver.update(place, ContentValues().apply { put(MediaStore.MediaColumns.IS_PENDING, 0) }, null, null) < 1) throw SharedFailure("clipboard_write_failed")
+            val whole = ContentValues().apply { put(MediaStore.MediaColumns.IS_PENDING, 0) }
+            val there = try { resolver.update(place, whole, null, null) } catch (_: IllegalStateException) {
+                resolver.update(place, whole.apply { put(MediaStore.MediaColumns.DISPLAY_NAME, stamped(name)) }, null, null)
+            }
+            if (there < 1) throw SharedFailure("clipboard_write_failed")
             // The name it got: another file may have had this one.
             val called = try {
                 resolver.query(place, arrayOf(MediaStore.MediaColumns.DISPLAY_NAME), null, null, null)?.use { if (it.moveToFirst()) it.getString(0) else null }
