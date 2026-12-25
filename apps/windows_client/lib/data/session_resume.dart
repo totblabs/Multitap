@@ -19,6 +19,13 @@ const sessionResumeProtocol = 'session-resume-v1';
 /// From the moment the connection stands: the broker answers in one round trip.
 const resumeAnswerWithin = Duration(seconds: 4);
 
+/// The pause between two dials of a resume, [since] its window began. The
+/// picture stands still until the broker answers again. A server update leaves
+/// about a second without one since 1.2.105, and pauses that grow to a second
+/// themselves would add half of that again (0.4 to 0.7 s, field 12-24).
+Duration resumeDialPause(Duration since) =>
+    Duration(milliseconds: since < const Duration(seconds: 8) ? 250 : 500);
+
 /// Whether [error] is the broker's word that the session is gone. A proxy
 /// without its server (502, 503, 504) says nothing about it.
 bool resumeRefused(Object error) =>

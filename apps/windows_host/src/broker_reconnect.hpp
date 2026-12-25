@@ -24,12 +24,21 @@
 // through. Since Host 1.1.55 keeps a stream through such a loss, its picture
 // stayed dark those 2 s for nothing. Every other end (a close frame, a refused
 // capabilities ACK, a control message that failed) keeps the released fixed 2 s.
+//
+// A Host that keeps a stream for the next channel (host_resume.hpp) takes steps
+// of its own: heldMs, for as long as the app waits as well. The picture stands
+// still until both are back. A broker update is without a broker for little more
+// than a second since 1.2.105, and steps of 1 s would add up to another one
+// (field, updates of 12-24 and 12-25: the apps 0.4 to 0.7 s after the new broker
+// listened, the Hosts up to 2.6 s, after they had gone on to the 2 s).
 #include <string_view>
 namespace host {
 class BrokerReconnectWait {
  public:
   static constexpr uint32_t normalMs = 2000;
   static constexpr std::array<uint32_t, 6> restartMs{250, 500, 1000, 1000, 1000, 1000};
+  static constexpr uint32_t heldMs = 250, heldLateMs = 500;
+  static constexpr size_t heldDials = 32, heldLateDials = 14;
   static constexpr uint64_t rearmMs = 45000;
   static constexpr size_t sequences = 3;
   // How long a dial may wait for the answer to its connection request. WinHTTP counts this in steps of 4 s (measured
@@ -39,12 +48,13 @@ class BrokerReconnectWait {
   // accepts and then stays silent; that wait is the receive timeout, which is left alone.
   static constexpr uint32_t normalConnectMs = 8000, fastConnectMs = 2000;
   // The channel, or a dial, ended. fast: the broker said it restarts, or the
-  // channel was lost (hostChannelLost). random: any value (the jitter). The
-  // wait in milliseconds.
-  uint32_t next(bool fast, uint64_t nowMs, uint32_t random) {
+  // channel was lost (hostChannelLost). random: any value (the jitter). held: a
+  // stream waits for the next channel. The wait in milliseconds.
+  uint32_t next(bool fast, uint64_t nowMs, uint32_t random, bool held = false) {
     if (fast && !fast_ && (armed_ < sequences || nowMs - armedAt_[armed_ % sequences] >= rearmMs)) { armedAt_[armed_++ % sequences] = nowMs; fast_ = true; step_ = 0; }
-    if (!fast_ || step_ >= restartMs.size()) { fast_ = false; return normalMs; }
-    const uint32_t base = restartMs[step_++];
+    if (!fast_ || step_ >= (held ? heldDials + heldLateDials : restartMs.size())) { fast_ = false; return normalMs; }
+    const uint32_t base = !held ? restartMs[step_] : step_ < heldDials ? heldMs : heldLateMs;
+    ++step_;
     return base * 4 / 5 + uint32_t(uint64_t(random % 1001) * (base * 2 / 5) / 1000);
   }
   // The channel is up again: a restart sequence is over.

@@ -31,7 +31,7 @@ async function app(t){
   if(url==='/api/v1/downloads')return response({releases:[]});
   if(path==='/session')return response({user,csrfToken:'fixture-csrf'});
   if(path==='/inventory')return response(inventory(user.id));
-  if(path==='/server-info')return response(typeof current==='function'?current():current);
+  if(path==='/server-info')return response(typeof current==='function'?await current():current);
   if(path==='/server-update/check')return response(checkStatus===202?{accepted:true}:{error:'server_update_unavailable'},checkStatus);
   if(path==='/proxmox/status'||path==='/proxmox/sync')return response({proxmox:{configured:false}});
   return response({sessions:[],hosts:[],events:[],requests:[],pendingCount:0});
@@ -87,6 +87,20 @@ test('the answer waits for a check that is still under way and is said once', as
  h.qa.notice('');await h.qa.loadServerInfo();await h.settle();
  assert.equal(h.said(),null,'a later read of the page says nothing');
  t.mock.timers.reset();
+});
+
+test('a read that was under way when the check was asked for is not its answer', async t => {
+ const h=await app(t);let answerOld,reads=0;
+ h.setInfo(()=>++reads<2?new Promise(done=>{answerOld=done;}):info({state:'available',latest:latest('1.2.104'),releaseId:'a'.repeat(64)}));
+ const old=h.qa.loadServerInfo();await h.settle();
+ assert.equal(reads,1);assert.equal(h.qa.state.serverInfoLoading,true);
+ await h.qa.checkServerUpdate();await h.settle();
+ assert.equal(reads,2,'the page is read again after the check was accepted');
+ const found={text:h.qa.t('app.checkedNew',{version:'1.2.104'}),error:false};
+ assert.deepEqual(h.said(),found);
+ answerOld(info({state:'current',latest:latest('1.2.103')}));await old;await h.settle();
+ assert.deepEqual(h.said(),found,'the older read says nothing');
+ assert.equal(h.qa.state.serverInfo.update.state,'available');assert.equal(h.qa.state.serverInfoLoading,false);
 });
 
 test('reading the page without a press says nothing', async t => {

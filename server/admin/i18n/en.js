@@ -2621,7 +2621,7 @@ export default {
   "system.40": "The update couldn't finish, so the previous version and data were restored.",
   "system.41": "Couldn't confirm the automatic restore. Check the server operation log.",
   "system.42": "The update couldn't finish. Check again.",
-  "system.43": "Runs in order: backup → apply → restart → status check. Open desktops pause for a few seconds and go on.",
+  "system.43": "Backs up the data, moves to the new version and checks that it answers. Open desktops pause for a few seconds and go on.",
   "system.44": "The update service for this installation is not connected.",
   "system.45": "To look up new versions and changes, connect an update channel at install.",
   "system.46": " update steps",
