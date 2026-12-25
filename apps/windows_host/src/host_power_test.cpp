@@ -8,6 +8,8 @@
 // a second (host-awake-v1: what a film player holds while it plays).
 #include "host_power.hpp"
 #include <powrprof.h>
+#include <algorithm>
+#include <atomic>
 #include <chrono>
 #include <fstream>
 #include <iostream>
@@ -356,6 +358,34 @@ int main() {
       require(power.again().has_value() && !power.again(), "a later change is told again, once");
       (void)power.hello(); on = false;
       require(!power.again(), "a new channel's broker must answer again first");
+    }
+    // The telling order, with the real watcher thread: a look that read "off" while an app's request was being
+    // answered "on" must not tell the broker "off" after that answer.
+    {
+      std::atomic<bool> on{false}, armed{false}, entered{false}, answeredOn{false}; std::mutex guard; std::vector<std::string> sent;
+      const auto here = std::this_thread::get_id();
+      host::HostPowerEnvironment environment{[](bool) -> DWORD { return ERROR_SUCCESS; }, [] { return std::vector<host::WakeAdapter>{{"D8:BB:C1:12:34:56", true, true, "{wired}"}}; }};
+      environment.awake = [&] {
+        const bool value = on.load();
+        if (std::this_thread::get_id() != here && armed.exchange(false)) {
+          // The watcher has read "off": the answer to "on" may pass it now, if anything lets it.
+          entered = true;
+          for (int i = 0; i < 300 && !answeredOn; ++i) std::this_thread::sleep_for(std::chrono::milliseconds(1));
+        }
+        return value;
+      };
+      environment.setAwake = [&on](bool want) -> const char* { on = want; return ""; };
+      host::HostPower power{environment, [&](const std::string& message) { std::lock_guard lock(guard); sent.push_back(message); }, std::chrono::milliseconds(5)};
+      (void)power.hello(); power.ready();
+      armed = true;
+      for (int i = 0; i < 3000 && !entered; ++i) std::this_thread::sleep_for(std::chrono::milliseconds(1));
+      require(entered, "the watcher looks by itself");
+      power.awake(set("true")); answeredOn = true;
+      std::this_thread::sleep_for(std::chrono::milliseconds(80));
+      power.stop();
+      std::lock_guard lock(guard);
+      require(!sent.empty() && sent.front() == answered(true, ""), "the request is answered with what holds");
+      require(std::none_of(sent.begin(), sent.end(), [](const std::string& message) { return message.find("\"enabled\":false") != std::string::npos; }), "nothing read before the answer is told after it");
     }
     Fixture plain;
     require(plain.power.hello().find("\"awake\"") == std::string::npos, "a Host that cannot keep its machine awake does not say it can");

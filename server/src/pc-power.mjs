@@ -360,7 +360,9 @@ export class PcPower {
   // Host channel events from the relay: a Host that comes back ends a wake.
   hostEvent(desktopId, kind) {
     // A Host that went away answers no choice.
-    if (kind === 'disconnected') { this.awakeWaits.get(desktopId)?.settle(null); this.awakeLate.delete(desktopId); }
+    if (kind === 'disconnected') this.awakeWaits.get(desktopId)?.settle(null);
+    // A new channel or none: the Host object a late answer could come from is gone.
+    if (kind === 'disconnected' || kind === 'connected') this.awakeLate.delete(desktopId);
     const operation = this.operations.get(desktopId);
     if (!operation) return;
     if (kind === 'connected' && operation.action === 'start' && active(operation)) {
