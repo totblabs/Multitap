@@ -11,6 +11,7 @@
 #include <fstream>
 #include <functional>
 #include <iostream>
+#include <mutex>
 #include <string>
 #include <thread>
 #include <vector>
@@ -19,6 +20,8 @@ using Clock = std::chrono::steady_clock;
 static long long since(Clock::time_point t) { return std::chrono::duration_cast<std::chrono::milliseconds>(Clock::now() - t).count(); }
 static CLIPFORMAT fmt(const wchar_t* n) { return CLIPFORMAT(RegisterClipboardFormatW(n)); }
 struct File { std::wstring name; std::string body; };
+static Clock::time_point began0 = Clock::now();
+static void say(const std::string& what) { static std::mutex m; std::lock_guard l(m); std::cout << "    " << since(began0) << " ms: " << what << std::endl; }
 static HGLOBAL global(const void* data, size_t size) { HGLOBAL g = GlobalAlloc(GMEM_MOVEABLE, size); memcpy(GlobalLock(g), data, size); GlobalUnlock(g); return g; }
 class Data final : public IDataObject, public IDataObjectAsyncCapability {
  public:
@@ -32,10 +35,10 @@ class Data final : public IDataObject, public IDataObjectAsyncCapability {
   STDMETHODIMP GetData(FORMATETC* f, STGMEDIUM* m) override {
     if (!known(f)) return DV_E_FORMATETC; *m = {}; m->tymed = TYMED_HGLOBAL;
     if (f->cfFormat == fmt(CFSTR_PREFERREDDROPEFFECT)) { DWORD copy = DROPEFFECT_COPY; m->hGlobal = global(&copy, sizeof copy); return S_OK; }
-    if (f->cfFormat == fmt(CFSTR_FILEDESCRIPTORW)) { ++descriptors; std::vector<BYTE> b(sizeof(UINT) + files.size() * sizeof(FILEDESCRIPTORW)); auto* g = reinterpret_cast<FILEGROUPDESCRIPTORW*>(b.data()); g->cItems = UINT(files.size());
+    if (f->cfFormat == fmt(CFSTR_FILEDESCRIPTORW)) { if (!descriptors) say("the list is read"); ++descriptors; std::vector<BYTE> b(sizeof(UINT) + files.size() * sizeof(FILEDESCRIPTORW)); auto* g = reinterpret_cast<FILEGROUPDESCRIPTORW*>(b.data()); g->cItems = UINT(files.size());
       for (size_t i = 0; i < files.size(); ++i) { auto& d = g->fgd[i]; d.dwFlags = FD_FILESIZE | FD_ATTRIBUTES | FD_PROGRESSUI | FD_UNICODE; d.dwFileAttributes = FILE_ATTRIBUTE_NORMAL; d.nFileSizeLow = DWORD(files[i].body.size()); wcscpy_s(d.cFileName, files[i].name.c_str()); }
       m->hGlobal = global(b.data(), b.size()); return S_OK; }
-    if (f->lindex < 0 || size_t(f->lindex) >= files.size()) return DV_E_LINDEX; ++contents; const auto& body = files[f->lindex].body; m->tymed = TYMED_ISTREAM; m->pstm = SHCreateMemStream(reinterpret_cast<const BYTE*>(body.data()), UINT(body.size())); return m->pstm ? S_OK : E_OUTOFMEMORY; }
+    if (f->lindex < 0 || size_t(f->lindex) >= files.size()) return DV_E_LINDEX; say("file " + std::to_string(f->lindex) + " is read"); ++contents; const auto& body = files[f->lindex].body; m->tymed = TYMED_ISTREAM; m->pstm = SHCreateMemStream(reinterpret_cast<const BYTE*>(body.data()), UINT(body.size())); return m->pstm ? S_OK : E_OUTOFMEMORY; }
   STDMETHODIMP GetDataHere(FORMATETC*, STGMEDIUM*) override { return E_NOTIMPL; }
   STDMETHODIMP GetCanonicalFormatEtc(FORMATETC*, FORMATETC* o) override { o->ptd = nullptr; return E_NOTIMPL; }
   STDMETHODIMP SetData(FORMATETC*, STGMEDIUM* m, BOOL release) override { if (release) ReleaseStgMedium(m); return S_OK; }
@@ -45,9 +48,9 @@ class Data final : public IDataObject, public IDataObjectAsyncCapability {
   STDMETHODIMP EnumDAdvise(IEnumSTATDATA**) override { return OLE_E_ADVISENOTSUPPORTED; }
   STDMETHODIMP SetAsyncMode(BOOL) override { return S_OK; }
   STDMETHODIMP GetAsyncMode(BOOL* on) override { *on = TRUE; return S_OK; }
-  STDMETHODIMP StartOperation(IBindCtx*) override { operating = true; ++began; return S_OK; }
+  STDMETHODIMP StartOperation(IBindCtx*) override { say("the target copies in the background"); operating = true; ++began; return S_OK; }
   STDMETHODIMP InOperation(BOOL* in) override { *in = operating; return S_OK; }
-  STDMETHODIMP EndOperation(HRESULT, IBindCtx*, DWORD) override { operating = false; ++ended; return S_OK; }
+  STDMETHODIMP EndOperation(HRESULT, IBindCtx*, DWORD) override { say("the target has finished"); operating = false; ++ended; return S_OK; }
 };
 class Source final : public IDropSource {
  public:
@@ -55,8 +58,8 @@ class Source final : public IDropSource {
   STDMETHODIMP QueryInterface(REFIID id, void** out) override { if (id == IID_IUnknown || id == IID_IDropSource) { *out = this; AddRef(); return S_OK; } *out = nullptr; return E_NOINTERFACE; }
   STDMETHODIMP_(ULONG) AddRef() override { return ++refs; }
   STDMETHODIMP_(ULONG) Release() override { return --refs; }
-  STDMETHODIMP QueryContinueDrag(BOOL, DWORD keys) override { ++asked; lastKeys = keys; return asked >= needed ? DRAGDROP_S_DROP : S_OK; }
-  STDMETHODIMP GiveFeedback(DWORD e) override { effect = e; feedback = true; return DRAGDROP_S_USEDEFAULTCURSORS; }
+  STDMETHODIMP QueryContinueDrag(BOOL, DWORD keys) override { if (asked < 4) say("asked whether to go on, keys " + std::to_string(keys)); ++asked; lastKeys = keys; return asked >= needed ? DRAGDROP_S_DROP : S_OK; }
+  STDMETHODIMP GiveFeedback(DWORD e) override { if (e != effect || !feedback) say("feedback " + std::to_string(e)); effect = e; feedback = true; return DRAGDROP_S_USEDEFAULTCURSORS; }
 };
 static void pump(int ms, const std::function<bool()>& done) { const auto start = Clock::now(); MSG m; while (since(start) < ms && !done()) { while (PeekMessageW(&m, nullptr, 0, 0, PM_REMOVE)) { TranslateMessage(&m); DispatchMessageW(&m); } Sleep(5); } }
 static void move(int x, int y) { INPUT i{}; i.type = INPUT_MOUSE; const int w = GetSystemMetrics(SM_CXVIRTUALSCREEN), h = GetSystemMetrics(SM_CYVIRTUALSCREEN); i.mi.dx = LONG((double(x - GetSystemMetrics(SM_XVIRTUALSCREEN)) + 0.5) * 65536 / w); i.mi.dy = LONG((double(y - GetSystemMetrics(SM_YVIRTUALSCREEN)) + 0.5) * 65536 / h); i.mi.dwFlags = MOUSEEVENTF_MOVE | MOUSEEVENTF_ABSOLUTE | MOUSEEVENTF_VIRTUALDESK; SendInput(1, &i, sizeof i); }
@@ -68,8 +71,8 @@ static bool drop(const char* where, int how, POINT at, const std::vector<File>& 
   auto* data = new Data(files); Source source; source.needed = how == 0 ? 1 : 2; HWND own = nullptr;
   if (how == 2) { own = CreateWindowExW(WS_EX_TOOLWINDOW | WS_EX_TOPMOST | WS_EX_LAYERED | WS_EX_NOACTIVATE, L"STATIC", L"drag", WS_POPUP, now.x - 8, now.y - 8, 16, 16, nullptr, nullptr, GetModuleHandleW(nullptr), nullptr); SetLayeredWindowAttributes(own, 0, 1, LWA_ALPHA); ShowWindow(own, SW_SHOWNOACTIVATE); pump(60, [] { return false; }); button(true); pump(60, [] { return false; }); ShowWindow(own, SW_HIDE); }
   std::atomic<bool> running{true};
-  std::thread nudge([&] { if (how == 0) { Sleep(2500); if (running) { std::cout << "  (nothing happened for 2.5 s: moved by a pixel) "; } } else Sleep(40); for (int i = 0; running && i < 400; ++i) { move(at.x + (i & 1), at.y); Sleep(20); } });
-  DWORD effect = 0; const auto start = Clock::now(); const HRESULT hr = DoDragDrop(data, &source, DROPEFFECT_COPY, &effect); const auto took = since(start); running = false; nudge.join();
+  std::thread nudge([&] { if (how == 0) { Sleep(2500); if (running) { say("nothing happened for 2.5 s: moved by a pixel"); } } else Sleep(40); for (int i = 0; running && i < 400; ++i) { move(at.x + (i & 1), at.y); Sleep(20); } });
+  say("DoDragDrop"); DWORD effect = 0; const auto start = Clock::now(); const HRESULT hr = DoDragDrop(data, &source, DROPEFFECT_COPY, &effect); say("DoDragDrop returned"); const auto took = since(start); running = false; nudge.join();
   if (how == 2) { button(false); }
   pump(8000, [&] { return arrived() && !data->operating; }); const bool ok = arrived();
   std::cout << (ok ? "PASS " : "FAIL ") << where << " how=" << how << " under=" << name(under) << " DoDragDrop=0x" << std::hex << (unsigned long)hr << std::dec << " effect=" << effect << " in " << took << " ms, asked " << source.asked << " keys " << source.lastKeys << " feedback " << source.effect << ", descriptor read " << data->descriptors << "x, contents " << data->contents << "x, async " << data->began << "/" << data->ended << ", all in " << since(start) << " ms, button now " << ((GetAsyncKeyState(VK_LBUTTON) & 0x8000) != 0) << std::endl;
@@ -101,22 +104,36 @@ static HWND explorer(const fs::path& folder) {
     if (s.found) { Sleep(1500); return s.found; } } return nullptr;
 }
 static bool same(const fs::path& p, const std::string& body) { std::ifstream f(p, std::ios::binary); if (!f) return false; std::string s((std::istreambuf_iterator<char>(f)), {}); return s == body; }
+static void picture(const fs::path& to) {
+  const int w = GetSystemMetrics(SM_CXSCREEN), h = GetSystemMetrics(SM_CYSCREEN); HDC screen = GetDC(nullptr), dc = CreateCompatibleDC(screen); HBITMAP bmp = CreateCompatibleBitmap(screen, w, h); HGDIOBJ old = SelectObject(dc, bmp); BitBlt(dc, 0, 0, w, h, screen, 0, 0, SRCCOPY | CAPTUREBLT); SelectObject(dc, old);
+  BITMAPINFOHEADER i{sizeof i, w, -h, 1, 24, BI_RGB, 0, 0, 0, 0, 0}; std::vector<char> bits(size_t((w * 3 + 3) / 4 * 4) * h); GetDIBits(dc, bmp, 0, h, bits.data(), reinterpret_cast<BITMAPINFO*>(&i), DIB_RGB_COLORS);
+  BITMAPFILEHEADER head{0x4d42, DWORD(sizeof head + sizeof i + bits.size()), 0, 0, DWORD(sizeof head + sizeof i)}; std::ofstream o(to, std::ios::binary); o.write(reinterpret_cast<char*>(&head), sizeof head); o.write(reinterpret_cast<char*>(&i), sizeof i); o.write(bits.data(), bits.size()); DeleteObject(bmp); DeleteDC(dc); ReleaseDC(nullptr, screen);
+}
+static const fs::path root = L"C:\\drop-probe";
+static int one(const std::wstring& target, int how) {
+  OleInitialize(nullptr); const std::string n = std::to_string(how); const std::wstring wn = std::to_wstring(how);
+  if (target == L"folder") {
+    HWND cabinet = FindWindowW(L"CabinetWClass", nullptr); if (!cabinet) { say("no folder window"); return 9; } SetWindowPos(cabinet, HWND_TOP, 40, 40, 900, 560, SWP_SHOWWINDOW); Sleep(400); RECT r{}; GetWindowRect(cabinet, &r);
+    const std::string big(3 * 1024 * 1024 + 17, 'x'); const std::wstring a = L"가나다 " + wn + L".txt", b = L"big " + wn + L".bin"; const fs::path to = root / L"Folder window";
+    return drop("Explorer folder", how, {r.left + (r.right - r.left) * 3 / 4, r.top + (r.bottom - r.top) * 3 / 4}, {{a, "hello " + n}, {b, big}}, [&] { return same(to / a, "hello " + n) && same(to / b, big); }) ? 0 : 1; }
+  if (target == L"desktop") { PWSTR d = nullptr; SHGetKnownFolderPath(FOLDERID_Desktop, 0, nullptr, &d); const fs::path desktop = d; CoTaskMemFree(d); const std::wstring a = L"desk " + wn + L".txt";
+    return drop("the desktop", how, {GetSystemMetrics(SM_CXSCREEN) - 60, GetSystemMetrics(SM_CYSCREEN) / 2 + 200}, {{a, "desk"}}, [&] { return same(desktop / a, "desk"); }) ? 0 : 1; }
+  const bool takes = target == L"window"; const fs::path out = root / (target + wn + L".txt"); wchar_t self[MAX_PATH]; GetModuleFileNameW(nullptr, self, MAX_PATH);
+  std::wstring line = L"\"" + std::wstring(self) + L"\" --window \"" + out.wstring() + L"\"" + (takes ? L"" : L" refuses"); STARTUPINFOW si{sizeof si}; PROCESS_INFORMATION pi{}; CreateProcessW(nullptr, line.data(), nullptr, nullptr, FALSE, 0, nullptr, nullptr, &si, &pi); Sleep(1200);
+  const bool ok = drop(takes ? "another program" : "a program that refuses", how, {640, 420}, {{L"one.txt", "window " + n}}, [&] { return same(out, "window " + n); }); TerminateProcess(pi.hProcess, 0); return ok ? 0 : 1;
+}
 int wmain(int argc, wchar_t** argv) {
-  SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
+  SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2); std::cout << std::unitbuf;
   if (argc > 2 && !wcscmp(argv[1], L"--window")) return window(argv[2], argc < 4);
-  OleInitialize(nullptr); int failed = 0; const fs::path root = L"C:\\drop-probe"; fs::remove_all(root); fs::create_directories(root / L"Folder window");
-  std::cout << "screen " << GetSystemMetrics(SM_CXSCREEN) << "x" << GetSystemMetrics(SM_CYSCREEN) << ", shell window " << (GetShellWindow() ? name(GetShellWindow()) : "none") << std::endl;
-  const std::string big(3 * 1024 * 1024 + 17, 'x');
-  HWND cabinet = explorer(root / L"Folder window"); std::cout << "explorer window " << (cabinet ? "open" : "none") << std::endl;
-  if (cabinet) { SetWindowPos(cabinet, HWND_TOP, 40, 40, 900, 560, SWP_SHOWWINDOW); Sleep(700); RECT r{}; GetWindowRect(cabinet, &r); const POINT at{r.left + (r.right - r.left) * 3 / 4, r.top + (r.bottom - r.top) * 3 / 4};
-    for (int how = 0; how < 3; ++how) { const std::wstring a = L"가나다 " + std::to_wstring(how) + L".txt", b = L"big " + std::to_wstring(how) + L".bin"; failed += !drop("Explorer folder", how, at, {{a, "hello " + std::to_string(how)}, {b, big}}, [&] { return same(root / L"Folder window" / a, "hello " + std::to_string(how)) && same(root / L"Folder window" / b, big); }); }
-    PostMessageW(cabinet, WM_CLOSE, 0, 0); Sleep(500); }
-  wchar_t self[MAX_PATH]; GetModuleFileNameW(nullptr, self, MAX_PATH);
-  for (int takes = 1; takes >= 0; --takes) {
-    const fs::path out = root / (takes ? L"window.txt" : L"refused.txt"); std::wstring line = L"\"" + std::wstring(self) + L"\" --window \"" + out.wstring() + L"\"" + (takes ? L"" : L" refuses"); STARTUPINFOW si{sizeof si}; PROCESS_INFORMATION pi{}; CreateProcessW(nullptr, line.data(), nullptr, nullptr, FALSE, 0, nullptr, nullptr, &si, &pi); Sleep(1500);
-    for (int how = 0; how < 3; ++how) { fs::remove(out); const std::string body = "window " + std::to_string(how); const bool ok = drop(takes ? "another program" : "a program that refuses (FAIL is right)", how, {640, 420}, {{L"one.txt", body}}, [&] { return same(out, body); }); failed += takes ? !ok : ok; }
-    TerminateProcess(pi.hProcess, 0); CloseHandle(pi.hThread); CloseHandle(pi.hProcess); Sleep(300); }
-  PWSTR d = nullptr; SHGetKnownFolderPath(FOLDERID_Desktop, 0, nullptr, &d); const fs::path desktop = d; CoTaskMemFree(d); if (HWND tray = FindWindowW(L"Shell_TrayWnd", nullptr)) (void)tray;
-  for (int how = 0; how < 3; ++how) { const std::wstring a = L"desk " + std::to_wstring(how) + L".txt"; const bool ok = drop("the desktop", how, {GetSystemMetrics(SM_CXSCREEN) - 200, GetSystemMetrics(SM_CYSCREEN) / 2}, {{a, "desk"}}, [&] { return same(desktop / a, "desk"); }); if (GetShellWindow()) failed += !ok; }
-  std::cout << (failed ? "FAILED " : "ALL ") << failed << std::endl; return failed ? 1 : 0;
+  if (argc > 3 && !wcscmp(argv[1], L"--one")) return one(argv[2], _wtoi(argv[3]));
+  OleInitialize(nullptr); fs::remove_all(root); fs::create_directories(root / L"Folder window"); wchar_t self[MAX_PATH]; GetModuleFileNameW(nullptr, self, MAX_PATH);
+  say("screen " + std::to_string(GetSystemMetrics(SM_CXSCREEN)) + "x" + std::to_string(GetSystemMetrics(SM_CYSCREEN)) + ", shell window " + (GetShellWindow() ? name(GetShellWindow()) : "none"));
+  say(std::string("explorer window ") + (explorer(root / L"Folder window") ? "open" : "none")); picture(root / L"start.bmp"); std::string table;
+  for (const wchar_t* target : {L"window", L"refuses", L"folder", L"desktop"}) for (int how = 0; how < 3; ++how) {
+    std::string label; for (const wchar_t* p = target; *p; ++p) label += char(*p); label += " how=" + std::to_string(how); say("== " + label);
+    std::wstring line = L"\"" + std::wstring(self) + L"\" --one " + target + L" " + std::to_wstring(how); STARTUPINFOW si{sizeof si}; PROCESS_INFORMATION pi{}; CreateProcessW(nullptr, line.data(), nullptr, nullptr, TRUE, 0, nullptr, nullptr, &si, &pi);
+    std::string result; if (WaitForSingleObject(pi.hProcess, 20000) == WAIT_TIMEOUT) { picture(root / (std::wstring(target) + std::to_wstring(how) + L"-stuck.bmp")); TerminateProcess(pi.hProcess, 99); button(false); result = "STUCK"; }
+    else { DWORD code = 0; GetExitCodeProcess(pi.hProcess, &code); result = code == 0 ? "PASS" : code == 1 ? "FAIL" : "exit " + std::to_string(code); if (code) picture(root / (std::wstring(target) + std::to_wstring(how) + L"-fail.bmp")); }
+    CloseHandle(pi.hThread); CloseHandle(pi.hProcess); table += "RESULT " + label + ": " + result + "\n"; Sleep(300); }
+  std::cout << table << "(refuses: FAIL is right)" << std::endl; return 0;
 }
