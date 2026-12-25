@@ -2,13 +2,15 @@
 // without any. Every process of it must end by itself. One that dies there does so behind the last word of the service
 // ("stopped"), so nothing else shows it: Windows' own record and a dump do. With `heap` Windows checks every piece of memory
 // of the Host's program (full page heap): what is used after it was given back is caught where it happens, not later.
-//   node stops.mjs <origin> <control> <out folder> <rounds> [heap]
-import { execFileSync } from 'node:child_process';
+// With minutes, each process is used that long in all the ways of soak.mjs before it is stopped: one that has lived a while holds more.
+//   node stops.mjs <origin> <control> <out folder> <rounds> [heap | plain] [minutes] [seed]
+import { execFileSync, spawnSync } from 'node:child_process';
 import { existsSync, mkdirSync, readdirSync, statSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
+import { fileURLToPath } from 'node:url';
 import { connect, now, oneDisplay, out, signIn, signOut, sleep, state, until } from './viewer.mjs';
 
-const rounds = Number(process.argv[5]), heap = process.argv[6] === 'heap'; if (!(rounds > 0)) throw Error('how many rounds?');
+const rounds = Number(process.argv[5]), heap = process.argv[6] === 'heap', minutes = Number(process.argv[7] ?? 0), seed = Number(process.argv[8] ?? 1); if (!(rounds > 0)) throw Error('how many rounds?');
 const service = 'MultitapHost', program = 'MultitapHost.exe', folder = join(out, 'dumps'); mkdirSync(folder, { recursive: true });
 const run = (file, ...args) => execFileSync(file, args, { encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'] });
 const options = `HKLM\\SOFTWARE\\Microsoft\\Windows NT\\CurrentVersion\\Image File Execution Options\\${program}`, dumps = `HKLM\\SOFTWARE\\Microsoft\\Windows\\Windows Error Reporting\\LocalDumps\\${program}`;
@@ -30,13 +32,17 @@ async function start() {
   const began = now(); run('sc.exe', 'start', service); await until('the service to run', 60_000 * slow, () => query().state === 4);
   await until('the Host at the server', 90_000 * slow, async () => { const { host } = await state(); return host?.connected && host.capabilities?.streaming; }, 100); return Math.round(now() - began);
 }
-const kinds = ['stream', 'under', 'none']; await signIn();
+const kinds = minutes > 0 ? ['used'] : ['stream', 'under', 'none']; await signIn();
 // The one that runs now started without the checks.
 const first = await stop(); console.log(`stops: ${rounds} rounds${heap ? ', memory checked' : ''}; the process that was there: ${JSON.stringify(first)}`); await start();
 for (let n = 0; n < rounds; n++) {
   const kind = kinds[n % kinds.length], row = { at: new Date().toISOString(), n, kind, ok: true }, before = files().length; let stream;
   try {
-    if (kind !== 'none') {
+    if (kind === 'used') {
+      // Its own faults are another test's: only how the process ends counts here.
+      const used = spawnSync(process.execPath, [fileURLToPath(new URL('soak.mjs', import.meta.url)), ...process.argv.slice(2, 5), String(minutes), String(seed * 1000 + n)], { stdio: 'ignore', timeout: (minutes + 4) * 60_000 });
+      row.soak = used.status; await sleep((n % 4) * 700);
+    } else if (kind !== 'none') {
       await until('one virtual monitor', 60_000 * slow, () => oneDisplay().then(() => true, () => false), 500); stream = await connect(1600, 900); await stream.pictures(30, 30_000 * slow); row.firstPictureMs = stream.firstPictureMs;
       if (kind === 'stream') { await stream.stop(); await until('the session to be gone', 20_000 * slow, async () => (await state()).sessions.length === 0); await sleep((n % 4) * 700); }
     } else await sleep((n % 5) * 900);
