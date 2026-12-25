@@ -199,6 +199,9 @@ void DragOut::Finished() {
 LRESULT CALLBACK DragOut::ViewProcedure(HWND view, UINT what, WPARAM wparam, LPARAM lparam, UINT_PTR, DWORD_PTR data) {
   auto* self = reinterpret_cast<DragOut*>(data);
   if (what == WM_MOUSEMOVE || what == WM_LBUTTONDOWN) self->last_ = lparam;
+  if (what == WM_LBUTTONDOWN || what == WM_LBUTTONDBLCLK) self->up_ = false;
+  // The one Finished() told, and the real one, let go of as the drag ended.
+  if (what == WM_LBUTTONUP && std::exchange(self->up_, true)) return 0;
   // To the view the button is still held in it: a pointer that "left" would end the press on the desktop too.
   if (what == WM_MOUSELEAVE && self->running_) { self->left_ = true; return 0; }
   return DefSubclassProc(view, what, wparam, lparam);

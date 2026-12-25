@@ -62,6 +62,7 @@ class DragOut {
   HWND window_, view_;
   Hooks hooks_;
   bool armed_ = false, outside_ = false, left_ = false;
+  bool up_ = false;  // the view has heard that the button is up, and of no press since
   LPARAM last_ = 0;  // where the view last saw the pointer
   std::shared_ptr<Run> running_;
   // Drags whose files may still be read: a program that copies in the background reads through the thread of its drag.

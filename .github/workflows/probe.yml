@@ -34,4 +34,5 @@ jobs:
         run: |
           set bad=0
           for /l %%n in (1,1,3) do (drag_out.exe live || set bad=1)
+          drag_out.exe live 8 || set bad=1
           exit /b %bad%

@@ -362,7 +362,18 @@ struct App {
   }
   bool over(const std::string& what) { return until([&] { return get<bool>([&] { return std::find(ended.begin(), ended.end(), what) != ended.end(); }); }, 20000); }
   int ups() { return get<int>([&] { return int(std::count_if(mouse.begin(), mouse.end(), [](const auto& event) { return event.first == WM_LBUTTONUP; })); }); }
-  std::string told() { std::lock_guard lock(mutex); std::string text; for (const auto& one : ended) text += one + "; "; if (refused) text += "refused " + *refused; for (const auto& [what, times] : seen) text += ", " + what + " " + std::to_string(times); return text; }
+  std::string told() { std::lock_guard lock(mutex); std::string text; for (const auto& one : ended) text += one + "; "; if (refused) text += "refused " + *refused; for (const auto& [what, times] : seen) text += ", " + what + " " + std::to_string(times); return text + " | " + around(); }
+  // Who has the mouse and the drag, for a step that failed.
+  std::string around() {
+    const auto kind = [](HWND hwnd) { wchar_t type[64]{}; if (!hwnd || !GetClassNameW(hwnd, type, 64)) return std::string("none"); return fs::path(type).u8string(); };
+    POINT at{};
+    GetCursorPos(&at);
+    GUITHREADINFO info{sizeof(info)};
+    GetGUIThreadInfo(GetWindowThreadProcessId(window, nullptr), &info);
+    return "requests " + std::to_string(requests) + ", button " + ((GetAsyncKeyState(VK_LBUTTON) & 0x8000) ? "held" : "up") + ", drags " + std::to_string(multitap::drags_under_way) +
+        ", pointer over " + kind(WindowFromPoint(at)) + ", in front " + kind(GetForegroundWindow()) + ", capture " + kind(info.hwndCapture) +
+        (offer ? std::string(", files ") + (offer->used() ? "asked for" : "not asked for") + (offer->reading() ? ", being read" : "") : "") + ", ups " + std::to_string(std::count_if(mouse.begin(), mouse.end(), [](const auto& event) { return event.first == WM_LBUTTONUP; }));
+  }
 };
 struct Target {
   fs::path folder;
@@ -426,14 +437,26 @@ void alone() {
   DestroyWindow(window);
 }
 
-void live() {
+const std::vector<Item>& several() {
+  static const std::vector<Item> items{{L"\xD55C\xAE00 \xBB38\xC11C.txt", false, made(1200, 1)}, {L"folder", true, {}}, {L"folder\\inner.bin", false, made(300000, 2)}, {L"empty.txt", false, {}}};
+  return items;
+}
+void explorer(const fs::path& folder, const std::wstring& name);
+void live(int explorers) {
   SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
   require(SUCCEEDED(OleInitialize(nullptr)), "OLE");
   auto folder = fs::temp_directory_path() / L"multitap-drag-out";
   fs::remove_all(folder);
   fs::create_directories(folder);
   folder = fs::canonical(folder);
-  const std::vector<Item> several{{L"\xD55C\xAE00 \xBB38\xC11C.txt", false, made(1200, 1)}, {L"folder", true, {}}, {L"folder\\inner.bin", false, made(300000, 2)}, {L"empty.txt", false, {}}};
+  const auto& several = ::several();
+  if (explorers > 1) {
+    int failed = 0;
+    for (int n = 0; n < explorers; ++n) try { explorer(folder, L"explorer" + std::to_wstring(n)); } catch (const std::exception& error) { ++failed; std::cout << "File Explorer, time " << n + 1 << ": " << error.what() << "\n"; }
+    require(!failed, std::to_string(failed) + " of " + std::to_string(explorers) + " drags into File Explorer failed");
+    OleUninitialize();
+    return;
+  }
   {  // A program that reads the files inside its Drop, while the window's thread brings them.
     Target into(L"virtual", folder / L"1");
     App app(folder);
@@ -508,7 +531,9 @@ void live() {
       SetCursorPos(kInside.x + 10, kInside.y + 10);
       button(false);
       require(app.over("grab-1 back"), "the way back was not told: " + app.told());
-      require(until([&] { return app.ups() == 1; }), "the picture was not told that the button is up");
+      require(until([&] { return app.ups() == 1; }), "the picture was not told that the button is up: " + app.told());
+      Sleep(100);
+      require(app.ups() == 1, "the picture was told twice that the button is up");
     });
     const auto place = app.get<POINT>([&] { POINT at{}; for (const auto& event : app.mouse) if (event.first == WM_LBUTTONUP) at = event.second; return at; });
     require(place.x == kInside.x + 10 - 300 && place.y == kInside.y + 10 - 300, "the button went up at another place: " + std::to_string(place.x) + "," + std::to_string(place.y));
@@ -562,8 +587,16 @@ void live() {
     });
     require(read(into.folder / L"dropped.txt") == expected(several), "other files arrived after a late list");
   }
-  {  // A folder of File Explorer, which copies in the background after its Drop.
-    const auto shown = folder / L"explorer";
+  explorer(folder, L"explorer");
+  std::error_code ignored;
+  fs::remove_all(folder, ignored);
+  OleUninitialize();
+}
+// A folder of File Explorer, which copies in the background after its Drop.
+void explorer(const fs::path& folder, const std::wstring& name) {
+  {
+    const auto& several = ::several();
+    const auto shown = folder / name;
     fs::create_directories(shown);
     SHELLEXECUTEINFOW open{sizeof(open)};
     open.lpVerb = L"open";
@@ -571,20 +604,20 @@ void live() {
     open.lpFile = path.c_str();
     open.nShow = SW_SHOWNOACTIVATE;
     require(ShellExecuteExW(&open), "the folder does not open");
-    HWND explorer = nullptr;
+    HWND cabinet = nullptr;
     require(until([&] {
-      struct Find { HWND found; } find{};
+      struct Find { HWND found; const std::wstring* name; } find{nullptr, &name};
       EnumWindows([](HWND window, LPARAM data) -> BOOL {
         wchar_t type[64]{}, title[256]{};
         GetClassNameW(window, type, 64);
         GetWindowTextW(window, title, 256);
-        if (IsWindowVisible(window) && std::wstring(type) == L"CabinetWClass" && std::wstring(title).find(L"explorer") != std::wstring::npos) { reinterpret_cast<Find*>(data)->found = window; return FALSE; }
+        if (IsWindowVisible(window) && std::wstring(type) == L"CabinetWClass" && std::wstring(title).find(*reinterpret_cast<Find*>(data)->name) != std::wstring::npos) { reinterpret_cast<Find*>(data)->found = window; return FALSE; }
         return TRUE;
       }, LPARAM(&find));
-      explorer = find.found;
-      return explorer != nullptr;
+      cabinet = find.found;
+      return cabinet != nullptr;
     }, 20000), "no window of File Explorer");
-    SetWindowPos(explorer, HWND_TOPMOST, 600, 100, 420, 600, SWP_NOACTIVATE | SWP_SHOWWINDOW);
+    SetWindowPos(cabinet, HWND_TOPMOST, 600, 100, 420, 600, SWP_NOACTIVATE | SWP_SHOWWINDOW);
     Sleep(2500);
     const std::vector<Item> large{several[0], several[1], several[2], {L"big.bin", false, made(6'000'000, 3)}};
     App app(folder);
@@ -605,26 +638,23 @@ void live() {
     }
     require(app.ups() == 1 && app.longest < 250, "the window stood still for " + std::to_string(app.longest) + " ms while File Explorer copied");
     std::cout << "File Explorer: longest pause of the window " << app.longest << " ms\n";
-    PostMessageW(explorer, WM_CLOSE, 0, 0);
+    PostMessageW(cabinet, WM_CLOSE, 0, 0);
     Sleep(500);
   }
-  std::error_code ignored;
-  fs::remove_all(folder, ignored);
-  OleUninitialize();
 }
 }  // namespace
 
 int wmain(int argc, wchar_t** argv) {
   if (argc == 4 && std::wstring(argv[1]) == L"target") return target(argv[2], argv[3]);
   try {
-    if (argc == 2 && std::wstring(argv[1]) == L"live") {
+    if (argc >= 2 && std::wstring(argv[1]) == L"live") {
       char* allowed = nullptr;
       size_t size = 0;
       _dupenv_s(&allowed, &size, "MULTITAP_THROWAWAY_MACHINE");
       const bool yes = allowed && std::string(allowed) == "yes";
       free(allowed);
       if (!yes) { std::cerr << "live moves the pointer of this desktop: MULTITAP_THROWAWAY_MACHINE=yes only on a machine made for tests\n"; return 2; }
-      live();
+      live(argc == 3 ? _wtoi(argv[2]) : 1);
     } else {
       require(SUCCEEDED(OleInitialize(nullptr)), "OLE");
       alone();
