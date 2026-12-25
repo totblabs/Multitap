@@ -724,6 +724,7 @@
   "stoppedRemainingRequestsWerentAccepted": "Stopped the remaining requests that weren't accepted yet",
   "serverCantCheckUpdatePermission": "Can't check permission or state",
   "hostOffline": "Host offline",
+  "hostOfflineServerUpdatesLater": "Host offline · the server updates it once it's on",
   "remoteUpdateNotSupportedInstall": "Remote update not supported · install it on the desktop yourself",
   "latestReleaseChangedCloseWindow": "The latest release changed. Close the window and check again.",
   "checkCurrentHostVersion": "Check the current Host version",

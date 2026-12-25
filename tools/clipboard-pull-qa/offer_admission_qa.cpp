@@ -58,6 +58,25 @@ int main() {
       require(held.dropIdle().size() == 2 && held.size() == 0, "A quiet paste kept its offer past the hold");
     }
 
+    {
+      // A long paste goes on while others are copied and pasted; past the bound the one read the longest time ago goes.
+      clip::OfferRegistry held; auto now = clip::OfferRegistry::Clock::now();
+      held.setClockForTesting([&] { return now; });
+      DWORD selected = 11;
+      const auto paste = [&](const char* id) { now += std::chrono::seconds(1); held.openCurrent(id, 0, 0, [&] { return selected; }); };
+      held.add(text("long"), selected); paste("long");
+      held.add(text("second"), selected); paste("second");
+      held.add(text("third"), selected); paste("third");
+      require(held.size() == 3 && held.find("long") && held.find("second"), "A third copy ended a paste under way");
+      held.add(text("fourth"), selected); paste("long");
+      require(held.size() == clip::maxPastingOffers, "Four copies being pasted did not stay");
+      paste("fourth"); held.add(text("fifth"), selected);
+      require(held.size() == clip::maxPastingOffers && held.find("long") && !held.find("second") && held.find("fifth"), "Past the bound not the one read the longest time ago went");
+      now += clip::OfferRegistry::pasteHold + std::chrono::seconds(1);
+      held.add(text("sixth"), selected);
+      require(held.size() == clip::maxLiveOffers && held.find("fifth") && held.find("sixth"), "Quiet pastes kept their copies past the hold");
+    }
+
     offers.add(text("race"), sequence);
     unsigned probes = 0;
     expired([&] { offers.openCurrent("race", 0, 0, [&] { if (++probes == 2) ++sequence; return sequence; }); });

@@ -254,6 +254,12 @@ class ClipboardSession extends ChangeNotifier {
     _ready.future.ignore();
   }
 
+  /// The name this app shows for the desktop: another session that is given a copy of it says where the copy comes from.
+  set desktop(String value) {
+    final bridge = _bridge;
+    if (bridge is ClipboardOriginBridge) (bridge as ClipboardOriginBridge).desktop = value;
+  }
+
   /// This client has 공유 폴더 to suggest for what the clipboard cannot
   /// carry; Android has none.
   final bool sharedFolders;
@@ -674,11 +680,28 @@ class ClipboardSession extends ChangeNotifier {
         (transfer != null && !transfer.automatic);
   }
 
+  /// A paste in the desktop is held back until this PC's copy has arrived there: its Ctrl+V has not been sent yet.
+  bool get holdingPaste => _pasteWaiters > 0;
+
   Future<bool> preparePaste() async {
     _pasteWaiters++;
     if (!_closed) notifyListeners();
     try {
-      return await (_sync?.preparePaste() ?? Future.value(true));
+      final transfer = _transfer, sync = _sync;
+      // A copy of the desktop's own is still on its way here: while the
+      // desktop sends files, that may take until the end of a large one. Its
+      // pastes do not wait for it unless this PC has something newer.
+      if (sync != null &&
+          transfer != null &&
+          !transfer.sending &&
+          transfer.automatic) {
+        try {
+          if (await sync.nothingToSend()) return true;
+        } catch (_) {
+          // The full check below says what is wrong.
+        }
+      }
+      return await (sync?.preparePaste() ?? Future.value(true));
     } finally {
       _pasteWaiters--;
       if (!_closed) notifyListeners();
@@ -923,8 +946,14 @@ class ClipboardSession extends ChangeNotifier {
   /// The running transfer as the UI shows it (null while idle). [format] is
   /// empty until the manifest is known; [total] is 0 until then.
   ClipboardProgress? get progress {
-    final transfer = _transfer;
-    if (transfer == null || transfer.offer) return _pulls?.progress;
+    final transfer = _transfer, pulls = _pulls;
+    if (transfer == null || transfer.offer) return pulls?.progress;
+    // Copying something else while files are pasted reads that copy in the
+    // background: what is shown and guarded is still the paste.
+    if (transfer.automatic && pulls != null && pulls.userWaiting) {
+      final pasting = pulls.progress;
+      if (pasting != null) return pasting;
+    }
     final count = transfer.items.length;
     final tree = transfer.format == 'tree';
     return ClipboardProgress(
@@ -983,6 +1012,7 @@ class ClipboardSession extends ChangeNotifier {
           }
           // The end of a list this side is walking stops the walk now: the walk itself holds the pull lane.
           if (_pulls?.endWalk(decoded) == true) return;
+          _pulls?.peerEnds(decoded);
           if (_pulls != null &&
               id is String &&
               clipboardPullIdPattern.hasMatch(id)) {
@@ -1454,7 +1484,7 @@ class ClipboardSession extends ChangeNotifier {
           ..treeSkipped = 0
           ..stage = 'commit';
         status = l10n.preparingPaste;
-        _pulls?.offerSent(transfer.id, const []);
+        _pulls?.offerSent(transfer.id, const [], from: capture!.from);
         _send({
           'type': 'clipboard.offer',
           'requestId': transfer.id,
@@ -1484,7 +1514,7 @@ class ClipboardSession extends ChangeNotifier {
           ..treeSkipped = capture!.skipped
           ..stage = 'commit';
         status = l10n.preparingPaste;
-        _pulls?.offerSent(transfer.id, capture!.items, format: transfer.format);
+        _pulls?.offerSent(transfer.id, capture!.items, format: transfer.format, from: capture!.from);
         _send(_manifest(transfer, offer: true));
         if (transfer.format == 'tree') _sendTreeEntries(transfer, offer: true);
         notifyListeners();
@@ -2050,6 +2080,7 @@ class ClipboardSession extends ChangeNotifier {
               status = l10n.gettingClipboardFiles;
             },
             failed: _pullFailed,
+            failedRelayed: (code) => _pullFailed(code, quiet: true),
             observed: (value) {
               if (_closed) return;
               final values = <String, Object>{
@@ -3132,6 +3163,7 @@ class ClipboardSession extends ChangeNotifier {
     String reason, {
     bool sending = false,
     bool record = true,
+    bool quiet = false,
     String? offerId,
   }) {
     if (_closed) return;
@@ -3140,7 +3172,7 @@ class ClipboardSession extends ChangeNotifier {
     final (code, detail) = specificLimit(reason);
     error = code;
     errorDetail = detail;
-    failureQuiet = false;
+    failureQuiet = quiet;
     status = _failureStatus(code, detail);
     if (record) {
       // action 8: a pulled file did not arrive. Pull-wire reasons the

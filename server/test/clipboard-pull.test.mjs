@@ -231,6 +231,32 @@ test('an unknown or retired offer, and a busy pair, are answered to the requeste
   assert.equal(p.host.readyState,WebSocket.OPEN);
 });
 
+test('a copy a paste is reading outlives newer copies; past four the one read the longest time ago goes',async t=>{
+  const p=await ready(t);let n=0;
+  const read=offerId=>pullFrom(p,'pullh-'+(++n),offerId,0,Buffer.from('x'));
+  const refused=async offerId=>{const id='pullh-'+(++n);p.host.json({type:'clipboard.pull',requestId:id,offerId,index:0,offset:0});
+    assert.deepEqual(await p.host.take(v=>v.type==='clipboard.error'),{type:'clipboard.error',requestId:id,reason:'clipboard_offer_expired'},offerId);};
+  await offer(p,'o1',[entry('a',1)]);await read('o1');
+  // Nobody pastes o2: it gives way to o3, not the o1 a paste is reading.
+  await offer(p,'o2',[entry('b',1)]);await offer(p,'o3',[entry('c',1)]);await refused('o2');await read('o1');
+  // Both older ones were read: up to four stay together.
+  await read('o3');await offer(p,'o4',[entry('d',1)]);await read('o4');await offer(p,'o5',[entry('e',1)]);
+  await read('o3');await new Promise(resolve=>setTimeout(resolve,5));await read('o4');await new Promise(resolve=>setTimeout(resolve,5));await read('o1');await read('o5');
+  // A fifth: the one read the longest time ago goes (o3), the oldest one stays because its paste goes on.
+  await offer(p,'o6',[entry('f',1)]);await refused('o3');for(const id of ['o1','o4','o5','o6'])await read(id);
+  // The paste is quiet for longer than a paused one is waited for: it is an ordinary old copy again.
+  p.relay.clipboard.pullIdleMs=20;await new Promise(resolve=>setTimeout(resolve,40));await offer(p,'o7',[entry('g',1)]);
+  p.relay.clipboard.pullIdleMs=60000;for(const id of ['o1','o4','o5'])await refused(id);await read('o6');await read('o7');
+  // A file that is still being read counts, however long ago it was asked for; o7 was read too, so o8 is the one that goes.
+  const id='pullh-'+(++n);p.host.json({type:'clipboard.pull',requestId:id,offerId:'o6',index:0,offset:0});await p.client.take(v=>v.type==='clipboard.pull');
+  [...p.relay.clipboard.pairs][0].offers.find(kept=>kept.id==='o6').askedAt=0;
+  await offer(p,'o8',[entry('h',1)]);await offer(p,'o9',[entry('i',1)]);
+  p.client.json(chunkMsg(id,0,0,Buffer.from('x')));await p.host.take(v=>v.type==='clipboard.chunk');
+  p.client.json({type:'clipboard.item.end',requestId:id,index:0,sha256:digest(Buffer.from('x'))});await p.host.take(v=>v.type==='clipboard.item.end');
+  await refused('o8');for(const kept of ['o6','o7','o9'])await read(kept);
+  assert.equal(p.host.readyState,WebSocket.OPEN);
+});
+
 test('a host offer is pulled by the client',async t=>{
   const p=await ready(t);const data=Buffer.from('from the VM');
   await offer(p,'h1',[entry('vm.txt',data.length)],{from:'host'});

@@ -90,6 +90,7 @@ class HostUpdateState {
     this.sessionActive = false,
     this.operation,
     this.batch = false,
+    this.auto = false,
   });
   static const absent = HostUpdateState();
 
@@ -102,6 +103,10 @@ class HostUpdateState {
   /// The broker takes one request for several desktops
   /// ([hostUpdateBatchProtocol]).
   final bool batch;
+
+  /// The Host is away, and the server updates it by itself once it is back
+  /// (its automatic Host updates are on).
+  final bool auto;
 
   factory HostUpdateState.fromJson(dynamic data) {
     if (data is! Map || data['protocol'] != hostUpdateProtocol) return absent;
@@ -118,6 +123,7 @@ class HostUpdateState {
       sessionActive: data['sessionActive'] == true,
       operation: HostUpdateOperation.fromJson(data['operation']),
       batch: data['batchProtocol'] == hostUpdateBatchProtocol,
+      auto: data['connected'] != true && data['auto'] == true,
     );
   }
 

@@ -105,7 +105,9 @@ struct SourceOffer::State {
   std::shared_ptr<StagedSource> keep;  // staged virtual files the offer reads from
   // Text, rich text and images: the bytes of each data item, a snapshot taken at copy time.
   std::vector<std::shared_ptr<const std::vector<uint8_t>>> blobs;
+  std::shared_ptr<PullOffer> source;  // another desktop's copy (fromOffer): the entries are its, and so are the bytes
 };
+const std::shared_ptr<PullOffer>& SourceOffer::source() const { return state_->source; }
 void SourceOffer::keepAlive(std::shared_ptr<StagedSource> staged) { state_->keep = std::move(staged); }
 SourceOffer::SourceOffer() : state_(std::make_unique<State>()) {}
 SourceOffer::~SourceOffer() = default;
@@ -197,12 +199,17 @@ std::unique_ptr<SourceOffer> SourceOffer::fromContent(const std::string& id, con
 struct SourceOffer::Reader::State {
   std::filesystem::path path; Identity expected; uint64_t size = 0, at = 0; Hash hash;
   std::shared_ptr<const std::vector<uint8_t>> blob;  // text, rich text, image snapshots
+  // Another desktop's copy: exactly that many bytes from where the last call ended, waited for. The last ones of a file come out only
+  // once the other desktop's SHA-256 of them matched.
+  std::function<std::vector<uint8_t>(size_t count, const std::function<bool()>& stopped)> pull;
+  std::function<bool()> stopped;
   std::vector<uint8_t> ahead; size_t used = 0;        // the last block read; ahead[used] is the byte at `at`
 };
 SourceOffer::Reader::Reader() : state_(std::make_unique<State>()) {}
 SourceOffer::Reader::~Reader() = default;
 uint64_t SourceOffer::Reader::size() const { return state_->size; }
 uint64_t SourceOffer::Reader::position() const { return state_->at; }
+void SourceOffer::Reader::stopWhen(std::function<bool()> stopped) { state_->stopped = std::move(stopped); }
 std::vector<uint8_t> SourceOffer::Reader::next(size_t length) {
   auto& s = *state_; require(length > 0 && length <= maxChunkBytes, "clipboard_chunk_limit");
   const uint64_t remaining = s.size - s.at;
@@ -213,6 +220,10 @@ std::vector<uint8_t> SourceOffer::Reader::next(size_t length) {
     s.hash.add(bytes.data(), bytes.size()); s.at += bytes.size(); return bytes;
   }
   const size_t count = size_t(std::min<uint64_t>(remaining, length));
+  if (s.pull) {
+    auto bytes = s.pull(count, s.stopped);
+    s.hash.add(bytes.data(), bytes.size()); s.at += bytes.size(); return bytes;
+  }
   if (s.ahead.size() - s.used < count) {
     Handle file(openCopiedFile(s.path, s.expected));
     LARGE_INTEGER to; to.QuadPart = LONGLONG(s.at);
@@ -232,12 +243,19 @@ std::vector<uint8_t> SourceOffer::Reader::next(size_t length) {
 std::string SourceOffer::Reader::digest() {
   auto& s = *state_; require(s.at == s.size, "clipboard_file_not_complete");
   // A writer that got in after the copy changes size or time: report it instead of vouching for the bytes.
-  if (!s.blob) { Handle file(openCopiedFile(s.path, s.expected)); }
+  if (!s.blob && !s.pull) { Handle file(openCopiedFile(s.path, s.expected)); }
   return s.hash.finish();
+}
+namespace {
+std::function<std::vector<uint8_t>(size_t, const std::function<bool()>&)> relayedBytes(std::shared_ptr<PullOffer> source, std::shared_ptr<PullOffer::Impl> impl, size_t ordinal, uint64_t offset);  // (defined after PullStream)
 }
 std::unique_ptr<SourceOffer::Reader> SourceOffer::open(size_t ordinal, uint64_t offset) const {
   const auto& s = *state_; const size_t entry = entryOfFile(ordinal);
   std::unique_ptr<Reader> reader(new Reader()); auto& r = *reader->state_;
+  if (s.source) {
+    r.size = s.items[entry].size; require(offset <= r.size, "clipboard_chunk_out_of_order_or_bounds");
+    r.at = offset; r.pull = relayedBytes(s.source, s.source->impl_, ordinal, offset); return reader;
+  }
   if (!s.blobs.empty()) {
     r.blob = s.blobs[ordinal]; r.size = r.blob->size(); require(offset <= r.size, "clipboard_chunk_out_of_order_or_bounds"); r.at = offset; return reader;
   }
@@ -251,22 +269,36 @@ bool OfferRegistry::pastingLocked(const Kept& kept) const {
   return kept.servedAt && now_() - *kept.servedAt < pasteHold;
 }
 void OfferRegistry::trimLocked() {
-  // The oldest offer no paste is using goes first; the new one always stays. Only when every older one is
-  // pasting does the oldest go anyway (the bound holds). Copies and dropped files are counted apart: only as many of the newest one's
-  // kind as are allowed stay.
+  // The oldest offer no paste is using goes first; the new one always stays. While every older copy is pasting, up to maxPastingOffers
+  // stay (a long paste goes on although others were made and pasted meanwhile); past the bound the one read the longest time ago goes.
+  // Copies and dropped files are counted apart: only as many of the newest one's kind as are allowed stay.
   if (offers_.empty()) return;
-  const bool dropped = offers_.back().dropped; const size_t most = dropped ? maxKeptDrops : maxLiveOffers;
+  const bool dropped = offers_.back().dropped;
+  const size_t most = dropped ? maxKeptDrops : maxLiveOffers, pasting = dropped ? maxKeptDrops : maxPastingOffers;
   const auto alike = [&](const Kept& kept) { return kept.dropped == dropped; };
-  while (size_t(std::count_if(offers_.begin(), offers_.end(), alike)) > most) {
-    auto victim = std::find_if(offers_.begin(), offers_.end(), alike);
-    for (auto at = victim; at + 1 != offers_.end(); ++at) if (alike(*at) && !pastingLocked(*at)) { victim = at; break; }
+  for (;;) {
+    const auto count = size_t(std::count_if(offers_.begin(), offers_.end(), alike));
+    if (count <= most) return;
+    auto victim = offers_.end(); bool idle = false;
+    for (auto at = offers_.begin(); at + 1 != offers_.end() && !idle; ++at) {
+      if (!alike(*at)) continue;
+      if (!pastingLocked(*at)) { victim = at; idle = true; }
+      else if (victim == offers_.end() || *at->servedAt < *victim->servedAt) victim = at;
+    }
+    if (!idle && count <= pasting) return;
     offers_.erase(victim);
   }
 }
 void OfferRegistry::add(std::shared_ptr<SourceOffer> offer, std::optional<DWORD> sequence, const std::string& scope) {
   std::lock_guard lock(mutex_);
-  const std::string id = offer->id(); auto selection = offer->selection();
-  offers_.push_back({id, std::move(offer), sequence, std::nullopt, std::move(selection), false, scope});
+  const std::string id = offer->id(); auto selection = offer->selection(); auto source = offer->source();
+  offers_.push_back({id, std::move(offer), sequence, std::nullopt, std::move(selection), false, scope, false, std::move(source)});
+  trimLocked();
+}
+void OfferRegistry::addRelayed(const std::string& id, std::shared_ptr<PullOffer> source, DWORD sequence, const std::string& scope) {
+  require(!id.empty() && source != nullptr, "clipboard_empty");
+  std::lock_guard lock(mutex_);
+  offers_.push_back({id, nullptr, sequence, std::nullopt, {}, true, scope, false, std::move(source)});
   trimLocked();
 }
 void OfferRegistry::addDeferred(const std::string& id, std::vector<std::filesystem::path> selection, DWORD sequence, const std::string& scope) {
@@ -309,7 +341,7 @@ std::shared_ptr<SourceOffer> stageDeferred(const std::string& offerId, const Off
 }
 std::optional<OfferRegistry::Deferred> OfferRegistry::deferred(const std::string& id) const {
   std::lock_guard lock(mutex_);
-  for (const auto& kept : offers_) if (kept.id == id && kept.deferred) return Deferred{kept.selection, kept.sequence.value_or(0), kept.offer, kept.dropped};
+  for (const auto& kept : offers_) if (kept.id == id && kept.deferred) return Deferred{kept.selection, kept.sequence.value_or(0), kept.offer, kept.dropped, kept.relayed};
   return std::nullopt;
 }
 bool OfferRegistry::listing(const std::string& id) {
@@ -350,7 +382,8 @@ std::shared_ptr<SourceOffer> OfferRegistry::find(const std::string& id) const {
 }
 std::unique_ptr<SourceOffer::Reader> OfferRegistry::openCurrent(const std::string& id, size_t ordinal, uint64_t offset,
                                                               const std::function<DWORD()>& currentSequence,
-                                                              const std::function<std::vector<std::filesystem::path>()>& currentSelection) const {
+                                                              const std::function<std::vector<std::filesystem::path>()>& currentSelection,
+                                                              const std::function<std::shared_ptr<PullOffer>()>& currentOffer) const {
   Kept selected;
   {
     std::lock_guard lock(mutex_);
@@ -365,6 +398,7 @@ std::unique_ptr<SourceOffer::Reader> OfferRegistry::openCurrent(const std::strin
   std::optional<bool> sameItems;
   const auto unchanged = [&] {
     if (pastingNow || !selected.sequence || (currentSequence && currentSequence() == *selected.sequence)) return true;
+    if (selected.relayed) return currentOffer && currentOffer() == selected.relayed;
     if (!currentSelection || selected.selection.empty()) return false;
     if (!sameItems) { try { sameItems = sameSelection(currentSelection(), selected.selection); } catch (...) { sameItems = false; } }
     return *sameItems;
@@ -447,6 +481,8 @@ struct PullOffer::Impl : std::enable_shared_from_this<PullOffer::Impl> {
   std::vector<int64_t> ordinalOfEntry;  // file ordinal per entry, -1 for folders
   uint64_t total = 0; PullHooks hooks; PullTimeouts timeouts; PullOptions options; PullRenderPolicy renderPolicy;
   std::map<uint64_t, std::shared_ptr<PullRange>> ranges; std::deque<std::shared_ptr<PullRange>> queued; std::shared_ptr<PullRange> active;
+  std::chrono::steady_clock::time_point activeSince{};  // when `active` got its turn (PullTimeouts::turn)
+  void activate(const std::shared_ptr<PullRange>& range) { active = range; activeSince = std::chrono::steady_clock::now(); }
   uint64_t delivered = 0, consumed = 0; bool dead = false; std::string deadReason;
   // Who is at work on it (PullOffer::reading): background copies under way, whether there ever was one, the last read.
   int operations = 0; bool operated = false; std::chrono::steady_clock::time_point lastRead{};
@@ -469,6 +505,9 @@ struct PullOffer::Impl : std::enable_shared_from_this<PullOffer::Impl> {
   EventHandle manifestEvent;
   // PullOffer::laneAlive: the offering side was heard at work on something asked for before, which what is asked for here waits behind.
   std::chrono::steady_clock::time_point laneHeard{};
+  bool relayed = false;  // PullOffer::relayed
+  int relays = 0;        // awaitListFor calls under way
+  std::string desktop;   // PullOffer::madeIn
   // One list request at a time per copy (the hooks name the copy, not the attempt): `manifestAsking` while one is out, owned by attempt
   // `manifestOwner`. An attempt that starts while an abandoned one still winds down takes its request over (the older one then leaves
   // without cancelling it); `manifestCancelling` while the owner's cancel is on its way, so no newer request can overtake it.
@@ -499,9 +538,12 @@ struct PullOffer::Impl : std::enable_shared_from_this<PullOffer::Impl> {
   // The list for the data object, asked for (once per attempt) when there is none yet. nullptr with the clipboard_* reason on failure.
   struct Listing { std::vector<Item> entries; std::vector<int64_t> mtimes, ordinalOfEntry; };
   std::shared_ptr<const Listing> listing;
+  std::shared_ptr<RenderJob> askForList() {
+    return job("manifest", [self = shared_from_this()](RenderJob&, const std::function<bool()>& abandoned) { self->awaitManifest(abandoned); });
+  }
   std::shared_ptr<const Listing> manifest(std::string& failure, std::optional<std::chrono::steady_clock::time_point> until = std::nullopt) {
-    { std::lock_guard lock(m); if (listing) return listing; if (dead) { failure = deadReason; return nullptr; } }
-    auto render = job("manifest", [self = shared_from_this()](RenderJob&, const std::function<bool()>& abandoned) { self->awaitManifest(abandoned); });
+    { std::lock_guard lock(m); if (listing) return listing; if (dead) { failure = deadReason; return nullptr; } relayed = false; }
+    auto render = askForList();
     failure = await(render, until);
     if (!failure.empty()) return nullptr;
     std::lock_guard lock(m);
@@ -593,8 +635,20 @@ struct PullOffer::Impl : std::enable_shared_from_this<PullOffer::Impl> {
     while (!active && !queued.empty()) {
       auto next = std::move(queued.front()); queued.pop_front();
       if (next->cancelled || !next->failure.empty()) continue;
-      active = next; next->requested = true; calls.push_back({0, next});
+      activate(next); next->requested = true; calls.push_back({0, next});
     }
+  }
+  // Between two reads of the range being served: when another reader has waited for a whole turn, it is served now. This range ends, and
+  // its stream asks again from where it is at its next read (the other one's turn over, or done).
+  void yield(const std::shared_ptr<PullRange>& range) {
+    std::vector<Call> calls;
+    {
+      std::lock_guard lock(m);
+      if (active != range || queued.empty() || range->ended || range->cancelled || !range->failure.empty() ||
+          std::chrono::steady_clock::now() - activeSince < timeouts.turn) return;
+      range->cancelled = true; range->chunks.clear(); ranges.erase(range->id); calls.push_back({1, range}); retire(range, calls);
+    }
+    run(calls);
   }
   // The range is over (done, failed or cancelled): free the slot and start the next. Lock held.
   void retire(const std::shared_ptr<PullRange>& range, std::vector<Call>& calls) {
@@ -621,7 +675,7 @@ struct PullOffer::Impl : std::enable_shared_from_this<PullOffer::Impl> {
       if (next >= fileEntry.size() || entries[fileEntry[next]].size > prefetchBytes) return;
       auto range = std::make_shared<PullRange>(nextRangeId(), next, 0, entries[fileEntry[next]].size, limit > 1);
       ranges[range->id] = range; range->requested = true; prefetched.push_back(range); calls.push_back({0, range});
-      if (limit == 1) active = range;
+      if (limit == 1) activate(range);
       ++next;
     }
   }
@@ -632,10 +686,11 @@ struct PullOffer::Impl : std::enable_shared_from_this<PullOffer::Impl> {
     }
   }
 
-  std::shared_ptr<PullRange> start(size_t ordinal, uint64_t offset) {
+  std::shared_ptr<PullRange> start(size_t ordinal, uint64_t offset, bool forOther = false) {
     std::vector<Call> calls; std::shared_ptr<PullRange> range;
     {
       std::lock_guard lock(m);
+      relayed = forOther;
       const auto found = std::find_if(prefetched.begin(), prefetched.end(), [&](const std::shared_ptr<PullRange>& candidate) {
         return candidate->index == ordinal && candidate->start == offset && !candidate->cancelled && candidate->failure.empty(); });
       if (found != prefetched.end() && !dead && !refusing()) {
@@ -643,7 +698,7 @@ struct PullOffer::Impl : std::enable_shared_from_this<PullOffer::Impl> {
         const std::vector<std::shared_ptr<PullRange>> skipped(prefetched.begin(), found);
         range = *found; prefetched.erase(prefetched.begin(), found + 1);
         for (const auto& old : skipped) dropPrefetch(old, calls);
-        if (depth() > 1 && !active && !range->ended) active = range;
+        if (depth() > 1 && !active && !range->ended) activate(range);
         if (range->ended || depth() > 1) prefetchAfter(ordinal, calls);
       }
       // Any other file: the guess was wrong. With one pull at a time a prefetch still arriving is outranked below like any range nobody
@@ -661,12 +716,12 @@ struct PullOffer::Impl : std::enable_shared_from_this<PullOffer::Impl> {
       if (refusing()) { range->failure = refuseReason; return range; }
       if (!prefetched.empty() && prefetched.front() == active) prefetched.clear();
       ranges[range->id] = range;
-      if (!active) { active = range; range->requested = true; calls.push_back({0, range}); }
+      if (!active) { activate(range); range->requested = true; calls.push_back({0, range}); }
       else if (!active->busy && active->failure.empty() && !active->ended) {
         // A new reader outranks a range nobody is reading right now (an Explorer thread that moved on to
         // another file): that one is cancelled and its stream restarts it when it reads again.
         auto old = active; old->cancelled = true; wake(*old); ranges.erase(old->id); active.reset();
-        calls.push_back({1, old}); active = range; range->requested = true; calls.push_back({0, range});
+        calls.push_back({1, old}); activate(range); range->requested = true; calls.push_back({0, range});
       } else queued.push_back(range);
       // A pull queue: the files after this one are asked for now; the offering side serves them right after it.
       if (depth() > 1 && offset == 0 && range->requested) prefetchAfter(ordinal, calls);
@@ -978,13 +1033,13 @@ class PullStream final : public IStream {
         }
         if (!range_ || range_->consumed != pos_ || range_->cancelled) {
           drop(std::string());
-          range_ = impl_->start(ordinal_, pos_);
+          range_ = impl_->start(ordinal_, pos_, relayed_);
         }
         range = range_;
         bool eof = false; setBusy(range, true);
         // A pause between relay chunks is not EOF. Keep this synchronous Read pending until
         // its requested count, the verified end, cancellation or an actual error.
-        const size_t got = impl_->read(range, out + total, count - total, true, eof, [this] { return abandoned_; });
+        const size_t got = impl_->read(range, out + total, count - total, true, eof, [this] { return left(); });
         if (range_ != range) throw std::runtime_error("clipboard_cancelled");
         if (got == 0) throw std::runtime_error("clipboard_transfer_failed");
         total += ULONG(got); pos_ += got;
@@ -994,10 +1049,11 @@ class PullStream final : public IStream {
       if (count && pos_ == size_ && range_) {
         range = range_;
         bool eof = false; setBusy(range, true);
-        impl_->read(range, out, 0, true, eof, [this] { return abandoned_; });
+        impl_->read(range, out, 0, true, eof, [this] { return left(); });
         if (!eof) throw std::runtime_error("clipboard_transfer_failed");
       }
       setBusy(range, false);
+      if (range && pos_ < size_) impl_->yield(range);
     } catch (const std::exception& error) {
       setBusy(range, false);
       const std::string reason = error.what();
@@ -1058,7 +1114,13 @@ class PullStream final : public IStream {
     if (!clone) return STG_E_INVALIDPOINTER;
     auto* copy = new PullStream(impl_, ordinal_); copy->pos_ = pos_; *clone = copy; return S_OK;
   }
+  // Read in this process for another desktop's paste (relayedBytes): from `offset` on, ended by `stopped`.
+  void relay(uint64_t offset) { relayed_ = true; pos_ = offset; }
+  void stopWhen(std::function<bool()> stopped) { stopped_ = std::move(stopped); }
+  const std::string& failure() const { return failure_; }
  private:
+  // Nobody waits for this stream's bytes any more.
+  bool left() const { return abandoned_ || (stopped_ && stopped_()); }
   // Keeps the stream for the length of a call that lets other COM calls of this apartment in.
   struct Guard { PullStream* self; explicit Guard(PullStream* s) : self(s) { self->AddRef(); ++self->readers_; } ~Guard() { --self->readers_; self->Release(); } };
   void setBusy(const std::shared_ptr<PullRange>& range, bool busy) { std::lock_guard lock(impl_->m); if (range) range->busy = busy; }
@@ -1067,7 +1129,26 @@ class PullStream final : public IStream {
   void release() { drop(std::string()); }
   std::shared_ptr<PullOffer::Impl> impl_; size_t ordinal_; uint64_t size_ = 0, pos_ = 0; int64_t written_ = 0;
   std::shared_ptr<PullRange> range_; std::string failure_; LONG refs_ = 1; LONG readers_ = 0; bool abandoned_ = false;
+  bool relayed_ = false; std::function<bool()> stopped_;
 };
+// What a desktop pasting another one's copy is told when that other one went away: the copy is gone, not its own connection.
+std::string relayedReason(const std::string& reason) {
+  return reason == "clipboard_transport_closed" || reason == "authorization_revoked" ? std::string("clipboard_offer_expired") : reason;
+}
+// File `ordinal` of another desktop's copy from `offset` on, read by a stream of this process alone (one thread at a time, which needs
+// no COM): the same asking ahead, waiting, acknowledging and checking as for a paste on this PC. `source` keeps the copy answerable.
+std::function<std::vector<uint8_t>(size_t, const std::function<bool()>&)> relayedBytes(std::shared_ptr<PullOffer> source, std::shared_ptr<PullOffer::Impl> impl, size_t ordinal, uint64_t offset) {
+  std::shared_ptr<PullStream> stream(new PullStream(std::move(impl), ordinal), [](PullStream* held) { held->Release(); });
+  stream->relay(offset);
+  return [source = std::move(source), stream](size_t count, const std::function<bool()>& stopped) {
+    std::vector<uint8_t> bytes(count); ULONG got = 0;
+    stream->stopWhen(stopped);
+    const HRESULT result = stream->Read(bytes.data(), ULONG(count), &got);
+    if (FAILED(result)) throw std::runtime_error(stream->failure().empty() ? std::string("clipboard_transfer_failed") : relayedReason(stream->failure()));
+    require(got == count, "clipboard_transfer_failed");
+    return bytes;
+  };
+}
 
 const UINT cfDescriptor() { static const UINT f = RegisterClipboardFormatW(CFSTR_FILEDESCRIPTORW); return f; }
 const UINT cfContents() { static const UINT f = RegisterClipboardFormatW(CFSTR_FILECONTENTS); return f; }
@@ -1277,6 +1358,19 @@ std::wstring wideOfUtf8(const std::vector<uint8_t>& utf8) {
 }
 }
 
+std::unique_ptr<SourceOffer> SourceOffer::fromOffer(const std::string& id, std::shared_ptr<PullOffer> source) {
+  require(!id.empty() && source != nullptr, "clipboard_empty");
+  std::unique_ptr<SourceOffer> out(new SourceOffer()); auto& s = *out->state_;
+  {
+    auto& from = *source->impl_; std::lock_guard lock(from.m);
+    if (from.dead) throw std::runtime_error(relayedReason(from.deadReason));
+    require(from.listed && !from.entries.empty(), "clipboard_offer_expired");
+    s.format = from.format; s.items = from.entries; s.mtimes = from.mtimes; s.files = from.fileEntry; s.total = from.total;
+  }
+  for (const auto& item : s.items) if (s.format == "tree" && item.name.find(L'\\') == std::wstring::npos) ++s.tops;
+  s.id = id; s.source = std::move(source);
+  return out;
+}
 PullOffer::PullOffer() = default;
 std::shared_ptr<PullOffer> PullOffer::create(std::string offerId, std::vector<Item> entries, std::vector<int64_t> mtimeMs, PullHooks hooks, PullTimeouts timeouts, PullOptions options) {
   require(!offerId.empty() && !entries.empty() && entries.size() <= maxEntries && mtimeMs.size() == entries.size(), "clipboard_entry_count_limit");
@@ -1359,6 +1453,33 @@ std::string PullOffer::awaitList(std::chrono::milliseconds limit) {
   std::string failure;
   return impl_->manifest(failure, std::chrono::steady_clock::now() + limit) ? std::string() : failure.empty() ? std::string("clipboard_transfer_failed") : failure;
 }
+std::string PullOffer::awaitListFor(const std::function<void()>& alive) {
+  auto& s = *impl_;
+  { std::lock_guard lock(s.m); if (s.dead) return relayedReason(s.deadReason); if (s.listed) return {}; s.relayed = true; }
+  struct Asking {
+    Impl& s; explicit Asking(Impl& s) : s(s) { std::lock_guard lock(s.m); ++s.relays; }
+    ~Asking() { std::lock_guard lock(s.m); --s.relays; }
+  } asking(s);
+  const auto render = s.askForList();
+  for (;;) {
+    const auto reason = s.await(render, std::chrono::steady_clock::now() + std::chrono::milliseconds(250));
+    // (the wait's own end and the request's end can both be a timeout: whether the request is over tells them apart)
+    if (render->finished) break;
+    if (reason != "clipboard_timeout") return relayedReason(reason);
+    try { alive(); }
+    catch (...) {
+      // That paste was cancelled. With nobody else waiting for the list, the desktop making it is told to stop.
+      std::lock_guard lock(s.m); if (s.relays == 1 && s.waiters == 0) render->abandon = true;
+      throw;
+    }
+  }
+  if (!render->failure.empty()) return relayedReason(render->failure);
+  std::lock_guard lock(s.m);
+  return s.listed ? std::string() : s.dead ? relayedReason(s.deadReason) : std::string("clipboard_transfer_failed");
+}
+bool PullOffer::relayed() const { std::lock_guard lock(impl_->m); return impl_->relayed; }
+void PullOffer::madeIn(const std::string& desktop) { std::lock_guard lock(impl_->m); impl_->desktop = desktop; }
+std::string PullOffer::madeIn() const { std::lock_guard lock(impl_->m); return impl_->desktop; }
 bool PullOffer::listed(std::vector<Item>& entries, std::vector<int64_t>& mtimeMs) const {
   std::lock_guard lock(impl_->m);
   if (!impl_->listing) return false;
@@ -1512,18 +1633,38 @@ void PullOffer::shutdown(const std::string& reason) {
 }
 
 namespace {
+// What this process published last (publishedOffer): the offer, and the window OLE owns the clipboard with for the thread that did it.
+struct Published { std::mutex m; std::weak_ptr<PullOffer> offer; HWND owner = nullptr; };
+Published& lastPublished() { static Published published; return published; }
 // Puts a data object on the clipboard with OleSetClipboard (never OleFlushClipboard) and marks the sequence as this process's own.
-DWORD publishDataObject(IDataObject* object, std::optional<DWORD> expected) {
+// `offer`: the paste-pull offer it belongs to, if any.
+DWORD publishDataObject(IDataObject* object, std::optional<DWORD> expected, const std::shared_ptr<PullOffer>& offer = nullptr) {
+  // From here until the new object is in place nobody is told an offer: the window that owns the clipboard is the same for both.
+  auto& published = lastPublished(); std::weak_ptr<PullOffer> before; HWND beforeOwner = nullptr;
+  { std::lock_guard lock(published.m); before = std::exchange(published.offer, {}); beforeOwner = std::exchange(published.owner, nullptr); }
   // Other listeners hold the clipboard briefly after a change. Every attempt
   // rechecks the expected sequence so a copy made while waiting is preserved.
   clearWriteFailure();
-  const HRESULT result = detail::retryPublication(expected, writeBudgetMs,
-      [] { return GetClipboardSequenceNumber(); }, [object] { return OleSetClipboard(object); },
-      [](unsigned milliseconds) { Sleep(milliseconds); });
-  if (FAILED(result)) noteWin32(DWORD(result), result == CLIPBRD_E_CANT_OPEN ? clipboardHolder() : 0);
+  // The clipboard was not touched: what this process had on it is still there (publishedOffer looks at the owner itself).
+  const auto untouched = [&] { std::lock_guard lock(published.m); if (!published.owner) { published.offer = before; published.owner = beforeOwner; } };
+  HRESULT result = E_FAIL;
+  try {
+    result = detail::retryPublication(expected, writeBudgetMs,
+        [] { return GetClipboardSequenceNumber(); }, [object] { return OleSetClipboard(object); },
+        [](unsigned milliseconds) { Sleep(milliseconds); });
+  } catch (...) { untouched(); throw; }  // (something newer was copied while waiting)
+  if (FAILED(result)) {
+    untouched();
+    noteWin32(DWORD(result), result == CLIPBRD_E_CANT_OPEN ? clipboardHolder() : 0);
+  }
   require(result != CLIPBRD_E_CANT_OPEN, "clipboard_busy");
   require(SUCCEEDED(result), "clipboard_write_failed");
   const DWORD sequence = GetClipboardSequenceNumber();
+  // Somebody else's copy may have replaced it already: only a window of this thread is ours.
+  const HWND owner = GetClipboardOwner();
+  if (offer && owner && GetWindowThreadProcessId(owner, nullptr) == GetCurrentThreadId()) {
+    std::lock_guard lock(published.m); published.offer = offer; published.owner = owner;
+  }
   ownPullSequence.store(sequence);  // read() never stages this process's own virtual files back out of the clipboard
   return sequence;
 }
@@ -1536,13 +1677,18 @@ DWORD publishPullOffer(const std::shared_ptr<PullOffer>& offer, std::optional<DW
     const auto live = weak.lock(); if (!live) return false;
     IDataObject* data = live->dataObject(); const bool current = OleIsCurrentClipboard(data) == S_OK; data->Release(); return current;
   });
-  return publishDataObject(object, expected);
+  return publishDataObject(object, expected, offer);
+}
+std::shared_ptr<PullOffer> publishedOffer() {
+  auto& published = lastPublished(); std::lock_guard lock(published.m);
+  return published.owner && GetClipboardOwner() == published.owner ? published.offer.lock() : nullptr;
 }
 bool pullOfferIsCurrent(const std::shared_ptr<PullOffer>& offer) {
   IDataObject* object = offer->dataObject(); const bool current = OleIsCurrentClipboard(object) == S_OK; object->Release(); return current;
 }
 DWORD withdrawPullOffer(const std::shared_ptr<PullOffer>& offer) {
   if (!pullOfferIsCurrent(offer)) return 0;
+  { auto& published = lastPublished(); std::lock_guard lock(published.m); if (published.offer.lock() == offer) { published.offer.reset(); published.owner = nullptr; } }
   if (OleSetClipboard(nullptr) != S_OK) return 0;
   const DWORD sequence = GetClipboardSequenceNumber(); ownPullSequence.store(sequence); return sequence;
 }

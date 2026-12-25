@@ -768,6 +768,32 @@ class ClipboardSync {
       ((active && candidate.generation == _generation) ||
           (!active && _grace != null));
 
+  /// This PC has no copy the desktop does not have already: a paste in the
+  /// desktop is its own and needs nothing from here.
+  Future<bool> nothingToSend() async {
+    if (!active || !policy.toRemote) return true;
+    final generation = _generation;
+    final found = await _watchOwned();
+    if (!active || generation != _generation) return false;
+    return found.own ||
+        found.sequence == _appliedLocal ||
+        found.sequence == _confirmedLocal ||
+        _pastesDesktopsOwn(found.sequence);
+  }
+
+  /// The send of this PC's copy [sequence] ended, and a paste in the desktop
+  /// is still the desktop's own: there was nothing here to send, or the
+  /// desktop copied something itself after the copy was refused for good.
+  /// Holding the key back would only swallow it.
+  bool _pastesDesktopsOwn(int sequence) {
+    final end = _sentLocalEnd;
+    return sequence == _sentLocal &&
+        end != null &&
+        (end == 'clipboard_empty' ||
+            (_finalSendEnds.contains(end) &&
+                _remoteAnnounced != _sentLocalAnnounced));
+  }
+
   /// Paste must follow the approved copy's completion, including file commit.
   /// Callers bound the wait and discard input when focus/session ownership ends.
   Future<bool> preparePaste() async {
@@ -791,14 +817,7 @@ class ClipboardSync {
       if (sequence == _sentLocal && _draining == null) {
         final end = _sentLocalEnd;
         if (end == null) return false;
-        // Nothing on this PC to send, or the desktop copied something itself
-        // after this PC's copy was refused for good: the paste is the
-        // desktop's own, and holding the key back would only swallow it.
-        if (end == 'clipboard_empty' ||
-            (_finalSendEnds.contains(end) &&
-                _remoteAnnounced != _sentLocalAnnounced)) {
-          return true;
-        }
+        if (_pastesDesktopsOwn(sequence)) return true;
         // A copy a password manager marked for no monitoring is not shared
         // when it is copied; this paste is the user asking for it, so it goes
         // now as a transfer the user started (once for each paste).

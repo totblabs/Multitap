@@ -19,6 +19,8 @@ class _Clipboard extends ClipboardSession {
   @override
   bool get userWaiting => running;
   @override
+  bool get holdingPaste => running;
+  @override
   ClipboardProgress? get progress => current;
   @override
   Future<void> cancelTransfer() async { cancels++; }

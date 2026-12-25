@@ -40,7 +40,7 @@ class _Clipboard extends ClipboardSession {
       ) {
     ready = true;
   }
-  bool takes = true, allowed = true, running = false;
+  bool takes = true, allowed = true, running = false, holding = false;
   final drops = <(int, double, double, String?)>[];
   @override
   bool get takesDrops => ready && takes;
@@ -51,11 +51,14 @@ class _Clipboard extends ClipboardSession {
   @override
   bool get userWaiting => running;
   @override
+  bool get holdingPaste => running && holding;
+  @override
   ClipboardProgress? get progress => running
       ? const ClipboardProgress(sending: true, format: 'tree', fileCount: 303, fileIndex: 19, transferred: 60, total: 64)
       : null;
-  void copy(bool runs) {
+  void copy(bool runs, {bool holds = false}) {
     running = runs;
+    holding = holds;
     notifyListeners();
   }
   @override
@@ -121,14 +124,21 @@ void main() {
     expect(find.text(l10n.couldntDropFiles), findsOneWidget);
     expect(view.filesOver(at(.5, .5)).allowed, isTrue);
 
-    // While a copy runs the picture is covered: the reason stands beside the pointer, and it takes files again afterwards.
-    clipboard.copy(true);
+    // While the paste of a copy is held the picture is covered: the reason stands beside the pointer.
+    clipboard.copy(true, holds: true);
     await t.pump();
     await t.pump(const Duration(seconds: 1));
     answer = view.filesOver(at(.5, .5));
     expect((answer.allowed, answer.text), (false, l10n.dropAfterCopy));
     view.filesDropped(at(.5, .5), 9);
     expect(clipboard.drops, hasLength(1));
+    // Once the paste is sent its files are on their way, and more can be dropped meanwhile.
+    clipboard.copy(true);
+    await t.pump();
+    await t.pump(const Duration(seconds: 1));
+    expect(view.filesOver(at(.5, .5)).allowed, isTrue);
+    view.filesDropped(at(.5, .5), 10);
+    expect(clipboard.drops, hasLength(2));
     clipboard.copy(false);
     await t.pump();
     await t.pump(const Duration(seconds: 1));

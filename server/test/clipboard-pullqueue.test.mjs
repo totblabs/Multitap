@@ -69,11 +69,19 @@ async function hostOffer(p,requestId,sizes){
   await p.client.take(v=>v.type==='clipboard.complete');await p.host.take(v=>v.type==='clipboard.complete');
 }
 const pullOf=(id,offerId,index)=>({type:'clipboard.pull',requestId:id,offerId,index,offset:0});
-// The Host serves one whole small item: chunks of at most 45 KiB, then the item end; the PC receives it all.
-async function serve(p,id,index,data){
-  for(let at=0;at<data.length;at+=46080)p.host.json({type:'clipboard.chunk',requestId:id,index,offset:at,data:data.subarray(at,Math.min(data.length,at+46080)).toString('base64')});
-  p.host.json({type:'clipboard.item.end',requestId:id,index,sha256:digest(data)});
-  assert.equal((await p.client.take(v=>v.type==='clipboard.item.end'&&v.requestId===id)).sha256,digest(data));
+// The PC copies files: it offers them as a tree, the Host publishes it.
+async function clientOffer(p,requestId,sizes){
+  const entries=sizes.map((size,i)=>({path:'f'+i+'.bin',kind:'file',size,attrs:0x20,mtime:1761500000123}));
+  p.client.json({type:'clipboard.offer',requestId,format:'tree',entries:entries.length,files:entries.length,bytes:sizes.reduce((s,n)=>s+n,0),tops:entries.length,skipped:0});
+  p.client.json({type:'clipboard.entries',requestId,start:0,entries});await p.host.take(v=>v.type==='clipboard.entries');
+  p.host.json({type:'clipboard.applied',requestId});await p.client.take(v=>v.type==='clipboard.complete');
+}
+// The Host (or the PC) serves one whole small item: chunks of at most 45 KiB, then the item end; the other side receives it all.
+async function serve(p,id,index,data,from='host'){
+  const source=p[from],target=from==='host'?p.client:p.host;
+  for(let at=0;at<data.length;at+=46080)source.json({type:'clipboard.chunk',requestId:id,index,offset:at,data:data.subarray(at,Math.min(data.length,at+46080)).toString('base64')});
+  source.json({type:'clipboard.item.end',requestId:id,index,sha256:digest(data)});
+  assert.equal((await target.take(v=>v.type==='clipboard.item.end'&&v.requestId===id)).sha256,digest(data));
 }
 
 test('the pull queue is advertised only to an on-paste pair whose peers both announced it',async t=>{
@@ -112,6 +120,27 @@ test('data only for the oldest queued pull; a queued pull cancelled before its t
   await q.host.take(v=>v.requestId==='pullc-2');
   q.host.json({type:'clipboard.chunk',requestId:'pullc-2',index:1,offset:0,data:Buffer.alloc(100).toString('base64')});
   assert.equal(await reasonOf(q.client),'clipboard_out_of_order');
+});
+
+test('a paste on the PC and one in the desktop run beside each other, each in its own order',async t=>{
+  const p=await ready(t);const relay=p.relay.clipboard,pair=[...relay.pairs][0];
+  await hostOffer(p,'fromDesktop',[1000,2000]);await clientOffer(p,'fromPc',[3000,4000]);
+  p.client.json(pullOf('pullc-1','fromDesktop',0));p.client.json(pullOf('pullc-2','fromDesktop',1));
+  p.host.json(pullOf('pullh-1','fromPc',0));p.host.json(pullOf('pullh-2','fromPc',1));
+  for(const id of ['pullc-1','pullc-2'])assert.equal((await p.host.take(v=>v.type==='clipboard.pull')).requestId,id);
+  for(const id of ['pullh-1','pullh-2'])assert.equal((await p.client.take(v=>v.type==='clipboard.pull')).requestId,id);
+  // The one asked for last is over first; neither waits for the other's.
+  await serve(p,'pullh-1',0,Buffer.alloc(3000,1),'client');await serve(p,'pullc-1',0,Buffer.alloc(1000,2));
+  await serve(p,'pullh-2',1,Buffer.alloc(4000,3),'client');await serve(p,'pullc-2',1,Buffer.alloc(2000,4));
+  assert.equal(pair.pulls.length,0);assert.equal(relay.activeTransfers,0);
+  // A quiet one ends alone, for both peers; the other goes on. Each requester has four of its own.
+  for(let n=3;n<=6;n++)p.client.json(pullOf('pullc-'+n,'fromDesktop',0));p.host.json(pullOf('pullh-3','fromPc',0));
+  await p.client.take(v=>v.requestId==='pullh-3');for(let n=3;n<=6;n++)await p.host.take(v=>v.requestId==='pullc-'+n);
+  p.client.json(pullOf('pullc-7','fromDesktop',0));assert.equal(await reasonOf(p.client),'clipboard_busy');
+  pair.pulls.find(pull=>pull.requestId==='pullh-3').at=0;relay.revalidate();
+  assert.equal((await p.client.take(v=>v.type==='clipboard.cancel')).requestId,'pullh-3');assert.equal((await p.host.take(v=>v.type==='clipboard.cancel')).requestId,'pullh-3');
+  for(let n=3;n<=6;n++)await serve(p,'pullc-'+n,0,Buffer.alloc(1000,n));
+  assert.equal(relay.activeTransfers,0);assert.equal(p.client.readyState,1);
 });
 
 test('a queued pull has a 4 MiB window; an older pair keeps one pull at a time and 1 MiB',async t=>{

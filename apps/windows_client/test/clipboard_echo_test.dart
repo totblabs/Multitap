@@ -864,6 +864,48 @@ void main() {
     expect(utf8.decode(f.bridge.content.bytes.single), 'two');
   });
 
+  test('a paste in the desktop does not wait for its own copy to arrive here', () async {
+    f = Fixture(Content.text('local'));
+    await f.connect();
+    await f.acceptOutgoing();
+    // The desktop copies something, and answers nothing yet (it sends a large
+    // file to this PC meanwhile).
+    f.announce();
+    await f.socket.next('clipboard.read');
+    expect(f.session.busy, isTrue);
+    expect(
+      await f.session.preparePaste().timeout(const Duration(seconds: 2)),
+      isTrue,
+    );
+    expect(f.session.busy, isTrue, reason: 'the copy still comes');
+    // Something newer on this PC goes first, as ever.
+    f.bridge.userCopy(Content.text('newer here'));
+    bool? pasted;
+    unawaited(f.session.preparePaste().then((value) => pasted = value));
+    await f.quiet();
+    expect(pasted, isNull);
+  });
+
+  test('nor one whose copy here the desktop refused for good before it copied something itself', () async {
+    f = Fixture(Content.text('local'));
+    await f.connect();
+    final begin = await f.socket.next('clipboard.begin');
+    f.socket.emit({
+      'type': 'clipboard.error',
+      'requestId': begin['requestId'],
+      'reason': 'unsupported_clipboard_format',
+    });
+    await f.idle();
+    f.announce();
+    await f.socket.next('clipboard.read');
+    expect(f.session.busy, isTrue);
+    expect(
+      await f.session.preparePaste().timeout(const Duration(seconds: 2)),
+      isTrue,
+    );
+    expect(f.session.busy, isTrue, reason: 'the copy still comes');
+  });
+
   test('a new local copy after a received one is still shared', () async {
     f = Fixture(Content.text('local'));
     await f.connect();

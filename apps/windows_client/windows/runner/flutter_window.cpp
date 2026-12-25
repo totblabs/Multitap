@@ -883,7 +883,7 @@ bool FlutterWindow::OnCreate() {
     using V=flutter::EncodableValue;
     clipboard_channel_->InvokeMethod("pull",std::make_unique<V>(flutter::EncodableMap{
       {V("kind"),V(event.kind)},{V("rangeId"),V(int64_t(event.rangeId))},{V("offerId"),V(event.offerId)},{V("reason"),V(event.reason)},
-      {V("index"),V(int64_t(event.index))},{V("offset"),V(int64_t(event.offset))},{V("end"),V(int64_t(event.end))}}));
+      {V("index"),V(int64_t(event.index))},{V("offset"),V(int64_t(event.offset))},{V("end"),V(int64_t(event.end))},{V("relayed"),V(event.relayed)}}));
   });
   // The transfer card (a small always-on-top window while this window is in the background) and this window's
   // taskbar progress. Updates use an explicit per-transfer lease, never an implicit claim.

@@ -1825,6 +1825,8 @@
   "@serverCantCheckUpdatePermission": {},
   "hostOffline": "Host 오프라인",
   "@hostOffline": {},
+  "hostOfflineServerUpdatesLater": "Host 오프라인 · 켜지면 서버가 알아서 업데이트해요",
+  "@hostOfflineServerUpdatesLater": {},
   "remoteUpdateNotSupportedInstall": "원격 업데이트 미지원 · 데스크톱에서 직접 설치해야 해요",
   "@remoteUpdateNotSupportedInstall": {},
   "latestReleaseChangedCloseWindow": "최신 배포가 바뀌었어요. 창을 닫고 다시 확인하세요.",

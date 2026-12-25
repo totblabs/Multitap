@@ -195,7 +195,9 @@ class BulkHostUpdateRow {
   String get _unavailableReason {
     final state = machine.hostUpdate;
     if (!state.present) return l10n.serverCantCheckUpdatePermission;
-    if (!state.connected) return l10n.hostOffline;
+    if (!state.connected) {
+      return state.auto ? l10n.hostOfflineServerUpdatesLater : l10n.hostOffline;
+    }
     if (!state.supported) {
       return l10n.remoteUpdateNotSupportedInstall;
     }

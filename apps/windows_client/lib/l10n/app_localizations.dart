@@ -4452,6 +4452,12 @@ abstract class AppLocalizations {
   /// **'Host 오프라인'**
   String get hostOffline;
 
+  /// No description provided for @hostOfflineServerUpdatesLater.
+  ///
+  /// In ko, this message translates to:
+  /// **'Host 오프라인 · 켜지면 서버가 알아서 업데이트해요'**
+  String get hostOfflineServerUpdatesLater;
+
   /// No description provided for @remoteUpdateNotSupportedInstall.
   ///
   /// In ko, this message translates to:

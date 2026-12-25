@@ -16,13 +16,15 @@ class _Clipboard extends ClipboardSession {
         token: 'fixture-only',
         sessionId: 'fixture-only',
       );
-  bool running = false, waiting = true;
+  bool running = false, waiting = true, holding = true;
   int cancels = 0;
   ClipboardProgress? current;
   @override
   bool get transferring => running;
   @override
   bool get userWaiting => waiting;
+  @override
+  bool get holdingPaste => waiting && holding;
   @override
   ClipboardProgress? get progress => current;
   @override
@@ -34,9 +36,11 @@ class _Clipboard extends ClipboardSession {
     String format = 'tree',
     bool userWaiting = true,
     bool asyncConsumer = false,
+    bool holds = true,
   }) {
     running = true;
     waiting = userWaiting;
+    holding = holds;
     current = ClipboardProgress(
       sending: false,
       format: format,
@@ -48,6 +52,18 @@ class _Clipboard extends ClipboardSession {
       fileName: '긴 이름의 업무 자료 파일 예시.bin',
       asyncConsumer: asyncConsumer,
     );
+    notifyListeners();
+  }
+
+  /// Ctrl+V in the desktop while the card stands: held until the copy is there.
+  void hold() {
+    holding = true;
+    notifyListeners();
+  }
+
+  /// The held Ctrl+V went to the desktop; its Explorer reads the files now.
+  void sent() {
+    holding = false;
     notifyListeners();
   }
 
@@ -148,18 +164,18 @@ void main() {
   }
 
   check(
-    'a file paste blocks only this view, stays centered and always offers cancel',
+    'a paste held for long covers only this view, stays centered and always offers cancel',
     (tester) async {
       await mount(tester);
       clipboard.begin();
-      await tester.pump();
+      await tester.pump(const Duration(milliseconds: 701));
       expect(controller.blocksInteraction, isTrue);
+      expect(controller.copying, isTrue);
       await tester.tap(
         find.byKey(const Key('underlying-action')),
         warnIfMissed: false,
       );
       expect(taps, 0);
-      await tester.pump(const Duration(milliseconds: 701));
       final rect = tester.getRect(find.byKey(const Key('clipboard-transfer')));
       expect(rect.center.dx, closeTo(480, 1));
       expect(rect.center.dy, closeTo(320, 1));
@@ -172,9 +188,110 @@ void main() {
       clipboard.end('clipboard_cancelled');
       await tester.pump();
       expect(controller.blocksInteraction, isFalse);
+      expect(controller.copying, isFalse);
       expect(find.byKey(const Key('clipboard-transfer-barrier')), findsNothing);
       await tester.tap(find.byKey(const Key('underlying-action')));
       expect(taps, 1);
+    },
+  );
+
+  check('a paste that goes out at once never covers the view', (tester) async {
+    await mount(tester);
+    clipboard.begin();
+    await tester.pump(const Duration(milliseconds: 600));
+    expect(controller.copying, isTrue);
+    expect(controller.blocksInteraction, isFalse);
+    expect(find.byKey(const Key('clipboard-transfer-barrier')), findsNothing);
+    expect(find.byKey(const Key('clipboard-transfer')), findsNothing);
+    await tester.tap(find.byKey(const Key('underlying-action')));
+    expect(taps, 1);
+    clipboard.end();
+    await tester.pump(const Duration(seconds: 2));
+    expect(find.byKey(const Key('clipboard-transfer')), findsNothing);
+  });
+
+  check(
+    'once the paste is sent the desktop is free and the card stands in the corner',
+    (tester) async {
+      await mount(tester);
+      clipboard.begin();
+      await tester.pump(const Duration(milliseconds: 701));
+      expect(controller.blocksInteraction, isTrue);
+      clipboard.sent();
+      await tester.pump();
+      expect(controller.blocksInteraction, isFalse);
+      expect(controller.copying, isTrue);
+      expect(find.byKey(const Key('clipboard-transfer-barrier')), findsNothing);
+      final rect = tester.getRect(find.byKey(const Key('clipboard-transfer')));
+      expect((rect.right, rect.bottom), (944, 576));
+      expect(rect.width, lessThanOrEqualTo(360));
+      await tester.tap(find.byKey(const Key('underlying-action')));
+      expect(taps, 1);
+      // Folded to a pill in the same corner, and opened again.
+      await tester.tap(find.byKey(const Key('clipboard-collapse')));
+      await tester.pump();
+      expect(controller.collapsed, isTrue);
+      expect(find.byKey(const Key('clipboard-cancel')), findsNothing);
+      controller.toggleCollapsed();
+      await tester.pump();
+      await tester.tap(find.byKey(const Key('clipboard-cancel')));
+      await tester.pump();
+      expect(clipboard.cancels, 1);
+      clipboard.end('clipboard_cancelled');
+      await tester.pump();
+      expect(controller.copying, isFalse);
+    },
+  );
+
+  check('files read by an Explorer without a held key never cover the view', (
+    tester,
+  ) async {
+    await mount(tester);
+    clipboard.begin(holds: false);
+    await tester.pump(const Duration(seconds: 2));
+    expect(controller.copying, isTrue);
+    expect(controller.blocksInteraction, isFalse);
+    expect(find.byKey(const Key('clipboard-transfer')), findsOneWidget);
+    await tester.sendKeyEvent(LogicalKeyboardKey.escape);
+    await tester.pump();
+    expect(clipboard.cancels, 0, reason: 'Escape belongs to the desktop');
+    await tester.tap(find.byKey(const Key('underlying-action')));
+    expect(taps, 1);
+  });
+
+  check(
+    'a quick Ctrl+V while the card of a copy stands does not cover the view',
+    (tester) async {
+      await mount(tester);
+      clipboard.begin(holds: false);
+      await tester.pump(const Duration(seconds: 2));
+      expect(find.byKey(const Key('clipboard-transfer')), findsOneWidget);
+      for (var n = 0; n < 3; n++) {
+        clipboard.hold();
+        await tester.pump(const Duration(milliseconds: 500));
+        expect(controller.blocksInteraction, isFalse);
+        expect(
+          find.byKey(const Key('clipboard-transfer-barrier')),
+          findsNothing,
+        );
+        clipboard.sent();
+        await tester.pump(const Duration(milliseconds: 500));
+        expect(controller.blocksInteraction, isFalse);
+      }
+      // One that really waits is covered, counted from its own key.
+      clipboard.hold();
+      await tester.pump(const Duration(milliseconds: 650));
+      expect(controller.blocksInteraction, isFalse);
+      await tester.pump(const Duration(milliseconds: 60));
+      expect(controller.blocksInteraction, isTrue);
+      await tester.pump();
+      expect(
+        find.byKey(const Key('clipboard-transfer-barrier')),
+        findsOneWidget,
+      );
+      clipboard.sent();
+      await tester.pump();
+      expect(controller.blocksInteraction, isFalse);
     },
   );
 
@@ -195,11 +312,10 @@ void main() {
     expect(controller.blocksInteraction, isFalse);
   });
 
-  check('cancel is available during the short progress delay', (tester) async {
+  check('Escape cancels while the view is covered', (tester) async {
     await mount(tester);
     clipboard.begin();
-    await tester.pump();
-    expect(controller.phase, TransferPhase.hidden);
+    await tester.pump(const Duration(milliseconds: 701));
     expect(controller.blocksInteraction, isTrue);
     await tester.sendKeyEvent(LogicalKeyboardKey.escape);
     await tester.pump();
@@ -210,23 +326,7 @@ void main() {
     expect(controller.blocksInteraction, isFalse);
   });
 
-  check('mouse cancellation is also available before progress appears', (
-    tester,
-  ) async {
-    await mount(tester);
-    clipboard.begin();
-    await tester.pump();
-    expect(controller.phase, TransferPhase.hidden);
-    expect(find.byKey(const Key('clipboard-transfer-pending')), findsOneWidget);
-    await tester.tap(find.byKey(const Key('clipboard-cancel')));
-    await tester.pump();
-    expect(clipboard.cancels, 1);
-    clipboard.end('clipboard_cancelled');
-    await tester.pump();
-    expect(controller.blocksInteraction, isFalse);
-  });
-
-  check('legacy Explorer progress retains a visible modal cancel surface', (
+  check('a held paste without a card of its own still offers cancel', (
     tester,
   ) async {
     await mount(tester);
@@ -238,6 +338,14 @@ void main() {
     await tester.pump();
     expect(clipboard.cancels, 1);
     clipboard.end('clipboard_cancelled');
+    await tester.pump();
+    // Not held: Explorer shows its own window, and this one shows nothing.
+    clipboard.begin(asyncConsumer: true, holds: false);
+    await tester.pump(const Duration(milliseconds: 800));
+    expect(controller.view.suppressed, isTrue);
+    expect(find.byKey(const Key('clipboard-transfer-pending')), findsNothing);
+    expect(find.byKey(const Key('clipboard-transfer-barrier')), findsNothing);
+    clipboard.end();
     await tester.pump();
   });
 

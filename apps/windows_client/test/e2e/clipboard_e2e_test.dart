@@ -2191,6 +2191,38 @@ final onPasteScenarios = <String, ({Scenario run, bool dropWaiting, int delayMs}
       );
     },
   ),
+  // The picture stays usable during a paste, so files go both ways at once: neither waits for the other or ends it.
+  'files pasted in the VM and on the PC at the same time': (
+    dropWaiting: false,
+    delayMs: 20,
+    run: (rig) async {
+      final toVm = await _makeFiles(rig, {'to-vm.bin': 20 * mib});
+      await _onPasteOffer(rig, true, toVm);
+      final inVm = rig.scratch('both-vm'), onPc = rig.scratch('both-pc');
+      final chunks = _chunks(rig);
+      var vmDone = false;
+      final first = rig.host
+          .request({'cmd': 'paste', 'dest': inVm.path})
+          .then<Object?>((value) => value, onError: (Object error) => error)
+          .whenComplete(() => vmDone = true);
+      await eventually(() => _chunks(rig) > chunks + 4, 'the paste in the VM to move bytes');
+      final toPc = await _makeFiles(rig, {'to-pc.bin': 5 * mib});
+      await _onPasteOffer(rig, false, toPc);
+      int sent() => rig.host.events.where((e) => e['event'] == 'emit' && e['type'] == 'clipboard.chunk').length;
+      final before = sent();
+      final second = rig.client
+          .request({'cmd': 'paste', 'dest': onPc.path})
+          .then<Object?>((value) => value, onError: (Object error) => error);
+      await eventually(() => sent() > before + 4, 'the paste on the PC to move bytes');
+      expect(vmDone, isFalse, reason: 'both run at once: ${_hostTrace(rig)}');
+      expect(await first, isA<Map<dynamic, dynamic>>(), reason: _hostTrace(rig));
+      expect(await second, isA<Map<dynamic, dynamic>>(), reason: _hostTrace(rig));
+      expect(await File('${inVm.path}${Platform.pathSeparator}to-vm.bin').readAsBytes(), await File(toVm.single).readAsBytes());
+      expect(await File('${onPc.path}${Platform.pathSeparator}to-pc.bin').readAsBytes(), await File(toPc.single).readAsBytes());
+      expect(rig.session.ready, isTrue);
+      expect(rig.session.error, isNull);
+    },
+  ),
   'cancel a slow paste, then paste a newer copy without closing the channel': (
     dropWaiting: false,
     delayMs: 20,

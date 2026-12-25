@@ -137,16 +137,14 @@ Drop-Step 'dropIcon' {
   Drop-On (Item-Place $script:source "$korean.txt") (Item-Place $script:target 'into here') 'drop-icon'; $said = Host-Said 15 20
   $null = Wait-For 'the file in the inner folder' 20 { (Test-Path "$into\icon\into here\$korean.txt") -and [ProbeFiles]::Hash("$into\icon\into here\$korean.txt") -eq [ProbeFiles]::Hash("$drag\$korean.txt") }; if (Test-Path "$into\icon\$korean.txt") { throw 'the file went into the outer folder' }; $said
 }
-# While a copy runs the app covers the picture and takes no files (the picture drop-while-second shows the words beside the
-# pointer). The copy goes on to its end, and the next drop works.
+# The desktop stays usable while a copy runs (the picture drop-while-second shows it, with the card in the corner): a second drop is
+# taken at once, and both arrive whole.
 Drop-Step 'dropWhileCopying' {
   Drop-On (Item-Place $script:source 'all') (Free-Place $script:target) 'drop-while-first'; $null = Host-Said 15 30; $letFirst = $script:let
-  Drop-On (Item-Place $script:source 'one.txt') (Free-Place $script:target) 'drop-while-second'; $after = [int]($script:let - $letFirst).TotalMilliseconds; $second = $script:let
+  Drop-On (Item-Place $script:source 'one.txt') (Free-Place $script:target) 'drop-while-second'; $after = [int]($script:let - $letFirst).TotalMilliseconds
   $there = @(Get-ChildItem "$into\icon\all" -Recurse -File -ErrorAction SilentlyContinue).Count; if ($there -ge 303) { throw 'the first copy was over before the second drop' }
-  $script:let = $letFirst; $whole = Wait-Same "$drag\all" "$into\icon\all" 180; $rows = @(Drop-Rows $second); if ($rows.Count) { throw "the drop during the copy went to the desktop: stage $($rows[0].values.stage)" }; Start-Sleep 2
-  if (Test-Path "$into\icon\one.txt") { throw 'the file of the drop during the copy is there' }; Drop-On (Item-Place $script:source 'one.txt') (Free-Place $script:target) 'drop-while-after'; $said = Host-Said 15 30
-  $null = Wait-For 'the file in the folder after the copy' 60 { (Test-Path "$into\icon\one.txt") -and [ProbeFiles]::Hash("$into\icon\one.txt") -eq [ProbeFiles]::Hash("$drag\one.txt") }; $said.thereMs = [int]((Get-Date) - $script:let).TotalMilliseconds
-  $said.wholeMs = $whole; $said.afterMs = $after; $said.filesThere = $there; $said
+  $said = Host-Said 15 30; $null = Wait-For 'the file dropped during the copy' 120 { (Test-Path "$into\icon\one.txt") -and [ProbeFiles]::Hash("$into\icon\one.txt") -eq [ProbeFiles]::Hash("$drag\one.txt") }; $said.thereMs = [int]((Get-Date) - $script:let).TotalMilliseconds
+  $script:let = $letFirst; $said.wholeMs = Wait-Same "$drag\all" "$into\icon\all" 180; $said.afterMs = $after; $said.filesThere = $there; $said
 }
 Drop-Step 'dropDesktop' {
   $bare = @([int]($script:half + ($room.Width - $script:half) * 0.5), [int]($room.Height * 0.88)); $desk = Join-Path ([Environment]::GetFolderPath('Desktop')) 'one.txt'; if (Test-Path $desk) { Remove-Item $desk }
