@@ -65,7 +65,7 @@ function Click-Words($ids, [string]$pattern, [int]$seconds, [switch]$Button) {
 function Save-Screen([string]$name) {
   try {
     # Asked of Windows each time: [Windows.Forms.Screen] keeps the size it read first, and the Host changes it.
-    $b = New-Object Drawing.Rectangle 0, 0, [Probe.Mouse]::GetSystemMetrics(0), [Probe.Mouse]::GetSystemMetrics(1); $image = New-Object Drawing.Bitmap $b.Width, $b.Height; $g = [Drawing.Graphics]::FromImage($image)
+    $b = [Drawing.Rectangle]::new(0, 0, [Probe.Mouse]::GetSystemMetrics(0), [Probe.Mouse]::GetSystemMetrics(1)); $image = New-Object Drawing.Bitmap $b.Width, $b.Height; $g = [Drawing.Graphics]::FromImage($image)
     $g.CopyFromScreen($b.Location, [Drawing.Point]::Empty, $b.Size); $image.Save((Join-Path $Out "$name.png")); $g.Dispose(); $image.Dispose()
   } catch { "screen $name not saved: $_" }
 }

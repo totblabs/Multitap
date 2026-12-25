@@ -38,7 +38,7 @@ public static class ProbeDrag {
 $drag = 'C:\probe drag'; $into = 'C:\probe dropped'; $given = 'C:\probe given'; $script:half = 0; $script:program = $null; $script:let = Get-Date
 $shell = New-Object -ComObject Shell.Application
 $script:room = $null
-function Read-Room { $script:room = New-Object Drawing.Rectangle 0, 0, [ProbeDrag]::Width, [ProbeDrag]::Height }
+function Read-Room { $script:room = [Drawing.Rectangle]::new(0, 0, [ProbeDrag]::Width, [ProbeDrag]::Height) }
 Read-Room
 # An Explorer window of a folder at a place of the screen; the one that is open already is used again.
 function Open-Folder([string]$path, [int]$x, [int]$y, [int]$w, [int]$h) {
