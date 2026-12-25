@@ -85,6 +85,8 @@ struct ClipboardWorkerAccess {
   // How a received rich text / image / folder tree is published; unset members publish on the Windows clipboard (QA stand-ins replace them).
   clip::Publishers publishers;
   std::function<uint64_t()> monotonic=[]{return GetTickCount64();};
+  // How long the PC may leave a copy unanswered (see overdue).
+  std::chrono::milliseconds answerWait{30000};
   // file-drop-v1: the desktop pixel of a place on the streamed picture (`track` names the output when there are several; nothing when the
   // place is not on the picture now), and the client's pointer put on hold while the drop needs it (Agent). Without the first, a drop fails.
   std::function<std::optional<POINT>(double x,double y,const std::string& track)> dropPoint;
@@ -104,18 +106,18 @@ class ClipboardWorker {
     watch_.ownContent([this](DWORD sequence){const DWORD own=ownSequence_.load();return own!=0&&own==sequence;});
     // A change that was seen and not announced is recorded with its fixed reason (hostAction 253, stage changeSkipped).
     watch_.onSkip([this](uint32_t reason){note(ClipboardDiagnostic::changeSkipped,reason);});
-    thread_=std::thread([this]{run();});}
+    thread_=std::thread([this]{run();});servingThread_=std::thread([this]{serveFiles();});}
   ~ClipboardWorker(){stop();}
   void stop(){stopped_=true;ready_=false;watchWanted_=false;cancelled_=true;
     // A paste that is waiting inside a read must end now, or the worker thread cannot leave.
     for(auto& offer:liveOffers(true))offer->shutdown("clipboard_transport_closed");
-    SetEvent(wake_.value);condition_.notify_all();
-    stopDrops();if(thread_.joinable()){CancelSynchronousIo(thread_.native_handle());thread_.join();}}
+    {std::lock_guard lock(mutex_);serves_.clear();serveCancelled_=true;}SetEvent(wake_.value);condition_.notify_all();
+    stopDrops();for(auto* thread:{&servingThread_,&thread_})if(thread->joinable()){CancelSynchronousIo(thread->native_handle());thread->join();}}
   void message(const Json& value,uint64_t generation=0){
     const auto type=value.get("type").string(),id=value.get("requestId").string();
     // The channel's count of this connection's messages that reached the socket (ClipboardChannel, never from the relay): see waitRoom.
     if(type=="clipboard.flow"){const double sent=value.get("sent").number(-1);if(sent<0)return;
-      {std::lock_guard lock(flowMutex_);flowGeneration_=generation;flowSent_=uint64_t(sent);}SetEvent(wake_.value);return;}
+      {std::lock_guard lock(flowMutex_);flowGeneration_=generation;flowSent_=uint64_t(sent);}SetEvent(wake_.value);condition_.notify_all();return;}
     if(generation&&generation<pairGeneration_)return;
     // Data of a range this Host asked for (pullh-<n>) goes straight to the virtual files: the reader that waits for
     // it runs on the worker thread, so it must never queue behind that thread.
@@ -143,8 +145,18 @@ class ClipboardWorker {
     // What is still in flight for a pull this Host served (pullc-<n>) after it ended is dropped. In a pull queue the PC may also cancel
     // a pull that waits behind the one being served: it is skipped when its turn comes (one that already ended is never served again).
     if(clip::pullRequestId(id)&&id!=activeId_&&type!="clipboard.pull"&&type!="clipboard.manifest"){
+      const bool over=type=="clipboard.cancel"||type=="clipboard.error";
+      if(type=="clipboard.chunk.ack"&&id[4]=='c')serveAckAt_=Clock::now();  // (also for a file whose last piece went out long ago)
+      if(id==servingId_){
+        if(over){serveCancelled_=true;servePeerEnd_=type=="clipboard.error"?clipboardReasonCode(value.get("reason").string()):1000;}
+        else if(serveAcks_.size()<2*pullQueueWindowUnits)serveAcks_.push_back(value);  // (at most one for each unit of the window)
+        condition_.notify_all();return;}
+      if(over&&std::erase_if(serves_,[&](const Serve& waiting){return waiting.request.get("requestId").string()==id;})){
+        // (Taken out before the serving thread saw it: nothing else would call the requests that waited behind it.)
+        if(serves_.empty()&&servingId_.empty())resumeSoon();
+        return;}
       // (A list request waits in this Host's own queue too: its cancel is remembered without the relay's pull queue as well.)
-      if((pullQueue_||deferred_)&&id[4]=='c'&&(type=="clipboard.cancel"||type=="clipboard.error")){skippedPulls_.push_back(id);while(skippedPulls_.size()>16)skippedPulls_.pop_front();}
+      if((pullQueue_||deferred_)&&id[4]=='c'&&over){skippedPulls_.push_back(id);while(skippedPulls_.size()>16)skippedPulls_.pop_front();}
       return;
     }
     if(type=="clipboard.watch") {
@@ -193,15 +205,15 @@ class ClipboardWorker {
       settled_=limits_.onPaste&&value.get("clipboardSync").boolean()&&value.get("clipboardSettled").string()=="text-image-250-v1";
       intent_=settled_&&value.get("clipboardIntent").string()=="text-image-pending-v1";
       // The relay's pull queue: four pulls per requester, served in order, 4 MiB windows.
-      pullQueue_=limits_.onPaste&&value.get("clipboardPullQueue").string()=="pull-queue-4-v1";skippedPulls_.clear();
+      pullQueue_=limits_.onPaste&&value.get("clipboardPullQueue").string()=="pull-queue-4-v1";skippedPulls_.clear();waitingPulls_.clear();
       // Deferred manifest (like RDP): a copy that is not small is announced without its list, which is walked when a paste asks for it.
       deferred_=limits_.onPaste&&value.get("clipboardDeferred").string()=="manifest-on-paste-v1";
       // Files dropped on the picture (file-drop-v1): each is a deferred copy that is put down at a place instead of on the clipboard.
       drop_=deferred_&&value.get("clipboardDrop").string()=="file-drop-v1";
       requestedWatchEpoch_=0;++watchSerial_;watchWanted_=false;
-      if(!activeId_.empty())cancelled_=true;SetEvent(wake_.value);
+      if(!activeId_.empty())cancelled_=true;endServes();SetEvent(wake_.value);
     }
-    if(type=="clipboard.channel.closed"||(type=="clipboard.error"&&id.empty())){ready_=false;settled_=false;intent_=false;pullQueue_=false;deferred_=false;drop_=false;watchWanted_=false;cancelled_=true;queue_.clear();acks_.clear();queue_.push_front(queued(value,generation));condition_.notify_all();SetEvent(wake_.value);return;}
+    if(type=="clipboard.channel.closed"||(type=="clipboard.error"&&id.empty())){ready_=false;settled_=false;intent_=false;pullQueue_=false;deferred_=false;drop_=false;watchWanted_=false;cancelled_=true;endServes();waitingPulls_.clear();queue_.clear();acks_.clear();queue_.push_front(queued(value,generation));condition_.notify_all();SetEvent(wake_.value);return;}
     if(sequenceSync_&&!id.empty()&&id!=activeId_&&type!="clipboard.read"&&type!="clipboard.begin"&&type!="clipboard.offer"&&type!="clipboard.pull"&&type!="clipboard.manifest") {
       if(requestSequence_.inspect(id)==clip::RequestSequenceStatus::Retired)return;
       // A newer copy ends the older one still crossing (sync); a paste this Host serves (pullc-<n>: a file, a list) is the
@@ -254,6 +266,19 @@ class ClipboardWorker {
   std::map<std::string,ManifestIncoming> manifestIn_;
   static constexpr size_t pullQueueWindowUnits=128;static constexpr uint64_t pullQueueWindowBytes=4ull*1024*1024;
   std::deque<std::string> skippedPulls_;  // mutex_: pulls the PC cancelled while they waited behind another
+  // The files a paste on the PC reads (clipboard.pull) go out on a thread of their own: a large file holds up no copy of either side.
+  // mutex_ guards all of it. `servingId_`: the one going out now; `servePeerEnd_` as peerEnd_.
+  // The PC's requests are answered in the order asked for, files and lists alike (the relay takes data of the oldest one only, and
+  // ends the channel otherwise). The lists are made on the worker's own thread, so a list waits in `waitingPulls_` until the files before
+  // it are out (and until a copy that is arriving is), and what is asked for after it waits behind it. Only the worker's thread puts the
+  // waiting ones back (resumePulls), before it takes its next request: put back by another thread while the worker is just taking a later
+  // one, they would come after that one.
+  struct Serve{Json request;uint64_t generation=0;};
+  std::thread servingThread_;std::deque<Serve> serves_;std::deque<Json> serveAcks_;std::string servingId_;uint32_t servePeerEnd_=0;std::atomic<bool> serveCancelled_{false};
+  void endServes(){serves_.clear();if(!servingId_.empty())serveCancelled_=true;condition_.notify_all();}  // caller holds mutex_
+  std::deque<Json> waitingPulls_;bool resumeDue_=false;Clock::time_point serveAckAt_{};  // mutex_; `serveAckAt_`: the PC last took data of a file
+  void resumeSoon(){resumeDue_=true;SetEvent(wake_.value);}  // any thread, holding mutex_
+  void resumePulls(){resumeDue_=false;while(!waitingPulls_.empty()){queue_.push_front(std::move(waitingPulls_.back()));waitingPulls_.pop_back();}}  // the worker's thread, holding mutex_
   uint32_t watchEpoch_=0;
   uint32_t requestedWatchEpoch_=0; // submit mutex protects queued watch order.
   uint32_t watchSerial_=0; DWORD watchStartSequence_=0; // both under mutex_, never supplied by a peer
@@ -329,6 +354,10 @@ class ClipboardWorker {
       if(Clock::now()-heard>std::chrono::seconds(60))throw std::runtime_error("clipboard_timeout");
     }
   }
+  // The same for a file (serving thread), which goes out beside a list or a copy: it leaves them the room they count on. Its own window
+  // bounds it until the channel has told a count.
+  bool crowded(){std::lock_guard lock(flowMutex_);const auto g=pairGeneration_.load();const bool told=flowSent_>0&&(flowGeneration_==g||flowGeneration_==0);
+    return told&&emittedGeneration_==g&&emitted_>flowSent_+64;}
   std::string fields(const std::string& type,const std::string& id){return "{\"type\":"+jsonQuote(type)+",\"requestId\":"+jsonQuote(id);}
   // A data chunk, built once: base64 (A-Z a-z 0-9 + / =) needs no JSON escaping.
   std::string chunkMessage(const std::string& id,size_t index,uint64_t offset,const std::vector<uint8_t>& bytes){
@@ -394,7 +423,8 @@ class ClipboardWorker {
     diagnostic(stage,false,cancelled_?clipboardReasonCode("clipboard_cancelled"):clipboardReasonCode(reason),clipboardCauseCode(what),pull,clip::writeFailureDetail());if(!pull)diagActive_=false;
   }
   void clearDiagnostic(){diagActive_=false;diagSending_=false;diagFormat_=0;diagItems_=0;diagBytes_=0;diagExpectedEntries_=0;}
-  void reset(){clearDiagnostic();peerEnd_=0;offerMode_=false;pendingMtimes_.clear();receiver_.reset();incoming_.reset();incomingFormat_.clear();pendingItems_.clear();tree_=TreeStage{};ackPolicy_=clip::AckPolicy(false);text_.clear();sizes_.clear();index_=0;offset_=0;textFormat_=false;published_=false;echo_=false;receiveExpected_.clear();receiveDigests_.clear();receiveSequence_.reset();std::lock_guard lock(mutex_);activeId_.clear();sending_=false;acks_.clear();cancelled_=false;}
+  void reset(){clearDiagnostic();peerEnd_=0;offerMode_=false;pendingMtimes_.clear();receiver_.reset();incoming_.reset();incomingFormat_.clear();pendingItems_.clear();tree_=TreeStage{};ackPolicy_=clip::AckPolicy(false);text_.clear();sizes_.clear();index_=0;offset_=0;textFormat_=false;published_=false;echo_=false;receiveExpected_.clear();receiveDigests_.clear();receiveSequence_.reset();std::lock_guard lock(mutex_);activeId_.clear();sending_=false;acks_.clear();cancelled_=false;
+    resumePulls();}
   bool beginId(const std::string& id,bool sending){require(clipboardRequestId(id));std::lock_guard lock(mutex_);
     if(sequenceSync_&&id!=activeId_&&requestSequence_.inspect(id)==clip::RequestSequenceStatus::Retired)return false;
     require(activeId_.empty());
@@ -403,10 +433,14 @@ class ClipboardWorker {
     clearDiagnostic();
     activeId_=id;sending_=sending;acks_.clear();cancelled_=false;return true;
   }
+  // The PC's answer took too long. A copy is announced behind the data of a file that is being pasted (up to 4 MiB): while that keeps
+  // arriving the line is slow, not dead, and the time counts from its last piece (the relay counts the same way: carryServed), for at
+  // most five minutes in all.
+  bool overdue(Clock::time_point since){std::lock_guard lock(mutex_);return Clock::now()>=std::max(since,std::min(serveAckAt_,since+std::chrono::minutes(5)))+access_.answerWait;}
   Json wait(const std::string& type,const std::string& id,size_t index=0,uint64_t offset=0){
-    const auto deadline=Clock::now()+std::chrono::seconds(30);Json response;
+    const auto since=Clock::now();Json response;
     for(;;){current();permitted(true,textFormat_);{std::lock_guard lock(mutex_);if(!acks_.empty()){response=std::move(acks_.front());acks_.pop_front();break;}}
-      require(Clock::now()<deadline);pump(100);
+      require(!overdue(since));pump(100);
     }
     require(response.get("type").string()==type&&response.get("requestId").string()==id);if(type!="clipboard.complete")require(response.get("index").number(-1)==double(index));if(type=="clipboard.chunk.ack")require(response.get("offset").number(-1)==double(offset));return response;
   }
@@ -417,9 +451,9 @@ class ClipboardWorker {
     return digest;
   }
   // Blocks (pumping messages) for the next acknowledgement of the active transfer.
-  Json nextAck(std::chrono::seconds idle=std::chrono::seconds(30)){
-    const auto deadline=Clock::now()+idle;
-    for(;;){current();permitted(true,textFormat_);{std::lock_guard lock(mutex_);if(!acks_.empty()){auto response=std::move(acks_.front());acks_.pop_front();return response;}}require(Clock::now()<deadline);pump(100);}
+  Json nextAck(){
+    const auto since=Clock::now();
+    for(;;){current();permitted(true,textFormat_);{std::lock_guard lock(mutex_);if(!acks_.empty()){auto response=std::move(acks_.front());acks_.pop_front();return response;}}require(!overdue(since));pump(100);}
   }
   void applyAck(clip::SendWindow& window,const std::string& id,const Json& ack){
     require(ack.get("requestId").string()==id);const auto type=ack.get("type").string();const double index=ack.get("index").number(-1);require(index>=0);
@@ -554,23 +588,26 @@ class ClipboardWorker {
   void serveManifest(const Json& request){
     const auto id=request.get("requestId").string();require(clip::pullRequestId(id)&&id[4]=='c'&&limits().pull&&deferred_);
     const auto* fieldsOf=std::get_if<Json::Object>(&request.value);require(fieldsOf&&fieldsOf->size()==3+fieldsOf->count("_channelGeneration"));
-    bool busy=false,skipped=false;
-    {std::lock_guard lock(mutex_);
-      if(const auto found=std::find(skippedPulls_.begin(),skippedPulls_.end(),id);found!=skippedPulls_.end()){skippedPulls_.erase(found);skipped=true;}
-      else if(activeId_.empty()){activeId_=id;sending_=true;acks_.clear();cancelled_=false;}else busy=true;}
-    if(skipped)return;
-    if(busy){diagnostic(ClipboardDiagnostic::pullFailed,false,clipboardReasonCode("clipboard_busy"),0,true);error(id,"clipboard_busy");return;}
-    current();const auto L=limits();textFormat_=false;
-    if(!filesToLocal_.load())throw std::runtime_error("clipboard_policy_denied");
     const auto offerId=request.get("offerId").string();require(clipboardRequestId(offerId));
     const auto stub=offers_.deferred(offerId);
+    const auto selected=[&]{return stub&&(access_.watch.sequence()==stub->sequence||(!stub->virtualFiles()&&clip::sameSelection(currentFiles(),stub->selection)));};
+    // Files and folders are named by their paths: a paste that began while they were selected stays one after a newer copy, also while its
+    // list waits its turn. (Virtual files can only be read while they are on the clipboard.)
+    const auto wanted=[&]{return selected()||(stub&&!stub->virtualFiles()&&offers_.pasting(offerId));};
+    bool waits=false;
+    {std::lock_guard lock(mutex_);
+      if(const auto found=std::find(skippedPulls_.begin(),skippedPulls_.end(),id);found!=skippedPulls_.end()){skippedPulls_.erase(found);return;}
+      if(!activeId_.empty()||!waitingPulls_.empty()||!serves_.empty()||!servingId_.empty()){require(waitingPulls_.size()<64);waitingPulls_.push_back(request);waits=true;}
+      else{activeId_=id;sending_=true;acks_.clear();cancelled_=false;}}
+    if(waits){if(wanted())offers_.listing(offerId);return;}
+    current();const auto L=limits();textFormat_=false;
+    if(!filesToLocal_.load())throw std::runtime_error("clipboard_policy_denied");
     if(!stub)throw std::runtime_error("clipboard_offer_expired");
     // Asked again for a copy already walked (the first answer was cut off or refused): the same list, without walking again. A list
     // being pasted stays served although the clipboard changed meanwhile (pasteHold), as its files are.
-    const auto selected=[&]{return access_.watch.sequence()==stub->sequence||(!stub->virtualFiles()&&clip::sameSelection(currentFiles(),stub->selection));};
     if(stub->listed&&(offers_.pasting(offerId)||selected())){
       offers_.listing(offerId);serveListed(id,offerId,*stub->listed);return;}
-    if(!selected())throw std::runtime_error("clipboard_offer_expired");
+    if(!wanted())throw std::runtime_error("clipboard_offer_expired");
     // The request is a paste: a copy made in the VM while this walk runs does not drop it.
     if(!offers_.listing(offerId))throw std::runtime_error("clipboard_offer_expired");
     auto last=Clock::now();
@@ -682,51 +719,85 @@ class ClipboardWorker {
       if(++inPage>=200||page.size()>40000)flush();
     }
     flush();current();wait("clipboard.complete",id);noteEnd();
-  }  // Serving a pull (clipboard.pull from the peer's paste): one file from an offset, windowed, hashed as it is read. The
+  }
+  // A pull (clipboard.pull from the peer's paste): it waits its turn for the serving thread (serveFiles).
+  void queueServe(const Json& request){
+    const auto id=request.get("requestId").string();require(clip::pullRequestId(id)&&id[4]=='c'&&limits().pull);
+    // A pull queue: the PC cancelled this pull while it waited (the relay has retired it; nothing is sent for it).
+    const auto skipped=[&]{const auto found=std::find(skippedPulls_.begin(),skippedPulls_.end(),id);if(found==skippedPulls_.end())return false;skippedPulls_.erase(found);return true;};
+    {std::lock_guard lock(mutex_);if(skipped())return;}
+    // Whether the copy is still the one selected is settled here, not at its turn: this thread may read the clipboard, and a copy made
+    // in the VM while the file waits behind others does not end its paste.
+    offers_.admit(request.get("offerId").string(),access_.watch.sequence,[this]{return currentFiles();});
+    std::lock_guard lock(mutex_);if(skipped())return;
+    if(!waitingPulls_.empty()){require(waitingPulls_.size()<64);waitingPulls_.push_back(request);return;}
+    require(serves_.size()<64);serves_.push_back({request,pairGeneration_});condition_.notify_all();
+  }
+  void serveFiles(){
+    for(;;){
+      Serve serve;
+      {std::unique_lock lock(mutex_);condition_.wait(lock,[&]{return stopped_||!serves_.empty();});if(stopped_)return;
+        serve=std::move(serves_.front());serves_.pop_front();servingId_=serve.request.get("requestId").string();serveAcks_.clear();servePeerEnd_=0;serveCancelled_=false;}
+      try{clip::clearWriteFailure();serveFile(serve);}catch(const std::exception& failure){serveFailed(serve,failure.what());}catch(...){serveFailed(serve,"");}
+      std::lock_guard lock(mutex_);servingId_.clear();serveAcks_.clear();if(serves_.empty())resumeSoon();
+    }
+  }
+  void serveFailed(const Serve& serve,const std::string& what){
+    const auto id=serve.request.get("requestId").string();const char* reason=pullReason(what);uint32_t peer=0;{std::lock_guard lock(mutex_);peer=servePeerEnd_;}
+    if(peer)diagnostic(peer==1000?ClipboardDiagnostic::peerCancelled:ClipboardDiagnostic::peerFailed,false,peer==1000?0:peer,clipboardCauseCode(what),true);
+    else diagnostic(ClipboardDiagnostic::pullFailed,false,clipboardReasonCode(serveCancelled_?"clipboard_cancelled":reason),clipboardCauseCode(what),true,clip::writeFailureDetail());
+    if(!serveCancelled_&&!stopped_)try{emit(fields("clipboard.error",id)+",\"reason\":"+jsonQuote(reason)+'}',serve.generation);}catch(...){}
+  }
+  // Serving a pull: one file from an offset, windowed, hashed as it is read. The
   // pull ends at the item end; acknowledgements that arrive later are dropped. A file that changed since the copy
   // fails this pull with clipboard_selected_file_changed. A paused paste may leave the window unacknowledged for a long
-  // time, so the idle wait is the relay's own (15 minutes).
-  void servePull(const Json& request){
-    const auto id=request.get("requestId").string();require(clip::pullRequestId(id)&&id[4]=='c'&&limits().pull);
-    // Another transfer is active (a receive or a send of this Host): this pull alone is refused. Failing through the
-    // catch in run() would cancel and reset that other transfer, which has nothing to do with this request.
-    bool busy=false,skipped=false;
-    {std::lock_guard lock(mutex_);
-      // A pull queue: the PC cancelled this pull while it waited (the relay has retired it; nothing is sent for it).
-      if(const auto found=std::find(skippedPulls_.begin(),skippedPulls_.end(),id);found!=skippedPulls_.end()){skippedPulls_.erase(found);skipped=true;}
-      else if(activeId_.empty()){activeId_=id;sending_=true;acks_.clear();cancelled_=false;}else busy=true;}
-    if(skipped)return;
-    if(busy){diagnostic(ClipboardDiagnostic::pullFailed,false,clipboardReasonCode("clipboard_busy"),0,true);error(id,"clipboard_busy");return;}
-    current();const auto L=limits();
+  // time, so the idle wait is the relay's own (15 minutes). (Serving thread: no window, no message loop.)
+  void serveFile(const Serve& serve){
+    const auto& request=serve.request;const auto id=request.get("requestId").string();const auto L=limits();bool text=false;
+    auto heldAt=Clock::now();
+    const auto going=[&]{
+      require(!stopped_&&!serveCancelled_);if(!check_())throw std::runtime_error("clipboard_desktop_unavailable");permitted(true,text);
+      // What waits behind this file is still being pasted, however long this one takes.
+      const auto now=Clock::now();if(now-heldAt<std::chrono::seconds(1))return;heldAt=now;
+      std::vector<std::string> waiting;{std::lock_guard lock(mutex_);for(const auto& next:serves_)waiting.push_back(next.request.get("offerId").string());for(const auto& next:waitingPulls_)waiting.push_back(next.get("offerId").string());}
+      for(const auto& copy:waiting)offers_.hold(copy);};
     const auto index=size_t(wholeNumber(request.get("index"),clip::maxEntries)),offset=wholeNumber(request.get("offset"),clip::scaleBytes);
-    const auto offer=offers_.find(request.get("offerId").string());
-    if(!offer){diagnostic(ClipboardDiagnostic::pullFailed,false,clipboardReasonCode("clipboard_offer_expired"),0,true);error(id,"clipboard_offer_expired");reset();return;}
-    textFormat_=offer->format()=="text"||offer->format()=="richtext";permitted(true,textFormat_);
-    std::unique_ptr<clip::SourceOffer::Reader> reader;
-    try{reader=offers_.openCurrent(offer->id(),index,offset,access_.watch.sequence,[this]{return currentFiles();});}catch(const std::exception& failure){diagnostic(ClipboardDiagnostic::pullFailed,false,clipboardReasonCode(pullReason(failure.what())),clipboardCauseCode(failure.what()),true);error(id,pullReason(failure.what()));reset();return;}
+    const auto offer=offers_.find(request.get("offerId").string());if(!offer)throw std::runtime_error("clipboard_offer_expired");
+    text=offer->format()=="text"||offer->format()=="richtext";going();
+    const auto reader=offers_.openCurrent(offer->id(),index,offset,access_.watch.sequence);  // (the copied paths were compared in queueServe)
     // A pull queue's window is 4 MiB / 128 units (the relay enforces the same); a released pair keeps 1 MiB / 32.
     clip::SendWindow window=pullQueue_?clip::SendWindow(pullQueueWindowUnits,pullQueueWindowBytes):clip::SendWindow();
-    const auto drain=[&]{for(;;){Json ack;{std::lock_guard lock(mutex_);if(acks_.empty())return;ack=std::move(acks_.front());acks_.pop_front();}applyAck(window,id,ack);}};
-    const auto idle=std::chrono::seconds(15*60);
+    // Applies the acknowledgements that are there; `wait`: until there is one.
+    const auto acknowledged=[&](bool wait){
+      const auto deadline=Clock::now()+std::chrono::minutes(15);
+      for(;;){
+        std::deque<Json> acks;
+        {std::unique_lock lock(mutex_);if(wait)condition_.wait_for(lock,std::chrono::milliseconds(100),[&]{return stopped_||serveCancelled_||!serveAcks_.empty();});acks.swap(serveAcks_);}
+        for(const auto& ack:acks)applyAck(window,id,ack);
+        if(!wait||!acks.empty())return;
+        going();require(Clock::now()<deadline);
+      }
+    };
     while(reader->position()<reader->size()){
-      // The window can remain writable for a long file, so ACK waits alone do
-      // not pump clipboard changes. A new copy must retire this offer now.
-      pump(0);
-      if(L.onPaste&&!offers_.find(offer->id())){error(id,"clipboard_offer_expired");reset();return;}
+      // A new copy that no paste is reading retires its offer; this one is read, so only a withdrawal ends it here.
+      if(L.onPaste&&!offers_.find(offer->id()))throw std::runtime_error("clipboard_offer_expired");
       offers_.served(offer->id());  // a long file keeps its paste going (OfferRegistry::pasteHold)
-      current();permitted(true,textFormat_);drain();
+      going();acknowledged(false);
       const size_t count=size_t(std::min<uint64_t>(L.chunkBytes(),reader->size()-reader->position()));
-      while(!window.canSend(count))applyAck(window,id,nextAck(idle));
+      while(!window.canSend(count))acknowledged(true);
+      for(const auto deadline=Clock::now()+std::chrono::minutes(15);crowded();going(),acknowledged(false)){
+        require(Clock::now()<deadline);
+        std::unique_lock lock(mutex_);condition_.wait_for(lock,std::chrono::milliseconds(20),[&]{return stopped_||serveCancelled_;});
+      }
       const uint64_t at=reader->position();const auto chunk=reader->next(count);
-      emit(chunkMessage(id,index,at,chunk));
+      emit(chunkMessage(id,index,at,chunk),serve.generation);
       window.sentChunk(index,reader->position(),chunk.size());
     }
-    const auto digest=reader->digest();current();permitted(true,textFormat_);
+    const auto digest=reader->digest();going();
     // The item end needs a free unit of this pull's own window (128 in a pull queue), not of the released 32-unit window.
-    while(!window.canSendItemEnd())applyAck(window,id,nextAck(idle));
-    emit(fields("clipboard.item.end",id)+",\"index\":"+std::to_string(index)+",\"sha256\":"+jsonQuote(digest)+'}');
+    while(!window.canSendItemEnd())acknowledged(true);
+    emit(fields("clipboard.item.end",id)+",\"index\":"+std::to_string(index)+",\"sha256\":"+jsonQuote(digest)+'}',serve.generation);
     offers_.served(offer->id());  // the hold counts from the end of the last file
-    reset();
   }
   // Receiving: the peer's offer. Entries (with write times) are collected like a folder tree, then the virtual files are
   // published; nothing is read from the peer until something pastes. An offer of text, rich text or an image (on-paste revision)
@@ -842,8 +913,12 @@ class ClipboardWorker {
       offer->shutdown(ready_&&generation==pairGeneration_?"clipboard_transfer_failed":"clipboard_transport_closed");
       std::lock_guard lock(pullMutex_);pullOffers_.erase(std::remove(pullOffers_.begin(),pullOffers_.end(),offer),pullOffers_.end());pasteOperations_.retire(id,generation);syncPasteWaiting(generation);throw;}
     {std::lock_guard lock(pullMutex_);currentOffer_=offer;
-      // Only the latest two stay answerable; a paste still reading an older one keeps it until then.
-      if(pullOffers_.size()>clip::maxLiveOffers){pasteOperations_.retire(pullOffers_.front()->id(),pairGeneration_);pullOffers_.erase(pullOffers_.begin());syncPasteWaiting(pairGeneration_);}}
+      // The latest two stay answerable, and what a paste is reading besides them, up to four in all (as the relay and the PC keep them).
+      while(pullOffers_.size()>clip::maxLiveOffers){
+        const auto newest=pullOffers_.end()-1;
+        auto old=std::find_if(pullOffers_.begin(),newest,[&](const auto& kept){return !pasteOperations_.pasting(kept->id(),pairGeneration_);});
+        if(old==newest){if(pullOffers_.size()<=clip::maxPastingOffers)break;old=pullOffers_.begin();}
+        pasteOperations_.retire((*old)->id(),pairGeneration_);pullOffers_.erase(old);syncPasteWaiting(pairGeneration_);}}
     ownSequence_=sequence;watch_.applied(sequence);
     emit(fields("clipboard.applied",id)+'}');noteEnd();
     // The PC withdrew this offer before it was published: it goes again at once.
@@ -1138,7 +1213,7 @@ class ClipboardWorker {
     if(type=="clipboard.offer.withdraw"){withdrawReceived(id);return;}
     require(ready_);
     if(type=="clipboard.read"){read(value);return;}
-    if(type=="clipboard.pull"){servePull(value);return;}
+    if(type=="clipboard.pull"){queueServe(value);return;}
     if(type=="clipboard.manifest"){serveManifest(value);return;}
     if(type=="clipboard.offer"){receiveOffer(value);return;}
     if(type=="clipboard.begin"){receiveBegin(value);return;}
@@ -1296,7 +1371,7 @@ class ClipboardWorker {
     // Content received from the client is published with owner_; while it
     // still owns the clipboard, a change notification is our own write.
     watch_.writer(owner_);
-    while(!stopped_){Json value;bool available=false;{std::lock_guard lock(mutex_);if(stopped_)break;if(!queue_.empty()){value=std::move(queue_.front());queue_.pop_front();available=true;}}
+    while(!stopped_){Json value;bool available=false;{std::lock_guard lock(mutex_);if(stopped_)break;if(resumeDue_)resumePulls();if(!queue_.empty()){value=std::move(queue_.front());queue_.pop_front();available=true;}}
       if(!available){pump(INFINITE);continue;}
       try{clip::clearWriteFailure();receive(value);}catch(const std::exception& failure){const auto id=value.get("requestId").string();const char* reason=value.get("type").string()=="clipboard.manifest"?manifestReason(failure.what()):clip::pullRequestId(id)?pullReason(failure.what()):failureReason(failure.what(),value.get("type").string()=="clipboard.read",limits().extended,limits().scale);noteFailure(value,failure.what(),reason);if(!cancelled_)error(id,reason);cancelReceive();reset();}catch(...){const auto id=value.get("requestId").string();noteFailure(value,"","clipboard_write_failed");if(!cancelled_)error(id,"clipboard_write_failed");cancelReceive();reset();}
       pump(0);

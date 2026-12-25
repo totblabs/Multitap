@@ -23,6 +23,8 @@ class ClipboardOperationState {
     entry->operation=on;if(on)entry->requested=entry->reading;else entry->requested=false;return true;
   }
   void cancel(const std::string& id,uint64_t generation){if(auto* entry=find(id,generation)){entry->operation=false;entry->reading=false;entry->requested=false;}}
+  // A paste is under way on this offer: an operation the platform reported, or a read.
+  bool pasting(const std::string& id,uint64_t generation)const{const auto at=offers_.find(id);return at!=offers_.end()&&at->second.generation==generation&&(at->second.operation||at->second.reading);}
   bool waiting()const{for(const auto& [id,entry]:offers_){(void)id;if(entry.reading||(entry.operation&&entry.requested))return true;}return false;}
 };
 }

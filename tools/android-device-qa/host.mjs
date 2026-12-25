@@ -2,7 +2,8 @@
 // app asks for, for the Android app on an emulator (run.mjs). Memory database and a throwaway account.
 //   node host.mjs <folder for the clips> <public origin> [port] [control port] [UDP port]
 // SERVER_CLOCK_BEHIND=<hours> with node --import clock.mjs: this server's clock is behind the machine's.
-// The control port (loopback only) answers GET /state, /events and POST /do/<cut|refuse|accept|udpoff|udpon|restart>
+// The control port (loopback only) answers GET /state, /events and POST /do/<cut|refuse|accept|udpoff|udpon|hold|move|restart>
+// (hold: a desktop nothing moves on, whose picture comes when it is asked for and once a second; move: the clip again)
 // (restart: the server stops as a process that is told to, is away for 3 s, and the next one starts: restart-resume-v1).
 import { randomUUID, randomBytes } from 'node:crypto';
 import { createServer } from 'node:http';
@@ -19,6 +20,7 @@ import { newToken, tokenHash, hashPassword } from '../../server/src/security.mjs
 import { setTimeout as delay } from 'node:timers/promises';
 import { accessUnits } from './clip.mjs';
 import { UdpHost } from './udp-host.mjs';
+import { ClipboardHost } from './clipboard-host.mjs';
 const { WebSocket } = createRequire(new URL('../../server/package.json', import.meta.url))('ws');
 
 const [folder, publicOrigin, port = '8080', controlPort = '8081', udpPort = '8082'] = process.argv.slice(2);
@@ -35,12 +37,14 @@ function clipOf(width, height) {
   })));
   return clips.get(key);
 }
-const state = { version: VERSION, frames: 0, keyRequests: 0, starts: 0, stops: 0, resets: 0, inputs: {}, taps: [], text: [], lastInputAt: null, streaming: false, source: null, encoded: null, resizes: [], sessions: 0, cuts: 0, path: 'websocket', udp: null, restarts: [] };
+const state = { version: VERSION, frames: 0, keyRequests: 0, starts: 0, stops: 0, resets: 0, inputs: {}, taps: [], text: [], lastInputAt: null, streaming: false, source: null, encoded: null, resizes: [], sessions: 0, cuts: 0, path: 'websocket', udp: null, restarts: [], drops: [] };
 
 const store = new Store(':memory:'), machineUuid = randomUUID();
 store.syncProxmox([{ node: 'synthetic', vmid: 60000, name: 'Probe desktop', status: 'running', machineUuid }], 'synthetic');
 store.addUser({ name: 'probe', passwordHash: await hashPassword('Probe-desk-1280') });
 store.assign('probe', 'pve-60000');
+// Files of the app may go to the desktop; nothing else is shared, so neither clipboard is looked at.
+store.updateAssignmentPolicy('probe', 'pve-60000', { clipboardPolicy: { textToRemote: false, textToLocal: false, filesToRemote: true, filesToLocal: false } }, 'synthetic');
 const hostToken = newToken(), enrollment = tokenHash(newToken());
 store.issueEnrollment('pve-60000', machineUuid, enrollment, 'synthetic');
 store.consumeEnrollment(enrollment, machineUuid, { hostname: 'Probe', version: '1.1.86', tokenHash: tokenHash(hostToken) });
@@ -66,7 +70,7 @@ say('broker', VERSION, 'ready on', publicOrigin);
 const capabilities = { service: true, interactiveSession: true, streaming: true, virtualDisplayReady: true, virtualMonitorControl: true,
   dynamicResolution: true, viewportProvisioning: true, resizeProtocol: 'epoch-v1', initialViewportProtocol: 'epoch-v1', viewportEncoderLimitsProtocol: 'separate-v1',
   streamSizeProtocol: 'stream-size-v2', resizeAcceptProtocol: 'resize-accept-v1',
-  keyFrameProtocol: 'keyframe-v1', hostResumeProtocol: 'host-resume-v1', udpMediaProtocol: 'udp-media-v1', bitrateProtocol: 'bitrate-adaptive-v1', maxBitrate: 100000000,
+  keyFrameProtocol: 'keyframe-v1', hostResumeProtocol: 'host-resume-v1', udpMediaProtocol: 'udp-media-v1', bitrateProtocol: 'bitrate-adaptive-v1', maxBitrate: 100000000, clipboard: true, clipboardSync: true, hostChannelResumeProtocol: 'channel-resume-v1',
   monitors: [{ id: '0', width: 1920, height: 1080, primary: true, modes: [{ width: 1920, height: 1080, refreshRate: 60 }] }] };
 let host; const send = m => { if (host.readyState === 1) host.send(JSON.stringify(m)); };
 // host-resume-v1: after a restart of the server it comes back by itself and offers the stream it kept.
@@ -81,8 +85,11 @@ function dial() {
 }
 setInterval(() => send({ type: 'host.heartbeat', capabilities }), 10_000);
 
-let clip = null, epoch = 0, turn = 0, box = null, timer = null, at = 0, sent = 0, opening = true, wantKey = true, began = 0, udp = null, udpReady = false, udpOff = false, sessionId = '';
+let clip = null, epoch = 0, turn = 0, box = null, timer = null, at = 0, sent = 0, opening = true, wantKey = true, began = 0, udp = null, udpReady = false, udpOff = false, sessionId = '', clipboard = null, held = false, more = 0, sentAt = 0;
 function picture() {
+  // A decoder may show a picture only when a few more have come. A picture that stands still is sent again every second, as the Host
+  // does: the app ends a stream it has heard nothing of for 15 s.
+  if (held) { if (wantKey) more = Math.max(more, 15); if (!more && performance.now() - sentAt >= 1000) more = 1; if (!more) { began = performance.now() - sent * 1000 / FPS; return; } }
   const due = Math.floor((performance.now() - began) * FPS / 1000);
   while (sent <= due) {
     // The path changes with a key frame, as the Host's does; the first picture of a size is the WebSocket's.
@@ -90,7 +97,7 @@ function picture() {
     const { data, key } = clip[at], b = Buffer.alloc(12 + data.length);
     b[0] = 1; b[1] = key ? 1 : 0; b.writeUInt16LE(epoch, 2); b.writeBigUInt64LE(BigInt(Math.round(sent * 1e6 / FPS)), 4); data.copy(b, 12);
     if (state.path === 'udp') udp.media(b); else if (host.readyState === 1) host.send(b);
-    at = (at + 1) % clip.length; sent++; state.frames++;
+    at = (at + 1) % clip.length; sent++; sentAt = performance.now(); state.frames++; if (more) more--;
   }
 }
 // What is asked for (a start's first size, or a later one) as a picture within the app's limits; then its frames.
@@ -106,7 +113,7 @@ async function show(wanted, limits) {
     audio: { sampleRate: 48000, channels: 2, format: 's16le', available: false } });
   timer = setInterval(picture, 10);
 }
-function stop() { turn++; clearInterval(timer); timer = null; udp?.close(); udp = null; udpReady = false; state.streaming = false; state.path = 'websocket'; }
+function stop() { turn++; clearInterval(timer); timer = null; clipboard?.close(); clipboard = null; udp?.close(); udp = null; udpReady = false; state.streaming = false; state.path = 'websocket'; }
 function received(d, binary) {
   if (binary) return;
   const m = JSON.parse(d.toString());
@@ -124,6 +131,7 @@ function received(d, binary) {
   if (m.type === 'session.start') {
     stop(); state.starts++; state.streaming = true; sessionId = m.sessionId;
     const own = m.decoderLimits ?? {}; box = { ...own, maxWidth: Math.min(m.width, own.maxWidth ?? Infinity), maxHeight: Math.min(m.height, own.maxHeight ?? Infinity) };
+    if (m.clipboardUrl) clipboard = new ClipboardHost(`ws://127.0.0.1:${port}${new URL(m.clipboardUrl).pathname}`, hostToken, say, state.drops);
     void show(m.initialViewport ?? { width: 1280, height: 720, fps: m.fps }, box);
   } else if (m.type === 'stream.resize') {
     if (m.resizeAcceptProtocol) send({ type: 'stream.resize.accepted', sessionId, requestId: m.requestId, resizeId: m.resizeId, epoch: m.epoch });
@@ -147,6 +155,7 @@ const acts = {
   cut() { for (const s of server.relay.sessions.values()) if (s.ws) { state.cuts++; s.ws.terminate(); } },
   refuse() { refuse = true; }, accept() { refuse = false; },
   udpoff() { udpOff = true; wantKey = true; }, udpon() { udpOff = false; wantKey = true; },
+  hold() { held = true; }, move() { held = false; },
   async restart(away = 3000) {
     const row = { streams: 0, taken: 0 }; state.restarts.push(row); restarting = true; let kept = null;
     row.streams = server.relay.carry(value => { kept = JSON.parse(JSON.stringify(value)); }); await new Promise(done => server.close(done)); await delay(away); await start(kept); row.taken = server.relay.carriedSessions;
