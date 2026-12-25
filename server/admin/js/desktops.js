@@ -213,10 +213,28 @@ export function wakeFacts(wake) {
   return el('span', { class: 'wake-fact', title }, `${unsent ? t(wake.route.network === 'known' ? 'desktops.wakeNoRelay' : wake.route.network === 'none' ? 'desktops.wakeNoOwn' : 'desktops.wakeNoNetwork') : ready ? t('desktops.wakeReady') : t('desktops.wakeOff')} · ${wake.adapters.map(a => a.mac).join(', ')}`);
 }
 // 절전하지 않기 of a local PC (desktop.awake, host-awake-v1): 켜짐 or 꺼짐 while the PC is on and its Host can
-// hold it; otherwise nothing is known now. It is changed in the app's power menu; the title says so.
-export function awakeFact(awake) {
-  return el('span', { class: 'awake-fact', title: t(awake === true ? 'desktops.awakeOnTitle' : awake === false ? 'desktops.awakeOffTitle' : 'desktops.awakeUnknownTitle') },
+// hold it; otherwise nothing is known now. While it is known, one button beside the word changes it
+// (PUT /desktops/:id/awake, the question the app's power menu asks); one request per PC at a time.
+const awakeAsking = ctx => ctx.state.ui.awakeAsking ??= new Set();
+async function setAwake(ctx, desktop, enabled) {
+  const pending = awakeAsking(ctx);
+  if (pending.has(desktop.id)) return;
+  const action = ctx.pageAction('awake:' + desktop.id);
+  pending.add(desktop.id); ctx.render();
+  try { await ctx.change(`/desktops/${encodeURIComponent(desktop.id)}/awake`, 'PUT', { enabled }, t(enabled ? 'desktops.awakeTurnedOn' : 'desktops.awakeTurnedOff', { name: desktop.name })); action.check(); }
+  catch (error) { if (action.current() && error.code !== 'admin_session_changed') ctx.notice(error.message, true); }
+  // What the PC holds now, whether it changed or not.
+  try { if (action.current()) await ctx.refresh(); } catch { /* the page says a failed read itself */ }
+  finally { if (action.current()) { pending.delete(desktop.id); if (ctx.state.user) ctx.render(); } }
+}
+export function awakeFact(awake, ctx = null, desktop = null) {
+  const word = el('span', { class: 'awake-fact', title: t(awake === true ? 'desktops.awakeOnTitle' : awake === false ? 'desktops.awakeOffTitle' : 'desktops.awakeUnknownTitle') },
     t(awake === true ? 'desktops.awakeOn' : awake === false ? 'desktops.awakeOff' : 'desktops.awakeUnknown'));
+  if (!ctx || !desktop || typeof awake !== 'boolean') return word;
+  const busy = awakeAsking(ctx).has(desktop.id);
+  const turn = disable(button(busy ? t('desktops.awakeAsking') : t(awake ? 'desktops.awakeTurnOff' : 'desktops.awakeTurnOn'), () => setAwake(ctx, desktop, !awake), 'quiet small', null,
+    { 'data-awake-turn': awake ? 'off' : 'on', 'aria-label': t(awake ? 'desktops.awakeTurnOffLabel' : 'desktops.awakeTurnOnLabel') }), busy ? t('desktops.awakeAsking') : null);
+  return el('span', { class: 'awake-row' }, word, turn);
 }
 // 화면 보기 (Console) opens the VM's own screen in the browser Console, which
 // serves the VMs assigned to the account that signs in there.
@@ -399,7 +417,7 @@ function moreTab(ctx, desktop) {
       el('div', { class: 'perf-list' }, stats.map((session, index) => { const head = sessionHeadline(session, desktop);
         return el('details', { class: 'perf-session', 'data-keep-open': 'perf:' + (session.sessionId ?? index), open: index === 0 }, el('summary', {}, el('span', { class: 'perf-title' }, el('strong', {}, session.account ?? t('common.71')), el('small', {}, head.meta)), metricRow(head.s)), sessionDetail(session)); })))
     : el('p', { class: 'field-hint' }, t('desktops.97'));
-  return [vm ? displayPanel(ctx, desktop) : facts([[t('desktops.98'), wakeFacts(desktop.wake)], [t('desktops.awake'), awakeFact(desktop.awake)], [t('desktops.99'), el('span', { title: t('desktops.100') }, t('desktops.consoleNone'))]], 'form-table'),
+  return [vm ? displayPanel(ctx, desktop) : facts([[t('desktops.98'), wakeFacts(desktop.wake)], [t('desktops.awake'), awakeFact(desktop.awake, ctx, desktop)], [t('desktops.99'), el('span', { title: t('desktops.100') }, t('desktops.consoleNone'))]], 'form-table'),
     devicePanel(ctx, desktop), perfPanel];
 }
 // The window of one desktop (dom.js detailWindow): its tabs and the actions of its bar.

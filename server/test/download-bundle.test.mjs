@@ -1,6 +1,7 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { mkdtemp, mkdir, writeFile, readFile, readdir, rm, symlink, lstat, link } from 'node:fs/promises';
+import fsPromises, { mkdtemp, mkdir, writeFile, readFile, readdir, rm, symlink, lstat, link, utimes, rename } from 'node:fs/promises';
+import { syncBuiltinESMExports } from 'node:module';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { createHash } from 'node:crypto';
@@ -205,9 +206,85 @@ test('a start stopped during the seed does not block later starts: its own lock 
   await writeFile(join(f.target,'.seed-not-a-temporary'),'kept');
   const result=await seedDownloadBundle(f.bundle,f.target);
   assert.equal(result.seeded,5);assert.equal(result.recoveredLeftovers,3,'the lock, its part file and the partial copy');
-  assert.deepEqual((await readdir(f.target)).filter(n=>n.startsWith('.')).sort(),['.seed-not-a-temporary']);
+  assert.deepEqual((await readdir(f.target)).filter(n=>n.startsWith('.')).sort(),['.seed-not-a-temporary','.verified-installers.json']);
   for(const e of products()) assert.deepEqual(await readFile(join(f.target,e.filename)),isApk(e)?apkBytes:bytes);
   assert.equal((await seedDownloadBundle(f.bundle,f.target)).seeded,0);
+});
+// Which files were opened while `action` ran, by name: what a start reads is its time.
+async function opened(action){
+  const original=fsPromises.open,names=[];
+  fsPromises.open=(path,...rest)=>{names.push(String(path).split(/[\\/]/).pop());return original(path,...rest);};syncBuiltinESMExports();
+  try{return {result:await action(),names};}finally{fsPromises.open=original;syncBuiltinESMExports();}
+}
+const installers=names=>names.filter(name=>/\.(exe|apk)$/.test(name));
+test('a start reads no installer it has verified before; a changed, replaced or restored file is read again and must match',async t=>{
+  const f=await fixture(t);await prepare(f);
+  const first=await opened(()=>seedDownloadBundle(f.bundle,f.target));
+  assert.equal(first.result.seeded,5);assert.ok(installers(first.names).length>=10,'the image\'s file and the published one of each are read');
+  const second=await opened(()=>seedDownloadBundle(f.bundle,f.target));
+  assert.deepEqual([second.result.seeded,second.result.catalogChanged,installers(second.names)],[0,false,[]]);
+  const note=JSON.parse(await readFile(join(f.target,'.verified-installers.json')));
+  assert.deepEqual(note.files.map(row=>row.filename),f.entries.map(e=>e.filename));
+  // Another time on the volume (a copy put back, a touch): that one is read in both places, found right and noted again.
+  const touched=f.entries[1].filename;await utimes(join(f.target,touched),1700000000,1700000000);
+  const third=await opened(()=>seedDownloadBundle(f.bundle,f.target));
+  assert.deepEqual([...new Set(installers(third.names))],[touched]);
+  assert.deepEqual(installers((await opened(()=>seedDownloadBundle(f.bundle,f.target))).names),[]);
+  // Other content under the noted name, size and time: the change itself is what gives it away.
+  const path=join(f.target,f.entries[0].filename),before=await lstat(path),other=Buffer.alloc(bytes.length,'x');
+  await writeFile(path,other);await utimes(path,before.atimeMs/1000,before.mtimeMs/1000);
+  await assert.rejects(seedDownloadBundle(f.bundle,f.target),/Immutable release hash conflict/);
+  await rm(path);await writeFile(path+'.new',other);await utimes(path+'.new',before.atimeMs/1000,before.mtimeMs/1000);await rename(path+'.new',path);
+  await assert.rejects(seedDownloadBundle(f.bundle,f.target),/Immutable release hash conflict/);
+  assert.deepEqual(await readFile(path),other,'the unknown file is left for an operator');
+  await rm(path);assert.equal((await seedDownloadBundle(f.bundle,f.target)).seeded,1);assert.deepEqual(await readFile(path),bytes);
+  // Any note that is not one (cut off, of another kind, another release's) only costs the reading.
+  for(const text of ['','{"schema":1','{"schema":2,"files":[]}','{"schema":1,"files":[null,{"filename":1}]}',JSON.stringify({schema:1,files:[{filename:f.entries[0].filename,size:bytes.length,sha256:'0'.repeat(64)}]})]){
+    await writeFile(join(f.target,'.verified-installers.json'),text);
+    const again=await opened(()=>seedDownloadBundle(f.bundle,f.target));
+    assert.equal(again.result.seeded,0);assert.equal(new Set(installers(again.names)).size,5,text);
+  }
+  // The image's own copy is not read either, but one of another size is still a broken image.
+  await writeFile(join(f.bundle,f.entries[2].filename),Buffer.concat([apkBytes,apkBytes]));
+  await assert.rejects(seedDownloadBundle(f.bundle,f.target),/Immutable release size conflict/);
+});
+test('stage puts the next release\'s installers beside a running server: its list, its files and its locks stay, and the next start reads and copies nothing',async t=>{
+  const f=await fixture(t);await prepare(f);await seedDownloadBundle(f.bundle,f.target);
+  const catalog=await readFile(join(f.target,'releases.json')),notes=(await readdir(join(f.target,'release-notes'))).sort();
+  const next=await fixture(t,[entry('client',2),entry('host',2),...android('0.9.1')]);await prepare(next);
+  assert.deepEqual(await seedDownloadBundle(next.bundle,f.target,{stage:true}),{staged:2,empty:false});
+  assert.deepEqual(await readFile(join(f.target,'releases.json')),catalog);assert.deepEqual((await readdir(join(f.target,'release-notes'))).sort(),notes);
+  for(const e of next.entries) assert.deepEqual(await readFile(join(f.target,e.filename)),isApk(e)?apkBytes:bytes);
+  // The server of now may start once more in between, and the update may be asked for again.
+  assert.equal((await seedDownloadBundle(f.bundle,f.target)).seeded,0);
+  assert.deepEqual(await seedDownloadBundle(next.bundle,f.target,{stage:true}),{staged:0,empty:false});
+  const start=await opened(()=>seedDownloadBundle(next.bundle,f.target));
+  assert.deepEqual([start.result.seeded,start.result.catalogChanged,start.result.catalogEntries,installers(start.names)],[0,true,7,[]]);
+  assert.equal((await readdir(f.target)).some(n=>n.startsWith('.seed-')||n==='.publish.lock'),false);
+  // What would stop the start stops the staging, and nothing of it is left.
+  const clash=await fixture(t,[entry('client',3),entry('host',3),...android('0.9.3')]);await prepare(clash);
+  await writeFile(join(f.target,clash.entries[1].filename),Buffer.alloc(bytes.length,'y'));
+  const names=(await readdir(f.target)).sort();
+  await assert.rejects(seedDownloadBundle(clash.bundle,f.target,{stage:true}),/Immutable release hash conflict/);
+  assert.deepEqual((await readdir(f.target)).sort(),names);
+  await writeFile(join(f.target,'.publish.lock'),'');await rm(join(f.target,clash.entries[1].filename));
+  await assert.rejects(seedDownloadBundle(clash.bundle,f.target,{stage:true}),e=>e.code==='EEXIST');
+  assert.equal((await readdir(f.target)).some(name=>name.includes('0.9.3')),false);
+  const empty=await fixture(t,[]);await prepare(empty,{allowEmpty:true});
+  assert.deepEqual(await seedDownloadBundle(empty.bundle,f.target,{stage:true,allowEmpty:true}),{staged:0,empty:true});
+});
+test('a server that starts again while its next installers are copied beside it takes the volume; the staging says so and leaves the rest to the new release\'s own start',async t=>{
+  const f=await fixture(t);await prepare(f);await seedDownloadBundle(f.bundle,f.target);
+  // An installer that takes some hundred milliseconds to copy: 4 MB pieces, each written out before the next.
+  const big=Buffer.alloc(96*1024*1024,'x'),large={...entry('client',2),size:big.length,sha256:sha(big)};
+  const next=await fixture(t,[large,entry('host',2),...android('0.9.2')]);await writeFile(join(next.artifacts,large.filename),big);await prepare(next);
+  const staging=seedDownloadBundle(next.bundle,f.target,{stage:true}).then(()=>null,error=>error);
+  for(let i=0;i<2000&&!(await readdir(f.target)).some(name=>/^\.seed-[0-9a-f]/.test(name));i++) await new Promise(resolve=>setTimeout(resolve,2));
+  const start=await seedDownloadBundle(f.bundle,f.target);
+  assert.equal(start.seeded,0);assert.ok(start.recoveredLeftovers>=1,'the start found the lock of the staging');
+  assert.equal((await staging)?.code,'ESTAGEOFF');
+  assert.deepEqual((await readdir(f.target)).filter(name=>name.startsWith('.seed-')||name==='.publish.lock'||name.includes('0.9.2')),[]);
+  assert.equal((await seedDownloadBundle(next.bundle,f.target)).seeded,5);
 });
 test('empty bundles require explicit development consent at both preparation and validation',async t=>{
   const f=await fixture(t,[]);
@@ -275,11 +352,17 @@ test('image build validate and container start seed commands work on a temporary
   const next=await fixture(t,[entry('client',2),entry('host',2),...android('0.9.2')]);await prepare(next);
   assert.equal(JSON.parse((await node('seed',next.bundle,f.target)).stdout).catalogEntries,10);
   for(const e of products()) assert.deepEqual(await readFile(join(f.target,e.filename)),isApk(e)?apkBytes:bytes);
-  // A damaged image bundle stops the start before the volume changes, without echoing input.
+  // The installers alone, for the update command: the catalog comes with the release's own start.
+  const later=await fixture(t,[entry('client',3),entry('host',3),...android('0.9.3')]);await prepare(later);
   const catalog=await readFile(join(f.target,'releases.json'));
-  await writeFile(join(next.bundle,next.entries[2].filename),Buffer.alloc(apkBytes.length));
-  await assert.rejects(node('seed',next.bundle,f.target),error=>error.code===1&&/^Multitap release bundle: Immutable release hash conflict\s*$/.test(error.stderr));
+  assert.deepEqual(JSON.parse((await node('stage',later.bundle,f.target,'--allow-empty')).stdout),{staged:5,empty:false});
   assert.deepEqual(await readFile(join(f.target,'releases.json')),catalog);
+  // A damaged image bundle stops the start before the volume changes, without echoing input; a staging ends with a code of its own.
+  const damaged=await fixture(t,[entry('client',4),entry('host',4),...android('0.9.4')]);await prepare(damaged);
+  await writeFile(join(damaged.bundle,damaged.entries[2].filename),Buffer.alloc(apkBytes.length));
+  for(const [action,code] of [['seed',1],['stage',4]]) await assert.rejects(node(action,damaged.bundle,f.target),error=>error.code===code&&/^Multitap release bundle: Immutable release hash conflict\s*$/.test(error.stderr));
+  assert.deepEqual(await readFile(join(f.target,'releases.json')),catalog);
+  assert.equal((await readdir(f.target)).some(name=>name.includes('0.9.4')),false);
   // The development opt-in is explicit on the command line too.
   const empty=await fixture(t,[]);await prepare(empty,{allowEmpty:true});
   await assert.rejects(node('validate',empty.bundle),error=>error.code===1);

@@ -86,6 +86,7 @@ async function consoleRestart() {
 const script = step => async () => { const { stdout } = await run('bash', [updateScript, step], { timeout: 120000 }); if (stdout.trim()) say('tool', { step, said: stdout.trim().slice(-300) }); };
 try {
   await through('update', script('update'));
+  await through('multitap update', script('command'));
   await through('container restart', script('restart'));
   await through('console restart', consoleRestart);
   say('passed', { worstPictureMs: worst });
