@@ -130,11 +130,22 @@ test('what runs is what counts: settings that name a release which never ran do 
 });
 
 const flock = process.platform !== 'win32' && bash && spawnSync(bash, ['-c', 'command -v flock']).status === 0;
-test('a second update waits for the one under way', { skip: skip || !flock && 'no flock' }, async t => {
-  const m = machine(t), holder = spawn('flock', [join(m.opt, '.update.lock'), 'sh', '-c', 'echo held; sleep 1'], { stdio: ['ignore', 'pipe', 'inherit'] });
-  await new Promise(resolve => holder.stdout.once('data', resolve));
-  const second = m.run(['update', '9.9.9']);
-  assert.equal(second.status, 0, second.out); assert.match(second.out, /Waiting for another update to end\.\n[^]*Updated to 9\.9\.9\./);
+test('a second update waits for the one under way, and so do a backup, a restore and a change of the addresses', { skip: skip || !flock && 'no flock' }, async t => {
+  const m = machine(t);
+  const beside = async args => {
+    const holder = spawn('flock', [join(m.opt, '.update.lock'), 'sh', '-c', 'echo held; sleep 1'], { stdio: ['ignore', 'pipe', 'inherit'] });
+    await new Promise(resolve => holder.stdout.once('data', resolve));
+    return m.run(args);
+  };
+  const second = await beside(['update', '9.9.9']);
+  assert.equal(second.status, 0, second.out); assert.match(second.out, /Waiting for another update, backup, restore or address change to end\.\n[^]*Updated to 9\.9\.9\./);
   // The next one finds nothing in its way.
-  assert.doesNotMatch(m.run(['update', '9.9.8']).out, /Waiting for another update/);
+  assert.doesNotMatch(m.run(['update', '9.9.8']).out, /Waiting for another/);
+  const copied = await beside(['backup']);
+  assert.equal(copied.status, 0, copied.out); assert.match(copied.out, /to end\.\n[^]*Data backed up: /);
+  const copy = m.backups().find(name => !name.includes('-before-')); assert.ok(copy, String(m.backups()));
+  // Before the file is looked into, so that the release it is checked with is the one that restores it.
+  assert.match((await beside(['restore', join(m.opt, 'backups', copy), '--yes'])).out, /to end\.\n[^]*Checking the backup file\./);
+  const moved = await beside(['address', 'http://192.0.2.21:18480']);
+  assert.equal(moved.status, 0, moved.out); assert.match(moved.out, /to end\.\n[^]*Addresses changed\./);
 });

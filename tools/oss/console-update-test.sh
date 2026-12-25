@@ -8,6 +8,17 @@
 # update: how an update goes with it can be seen before it is released.
 # COMMAND=installed (the default) leaves the release's.
 #
+# PRESS=switch turns on the page's 서버 자동 업데이트 (server-auto-update-v1)
+# instead of pressing 업데이트, and nobody opens the page or presses anything
+# after that: the server has to take the newest release by itself, with its own
+# waiting times (5 minutes without a connection; a release that has been out for
+# 30 minutes). PRESS=button is the default.
+#
+# SERVER=checkout puts this checkout's server code into the installed release's
+# image, under that release's number: what the server does itself (PRESS=switch)
+# can be seen before it is released. SERVER=installed (the default) leaves the
+# release's.
+#
 # For a machine that is thrown away afterwards (a CI runner, a fresh VM): it
 # installs a server into /opt/multitap as the documented one-line install does
 # and leaves it there. It refuses to start where a Multitap server is already
@@ -49,6 +60,8 @@ DIR=/opt/multitap
 PROXMOX_PORT=${PROXMOX_PORT:-28006}
 SAVED_ADDRESSES=${SAVED_ADDRESSES:-another}
 COMMAND=${COMMAND:-installed}
+PRESS=${PRESS:-button}
+SERVER=${SERVER:-installed}
 from=${1:-}
 
 say() { printf '%s\n' "console-update: $*"; }
@@ -81,6 +94,8 @@ report() {
 case "$from" in [0-9]*.[0-9]*.[0-9]*) ;; *) fail "name the release to install first, e.g. 1.2.29" ;; esac
 case "$SAVED_ADDRESSES" in another|loopback|none) ;; *) fail "SAVED_ADDRESSES is another, loopback or none" ;; esac
 case "$COMMAND" in installed|checkout) ;; *) fail "COMMAND is installed or checkout" ;; esac
+case "$PRESS" in button|switch) ;; *) fail "PRESS is button or switch" ;; esac
+case "$SERVER" in installed|checkout) ;; *) fail "SERVER is installed or checkout" ;; esac
 [ "$(id -u)" = 0 ] || fail "run as root"
 [ "${MULTITAP_THROWAWAY_MACHINE:-}" = yes ] || fail "this installs a server into $DIR and leaves it there; on a machine that is thrown away afterwards, set MULTITAP_THROWAWAY_MACHINE=yes"
 [ -d /run/systemd/system ] || fail "systemd is not running here"
@@ -96,7 +111,7 @@ work=$(mktemp -d "${TMPDIR:-/tmp}/multitap-console-update.XXXXXX")
 newest=$(curl -fsI -o /dev/null -w '%{redirect_url}' "https://github.com/$REPOSITORY/releases/latest" || true)
 case "$newest" in */tag/v[0-9]*) newest=${newest##*/tag/v} ;; *) fail "cannot find the newest public release" ;; esac
 [ "$from" != "$newest" ] && [ "$(printf '%s\n%s\n' "$from" "$newest" | sort -V | tail -n 1)" = "$newest" ] || fail "$from is not older than the newest public release ($newest)"
-say "install $from, then update to $newest from the admin console"
+say "install $from, then update to $newest ($([ "$PRESS" = switch ] && echo 'the server by itself' || echo 'from the admin console'))"
 
 # ---- 1. the documented install, of the old release ---------------------------
 raw="https://raw.githubusercontent.com/$REPOSITORY"
@@ -127,6 +142,19 @@ helper_ready() {
 why=$(helper_ready) || fail "after the install: $why"
 compose exec -T broker sh -c 'test -w "$MULTITAP_CONSOLE_UPDATE_DIR/request" && test -r "$MULTITAP_CONSOLE_UPDATE_DIR/state/helper.json" && ! test -w "$MULTITAP_CONSOLE_UPDATE_DIR/state"' </dev/null || fail "inside the container: the request folder is not writable, or the state folder is not read-only"
 say "the helper is set up (path unit active, helper.json, the server's request folder)"
+image=$(env_value MULTITAP_IMAGE); image=${image:-ghcr.io/totblabs/multitap-broker}
+if [ "$SERVER" = checkout ]; then
+  docker build -q -t "$image:$from" -f - "$(dirname "$0")/../../server" >"$work/build.out" 2>&1 <<EOF || { tail -n 20 "$work/build.out" >&2; fail "could not build this checkout's server"; }
+FROM $image:$from
+COPY src/ ./src/
+COPY update/ ./update/
+COPY admin/ ./admin/
+EOF
+  compose up -d --no-deps broker >"$work/up.out" 2>&1 || { tail -n 20 "$work/up.out" >&2; fail "could not start this checkout's server"; }
+  i=0; until [ "$(health_version)" = "$from" ]; do i=$((i + 1)); [ "$i" -le 30 ] || fail "this checkout's server does not answer"; sleep 1; done
+  [ "$(docker inspect -f '{{.Image}}' "$(compose ps -q broker)")" = "$(docker image inspect -f '{{.Id}}' "$image:$from")" ] || fail "the server that runs is not this checkout's"
+  say "the server is this checkout's code under the number $from"
+fi
 
 # ---- 3. first setup, as the console does it ----------------------------------
 jar="$work/cookies"
@@ -181,7 +209,6 @@ createServer({ key: readFileSync('/pve/key.pem'), cert: readFileSync('/pve/cert.
 EOF
 # The image runs as the server account: it reads these throwaway files as anybody.
 chmod 0755 "$pve"; chmod 0644 "$pve"/*
-image=$(env_value MULTITAP_IMAGE); image=${image:-ghcr.io/totblabs/multitap-broker}
 docker run -d --name multitap-test-proxmox --network host --read-only -v "$pve:/pve:ro" --entrypoint node "$image:$from" /pve/server.mjs "$PROXMOX_PORT" >/dev/null || fail "could not start the stand-in for Proxmox"
 i=0; until docker logs multitap-test-proxmox 2>&1 | grep -q '^listening$'; do i=$((i + 1)); [ "$i" -le 30 ] || fail "the stand-in for Proxmox did not start"; sleep 1; done
 fingerprint=$(openssl x509 -in "$pve/cert.pem" -noout -fingerprint -sha256 | cut -d= -f2)
@@ -253,8 +280,24 @@ if [ "$COMMAND" = checkout ]; then
   say "the update is done by this checkout's multitap command, not by the one of $from"
 fi
 
-# ---- 4. 업데이트 확인, then 업데이트 --------------------------------------------
 update_value() { { api GET /server-info | json "update.$1"; } 2>/dev/null || true; }
+ms() { date +%s%3N; }
+if [ "$PRESS" = switch ]; then
+# ---- 4. 서버 자동 업데이트 on, and nothing else ---------------------------------
+[ ! -e "$DIR/console/state/update.json" ] || fail "there was an update on this machine before"
+api PUT /server-update/auto '{"enabled":true}' >"$work/auto.json"
+[ "$(json enabled <"$work/auto.json" 2>/dev/null || true)" = true ] || fail "the switch was refused: $(cut -c1-200 "$work/auto.json")"
+say "서버 자동 업데이트 is on (it says: $(json state <"$work/auto.json") $(json version <"$work/auto.json")); nobody presses anything from here"
+switched=$(ms); operation=''
+while :; do
+  operation=$(sed -n 's/.*"operationId":"\([0-9a-f-]*\)".*/\1/p' "$DIR/console/state/update.json" 2>/dev/null || true)
+  [ -z "$operation" ] || break
+  [ $(( $(ms) - switched )) -lt 1200000 ] || fail "the server asked for no update within 20 minutes (the page says: $(update_value auto))"
+  sleep 0.2
+done
+say "the server asked for the update by itself $(( ($(ms) - switched) / 1000 )) s after the switch was turned on (request $operation)"
+else
+# ---- 4. 업데이트 확인, then 업데이트 --------------------------------------------
 api POST /server-update/check '{}' | grep -q '"accepted":true' || fail "the update check was refused"
 i=0; state=''
 while :; do
@@ -272,9 +315,9 @@ api POST /server-update/apply "{\"releaseId\":\"$release_id\",\"fromVersion\":\"
 operation=$(json operationId <"$work/apply.json")
 [ -n "$operation" ] || fail "the update was refused: $(cut -c1-200 "$work/apply.json")"
 say "the console offered $newest and took the update (request $operation)"
+fi
 
 # ---- 5. the helper at work ---------------------------------------------------
-ms() { date +%s%3N; }
 # A connection request lost while Docker sets the network up is given up after 0.2 s, not after TCP's second.
 ( while :; do at=$(ms); if curl -fsS --connect-timeout 0.2 -m 1 -o /dev/null "$origin/healthz" 2>/dev/null; then echo "$at yes"; else echo "$at no"; fi; sleep 0.01; done ) > "$work/answers" &
 asking=$!
@@ -316,6 +359,15 @@ sign_in "$credentials"
 api GET /server-info >"$work/info-after.json"
 [ "$(json version <"$work/info-after.json")" = "$newest" ] || fail "the console reports version $(json version <"$work/info-after.json")"
 [ "$(json update.state <"$work/info-after.json")" = succeeded ] || fail "the console shows the update as $(json update.state <"$work/info-after.json"), not succeeded"
+if [ "$PRESS" = switch ]; then
+  recorded() { api GET /inventory | compose exec -T broker node -e 'let t="";process.stdin.on("data",d=>t+=d).on("end",()=>process.stdout.write(String(JSON.parse(t).audit.filter(e=>e.event===process.argv[1]&&e.actor==="server"&&e.subject===process.argv[2]).length)))' "$1" "$2"; }
+  [ "$(recorded server_auto_update_requested "$from>$newest")" = 1 ] || fail "the records do not show that the server asked for $newest itself"
+  if [ -n "$(json update.auto <"$work/info-after.json")" ]; then
+    [ "$(json update.auto.enabled <"$work/info-after.json")" = true ] || fail "the switch is off after the update"
+    i=0; until [ "$(recorded server_auto_updated "$from>$newest")" = 1 ]; do i=$((i + 1)); [ "$i" -le 60 ] || fail "$newest did not record that the update went through (the page says: $(update_value auto))"; sleep 5; done
+    say "$newest recorded that the update went through; the switch is still on ($(update_value auto.state))"
+  else say "NOTE: $newest has no such switch yet, so nothing reads there how the request ended"; fi
+fi
 ls "$DIR"/backups/multitap-data-"$from"-*-before-update.tar.gz >/dev/null 2>&1 || fail "the update left no backup of $from"
 for file in compose.yaml deploy/docker/multitap; do
   curl -fsSL "$raw/v$newest/$file" -o "$work/new-file" || fail "cannot read $file of $newest"
@@ -342,4 +394,5 @@ if [ -n "$extra" ]; then grep -q "$extra" "$work/status.out" || { cat "$work/sta
 say "what the update printed on the machine:"
 sed 's/^/    /' "$DIR/console/last-update.log" | cut -c1-200
 saved='addresses from the install'; [ -z "$extra" ] || saved="saved addresses: $SAVED_ADDRESSES"
-say "PASS: $from -> $newest from the admin console in $((took / 1000)) s, no answer for $down_ms ms ($saved, $COMMAND command)"
+how='from the admin console'; [ "$PRESS" = button ] || how='by itself'
+say "PASS: $from -> $newest $how in $((took / 1000)) s, no answer for $down_ms ms ($saved, $COMMAND command, $SERVER server)"

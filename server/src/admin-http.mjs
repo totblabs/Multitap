@@ -37,7 +37,7 @@ function expectedAccountId(input) {
 
 // proxmoxReadMs: the longest a page waits for Proxmox. A connection is closed
 // after 20 s without traffic (http.mjs), and the page then blames this server.
-export function adminRoutes({ store, vault, proxmox, proxmoxReadMs = 15000, relay, hostRoute = null, power, hostRequests, notices = null, resources = null, login, mfaRoutes = null, passwordJob, body, backup = null, stream = () => { throw new HttpError(503, 'backup_unavailable'); }, publicOrigin, setupScriptSha256 = () => null, cookieScope = null, legacyCookieOrigin = null, accessRuntime = null, accessAdmitted = null, hostRemovalActivity = null, serverInfo, serverUpdate, restartServer = null, initialSetup, certificates = null, agentAccess = { denied: () => false, reset: () => {} }, audioInventory = null, consoleAccess = { state: () => null, record: () => {} }, relocation = null }) {
+export function adminRoutes({ store, vault, proxmox, proxmoxReadMs = 15000, relay, hostRoute = null, power, hostRequests, notices = null, resources = null, login, mfaRoutes = null, passwordJob, body, backup = null, stream = () => { throw new HttpError(503, 'backup_unavailable'); }, publicOrigin, setupScriptSha256 = () => null, cookieScope = null, legacyCookieOrigin = null, accessRuntime = null, accessAdmitted = null, hostRemovalActivity = null, serverInfo, serverUpdate, serverAutoUpdate = null, restartServer = null, initialSetup, certificates = null, agentAccess = { denied: () => false, reset: () => {} }, audioInventory = null, consoleAccess = { state: () => null, record: () => {} }, relocation = null }) {
   // The public installation scheme owns cookie policy, never the backend hop.
   const secureCookie = publicOrigin === undefined || new URL(publicOrigin).protocol === 'https:';
   const legacyCookieName = secureCookie ? '__Secure-multitap-admin' : 'multitap-admin-http';
@@ -286,6 +286,8 @@ export function adminRoutes({ store, vault, proxmox, proxmoxReadMs = 15000, rela
         let update=serverInfo.update;
         if(serverUpdate){try{update=await (serverUpdate.discover?serverUpdate.discover({authorize:currentAdmin}):serverUpdate.status());}catch{update={state:'unavailable',feedConfigured:true,applySupported:false,errorCode:'server_update_unavailable'};}}
         currentAdmin();
+        // server-auto-update-v1: where the switch stands (server-auto-update.mjs).
+        if (serverAutoUpdate) update = { ...update, auto: serverAutoUpdate.view() };
         // tls-expiry-v1: the presented certificate's expiry, as last checked (certificate-expiry.mjs).
         send(200, { ...serverInfo, update, tlsCertificate: certificates?.status() ?? { state: 'not_applicable' }, checkedAt: new Date().toISOString() }); return true;
       }
@@ -300,6 +302,16 @@ export function adminRoutes({ store, vault, proxmox, proxmoxReadMs = 15000, rela
         if(apply)accessRuntime?.assertAdmission();
         const result=apply?await serverUpdate.apply({releaseId:input.releaseId,fromVersion:input.fromVersion}):await serverUpdate.check();
         store.audit(apply?'server_update_requested':'server_update_checked',actor,apply?input.releaseId:'');send(202,result);return true;
+      }
+      // server-auto-update-v1 switch (서버 자동 업데이트); off unless turned on.
+      if (path === '/api/v1/admin/server-update/auto') {
+        if (req.method !== 'PUT') throw new HttpError(405, 'method_not_allowed');
+        if (!serverAutoUpdate) throw new HttpError(503, 'server_update_unavailable');
+        const input = await body(req, 256); fields(input, ['enabled']);
+        if (typeof input.enabled !== 'boolean') throw new HttpError(400, 'invalid_server_auto_update');
+        const current = currentAdmin();
+        if (!store.onboarding(current).complete) throw new HttpError(428, 'proxmox_setup_required');
+        send(200, await serverAutoUpdate.setEnabled(input.enabled, current.id)); return true;
       }
       // 서버 다시 시작: only where ending this process starts it again (index.mjs
       // gives `restartServer` on a self-managed Docker install). Not while a

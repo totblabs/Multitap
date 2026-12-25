@@ -32,6 +32,7 @@ import { HostRequests } from './host-requests.mjs';
 import { receiveClientDiagnostics } from './client-diagnostics.mjs';
 import { HostUpdates, hostUpdateBatchProtocol, hostUpdateBatchLimit } from './host-update.mjs';
 import { HostAutoUpdates } from './host-auto-update.mjs';
+import { ServerAutoUpdate } from './server-auto-update.mjs';
 import { InitialSetupCode } from './initial-setup.mjs';
 import { resolveRequestAccess, bootstrapPath, legacyProxyHealthProbe } from './request-origin.mjs';
 import { observabilityTls } from './stream-observability.mjs';
@@ -138,7 +139,7 @@ function accessFailure(error) {
 
 // When a sign-in ends, and how long that is from now: the clock of a PC can be hours off this server's.
 const sessionEnd = at => ({ expiresAt: new Date(at).toISOString(), expiresInMs: Math.max(0, at - Date.now()) });
-export async function buildServer({ store, vault, proxmox = new Proxmox(), publicOrigin, allowInsecureHttp = false, tls = null, accessConfig = undefined, accessRevision = null, accessInstallationId = null, accessIdentityFile = null, accessIdentityRead = null, accessOperationId = null, legacyAdminOrigin = null, bootstrap = false, setupOrigin = null, accessClient = null, restoreClient = null, backupDir = null, backupOptions = {}, deploymentKind = 'unknown', serverAddress = null, dataDir = null, downloadDir, serverUpdate = null, restartServer = null, sessionTtlMs = 8 * 60 * 60 * 1000, sessionMaxLifetimeMs = 7 * 24 * 60 * 60 * 1000, loginLimit = 8, addressLimit = 60, trustedProxies: proxies, initialSetupOptions = {}, relayOptions = {}, browserConsoleOptions = {}, powerOptions = {}, relocationOptions = {}, resourceOptions = {}, pcPowerOptions = {}, desktopEventOptions = {}, vmStateOptions = {}, catalogWatchOptions = {}, hostRequestOptions = {}, hostUpdateOptions = {}, hostAutoUpdateOptions = {}, sessionAccessOptions = {}, mfaOptions = {}, proxmoxReadMs = undefined, certificateMonitor = null, logger = console }) {
+export async function buildServer({ store, vault, proxmox = new Proxmox(), publicOrigin, allowInsecureHttp = false, tls = null, accessConfig = undefined, accessRevision = null, accessInstallationId = null, accessIdentityFile = null, accessIdentityRead = null, accessOperationId = null, legacyAdminOrigin = null, bootstrap = false, setupOrigin = null, accessClient = null, restoreClient = null, backupDir = null, backupOptions = {}, deploymentKind = 'unknown', serverAddress = null, dataDir = null, downloadDir, serverUpdate = null, restartServer = null, sessionTtlMs = 8 * 60 * 60 * 1000, sessionMaxLifetimeMs = 7 * 24 * 60 * 60 * 1000, loginLimit = 8, addressLimit = 60, trustedProxies: proxies, initialSetupOptions = {}, relayOptions = {}, browserConsoleOptions = {}, powerOptions = {}, relocationOptions = {}, resourceOptions = {}, pcPowerOptions = {}, desktopEventOptions = {}, vmStateOptions = {}, catalogWatchOptions = {}, hostRequestOptions = {}, hostUpdateOptions = {}, hostAutoUpdateOptions = {}, serverAutoUpdateOptions = {}, sessionAccessOptions = {}, mfaOptions = {}, proxmoxReadMs = undefined, certificateMonitor = null, logger = console }) {
   const strictAccess = accessConfig !== undefined || bootstrap;
   // A fresh installation has only its management listener, not a fabricated
   // public domain. Legacy direct API callers retain their negotiated profile.
@@ -273,7 +274,23 @@ export async function buildServer({ store, vault, proxmox = new Proxmox(), publi
   }
   relay.hostUpdate = new HostUpdates(relay, { downloadDir, onChange: () => desktopEvents?.notify(), ...hostUpdateOptions });
   // host-auto-update-v1: off unless an administrator turns it on (host-auto-update.mjs).
-  relay.hostAutoUpdate = new HostAutoUpdates(relay, relay.hostUpdate, hostAutoUpdateOptions);
+  // While this server is about to be replaced, no Host is given an update whose download that would cut.
+  relay.hostAutoUpdate = new HostAutoUpdates(relay, relay.hostUpdate, { hold: () => serverUpdate?.installing?.() === true || serverAutoUpdate?.installing() === true, ...hostAutoUpdateOptions });
+  // server-auto-update-v1: off unless an administrator turns it on (server-auto-update.mjs). A stream or a console that
+  // came and went between two looks counts too; what a restart would cut in the middle is named in `busy`.
+  const serverAutoUpdate = serverUpdate ? new ServerAutoUpdate({ update: serverUpdate, store, version: VERSION,
+    used: () => { const { sessions, consoles } = connectionCounts(relay); return sessions + consoles > 0 || Date.now() - relay.activityAt < 60000; },
+    busy: () => {
+      // A change that waits for the administrator's proof from outside has no fence yet (self-access.mjs).
+      if (accessRuntime.blocked || accessClient?.busy === true) return 'access';
+      if (backup.exporting || backup.inspecting || backup.restoring() || backup.upload || backup.exports.size) return 'backup';
+      // What this process alone knows of ends with it: a Host update that still waits for its desktop counts for an hour.
+      const { hostUpdates } = activitySnapshot({ relay, desktopEvents, store }).operations, now = Date.now();
+      if (hostUpdates || [...relay.hostUpdate.operations.values()].some(operation => operation.status === 'waiting' && now - operation.submittedAt < 3600000)) return 'host_update';
+      // The next process follows a virtual machine's action to its end (above). One whose answer never came stays marked
+      // as under way until somebody looks at that desktop, and nothing takes this long.
+      return pcPower.working() || store.db.prepare('SELECT 1 FROM power_tasks WHERE active=1 AND submitted_at>? LIMIT 1').get(now - 15 * 60000) ? 'power' : null;
+    }, ...serverAutoUpdateOptions }) : null;
   // A save of the server access settings is no longer refused while a Host
   // update runs: the engine waits for one already sent to its Host, shows
   // that on the page and can be cancelled (server-access-engine.mjs). One
@@ -659,7 +676,7 @@ export async function buildServer({ store, vault, proxmox = new Proxmox(), publi
       // The standalone viewer shares password admission/session issuance. A
       // future MFA provider is passed here before any cookie can be issued.
       if (await browserConsole.handle(req, res, path, { origin: requestOrigin, body, send, login, confirmLogin, mfaRoutes })) return;
-      if (path.startsWith('/api/v1/admin/') && await adminRoutes({ store, vault, proxmox, proxmoxReadMs, relay, hostRoute, power, hostRequests, notices, resources: adminResources, login, mfaRoutes, passwordJob, body, backup, stream: entry => { res.writeHead(200, { 'Content-Type': 'application/octet-stream', 'Content-Length': entry.size, 'Content-Disposition': 'attachment; filename="' + entry.filename + '"', 'Cache-Control': 'no-store', 'X-Content-Type-Options': 'nosniff', 'Referrer-Policy': 'no-referrer', 'Content-Security-Policy': "default-src 'none'; frame-ancestors 'none'", ...securityHeaders, 'X-Request-Id': requestId }); sendFile(res, entry.path); }, publicOrigin: requestOrigin, setupScriptSha256: () => proxmoxSetupSha256(requestOrigin), cookieScope: strictAccess ? requestOrigin : null, legacyCookieOrigin: legacyAdminOrigin, accessRuntime, accessAdmitted: config => { try { return resolveRequestAccess(req, config).origin; } catch { return null; } }, restartServer, hostRemovalActivity: id => desktopActivitySnapshot({ relay, vmAudio, store }, id), serverUpdate, initialSetup, certificates: certificateMonitor, agentAccess: { denied: () => vmStates.agentRefused(), reset: () => vmStates.resetAgentDenial() }, audioInventory: (config, vms) => vmAudio.observeInventory(config, vms), consoleAccess: { state: () => consolePrivilege, record: granted => { consolePrivilege = typeof granted === 'boolean' ? granted : null; } }, relocation: vmRelocation, serverInfo: { service: 'multitap-broker', version: VERSION, transport: strictAccess ? currentTransport : transport, listener: req.socket.localPort ? { address: req.socket.localAddress, port: req.socket.localPort } : null, deployment: { kind: deploymentKind, configured: deploymentKind !== 'unknown' }, udpPort: relayOptions.udp?.port ?? null, startedAt: new Date(brokerStartedAt).toISOString(), restart: { supported: typeof restartServer === 'function' }, update: { state: 'not_configured', feedConfigured: false, applySupported: false } } })(req, res, path, send)) return;
+      if (path.startsWith('/api/v1/admin/') && await adminRoutes({ store, vault, proxmox, proxmoxReadMs, relay, hostRoute, power, hostRequests, notices, resources: adminResources, login, mfaRoutes, passwordJob, body, backup, stream: entry => { res.writeHead(200, { 'Content-Type': 'application/octet-stream', 'Content-Length': entry.size, 'Content-Disposition': 'attachment; filename="' + entry.filename + '"', 'Cache-Control': 'no-store', 'X-Content-Type-Options': 'nosniff', 'Referrer-Policy': 'no-referrer', 'Content-Security-Policy': "default-src 'none'; frame-ancestors 'none'", ...securityHeaders, 'X-Request-Id': requestId }); sendFile(res, entry.path); }, publicOrigin: requestOrigin, setupScriptSha256: () => proxmoxSetupSha256(requestOrigin), cookieScope: strictAccess ? requestOrigin : null, legacyCookieOrigin: legacyAdminOrigin, accessRuntime, accessAdmitted: config => { try { return resolveRequestAccess(req, config).origin; } catch { return null; } }, restartServer, hostRemovalActivity: id => desktopActivitySnapshot({ relay, vmAudio, store }, id), serverUpdate, serverAutoUpdate, initialSetup, certificates: certificateMonitor, agentAccess: { denied: () => vmStates.agentRefused(), reset: () => vmStates.resetAgentDenial() }, audioInventory: (config, vms) => vmAudio.observeInventory(config, vms), consoleAccess: { state: () => consolePrivilege, record: granted => { consolePrivilege = typeof granted === 'boolean' ? granted : null; } }, relocation: vmRelocation, serverInfo: { service: 'multitap-broker', version: VERSION, transport: strictAccess ? currentTransport : transport, listener: req.socket.localPort ? { address: req.socket.localAddress, port: req.socket.localPort } : null, deployment: { kind: deploymentKind, configured: deploymentKind !== 'unknown' }, udpPort: relayOptions.udp?.port ?? null, startedAt: new Date(brokerStartedAt).toISOString(), restart: { supported: typeof restartServer === 'function' }, update: { state: 'not_configured', feedConfigured: false, applySupported: false } } })(req, res, path, send)) return;
       if (path === '/api/v1/hosts/requests' || path === '/api/v1/hosts/requests/status' || path === '/api/v1/hosts/requests/cancel') {
         if (req.method !== 'POST') throw new HttpError(405, 'method_not_allowed');
         const input = await body(req, path === '/api/v1/hosts/requests' ? 2048 : 512);
@@ -1244,7 +1261,7 @@ export async function buildServer({ store, vault, proxmox = new Proxmox(), publi
   server.close = callback => {
     checks.close();
     clearInterval(idleSweep); clearInterval(lateStarts);
-    usage.close(); backup.close(); accessRuntime.close(); vmStates.close(); catalogWatch.close(); desktopEvents.close(); relay.hostUpdate.close(); relay.hostAutoUpdate.close(); pcPower.close(); retention.close(); certificateMonitor?.close();
+    usage.close(); backup.close(); accessRuntime.close(); vmStates.close(); catalogWatch.close(); desktopEvents.close(); relay.hostUpdate.close(); relay.hostAutoUpdate.close(); serverAutoUpdate?.close(); pcPower.close(); retention.close(); certificateMonitor?.close();
     const others = [...additional]; let waiting = others.length + 1;
     // A connection whose request was still running at close() stays open after
     // its answer for the keep-alive time (Node: up to 5 s), and the process

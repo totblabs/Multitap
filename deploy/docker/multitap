@@ -556,6 +556,7 @@ save_volume() { # save_volume <file name in $DIR/backups>; the server is already
 # restore's safety copy, are never removed here.
 backup() {
   local file was_running=no
+  not_beside_update
   file="multitap-data-$(version)-$(date +%Y%m%d-%H%M%S).tar.gz"
   running && was_running=yes
   [ "$was_running" = yes ] && compose stop broker >/dev/null 2>&1
@@ -773,6 +774,9 @@ restore() {
     1f8b*) kind=volume ;;
     *) fail "$(t "Multitap 백업 파일이 아니에요: $file  아무것도 바꾸지 않았어요." "Not a Multitap backup file: $file  Nothing was changed.")" ;;
   esac
+  # Before anything is read that an update would change, and until this ends: an
+  # update asked for meanwhile, by the server itself perhaps, waits its turn.
+  not_beside_update
   docker image inspect "$(image):$(version)" >/dev/null 2>&1 || fail "$(t "서버 이미지($(version))가 없어요. 아무것도 바꾸지 않았어요." "The server image $(version) is missing. Nothing was changed.")"
   rm -rf "$WORK"
   install -d -m 0700 -o "$BROKER_UID" -g "$BROKER_GID" "$WORK"
@@ -928,16 +932,21 @@ stage_installers() { # stage_installers <release>
   [ "$result" != 4 ] || { STAGED=$(sed -n 's/^Multitap release bundle: //p' <<< "$STAGED" | tail -n 1); return 1; }
 }
 # One update at a time (the console's and one by hand): a second one would take
-# the new release's files for those of the release to go back to.
+# the new release's files for those of the release to go back to. The lock is
+# held until this command ends.
 UPDATE_ALONE=no
-one_update() { # waits for an update that is under way; false when that one does not end
+one_update() { # waits for what holds the lock; false when that does not end
   if [ "$UPDATE_ALONE" = yes ] || ! command -v flock >/dev/null 2>&1 || ! { exec 9> "$DIR/.update.lock"; } 2>/dev/null; then return 0; fi
   if ! flock -n 9; then
-    say "$(t "다른 업데이트가 끝나기를 기다려요." "Waiting for another update to end.")"
+    say "$(t "진행 중인 다른 작업(업데이트, 백업, 복원, 주소 변경)이 끝나기를 기다려요." "Waiting for another update, backup, restore or address change to end.")"
     flock -w 1200 9 || return 1
   fi
   UPDATE_ALONE=yes
 }
+# The other commands that stop the server or write its settings: a copy, a
+# restore and a change of the addresses. An update in the middle of one would
+# start its server while the data is being copied or replaced.
+not_beside_update() { one_update || fail "$(t "진행 중인 다른 작업이 끝나지 않아서 시작하지 않았어요. 아무것도 바꾸지 않았어요." "What was under way has not ended, so this did not start. Nothing was changed.")"; }
 # The settings of the new release: its compose.yaml, its number, and the address
 # lines it starts from (see "server access" above).
 switch_settings() { # switch_settings <release> <drop|write|nothing> <access-cli answer>: false when a file could not be written
@@ -988,7 +997,7 @@ go_back() { # go_back <release before> <console state> <error code> <what is sai
 update_server() { # update_server [release]: back up, then move to that release (the newest public one without it)
   local current target arrow policy seed name others started line said='' trouble=''
   [[ $COPY_LIMIT =~ ^[1-9][0-9]{0,5}$ ]] || fail "$(t "MULTITAP_COPY_LIMIT에는 초를 숫자로 적어요: $COPY_LIMIT" "MULTITAP_COPY_LIMIT is a number of seconds: $COPY_LIMIT")"
-  one_update || fail "$(t "다른 업데이트가 끝나지 않아서 시작하지 않았어요. 지금 서버는 그대로예요." "Another update has not ended, so this one did not start. The current server is unchanged.")"
+  one_update || fail "$(t "진행 중인 다른 작업이 끝나지 않아서 시작하지 않았어요. 지금 서버는 그대로예요." "What was under way has not ended, so this update did not start. The current server is unchanged.")"
   # What runs is what counts: an update that the power cut off can leave the settings naming a release that never ran.
   current=$(release_now)
   [ "$current" = "$(version)" ] || set_env MULTITAP_VERSION "$current"
@@ -1357,6 +1366,7 @@ case "${1:-status}" in
       esac
     done
     [ "${#urls[@]}" -gt 0 ] || fail "$(t "주소를 하나 이상 넣어 주세요.  (multitap address --help)" "Give at least one address.  (multitap address --help)")"
+    not_beside_update
     # Whether a policy is saved now: only then is there one to put back.
     saved=no followed=''
     if access show; then

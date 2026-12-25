@@ -30,11 +30,21 @@ on:
         type: choice
         options: [installed, checkout]
         default: installed
+      press:
+        description: Who starts the update (button = Update pressed in the console, switch = automatic server updates turned on, and the server by itself)
+        type: choice
+        options: [button, switch]
+        default: button
+      server:
+        description: The server that is updated (installed = the release to start from, checkout = this branch's server code under that release's number)
+        type: choice
+        options: [installed, checkout]
+        default: installed
 
 permissions: {}
 
 concurrency:
-  group: console-update-${{ inputs.from }}-${{ inputs.saved_addresses }}-${{ inputs.command }}
+  group: console-update-${{ inputs.from }}-${{ inputs.saved_addresses }}-${{ inputs.command }}-${{ inputs.press }}-${{ inputs.server }}
   cancel-in-progress: false
 
 defaults:
@@ -51,6 +61,8 @@ jobs:
       FROM: ${{ inputs.from }}
       SAVED_ADDRESSES: ${{ inputs.saved_addresses }}
       COMMAND: ${{ inputs.command }}
+      PRESS: ${{ inputs.press }}
+      SERVER: ${{ inputs.server }}
     steps:
       - name: Release to start from
         run: |
@@ -63,6 +75,6 @@ jobs:
       - name: Install, then update from the admin console
         run: |
           status=0
-          sudo env MULTITAP_THROWAWAY_MACHINE=yes "SAVED_ADDRESSES=$SAVED_ADDRESSES" "COMMAND=$COMMAND" bash tools/oss/console-update-test.sh "$FROM" 2>&1 | tee "$RUNNER_TEMP/console-update.log" || status=$?
+          sudo env MULTITAP_THROWAWAY_MACHINE=yes "SAVED_ADDRESSES=$SAVED_ADDRESSES" "COMMAND=$COMMAND" "PRESS=$PRESS" "SERVER=$SERVER" bash tools/oss/console-update-test.sh "$FROM" 2>&1 | tee "$RUNNER_TEMP/console-update.log" || status=$?
           { echo '```'; grep '^console-update: ' "$RUNNER_TEMP/console-update.log" | cut -c1-200 || true; echo '```'; } >> "$GITHUB_STEP_SUMMARY"
           exit "$status"
