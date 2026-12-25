@@ -130,7 +130,7 @@ test('a Docker server with the console helper updates from here: the 업데이�
   assert.doesNotMatch(f.content.textContent, /적용은 서버에서 직접 해요|sudo multitap update/);
   const apply = [...f.content.querySelectorAll('button')].find(b => b.textContent === '업데이트');
   assert.ok(apply, 'the button'); assert.equal(apply.disabled, false);
-  assert.match(f.content.textContent, /백업 → 적용 → 재시작 → 상태 확인/);
+  assert.match(f.content.textContent, /데이터를 백업하고 새 버전으로 바꾼 뒤 응답을 확인해요/);
   t.mock.timers.enable({ apis: ['setTimeout'] });
   f.click(f.content, '업데이트'); await f.settle(); await document.querySelector('#modal-form').onsubmit({ preventDefault() {} }); await f.settle();
   assert.deepEqual(f.writes.map(write => [write.path, write.data]), [['/api/v1/admin/server-update/apply', { releaseId, fromVersion: '1.2.29', confirm: true }]]);

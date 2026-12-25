@@ -445,8 +445,10 @@ async function enter(session) {
 }
 
 // Server information and the manual server update (server-update-v1).
-async function loadServerInfo() {
-  if (!state.user || state.serverInfoLoading) return;
+// fresh: a request was accepted just now. A read that was under way then says nothing about it (its 'current' was
+// told as the answer of a check that had not been made yet): it is let go, and the page is read again.
+async function loadServerInfo({ fresh = false } = {}) {
+  if (!state.user || (state.serverInfoLoading && !fresh)) return;
   const owner = sessionOwner(), revision = ++serverInfoRevision, badgeTicket = serverUpdateBadge.begin();
   serverInfoAt = Date.now();
   // What the last read said stays until this one answers: during an update the page is read every 1.5 s, and a
@@ -503,7 +505,7 @@ function restartServer() {
     const result = await api('/server-restart', 'POST', { confirm: true });
     if (!sessionCurrent(owner)) return;
     state.serverRestart = { startedAt: typeof result?.startedAt === 'string' ? result.startedAt : info.startedAt, at: Date.now() };
-    render(); void loadServerInfo();
+    render(); void loadServerInfo({ fresh: true });
   };
   modal(t('system.restartConfirm'), announce ? [{ node: announce.node }] : [], announce ? announce.wrap(restart) : restart, { description: t('system.restartDescription'), save: t('system.restart'), danger: true, reload: false });
 }
@@ -517,7 +519,7 @@ function sayServerCheck(info) {
 async function checkServerUpdate() {
   if (state.serverUpdateSubmitting) return; state.serverUpdateSubmitting = true; render();
   const owner = sessionOwner();
-  try { await api('/server-update/check', 'POST', {}); if (!sessionCurrent(owner)) return; state.serverUpdatePending = true; serverCheckAsked = true; await loadServerInfo(); }
+  try { await api('/server-update/check', 'POST', {}); if (!sessionCurrent(owner)) return; state.serverUpdatePending = true; serverCheckAsked = true; await loadServerInfo({ fresh: true }); }
   catch (error) { if (sessionCurrent(owner)) notice(error.message, true); } finally { if (sessionCurrent(owner)) { state.serverUpdateSubmitting = false; render(); } }
 }
 function applyServerUpdate() {
@@ -528,7 +530,7 @@ function applyServerUpdate() {
   const apply = async () => {
     if (state.serverUpdateSubmitting) return; state.serverUpdateSubmitting = true;
     const owner = sessionOwner();
-    try { await api('/server-update/apply', 'POST', { releaseId: u.releaseId, fromVersion: info.version, confirm: true }); if (!sessionCurrent(owner)) return; state.serverUpdatePending = true; serverApplyAt = Date.now(); await loadServerInfo(); }
+    try { await api('/server-update/apply', 'POST', { releaseId: u.releaseId, fromVersion: info.version, confirm: true }); if (!sessionCurrent(owner)) return; state.serverUpdatePending = true; serverApplyAt = Date.now(); await loadServerInfo({ fresh: true }); }
     finally { if (sessionCurrent(owner)) { state.serverUpdateSubmitting = false; render(); } }
   };
   modal(t('app.13'), announce ? [{ node: announce.node }] : [], announce ? announce.wrap(apply) : apply, { description: t('app.14', { version: info.version, version2: u.latest.version }), save: t('common.8') });

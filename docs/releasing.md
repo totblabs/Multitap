@@ -121,4 +121,6 @@ Under Actions → **Console update**, choose **Run workflow** and name the previ
 
 Run it twice, once for each kind of saved address: `another` (a second address of the machine) and `loopback` (`http://127.0.0.1:18480`, the address the container's own health check asks). `none` saves nothing.
 
+The update is done by the `multitap` command of the release it starts from. A release that changes that command (`deploy/docker/multitap`) is tried before its tag: run the workflow on its branch with `command` set to `checkout`.
+
 The run must end with `PASS`. Its summary shows how long the update took and for how long the server did not answer. A failure here is fixed in a new version; the published one is not rebuilt.

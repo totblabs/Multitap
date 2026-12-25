@@ -56,17 +56,18 @@ if [ "$VT" = yes ]; then
 else
   MARK_OK='✔' MARK_WARN='⚠' MARK_SAY='•' MARK_FAIL='✖' BAR_DONE='■' BAR_TODO='□'
 fi
-ok() { printf '  %s%s%s %s\n' "$GREEN" "$MARK_OK" "$OFF" "$*"; }
-warn() { printf '  %s%s%s %s\n' "$YELLOW" "$MARK_WARN" "$OFF" "$*"; }
-say() { printf '  %s%s%s %s\n' "$CYAN" "$MARK_SAY" "$OFF" "$*"; }
-note() { printf '    %s%s%s\n' "$DIM" "$*" "$OFF"; }
+# A line that cannot be printed (the terminal has been closed) does not end the command.
+ok() { printf '  %s%s%s %s\n' "$GREEN" "$MARK_OK" "$OFF" "$*" || true; }
+warn() { printf '  %s%s%s %s\n' "$YELLOW" "$MARK_WARN" "$OFF" "$*" || true; }
+say() { printf '  %s%s%s %s\n' "$CYAN" "$MARK_SAY" "$OFF" "$*" || true; }
+note() { printf '    %s%s%s\n' "$DIM" "$*" "$OFF" || true; }
 fail() { if [ -t 1 ]; then printf '\r\033[K'; fi; printf '  %s%s %s%s\n    %s\n' "$RED" "$MARK_FAIL" "$(t '멈췄어요' 'Stopped')" "$OFF" "$*" >&2; exit 1; }
 # One line per step of a long command: [■■□□□] 2/5 what it does now. The bar
 # counts steps that began, never a guessed share of the time.
 step() {
   local n=$1 total=$2 bar='' i; shift 2
   for ((i = 1; i <= total; i++)); do if [ "$i" -le "$n" ]; then bar+=$BAR_DONE; else bar+=$BAR_TODO; fi; done
-  printf '  %s[%s]%s %d/%d %s\n' "$CYAN" "$bar" "$OFF" "$n" "$total" "$*"
+  printf '  %s[%s]%s %d/%d %s\n' "$CYAN" "$bar" "$OFF" "$n" "$total" "$*" || true
   # An update the admin console asked for: the console shows the same step.
   [ -z "$CONSOLE_OPERATION" ] || console_step "$n"
 }
@@ -234,7 +235,9 @@ kv() { sed -n "s/^$1=//p" <<< "$2" | head -n 1; }
 #  - "healthy" is Docker's result of the image's HEALTHCHECK. That check asks
 #    the server process inside the container, on its own listener, and passes
 #    only when the answer carries that same package version and the access
-#    settings in use.
+#    settings in use. Docker runs it for the first time 5 s after the start
+#    (30 s before Docker 25), so while it says "starting" that same check is
+#    run from here (health_now).
 # Together: the process that answers is the expected release. A container
 # that keeps restarting is a failure at once, not after the whole wait.
 container_line() {
@@ -242,6 +245,20 @@ container_line() {
   id=$(compose ps -aq broker 2>/dev/null | head -n 1 || true)
   [ -n "$id" ] || return 0
   docker inspect -f '{{.State.Status}} {{if .State.Health}}{{.State.Health.Status}}{{else}}none{{end}} {{.RestartCount}} {{index .Config.Labels "org.opencontainers.image.version"}}' "$id" 2>/dev/null || true
+}
+release_now() { # the release that runs; while none does, the one in .env
+  local state='' health='' restarts='' release=''
+  read -r state health restarts release <<< "$(container_line)" || true
+  if [ "$state" = running ] && [[ $release =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]; then printf '%s\n' "$release"; else version; fi
+}
+is_running() { [ "$(docker inspect -f '{{.State.Running}}' "$1" 2>/dev/null || true)" = true ]; } # is_running <container>
+health_now() { # true when the container's own health check passes at this moment
+  local id check=()
+  id=$(compose ps -aq broker 2>/dev/null | head -n 1 || true)
+  [ -n "$id" ] || return 1
+  mapfile -t check < <(docker inspect -f '{{if .Config.Healthcheck}}{{range $i, $part := .Config.Healthcheck.Test}}{{if $i}}{{println}}{{end}}{{$part}}{{end}}{{end}}' "$id" 2>/dev/null || true)
+  [ "${check[0]:-}" = CMD ] && [ -n "${check[1]:-}" ] || return 1
+  timeout 5 docker exec "$id" "${check[@]:1}" >/dev/null 2>&1 < /dev/null
 }
 wait_ready() { # wait_ready [release]: the release in .env unless another is named
   local result=0
@@ -252,14 +269,17 @@ wait_ready() { # wait_ready [release]: the release in .env unless another is nam
 }
 wait_ready_once() {
   local want=${1:-$(version)} i state health restarts release started=$SECONDS
-  for i in $(seq 1 90); do
+  for i in $(seq 1 95); do
     state='' health='' restarts='' release=''
     read -r state health restarts release <<< "$(container_line)" || true
-    if [ "$state" = running ] && [ "$health" = healthy ] && [ "$release" = "$want" ]; then return 0; fi
+    if [ "$state" = running ] && [ "$release" = "$want" ] && { [ "$health" = healthy ] || { [ "$health" = starting ] && health_now; }; }; then return 0; fi
     [ "$health" != unhealthy ] || return 1
     if [[ $restarts =~ ^[0-9]+$ ]] && [ "$restarts" -ge 2 ]; then return 1; fi
+    # Made and never started, though it was told to: Docker could not start it (its port is taken), and waiting changes nothing.
+    [ "$state" != created ] || return 1
     if [ -n "${WAIT_CLOCK:-}" ] && [ -t 1 ]; then printf '\r    %s' "$(pf '%d초 지났어요 (최대 3분)' '%ds so far (at most 3 min)' "$((SECONDS - started))")"; fi
-    sleep 2
+    # A server that starts is there within a second or two; one that takes longer is asked less often.
+    if [ "$i" -le 10 ]; then sleep 1; else sleep 2; fi
   done
   return 1
 }
@@ -306,8 +326,8 @@ access() { # access <access-cli arguments>: its answer in $ACCESS; true when it 
   ACCESS=$(compose run --rm --no-deps -T --entrypoint node broker /app/src/access-cli.mjs "$@" 2>/dev/null < /dev/null || true)
   [ "$(kv ok "$ACCESS")" = 1 ]
 }
-# Whether the release named in .env has the saved policy and its command.
-knows_policy() { docker run --rm --network none --entrypoint test "$(image):$(version)" -f /app/src/access-cli.mjs >/dev/null 2>&1; }
+# Whether a release (the one named in .env without an argument) has the saved policy and its command.
+knows_policy() { docker run --rm --network none --entrypoint test "$(image):${1:-$(version)}" -f /app/src/access-cli.mjs >/dev/null 2>&1; }
 access_reason() { # access_reason <fixed code from access-cli.mjs; empty: no answer>
   case "$1" in
     '') if knows_policy; then
@@ -499,29 +519,26 @@ adopt_host_timer() { # adopt_host_timer [quiet]: quiet says nothing unless it mo
 # downloads, access settings), with the server stopped for the moment of the
 # copy. The file holds the vault key: it stays root-only in $DIR/backups.
 #
-# `without-installers` leaves out the app and Host setup files in downloads/
-# (*.exe, *.apk). They are most of the volume: every release this server has
-# run keeps its files there, about 150 MB each. They never change once
-# written, the server never deletes them, and the list that names them
-# (downloads/releases.json) stays in the copy. So on this same server such a
-# copy still goes back exactly: restore leaves the files in the volume where
-# they are and puts the list back. The copy `multitap update` makes is of
-# that kind; `multitap backup` copies everything, because that file is also
-# what moves a server to another machine, where the files of earlier
-# releases exist nowhere else.
+# The copy `multitap update` makes (see "the copy before an update") leaves out
+# the app and Host setup files in downloads/ (*.exe, *.apk). They are most of
+# the volume: every release this server has run keeps its files there, about
+# 150 MB each. They never change once written, the server never deletes them,
+# and the list that names them (downloads/releases.json) stays in the copy. So
+# on this same server such a copy still goes back exactly: restore leaves the
+# files in the volume where they are and puts the list back. `multitap backup`
+# copies everything, because that file is also what moves a server to another
+# machine, where the files of earlier releases exist nowhere else.
 #
 # The archive is written in the POSIX (pax) format, which keeps file times to
 # the fraction of a second. The server dates a release by its setup file's
 # time, to the millisecond: a copy that rounds the times to whole seconds
 # would, once restored, give every release another date than the one recorded
 # (the server then logs "conflicts" at each start).
-save_volume() { # save_volume <file name in $DIR/backups> [without-installers]; the server is already stopped
-  local skip=()
-  [ "${2:-}" != without-installers ] || skip=(--anchored '--exclude=./downloads/*.exe' '--exclude=./downloads/*.apk')
+save_volume() { # save_volume <file name in $DIR/backups>; the server is already stopped
   install -d -m 0700 "$DIR/backups"
   if docker run --rm --network none --user 0 --entrypoint tar \
       -v "$(volume):/data:ro" -v "$DIR/backups:/out" "$(image):$(version)" \
-      --format=posix -czf "/out/$1" ${skip[@]+"${skip[@]}"} -C /data . ; then
+      --format=posix -czf "/out/$1" -C /data . ; then
     chmod 0600 "$DIR/backups/$1"
   else
     rm -f "$DIR/backups/$1"
@@ -537,25 +554,86 @@ save_volume() { # save_volume <file name in $DIR/backups> [without-installers]; 
 # long enough to notice a release that went wrong, and they are small (no
 # installer files, see save_volume). A copy someone asked for, and a
 # restore's safety copy, are never removed here.
-backup() { # backup [update]: `update` is the copy made before an update; it leaves the server stopped
-  local file was_running=no kind=${1:-}
-  file="multitap-data-$(version)-$(date +%Y%m%d-%H%M%S)${kind:+-before-$kind}.tar.gz"
+backup() {
+  local file was_running=no
+  file="multitap-data-$(version)-$(date +%Y%m%d-%H%M%S).tar.gz"
   running && was_running=yes
   [ "$was_running" = yes ] && compose stop broker >/dev/null 2>&1
-  if ! save_volume "$file" ${kind:+without-installers}; then
+  if ! save_volume "$file"; then
     [ "$was_running" = yes ] && compose start broker >/dev/null 2>&1
     fail "$(t "데이터를 복사하지 못했어요. 서버는 그대로예요." "Could not copy the data. The server is unchanged.")"
   fi
-  # The server is back before this returns: a command right after it finds it
-  # answering. (An update starts the new release instead.)
-  if [ "$was_running" = yes ] && [ "$kind" != update ]; then compose start broker >/dev/null 2>&1; wait_ready || true; fi
+  # The server is back before this returns: a command right after it finds it answering.
+  if [ "$was_running" = yes ]; then compose start broker >/dev/null 2>&1; wait_ready || true; fi
   ok "$(t "데이터를 백업했어요: $DIR/backups/$file" "Data backed up: $DIR/backups/$file")"
+}
+# The copy before an update. No server answers while it is made, so it takes as
+# little of that time as it can. Its container is started while the server still
+# runs (a start takes a quarter of a second), shows that it can write the copy,
+# and waits. Told that the server has stopped, it copies the data as it is, and
+# makes the copy small when the new server has had its start. The name of its
+# one file says how far it is:
+#   <copy>.tar.ready   the container can write here and waits; it ends when the file goes
+#   <copy>.tar.part    given this name by copy_now: the server has stopped, the data goes in
+#   <copy>.tar         all of it is in
+#   <copy>.tar.gz      the same, small
+# Names rather than a pipe to the container: each wait here has an end, and a
+# copy that nobody waits for any more cannot get the name of a whole one.
+# Before it says that it is ready it looks for room: for the copy as it is and
+# the small one beside it.
+COPY_LIMIT=${MULTITAP_COPY_LIMIT:-600} # seconds for each of its two steps: copying, and making it small
+COPY_FILE='' COPY_PID=''
+copy_shows() { # copy_shows <file> <seconds>: true once it is there; false when the container ends without it or needs longer
+  local end=$((SECONDS + $2))
+  while [ ! -e "$DIR/backups/$1" ] && kill -0 "$COPY_PID" 2>/dev/null && [ "$SECONDS" -lt "$end" ]; do sleep 0.005; done
+  [ -e "$DIR/backups/$1" ]
+}
+copy_ready() { # copy_ready <release whose image makes the copy>: true when the container stands ready
+  COPY_FILE="multitap-data-$(version)-$(date +%Y%m%d-%H%M%S)-before-update.tar"
+  install -d -m 0700 "$DIR/backups" || return 1
+  docker run --rm --network none --user 0 --entrypoint sh -v "$(volume):/data:ro" -v "$DIR/backups:/out" "$(image):$1" -c '
+    empty() { : > "$1" && chmod 600 "$1"; } # before anything is in it: the copy holds the vault key
+    need=$(cd "$2" && du -sk "--exclude=./downloads/*.exe" "--exclude=./downloads/*.apk" . 2>/dev/null | cut -f 1)
+    free=$(df -Pk "${1%/*}" 2>/dev/null | tail -n 1 | tr -s " " | cut -d " " -f 4)
+    # What is not a number says nothing about the room.
+    case "$need:$free" in :*|*:|*[!0-9:]*) ;; *) [ "$free" -gt "$((need * 2 + 10240))" ] || exit 1 ;; esac
+    left=90000 # about 10 minutes: whoever started this is gone
+    empty "$1.ready" || exit 1
+    while [ -e "$1.ready" ]; do sleep 0.005; left=$((left - 1)); [ "$left" -gt 0 ] || rm -f "$1.ready"; done
+    [ -e "$1.part" ] || exit 1
+    if ! tar --format=posix -cf "$1.part" --anchored "--exclude=./downloads/*.exe" "--exclude=./downloads/*.apk" -C "$2" . || ! mv "$1.part" "$1"; then rm -f "$1.part"; exit 1; fi
+    sleep 3
+    if empty "$1.gz.part" && gzip -c "$1" > "$1.gz.part" && mv "$1.gz.part" "$1.gz"; then rm -f "$1"; else rm -f "$1.gz.part"; exit 1; fi
+  ' copy "/out/$COPY_FILE" /data < /dev/null > /dev/null 2>&1 9>&- &
+  COPY_PID=$!
+  copy_shows "$COPY_FILE.ready" 60
+}
+copy_now() { # the server has stopped: true once all the data is in the copy
+  mv "$DIR/backups/$COPY_FILE.ready" "$DIR/backups/$COPY_FILE.part" 2>/dev/null && copy_shows "$COPY_FILE" "$COPY_LIMIT" && return 0
+  rm -f "$DIR/backups/$COPY_FILE.part"
+  return 1
+}
+copy_end() { # waits until the copy is small and says where it is; one that was never asked for is called off
+  local end=$((SECONDS + COPY_LIMIT))
+  [ -n "$COPY_PID" ] || return 0
+  while kill -0 "$COPY_PID" 2>/dev/null && [ "$SECONDS" -lt "$end" ]; do rm -f "$DIR/backups/$COPY_FILE.ready"; sleep 0.1; done
+  COPY_PID=''
+  if [ -f "$DIR/backups/$COPY_FILE.gz" ]; then
+    ok "$(t "업데이트 전 데이터를 백업했어요: $DIR/backups/$COPY_FILE.gz" "The data from before the update is backed up: $DIR/backups/$COPY_FILE.gz")"
+    prune_update_copies
+  elif [ -f "$DIR/backups/$COPY_FILE" ]; then
+    warn "$(t "업데이트 전 데이터의 백업을 압축하지 못해 그대로 두었어요: $DIR/backups/$COPY_FILE" "The backup of the data from before the update could not be compressed and stays as it is: $DIR/backups/$COPY_FILE")"
+    note "$(t "디스크 공간을 확인해 주세요. 되돌리기에 쓰려면 먼저: gzip $DIR/backups/$COPY_FILE" "Check the disk space. To restore from it, first run: gzip $DIR/backups/$COPY_FILE")"
+    prune_update_copies
+  fi
 }
 prune_update_copies() {
   local path name rows=() old
-  for path in "$DIR"/backups/multitap-data-*-before-update.tar.gz; do
+  # What an update that was cut off left there: never a whole copy.
+  find "$DIR/backups" -maxdepth 1 -type f -name 'multitap-data-*-before-update.tar*' \( -name '*.part' -o -name '*.ready' \) -mmin +60 -delete 2>/dev/null || true
+  for path in "$DIR"/backups/multitap-data-*-before-update.tar "$DIR"/backups/multitap-data-*-before-update.tar.gz; do
     name=${path##*/}
-    if [ -f "$path" ] && [[ $name =~ ^multitap-data-[0-9]+\.[0-9]+\.[0-9]+-([0-9]{8}-[0-9]{6})-before-update\.tar\.gz$ ]]; then rows+=("${BASH_REMATCH[1]} $name"); fi
+    if [ -f "$path" ] && [[ $name =~ ^multitap-data-[0-9]+\.[0-9]+\.[0-9]+-([0-9]{8}-[0-9]{6})-before-update\.tar(\.gz)?$ ]]; then rows+=("${BASH_REMATCH[1]} $name"); fi
   done
   [ "${#rows[@]}" -gt "$UPDATE_COPIES" ] || return 0
   # Newest first by the time in the name; everything after the kept ones goes.
@@ -824,9 +902,96 @@ restore() {
 }
 
 # ---- update ------------------------------------------------------------------
+# While no server answers, the picture of every stream stands still: the apps
+# and the Hosts wait for the new server and go on with it (session-carry.mjs).
+# So whatever can be done beside the running server is done before it stops: the
+# image, the release's files, its installers, its settings, and its container,
+# which Compose makes before it stops and removes the old one. What is left for
+# the time in between is the copy of the data at rest and the start.
+#
+# A file of a release, within a minute: a connection that hangs must not hold the update.
+release_file() { # release_file <release> <path in the repository> <file to write>
+  curl -fsSL --connect-timeout 10 --max-time 60 "https://raw.githubusercontent.com/$REPOSITORY/v$1/$2" -o "$3"
+}
+# The new release's app and Host setup files, put into the volume with its own
+# image (src/download-bundle.mjs): its first start would copy and check them all
+# before it answers. The running server's list does not name them, so nothing
+# offers them yet. False only when the release says that it could not start
+# with this volume either (a full disk, another file under the same name); its
+# reason is in $STAGED then. A release that does not know this copies them itself.
+STAGED=''
+stage_installers() { # stage_installers <release>
+  local result=0
+  STAGED=$(docker run --rm --network none --user "$BROKER_UID:$BROKER_GID" --read-only --cap-drop ALL --security-opt no-new-privileges \
+    --pids-limit 128 --cpu-shares 128 -v "$(volume):/var/lib/multitap" --entrypoint node "$(image):$1" \
+    /app/src/download-bundle.mjs stage /opt/multitap-release-bundle /var/lib/multitap/downloads --allow-empty 2>&1 < /dev/null) || result=$?
+  [ "$result" != 4 ] || { STAGED=$(sed -n 's/^Multitap release bundle: //p' <<< "$STAGED" | tail -n 1); return 1; }
+}
+# One update at a time (the console's and one by hand): a second one would take
+# the new release's files for those of the release to go back to.
+UPDATE_ALONE=no
+one_update() { # waits for an update that is under way; false when that one does not end
+  if [ "$UPDATE_ALONE" = yes ] || ! command -v flock >/dev/null 2>&1 || ! { exec 9> "$DIR/.update.lock"; } 2>/dev/null; then return 0; fi
+  if ! flock -n 9; then
+    say "$(t "다른 업데이트가 끝나기를 기다려요." "Waiting for another update to end.")"
+    flock -w 1200 9 || return 1
+  fi
+  UPDATE_ALONE=yes
+}
+# The settings of the new release: its compose.yaml, its number, and the address
+# lines it starts from (see "server access" above).
+switch_settings() { # switch_settings <release> <drop|write|nothing> <access-cli answer>: false when a file could not be written
+  if [ -f "$DIR/compose.yaml.new" ]; then mv -f "$DIR/compose.yaml.new" "$DIR/compose.yaml" || return 1; fi
+  set_env MULTITAP_VERSION "$1" || return 1
+  case "$2" in drop) drop_env_seed ;; write) write_env_seed "$3" ;; esac
+}
+# The first answer of the new version says that it started. Whether it stays is
+# seen some seconds later: Docker starts a server that has ended once more, and
+# asked at the right moment such a server answers every time.
+stays() { # stays <release> <its container's line at the first answer> <SECONDS at its start>
+  local state='' health='' restarts='' release='' before='' i wait=$(($3 + 6 - SECONDS))
+  read -r _ _ before _ <<< "$2" || true
+  [ "$wait" -le 0 ] || sleep "$wait"
+  for i in 1 2 3; do
+    read -r state health restarts release <<< "$(container_line)" || true
+    # No line at all is Docker not answering: asked again.
+    if [ -n "$state" ]; then
+      if [ "$state" != running ] || [ "$release" != "$1" ] || [ "$restarts" != "$before" ]; then return 1; fi
+      if [ "$health" = healthy ] || health_now; then return 0; fi
+    fi
+    sleep 1
+  done
+  return 1
+}
+# The log of a new version that did not stay goes with its container: its last
+# lines are kept, after what Docker said when it could not start it. Root's only.
+keep_log() { # keep_log <container> <what Docker said>
+  (umask 077; rm -f "$DIR/update-failed.log"; { [ -z "$2" ] || printf '%s\n' "$2"; [ -z "$1" ] || docker logs --tail 400 "$1"; } > "$DIR/update-failed.log" 2>&1) || true
+}
+# Ends an update that cannot go on once the settings are the new release's: the
+# release before gets its files back and runs (again). They are renamed, which a
+# full disk does not stop, and nothing here ends before the server was started.
+go_back() { # go_back <release before> <console state> <error code> <what is said when it answers>
+  mv -f "$DIR/.env.previous" "$DIR/.env" || true
+  mv -f "$DIR/compose.yaml.previous" "$DIR/compose.yaml" || true
+  compose up -d >/dev/null 2>&1 || true
+  trap - INT TERM
+  if wait_ready "$1"; then
+    console_end "$2" "$3"
+    copy_end
+    fail "$4"
+  fi
+  console_end recovery_required update_recovery_required
+  copy_end
+  fail "$(t "업데이트하지 못했고, 되돌린 $1 버전도 응답하지 않아요. 기록: multitap logs  백업: $DIR/backups" "The update failed, and $1 does not answer after going back either. Log: multitap logs  Backups: $DIR/backups")"
+}
 update_server() { # update_server [release]: back up, then move to that release (the newest public one without it)
-  local current target arrow policy
-  current=$(version)
+  local current target arrow policy seed name others started line said='' trouble=''
+  [[ $COPY_LIMIT =~ ^[1-9][0-9]{0,5}$ ]] || fail "$(t "MULTITAP_COPY_LIMIT에는 초를 숫자로 적어요: $COPY_LIMIT" "MULTITAP_COPY_LIMIT is a number of seconds: $COPY_LIMIT")"
+  one_update || fail "$(t "다른 업데이트가 끝나지 않아서 시작하지 않았어요. 지금 서버는 그대로예요." "Another update has not ended, so this one did not start. The current server is unchanged.")"
+  # What runs is what counts: an update that the power cut off can leave the settings naming a release that never ran.
+  current=$(release_now)
+  [ "$current" = "$(version)" ] || set_env MULTITAP_VERSION "$current"
   target=${1:-$(newest_version)}
   case "$target" in [0-9]*.[0-9]*.[0-9]*) ;; *) fail "$(t "버전을 알 수 없어요: $target" "Unknown version: $target")" ;; esac
   if [ "$target" = "$current" ] && running; then
@@ -861,55 +1026,87 @@ update_server() { # update_server [release]: back up, then move to that release 
   else
     docker pull --quiet "$(image):$target" >/dev/null || fail "$(t "$target 이미지를 받지 못했어요. 지금 서버는 그대로예요." "Could not download the $target image. The current server is unchanged.")"
   fi
-  step 2 5 "$(t "데이터 백업 (서버를 잠깐 멈춰요)" "Backing up the data (the server stops for a moment)")"
-  backup update
-  prune_update_copies
-  step 3 5 "$(t "새 버전의 설정 파일 받기" "Getting the new release's files")"
-  # The new release's compose file, kept beside the previous one.
+  # The new release's compose file, used once the server is to stop, and this command as it brings it.
+  rm -f "$DIR/compose.yaml.new"
   if [ -z "${MULTITAP_LOCAL:-}" ]; then
-    if curl -fsSL "https://raw.githubusercontent.com/$REPOSITORY/v$target/compose.yaml" -o "$DIR/compose.yaml.new"; then
-      cp "$DIR/compose.yaml" "$DIR/compose.yaml.previous"; mv "$DIR/compose.yaml.new" "$DIR/compose.yaml"
+    if ! release_file "$target" compose.yaml "$DIR/compose.yaml.new"; then
+      rm -f "$DIR/compose.yaml.new"
+      warn "$(t "$target 버전의 설정 파일(compose.yaml)을 받지 못해 지금 것을 그대로 써요." "Could not get the compose.yaml of $target; the one here stays in use.")"
     fi
-    curl -fsSL "https://raw.githubusercontent.com/$REPOSITORY/v$target/deploy/docker/multitap" -o /usr/local/bin/multitap.new \
-      && chmod 0755 /usr/local/bin/multitap.new && mv /usr/local/bin/multitap.new /usr/local/bin/multitap || true
+    if release_file "$target" deploy/docker/multitap /usr/local/bin/multitap.new; then
+      chmod 0755 /usr/local/bin/multitap.new && mv /usr/local/bin/multitap.new /usr/local/bin/multitap || true
+    fi
+    rm -f /usr/local/bin/multitap.new
   fi
-  cp "$DIR/.env" "$DIR/.env.previous"
-  # The container is recreated now: address lines that a saved policy has
+  step 2 5 "$(t "새 버전 준비 (서버는 계속 실행 중이에요)" "Preparing the new version (the server keeps running)")"
+  stage_installers "$target" || fail "$(t "$target 버전의 설치 파일을 데이터 볼륨에 넣지 못했어요 ($STAGED). 지금 서버는 그대로예요." "Could not put the setup files of $target into the data volume ($STAGED). The current server is unchanged.")"
+  # The container is recreated: address lines that a saved policy has
   # superseded go (see "server access" above). A server that does not know
   # the command yet gives no answer, and its lines stay. A release from
   # before the saved policy gets the saved addresses as its lines instead.
-  policy=''
-  if access show && [ "$(kv source "$ACCESS")" = saved ]; then policy=$ACCESS; fi
-  set_env MULTITAP_VERSION "$target"
-  if [ -n "$policy" ]; then
-    if knows_policy; then drop_env_seed; else write_env_seed "$policy"; fi
+  policy='' seed=nothing
+  if access show && [ "$(kv source "$ACCESS")" = saved ]; then
+    policy=$ACCESS seed=drop
+    knows_policy "$target" || seed=write
   fi
   # The folders a release with the console's update mounts (compose.yaml): made
   # here, so that Docker does not make the server's own one as root.
   console_folders
-  step 4 5 "$(t "새 버전 시작" "Starting the new version")"
   udp_buffers_note || true
-  compose up -d --quiet-pull >/dev/null 2>&1 || true
+  # The container keeps its name when it is made anew: that is what is started below.
+  name=$(docker inspect -f '{{.Name}}' "$(compose ps -aq broker 2>/dev/null | head -n 1 || true)" 2>/dev/null || true)
+  name=${name#/}
+  step 3 5 "$(t "데이터 백업 (서버를 잠깐 멈춰요)" "Backing up the data (the server stops for a moment)")"
+  # From here on the update no longer ends with its terminal.
+  trap '' HUP PIPE
+  if ! copy_ready "$target" || ! cp "$DIR/.env" "$DIR/.env.previous" || ! cp "$DIR/compose.yaml" "$DIR/compose.yaml.previous"; then
+    copy_end
+    fail "$(t "데이터를 백업할 수 없어요. 지금 서버는 그대로예요. 디스크 공간을 확인해 주세요: multitap status" "The data cannot be backed up. The current server is unchanged. Check the disk space: multitap status")"
+  fi
+  # Nor by a Ctrl+C until the new version was started: in between the settings are no longer those of what runs, and then nothing runs.
+  trap '' INT TERM
+  switch_settings "$target" "$seed" "$policy" \
+    || go_back "$current" failed update_failed "$(t "$target 버전의 설정을 쓰지 못했어요. $current 버전이 실행 중이고 데이터는 그대로예요. 디스크 공간을 확인해 주세요: multitap status" "Could not write the settings of $target. $current is running and your data is unchanged. Check the disk space: multitap status")"
+  # Services of one's own beside the server (a compose.override.yaml).
+  others=$(compose config --services 2>/dev/null | wc -l || true)
+  # Makes the new container, then stops and removes the old one, and starts none.
+  said=$(compose up --no-start --quiet-pull broker 2>&1 >/dev/null) \
+    || go_back "$current" failed update_failed "$(t "$target 버전의 컨테이너를 만들지 못했어요${said:+ (${said##*$'\n'})}. $current 버전이 실행 중이고 데이터는 그대로예요." "Could not make the container of $target${said:+ (${said##*$'\n'})}. $current is running and your data is unchanged.")"
+  # Compose leaves a container whose image and settings are the same as it is: that one is stopped for the copy.
+  if is_running "$name"; then
+    compose stop broker >/dev/null 2>&1 || true
+    ! is_running "$name" \
+      || go_back "$current" failed update_failed "$(t "서버를 멈추지 못해 업데이트하지 않았어요. $current 버전이 실행 중이고 데이터는 그대로예요." "The server could not be stopped, so nothing was updated. $current is running and your data is unchanged.")"
+  fi
+  copy_now \
+    || go_back "$current" failed update_backup_failed "$(t "데이터를 백업하지 못해 업데이트하지 않았어요. $current 버전이 다시 실행 중이고 데이터는 그대로예요. 디스크 공간을 확인해 주세요: multitap status" "The data could not be backed up, so nothing was updated. $current is running again and your data is unchanged. Check the disk space: multitap status")"
+  step 4 5 "$(t "새 버전 시작" "Starting the new version")"
+  started=$SECONDS said=''
+  docker start "$name" >/dev/null 2>&1 || said=$(compose up -d --quiet-pull 2>&1 >/dev/null) || true
+  # They follow at once: one that uses the server's network has none until it is made anew.
+  [ "$others" -lt 2 ] || compose up -d --quiet-pull >/dev/null 2>&1 || true
+  trap - INT TERM
   step 5 5 "$(t "새 버전이 응답하기를 기다려요" "Waiting for the new version to answer")"
   if WAIT_CLOCK=yes wait_ready "$target"; then
-    ok "$(t "$target 버전으로 올렸어요. 데이터는 그대로예요." "Updated to $target. Your data is unchanged.")"
-    # Run again on the same release, the one before it is not known here:
-    # nothing is removed, so the way back stays.
-    [ "$target" = "$current" ] || prune_images "$target" "$current"
-    unusable_policy || adopt_host_timer
-    install_console_helper
+    line=$(container_line)
+    copy_end
+    stays "$target" "$line" "$started" || trouble=$(t "$target 버전이 시작한 뒤 다시 멈췄어요." "$target started and then ended again.")
   else
-    warn "$(t "새 버전이 응답하지 않아 $current 버전으로 되돌려요." "The new version did not answer; going back to $current.")"
-    cp "$DIR/.env.previous" "$DIR/.env"
-    [ -f "$DIR/compose.yaml.previous" ] && cp "$DIR/compose.yaml.previous" "$DIR/compose.yaml"
-    compose up -d >/dev/null 2>&1 || true
-    if wait_ready "$current"; then
-      console_end rolled_back update_health_failed
-      fail "$(t "$target 버전이 시작하지 않았어요. $current 버전으로 되돌렸고 서버는 다시 실행 중이에요. 기록: multitap logs" "$target did not start. Went back to $current and the server is running again. Log: multitap logs")"
-    fi
-    console_end recovery_required update_recovery_required
-    fail "$(t "$target 버전이 시작하지 않았고, 되돌린 $current 버전도 응답하지 않아요. 기록: multitap logs  백업: $DIR/backups" "$target did not start, and $current does not answer after going back either. Log: multitap logs  Backups: $DIR/backups")"
+    trouble=$(t "$target 버전이 시작하지 않았어요." "$target did not start.")
   fi
+  if [ -n "$trouble" ]; then
+    warn "$(t "$trouble $current 버전으로 되돌려요." "$trouble Going back to $current.")"
+    keep_log "$name" "$said"
+    go_back "$current" rolled_back update_health_failed "$(t "$trouble $current 버전으로 되돌렸고 서버는 다시 실행 중이에요. $target 버전의 기록: $DIR/update-failed.log" "$trouble Went back to $current and the server is running again. The log of $target: $DIR/update-failed.log")"
+  fi
+  # The console can say so now; the rest is housekeeping.
+  console_end succeeded
+  ok "$(t "$target 버전으로 올렸어요. 데이터는 그대로예요." "Updated to $target. Your data is unchanged.")"
+  # Run again on the same release, the one before it is not known here:
+  # nothing is removed, so the way back stays.
+  [ "$target" = "$current" ] || prune_images "$target" "$current"
+  unusable_policy || adopt_host_timer
+  install_console_helper
 }
 
 # ---- the admin console's server update ---------------------------------------
@@ -984,7 +1181,7 @@ console_state() { # console_state <state> [error code]
       && chmod 0644 "$CONSOLE/state/update.json.new" && mv -f "$CONSOLE/state/update.json.new" "$CONSOLE/state/update.json"
   } 2>/dev/null || true
 }
-console_step() { case "$1" in 1) console_state downloading ;; 2) console_state backing_up ;; 3) console_state applying ;; 4) console_state restarting ;; 5) console_state health_check ;; esac; }
+console_step() { case "$1" in 1) console_state downloading ;; 2) console_state applying ;; 3) console_state backing_up ;; 4) console_state restarting ;; 5) console_state health_check ;; esac; }
 console_end() { [ -z "$CONSOLE_OPERATION" ] || console_state "$@"; }
 console_last_state() { sed -n 's/.*"state":"\([a-z_]*\)".*/\1/p' "$CONSOLE/state/update.json" 2>/dev/null | head -n 1 || true; }
 console_run() {
@@ -1004,7 +1201,8 @@ console_run() {
   fi
   CONSOLE_OPERATION=${BASH_REMATCH[1]} CONSOLE_TO=${BASH_REMATCH[2]} CONSOLE_FROM=${BASH_REMATCH[3]}
   console_state verifying
-  current=$(version)
+  one_update || { console_state failed update_failed; return 0; }
+  current=$(release_now)
   if [ "$CONSOLE_FROM" != "$current" ] || ! running; then console_state failed update_version_changed; return 0; fi
   if ! older_release "$current" "$CONSOLE_TO"; then console_state failed update_version_invalid; return 0; fi
   newest=$(latest_release || true)
@@ -1017,7 +1215,7 @@ console_run() {
   if [ "$result" = 0 ]; then console_state succeeded; return 0; fi
   last=$(console_last_state)
   case "$last" in
-    rolled_back|recovery_required) return 0 ;;
+    rolled_back|recovery_required|failed) return 0 ;;
     verifying|downloading) console_state failed update_download_failed; return 0 ;;
   esac
   # Stopped in the middle (the data copy, or the release's files: a full
@@ -1037,6 +1235,7 @@ case "${1:-status}" in
     # the last lines of its log (never the one with the setup code).
     state='' health='' restarts='' release=''
     read -r state health restarts release <<< "$(container_line)" || true
+    if [ "$state" = running ] && [ "$health" = starting ] && health_now; then health=healthy; fi
     good=no
     if [ "$state" = running ] && [ "$health" = healthy ]; then
       good=yes
