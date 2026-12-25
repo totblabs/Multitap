@@ -56,6 +56,15 @@ export const clipboardPullQueueProtocol='pull-queue-4-v1';
 // order, cancel, idle); once its last page has passed, the offer has its list and its files are pulled as usual.
 export const clipboardDeferredHeader='x-multitap-clipboard-deferred';
 export const clipboardDeferredProtocol='manifest-on-paste-v1';
+// Files dropped on the picture (file-drop-v1). In a deferred-manifest pair whose peers both sent X-Multitap-Clipboard-Drop: 1, the client
+// may hand over files the user dropped: clipboard.drop {requestId: drop-<n>, x, y, track?}, the place on the picture as a pointer event
+// gives it. It is no copy: neither clipboard changes, and it takes no transfer slot. The relay keeps it as an offer without its list
+// beside the copies (maxKeptDrops of them), so the Host asks for the list (clipboard.manifest) and the files (clipboard.pull) as for a
+// paste, drops them there and says what became of it: clipboard.drop.result {requestId, result: taken | refused | failed, reason?}.
+export const clipboardDropHeader='x-multitap-clipboard-drop';
+export const clipboardDropProtocol='file-drop-v1';
+export const maxKeptDrops=8;
+const dropPattern=/^drop-[1-9][0-9]{0,8}$/;
 export const pullQueueDepth=4;
 const pullQueueWindowBytes=4*1024*1024,pullQueueWindowUnits=128;
 // Explorer cannot create a pasted item whose relative path has 260 or more characters (docs/remote-session-protocol.md, copy-source matrix).
@@ -300,10 +309,11 @@ export class ClipboardRelay{
     const intent=settled&&req.headers[clipboardIntentHeader]==='1';
     const pullQueue=onPaste&&req.headers[clipboardPullQueueHeader]==='1';
     const deferred=onPaste&&req.headers[clipboardDeferredHeader]==='1';
+    const drop=deferred&&req.headers[clipboardDropHeader]==='1';
     const observedPair=session.clipboardPair;
     const guard=()=>!socket.destroyed&&this.available(session)&&session.clipboardPair===observedPair&&!observedPair?.[role]&&!observedPair?.closed&&(observedPair||this.pairs.size<128);
     const livePolicy=req.headers[clipboardLivePolicyHeader]==='1';
-    const accept=()=>{if(role==='client')session.clipboardLivePolicy=livePolicy;this.wss.handleUpgrade(req,socket,head,ws=>this.attach(ws,session,role,extended,formats,pull,scale,onPaste,settled,intent,pullQueue,deferred));};
+    const accept=()=>{if(role==='client')session.clipboardLivePolicy=livePolicy;this.wss.handleUpgrade(req,socket,head,ws=>this.attach(ws,session,role,extended,formats,pull,scale,onPaste,settled,intent,pullQueue,deferred,drop));};
     if(session.signinPolicy&&this.relay.admitSigninRedirect)void this.relay.admitSigninRedirect(session,guard,accept,()=>reject(401,'Unauthorized'));
     else if(!session.signinPolicy&&guard())accept();else reject(401,'Unauthorized');return true;
   }
@@ -311,15 +321,16 @@ export class ClipboardRelay{
   // announced it, the extended profile when both announced that, otherwise the
   // released numbers every peer checks exactly.
   pairLimits(pair){return pair.onPasteProfile?clipboardLimitsOnPaste:pair.scaleProfile?clipboardLimitsScale:pair.pullProfile?clipboardLimitsPull:pair.formats?clipboardLimitsFormats:pair.extended?clipboardLimitsV2:enforcedV1;}
-  attach(ws,session,role,extended=false,formats=false,pull=false,scale=false,onPaste=false,settled=false,intent=false,pullQueue=false,deferred=false){
+  attach(ws,session,role,extended=false,formats=false,pull=false,scale=false,onPaste=false,settled=false,intent=false,pullQueue=false,deferred=false,drop=false){
     if(!this.available(session)){ws.close(1008,'redirect_unavailable');return;}
     let pair=session.clipboardPair;
-    if(!pair){pair={session,signinOwner:this.relay.signinRedirectOwner?.(session)??null,createdAt:Date.now(),ready:false,closed:false,seen:session.clipboardSync?null:new Set(),prefix:null,highWater:0n,terminal:new Map(),transfer:null,offers:[],pulls:[],pullHigh:{client:0,host:0},pullProfile:false,onPasteProfile:false,pullQueueProfile:false,deferredProfile:false,watchEnabled:false,lastSequence:null,lastChangedAt:0,changedTimer:null,pendingChanged:null};session.clipboardPair=pair;this.pairs.add(pair);}
+    if(!pair){pair={session,signinOwner:this.relay.signinRedirectOwner?.(session)??null,createdAt:Date.now(),ready:false,closed:false,seen:session.clipboardSync?null:new Set(),prefix:null,highWater:0n,terminal:new Map(),transfer:null,offers:[],pulls:[],pullHigh:{client:0,host:0},pullProfile:false,onPasteProfile:false,pullQueueProfile:false,deferredProfile:false,dropProfile:false,dropHigh:0,watchEnabled:false,lastSequence:null,lastChangedAt:0,changedTimer:null,pendingChanged:null};session.clipboardPair=pair;this.pairs.add(pair);}
     pair[role]=ws;pair[role+'Alive']=true;pair[role+'Extended']=extended;pair[role+'Formats']=formats;pair[role+'Pull']=pull;pair[role+'Scale']=scale;pair[role+'OnPaste']=onPaste;
     pair[role+'Settled']=settled===true;
     pair[role+'Intent']=intent===true;
     pair[role+'PullQueue']=pullQueue===true;
     pair[role+'Deferred']=deferred===true;
+    pair[role+'Drop']=drop===true;
     const rate={at:Date.now(),messages:0,bytes:0};
     ws.on('pong',()=>{if(this.current(pair,role,ws))pair[role+'Alive']=true;});
     ws.on('error',()=>this.closePair(pair,'clipboard_transport_closed'));
@@ -372,9 +383,10 @@ export class ClipboardRelay{
       pair.intentProfile=pair.settledProfile&&pair.clientIntent===true&&pair.hostIntent===true;
       pair.pullQueueProfile=pair.onPasteProfile&&pair.clientPullQueue===true&&pair.hostPullQueue===true;
       pair.deferredProfile=pair.onPasteProfile&&pair.clientDeferred===true&&pair.hostDeferred===true;
+      pair.dropProfile=pair.deferredProfile&&pair.clientDrop===true&&pair.hostDrop===true;
       // A released peer is sent the exact released shape and numbers; an
       // extended peer is told the pair's effective limits.
-      const readyFor=role=>({type:'clipboard.ready',sessionId:session.id,protocol:'clipboard-v1',limits:pair[role+'Extended']?(pair.onPasteProfile?clipboardLimitsOnPaste:pair.scaleProfile?clipboardLimitsScale:pair.pullProfile?clipboardLimitsPull:pair.formats?clipboardLimitsFormats:pair.extended?clipboardLimitsV2:limitsV1Extended):clipboardLimits,...(pair.settledProfile?{clipboardSettled:clipboardSettledProtocol}:{}),...(pair.intentProfile?{clipboardIntent:clipboardIntentProtocol}:{}),...(pair.pullQueueProfile?{clipboardPullQueue:clipboardPullQueueProtocol}:{}),...(pair.deferredProfile?{clipboardDeferred:clipboardDeferredProtocol}:{})});
+      const readyFor=role=>({type:'clipboard.ready',sessionId:session.id,protocol:'clipboard-v1',limits:pair[role+'Extended']?(pair.onPasteProfile?clipboardLimitsOnPaste:pair.scaleProfile?clipboardLimitsScale:pair.pullProfile?clipboardLimitsPull:pair.formats?clipboardLimitsFormats:pair.extended?clipboardLimitsV2:limitsV1Extended):clipboardLimits,...(pair.settledProfile?{clipboardSettled:clipboardSettledProtocol}:{}),...(pair.intentProfile?{clipboardIntent:clipboardIntentProtocol}:{}),...(pair.pullQueueProfile?{clipboardPullQueue:clipboardPullQueueProtocol}:{}),...(pair.deferredProfile?{clipboardDeferred:clipboardDeferredProtocol}:{}),...(pair.dropProfile?{clipboardDrop:clipboardDropProtocol}:{})});
       this.send(pair,'client',session.clipboardProtocol==='clipboard-sync-v1'?{...readyFor('client'),clipboardPolicy:this.policy(session),clipboardSync:session.clipboardSync===true}:readyFor('client'));
       this.send(pair,'host',{...readyFor('host'),clipboardPolicy:this.policy(session),clipboardSync:session.clipboardSync===true});
     }
@@ -505,6 +517,8 @@ export class ClipboardRelay{
     // On-paste revision: two messages outside any transfer. They name an offer (withdraw) or a waiting episode (paste.waiting) and
     // are not transfer requests, so they stay out of the request-id bookkeeping below.
     if(value.type==='clipboard.offer.withdraw'){this.withdrawOffer(pair,role,value);return;}
+    if(value.type==='clipboard.drop'){this.receiveDrop(pair,role,value,policy);return;}
+    if(value.type==='clipboard.drop.result'){this.receiveDropResult(pair,role,value);return;}
     if(value.type==='clipboard.paste.waiting'){
       require(pair.onPasteProfile===true&&role==='host'&&exact(value,['type','requestId','active'])&&waitingPattern.test(value.requestId)&&typeof value.active==='boolean');
       this.send(pair,'client',value);return;
@@ -681,10 +695,36 @@ export class ClipboardRelay{
   // The manifests a peer currently offers for pulling: the latest clipboardLimitsPull.maxOffers per source
   // peer. They live exactly as long as the pair (the session); an older offer is retired by a newer one.
   registerOffer(pair,transfer){
-    const mine=pair.offers.filter(offer=>offer.from===transfer.from);
+    const mine=pair.offers.filter(offer=>offer.from===transfer.from&&offer.drop!==true);
     while(mine.length>=clipboardLimitsPull.maxOffers)pair.offers.splice(pair.offers.indexOf(mine.shift()),1);
     // A deferred offer has no items until its list has passed (receivePull, clipboard.manifest).
     pair.offers.push({id:transfer.requestId,from:transfer.from,items:transfer.deferred===true?null:transfer.items,format:transfer.format,deferred:transfer.deferred===true});
+  }
+  // Files the user dropped on the picture (file-drop-v1): kept like a deferred offer, apart from the copies. A ninth takes the place of the
+  // one the Host took and has asked nothing of for the longest time, never of one it is reading while another is left.
+  receiveDrop(pair,role,value,policy){
+    require(pair.dropProfile===true&&role==='client'&&dropPattern.test(value.requestId)&&exact(value,['type','requestId','x','y',...(Object.hasOwn(value,'track')?['track']:[])]));
+    const place=n=>typeof n==='number'&&Number.isFinite(n)&&n>=0&&n<=1;
+    require(place(value.x)&&place(value.y)&&(value.track===undefined||(typeof value.track==='string'&&/^[0-9]{1,3}$/.test(value.track))));
+    const n=Number(value.requestId.slice(5));require(n>pair.dropHigh);pair.dropHigh=n;
+    require(clipboardTransferAllowed(policy,'tree','client'),'clipboard_policy_denied');
+    const drops=pair.offers.filter(offer=>offer.drop===true);
+    if(drops.length>=maxKeptDrops){
+      const idle=drops.filter(offer=>!pair.pulls.some(pull=>pull.offerId===offer.id));
+      const old=idle.filter(offer=>offer.taken===true).sort((a,b)=>a.askedAt-b.askedAt)[0]??idle[0]??drops[0];pair.offers.splice(pair.offers.indexOf(old),1);
+    }
+    pair.offers.push({id:value.requestId,from:'client',items:null,format:'tree',deferred:true,drop:true,taken:false,askedAt:Date.now()});
+    this.send(pair,'host',value);
+  }
+  // What became of a drop. A program may still be reading what it took, so the files stay answerable; what nothing took does not.
+  receiveDropResult(pair,role,value){
+    require(pair.dropProfile===true&&role==='host'&&dropPattern.test(value.requestId)&&['taken','refused','failed'].includes(value.result));
+    const failed=value.result==='failed',reason=failed?(pullReasons.has(value.reason)?value.reason:this.peerReason(pair,value.reason)):null;
+    require(exact(value,['type','requestId','result',...(failed?['reason']:[])])&&(!failed||reason!==null));
+    // One the client withdrew meanwhile, or that gave way to newer ones: the client no longer waits for it.
+    const offer=pair.offers.find(offer=>offer.id===value.requestId&&offer.drop===true);if(!offer)return;
+    if(value.result==='taken')offer.taken=true;else this.dropOffer(pair,value.requestId);
+    this.send(pair,'client',failed?{...value,reason}:value);
   }
   dropOffer(pair,id){const at=pair.offers.findIndex(offer=>offer.id===id);if(at>=0)pair.offers.splice(at,1);}
   // The offering peer's clipboard changed (or it no longer serves the offer): the offer is retired for both peers. A pull of it that
@@ -742,7 +782,7 @@ export class ClipboardRelay{
       require(Array.isArray(offer.items)&&value.index<offer.items.length&&value.offset<=offer.items[value.index].size);
       const queue=pair.pullQueueProfile===true;
       if(pair.pulls.length>=(queue?pullQueueDepth:1)||pair.pulls.some(pull=>pull.to!==role)||this.activeTransfers>=32)return refuse('clipboard_busy');
-      const now=Date.now();this.activeTransfers++;
+      const now=Date.now();this.activeTransfers++;offer.askedAt=now;
       pair.pulls.push({requestId:id,from:offer.from,to:role,offerId:offer.id,format:offer.format,items:offer.items,index:value.index,offset:value.offset,startedAt:now,at:now,units:[],inflight:0,windowUnits:queue?pullQueueWindowUnits:clipboardLimitsFormats.windowUnits,windowBytes:queue?pullQueueWindowBytes:clipboardLimitsFormats.windowBytes,hash:createHash('sha256')});
       this.send(pair,offer.from,value);return;
     }
@@ -761,7 +801,7 @@ export class ClipboardRelay{
       require(clipboardTransferAllowed(policy,offer.format,offer.from),'clipboard_policy_denied');
       const queue=pair.pullQueueProfile===true;
       if(pair.pulls.length>=(queue?pullQueueDepth:1)||pair.pulls.some(pull=>pull.to!==role||pull.offerId===offer.id)||this.activeTransfers>=32)return refuse('clipboard_busy');
-      const now=Date.now();this.activeTransfers++;
+      const now=Date.now();this.activeTransfers++;offer.askedAt=now;
       pair.pulls.push({requestId:id,manifest:true,from:offer.from,to:role,offerId:offer.id,format:offer.format,items:null,tree:null,startedAt:now,at:now,units:[],inflight:0});
       this.send(pair,offer.from,value);return;
     }

@@ -384,6 +384,19 @@ If you lose the server or move to a new one, this file brings back accounts, ass
 
 The file is locked with the backup password. If you forget the password you cannot restore, and the server cannot tell it to you.
 
+If no backup file was ever made, the console's home says so under **To do now**. If the last file is more than 30 days old, it is under **Not urgent**.
+
+**Back up the whole server with Proxmox**
+
+If the server runs as a Proxmox VM, adding that VM to Proxmox's scheduled backups takes the least effort.
+
+1. In Proxmox, open **Datacenter → Backup → Add**.
+2. Pick a storage on another device than the VM's disk. On the same disk, the backup is lost together with it.
+3. Pick a time when nobody works (04:00 every day, for example), select the Multitap server's VM and create the job.
+4. In the Multitap admin console, turn on **Backed up another way** under **Settings → Backup and restore**. The console's home stops reminding you.
+
+Desktop VMs can be backed up the same way. A Multitap backup file does not contain the files inside the desktops.
+
 | Included | Not included |
 | --- | --- |
 | Accounts and passwords, two-step sign-in | Who is signed in right now |

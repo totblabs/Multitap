@@ -29,6 +29,7 @@
 #include "client_print.h"
 #include "transfer_notice.h"
 #include "paste_target.h"
+#include "file_drop_target.h"
 #include "drive_channel.h"
 #include "usb_capture.h"
 #include "product_update_task.hpp"
@@ -233,6 +234,10 @@ class FlutterWindow : public Win32Window, private multitap::tray::Delegate {
   // Where a paste on this PC goes, and 폴더 열기 (paste_target.h).
   std::unique_ptr<multitap::PasteTargetChannel> paste_target_worker_;
   std::unique_ptr<flutter::MethodChannel<flutter::EncodableValue>> paste_target_channel_;
+  // file-drop-v1: files dragged onto the picture; the target exists while a desktop is shown in this window (file_drop_target.h).
+  void ConfigureFileDrop();
+  std::shared_ptr<multitap::FileDropTarget> file_drop_;
+  std::unique_ptr<flutter::MethodChannel<flutter::EncodableValue>> file_drop_channel_;
   // drive-v1: folders shared with a streaming VM (drive_channel.h).
   std::unique_ptr<multitap::ClientDriveChannel> drive_worker_;
   std::unique_ptr<flutter::MethodChannel<flutter::EncodableValue>> drive_channel_;

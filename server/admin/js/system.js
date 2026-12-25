@@ -73,7 +73,7 @@ const row = (iconName, tone, title, text, actions = []) => el('div', { class: 'r
 const minutes = ms => Math.max(1, Math.round(ms / 60000));
 // A switch of this page and the line that says where it stands. While it is being set it shows what was asked for and
 // takes no other press, whatever redraws the page meanwhile.
-function autoRow(ctx, { name, title, text, auto, path, taken }) {
+export function autoRow(ctx, { name, title, text, auto, path, taken, iconName = 'refresh' }) {
   const ui = ctx.state.ui, key = name + 'Setting', setting = ui[key];
   const set = async event => {
     const input = event.target, enabled = input.checked === true;
@@ -85,7 +85,7 @@ function autoRow(ctx, { name, title, text, auto, path, taken }) {
   };
   const mark = name.replace(/[A-Z]/g, letter => '-' + letter.toLowerCase()) + '-update';
   // A server that somebody took back to an older version has nothing wrong with it.
-  return row('refresh', auto.state === 'stopped' && auto.code !== 'went_back' ? 'bad' : '', title, text, [el('label', { class: 'switch-label' },
+  return row(iconName, auto.state === 'stopped' && auto.code !== 'went_back' ? 'bad' : '', title, text, [el('label', { class: 'switch-label' },
     el('input', { type: 'checkbox', role: 'switch', class: 'switch-input', checked: typeof setting === 'boolean' ? setting : auto.enabled === true, disabled: typeof setting === 'boolean', 'aria-label': title, 'data-focus': mark, ['data-' + mark]: '', onchange: set }),
     el('span', { class: 'switch-track', 'aria-hidden': 'true' }))]);
 }

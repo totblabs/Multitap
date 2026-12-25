@@ -170,6 +170,51 @@ test('A finished start whose result the lagging Proxmox snapshot does not show y
   assert.equal((await f.call('/desktops/pve-710/power')).body.powerBusy,false);
 });
 
+test('An administrator turns on many desktops in a minute; one desktop still takes ten actions',async t=>{
+  const adapter=adapterFixture();const f=await fixture(t,adapter);
+  const press=id=>f.call(`/desktops/${id}/power`,{method:'POST',data:{action:'reset'}});
+  for(let i=0;i<10;i++)assert.equal((await press('pve-710')).body.error.code,'invalid_power_action');
+  assert.equal((await press('pve-710')).body.error.code,'too_many_power_attempts');
+  assert.equal((await press('pve-712')).body.error.code,'invalid_power_action','another desktop has its own ten');
+});
+
+test('A start the graphics card gave no share says so, in one word of the server',async t=>{
+  let now=Date.now();const adapter=adapterFixture();const f=await fixture(t,adapter,{powerOptions:{now:()=>now}});
+  const refused=['swtpm_setup: Not overwriting existing state file.','kvm: -device vfio-pci,sysfsdev=/sys/bus/mdev/devices/00000000-0000-0000-0000-000000000184,id=hostpci0: vfio 00000000-0000-0000-0000-000000000184: error getting device from group 41: Input/output error','TASK ERROR: start failed: QEMU exited with code 1'];
+  const cases=[[refused,'graphics_card_refused'],[["TASK ERROR: pci device '0000:01:00.0' has no available instances of 'nvidia-47'"],'graphics_card_refused'],
+    // Proxmox cleans up a virtual GPU after any failed start: that alone says nothing about the card.
+    [['waited 10 seconds for mediated device driver finishing clean up','TASK ERROR: start failed: out of memory'],'start failed: QEMU exited with code 1'],
+    [new HttpError(502,'proxmox_unreachable'),'start failed: QEMU exited with code 1']];
+  for(const [log,expected] of cases){
+    now+=61000;const read=[];adapter.taskLog=async(_config,node,task)=>{read.push([node,task]);if(log instanceof Error)throw log;return log;};
+    adapter.result={status:'running',exitStatus:null};
+    const started=await f.call('/desktops/pve-710/power',{method:'POST',data:{action:'start'}});assert.equal(started.status,202,JSON.stringify(started.body));
+    now+=1500;adapter.result={status:'stopped',exitStatus:'start failed: QEMU exited with code 1'};
+    const ended=await f.call('/desktops/pve-710/power/tasks/'+started.body.powerTask.id);
+    assert.equal(ended.body.powerTask.status,'stopped');assert.equal(ended.body.powerTask.exitStatus,expected);assert.equal(read.length,1);
+  }
+  assert.deepEqual(f.store.db.prepare("SELECT subject FROM audit_events WHERE event='power_no_graphics'").all().map(row=>row.subject),['pve-710:start','pve-710:start'],'the console shows it too');
+  // A start that went well is not asked about.
+  now+=61000;adapter.taskLog=async()=>assert.fail('the log of a good start');adapter.result={status:'running',exitStatus:null};
+  const started=await f.call('/desktops/pve-710/power',{method:'POST',data:{action:'start'}});now+=1500;adapter.result={status:'stopped',exitStatus:'OK'};
+  assert.equal((await f.call('/desktops/pve-710/power/tasks/'+started.body.powerTask.id)).body.powerTask.exitStatus,'OK');
+});
+
+test('A power action asks Proxmox for its own VM when the reading of all of them does not come',async t=>{
+  let now=Date.now();const adapter=adapterFixture();const f=await fixture(t,adapter,{powerOptions:{now:()=>now}});
+  await f.call('/desktops');now+=60000;adapter.setInventory(new HttpError(502,'proxmox_unreachable'));
+  const asked=[];adapter.vmStatus=async(_config,node,vmid)=>{asked.push([node,vmid]);return {status:'stopped'};};
+  const started=await f.call('/desktops/pve-710/power',{method:'POST',data:{action:'start'}});
+  assert.equal(started.status,202,JSON.stringify(started.body));assert.deepEqual(asked.map(row=>row[1]),[710]);assert.equal(adapter.submissions.length,1);
+  // It does not answer either: nothing is sent.
+  adapter.vmStatus=async()=>{throw new HttpError(502,'proxmox_unreachable');};
+  assert.equal((await f.call('/desktops/pve-712/power',{method:'POST',data:{action:'shutdown'}})).body.error.code,'power_status_unavailable');
+  // One that is gone from Proxmox, or whose number another VM has, is not asked on its own.
+  now+=5001;adapter.setInventory([]);await f.call('/desktops');adapter.vmStatus=async()=>assert.fail('a VM whose own reading failed');now+=60000;adapter.setInventory(new HttpError(502,'proxmox_unreachable'));
+  assert.equal((await f.call('/desktops/pve-712/power',{method:'POST',data:{action:'shutdown'}})).body.error.code,'power_status_unavailable');
+  assert.equal(adapter.submissions.length,1);
+});
+
 test('Power snapshots use a bounded shared cache and label failed or missing observations without deleting assignments',async t=>{
   let now=Date.now();const adapter=adapterFixture();const f=await fixture(t,adapter,{powerOptions:{now:()=>now}});
   const results=await Promise.all(Array.from({length:8},()=>f.call('/desktops')));assert.equal(adapter.reads,1);

@@ -409,6 +409,9 @@ export function hostEntries(hostList) {
       // A media backlog the Host degraded, and a broker channel the Host closed (with its Win32 error).
       : v.action === 240 ? [hostMediaDropText[v.stage] ?? t('timeline.20', { stage: v.stage }), Number.isFinite(v.dropped) ? valueText('dropped', v.dropped) : null]
       // A clipboard transfer on the desktop (hostAction 253): which side, what, how big, and why it failed.
+      // Files the PC's user dropped on the picture (stages 15-17): what was under the place, how long it took and why it failed.
+      : v.action === 253 && v.stage >= 15 && v.stage <= 17 ? [hostClipboardStageText[v.stage], v.items === 1 ? t('timeline.253') : v.items === 2 ? t('timeline.254') : null,
+        v.error ? (clientCodes[hostClipboardReasons[v.error - 1]] ?? hostClipboardReasons[v.error - 1] ?? valueText('error', v.error)) : null, v.stage === 15 && Number.isFinite(v.kib) ? t('timeline.255', { value: v.kib }) : null]
       : v.action === 253 && v.stage >= 10 ? [hostClipboardStageText[v.stage] ?? t('timeline.20', { stage: v.stage }), v.error ? (hostClipboardNoteText[v.error - 1] ?? valueText('error', v.error)) : null,
         v.items ? t('timeline.203', { filter: hostClipboardFormatBits.filter(([bit]) => v.items & bit).map(([, name]) => name).join(', ') || t('common.121') }) : null]
       : v.action === 253 ? [hostClipboardStageText[v.stage] ?? t('timeline.20', { stage: v.stage }), hostClipboardFormatText[v.format] ?? null, v.items ? valueText('items', v.items) : null, v.format && Number.isFinite(v.kib) ? valueText('kib', v.kib) : null,

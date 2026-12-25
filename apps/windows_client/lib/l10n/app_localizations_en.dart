@@ -2360,6 +2360,10 @@ class AppLocalizationsEn extends AppLocalizations {
       'Windows didn\'t shut down, so the desktop is still on.\nIf it seems frozen, choose Stop in the power menu.';
 
   @override
+  String get powerNoGraphicsShare =>
+      'Couldn\'t turn on the desktop because the graphics card had no share for it.\nShut down another desktop that uses the card and try again, or tell your administrator.';
+
+  @override
   String get powerActionsResultIsntConfirmed =>
       'The power action\'s result isn\'t confirmed yet. Don\'t request it again; refresh the list.';
 
@@ -12461,4 +12465,32 @@ class AppLocalizationsEn extends AppLocalizations {
   @override
   String get keepAwakeHint =>
       'While the PC is on, turn on Keep awake in its power menu and it won\'t go to sleep by itself.';
+
+  @override
+  String get dropCopyTo => 'Copy to %1';
+
+  @override
+  String get dropNeedsNewerHost => 'Update the Host to drop files here';
+
+  @override
+  String get dropNotAllowed => 'Your administrator doesn’t allow sending files';
+
+  @override
+  String get dropAfterCopy => 'Drop them once this copy is done';
+
+  @override
+  String get dropPlaceTakesNoFiles =>
+      'This place doesn’t take files. Drop them on a folder or the desktop.';
+
+  @override
+  String get couldntDropFiles =>
+      'Couldn’t drop the files. Try dropping them again.';
+
+  @override
+  String get dropDesktopBusy =>
+      'The desktop is still busy. Try dropping them again in a moment.';
+
+  @override
+  String get dropProgramTakesSmallFiles =>
+      'This program can’t take large files or folders directly. Drop them in a folder or on the desktop, then open them there.';
 }

@@ -9,6 +9,7 @@
 #include "clipboard_diagnostic.hpp"
 #include "clipboard_reconnect.hpp"
 #include "clipboard_operation_state.hpp"
+#include "clipboard_drop.hpp"
 #include "settled_selection.hpp"
 #include <condition_variable>
 #include <deque>
@@ -84,6 +85,15 @@ struct ClipboardWorkerAccess {
   // How a received rich text / image / folder tree is published; unset members publish on the Windows clipboard (QA stand-ins replace them).
   clip::Publishers publishers;
   std::function<uint64_t()> monotonic=[]{return GetTickCount64();};
+  // file-drop-v1: the desktop pixel of a place on the streamed picture (`track` names the output when there are several; nothing when the
+  // place is not on the picture now), and the client's pointer put on hold while the drop needs it (Agent). Without the first, a drop fails.
+  std::function<std::optional<POINT>(double x,double y,const std::string& track)> dropPoint;
+  std::function<void(bool held)> holdPointer;
+  // How long a drop waits for the PC's list before it is put down without one (a large folder is still being walked; Explorer waits for
+  // it in the background), and how long the real files for a program other than Explorer may take to arrive.
+  std::chrono::milliseconds dropListWait{3000},dropFilesWait{20000},dropUseWait{1000};
+  std::function<ClipboardDropTarget(POINT)> dropTarget=clipboardDropTargetAt;
+  std::function<clip::DropResult(IDataObject*,POINT,const clip::DropHooks&)> dropAt=[](IDataObject* data,POINT at,const clip::DropHooks& hooks){return clip::dropAt(data,at,hooks);};
 };
 class ClipboardWorker {
  public:
@@ -98,8 +108,9 @@ class ClipboardWorker {
   ~ClipboardWorker(){stop();}
   void stop(){stopped_=true;ready_=false;watchWanted_=false;cancelled_=true;
     // A paste that is waiting inside a read must end now, or the worker thread cannot leave.
-    {std::vector<std::shared_ptr<clip::PullOffer>> live;{std::lock_guard lock(pullMutex_);live=pullOffers_;}for(auto& offer:live)offer->shutdown("clipboard_transport_closed");}
-    SetEvent(wake_.value);condition_.notify_all();if(thread_.joinable()){CancelSynchronousIo(thread_.native_handle());thread_.join();}}
+    for(auto& offer:liveOffers(true))offer->shutdown("clipboard_transport_closed");
+    SetEvent(wake_.value);condition_.notify_all();
+    stopDrops();if(thread_.joinable()){CancelSynchronousIo(thread_.native_handle());thread_.join();}}
   void message(const Json& value,uint64_t generation=0){
     const auto type=value.get("type").string(),id=value.get("requestId").string();
     // The channel's count of this connection's messages that reached the socket (ClipboardChannel, never from the relay): see waitRoom.
@@ -117,16 +128,16 @@ class ClipboardWorker {
       ready_=false;
       // A reader can block this STA worker waiting for its old peer. Wake it
       // before queueing teardown, which runs on that same worker.
-      std::vector<std::shared_ptr<clip::PullOffer>> live;
-      {std::lock_guard lock(pullMutex_);live=pullOffers_;}
-      for(auto& offer:live)offer->shutdown("clipboard_transport_closed");
+      for(auto& offer:liveOffers(true))offer->shutdown("clipboard_transport_closed");
     }
     if(type=="clipboard.offer.withdraw"){
       if(stopped_)return;
+      if(clip::dropRequestId(id)){retireDrop(id);return;}
       retireOffer(id);
       std::lock_guard lock(mutex_);if(!stopped_){queue_.push_back(queued(value,generation));condition_.notify_all();SetEvent(wake_.value);}
       return;
     }
+    if(type=="clipboard.drop"){if(!stopped_)try{takeDrop(value,generation);}catch(...){}return;}
     std::lock_guard lock(mutex_);
     if(stopped_)return;
     // What is still in flight for a pull this Host served (pullc-<n>) after it ended is dropped. In a pull queue the PC may also cancel
@@ -185,10 +196,12 @@ class ClipboardWorker {
       pullQueue_=limits_.onPaste&&value.get("clipboardPullQueue").string()=="pull-queue-4-v1";skippedPulls_.clear();
       // Deferred manifest (like RDP): a copy that is not small is announced without its list, which is walked when a paste asks for it.
       deferred_=limits_.onPaste&&value.get("clipboardDeferred").string()=="manifest-on-paste-v1";
+      // Files dropped on the picture (file-drop-v1): each is a deferred copy that is put down at a place instead of on the clipboard.
+      drop_=deferred_&&value.get("clipboardDrop").string()=="file-drop-v1";
       requestedWatchEpoch_=0;++watchSerial_;watchWanted_=false;
       if(!activeId_.empty())cancelled_=true;SetEvent(wake_.value);
     }
-    if(type=="clipboard.channel.closed"||(type=="clipboard.error"&&id.empty())){ready_=false;settled_=false;intent_=false;pullQueue_=false;deferred_=false;watchWanted_=false;cancelled_=true;queue_.clear();acks_.clear();queue_.push_front(queued(value,generation));condition_.notify_all();SetEvent(wake_.value);return;}
+    if(type=="clipboard.channel.closed"||(type=="clipboard.error"&&id.empty())){ready_=false;settled_=false;intent_=false;pullQueue_=false;deferred_=false;drop_=false;watchWanted_=false;cancelled_=true;queue_.clear();acks_.clear();queue_.push_front(queued(value,generation));condition_.notify_all();SetEvent(wake_.value);return;}
     if(sequenceSync_&&!id.empty()&&id!=activeId_&&type!="clipboard.read"&&type!="clipboard.begin"&&type!="clipboard.offer"&&type!="clipboard.pull"&&type!="clipboard.manifest") {
       if(requestSequence_.inspect(id)==clip::RequestSequenceStatus::Retired)return;
       // A newer copy ends the older one still crossing (sync); a paste this Host serves (pullc-<n>: a file, a list) is the
@@ -230,6 +243,12 @@ class ClipboardWorker {
   std::atomic<bool> pullQueue_{false};
   // The relay's deferred manifest (clipboardDeferred: manifest-on-paste-v1).
   std::atomic<bool> deferred_{false};
+  // Dropped files (clipboardDrop: file-drop-v1): the drops of this connection, oldest first, and the threads that have not ended yet
+  // (pullMutex_; none is added after `dropsOver_`). `dropping_`: one of them is inside a program's drop now, or about to be.
+  // `dropLife_`: what outlasts this worker when a thread is left behind; its lock is taken before pullMutex_, and again by its holder.
+  struct DropLife{std::recursive_mutex mutex;bool alive=true;};
+  std::atomic<bool> drop_{false},dropping_{false};bool dropsOver_=false;std::vector<std::shared_ptr<ClipboardDrop>> drops_;std::vector<std::shared_ptr<ClipboardDropLane>> dropLanes_;
+  std::shared_ptr<DropLife> dropLife_=std::make_shared<DropLife>();
   // Lists this Host asked the PC for (pullh-<n>, pullMutex_): the offer waiting for it and the pages received so far.
   struct ManifestIncoming{std::weak_ptr<clip::PullOffer> offer;std::string offerId;bool begun=false;size_t entries=0,files=0,tops=0;uint64_t bytes=0;std::vector<clip::Item> items;std::vector<int64_t> mtimes;};
   std::map<std::string,ManifestIncoming> manifestIn_;
@@ -264,6 +283,10 @@ class ClipboardWorker {
   bool offerMode_=false;std::vector<int64_t> pendingMtimes_;
   clip::OfferRegistry offers_;std::mutex pullMutex_;std::vector<std::shared_ptr<clip::PullOffer>> pullOffers_;std::shared_ptr<clip::PullOffer> currentOffer_;
   std::map<uint64_t,std::weak_ptr<clip::PullOffer>> rangeOffers_;std::map<uint64_t,std::string> pullIdOfRange_;std::map<std::string,uint64_t> rangeOfPullId_;uint64_t pullCounter_=0;
+  // What the offers read here want of the PC and has not been asked for yet, in order (pullMutex_), and what was asked for and is not
+  // over (its number, the offer): see sendAsks. `laneToldAt_`: when the last data was passed on as a sign of life.
+  struct Ask{std::string offerId;std::shared_ptr<std::weak_ptr<clip::PullOffer>> offer;bool list=false;uint64_t range=0;size_t index=0;uint64_t offset=0;};
+  std::deque<Ask> asks_;std::map<uint64_t,std::string> openPulls_;Clock::time_point laneToldAt_{};
   std::atomic<DWORD> ownSequence_{0};
   std::set<std::string> withdrawn_;  // offers the PC withdrew (pullMutex_): one withdrawn before it was published is retired as soon as it is
   std::atomic<bool> waitingNow_{false},waitingSent_{false};std::atomic<uint32_t> waitingCounter_{0};
@@ -733,42 +756,73 @@ class ClipboardWorker {
   }
   // The hooks of a published offer: what a reader needs from the PC becomes a clipboard.pull, the platform's cancel and consumption notices
   // become clipboard.cancel / clipboard.chunk.ack, and (on-paste revision) a reader that waits is reported as a waiting paste.
-  clip::PullHooks offerHooks(const std::shared_ptr<std::weak_ptr<clip::PullOffer>>& holder,const Limits& L){
+  // `life`: given for a drop, whose thread may outlast this worker (stopDrops): nothing of the worker is touched then.
+  clip::PullHooks offerHooks(const std::shared_ptr<std::weak_ptr<clip::PullOffer>>& holder,const Limits& L,const std::shared_ptr<DropLife>& life={}){
     clip::PullHooks hooks;const auto generation=pairGeneration_.load();
-    hooks.request=[this,holder,generation](uint64_t range,const std::string& offerId,size_t index,uint64_t offset){
-      std::string pull;bool refused=false;
-      {std::lock_guard lock(pullMutex_);if(!ready_||generation!=pairGeneration_)refused=true;else{pasteOperations_.request(offerId,generation);syncPasteWaiting(generation);pull="pullh-"+std::to_string(++pullCounter_);pullIdOfRange_[range]=pull;rangeOfPullId_[pull]=range;rangeOffers_[range]=*holder;}}
-      if(refused){if(auto offer=holder->lock())offer->fail(range,"clipboard_transport_closed");return;}
-      emit(fields("clipboard.pull",pull)+",\"offerId\":"+jsonQuote(offerId)+",\"index\":"+std::to_string(index)+",\"offset\":"+std::to_string(offset)+'}',generation);
-    };
-    hooks.cancel=[this,generation](uint64_t range){
-      std::string pull;{std::lock_guard lock(pullMutex_);if(!ready_||generation!=pairGeneration_)return;const auto found=pullIdOfRange_.find(range);if(found==pullIdOfRange_.end())return;pull=found->second;pullIdOfRange_.erase(found);rangeOfPullId_.erase(pull);rangeOffers_.erase(range);}
-      emit(fields("clipboard.cancel",pull)+'}',generation);
-    };
-    hooks.ackChunk=[this,generation](uint64_t range,size_t index,uint64_t end){
+    const auto living=[life](auto hook){return [life,hook](auto... values){if(!life){hook(values...);return;}std::lock_guard lock(life->mutex);if(life->alive)hook(values...);};};
+    hooks.request=living([this,holder,generation](uint64_t range,const std::string& offerId,size_t index,uint64_t offset){
+      bool refused=false;
+      {std::lock_guard lock(pullMutex_);if(!ready_||generation!=pairGeneration_)refused=true;else{pasteOperations_.request(offerId,generation);syncPasteWaiting(generation);asks_.push_back({offerId,holder,false,range,index,offset});sendAsks();}}
+      if(refused)if(auto offer=holder->lock())offer->fail(range,"clipboard_transport_closed");
+    });
+    hooks.cancel=living([this,generation](uint64_t range){
+      std::lock_guard lock(pullMutex_);if(!ready_||generation!=pairGeneration_)return;
+      // Not asked for yet: the PC never hears of it.
+      if(const auto waits=std::find_if(asks_.begin(),asks_.end(),[&](const Ask& ask){return !ask.list&&ask.range==range;});waits!=asks_.end()){asks_.erase(waits);return;}
+      const auto found=pullIdOfRange_.find(range);if(found==pullIdOfRange_.end())return;const auto pull=found->second;pullIdOfRange_.erase(found);rangeOfPullId_.erase(pull);rangeOffers_.erase(range);
+      try{emit(fields("clipboard.cancel",pull)+'}',generation);}catch(...){}
+      pullOver(pull);
+    });
+    hooks.ackChunk=living([this,generation](uint64_t range,size_t index,uint64_t end){
       std::string pull;{std::lock_guard lock(pullMutex_);if(!ready_||generation!=pairGeneration_)return;const auto found=pullIdOfRange_.find(range);if(found==pullIdOfRange_.end())return;pull=found->second;}
       emit(fields("clipboard.chunk.ack",pull)+",\"index\":"+std::to_string(index)+",\"offset\":"+std::to_string(end)+'}',generation);
-    };
+    });
     // A deferred offer's list: a clipboard.manifest of its own pull id; the answer is routed back by that id (pullIncoming).
-    hooks.manifest=[this,holder,generation](const std::string& offerId){
-      std::string pull;bool refused=false;
-      {std::lock_guard lock(pullMutex_);if(!ready_||generation!=pairGeneration_)refused=true;else{pasteOperations_.request(offerId,generation);syncPasteWaiting(generation);pull="pullh-"+std::to_string(++pullCounter_);
-        for(auto at=manifestIn_.begin();at!=manifestIn_.end();)at=at->second.offerId==offerId?manifestIn_.erase(at):std::next(at);
-        manifestIn_[pull].offer=*holder;manifestIn_[pull].offerId=offerId;}}
-      if(refused){if(auto offer=holder->lock())offer->failManifest("clipboard_transport_closed");return;}
-      emit(fields("clipboard.manifest",pull)+",\"offerId\":"+jsonQuote(offerId)+'}',generation);
-    };
-    hooks.manifestCancel=[this,generation](const std::string& offerId,const std::string&){
-      std::string pull;{std::lock_guard lock(pullMutex_);if(!ready_||generation!=pairGeneration_)return;
-        for(auto at=manifestIn_.begin();at!=manifestIn_.end();++at)if(at->second.offerId==offerId){pull=at->first;manifestIn_.erase(at);break;}}
-      if(!pull.empty())emit(fields("clipboard.cancel",pull)+'}',generation);
-    };
+    hooks.manifest=living([this,holder,generation](const std::string& offerId){
+      bool refused=false;
+      {std::lock_guard lock(pullMutex_);if(!ready_||generation!=pairGeneration_)refused=true;else{pasteOperations_.request(offerId,generation);syncPasteWaiting(generation);
+        for(auto at=manifestIn_.begin();at!=manifestIn_.end();){if(at->second.offerId!=offerId){++at;continue;}openPulls_.erase(pullNumber(at->first));at=manifestIn_.erase(at);}
+        std::erase_if(asks_,[&](const Ask& ask){return ask.list&&ask.offerId==offerId;});
+        asks_.push_back({offerId,holder,true});sendAsks();}}
+      if(refused)if(auto offer=holder->lock())offer->failManifest("clipboard_transport_closed");
+    });
+    hooks.manifestCancel=living([this,generation](const std::string& offerId,const std::string&){
+      std::lock_guard lock(pullMutex_);if(!ready_||generation!=pairGeneration_)return;
+      std::erase_if(asks_,[&](const Ask& ask){return ask.list&&ask.offerId==offerId;});
+      for(auto at=manifestIn_.begin();at!=manifestIn_.end();++at)if(at->second.offerId==offerId){
+        const auto pull=at->first;manifestIn_.erase(at);try{emit(fields("clipboard.cancel",pull)+'}',generation);}catch(...){}pullOver(pull);break;}
+    });
     if(L.onPaste){
-      hooks.waiting=[this,holder,generation](bool on){if(auto offer=holder->lock())pasteWaiting(offer->id(),on,generation);};
-      hooks.operationState=[this,holder,generation](bool on,HRESULT result){if(auto offer=holder->lock())pasteOperation(offer->id(),on,result,generation);};
+      hooks.waiting=living([this,holder,generation](bool on){if(auto offer=holder->lock())pasteWaiting(offer->id(),on,generation);});
+      hooks.operationState=living([this,holder,generation](bool on,HRESULT result){if(auto offer=holder->lock())pasteOperation(offer->id(),on,result,generation);});
     }
     return hooks;
   }
+  static uint64_t pullNumber(const std::string& pull){return std::strtoull(pull.c_str()+6,nullptr,10);}
+  // Asks the PC for what the offers here want, first come first served, whichever of them it is for: the relay takes a few requests at a
+  // time from this side (one of a pair without the pull queue) and refuses the next one, so what is too many waits here until one is over.
+  // A request gets its number and leaves under one lock, because the relay ends the connection for one that is out of order.
+  // Caller holds pullMutex_.
+  void sendAsks(){
+    while(!asks_.empty()&&openPulls_.size()<(pullQueue_?clip::maxPrefetchDepth:size_t(1))){
+      const auto ask=std::move(asks_.front());asks_.pop_front();
+      const auto number=++pullCounter_;const auto pull="pullh-"+std::to_string(number);openPulls_[number]=ask.offerId;
+      std::string request;
+      if(ask.list){manifestIn_[pull].offer=*ask.offer;manifestIn_[pull].offerId=ask.offerId;request=fields("clipboard.manifest",pull)+",\"offerId\":"+jsonQuote(ask.offerId)+'}';}
+      else{pullIdOfRange_[ask.range]=pull;rangeOfPullId_[pull]=ask.range;rangeOffers_[ask.range]=*ask.offer;
+        request=fields("clipboard.pull",pull)+",\"offerId\":"+jsonQuote(ask.offerId)+",\"index\":"+std::to_string(ask.index)+",\"offset\":"+std::to_string(ask.offset)+'}';}
+      try{emit(request);}catch(...){return;}  // the worker stops: every offer ends with it
+    }
+  }
+  // A request is over (answered, failed, or its cancel has left): the next one goes. Caller holds pullMutex_.
+  void pullOver(const std::string& pull){if(openPulls_.erase(pullNumber(pull)))sendAsks();}
+  // The PC was heard at work on something of `from`: what the others wait for comes after it. Caller holds pullMutex_.
+  void laneHeard(const std::shared_ptr<clip::PullOffer>& from){
+    for(const auto& other:pullOffers_)if(other!=from)other->laneAlive();
+    for(const auto& other:drops_)if(other->offer&&other->offer!=from)other->offer->laneAlive();
+  }
+  // Whether what offer `id` wants waits behind something else: the PC's oldest open request is another one's.
+  bool behindOthers(const std::string& id){std::lock_guard lock(pullMutex_);return !openPulls_.empty()&&openPulls_.begin()->second!=id;}
   // Our client card is the only progress (no Explorer dialog) and a small set is also CF_HDROP, in an on-paste pair.
   clip::PullOptions offerOptions(const Limits& L){
     clip::PullOptions options;options.explorerProgress=!L.onPaste;options.prefetchDepth=pullQueue_?clip::maxPrefetchDepth:1;
@@ -810,8 +864,7 @@ class ClipboardWorker {
         if(!offer)throw std::runtime_error("clipboard_offer_expired");
         if(type=="clipboard.manifest.progress"){
           // The PC is at work on this list: the files other pastes asked for come after it, so their waits go on.
-          for(const auto& other:pullOffers_)if(other!=offer)other->laneAlive();
-          offer->manifestProgress();return true;}
+          laneHeard(offer);offer->manifestProgress();return true;}
         if(type=="clipboard.error"||type=="clipboard.cancel"){reason=type=="clipboard.error"?value.get("reason").string():"clipboard_cancelled";manifestIn_.erase(found);}
         else if(type=="clipboard.manifest.begin"){
           require(!in.begun&&value.get("offerId").string()==in.offerId);
@@ -838,6 +891,7 @@ class ClipboardWorker {
       catch(const std::exception&){failed=true;reason="clipboard_transfer_failed";manifestIn_.erase(id);}
     }
     if(failed)try{emit(fields("clipboard.cancel",id)+'}');}catch(...){}
+    {std::lock_guard lock(pullMutex_);pullOver(id);}
     if(!offer)return true;
     if(complete)offer->deliverManifest(std::move(items),std::move(mtimes));else offer->failManifest(reason.empty()?std::string("clipboard_transfer_failed"):reason);
     return true;
@@ -845,32 +899,174 @@ class ClipboardWorker {
   void pullIncoming(const Json& value){
     if(manifestIncoming(value))return;
     const auto type=value.get("type").string(),id=value.get("requestId").string();uint64_t range=0;std::shared_ptr<clip::PullOffer> offer;
-    {std::lock_guard lock(pullMutex_);const auto found=rangeOfPullId_.find(id);if(found==rangeOfPullId_.end())return;range=found->second;const auto owner=rangeOffers_.find(range);if(owner==rangeOffers_.end())return;offer=owner->second.lock();}
-    if(!offer)return;
+    {std::lock_guard lock(pullMutex_);const auto found=rangeOfPullId_.find(id);if(found==rangeOfPullId_.end())return;range=found->second;const auto owner=rangeOffers_.find(range);if(owner==rangeOffers_.end())return;offer=owner->second.lock();
+      if(const auto now=Clock::now();offer&&(type!="clipboard.chunk"||now-laneToldAt_>std::chrono::milliseconds(500))){laneToldAt_=now;laneHeard(offer);}}
+    const auto over=[&]{std::lock_guard lock(pullMutex_);pullIdOfRange_.erase(range);rangeOfPullId_.erase(id);rangeOffers_.erase(range);pullOver(id);};
+    if(!offer){if(type!="clipboard.chunk")over();return;}
     if(type=="clipboard.chunk"){
       const auto bytes=clipboardChunk(value.get("data").string(),clip::formatsChunkBytes);
       offer->deliver(range,wholeNumber(value.get("offset"),clip::scaleBytes),bytes);
     }else if(type=="clipboard.item.end"){
-      offer->finish(range,value.get("sha256").string());
-      std::lock_guard lock(pullMutex_);pullIdOfRange_.erase(range);rangeOfPullId_.erase(id);rangeOffers_.erase(range);
+      offer->finish(range,value.get("sha256").string());over();
     }else if(type=="clipboard.error"||type=="clipboard.cancel"){
       // The user cancelled the paste on the PC (its card): the application waiting here must not carry on with the next file or the next format.
       const bool userCancelled=type=="clipboard.error"&&value.get("reason").string()=="clipboard_cancelled";
       offer->fail(range,type=="clipboard.cancel"?std::string("clipboard_cancelled"):value.get("reason").string());
       if(userCancelled){{std::lock_guard lock(pullMutex_);pasteOperations_.cancel(offer->id(),pairGeneration_);syncPasteWaiting(pairGeneration_);}offer->abortRenders("clipboard_cancelled",true);}
-      std::lock_guard lock(pullMutex_);pullIdOfRange_.erase(range);rangeOfPullId_.erase(id);rangeOffers_.erase(range);
+      over();
     }
   }
   // The session ended or the channel closed: pulls fail, the published virtual files leave the clipboard, kept offers go.
   void closeOffers(bool withdraw){
     std::vector<std::shared_ptr<clip::PullOffer>> old;std::shared_ptr<clip::PullOffer> current;offers_.clear();
-    {std::lock_guard lock(pullMutex_);old.swap(pullOffers_);current=std::move(currentOffer_);rangeOffers_.clear();pullIdOfRange_.clear();rangeOfPullId_.clear();withdrawn_.clear();manifestIn_.clear();pasteOperations_.clear();waitingNow_=false;waitingSent_=false;}
+    {std::lock_guard lock(pullMutex_);old.swap(pullOffers_);for(auto& drop:drops_){drop->off=true;if(drop->offer)old.push_back(drop->offer);drop->lane->end();}drops_.clear();asks_.clear();openPulls_.clear();current=std::move(currentOffer_);rangeOffers_.clear();pullIdOfRange_.clear();rangeOfPullId_.clear();withdrawn_.clear();manifestIn_.clear();pasteOperations_.clear();waitingNow_=false;waitingSent_=false;}
     if(withdraw&&current)try{if(const DWORD sequence=access_.withdrawOffer(current)){ownSequence_=sequence;watch_.applied(sequence);}}catch(...) {}
     ownSequence_=0;for(auto& offer:old)offer->shutdown("clipboard_transport_closed");
   }
   // Renders (blocking GetData) of every offer this Host published end: a newer copy replaces what they would hand over.
   // (A paste that already asked for a deferred offer's list keeps waiting for it: it has begun, as a paste reading files has.)
   void supersedeRenders(){std::vector<std::shared_ptr<clip::PullOffer>> live;{std::lock_guard lock(pullMutex_);live=pullOffers_;}for(auto& offer:live)offer->supersedeRenders("clipboard_offer_expired");}
+  // Every offer an application here may be reading: the copies, and the dropped files (those end with `endDrops`).
+  std::vector<std::shared_ptr<clip::PullOffer>> liveOffers(bool endDrops){
+    std::lock_guard lock(pullMutex_);auto live=pullOffers_;
+    for(auto& drop:drops_){if(endDrops)drop->off=true;if(drop->offer)live.push_back(drop->offer);}
+    return live;
+  }
+  // ---- Dropped files (file-drop-v1) --------------------------------------------------------------------
+  // The PC's user let go of files over the picture. They cross like a deferred copy: the list and the bytes are asked for by whoever
+  // takes them here. The copy on the clipboard has nothing to do with it and stays. Message thread; the work is the drop thread's.
+  void takeDrop(const Json& value,uint64_t generation){
+    const auto id=value.get("requestId").string(),track=value.get("track").string();const double x=value.get("x").number(-1),y=value.get("y").number(-1);
+    if(!drop_||!clip::dropRequestId(id)||!(x>=0&&x<=1)||!(y>=0&&y<=1)||track.size()>3||track.find_first_not_of("0123456789")!=std::string::npos)return;
+    // One program is still inside its drop: whatever it does then would be done to this one too.
+    if(dropping_){endDrop(id,"failed","clipboard_busy",generation);diagnosticDrop(ClipboardDiagnostic::dropFailed,"clipboard_busy",{},0);return;}
+    auto drop=std::make_shared<ClipboardDrop>();drop->id=id;std::shared_ptr<clip::PullOffer> oldest;std::vector<std::shared_ptr<ClipboardDropLane>> ended;bool full=false;
+    {std::lock_guard lock(pullMutex_);if(dropsOver_)return;
+      for(auto at=dropLanes_.begin();at!=dropLanes_.end();)if((*at)->over()){ended.push_back(*at);at=dropLanes_.erase(at);}else ++at;
+      if(drops_.size()>=clip::maxLiveDrops){
+        // The one nobody has read for the longest goes; a copy under way is never cut for a new one.
+        auto victim=drops_.end();
+        for(auto at=drops_.begin();at!=drops_.end();++at)if((*at)->offer&&!(*at)->offer->reading()&&(victim==drops_.end()||(*at)->offer->lastRead()<(*victim)->offer->lastRead()))victim=at;
+        if(victim==drops_.end())full=true;
+        else{(*victim)->off=true;oldest=(*victim)->offer;(*victim)->lane->end();pasteOperations_.retire((*victim)->id,pairGeneration_);drops_.erase(victim);syncPasteWaiting(pairGeneration_);}}
+      if(!full){drops_.push_back(drop);dropLanes_.push_back(drop->lane);}}
+    if(full){endDrop(id,"failed","clipboard_busy",generation);diagnosticDrop(ClipboardDiagnostic::dropFailed,"clipboard_busy",{},0);return;}
+    if(oldest)oldest->shutdown("clipboard_offer_expired");
+    if(!drop->lane->post([this,drop,x,y,track,generation]{runDrop(drop,x,y,track,generation);}))retireDrop(id);
+  }
+  // The session ends: the threads of the drops end with it. One that is inside a program that does not come back is left behind, and
+  // finds `dropLife_` over when it does.
+  void stopDrops(){
+    std::vector<std::shared_ptr<ClipboardDropLane>> lanes;{std::lock_guard lock(pullMutex_);dropsOver_=true;lanes.swap(dropLanes_);}
+    for(const auto& lane:lanes)lane->end();
+    bool left=false;const auto until=Clock::now()+std::chrono::seconds(2);
+    for(const auto& lane:lanes)if(!lane->stop(std::chrono::duration_cast<std::chrono::milliseconds>(until-Clock::now())))left=true;
+    if(left){std::lock_guard lock(dropLife_->mutex);dropLife_->alive=false;}
+  }
+  // Nobody wants the drop any more (the PC took it back, it was refused, it failed): what reads it ends.
+  void retireDrop(const std::string& id){
+    std::shared_ptr<clip::PullOffer> offer;
+    {std::lock_guard lock(pullMutex_);const auto found=std::find_if(drops_.begin(),drops_.end(),[&](const auto& kept){return kept->id==id;});if(found==drops_.end())return;
+      (*found)->off=true;offer=(*found)->offer;(*found)->lane->end();drops_.erase(found);pasteOperations_.retire(id,pairGeneration_);syncPasteWaiting(pairGeneration_);}
+    if(offer){offer->abortRenders("clipboard_offer_expired",true);offer->shutdown("clipboard_offer_expired");}
+  }
+  void endDrop(const std::string& id,const char* result,const char* reason,uint64_t generation){
+    try{emit(fields("clipboard.drop.result",id)+",\"result\":"+jsonQuote(result)+(reason?",\"reason\":"+jsonQuote(reason):std::string())+'}',generation?generation:pairGeneration_.load());}catch(...){}
+  }
+  // The reason a drop failed with, as the relay knows it: the PC's own word for its list or file, or this side's.
+  static const char* dropReason(const std::string& what){
+    for(const char* known:{"clipboard_cancelled","clipboard_file_unavailable","clipboard_selected_file_changed","clipboard_limits_exceeded","no_interactive_session","unsupported_clipboard_format"})if(what==known)return known;
+    return manifestReason(what);
+  }
+  // hostAction 253, one record per drop: what became of it, what was under it (items: 1 Explorer, 2 another program) and how long it took
+  // from the request to the answer (kib: milliseconds).
+  void diagnosticDrop(uint32_t stage,const char* reason,const ClipboardDropTarget& target,uint64_t milliseconds){
+    if(stopped_)return;
+    try{send_("{\"type\":\"clip.diag\",\"sessionId\":"+jsonQuote(sessionId_)+",\"stage\":"+std::to_string(stage)+",\"ok\":"+(stage==ClipboardDiagnostic::dropTaken?"true":"false")+",\"error\":"+std::to_string(reason?clipboardReasonCode(reason):0)+",\"cause\":0,\"format\":6,\"items\":"+std::to_string(!target.window?0:target.explorer?1:2)+",\"kib\":"+std::to_string(std::min<uint64_t>(milliseconds,4294967295ull))+'}');}catch(...){}
+  }
+  // The drop's own thread. Everything before dropAt ends promptly when the session does (the offer is shut down); dropAt may not come back
+  // for as long as the program under the point keeps it, so nothing of this worker is touched after it without `dropLife_`.
+  void runDrop(const std::shared_ptr<ClipboardDrop>& drop,double x,double y,const std::string& track,uint64_t generation){
+    const auto began=Clock::now();const auto took=[began]{return uint64_t(std::chrono::duration_cast<std::chrono::milliseconds>(Clock::now()-began).count());};
+    ClipboardDropTarget target;bool mine=false,put=false;
+    const auto failed=[&](const std::string& what){
+      if(drop->off){retireDrop(drop->id);return;}
+      const char* reason=dropReason(what);endDrop(drop->id,"failed",reason,generation);diagnosticDrop(ClipboardDiagnostic::dropFailed,reason,target,took());retireDrop(drop->id);};
+    try{
+      // The connection's first message may still be with the worker's own thread.
+      while(!ready_&&!drop->off&&!stopped_&&took()<2000)Sleep(5);
+      if(drop->off||stopped_||!ready_||(generation&&generation!=pairGeneration_)){retireDrop(drop->id);return;}
+      const auto L=limits();
+      if(!filesToRemote_)return failed("clipboard_policy_denied");
+      if(!check_())return failed("clipboard_desktop_unavailable");
+      const auto at=access_.dropPoint?access_.dropPoint(x,y,track):std::nullopt;
+      if(!at)return failed("clipboard_transfer_failed");
+      target=access_.dropTarget(*at);
+      clip::PullOptions options;options.explorerProgress=!L.onPaste;options.prefetchDepth=pullQueue_?clip::maxPrefetchDepth:1;
+      options.storage=std::make_shared<clip::Storage>(transferParent_.empty()?clipboardTransferParent():transferParent_);options.stagingParent=options.storage->parent();
+      auto holder=std::make_shared<std::weak_ptr<clip::PullOffer>>();
+      auto offer=clip::PullOffer::createDeferred(drop->id,offerHooks(holder,L,dropLife_),{},options);*holder=offer;
+      const auto keep=[&](const std::shared_ptr<clip::PullOffer>& next){std::lock_guard lock(pullMutex_);if(drop->off)return false;drop->offer=next;return true;};
+      if(!keep(offer))return;
+      {std::lock_guard lock(pullMutex_);pasteOperations_.publish(drop->id,pairGeneration_);}
+      // The list comes first: a set that cannot be sent is said now, before anything is put down, and no program waits for it inside its
+      // drop. One that is still being walked after that is put down without it; one the PC has not begun, because it is sending something
+      // else, is not (the user has moved on by the time it would land).
+      const auto unlisted=offer->awaitList(access_.dropListWait);
+      if(!unlisted.empty()&&unlisted!="clipboard_timeout")return failed(unlisted);
+      if(!unlisted.empty()&&behindOthers(drop->id))return failed("clipboard_busy");
+      // A program other than Explorer may take only real files, and many look into the list before they say yes: a small set is brought
+      // over first.
+      bool real=target.explorer;
+      if(!target.explorer){
+        if(unlisted.empty()){
+          std::vector<clip::Item> entries;std::vector<int64_t> mtimes;(void)offer->listed(entries,mtimes);
+          auto realHolder=std::make_shared<std::weak_ptr<clip::PullOffer>>();
+          auto files=clip::PullOffer::create(drop->id,std::move(entries),std::move(mtimes),offerHooks(realHolder,L,dropLife_),{},options);*realHolder=files;
+          if(files->realFiles()){
+            if(!keep(files))return;
+            const auto unread=files->prepareRealFiles(access_.dropFilesWait);if(!unread.empty())return failed(unread=="clipboard_timeout"&&behindOthers(drop->id)?std::string("clipboard_busy"):unread);
+            offer=files;real=true;
+          }
+        }
+      }
+      // One pointer, one drop at a time: another one that is being put down now goes first.
+      const auto turn=Clock::now();
+      for(bool free=false;!dropping_.compare_exchange_strong(free,true);free=false){
+        if(drop->off||stopped_){retireDrop(drop->id);return;}
+        if(Clock::now()-turn>std::chrono::seconds(3))return failed("clipboard_busy");
+        Sleep(10);
+      }
+      mine=true;
+      if(drop->off||stopped_){dropping_=false;retireDrop(drop->id);return;}
+      if(!check_()){dropping_=false;return failed("clipboard_desktop_unavailable");}
+      // The window that was under the place when the files were let go of must still be there: never into another one.
+      clip::DropResult result=clip::DropResult::refused;
+      const auto life=dropLife_;
+      if(access_.dropTarget(*at).window==target.window){
+        clip::DropHooks hooks;hooks.cancelled=[drop]{return drop->off.load();};hooks.pointer=access_.holdPointer;
+        IDataObject* object=offer->dataObject();struct Release{IDataObject* object;~Release(){object->Release();}} release{object};
+        const auto drops=access_.dropAt;put=true;
+        try{result=drops(object,*at,hooks);}catch(...){result=clip::DropResult::failed;}
+        // Explorer begins its copy before it answers. One that says yes and asks for nothing saves nothing (a rule of this Windows): the
+        // PC must not read "sent". Another program may well read later.
+        if(result==clip::DropResult::taken&&target.explorer&&!offer->used()){
+          clip::drop_detail::pump(int(access_.dropUseWait.count()),[&]{return offer->used()||drop->off;});
+          if(!offer->used())result=clip::DropResult::failed;
+        }
+      }
+      std::lock_guard lock(life->mutex);if(!life->alive)return;dropping_=mine=false;
+      switch(result){
+        case clip::DropResult::taken:endDrop(drop->id,"taken",nullptr,generation);diagnosticDrop(ClipboardDiagnostic::dropTaken,nullptr,target,took());return;
+        // A program that takes only real files, and a set too large for them: that is another answer than a place that takes none.
+        case clip::DropResult::refused:if(put&&!real&&!drop->off)return failed("unsupported_clipboard_format");
+          if(!drop->off)endDrop(drop->id,"refused",nullptr,generation);diagnosticDrop(ClipboardDiagnostic::dropRefused,nullptr,target,took());retireDrop(drop->id);return;
+        case clip::DropResult::busy:return failed("clipboard_busy");
+        case clip::DropResult::cancelled:return failed("clipboard_cancelled");
+        default:return failed("clipboard_transfer_failed");
+      }
+    }catch(const std::exception& error){if(mine)dropping_=false;failed(error.what());}
+  }
   // The PC withdrew an offer (its clipboard changed). Message thread: what waits for it ends at once.
   void retireOffer(const std::string& id){
     std::shared_ptr<clip::PullOffer> found;

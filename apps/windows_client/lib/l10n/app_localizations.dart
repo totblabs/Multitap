@@ -3936,6 +3936,12 @@ abstract class AppLocalizations {
   /// **'Windows가 꺼지지 않아서 아직 켜져 있어요.\n멈춘 것 같으면 전원 메뉴에서 정지를 누르세요.'**
   String get windowsDidntShutDownStillOn;
 
+  /// No description provided for @powerNoGraphicsShare.
+  ///
+  /// In ko, this message translates to:
+  /// **'그래픽카드를 나눠 받지 못해 켜지 못했어요.\n그래픽카드를 쓰는 다른 데스크톱을 끄고 다시 켜거나, 관리자에게 알려 주세요.'**
+  String get powerNoGraphicsShare;
+
   /// No description provided for @powerActionsResultIsntConfirmed.
   ///
   /// In ko, this message translates to:
@@ -20048,6 +20054,54 @@ abstract class AppLocalizations {
   /// In ko, this message translates to:
   /// **'PC가 켜져 있을 때 전원 메뉴에서 ‘절전하지 않기’를 켜 두면 스스로 절전하지 않아요.'**
   String get keepAwakeHint;
+
+  /// No description provided for @dropCopyTo.
+  ///
+  /// In ko, this message translates to:
+  /// **'%1에 복사'**
+  String get dropCopyTo;
+
+  /// No description provided for @dropNeedsNewerHost.
+  ///
+  /// In ko, this message translates to:
+  /// **'Host를 업데이트하면 파일을 놓을 수 있어요'**
+  String get dropNeedsNewerHost;
+
+  /// No description provided for @dropNotAllowed.
+  ///
+  /// In ko, this message translates to:
+  /// **'관리자가 파일 보내기를 허용하지 않았어요'**
+  String get dropNotAllowed;
+
+  /// No description provided for @dropAfterCopy.
+  ///
+  /// In ko, this message translates to:
+  /// **'지금 하는 복사가 끝나면 놓을 수 있어요'**
+  String get dropAfterCopy;
+
+  /// No description provided for @dropPlaceTakesNoFiles.
+  ///
+  /// In ko, this message translates to:
+  /// **'여기에는 파일을 놓을 수 없어요. 폴더나 바탕 화면에 놓아 주세요.'**
+  String get dropPlaceTakesNoFiles;
+
+  /// No description provided for @couldntDropFiles.
+  ///
+  /// In ko, this message translates to:
+  /// **'파일을 놓지 못했어요. 다시 놓아 주세요.'**
+  String get couldntDropFiles;
+
+  /// No description provided for @dropDesktopBusy.
+  ///
+  /// In ko, this message translates to:
+  /// **'데스크톱이 아직 다른 일을 하고 있어요. 잠시 뒤 다시 놓아 주세요.'**
+  String get dropDesktopBusy;
+
+  /// No description provided for @dropProgramTakesSmallFiles.
+  ///
+  /// In ko, this message translates to:
+  /// **'이 프로그램에는 큰 파일이나 폴더를 바로 놓을 수 없어요. 폴더나 바탕 화면에 놓은 뒤 여세요.'**
+  String get dropProgramTakesSmallFiles;
 }
 
 class _AppLocalizationsDelegate

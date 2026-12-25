@@ -24,7 +24,9 @@ import { normalizeServerAccess, serverAccessHash } from '../update/server-access
 import { compareVersion } from '../update/protocol.mjs';
 
 export const backupProtocol = 'backup-v1';
-export const restoreLastSetting = 'restore_last', backupLastExportSetting = 'backup_last_export';
+// The date of the latest file that was downloaded. A record of server 1.2.106 or before does not say it; its file counts.
+const savedAt = last => last && Object.hasOwn(last, 'saved') ? last.saved : last?.at ?? null;
+export const restoreLastSetting = 'restore_last', backupLastExportSetting = 'backup_last_export', backupElsewhereSetting = 'backup_elsewhere';
 const statuses = { backup_passphrase_too_short: 400, backup_passphrase_invalid: 400, backup_busy: 409, backup_too_large: 413, backup_unavailable: 503, backup_helper_failed: 503, backup_helper_timeout: 503, backup_table_unclassified: 503 };
 // A fixed code is all that is said about a failure.
 function httpError(error) {
@@ -148,7 +150,7 @@ export class BackupService {
       const filename = 'multitap-backup-' + createdAt.slice(0, 10).replaceAll('-', '') + '-' + createdAt.slice(11, 16).replace(':', '') + '.mtbk';
       this.exports.set(id, { path: output, size: written.size, filename, createdAt, expires: this.now() + this.exportTtlMs });
       // Who, when and how large. Never the passphrase or anything from inside.
-      this.store.transaction(() => { this.saveSetting(backupLastExportSetting, { at: createdAt, size: written.size, actor: actorName }); this.store.audit('backup_exported', actor, String(written.size)); });
+      this.store.transaction(() => { this.saveSetting(backupLastExportSetting, { at: createdAt, size: written.size, actor: actorName, saved: savedAt(this.setting(backupLastExportSetting)) }); this.store.audit('backup_exported', actor, String(written.size)); });
       return { id, size: written.size, createdAt, filename, counts: cleaned.counts, expiresAt: new Date(this.now() + this.exportTtlMs).toISOString() };
     } catch (error) { await this.discard(output); throw httpError(error); }
     finally { this.exporting = false; await this.discard(work); }
@@ -157,6 +159,14 @@ export class BackupService {
     const entry = typeof id === 'string' ? this.exports.get(id) : null;
     if (!entry || entry.expires <= this.now()) throw new HttpError(404, 'backup_download_expired');
     return entry;
+  }
+
+  // The whole file has left the server: that, and not the making of it, is what the reminder counts.
+  downloaded(entry) {
+    try {
+      const last = this.setting(backupLastExportSetting);
+      if (last && !(Date.parse(savedAt(last) ?? '') >= Date.parse(entry.createdAt))) this.saveSetting(backupLastExportSetting, { ...last, saved: entry.createdAt });
+    } catch { /* the reminder stays as it is */ }
   }
 
   // ---- restore: receive, read, show --------------------------------------
@@ -306,9 +316,20 @@ export class BackupService {
     }
     return true;
   }
+  // backup-reminder-v1: when a file with this server's data last left it, for the reminder on the console's home. A file
+  // it was restored from counts by its own date. The copies made before an update do not: they lie on the same disk.
+  // `elsewhere` is an administrator's word that the whole server is backed up some other way (Proxmox).
+  reminder() {
+    const times = [savedAt(this.setting(backupLastExportSetting)), this.setting(restoreLastSetting)?.backup?.createdAt].map(value => Date.parse(value ?? '')).filter(Number.isFinite);
+    return { last: times.length ? new Date(Math.max(...times)).toISOString() : null, elsewhere: this.setting(backupElsewhereSetting)?.enabled === true };
+  }
+  setElsewhere(enabled, actor) {
+    if (this.reminder().elsewhere !== enabled) this.store.transaction(() => { this.saveSetting(backupElsewhereSetting, { enabled }); this.store.audit(enabled ? 'backup_elsewhere_on' : 'backup_elsewhere_off', actor, ''); });
+    return { enabled };
+  }
   async status({ owner = null, restricted = false } = {}) {
     const upload = this.upload && this.upload.owner === owner && this.upload.expires > this.now() ? this.upload : null;
-    const result = { protocol: backupProtocol, export: { available: this.available, passphraseMinimum: backupPassphraseMinimum, maxDatabaseBytes: backupMaxDatabaseBytes, ...(restricted ? {} : { last: this.setting(backupLastExportSetting) }) },
+    const result = { protocol: backupProtocol, export: { available: this.available, passphraseMinimum: backupPassphraseMinimum, maxDatabaseBytes: backupMaxDatabaseBytes, ...(restricted ? {} : { last: this.setting(backupLastExportSetting), elsewhere: this.reminder().elsewhere }) },
       restore: { supported: this.restoreSupported, state: this.restoreSupported ? 'unknown' : 'unavailable', chunkBytes: this.uploadChunkBytes, maxFileBytes: this.maxUploadBytes },
       upload: upload ? { uploadId: upload.id, size: upload.size, received: upload.received, state: upload.state, ...(upload.staging ? { preview: upload.staging.preview, operationId: upload.staging.operationId } : {}) } : null,
       ...(restricted ? {} : { last: this.setting(restoreLastSetting) }) };

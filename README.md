@@ -44,7 +44,7 @@
 - **No GPU needed.** The Host encodes on the CPU (x264) and uses an NVIDIA, AMD or Intel GPU encoder when the desktop has one. The resolution follows the client window.
 - **One or two screens.** Streaming uses virtual displays that Multitap owns; the Windows app can put one on each of two monitors.
 - **Permissions for each account on each desktop**, all off until an administrator allows them: copying text, copying files and images (each direction separately), shared folders, printers and USB devices.
-- **Clipboard, folders, printing, USB.** Copy and paste including files, shared folders, printing to a printer on your side, and USB redirection. On Android: text, shared folders and printing.
+- **Clipboard, folders, printing, USB.** Copy and paste including files, files dragged from your PC onto the desktop, shared folders, printing to a printer on your side, and USB redirection. On Android: text, shared folders and printing.
 - **Proxmox power and Console.** Start, shut down, restart and stop assigned VMs, and open the emergency Console (the Proxmox VNC console) when Windows is locked or does not start.
 - **Two-step sign-in** with an authenticator app and recovery codes, for users and administrators.
 - **Monitoring and notices.** Sign-in and connection history, connection time for each person and desktop, and notices to people who are signed in.

@@ -181,6 +181,14 @@ export function adminRoutes({ store, vault, proxmox, proxmoxReadMs = 15000, rela
           const status = await backup.status({ owner, restricted: setup }); principal();
           send(200, { ...status, reauthentication: setup ? { setupCode: true, mfa: false } : { setupCode: false, mfa: mfaRoutes?.enabled?.(actor) === true }, ...(relay?.sessions && !setup ? { connections: connectionCounts(relay) } : {}) }, false); return true;
         }
+        // backup-reminder-v1: the server is backed up another way, so the console's home says nothing of it.
+        if (path === '/api/v1/admin/backup/elsewhere') {
+          if (req.method !== 'PUT') throw new HttpError(405, 'method_not_allowed');
+          if (setup) throw new HttpError(428, 'credentials_change_required');
+          const input = await body(req, 256); fields(input, ['enabled']);
+          if (typeof input.enabled !== 'boolean') throw new HttpError(400, 'invalid_backup_elsewhere');
+          currentAdmin(); send(200, backup.setElsewhere(input.enabled, actor)); return true;
+        }
         const download = /^\/api\/v1\/admin\/backup\/export\/([A-Za-z0-9_-]{32})$/.exec(path);
         if (path === '/api/v1/admin/backup/export' || download) {
           if (setup) throw new HttpError(428, 'credentials_change_required');
@@ -188,7 +196,7 @@ export function adminRoutes({ store, vault, proxmox, proxmoxReadMs = 15000, rela
             if (req.method !== 'GET') throw new HttpError(405, 'method_not_allowed');
             const entry = backup.download(download[1]); currentAdmin();
             store.audit('backup_downloaded', actor, String(entry.size));
-            stream(entry); return true;
+            stream(entry, () => backup.downloaded(entry)); return true;
           }
           if (req.method !== 'POST') throw new HttpError(405, 'method_not_allowed');
           const input = await body(req, 4096);
@@ -289,7 +297,7 @@ export function adminRoutes({ store, vault, proxmox, proxmoxReadMs = 15000, rela
         // server-auto-update-v1: where the switch stands (server-auto-update.mjs).
         if (serverAutoUpdate) update = { ...update, auto: serverAutoUpdate.view() };
         // tls-expiry-v1: the presented certificate's expiry, as last checked (certificate-expiry.mjs).
-        send(200, { ...serverInfo, update, tlsCertificate: certificates?.status() ?? { state: 'not_applicable' }, checkedAt: new Date().toISOString() }); return true;
+        send(200, { ...serverInfo, update, ...(backup?.available ? { backup: backup.reminder() } : {}), tlsCertificate: certificates?.status() ?? { state: 'not_applicable' }, checkedAt: new Date().toISOString() }); return true;
       }
       if (path === '/api/v1/admin/server-update/check' || path === '/api/v1/admin/server-update/apply') {
         if(req.method!=='POST')throw new HttpError(405,'method_not_allowed');

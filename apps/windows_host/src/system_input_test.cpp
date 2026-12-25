@@ -259,6 +259,34 @@ void serviceRouting() {
     auto late = JsonParser::parse(key);
     expect(!service.route(late) && !hasMarker(late), "after the relay nothing is routed");
   }
+  // The worker holds the pointer to put files down: what the client does with the mouse goes to the worker, unmarked (it passes movements
+  // over and lets a press wait), and everything else to the injector as before.
+  {
+    ServiceSystemInput service; auto helper = std::make_shared<FakeHelper>(); service.attach(helper);
+    const char* pointer[] = {R"({"type":"input","sessionId":"s1","event":"move","x":0.5,"y":0.5})", R"({"type":"input","sessionId":"s1","event":"moveRelative","dx":1,"dy":1})",
+                             R"({"type":"input","sessionId":"s1","event":"button","button":"left","down":true})", R"({"type":"input","sessionId":"s1","event":"wheel","delta":120})"};
+    const auto hold = [&](const char* text, const char* session = "s1") { return service.consume(JsonParser::parse(text), session); };
+    const auto toWorker = [&] { size_t n = 0; for (const char* text : pointer) { auto command = JsonParser::parse(text); n += !service.route(command) && !hasMarker(command); } return n; };
+    expect(hold(R"({"type":"worker.input.hold","sessionId":"s1","on":true})") && toWorker() == 4 && helper->sent.empty(), "a held pointer: the mouse goes to the worker, not to the injector");
+    auto typed = JsonParser::parse(key); expect(service.route(typed) && marked(typed) && helper->sent.size() == 1, "the keyboard goes on through the injector meanwhile");
+    expect(hold(R"({"type":"worker.input.hold","sessionId":"s1","on":false})") && toWorker() == 0 && helper->sent.size() == 5, "the hold is over: the injector has the mouse again");
+    expect(hold(R"({"type":"worker.input.hold","sessionId":"s1"})") && hold(R"({"type":"worker.input.hold","sessionId":"s2","on":true})") && toWorker() == 0, "a malformed hold, or another session's, holds nothing");
+    (void)hold(R"({"type":"worker.input.hold","sessionId":"s1","on":true})"); std::this_thread::sleep_for(ServiceSystemInput::holdLongest + std::chrono::milliseconds(20));
+    expect(toWorker() == 0, "a hold nobody ended is over by itself");
+    const auto counts = service.close(); expect(counts.fellBack == 0, "a held movement is no missing injector");
+  }
+  // The same for independent outputs, and a movement that already waits for its place when the hold begins.
+  {
+    ServiceSystemInput service; auto helper = std::make_shared<FakeHelper>(); service.tracks(true); service.attach(helper);
+    const char* move = R"({"type":"input","sessionId":"s1","event":"move","track":"0","x":0.5,"y":0.5})";
+    auto before = JsonParser::parse(move); expect(service.routeTrack(before) && marked(before) && service.waiting() == 1, "a movement waits for its place");
+    (void)service.consume(JsonParser::parse(R"({"type":"worker.input.hold","sessionId":"s1","on":true})"), "s1");
+    (void)service.consume(JsonParser::parse(R"({"type":"worker.input.track","sessionId":"s1","seq":1,"ok":true,"px":10,"py":10})"), "s1");
+    expect(service.waiting() == 0 && helper->sent.empty(), "placed while the pointer is held: passed over");
+    auto during = JsonParser::parse(move); expect(!service.routeTrack(during) && !hasMarker(during), "a movement during the hold goes to the worker");
+    (void)service.consume(JsonParser::parse(R"({"type":"worker.input.hold","sessionId":"s1","on":false})"), "s1");
+    auto after = JsonParser::parse(move); expect(service.routeTrack(after) && marked(after), "and through the injector again afterwards");
+  }
   // A write that fails: no more input for that injector, the worker takes over.
   {
     ServiceSystemInput service; auto helper = std::make_shared<FakeHelper>();

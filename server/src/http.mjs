@@ -168,7 +168,9 @@ export async function buildServer({ store, vault, proxmox = new Proxmox(), publi
   // accounts' budgets.
   const signInAttempt = (address, name, now) => addresses.take(address, now) && accounts.take(`${name} ${address}`, now) && accountsEverywhere.take(name, now);
   const enrollmentAttempts = new Limiter(20);
-  const powerAttempts = new Limiter(10);
+  // Ten power actions a minute for one desktop, and enough for an administrator who turns on a whole office one after the other.
+  const powerAttempts = new Limiter(10), powerActions = new Limiter(120);
+  const mayPower = (user, desktop) => powerAttempts.take(`${user}:${desktop}`, Date.now()) && powerActions.take(user, Date.now());
   const audioAttempts = new Limiter(10);
   const displayAttempts = new Limiter(10);
   const takeoverAttempts = new Limiter(10);
@@ -676,7 +678,7 @@ export async function buildServer({ store, vault, proxmox = new Proxmox(), publi
       // The standalone viewer shares password admission/session issuance. A
       // future MFA provider is passed here before any cookie can be issued.
       if (await browserConsole.handle(req, res, path, { origin: requestOrigin, body, send, login, confirmLogin, mfaRoutes })) return;
-      if (path.startsWith('/api/v1/admin/') && await adminRoutes({ store, vault, proxmox, proxmoxReadMs, relay, hostRoute, power, hostRequests, notices, resources: adminResources, login, mfaRoutes, passwordJob, body, backup, stream: entry => { res.writeHead(200, { 'Content-Type': 'application/octet-stream', 'Content-Length': entry.size, 'Content-Disposition': 'attachment; filename="' + entry.filename + '"', 'Cache-Control': 'no-store', 'X-Content-Type-Options': 'nosniff', 'Referrer-Policy': 'no-referrer', 'Content-Security-Policy': "default-src 'none'; frame-ancestors 'none'", ...securityHeaders, 'X-Request-Id': requestId }); sendFile(res, entry.path); }, publicOrigin: requestOrigin, setupScriptSha256: () => proxmoxSetupSha256(requestOrigin), cookieScope: strictAccess ? requestOrigin : null, legacyCookieOrigin: legacyAdminOrigin, accessRuntime, accessAdmitted: config => { try { return resolveRequestAccess(req, config).origin; } catch { return null; } }, restartServer, hostRemovalActivity: id => desktopActivitySnapshot({ relay, vmAudio, store }, id), serverUpdate, serverAutoUpdate, initialSetup, certificates: certificateMonitor, agentAccess: { denied: () => vmStates.agentRefused(), reset: () => vmStates.resetAgentDenial() }, audioInventory: (config, vms) => vmAudio.observeInventory(config, vms), consoleAccess: { state: () => consolePrivilege, record: granted => { consolePrivilege = typeof granted === 'boolean' ? granted : null; } }, relocation: vmRelocation, serverInfo: { service: 'multitap-broker', version: VERSION, transport: strictAccess ? currentTransport : transport, listener: req.socket.localPort ? { address: req.socket.localAddress, port: req.socket.localPort } : null, deployment: { kind: deploymentKind, configured: deploymentKind !== 'unknown' }, udpPort: relayOptions.udp?.port ?? null, startedAt: new Date(brokerStartedAt).toISOString(), restart: { supported: typeof restartServer === 'function' }, update: { state: 'not_configured', feedConfigured: false, applySupported: false } } })(req, res, path, send)) return;
+      if (path.startsWith('/api/v1/admin/') && await adminRoutes({ store, vault, proxmox, proxmoxReadMs, relay, hostRoute, power, hostRequests, notices, resources: adminResources, login, mfaRoutes, passwordJob, body, backup, stream: (entry, sent) => { res.writeHead(200, { 'Content-Type': 'application/octet-stream', 'Content-Length': entry.size, 'Content-Disposition': 'attachment; filename="' + entry.filename + '"', 'Cache-Control': 'no-store', 'X-Content-Type-Options': 'nosniff', 'Referrer-Policy': 'no-referrer', 'Content-Security-Policy': "default-src 'none'; frame-ancestors 'none'", ...securityHeaders, 'X-Request-Id': requestId }); sendFile(res, entry.path, sent); }, publicOrigin: requestOrigin, setupScriptSha256: () => proxmoxSetupSha256(requestOrigin), cookieScope: strictAccess ? requestOrigin : null, legacyCookieOrigin: legacyAdminOrigin, accessRuntime, accessAdmitted: config => { try { return resolveRequestAccess(req, config).origin; } catch { return null; } }, restartServer, hostRemovalActivity: id => desktopActivitySnapshot({ relay, vmAudio, store }, id), serverUpdate, serverAutoUpdate, initialSetup, certificates: certificateMonitor, agentAccess: { denied: () => vmStates.agentRefused(), reset: () => vmStates.resetAgentDenial() }, audioInventory: (config, vms) => vmAudio.observeInventory(config, vms), consoleAccess: { state: () => consolePrivilege, record: granted => { consolePrivilege = typeof granted === 'boolean' ? granted : null; } }, relocation: vmRelocation, serverInfo: { service: 'multitap-broker', version: VERSION, transport: strictAccess ? currentTransport : transport, listener: req.socket.localPort ? { address: req.socket.localAddress, port: req.socket.localPort } : null, deployment: { kind: deploymentKind, configured: deploymentKind !== 'unknown' }, udpPort: relayOptions.udp?.port ?? null, startedAt: new Date(brokerStartedAt).toISOString(), restart: { supported: typeof restartServer === 'function' }, update: { state: 'not_configured', feedConfigured: false, applySupported: false } } })(req, res, path, send)) return;
       if (path === '/api/v1/hosts/requests' || path === '/api/v1/hosts/requests/status' || path === '/api/v1/hosts/requests/cancel') {
         if (req.method !== 'POST') throw new HttpError(405, 'method_not_allowed');
         const input = await body(req, path === '/api/v1/hosts/requests' ? 2048 : 512);
@@ -1039,7 +1041,7 @@ export async function buildServer({ store, vault, proxmox = new Proxmox(), publi
         };
         authorize();
         const input = await body(req, 1024); fields(input, ['enabled']);
-        if (!powerAttempts.take(user.id, Date.now())) throw new HttpError(429, 'too_many_power_attempts');
+        if (!mayPower(user.id, id)) throw new HttpError(429, 'too_many_power_attempts');
         send(200, await pcPower.setAwake(authorize, user.id, input.enabled)); return;
       }
       const powerMatch = /^\/api\/v1\/desktops\/([^/]+)\/power(?:\/tasks\/([^/]+))?$/.exec(path);
@@ -1060,7 +1062,7 @@ export async function buildServer({ store, vault, proxmox = new Proxmox(), publi
           // rate) is audited too: before, nothing showed why a power action
           // never reached the VM.
           const refused = error => { if (error instanceof HttpError && powerRefusals.has(error.code) && typeof input.action === 'string' && input.action.length <= 16) store.audit('power_refused', user.id, `${id}:${input.action}:${error.code}`); };
-          if (!powerAttempts.take(user.id, Date.now())) { const error = new HttpError(429, 'too_many_power_attempts'); refused(error); throw error; }
+          if (!mayPower(user.id, id)) { const error = new HttpError(429, 'too_many_power_attempts'); refused(error); throw error; }
           try {
             // power-cycle: a restart that may end in a power cut, only for a
             // desktop whose Windows stopped answering (power.mjs).

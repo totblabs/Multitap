@@ -18,7 +18,10 @@ inline constexpr uint32_t receiveBegin = 1, sendBegin = 2, receiveEnd = 3, sendE
                           // a read that found nothing it can send, a listener that could not be set up, an announcement dropped before it left.
                           // `error` is a ClipboardNote reason; `items` of changeAnnounced and readEmpty is the ClipboardFormats mask of what
                           // was on the clipboard (metadata only: IsClipboardFormatAvailable, no content is read for it).
-                          changeSkipped = 10, changeAnnounced = 11, readEmpty = 12, watchFailed = 13, changeDropped = 14;
+                          changeSkipped = 10, changeAnnounced = 11, readEmpty = 12, watchFailed = 13, changeDropped = 14,
+                          // Files the PC's user dropped on the picture (file-drop-v1): a program here took them, nothing under the place takes files,
+                          // or it failed (`error`). `items`: 1 Explorer was under the place, 2 another program; `kib`: milliseconds from the request.
+                          dropTaken = 15, dropRefused = 16, dropFailed = 17;
 }
 // error of the observation stages above (1-based index into hostClipboardNoteText in the admin console).
 namespace ClipboardNote {

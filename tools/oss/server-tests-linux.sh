@@ -9,9 +9,12 @@
 #
 # Run it in the base image of the release (.github/workflows/server-tests.yml), once as an ordinary account
 # and once as root: some tests need one and some the other.
-#   bash tools/oss/server-tests-linux.sh
+#   bash tools/oss/server-tests-linux.sh          everything (about 20 minutes)
+#   bash tools/oss/server-tests-linux.sh 2/4      the second of four parts; all parts together are everything
 set -euo pipefail
 umask 077
+part=${1:-}
+[[ -z $part || $part =~ ^[1-9][0-9]*/[1-9][0-9]*$ ]] || { echo "server-tests: a part is written like 2/4" >&2; exit 2; }
 
 here=$(cd "$(dirname "$0")" && pwd)
 server=$(cd "$here/../../server" && pwd)
@@ -62,4 +65,10 @@ for file in "$plain/cert.pem" "$plain/key.pem" "$security/cert.pem" "$security/k
 done
 
 cd "$server"
-MULTITAP_TEST_TLS_DIRECTORY="$plain" MULTITAP_TEST_TLS_SECURITY_DIRECTORY="$security" npm test
+export MULTITAP_TEST_TLS_DIRECTORY="$plain" MULTITAP_TEST_TLS_SECURITY_DIRECTORY="$security"
+if [ -z "$part" ]; then npm test; else
+  # The command of package.json with the part added, so a part never runs other tests than the whole does.
+  command=$(node -p 'require("./package.json").scripts.test')
+  case "$command" in "node --test "*) ;; *) echo "server-tests: package.json's test command cannot be split" >&2; exit 2 ;; esac
+  bash -c "node --test --test-shard=$part ${command#node --test }"
+fi

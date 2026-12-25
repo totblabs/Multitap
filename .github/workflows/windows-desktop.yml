@@ -58,7 +58,7 @@ on:
         type: number
         default: 0
       devices:
-        description: With app, a shared folder or printing (folders, printing or folders,printing) through both instead of that app's other steps
+        description: With app, a shared folder, printing or files dragged onto the desktop (folders, printing, drops, or several with commas) through both instead of that app's other steps
         type: string
         default: ''
       question:

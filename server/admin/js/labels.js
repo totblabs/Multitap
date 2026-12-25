@@ -191,7 +191,9 @@ export const hostSpeakerMuteStepText = { 1: t('labels.hostSpeakerMuteStepText.1'
 // compares these tables with the header.
 export const hostClipboardStageText = { 1: t('labels.hostClipboardStageText.1'), 2: t('labels.hostClipboardStageText.2'), 3: t('labels.hostClipboardStageText.3'), 4: t('labels.hostClipboardStageText.4'), 5: t('labels.hostClipboardStageText.5'), 6: t('labels.hostClipboardStageText.6'), 7: t('labels.hostClipboardStageText.7'), 8: t('labels.hostClipboardStageText.8'), 9: t('labels.hostClipboardStageText.9'),
   // Observation of this desktop's own copies (no transfer): see clipboard_diagnostic.hpp ClipboardNote / ClipboardFormats.
-  10: t('labels.hostClipboardStageText.10'), 11: t('labels.hostClipboardStageText.11'), 12: t('labels.hostClipboardStageText.12'), 13: t('labels.hostClipboardStageText.13'), 14: t('labels.hostClipboardStageText.14') };
+  10: t('labels.hostClipboardStageText.10'), 11: t('labels.hostClipboardStageText.11'), 12: t('labels.hostClipboardStageText.12'), 13: t('labels.hostClipboardStageText.13'), 14: t('labels.hostClipboardStageText.14'),
+  // Files dropped on the picture (file-drop-v1): items 1 Explorer / 2 another program was under the place, kib = milliseconds.
+  15: t('labels.hostClipboardStageText.15'), 16: t('labels.hostClipboardStageText.16'), 17: t('labels.hostClipboardStageText.17') };
 // hostAction 253 stage 10-14: error indexes this table (1-based); items is a bit mask of what was on the clipboard.
 export const hostClipboardNoteText = [t('labels.38'), t('labels.39'), t('labels.40'), t('labels.41'), t('labels.42'), t('labels.43'), t('labels.44'), t('labels.45'), t('labels.46')];
 export const hostClipboardFormatBits = [[1, t('labels.47')], [2, t('labels.48')], [4, t('labels.49')], [8, t('labels.50')], [16, t('labels.51')], [32, 'HTML']];
@@ -359,7 +361,7 @@ export const eventNames = { user_created: t('labels.eventNames.user_created'), u
   client_idle_logout: t('labels.eventNames.client_idle_logout'), client_login_replaced: t('labels.eventNames.client_login_replaced'),
   console_granted: t('labels.eventNames.console_granted'), console_ready: t('labels.eventNames.console_ready'), console_ended: t('labels.eventNames.console_ended'), console_logout: t('labels.eventNames.console_logout'), console_taken_over: t('labels.eventNames.console_taken_over'),
   desktop_permissions_replaced: t('labels.eventNames.desktop_permissions_replaced'), sound_card_add_permission_changed: t('labels.eventNames.sound_card_add_permission_changed'),
-  host_identity_changed: t('labels.eventNames.host_identity_changed'), local_pc_approved: t('labels.eventNames.local_pc_approved'), power_refused: t('labels.eventNames.power_refused'),
+  host_identity_changed: t('labels.eventNames.host_identity_changed'), local_pc_approved: t('labels.eventNames.local_pc_approved'), power_refused: t('labels.eventNames.power_refused'), power_no_graphics: t('labels.eventNames.power_no_graphics'),
   mfa_factor_changed: t('labels.eventNames.mfa_factor_changed'), mfa_root_reset: t('labels.eventNames.mfa_root_reset'),
   // server/src/mfa.mjs: failed codes (grouped, userId:count per minute) and blocks (userId:minutes, or userId:day for the daily cap).
   mfa_failed: t('labels.eventNames.mfa_failed'), mfa_locked: t('labels.eventNames.mfa_locked'),
@@ -374,7 +376,7 @@ export const eventNames = { user_created: t('labels.eventNames.user_created'), u
   // server/src/certificate-expiry.mjs: the presented TLS certificate reached 14 or 3 days before expiry.
   tls_certificate_expiring: t('labels.eventNames.tls_certificate_expiring'),
   // server/src/backup.mjs and admin-http.mjs (백업·복원). backup_restore_connections_ended reaches audit() through the fence.
-  backup_exported: t('labels.eventNames.backup_exported'), backup_downloaded: t('labels.eventNames.backup_downloaded'), backup_reauthentication_failed: t('labels.eventNames.backup_reauthentication_failed'), backup_inspected: t('labels.eventNames.backup_inspected'),
+  backup_exported: t('labels.eventNames.backup_exported'), backup_elsewhere_on: t('labels.eventNames.backup_elsewhere_on'), backup_elsewhere_off: t('labels.eventNames.backup_elsewhere_off'), backup_downloaded: t('labels.eventNames.backup_downloaded'), backup_reauthentication_failed: t('labels.eventNames.backup_reauthentication_failed'), backup_inspected: t('labels.eventNames.backup_inspected'),
   backup_restore_requested: t('labels.eventNames.backup_restore_requested'), backup_restore_connections_ended: t('labels.eventNames.backup_restore_connections_ended'), backup_restore_finished: t('labels.eventNames.backup_restore_finished'), backup_restore_failed: t('labels.eventNames.backup_restore_failed'), backup_restored: t('labels.eventNames.backup_restored'),
   backup_restore_access_requested: t('labels.eventNames.backup_restore_access_requested'), backup_restore_access_same: t('labels.eventNames.backup_restore_access_same'), backup_restore_access_failed: t('labels.eventNames.backup_restore_access_failed'),
   // server/src/relay.mjs auditConsoleProof: desktopId:code (server/src/stream-console-profile.mjs).
@@ -389,7 +391,7 @@ export function windowsStopDetail([run, reason, code, vendor, , driver]) {
   if (name) detail.push(t('labels.windowsStop.graphics', { name: vendor === '4318' && /^\d{5,9}$/.test(driver ?? '') ? `${name} ${driver.slice(-5, -2)}.${driver.slice(-2)}` : name }));
   return detail;
 }
-export const auditFailures = new Set(['mfa_failed', 'mfa_locked', 'backup_reauthentication_failed', 'backup_restore_failed', 'backup_restore_access_failed', 'login_failed', 'power_failed', 'pc_power_refused', 'pc_wake_failed', 'pc_awake_failed', 'pc_wake_timeout', 'host_update_failed', 'host_update_rejected', 'host_auto_update_stopped', 'server_auto_update_stopped', 'host_update_unknown', 'host_update_expired', 'host_request_rejected', 'host_channel_closed', 'windows_stopped', 'host_machine_changed', 'session_resume_expired', 'stream_console_identity_refused']);
+export const auditFailures = new Set(['mfa_failed', 'mfa_locked', 'backup_reauthentication_failed', 'backup_restore_failed', 'backup_restore_access_failed', 'login_failed', 'power_failed', 'power_no_graphics', 'pc_power_refused', 'pc_wake_failed', 'pc_awake_failed', 'pc_wake_timeout', 'host_update_failed', 'host_update_rejected', 'host_auto_update_stopped', 'server_auto_update_stopped', 'host_update_unknown', 'host_update_expired', 'host_request_rejected', 'host_channel_closed', 'windows_stopped', 'host_machine_changed', 'session_resume_expired', 'stream_console_identity_refused']);
 // Why a stream went on without the Proxmox display check, or was refused (the fixed codes above).
 export const consoleProofCodeText = Object.fromEntries(['console_vga_other', 'console_gpu_primary', 'console_qemu_args', 'console_vga_default', 'console_config_other',
   'proxmox_not_configured', 'proxmox_unreachable', 'proxmox_timeout', 'proxmox_permission_denied', 'proxmox_certificate_error', 'proxmox_request_failed',

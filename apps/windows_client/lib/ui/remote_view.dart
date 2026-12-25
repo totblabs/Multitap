@@ -55,6 +55,7 @@ import '../data/session_guide_memory.dart';
 import '../data/relative_mouse.dart';
 import '../data/usb_game_mouse.dart';
 import '../data/remote_cursor.dart';
+import '../data/file_drop.dart';
 import '../data/paste_target.dart';
 import '../data/transfer_notice_window.dart';
 import '../data/windows_wheel.dart';
@@ -201,6 +202,7 @@ class RemoteView extends StatefulWidget {
     this.pointerMemory,
     this.transferNoticeWindow,
     this.pasteTargetProbe,
+    this.fileDrop,
     this.sessionGuideEnabled = true,
     this.guideAccountKey,
     this.relativeMouseNative,
@@ -233,6 +235,10 @@ class RemoteView extends StatefulWidget {
   /// Where a paste on this PC goes (a test supplies a fake; Windows asks the runner).
   @visibleForTesting
   final PasteTargetProbe? pasteTargetProbe;
+
+  /// Files dragged from this PC over the window (a test supplies a fake; Windows uses the runner's, other platforms none).
+  @visibleForTesting
+  final FileDropSource? fileDrop;
   final bool sessionGuideEnabled;
   final String? guideAccountKey;
 
@@ -318,7 +324,9 @@ class _PendingRemotePress {
   PointerUpEvent? up;
 }
 
-class _RemoteViewState extends State<RemoteView> with WidgetsBindingObserver {
+class _RemoteViewState extends State<RemoteView>
+    with WidgetsBindingObserver
+    implements FileDropView {
   final _focus = FocusNode();
   final _presentation = WindowPresentation();
   RemoteSession? _session;
@@ -3157,6 +3165,7 @@ class _RemoteViewState extends State<RemoteView> with WidgetsBindingObserver {
     _presentation.onRestoredByUser = _restoredByUser;
     _presentation.onSizeMove = _sizeMoveChanged;
     if (_pointerControl) unawaited(_forgetPointerConfinement());
+    _fileDrop?.attach(this);
     if (_displayMode != SessionDisplayMode.allMonitors) {
       unawaited(_probeLocalDisplays());
     }
@@ -4802,6 +4811,80 @@ class _RemoteViewState extends State<RemoteView> with WidgetsBindingObserver {
     );
   }
 
+  // file-drop-v1: files of this PC dropped on the picture land at that place of the desktop. What Windows shows beside the pointer
+  // follows what is really there: a panel, a card or a dialog over the picture takes no files.
+  late final FileDropSource? _fileDrop =
+      widget.fileDrop ??
+      (NativeFileDrop.supported ? NativeFileDrop.instance : null);
+
+  /// The place of the picture at [place] (physical pixels of the window's view); null where something else is, or no picture.
+  ({String? track, double x, double y})? _picturePoint(Offset place) {
+    final session = _session;
+    if (!mounted ||
+        session == null ||
+        session.closed ||
+        !_connected ||
+        _transferBlocked) {
+      return null;
+    }
+    final view = View.of(context);
+    final at = place / view.devicePixelRatio;
+    final picture = _pictureKey.currentContext?.findRenderObject();
+    if (picture is! RenderBox || !picture.attached || !picture.hasSize) {
+      return null;
+    }
+    final hit = HitTestResult();
+    WidgetsBinding.instance.hitTestInView(hit, at, view.viewId);
+    if (!hit.path.any((entry) => identical(entry.target, picture))) return null;
+    if (session.independentOutputs) {
+      final box = _viewportKey.currentContext?.findRenderObject();
+      final layout = _localLayout;
+      if (!_trackPointerLayoutReady || box is! RenderBox || layout == null) {
+        return null;
+      }
+      return layout.pointAt(box.globalToLocal(at), view.devicePixelRatio);
+    }
+    final local = picture.globalToLocal(at), size = picture.size;
+    if (size.isEmpty) return null;
+    return (
+      track: null,
+      x: (local.dx / size.width).clamp(0.0, 1.0),
+      y: (local.dy / size.height).clamp(0.0, 1.0),
+    );
+  }
+
+  @override
+  FileDropAnswer filesOver(Offset place) {
+    final clipboard = _session?.clipboard;
+    if (clipboard == null || !clipboard.ready) return const FileDropAnswer.no();
+    // A file copy that runs covers the picture until it is done.
+    if (_connected && _transferBlocked) {
+      return FileDropAnswer.no(l10n.dropAfterCopy);
+    }
+    if (_picturePoint(place) == null) return const FileDropAnswer.no();
+    if (!clipboard.takesDrops) return FileDropAnswer.no(l10n.dropNeedsNewerHost);
+    if (!clipboard.filesToRemote) return FileDropAnswer.no(l10n.dropNotAllowed);
+    return FileDropAnswer.copy(l10n.dropCopyTo, _machine.name);
+  }
+
+  @override
+  void filesDropped(Offset place, int token) {
+    final clipboard = _session?.clipboard, point = _picturePoint(place);
+    if (clipboard == null || point == null) {
+      if (mounted) {
+        _showToast(
+          l10n.couldntDropFiles,
+          icon: Icons.content_paste_off_rounded,
+          duration: const Duration(seconds: 5),
+        );
+      }
+      return;
+    }
+    unawaited(
+      clipboard.dropFiles(token, x: point.x, y: point.y, track: point.track),
+    );
+  }
+
   void _movePointer(
     ({String? track, double x, double y}) point, {
     required bool immediate,
@@ -4943,6 +5026,7 @@ class _RemoteViewState extends State<RemoteView> with WidgetsBindingObserver {
 
   @override
   void dispose() {
+    _fileDrop?.detach(this);
     _dismissSessionGuide();
     _waitClock.stop();
     _clearInitialViewportEntry();

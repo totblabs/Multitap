@@ -147,9 +147,9 @@ class _Received {
 /// What this side serves while the peer pastes: one file range read from the
 /// offer the platform kept, streamed with the sliding window.
 class _Serve {
-  _Serve(this.requestId, this.index, this.size, this.offset, this.window)
+  _Serve(this.requestId, this.offerId, this.index, this.size, this.offset, this.window)
     : sent = offset;
-  final String requestId;
+  final String requestId, offerId;
   final int index, size, offset;
   final ClipboardSendWindow window;
   int sent;
@@ -239,13 +239,14 @@ class ClipboardPulls {
   /// A pull this side served ended in failure. Every one updates what the
   /// user sees; [record] is true only for the first of a serving episode, so
   /// the ranges that fail together with it are one failed transfer.
-  final void Function(String code, {required bool record})? failedServing;
+  /// [offerId] is the copy or the drop it was a part of.
+  final void Function(String code, {required String offerId, required bool record})? failedServing;
 
-  void _servingFailed(int observation, String reason) {
+  void _servingFailed(int observation, String offerId, String reason) {
     final record = _sendingObservation.claimFailureReport(observation);
     final serving = failedServing;
     if (serving != null) {
-      serving(reason, record: record);
+      serving(reason, offerId: offerId, record: record);
     } else {
       failed(reason);
     }
@@ -481,15 +482,16 @@ class ClipboardPulls {
   /// Received offers and this side's own offers are kept apart, the latest two of each (as the relay keeps two per source): a copy
   /// on one side never pushes out the other side's offer. Within a kind the oldest offer no paste is reading goes first, and the
   /// newest stays. An own offer the peer is pulling is such a paste too: dropping it here would refuse the next file of a long paste
-  /// into the VM (clipboard_offer_expired) when the user copies twice more meanwhile.
+  /// into the VM (clipboard_offer_expired) when the user copies twice more meanwhile. Files dropped on the picture (drop-<n>) are
+  /// neither: the latest four of them are kept beside the copies, as the relay does.
   void _trimOffers() {
-    for (final received in const [true, false]) {
+    for (final (received, dropped, most) in const [(true, false, 2), (false, false, 2), (false, true, 4)]) {
       while (true) {
         final keys = [
           for (final key in _offers.keys)
-            if (_receivedOffers.contains(key) == received) key,
+            if (_receivedOffers.contains(key) == received && key.startsWith('drop-') == dropped) key,
         ];
-        if (keys.length <= 2) break;
+        if (keys.length <= most) break;
         final id = keys
                 .take(keys.length - 1)
                 .where((key) => received ? !pasting(key) : !_servedNow(key))
@@ -510,6 +512,14 @@ class ClipboardPulls {
       _operationFloors.remove(id);
       _lastObservation.remove(id);
       _operationRevisions.remove(id);
+  }
+
+  /// Files the user dropped on the picture are answerable as [offerId] (no list yet: the peer asks for it).
+  void dropOffered(String offerId) => offerSent(offerId, const []);
+
+  /// The peer did not take the drop [offerId], or it never answered: nothing of it is served any more.
+  void dropEnded(String offerId) {
+    if (!_closed) _forgetOffer(offerId);
   }
 
   /// This side withdrew its own idle offer [offerId] (dropped natively, withdrawn at the relay): it is not served any more.
@@ -1328,7 +1338,7 @@ class ClipboardPulls {
       if (failure != null || manifest == null) {
         final reason = _safe(failure);
         refuse(reason);
-        _servingFailed(observation, reason);
+        _servingFailed(observation, offerId, reason);
         return;
       }
       final items = manifest.items;
@@ -1402,7 +1412,7 @@ class ClipboardPulls {
       size = await bridge.pullOpen(owner, offerId, index, offset);
     } on PlatformException catch (failure) {
       final reason = _safe(failure.code);
-      _servingFailed(observation, reason);
+      _servingFailed(observation, offerId, reason);
       return refuse(reason);
     }
     if (offset > size) {
@@ -1411,6 +1421,7 @@ class ClipboardPulls {
     }
     final serve = _Serve(
       id,
+      offerId,
       index,
       size,
       offset,
@@ -1573,7 +1584,7 @@ class ClipboardPulls {
         'reason': reason,
       });
     }
-    _servingFailed(serve.observation, reason);
+    _servingFailed(serve.observation, serve.offerId, reason);
     await _endServe(serve, closeNative: true);
   }
 

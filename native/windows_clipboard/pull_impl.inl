@@ -252,10 +252,14 @@ bool OfferRegistry::pastingLocked(const Kept& kept) const {
 }
 void OfferRegistry::trimLocked() {
   // The oldest offer no paste is using goes first; the new one always stays. Only when every older one is
-  // pasting does the oldest go anyway (the bound holds).
-  while (offers_.size() > maxLiveOffers) {
-    auto victim = offers_.begin();
-    for (auto at = offers_.begin(); at + 1 != offers_.end(); ++at) if (!pastingLocked(*at)) { victim = at; break; }
+  // pasting does the oldest go anyway (the bound holds). Copies and dropped files are counted apart: only as many of the newest one's
+  // kind as are allowed stay.
+  if (offers_.empty()) return;
+  const bool dropped = offers_.back().dropped; const size_t most = dropped ? maxKeptDrops : maxLiveOffers;
+  const auto alike = [&](const Kept& kept) { return kept.dropped == dropped; };
+  while (size_t(std::count_if(offers_.begin(), offers_.end(), alike)) > most) {
+    auto victim = std::find_if(offers_.begin(), offers_.end(), alike);
+    for (auto at = victim; at + 1 != offers_.end(); ++at) if (alike(*at) && !pastingLocked(*at)) { victim = at; break; }
     offers_.erase(victim);
   }
 }
@@ -275,6 +279,14 @@ void OfferRegistry::addVirtual(const std::string& id, DWORD sequence, const std:
   require(!id.empty(), "clipboard_empty");
   std::lock_guard lock(mutex_);
   offers_.push_back({id, nullptr, sequence, std::nullopt, {}, true, scope});
+  trimLocked();
+}
+void OfferRegistry::addDropped(const std::string& id, std::vector<std::filesystem::path> paths, const std::string& scope) {
+  require(!id.empty() && !paths.empty(), "clipboard_empty");
+  std::lock_guard lock(mutex_);
+  // Every session counts its drops from one: what an earlier session left under this id is over.
+  offers_.erase(std::remove_if(offers_.begin(), offers_.end(), [&](const Kept& kept) { return kept.id == id; }), offers_.end());
+  offers_.push_back({id, nullptr, std::nullopt, std::nullopt, std::move(paths), true, scope, true});
   trimLocked();
 }
 std::shared_ptr<SourceOffer> stageDeferred(const std::string& offerId, const OfferRegistry::Deferred& copy, const std::filesystem::path& parent, const Bounds& bounds,
@@ -297,7 +309,7 @@ std::shared_ptr<SourceOffer> stageDeferred(const std::string& offerId, const Off
 }
 std::optional<OfferRegistry::Deferred> OfferRegistry::deferred(const std::string& id) const {
   std::lock_guard lock(mutex_);
-  for (const auto& kept : offers_) if (kept.id == id && kept.deferred) return Deferred{kept.selection, kept.sequence.value_or(0), kept.offer};
+  for (const auto& kept : offers_) if (kept.id == id && kept.deferred) return Deferred{kept.selection, kept.sequence.value_or(0), kept.offer, kept.dropped};
   return std::nullopt;
 }
 bool OfferRegistry::listing(const std::string& id) {
@@ -326,7 +338,7 @@ bool OfferRegistry::pasting(const std::string& id) const {
 std::vector<std::string> OfferRegistry::dropIdle() {
   std::lock_guard lock(mutex_); std::vector<std::string> out;
   for (auto at = offers_.begin(); at != offers_.end();) {
-    if (pastingLocked(*at)) { ++at; continue; }
+    if (at->dropped || pastingLocked(*at)) { ++at; continue; }
     out.push_back(at->id); at = offers_.erase(at);
   }
   return out;
@@ -435,7 +447,10 @@ struct PullOffer::Impl : std::enable_shared_from_this<PullOffer::Impl> {
   std::vector<int64_t> ordinalOfEntry;  // file ordinal per entry, -1 for folders
   uint64_t total = 0; PullHooks hooks; PullTimeouts timeouts; PullOptions options; PullRenderPolicy renderPolicy;
   std::map<uint64_t, std::shared_ptr<PullRange>> ranges; std::deque<std::shared_ptr<PullRange>> queued; std::shared_ptr<PullRange> active;
-  uint64_t delivered = 0, consumed = 0; bool dead = false; std::string deadReason; int readers = 0;
+  uint64_t delivered = 0, consumed = 0; bool dead = false; std::string deadReason;
+  // Who is at work on it (PullOffer::reading): background copies under way, whether there ever was one, the last read.
+  int operations = 0; bool operated = false; std::chrono::steady_clock::time_point lastRead{};
+  void operation(bool started) { std::lock_guard lock(m); operations = std::max(0, operations + (started ? 1 : -1)); operated = true; lastRead = std::chrono::steady_clock::now(); }
   // Blocking renders. `abortGeneration` counts the abortRenders() calls; a render that started before one gives up with `abortReason`.
   std::function<bool()> isCurrent;
   // Every abort counts in abortGeneration; one that ends a paste under way too (the user's cancel, a withdrawn offer) also in hardAborts.
@@ -452,7 +467,7 @@ struct PullOffer::Impl : std::enable_shared_from_this<PullOffer::Impl> {
   // is the last word from the offering side (the request, a progress message), for the idle bound.
   bool deferred = false, listed = true; std::string manifestFailure; std::chrono::steady_clock::time_point manifestHeard{};
   EventHandle manifestEvent;
-  // PullOffer::laneAlive: the offering side was heard at work on another copy's list, which the files asked for here wait behind.
+  // PullOffer::laneAlive: the offering side was heard at work on something asked for before, which what is asked for here waits behind.
   std::chrono::steady_clock::time_point laneHeard{};
   // One list request at a time per copy (the hooks name the copy, not the attempt): `manifestAsking` while one is out, owned by attempt
   // `manifestOwner`. An attempt that starts while an abandoned one still winds down takes its request over (the older one then leaves
@@ -484,10 +499,10 @@ struct PullOffer::Impl : std::enable_shared_from_this<PullOffer::Impl> {
   // The list for the data object, asked for (once per attempt) when there is none yet. nullptr with the clipboard_* reason on failure.
   struct Listing { std::vector<Item> entries; std::vector<int64_t> mtimes, ordinalOfEntry; };
   std::shared_ptr<const Listing> listing;
-  std::shared_ptr<const Listing> manifest(std::string& failure) {
+  std::shared_ptr<const Listing> manifest(std::string& failure, std::optional<std::chrono::steady_clock::time_point> until = std::nullopt) {
     { std::lock_guard lock(m); if (listing) return listing; if (dead) { failure = deadReason; return nullptr; } }
     auto render = job("manifest", [self = shared_from_this()](RenderJob&, const std::function<bool()>& abandoned) { self->awaitManifest(abandoned); });
-    failure = await(render);
+    failure = await(render, until);
     if (!failure.empty()) return nullptr;
     std::lock_guard lock(m);
     if (!listing) failure = dead ? deadReason : std::string("clipboard_transfer_failed");
@@ -542,7 +557,7 @@ struct PullOffer::Impl : std::enable_shared_from_this<PullOffer::Impl> {
         if (listed || !manifestFailure.empty() || dead) { /* the owner ends the request below */ }
         else {
           ResetEvent(manifestEvent.value);
-          if (std::chrono::steady_clock::now() - manifestHeard < manifestIdle && !abandoned()) continue;
+          if (std::chrono::steady_clock::now() - std::max(manifestHeard, laneHeard) < manifestIdle && !abandoned()) continue;
         }
       }
       return finish(abandoned() ? "clipboard_cancelled" : "clipboard_timeout");
@@ -702,7 +717,7 @@ struct PullOffer::Impl : std::enable_shared_from_this<PullOffer::Impl> {
       require(renderAllowed(),"clipboard_cancelled");
       std::vector<Call> calls; size_t copied = 0;
       {
-        std::unique_lock lock(m);
+        std::unique_lock lock(m); lastRead = std::chrono::steady_clock::now();
         if (!range->failure.empty()) throw std::runtime_error(range->failure);
         if (range->cancelled) throw std::runtime_error("clipboard_cancelled");
         while (!range->chunks.empty() && copied < max) {
@@ -784,7 +799,8 @@ struct PullOffer::Impl : std::enable_shared_from_this<PullOffer::Impl> {
   }
   // Waits on the apartment thread for a render, serving COM calls meanwhile. Returns "" on success or the clipboard_* reason it ended with.
   // Gives up when the offer is no longer the clipboard (clipboard_changed) or abortRenders() was called (its reason).
-  std::string await(const std::shared_ptr<RenderJob>& render) {
+  // With `until` the wait alone ends then (clipboard_timeout): the render goes on for the next one who asks.
+  std::string await(const std::shared_ptr<RenderJob>& render, std::optional<std::chrono::steady_clock::time_point> until = std::nullopt) {
     uint64_t generation, hard; { std::lock_guard lock(m); generation = abortGeneration; hard = hardAborts; }
     WaitScope waiting(this); waiting.begin();
     for (;;) {
@@ -801,6 +817,7 @@ struct PullOffer::Impl : std::enable_shared_from_this<PullOffer::Impl> {
         if (abortGeneration != generation && !render->pasting) { render->abandon = true; return abortReason; }
         if (dead) { render->abandon = true; return deadReason; }
       }
+      if (until && std::chrono::steady_clock::now() >= *until) return "clipboard_timeout";
       if (render->pasting) continue;
       std::function<bool()> check; { std::lock_guard lock(m); check = isCurrent; }
       if (check) { bool current = true; try { current = check(); } catch (...) {} if (!current) { render->abandon = true; return "clipboard_changed"; } }
@@ -891,7 +908,7 @@ struct PullOffer::Impl : std::enable_shared_from_this<PullOffer::Impl> {
     if (dead || !staged || std::chrono::steady_clock::now() - staged->at >= hdropReuse || ordinal >= staged->result->files.size() || !stagedFileIntact(staged->result->files[ordinal])) return false;
     path = staged->result->files[ordinal].path; written = fileTimeToMs(staged->result->files[ordinal].written); return true;
   }  // The staged copy for CF_HDROP: reused within hdropReuse when intact, otherwise pulled again.
-  bool stagedCopy(std::shared_ptr<RenderJob>& result, std::string& failure) {
+  bool stagedCopy(std::shared_ptr<RenderJob>& result, std::string& failure, std::optional<std::chrono::steady_clock::time_point> until = std::nullopt) {
     {
       std::lock_guard lock(m);
       if (dead) { failure = deadReason; return false; }
@@ -899,7 +916,7 @@ struct PullOffer::Impl : std::enable_shared_from_this<PullOffer::Impl> {
       staged.reset();
     }
     auto render = job("hdrop", [self = shared_from_this()](RenderJob& made, const std::function<bool()>& abandoned) { self->stage(made, abandoned); });
-    failure = await(render);
+    failure = await(render, until);
     if (!failure.empty()) return false;
     std::lock_guard lock(m);
     if (dead) { failure = deadReason; return false; }
@@ -1056,7 +1073,8 @@ const UINT cfDescriptor() { static const UINT f = RegisterClipboardFormatW(CFSTR
 const UINT cfContents() { static const UINT f = RegisterClipboardFormatW(CFSTR_FILECONTENTS); return f; }
 const UINT cfPreferred() { static const UINT f = RegisterClipboardFormatW(CFSTR_PREFERREDDROPEFFECT); return f; }
 const UINT cfZone() { static const UINT f = RegisterClipboardFormatW(CFSTR_ZONEIDENTIFIER); return f; }
-const UINT cfUntrusted() { static const UINT f = RegisterClipboardFormatW(CFSTR_UNTRUSTEDDRAGDROP); return f; }
+// CFSTR_UNTRUSTEDDRAGDROP is not offered: it names a URL action, and Explorer then asks inside the drop whether files "from this website"
+// may be copied, or, with a value it does not know, answers "taken" and saves nothing. ZoneIdentifier says where the files come from.
 // Delayed content of the peer stays out of clipboard history, the cloud clipboard and clipboard monitors: Windows'
 // history service reads every format of a new clipboard at once, which would pull the peer's files and show the transfer
 // card on a copy alone, without any paste. Each is a DWORD 0; the monitor format's presence is the signal.
@@ -1105,6 +1123,8 @@ class PullDataObject final : public IDataObject, public IDataObjectAsyncCapabili
   }
   STDMETHODIMP_(ULONG) AddRef() override { return ULONG(InterlockedIncrement(&refs_)); }
   STDMETHODIMP_(ULONG) Release() override { const LONG left = InterlockedDecrement(&refs_); if (left == 0) delete this; return ULONG(left); }
+  // Somebody asked for the list or the data, or began a background copy.
+  bool used() const { return used_; }
 
   STDMETHODIMP GetData(FORMATETC* format, STGMEDIUM* medium) override {
     if (!format || !medium) return E_POINTER;
@@ -1116,12 +1136,14 @@ class PullDataObject final : public IDataObject, public IDataObjectAsyncCapabili
     if (FAILED(query)) return query;
     for (const auto& extra : tree_->extras) {
       if (extra.format != format->cfFormat) continue;
+      used_ = true;
       std::string failure; HGLOBAL memory = nullptr;
       try { memory = extra.render(failure); } catch (const std::exception& error) { failure = error.what(); } catch (...) { failure = "clipboard_transfer_failed"; }
       if (!memory) return failure == "clipboard_cancelled" || failure == "clipboard_changed" || failure == "clipboard_offer_expired" ? E_ABORT : hresultOfReason(failure.empty() ? "clipboard_transfer_failed" : failure);
       medium->tymed = TYMED_HGLOBAL; medium->hGlobal = memory; return S_OK;
     }
     if (format->cfFormat == cfContents() || format->cfFormat == cfDescriptor()) {
+      used_ = true;
       // The list: fixed, or (a deferred offer) asked for now and waited for.
       std::shared_ptr<const PullOffer::Impl::Listing> held; const std::vector<Item>* entries = &tree_->entries;
       const std::vector<int64_t>* mtimes = &tree_->mtimes; const std::vector<int64_t>* ordinals = &tree_->ordinalOfEntry;
@@ -1153,7 +1175,7 @@ class PullDataObject final : public IDataObject, public IDataObjectAsyncCapabili
     for (const auto& extra : tree_->extras) if (extra.format == format->cfFormat) return (format->tymed & TYMED_HGLOBAL) ? S_OK : DV_E_TYMED;
     if (!tree_->virtualFiles) return DV_E_FORMATETC;
     if (format->cfFormat == cfContents()) return (format->tymed & TYMED_ISTREAM) ? S_OK : DV_E_TYMED;
-    if (format->cfFormat == cfDescriptor() || format->cfFormat == cfPreferred() || format->cfFormat == cfZone() || format->cfFormat == cfUntrusted())
+    if (format->cfFormat == cfDescriptor() || format->cfFormat == cfPreferred() || format->cfFormat == cfZone())
       return (format->tymed & TYMED_HGLOBAL) ? S_OK : DV_E_TYMED;
     return DV_E_FORMATETC;
   }
@@ -1174,7 +1196,6 @@ class PullDataObject final : public IDataObject, public IDataObjectAsyncCapabili
       formats.push_back({CLIPFORMAT(cfContents()), nullptr, DVASPECT_CONTENT, -1, TYMED_ISTREAM});
       formats.push_back({CLIPFORMAT(cfPreferred()), nullptr, DVASPECT_CONTENT, -1, TYMED_HGLOBAL});
       formats.push_back({CLIPFORMAT(cfZone()), nullptr, DVASPECT_CONTENT, -1, TYMED_HGLOBAL});
-      formats.push_back({CLIPFORMAT(cfUntrusted()), nullptr, DVASPECT_CONTENT, -1, TYMED_HGLOBAL});
     }
     for (const auto& extra : tree_->extras) formats.push_back({extra.format, nullptr, DVASPECT_CONTENT, -1, TYMED_HGLOBAL});
     for (const UINT privacy : {cfNoMonitor(), cfNoHistory(), cfNoCloud()}) formats.push_back({CLIPFORMAT(privacy), nullptr, DVASPECT_CONTENT, -1, TYMED_HGLOBAL});
@@ -1187,7 +1208,7 @@ class PullDataObject final : public IDataObject, public IDataObjectAsyncCapabili
   // Asynchronous extraction: Explorer copies on a background thread and shows its own progress and cancel button.
   STDMETHODIMP SetAsyncMode(BOOL async) override { async_ = async != FALSE; return S_OK; }
   STDMETHODIMP GetAsyncMode(BOOL* async) override { if (!async) return E_POINTER; *async = TRUE; return S_OK; }
-  STDMETHODIMP StartOperation(IBindCtx*) override { if (!inOperation_) { inOperation_ = true; notify(true, S_OK); } return S_OK; }
+  STDMETHODIMP StartOperation(IBindCtx*) override { used_ = true; if (!inOperation_) { inOperation_ = true; notify(true, S_OK); } return S_OK; }
   STDMETHODIMP InOperation(BOOL* inOperation) override { if (!inOperation) return E_POINTER; *inOperation = inOperation_ ? TRUE : FALSE; return S_OK; }
   STDMETHODIMP EndOperation(HRESULT result, IBindCtx*, DWORD) override { if (inOperation_) { inOperation_ = false; notify(false, result); } return S_OK; }
 
@@ -1225,7 +1246,7 @@ class PullDataObject final : public IDataObject, public IDataObjectAsyncCapabili
     }
     GlobalUnlock(memory); return memory;
   }
-  std::shared_ptr<const VirtualTree> tree_; LONG refs_ = 1; bool async_ = true, inOperation_ = false;
+  std::shared_ptr<const VirtualTree> tree_; LONG refs_ = 1; bool async_ = true, inOperation_ = false; std::atomic<bool> used_{false};
 };
 }
 
@@ -1280,7 +1301,7 @@ std::shared_ptr<PullOffer> PullOffer::create(std::string offerId, std::vector<It
     return new PullStream(impl, ordinal);
   };
   tree->operation = [impl = offer->impl_](bool started) { if (impl->hooks.operation) impl->hooks.operation(started); };
-  tree->operationState = [impl = offer->impl_](bool started, HRESULT result) { if (impl->hooks.operationState) impl->hooks.operationState(started, result); };
+  tree->operationState = [impl = offer->impl_](bool started, HRESULT result) { impl->operation(started); if (impl->hooks.operationState) impl->hooks.operationState(started, result); };
   if (s.hdropOffered) {
     tree->extras.push_back({CF_HDROP, [impl = offer->impl_](std::string& failure) -> HGLOBAL {
       if (impl->options.refuseHdrop && impl->options.refuseHdrop()) { failure = "clipboard_cancelled"; return nullptr; }
@@ -1308,7 +1329,7 @@ std::shared_ptr<PullOffer> PullOffer::createDeferred(std::string offerId, PullHo
     return new PullStream(impl, ordinal);
   };
   tree->operation = [impl = offer->impl_](bool started) { if (impl->hooks.operation) impl->hooks.operation(started); };
-  tree->operationState = [impl = offer->impl_](bool started, HRESULT result) { if (impl->hooks.operationState) impl->hooks.operationState(started, result); };
+  tree->operationState = [impl = offer->impl_](bool started, HRESULT result) { impl->operation(started); if (impl->hooks.operationState) impl->hooks.operationState(started, result); };
   offer->object_ = new PullDataObject(tree);
   return offer;
 }
@@ -1334,6 +1355,22 @@ void PullOffer::failManifest(const std::string& reason) {
 void PullOffer::manifestProgress() { auto& s = *impl_; std::lock_guard lock(s.m); s.manifestHeard = std::chrono::steady_clock::now(); }
 void PullOffer::laneAlive() { auto& s = *impl_; std::lock_guard lock(s.m); s.laneHeard = std::chrono::steady_clock::now(); }
 bool PullOffer::deferredPending() const { std::lock_guard lock(impl_->m); return impl_->deferred && !impl_->listed; }
+std::string PullOffer::awaitList(std::chrono::milliseconds limit) {
+  std::string failure;
+  return impl_->manifest(failure, std::chrono::steady_clock::now() + limit) ? std::string() : failure.empty() ? std::string("clipboard_transfer_failed") : failure;
+}
+bool PullOffer::listed(std::vector<Item>& entries, std::vector<int64_t>& mtimeMs) const {
+  std::lock_guard lock(impl_->m);
+  if (!impl_->listing) return false;
+  entries = impl_->listing->entries; mtimeMs = impl_->listing->mtimes; return true;
+}
+bool PullOffer::realFiles() const { std::lock_guard lock(impl_->m); return impl_->hdropOffered; }
+std::string PullOffer::prepareRealFiles(std::optional<std::chrono::milliseconds> limit) {
+  std::shared_ptr<RenderJob> staged; std::string failure;
+  if (!realFiles()) return "unsupported_clipboard_format";
+  const auto until = limit ? std::optional(std::chrono::steady_clock::now() + *limit) : std::nullopt;
+  return impl_->stagedCopy(staged, failure, until) ? std::string() : failure.empty() ? std::string("clipboard_transfer_failed") : failure;
+}
 std::shared_ptr<PullOffer> PullOffer::createContent(std::string offerId, const std::string& format, std::vector<Item> items, PullHooks hooks, PullTimeouts timeouts, PullRenderPolicy renderPolicy) {
   require(!renderPolicy.synchronous||bool(renderPolicy.allowed),"clipboard_transfer_failed");
   require(!offerId.empty() && !items.empty() && items.size() <= 3, "clipboard_entry_count_limit");
@@ -1406,9 +1443,18 @@ bool PullOffer::rendering() const { std::lock_guard lock(impl_->m); return !impl
 size_t PullOffer::fileCount() const { return impl_->fileEntry.size(); }
 uint64_t PullOffer::totalBytes() const { return impl_->total; }
 IDataObject* PullOffer::dataObject() { object_->AddRef(); return object_; }
+bool PullOffer::used() const { return static_cast<const PullDataObject*>(object_)->used(); }
 uint64_t PullOffer::deliveredBytes() const { std::lock_guard lock(impl_->m); return impl_->delivered; }
 uint64_t PullOffer::consumedBytes() const { std::lock_guard lock(impl_->m); return impl_->consumed; }
-bool PullOffer::reading() const { std::lock_guard lock(impl_->m); return impl_->readers > 0; }
+bool PullOffer::reading() const {
+  const auto& s = *impl_; std::lock_guard lock(impl_->m);
+  if (s.dead) return false;
+  if (s.waiters > 0) return true;
+  if (s.lastRead == std::chrono::steady_clock::time_point{}) return false;
+  const auto quiet = std::chrono::steady_clock::now() - s.lastRead;
+  return s.operated ? s.operations > 0 && quiet < std::chrono::minutes(5) : s.consumed < s.total && quiet < std::chrono::seconds(10);
+}
+std::chrono::steady_clock::time_point PullOffer::lastRead() const { std::lock_guard lock(impl_->m); return impl_->lastRead; }
 
 void PullOffer::deliver(uint64_t rangeId, uint64_t offset, const std::vector<uint8_t>& bytes) {
   auto& s = *impl_; std::vector<Impl::Call> calls;

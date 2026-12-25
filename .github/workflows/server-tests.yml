@@ -6,13 +6,14 @@
 # image is built from (the FROM line of server/Dockerfile), once as an
 # ordinary account and once as root, because some tests need one and some the
 # other. tools/oss/server-tests-linux.sh makes the certificates the TLS tests
-# ask for and runs it. A third job builds the server's image and looks at a
+# ask for and runs it. Each account's run is four jobs side by side, each a
+# quarter of the test files. Another job builds the server's image and looks at a
 # stream while that server is updated and restarted under it
 # (tools/oss/stream-carry-docker.sh). Nothing is built for release and nothing
 # is published.
 #
 # Runs for every push to main and every pull request that changes the server
-# or this test's own files, and by hand (Run workflow). About 14 minutes.
+# or this test's own files, and by hand (Run workflow). About 7 minutes.
 name: Server tests
 
 on:
@@ -45,7 +46,7 @@ defaults:
 
 jobs:
   test:
-    name: Server tests (${{ matrix.account }})
+    name: Server tests (${{ matrix.account }}, ${{ matrix.part }})
     runs-on: ubuntu-24.04
     timeout-minutes: 90
     permissions:
@@ -54,8 +55,10 @@ jobs:
       fail-fast: false
       matrix:
         account: [ordinary, root]
+        part: [1/4, 2/4, 3/4, 4/4]
     env:
       ACCOUNT: ${{ matrix.account }}
+      PART: ${{ matrix.part }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -78,13 +81,13 @@ jobs:
           user=(--user "$(id -u):$(id -g)")
           [ "$ACCOUNT" = root ] && user=()
           status=0
-          docker run --rm "${user[@]}" -e HOME=/tmp -e NO_COLOR=1 -v "$PWD:/src" -w /src multitap-server-test bash tools/oss/server-tests-linux.sh > "$RUNNER_TEMP/server-tests.log" 2>&1 || status=$?
+          docker run --rm "${user[@]}" -e HOME=/tmp -e NO_COLOR=1 -v "$PWD:/src" -w /src multitap-server-test bash tools/oss/server-tests-linux.sh "$PART" > "$RUNNER_TEMP/server-tests.log" 2>&1 || status=$?
           echo '::group::Full log'
           cat "$RUNNER_TEMP/server-tests.log"
           echo '::endgroup::'
           tail -n 12 "$RUNNER_TEMP/server-tests.log"
           {
-            echo "Server tests as the $ACCOUNT account (exit $status)"
+            echo "Server tests as the $ACCOUNT account, part $PART (exit $status)"
             echo '```'
             grep -E '^ℹ (tests|pass|fail|cancelled|skipped|duration_ms) ' "$RUNNER_TEMP/server-tests.log" || true
             echo '```'

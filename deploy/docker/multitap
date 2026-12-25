@@ -913,9 +913,9 @@ restore() {
 # which Compose makes before it stops and removes the old one. What is left for
 # the time in between is the copy of the data at rest and the start.
 #
-# A file of a release, within a minute: a connection that hangs must not hold the update.
+# A file of a release, within a minute and a half: a connection that hangs must not hold the update. A passing answer of GitHub (503) is asked again.
 release_file() { # release_file <release> <path in the repository> <file to write>
-  curl -fsSL --connect-timeout 10 --max-time 60 "https://raw.githubusercontent.com/$REPOSITORY/v$1/$2" -o "$3"
+  curl -fsSL --retry 3 --retry-max-time 30 --connect-timeout 10 --max-time 60 "https://raw.githubusercontent.com/$REPOSITORY/v$1/$2" -o "$3"
 }
 # The new release's app and Host setup files, put into the volume with its own
 # image (src/download-bundle.mjs): its first start would copy and check them all

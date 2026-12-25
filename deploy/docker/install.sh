@@ -224,7 +224,7 @@ install_docker() {
   local repo_os=debian
   [ "$OS_ID" = ubuntu ] && repo_os=ubuntu
   install -m 0755 -d /etc/apt/keyrings
-  if [ -n "$OS_CODENAME" ] && curl -fsSL "https://download.docker.com/linux/$repo_os/gpg" -o /etc/apt/keyrings/docker.asc; then
+  if [ -n "$OS_CODENAME" ] && curl -fsSL --retry 3 --retry-max-time 30 "https://download.docker.com/linux/$repo_os/gpg" -o /etc/apt/keyrings/docker.asc; then
     chmod a+r /etc/apt/keyrings/docker.asc
     echo "deb [arch=amd64 signed-by=/etc/apt/keyrings/docker.asc] https://download.docker.com/linux/$repo_os $OS_CODENAME stable" \
       > /etc/apt/sources.list.d/docker.list
@@ -294,7 +294,7 @@ fetch() { # fetch <repository path> <destination>
   if [ -n "${MULTITAP_LOCAL:-}" ]; then
     cp "$MULTITAP_LOCAL/$(basename "$1")" "$2"
   else
-    curl -fsSL "https://raw.githubusercontent.com/$REPOSITORY/v$VERSION/$1" -o "$2" || fail "$(t "$1 파일을 받지 못했어요." "Could not download $1.")"
+    curl -fsSL --retry 3 --retry-max-time 30 "https://raw.githubusercontent.com/$REPOSITORY/v$VERSION/$1" -o "$2" || fail "$(t "$1 파일을 받지 못했어요." "Could not download $1.")"
   fi
 }
 

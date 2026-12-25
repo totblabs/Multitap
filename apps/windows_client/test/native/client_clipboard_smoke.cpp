@@ -324,6 +324,52 @@ void servedSelection(const fs::path& root){
   require(servingReads.size()==4);for(const bool foreign:servingReads)require(foreign);
   call("closeOffers");fs::remove_all(root/L"served-state");fs::remove_all(source);
 }
+// file-drop-v1: files dropped on the picture are walked and read like a copy that is pasted, whatever the clipboard holds, and end apart
+// from the copies.
+void droppedFiles(const fs::path& root){
+  const auto source=root/L"dropped-source";fs::create_directories(source/L"폴더"/L"빈 폴더");
+  write(source/L"폴더"/L"안쪽.txt",{'a','b','c'});write(source/L"한 파일.bin",{1,2,3,4});
+  clip::Snapshot board;board.owner=reinterpret_cast<HWND>(static_cast<uintptr_t>(0x20));board.sequence=7;multitap::ClientClipboardAccess access;int reads=0;
+  access.read=[&](HWND,bool,bool){++reads;return board;};access.readFormats=[&](HWND,const clip::ReadOptions&){++reads;return board;};
+  access.sequence=[&]{return board.sequence;};access.owner=[&]{return board.owner;};
+  const HWND window=messageWindow(L"QA drops");
+  {
+    multitap::ClientClipboardState state(root/L"dropped-state",access);std::string scope="qa-drops";
+    const auto call=[&](const char* method,M fields=M{}){fields[V("owner")]=V(scope);return state.Run(method,fields,window);};
+    const auto serve=[&](const char* method,M fields=M{}){fields[V("owner")]=V(scope);return state.Serve(method,fields,window);};
+    const auto keep=[&](const std::string& id,int64_t token){state.Pull("keepDrop",M{{V("owner"),V(scope)},{V("offerId"),V(id)},{V("token"),V(token)}});};
+    const auto walk=[&](const std::string& id){return std::get<M>(serve("manifestWalk",M{{V("offerId"),V(id)},{V("walk"),V("walk-"+id)}}));};
+    const auto openAt=[&](const std::string& id,int64_t index){return std::get<int64_t>(serve("pullOpen",M{{V("offerId"),V(id)},{V("index"),V(index)},{V("offset"),V(int64_t(0))}}));};
+    const auto token=state.HoldDrop({source/L"폴더",source/L"한 파일.bin"});
+    rejects([&]{keep("drop-0",token);});rejects([&]{keep("pullc-1",token);});rejects([&]{keep("drop-1",token+1);});
+    keep("drop-1",token);rejects([&]{keep("drop-2",token);});  // one name for one drop
+    const auto listed=walk("drop-1");const auto items=std::get<flutter::EncodableList>(listed.at(V("items")));
+    require(items.size()==4&&std::get<int64_t>(listed.at(V("tops")))==2);
+    size_t inside=99,ordinal=0;for(const auto& value:items){const auto& item=std::get<M>(value);if(std::get<std::string>(item.at(V("kind")))!="file")continue;if(std::get<std::string>(item.at(V("name")))=="폴더/안쪽.txt")inside=ordinal;++ordinal;}
+    require(ordinal==2&&inside<2);
+    // Something is copied on this PC meanwhile: the copies that wait leave, the drop stays and its files open.
+    board.sequence=8;require(std::get<flutter::EncodableList>(call("dropOffers")).empty());
+    require(openAt("drop-1",int64_t(inside))==3&&std::get<std::vector<uint8_t>>(serve("pullRead",M{{V("length"),V(int32_t(3))}}))==std::vector<uint8_t>({'a','b','c'}));serve("pullClose");
+    require(reads==0);  // nothing of it asked the clipboard
+    // One the desktop did not take is over; the others go on.
+    const auto other=state.HoldDrop({source/L"한 파일.bin"});keep("drop-2",other);
+    state.Pull("releaseDrop",M{{V("owner"),V(scope)},{V("offerId"),V(std::string("drop-1"))}});rejects([&]{walk("drop-1");});rejects([&]{openAt("drop-1",0);});
+    require(std::get<flutter::EncodableList>(walk("drop-2").at(V("items"))).size()==1&&openAt("drop-2",0)==4);serve("pullClose");
+    // The latest few that nobody named, and the latest few offers.
+    constexpr int most=int(clip::maxKeptDrops);
+    std::vector<int64_t> held;for(int i=0;i<=most;++i)held.push_back(state.HoldDrop({source/L"한 파일.bin"}));
+    rejects([&]{keep("drop-3",held[0]);});for(int i=1;i<=most;++i)keep("drop-"+std::to_string(2+i),held[size_t(i)]);
+    require(openAt("drop-2",0)==4);serve("pullClose");  // being read, it stays although it is the oldest
+    rejects([&]{walk("drop-3");});for(int i=2;i<=most;++i)walk("drop-"+std::to_string(2+i));
+    // The next session on this window counts from one again.
+    call("closeOffers");rejects([&]{walk("drop-6");});scope="qa-drops-next";
+    keep("drop-1",state.HoldDrop({source/L"폴더"}));require(std::get<flutter::EncodableList>(walk("drop-1").at(V("items"))).size()==3);
+    // Gone since it was dropped: the list says so, as for a copy.
+    keep("drop-2",state.HoldDrop({source/L"없음.txt"}));rejects([&]{walk("drop-2");});
+    call("closeOffers");
+  }
+  DestroyWindow(window);fs::remove_all(root/L"dropped-state");fs::remove_all(source);
+}
 // Through the channel as the application runs it: the capture on the clipboard thread, the paste's walk on the file-serving thread,
 // which reads what the clipboard names now with a window of its own thread.
 void channelServeWindow(const fs::path& root){
@@ -912,6 +958,7 @@ int wmain(int argc,wchar_t** argv){try{
   flatChunkSizes(root);
   claimBeforeCommit(root);
   onPasteCapture(root);
+  droppedFiles(root);
   servedSelection(root);
   channelServeWindow(root);
   stagingStops(root);

@@ -5,6 +5,7 @@
 import { el, button, icon, panel, facts, disable, date, bytes } from './dom.js';
 import { messages } from './labels.js';
 import { announceFirst, announcements, everyoneAudience } from './notices.js';
+import { autoRow } from './system.js';
 import { t } from './i18n.js';
 import { commandBox } from '../proxmox-shell-setup.js';
 
@@ -75,7 +76,10 @@ function exportPanel(ctx, status) {
     fresh ? el('div', { class: 'backup-download' }, el('div', {}, el('strong', {}, fresh.filename), el('small', {}, t('backup.33', { bytes: bytes(fresh.size) }))),
       el('a', { class: 'button secondary', href: downloadHref(fresh), download: fresh.filename }, icon('download'), t('backup.34'))) : null,
     last?.at ? facts([[t('backup.35'), date(last.at), [last.actor, Number.isFinite(last.size) ? bytes(last.size) : null].filter(Boolean).join(' · ') || null]]) : null,
-    el('div', { class: 'backup-actions' }, make));
+    el('div', { class: 'backup-actions' }, make),
+    // backup-reminder-v1: what 홈 says about a server without a backup file. An older server has no such switch.
+    typeof status?.export?.elsewhere === 'boolean' ? el('div', { class: 'row-list' }, autoRow(ctx, { name: 'backupElsewhere', iconName: 'server', title: t('backup.elsewhereTitle'), text: t('backup.elsewhereText'), auto: { enabled: status.export.elsewhere }, path: '/backup/elsewhere',
+      taken: view => { status.export.elsewhere = view.enabled; if (ctx.state.serverInfo?.backup) ctx.state.serverInfo.backup.elsewhere = view.enabled; } })) : null);
 }
 
 // ---- restoring -----------------------------------------------------------

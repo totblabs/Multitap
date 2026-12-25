@@ -53,6 +53,12 @@ const clipboardPullQueueDepth = 4;
 const clipboardDeferredHeader = 'X-Multitap-Clipboard-Deferred';
 const clipboardDeferredHeaderValue = '1';
 
+/// Files dropped on the picture (on top of the deferred manifest): clipboard.drop hands them over with the place, and the desktop asks
+/// for their list and their bytes as a paste does. docs/remote-session-protocol.md, "Dropped files".
+const clipboardDropHeader = 'X-Multitap-Clipboard-Drop';
+const clipboardDropHeaderValue = '1';
+const clipboardDropProtocol = 'file-drop-v1';
+
 /// This client takes a pair's clipboard.ready policy as its own (so a grant the administrator widens during the
 /// stream applies when the relay replaces the pair). A client without it intersected the ready with the stream's
 /// start and would refuse what the Host is then allowed to offer, so the relay widens only where it is sent.

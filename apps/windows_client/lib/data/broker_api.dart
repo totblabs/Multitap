@@ -116,11 +116,14 @@ Duration powerActionLimit(String action, {bool pc = false}) =>
     : const Duration(minutes: 2);
 
 /// The failure a finished VM power task stands for. Proxmox says in these
-/// words that Windows did not shut down and the VM was left running.
-String powerTaskFailure(String? exitStatus) =>
-    exitStatus != null && exitStatus.startsWith('VM quit/powerdown failed')
-    ? 'power_windows_still_on'
-    : 'power_task_failed';
+/// words that Windows did not shut down and the VM was left running. That
+/// the graphics card had no share for the VM is the server's own word.
+String powerTaskFailure(String? exitStatus) => switch (exitStatus) {
+  final String said when said.startsWith('VM quit/powerdown failed') =>
+    'power_windows_still_on',
+  'graphics_card_refused' => 'power_no_graphics',
+  _ => 'power_task_failed',
+};
 
 /// The code a failed power task is recorded with: a local PC's wake result
 /// as itself, anything else as the generic failure (a VM's exit status is
@@ -303,6 +306,8 @@ class BrokerException implements Exception {
       l10n.couldntCheckVmsPowerState,
     'power_task_failed' => l10n.couldntFinishPowerActionRefresh,
     'power_windows_still_on' => l10n.windowsDidntShutDownStillOn,
+    'power_no_graphics' => l10n.powerNoGraphicsShare,
+    'too_many_power_attempts' => l10n.tooManyAttemptsTryAgain,
     'power_task_unknown' || 'power_task_timeout' =>
       l10n.powerActionsResultIsntConfirmed,
     'proxmox_settings_changed' =>
