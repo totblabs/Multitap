@@ -51,3 +51,54 @@ test('절전하지 않기 says 켜짐 or 꺼짐 for a PC that is on, and 알 수
     assert.ok([...f.content.querySelectorAll('.dt-main th, .dt-main dt, .dt-main td, .dt-main span')].some(node => node.textContent === '절전하지 않기'), id + ': the row is named');
   }
 });
+
+// The same row changes it (PUT /desktops/:id/awake): one button beside the word while the PC's Host holds a
+// choice, none while nothing is known. What the row says afterwards is what the server's list says.
+test('절전하지 않기 is turned on and off from its row, says what happened, and offers nothing while it is unknown', async t => {
+  const { user, inventory } = workspaceFixture();
+  inventory.desktops.push({ ...pc('pc-turn', '바꿀 PC', { server: true, relays: 0, network: 'known' }), awake: false }, { ...pc('pc-unknown', '꺼진 PC', { server: true, relays: 0, network: 'known' }), awake: null });
+  inventory.fixtureHosts.push({ desktopId: 'pc-turn', hostId: '00000000-0000-4000-8000-000000000301', version: '1.1.101' }, { desktopId: 'pc-unknown', hostId: '00000000-0000-4000-8000-000000000302', version: '1.1.101' });
+  let refuse = null, held = null;
+  const f = await loadAdmin(t, 'awake-turn', user, inventory, { respond: async (url, options) => {
+    if (!url.endsWith('/desktops/pc-turn/awake')) return null;
+    assert.equal(options.method, 'PUT');
+    if (held) await held;
+    if (refuse) return { ok: false, status: refuse.status, json: async () => ({ error: { code: refuse.code } }) };
+    const enabled = JSON.parse(options.body).enabled;
+    inventory.desktops.find(d => d.id === 'pc-turn').awake = enabled;
+    return { ok: true, status: 200, json: async () => ({ ok: true, awake: enabled }) };
+  } });
+  const row = () => f.content.querySelector('.dt-main .awake-row'), word = () => f.content.querySelector('.dt-main .awake-fact').textContent, turn = () => f.content.querySelector('.dt-main [data-awake-turn]');
+  const said = () => { const node = document.querySelector('#notice'); return node.hidden ? null : { text: node.querySelector('.notice-text').textContent, error: node.className === 'is-error' }; };
+  const press = async () => { turn().dispatchEvent(new f.window.Event('click')); await f.settle(); };
+  f.navigate('desktops'); await f.settle();
+  f.pickVm('pc-unknown'); await f.settle();
+  assert.equal(word(), '알 수 없음'); assert.equal(turn(), null, 'nothing to press while nothing is known');
+  f.pickVm('pc-turn'); await f.settle();
+  assert.ok(row()); assert.equal(word(), '꺼짐');
+  assert.equal(turn().textContent, '켜기'); assert.equal(turn().getAttribute('aria-label'), '절전하지 않기 켜기'); assert.equal(turn().getAttribute('data-awake-turn'), 'on');
+  await press();
+  assert.deepEqual(f.writes.filter(w => w.path.endsWith('/awake')), [{ path: '/api/v1/admin/desktops/pc-turn/awake', data: { enabled: true } }]);
+  assert.equal(word(), '켜짐'); assert.equal(turn().textContent, '끄기'); assert.equal(turn().getAttribute('aria-label'), '절전하지 않기 끄기');
+  assert.deepEqual(said(), { text: '바꿀 PC: 절전하지 않기를 켰어요.', error: false });
+  await press();
+  assert.equal(word(), '꺼짐'); assert.deepEqual(said(), { text: '바꿀 PC: 절전하지 않기를 껐어요.', error: false });
+  assert.deepEqual(f.writes.filter(w => w.path.endsWith('/awake')).map(w => w.data.enabled), [true, false]);
+  // A refusal: its words, and the row keeps what the PC holds.
+  for (const [code, status, words] of [['pc_awake_no_answer', 504, 'PC의 Host가 답하지 않았어요. 잠시 뒤 다시 해 보세요.'], ['pc_awake_refused', 409, 'PC가 바꾸지 못했어요. 까닭은 기록에 남았어요.'], ['pc_awake_unavailable', 409, 'PC가 켜져 있고 Host가 1.1.101 이상일 때 바꿀 수 있어요.']]) {
+    refuse = { code, status };
+    await press();
+    assert.deepEqual(said(), { text: words, error: true }, code);
+    assert.equal(word(), '꺼짐', code); assert.equal(turn().disabled, false, code);
+  }
+  refuse = null;
+  // While one request is under way the button says so and a second press asks nothing.
+  let release; held = new Promise(resolve => { release = resolve; });
+  const before = f.writes.filter(w => w.path.endsWith('/awake')).length;
+  turn().dispatchEvent(new f.window.Event('click')); await f.settle();
+  assert.equal(turn().disabled, true); assert.equal(turn().textContent, '바꾸는 중…');
+  turn().dispatchEvent(new f.window.Event('click')); await f.settle();
+  assert.equal(f.writes.filter(w => w.path.endsWith('/awake')).length, before + 1, 'one request at a time');
+  release(); held = null; await f.settle();
+  assert.equal(word(), '켜짐'); assert.equal(turn().disabled, false);
+});
