@@ -155,6 +155,8 @@ class MainActivity : FlutterActivity() {
     private var printer: AndroidPrint? = null
     private var drive: AndroidDrive? = null
     private var clipboard: AndroidClipboard? = null
+    // phone-share-v1: files another app shared, until a desktop took them (AndroidShare.kt).
+    private var share: AndroidShare? = null
     private var network: AndroidNetwork? = null
     private var penInput: PenInputPlugin? = null
     private var sessionForeground = false
@@ -292,7 +294,12 @@ class MainActivity : FlutterActivity() {
         AndroidEarlierEnds(applicationContext, engine)
         AndroidDisplay(this, engine)
         clipboard?.dispose()
-        clipboard = AndroidClipboard(this, engine)
+        share?.dispose()
+        val shares = AndroidShare(this, engine)
+        share = shares
+        val board = AndroidClipboard(this, engine, shares::files, shares::sweep)
+        clipboard = board
+        shares.held = board::holds
         network = AndroidNetwork(this, engine)
         update?.dispose()
         update = AndroidUpdate(this, engine)
@@ -442,6 +449,15 @@ class MainActivity : FlutterActivity() {
         // An install confirmation that arrived while the person was in another app.
         update?.resumed()
     }
+    // A share (ShareActivity) that began or found this activity; an activity Android makes anew gets its old intent again.
+    override fun onCreate(savedInstanceState: Bundle?) {
+        super.onCreate(savedInstanceState)
+        if (savedInstanceState == null) share?.receive(intent)
+    }
+    override fun onNewIntent(intent: Intent) {
+        super.onNewIntent(intent)
+        share?.receive(intent)
+    }
     // Visible or not (onPause alone is still visible: a dialog, split screen).
     override fun onStart() {
         super.onStart()
@@ -494,6 +510,8 @@ class MainActivity : FlutterActivity() {
         drive = null
         clipboard?.dispose()
         clipboard = null
+        share?.dispose()
+        share = null
         AndroidRemoteSessionService.detachDisconnectBridge(disconnectBridgeToken)
         disconnectBridgeToken = null
         sessionForeground = false
@@ -519,6 +537,7 @@ class MainActivity : FlutterActivity() {
     override fun onActivityResult(requestCode: Int, resultCode: Int, data: Intent?) {
         // The folder picker of a shared folder (AndroidDrive); everything else is Flutter's.
         if (drive?.activityResult(requestCode, resultCode, data) == true) return
+        if (share?.activityResult(requestCode, resultCode, data) == true) return
         super.onActivityResult(requestCode, resultCode, data)
     }
     override fun onRequestPermissionsResult(requestCode: Int, permissions: Array<out String>, grantResults: IntArray) {

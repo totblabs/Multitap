@@ -80,7 +80,7 @@ class _Clipboard extends ClipboardSession {
     notifyListeners();
   }
   @override
-  Future<void> dropFiles(int token, {required double x, required double y, String? track}) async =>
+  Future<void> dropFiles(int token, {required double x, required double y, String? track, void Function(bool taken)? ended}) async =>
       drops.add((token, x, y, track));
   @override
   Future<void> close({String reason = 'clipboard_transport_closed'}) async {}

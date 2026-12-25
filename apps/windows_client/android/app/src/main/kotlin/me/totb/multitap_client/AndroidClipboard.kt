@@ -25,9 +25,10 @@ import java.security.SecureRandom
  *
  * A VM copy arrives through ClipboardReceive: text, or the plain text of rich text.
  * The on-paste pair's offers (files, large copies) are refused: this side keeps
- * none, so withdrawing or closing them is nothing to do.
+ * none of the clipboard's, so withdrawing them is nothing to do. Files shared to
+ * this app go out through AndroidClipboardFiles: [shared] gives what a token stands for.
  */
-class AndroidClipboard(context: Context, engine: FlutterEngine) {
+class AndroidClipboard internal constructor(context: Context, engine: FlutterEngine, shared: (Int) -> SharedFiles?, released: () -> Unit) {
     private val text = context.applicationContext
     private val clipboard = context.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
     private val channel = MethodChannel(engine.dartExecutor.binaryMessenger, "multitap/clipboard")
@@ -41,6 +42,7 @@ class AndroidClipboard(context: Context, engine: FlutterEngine) {
     private val random = SecureRandom()
     private var watching: String? = null
     private var focused = true
+    private val files = AndroidClipboardFiles(channel, shared, released)
     private val listener = ClipboardManager.OnPrimaryClipChangedListener { observe() }
 
     init {
@@ -50,8 +52,12 @@ class AndroidClipboard(context: Context, engine: FlutterEngine) {
     /** The activity ends (or gets another engine): no listener outlives it. */
     fun dispose() {
         stopWatching()
+        files.dispose()
         channel.setMethodCallHandler(null)
     }
+
+    /** A desktop may still ask for these shared files. */
+    internal fun holds(shared: SharedFiles) = files.holds(shared)
 
     /** The activity's window focus: a return to the app looks for a change. */
     fun focusChanged(hasFocus: Boolean) {
@@ -91,6 +97,7 @@ class AndroidClipboard(context: Context, engine: FlutterEngine) {
         try {
             val next = call.argument<String>("owner") ?: throw IllegalArgumentException()
             require(next.length in 1..100)
+            if (files.call(call, next, result)) return
             when (call.method) {
                 "watch" -> {
                     if (call.argument<Boolean>("enabled") == true) {
@@ -175,11 +182,12 @@ class AndroidClipboard(context: Context, engine: FlutterEngine) {
                     if (owner == next) { source = null; receiving = null; request = null; owner = null }
                     result.success(null)
                 }
+                "pullShutdown", "closeOffers" -> { files.end(next); result.success(null) }
                 // The on-paste pair: this side publishes no offers, so there is
-                // nothing to supersede, abort, retire, withdraw or close.
-                "pullSupersede", "pullAbort", "pullRetire", "withdrawOffer", "pullShutdown", "pullClose", "closeOffers" -> result.success(null)
+                // nothing to supersede, abort, retire or withdraw.
+                "pullSupersede", "pullAbort", "pullRetire", "withdrawOffer" -> result.success(null)
                 "dropOffers" -> result.success(emptyList<String>())
-                "publishOffer", "publishPendingOffer", "pullOpen" -> result.error("unsupported_clipboard_format", null, null)
+                "publishOffer", "publishPendingOffer" -> result.error("unsupported_clipboard_format", null, null)
                 else -> result.notImplemented()
             }
         } catch (_: Exception) { result.error("clipboard_transfer_failed", MultitapText.get(text, R.string.clipboard_check_failed), null) }

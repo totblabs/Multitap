@@ -11635,4 +11635,57 @@ class AppLocalizationsKo extends AppLocalizations {
   @override
   String get dropProgramTakesSmallFiles =>
       '이 프로그램에는 큰 파일이나 폴더를 바로 놓을 수 없어요. 폴더나 바탕 화면에 놓은 뒤 여세요.';
+
+  @override
+  String sharedPictures(num count) {
+    return '사진 $count장';
+  }
+
+  @override
+  String sharedFiles(num count) {
+    return '파일 $count개';
+  }
+
+  @override
+  String get sharedChoosePlace => '놓을 곳 고르기';
+
+  @override
+  String get sharedTapPlace => '파일을 놓을 곳을 누르세요';
+
+  @override
+  String sharedOpenDesktop(Object items) {
+    return '보낼 데스크톱을 여세요 · $items';
+  }
+
+  @override
+  String get sharedSending => '보내는 중';
+
+  @override
+  String sharedSendingPercent(Object percent) {
+    return '보내는 중 $percent%';
+  }
+
+  @override
+  String get sharedTextCopied => '복사했어요. 데스크톱에서 붙여넣으세요.';
+
+  @override
+  String get sharedNothing => '보낼 수 있는 파일이 없어요';
+
+  @override
+  String get sharedTooMany => '한 번에 1,000개까지 보낼 수 있어요';
+
+  @override
+  String get sharedNoPicker => '사진 앱을 열지 못했어요';
+
+  @override
+  String get sharedNoSpace => '휴대폰 저장 공간이 부족해서 보내지 못했어요';
+
+  @override
+  String get sharedCantRead => '파일을 읽지 못했어요. 다시 공유해 주세요.';
+
+  @override
+  String get sharedPutAway => '보내지 않기';
+
+  @override
+  String get sendPhotosVideos => '사진·동영상 보내기';
 }

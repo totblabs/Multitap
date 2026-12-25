@@ -3328,5 +3328,20 @@
   "dropPlaceTakesNoFiles": "This place doesn’t take files. Drop them on a folder or the desktop.",
   "couldntDropFiles": "Couldn’t drop the files. Try dropping them again.",
   "dropDesktopBusy": "The desktop is still busy. Try dropping them again in a moment.",
-  "dropProgramTakesSmallFiles": "This program can’t take large files or folders directly. Drop them in a folder or on the desktop, then open them there."
+  "dropProgramTakesSmallFiles": "This program can’t take large files or folders directly. Drop them in a folder or on the desktop, then open them there.",
+  "sharedPictures": "{count, plural, =1{1 photo} other{{count} photos}}",
+  "sharedFiles": "{count, plural, =1{1 file} other{{count} files}}",
+  "sharedChoosePlace": "Choose where",
+  "sharedTapPlace": "Tap where the files should go",
+  "sharedOpenDesktop": "Open the desktop · {items}",
+  "sharedSending": "Sending",
+  "sharedSendingPercent": "Sending {percent}%",
+  "sharedTextCopied": "Copied. Paste it on the desktop.",
+  "sharedNothing": "There’s no file to send",
+  "sharedTooMany": "You can send up to 1,000 files at a time",
+  "sharedNoPicker": "Couldn’t open your photos",
+  "sharedNoSpace": "Couldn’t send it: this phone is out of storage",
+  "sharedCantRead": "Couldn’t read the file. Share it again.",
+  "sharedPutAway": "Don’t send",
+  "sendPhotosVideos": "Send photos and videos"
 }

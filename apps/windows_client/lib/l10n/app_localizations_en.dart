@@ -12497,4 +12497,69 @@ class AppLocalizationsEn extends AppLocalizations {
   @override
   String get dropProgramTakesSmallFiles =>
       'This program can’t take large files or folders directly. Drop them in a folder or on the desktop, then open them there.';
+
+  @override
+  String sharedPictures(num count) {
+    String _temp0 = intl.Intl.pluralLogic(
+      count,
+      locale: localeName,
+      other: '$count photos',
+      one: '1 photo',
+    );
+    return '$_temp0';
+  }
+
+  @override
+  String sharedFiles(num count) {
+    String _temp0 = intl.Intl.pluralLogic(
+      count,
+      locale: localeName,
+      other: '$count files',
+      one: '1 file',
+    );
+    return '$_temp0';
+  }
+
+  @override
+  String get sharedChoosePlace => 'Choose where';
+
+  @override
+  String get sharedTapPlace => 'Tap where the files should go';
+
+  @override
+  String sharedOpenDesktop(Object items) {
+    return 'Open the desktop · $items';
+  }
+
+  @override
+  String get sharedSending => 'Sending';
+
+  @override
+  String sharedSendingPercent(Object percent) {
+    return 'Sending $percent%';
+  }
+
+  @override
+  String get sharedTextCopied => 'Copied. Paste it on the desktop.';
+
+  @override
+  String get sharedNothing => 'There’s no file to send';
+
+  @override
+  String get sharedTooMany => 'You can send up to 1,000 files at a time';
+
+  @override
+  String get sharedNoPicker => 'Couldn’t open your photos';
+
+  @override
+  String get sharedNoSpace => 'Couldn’t send it: this phone is out of storage';
+
+  @override
+  String get sharedCantRead => 'Couldn’t read the file. Share it again.';
+
+  @override
+  String get sharedPutAway => 'Don’t send';
+
+  @override
+  String get sendPhotosVideos => 'Send photos and videos';
 }

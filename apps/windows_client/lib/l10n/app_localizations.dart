@@ -20108,6 +20108,96 @@ abstract class AppLocalizations {
   /// In ko, this message translates to:
   /// **'이 프로그램에는 큰 파일이나 폴더를 바로 놓을 수 없어요. 폴더나 바탕 화면에 놓은 뒤 여세요.'**
   String get dropProgramTakesSmallFiles;
+
+  /// No description provided for @sharedPictures.
+  ///
+  /// In ko, this message translates to:
+  /// **'사진 {count}장'**
+  String sharedPictures(num count);
+
+  /// No description provided for @sharedFiles.
+  ///
+  /// In ko, this message translates to:
+  /// **'파일 {count}개'**
+  String sharedFiles(num count);
+
+  /// No description provided for @sharedChoosePlace.
+  ///
+  /// In ko, this message translates to:
+  /// **'놓을 곳 고르기'**
+  String get sharedChoosePlace;
+
+  /// No description provided for @sharedTapPlace.
+  ///
+  /// In ko, this message translates to:
+  /// **'파일을 놓을 곳을 누르세요'**
+  String get sharedTapPlace;
+
+  /// No description provided for @sharedOpenDesktop.
+  ///
+  /// In ko, this message translates to:
+  /// **'보낼 데스크톱을 여세요 · {items}'**
+  String sharedOpenDesktop(Object items);
+
+  /// No description provided for @sharedSending.
+  ///
+  /// In ko, this message translates to:
+  /// **'보내는 중'**
+  String get sharedSending;
+
+  /// No description provided for @sharedSendingPercent.
+  ///
+  /// In ko, this message translates to:
+  /// **'보내는 중 {percent}%'**
+  String sharedSendingPercent(Object percent);
+
+  /// No description provided for @sharedTextCopied.
+  ///
+  /// In ko, this message translates to:
+  /// **'복사했어요. 데스크톱에서 붙여넣으세요.'**
+  String get sharedTextCopied;
+
+  /// No description provided for @sharedNothing.
+  ///
+  /// In ko, this message translates to:
+  /// **'보낼 수 있는 파일이 없어요'**
+  String get sharedNothing;
+
+  /// No description provided for @sharedTooMany.
+  ///
+  /// In ko, this message translates to:
+  /// **'한 번에 1,000개까지 보낼 수 있어요'**
+  String get sharedTooMany;
+
+  /// No description provided for @sharedNoPicker.
+  ///
+  /// In ko, this message translates to:
+  /// **'사진 앱을 열지 못했어요'**
+  String get sharedNoPicker;
+
+  /// No description provided for @sharedNoSpace.
+  ///
+  /// In ko, this message translates to:
+  /// **'휴대폰 저장 공간이 부족해서 보내지 못했어요'**
+  String get sharedNoSpace;
+
+  /// No description provided for @sharedCantRead.
+  ///
+  /// In ko, this message translates to:
+  /// **'파일을 읽지 못했어요. 다시 공유해 주세요.'**
+  String get sharedCantRead;
+
+  /// No description provided for @sharedPutAway.
+  ///
+  /// In ko, this message translates to:
+  /// **'보내지 않기'**
+  String get sharedPutAway;
+
+  /// No description provided for @sendPhotosVideos.
+  ///
+  /// In ko, this message translates to:
+  /// **'사진·동영상 보내기'**
+  String get sendPhotosVideos;
 }
 
 class _AppLocalizationsDelegate

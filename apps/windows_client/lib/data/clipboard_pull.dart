@@ -1361,6 +1361,9 @@ class ClipboardPulls {
   /// Requests of the peer it has ended while the end itself still waits in the pull lane ([peerEnds]).
   final _peerEnded = <String>{};
 
+  /// The pull whose file is being opened: that may take long too (another app of a phone fetches it from its cloud).
+  String? _opening;
+
   /// The peer ends a file it asked for ([value] a clipboard.cancel or clipboard.error of that pull). The lane is held while the
   /// platform reads, and that read may be waiting for another desktop's bytes (desktop-copy-v1): the session calls this as the message
   /// arrives, ahead of the lane. The read stops now, what has not started never does, and the message then ends the pull in its turn.
@@ -1370,7 +1373,7 @@ class ClipboardPulls {
     if (id is! String || !clipboardPullIdPattern.hasMatch(id) || id.startsWith('$idPrefix-')) return;
     _peerEnded.add(id);
     final serve = _serve;
-    if (serve != null && serve.requestId == id && serve.reading) {
+    if (_opening == id || (serve != null && serve.requestId == id && serve.reading)) {
       unawaited(bridge.pullClose(owner).catchError((Object _) {}));
     }
   }
@@ -1489,13 +1492,18 @@ class ClipboardPulls {
     if (!_offers.containsKey(offerId)) return refuse('clipboard_offer_expired');
     if (_serve != null) return refuse('clipboard_busy');
     int size;
+    _opening = id;
     try {
       size = await bridge.pullOpen(owner, offerId, index, offset);
     } on PlatformException catch (failure) {
+      if (_peerEnded.contains(id)) return;
       final reason = _safe(failure.code);
       _servingFailed(observation, offerId, reason);
       return refuse(reason);
+    } finally {
+      _opening = null;
     }
+    if (_peerEnded.contains(id) || _closed) return bridge.pullClose(owner);
     if (offset > size) {
       await bridge.pullClose(owner);
       return refuse('clipboard_transfer_failed');

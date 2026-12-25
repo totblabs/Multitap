@@ -9,6 +9,7 @@ import '../data/broker_api.dart';
 import '../data/notices.dart';
 import '../data/own_sign_in.dart';
 import 'android_notices.dart';
+import 'android_share.dart';
 import '../data/broker_probe.dart';
 import '../data/broker_transport.dart';
 import '../ui/broker_transport_controls.dart';
@@ -215,6 +216,7 @@ class _AndroidVdiAppState extends State<AndroidVdiApp>
         AndroidApplication.mouseSideButton(call.arguments);
       }
     });
+    unawaited(_share.start());
     unawaited(_load());
   }
 
@@ -285,6 +287,7 @@ class _AndroidVdiAppState extends State<AndroidVdiApp>
     _sessionRoutes.dispose();
     _sessionAccess.dispose();
     _noticeHost.dispose();
+    _share.dispose();
     AndroidApplication.channel.setMethodCallHandler(null);
     AndroidApplication.hardwareNavigation = false;
     _appearance?.dispose();
@@ -300,6 +303,9 @@ class _AndroidVdiAppState extends State<AndroidVdiApp>
   /// notices; the layer above the pages shows them in the launcher and over a
   /// stream.
   final _noticeHost = AndroidNoticeHost();
+
+  /// What another app shared to this one, for a place on a desktop.
+  final _share = AndroidShare();
 
   // Built once: a new ThemeData never equals the last, and a rebuild would run
   // a theme animation over the whole screen.
@@ -357,6 +363,7 @@ class _AndroidVdiAppState extends State<AndroidVdiApp>
           sessionAccess: _sessionAccess,
           mfaHost: _mfa,
           noticeHost: _noticeHost,
+          share: _share,
           store: _store,
           apiFactory: widget.apiFactory,
           updatesFactory: widget.updatesFactory,
@@ -501,6 +508,7 @@ class AndroidHome extends StatefulWidget {
     this.sessionAccess,
     this.mfaHost,
     this.noticeHost,
+    this.share,
   });
   final Future<ProductRelease?> Function(String server)?
   hostUpdateReleaseLoader;
@@ -508,6 +516,9 @@ class AndroidHome extends StatefulWidget {
   /// 공지 (android_notices.dart): where this home publishes its sign-in's
   /// notices. Null: nothing shows them (tests of other things).
   final AndroidNoticeHost? noticeHost;
+
+  /// Files another app shared to this one (android_share.dart).
+  final AndroidShare? share;
   final DesktopWatchFactory? desktopWatchFactory;
   final AndroidStore store;
 
@@ -1110,6 +1121,9 @@ class _AndroidHomeState extends State<AndroidHome> with WidgetsBindingObserver {
     WidgetsBinding.instance.addObserver(this);
     _search.addListener(_searchTextChanged);
     _searchFocus.addListener(_searchFocusChanged);
+    widget.share?.addListener(_shareChanged);
+    // What was said before this page was there (the share started the app).
+    WidgetsBinding.instance.addPostFrameCallback((_) => _shareChanged());
     HardwareKeyboard.instance.addHandler(_searchKey);
     unawaited(_restore());
     _installStatus = _updatePlatform.statuses.listen((code) {
@@ -2626,6 +2640,15 @@ class _AndroidHomeState extends State<AndroidHome> with WidgetsBindingObserver {
 
   /// The newest result replaces the one on screen instead of queueing behind
   /// it, and stays long enough to read.
+  /// The line over the list follows what is shared; over a stream the view
+  /// itself says it (AndroidRemoteView).
+  void _shareChanged() {
+    if (!mounted || _streaming) return;
+    setState(() {});
+    final note = widget.share?.takeNote();
+    if (note != null) _notice(note);
+  }
+
   void _notice(String message, {SnackBarAction? action}) {
     ScaffoldMessenger.maybeOf(context)
       ?..hideCurrentSnackBar()
@@ -3227,6 +3250,7 @@ class _AndroidHomeState extends State<AndroidHome> with WidgetsBindingObserver {
         builder: (_) => AndroidRemoteView(
           onAuthenticationEnded: (code) => _retireAuthentication(session, code),
           onBrokerNotices: () => _notices?.signal(),
+          share: widget.share,
           name: desktop.name,
           desktopId: desktop.id,
           server: _origin?.origin,
@@ -4025,6 +4049,7 @@ class _AndroidHomeState extends State<AndroidHome> with WidgetsBindingObserver {
 
   @override
   void dispose() {
+    widget.share?.removeListener(_shareChanged);
     if (widget.mfaHost == null) {
       _mfa.dispose();
     } else {
@@ -4130,6 +4155,24 @@ class _AndroidHomeState extends State<AndroidHome> with WidgetsBindingObserver {
                       child: _workspace(),
                     ),
                   ),
+                  if (widget.share?.waiting case final items?
+                      when !_signingOut)
+                    Positioned(
+                      left: 12,
+                      right: 12,
+                      bottom: 12,
+                      child: Center(
+                        child: AndroidShareStrip(
+                          key: const Key('android-share-launcher'),
+                          icon: items.pictures
+                              ? Icons.photo_library_outlined
+                              : Icons.insert_drive_file_outlined,
+                          label: l10n.sharedOpenDesktop(items.label),
+                          onClose: () => widget.share?.discard(items.token),
+                          closeLabel: l10n.sharedPutAway,
+                        ),
+                      ),
+                    ),
                   if (_signingOut)
                     AndroidLauncherActivity(
                       l10n.androidSigningOut,
