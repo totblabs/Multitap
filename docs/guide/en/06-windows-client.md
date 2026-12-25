@@ -267,7 +267,12 @@ First check the features allowed for the current connection in **Guide** under *
 
 Text and images, and files, are allowed separately for each direction (PC → desktop, desktop → PC).
 Files are transferred when you paste, not when you copy.
+While large files are on their way, the lower right corner shows the progress and you can keep using the desktop. Cancel the transfer there.
 Pasting an image also needs the file permission for that direction.
+
+With two desktops open at once, you can paste in one what you copied in the other. The files are not stored on your PC.
+Keep the window of the desktop you copied from open until the paste has finished.
+For files, the desktop you copy from needs the desktop → PC file permission, and the one you paste in needs PC → desktop.
 
 When you first try it, start by copying a few characters.
 If a file does not paste, check the file permission and direction in **Guide**.

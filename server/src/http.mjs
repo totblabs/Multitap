@@ -304,11 +304,13 @@ export async function buildServer({ store, vault, proxmox = new Proxmox(), publi
   // hostMissingAfterUpdate (only while true; released clients ignore it): the
   // Host went away with the last update attempt and stayed away while the
   // desktop runs. The live channel pushes it as an ordinary list change.
+  // hostUpdate.auto (only while true): the Host is away and the server updates
+  // it by itself once it is back (host-auto-update.mjs, later).
   async function withHostUpdates(desktops, viewer) {
     const { desktops: views } = await relay.hostUpdate.views(desktops.map(desktop => desktop.id));
     return desktops.map(desktop => {
       const missing = relay.hostUpdate.missingAfterUpdate(desktop);
-      return { ...desktop, hostUpdate: { ...views[desktop.id], batchProtocol: hostUpdateBatchProtocol }, ...(missing ? { hostMissingAfterUpdate: missing } : {}), ...(desktop.kind === 'vm' ? { vmAudioProtocol, soundCardAddAllowed: false, ...withAudio(desktop.id, viewer) } : {}) };
+      return { ...desktop, hostUpdate: { ...views[desktop.id], batchProtocol: hostUpdateBatchProtocol, ...(relay.hostAutoUpdate?.later(desktop.id) ? { auto: true } : {}) }, ...(missing ? { hostMissingAfterUpdate: missing } : {}), ...(desktop.kind === 'vm' ? { vmAudioProtocol, soundCardAddAllowed: false, ...withAudio(desktop.id, viewer) } : {}) };
     });
   }
   // vm-audio-v1 state for the list; omitted while unknown (a client shows no badge).

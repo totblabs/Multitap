@@ -2680,6 +2680,10 @@ class AppLocalizationsEn extends AppLocalizations {
   String get hostOffline => 'Host offline';
 
   @override
+  String get hostOfflineServerUpdatesLater =>
+      'Host offline · the server updates it once it\'s on';
+
+  @override
   String get remoteUpdateNotSupportedInstall =>
       'Remote update not supported · install it on the desktop yourself';
 

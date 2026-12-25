@@ -2538,6 +2538,9 @@ class AppLocalizationsKo extends AppLocalizations {
   String get hostOffline => 'Host 오프라인';
 
   @override
+  String get hostOfflineServerUpdatesLater => 'Host 오프라인 · 켜지면 서버가 알아서 업데이트해요';
+
+  @override
   String get remoteUpdateNotSupportedInstall =>
       '원격 업데이트 미지원 · 데스크톱에서 직접 설치해야 해요';
 

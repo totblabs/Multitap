@@ -145,13 +145,17 @@ void main() {
             for (var n = 0; n < 15; n++) {
               await t.pump(const Duration(milliseconds: 100));
             }
-            expect(first.session.clipboardTransferBlocked, isTrue);
+            expect(
+              first.session.clipboardTransferBlocked,
+              isFalse,
+              reason: 'the desktop stays usable while files are copied',
+            );
             if (minimized) await _minimize(t);
             unawaited(first.session.networkLost());
             await t.pump();
             await t.pump(const Duration(milliseconds: 20));
             expect(first.session.canAutomaticallyReconnect, isTrue);
-            expect(reconnects, 0, reason: 'the paste still holds the view');
+            expect(reconnects, 0, reason: 'the paste still runs');
             for (var n = 0; n < 80 && reconnects == 0; n++) {
               await t.pump(const Duration(milliseconds: 100));
             }

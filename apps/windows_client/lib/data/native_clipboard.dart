@@ -66,8 +66,13 @@ class ClipboardCapture {
     this.offer = false,
     this.sourceReceipt,
     this.deferred = false,
+    this.from,
   });
   final String format;
+
+  /// The name of the desktop this copy was made in, when it is one that another session of this app shows (desktop-copy-v1); null for
+  /// a copy of this PC.
+  final String? from;
 
   /// A deferred offer (manifest-on-paste-v1): files were copied, and their list is walked only when the peer pastes. [items] is empty.
   final bool deferred;
@@ -239,6 +244,12 @@ abstract interface class ClipboardPullQueueBridge {
   set pullDepth(int value);
 }
 
+/// A copy that another session of this app shows on its own desktop says where it was made. Only the Windows adapter carries it.
+abstract interface class ClipboardOriginBridge {
+  /// The name of the desktop whose copies this session publishes on the PC (desktop-copy-v1).
+  set desktop(String? value);
+}
+
 /// The list of a deferred copy, walked when the peer pastes it ([ClipboardDeferredBridge.manifestWalk]).
 class ClipboardManifest {
   const ClipboardManifest({required this.items, required this.tops, required this.skipped});
@@ -359,8 +370,12 @@ class ClipboardPullRequest extends ClipboardPullEvent {
     super.rangeId,
     this.offerId,
     this.index,
-    this.offset,
-  );
+    this.offset, {
+    this.relayed = false,
+  });
+
+  /// The paste is another desktop's (desktop-copy-v1): its own session shows it, not this one.
+  final bool relayed;
 
   /// Ask for file [index] (ordinal among files) of [offerId] from [offset] on.
   final String offerId;
@@ -394,14 +409,20 @@ class ClipboardPullOperation extends ClipboardPullEvent {
 
 /// The platform gave up on a range itself (timeout, hash mismatch, bad data).
 class ClipboardPullFailed extends ClipboardPullEvent {
-  const ClipboardPullFailed(super.rangeId, this.index, this.reason);
+  const ClipboardPullFailed(super.rangeId, this.index, this.reason, {this.relayed = false});
+
+  /// See [ClipboardPullRequest.relayed].
+  final bool relayed;
   final int index;
   final String reason;
 }
 
 /// Something pastes the peer's deferred offer [offerId]: ask the peer for its list.
 class ClipboardPullManifest extends ClipboardPullEvent {
-  const ClipboardPullManifest(this.offerId) : super(0);
+  const ClipboardPullManifest(this.offerId, {this.relayed = false}) : super(0);
+
+  /// See [ClipboardPullRequest.relayed].
+  final bool relayed;
   final String offerId;
 }
 
@@ -484,6 +505,7 @@ class NativeClipboardBridge
         ClipboardPullBridge,
         ClipboardOnPasteBridge,
         ClipboardPullQueueBridge,
+        ClipboardOriginBridge,
         ClipboardDeferredBridge,
         ClipboardDropBridge,
         ClipboardClaimBridge,
@@ -849,6 +871,7 @@ class NativeClipboardBridge
       'deferred': true,
       'ownProgress': true,
       if (pullDepth > 1) 'prefetchDepth': pullDepth,
+      'desktop': ?desktop,
     });
     if (!_publicationCurrent(publication)) return;
     final sequence = result?['sequence'];
@@ -915,6 +938,9 @@ class NativeClipboardBridge
   /// Files asked for ahead of their reader in the offers published from now on: 1, or the relay's pull queue depth.
   @override
   int pullDepth = 1;
+
+  @override
+  String? desktop;
   static final _pulls = StreamController<ClipboardPullEvent>.broadcast(
     sync: true,
   );
@@ -950,7 +976,7 @@ class NativeClipboardBridge
         final offer = arguments['offerId'], index = number('index');
         final offset = number('offset');
         if (offer is! String || index == null || offset == null) return null;
-        return ClipboardPullRequest(range, offer, index, offset);
+        return ClipboardPullRequest(range, offer, index, offset, relayed: arguments['relayed'] == true);
       case 'cancel':
         return ClipboardPullCancel(range);
       case 'ack':
@@ -960,11 +986,11 @@ class NativeClipboardBridge
       case 'failed':
         final index = number('index'), reason = arguments['reason'];
         if (index == null || reason is! String) return null;
-        return ClipboardPullFailed(range, index, reason);
+        return ClipboardPullFailed(range, index, reason, relayed: arguments['relayed'] == true);
       case 'manifest' || 'manifestCancel' || 'manifestProgress':
         final offer = arguments['offerId'];
         if (offer is! String || offer.isEmpty) return null;
-        if (kind == 'manifest') return ClipboardPullManifest(offer);
+        if (kind == 'manifest') return ClipboardPullManifest(offer, relayed: arguments['relayed'] == true);
         if (kind == 'manifestCancel') {
           return ClipboardPullManifestCancel(
             offer,
@@ -1072,6 +1098,7 @@ class NativeClipboardBridge
       skipped: result['skipped'] is int ? result['skipped'] as int : 0,
       offer: result['offer'] == true,
       deferred: result['deferred'] == true,
+      from: result['from'] is String ? result['from'] as String : null,
       items: (result['items'] as List)
           .map(
             (e) => ClipboardItem(
@@ -1343,6 +1370,7 @@ class NativeClipboardBridge
         'format': format,
         'ownProgress': true,
         if (format == 'tree' && pullDepth > 1) 'prefetchDepth': pullDepth,
+        'desktop': ?desktop,
         'items': [
           for (final item in entries)
             {

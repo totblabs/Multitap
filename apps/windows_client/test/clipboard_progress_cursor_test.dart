@@ -19,6 +19,8 @@ class _Clipboard extends ClipboardSession {
   @override
   bool get userWaiting => running;
   @override
+  bool get holdingPaste => running;
+  @override
   ClipboardProgress? get progress => running ? const ClipboardProgress(
       sending: false, format: 'files', fileCount: 1, fileIndex: 1,
       transferred: 1000, total: 4000, fileName: 'synthetic.bin') : null;

@@ -135,7 +135,7 @@ void main() {
   });
 
   testWidgets(
-    'a modal block preserves only the current paste and releases its keys',
+    'a modal block keeps the paste and what followed it, and releases its keys',
     (tester) async {
       final f = InputFixture();
       f.beginPaste();
@@ -151,6 +151,7 @@ void main() {
         reset,
         key(0x11, true),
         key(0x56, true),
+        key(0x41, true),
         reset,
       ]);
       expect(f.blocked, 0);
@@ -162,6 +163,74 @@ void main() {
         1,
         reason: 'a swallowed Ctrl-up cannot leave a stale modifier',
       );
+    },
+  );
+
+  testWidgets(
+    'a held Ctrl+V repeats while the paste waits, and still pastes once',
+    (tester) async {
+      final f = InputFixture();
+      f.beginPaste();
+      // More repeats than the queue holds.
+      for (var n = 0; n < 200; n++) {
+        f.gate.add(key(0x56, true));
+        f.gate.add(key(0x11, true));
+      }
+      expect(f.gate.queuedPackets, 2);
+      f.gate.add(key(0x56, false));
+      // Pressed again: that is a second paste. A held letter types on.
+      f.gate.add(key(0x56, true));
+      f.gate.add(key(0x56, true));
+      f.gate.add(key(0x56, false));
+      f.gate.add(key(0x11, false));
+      f.gate.add(key(0x41, true));
+      f.gate.add(key(0x41, true));
+      f.gate.add(key(0x41, false));
+      f.sent.clear();
+      f.finish();
+      await tester.pump();
+      expect(f.blocked, 0);
+      expect(f.sent, [
+        key(0x11, true),
+        key(0x56, true),
+        key(0x56, false),
+        key(0x56, true),
+        key(0x56, false),
+        key(0x11, false),
+        key(0x41, true),
+        key(0x41, true),
+        key(0x41, false),
+      ]);
+    },
+  );
+
+  testWidgets(
+    'a modifier still held when the block ends is held in the desktop again',
+    (tester) async {
+      final f = InputFixture();
+      f.beginPaste();
+      f.gate.setClipboardBlocked(true);
+      // Ctrl stays down; Shift is pressed meanwhile, V let go of.
+      f.gate.add(key(0x56, false));
+      f.gate.add(key(0x10, true));
+      f.finish();
+      await tester.pump();
+      f.sent.clear();
+      f.gate.setClipboardBlocked(false);
+      expect(f.sent, [key(0x11, true), key(0x10, true)]);
+      f.gate.add(key(0x25, true));
+      f.gate.add(key(0x10, false));
+      f.gate.add(key(0x11, false));
+      expect(f.sent.skip(2), [
+        key(0x25, true),
+        key(0x10, false),
+        key(0x11, false),
+      ]);
+      // Nothing held: the end of a block says nothing to the desktop.
+      f.sent.clear();
+      f.gate.setClipboardBlocked(true);
+      f.gate.setClipboardBlocked(false);
+      expect(f.sent, isEmpty);
     },
   );
 

@@ -61,19 +61,35 @@ class RemoteInputGate {
   int _generation = 0;
   bool _waiting = false;
   bool _clipboardBlocked = false;
-  final _pasteChord = <Map<String, dynamic>>[];
   bool get preparingPaste => _waiting;
 
+  /// A key held down repeats 30 times a second. While a paste waits, each
+  /// repeat of its key would paste once more when it is over, and a held
+  /// modifier would fill the queue: they are down already. Letting go and
+  /// pressing again still counts, and so do letters typed by holding a key.
+  bool _alreadyDown(int vk) {
+    if (vk != 0x56 && vk != 0x2d && !_modifierKeys.contains(vk)) return false;
+    for (final queued in _queue.reversed) {
+      if (queued['event'] == 'key' && queued['vk'] == vk) {
+        return queued['down'] == true;
+      }
+    }
+    return false;
+  }
+
   /// Block new input without revoking the one paste already being prepared.
+  /// What was typed or clicked after it, before the block, still follows it.
   /// A real ownership reset still always revokes that paste.
   void setClipboardBlocked(bool blocked) {
     if (_clipboardBlocked == blocked) return;
     _clipboardBlocked = blocked;
-    if (blocked && _waiting) {
-      _queue
-        ..clear()
-        ..addAll(_pasteChord.map((event) => Map<String, dynamic>.from(event)))
-        ..add({'type': 'input.reset'});
+    if (blocked && _waiting) _queue.add({'type': 'input.reset'});
+    // The input goes on without a new click on the picture: a modifier that is
+    // still held down (or was pressed meanwhile) is down in the desktop too.
+    if (!blocked && !_waiting) {
+      for (final held in _modifiers.values.toList()) {
+        send(Map<String, dynamic>.from(held));
+      }
     }
   }
 
@@ -96,7 +112,6 @@ class RemoteInputGate {
     _generation++;
     _waiting = false;
     _queue.clear();
-    _pasteChord.clear();
     _modifiers.clear();
   }
 
@@ -104,17 +119,6 @@ class RemoteInputGate {
     if (event['type'] == 'input.reset') {
       reset();
       send(event);
-      return;
-    }
-    if (_clipboardBlocked) {
-      if (event['type'] == 'input' &&
-          event['event'] == 'key' &&
-          event['vk'] == 0x1b &&
-          event['down'] == true) {
-        reset();
-        send({'type': 'input.reset'});
-        onBlockedEscape?.call();
-      }
       return;
     }
     final key = event['type'] == 'input' && event['event'] == 'key';
@@ -126,8 +130,17 @@ class RemoteInputGate {
         _modifiers.remove(vk);
       }
     }
+    if (_clipboardBlocked) {
+      if (key && vk == 0x1b && event['down'] == true) {
+        reset();
+        send({'type': 'input.reset'});
+        onBlockedEscape?.call();
+      }
+      return;
+    }
     if (_waiting) {
       if (_mergeMove(event)) return;
+      if (key && vk is int && event['down'] == true && _alreadyDown(vk)) return;
       if (_queue.length >= 128) {
         reset();
         send({'type': 'input.reset'});
@@ -162,9 +175,6 @@ class RemoteInputGate {
         _modifiers.values.map((event) => Map<String, dynamic>.from(event)),
       );
       _queue.add(Map.from(event));
-      _pasteChord
-        ..clear()
-        ..addAll(_queue.map((event) => Map<String, dynamic>.from(event)));
       unawaited(_finishPaste(generation));
     } else {
       send(event);
@@ -232,11 +242,9 @@ class RemoteInputGate {
     }
     final pending = List<Map<String, dynamic>>.from(_queue);
     _queue.clear();
-    _pasteChord.clear();
     for (final event in pending) {
       if (generation != _generation) return;
       send(event);
     }
-    if (_clipboardBlocked) _modifiers.clear();
   }
 }

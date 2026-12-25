@@ -1,7 +1,7 @@
 // Files the PC's user lets go of over the picture (file-drop-v1), the Host's worker: what it asks the PC for, what it
 // gives to the program under the place, and what it answers. The putting down itself is a stand-in here, and so are the clipboard, the
 // place and the window under it: this test moves no pointer, presses no button and touches no clipboard.
-// The real thing (Explorer, the desktop, other programs) is tools/probes/drop, on a throw-away machine only.
+// The real thing (Explorer, the desktop, other programs) is tools/probes/drop and tools/windows-desktop-qa/drops.ps1, on a throw-away machine only.
 #include "clipboard_worker.hpp"
 #include <shellapi.h>
 #include <condition_variable>
