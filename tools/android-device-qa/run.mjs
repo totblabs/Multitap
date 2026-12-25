@@ -180,7 +180,7 @@ const steps = {
   async save() {
     if (!since('1.1.64')) return 'from 1.1.64';
     const home = '/sdcard/Download/Multitap', here = path => sh('sha256sum', `'${home}/${path}'`).split(' ')[0], seen = {};
-    const ask = async () => { await press(/^Menu$/); await press(/^Shared folder/); await press(/^Get copied files$/); };
+    const ask = async () => { await press(/^Open menu/); await press(/^Shared folder/); await press(/^Get copied files$/); };
     const same = async (rename = p => p) => { for (const f of (await state()).copied) { const got = here(rename(f.path)); if (got !== f.sha256) throw Error(`not the same file: ${f.path} ${got}`); } };
     await act('hold');
     try {
