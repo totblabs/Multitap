@@ -49,11 +49,25 @@ class _ShareFake {
       return switch (call.method) {
         'waiting' => waiting,
         'pick' => pickError == null ? true : throw pickError!,
+        'note' => _takeNote(),
         _ => null,
       };
     });
   }
   Map<String, Object?>? waiting;
+
+  /// Kept until it is asked for, as natively.
+  String? note;
+  String? _takeNote() {
+    final said = note;
+    note = null;
+    return said;
+  }
+
+  Future<void> say(String what) {
+    note = what;
+    return tell('noted');
+  }
   Object? pickError;
   final calls = <String>[];
   void dispose() => _messenger.setMockMethodCallHandler(_share, null);
@@ -82,7 +96,8 @@ class _FilesFake {
   final bytes = Uint8List.fromList(utf8.encode('hello from the phone'));
   final kept = <(String, int)>[], released = <String>[];
   Object? walkError, openError;
-  Completer<void>? readGate;
+  Completer<void>? readGate, openGate;
+  int closes = 0;
   int _at = 0, _from = 0;
   void dispose() => _messenger.setMockMethodCallHandler(_clipboard, null);
 
@@ -114,6 +129,8 @@ class _FilesFake {
         };
       case 'pullOpen':
         if (openError != null) throw openError!;
+        // As natively: a close answers what is still being opened.
+        await openGate?.future;
         _at = _from = args['offset']! as int;
         return bytes.length;
       case 'pullRead':
@@ -124,6 +141,13 @@ class _FilesFake {
         return part;
       case 'pullDigest':
         return sha256.convert(bytes.sublist(_from, _at)).toString();
+      case 'pullClose':
+        closes++;
+        final opening = openGate;
+        if (opening != null && !opening.isCompleted) {
+          opening.completeError(PlatformException(code: 'clipboard_cancelled'));
+        }
+        return null;
       case 'dropOffers':
         return <String>[];
       default:
@@ -180,16 +204,22 @@ void main() {
     });
 
     test('what cannot be sent is said once', () async {
-      Future<String?> told(String method, [Object? arguments]) async {
-        await native.tell(method, arguments);
+      Future<String?> told(String what) async {
+        await native.say(what);
         final note = share.takeNote();
         expect(share.takeNote(), isNull);
         return note;
       }
 
-      expect(await told('sharedText'), l10n.sharedTextCopied);
-      expect(await told('shareFailed', {'reason': 'too_many'}), l10n.sharedTooMany);
-      expect(await told('shareFailed', {'reason': 'nothing'}), l10n.sharedNothing);
+      expect(await told('text'), l10n.sharedTextCopied);
+      expect(await told('too_many'), l10n.sharedTooMany);
+      expect(await told('nothing'), l10n.sharedNothing);
+      // Said before anything here listened (the share started the app).
+      native.note = 'text';
+      await share.start();
+      expect(share.takeNote(), l10n.sharedTextCopied);
+      await share.start();
+      expect(share.takeNote(), isNull);
       native.pickError = PlatformException(code: 'picker_unavailable');
       await share.pick();
       expect(share.takeNote(), l10n.sharedNoPicker);
@@ -285,6 +315,28 @@ void main() {
       await session.dropFiles(7, x: 0, y: 0, ended: ends.add);
       expect(ends, [false, false, false]);
       expect(session.takePasteNotice(), l10n.couldntDropFiles);
+    });
+
+    test('a file another app is still fetching ends with the paste, and the next one is read', () async {
+      await session.dropFiles(7, x: 0, y: 0);
+      socket.emit({'type': 'clipboard.manifest', 'requestId': 'pullh-1', 'offerId': 'drop-1'});
+      await socket.nextMessage('clipboard.manifest.begin');
+      await base.settle();
+      phone.openGate = Completer();
+      socket.emit({'type': 'clipboard.pull', 'requestId': 'pullh-2', 'offerId': 'drop-1', 'index': 0, 'offset': 0});
+      await base.settle();
+      expect(phone.closes, 0);
+      socket.emit({'type': 'clipboard.cancel', 'requestId': 'pullh-2'});
+      await base.settle();
+      expect(phone.closes, greaterThan(0), reason: 'the phone is told at once, not when the other app answers');
+      phone.openGate = null;
+      final before = socket.sent.length;
+      socket.emit({'type': 'clipboard.pull', 'requestId': 'pullh-3', 'offerId': 'drop-1', 'index': 0, 'offset': 6});
+      final chunk = await socket.nextMessage('clipboard.chunk');
+      expect((chunk['requestId'], utf8.decode(base64Decode(chunk['data'] as String))), ('pullh-3', 'from the phone'));
+      expect(socket.sent.skip(before).where((m) => m['requestId'] == 'pullh-2'), isEmpty);
+      expect(session.takePasteNotice(), isNull);
+      expect(session.ready, isTrue);
     });
 
     test('a file that cannot be read is told once, before and after the desktop took the share', () async {
@@ -496,6 +548,36 @@ void main() {
       await close(tester);
     });
 
+    testWidgets('something else shared while the place is being chosen is asked about anew', (tester) async {
+      native.waiting = _ShareFake.photos(1);
+      await share.start();
+      await open(tester);
+      await tester.tap(action);
+      await tester.pump();
+      expect(placing, findsOneWidget);
+      await native.tell('shared', {'token': 2, 'count': 1, 'name': '보고서.hwp', 'pictures': false});
+      await tester.pump();
+      expect(placing, findsNothing);
+      expect(layer, findsNothing);
+      expect(find.text('보고서.hwp'), findsOneWidget);
+      await tester.tapAt(tester.getCenter(find.byKey(const Key('android-remote-surface'))));
+      await frames(tester);
+      expect(drops(), isEmpty, reason: 'that tap was meant for something else');
+      await close(tester);
+    });
+
+    testWidgets('the permission is the one the connection has now', (tester) async {
+      native.waiting = _ShareFake.photos(1);
+      await share.start();
+      const text = ClipboardPolicy(textToRemote: true, textToLocal: true);
+      // Files were allowed after the session began: the channel says so.
+      await open(tester, policy: text);
+      await tester.tap(action);
+      await tester.pump();
+      expect(placing, findsOneWidget);
+      await close(tester);
+    });
+
     testWidgets('where files may not go, or an older Host, it says so instead of asking for a place', (tester) async {
       native.waiting = _ShareFake.photos(1);
       await share.start();
@@ -539,6 +621,27 @@ void main() {
     });
   });
 
+  testWidgets('a text that started the app is told on the first page', (tester) async {
+    final native = _ShareFake()..note = 'text';
+    addTearDown(native.dispose);
+    final share = AndroidShare();
+    await share.start();
+    MemoryStore(origin: 'https://vdi.example', username: 'tester').install();
+    addTearDown(() => _messenger.setMockMethodCallHandler(AndroidStore.channel, null));
+    await tester.pumpWidget(
+      MaterialApp(
+        theme: buildAppTheme(),
+        home: AndroidHome(store: AndroidStore(), share: share, apiFactory: (_) => FakeBroker([])),
+      ),
+    );
+    await tester.pump();
+    await tester.pump(const Duration(milliseconds: 400));
+    expect(find.text(l10n.sharedTextCopied), findsOneWidget);
+    await tester.pumpWidget(const SizedBox.shrink());
+    await tester.pump(const Duration(seconds: 10));
+    share.dispose();
+  });
+
   testWidgets('the list says to open a desktop, until the share is put away', (tester) async {
     tester.view.physicalSize = const Size(360, 780);
     tester.view.devicePixelRatio = 1;
@@ -570,7 +673,7 @@ void main() {
     await tester.tap(find.byKey(const Key('android-share-close')));
     await tester.pump();
     expect(line, findsNothing);
-    await native.tell('sharedText');
+    await native.say('text');
     await tester.pump();
     expect(find.text(l10n.sharedTextCopied), findsOneWidget);
     await tester.pumpWidget(const SizedBox.shrink());

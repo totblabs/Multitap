@@ -4,9 +4,11 @@ import java.io.Closeable
 import java.io.InputStream
 import java.security.MessageDigest
 import java.util.Locale
+import java.util.concurrent.Executors
+import java.util.concurrent.atomic.AtomicReferenceArray
 
 // phone-share-v1: pictures and files another app hands over with Android's "Share" go to the desktop as files dropped on its
-// picture (file-drop-v1, docs/clipboard-redirection.md): the desktop asks for their list and then for each file from an offset. This
+// picture (file-drop-v1, docs/remote-session-protocol.md): the desktop asks for their list and then for each file from an offset. This
 // file is the part without Android: names a Windows folder takes, and reading a shared file. AndroidShare.kt holds what was shared.
 
 /** A failure with the wire's own reason (pullReasons in server/src/clipboard.mjs). */
@@ -16,7 +18,68 @@ internal class SharedFailure(val code: String) : Exception(code)
  * One shared file. [size] is what its app says, null when it says nothing (it is measured before the list is made, see
  * [SharedFiles.measured]). [open] gives its content from the first byte; it may block (a picture that is still in the cloud).
  */
-internal class SharedFile(val name: String, val size: Long?, val mtime: Long, val open: () -> InputStream)
+internal class SharedFile(val name: String, val size: Long?, val mtime: Long, val open: (SharedStop) -> InputStream)
+
+/** Whether what is being read is still wanted. [stop] may come from another thread, also before the wait it ends has begun. */
+internal class SharedStop {
+    @Volatile var stopped = false
+        private set
+    /** When the reading last got further (System.nanoTime). */
+    @Volatile var movedAt = System.nanoTime()
+        private set
+    private var ending: (() -> Unit)? = null
+
+    /** Asked at every step of the reading. */
+    fun check(): Boolean { movedAt = System.nanoTime(); return stopped }
+
+    /** What ends the wait that begins now (Android's CancellationSignal). */
+    fun ends(action: () -> Unit) { if (synchronized(this) { ending = action; stopped }) action() }
+
+    fun stop() {
+        val action = synchronized(this) { if (stopped) return; stopped = true; ending }
+        try { action?.invoke() } catch (_: Exception) {}
+    }
+}
+
+/**
+ * One list being made, or one file being read, on a thread of its own. An app that does not answer (a picture in the cloud, no network)
+ * holds this thread and nothing else: [end] answers what is still asked at once, and the next one begins on another. Everything but the
+ * work itself is called on one thread; [post] brings the answers back to it.
+ */
+internal class SharedLane(private val post: (() -> Unit) -> Unit) {
+    val stop = SharedStop()
+    private val worker = Executors.newSingleThreadExecutor { Thread(it, "multitap-shared-files").apply { isDaemon = true } }
+    private class Ask(val reply: (Any?, String?) -> Unit)
+    private val asked = LinkedHashSet<Ask>() // not answered yet
+    private var reader: SharedReader? = null // the worker's
+
+    /** [reply] hears the value of [work], or the reason it failed with (after which the file is closed); once. */
+    fun ask(reply: (Any?, String?) -> Unit, work: () -> Any?) {
+        if (stop.stopped) return reply(null, "clipboard_transfer_failed")
+        val ask = Ask(reply)
+        asked.add(ask)
+        worker.execute {
+            var value: Any? = null; var failure: String? = null
+            try { value = work() } catch (error: Exception) { close(); failure = (error as? SharedFailure)?.code ?: "clipboard_transfer_failed" }
+            post { if (asked.remove(ask)) reply(value, failure) }
+        }
+    }
+
+    // In [ask]'s work: the file of this lane.
+    fun open(opened: SharedReader): Long { close(); reader = opened; return opened.size }
+    fun file(): SharedReader = reader ?: throw SharedFailure("clipboard_transfer_failed")
+    fun close() { reader?.close(); reader = null }
+
+    /** Nothing more is wanted of it; what is asked and not answered yet fails with [code]. */
+    fun end(code: String = "clipboard_cancelled") {
+        if (stop.stopped) return
+        stop.stop()
+        worker.execute { close() }
+        worker.shutdown()
+        val open = asked.toList(); asked.clear()
+        for (ask in open) ask.reply(null, code)
+    }
+}
 
 internal object SharedNames {
     private const val MAX = 200
@@ -85,34 +148,42 @@ internal object SharedNames {
  * What one drop on the desktop's picture holds (AndroidClipboard: keepDrop to releaseDrop). The files are read as they are asked
  * for and never copied first; a file whose app does not say its size is read into [spool] once, because the list needs it.
  */
-internal class SharedFiles(val files: List<SharedFile>, private val spool: (SharedFile, () -> Boolean) -> SharedFile) {
-    private var ready: List<SharedFile>? = null
+internal class SharedFiles(val files: List<SharedFile>, private val spool: (SharedFile, SharedStop) -> SharedFile) {
+    @Volatile private var ready: List<SharedFile>? = null
+    // What was measured stays so when a later file fails or the list is no longer wanted: the next try goes on from there.
+    private val known = AtomicReferenceArray<SharedFile>(files.size)
 
-    /** The files with their sizes. [stopped]: asked while a file is measured; true ends it with clipboard_cancelled. */
-    fun measured(stopped: () -> Boolean): List<SharedFile> {
+    /** How many files the list has so far. */
+    @Volatile var counted = 0
+        private set
+
+    /** The files with their sizes; [stop] ends it with clipboard_cancelled. */
+    fun measured(stop: SharedStop): List<SharedFile> {
         ready?.let { return it }
-        val result = files.map { file ->
-            if (stopped()) throw SharedFailure("clipboard_cancelled")
-            if (file.size != null && file.size >= 0) file else spool(file, stopped)
+        val result = files.mapIndexed { index, file ->
+            if (stop.check()) throw SharedFailure("clipboard_cancelled")
+            counted = index
+            if (file.size != null && file.size >= 0) file else known.get(index) ?: spool(file, stop).also { known.set(index, it) }
         }
+        counted = result.size
         ready = result
         return result
     }
 
     /** File [index] from [offset]; only after [measured]. */
-    fun open(index: Int, offset: Long): SharedReader {
+    fun open(index: Int, offset: Long, stop: SharedStop = SharedStop()): SharedReader {
         val file = ready?.getOrNull(index) ?: throw SharedFailure("clipboard_transfer_failed")
         val size = file.size!!
         if (offset < 0 || offset > size) throw SharedFailure("clipboard_transfer_failed")
-        return SharedReader(file, size, offset)
+        return SharedReader(file, size, offset, stop)
     }
 }
 
 /** One file from an offset to its end, hashed as it is handed out (the digest covers exactly the bytes handed out). */
-internal class SharedReader(file: SharedFile, val size: Long, offset: Long) : Closeable {
+internal class SharedReader(file: SharedFile, val size: Long, offset: Long, stop: SharedStop) : Closeable {
     private val hash = MessageDigest.getInstance("SHA-256")
     private var position = offset
-    private val stream: InputStream = try { file.open() } catch (_: Exception) { throw SharedFailure("clipboard_file_unavailable") }
+    private val stream: InputStream = try { file.open(stop) } catch (_: Exception) { throw SharedFailure("clipboard_file_unavailable") }
 
     init {
         try { skip(offset) } catch (failure: SharedFailure) { close(); throw failure }

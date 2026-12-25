@@ -145,8 +145,10 @@ async function share(...names) {
 }
 // "Choose where", a tap on the picture, and what the desktop got, compared byte for byte.
 async function drop(x, y, ...names) {
-  const before = (await state()).drops.length; await press(/^Choose where$/); await see(/^Tap where the files should go/);
-  const p = picture(); if (!p) throw Error('no picture'); tap(Math.round(p.x + p.width * x), Math.round(p.y + p.height * y));
+  // Where the picture is, before the question: it dims the picture. A question left open would dim it for the steps after this one.
+  const before = (await state()).drops.length, { value: p } = await until('the picture under the shared files', 15_000, picture); await press(/^Choose where$/);
+  try { await see(/^Tap where the files should go/); } catch (e) { sh('input', 'keyevent', '4'); throw e; }
+  tap(Math.round(p.x + p.width * x), Math.round(p.y + p.height * y));
   const { value: got, ms } = await until('the files at the desktop', 60_000, async () => { const d = (await state()).drops[before]; return d && (d.ms || d.error) ? d : null; });
   if (got.error || got.result !== 'taken') throw Error('the desktop did not get them: ' + JSON.stringify(got));
   const want = names.map(n => made[n]).sort((a, b) => a.path.localeCompare(b.path)), have = got.items.map(({ path, size, sha256 }) => ({ path, size, sha256 })).sort((a, b) => a.path.localeCompare(b.path));
@@ -214,13 +216,25 @@ const steps = {
     if (!since('1.1.51') || Number(device.api) < 30) return { asked };
     const { value } = await until('the reason of the earlier end', 30_000, async () => (await (await fetch(control + '/events')).json()).find(e => e.event === 'appStarted' && e.values?.endReason !== undefined)); return { asked, ...value.values };
   },
+  // A text shared while the app is not running: it is in the phone's clipboard, and the app that opens says so.
+  async shareText() {
+    if (!since('1.1.63')) return 'from 1.1.63';
+    sh('am', 'force-stop', app); await until('the app to end', 10_000, () => !running());
+    sh('am', 'start', '-n', app + '/.ShareActivity', '-a', 'android.intent.action.SEND', '-t', 'text/plain', '--es', 'android.intent.extra.TEXT', 'hello-from-the-phone');
+    const { value, ms } = await see(/^Copied\. Paste it/, 40_000); await see(/^Sign in$/, 40_000); await signIn(); await see(/Probe desktop/, 30_000); return { said: value.label, ms };
+  },
   // Shared before any desktop is open: the list says so, and the files wait until one is.
   async shareFirst() {
     if (!since('1.1.63')) return 'from 1.1.63';
     const listMs = await share('probe-1.png', 'probe-2.mp4'); const { value } = await see(/^Open the desktop/); const p = await connect(); await act('hold');
     try { return { listMs, line: value.label, connectMs: p.ms, ...await drop(0.75, 0.25, 'probe-1.png', 'probe-2.mp4') }; } finally { await act('move'); }
   },
-  async again() { if (picture()) return moving('still open', 5000); return connect(); },
+  // The app's icon after a share began it: the same window, with the desktop still open.
+  async again() {
+    if (!since('1.1.63')) return connect();
+    sh('input', 'keyevent', '3'); await sleep(1500); sh('am', 'start', '-W', '-a', 'android.intent.action.MAIN', '-c', 'android.intent.category.LAUNCHER', '-n', app + '/.MainActivity');
+    if (result.find(r => r.name === 'shareFirst')?.ok) return moving('still open', 15_000); return connect();
+  },
 };
 
 const result = []; let stopped = false;

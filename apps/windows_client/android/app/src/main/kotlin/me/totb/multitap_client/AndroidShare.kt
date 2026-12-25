@@ -5,9 +5,11 @@ import android.content.ClipData
 import android.content.ClipboardManager
 import android.content.Context
 import android.content.Intent
+import android.content.res.AssetFileDescriptor
 import android.net.Uri
 import android.os.Build
 import android.os.Bundle
+import android.os.CancellationSignal
 import android.os.Handler
 import android.os.Looper
 import android.provider.MediaStore
@@ -43,22 +45,28 @@ class ShareActivity : Activity() {
 class AndroidShare(private val activity: Activity, engine: FlutterEngine) {
     private class Waiting(val token: Int, val files: SharedFiles, val about: Map<String, Any?>)
 
+    /** Whether a desktop may still ask for these files (AndroidClipboard). */
+    internal var held: (SharedFiles) -> Boolean = { false }
+
     private val channel = MethodChannel(engine.dartExecutor.binaryMessenger, "multitap/share")
     private val main = Handler(Looper.getMainLooper())
-    private val worker = Executors.newSingleThreadExecutor { Thread(it, "multitap-share").apply { isDaemon = true } }
+    private val cleaner = Executors.newSingleThreadExecutor { Thread(it, "multitap-share").apply { isDaemon = true } }
     private val spool = File(activity.cacheDir, "shared")
     private var waiting: Waiting? = null
+    private val kept = HashMap<Int, SharedFiles>() // by token: files that may have copies in [spool]
     private var tokens = 0
+    private var note: String? = null
     private var picking: MethodChannel.Result? = null
     private var disposed = false
 
     init {
         // Copies of an earlier run (a file without a size is read once, see measure).
-        worker.execute { spool.deleteRecursively() }
+        cleaner.execute { spool.deleteRecursively() }
         channel.setMethodCallHandler { call, result ->
             when (call.method) {
                 "waiting" -> result.success(waiting?.about)
-                "discard" -> { if (waiting?.token == call.argument<Int>("token")) waiting = null; result.success(null) }
+                "discard" -> { if (waiting?.token == call.argument<Int>("token")) { waiting = null; sweep() }; result.success(null) }
+                "note" -> { result.success(note); note = null }
                 "pick" -> pick(result)
                 else -> result.notImplemented()
             }
@@ -69,52 +77,65 @@ class AndroidShare(private val activity: Activity, engine: FlutterEngine) {
         disposed = true; waiting = null
         picking?.success(false); picking = null
         channel.setMethodCallHandler(null)
-        worker.shutdownNow()
+        cleaner.shutdown()
     }
+
+    /** The copies of files that neither wait nor are held by a desktop are deleted. */
+    fun sweep() {
+        for (token in kept.filter { it.key != waiting?.token && !held(it.value) }.keys) {
+            kept.remove(token)
+            cleaner.execute { File(spool, token.toString()).deleteRecursively() }
+        }
+    }
+
+    /** What is said once. Kept until the app asks for it: a share may be what starts the app, before anything there listens. */
+    private fun tell(what: String) { note = what; channel.invokeMethod("noted", null) }
 
     /** The files [token] stands for, as long as they wait (AndroidClipboard keepDrop). */
     internal fun files(token: Int): SharedFiles? = waiting?.takeIf { it.token == token }?.files
 
     /** An intent of [handOver]. */
     fun receive(intent: Intent?) {
-        if (intent?.action != ACTION || intent.flags and Intent.FLAG_ACTIVITY_LAUNCHED_FROM_HISTORY != 0) return
+        if (intent?.getBooleanExtra(SHARED, false) != true || intent.flags and Intent.FLAG_ACTIVITY_LAUNCHED_FROM_HISTORY != 0) return
         val clip = intent.clipData
         val uris = contents(clip, emptyList())
         val text = intent.getStringExtra(TEXT)
         // One share is taken once: Android keeps the activity's intent and would show it again.
-        intent.action = Intent.ACTION_MAIN; intent.clipData = null; intent.removeExtra(TEXT)
+        intent.removeExtra(SHARED); intent.removeExtra(TEXT); intent.clipData = null
         when {
             uris.isNotEmpty() -> keep(uris)
             text != null -> {
                 (activity.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager).setPrimaryClip(ClipData.newPlainText("Multitap", text))
-                channel.invokeMethod("sharedText", null)
+                tell("text")
             }
-            else -> channel.invokeMethod("shareFailed", mapOf("reason" to "nothing"))
+            else -> tell("nothing")
         }
     }
 
     private fun keep(uris: List<Uri>) {
-        if (uris.size > MAX_FILES) return channel.invokeMethod("shareFailed", mapOf("reason" to "too_many"))
-        worker.execute {
-            // Asked of the apps that own the files, so not on the main thread: one of them may be slow.
+        if (uris.size > MAX_FILES) return tell("too_many")
+        val token = ++tokens
+        // Asked of the apps that own the files, so not on the main thread; one that does not answer holds up no later share.
+        Thread({
             val rows = uris.map(::describe)
             val stamp = SimpleDateFormat("yyyyMMdd_HHmmss", Locale.ROOT).format(Date())
             val names = SharedNames.windows(rows.map { it.name }, rows.map { it.extension }, stamp)
-            val files = rows.mapIndexed { index, row -> SharedFile(names[index], null, row.modified) { open(row.uri) } }
+            val files = rows.mapIndexed { index, row -> SharedFile(names[index], null, row.modified) { stop -> descriptor(row.uri, stop).createInputStream() } }
             val sizes = rows.map { it.size }
             main.post {
-                if (disposed) return@post
-                val token = ++tokens
+                if (disposed || token < (waiting?.token ?: 0)) return@post
                 val about = mapOf(
                     "token" to token, "count" to files.size, "name" to names.first(),
                     "bytes" to if (sizes.any { it == null }) null else sizes.sumOf { it!! },
                     "pictures" to rows.all { it.type?.startsWith("image/") == true },
                 )
                 val byName = files.zip(rows).associate { (file, row) -> file.name to row }
-                waiting = Waiting(token, SharedFiles(files) { file, stopped -> measure(file, byName.getValue(file.name), token, stopped) }, about)
+                val shared = SharedFiles(files) { file, stop -> measure(file, byName.getValue(file.name), token, stop) }
+                waiting = Waiting(token, shared, about); kept[token] = shared
+                sweep()
                 channel.invokeMethod("shared", about)
             }
-        }
+        }, "multitap-share-names").apply { isDaemon = true }.start()
     }
 
     private class Row(val uri: Uri, val name: String?, val size: Long?, val modified: Long, val type: String?, val extension: String?)
@@ -138,17 +159,20 @@ class AndroidShare(private val activity: Activity, engine: FlutterEngine) {
     }
 
     // Not openInputStream: that one also reads `file:` and this app's own resources.
-    private fun open(uri: Uri) = descriptor(uri).createInputStream()
-    private fun descriptor(uri: Uri) = activity.contentResolver.openAssetFileDescriptor(uri, "r") ?: throw SharedFailure("clipboard_file_unavailable")
+    private fun descriptor(uri: Uri, stop: SharedStop): AssetFileDescriptor {
+        val signal = CancellationSignal()
+        stop.ends { signal.cancel() }
+        return activity.contentResolver.openAssetFileDescriptor(uri, "r", signal) ?: throw SharedFailure("clipboard_file_unavailable")
+    }
 
     /**
      * The size the desktop's list needs. A real file has one (what the providing app says about it may be out of date). Anything
      * else comes through a pipe (a picture still in the cloud): the size that app stated, or, without one, the content read once into this
      * app's cache.
      */
-    private fun measure(file: SharedFile, row: Row, token: Int, stopped: () -> Boolean): SharedFile {
+    private fun measure(file: SharedFile, row: Row, token: Int, stop: SharedStop): SharedFile {
         val exact = try {
-            descriptor(row.uri).use { opened ->
+            descriptor(row.uri, stop).use { opened ->
                 val regular = opened.parcelFileDescriptor.statSize
                 if (regular < 0) null else if (opened.declaredLength >= 0) opened.declaredLength else regular - opened.startOffset
             }
@@ -158,10 +182,10 @@ class AndroidShare(private val activity: Activity, engine: FlutterEngine) {
         val copy = File.createTempFile("file", null, folder)
         try {
             var total = 0L
-            file.open().use { input -> FileOutputStream(copy).use { output ->
+            file.open(stop).use { input -> FileOutputStream(copy).use { output ->
                 val block = ByteArray(1 shl 16)
                 while (true) {
-                    if (stopped()) throw SharedFailure("clipboard_cancelled")
+                    if (stop.check()) throw SharedFailure("clipboard_cancelled")
                     if (folder.usableSpace < SPARE_BYTES) throw SharedFailure("clipboard_disk_full")
                     val read = input.read(block)
                     if (read < 0) break
@@ -199,7 +223,7 @@ class AndroidShare(private val activity: Activity, engine: FlutterEngine) {
     }
 
     companion object {
-        private const val ACTION = "me.totb.multitap_client.SHARED"
+        private const val SHARED = "me.totb.multitap_client.SHARED"
         private const val TEXT = "text"
         private const val REQUEST = 7402
         private const val MAX_FILES = 1000
@@ -220,7 +244,9 @@ class AndroidShare(private val activity: Activity, engine: FlutterEngine) {
                 else -> return null
             }
             val uris = contents(null, streams)
-            val next = Intent(context, MainActivity::class.java).setAction(ACTION)
+            // The launcher's own intent with something in it: when a share is what starts the app, its icon finds this task again
+            // instead of putting a second window on top of it.
+            val next = Intent(context, MainActivity::class.java).setAction(Intent.ACTION_MAIN).addCategory(Intent.CATEGORY_LAUNCHER).putExtra(SHARED, true)
                 .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_SINGLE_TOP or Intent.FLAG_ACTIVITY_CLEAR_TOP or Intent.FLAG_GRANT_READ_URI_PERMISSION)
             if (uris.isEmpty()) return next.putExtra(TEXT, given.getCharSequenceExtra(Intent.EXTRA_TEXT)?.toString()?.takeIf { it.isNotBlank() && it.length <= 100_000 })
             next.clipData = ClipData.newRawUri(null, uris.first()).also { clip -> uris.drop(1).forEach { clip.addItem(ClipData.Item(it)) } }

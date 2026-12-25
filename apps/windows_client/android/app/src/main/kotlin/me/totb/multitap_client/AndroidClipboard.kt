@@ -28,7 +28,7 @@ import java.security.SecureRandom
  * none of the clipboard's, so withdrawing them is nothing to do. Files shared to
  * this app go out through AndroidClipboardFiles: [shared] gives what a token stands for.
  */
-class AndroidClipboard internal constructor(context: Context, engine: FlutterEngine, shared: (Int) -> SharedFiles?) {
+class AndroidClipboard internal constructor(context: Context, engine: FlutterEngine, shared: (Int) -> SharedFiles?, released: () -> Unit) {
     private val text = context.applicationContext
     private val clipboard = context.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
     private val channel = MethodChannel(engine.dartExecutor.binaryMessenger, "multitap/clipboard")
@@ -42,7 +42,7 @@ class AndroidClipboard internal constructor(context: Context, engine: FlutterEng
     private val random = SecureRandom()
     private var watching: String? = null
     private var focused = true
-    private val files = AndroidClipboardFiles(channel, shared)
+    private val files = AndroidClipboardFiles(channel, shared, released)
     private val listener = ClipboardManager.OnPrimaryClipChangedListener { observe() }
 
     init {
@@ -55,6 +55,9 @@ class AndroidClipboard internal constructor(context: Context, engine: FlutterEng
         files.dispose()
         channel.setMethodCallHandler(null)
     }
+
+    /** A desktop may still ask for these shared files. */
+    internal fun holds(shared: SharedFiles) = files.holds(shared)
 
     /** The activity's window focus: a return to the app looks for a change. */
     fun focusChanged(hasFocus: Boolean) {

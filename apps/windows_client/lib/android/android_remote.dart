@@ -4104,7 +4104,12 @@ class _AndroidRemoteViewState extends State<AndroidRemoteView>
 
   // phone-share-v1: files another app shared, or picked here, are put down on
   // the picture like files dropped on it on Windows.
-  bool _placing = false;
+  int? _placingToken;
+
+  /// The place is being chosen, for exactly what waits now: something else
+  /// shared meanwhile is asked about anew.
+  bool get _placing =>
+      _placingToken != null && _placingToken == widget.share?.waiting?.token;
 
   void _shareChanged() {
     if (!mounted) return;
@@ -4116,25 +4121,32 @@ class _AndroidRemoteViewState extends State<AndroidRemoteView>
   /// Why this desktop takes no files now; null when it does.
   String? get _shareRefusal {
     final session = _session, clipboard = session?.clipboard;
-    if (session == null || !session.connection.clipboardPolicy.filesToRemote) {
-      return l10n.dropNotAllowed;
-    }
+    if (session == null || !_filesAllowed(session)) return l10n.dropNotAllowed;
     if (clipboard == null || !clipboard.ready) return l10n.dropDesktopBusy;
     return clipboard.takesDrops ? null : l10n.dropNeedsNewerHost;
+  }
+
+  /// The administrator lets files go to this desktop: as the channel says now,
+  /// before it is there as the connection began.
+  bool _filesAllowed(RemoteSession session) {
+    final clipboard = session.clipboard;
+    return clipboard != null && clipboard.ready
+        ? clipboard.filesToRemote
+        : session.connection.clipboardPolicy.filesToRemote;
   }
 
   /// This desktop takes files put down on its picture, from this account.
   bool _sendsFiles(RemoteSession session) =>
       widget.share != null &&
       !AndroidTvScope.of(context) &&
-      session.connection.clipboardPolicy.filesToRemote &&
+      _filesAllowed(session) &&
       session.clipboard?.takesDrops == true;
 
   void _choosePlace() {
     final refusal = _shareRefusal;
     if (refusal != null) return _notice(refusal);
     _release();
-    setState(() => _placing = true);
+    setState(() => _placingToken = widget.share?.waiting?.token);
   }
 
   void _placeShare(Offset at) {
@@ -4142,7 +4154,7 @@ class _AndroidRemoteViewState extends State<AndroidRemoteView>
     final point = _view?.normalize(at);
     // Beside the picture: the question stays.
     if (point == null || share == null || items == null) return;
-    setState(() => _placing = false);
+    setState(() => _placingToken = null);
     final refusal = _shareRefusal;
     if (refusal != null) return _notice(refusal);
     unawaited(
@@ -4182,7 +4194,7 @@ class _AndroidRemoteViewState extends State<AndroidRemoteView>
         key: const Key('android-share-placing'),
         icon: Icons.touch_app_rounded,
         label: l10n.sharedTapPlace,
-        onClose: () => setState(() => _placing = false),
+        onClose: () => setState(() => _placingToken = null),
       );
     }
     return AndroidShareStrip(
@@ -4801,7 +4813,7 @@ class _AndroidRemoteViewState extends State<AndroidRemoteView>
 
   void _back() {
     if (_placing) {
-      setState(() => _placing = false);
+      setState(() => _placingToken = null);
       return;
     }
     // 마우스 잠금 holds the mouse: Back takes it back, nothing else.

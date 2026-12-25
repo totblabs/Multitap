@@ -199,6 +199,12 @@ class OfferRegistry {
                                                  const std::function<DWORD()>& currentSequence,
                                                  const std::function<std::vector<std::filesystem::path>()>& currentSelection = {},
                                                  const std::function<std::shared_ptr<PullOffer>()>& currentOffer = {}) const;
+  // A range of `id` is asked for and waits behind others: when that copy is still the one selected (as above) the paste has begun, and a
+  // newer copy no longer ends it. Called where the clipboard may be read; openCurrent then needs no `currentSelection`.
+  bool admit(const std::string& id, const std::function<DWORD()>& currentSequence,
+             const std::function<std::vector<std::filesystem::path>()>& currentSelection = {}) const;
+  // A paste that waits its turn goes on (pasteHold counts anew); one that is over, or never began, stays so.
+  void hold(const std::string& id) const;
   // A range of `id` was served to its end (or is still being served): the paste goes on.
   void served(const std::string& id) const;
   bool pasting(const std::string& id) const;

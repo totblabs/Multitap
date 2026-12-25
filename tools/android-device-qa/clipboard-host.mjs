@@ -1,4 +1,4 @@
-// The desktop's side of files that come from the app (file-drop-v1, docs/clipboard-redirection.md): takes the place, asks for the list,
+// The desktop's side of files that come from the app (file-drop-v1, docs/remote-session-protocol.md): takes the place, asks for the list,
 // then for one file after another as Explorer does, and keeps the length and SHA-256 of what really arrived.
 import { createHash } from 'node:crypto';
 import { createRequire } from 'node:module';
