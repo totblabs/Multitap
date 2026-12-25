@@ -114,6 +114,14 @@ static int window(const fs::path& out, bool takes) {
   Target target; target.out = out; target.takes = takes; const HRESULT hr = RegisterDragDrop(w, &target); std::cout << "target window 0x" << std::hex << (unsigned long)hr << std::dec << std::endl;
   MSG m; const auto start = Clock::now(); while (since(start) < 60000) { while (PeekMessageW(&m, nullptr, 0, 0, PM_REMOVE)) { TranslateMessage(&m); DispatchMessageW(&m); } Sleep(5); } return 0;
 }
+static void picture(const fs::path& to) {
+  const int w = GetSystemMetrics(SM_CXSCREEN), h = GetSystemMetrics(SM_CYSCREEN); HDC screen = GetDC(nullptr), dc = CreateCompatibleDC(screen); HBITMAP bmp = CreateCompatibleBitmap(screen, w, h); HGDIOBJ old = SelectObject(dc, bmp); BitBlt(dc, 0, 0, w, h, screen, 0, 0, SRCCOPY | CAPTUREBLT); SelectObject(dc, old);
+  BITMAPINFOHEADER i{sizeof i, w, -h, 1, 24, BI_RGB, 0, 0, 0, 0, 0}; std::vector<char> bits(size_t((w * 3 + 3) / 4 * 4) * h); GetDIBits(dc, bmp, 0, h, bits.data(), reinterpret_cast<BITMAPINFO*>(&i), DIB_RGB_COLORS);
+  BITMAPFILEHEADER head{0x4d42, DWORD(sizeof head + sizeof i + bits.size()), 0, 0, DWORD(sizeof head + sizeof i)}; std::ofstream o(to, std::ios::binary); o.write(reinterpret_cast<char*>(&head), sizeof head); o.write(reinterpret_cast<char*>(&i), sizeof i); o.write(bits.data(), bits.size()); DeleteObject(bmp); DeleteDC(dc); ReleaseDC(nullptr, screen);
+}
+static const fs::path root = L"C:\\drop-probe";
+static void windows() { EnumWindows([](HWND w, LPARAM) -> BOOL { if (!IsWindowVisible(w)) return TRUE; wchar_t t[200]{}; GetWindowTextW(w, t, 200); RECT r{}; GetWindowRect(w, &r); if (r.right > r.left) say("window " + name(w) + " '" + ascii(t) + "' " + std::to_string(r.left) + "," + std::to_string(r.top) + " " + std::to_string(r.right - r.left) + "x" + std::to_string(r.bottom - r.top)); return TRUE; }, 0); }
+static std::string zoneOf(const fs::path& p) { std::ifstream f(p.wstring() + L":Zone.Identifier", std::ios::binary); if (!f) return "no mark"; std::string s((std::istreambuf_iterator<char>(f)), {}); for (char& c : s) if (c == '\r' || c == '\n') c = ' '; return s; }
 static DWORD shellProcess() { DWORD id = 0; if (HWND w = GetShellWindow()) GetWindowThreadProcessId(w, &id); return id; }
 // The shell as it runs on a desktop whose user is an administrator with account control on: without the administrator's rights, medium level,
 // while this program (as the Host's worker) keeps them.
@@ -124,12 +132,16 @@ static bool ordinaryShell() {
   if (!CreateRestrictedToken(own, LUA_TOKEN, 0, nullptr, 0, nullptr, 0, nullptr, &ordinary)) { say("restricted token " + std::to_string(GetLastError())); return false; }
   BYTE sid[SECURITY_MAX_SID_SIZE]; DWORD size = sizeof sid; CreateWellKnownSid(WinMediumLabelSid, nullptr, sid, &size); TOKEN_MANDATORY_LABEL label{{sid, SE_GROUP_INTEGRITY}};
   if (!SetTokenInformation(ordinary, TokenIntegrityLevel, &label, sizeof label + GetLengthSid(sid))) { say("level " + std::to_string(GetLastError())); return false; }
+  // What such a program makes belongs to the user, not to the administrators it is no longer one of.
+  BYTE user[256]{}; DWORD got = 0; GetTokenInformation(own, TokenUser, user, sizeof user, &got); PSID who = reinterpret_cast<TOKEN_USER*>(user)->User.Sid; TOKEN_OWNER owner{who}; SetTokenInformation(ordinary, TokenOwner, &owner, sizeof owner);
+  BYTE machine[SECURITY_MAX_SID_SIZE]; size = sizeof machine; CreateWellKnownSid(WinLocalSystemSid, nullptr, machine, &size); BYTE acl[1024]; InitializeAcl(reinterpret_cast<ACL*>(acl), sizeof acl, ACL_REVISION); AddAccessAllowedAce(reinterpret_cast<ACL*>(acl), ACL_REVISION, GENERIC_ALL, who); AddAccessAllowedAce(reinterpret_cast<ACL*>(acl), ACL_REVISION, GENERIC_ALL, machine);
+  TOKEN_DEFAULT_DACL objects{reinterpret_cast<ACL*>(acl)}; if (!SetTokenInformation(ordinary, TokenDefaultDacl, &objects, sizeof objects)) say("default rights " + std::to_string(GetLastError()));
   // Windows would start the shell again by itself, with the rights of the whole sign-in.
   HKEY key = nullptr; const DWORD no = 0; if (!RegOpenKeyExW(HKEY_LOCAL_MACHINE, L"SOFTWARE\\Microsoft\\Windows NT\\CurrentVersion\\Winlogon", 0, KEY_SET_VALUE, &key)) { RegSetValueExW(key, L"AutoRestartShell", 0, REG_DWORD, reinterpret_cast<const BYTE*>(&no), sizeof no); RegCloseKey(key); }
   system("taskkill /f /im explorer.exe"); Sleep(3000); if (shellProcess()) { say("a shell is back by itself, level " + std::to_string(levelOf(shellProcess()))); return false; }
   if (!startOrdinary(L"explorer.exe")) return false;
-  for (int i = 0; i < 100 && !shellProcess(); ++i) Sleep(200);
-  Sleep(5000); const int level = levelOf(shellProcess()); say("the shell has level " + std::to_string(level) + ", this program " + std::to_string(levelOf(GetCurrentProcessId()))); return level == 0x2000;
+  for (int i = 0; i < 100 && !shellProcess(); ++i) Sleep(200); system("tasklist /v /fi \"imagename eq explorer.exe\"");
+  Sleep(5000); const int level = levelOf(shellProcess()); say("the shell has level " + std::to_string(level) + ", this program " + std::to_string(levelOf(GetCurrentProcessId()))); if (level == -1) { picture(root / L"no-shell.bmp"); windows(); } return level == 0x2000;
 }
 static HWND explorer(const fs::path& folder) {
   if (ordinary) startOrdinary(L"explorer.exe \"" + folder.wstring() + L"\""); else ShellExecuteW(nullptr, L"explore", folder.c_str(), nullptr, nullptr, SW_SHOWNORMAL);
@@ -138,14 +150,6 @@ static HWND explorer(const fs::path& folder) {
     if (s.found) { Sleep(1500); return s.found; } } return nullptr;
 }
 static bool same(const fs::path& p, const std::string& body) { std::ifstream f(p, std::ios::binary); if (!f) return false; std::string s((std::istreambuf_iterator<char>(f)), {}); return s == body; }
-static void picture(const fs::path& to) {
-  const int w = GetSystemMetrics(SM_CXSCREEN), h = GetSystemMetrics(SM_CYSCREEN); HDC screen = GetDC(nullptr), dc = CreateCompatibleDC(screen); HBITMAP bmp = CreateCompatibleBitmap(screen, w, h); HGDIOBJ old = SelectObject(dc, bmp); BitBlt(dc, 0, 0, w, h, screen, 0, 0, SRCCOPY | CAPTUREBLT); SelectObject(dc, old);
-  BITMAPINFOHEADER i{sizeof i, w, -h, 1, 24, BI_RGB, 0, 0, 0, 0, 0}; std::vector<char> bits(size_t((w * 3 + 3) / 4 * 4) * h); GetDIBits(dc, bmp, 0, h, bits.data(), reinterpret_cast<BITMAPINFO*>(&i), DIB_RGB_COLORS);
-  BITMAPFILEHEADER head{0x4d42, DWORD(sizeof head + sizeof i + bits.size()), 0, 0, DWORD(sizeof head + sizeof i)}; std::ofstream o(to, std::ios::binary); o.write(reinterpret_cast<char*>(&head), sizeof head); o.write(reinterpret_cast<char*>(&i), sizeof i); o.write(bits.data(), bits.size()); DeleteObject(bmp); DeleteDC(dc); ReleaseDC(nullptr, screen);
-}
-static const fs::path root = L"C:\\drop-probe";
-static void windows() { EnumWindows([](HWND w, LPARAM) -> BOOL { if (!IsWindowVisible(w)) return TRUE; wchar_t t[200]{}; GetWindowTextW(w, t, 200); RECT r{}; GetWindowRect(w, &r); if (r.right > r.left) say("window " + name(w) + " '" + ascii(t) + "' " + std::to_string(r.left) + "," + std::to_string(r.top) + " " + std::to_string(r.right - r.left) + "x" + std::to_string(r.bottom - r.top)); return TRUE; }, 0); }
-static std::string zoneOf(const fs::path& p) { std::ifstream f(p.wstring() + L":Zone.Identifier", std::ios::binary); if (!f) return "no mark"; std::string s((std::istreambuf_iterator<char>(f)), {}); for (char& c : s) if (c == '\r' || c == '\n') c = ' '; return s; }
 static int one(const std::wstring& target, int how, const std::wstring& tag) {
   OleInitialize(nullptr); const std::string n = std::to_string(how); const std::wstring wn = std::to_wstring(how) + tag;
   if (target == L"folder") {
