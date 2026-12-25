@@ -1,4 +1,4 @@
-name: Capture probe
+name: Drop probe
 on:
   push:
     branches: [probe-capture-1]
@@ -6,21 +6,24 @@ permissions:
   contents: read
 jobs:
   probe:
-    runs-on: windows-2025
-    timeout-minutes: 12
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [windows-2025, windows-2022]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 10
     steps:
       - uses: actions/checkout@v4
       - name: Build
         shell: cmd
-        working-directory: tools/probes/input
+        working-directory: tools/probes/drop
         run: |
           for /f "usebackq delims=" %%i in (`"C:\Program Files (x86)\Microsoft Visual Studio\Installer\vswhere.exe" -latest -products * -property installationPath`) do call "%%i\VC\Auxiliary\Build\vcvars64.bat"
-          cl /nologo /Zi /fsanitize=address /DNOMINMAX /DUNICODE /D_UNICODE /EHsc /O1 /Oy- /std:c++17 /utf-8 /W4 /permissive- /MT /I. remote_keyboard_test.cpp remote_input.cpp /Fe:dispatch.exe user32.lib || exit /b 1
-          cl /nologo /Zi /fsanitize=address /DNOMINMAX /DUNICODE /D_UNICODE /EHsc /O1 /Oy- /std:c++17 /utf-8 /W4 /permissive- /MT /I. remote_input_smoke.cpp remote_input.cpp /Fe:smoke.exe user32.lib || exit /b 1
-      - name: Keys and clicks of a busy window thread, with the address sanitizer
+          cl /nologo /DNOMINMAX /DUNICODE /D_UNICODE /EHsc /O1 /std:c++17 /utf-8 /W4 /permissive- /MT drop_probe.cpp /Fe:drop.exe user32.lib ole32.lib shell32.lib shlwapi.lib uuid.lib || exit /b 1
+      - name: Drops
         shell: cmd
-        working-directory: tools/probes/input
+        working-directory: tools/probes/drop
         run: |
-          for /f "usebackq delims=" %%i in (`"C:\Program Files (x86)\Microsoft Visual Studio\Installer\vswhere.exe" -latest -products * -property installationPath`) do call "%%i\VC\Auxiliary\Build\vcvars64.bat"
-          dispatch.exe || exit /b 1
-          for /l %%i in (1,1,12) do (smoke.exe --click || exit /b 1)
+          start explorer.exe
+          ping -n 6 127.0.0.1 > nul
+          drop.exe
