@@ -1193,7 +1193,7 @@ bool FlutterWindow::OnCreate() {
       // meant before hardware decoding existed).
       {const auto hw=stats.find(V("hardwareDecode"));stats[V("gpuHardware")]=V(hw!=stats.end()&&std::get_if<bool>(&hw->second)&&std::get<bool>(hw->second));}
       if(render_environment_.known)stats[V("renderHardware")]=V(render_environment_.hardware);
-      if(const auto hz=multitap::CompositionRefreshHz())stats[V("displayHz")]=V(hz);
+      if(const auto hz=multitap::ScreenRate::Instance().Hz();hz>0)stats[V("displayHz")]=V(hz);
       // This PC's Wi-Fi while the stream runs (wlan_streaming.h): what the adapter took, the
       // Win32 code of a refusal, and the scans that completed since the last reading.
       // wlan-watch-v1, while a Wi-Fi adapter is connected: its channel, signal (dBm below zero)

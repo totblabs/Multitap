@@ -13,6 +13,7 @@
 #include "remote_audio.h"
 #include "remote_decoder.h"
 #include "gpu_video.h"
+#include "part_clock.h"
 #include "../../../../native/windows_video/lossless_tiles.hpp"
 namespace multitap {
 #ifdef MULTITAP_ENGINE_WAIT_HOOK
@@ -167,6 +168,9 @@ class RemoteEngine {
     double gap_ms = 0, decode_max_ms = 0, wait_ms = 0, pts_gap_ms = 0;
     uint32_t queue = 0, queue_max = 0, offers = 0, full = 0, decodes = 0, pending = 0, skipped = 0;
     bool key = false;
+    // stall-part-v1 (kind 1): what the decoding thread spent the longest part of the gap in (part_clock.h),
+    // how long that was, and the processor time the thread used during the gap.
+    PartClock::Reading part;
   };
  private:
   struct Frames {
@@ -325,6 +329,7 @@ class RemoteEngine {
   uint64_t stall_serial_ = 0;
   bool publishing_key_ = false;  // worker only: the packet being decoded is a key frame
   std::chrono::steady_clock::time_point depth_checked_{};  // worker only: when the screen's rate was last read
+  PartClock parts_;  // worker only: where its time went since the last decoded picture
   bool audio_enabled_ = true;
   RemoteAudio audio_;
 };

@@ -1082,6 +1082,11 @@ class ClipboardPulls {
         try {
           send({'type': 'clipboard.cancel', 'requestId': pull.requestId});
         } catch (_) {}
+        // What waits for this range on the platform hears it too: nothing more of it comes.
+        try {
+          await bridge.pullFail(pull.rangeId, 'clipboard_transfer_failed');
+        } catch (_) {}
+        if (_closed) return;
         _pasteFailed(pull.offerId, 'clipboard_transfer_failed');
         _startNext();
         _settled();

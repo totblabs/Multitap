@@ -281,6 +281,63 @@ abstract interface class ClipboardDeferredBridge {
   Future<void> manifestProgress(String owner, String offerId);
 }
 
+/// How a save on this device ended (phone-save-v1): [saved] of [total] files are there; [failure] is why the others are not.
+class ClipboardSaved {
+  const ClipboardSaved({
+    this.offerId = '',
+    this.saved = 0,
+    this.total = 0,
+    this.name,
+    this.folder = false,
+    this.shareable = false,
+    this.failure,
+  });
+  final String offerId;
+  final int saved, total;
+
+  /// The name of the one file, or of the folder everything is in; else the first file's.
+  final String? name;
+  final bool folder, shareable;
+  final String? failure;
+
+  static ClipboardSaved? of(Object? value) {
+    if (value is! Map) return null;
+    final offerId = value['offerId'], saved = value['saved'], total = value['total'];
+    final name = value['name'], failure = value['failure'];
+    if (offerId is! String || saved is! int || total is! int || (name != null && name is! String) || (failure != null && failure is! String)) {
+      return null;
+    }
+    return ClipboardSaved(
+      offerId: offerId,
+      saved: saved,
+      total: total,
+      name: name as String?,
+      folder: value['folder'] == true,
+      shareable: value['shareable'] == true,
+      failure: failure as String?,
+    );
+  }
+}
+
+/// A copy of the desktop saved as files on this device when the person asks (phone-save-v1). Only the Android adapter does: a phone has no
+/// place to paste files into. The offer is not put on the clipboard; the platform reads it itself, as a paste does ([ClipboardPullBridge.pullEvents]).
+abstract interface class ClipboardSaveBridge {
+  bool get supportsSave;
+
+  /// Android 9 and earlier asks for its storage permission; PlatformException `storage_permission` when it is refused.
+  Future<void> saveAllowed(String owner);
+
+  /// The copy that the read [requestId] brings is saved; before that read is sent.
+  Future<void> saveNext(String owner, String requestId);
+
+  /// The offer [offerId] is registered: read it now. Its end comes as a [saves] event.
+  Future<void> saveStart(String owner, String offerId);
+  Stream<ClipboardSaved> get saves;
+
+  /// Opens what was saved last, or hands it to another app ([share]).
+  Future<void> openSaved(String owner, {bool share = false});
+}
+
 /// Files dropped on the picture (file-drop-v1): the platform holds their paths under a token until they become an offer of the session.
 abstract interface class ClipboardDropBridge {
   bool get supportsDrop;
@@ -509,6 +566,7 @@ class NativeClipboardBridge
         ClipboardOriginBridge,
         ClipboardDeferredBridge,
         ClipboardDropBridge,
+        ClipboardSaveBridge,
         ClipboardClaimBridge,
         ClipboardPendingBridge,
         ClipboardWatchOwnership {
@@ -524,6 +582,11 @@ class NativeClipboardBridge
         if (call.method == 'pull') {
           final event = _pullEvent(call.arguments);
           if (event != null) _pulls.add(event);
+          return;
+        }
+        if (call.method == 'saved') {
+          final saved = ClipboardSaved.of(call.arguments);
+          if (saved != null) _saves.add(saved);
           return;
         }
         if (call.method != 'changed') return;
@@ -554,7 +617,8 @@ class NativeClipboardBridge
   /// same on-paste pair as Windows so that a VM copy can reach the phone: on
   /// that pair a VM copy is read only after the Host announced it settled,
   /// as text or an image, never files. It publishes no offers
-  /// and has no pending placeholder or pull queue.
+  /// and has no pending placeholder or pull queue. Files are taken only when
+  /// the person asks, and saved ([ClipboardSaveBridge]).
   final bool android;
   bool get _windows => !android && Platform.isWindows;
   @override
@@ -935,6 +999,27 @@ class NativeClipboardBridge
   @override
   Future<void> releaseDrop(String owner, String offerId) =>
       _channel.invokeMethod<void>('releaseDrop', {'owner': owner, 'offerId': offerId});
+
+  @override
+  bool get supportsSave => android && supportsDeferred;
+  static final _saves = StreamController<ClipboardSaved>.broadcast(sync: true);
+  @override
+  Stream<ClipboardSaved> get saves => _saves.stream;
+
+  @override
+  Future<void> saveAllowed(String owner) => _channel.invokeMethod<void>('saveAllowed', {'owner': owner});
+
+  @override
+  Future<void> saveNext(String owner, String requestId) =>
+      _channel.invokeMethod<void>('saveNext', {'owner': owner, 'requestId': requestId});
+
+  @override
+  Future<void> saveStart(String owner, String offerId) =>
+      _channel.invokeMethod<void>('saveStart', {'owner': owner, 'offerId': offerId});
+
+  @override
+  Future<void> openSaved(String owner, {bool share = false}) =>
+      _channel.invokeMethod<void>('openSaved', {'owner': owner, 'how': share ? 'share' : 'open'});
 
   /// Files asked for ahead of their reader in the offers published from now on: 1, or the relay's pull queue depth.
   @override

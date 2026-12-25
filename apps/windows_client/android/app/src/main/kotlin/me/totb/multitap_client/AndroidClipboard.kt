@@ -1,5 +1,6 @@
 package me.totb.multitap_client
 
+import android.app.Activity
 import android.content.ClipData
 import android.content.ClipDescription
 import android.content.ClipboardManager
@@ -25,10 +26,11 @@ import java.security.SecureRandom
  *
  * A VM copy arrives through ClipboardReceive: text, or the plain text of rich text.
  * The on-paste pair's offers (files, large copies) are refused: this side keeps
- * none of the clipboard's, so withdrawing them is nothing to do. Files shared to
- * this app go out through AndroidClipboardFiles: [shared] gives what a token stands for.
+ * none of the clipboard's, so withdrawing them is nothing to do. A copy the person
+ * wants on this device is taken by AndroidSaves instead. Files shared to this app go
+ * out through AndroidClipboardFiles: [shared] gives what a token stands for.
  */
-class AndroidClipboard internal constructor(context: Context, engine: FlutterEngine, shared: (Int) -> SharedFiles?, released: () -> Unit) {
+class AndroidClipboard internal constructor(context: Activity, engine: FlutterEngine, shared: (Int) -> SharedFiles?, released: () -> Unit) {
     private val text = context.applicationContext
     private val clipboard = context.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
     private val channel = MethodChannel(engine.dartExecutor.binaryMessenger, "multitap/clipboard")
@@ -43,6 +45,7 @@ class AndroidClipboard internal constructor(context: Context, engine: FlutterEng
     private var watching: String? = null
     private var focused = true
     private val files = AndroidClipboardFiles(channel, shared, released)
+    private val saves = AndroidSaves(context, channel) { sequence }
     private val listener = ClipboardManager.OnPrimaryClipChangedListener { observe() }
 
     init {
@@ -53,8 +56,12 @@ class AndroidClipboard internal constructor(context: Context, engine: FlutterEng
     fun dispose() {
         stopWatching()
         files.dispose()
+        saves.dispose()
         channel.setMethodCallHandler(null)
     }
+
+    /** MainActivity.onRequestPermissionsResult: true when it was the storage permission of a save (Android 9 and earlier). */
+    fun permissionResult(request: Int, results: IntArray) = saves.permissionResult(request, results)
 
     /** A desktop may still ask for these shared files. */
     internal fun holds(shared: SharedFiles) = files.holds(shared)
@@ -95,9 +102,11 @@ class AndroidClipboard internal constructor(context: Context, engine: FlutterEng
 
     private fun call(call: MethodCall, result: MethodChannel.Result) {
         try {
+            // The bytes of a file that is being saved: named by their range alone.
+            if (saves.range(call, result)) return
             val next = call.argument<String>("owner") ?: throw IllegalArgumentException()
             require(next.length in 1..100)
-            if (files.call(call, next, result)) return
+            if (files.call(call, next, result) || saves.call(call, next, result)) return
             when (call.method) {
                 "watch" -> {
                     if (call.argument<Boolean>("enabled") == true) {
@@ -182,10 +191,9 @@ class AndroidClipboard internal constructor(context: Context, engine: FlutterEng
                     if (owner == next) { source = null; receiving = null; request = null; owner = null }
                     result.success(null)
                 }
-                "pullShutdown", "closeOffers" -> { files.end(next); result.success(null) }
-                // The on-paste pair: this side publishes no offers, so there is
-                // nothing to supersede, abort, retire or withdraw.
-                "pullSupersede", "pullAbort", "pullRetire", "withdrawOffer" -> result.success(null)
+                "pullShutdown", "closeOffers" -> { files.end(next); saves.end(next, call.argument<String>("reason") ?: "clipboard_transfer_failed"); result.success(null) }
+                // The clipboard here holds no offer: a newer copy replaces nothing, and what is being saved goes on (AndroidSaves).
+                "pullSupersede", "withdrawOffer" -> result.success(null)
                 "dropOffers" -> result.success(emptyList<String>())
                 "publishOffer", "publishPendingOffer" -> result.error("unsupported_clipboard_format", null, null)
                 else -> result.notImplemented()
