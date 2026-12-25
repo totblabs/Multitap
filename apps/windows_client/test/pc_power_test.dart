@@ -286,7 +286,7 @@ void main() {
       await tester.tap(find.byKey(const Key('power-start-$pcId')));
       await pumpWork(tester);
       expect(find.text('로컬 PC를 켜지 못했어요'), findsOneWidget);
-      expect(find.text('서버가 이 로컬 PC의 랜카드 정보를 아직 받지 못했어요.'), findsOneWidget);
+      expect(find.text('서버가 로컬 PC의 랜카드 정보를 아직 받지 못했어요.'), findsOneWidget);
       expect(find.textContaining('Wake-on-LAN'), findsNothing);
       await tester.tap(find.byKey(const Key('pc-wake-details')));
       await pumpWork(tester);

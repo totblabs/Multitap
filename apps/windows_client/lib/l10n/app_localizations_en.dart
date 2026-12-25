@@ -12424,8 +12424,39 @@ class AppLocalizationsEn extends AppLocalizations {
       'Couldn\'t change Keep awake. Check that the PC is on.';
 
   @override
-  String get windowsRefusedKeepAwake =>
-      'Windows refused the request, so Keep awake wasn\'t changed.';
+  String get pcCouldntChangeKeepAwake =>
+      'The PC couldn\'t change Keep awake. Try again in a moment.';
+
+  @override
+  String get keepAwakeHostHint =>
+      'While it is on, the PC doesn\'t go to sleep by itself, so it stays reachable from outside. No Windows power setting is changed.';
+
+  @override
+  String get keepAwakeTurnOn => 'Turn on';
+
+  @override
+  String get keepAwakeTurnOff => 'Turn off';
+
+  @override
+  String get turningKeepAwakeOn => 'Turning Keep awake on';
+
+  @override
+  String get turningKeepAwakeOff => 'Turning Keep awake off';
+
+  @override
+  String get keepAwakeTurnedOn =>
+      'Keep awake is on. The PC won\'t go to sleep by itself.';
+
+  @override
+  String get keepAwakeTurnedOff =>
+      'Keep awake is off. The PC sleeps as Windows is set to.';
+
+  @override
+  String get keepAwakeSavedAppliesLater =>
+      'Saved. It applies when the Host service starts again.';
+
+  @override
+  String get couldntSaveKeepAwake => 'Couldn\'t save Keep awake. Try again.';
 
   @override
   String get keepAwakeHint =>

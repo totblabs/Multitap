@@ -3308,6 +3308,15 @@
   "keepAwakeIsOn": "{name} no longer goes to sleep by itself.",
   "keepAwakeIsOff": "{name} sleeps as Windows is set to.",
   "couldntChangeKeepAwake": "Couldn't change Keep awake. Check that the PC is on.",
-  "windowsRefusedKeepAwake": "Windows refused the request, so Keep awake wasn't changed.",
+  "pcCouldntChangeKeepAwake": "The PC couldn't change Keep awake. Try again in a moment.",
+  "keepAwakeHostHint": "While it is on, the PC doesn't go to sleep by itself, so it stays reachable from outside. No Windows power setting is changed.",
+  "keepAwakeTurnOn": "Turn on",
+  "keepAwakeTurnOff": "Turn off",
+  "turningKeepAwakeOn": "Turning Keep awake on",
+  "turningKeepAwakeOff": "Turning Keep awake off",
+  "keepAwakeTurnedOn": "Keep awake is on. The PC won't go to sleep by itself.",
+  "keepAwakeTurnedOff": "Keep awake is off. The PC sleeps as Windows is set to.",
+  "keepAwakeSavedAppliesLater": "Saved. It applies when the Host service starts again.",
+  "couldntSaveKeepAwake": "Couldn't save Keep awake. Try again.",
   "keepAwakeHint": "While the PC is on, turn on Keep awake in its power menu and it won't go to sleep by itself."
 }

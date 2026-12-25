@@ -2589,6 +2589,8 @@ class _MultitapAppState extends State<MultitapApp> with WidgetsBindingObserver {
         enabled,
       );
       if (!mounted || _session != session) return held;
+      // A list read begun while the request ran still carries the old choice.
+      _invalidateListReads();
       setState(
         () => _desktops = [
           for (final machine in _desktops)

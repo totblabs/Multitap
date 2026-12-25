@@ -109,13 +109,22 @@ void main() {
     await _openPower(tester);
     await tester.tap(find.byKey(row));
     await pumpWork(tester);
-    expect(find.text('Windows가 요청을 받지 않아 절전하지 않기를 바꾸지 못했어요.'), findsOneWidget);
+    expect(find.text('PC가 절전하지 않기를 바꾸지 못했어요. 잠시 뒤 다시 해 보세요.'), findsOneWidget);
+    const own = '절전하지 않기를 바꾸지 못했어요. PC가 켜져 있는지 확인하세요.';
     broker.refusal = const BrokerException('pc_awake_no_answer', 504);
     await _openPower(tester);
     expect(find.byKey(note), findsNothing);
     await tester.tap(find.byKey(row));
     await pumpWork(tester);
-    expect(find.text('절전하지 않기를 바꾸지 못했어요. PC가 켜져 있는지 확인하세요.'), findsOneWidget);
+    expect(find.text(own), findsOneWidget);
+    // A reason that is the request's keeps its own words.
+    const busy = BrokerException('power_in_progress', 409);
+    broker.refusal = busy;
+    await _openPower(tester);
+    await tester.tap(find.byKey(row));
+    await pumpWork(tester);
+    expect(find.text(busy.message), findsOneWidget);
+    expect(find.text(own), findsNothing);
   });
 
   testWidgets('No row for a PC that is off', (tester) async {

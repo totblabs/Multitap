@@ -981,12 +981,14 @@ class _AndroidHomeState extends State<AndroidHome> with WidgetsBindingObserver {
       if (error is BrokerException && error.status == 401) {
         if (mounted && _session == session) _expired(error);
       } else if (mounted) {
+        // The request's own reason (too many requests, another power action
+        // running, the server out of reach); the switch's words for its own.
         _notice(
-          error is BrokerException && error.status == 404
+          error is! BrokerException
+              ? l10n.couldntChangeKeepAwake
+              : error.status == 404
               ? l10n.desktopNoLongerAssignedYou
-              : error is BrokerException && error.code == 'pc_awake_refused'
-              ? l10n.windowsRefusedKeepAwake
-              : l10n.couldntChangeKeepAwake,
+              : error.message,
         );
       }
     } finally {

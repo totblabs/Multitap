@@ -635,11 +635,13 @@ class _WorkspaceShellState extends State<WorkspaceShell> {
           ? l10n.keepAwakeIsOn(machine.name)
           : l10n.keepAwakeIsOff(machine.name);
     } catch (error) {
-      message = error is BrokerException && error.status == 404
+      // The request's own reason (too many requests, another power action
+      // running, the server out of reach); the switch's words for its own.
+      message = error is! BrokerException
+          ? l10n.couldntChangeKeepAwake
+          : error.status == 404
           ? l10n.desktopNoLongerAssignedYou
-          : error is BrokerException && error.code == 'pc_awake_refused'
-          ? l10n.windowsRefusedKeepAwake
-          : l10n.couldntChangeKeepAwake;
+          : error.message;
     } finally {
       if (mounted) setState(() => _awakeSending.remove(machine.id));
     }

@@ -134,7 +134,11 @@ inline const char* hostPowerRefusal(DWORD error) {
 // (the request is gone with the service; `powercfg /requests` lists it). Windows itself drops such a request on
 // a notebook that runs on its battery with the lid closed or the screen off for a while: this is for a PC on mains. Off until somebody turns it on from an
 // app. The choice is kept in the Host's private folder and holds from the service's start, whether a broker is
-// connected or not: a PC that cannot be woken over its network has to stay on to be reached at all.
+// connected or not: a PC that cannot be woken over its network has to stay on to be reached at all. Host settings
+// shows the choice and changes it at the PC itself (settings_rpc.hpp keepAwakeRpc writes the file and tells the
+// service to read it again), so a PC whose server is gone is not kept awake with nothing to turn it off.
+// hostAction 289: stage 1 an app turned it on, 0 off, 2 taken at the service's start, 3 turned on in Host settings,
+// 4 turned off there; error = the index of hostAwakeCodes.
 inline constexpr const char* hostAwakeProtocol = "host-awake-v1";
 // Append only: the index is hostAction 289's error number (server/admin/js/labels.js).
 inline const std::array<const char*, 4> hostAwakeCodes{"", "invalid_request", "request_failed", "save_failed"};
@@ -164,7 +168,18 @@ class HostAwake {
     hold();
     if (chosen_) recordHostEvent("hostAction", {{"action", 289}, {"stage", 2}, {"error", held_ ? 0 : 2}, {"ok", held_}});
   }
-  // Whether Windows holds the request now. A choice Windows refused earlier is asked again here (every hello).
+  // Host settings wrote the file and told the service (control 129): the saved choice is taken as at the start.
+  // A file that cannot be read now, or says what is chosen already, changes nothing.
+  void reload() {
+    std::lock_guard lock(mutex_);
+    std::optional<bool> saved;
+    try { if (access_.load) saved = access_.load(); } catch (...) { saved.reset(); }
+    if (!saved || *saved == chosen_) { hold(); return; }
+    chosen_ = *saved; hold();
+    recordHostEvent("hostAction", {{"action", 289}, {"stage", chosen_ ? 3 : 4}, {"error", held_ == chosen_ ? 0 : 2}, {"ok", held_ == chosen_}});
+  }
+  // Whether Windows holds the request now. A choice Windows refused earlier is asked again here (every hello, and
+  // every look of HostPower's watcher).
   bool active() { std::lock_guard lock(mutex_); hold(); return held_; }
   // "" when the choice holds now; otherwise a fixed code, and the choice is the one it was.
   const char* set(bool on) {
@@ -172,8 +187,11 @@ class HostAwake {
     const bool before = chosen_;
     chosen_ = on; hold();
     if (held_ != on) { chosen_ = before; hold(); return "request_failed"; }
-    // A choice that is the one it was is already in the file (off with no file at all is off).
-    if (on != before) {
+    // Written unless the file says so already (off with no file at all is off). The file, not what this process
+    // chose before: Host settings writes it too, and a service that was not told of that holds the older choice.
+    std::optional<bool> saved;
+    try { if (access_.load) saved = access_.load(); } catch (...) { saved.reset(); }
+    if (saved.value_or(false) != on) {
       try { if (!access_.save) throw std::runtime_error("host_awake_store_missing"); access_.save(on); }
       catch (...) { chosen_ = before; hold(); return "save_failed"; }
     }
@@ -251,7 +269,7 @@ class HostPower {
     if (!relay && environment_.networks) relay = WakeRelay{};
     const auto awake = readAwake();
     std::lock_guard lock(relayMutex_);
-    adapters_ = adapters; relay_ = relay; told_ = true; ready_ = false; ++channel_;
+    adapters_ = adapters; relay_ = relay; awakeTold_ = awake; told_ = true; ready_ = false; ++channel_;
     return hostPowerHello(adapters_, relay_, awake);
   }
   // host.wake.ready: this channel's broker read the relay networks. Only such a broker is told again: one from
@@ -264,17 +282,21 @@ class HostPower {
     if (ready_ && !stopping_ && !watcher_.joinable() && watch_.count() > 0) watcher_ = std::thread([this] { watch(); });
   }
   // The hello once more when this machine's networks are no longer the ones it told (a cable moved, an address
-  // renewed, or Windows did not know the gateway yet at the first hello). Networks that cannot be read now
-  // change nothing, and neither does a look that a new channel's hello overtook.
+  // renewed, or Windows did not know the gateway yet at the first hello), or when what it holds of 절전하지 않기
+  // is no longer what it told (changed in Host settings, or a choice Windows refused before and takes now).
+  // Networks that cannot be read now change nothing, and neither does a look that a new channel's hello overtook.
   std::optional<std::string> again() {
     std::optional<std::vector<WakeAdapter>> adapters; uint64_t channel = 0;
     { std::lock_guard lock(relayMutex_); if (!told_ || !ready_) return std::nullopt; adapters = adapters_; channel = channel_; }
     const auto relay = readRelay(adapters);
     const auto awake = readAwake();
     std::lock_guard lock(relayMutex_);
-    if (!relay || relay == relay_ || !ready_ || channel != channel_) return std::nullopt;
-    relay_ = relay;
-    return hostPowerHello(adapters_, relay_, awake);
+    if (!ready_ || channel != channel_) return std::nullopt;
+    const bool networks = relay && relay != relay_, held = awake && awake != awakeTold_;
+    if (!networks && !held) return std::nullopt;
+    if (networks) relay_ = relay;
+    if (awake) awakeTold_ = awake;
+    return hostPowerHello(adapters_, relay_, awake ? awake : awakeTold_);
   }
   // host.wake.request {requestId, macs, networks}: the packets for these addresses on each of this machine's
   // networks the broker named. Always answered: how many packets the network took, and a fixed code when none.
@@ -318,7 +340,9 @@ class HostPower {
     std::string code;
     if (!wanted || !environment_.awake || !environment_.setAwake) code = "invalid_request";
     else { try { code = environment_.setAwake(*wanted); } catch (...) { code = "request_failed"; } }
-    const bool now = readAwake().value_or(false);
+    const auto held = readAwake(); const bool now = held.value_or(false);
+    // The answer tells what holds: the watcher has nothing to tell again for it.
+    if (held) { std::lock_guard lock(relayMutex_); awakeTold_ = held; }
     uint32_t index = 0;
     for (size_t i = 0; i < hostAwakeCodes.size(); ++i) if (code == hostAwakeCodes[i]) index = uint32_t(i);
     recordHostEvent("hostAction", {{"action", 289}, {"stage", wanted && *wanted ? 1 : 0}, {"error", index}, {"ok", code.empty()}});
@@ -366,7 +390,7 @@ class HostPower {
   HostPowerEnvironment environment_; Send send_; std::mutex mutex_;
   // What the last hello of this channel told (hello, ready, again and the watcher run on different threads).
   // channel_ counts the hellos, so a look that began before a new channel's hello tells nothing.
-  std::mutex relayMutex_; std::optional<std::vector<WakeAdapter>> adapters_; std::optional<WakeRelay> relay_; bool told_ = false, ready_ = false, stopping_ = false; uint64_t channel_ = 0;
+  std::mutex relayMutex_; std::optional<std::vector<WakeAdapter>> adapters_; std::optional<WakeRelay> relay_; std::optional<bool> awakeTold_; bool told_ = false, ready_ = false, stopping_ = false; uint64_t channel_ = 0;
   std::chrono::milliseconds watch_; std::condition_variable watchWake_; std::thread watcher_;
 };
 
