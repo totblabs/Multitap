@@ -12,6 +12,9 @@ namespace {
 // How long the drag waits for its list before it begins: with the list a small set can be given to programs that want real files.
 constexpr std::chrono::milliseconds kListWait{400};
 constexpr UINT kLook = 15;
+// A drag that has not ended this long after it should have (the button is up, or the pointer is over the app again) stands in a
+// program that does not answer, or was lost by Windows: the app goes on without it.
+constexpr std::chrono::milliseconds kOverdue{3000};
 constexpr size_t kKept = clipboard::maxLiveDrops;
 constexpr UINT_PTR kSubclass = 0x4d54;
 
@@ -33,9 +36,14 @@ struct DragOut::Run {
   DWORD window_thread = 0;
   DragOutOffer source;
   std::shared_ptr<clipboard::StaLane> lane = std::make_shared<clipboard::StaLane>();
-  std::atomic<bool> closing{false}, let_go{false}, over{false};
+  std::atomic<bool> closing{false}, let_go{false}, over{false}, counted{false};
+  std::atomic<DWORD> thread{0};
   std::atomic<DragOutEnd> end{DragOutEnd::cancelled};
   std::shared_ptr<clipboard::PullOffer> offer;  // what the drag gave (the drag's thread, then the window's once `over`)
+  // It is over other windows, or no longer.
+  void Count(bool on) {
+    if (counted.exchange(on) != on) drags_under_way += on ? 1 : -1;
+  }
 };
 
 class DragOut::Source final : public IDropSource {
@@ -66,9 +74,12 @@ class DragOut::Source final : public IDropSource {
     // Over the app the drag is the desktop's again, a button let go of there included.
     if (!PointerOutside()) { back_ = true; return DRAGDROP_S_CANCEL; }
     if (keys & (MK_LBUTTON | MK_RBUTTON)) return S_OK;
-    run_->let_go = true;
-    // What takes the files may keep this thread for as long as it reads: the window's own input must not wait for it.
+    // What takes the files may keep this thread for as long as it reads: neither the window's own input nor the desktop, whose button
+    // is up now too, waits for it.
     Attach(false);
+    run_->Count(false);
+    run_->let_go = true;
+    PostMessageW(run_->window, DragOut::message, 0, 0);
     return DRAGDROP_S_DROP;
   }
   STDMETHODIMP GiveFeedback(DWORD) override { return DRAGDROP_S_USEDEFAULTCURSORS; }
@@ -85,6 +96,7 @@ void DragOut::Drag(const std::shared_ptr<Run>& run) {
   try {
     auto offer = run->source.offer;
     run->offer = offer;
+    run->thread = GetCurrentThreadId();
     const auto unlisted = offer->awaitList(kListWait);
     if (unlisted.empty() && run->source.real) {
       if (auto files = run->source.real([run] { return !run->let_go.load(); })) run->offer = offer = std::move(files);
@@ -96,9 +108,8 @@ void DragOut::Drag(const std::shared_ptr<Run>& run) {
       IDataObject* data = offer->dataObject();
       DWORD effect = DROPEFFECT_NONE;
       drag_escaped = false;
-      ++drags_under_way;
+      run->Count(true);
       const HRESULT result = source->attached() ? DoDragDrop(data, source, DROPEFFECT_COPY, &effect) : E_FAIL;
-      --drags_under_way;
       source->Attach(false);
       // A program that copies in the background may answer before it has decided; it is reading by then.
       if (source->back()) end = DragOutEnd::back;
@@ -108,6 +119,7 @@ void DragOut::Drag(const std::shared_ptr<Run>& run) {
     }
   } catch (...) {
   }
+  run->Count(false);
   run->end = end;
   run->over = true;
   PostMessageW(run->window, DragOut::message, 0, 0);
@@ -120,7 +132,9 @@ DragOut::~DragOut() {
   hooks_ = {};
   Disarm();
   RemoveWindowSubclass(view_, ViewProcedure, kSubclass);
-  if (running_) { running_->closing = true; kept_.push_back(std::move(running_)); }
+  if (running_) dropping_.push_back(std::exchange(running_, nullptr));
+  KillTimer(window_, timer);
+  for (const auto& run : dropping_) { run->closing = true; run->Count(false); kept_.push_back(run); }
   for (const auto& run : kept_) run->lane->end();
   // (A program that still reads keeps its thread; it holds everything it needs itself.)
   const auto until = std::chrono::steady_clock::now() + std::chrono::seconds(1);
@@ -135,15 +149,34 @@ void DragOut::Arm() {
   armed_ = SetTimer(window_, timer, kLook, nullptr) != 0;
 }
 void DragOut::Disarm() {
-  if (std::exchange(armed_, false)) KillTimer(window_, timer);
+  if (std::exchange(armed_, false) && !running_) KillTimer(window_, timer);
 }
 void DragOut::Tick() {
-  if (!armed_ || running_) return;
+  if (running_) return Watch();
+  if (!armed_) { KillTimer(window_, timer); return; }
   if (!ButtonHeld()) { Disarm(); return; }
   const bool outside = PointerOutside();
   if (outside == outside_) return;
   outside_ = outside;
   if (hooks_.outside) hooks_.outside(outside);
+}
+
+void DragOut::Watch() {
+  const auto now = std::chrono::steady_clock::now();
+  const bool back = !PointerOutside();
+  // (What it became is on its way as a message.)
+  if (running_->let_go || running_->over || (ButtonHeld() && !back)) { overdue_.reset(); return; }
+  if (!overdue_) overdue_ = now;
+  if (now - *overdue_ < kOverdue) return;
+  const auto run = std::exchange(running_, nullptr);
+  run->closing = true;
+  run->Count(false);
+  // The window's input waits for a thread that shares it.
+  if (run->thread) AttachThreadInput(run->thread, run->window_thread, FALSE);
+  run->lane->stop(std::chrono::milliseconds(0));
+  const auto end = back ? DragOutEnd::back : DragOutEnd::cancelled;
+  Returned(false, end);
+  if (hooks_.ended) hooks_.ended(run->id, end);
 }
 
 std::optional<DragOutEnd> DragOut::Start(const std::string& id, DragOutOffer offer) {
@@ -155,18 +188,33 @@ std::optional<DragOutEnd> DragOut::Start(const std::string& id, DragOutOffer off
   run->window = window_;
   run->window_thread = GetCurrentThreadId();
   run->source = std::move(offer);
+  if (!SetTimer(window_, timer, kLook, nullptr)) return DragOutEnd::cancelled;
   running_ = run;
+  overdue_.reset();
   left_ = false;
   if (!run->lane->post([run] { Drag(run); })) { running_.reset(); return DragOutEnd::cancelled; }
   return std::nullopt;
 }
 
 void DragOut::Finished() {
-  if (!running_ || !running_->over) return;
-  const auto run = std::exchange(running_, nullptr);
-  const auto end = run->end.load();
+  // The drag no longer has the mouse. A program that reads the files inside its drop may take long: another drag can begin meanwhile.
+  if (running_ && (running_->let_go || running_->over)) {
+    const auto run = std::exchange(running_, nullptr);
+    dropping_.push_back(run);
+    Returned(run->let_go, run->over ? run->end.load() : DragOutEnd::dropped);
+  }
+  for (;;) {
+    const auto over = std::find_if(dropping_.begin(), dropping_.end(), [](const auto& run) { return run->over.load(); });
+    if (over == dropping_.end()) return;
+    const auto run = *over;
+    dropping_.erase(over);
+    Ended(run);
+  }
+}
+
+void DragOut::Returned(bool let_go, DragOutEnd end) {
   // The view never saw what became of its button: OLE had the mouse.
-  if (ButtonHeld()) {
+  if (!let_go && ButtonHeld()) {
     SetCapture(view_);
     if (end == DragOutEnd::back) Arm();
   } else {
@@ -182,6 +230,10 @@ void DragOut::Finished() {
     TRACKMOUSEEVENT track{sizeof(track), TME_LEAVE, view_, 0};
     TrackMouseEvent(&track);
   }
+}
+
+void DragOut::Ended(const std::shared_ptr<Run>& run) {
+  const auto end = run->end.load();
   if (end == DragOutEnd::dropped) {
     kept_.push_back(run);
     while (kept_.size() > kKept) {

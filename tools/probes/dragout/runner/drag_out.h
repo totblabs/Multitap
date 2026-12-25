@@ -46,8 +46,9 @@ class DragOut {
   void Arm();
   void Disarm();
   void Tick();
-  // The press goes on as a drag of these files; hooks.ended follows. Otherwise why not: back (the pointer is over the app again) or
-  // cancelled (the button is up, or another drag of this window is under way).
+  // The press goes on as a drag of these files; hooks.ended follows, for files that were dropped once the program that took them has
+  // answered. Otherwise why not: back (the pointer is over the app again) or cancelled (the button is up, or another drag of this
+  // window is under way).
   std::optional<DragOutEnd> Start(const std::string& id, DragOutOffer offer);
   // On `message`.
   void Finished();
@@ -58,13 +59,21 @@ class DragOut {
   struct Run;
   class Source;
   static void Drag(const std::shared_ptr<Run>& run);
+  void Watch();
+  // The mouse is the window's again. let_go: the button is up, whatever it does by now.
+  void Returned(bool let_go, DragOutEnd end);
+  void Ended(const std::shared_ptr<Run>& run);
   static LRESULT CALLBACK ViewProcedure(HWND view, UINT message, WPARAM wparam, LPARAM lparam, UINT_PTR id, DWORD_PTR self);
   HWND window_, view_;
   Hooks hooks_;
   bool armed_ = false, outside_ = false, left_ = false;
   bool up_ = false;  // the view has heard that the button is up, and of no press since
   LPARAM last_ = 0;  // where the view last saw the pointer
+  // The drag over other windows, and since when it should have ended.
   std::shared_ptr<Run> running_;
+  std::optional<std::chrono::steady_clock::time_point> overdue_;
+  // Let go of; what takes them has not answered yet.
+  std::deque<std::shared_ptr<Run>> dropping_;
   // Drags whose files may still be read: a program that copies in the background reads through the thread of its drag.
   std::deque<std::shared_ptr<Run>> kept_;
 };

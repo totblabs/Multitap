@@ -163,12 +163,14 @@ class Taker final : public IDropTarget {
     std::error_code ignored;
     fs::remove(folder_ / L"entered.txt", ignored);
     write(folder_ / L"entered.txt", text);
+    if (mode_ == L"hung") Sleep(15000);
     return DragOver(0, {}, effect);
   }
   STDMETHODIMP DragOver(DWORD, POINTL, DWORD* effect) override { *effect = mode_ == L"none" ? DROPEFFECT_NONE : *effect & DROPEFFECT_COPY; return S_OK; }
   STDMETHODIMP DragLeave() override { std::error_code ignored; fs::remove(folder_ / L"left.txt", ignored); write(folder_ / L"left.txt", "left"); return S_OK; }
   STDMETHODIMP Drop(IDataObject* data, DWORD, POINTL, DWORD* effect) override {
     write(folder_ / L"dropping.txt", "dropping");
+    if (mode_ == L"slow") Sleep(5000);
     const auto text = mode_ == L"real" ? realFiles(data) : virtualFiles(data);
     *effect = DROPEFFECT_COPY;
     write(folder_ / L"dropped.txt", text);
@@ -179,9 +181,9 @@ class Taker final : public IDropTarget {
   std::wstring mode_;
   fs::path folder_;
 };
-// drag_out_test target <virtual|real|none|accepts|bare> <folder>: a window at 700,300 until <folder>\end is there. accepts: only by
-// WM_DROPFILES; bare: it knows nothing of drags.
-int target(const std::wstring& mode, const fs::path& folder) {
+// drag_out_test target <virtual|real|none|accepts|bare|hung|slow> <folder> <y>: a window at 700,y until <folder>\end is there. accepts:
+// only by WM_DROPFILES; bare: it knows nothing of drags; hung: it does not answer; slow: it begins to read after 5 s inside its Drop.
+int target(const std::wstring& mode, const fs::path& folder, int y) {
   SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
   if (FAILED(OleInitialize(nullptr))) return 3;
   WNDCLASSW type{};
@@ -191,7 +193,7 @@ int target(const std::wstring& mode, const fs::path& folder) {
   type.hbrBackground = HBRUSH(COLOR_WINDOW + 1);
   type.hCursor = LoadCursorW(nullptr, IDC_ARROW);
   RegisterClassW(&type);
-  const HWND window = CreateWindowExW(WS_EX_TOPMOST | WS_EX_NOACTIVATE, type.lpszClassName, L"target", WS_POPUP, 700, 300, 240, 240, nullptr, nullptr, type.hInstance, nullptr);
+  const HWND window = CreateWindowExW(WS_EX_TOPMOST | WS_EX_NOACTIVATE, type.lpszClassName, L"target", WS_POPUP, 700, y, 240, 240, nullptr, nullptr, type.hInstance, nullptr);
   ShowWindow(window, SW_SHOWNOACTIVATE);
   Taker taker(mode, folder);
   if (mode == L"accepts") DragAcceptFiles(window, TRUE);
@@ -211,7 +213,7 @@ int target(const std::wstring& mode, const fs::path& folder) {
 // ---- the app's side ----------------------------------------------------------------------------------------------------------------
 struct Item { std::wstring name; bool folder; Bytes bytes; };
 constexpr UINT kWork = WM_APP + 1;
-constexpr POINT kInside{400, 420}, kOutside{820, 420};
+constexpr POINT kInside{400, 420}, kOutside{820, 420}, kAbove{820, 140};
 
 void move(POINT at) {
   // As a hand does it: a drag begins with a movement, and a window learns of the pointer by one.
@@ -423,12 +425,12 @@ struct App {
 struct Target {
   fs::path folder;
   HANDLE process = nullptr;
-  Target(const std::wstring& mode, fs::path place) : folder(std::move(place)) {
+  Target(const std::wstring& mode, fs::path place, int y = 300) : folder(std::move(place)) {
     fs::remove_all(folder);
     fs::create_directories(folder);
     wchar_t path[MAX_PATH]{};
     GetModuleFileNameW(nullptr, path, MAX_PATH);
-    std::wstring line = L"\"" + std::wstring(path) + L"\" target " + mode + L" \"" + folder.wstring() + L"\"";
+    std::wstring line = L"\"" + std::wstring(path) + L"\" target " + mode + L" \"" + folder.wstring() + L"\" " + std::to_wstring(y);
     STARTUPINFOW start{sizeof(start)};
     PROCESS_INFORMATION info{};
     require(CreateProcessW(path, line.data(), nullptr, nullptr, FALSE, CREATE_NO_WINDOW, nullptr, nullptr, &start, &info), "the target does not start");
@@ -618,6 +620,62 @@ void live(int explorers) {
     });
     require(app.requests == 0, "bytes were asked for without a drop");
   }
+  for (const bool back : {false, true}) {  // A program that does not answer: the app goes on, and drags again.
+    Target into(L"hung", folder / (back ? L"hung2" : L"hung1"));
+    App app(folder);
+    app.items = several;
+    app.run([&] {
+      app.press();
+      move(kOutside);
+      require(into.has(L"entered.txt"), "the drag did not reach the other program: " + app.stuck());
+      const auto began = GetTickCount64();
+      if (back) move(kInside); else button(false);
+      require(app.over(back ? "grab-1 back" : "grab-1 cancelled"), "the app waits for a program that does not answer: " + app.stuck());
+      std::cout << "a program that does not answer, " << (back ? "back" : "let go of") << ": over after " << GetTickCount64() - began << " ms, longest pause of the window " << app.longest << " ms\n";
+      require(!DragOut::Active(), "a drag that was given up counts as one");
+      if (back) {
+        require(app.ups() == 0, "a button that is held was told as up");
+        const auto before = app.get<size_t>([&] { return app.mouse.size(); });
+        move({kInside.x + 40, kInside.y + 20});
+        require(until([&] { return app.get<bool>([&] { return app.mouse.size() > before && app.mouse.back().second.x == kInside.x + 40 - 300; }); }), "the picture does not get the mouse again: " + app.stuck());
+        button(false);
+        require(until([&] { return app.ups() == 1; }), "the button did not reach the picture");
+      }
+      require(until([&] { return app.ups() == 1; }), "the picture was not told that the button is up");
+      Target next(L"virtual", folder / (back ? L"next2" : L"next1"), 20);
+      app.press();
+      move(kAbove);
+      require(next.has(L"entered.txt"), "no other drag after one that was given up: " + app.stuck());
+      button(false);
+      require(next.has(L"dropped.txt") && app.over("grab-2 dropped"), "the drag after one that was given up was not dropped: " + app.stuck());
+      require(read(next.folder / L"dropped.txt") == expected(several), "other files arrived after a drag that was given up");
+      require(until([&] { return app.ups() == 2; }), "the second press was told wrongly: " + app.told());
+    });
+    require(app.longest < 500, "the window stood still for " + std::to_string(app.longest) + " ms over a program that does not answer");
+    require(!app.get<bool>([&] { return app.ended.size() != 2; }), "a drag that was given up was told again: " + app.told());
+  }
+  {  // A program that is still busy inside its Drop: the button is up at once, and more can be dragged meanwhile.
+    Target into(L"slow", folder / L"slow"), next(L"virtual", folder / L"slow2", 20);
+    App app(folder);
+    app.items = several;
+    app.run([&] {
+      app.press();
+      move(kOutside);
+      require(into.has(L"entered.txt"), "the drag did not reach the other program: " + app.stuck());
+      button(false);
+      require(into.has(L"dropping.txt"), "the files were not dropped: " + app.stuck());
+      require(until([&] { return app.ups() == 1; }, 1000), "the picture waits for the other program to learn that the button is up: " + app.stuck());
+      app.press();
+      move(kAbove);
+      require(next.has(L"entered.txt"), "no other drag while a program reads: " + app.stuck());
+      button(false);
+      require(next.has(L"dropped.txt") && app.over("grab-2 dropped"), "the second drag was not dropped: " + app.stuck());
+      require(!fs::exists(into.folder / L"dropped.txt"), "the first program was not busy any more");
+      require(into.has(L"dropped.txt") && app.over("grab-1 dropped"), "the first drop was not told: " + app.stuck());
+    });
+    require(read(into.folder / L"dropped.txt") == expected(several) && read(next.folder / L"dropped.txt") == expected(several), "other files arrived in one of two programs");
+    require(app.ups() == 2 && app.longest < 250, "two drops at a time: " + app.told());
+  }
   for (const std::wstring mode : {L"bare", L"accepts"}) {  // Windows that know nothing of drags, or only of files on the disk.
     Target into(mode, folder / mode);
     App app(folder);
@@ -646,13 +704,14 @@ void live(int explorers) {
     CloseHandle(info.hThread);
     HWND window = nullptr;
     const bool there = until([&] { window = FindWindowW(L"ConsoleWindowClass", nullptr); return window && IsWindowVisible(window) && GetWindowTextLengthW(window) > 0 && (window = FindWindowW(nullptr, L"drag-out-command")) != nullptr; }, 15000);
-    if (there) { SetWindowPos(window, HWND_TOPMOST, 640, 260, 500, 400, SWP_NOACTIVATE | SWP_SHOWWINDOW); Sleep(500); }
+    // (It may take its place again once its program runs.)
+    const bool placed = there && until([&] { SetWindowPos(window, HWND_TOPMOST, 640, 260, 500, 400, SWP_NOACTIVATE | SWP_SHOWWINDOW); Sleep(500); return WindowFromPoint(kOutside) == window; }, 15000);
     App app(folder);
     app.items = several;
     app.withReal = drop;
     std::exception_ptr failure;
     try {
-      require(there && WindowFromPoint(kOutside) == window, "the command window is not there");
+      require(placed, there ? "the command window does not come to its place" : "the command window is not there");
       app.run([&] {
         app.press();
         move(kOutside);
@@ -747,7 +806,7 @@ void explorer(const fs::path& folder, const std::wstring& name) {
 }  // namespace
 
 int wmain(int argc, wchar_t** argv) {
-  if (argc == 4 && std::wstring(argv[1]) == L"target") return target(argv[2], argv[3]);
+  if (argc == 5 && std::wstring(argv[1]) == L"target") return target(argv[2], argv[3], _wtoi(argv[4]));
   try {
     if (argc >= 2 && std::wstring(argv[1]) == L"live") {
       char* allowed = nullptr;
