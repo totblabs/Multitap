@@ -9,7 +9,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [windows-2025, windows-2022, windows-11-arm]
+        os: [windows-2025, windows-11-arm]
     runs-on: ${{ matrix.os }}
     timeout-minutes: 12
     steps:
@@ -25,6 +25,10 @@ jobs:
         timeout-minutes: 6
         working-directory: tools/probes/drop
         run: |
+          rem Windows 11 there still shows its first questions over everything: a throw-away machine, so they are closed.
+          reg add HKLM\SOFTWARE\Policies\Microsoft\Windows\OOBE /v DisablePrivacyExperience /t REG_DWORD /d 1 /f
+          tasklist | findstr /i "oobe wwahost cloudexperience explorer shellhost"
+          for %%p in (WWAHost.exe CloudExperienceHostBroker.exe UserOOBEBroker.exe msoobe.exe) do taskkill /f /im %%p
           start explorer.exe
           ping -n 6 127.0.0.1 > nul
           drop.exe

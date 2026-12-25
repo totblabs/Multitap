@@ -75,7 +75,7 @@ static void button(bool down) { INPUT i{}; i.type = INPUT_MOUSE; i.mi.dwFlags = 
 static std::string name(HWND w) { wchar_t c[128]{}; GetClassNameW(w, c, 128); std::string s; for (wchar_t* p = c; *p; ++p) s += char(*p); return s; }
 // how: 0 nothing but DoDragDrop, 1 a mouse move of one pixel while it runs, 2 a window of ours under the cursor takes a real press first
 static bool drop(const char* where, int how, POINT at, const std::vector<File>& files, const std::function<bool()>& arrived) {
-  move(at.x, at.y); Sleep(150); POINT now{}; GetCursorPos(&now); HWND under = WindowFromPoint(now);
+  move(at.x, at.y); Sleep(150); ShowWindow(FindWindowW(L"CASCADIA_HOSTING_WINDOW_CLASS", nullptr), SW_HIDE); POINT now{}; GetCursorPos(&now); HWND under = WindowFromPoint(now);
   auto* data = new Data(files); Source source; source.needed = how == 0 ? 1 : 2; HWND own = nullptr;
   if (how == 2) { own = CreateWindowExW(WS_EX_TOOLWINDOW | WS_EX_TOPMOST | WS_EX_LAYERED | WS_EX_NOACTIVATE, L"STATIC", L"drag", WS_POPUP, now.x - 8, now.y - 8, 16, 16, nullptr, nullptr, GetModuleHandleW(nullptr), nullptr); SetLayeredWindowAttributes(own, 0, 1, LWA_ALPHA); ShowWindow(own, SW_SHOWNOACTIVATE); pump(60, [] { return false; }); button(true); pump(60, [] { return false; }); ShowWindow(own, SW_HIDE); }
   std::atomic<bool> running{true};
@@ -141,8 +141,8 @@ int wmain(int argc, wchar_t** argv) {
   say(std::string("explorer window ") + (explorer(root / L"Folder window") ? "open" : "none")); picture(root / L"start.bmp"); std::string table;
   struct Case { const char* label; const wchar_t* target; int noProgress, zone, untrusted, rest; };
   // 6155 = URLACTION_SHELL_ENHANCED_DRAGDROP_SECURITY (0x180B); 3 = what 1.2.107 writes, a zone where Windows wants an action.
-  const Case cases[]{{"plain", L"folder", 0, -1, -1, 0}, {"no progress window", L"folder", 1, -1, -1, 0}, {"other formats", L"folder", 1, -1, -1, 1}, {"zone 3", L"folder", 1, 3, -1, 0}, {"untrusted 3", L"folder", 1, -1, 3, 0},
-    {"untrusted 180B", L"folder", 1, -1, 6155, 0}, {"zone 3, untrusted 180B", L"folder", 1, 3, 6155, 0}, {"as 1.2.107", L"folder", 1, 3, 3, 1}, {"desktop, zone 3", L"desktop", 1, 3, -1, 1}, {"desktop, as 1.2.107", L"desktop", 1, 3, 3, 1}};
+  const Case cases[]{{"plain", L"folder", 0, -1, -1, 0}, {"as fixed", L"folder", 1, 3, -1, 1}, {"untrusted 3", L"folder", 1, -1, 3, 0},
+    {"as 1.2.107", L"folder", 1, 3, 3, 1}, {"desktop, zone 3", L"desktop", 1, 3, -1, 1}, {"desktop, as 1.2.107", L"desktop", 1, 3, 3, 1}};
   const int how = 2; int index = 0;
   for (const Case& c : cases) { ++index; const std::wstring target = std::wstring(c.target) + std::to_wstring(index) + L"-"; const std::string label = c.label; say("== " + label);
     std::wstring line = L"\"" + std::wstring(self) + L"\" --one " + c.target + L" 2 " + std::to_wstring(c.noProgress) + L" " + std::to_wstring(c.zone) + L" " + std::to_wstring(c.untrusted) + L" " + std::to_wstring(c.rest) + L" -" + std::to_wstring(index); STARTUPINFOW si{sizeof si}; PROCESS_INFORMATION pi{}; CreateProcessW(nullptr, line.data(), nullptr, nullptr, TRUE, 0, nullptr, nullptr, &si, &pi);
