@@ -20,6 +20,7 @@
 #include "wlan_streaming.h"
 #include "udp_media_channel.h"
 #include "render_environment.h"
+#include "screen_rate.h"
 #include "remote_input.h"
 #include "window_presentation.h"
 #include "window_close_guard.h"

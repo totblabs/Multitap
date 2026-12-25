@@ -8,6 +8,7 @@
 #include "remote_decoder.h"
 #include "../../../../native/windows_video/lossless_tiles.hpp"
 #include <algorithm>
+#include <utility>
 
 namespace multitap::gpu {
 // The present tiles of a compositor over a GPU frame, one copy per run of
@@ -48,22 +49,27 @@ inline void UploadMovedTiles(lossless::Compositor& compositor, Overlay& overlay)
 
 // Due drops first, then every present tile over the decoded GPU frame. A frame
 // of another size than the compositor's (tiles describe a different picture) is
-// left alone; a scaled source is upscaled to the source size first.
+// left alone; a scaled source is upscaled to the source size first. The frame's
+// own conversion may still be under way on the GPU (gpu_ticket): the one wait at
+// the end covers it and the tiles together.
 inline HRESULT ComposeDecoded(lossless::Compositor& compositor, Converter& converter, Overlay& overlay, DecodedFrame& frame) {
   if (!frame.gpu) return E_UNEXPECTED;
+  const uint64_t ticket = std::exchange(frame.gpu_ticket, 0);
+  bool scaled = false;
   if (compositor.scaled()) {
     compositor.ApplyDecodedScaled(frame.pts_us);
     if (frame.width != compositor.width() || frame.height != compositor.height()) {
       // A video-size picture decoded before the source size was known.
       std::shared_ptr<Frame> upscaled;
-      const HRESULT hr = converter.Scale(*frame.gpu, compositor.width(), compositor.height(), upscaled);
-      if (hr == E_PENDING) return S_OK;
+      const HRESULT hr = converter.Scale(*frame.gpu, compositor.width(), compositor.height(), upscaled, false);
+      if (hr == E_PENDING) return converter.Wait(ticket);
       if (FAILED(hr)) return hr;
+      scaled = true;
       frame.gpu = std::move(upscaled); frame.width = compositor.width(); frame.height = compositor.height();
     }
   } else compositor.ApplyDecoded(frame.pts_us);
   UploadMovedTiles(compositor, overlay);
-  if (!compositor.presentTiles() || frame.width != compositor.width() || frame.height != compositor.height()) return S_OK;
+  if (!compositor.presentTiles() || frame.width != compositor.width() || frame.height != compositor.height()) return scaled ? converter.Finish() : converter.Wait(ticket);
   CopyPresentTiles(overlay, compositor, *frame.gpu);
   return converter.Finish();
 }
@@ -99,7 +105,7 @@ inline bool RepublishLatest(lossless::Compositor& compositor, Converter& convert
   if (!latest || !latest->gpu) return false;
   if (latest->width == compositor.width() && latest->height == compositor.height()) {
     std::shared_ptr<Frame> copy;
-    if (FAILED(converter.Clone(*latest->gpu, copy))) return false;
+    if (FAILED(converter.Clone(*latest->gpu, copy, false))) return false;  // finished once, below, with its tiles
     if (!compositor.poisoned()) for (const uint32_t index : compositor.addedTiles()) if (compositor.present(index)) {
       const auto rect = lossless::tileRect(index, compositor.width(), compositor.height());
       overlay.CopyRun(*copy, rect.x, rect.y, rect.width, rect.height);
@@ -112,7 +118,7 @@ inline bool RepublishLatest(lossless::Compositor& compositor, Converter& convert
   if (compositor.scaled() && latest->width == compositor.videoWidth() && latest->height == compositor.videoHeight()) {
     // The newest frame is still the video size: scale it once under the tiles.
     std::shared_ptr<Frame> source;
-    if (FAILED(converter.Scale(*latest->gpu, compositor.width(), compositor.height(), source))) return false;
+    if (FAILED(converter.Scale(*latest->gpu, compositor.width(), compositor.height(), source, false))) return false;  // as above
     if (!compositor.poisoned()) CopyPresentTiles(overlay, compositor, *source);
     compositor.clearAdded();
     if (FAILED(converter.Finish())) return false;

@@ -11688,4 +11688,57 @@ class AppLocalizationsKo extends AppLocalizations {
 
   @override
   String get sendPhotosVideos => '사진·동영상 보내기';
+
+  @override
+  String get saveCopiedFiles => '복사한 파일 받기';
+
+  @override
+  String get saveRunning => '받는 중';
+
+  @override
+  String saveRunningPercent(Object percent) {
+    return '받는 중 $percent%';
+  }
+
+  @override
+  String saveDone(Object name) {
+    return '$name 저장함';
+  }
+
+  @override
+  String saveDoneFiles(num count) {
+    return '파일 $count개 저장함';
+  }
+
+  @override
+  String savePartly(Object count, Object total) {
+    return '파일 $total개 중 $count개 저장함';
+  }
+
+  @override
+  String get saveNothingCopied => '데스크톱에서 복사한 파일이 없어요';
+
+  @override
+  String get saveNoSpace => '저장 공간이 부족해서 받지 못했어요';
+
+  @override
+  String get saveNeedsStorage => '저장 공간 권한이 있어야 받을 수 있어요';
+
+  @override
+  String get saveInterrupted => '연결이 끊겨서 다 받지 못했어요';
+
+  @override
+  String get saveCopyGone => '데스크톱에서 다시 복사한 뒤 받아 주세요';
+
+  @override
+  String get saveNoApp => '이 파일을 열 수 있는 앱이 없어요';
+
+  @override
+  String get saveFailed => '파일을 저장하지 못했어요';
+
+  @override
+  String get saveCantRead => '데스크톱에서 파일을 읽지 못했어요';
+
+  @override
+  String get saveAfterSending => '보내기가 끝나면 받을 수 있어요';
 }

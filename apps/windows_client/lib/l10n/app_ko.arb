@@ -8599,5 +8599,52 @@
   "sharedPutAway": "보내지 않기",
   "@sharedPutAway": {},
   "sendPhotosVideos": "사진·동영상 보내기",
-  "@sendPhotosVideos": {}
+  "@sendPhotosVideos": {},
+  "saveCopiedFiles": "복사한 파일 받기",
+  "@saveCopiedFiles": {},
+  "saveRunning": "받는 중",
+  "@saveRunning": {},
+  "saveRunningPercent": "받는 중 {percent}%",
+  "@saveRunningPercent": {
+    "placeholders": {
+      "percent": {}
+    }
+  },
+  "saveDone": "{name} 저장함",
+  "@saveDone": {
+    "placeholders": {
+      "name": {}
+    }
+  },
+  "saveDoneFiles": "파일 {count}개 저장함",
+  "@saveDoneFiles": {
+    "placeholders": {
+      "count": {}
+    }
+  },
+  "savePartly": "파일 {total}개 중 {count}개 저장함",
+  "@savePartly": {
+    "placeholders": {
+      "count": {},
+      "total": {}
+    }
+  },
+  "saveNothingCopied": "데스크톱에서 복사한 파일이 없어요",
+  "@saveNothingCopied": {},
+  "saveNoSpace": "저장 공간이 부족해서 받지 못했어요",
+  "@saveNoSpace": {},
+  "saveNeedsStorage": "저장 공간 권한이 있어야 받을 수 있어요",
+  "@saveNeedsStorage": {},
+  "saveInterrupted": "연결이 끊겨서 다 받지 못했어요",
+  "@saveInterrupted": {},
+  "saveCopyGone": "데스크톱에서 다시 복사한 뒤 받아 주세요",
+  "@saveCopyGone": {},
+  "saveNoApp": "이 파일을 열 수 있는 앱이 없어요",
+  "@saveNoApp": {},
+  "saveFailed": "파일을 저장하지 못했어요",
+  "@saveFailed": {},
+  "saveCantRead": "데스크톱에서 파일을 읽지 못했어요",
+  "@saveCantRead": {},
+  "saveAfterSending": "보내기가 끝나면 받을 수 있어요",
+  "@saveAfterSending": {}
 }

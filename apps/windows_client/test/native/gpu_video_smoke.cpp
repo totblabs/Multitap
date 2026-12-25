@@ -221,11 +221,18 @@ std::string movesOnOverlay(const std::shared_ptr<gpu::Device>& device) {
   std::vector<uint8_t> nv12(size_t(w) * h * 3 / 2, uint8_t(128));
   // One decoded frame through both paths; the CPU path starts from the same converted video pixels.
   const auto frameAt = [&](uint64_t pts, std::vector<uint8_t>& cpu) {
-    std::shared_ptr<gpu::Frame> video;
-    require(SUCCEEDED(converter.FromSystem(nv12.data(), w, h, w, h, w, h, gpu::Colour{}, video)) && video->ReadRgba(cpu), "Video frame");
+    std::shared_ptr<gpu::Frame> plain, video;
+    require(SUCCEEDED(converter.FromSystem(nv12.data(), w, h, w, h, w, h, gpu::Colour{}, plain)) && plain->ReadRgba(cpu), "Video frame");
     onCpu.ComposeDecoded(cpu.data(), size_t(w) * 4, pts);
-    DecodedFrame frame; frame.width = w; frame.height = h; frame.pts_us = pts; frame.gpu = video;
+    // As the engine: the conversion is only submitted, and the tiles go over it before anybody waited.
+    converter.set_deferred(true); const bool fences = converter.deferred(); const uint64_t waited = converter.waits();
+    require(SUCCEEDED(converter.FromSystem(nv12.data(), w, h, w, h, w, h, gpu::Colour{}, video)), "Submitted video frame");
+    DecodedFrame frame; frame.width = w; frame.height = h; frame.pts_us = pts; frame.gpu = video; frame.gpu_ticket = converter.TakeTicket();
+    converter.set_deferred(false);
+    require(!fences || frame.gpu_ticket, "The conversion was not submitted");
+    const bool tiles = onGpu.presentTiles() > 0;
     require(SUCCEEDED(gpu::ComposeDecoded(onGpu, converter, overlay, frame)), "GPU composition");
+    require(!frame.gpu_ticket && (!fences || !tiles || converter.waits() == waited + 1), "A picture with tiles waited for the GPU more than once");
     std::vector<uint8_t> got; require(frame.gpu->ReadRgba(got), "Readback");
     return got;
   };
@@ -245,6 +252,19 @@ std::string movesOnOverlay(const std::shared_ptr<gpu::Device>& device) {
   }
   require(frameAt(19, cpu) == cpu && cpu == rgbaOf(before), "A move showed before its frame on the GPU path");
   require(frameAt(20, cpu) == cpu && cpu == rgbaOf(after), "The scrolled pane is not exact on the GPU path");
+  // New tiles over the picture that is shown: a copy with them on it, finished once.
+  {
+    std::shared_ptr<gpu::Frame> video; require(SUCCEEDED(converter.FromSystem(nv12.data(), w, h, w, h, w, h, gpu::Colour{}, video)), "Shown frame");
+    DecodedFrame shown, next; shown.width = w; shown.height = h; shown.pts_us = 20; shown.gpu = video;
+    require(SUCCEEDED(gpu::ComposeDecoded(onGpu, converter, overlay, shown)), "Shown frame with tiles");
+    const auto stripe = desktop(500 + dy, 0xff0000ffu); const auto r = lossless::tileRect(3, w, h);
+    lossless::PayloadBuilder builder(w, h, ++sequence, lossless::noDrop, {}); builder.add(3, &stripe[(size_t(r.y) * w + r.x) * 4], size_t(w) * 4); offer(builder.finish());
+    const uint64_t waited = converter.waits();
+    require(gpu::RepublishLatest(onGpu, converter, overlay, &shown, next) && next.gpu && next.gpu != shown.gpu && next.pts_us == 20, "Republished picture");
+    require(converter.waits() == waited + 1, "A republished picture waited for the GPU more than once");
+    std::vector<uint8_t> got; require(next.gpu->ReadRgba(got) && got == rgbaOf(stripe), "The republished picture is not exact");
+    lossless::PayloadBuilder back(w, h, ++sequence, lossless::noDrop, {}); back.add(3, &after[(size_t(r.y) * w + r.x) * 4], size_t(w) * 4); offer(back.finish());
+  }
   require(frameAt(21, cpu) == cpu && cpu == rgbaOf(after) && !onGpu.poisoned() && onGpu.stats().moves == 1 && onGpu.movedTiles().empty(), "The scrolled pane did not stay exact on the GPU path");
   return "{\"case\":\"movesOnOverlay\",\"exactOnItsFrame\":true}";
 }
