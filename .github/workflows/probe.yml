@@ -1,4 +1,4 @@
-name: Drop probe
+name: Times probe
 on:
   push:
     branches: [probe-capture-1]
@@ -9,32 +9,22 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [windows-2025, windows-11-arm]
+        os: [windows-2022, windows-2025, windows-11-arm]
     runs-on: ${{ matrix.os }}
-    timeout-minutes: 12
+    timeout-minutes: 10
     steps:
       - uses: actions/checkout@v4
       - name: Build
         shell: cmd
-        working-directory: tools/probes/drop
+        working-directory: tools/probes/times
         run: |
           for /f "usebackq delims=" %%i in (`"C:\Program Files (x86)\Microsoft Visual Studio\Installer\vswhere.exe" -latest -products * -property installationPath`) do call "%%i\VC\Auxiliary\Build\${{ matrix.os == 'windows-11-arm' && 'vcvarsarm64.bat' || 'vcvars64.bat' }}"
-          cl /nologo /DNOMINMAX /DUNICODE /D_UNICODE /EHsc /O1 /std:c++17 /utf-8 /W4 /permissive- /MT drop_probe.cpp /Fe:drop.exe user32.lib gdi32.lib ole32.lib shell32.lib shlwapi.lib uuid.lib advapi32.lib || exit /b 1
-      - name: Drops
+          cl /nologo /DNOMINMAX /DUNICODE /D_UNICODE /EHsc /O1 /std:c++17 /utf-8 /W4 /permissive- /MT times_probe.cpp /Fe:times.exe ole32.lib shell32.lib shlwapi.lib user32.lib uuid.lib advapi32.lib || exit /b 1
+      - name: Times
         shell: cmd
-        timeout-minutes: 6
-        working-directory: tools/probes/drop
+        timeout-minutes: 4
+        working-directory: tools/probes/times
         run: |
-          rem Windows 11 there still shows its first questions over everything: a throw-away machine, so they are closed.
-          reg add HKLM\SOFTWARE\Policies\Microsoft\Windows\OOBE /v DisablePrivacyExperience /t REG_DWORD /d 1 /f
-          tasklist | findstr /i "oobe wwahost cloudexperience explorer shellhost"
-          for %%p in (WWAHost.exe CloudExperienceHostBroker.exe UserOOBEBroker.exe msoobe.exe) do taskkill /f /im %%p
-          start explorer.exe
-          ping -n 6 127.0.0.1 > nul
-          drop.exe
-      - uses: actions/upload-artifact@v4
-        if: always()
-        with:
-          name: drop-${{ matrix.os }}
-          path: C:\drop-probe\*.bmp
-          if-no-files-found: ignore
+          ver
+          mkdir C:\times-probe
+          times.exe C:\times-probe
