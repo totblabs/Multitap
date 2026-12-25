@@ -441,6 +441,60 @@ void main() {
     },
   );
 
+  test('A resume asks four times a second for 8 s, then twice', () {
+    for (final (ms, pause) in [
+      (0, 250),
+      (1200, 250),
+      (7999, 250),
+      (8000, 500),
+      (14999, 500),
+    ]) {
+      expect(
+        resumeDialPause(Duration(milliseconds: ms)),
+        Duration(milliseconds: pause),
+        reason: '$ms ms',
+      );
+    }
+  });
+
+  testWidgets(
+    'A server that is away for a second is met within a quarter of a second of its return',
+    (t) async {
+      final first = SessionSocket(), clock = ManualClock();
+      // What a proxy says while there is no server behind it.
+      final dials = Dials()
+        ..failure = const WebSocketException('not upgraded', 502);
+      final session = resumable(first, dials, clock: clock);
+      await streaming(t, session, first, token: tokenA);
+      Future<void> quarter() async {
+        clock.now += 250000;
+        await t.pump(const Duration(milliseconds: 250));
+        await settle(t);
+      }
+
+      unawaited(first.incoming.close());
+      await settle(t);
+      expect(dials.calls.length, 1, reason: 'at once');
+      for (var n = 1; n <= 5; n++) {
+        await quarter();
+        expect(dials.calls.length, 1 + n);
+        expect(session.resuming, isTrue);
+      }
+      // Back after 1.3 s: the dial at 1.5 s goes through.
+      dials.failure = null;
+      await quarter();
+      expect(dials.calls.length, 7);
+      final second = dials.sockets.single;
+      second.incoming.add(message('session.resumed', tokenB));
+      second.incoming.add(packet());
+      await settle(t);
+      expect(session.resuming, isFalse);
+      expect(session.closed, isFalse, reason: session.diagnosticCode);
+      await session.close();
+      await settle(t);
+    },
+  );
+
   test('resume-retry-v1: only the broker says that a session is gone', () {
     Object answered(int status) =>
         WebSocketException('not upgraded', status);

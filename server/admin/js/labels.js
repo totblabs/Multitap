@@ -77,7 +77,7 @@ export const messages = {
   host_release_unavailable: t('labels.messages.host_release_unavailable'), host_offline: t('labels.messages.host_offline'),
   host_version_unknown: t('labels.messages.host_version_unknown'), host_update_unavailable: t('labels.messages.host_update_unavailable'),
   host_diagnostics_update_required: t('labels.messages.host_diagnostics_update_required'), diagnostics_rate_limit: t('labels.messages.diagnostics_rate_limit'),
-  host_diagnostics_unavailable: t('labels.messages.host_diagnostics_unavailable'), power_in_progress: t('labels.messages.power_in_progress'),
+  host_diagnostics_unavailable: t('labels.messages.host_diagnostics_unavailable'), power_in_progress: t('labels.messages.power_in_progress'), pc_awake_unavailable: t('labels.messages.pc_awake_unavailable'), pc_awake_no_answer: t('labels.messages.pc_awake_no_answer'), pc_awake_refused: t('labels.messages.pc_awake_refused'),
   // 백업·복원 (server/src/backup.mjs, backup-format.mjs, update/restore-engine.mjs).
   backup_unavailable: t('labels.messages.backup_unavailable'), backup_busy: t('labels.messages.backup_busy'),
   backup_rate_limited: t('labels.messages.backup_rate_limited'), backup_disk_space: t('labels.messages.backup_disk_space'),

@@ -23,6 +23,8 @@ async function fixture(t, { awakeMs = 5000 } = {}) {
   const tokens = {};
   for (const [name, role, purpose] of [['admin', 'admin', 'admin'], ['alice', 'user', 'client'], ['bob', 'user', 'client']]) { store.addUser({ name, passwordHash: 'fixture', role }); tokens[name] = newToken(); store.createSession(store.findUser(name), tokenHash(tokens[name]), Date.now(), 3600000, purpose); }
   store.saveSetting('proxmox', vault.seal({ endpoint: 'https://pve.invalid', tokenId: 'fixture@pve!fixture', secret: 'fixture' }), 'fixture');
+  // The first setup is done: the console's own routes answer.
+  store.keepSetting('proxmox_initialized', '1');
   const now = Date.now();
   for (const pc of Object.values(pcs)) {
     pc.token = newToken(); pc.hostId = randomUUID();
@@ -61,7 +63,12 @@ async function fixture(t, { awakeMs = 5000 } = {}) {
   const asked = ws => ws.take(v => v.type === 'host.awake.set');
   const inventory = async () => (await (await fetch(base + '/api/v1/admin/inventory', { headers: { Cookie: '__Secure-multitap-admin=' + tokens.admin } })).json());
   const audit = () => store.auditLog().map(row => `${row.event}:${row.subject}`).filter(row => row.startsWith('pc_awake')).reverse();
-  return { store, client, host, listed, until, power, set, asked, audit, inventory };
+  // The console's route: the administrator's cookie and the CSRF token of that sign-in.
+  const admin = async (method, path, body, { csrf = vault.csrf(tokens.admin), cookie = tokens.admin } = {}) => {
+    const response = await fetch(base + '/api/v1/admin' + path, { method, headers: { Origin: origin, Cookie: '__Secure-multitap-admin=' + cookie, ...(csrf ? { 'X-CSRF-Token': csrf } : {}), ...(body !== undefined ? { 'Content-Type': 'application/json' } : {}) }, body: body === undefined ? undefined : JSON.stringify(body) });
+    return { status: response.status, body: await response.json() };
+  };
+  return { store, client, host, listed, until, power, set, asked, audit, inventory, admin, tokens };
 }
 
 test('the awake field of a hello is exactly a protocol and a true or a false', () => {
@@ -232,4 +239,50 @@ test('The administrator sees what a PC that is on holds, and nothing for one tha
   ws.close(); await f.until(f.power, p => p?.actions?.length === 0, 'the tower offline');
   assert.equal(await seen(tower), null);
   old.close();
+});
+
+test('The administrator turns it on and off from the console: the same question to the Host, recorded with the administrator', async t => {
+  const f = await fixture(t);
+  const adminId = f.store.findUser('admin').id;
+  const put = (enabled, id = tower, options) => f.admin('PUT', `/desktops/${id}/awake`, { enabled }, options);
+  // Off, or a Host that cannot: nothing to change, and the Host is not asked.
+  const early = await put(true);
+  assert.equal(early.status, 409); assert.equal(early.body.error.code, 'pc_awake_unavailable');
+  const ws = await f.host('tower', hello(told(false)));
+  await f.until(f.power, p => p?.awake === false, 'the hello');
+  const on = put(true);
+  const request = await f.asked(ws);
+  assert.equal(request.enabled, true);
+  ws.json({ type: 'host.awake.result', requestId: request.requestId, enabled: true, code: '' });
+  assert.deepEqual(await on, { status: 200, body: { ok: true, awake: true } });
+  assert.equal((await f.power()).awake, true, 'the app sees the same');
+  const off = put(false);
+  const second = await f.asked(ws);
+  ws.json({ type: 'host.awake.result', requestId: second.requestId, enabled: false, code: '' });
+  assert.deepEqual(await off, { status: 200, body: { ok: true, awake: false } });
+  const rows = f.store.auditLog().filter(row => row.event.startsWith('pc_awake'));
+  assert.deepEqual(rows.map(row => `${row.event}:${row.subject}:${row.actor}`).sort(), [`pc_awake_off:${tower}:${adminId}`, `pc_awake_on:${tower}:${adminId}`]);
+  // A refusal of the Host is a refusal here too, with its reason recorded.
+  const refused = put(true);
+  const third = await f.asked(ws);
+  ws.json({ type: 'host.awake.result', requestId: third.requestId, enabled: false, code: 'request_failed' });
+  const answer = await refused;
+  assert.equal(answer.status, 409); assert.equal(answer.body.error.code, 'pc_awake_refused');
+  assert.ok(f.audit().includes(`pc_awake_failed:${tower}:on:request_failed`));
+  ws.close();
+});
+
+test('The console route: only an administrator with the CSRF token, only PUT, only a true or a false, only an approved PC', async t => {
+  const f = await fixture(t);
+  const ws = await f.host('tower', hello(told(false)));
+  await f.until(f.power, p => p?.awake === false, 'the hello');
+  const path = `/desktops/${tower}/awake`;
+  assert.equal((await f.admin('PUT', path, { enabled: true }, { csrf: '' })).status, 403);
+  assert.equal((await f.admin('PUT', path, { enabled: true }, { cookie: f.tokens.alice })).status, 401);
+  for (const method of ['POST', 'DELETE']) assert.equal((await f.admin(method, path, { enabled: true })).status, 405, method);
+  for (const wrong of [{}, { enabled: 'true' }, { enabled: 1 }, { enabled: null }, { enabled: true, extra: 1 }]) assert.equal((await f.admin('PUT', path, wrong)).status, 400, JSON.stringify(wrong));
+  assert.equal((await f.admin('PUT', '/desktops/pc-00000000-0000-4000-8000-000000000000/awake', { enabled: true })).status, 404);
+  await ws.none(v => v.type === 'host.awake.set');
+  assert.deepEqual(f.audit(), []);
+  ws.close();
 });

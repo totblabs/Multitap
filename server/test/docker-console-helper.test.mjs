@@ -74,7 +74,7 @@ test('the console\'s request runs the update as multitap update does, and the ne
   // A copy first, as on the command line; what the update printed stays on the machine.
   assert.equal(m.backups().filter(name => name.endsWith('-before-update.tar.gz')).length, 1);
   const log = readFileSync(join(m.console, 'last-update.log'), 'utf8');
-  for (const step of ['1/5 Downloading the new version', '2/5 Backing up the data', '3/5 Getting the new release', '4/5 Starting the new version', '5/5 Waiting for the new version']) assert.ok(log.includes(step), step);
+  for (const step of ['1/5 Downloading the new version', '2/5 Preparing the new version (the server keeps running)', '3/5 Backing up the data (the server stops for a moment)', '4/5 Starting the new version', '5/5 Waiting for the new version']) assert.ok(log.includes(step), step);
   assert.match(log, /Updated to 9\.9\.9\. Your data is unchanged\./);
   assert.match(ran.curl, /https:\/\/github\.com\/totblabs\/Multitap\/releases\/latest/, 'the newest release is asked of GitHub, not of the server');
   // The new release reads the end of its own update; the same request again changes nothing.
@@ -83,7 +83,7 @@ test('the console\'s request runs the update as multitap update does, and the ne
   m.request(JSON.stringify({ schema: 1, operationId, version: '9.9.9', fromVersion: VERSION }) + '\n');
   const repeated = m.run(['console-run'], { FAKE_LATEST: '9.9.9' });
   assert.equal(repeated.status, 0); assert.deepEqual([m.state().state, m.state().errorCode], ['failed', 'update_version_changed']);
-  assert.equal(repeated.calls.split('\n').filter(line => /^compose up/.test(line)).length, ran.calls.split('\n').filter(line => /^compose up/.test(line)).length, 'no second start');
+  assert.equal(repeated.calls.split('\n').filter(line => /^(compose up|start )/.test(line)).length, ran.calls.split('\n').filter(line => /^(compose up|start )/.test(line)).length, 'no second start');
 });
 
 test('a request the helper must not do changes nothing on the machine and says why', { skip }, t => {
@@ -107,7 +107,7 @@ test('a request the helper must not do changes nothing on the machine and says w
     assert.equal(m.state().operationId, code === 'update_command_invalid' ? '' : id, why);
     assert.equal(existsSync(join(m.console, 'request', 'update.json')), false, why + ': the request is removed');
     assert.equal(m.dotenv().MULTITAP_VERSION, VERSION, why); assert.equal(m.read('container-version').trim(), VERSION, why);
-    assert.doesNotMatch(m.read('calls').slice(calls.length), /^(compose (up|stop)|pull|run )/m, why + ': nothing started, stopped or pulled');
+    assert.doesNotMatch(m.read('calls').slice(calls.length), /^(compose (up|stop)|pull|run |start )/m, why + ': nothing started, stopped or pulled');
   }
   // A stopped server is not updated from a request either.
   writeFileSync(join(m.fake, 'state'), 'stopped\n'); m.request(body());

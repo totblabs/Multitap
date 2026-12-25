@@ -4,6 +4,7 @@ import { constants } from 'node:fs';
 import { createHash, randomUUID } from 'node:crypto';
 import { resolve, join, dirname } from 'node:path';
 import { pathToFileURL } from 'node:url';
+import { setTimeout as delay } from 'node:timers/promises';
 import { publishedRelease, compareReleaseVersions, maxCatalogEntries, maxReleaseManifestBytes, maxDownloadSize } from './downloads.mjs';
 import { releaseHistoryMerge, releaseHistoryWrite, releaseHistoryRecord, releaseHistoryFileName, releaseHistoryReadRecord } from './release-history-core.mjs';
 
@@ -55,8 +56,40 @@ async function fileIntegrity(path, entry) {
       digest.update(chunk);
     }
     if (count !== entry.size || digest.digest('hex') !== entry.sha256) throw Error('Immutable release hash conflict');
-    return { dev: stat.dev, ino: stat.ino };
+    return { dev: stat.dev, ino: stat.ino, mtimeMs: stat.mtimeMs, ctimeMs: stat.ctimeMs };
   });
+}
+
+// seed-verified-v1: what the installers of this volume were when their content
+// was last read and matched. A start used to read them all twice, in the image
+// and in the volume (170 MB each, 0.4 to 0.8 s of the time nobody can connect),
+// to learn what the start before it had learned. A file whose content changes
+// gets another ctime, a replaced one another inode: a file that is still the
+// one noted still has the hash noted with it. Everything else (no note, another
+// file, a volume put back from a copy) is read in full, as before.
+const verifiedName = '.verified-installers.json';
+async function readVerified(target) {
+  try {
+    const value = parseReleaseJson(await boundedBytes(join(target, verifiedName), 64 * 1024));
+    return value?.schema === 1 && Array.isArray(value.files) ? new Map(value.files.filter(row => typeof row?.filename === 'string').map(row => [row.filename, row])) : new Map();
+  } catch { return new Map(); }
+}
+const verifiedRow = (entry, stat) => ({ filename: entry.filename, size: entry.size, sha256: entry.sha256, ino: stat.ino, mtimeMs: stat.mtimeMs, ctimeMs: stat.ctimeMs });
+// The note's row of an installer that is still exactly the file noted, else null.
+async function verifiedFile(target, entry, verified) {
+  const row = verified.get(entry.filename);
+  if (!row || row.sha256 !== entry.sha256 || row.size !== entry.size) return null;
+  try {
+    const stat = await lstat(join(target, entry.filename));
+    return regular(stat) && stat.size === row.size && stat.ino === row.ino && stat.mtimeMs === row.mtimeMs && stat.ctimeMs === row.ctimeMs ? row : null;
+  } catch { return null; }
+}
+// Only a note: without it the next start reads the files again.
+async function writeVerified(target, rows, verified) {
+  if (rows.length === verified.size && rows.every(row => JSON.stringify(verified.get(row.filename)) === JSON.stringify(row))) return;
+  const part = join(target, '.seed-' + randomUUID());
+  try { await writeExclusive(part, jsonBytes({ schema: 1, files: rows })); await rename(part, join(target, verifiedName)); }
+  catch { try { await unlink(part); } catch { /* not written */ } }
 }
 
 // An image bundle carries the Windows client and Host installers and the
@@ -139,7 +172,9 @@ function requireOneAndroidSigner(receipts) {
   if (new Set(receipts.filter(r => r.product === 'android-client').map(r => r.signerSha256)).size > 1) throw Error('Bundle Android APKs have different signers');
 }
 
-export async function validateDownloadBundle(directory, { allowEmpty = false } = {}) {
+// `held`: whether the volume has an entry's installer already, verified. The
+// image's copy of it is then not needed and not read; its size still has to fit.
+export async function validateDownloadBundle(directory, { allowEmpty = false, held = async () => false } = {}) {
   const root = await exactDirectory(directory);
   const bytes = await boundedBytes(join(root, 'releases.json'), maxReleaseManifestBytes);
   const entries = bundleEntries(bytes, { bundleOnly: true });
@@ -151,7 +186,8 @@ export async function validateDownloadBundle(directory, { allowEmpty = false } =
   for (let i = 0; i < entries.length; i++) {
     const entry = entries[i], p = proof.files[i];
     if (!p || p.filename !== entry.filename || p.sha256 !== entry.sha256 || p.size !== entry.size || typeof p.receiptSha256 !== 'string') throw Error('Bundle provenance mismatch');
-    await fileIntegrity(join(root, entry.filename), entry);
+    if (!await held(entry)) await fileIntegrity(join(root, entry.filename), entry);
+    else if ((await lstat(join(root, entry.filename))).size !== entry.size) throw Error('Immutable release size conflict');
     const receiptBytes = await boundedBytes(join(root, proofName(entry.filename)), 2 * 1024 * 1024);
     if (hash(receiptBytes) !== p.receiptSha256) throw Error('Bundle provenance hash mismatch');
     receipts.push(bundleReceipt(parseReleaseJson(receiptBytes), entry));
@@ -296,8 +332,10 @@ async function recordSeededHistory(target, entries) {
 // (docker stop or kill, a recreate during a restart loop, a host crash) would
 // otherwise leave .publish.lock behind and block every later start. Only one
 // container may use a data volume and the seed runs before the broker, so a
-// lock that names the seed is always such a leftover and is taken over. Locks
-// of release tools (empty files) are never removed.
+// lock that names the seed is such a leftover and is taken over. The one
+// exception is `stage` below, beside a server that keeps restarting: the
+// server's start wins, and `stage` says so. Locks of release tools (empty
+// files) are never removed.
 const seedLockOwner = 'multitap-docker-seed';
 const seedLeftover = /^\.seed-(?:lock-)?[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
 const foreignLock = () => Object.assign(Error('Another release publication holds downloads/.publish.lock; if no release tool is running, remove that file and start again'), { code: 'EEXIST' });
@@ -350,11 +388,39 @@ async function removeDropped(target, dropped) {
   return dropped.map(entry => entry.filename);
 }
 
-export async function seedDownloadBundle(bundleDirectory, downloadDirectory, { allowEmpty = false } = {}) {
+// A copy beside a running server (`stage`), which waits for this same disk at
+// each write of its database, and every picture it relays with it. In small
+// pieces, each written out before the next, the disk never has more than one
+// of them to finish first.
+async function copyQuietly(from, to) {
+  const input = await open(from, constants.O_RDONLY | (constants.O_NOFOLLOW ?? 0));
+  try {
+    const output = await open(to, 'wx', 0o600);
+    try {
+      const piece = Buffer.allocUnsafe(4 * 1024 * 1024);
+      for (;;) {
+        const { bytesRead } = await input.read(piece, 0, piece.length, null);
+        if (!bytesRead) break;
+        for (let done = 0; done < bytesRead;) done += (await output.write(piece, done, bytesRead - done)).bytesWritten;
+        await output.datasync();
+        await delay(10);
+      }
+    } finally { await output.close(); }
+  } finally { await input.close(); }
+}
+
+// `stage` is the first half alone, for the update command (deploy/docker/multitap)
+// while the server of the release before still runs: the installers are copied
+// into the volume and verified, and nothing names them yet. The new release's
+// own start then finds them there and only adds them to the catalog. When the
+// server beside it starts again meanwhile, that start takes the volume and
+// clears what was being copied (takeSeedLock): the staging is off then
+// (ESTAGEOFF), and the new release's own start does all of it.
+export async function seedDownloadBundle(bundleDirectory, downloadDirectory, { allowEmpty = false, stage = false } = {}) {
+  const target = resolve(downloadDirectory), verified = await readVerified(target);
   // Validate the entire image bundle before touching the installation volume.
-  const bundle = await validateDownloadBundle(bundleDirectory, { allowEmpty });
-  if (bundle.empty) return { seeded: 0, catalogChanged: false, empty: true };
-  const target = resolve(downloadDirectory);
+  const bundle = await validateDownloadBundle(bundleDirectory, { allowEmpty, held: async entry => await verifiedFile(target, entry, verified) !== null });
+  if (bundle.empty) return stage ? { staged: 0, empty: true } : { seeded: 0, catalogChanged: false, empty: true };
   await exactDirectory(dirname(target));
   try { await mkdir(target, { mode: 0o750 }); } catch (e) { if (e.code !== 'EEXIST') throw e; }
   await exactDirectory(target);
@@ -365,15 +431,18 @@ export async function seedDownloadBundle(bundleDirectory, downloadDirectory, { a
     try { original = await boundedBytes(manifestPath, maxReleaseManifestBytes); existing = bundleEntries(original); }
     catch (e) { if (e.code !== 'ENOENT') throw e; }
     const plan = mergeDownloadCatalog(existing, bundle.entries);
-    const additions = [];
+    const additions = [], rows = new Map();
     // Detect every catalog/file conflict before publishing a single new byte.
     for (const entry of bundle.entries) {
-      try { await fileIntegrity(join(target, entry.filename), entry); }
+      const row = await verifiedFile(target, entry, verified);
+      if (row) { rows.set(entry.filename, row); continue; }
+      try { rows.set(entry.filename, verifiedRow(entry, await fileIntegrity(join(target, entry.filename), entry))); }
       catch (e) { if (e.code !== 'ENOENT') throw e; additions.push(entry); }
     }
     for (const entry of additions) {
       const part = join(target, '.seed-' + randomUUID()); temporary.push(part);
-      await copyFile(join(bundle.root, entry.filename), part, constants.COPYFILE_EXCL);
+      if (stage) await copyQuietly(join(bundle.root, entry.filename), part);
+      else await copyFile(join(bundle.root, entry.filename), part, constants.COPYFILE_EXCL);
       await fileIntegrity(part, entry);
       await chmod(part, 0o640);
       const handle = await open(part, constants.O_RDWR | (constants.O_NOFOLLOW ?? 0));
@@ -381,7 +450,13 @@ export async function seedDownloadBundle(bundleDirectory, downloadDirectory, { a
       // Hard-link creation is atomic and cannot overwrite even a racing filename.
       const final = join(target, entry.filename);
       await link(part, final); await unlink(part);
-      created.push({ path: final, entry, ...await fileIntegrity(final, entry) });
+      const stat = await fileIntegrity(final, entry);
+      created.push({ path: final, entry, dev: stat.dev, ino: stat.ino }); rows.set(entry.filename, verifiedRow(entry, stat));
+    }
+    if (stage) {
+      committed = true;
+      await writeVerified(target, bundle.entries.map(entry => rows.get(entry.filename)), verified);
+      return { staged: created.length, empty: false };
     }
     let current = null;
     try { current = await boundedBytes(manifestPath, maxReleaseManifestBytes); } catch (e) { if (e.code !== 'ENOENT') throw e; }
@@ -396,9 +471,13 @@ export async function seedDownloadBundle(bundleDirectory, downloadDirectory, { a
       const directory = await open(target, constants.O_RDONLY | constants.O_DIRECTORY);
       try { await directory.sync(); } finally { await directory.close(); }
     }
+    await writeVerified(target, bundle.entries.map(entry => rows.get(entry.filename)), verified);
     const history = await recordSeededHistory(target, [...plan.dropped, ...plan.entries]);
     // recoveredLeftovers: lock/temporary files of an interrupted earlier start that this seed cleared.
     return { seeded: created.length, catalogChanged: plan.changed, catalogEntries: plan.entries.length, empty: false, history, ...(plan.dropped.length ? { droppedReleases: await removeDropped(target, plan.dropped) } : {}), ...(lock.recovered ? { recoveredLeftovers: lock.recovered } : {}) };
+  } catch (error) {
+    if (stage && (await seedLockOf(lock.lockPath))?.nonce !== lock.nonce) throw Object.assign(Error('The server started again while its next installers were being copied', { cause: error }), { code: 'ESTAGEOFF' });
+    throw error;
   } finally {
     try {
       if (!committed) for (const entry of created) {
@@ -419,11 +498,13 @@ if (process.argv[1] && import.meta.url === pathToFileURL(resolve(process.argv[1]
     if (action === 'validate' && paths.length === 1) {
       const bundle = await validateDownloadBundle(paths[0], { allowEmpty });
       result = { validated: true, releases: bundle.entries.length, empty: bundle.empty };
-    } else if (action === 'seed' && paths.length === 2) result = await seedDownloadBundle(paths[0], paths[1], { allowEmpty });
+    } else if (['seed', 'stage'].includes(action) && paths.length === 2) result = await seedDownloadBundle(paths[0], paths[1], { allowEmpty, stage: action === 'stage' });
     else if (action === 'create' && paths.length === 3) {
       const bundle = await createDownloadBundle(...paths, { allowEmpty });
       result = { prepared: true, releases: bundle.entries.length, empty: bundle.empty };
-    } else throw Error('Expected validate <bundle>, seed <bundle> <downloads>, or create <manifest> <artifacts> <new-bundle> [--allow-empty]');
+    } else throw Error('Expected validate <bundle>, seed <bundle> <downloads>, stage <bundle> <downloads>, or create <manifest> <artifacts> <new-bundle> [--allow-empty]');
     console.log(JSON.stringify(result));
-  } catch (error) { console.error('Multitap release bundle: ' + error.message); process.exitCode = 1; }
+  // 4: a release that could not put its installers into this volume at its own start either. 1 ends an action
+  // that a release from before `stage` does not know, and a staging that a start of the server called off.
+  } catch (error) { console.error('Multitap release bundle: ' + error.message); process.exitCode = process.argv[2] === 'stage' && error.code !== 'ESTAGEOFF' ? 4 : 1; }
 }

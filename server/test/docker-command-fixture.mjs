@@ -34,7 +34,7 @@ const fakes = {
   curl: `#!/usr/bin/env bash
 printf '%s\\n' "$*" >> "$FAKE_ROOT/curl-calls"
 url='' out=''
-while [ $# -gt 0 ]; do case "$1" in -o) out=$2; shift 2 ;; -w|-H|--max-time) shift 2 ;; -*) shift ;; *) url=$1; shift ;; esac; done
+while [ $# -gt 0 ]; do case "$1" in -o) out=$2; shift 2 ;; -w|-H|--max-time|--connect-timeout) shift 2 ;; -*) shift ;; *) url=$1; shift ;; esac; done
 case "$url" in
   https://1.1.1.1/cdn-cgi/trace) [ -n "\${FAKE_PUBLIC_IP:-}" ] || exit 7; printf 'fl=1\\nip=%s\\nts=1\\n' "$FAKE_PUBLIC_IP" ;;
   # The newest public release, as the redirect of releases/latest names it.
@@ -49,6 +49,8 @@ esac
   // Free space as the test says, else the real answer.
   df: '#!/usr/bin/env bash\nif [ -n "${FAKE_DF_FREE_KB:-}" ]; then printf \'Filesystem 1024-blocks Used Available Capacity Mounted on\\n/dev/fake 100000000 1 %s 1%% /\\n\' "$FAKE_DF_FREE_KB"; else command -p df "$@"; fi\n',
   id: '#!/usr/bin/env bash\necho 0\n',
+  // FAKE_NO_GZIP: there is no room for the smaller file.
+  gzip: '#!/usr/bin/env bash\n[ -z "${FAKE_NO_GZIP:-}" ] || exit 1\ncommand -p gzip "$@"\n',
   chown: '#!/usr/bin/env bash\nexit 0\n',
   sleep: '#!/usr/bin/env bash\nexit 0\n',
   // The broker's account does not exist here, and Windows folders take no Unix modes: owner, group
@@ -67,7 +69,8 @@ export function commandMachine(t, { version, env = [], prefix = 'multitap-docker
   for (const name of ['calls', 'curl-calls', 'systemctl-calls']) writeFileSync(join(fake, name), '');
   const read = name => { try { return readFileSync(join(fake, name), 'utf8'); } catch (error) { if (error.code === 'ENOENT') return ''; throw error; } };
   const run = (args, extra = {}) => {
-    const result = spawnSync(bash, ['-c', 'PATH="$FAKE_BIN:$PATH"; exec bash "$SCRIPT" "$@"', 'multitap', ...args], { encoding: 'utf8', input: '', timeout: 120000,
+    // FAKE_STDOUT: a file that takes what the command prints (/dev/full takes nothing, like a terminal that has been closed).
+    const result = spawnSync(bash, ['-c', 'PATH="$FAKE_BIN:$PATH"; [ -z "${FAKE_STDOUT:-}" ] || exec > "$FAKE_STDOUT"; exec bash "$SCRIPT" "$@"', 'multitap', ...args], { encoding: 'utf8', input: '', timeout: 120000,
       env: { ...process.env, LANG: 'C.UTF-8', NO_COLOR: '1', MULTITAP_LOCAL: '1', MULTITAP_DIR: posix(opt), MULTITAP_UNIT_DIR: posix(units), FAKE_ROOT: posix(fake), FAKE_APP: posix(serverDir), FAKE_BIN: posix(bin), SCRIPT: posix(script), NODE: posix(process.execPath), FAKE_VERSION: version, ...extra } });
     return { status: result.status, out: result.stdout + result.stderr, calls: read('calls'), curl: read('curl-calls'), systemctl: read('systemctl-calls'), state: read('state').trim() };
   };

@@ -9,9 +9,12 @@
 # (npm ci in server/). It builds the server's image from this checkout with an
 # empty download bundle, starts it with the public compose.yaml in a project of
 # its own, and runs stream-carry-docker.mjs in a network namespace beside the
-# machine. "Update" is what the server's updater does (server/update/docker.mjs):
-# stop the container, copy the data volume while it is stopped, and create the
-# container anew from another image. It removes everything it made.
+# machine. The update is done twice: once in the plain order (stop the
+# container, copy the data volume while it is stopped, create the container
+# anew from another image), and once by this checkout's own `multitap update`
+# (deploy/docker/multitap), which does everything it can before the server
+# stops. At the end that command is asked for a version that answers and ends
+# again, and has to take it back. It removes everything it made.
 set -euo pipefail
 
 repo=$(cd "$(dirname "$0")/../.." && pwd)
@@ -24,6 +27,8 @@ space="mtcarry$id"
 inside=10.199.0.1 outside=10.199.0.2 port=38480 udp_port=38481
 work=$(mktemp -d /tmp/multitap-carry.XXXXXX)
 version=$(sed -n 's/^  "version": "\([0-9][0-9.]*\)",$/\1/p' "$repo/server/package.json" | head -n 1)
+next=99.0.0 # what `multitap update` is asked for: the same files under a release of its own
+fleeting=99.0.1 # a release that answers, and ends again three seconds after each start
 base=$(sed -n 's/^FROM \(node:[^ ]*\) AS bundle$/\1/p' "$repo/server/Dockerfile")
 compose() { docker compose -f "$repo/compose.yaml" -p "$project" --env-file "$work/carry.env" "$@"; }
 cleanup() {
@@ -32,7 +37,7 @@ cleanup() {
   ip netns del "$space" 2>/dev/null || true
   ip link del "mtc$id" 2>/dev/null || true
   docker volume rm "$volume" >/dev/null 2>&1 || true
-  docker image rm "$image:a" "$image:b" >/dev/null 2>&1 || true
+  docker image rm "$image:a" "$image:b" "$image:$version" "$image:$next" "$image:$fleeting" >/dev/null 2>&1 || true
   rm -rf "$work"
 }
 trap cleanup EXIT
@@ -45,6 +50,10 @@ docker run --rm -u 0 -v "$work:/work" -v "$repo/server/src:/app/src:ro" "$base" 
   import { mkdir, writeFile } from "node:fs/promises"; import { createDownloadBundle } from "/app/src/download-bundle.mjs";
   await mkdir("/work/none"); await writeFile("/work/none.json", "[]"); await createDownloadBundle("/work/none.json", "/work/none", "/work/ctx/release-bundle", { allowEmpty: true });'
 for name in a b; do docker build -q --build-arg "MULTITAP_VERSION=$version" --build-arg MULTITAP_ALLOW_EMPTY_RELEASE_BUNDLE=true --label "multitap.carry=$name" -t "$image:$name" "$work/ctx" >/dev/null; done
+docker tag "$image:b" "$image:$version" # as the command knows it: a release is its image's tag
+sed -i "s/^  \"version\": \"$version\",\$/  \"version\": \"$next\",/" "$work/ctx/package.json"
+docker build -q --build-arg "MULTITAP_VERSION=$next" --build-arg MULTITAP_ALLOW_EMPTY_RELEASE_BUNDLE=true -t "$image:$next" "$work/ctx" >/dev/null
+printf 'FROM %s\nLABEL org.opencontainers.image.version=%s\nCMD ["sh", "-c", "node src/index.mjs & sleep 3; kill $!; wait; exit 1"]\n' "$image:$next" "$fleeting" | docker build -q -t "$image:$fleeting" - >/dev/null
 # The release's own Node, for the part that runs beside Docker.
 made=$(docker create "$base"); docker cp "$made:/usr/local/bin/node" "$work/node/node" >/dev/null; docker rm "$made" >/dev/null
 
@@ -77,6 +86,12 @@ compose up -d >/dev/null 2>&1
 cat > "$work/step.sh" <<EOF
 set -euo pipefail
 compose() { docker compose -f "$repo/compose.yaml" -p "$project" --env-file "$work/carry.env" "\$@"; }
+# This checkout's command on an install folder of its own. What it sets on a machine beside the server
+# (the kernel's limits, the console helper's units) goes to folders of this test as well.
+command_here() {
+  COMPOSE_PROJECT_NAME=$project MULTITAP_LOCAL=1 MULTITAP_DIR=$work/install MULTITAP_KERNEL_DIR=$work/kernel MULTITAP_SYSCTL_DIR=$work/kernel MULTITAP_UNIT_DIR=$work/units \
+    MULTITAP_LANG=en NO_COLOR=1 bash "$repo/deploy/docker/multitap" "\$@"
+}
 case "\$1" in
   update)
     old=\$(compose ps -q broker)
@@ -86,9 +101,23 @@ case "\$1" in
     sed -i 's/^MULTITAP_VERSION=a\$/MULTITAP_VERSION=b/' "$work/carry.env"
     compose up --detach --no-deps --no-build --pull never --force-recreate broker >/dev/null 2>&1
     [ "\$(compose ps -q broker)" != "\$old" ] || { echo "the container is the old one"; exit 1; } ;;
+  command)
+    mkdir -p "$work/install" "$work/kernel" "$work/units"; chmod 0750 "$work/install"
+    cp "$repo/compose.yaml" "$work/install/compose.yaml"; sed 's/^MULTITAP_VERSION=.*/MULTITAP_VERSION=$version/' "$work/carry.env" > "$work/install/.env"
+    command_here update $next > "$work/command.out" 2>&1 || { cat "$work/command.out"; exit 1; }
+    grep -q "Updated to $next" "$work/command.out" && ls "$work/install/backups/"*-before-update.tar.gz >/dev/null || { cat "$work/command.out"; exit 1; }
+    sed -i 's/^MULTITAP_VERSION=.*/MULTITAP_VERSION=$next/' "$work/carry.env" ;;
   restart) compose restart broker >/dev/null 2>&1 ;;
+  fleeting)
+    began=\$SECONDS
+    if command_here update $fleeting > "$work/fleeting.out" 2>&1; then cat "$work/fleeting.out"; echo "a version that ends again passed for an update"; exit 1; fi
+    grep -q "$fleeting started and then ended again. Went back to $next and the server is running again" "$work/fleeting.out" || { cat "$work/fleeting.out"; exit 1; }
+    [ "\$(docker inspect -f '{{.State.Running}} {{index .Config.Labels "org.opencontainers.image.version"}}' "\$(compose ps -q broker)")" = "true $next" ] || { cat "$work/fleeting.out"; echo "$next does not run"; exit 1; }
+    grep -q . "$work/install/update-failed.log" || { echo "nothing is kept of what $fleeting said"; exit 1; }
+    echo "stream-carry: a version that ended again was taken back; the command took \$((SECONDS - began)) s" ;;
 esac
 EOF
 docker version --format 'stream-carry: Docker {{.Server.Version}}'
 CARRY_SEED=$seed ip netns exec "$space" "$work/node/node" "$repo/tools/oss/stream-carry-docker.mjs" run "$inside:$port" "$udp_port" "$work/step.sh"
 compose logs --no-color broker | grep -o '"event":"streams_[a-z_]*","streams":[0-9]*' | sed 's/^/stream-carry: /'
+bash "$work/step.sh" fleeting
