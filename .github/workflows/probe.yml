@@ -1,4 +1,4 @@
-name: Times probe
+name: Drag probe
 on:
   push:
     branches: [probe-capture-1]
@@ -10,21 +10,29 @@ jobs:
       fail-fast: false
       matrix:
         os: [windows-2022, windows-2025, windows-11-arm]
+        nudge: ['yes', 'no']
     runs-on: ${{ matrix.os }}
-    timeout-minutes: 10
+    timeout-minutes: 15
     steps:
       - uses: actions/checkout@v4
       - name: Build
         shell: cmd
-        working-directory: tools/probes/times
+        working-directory: tools/probes/drag
         run: |
-          for /f "usebackq delims=" %%i in (`"C:\Program Files (x86)\Microsoft Visual Studio\Installer\vswhere.exe" -latest -products * -property installationPath`) do call "%%i\VC\Auxiliary\Build\${{ matrix.os == 'windows-11-arm' && 'vcvarsarm64.bat' || 'vcvars64.bat' }}"
-          cl /nologo /DNOMINMAX /DUNICODE /D_UNICODE /EHsc /O1 /std:c++17 /utf-8 /W4 /permissive- /MT times_probe.cpp /Fe:times.exe ole32.lib shell32.lib shlwapi.lib user32.lib uuid.lib advapi32.lib || exit /b 1
-      - name: Times
+          for /f "usebackq delims=" %%i in (`"C:\Program Files (x86)\Microsoft Visual Studio\Installer\vswhere.exe" -latest -products * -property installationPath`) do call "%%i\VC\Auxiliary\Build\${{ matrix.os == 'windows-11-arm' && 'vcvarsarm64_amd64.bat' || 'vcvars64.bat' }}"
+          cl /nologo /DNOMINMAX /DUNICODE /D_UNICODE /DWIN32_LEAN_AND_MEAN /DMULTITAP_NATIVE_DISPLAY=1 /DMULTITAP_X264=1 /D_WIN32_WINNT=0x0A00 ${{ matrix.nudge == 'no' && '/DMULTITAP_DRAG_NO_NUDGE' || '' }} /EHsc /O1 /std:c++20 /utf-8 /permissive- /MT /I apps\windows_host\src /I . apps\windows_host\src\drag_files_test.cpp /Fe:drag.exe winhttp.lib crypt32.lib advapi32.lib shell32.lib ole32.lib user32.lib imm32.lib wtsapi32.lib userenv.lib bcrypt.lib ws2_32.lib iphlpapi.lib setupapi.lib cfgmgr32.lib uuid.lib gdi32.lib || exit /b 1
+      - name: Memory tests
         shell: cmd
-        timeout-minutes: 4
-        working-directory: tools/probes/times
+        timeout-minutes: 3
+        working-directory: tools/probes/drag
+        run: drag.exe
+      - name: Real drags, five times
+        shell: cmd
+        timeout-minutes: 6
+        env:
+          MULTITAP_THROWAWAY_MACHINE: 'yes'
+        working-directory: tools/probes/drag
         run: |
-          ver
-          mkdir C:\times-probe
-          times.exe C:\times-probe
+          set bad=0
+          for /l %%n in (1,1,5) do (drag.exe live || set bad=1)
+          exit /b %bad%
