@@ -180,7 +180,7 @@ struct Stage {
     SetWindowLongPtrW(window, GWLP_USERDATA, LONG_PTR(this)); SetWindowLongPtrW(target, GWLP_USERDATA, LONG_PTR(this)); RegisterDragDrop(target, &taker);
     SetCursorPos(400, 340); std::exception_ptr failure;
     std::thread hand([&] {
-      try { Sleep(200); button(true); require(until([&] { return pressed; }, 3000), "the press did not arrive"); SetCursorPos(410, 480); Sleep(200); steps(); } catch (...) { failure = std::current_exception(); }
+      try { Sleep(200); button(true); if (!until([&] { return pressed; }, 3000)) { POINT at{}; GetCursorPos(&at); wchar_t name[64]{}; GetClassNameW(WindowFromPoint(at), name, 64); std::cout << "the pointer is at " << at.x << "," << at.y << " over " << utf8(name) << "\n"; require(false, "the press did not arrive"); } SetCursorPos(410, 480); Sleep(200); steps(); } catch (...) { failure = std::current_exception(); }
       button(false);
     });
     const auto began = GetTickCount64(); MSG message{};
@@ -194,7 +194,8 @@ struct Stage {
 void live() {
   SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
   require(SUCCEEDED(OleInitialize(nullptr)), "OLE");
-  const auto folder = std::filesystem::temp_directory_path() / L"multitap-drag-files"; std::filesystem::remove_all(folder); std::filesystem::create_directories(folder / L"\xD3F4\xB354");
+  // The shell names a file by its long name; the folder for temporary files may be given by a short one.
+  auto folder = std::filesystem::temp_directory_path() / L"multitap-drag-files"; std::filesystem::remove_all(folder); std::filesystem::create_directories(folder / L"\xD3F4\xB354"); folder = std::filesystem::canonical(folder);
   const std::vector<std::filesystem::path> paths{folder / L"one.txt", folder / L"\xD3F4\xB354"}; std::ofstream(paths[0]) << "one";
   Helper helper; uint64_t ms = 0;
   {
@@ -203,6 +204,7 @@ void live() {
       require(stage.taker.entered == 1, "the drag did not reach the window under it");
       const auto answer = helper.ask(1, ms); require(answer && answer->kind == Answer::Kind::files, "the dragged files were not found");
       std::vector<std::wstring> names; for (const auto& path : answer->paths) names.push_back(wide(path));
+      if (names != std::vector<std::wstring>{paths[0].wstring(), paths[1].wstring()}) for (const auto& name : names) std::cout << "named: " << utf8(name) << "\n";
       require(names == std::vector<std::wstring>{paths[0].wstring(), paths[1].wstring()}, "other files were named");
       std::cout << "files named after " << ms << " ms, the pointer at rest\n";
       require(shownAtPointer(), "the window does not stand under the pointer");
