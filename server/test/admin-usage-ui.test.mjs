@@ -260,7 +260,7 @@ test('the 업데이트 entry counts what can be updated now: a newer server and 
   f.navigate('updates'); await f.settle();
   assert.deepEqual(texts(f.content, '.panel > .panel-head h2'), ['현재 서버', '새 버전 1.0.40', 'Host 업데이트']);
   assert.ok(f.find(f.content, 'button', '업데이트 확인')); assert.ok(f.find(f.content.querySelector('.server-release'), 'button', '업데이트'));
-  assert.match(f.content.querySelector('.server-release').textContent, /백업 → 적용 → 재시작 → 상태 확인 순서로 진행해요\./);
+  assert.match(f.content.querySelector('.server-release').textContent, /데이터를 백업하고 새 버전으로 바꾼 뒤 응답을 확인해요\./);
   assert.ok(f.find(f.content.querySelector('.settings-updates'), 'button', '2대 모두 업데이트')); assert.ok(f.find(f.content.querySelector('.settings-updates'), 'a', '한 대씩 고르기'));
   // Only desktops: the server is current.
   update = { ...update, state: 'current' }; await refresh();

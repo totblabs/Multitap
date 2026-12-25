@@ -3,6 +3,11 @@
 #
 #   sudo MULTITAP_THROWAWAY_MACHINE=yes bash tools/oss/console-update-test.sh 1.2.29
 #
+# COMMAND=checkout puts this checkout's own `multitap` command
+# (deploy/docker/multitap) in the place of the installed release's before the
+# update: how an update goes with it can be seen before it is released.
+# COMMAND=installed (the default) leaves the release's.
+#
 # For a machine that is thrown away afterwards (a CI runner, a fresh VM): it
 # installs a server into /opt/multitap as the documented one-line install does
 # and leaves it there. It refuses to start where a Multitap server is already
@@ -26,8 +31,8 @@
 #    an SSH tunnel); =none leaves the addresses as the install wrote them;
 # 4. presses 업데이트 확인 and 업데이트 through the same two API calls the page
 #    makes (/api/v1/admin/server-update/check and /apply);
-# 5. follows the helper's state file and /healthz until the update ends, and
-#    measures how long the server did not answer;
+# 5. follows the helper's state file until the update ends, and asks /healthz
+#    all the while (every 10 ms): how long the server did not answer;
 # 6. checks the end: the newest public release answers, the helper reports
 #    `succeeded` for this request, the console shows it, the account, the
 #    Proxmox connection, the saved addresses and the vault key are the ones
@@ -43,12 +48,13 @@ REPOSITORY=totblabs/Multitap
 DIR=/opt/multitap
 PROXMOX_PORT=${PROXMOX_PORT:-28006}
 SAVED_ADDRESSES=${SAVED_ADDRESSES:-another}
+COMMAND=${COMMAND:-installed}
 from=${1:-}
 
 say() { printf '%s\n' "console-update: $*"; }
 fail() { printf '%s\n' "console-update: FAIL: $*" >&2; exit 1; }
 
-work='' pve=''
+work='' pve='' asking=''
 compose() { ( cd "$DIR" && docker compose "$@" ); }
 # What a failed run needs to be understood, without the line that carries the setup code.
 report() {
@@ -66,6 +72,7 @@ report() {
     } >&2
   fi
   docker rm -f multitap-test-proxmox >/dev/null 2>&1 || true
+  [ -z "$asking" ] || kill "$asking" 2>/dev/null || true
   [ -z "$work" ] || rm -rf "$work"
   [ -z "$pve" ] || rm -rf "$pve"
   exit "$status"
@@ -73,6 +80,7 @@ report() {
 
 case "$from" in [0-9]*.[0-9]*.[0-9]*) ;; *) fail "name the release to install first, e.g. 1.2.29" ;; esac
 case "$SAVED_ADDRESSES" in another|loopback|none) ;; *) fail "SAVED_ADDRESSES is another, loopback or none" ;; esac
+case "$COMMAND" in installed|checkout) ;; *) fail "COMMAND is installed or checkout" ;; esac
 [ "$(id -u)" = 0 ] || fail "run as root"
 [ "${MULTITAP_THROWAWAY_MACHINE:-}" = yes ] || fail "this installs a server into $DIR and leaves it there; on a machine that is thrown away afterwards, set MULTITAP_THROWAWAY_MACHINE=yes"
 [ -d /run/systemd/system ] || fail "systemd is not running here"
@@ -240,6 +248,10 @@ if [ -n "$extra" ]; then
   else say "NOTE: with these saved addresses the container's own health check of $from fails (exit $code) although the server answers"; fi
 fi
 vault_before=$(vault_hash)
+if [ "$COMMAND" = checkout ]; then
+  install -m 0755 "$(dirname "$0")/../../deploy/docker/multitap" /usr/local/bin/multitap
+  say "the update is done by this checkout's multitap command, not by the one of $from"
+fi
 
 # ---- 4. 업데이트 확인, then 업데이트 --------------------------------------------
 update_value() { { api GET /server-info | json "update.$1"; } 2>/dev/null || true; }
@@ -263,24 +275,26 @@ say "the console offered $newest and took the update (request $operation)"
 
 # ---- 5. the helper at work ---------------------------------------------------
 ms() { date +%s%3N; }
-t0=$(ms); last=''; down_at=''; down_ms=0; end=''
+# A connection request lost while Docker sets the network up is given up after 0.2 s, not after TCP's second.
+( while :; do at=$(ms); if curl -fsS --connect-timeout 0.2 -m 1 -o /dev/null "$origin/healthz" 2>/dev/null; then echo "$at yes"; else echo "$at no"; fi; sleep 0.01; done ) > "$work/answers" &
+asking=$!
+t0=$(ms); last=''; end=''
 while :; do
   now=$(( $(ms) - t0 ))
   line=$(cat "$DIR/console/state/update.json" 2>/dev/null || true)
   state=''
   case "$line" in *"\"operationId\":\"$operation\""*) state=$(printf '%s' "$line" | sed -n 's/.*"state":"\([a-z_]*\)".*/\1/p') ;; esac
   if [ -n "$state" ] && [ "$state" != "$last" ]; then say "  +$((now / 1000)).$(( (now % 1000) / 100 )) s  $state"; last=$state; fi
-  version=$(health_version)
-  if [ -z "$version" ]; then [ -n "$down_at" ] || down_at=$(ms)
-  elif [ -n "$down_at" ]; then down_ms=$((down_ms + $(ms) - down_at)); down_at=''; fi
   case "$state" in succeeded|failed|rolled_back|recovery_required) end=$state; break ;; esac
   [ "$now" -lt 900000 ] || fail "the update did not end within 15 minutes (last state: ${last:-none; the helper never took the request})"
   sleep 0.5
 done
 took=$(( $(ms) - t0 ))
-[ -z "$down_at" ] || down_ms=$((down_ms + $(ms) - down_at))
+sleep 1; kill "$asking" 2>/dev/null || true; wait "$asking" 2>/dev/null || true; asking=''
+# From each first question without an answer to the next one with one.
+down_ms=$(awk '$2 == "no" { if (!from) from = $1; next } from { sum += $1 - from; from = 0 } END { printf "%d", sum }' "$work/answers")
 [ "$end" = succeeded ] || fail "the update ended as $end ($(sed -n 's/.*"errorCode":"\([a-z_]*\)".*/\1/p' "$DIR/console/state/update.json"))"
-say "the helper reports succeeded after $((took / 1000)) s; the server did not answer for $((down_ms / 1000)).$(( (down_ms % 1000) / 100 )) s of them"
+say "the helper reports succeeded after $((took / 1000)) s; the server did not answer for $down_ms ms of them"
 
 # ---- 6. the end --------------------------------------------------------------
 [ "$(health_version)" = "$newest" ] || fail "$origin/healthz does not report $newest"
@@ -328,4 +342,4 @@ if [ -n "$extra" ]; then grep -q "$extra" "$work/status.out" || { cat "$work/sta
 say "what the update printed on the machine:"
 sed 's/^/    /' "$DIR/console/last-update.log" | cut -c1-200
 saved='addresses from the install'; [ -z "$extra" ] || saved="saved addresses: $SAVED_ADDRESSES"
-say "PASS: $from -> $newest from the admin console in $((took / 1000)) s, no answer for $((down_ms / 1000)).$(( (down_ms % 1000) / 100 )) s ($saved)"
+say "PASS: $from -> $newest from the admin console in $((took / 1000)) s, no answer for $down_ms ms ($saved, $COMMAND command)"

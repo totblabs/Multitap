@@ -84,6 +84,23 @@ int main() {
       BrokerReconnectWait spread; require(spread.next(true, 0, 0) == 200 && BrokerReconnectWait().next(true, 0, 1000) == 300, "The jitter does not spread the first dial");
       ++passed;
     }
+    { // With a stream kept for the next channel: every 250 ms for 8 s, every 500 ms while the app still waits (15 s), then 2 s.
+      for (const uint32_t random : {0u, 500u, 1000u, 123456789u}) {
+        BrokerReconnectWait wait; uint64_t now = 1000;
+        for (size_t step = 0; step < BrokerReconnectWait::heldDials + BrokerReconnectWait::heldLateDials; ++step) {
+          const uint32_t base = step < BrokerReconnectWait::heldDials ? 250 : 500, value = wait.next(step == 0, now, random, true);
+          require(value >= base * 4 / 5 && value <= base * 6 / 5 && wait.connectMs() == 2000, "A step of a kept stream left its jitter band");
+          now += value;
+        }
+        require(random != 500 || now == 16000, "The steps of a kept stream do not last as long as the app waits");
+        require(wait.next(false, now, random, true) == 2000 && !wait.restarting(), "The steps of a kept stream were not capped");
+      }
+      require(BrokerReconnectWait().next(false, 0, 500, true) == 2000, "An ordinary end was dialled fast for a kept stream");
+      // The stream ended while the broker was away: nobody waits for this Host any more.
+      BrokerReconnectWait ended; for (size_t step = 0; step < 10; ++step) ended.next(step == 0, step * 250, 500, true);
+      require(ended.next(false, 2500, 500, false) == 2000 && !ended.restarting(), "The close steps outlived the stream");
+      ++passed;
+    }
     { // A dial that got through ends the steps. A channel lost again soon after is dialled fast too, three times in
       // rearmMs: a broker that keeps closing with 1012 is not dialled faster than once per 15 s on average.
       BrokerReconnectWait wait;
@@ -140,6 +157,23 @@ int main() {
       for (uint64_t down = 10; down <= 4000; down += 10, ++samples) { lateBefore += reconnectAt(down, false) - down; lateAfter += reconnectAt(down, true) - down; }
       require(lateAfter * 10 <= lateBefore * 6, "The restart steps did not cut the wait after the broker was back");
       std::cout << "{\"simulated\":true,\"hostReconnectAfterBrokerRestart\":[" << rows << "],\"meanLateMs\":{\"before\":" << lateBefore / samples << ",\"after\":" << lateAfter / samples << "}}\n";
+      ++passed;
+    }
+    { // Simulated (no network): a broker update with a stream kept. The broker is away for about a second (1.2.105), or as
+      // long as the updates before it (3.3 s); a refused dial costs 20 ms. Jitter at its middle.
+      const auto reconnectAt = [](uint64_t down, bool held) {
+        BrokerReconnectWait wait; uint64_t now = 0; bool restart = true;
+        for (;;) { now += wait.next(restart, now, 500, held); restart = false; if (now >= down) return now; now += 20; }
+      };
+      std::string rows; uint64_t late = 0, lateHeld = 0, samples = 0;
+      for (const uint64_t down : {900u, 1200u, 1500u, 3300u, 6000u}) {
+        const uint64_t before = reconnectAt(down, false), after = reconnectAt(down, true);
+        require(after < down + 270, "A Host with a stream was late for its broker");
+        rows += std::string(rows.empty() ? "" : ",") + "{\"downMs\":" + std::to_string(down) + ",\"beforeMs\":" + std::to_string(before) + ",\"afterMs\":" + std::to_string(after) + "}";
+      }
+      for (uint64_t down = 10; down <= 8000; down += 10, ++samples) { late += reconnectAt(down, false) - down; lateHeld += reconnectAt(down, true) - down; }
+      require(lateHeld * 4 <= late, "The steps of a kept stream did not cut the wait after the broker was back");
+      std::cout << "{\"simulated\":true,\"hostReconnectWithStreamKept\":[" << rows << "],\"meanLateMs\":{\"before\":" << late / samples << ",\"after\":" << lateHeld / samples << "}}\n";
       ++passed;
     }
     { // Simulated (no network): a lost channel the broker let go of `down` ms after the Host saw the end (field

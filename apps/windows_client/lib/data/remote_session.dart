@@ -2966,15 +2966,22 @@ class RemoteSession extends ChangeNotifier {
     // The last new socket was lost before it brought anything: not at once
     // again, and within the window that began then.
     final unheard = _resumeDeadlineUs != null;
+    final windowUs = connection.resumeGraceMs * 1000;
     final deadline = _resumeDeadlineUs ??=
-        _clock.elapsedMicroseconds + connection.resumeGraceMs * 1000;
+        _clock.elapsedMicroseconds + windowUs;
     final silentSince = _lastArrivalUs;
-    var wait = const Duration(milliseconds: 250);
+    Future<void> pause() => Future<void>.delayed(
+      resumeDialPause(
+        Duration(
+          microseconds: _clock.elapsedMicroseconds - (deadline - windowUs),
+        ),
+      ),
+    );
     var replaced = false;
     var dials = 0;
     ConnectRaceResult? connected;
     try {
-      if (unheard) await Future<void>.delayed(wait);
+      if (unheard) await pause();
       while (!_closed && _clock.elapsedMicroseconds < deadline) {
         try {
           dials++;
@@ -3013,9 +3020,7 @@ class RemoteSession extends ChangeNotifier {
           if (resumeRefused(error)) return false;
           // No network yet: try again within the window.
         }
-        await Future<void>.delayed(wait);
-        // At most a second: a server that is back is met soon.
-        if (wait < const Duration(seconds: 1)) wait *= 2;
+        await pause();
       }
       return false;
     } finally {

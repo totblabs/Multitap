@@ -393,7 +393,10 @@ int main(){try{
       f.agent.publicationTestDialed();require(f.agent.publicationTestChannelEndWait(0)==2000,"The restart steps outlived the channel that came back");++checks;}
     {Fixture f;require(within(f.agent.publicationTestChannelEndWait(1012),250),"A 1012 Service Restart close was not dialled again at once");
       uint32_t total=0;int dials=0;for(uint32_t wait=0;(wait=f.agent.publicationTestChannelEndWait(0))!=2000;++dials)total+=wait;
-      require(dials==int(host::BrokerReconnectWait::restartMs.size())-1&&total<=7000,"The restart steps were not capped");++checks;}}
+      require(dials==int(host::BrokerReconnectWait::restartMs.size())-1&&total<=7000,"The restart steps were not capped");++checks;}
+    // With a stream kept for the next channel (host-resume-v1) the steps stay close until it is there.
+    {Fixture f;f.agent.localControl(R"({"type":"host.capabilities.ack","accepted":true,"hostResumeProtocol":"host-resume-v1"})");f.agent.publicationTestChannelLost("transport_closed");
+      for(int dial=0;dial<20;++dial)require(within(f.agent.publicationTestChannelEndWait(dial?0:1012),250),"A Host that keeps a stream went over to longer steps");++checks;}}
   // A lost channel (broker_reconnect.hpp, hostChannelLost): the first close of the channel says why it ended. A
   // failed receive or write, a silent broker or a stalled send is dialled again after about 250 ms; a close frame,
   // a refused ACK, a control message that failed or a dial that never reached the broker keeps the released 2 s.

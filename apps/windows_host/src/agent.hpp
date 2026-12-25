@@ -964,7 +964,7 @@ class Agent {
   BrokerReconnectWait reconnectWait_; std::minstd_rand reconnectJitter_{std::random_device{}()}; std::atomic<uint64_t> brokerStoppingAt_{0};
   // run() only: the wait after a channel (or a dial) ended with this peer close status (0: none).
   // lost: the channel was up and its transport failed (channelLost).
-  uint32_t channelEndWait(uint32_t remoteCloseCode,bool lost=false){const auto now=GetTickCount64();const bool restart=brokerRestartClose(remoteCloseCode,brokerStoppingAt_.exchange(0),now);return reconnectWait_.next(restart||lost,now,uint32_t(reconnectJitter_()));}
+  uint32_t channelEndWait(uint32_t remoteCloseCode,bool lost=false){const auto now=GetTickCount64();const bool restart=brokerRestartClose(remoteCloseCode,brokerStoppingAt_.exchange(0),now);return reconnectWait_.next(restart||lost,now,uint32_t(reconnectJitter_()),resume_.held());}
   // run() only, once per channel end: whether the channel that just ended was lost (hostChannelLost), from the reason
   // its first close gave (closeTransport, any thread) and run()'s own receive error and peer close status.
   bool channelLost(DWORD receiveError,uint32_t remoteCloseCode){const char* first=nullptr;{std::lock_guard lock(queueMutex_);first=std::exchange(firstClose_,nullptr);}return hostChannelLost(first?first:"",uint32_t(receiveError),remoteCloseCode);}
@@ -2291,7 +2291,8 @@ class Agent {
       // and only fills its log: hand it to the service and stop.
       if (machineRefused && !stopped_) { if (machineChanged_) try { machineChanged_(); } catch (...) {} break; }
       // Released: 2 s after any end. After a broker restart or a lost channel
-      // (broker_reconnect.hpp) 250 ms, 500 ms, then 1 s for a few dials.
+      // (broker_reconnect.hpp) 250 ms, 500 ms, then 1 s for a few dials; with a
+      // stream kept for the next channel every 250 ms.
       const auto ended = GetTickCount64(), until = ended + channelEndWait(remoteCloseCode, channelLost(receiveError, remoteCloseCode));
       for (auto now = ended; !stopped_ && now < until; now = GetTickCount64()) { input_.retry(); std::this_thread::sleep_for(std::chrono::milliseconds(std::min<uint64_t>(100, until - now))); }
       if (resume_.expired(GetTickCount64())) stopStream();

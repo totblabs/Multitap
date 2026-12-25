@@ -542,7 +542,7 @@ export function adminRoutes({ store, vault, proxmox, proxmoxReadMs = 15000, rela
         if (req.method === 'POST') { fields(await body(req), []); currentAdmin(); send(202, relay.requestDiagnostics(desktopDiagnostics[1])); return true; }
         throw new HttpError(405, 'method_not_allowed');
       }
-      const desktopMatch = /^\/api\/v1\/admin\/desktops\/([A-Za-z0-9_-]+)(\/enabled|\/power|\/enrollment)?$/.exec(path);
+      const desktopMatch = /^\/api\/v1\/admin\/desktops\/([A-Za-z0-9_-]+)(\/enabled|\/power|\/enrollment|\/awake)?$/.exec(path);
       if (desktopMatch) {
         const id = desktopMatch[1];
         // Physical PC names are presentation only. Registration and Host
@@ -551,6 +551,22 @@ export function adminRoutes({ store, vault, proxmox, proxmoxReadMs = 15000, rela
           const input = await body(req); fields(input, ['name']); currentAdmin();
           if (!store.inventory().desktops.some(d => d.id === id && d.localPcApproved === true)) throw new HttpError(404, 'desktop_not_found');
           store.updateDesktop(id, input, actor); send(200, { ok: true }); return true;
+        }
+        // host-awake-v1 (pc-power.mjs): 절전하지 않기 of an approved local PC that is on, from the console. The same
+        // question the app's power menu asks, recorded with the administrator who pressed it.
+        if (desktopMatch[2] === '/awake') {
+          if (req.method !== 'PUT') throw new HttpError(405, 'method_not_allowed');
+          if (!relay?.pcPower) throw new HttpError(409, 'pc_awake_unavailable');
+          const input = await body(req, 1024); fields(input, ['enabled']);
+          const authorize = () => {
+            currentAdmin();
+            const desktop = store.inventory().desktops.find(d => d.id === id && d.kind === 'pc' && d.localPcApproved === true);
+            if (!desktop) throw new HttpError(404, 'desktop_not_found');
+            return desktop;
+          };
+          authorize();
+          await relay.pcPower.setAwake(authorize, actor, input.enabled);
+          send(200, { ok: true, awake: relay.pcPower.awakeOf(id) }); return true;
         }
         managedVm(id);
         if (req.method === 'POST' && desktopMatch[2] === '/enrollment') {

@@ -50,6 +50,10 @@ test('status says what the container is doing when the server does not answer, w
   const starting = m.run(['status'], { FAKE_HEALTH: 'starting' });
   assert.match(starting.out, /is starting\. If it does not answer within a minute, check the log below\./); assert.match(starting.out, /listen EADDRINUSE/); assert.doesNotMatch(starting.out, /ABCD-EFGH-JKLM/);
   assert.match(m.run(['status'], { FAKE_HEALTH: 'unhealthy' }).out, /is running but not answering\./);
+  // Docker asks for the first time seconds after the start (30 before Docker 25): until then the command asks with the image's own check.
+  assert.match(m.run(['status'], { FAKE_HEALTH: 'starting', FAKE_CHECK: 'pass' }).out, /is running and answering/); assert.match(m.run(['status'], { FAKE_HEALTH: 'starting', FAKE_CHECK: 'fail' }).out, /is starting\./);
+  const restarted = m.run(['restart'], { FAKE_HEALTH: 'starting', FAKE_CHECK: 'pass' });
+  assert.equal(restarted.status, 0, restarted.out); assert.match(restarted.out, /Restarted\./);
   writeFileSync(join(m.volume, 'poison'), 'the fake container keeps restarting');
   assert.match(m.run(['status']).out, /Restarts on its own: 2/);
   const restart = m.run(['restart']);
@@ -188,8 +192,8 @@ test('update moves the public IP timer of release 1.1.1 into the server, keeps t
   assert.match(updated.out, /Public IP following is now done by the server itself\. The earlier 10-minute timer is removed\./);
   assert.deepEqual(m.policy().publicIp, { follow: true, origin: publicAddress }); assert.deepEqual(units(m), []); assert.equal(existsSync(join(m.opt, 'public-ip')), false);
   assert.match(updated.systemctl, /^disable --now multitap-public-ip\.timer$/m); assert.match(updated.calls, /access-cli\.mjs public-ip on --address 203\.0\.113\.7\n/);
-  assert.equal(count(updated.calls, /^compose (up|restart|start) /gm), 1, 'the server is started once, with the new release:\n' + updated.calls);
-  assert.doesNotMatch(updated.calls, /^compose start/m, 'the copy before an update does not start the old release again');
+  assert.equal(count(updated.calls, /^(start |compose (up -d|restart|start))/gm), 1, 'the server is started once, with the new release:\n' + updated.calls);
+  assert.match(updated.calls, /^start multitap-broker-1$/m, 'the container that was made beside the old one');
   assert.doesNotMatch(updated.curl, /healthz/);
 });
 
