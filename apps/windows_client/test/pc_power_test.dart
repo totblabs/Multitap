@@ -64,19 +64,8 @@ BrokerDesktop pc({
       : PcPowerState.absent,
 );
 
-class PcBroker extends TestBroker implements PowerDiagnosticsBrokerApi {
+class PcBroker extends TestBroker {
   final requested = <String>[];
-
-  /// Power actions the client refused without asking: (desktop, action, code).
-  final refused = <(String, String, String)>[];
-  @override
-  void recordPowerRefused(
-    String token,
-    String desktopId,
-    String action,
-    String code,
-  ) => refused.add((desktopId, action, code));
-
   String finalExit = 'OK';
   String finalStatus = 'stopped';
   @override
@@ -286,7 +275,7 @@ void main() {
       await tester.tap(find.byKey(const Key('power-start-$pcId')));
       await pumpWork(tester);
       expect(find.text('로컬 PC를 켜지 못했어요'), findsOneWidget);
-      expect(find.text('서버가 로컬 PC의 랜카드 정보를 아직 받지 못했어요.'), findsOneWidget);
+      expect(find.text('서버가 이 로컬 PC의 랜카드 정보를 아직 받지 못했어요.'), findsOneWidget);
       expect(find.textContaining('Wake-on-LAN'), findsNothing);
       await tester.tap(find.byKey(const Key('pc-wake-details')));
       await pumpWork(tester);
@@ -424,14 +413,6 @@ void main() {
           findsNothing,
         );
         expect(api.requested, isEmpty, reason: 'Nothing is sent.');
-        // The press leaves one record with why (it reaches no server route).
-        expect(api.refused, [
-          (
-            pcId,
-            'start',
-            network == 'untold' ? 'pc_wake_host_old' : 'pc_wake_no_network',
-          ),
-        ]);
       },
     );
   }
@@ -464,7 +445,6 @@ void main() {
         findsOneWidget,
       );
       expect(api.requested, isEmpty, reason: 'Nothing is sent.');
-      expect(api.refused, [(pcId, 'start', 'pc_wake_no_sender')]);
     },
   );
 
@@ -486,7 +466,6 @@ void main() {
       expect(api.requested, ['start']);
       await tester.pump(const Duration(seconds: 1));
       await pumpWork(tester);
-      expect(api.refused, isEmpty, reason: 'An asked 켜기 is the server\'s to record.');
     },
   );
 

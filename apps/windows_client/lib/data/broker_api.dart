@@ -122,14 +122,6 @@ String powerTaskFailure(String? exitStatus) =>
     ? 'power_windows_still_on'
     : 'power_task_failed';
 
-/// The code a failed power task is recorded with: a local PC's wake result
-/// as itself, anything else as the generic failure (a VM's exit status is
-/// Proxmox's own sentence).
-String powerTaskRecordCode(Object? exitStatus) =>
-    exitStatus == 'wake_timeout' || exitStatus == 'wake_send_failed'
-    ? exitStatus as String
-    : 'power_task_failed';
-
 class BrokerException implements Exception {
   const BrokerException(
     this.code, [
@@ -347,7 +339,7 @@ class BrokerException implements Exception {
     // 절전하지 않기 (host-awake-v1).
     'pc_awake_unavailable' ||
     'pc_awake_no_answer' => l10n.couldntChangeKeepAwake,
-    'pc_awake_refused' => l10n.pcCouldntChangeKeepAwake,
+    'pc_awake_refused' => l10n.windowsRefusedKeepAwake,
     _ => null,
   };
 }
@@ -2661,10 +2653,9 @@ class HttpBrokerApi
     }
     final watch = Stopwatch()..start();
     // Power requests (submit: stage 5, status/task poll: stage 6) are recorded
-    // too, so a refused or failed power action has its fixed code; and 절전하지
-    // 않기 (stage 7, action 1 for on and 0 for off).
+    // too, so a refused or failed power action has its fixed code.
     final target = RegExp(
-      r'^/api/v1/desktops/([A-Za-z0-9_-]+)(?:/(connect|display|console-preparation|power/awake|power)(?:/(?:operations|tasks)/([a-fA-F0-9-]{36}))?)?$',
+      r'^/api/v1/desktops/([A-Za-z0-9_-]+)(?:/(connect|display|console-preparation|power)(?:/(?:operations|tasks)/([a-fA-F0-9-]{36}))?)?$',
     ).firstMatch(path);
     final kind = target?.group(2);
     final event = kind == 'display'
@@ -2706,7 +2697,7 @@ class HttpBrokerApi
           (diagnosticCodes.contains(error?.reason) ? error?.reason : null) ??
           error?.code ??
           (powerFailed
-              ? powerTaskRecordCode(powerTask['exitStatus'])
+              ? 'power_task_failed'
               : failed && operation['error'] is String
               ? operation['error'] as String
               : failed
@@ -2743,14 +2734,10 @@ class HttpBrokerApi
               ? 1
               : kind == 'power'
               ? (method == 'POST' ? 5 : 6)
-              : kind == 'power/awake'
-              ? 7
               : 0,
           if (data?['count'] is int) 'action': data!['count'],
           if (kind == 'power' && powerActionCodes[data?['action']] != null)
             'action': powerActionCodes[data?['action']],
-          if (kind == 'power/awake' && data?['enabled'] is bool)
-            'action': data!['enabled'] == true ? 1 : 0,
           if (operation is Map && operation['requestedCount'] is int)
             'action': operation['requestedCount'],
           if (display is Map && display['activeCount'] is int)

@@ -36,13 +36,11 @@ BrokerDesktop pc({bool online = true, bool? awake = false}) => BrokerDesktop(
 class AwakeBroker extends TestBroker implements PcAwakeBrokerApi {
   final sent = <(String, bool)>[];
   BrokerException? refusal;
-  Object? broken;
   Completer<bool>? answer;
 
   @override
   Future<bool> setPcAwake(String token, String desktopId, bool enabled) async {
     sent.add((desktopId, enabled));
-    if (broken != null) throw broken!;
     if (refusal != null) throw refusal!;
     final held = await (answer?.future ?? Future.value(enabled));
     // The next list read says what the PC holds, as the broker's does.
@@ -191,59 +189,38 @@ void main() {
       await tester.tap(find.byKey(row));
       await pumpWork(tester);
       expect(
-        find.text('PC가 절전하지 않기를 바꾸지 못했어요. 잠시 뒤 다시 해 보세요.'),
+        find.text('Windows가 요청을 받지 않아 절전하지 않기를 바꾸지 못했어요.'),
         findsOneWidget,
       );
-      const own = '절전하지 않기를 바꾸지 못했어요. PC가 켜져 있는지 확인하세요.';
       for (final (code, status) in [
         ('pc_awake_unavailable', 409),
         ('pc_awake_no_answer', 504),
+        ('too_many_power_attempts', 429),
       ]) {
         api.refusal = BrokerException(code, status);
         await openPower(tester);
         expect(find.byKey(note), findsNothing);
         await tester.tap(find.byKey(row));
         await pumpWork(tester);
-        expect(find.text(own), findsOneWidget, reason: code);
+        expect(
+          find.text('절전하지 않기를 바꾸지 못했어요. PC가 켜져 있는지 확인하세요.'),
+          findsOneWidget,
+          reason: code,
+        );
       }
-      // A reason that is the request's, not the PC's, keeps its own words:
-      // "check that the PC is on" would send the person the wrong way.
-      for (final refusal in const [
-        BrokerException('too_many_power_attempts', 429),
-        BrokerException('power_in_progress', 409),
-        BrokerException('network_error', 0, 'timeout'),
-      ]) {
-        api.refusal = refusal;
-        await openPower(tester);
-        await tester.tap(find.byKey(row));
-        await pumpWork(tester);
-        expect(refusal.message, isNot(own), reason: refusal.code);
-        expect(find.text(refusal.message), findsOneWidget, reason: refusal.code);
-        expect(find.text(own), findsNothing, reason: refusal.code);
-      }
-      expect(
-        const BrokerException('power_in_progress', 409).message,
-        '전원 작업이 진행 중이에요. 끝난 뒤 다시 시도하세요.',
-      );
-      // Something that is no answer of the server at all.
-      api.refusal = null;
-      api.broken = StateError('fixture');
-      await openPower(tester);
-      await tester.tap(find.byKey(row));
-      await pumpWork(tester);
-      expect(find.text(own), findsOneWidget);
-      api.broken = null;
       api.refusal = const BrokerException('desktop_not_found', 404);
       await openPower(tester);
       await tester.tap(find.byKey(row));
       await pumpWork(tester);
       expect(find.text('이 데스크톱은 더 이상 내게 배정돼 있지 않아요.'), findsOneWidget);
-      expect(api.sent.length, 8);
+      expect(api.sent.length, 5);
       expect(api.sent.every((entry) => entry == (pcId, true)), isTrue);
     },
   );
 
-  testWidgets('No row for a PC that is off', (tester) async {
+  testWidgets('No row for a PC that is off, a Host that cannot, or a server without it', (
+    tester,
+  ) async {
     final off = AwakeBroker()..assigned = [pc(online: false, awake: null)];
     await login(tester, off);
     await openPower(tester);
@@ -272,7 +249,7 @@ void main() {
   test('The messages of the fixed codes', () {
     expect(
       const BrokerException('pc_awake_refused', 409).message,
-      'PC가 절전하지 않기를 바꾸지 못했어요. 잠시 뒤 다시 해 보세요.',
+      'Windows가 요청을 받지 않아 절전하지 않기를 바꾸지 못했어요.',
     );
     for (final code in ['pc_awake_unavailable', 'pc_awake_no_answer']) {
       expect(

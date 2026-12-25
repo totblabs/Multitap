@@ -138,8 +138,6 @@ With no such desktop the PC cannot be started, and the app and the admin console
 A local PC that goes to sleep by itself cannot be reached until it is woken, and a PC on Wi-Fi only cannot be woken remotely at all.
 Turn on **⏻** → **Keep awake** for that PC in the app, and Host (1.1.101 or later) asks Windows not to go to sleep by itself.
 No Windows setting is changed. The screen turns off as before, and choosing Sleep at the PC still works. The choice stays after the PC restarts.
-At the PC, **Host settings** → **Server connection** → **Keep awake** shows the state and turns it on or off (administrator rights).
-On a notebook running on its battery, Windows can end this request a few minutes after its sleep time, so keep it plugged in.
 
 **Check:** What you approved shows as **Available** in the **Desktops** list, and Host shows the approval too.
 Check again that you registered the right VM or PC.

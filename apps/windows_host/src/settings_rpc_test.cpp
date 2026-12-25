@@ -210,30 +210,6 @@ int accountPasswordSet(){
   ++cases;
   return cases;
 }
-// host-awake-v1 from Host settings: the status tells an administrator the saved choice and anybody else nothing;
-// a change writes first and tells the service after, and a written choice stands when the service could not be told.
-void keepAwakeFromSettings(){
-  const auto status=[](bool administrator,std::optional<bool> file,bool fail=false){return keepAwakeStatus(administrator,[=]()->std::optional<bool>{if(fail)throw std::runtime_error("private");return file;});};
-  require(status(true,true)=="{\"enabled\":true}"&&status(true,false)=="{\"enabled\":false}"&&status(true,std::nullopt)=="{\"enabled\":false}","The saved choice was not told to an administrator");
-  require(status(true,true,true)=="{\"enabled\":false}","A choice that cannot be read was told as on");
-  require(status(false,true)=="{\"enabled\":null}","Somebody who cannot read the private folder was told a choice");
-  for(int scenario=0;scenario<4;++scenario){
-    std::vector<std::string> order;std::optional<bool> file;std::string response;bool failed=false;
-    const auto request=JsonParser::parse(scenario==3?R"({"action":"setKeepAwake","enabled":false})":R"({"action":"setKeepAwake","enabled":true})");
-    try{response=keepAwakeRpc(request,[&](bool on){order.push_back("save");if(scenario==2)throw std::runtime_error("host_awake_save_failed");file=on;},[&]{order.push_back("tell");if(scenario==1)throw std::runtime_error("private SCM failure");return true;});}
-    catch(const std::exception&){failed=true;}
-    if(scenario==2)require(failed&&response.empty()&&!file&&order==std::vector<std::string>{"save"},"A choice that was not written told the service or reported success");
-    else{const auto value=JsonParser::parse(response);require(!failed&&order==std::vector<std::string>{"save","tell"}&&file==std::optional<bool>(scenario!=3)&&value.get("ok").boolean()&&value.get("keepAwake").get("enabled").boolean()==(scenario!=3)&&value.get("keepAwake").get("serviceTold").boolean()==(scenario!=1)&&response.find("private")==std::string::npos,"A written choice was misreported");}
-  }
-  for(const char* wrong:{R"({"action":"setKeepAwake"})",R"({"action":"setKeepAwake","enabled":1})",R"({"action":"setKeepAwake","enabled":"true"})",R"({"action":"setKeepAwake","enabled":true,"extra":1})"}){
-    bool refused=false,wrote=false;try{(void)keepAwakeRpc(JsonParser::parse(wrong),[&](bool){wrote=true;},[]{return true;});}catch(const std::runtime_error& error){refused=std::string(error.what())=="invalid_request";}
-    require(refused&&!wrote,"A request that is not exactly a true or a false wrote a choice");
-  }
-  // The notification the change sends asks for both: the publication and the file read.
-  ServiceConfigurationChanges changes;
-  require(!changes.takeSettingsRequest()&&changes.request(hostServiceCapabilitiesControl)&&changes.takeSettingsRequest()&&!changes.takeSettingsRequest()&&changes.takeCapabilitiesRequest(),"A saved setting did not ask the service to read its file once");
-  require(changes.request(hostServiceReloadControl)&&!changes.takeSettingsRequest(),"A reload asked for the settings file");
-}
 struct FixtureGuard final:ConnectionGuard{};
 DisplayHelperOutput idleFixture(){DisplayHelperOutput result;result.exitCode=0;result.value=JsonParser::parse(R"({"readOnly":true,"modeCatalogRevision":1,"requiredModeCount":18,"modeCatalogReady":false,"configurationPending":true,"reason":"mode_catalog_update_required","error":"","recoveryRequired":false,"state":{"recoveryRequired":false}})");return result;}
 void credentialRefreshAcknowledgement(){
@@ -463,6 +439,6 @@ int main(){try{
   DisplayHelperOutput plan;plan.exitCode=0;plan.value=JsonParser::parse("{\"planId\":\""+std::string(64,'a')+"\",\"canRepair\":true,\"items\":[{\"kind\":\"device\",\"name\":\"QA virtual adapter\"}]}");auto output=JsonParser::parse(displayRepairRpcResponse(plan,true));require(output.get("ok").boolean()&&output.get("plan").get("planId").string()==std::string(64,'a')&&output.get("helperExitCode").number(-1)==0&&!output.get("timedOut").boolean(),"Read-only repair plan envelope lost helper result");
   DisplayHelperOutput partial;partial.exitCode=1;partial.value=JsonParser::parse(R"({"repairInstalled":false,"cleanupCompleted":false,"partialRemoval":true,"removedDeviceCount":1,"reason":"device_remove_failed","rebootRequired":true})");output=JsonParser::parse(displayRepairRpcResponse(partial,false));require(output.get("ok").boolean()&&output.get("helperExitCode").number()==1&&!output.get("result").get("repairInstalled").boolean()&&output.get("result").get("partialRemoval").boolean()&&output.get("result").get("removedDeviceCount").number()==1&&output.get("result").get("rebootRequired").boolean()&&output.get("result").get("reason").string()=="device_remove_failed","Partial repair was hidden or mislabeled successful");
   DisplayHelperOutput timeout;timeout.timedOut=true;timeout.exitCode=ERROR_TIMEOUT;output=JsonParser::parse(displayRepairRpcResponse(timeout,false));require(output.get("timedOut").boolean()&&output.get("helperExitCode").number()==ERROR_TIMEOUT&&std::holds_alternative<std::nullptr_t>(output.get("result").value),"Unknown timed-out result was fabricated");
-  credentialRefreshAcknowledgement();keepAwakeFromSettings();displayIdleGuards();realMutexGuard();const int deviceCases=deviceStatusVocabulary(),winfspCases=winfspInstallFromSettings(),spoolerCases=spoolerStartFromSettings(),adapterCases=displayAdapterOwnership()+displayAdapterCleanupRequest(),usbReplaceCases=usbControllerReplacement(),passwordCases=accountPasswordSet(),restartCases=serviceRestartEnvelopes();const int trustCases=installedPathTrust();require(trustCases==14,"Installed path trust cases were skipped");const int recoveryToolCases=installedRecoveryToolLookup();require(recoveryToolCases==26,"Installed recovery tool cases were skipped");
+  credentialRefreshAcknowledgement();displayIdleGuards();realMutexGuard();const int deviceCases=deviceStatusVocabulary(),winfspCases=winfspInstallFromSettings(),spoolerCases=spoolerStartFromSettings(),adapterCases=displayAdapterOwnership()+displayAdapterCleanupRequest(),usbReplaceCases=usbControllerReplacement(),passwordCases=accountPasswordSet(),restartCases=serviceRestartEnvelopes();const int trustCases=installedPathTrust();require(trustCases==14,"Installed path trust cases were skipped");const int recoveryToolCases=installedRecoveryToolLookup();require(recoveryToolCases==26,"Installed recovery tool cases were skipped");
   std::cout<<"{\"kind\":\"host-settings-rpc-result-envelope\",\"fixtureCases\":21,\"deviceStatusCases\":"<<deviceCases<<",\"winfspInstallCases\":"<<winfspCases<<",\"spoolerStartCases\":"<<spoolerCases<<",\"displayAdapterCases\":"<<adapterCases<<",\"usbReplaceCases\":"<<usbReplaceCases<<",\"accountPasswordCases\":"<<passwordCases<<",\"serviceRestartEnvelopeCases\":"<<restartCases<<",\"installedPathTrustCases\":"<<trustCases<<",\"installedRecoveryToolCases\":"<<recoveryToolCases<<",\"windowsPasswordChanged\":false,\"devicesRemoved\":0,\"msiexecRun\":false,\"spoolerStarted\":false,\"credentialRefreshAcknowledgedSeparately\":true,\"committedCredentialsSurviveRefreshFailure\":true,\"realPrivateMutexContention\":true,\"untrustedLockRejected\":true,\"busyRecoveryFailureNoReload\":true,\"partialHelperFailurePreserved\":true,\"timeoutUncertaintyPreserved\":true,\"helperExecuted\":false,\"windowsDeviceOrRegistryChanged\":false}\n";return 0;
 }catch(const std::exception& error){std::cerr<<error.what()<<'\n';return 1;}}

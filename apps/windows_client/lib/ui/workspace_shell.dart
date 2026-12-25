@@ -130,7 +130,6 @@ class WorkspaceShell extends StatefulWidget {
     this.offerClientUpdate = false,
     this.onFavorite,
     this.onAwake,
-    this.onPowerRefused,
     this.groups,
     this.onSaveGroups,
     this.onSetGroup,
@@ -169,11 +168,6 @@ class WorkspaceShell extends StatefulWidget {
   /// Turns 절전하지 않기 of an approved PC on or off (the broker call and the
   /// list update); answers what the PC holds now. Null: no such switch.
   final Future<bool> Function(String desktopId, bool enabled)? onAwake;
-
-  /// Records a power action this screen refused without asking the server
-  /// (켜기 of a PC nobody can wake now), with the reason's fixed code.
-  final void Function(String desktopId, String action, String code)?
-  onPowerRefused;
   final SessionActivity? sessionAccess;
 
   /// The newer client version on this server, or null (header badge). Polled
@@ -635,13 +629,11 @@ class _WorkspaceShellState extends State<WorkspaceShell> {
           ? l10n.keepAwakeIsOn(machine.name)
           : l10n.keepAwakeIsOff(machine.name);
     } catch (error) {
-      // The request's own reason (too many requests, another power action
-      // running, the server out of reach); the switch's words for its own.
-      message = error is! BrokerException
-          ? l10n.couldntChangeKeepAwake
-          : error.status == 404
+      message = error is BrokerException && error.status == 404
           ? l10n.desktopNoLongerAssignedYou
-          : error.message;
+          : error is BrokerException && error.code == 'pc_awake_refused'
+          ? l10n.windowsRefusedKeepAwake
+          : l10n.couldntChangeKeepAwake;
     } finally {
       if (mounted) setState(() => _awakeSending.remove(machine.id));
     }
@@ -1736,8 +1728,6 @@ class _WorkspaceShellState extends State<WorkspaceShell> {
         ? machine.pcPower.wakeRefusal
         : null;
     if (wakeRefusal != null) {
-      // Nothing is asked of the server: the press leaves a record here.
-      widget.onPowerRefused?.call(machine.id, action, wakeRefusal);
       await showPcWakeHelp(context, reason: pcWakeFailure(wakeRefusal)!);
       return;
     }

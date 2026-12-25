@@ -981,14 +981,12 @@ class _AndroidHomeState extends State<AndroidHome> with WidgetsBindingObserver {
       if (error is BrokerException && error.status == 401) {
         if (mounted && _session == session) _expired(error);
       } else if (mounted) {
-        // The request's own reason (too many requests, another power action
-        // running, the server out of reach); the switch's words for its own.
         _notice(
-          error is! BrokerException
-              ? l10n.couldntChangeKeepAwake
-              : error.status == 404
+          error is BrokerException && error.status == 404
               ? l10n.desktopNoLongerAssignedYou
-              : error.message,
+              : error is BrokerException && error.code == 'pc_awake_refused'
+              ? l10n.windowsRefusedKeepAwake
+              : l10n.couldntChangeKeepAwake,
         );
       }
     } finally {
@@ -3469,16 +3467,6 @@ class _AndroidHomeState extends State<AndroidHome> with WidgetsBindingObserver {
         ? desktop.pcPower.wakeRefusal
         : null;
     if (wakeRefusal != null) {
-      // Nothing is asked of the server: the press leaves a record here.
-      final api = _api, session = _session;
-      if (api is PowerDiagnosticsBrokerApi && session != null) {
-        (api as PowerDiagnosticsBrokerApi).recordPowerRefused(
-          session.token,
-          desktop.id,
-          action,
-          wakeRefusal,
-        );
-      }
       await showPcWakeHelp(context, reason: pcWakeFailure(wakeRefusal)!);
       return;
     }

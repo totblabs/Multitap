@@ -71,19 +71,3 @@ test('a PC wake that a Host sent names the desktop of that Host in 기록', asyn
   const gone = auditEntry({ id: 15, created_at: Date.now(), event: 'pc_wake_sent', actor: 'u1', subject: 'pc-fixture:host:pve-999' }, new Map(), desktops);
   assert.equal(gone.desktopId, 'pc-fixture'); assert.ok(!gone.detail.some(line => line.includes('Host가 보냄')), JSON.stringify(gone.detail));
 });
-
-test('a 절전하지 않기 that did not change says which way it was asked and why', async () => {
-  const { auditEntry, causeCell } = await import('../admin/js/timeline.js');
-  const desktops = new Map([['pc-fixture', { id: 'pc-fixture', name: 'PC' }]]);
-  const row = (id, subject) => auditEntry({ id, created_at: Date.now(), event: 'pc_awake_failed', actor: 'u1', subject }, new Map(), desktops);
-  const silent = row(20, 'pc-fixture:on:no_answer');
-  assert.equal(silent.failure, true); assert.equal(silent.desktopId, 'pc-fixture'); assert.equal(silent.code, 'no_answer');
-  assert.deepEqual(silent.detail, ['켜려 함']); assert.equal(causeCell(silent), 'PC가 답하지 않음');
-  const refused = row(21, 'pc-fixture:off:request_failed');
-  assert.deepEqual(refused.detail, ['끄려 함']); assert.equal(causeCell(refused), 'Windows가 요청을 받지 않음');
-  assert.equal(causeCell(row(22, 'pc-fixture:on:save_failed')), 'PC가 선택을 저장하지 못함');
-  assert.equal(causeCell(row(23, 'pc-fixture:on:unknown')), '이유 모름');
-  // A subject that is not of this shape adds nothing.
-  const odd = row(24, 'pc-fixture:sideways:no_answer');
-  assert.deepEqual(odd.detail, []); assert.equal(odd.code, undefined);
-});

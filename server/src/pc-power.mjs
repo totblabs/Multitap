@@ -179,8 +179,6 @@ export class PcPower {
     this.operations = new Map();
     // host-awake-v1: the one choice a PC's Host is being asked for, by desktop.
     this.awakeWaits = new Map();
-    // desktopId -> the question whose wait ended without an answer, for an answer that comes after all.
-    this.awakeLate = new Map();
     this.timer = setInterval(() => this.tick(), tickMs); this.timer.unref();
   }
   close() { clearInterval(this.timer); for (const wait of [...this.awakeWaits.values()]) wait.settle(null); }
@@ -277,31 +275,20 @@ export class PcPower {
     const host = this.relay.hosts.get(desktopId);
     return this.relay.hostConnected(desktopId) && typeof host?.awake === 'boolean' ? host.awake : null;
   }
-  // The Host's answer to a changed choice: what holds now, whatever was asked. What the PC's current channel says
-  // it holds is what the list shows, also in an answer that comes after its wait ended (a held service loop, a
-  // path pause): the request was then told as not answered, and the change the PC made after all is recorded for
-  // the one who asked.
+  // The Host's answer to a changed choice: what holds now, whatever was asked.
   awakeResult(host, value) {
-    if (typeof value.requestId !== 'string' || typeof value.enabled !== 'boolean' || typeof value.code !== 'string') return;
-    const id = host.identity.desktop_id;
-    if (this.relay.hosts.get(id) !== host || typeof host.awake !== 'boolean') return;
-    if (host.awake !== value.enabled) { host.awake = value.enabled; this.changed(); }
-    const wait = this.awakeWaits.get(id), late = this.awakeLate.get(id);
-    if (wait && wait.host === host && wait.requestId === value.requestId) wait.settle({ enabled: value.enabled, code: value.code });
-    else if (late && late.host === host && late.requestId === value.requestId) {
-      this.awakeLate.delete(id);
-      if (late.actor !== null && value.code === '' && value.enabled === late.enabled) this.audit(late.enabled ? 'pc_awake_on' : 'pc_awake_off', late.actor, id);
-    }
+    const wait = this.awakeWaits.get(host.identity.desktop_id);
+    if (!wait || wait.host !== host || wait.requestId !== value.requestId || typeof value.enabled !== 'boolean' || typeof value.code !== 'string') return;
+    if (host.awake !== null && host.awake !== undefined) host.awake = value.enabled;
+    wait.settle({ enabled: value.enabled, code: value.code });
   }
   // The question itself, to a connected Host: its answer { enabled, code }, or null when none came within awakeMs
   // or the Host went away.
-  askAwake(id, enabled, actor = null) {
+  askAwake(id, enabled) {
     const host = this.relay.hosts.get(id), requestId = randomUUID();
-    this.awakeLate.delete(id);
     return new Promise(resolve => {
       const wait = { host, requestId, settle: value => { if (this.awakeWaits.get(id) !== wait) return; clearTimeout(timer); this.awakeWaits.delete(id); resolve(value); } };
-      // Only a question that reached a Host which then said nothing can be answered late.
-      const timer = setTimeout(() => { this.awakeLate.set(id, { host, requestId, enabled, actor }); wait.settle(null); }, this.awakeMs); timer.unref?.();
+      const timer = setTimeout(() => wait.settle(null), this.awakeMs); timer.unref?.();
       this.awakeWaits.set(id, wait);
       if (!host || !this.relay.send(host.ws, { type: 'host.awake.set', requestId, enabled })) wait.settle(null);
     });
@@ -314,7 +301,7 @@ export class PcPower {
     if (desktop.kind !== 'pc') throw new HttpError(400, 'invalid_power_action');
     if (!this.relay.hostConnected(id) || typeof this.relay.hosts.get(id)?.awake !== 'boolean') throw new HttpError(409, 'pc_awake_unavailable');
     if (this.awakeWaits.has(id)) throw new HttpError(409, 'power_in_progress');
-    const answer = await this.askAwake(id, enabled, actor);
+    const answer = await this.askAwake(id, enabled);
     const word = enabled ? 'on' : 'off';
     if (!answer) { this.audit('pc_awake_failed', actor, `${id}:${word}:no_answer`); throw new HttpError(504, 'pc_awake_no_answer'); }
     if (answer.code !== '' || answer.enabled !== enabled) {
@@ -361,8 +348,6 @@ export class PcPower {
   hostEvent(desktopId, kind) {
     // A Host that went away answers no choice.
     if (kind === 'disconnected') this.awakeWaits.get(desktopId)?.settle(null);
-    // A new channel or none: the Host object a late answer could come from is gone.
-    if (kind === 'disconnected' || kind === 'connected') this.awakeLate.delete(desktopId);
     const operation = this.operations.get(desktopId);
     if (!operation) return;
     if (kind === 'connected' && operation.action === 'start' && active(operation)) {
@@ -409,8 +394,7 @@ export class PcPower {
     const wake = this.adapters(desktopId).length > 0;
     const actions = online ? hostActions.filter(action => host.pcPower?.has(action)) : wake ? ['start'] : [];
     const wakeSender = !wake ? null : !this.blocked() ? 'server' : this.relays(desktopId).length ? 'host' : 'none';
-    const awake = online && typeof host?.awake === 'boolean' ? host.awake : null;
-    return { protocol: pcPowerProtocol, actions, wake, ...(wakeSender ? { wakeSender } : {}), ...(wakeSender === 'none' ? { wakeNetwork: this.network(desktopId) } : {}), ...(awake === null ? {} : { awake }), busy: active(operation), ...(operation && operation.actor === actor ? { task: this.taskPublic(operation) } : {}) };
+    return { protocol: pcPowerProtocol, actions, wake, ...(wakeSender ? { wakeSender } : {}), ...(wakeSender === 'none' ? { wakeNetwork: this.network(desktopId) } : {}), ...(this.awakeOf(desktopId) === null ? {} : { awake: this.awakeOf(desktopId) }), busy: active(operation), ...(operation && operation.actor === actor ? { task: this.taskPublic(operation) } : {}) };
   }
   // The VM power answer's shape (power, powerTask, powerBusy, canForceStop).
   view(desktopId, actor, operation = this.operations.get(desktopId)) {

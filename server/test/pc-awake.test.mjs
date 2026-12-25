@@ -136,43 +136,27 @@ test('A Host that does not answer, answers something else, or goes away ends the
   const request = await f.asked(ws);
   const busy = await f.set(true);
   assert.deepEqual([busy.status, busy.body.error.code], [409, 'power_in_progress']);
-  // Not this request's answer: another id (what it says the PC holds is what the list already says), another
-  // Host, not a true or a false, no code.
-  ws.json({ type: 'host.awake.result', requestId: randomUUID(), enabled: true, code: '' });
+  // Not this request's answer: another id, another Host, not a true or a false, no code.
+  ws.json({ type: 'host.awake.result', requestId: randomUUID(), enabled: false, code: '' });
   other.json({ type: 'host.awake.result', requestId: request.requestId, enabled: false, code: '' });
   ws.json({ type: 'host.awake.result', requestId: request.requestId, enabled: 'false', code: '' });
   ws.json({ type: 'host.awake.result', requestId: request.requestId, enabled: false });
   const silent = await off;
   assert.deepEqual([silent.status, silent.body.error.code], [504, 'pc_awake_no_answer']);
   assert.equal((await f.power()).awake, true, 'what the Host last told stays');
-  // What another Host says it holds is that Host's own state, with this request's id too.
-  other.json({ type: 'host.awake.result', requestId: request.requestId, enabled: true, code: '' });
-  await f.until(async () => (await f.inventory()).desktops.find(d => d.id === pcs.other.id)?.awake, value => value === true, 'the other Host telling its own state');
+  // An answer after the wait is nobody's.
+  ws.json({ type: 'host.awake.result', requestId: request.requestId, enabled: false, code: '' });
+  await new Promise(resolve => setTimeout(resolve, 50));
   assert.equal((await f.power()).awake, true);
-  assert.deepEqual(f.audit(), [`pc_awake_failed:${tower}:off:no_answer`], 'nobody asked the other PC: no record of a change');
-  // The answer after all: the PC did turn it off. The list says what the PC holds, and the change is recorded
-  // for the one who asked, once.
-  ws.json({ type: 'host.awake.result', requestId: request.requestId, enabled: false, code: '' });
-  await f.until(f.power, p => p?.awake === false, 'the late answer');
-  ws.json({ type: 'host.awake.result', requestId: request.requestId, enabled: false, code: '' });
-  await new Promise(resolve => setTimeout(resolve, 50));
-  assert.deepEqual(f.audit(), [`pc_awake_failed:${tower}:off:no_answer`, `pc_awake_off:${tower}`]);
-  // A late answer that says the PC refused leaves the record as it is, and what it says it holds is shown.
-  const on = f.set(true);
-  const second = await f.asked(ws);
-  assert.equal((await on).status, 504);
-  ws.json({ type: 'host.awake.result', requestId: second.requestId, enabled: false, code: 'request_failed' });
-  await new Promise(resolve => setTimeout(resolve, 50));
-  assert.equal((await f.power()).awake, false);
   // A Host that goes away ends the wait at once.
   const started = Date.now();
-  const again = f.set(true);
+  const again = f.set(false);
   await f.asked(ws);
   ws.terminate();
   const gone = await again;
   assert.deepEqual([gone.status, gone.body.error.code], [504, 'pc_awake_no_answer']);
   assert.ok(Date.now() - started < 200, 'the wait ended with the channel, not with the timer');
-  assert.deepEqual(f.audit(), [`pc_awake_failed:${tower}:off:no_answer`, `pc_awake_off:${tower}`, `pc_awake_failed:${tower}:on:no_answer`, `pc_awake_failed:${tower}:on:no_answer`]);
+  assert.deepEqual(f.audit(), [`pc_awake_failed:${tower}:off:no_answer`, `pc_awake_failed:${tower}:off:no_answer`]);
   await other.none(v => v.type === 'host.awake.set');
 });
 
