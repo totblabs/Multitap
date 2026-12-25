@@ -8,12 +8,13 @@
 #include <shlwapi.h>
 #include <atomic>
 #include <filesystem>
+#include <fstream>
 #include <iostream>
 #include <string>
 #include <vector>
 namespace fs = std::filesystem;
 static CLIPFORMAT fmt(const wchar_t* n) { return CLIPFORMAT(RegisterClipboardFormatW(n)); }
-struct Way { const char* name; DWORD flags; bool statTimes; bool progress; int medium; bool async; bool folder; };  // medium 0 stream, 1 memory
+struct Way { const char* name; DWORD flags; bool statTimes; bool progress; int medium; bool async; bool folder; int zone = -1; };  // medium 0 stream, 1 memory; zone: ZoneIdentifier, -1 none
 static FILETIME when(int which) { SYSTEMTIME s{2021, WORD(3 + which), 0, 4, 5, 6, 8, 0}; FILETIME f{}; SystemTimeToFileTime(&s, &f); return f; }  // 0 written, 1 created, 2 read
 static std::string text(FILETIME f) { SYSTEMTIME s{}; FileTimeToSystemTime(&f, &s); char b[32]; sprintf_s(b, "%04d-%02d-%02d %02d:%02d:%02d", s.wYear, s.wMonth, s.wDay, s.wHour, s.wMinute, s.wSecond); return b; }
 static std::atomic<int> stats{0};
@@ -45,12 +46,13 @@ class Data final : public IDataObject, public IDataObjectAsyncCapability {
   STDMETHODIMP QueryInterface(REFIID id, void** out) override { if (id == IID_IUnknown || id == IID_IDataObject) *out = static_cast<IDataObject*>(this); else if (way_.async && id == __uuidof(IDataObjectAsyncCapability)) *out = static_cast<IDataObjectAsyncCapability*>(this); else { *out = nullptr; return E_NOINTERFACE; } AddRef(); return S_OK; }
   STDMETHODIMP_(ULONG) AddRef() override { return ++refs_; }
   STDMETHODIMP_(ULONG) Release() override { const long n = --refs_; if (!n) delete this; return n; }
-  bool known(const FORMATETC* f) const { return f->cfFormat == fmt(CFSTR_FILEDESCRIPTORW) || f->cfFormat == fmt(CFSTR_PREFERREDDROPEFFECT) ? (f->tymed & TYMED_HGLOBAL) != 0 : f->cfFormat == fmt(CFSTR_FILECONTENTS) && (f->tymed & DWORD(way_.medium ? TYMED_HGLOBAL : TYMED_ISTREAM)); }
+  bool known(const FORMATETC* f) const { if (f->cfFormat == fmt(L"ZoneIdentifier")) return way_.zone >= 0 && (f->tymed & TYMED_HGLOBAL); return f->cfFormat == fmt(CFSTR_FILEDESCRIPTORW) || f->cfFormat == fmt(CFSTR_PREFERREDDROPEFFECT) ? (f->tymed & TYMED_HGLOBAL) != 0 : f->cfFormat == fmt(CFSTR_FILECONTENTS) && (f->tymed & DWORD(way_.medium ? TYMED_HGLOBAL : TYMED_ISTREAM)); }
   STDMETHODIMP QueryGetData(FORMATETC* f) override { return known(f) ? S_OK : DV_E_FORMATETC; }
   STDMETHODIMP GetData(FORMATETC* f, STGMEDIUM* m) override {
     if (!known(f)) return DV_E_FORMATETC;
     *m = {}; m->tymed = TYMED_HGLOBAL;
     const std::string body = "the content of the file";
+    if (f->cfFormat == fmt(L"ZoneIdentifier")) { DWORD zone = DWORD(way_.zone); m->hGlobal = memory(&zone, sizeof zone); return S_OK; }
     if (f->cfFormat == fmt(CFSTR_PREFERREDDROPEFFECT)) { DWORD copy = DROPEFFECT_COPY; m->hGlobal = memory(&copy, sizeof copy); return S_OK; }
     if (f->cfFormat == fmt(CFSTR_FILEDESCRIPTORW)) {
       const UINT count = way_.folder ? 2 : 1; std::vector<BYTE> bytes(sizeof(UINT) + count * sizeof(FILEDESCRIPTORW)); auto* group = reinterpret_cast<FILEGROUPDESCRIPTORW*>(bytes.data()); group->cItems = count;
@@ -70,8 +72,8 @@ class Data final : public IDataObject, public IDataObjectAsyncCapability {
   STDMETHODIMP SetData(FORMATETC*, STGMEDIUM*, BOOL) override { return E_NOTIMPL; }
   STDMETHODIMP EnumFormatEtc(DWORD dir, IEnumFORMATETC** out) override {
     if (dir != DATADIR_GET) return E_NOTIMPL;
-    FORMATETC f[] = {{fmt(CFSTR_FILEDESCRIPTORW), nullptr, DVASPECT_CONTENT, -1, TYMED_HGLOBAL}, {fmt(CFSTR_FILECONTENTS), nullptr, DVASPECT_CONTENT, -1, DWORD(way_.medium ? TYMED_HGLOBAL : TYMED_ISTREAM)}, {fmt(CFSTR_PREFERREDDROPEFFECT), nullptr, DVASPECT_CONTENT, -1, TYMED_HGLOBAL}};
-    return SHCreateStdEnumFmtEtc(3, f, out);
+    FORMATETC f[] = {{fmt(CFSTR_FILEDESCRIPTORW), nullptr, DVASPECT_CONTENT, -1, TYMED_HGLOBAL}, {fmt(CFSTR_FILECONTENTS), nullptr, DVASPECT_CONTENT, -1, DWORD(way_.medium ? TYMED_HGLOBAL : TYMED_ISTREAM)}, {fmt(CFSTR_PREFERREDDROPEFFECT), nullptr, DVASPECT_CONTENT, -1, TYMED_HGLOBAL}, {fmt(L"ZoneIdentifier"), nullptr, DVASPECT_CONTENT, -1, TYMED_HGLOBAL}};
+    return SHCreateStdEnumFmtEtc(way_.zone >= 0 ? 4 : 3, f, out);
   }
   STDMETHODIMP DAdvise(FORMATETC*, DWORD, IAdviseSink*, DWORD*) override { return OLE_E_ADVISENOTSUPPORTED; }
   STDMETHODIMP DUnadvise(DWORD) override { return OLE_E_ADVISENOTSUPPORTED; }
@@ -101,6 +103,7 @@ static std::string save(const fs::path& folder, const Way& way) {
   for (const ULONGLONG more = GetTickCount64() + 400; GetTickCount64() < more; Sleep(20)) { MSG m; while (PeekMessageW(&m, nullptr, 0, 0, PM_REMOVE)) DispatchMessageW(&m); }
   WIN32_FILE_ATTRIBUTE_DATA a{}; const bool there = GetFileAttributesExW(file.c_str(), GetFileExInfoStandard, &a);
   std::string said = there ? "written " + text(a.ftLastWriteTime) + ", created " + text(a.ftCreationTime) + (CompareFileTime(&a.ftLastWriteTime, new FILETIME(when(0))) == 0 ? "  <- KEPT" : "") : "no file (" + std::to_string(hr) + ")";
+  std::ifstream mark(file.wstring() + L":Zone.Identifier"); if (mark) { std::string line, all; while (std::getline(mark, line)) all += line + ' '; said += ", marked " + all; }
   data->Release(); target->Release(); shell->Release(); item->Release(); return said + ", " + std::to_string(stats) + " Stat";
 }
 
@@ -112,7 +115,9 @@ int wmain(int argc, wchar_t** argv) {
     {"as Multitap: FD_WRITESTIME, Stat has the time", w, true, false, 0, true, false}, {"the same, shell's progress", w, true, true, 0, true, false}, {"the same, not async", w, true, false, 0, false, false},
     {"the same, in a folder", w, true, false, 0, true, true}, {"FD_WRITESTIME only, Stat empty", w, false, false, 0, true, false}, {"written and created", w | c, true, false, 0, true, false},
     {"written, created and read", w | c | r, true, false, 0, true, false}, {"all three, Stat empty", w | c | r, false, false, 0, true, false}, {"no flag, Stat has the time", 0, true, false, 0, true, false},
-    {"memory, FD_WRITESTIME", w, true, false, 1, true, false}, {"memory, all three", w | c | r, true, false, 1, true, false}, {"all three, shell's progress, in a folder", w | c | r, true, true, 0, true, true}};
+    {"memory, FD_WRITESTIME", w, true, false, 1, true, false}, {"memory, all three", w | c | r, true, false, 1, true, false}, {"all three, shell's progress, in a folder", w | c | r, true, true, 0, true, true},
+    {"as Multitap, zone 3", w, true, false, 0, true, false, 3}, {"as Multitap, zone 3, in a folder", w, true, false, 0, true, true, 3}, {"as Multitap, zone 3, shell's progress", w, true, true, 0, true, false, 3}, {"all three, zone 3", w | c | r, true, false, 0, true, false, 3},
+    {"as Multitap, zone 1", w, true, false, 0, true, false, 1}, {"as Multitap, zone 2", w, true, false, 0, true, false, 2}, {"as Multitap, zone 0", w, true, false, 0, true, false, 0}};
   std::cout << "wanted: written " << text(when(0)) << ", created " << text(when(1)) << "\n";
   int n = 0; for (const auto& way : ways) std::cout << way.name << ": " << save(fs::path(argv[1]) / std::to_wstring(n++), way) << std::endl;
   return 0;
