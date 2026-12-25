@@ -40,6 +40,23 @@ export function wakeRelay(value) {
 }
 // The Host's fixed codes for a send that took no packet.
 export const wakeRelayCodes = new Set(['invalid_request', 'networks_unavailable', 'no_network', 'send_failed']);
+
+// host-awake-v1 (apps/windows_host/src/host_power.hpp): "절전하지 않기". A PC that sleeps by itself cannot be
+// reached, and one that cannot be woken over its network (Wi-Fi only, or no sender on it) stays away until
+// somebody goes to it. A Host that can ask Windows not to sleep says so in its power hello
+// (awake: {protocol, enabled}); a client that may use the PC turns it on or off while the PC is on
+// (PUT .../power/awake {enabled} -> host.awake.set {requestId, enabled}), and the Host answers what holds now
+// (host.awake.result {requestId, enabled, code}). The choice is the Host's: it keeps it on its own disk and
+// holds it without this broker. Off until somebody turns it on. Only for an approved PC: a VM that went to
+// sleep is started through Proxmox.
+export const hostAwakeProtocol = 'host-awake-v1';
+// The Host's fixed codes for a choice it could not make.
+export const hostAwakeCodes = new Set(['invalid_request', 'request_failed', 'save_failed']);
+// true or false of a hello's awake field, or null when it is not exactly that.
+export function hostAwake(value) {
+  if (!value || typeof value !== 'object' || Array.isArray(value) || Object.keys(value).some(key => !['protocol', 'enabled'].includes(key)) || value.protocol !== hostAwakeProtocol || typeof value.enabled !== 'boolean') return null;
+  return value.enabled;
+}
 const iso = value => new Date(value).toISOString();
 
 // A Host's wake report: at most 8 wired adapters, each a unicast MAC and
@@ -157,12 +174,16 @@ export async function sendWakePackets(macs, { targets = broadcastTargets(), port
 const active = operation => !!operation && ['submitted', 'running'].includes(operation.status);
 
 export class PcPower {
-  constructor(relay, { now = Date.now, tickMs = 1000, replyMs = 15000, wakeMs = 240000, rebootMs = 300000, relayMs = 5000, sendWake = sendWakePackets, wakeBlocked = () => null, onChange = () => {} } = {}) {
-    Object.assign(this, { relay, now, replyMs, wakeMs, rebootMs, relayMs, sendWake, wakeBlocked, onChange });
+  constructor(relay, { now = Date.now, tickMs = 1000, replyMs = 15000, wakeMs = 240000, rebootMs = 300000, relayMs = 5000, awakeMs = 5000, sendWake = sendWakePackets, wakeBlocked = () => null, onChange = () => {} } = {}) {
+    Object.assign(this, { relay, now, replyMs, wakeMs, rebootMs, relayMs, awakeMs, sendWake, wakeBlocked, onChange });
     this.operations = new Map();
+    // host-awake-v1: the one choice a PC's Host is being asked for, by desktop.
+    this.awakeWaits = new Map();
+    // desktopId -> the question whose wait ended without an answer, for an answer that comes after all.
+    this.awakeLate = new Map();
     this.timer = setInterval(() => this.tick(), tickMs); this.timer.unref();
   }
-  close() { clearInterval(this.timer); }
+  close() { clearInterval(this.timer); for (const wait of [...this.awakeWaits.values()]) wait.settle(null); }
   get store() { return this.relay.store; }
   changed() { try { this.onChange(); } catch { /* A watcher cannot fail power bookkeeping. */ } }
   audit(event, actor, detail) { try { this.store.audit(event, actor, detail); } catch { /* Audit I/O cannot fail a power state change. */ } }
@@ -217,6 +238,7 @@ export class PcPower {
       if (value.type === 'host.power.hello') this.hello(host, value);
       else if (value.type === 'host.power.result') this.result(host, value);
       else if (value.type === 'host.wake.result') this.wakeResult(host, value);
+      else if (value.type === 'host.awake.result') this.awakeResult(host, value);
     } catch { /* Optional power reporting cannot break the control channel. */ }
   }
   hello(host, value) {
@@ -227,6 +249,10 @@ export class PcPower {
     // wake-relay-v1. No field: a Host before it (a Host that cannot read its networks now names none).
     const relay = value.relay === undefined ? undefined : wakeRelay(value.relay);
     if (relay === null) return;
+    // host-awake-v1. No field: a Host that cannot keep its machine awake (one from before it).
+    const awake = value.awake === undefined ? undefined : hostAwake(value.awake);
+    if (awake === null) return;
+    host.awake = awake ?? null;
     host.pcPower = new Set(value.actions);
     host.wakeRelay = relay ? new Set(relay.networks) : null;
     const id = host.identity.desktop_id;
@@ -244,6 +270,61 @@ export class PcPower {
     // The Host tells its networks again when they change, only to a broker that said it reads them.
     if (relay) this.relay.send(host.ws, { type: 'host.wake.ready', protocol: wakeRelayProtocol });
     this.changed();
+  }
+  // 절전하지 않기 as the administrator console shows it: true or false while the PC is on and its Host can hold
+  // it, null otherwise (off, or a Host from before host-awake-v1).
+  awakeOf(desktopId) {
+    const host = this.relay.hosts.get(desktopId);
+    return this.relay.hostConnected(desktopId) && typeof host?.awake === 'boolean' ? host.awake : null;
+  }
+  // The Host's answer to a changed choice: what holds now, whatever was asked. What the PC's current channel says
+  // it holds is what the list shows, also in an answer that comes after its wait ended (a held service loop, a
+  // path pause): the request was then told as not answered, and the change the PC made after all is recorded for
+  // the one who asked.
+  awakeResult(host, value) {
+    if (typeof value.requestId !== 'string' || typeof value.enabled !== 'boolean' || typeof value.code !== 'string') return;
+    const id = host.identity.desktop_id;
+    if (this.relay.hosts.get(id) !== host || typeof host.awake !== 'boolean') return;
+    if (host.awake !== value.enabled) { host.awake = value.enabled; this.changed(); }
+    const wait = this.awakeWaits.get(id), late = this.awakeLate.get(id);
+    if (wait && wait.host === host && wait.requestId === value.requestId) wait.settle({ enabled: value.enabled, code: value.code });
+    else if (late && late.host === host && late.requestId === value.requestId) {
+      this.awakeLate.delete(id);
+      if (late.actor !== null && value.code === '' && value.enabled === late.enabled) this.audit(late.enabled ? 'pc_awake_on' : 'pc_awake_off', late.actor, id);
+    }
+  }
+  // The question itself, to a connected Host: its answer { enabled, code }, or null when none came within awakeMs
+  // or the Host went away.
+  askAwake(id, enabled, actor = null) {
+    const host = this.relay.hosts.get(id), requestId = randomUUID();
+    this.awakeLate.delete(id);
+    return new Promise(resolve => {
+      const wait = { host, requestId, settle: value => { if (this.awakeWaits.get(id) !== wait) return; clearTimeout(timer); this.awakeWaits.delete(id); resolve(value); } };
+      // Only a question that reached a Host which then said nothing can be answered late.
+      const timer = setTimeout(() => { this.awakeLate.set(id, { host, requestId, enabled, actor }); wait.settle(null); }, this.awakeMs); timer.unref?.();
+      this.awakeWaits.set(id, wait);
+      if (!host || !this.relay.send(host.ws, { type: 'host.awake.set', requestId, enabled })) wait.settle(null);
+    });
+  }
+  // 절전하지 않기 on or off, for a PC that is on. Answers like a status read; a choice the Host could not make
+  // is a refusal with a fixed code, and the list keeps saying what the Host holds.
+  async setAwake(authorize, actor, enabled) {
+    if (typeof enabled !== 'boolean') throw new HttpError(400, 'invalid_request');
+    const desktop = authorize(), id = desktop.id;
+    if (desktop.kind !== 'pc') throw new HttpError(400, 'invalid_power_action');
+    if (!this.relay.hostConnected(id) || typeof this.relay.hosts.get(id)?.awake !== 'boolean') throw new HttpError(409, 'pc_awake_unavailable');
+    if (this.awakeWaits.has(id)) throw new HttpError(409, 'power_in_progress');
+    const answer = await this.askAwake(id, enabled, actor);
+    const word = enabled ? 'on' : 'off';
+    if (!answer) { this.audit('pc_awake_failed', actor, `${id}:${word}:no_answer`); throw new HttpError(504, 'pc_awake_no_answer'); }
+    if (answer.code !== '' || answer.enabled !== enabled) {
+      this.audit('pc_awake_failed', actor, `${id}:${word}:${hostAwakeCodes.has(answer.code) ? answer.code : 'unknown'}`);
+      this.changed();
+      throw new HttpError(409, 'pc_awake_refused');
+    }
+    this.audit(enabled ? 'pc_awake_on' : 'pc_awake_off', actor, id);
+    this.changed();
+    return this.view(id, actor);
   }
   // A relay Host's answer to this wake: the first one whose network took packets is what "sent" means.
   wakeResult(host, value) {
@@ -278,6 +359,8 @@ export class PcPower {
   }
   // Host channel events from the relay: a Host that comes back ends a wake.
   hostEvent(desktopId, kind) {
+    // A Host that went away answers no choice.
+    if (kind === 'disconnected') { this.awakeWaits.get(desktopId)?.settle(null); this.awakeLate.delete(desktopId); }
     const operation = this.operations.get(desktopId);
     if (!operation) return;
     if (kind === 'connected' && operation.action === 'start' && active(operation)) {
@@ -318,12 +401,14 @@ export class PcPower {
   // wakeNetwork, only beside 'none': why nobody would send, as what the PC told of its own network ('known': no
   // connected Host is on it now; 'none': its Host has named no network yet; 'untold': its Host is from before
   // wake-relay-v1). A state only, never a network key.
+  // awake (host-awake-v1), only while the PC is on and its Host can keep it awake: whether 절전하지 않기 is on.
   listView(desktopId, actor) {
     const online = this.relay.hostConnected(desktopId), host = this.relay.hosts.get(desktopId), operation = this.operations.get(desktopId);
     const wake = this.adapters(desktopId).length > 0;
     const actions = online ? hostActions.filter(action => host.pcPower?.has(action)) : wake ? ['start'] : [];
     const wakeSender = !wake ? null : !this.blocked() ? 'server' : this.relays(desktopId).length ? 'host' : 'none';
-    return { protocol: pcPowerProtocol, actions, wake, ...(wakeSender ? { wakeSender } : {}), ...(wakeSender === 'none' ? { wakeNetwork: this.network(desktopId) } : {}), busy: active(operation), ...(operation && operation.actor === actor ? { task: this.taskPublic(operation) } : {}) };
+    const awake = online && typeof host?.awake === 'boolean' ? host.awake : null;
+    return { protocol: pcPowerProtocol, actions, wake, ...(wakeSender ? { wakeSender } : {}), ...(wakeSender === 'none' ? { wakeNetwork: this.network(desktopId) } : {}), ...(awake === null ? {} : { awake }), busy: active(operation), ...(operation && operation.actor === actor ? { task: this.taskPublic(operation) } : {}) };
   }
   // The VM power answer's shape (power, powerTask, powerBusy, canForceStop).
   view(desktopId, actor, operation = this.operations.get(desktopId)) {

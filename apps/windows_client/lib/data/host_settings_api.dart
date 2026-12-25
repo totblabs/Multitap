@@ -252,6 +252,27 @@ String newWindowsAutologonOperationId() {
 /// nothing reached the Host.
 const hostSettingsNotStarted = 'host_settings_not_started';
 
+/// What Host settings' 절전하지 않기 switch reports from the helper's answer
+/// to setKeepAwake ({keepAwake: {enabled, serviceTold}}): the choice is
+/// written first; a service that could not be told takes it at its next
+/// start.
+({bool ok, String message}) hostKeepAwakeResult(
+  Map<String, dynamic> reply,
+  bool wanted,
+) {
+  final result = reply['keepAwake'];
+  if (result is! Map || result['enabled'] != wanted) {
+    return (ok: false, message: l10n.couldntSaveKeepAwake);
+  }
+  if (result['serviceTold'] != true) {
+    return (ok: true, message: l10n.keepAwakeSavedAppliesLater);
+  }
+  return (
+    ok: true,
+    message: wanted ? l10n.keepAwakeTurnedOn : l10n.keepAwakeTurnedOff,
+  );
+}
+
 class HostSettingsException implements Exception {
   const HostSettingsException(this.message, {this.code});
   final String message;
@@ -382,6 +403,8 @@ class NativeHostSettingsApi
       // The finish of a first install (host_prerequisites.dart).
       'prerequisiteStatus',
       'installNativeDisplay',
+      // 절전하지 않기 at the PC itself (host-awake-v1).
+      'setKeepAwake',
     ];
     final code = actions.indexOf(action);
     try {

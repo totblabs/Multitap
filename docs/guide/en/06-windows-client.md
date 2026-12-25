@@ -111,6 +111,7 @@ The lock screen and the Windows sign-in screen are never captured for previews.
 | **Shut down** | Asks Windows to shut down normally. |
 | **Restart** | Restarts Windows. The connection is closed. |
 | **Stop** | Cuts the VM's power at once. Not available for local PCs. |
+| **Keep awake** | Keeps a local PC that is on from going to sleep by itself. While it is on the row shows **On**; press it again and the PC sleeps as Windows is set to. It changes at once, with no confirmation window. |
 
 > **Stop warning:** unsaved work can be lost. Use it only when Windows does not respond.
 
