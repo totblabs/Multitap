@@ -1,5 +1,10 @@
-// Can a program start an OLE drop at the cursor without a held mouse button? Virtual files (FileGroupDescriptorW + FileContents),
-// real targets: an Explorer folder window, the desktop, another process's window. For a throw-away GitHub machine only.
+// What the real Explorer does with virtual files (FileGroupDescriptorW + FileContents) dropped by a program: on a folder window and on the
+// desktop, with the marks a data object can carry. It moves the pointer and presses the button, so only on a throw-away machine
+// (a GitHub runner; on Windows 11 there the first-run questions must be closed before).
+//   cl /DNOMINMAX /DUNICODE /D_UNICODE /EHsc /O1 /std:c++17 /utf-8 /W4 /permissive- /MT drop_probe.cpp /Fe:drop.exe user32.lib gdi32.lib ole32.lib shell32.lib shlwapi.lib uuid.lib advapi32.lib
+//   drop.exe      every case in a process of its own, a table at the end, pictures of the failed ones in C:\drop-probe
+// Found with it: DoDragDrop needs a button that was pressed in a window of the dragging thread (Server 2022 and 2025); UntrustedDragDrop = 3
+// makes Explorer say "taken" and save nothing, its right value (0x180B) makes it ask about a website (also Windows 11).
 #include <windows.h>
 #include <ole2.h>
 #include <shlobj.h>
@@ -73,6 +78,10 @@ static void pump(int ms, const std::function<bool()>& done) { const auto start =
 static void move(int x, int y) { INPUT i{}; i.type = INPUT_MOUSE; const int w = GetSystemMetrics(SM_CXVIRTUALSCREEN), h = GetSystemMetrics(SM_CYVIRTUALSCREEN); i.mi.dx = LONG((double(x - GetSystemMetrics(SM_XVIRTUALSCREEN)) + 0.5) * 65536 / w); i.mi.dy = LONG((double(y - GetSystemMetrics(SM_YVIRTUALSCREEN)) + 0.5) * 65536 / h); i.mi.dwFlags = MOUSEEVENTF_MOVE | MOUSEEVENTF_ABSOLUTE | MOUSEEVENTF_VIRTUALDESK; SendInput(1, &i, sizeof i); }
 static void button(bool down) { INPUT i{}; i.type = INPUT_MOUSE; i.mi.dwFlags = down ? MOUSEEVENTF_LEFTDOWN : MOUSEEVENTF_LEFTUP; SendInput(1, &i, sizeof i); }
 static std::string name(HWND w) { wchar_t c[128]{}; GetClassNameW(w, c, 128); std::string s; for (wchar_t* p = c; *p; ++p) s += char(*p); return s; }
+static int levelOf(DWORD process) {
+  HANDLE p = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, process), t = nullptr; int level = -1; if (!p) return level;
+  if (OpenProcessToken(p, TOKEN_QUERY, &t)) { BYTE b[256]{}; DWORD n = 0; if (GetTokenInformation(t, TokenIntegrityLevel, b, sizeof b, &n)) level = int(*GetSidSubAuthority(reinterpret_cast<TOKEN_MANDATORY_LABEL*>(b)->Label.Sid, 0)); CloseHandle(t); } CloseHandle(p); return level;
+}
 // how: 0 nothing but DoDragDrop, 1 a mouse move of one pixel while it runs, 2 a window of ours under the cursor takes a real press first
 static bool drop(const char* where, int how, POINT at, const std::vector<File>& files, const std::function<bool()>& arrived) {
   move(at.x, at.y); Sleep(150); for (const wchar_t* console : {L"CASCADIA_HOSTING_WINDOW_CLASS", L"ConsoleWindowClass"}) for (int i = 0; i < 5; ++i) { HWND w = FindWindowExW(nullptr, nullptr, console, nullptr); while (w && !IsWindowVisible(w)) w = FindWindowExW(nullptr, w, console, nullptr); if (!w) break; ShowWindow(w, SW_HIDE); Sleep(100); } POINT now{}; GetCursorPos(&now); HWND under = WindowFromPoint(now);
@@ -83,7 +92,7 @@ static bool drop(const char* where, int how, POINT at, const std::vector<File>& 
   say("DoDragDrop"); DWORD effect = 0; const auto start = Clock::now(); const HRESULT hr = DoDragDrop(data, &source, DROPEFFECT_COPY, &effect); say("DoDragDrop returned"); const auto took = since(start); running = false; nudge.join();
   if (how == 2) { button(false); }
   pump(8000, [&] { return arrived() && !data->operating; }); const bool ok = arrived();
-  std::cout << (ok ? "PASS " : "FAIL ") << where << " how=" << how << " under=" << name(under) << " DoDragDrop=0x" << std::hex << (unsigned long)hr << std::dec << " effect=" << effect << " in " << took << " ms, asked " << source.asked << " keys " << source.lastKeys << " feedback " << source.effect << ", descriptor read " << data->descriptors << "x, contents " << data->contents << "x, async " << data->began << "/" << data->ended << ", all in " << since(start) << " ms, button now " << ((GetAsyncKeyState(VK_LBUTTON) & 0x8000) != 0) << std::endl;
+  DWORD owner = 0; GetWindowThreadProcessId(under, &owner); std::cout << (ok ? "PASS " : "FAIL ") << where << " how=" << how << " under=" << name(under) << " level " << levelOf(owner) << " DoDragDrop=0x" << std::hex << (unsigned long)hr << std::dec << " effect=" << effect << " in " << took << " ms, asked " << source.asked << " keys " << source.lastKeys << " feedback " << source.effect << ", descriptor read " << data->descriptors << "x, contents " << data->contents << "x, async " << data->began << "/" << data->ended << ", all in " << since(start) << " ms, button now " << ((GetAsyncKeyState(VK_LBUTTON) & 0x8000) != 0) << std::endl;
   if (own) DestroyWindow(own); data->Release(); return ok;
 }
 // Another process: a window that takes drops and writes what it got.
@@ -104,6 +113,18 @@ static int window(const fs::path& out, bool takes) {
   OleInitialize(nullptr); HWND w = CreateWindowExW(WS_EX_TOPMOST, L"STATIC", L"Drop target of another program", WS_OVERLAPPEDWINDOW | WS_VISIBLE, 500, 300, 300, 200, nullptr, nullptr, GetModuleHandleW(nullptr), nullptr);
   Target target; target.out = out; target.takes = takes; const HRESULT hr = RegisterDragDrop(w, &target); std::cout << "target window 0x" << std::hex << (unsigned long)hr << std::dec << std::endl;
   MSG m; const auto start = Clock::now(); while (since(start) < 60000) { while (PeekMessageW(&m, nullptr, 0, 0, PM_REMOVE)) { TranslateMessage(&m); DispatchMessageW(&m); } Sleep(5); } return 0;
+}
+static DWORD shellProcess() { DWORD id = 0; if (HWND w = GetShellWindow()) GetWindowThreadProcessId(w, &id); return id; }
+// The shell as it runs on a desktop whose user is an administrator with account control on: without the administrator's rights, medium level,
+// while this program (as the Host's worker) keeps them.
+static bool ordinaryShell() {
+  HANDLE own = nullptr, plain = nullptr; if (!OpenProcessToken(GetCurrentProcess(), TOKEN_ALL_ACCESS, &own)) return false;
+  if (!CreateRestrictedToken(own, LUA_TOKEN, 0, nullptr, 0, nullptr, 0, nullptr, &plain)) { say("restricted token " + std::to_string(GetLastError())); return false; }
+  BYTE sid[SECURITY_MAX_SID_SIZE]; DWORD size = sizeof sid; CreateWellKnownSid(WinMediumLabelSid, nullptr, sid, &size); TOKEN_MANDATORY_LABEL label{{sid, SE_GROUP_INTEGRITY}};
+  if (!SetTokenInformation(plain, TokenIntegrityLevel, &label, sizeof label + GetLengthSid(sid))) { say("level " + std::to_string(GetLastError())); return false; }
+  if (const DWORD old = shellProcess()) if (HANDLE p = OpenProcess(PROCESS_TERMINATE | SYNCHRONIZE, FALSE, old)) { TerminateProcess(p, 1); WaitForSingleObject(p, 5000); CloseHandle(p); }
+  wchar_t line[] = L"explorer.exe"; STARTUPINFOW si{sizeof si}; PROCESS_INFORMATION pi{}; if (!CreateProcessAsUserW(plain, nullptr, line, nullptr, nullptr, FALSE, 0, nullptr, nullptr, &si, &pi)) { say("explorer " + std::to_string(GetLastError())); return false; }
+  for (int i = 0; i < 100; ++i) { Sleep(200); if (const DWORD now = shellProcess()) { if (levelOf(now) != 0x2000) { Sleep(800); if (levelOf(shellProcess()) != 0x2000) { say("the shell came back with level " + std::to_string(levelOf(shellProcess()))); return false; } } Sleep(3000); return true; } } return false;
 }
 static HWND explorer(const fs::path& folder) {
   ShellExecuteW(nullptr, L"explore", folder.c_str(), nullptr, nullptr, SW_SHOWNORMAL);
@@ -140,14 +161,17 @@ int wmain(int argc, wchar_t** argv) {
   say("screen " + std::to_string(GetSystemMetrics(SM_CXSCREEN)) + "x" + std::to_string(GetSystemMetrics(SM_CYSCREEN)) + ", shell window " + (GetShellWindow() ? name(GetShellWindow()) : "none"));
   say(std::string("explorer window ") + (explorer(root / L"Folder window") ? "open" : "none")); picture(root / L"start.bmp"); std::string table;
   struct Case { const char* label; const wchar_t* target; int noProgress, zone, untrusted, rest; };
-  // 6155 = URLACTION_SHELL_ENHANCED_DRAGDROP_SECURITY (0x180B); 3 = what 1.2.107 writes, a zone where Windows wants an action.
+  // 6155 = URLACTION_SHELL_ENHANCED_DRAGDROP_SECURITY (0x180B); 3 = a zone where Windows wants an action, as the Host wrote it at first.
   const Case cases[]{{"plain", L"folder", 0, -1, -1, 0}, {"as fixed", L"folder", 1, 3, -1, 1}, {"untrusted 3", L"folder", 1, -1, 3, 0},
-    {"as 1.2.107", L"folder", 1, 3, 3, 1}, {"desktop, zone 3", L"desktop", 1, 3, -1, 1}, {"desktop, as 1.2.107", L"desktop", 1, 3, 3, 1}};
+    {"as at first", L"folder", 1, 3, 3, 1}, {"desktop, as fixed", L"desktop", 1, 3, -1, 1}, {"desktop, as at first", L"desktop", 1, 3, 3, 1}};
   const int how = 2; int index = 0;
-  for (const Case& c : cases) { ++index; const std::wstring target = std::wstring(c.target) + std::to_wstring(index) + L"-"; const std::string label = c.label; say("== " + label);
+  const auto run = [&](const Case& c, const char* more) { ++index; const std::wstring target = std::wstring(c.target) + std::to_wstring(index) + L"-"; const std::string label = std::string(c.label) + more; say("== " + label);
     std::wstring line = L"\"" + std::wstring(self) + L"\" --one " + c.target + L" 2 " + std::to_wstring(c.noProgress) + L" " + std::to_wstring(c.zone) + L" " + std::to_wstring(c.untrusted) + L" " + std::to_wstring(c.rest) + L" -" + std::to_wstring(index); STARTUPINFOW si{sizeof si}; PROCESS_INFORMATION pi{}; CreateProcessW(nullptr, line.data(), nullptr, nullptr, TRUE, 0, nullptr, nullptr, &si, &pi);
     std::string result; if (WaitForSingleObject(pi.hProcess, 20000) == WAIT_TIMEOUT) { picture(root / (std::wstring(target) + std::to_wstring(how) + L"-stuck.bmp")); TerminateProcess(pi.hProcess, 99); button(false); result = "STUCK"; }
     else { DWORD code = 0; GetExitCodeProcess(pi.hProcess, &code); result = code == 0 ? "PASS" : code == 1 ? "FAIL" : "exit " + std::to_string(code); if (code) picture(root / (std::wstring(target) + std::to_wstring(how) + L"-fail.bmp")); }
-    CloseHandle(pi.hThread); CloseHandle(pi.hProcess); table += "RESULT " + label + ": " + result + "\n"; Sleep(300); }
+    CloseHandle(pi.hThread); CloseHandle(pi.hProcess); table += "RESULT " + label + ": " + result + "\n"; Sleep(300); };
+  for (const Case& c : cases) run(c, "");
+  if (ordinaryShell()) { say("the shell has level " + std::to_string(levelOf(shellProcess())) + ", this program " + std::to_string(levelOf(GetCurrentProcessId()))); say(std::string("explorer window ") + (explorer(root / L"Folder window") ? "open" : "none")); for (const int i : {1, 4}) run(cases[i], ", ordinary shell"); }
+  else table += "RESULT ordinary shell: none\n";
   std::cout << table << "(end)" << std::endl; return 0;
 }
