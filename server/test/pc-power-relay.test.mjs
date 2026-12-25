@@ -261,9 +261,12 @@ test('The list tells a client why nobody would send: the PC\'s Host is too old t
   const refused = await f.start();
   assert.deepEqual([refused.body.powerTask.status, refused.body.powerTask.exitStatus], ['stopped', 'wake_send_failed']);
   await relay.none(v => v.type === 'host.wake.request');
-  // Its new Host tells networks, and none of the PC's own so far (no cable, or no router).
-  const bare = await f.host('tower', hello([], []));
+  // Its new Host tells networks, and none of the PC's own so far (no cable, or no router). This hello carries no
+  // adapter list at all (the Host could not read them now): the PC is still one whose Host tells networks, not
+  // one whose Host is too old.
+  const bare = await f.host('tower', { type: 'host.power.hello', protocol: 'pc-power-v1', actions: ['shutdown', 'reboot'], relay: { protocol: 'wake-relay-v1', networks: [], own: [] } });
   await bare.take(v => v.type === 'host.wake.ready');
+  assert.equal(f.store.db.prepare('SELECT networks FROM pc_wake WHERE desktop_id=?').get(tower).networks, '[]');
   bare.close(); await f.until(f.listed, d => d?.host?.connected === false, 'the tower offline again');
   assert.equal((await power()).wakeNetwork, 'none');
   assert.equal((await power()).wakeSender, 'none');

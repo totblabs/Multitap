@@ -234,11 +234,13 @@ export class PcPower {
     if (adapters && this.store.db.prepare("SELECT 1 FROM desktops WHERE id=? AND kind='pc'").get(id)) {
       this.store.db.prepare('INSERT INTO pc_wake(desktop_id,host_id,adapters,reported_at) VALUES(?,?,?,?) ON CONFLICT(desktop_id) DO UPDATE SET host_id=excluded.host_id,adapters=excluded.adapters,reported_at=excluded.reported_at')
         .run(id, host.identity.id, JSON.stringify(adapters), this.now());
-      // The PC's own networks stay as last named while a hello names none: what a Host reads in the moment its
-      // adapter is down (going to sleep, a cable out) must not make the PC one that cannot be started. Until a
-      // first network is named, '[]' marks that this Host tells them.
-      if (relay) this.store.db.prepare(relay.own.length ? 'UPDATE pc_wake SET networks=? WHERE desktop_id=?' : "UPDATE pc_wake SET networks=? WHERE desktop_id=? AND networks=''").run(JSON.stringify(relay.own), id);
     }
+    // The PC's own networks stay as last named while a hello names none: what a Host reads in the moment its
+    // adapter is down (going to sleep, a cable out) must not make the PC one that cannot be started. Until a
+    // first network is named, '[]' marks that this Host tells them. The mark is written also when this hello
+    // carries no adapter list (they could not be read now): a row left by an older Host would otherwise go on
+    // reading as "its Host is from before wake-relay-v1". Only a PC has a row; for a VM this changes nothing.
+    if (relay) this.store.db.prepare(relay.own.length ? 'UPDATE pc_wake SET networks=? WHERE desktop_id=?' : "UPDATE pc_wake SET networks=? WHERE desktop_id=? AND networks=''").run(JSON.stringify(relay.own), id);
     // The Host tells its networks again when they change, only to a broker that said it reads them.
     if (relay) this.relay.send(host.ws, { type: 'host.wake.ready', protocol: wakeRelayProtocol });
     this.changed();

@@ -374,7 +374,7 @@ void main() {
         pc(online: false, actions: const {'start'}, wakeSender: 'none', wakeNetwork: 'untold'),
       );
       expect(old.pcPowerRefusal('start'), 'pc_wake_host_old');
-      // Each reason has its own line, in both languages.
+      // Each reason has its own line (read here in the test's language, Korean).
       final lines = {
         for (final code in ['pc_wake_no_sender', 'pc_wake_host_old', 'pc_wake_no_network', 'pc_wake_unavailable'])
           pcWakeFailure(code),
