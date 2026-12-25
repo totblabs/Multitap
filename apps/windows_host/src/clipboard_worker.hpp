@@ -91,7 +91,7 @@ struct ClipboardWorkerAccess {
   std::function<void(bool held)> holdPointer;
   // How long a drop waits for the PC's list before it is put down without one (a large folder is still being walked; Explorer waits for
   // it in the background), and how long the real files for a program other than Explorer may take to arrive.
-  std::chrono::milliseconds dropListWait{3000},dropFilesWait{20000};
+  std::chrono::milliseconds dropListWait{3000},dropFilesWait{20000},dropUseWait{1000};
   std::function<ClipboardDropTarget(POINT)> dropTarget=clipboardDropTargetAt;
   std::function<clip::DropResult(IDataObject*,POINT,const clip::DropHooks&)> dropAt=[](IDataObject* data,POINT at,const clip::DropHooks& hooks){return clip::dropAt(data,at,hooks);};
 };
@@ -1048,6 +1048,12 @@ class ClipboardWorker {
         IDataObject* object=offer->dataObject();struct Release{IDataObject* object;~Release(){object->Release();}} release{object};
         const auto drops=access_.dropAt;put=true;
         try{result=drops(object,*at,hooks);}catch(...){result=clip::DropResult::failed;}
+        // Explorer begins its copy before it answers. One that says yes and asks for nothing saves nothing (a rule of this Windows): the
+        // PC must not read "sent". Another program may well read later.
+        if(result==clip::DropResult::taken&&target.explorer&&!offer->used()){
+          clip::drop_detail::pump(int(access_.dropUseWait.count()),[&]{return offer->used()||drop->off;});
+          if(!offer->used())result=clip::DropResult::failed;
+        }
       }
       std::lock_guard lock(life->mutex);if(!life->alive)return;dropping_=mine=false;
       switch(result){

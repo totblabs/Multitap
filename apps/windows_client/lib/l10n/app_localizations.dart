@@ -4452,6 +4452,12 @@ abstract class AppLocalizations {
   /// **'Host 오프라인'**
   String get hostOffline;
 
+  /// No description provided for @hostOfflineServerUpdatesLater.
+  ///
+  /// In ko, this message translates to:
+  /// **'Host 오프라인 · 켜지면 서버가 알아서 업데이트해요'**
+  String get hostOfflineServerUpdatesLater;
+
   /// No description provided for @remoteUpdateNotSupportedInstall.
   ///
   /// In ko, this message translates to:
@@ -20072,6 +20078,12 @@ abstract class AppLocalizations {
   /// In ko, this message translates to:
   /// **'관리자가 파일 보내기를 허용하지 않았어요'**
   String get dropNotAllowed;
+
+  /// No description provided for @dropAfterCopy.
+  ///
+  /// In ko, this message translates to:
+  /// **'지금 하는 복사가 끝나면 놓을 수 있어요'**
+  String get dropAfterCopy;
 
   /// No description provided for @dropPlaceTakesNoFiles.
   ///

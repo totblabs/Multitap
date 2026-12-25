@@ -12,6 +12,7 @@
 #include <flutter/method_result_functions.h>
 #include "../../../../tools/clipboard-e2e-qa/virtual_source.hpp"
 #include <shlobj.h>
+#include <bcrypt.h>
 #include <winioctl.h>
 #include <fstream>
 #include <iostream>
@@ -940,13 +941,215 @@ void offerRoundTrip(const fs::path& root){
   offer("closeOffers");rejects([&]{serve("pullOpen",M{{V("offerId"),V(std::string("qa-offer"))},{V("index"),V(int64_t(0))},{V("offset"),V(int64_t(0))}});});
   OleUninitialize();fs::remove_all(root/L"offer-state");fs::remove_all(root/L"offer-receive");fs::remove_all(source);
 }
+// SHA-256 as the wire has it.
+std::string sha256Of(const std::vector<uint8_t>& bytes){
+  uint8_t digest[32]{};require(BCryptHash(BCRYPT_SHA256_ALG_HANDLE,nullptr,0,const_cast<PUCHAR>(bytes.data()),ULONG(bytes.size()),digest,sizeof(digest))>=0);
+  std::string text;for(const auto byte:digest){char two[3];sprintf_s(two,"%02x",byte);text+=two;}return text;
 }
+// Files copied in one desktop and pasted in another (desktop-copy-v1): two session windows of this process, each with the channel the
+// application makes, on the real OLE clipboard of a window station of this test alone. The desktop the copy was made in is played here.
+struct SessionWindow {
+  struct Answer{bool done=false,ok=false;std::string code;V value;};
+  HWND reply=nullptr;std::unique_ptr<multitap::ClientClipboardChannel> channel;std::string owner;std::vector<multitap::PullEvent> events;
+  SessionWindow(const wchar_t* title,const char* session,const fs::path& state):reply(messageWindow(title)),owner(session){
+    channel=std::make_unique<multitap::ClientClipboardChannel>(reply,clip::ChangeWatchAccess{},[]{return false;},multitap::ClientClipboardAccess{},state);
+    channel->SetPullHandler([this](const multitap::PullEvent& event){events.push_back(event);});
+  }
+  ~SessionWindow(){channel.reset();DestroyWindow(reply);}
+  void send(const char* method,M fields,Answer& answer){
+    fields[V("owner")]=V(owner);
+    channel->Enqueue(flutter::MethodCall<V>(method,std::make_unique<V>(fields)),std::make_unique<flutter::MethodResultFunctions<V>>(
+        [&answer](const V* value){answer.done=true;answer.ok=true;if(value)answer.value=*value;},
+        [&answer](const std::string& code,const std::string&,const V*){answer.done=true;answer.code=code;},
+        [&answer]{answer.done=true;answer.code="not_implemented";}));
+  }
+  void turn(){if(channel){channel->DeliverPullEvents();channel->Complete();}}
+  static M capture(const char* id,bool own=true,bool files=true){return M{{V("formats"),V(true)},{V("pull"),V(true)},{V("onPaste"),V(true)},{V("deferred"),V(true)},{V("skipOwn"),V(own)},
+      {V("allowedText"),V(true)},{V("allowedFiles"),V(files)},{V("offerId"),V(std::string(id))}};}
+};
+void desktopToDesktop(const fs::path& root){
+  wchar_t station[64]{};DWORD length=0;require(GetUserObjectInformationW(GetProcessWindowStation(),UOI_NAME,station,sizeof(station),&length)&&_wcsicmp(station,L"WinSta0")!=0);
+  using Answer=SessionWindow::Answer;using namespace std::chrono_literals;
+  // What the first desktop holds: a folder with two files (one larger than a window of the relay) and an empty one.
+  std::vector<uint8_t> big(5*1024*1024+123);for(size_t i=0;i<big.size();++i)big[i]=uint8_t(i*13+(i>>9));
+  const std::vector<std::vector<uint8_t>> files{big,{},{'s','m','a','l','l'}};
+  const flutter::EncodableList list{V(M{{V("size"),V(int64_t(0))},{V("kind"),V(std::string("dir"))},{V("name"),V(std::string("\xEB\xAC\xB6\xEC\x9D\x8C"))},{V("attrs"),V(int64_t(0))},{V("mtime"),V(int64_t(1700000000000))}}),
+      V(M{{V("size"),V(int64_t(big.size()))},{V("kind"),V(std::string("file"))},{V("name"),V(std::string("\xEB\xAC\xB6\xEC\x9D\x8C/big.bin"))},{V("attrs"),V(int64_t(32))},{V("mtime"),V(int64_t(1700000001000))}}),
+      V(M{{V("size"),V(int64_t(0))},{V("kind"),V(std::string("file"))},{V("name"),V(std::string("\xEB\xAC\xB6\xEC\x9D\x8C/empty.txt"))},{V("attrs"),V(int64_t(32))},{V("mtime"),V(int64_t(1700000002000))}}),
+      V(M{{V("size"),V(int64_t(5))},{V("kind"),V(std::string("file"))},{V("name"),V(std::string("\xEB\xAC\xB6\xEC\x9D\x8C/small.txt"))},{V("attrs"),V(int64_t(32))},{V("mtime"),V(int64_t(1700000003000))}})};
+  auto first=std::make_unique<SessionWindow>(L"QA first desktop","qa-first",root/L"first-state");
+  auto second=std::make_unique<SessionWindow>(L"QA second desktop","qa-second",root/L"second-state");
+  std::unique_ptr<SessionWindow> third;
+  // The first desktop answers its session: the list, and the bytes asked for as far as `flow` lets them go.
+  std::atomic<uint64_t> flow{UINT64_MAX};bool answerList=true;std::vector<multitap::PullEvent> asked;size_t cancels=0,listCancels=0;
+  std::chrono::milliseconds pace{0};auto lastChunk=std::chrono::steady_clock::now();  // a slow desktop: one chunk each `pace`
+  struct Range{uint64_t id=0,at=0,from=0;size_t index=0;};std::deque<Range> wanted;const std::vector<std::vector<uint8_t>>* held=&files;
+  const auto desktop=[&]{
+    if(!first)return;
+    for(const auto& event:std::exchange(first->events,{})){
+      if(event.kind=="manifest"||event.kind=="request")asked.push_back(event);
+      Answer done;
+      if(event.kind=="manifest"&&answerList){first->send("manifestDeliver",M{{V("offerId"),V(event.offerId)},{V("items"),V(list)}},done);require(done.ok);}
+      else if(event.kind=="request")wanted.push_back({event.rangeId,event.offset,event.offset,size_t(event.index)});
+      else if(event.kind=="cancel"){++cancels;wanted.erase(std::remove_if(wanted.begin(),wanted.end(),[&](const Range& range){return range.id==event.rangeId;}),wanted.end());}
+      else if(event.kind=="manifestCancel")++listCancels;
+    }
+    if(pace>0ms){if(std::chrono::steady_clock::now()-lastChunk<pace)return;lastChunk=std::chrono::steady_clock::now();}
+    // One file at a time, in the order asked for, a few chunks a turn.
+    for(int chunk=0;chunk<16&&!wanted.empty();++chunk){
+      auto& range=wanted.front();const auto& bytes=(*held)[range.index];Answer done;
+      if(range.at==bytes.size()){
+        first->send("pullEnd",M{{V("rangeId"),V(int64_t(range.id))},{V("digest"),V(sha256Of(std::vector<uint8_t>(bytes.begin()+std::ptrdiff_t(range.from),bytes.end())))}},done);wanted.pop_front();continue;
+      }
+      const auto count=size_t(std::min<uint64_t>(std::min<uint64_t>(46080,bytes.size()-range.at),flow));if(!count)return;
+      first->send("pullData",M{{V("rangeId"),V(int64_t(range.id))},{V("offset"),V(int64_t(range.at))},{V("bytes"),V(std::vector<uint8_t>(bytes.begin()+std::ptrdiff_t(range.at),bytes.begin()+std::ptrdiff_t(range.at+count)))}},done);
+      require(done.ok);range.at+=count;if(flow!=UINT64_MAX)flow-=count;if(pace>0ms)return;
+    }
+  };
+  const auto until=[&](const std::function<bool()>& done,std::chrono::milliseconds limit){
+    const auto end=std::chrono::steady_clock::now()+limit;
+    while(!done()&&std::chrono::steady_clock::now()<end){if(first)first->turn();if(second)second->turn();if(third)third->turn();desktop();if(!done())Sleep(1);}
+    return done();
+  };
+  const auto call=[&](SessionWindow& window,const char* method,M fields,std::chrono::milliseconds limit=5000ms){Answer answer;window.send(method,std::move(fields),answer);require(until([&]{return answer.done;},limit));return answer;};
+  const auto open=[&](const char* id,int64_t index,int64_t offset=0){return call(*second,"pullOpen",M{{V("offerId"),V(std::string(id))},{V("index"),V(index)},{V("offset"),V(offset)}});};
+  // Reads a file as the second desktop's paste does, a block of 22 chunks at a time.
+  const auto paste=[&](const char* id,int64_t index,uint64_t offset=0){
+    const auto opened=open(id,index,int64_t(offset));require(opened.ok);const auto size=uint64_t(std::get<int64_t>(opened.value));std::vector<uint8_t> bytes;
+    while(offset+bytes.size()<size){
+      const auto want=int64_t(std::min<uint64_t>(clip::formatsChunkBytes*clip::readAheadChunks,size-offset-bytes.size()));
+      const auto part=call(*second,"pullRead",M{{V("length"),V(want)}},15000ms);if(!part.ok)std::cerr<<id<<" file "<<index<<" at "<<offset+bytes.size()<<": "<<part.code<<'\n';require(part.ok);const auto& block=std::get<std::vector<uint8_t>>(part.value);
+      require(int64_t(block.size())==want);bytes.insert(bytes.end(),block.begin(),block.end());
+    }
+    const auto digest=call(*second,"pullDigest",M{});require(digest.ok);require(std::get<std::string>(digest.value)==sha256Of(bytes));
+    require(call(*second,"pullClose",M{}).ok);return bytes;
+  };
+  const auto publish=[&](const char* id){const auto done=call(*first,"publishOffer",M{{V("offerId"),V(std::string(id))},{V("format"),V(std::string("tree"))},{V("deferred"),V(true)},{V("items"),V(flutter::EncodableList{})},{V("ownProgress"),V(true)},{V("prefetchDepth"),V(int64_t(4))},{V("desktop"),V(std::string("First-PC"))}});require(done.ok);};
+
+  // Copied in the first desktop, then the user goes to the second one: it hears of a copy, and nothing is asked of the first yet.
+  publish("copy-1");
+  require(std::get<M>(call(*first,"capture",SessionWindow::capture("echo")).value).count(V("own"))==1);
+  const auto seen=call(*second,"capture",SessionWindow::capture("relay-1"));require(seen.ok);
+  {const auto& made=std::get<M>(seen.value);require(std::get<bool>(made.at(V("deferred")))&&std::get<bool>(made.at(V("offer")))&&std::get<std::string>(made.at(V("format")))=="tree"&&std::get<flutter::EncodableList>(made.at(V("items"))).empty());require(std::get<std::string>(made.at(V("from")))=="First-PC");}
+  require(until([]{return false;},150ms)==false&&asked.empty());
+  // The administrator's policy of the second desktop counts.
+  {const auto refused=call(*second,"capture",SessionWindow::capture("relay-no",true,false));require(!refused.ok&&refused.code=="clipboard_policy_denied");}
+  // Pasted there: the first desktop's list, then its bytes, whole and from the middle. The first session knows that it is not its own paste.
+  const auto walked=call(*second,"manifestWalk",M{{V("offerId"),V(std::string("relay-1"))},{V("walk"),V(std::string("w1"))}});require(walked.ok);
+  {const auto& made=std::get<M>(walked.value);const auto& items=std::get<flutter::EncodableList>(made.at(V("items")));require(items.size()==4&&std::get<int64_t>(made.at(V("tops")))==1);
+    for(size_t at=0;at<items.size();++at){const auto& got=std::get<M>(items[at]);const auto& sent=std::get<M>(list[at]);for(const char* field:{"size","kind","name","attrs","mtime"})require(got.at(V(field))==sent.at(V(field)));}}
+  require(asked.size()==1&&asked[0].kind=="manifest"&&asked[0].relayed);
+  const auto started=std::chrono::steady_clock::now();require(paste("relay-1",0)==big);const auto took=std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now()-started).count();
+  require(paste("relay-1",2)==files[2]);
+  require(paste("relay-1",0,4*1024*1024)==std::vector<uint8_t>(big.begin()+4*1024*1024,big.end()));
+  require(asked.size()>=3&&std::all_of(asked.begin(),asked.end(),[](const auto& event){return event.relayed;}));
+  for(const auto& name:{L"first-state",L"second-state"}){std::error_code error;require(!fs::exists(root/name,error)||fs::is_empty(root/name,error));}  // nothing was kept on this PC
+  // The list is known now: another capture of the same copy sends it along.
+  {const auto again=call(*second,"capture",SessionWindow::capture("relay-2"));require(again.ok);const auto& made=std::get<M>(again.value);
+    require(made.count(V("deferred"))==0&&std::get<std::string>(made.at(V("from")))=="First-PC"&&std::get<flutter::EncodableList>(made.at(V("items"))).size()==4&&std::get<int64_t>(made.at(V("tops")))==1);require(paste("relay-2",2)==files[2]);}
+  // Cancelled while the first desktop's bytes stall: the read and the close behind it end at once, and the first desktop is told.
+  flow=100000;cancels=0;require(open("relay-2",0).ok);
+  {Answer read,closed;second->send("pullRead",M{{V("length"),V(int64_t(1000000))}},read);until([]{return false;},200ms);require(!read.done);
+    const auto at=std::chrono::steady_clock::now();second->send("pullClose",M{},closed);require(until([&]{return read.done&&closed.done;},2000ms)&&!read.ok&&closed.ok);
+    require(std::chrono::steady_clock::now()-at<1000ms);require(until([&]{return cancels>0;},1000ms));}
+  flow=UINT64_MAX;require(paste("relay-2",0)==big);  // pasted again
+  // A newer copy in the first desktop: the paste that is reading goes on, a new one gets the new copy.
+  flow=200000;require(open("relay-2",0).ok);
+  {Answer read;second->send("pullRead",M{{V("length"),V(int64_t(1000000))}},read);until([]{return false;},100ms);require(!read.done);
+    publish("copy-2");flow=UINT64_MAX;require(until([&]{return read.done;},5000ms)&&read.ok&&std::get<std::vector<uint8_t>>(read.value)==std::vector<uint8_t>(big.begin(),big.begin()+1000000));require(call(*second,"pullClose",M{}).ok);}
+  {const auto newer=call(*second,"capture",SessionWindow::capture("relay-3"));require(newer.ok&&std::get<bool>(std::get<M>(newer.value).at(V("deferred"))));}
+  // The first desktop never answers the list: the paste there is cancelled at its next step.
+  answerList=false;listCancels=0;{Answer waiting,stopped;second->send("manifestWalk",M{{V("offerId"),V(std::string("relay-3"))},{V("walk"),V(std::string("w3"))}},waiting);until([]{return false;},1300ms);require(!waiting.done);
+    require(std::count_if(second->events.begin(),second->events.end(),[](const auto& event){return event.kind=="manifestProgress"&&event.offerId=="relay-3";})>=1);  // the second desktop is told that it goes on
+    second->send("manifestCancel",M{{V("walk"),V(std::string("w3"))}},stopped);require(until([&]{return waiting.done;},1000ms)&&waiting.code=="clipboard_cancelled");
+    require(until([&]{return listCancels==1;},1500ms));}  // and the first desktop stops making it: nobody waits for it
+  answerList=true;
+  // Pasted in two desktops at once, from a slow one: they take turns, so neither waits for the other's whole file, and both get it whole.
+  {third=std::make_unique<SessionWindow>(L"QA third desktop","qa-third",root/L"third-state");publish("copy-3");
+    struct Paste{SessionWindow& window;std::string id;uint64_t size=0;std::vector<uint8_t> bytes;Answer answer;std::chrono::steady_clock::time_point begun{},ended{};
+      void next(){answer=Answer{};window.send("pullRead",M{{V("length"),V(int64_t(std::min<uint64_t>(clip::formatsChunkBytes*clip::readAheadChunks,size-bytes.size())))}},answer);}
+      bool step(){  // true once the whole file is here
+        if(bytes.size()==size)return true;if(!answer.done)return false;
+        if(!answer.ok)std::cerr<<id<<" at "<<bytes.size()<<": "<<answer.code<<'\n';require(answer.ok);const auto& block=std::get<std::vector<uint8_t>>(answer.value);
+        if(bytes.empty())begun=std::chrono::steady_clock::now();bytes.insert(bytes.end(),block.begin(),block.end());
+        if(bytes.size()==size){ended=std::chrono::steady_clock::now();return true;}next();return false;
+      }};
+    Paste one{*second,"turns-2"},two{*third,"turns-3"};
+    for(auto* side:{&one,&two}){
+      const auto taken=call(side->window,"capture",SessionWindow::capture(side->id.c_str()));require(taken.ok);
+      if(std::get<M>(taken.value).count(V("deferred")))require(call(side->window,"manifestWalk",M{{V("offerId"),V(side->id)},{V("walk"),V("w-"+side->id)}}).ok);
+      const auto opened=call(side->window,"pullOpen",M{{V("offerId"),V(side->id)},{V("index"),V(int64_t(0))},{V("offset"),V(int64_t(0))}});require(opened.ok);side->size=uint64_t(std::get<int64_t>(opened.value));}
+    pace=25ms;one.next();until([]{return false;},100ms);two.next();
+    require(until([&]{const bool a=one.step(),b=two.step();return a&&b;},30000ms));pace=0ms;
+    require(one.bytes==big&&two.bytes==big&&two.begun<one.ended);
+    std::cout<<"two pastes at once: the second one's first block after "<<std::chrono::duration_cast<std::chrono::milliseconds>(two.begun-one.begun).count()<<" ms, the first one whole after "<<std::chrono::duration_cast<std::chrono::milliseconds>(one.ended-one.begun).count()<<" ms\n";
+    for(auto* side:{&one,&two}){const auto digest=call(side->window,"pullDigest",M{});require(digest.ok&&std::get<std::string>(digest.value)==sha256Of(big));require(call(side->window,"pullClose",M{}).ok);}
+    third.reset();}
+  // Something copied on this PC replaces it: neither window takes that for a desktop's copy.
+  {const HWND other=messageWindow(L"QA another program");require(OpenClipboard(other)&&EmptyClipboard());const wchar_t words[]=L"words of this PC";HGLOBAL memory=GlobalAlloc(GMEM_MOVEABLE,sizeof(words));std::memcpy(GlobalLock(memory),words,sizeof(words));GlobalUnlock(memory);
+    require(SetClipboardData(CF_UNICODETEXT,memory)&&CloseClipboard());require(!clip::publishedOffer());
+    const auto text=call(*second,"capture",SessionWindow::capture("relay-4"));require(text.ok&&std::get<std::string>(std::get<M>(text.value).at(V("format")))=="text");require(call(*second,"release",M{}).ok);
+    const auto gone=call(*second,"manifestWalk",M{{V("offerId"),V(std::string("relay-3"))},{V("walk"),V(std::string("w4"))}});DestroyWindow(other);(void)gone;}
+  // A long text of the first desktop, which it only offered, is passed on the same way.
+  const std::vector<std::vector<uint8_t>> words{std::vector<uint8_t>(400000,uint8_t('k'))};held=&words;asked.clear();
+  require(call(*first,"publishOffer",M{{V("offerId"),V(std::string("text-1"))},{V("format"),V(std::string("text"))},{V("items"),V(flutter::EncodableList{V(M{{V("size"),V(int64_t(400000))},{V("kind"),V(std::string("text"))}})})}}).ok);
+  {const auto text=call(*second,"capture",SessionWindow::capture("relay-5"));require(text.ok);const auto& made=std::get<M>(text.value);require(std::get<std::string>(made.at(V("format")))=="text"&&std::get<bool>(made.at(V("offer"))));require(paste("relay-5",0)==words[0]);}
+  // What a desktop's text or picture really is on this PC: a placeholder, whose bytes come later (a short text) or when something reads
+  // it (a long one). The second session reads it as any program does, and waits for the bytes.
+  const auto placeholder=[&](int64_t source,const char* request){
+    const auto before=call(*first,"observePendingSequence",M{{V("epoch"),V(int64_t(1))}});require(before.ok);
+    const auto begun=call(*first,"beginPending",M{{V("epoch"),V(int64_t(1))},{V("expectedLocalSequence"),before.value},{V("sourceSequence"),V(source)},{V("kind"),V(std::string("text"))}});
+    require(begun.ok&&std::holds_alternative<M>(begun.value));const auto& made=std::get<M>(begun.value);
+    M lease{{V("pendingToken"),made.at(V("token"))},{V("pendingSequence"),made.at(V("sequence"))},{V("pendingSourceSequence"),V(source)},{V("pendingEpoch"),V(int64_t(1))},{V("pendingKind"),V(std::string("text"))},{V("requestId"),V(std::string(request))}};
+    const auto bound=call(*first,"bindPending",lease);require(bound.ok&&std::get<bool>(bound.value));return lease;
+  };
+  {const auto lease=placeholder(7,"words-7");require(!clip::publishedOffer());
+    const std::vector<uint8_t> fresh{'f','r','e','s','h'};
+    Answer looked;second->send("capture",SessionWindow::capture("relay-7a"),looked);until([]{return false;},150ms);require(!looked.done);
+    M begin=lease,append=lease,finish=lease;begin[V("format")]=V(std::string("text"));begin[V("items")]=V(flutter::EncodableList{V(M{{V("size"),V(int64_t(5))}})});require(call(*first,"begin",begin).ok);
+    append[V("index")]=V(int64_t(0));append[V("offset")]=V(int64_t(0));append[V("bytes")]=V(fresh);require(call(*first,"append",append).ok);
+    finish[V("index")]=V(int64_t(0));finish[V("digest")]=V(sha256Of(fresh));require(call(*first,"finish",finish).ok&&call(*first,"commit",lease).ok);
+    require(until([&]{return looked.done;},2000ms));if(!looked.ok)std::cerr<<"short text: "<<looked.code<<'\n';require(looked.ok);const auto& made=std::get<M>(looked.value);
+    require(std::get<std::string>(made.at(V("format")))=="text"&&made.count(V("from"))==0);
+    const auto bytes=call(*second,"sourceChunk",M{{V("index"),V(int64_t(0))},{V("offset"),V(int64_t(0))},{V("length"),V(int64_t(5))}});if(!bytes.ok)std::cerr<<"text bytes: "<<bytes.code<<'\n';require(bytes.ok&&std::get<std::vector<uint8_t>>(bytes.value)==fresh);require(call(*second,"release",M{}).ok);
+    require(std::get<M>(call(*first,"capture",SessionWindow::capture("echo-7")).value).count(V("own"))==1);}
+  {asked.clear();M offer=placeholder(8,"words-8");offer[V("offerId")]=V(std::string("words-8"));offer[V("format")]=V(std::string("text"));offer[V("items")]=V(flutter::EncodableList{V(M{{V("size"),V(int64_t(400000))},{V("kind"),V(std::string("text"))}})});
+    require(call(*first,"publishPendingOffer",offer).ok&&asked.empty());
+    const auto text=call(*second,"capture",SessionWindow::capture("relay-8a"),6000ms);if(!text.ok)std::cerr<<"long text: "<<text.code<<'\n';require(text.ok&&asked.size()==1);const auto& made=std::get<M>(text.value);
+    require(std::get<std::string>(made.at(V("format")))=="text"&&std::get<int64_t>(std::get<M>(std::get<flutter::EncodableList>(made.at(V("items"))).at(0)).at(V("size")))==400000);
+    const auto start=call(*second,"sourceChunk",M{{V("index"),V(int64_t(0))},{V("offset"),V(int64_t(0))},{V("length"),V(int64_t(4096))}});require(start.ok&&std::get<std::vector<uint8_t>>(start.value)==std::vector<uint8_t>(4096,uint8_t('k')));require(call(*second,"release",M{}).ok);}
+  held=&files;
+  // The first desktop's window closes while its bytes are waited for: the paste is told that the copy is gone.
+  publish("copy-6");require(call(*second,"capture",SessionWindow::capture("relay-6")).ok);require(call(*second,"manifestWalk",M{{V("offerId"),V(std::string("relay-6"))},{V("walk"),V(std::string("w6"))}}).ok);
+  flow=50000;require(open("relay-6",0).ok);
+  {Answer read;second->send("pullRead",M{{V("length"),V(int64_t(1000000))}},read);until([]{return false;},100ms);require(!read.done);wanted.clear();first.reset();require(until([&]{return read.done;},1000ms)&&!read.ok&&read.code=="clipboard_offer_expired");}
+  require(call(*second,"pullClose",M{}).ok&&!clip::publishedOffer());
+  // The second desktop's window closes while it waits: at once.
+  flow=50000;first=std::make_unique<SessionWindow>(L"QA first desktop","qa-first",root/L"first-state");
+  publish("copy-7");require(call(*second,"capture",SessionWindow::capture("relay-7")).ok);require(call(*second,"manifestWalk",M{{V("offerId"),V(std::string("relay-7"))},{V("walk"),V(std::string("w7"))}}).ok&&open("relay-7",0).ok);
+  {Answer read;second->send("pullRead",M{{V("length"),V(int64_t(1000000))}},read);until([]{return false;},100ms);require(!read.done);const auto at=std::chrono::steady_clock::now();second.reset();require(std::chrono::steady_clock::now()-at<1000ms&&read.done&&!read.ok);}
+  // Both windows gone while the other still held the copy: opened and closed in either order, many times, with a read under way.
+  for(int round=0;round<30;++round){
+    flow=UINT64_MAX;asked.clear();wanted.clear();if(!first)first=std::make_unique<SessionWindow>(L"QA first desktop","qa-first",root/L"first-state");
+    second=std::make_unique<SessionWindow>(L"QA second desktop","qa-second",root/L"second-state");publish("copy-8");
+    require(call(*second,"capture",SessionWindow::capture("relay-8")).ok&&call(*second,"manifestWalk",M{{V("offerId"),V(std::string("relay-8"))},{V("walk"),V(std::string("w8"))}}).ok&&open("relay-8",0).ok);
+    Answer read;second->send("pullRead",M{{V("length"),V(int64_t(1000000))}},read);until([]{return false;},std::chrono::milliseconds(round%7));
+    wanted.clear();if(round%2){first.reset();require(until([&]{return read.done;},1500ms));}second.reset();require(read.done);
+  }
+  first.reset();if(OpenClipboard(nullptr)){EmptyClipboard();CloseClipboard();}std::cout<<"desktop to desktop: "<<big.size()<<" bytes in "<<took<<" ms\n";
+  for(const auto& name:{L"first-state",L"second-state",L"third-state"}){std::error_code error;fs::remove_all(root/name,error);}
+}
+}
+// Only for a clipboard of this test's own (never WinSta0's).
+void emptyOwnClipboard(){if(OpenClipboard(nullptr)){EmptyClipboard();CloseClipboard();}}
 // What automatic sharing asks Windows itself (is a protected copy on the clipboard) has to be this test's own clipboard too, not the one
 // of whoever uses this computer. An unnamed window station needs no privilege; it has a clipboard of its own and goes with the process.
 void leaveTheUsersClipboard(){
   const HWINSTA station=CreateWindowStationW(nullptr,0,WINSTA_ALL_ACCESS,nullptr);require(station&&SetProcessWindowStation(station));
   const HDESK desktop=CreateDesktopW(L"ClipboardOnly",nullptr,nullptr,0,GENERIC_ALL,nullptr);require(desktop&&SetThreadDesktop(desktop));
-  require(CountClipboardFormats()==0);
+  // One unnamed window station serves the whole logon: a browser's sandbox holds it open, and what an earlier run left is still there.
+  wchar_t name[64]{};DWORD length=0;require(GetUserObjectInformationW(station,UOI_NAME,name,sizeof(name),&length)&&_wcsicmp(name,L"WinSta0")!=0);
+  emptyOwnClipboard();require(CountClipboardFormats()==0);
 }
 bool asked(const wchar_t* name){wchar_t flag[8]{};return GetEnvironmentVariableW(name,flag,8)&&flag[0]==L'1';}
 int wmain(int argc,wchar_t** argv){try{
@@ -971,6 +1174,8 @@ int wmain(int argc,wchar_t** argv){try{
   channelOwnWriteBeforeItsNumber(root);
   channelStopCapture(root);
   pendingPasteOutlivesTimeout();
+  // The real clipboard calls, only where the clipboard is this test's own.
+  if(asked(L"MULTITAP_CLIPBOARD_QA_SUBSTITUTED_ONLY"))desktopToDesktop(root);
   // MULTITAP_CLIPBOARD_QA_SUBSTITUTED_ONLY=1: the scenarios above run on substituted clipboards, so a normal user (no window-station
   // privilege) can run them without touching the real clipboard.
   { if (asked(L"MULTITAP_CLIPBOARD_QA_SUBSTITUTED_ONLY")) { for (const auto& entry : fs::directory_iterator(root)) if (entry.path().filename().wstring().rfind(L"receive", 0) == 0) fs::remove_all(entry.path()); fs::remove_all(root); std::cout << "{\"passed\":true,\"substitutedClipboardsOnly\":true,\"flatChunkSizes\":true}\n"; return 0; } }

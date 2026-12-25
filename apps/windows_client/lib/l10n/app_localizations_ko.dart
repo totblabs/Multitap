@@ -2538,6 +2538,9 @@ class AppLocalizationsKo extends AppLocalizations {
   String get hostOffline => 'Host 오프라인';
 
   @override
+  String get hostOfflineServerUpdatesLater => 'Host 오프라인 · 켜지면 서버가 알아서 업데이트해요';
+
+  @override
   String get remoteUpdateNotSupportedInstall =>
       '원격 업데이트 미지원 · 데스크톱에서 직접 설치해야 해요';
 
@@ -11616,6 +11619,9 @@ class AppLocalizationsKo extends AppLocalizations {
 
   @override
   String get dropNotAllowed => '관리자가 파일 보내기를 허용하지 않았어요';
+
+  @override
+  String get dropAfterCopy => '지금 하는 복사가 끝나면 놓을 수 있어요';
 
   @override
   String get dropPlaceTakesNoFiles => '여기에는 파일을 놓을 수 없어요. 폴더나 바탕 화면에 놓아 주세요.';

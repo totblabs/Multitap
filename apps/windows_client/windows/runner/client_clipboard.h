@@ -46,13 +46,15 @@ struct ClientClipboardAccess {
   // A received folder tree served as virtual files (paths of MAX_PATH or more) is still the clipboard: our own content, never announced back.
 std::function<bool()> localTreeCurrent = []{ return clipboard::localTreeIsCurrent(); };
 std::function<bool(const std::shared_ptr<clipboard::PullOffer>&)> offerCurrent = [](const std::shared_ptr<clipboard::PullOffer>& offer){ return clipboard::pullOfferIsCurrent(offer); };
+  // The paste-pull offer any session window of this process published, while it is still the clipboard (desktop-copy-v1).
+  std::function<std::shared_ptr<clipboard::PullOffer>()> publishedOffer = []{ return clipboard::publishedOffer(); };
   // Clears the clipboard when (and only when) that offer is still on it; returns the sequence after clearing, 0 when nothing was touched.
   std::function<DWORD(const std::shared_ptr<clipboard::PullOffer>&)> withdrawOffer = [](const std::shared_ptr<clipboard::PullOffer>& offer){ return clipboard::withdrawPullOffer(offer); };
 };
 // A request of the virtual files (an Explorer paste) or a notice about one, for the session to turn into relay
 // messages: kind is request (offerId, index, offset), cancel, ack (index, end), failed (index, reason) or manifestProgress (offerId,
-// index: items so far, offset: bytes read of copied virtual files).
-struct PullEvent { std::string kind; uint64_t rangeId = 0; std::string offerId, reason; uint64_t index = 0, offset = 0, end = 0; };
+// index: items so far, offset: bytes read of copied virtual files). `relayed` (request, failed, manifest): for another desktop's paste.
+struct PullEvent { std::string kind; uint64_t rangeId = 0; std::string offerId, reason; uint64_t index = 0, offset = 0, end = 0; bool relayed = false; };
 // Reads/transfers require an authorized-session action. A separate metadata-only
 // listener is explicitly leased to the foreground viewer while auto sync is on.
 class ClientClipboardState {
@@ -87,6 +89,9 @@ class ClientClipboardState {
   void SetStageStop(std::function<bool()> stop);
   // Asked while a deferred copy is walked or read for the peer's paste (manifestWalk): true ends it (the window closing).
   void SetWalkStop(std::function<bool()> stop);
+  // The read of `owner` that is running ends (its paste was cancelled): one of this PC's files is not waited for, another desktop's
+  // copy is. Called before the pullClose that waits behind that read is queued; any thread.
+  void StopRead(const std::string& owner);
   void AttachPending(HWND writer);
   void SetPendingRenderQueue(std::function<bool(std::function<void()>)> queue);
   void DetachPending();

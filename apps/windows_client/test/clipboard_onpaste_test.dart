@@ -964,6 +964,43 @@ void main() {
       expect(sentOf('clipboard.error'), isEmpty);
     });
 
+    test('copying in the VM while it pastes leaves the paste shown and guarded', () async {
+      session = make(linger: const Duration(milliseconds: 30));
+      await connect();
+      await twoFilesFirstServed();
+      await base.settle();
+      expect(session.progress?.format, 'tree');
+      socket.sent.clear();
+      // Something is copied in the VM: read in the background, its format not known yet.
+      session.receiveRemote(automatic: true).ignore();
+      await socket.nextMessage('clipboard.read');
+      expect(session.busy, isTrue);
+      expect(session.userWaiting, isTrue);
+      expect(session.progress?.format, 'tree');
+      expect(session.progress?.sending, isTrue);
+      expect(session.progress?.total, 6);
+    });
+
+    test('a VM paste goes on while other copies are pasted too', () async {
+      session = make(linger: const Duration(milliseconds: 30));
+      await connect();
+      final pasted = await twoFilesFirstServed();
+      // Two more copies, each pasted into the VM before the next is made: a third copy ends none of them.
+      final second = await offeredFiles(Uint8List.fromList([7]));
+      socket.emit({...pullRequest('pullh-2', second)});
+      await socket.nextMessage('clipboard.item.end');
+      final third = await offeredFiles(Uint8List.fromList([8]));
+      socket.sent.clear();
+      socket.emit(secondFile('pullh-3', pasted));
+      expect((await socket.nextMessage('clipboard.chunk'))['data'], base64Encode([4, 5, 6]));
+      await socket.nextMessage('clipboard.item.end');
+      socket.emit({...pullRequest('pullh-4', second)});
+      await socket.nextMessage('clipboard.item.end');
+      socket.emit({...pullRequest('pullh-5', third)});
+      await socket.nextMessage('clipboard.item.end');
+      expect(sentOf('clipboard.error'), isEmpty);
+    });
+
     test('a second VM paste of the same copy counts from zero', () async {
       session = make(
         linger: const Duration(milliseconds: 30),

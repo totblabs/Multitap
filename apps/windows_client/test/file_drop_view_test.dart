@@ -6,6 +6,7 @@ import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:multitap_client/data/clipboard_policy.dart';
+import 'package:multitap_client/data/clipboard_progress.dart';
 import 'package:multitap_client/data/clipboard_session.dart';
 import 'package:multitap_client/data/file_drop.dart';
 import 'package:multitap_client/data/remote_session.dart';
@@ -39,12 +40,27 @@ class _Clipboard extends ClipboardSession {
       ) {
     ready = true;
   }
-  bool takes = true, allowed = true;
+  bool takes = true, allowed = true, running = false, holding = false;
   final drops = <(int, double, double, String?)>[];
   @override
   bool get takesDrops => ready && takes;
   @override
   bool get filesToRemote => allowed;
+  @override
+  bool get transferring => running;
+  @override
+  bool get userWaiting => running;
+  @override
+  bool get holdingPaste => running && holding;
+  @override
+  ClipboardProgress? get progress => running
+      ? const ClipboardProgress(sending: true, format: 'tree', fileCount: 303, fileIndex: 19, transferred: 60, total: 64)
+      : null;
+  void copy(bool runs, {bool holds = false}) {
+    running = runs;
+    holding = holds;
+    notifyListeners();
+  }
   @override
   Future<void> dropFiles(int token, {required double x, required double y, String? track}) async =>
       drops.add((token, x, y, track));
@@ -106,6 +122,26 @@ void main() {
     await t.pump();
     await t.pump(const Duration(milliseconds: 300));
     expect(find.text(l10n.couldntDropFiles), findsOneWidget);
+    expect(view.filesOver(at(.5, .5)).allowed, isTrue);
+
+    // While the paste of a copy is held the picture is covered: the reason stands beside the pointer.
+    clipboard.copy(true, holds: true);
+    await t.pump();
+    await t.pump(const Duration(seconds: 1));
+    answer = view.filesOver(at(.5, .5));
+    expect((answer.allowed, answer.text), (false, l10n.dropAfterCopy));
+    view.filesDropped(at(.5, .5), 9);
+    expect(clipboard.drops, hasLength(1));
+    // Once the paste is sent its files are on their way, and more can be dropped meanwhile.
+    clipboard.copy(true);
+    await t.pump();
+    await t.pump(const Duration(seconds: 1));
+    expect(view.filesOver(at(.5, .5)).allowed, isTrue);
+    view.filesDropped(at(.5, .5), 10);
+    expect(clipboard.drops, hasLength(2));
+    clipboard.copy(false);
+    await t.pump();
+    await t.pump(const Duration(seconds: 1));
     expect(view.filesOver(at(.5, .5)).allowed, isTrue);
 
     await fixture.close(t);

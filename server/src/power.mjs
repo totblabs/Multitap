@@ -492,19 +492,26 @@ export class PowerControl {
     if (!actions.has(action) || typeof cutPower !== 'boolean' || (cutPower && action !== 'reboot')) throw new HttpError(400, 'invalid_power_action');
     let desktop = authorize();
     this.mutationGuard(desktop.id);
-    if (this.mutations >= 4) throw new HttpError(503, 'power_busy');
+    // An office's desktops are turned on one after the other, a second apart, and Proxmox takes the later ones slowly.
+    if (this.mutations >= 32) throw new HttpError(503, 'power_busy');
     this.mutations++;
     try {
       await this.poll(this.active(desktop.id)); desktop = authorize();
       const pending = this.active(desktop.id);
       if (pending && !(action === 'stop' && this.supersedable(pending, desktop, actor))) throw new HttpError(409, 'power_in_progress');
-      await this.refreshSoon({ waitMs: this.submitMs }); desktop = authorize();
+      await this.refreshSoon(); desktop = authorize();
       let before = this.view(desktop.id, actor).power;
-      // Proxmox takes long to tell about every VM while it starts several at once: this one alone is asked then. Not one whose own
-      // reading failed (it is gone, or another VM has its number).
-      if (before.stale && !this.store.db.prepare('SELECT pve_power_error FROM desktops WHERE id=?').get(desktop.id)?.pve_power_error) {
-        const live = await this.probe(desktop.id).catch(() => null); desktop = authorize();
-        if (live) before = { ...before, state: live.state, stale: false, error: null };
+      // Proxmox takes long to tell about every VM while it starts several at once: this one alone is asked then, and the first answer of
+      // the two counts. The same when the reading is there but Proxmox had not told about this VM in time. Not one that is gone or whose
+      // number another VM has.
+      const slow = 'proxmox_unreachable', unread = power => power.stale || power.error === slow;
+      if (unread(before)) {
+        const failed = this.store.db.prepare('SELECT pve_power_error FROM desktops WHERE id=?').get(desktop.id)?.pve_power_error;
+        const whole = this.refreshSoon({ waitMs: this.submitMs }), alone = !failed || failed === slow ? this.probe(desktop.id).catch(() => null) : null;
+        let live = await Promise.race([alone, whole.then(() => null, () => null)]);  // (its failure counts only when it is waited for)
+        if (!live && unread(this.view(desktop.id, actor).power)) { live = await alone; if (!live) await whole; }
+        desktop = authorize(); before = this.view(desktop.id, actor).power;
+        if (live && unread(before)) before = { ...before, state: live.state, stale: false, error: null };
       }
       if (before.stale || before.error || before.state === 'unknown') throw new HttpError(503, 'power_status_unavailable');
       if (this.settling(desktop.id, before)) throw new HttpError(409, 'power_in_progress');
