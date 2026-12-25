@@ -470,6 +470,69 @@ void main() {
       );
     },
   );
+  test(
+    'The 절전하지 않기 call is a PUT of the choice and returns what the PC holds',
+    () async {
+      Map<String, dynamic> view(Object? awake) => {
+        'power': {'state': 'running', 'stale': false},
+        'pcPower': {
+          'protocol': 'pc-power-v1',
+          'actions': ['shutdown', 'reboot'],
+          'wake': true,
+          'awake': ?awake,
+        },
+      };
+      final client = _ApiClient()
+        ..responses.add((200, view(true)))
+        ..responses.add((
+          409,
+          {
+            'error': {'code': 'pc_awake_refused', 'message': 'x'},
+          },
+        ))
+        ..responses.add((200, view(null)))
+        ..responses.add((200, {'pcPower': 'on'}));
+      final api = HttpBrokerApi(
+        origin: Uri.parse('https://cloud.example.com'),
+        client: client,
+      );
+      expect(await api.setPcAwake('qa-token', 'pc-1', true), isTrue);
+      final request = client.requests.single;
+      expect(request.method, 'PUT');
+      expect(request.uri.path, '/api/v1/desktops/pc-1/power/awake');
+      expect(jsonDecode(request.body.toString()), {'enabled': true});
+      expect(
+        request.headers.values[HttpHeaders.authorizationHeader],
+        'Bearer qa-token',
+      );
+      await expectLater(
+        api.setPcAwake('qa-token', 'pc-1', true),
+        throwsA(
+          isA<BrokerException>()
+              .having((e) => e.status, 'status', 409)
+              .having((e) => e.code, 'code', 'pc_awake_refused'),
+        ),
+      );
+      // An answer that does not say what the PC holds is not a success.
+      for (var i = 0; i < 2; i++) {
+        await expectLater(
+          api.setPcAwake('qa-token', 'pc-1', true),
+          throwsA(
+            isA<BrokerException>().having(
+              (e) => e.code,
+              'code',
+              'invalid_response',
+            ),
+          ),
+        );
+      }
+      await expectLater(
+        api.setPcAwake('qa-token', '../x', true),
+        throwsA(isA<BrokerException>()),
+      );
+      expect(client.requests.length, 4);
+    },
+  );
   testWidgets(
     'The ⋯ Host update row is listed only when an update can be installed; the readiness check shows the version',
     (t) async {

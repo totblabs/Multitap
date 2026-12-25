@@ -3670,7 +3670,66 @@ class _HostSettingsScreenState extends State<HostSettingsScreen>
     );
   }
 
-  Widget _server() => _connectionWorkflow
+  // The server page: the connection, then what keeps the PC reachable.
+  Widget _server() => Column(
+    crossAxisAlignment: CrossAxisAlignment.stretch,
+    children: [
+      _serverPanel(),
+      if (_section('keepAwake').containsKey('enabled')) _keepAwakePanel(),
+    ],
+  );
+
+  // host-awake-v1 at the PC itself: the choice the service keeps, shown to
+  // an administrator and changed here too, so a PC that left its server is
+  // not kept awake with nothing to turn it off. Anybody else is told
+  // nothing (the helper cannot read the choice without the rights).
+  Widget _keepAwakePanel() {
+    final on = _section('keepAwake')['enabled'];
+    return _panel(
+      key: const Key('host-keep-awake'),
+      title: l10n.keepAwake,
+      subtitle: l10n.keepAwakeHostHint,
+      children: [
+        ..._rows([
+          _info(
+            l10n.status,
+            on == true
+                ? l10n.onLabel
+                : on == false
+                ? l10n.off
+                : '—',
+            key: const Key('host-keep-awake-state'),
+          ),
+        ]),
+        const SizedBox(height: 10),
+        Align(
+          alignment: Alignment.centerLeft,
+          child: OutlinedButton(
+            key: const Key('host-keep-awake-toggle'),
+            onPressed: _busy || !_admin || on is! bool
+                ? null
+                : () => unawaited(_setKeepAwake(!on)),
+            child: KeepAllText(
+              on == true ? l10n.keepAwakeTurnOff : l10n.keepAwakeTurnOn,
+            ),
+          ),
+        ),
+      ],
+    );
+  }
+
+  Future<void> _setKeepAwake(bool on) async {
+    await _action(
+      'setKeepAwake',
+      {'enabled': on},
+      on ? l10n.turningKeepAwakeOn : l10n.turningKeepAwakeOff,
+      '',
+      outcome: (reply) => hostKeepAwakeResult(reply, on),
+      notify: false,
+    );
+  }
+
+  Widget _serverPanel() => _connectionWorkflow
       ? _approvalPanel()
       : _panel(
           title: _registered && !_editRegistration

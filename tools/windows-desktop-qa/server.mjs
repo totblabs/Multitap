@@ -136,6 +136,16 @@ async function wake() {
     server.relay.pcPower.operations.delete(sleeper.id); store.db.prepare('DELETE FROM desktops WHERE id=?').run(sleeper.id);
   }
 }
+// POST /awake?on=1|0 (host-awake-v1): what an app's keep-awake switch asks of a PC's Host, asked of this run's Host.
+// The app's own route is for approved PCs and this Host is a VM's, so the question goes straight to it; the hello
+// that says the Host can do it, the question and the answer are the real ones. GET /awake: what the Host last told.
+async function awake(on) {
+  const told = () => server.relay.hosts.get('pve-60000')?.awake ?? null;
+  if (on === null) return { step: 'told', told: told(), connected: server.relay.hostConnected('pve-60000') };
+  if (typeof told() !== 'boolean') return { step: 'hello', told: told() };
+  const answer = await server.relay.pcPower.askAwake('pve-60000', on);
+  return { step: 'awake', asked: on, answer, told: told() };
+}
 const state = () => {
   if (!server) return { version: VERSION, host: { connected: false }, sessions: [], events: [], hostRows: [] };
   const host = server.relay.hosts.get('pve-60000');
@@ -152,6 +162,8 @@ createServer(async (q, r) => {
     if (q.method === 'GET' && q.url === '/events') return answer(200, events());
     if (q.method === 'POST' && q.url === '/approve') return answer(200, await approve());
     if (q.method === 'POST' && q.url === '/wake') return answer(200, await wake());
+    if (q.method === 'POST' && (q.url === '/awake?on=1' || q.url === '/awake?on=0')) return answer(200, await awake(q.url.endsWith('1')));
+    if (q.method === 'GET' && q.url === '/awake') return answer(200, await awake(null));
     if (q.method === 'POST' && q.url.startsWith('/update')) return answer(200, await updateHosts(new URL(q.url, publicOrigin).searchParams.get('version'), new URL(q.url, publicOrigin).searchParams.get('via')));
     if (q.method === 'GET' && q.url === '/update') return answer(200, { ...update, auto: server?.relay.hostAutoUpdate?.view() ?? null });
     if (q.method === 'POST' && q.url === '/cut') { let n = 0; for (const s of server.relay.sessions.values()) if (s.ws) { s.ws._socket?.destroy(); n++; } return answer(200, { cut: n }); }

@@ -2013,6 +2013,7 @@ class Agent {
     // wake-relay-v1: only a broker that read this Host's relay networks asks.
     if(type=="host.wake.ready"){if(power_)power_->ready();return;}
     if(type=="host.wake.request"){if(power_)power_->wake(message);return;}
+    if(type=="host.awake.set"){if(power_)power_->awake(message);return;}
     if (type == "stream.resize" && bridge_) {
       if (!active_) return;
       if(auto input=directInput_.load())input->pause();

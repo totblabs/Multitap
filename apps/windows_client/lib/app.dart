@@ -2557,6 +2557,61 @@ class _MultitapAppState extends State<MultitapApp> with WidgetsBindingObserver {
     }
   }
 
+  /// A power action the launcher refused before asking (켜기 of a PC nobody
+  /// can wake now): one record, as for a refusal decided in [_power].
+  void _recordPowerRefused(String desktopId, String action, String code) {
+    final session = _session, api = _api;
+    if (session == null || api is! PowerDiagnosticsBrokerApi) return;
+    (api as PowerDiagnosticsBrokerApi).recordPowerRefused(
+      session.token,
+      desktopId,
+      action,
+      code,
+    );
+  }
+
+  /// 절전하지 않기 of an approved PC (host-awake-v1). The list shows the
+  /// broker's answer; a read that started before it is dropped so it cannot
+  /// bring the old state back.
+  Future<bool> _setPcAwake(String desktopId, bool enabled) async {
+    final session = _session, api = _api;
+    if (session == null || api == null) {
+      throw const BrokerException('session_expired', 401);
+    }
+    if (api is! PcAwakeBrokerApi) {
+      throw const BrokerException('pc_awake_unavailable');
+    }
+    _invalidateListReads();
+    try {
+      final held = await (api as PcAwakeBrokerApi).setPcAwake(
+        session.token,
+        desktopId,
+        enabled,
+      );
+      if (!mounted || _session != session) return held;
+      // A list read begun while the request ran still carries the old choice.
+      _invalidateListReads();
+      setState(
+        () => _desktops = [
+          for (final machine in _desktops)
+            if (machine.id == desktopId)
+              machine.withPcPower(machine.pcPower.withAwake(held))
+            else
+              machine,
+        ],
+      );
+      return held;
+    } on BrokerException catch (error) {
+      if ((error.status == 401 ||
+              pcLoginTerminalCode(error.code, error.status) != null) &&
+          mounted &&
+          _session == session) {
+        _expired(error);
+      }
+      rethrow;
+    }
+  }
+
   /// Saves this account's whole group list (desktop groups). The list shows
   /// the broker's answer at once (a deleted group's desktops in none), and a
   /// read of the list follows; a read that started before is dropped.
@@ -2849,6 +2904,10 @@ class _MultitapAppState extends State<MultitapApp> with WidgetsBindingObserver {
             onFavorite: _previewOpen || _api is! FavoriteBrokerApi
                 ? null
                 : _setFavorite,
+            onAwake: _previewOpen || _api is! PcAwakeBrokerApi
+                ? null
+                : _setPcAwake,
+            onPowerRefused: _previewOpen ? null : _recordPowerRefused,
             // Desktop groups only where the broker keeps them.
             groups: _previewOpen || _api is! DesktopGroupBrokerApi
                 ? null

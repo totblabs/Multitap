@@ -19,6 +19,27 @@ void main() {
     expect(diagnosticCodes, containsAll(refusals));
   });
 
+  test('The reasons of a local PC (켜기 not asked or failed, 절전하지 않기 not changed) are recorded as themselves, here and at the server', () {
+    const pcCodes = [
+      'pc_wake_unavailable',
+      'pc_wake_no_sender',
+      'pc_wake_host_old',
+      'pc_wake_no_network',
+      'wake_timeout',
+      'wake_send_failed',
+      'pc_awake_unavailable',
+      'pc_awake_no_answer',
+      'pc_awake_refused',
+    ];
+    expect(diagnosticCodes, containsAll(pcCodes));
+    // The server keeps a code it knows and turns any other into
+    // unknown_failure (server/src/client-diagnostics.mjs).
+    final server = File('../../server/src/client-diagnostics.mjs').readAsStringSync();
+    for (final code in pcCodes) {
+      expect(server, contains("'$code'"), reason: code);
+    }
+  });
+
   test('A relay end keeps its own reason; an unknown one keeps the grouped code', () {
     final grouped = SessionFailure.ended('tracks_source_stalled').code;
     expect(grouped, 'session_ended', reason: 'The message stays grouped.');
