@@ -3467,6 +3467,16 @@ class _AndroidHomeState extends State<AndroidHome> with WidgetsBindingObserver {
         ? desktop.pcPower.wakeRefusal
         : null;
     if (wakeRefusal != null) {
+      // Nothing is asked of the server: the press leaves a record here.
+      final api = _api, session = _session;
+      if (api is PowerDiagnosticsBrokerApi && session != null) {
+        (api as PowerDiagnosticsBrokerApi).recordPowerRefused(
+          session.token,
+          desktop.id,
+          action,
+          wakeRefusal,
+        );
+      }
       await showPcWakeHelp(context, reason: pcWakeFailure(wakeRefusal)!);
       return;
     }

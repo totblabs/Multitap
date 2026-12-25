@@ -64,8 +64,19 @@ BrokerDesktop pc({
       : PcPowerState.absent,
 );
 
-class PcBroker extends TestBroker {
+class PcBroker extends TestBroker implements PowerDiagnosticsBrokerApi {
   final requested = <String>[];
+
+  /// Power actions the client refused without asking: (desktop, action, code).
+  final refused = <(String, String, String)>[];
+  @override
+  void recordPowerRefused(
+    String token,
+    String desktopId,
+    String action,
+    String code,
+  ) => refused.add((desktopId, action, code));
+
   String finalExit = 'OK';
   String finalStatus = 'stopped';
   @override
@@ -413,6 +424,14 @@ void main() {
           findsNothing,
         );
         expect(api.requested, isEmpty, reason: 'Nothing is sent.');
+        // The press leaves one record with why (it reaches no server route).
+        expect(api.refused, [
+          (
+            pcId,
+            'start',
+            network == 'untold' ? 'pc_wake_host_old' : 'pc_wake_no_network',
+          ),
+        ]);
       },
     );
   }
@@ -445,6 +464,7 @@ void main() {
         findsOneWidget,
       );
       expect(api.requested, isEmpty, reason: 'Nothing is sent.');
+      expect(api.refused, [(pcId, 'start', 'pc_wake_no_sender')]);
     },
   );
 
@@ -466,6 +486,7 @@ void main() {
       expect(api.requested, ['start']);
       await tester.pump(const Duration(seconds: 1));
       await pumpWork(tester);
+      expect(api.refused, isEmpty, reason: 'An asked 켜기 is the server\'s to record.');
     },
   );
 

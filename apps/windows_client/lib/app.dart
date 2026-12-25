@@ -2557,6 +2557,19 @@ class _MultitapAppState extends State<MultitapApp> with WidgetsBindingObserver {
     }
   }
 
+  /// A power action the launcher refused before asking (켜기 of a PC nobody
+  /// can wake now): one record, as for a refusal decided in [_power].
+  void _recordPowerRefused(String desktopId, String action, String code) {
+    final session = _session, api = _api;
+    if (session == null || api is! PowerDiagnosticsBrokerApi) return;
+    (api as PowerDiagnosticsBrokerApi).recordPowerRefused(
+      session.token,
+      desktopId,
+      action,
+      code,
+    );
+  }
+
   /// 절전하지 않기 of an approved PC (host-awake-v1). The list shows the
   /// broker's answer; a read that started before it is dropped so it cannot
   /// bring the old state back.
@@ -2892,6 +2905,7 @@ class _MultitapAppState extends State<MultitapApp> with WidgetsBindingObserver {
             onAwake: _previewOpen || _api is! PcAwakeBrokerApi
                 ? null
                 : _setPcAwake,
+            onPowerRefused: _previewOpen ? null : _recordPowerRefused,
             // Desktop groups only where the broker keeps them.
             groups: _previewOpen || _api is! DesktopGroupBrokerApi
                 ? null
