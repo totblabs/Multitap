@@ -202,7 +202,8 @@ const steps = {
       seen.many = sh(`ls '${home}'`).trim().split(/\r?\n/).filter(n => /^many/.test(n)).length;
       await act('copypicture'); await ask(); await see(/^Saved desk-3\.png$/, 30_000); await same();
       await press(/^Open$/); seen.opened = (await until('another app with the picture', 15_000, () => !front() && sh('dumpsys', 'window').match(/mCurrentFocus=.* ([\w.]+)\//)?.[1])).value;
-      sh('input', 'keyevent', '4'); await until('this app again', 10_000, front);
+      // A picture app that has only just come up may not hear the first Back, or shows its album with it: pressed again, as a person would.
+      seen.backs = 0; while (!front()) { if (++seen.backs > 4) throw Error('Back does not lead to this app again'); await sleep(1500); if (!front()) sh('input', 'keyevent', '4'); for (let wait = 0; wait < 8 && !front(); ++wait) await sleep(250); }
     } finally { await act('move'); }
     return { ...seen, ...await moving('still open', 15_000) };
   },
