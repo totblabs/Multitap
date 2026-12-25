@@ -963,9 +963,10 @@ stays() { # stays <release> <its container's line at the first answer> <SECONDS 
   done
   return 1
 }
-# The log of a new version that did not stay goes with its container: its last lines are kept, root's only.
-keep_log() { # keep_log <container>
-  [ -z "$1" ] || (umask 077; rm -f "$DIR/update-failed.log"; docker logs --tail 400 "$1" > "$DIR/update-failed.log" 2>&1) || true
+# The log of a new version that did not stay goes with its container: its last
+# lines are kept, after what Docker said when it could not start it. Root's only.
+keep_log() { # keep_log <container> <what Docker said>
+  (umask 077; rm -f "$DIR/update-failed.log"; { [ -z "$2" ] || printf '%s\n' "$2"; [ -z "$1" ] || docker logs --tail 400 "$1"; } > "$DIR/update-failed.log" 2>&1) || true
 }
 # Ends an update that cannot go on once the settings are the new release's: the
 # release before gets its files back and runs (again). They are renamed, which a
@@ -985,7 +986,7 @@ go_back() { # go_back <release before> <console state> <error code> <what is sai
   fail "$(t "업데이트하지 못했고, 되돌린 $1 버전도 응답하지 않아요. 기록: multitap logs  백업: $DIR/backups" "The update failed, and $1 does not answer after going back either. Log: multitap logs  Backups: $DIR/backups")"
 }
 update_server() { # update_server [release]: back up, then move to that release (the newest public one without it)
-  local current target arrow policy seed name others started line trouble=''
+  local current target arrow policy seed name others started line said='' trouble=''
   [[ $COPY_LIMIT =~ ^[1-9][0-9]{0,5}$ ]] || fail "$(t "MULTITAP_COPY_LIMIT에는 초를 숫자로 적어요: $COPY_LIMIT" "MULTITAP_COPY_LIMIT is a number of seconds: $COPY_LIMIT")"
   one_update || fail "$(t "다른 업데이트가 끝나지 않아서 시작하지 않았어요. 지금 서버는 그대로예요." "Another update has not ended, so this one did not start. The current server is unchanged.")"
   # What runs is what counts: an update that the power cut off can leave the settings naming a release that never ran.
@@ -1069,8 +1070,8 @@ update_server() { # update_server [release]: back up, then move to that release 
   # Services of one's own beside the server (a compose.override.yaml).
   others=$(compose config --services 2>/dev/null | wc -l || true)
   # Makes the new container, then stops and removes the old one, and starts none.
-  compose up --no-start --quiet-pull broker >/dev/null 2>&1 \
-    || go_back "$current" failed update_failed "$(t "$target 버전의 컨테이너를 만들지 못했어요. $current 버전이 실행 중이고 데이터는 그대로예요." "Could not make the container of $target. $current is running and your data is unchanged.")"
+  said=$(compose up --no-start --quiet-pull broker 2>&1 >/dev/null) \
+    || go_back "$current" failed update_failed "$(t "$target 버전의 컨테이너를 만들지 못했어요${said:+ (${said##*$'\n'})}. $current 버전이 실행 중이고 데이터는 그대로예요." "Could not make the container of $target${said:+ (${said##*$'\n'})}. $current is running and your data is unchanged.")"
   # Compose leaves a container whose image and settings are the same as it is: that one is stopped for the copy.
   if is_running "$name"; then
     compose stop broker >/dev/null 2>&1 || true
@@ -1080,8 +1081,8 @@ update_server() { # update_server [release]: back up, then move to that release 
   copy_now \
     || go_back "$current" failed update_backup_failed "$(t "데이터를 백업하지 못해 업데이트하지 않았어요. $current 버전이 다시 실행 중이고 데이터는 그대로예요. 디스크 공간을 확인해 주세요: multitap status" "The data could not be backed up, so nothing was updated. $current is running again and your data is unchanged. Check the disk space: multitap status")"
   step 4 5 "$(t "새 버전 시작" "Starting the new version")"
-  started=$SECONDS
-  docker start "$name" >/dev/null 2>&1 || compose up -d --quiet-pull >/dev/null 2>&1 || true
+  started=$SECONDS said=''
+  docker start "$name" >/dev/null 2>&1 || said=$(compose up -d --quiet-pull 2>&1 >/dev/null) || true
   # They follow at once: one that uses the server's network has none until it is made anew.
   [ "$others" -lt 2 ] || compose up -d --quiet-pull >/dev/null 2>&1 || true
   trap - INT TERM
@@ -1095,7 +1096,7 @@ update_server() { # update_server [release]: back up, then move to that release 
   fi
   if [ -n "$trouble" ]; then
     warn "$(t "$trouble $current 버전으로 되돌려요." "$trouble Going back to $current.")"
-    keep_log "$name"
+    keep_log "$name" "$said"
     go_back "$current" rolled_back update_health_failed "$(t "$trouble $current 버전으로 되돌렸고 서버는 다시 실행 중이에요. $target 버전의 기록: $DIR/update-failed.log" "$trouble Went back to $current and the server is running again. The log of $target: $DIR/update-failed.log")"
   fi
   # The console can say so now; the rest is housekeeping.

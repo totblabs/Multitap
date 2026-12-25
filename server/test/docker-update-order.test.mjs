@@ -68,7 +68,7 @@ test('what fails after that brings the release before back', { skip }, t => {
   const m = machine(t), before = files(m);
   const noCopy = /The data could not be backed up, so nothing was updated\. [0-9.]+ is running again and your data is unchanged\./;
   // A copy that never ends is given up: no server may stay stopped for it.
-  for (const [extra, said] of [[{ FAKE_NO_CREATE: '1' }, /Could not make the container of 9\.9\.9\. [0-9.]+ is running and your data is unchanged\./], [{ FAKE_NO_STOP: '1' }, /The server could not be stopped, so nothing was updated\./], [{ FAKE_COPY_FAILS: '1' }, noCopy], [{ FAKE_COPY_STANDS: '1', MULTITAP_COPY_LIMIT: '2' }, noCopy]]) {
+  for (const [extra, said] of [[{ FAKE_NO_CREATE: '1' }, /Could not make the container of 9\.9\.9 \(Error response from daemon: no space left on device\)\. [0-9.]+ is running and your data is unchanged\./], [{ FAKE_NO_STOP: '1' }, /The server could not be stopped, so nothing was updated\./], [{ FAKE_COPY_FAILS: '1' }, noCopy], [{ FAKE_COPY_STANDS: '1', MULTITAP_COPY_LIMIT: '2' }, noCopy]]) {
     const failed = m.run(['update', '9.9.9'], extra);
     assert.equal(failed.status, 1, failed.out); assert.match(failed.out, said);
     assert.deepEqual(files(m), before); assert.equal(failed.state, 'running'); assert.equal(m.read('container-version').trim(), VERSION); assert.deepEqual(m.backups(), []);
@@ -113,7 +113,7 @@ test('a new version that does not stay is not kept, and what it said last is', {
   // Docker cannot start it at all (its port is taken): nobody waits three minutes for that.
   const from = lines(ended.calls).length, taken = m.run(['update', '9.9.8'], { FAKE_PORT_TAKEN: '9.9.8' });
   assert.equal(taken.status, 1, taken.out); assert.match(taken.out, /9\.9\.8 did not start\. Went back to [0-9.]+ and the server is running again\./);
-  assert.deepEqual(files(m), before); assert.equal(taken.state, 'running'); assert.equal(log(), 'log of 9.9.8\n');
+  assert.deepEqual(files(m), before); assert.equal(taken.state, 'running'); assert.equal(log(), 'Error response from daemon: address already in use\n');
   const calls = lines(taken.calls).slice(from), tried = calls.indexOf('start multitap-broker-1'), back = calls.indexOf('compose up -d');
   assert.ok(tried >= 0 && back > tried && back - tried < 8, calls.slice(tried, back + 1).join('\n'));
 });

@@ -30,13 +30,13 @@ case "$1" in
       # FAKE_PORT_TAKEN names a release whose container Docker makes and cannot start.
       up)
         if [[ " $* " = *" --no-start "* ]]; then
-          [ -z "${FAKE_NO_CREATE:-}" ] || exit 1
+          [ -z "${FAKE_NO_CREATE:-}" ] || { printf ' Container multitap-broker-1  Recreate\nError response from daemon: no space left on device\n' >&2; exit 1; }
           [ -z "${FAKE_NO_STOP:-}" ] || exit 0
           if [ "$(dotenv MULTITAP_VERSION)" != "$(cat "$F/container-version")" ]; then echo created > "$F/state"; fi
         elif [ "$(dotenv MULTITAP_VERSION)" = "${FAKE_PORT_TAKEN:-none}" ]; then echo created > "$F/state"
         else echo running > "$F/state"; fi
         dotenv MULTITAP_VERSION > "$F/container-version"; cp "$MULTITAP_DIR/.env" "$F/container.env"; cp "$MULTITAP_DIR/compose.yaml" "$F/container.compose.yaml"
-        [[ " $* " = *" --no-start "* ]] || [ "$(cat "$F/state")" = running ] ;;
+        [[ " $* " = *" --no-start "* ]] || [ "$(cat "$F/state")" = running ] || { echo 'Error response from daemon: address already in use' >&2; exit 1; } ;;
       config) echo broker; [ -z "${FAKE_OTHER_SERVICE:-}" ] || echo "$FAKE_OTHER_SERVICE" ;;
       ps) if [ "$(cat "$F/state")" = running ] || [[ " $* " != *" --status running "* ]]; then echo cid; fi ;;
       logs) if [ -f "$F/logs" ]; then cat "$F/logs"; fi ;;
@@ -64,7 +64,7 @@ case "$1" in
   # docker start <name>: the container by the name it keeps.
   start) [ "$2" = multitap-broker-1 ] && [ -z "${FAKE_NO_START:-}" ] && [ "$(cat "$F/container-version")" != "${FAKE_PORT_TAKEN:-none}" ] || exit 1; echo running > "$F/state" ;;
   # docker logs --tail <lines> <name>
-  logs) printf 'log of %s\n' "$(cat "$F/container-version")" ;;
+  logs) [ "$(cat "$F/state")" = created ] || printf 'log of %s\n' "$(cat "$F/container-version")" ;;
   # docker inspect -f <format> <id>: state, health, restart count and the image's release label.
   # A server that cannot start keeps restarting: the restart count says so at once.
   inspect)
