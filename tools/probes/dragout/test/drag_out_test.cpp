@@ -3,9 +3,11 @@
 // its button: only for a machine made for tests (MULTITAP_THROWAWAY_MACHINE=yes).
 #include "drag_out.h"
 #include <bcrypt.h>
+#include <dbghelp.h>
 #include <ole2.h>
 #include <shellapi.h>
 #include <shlobj.h>
+#include <tlhelp32.h>
 #include <windowsx.h>
 #include <wrl/client.h>
 #include <algorithm>
@@ -51,6 +53,46 @@ std::string sha256(const Bytes& bytes) {
   return text;
 }
 Bytes made(size_t size, uint8_t seed) { Bytes bytes(size); for (size_t at = 0; at < size; ++at) bytes[at] = uint8_t(at * 31 + at / 251 + seed); return bytes; }
+
+// Where every other thread of this process stands (names of exports only): for a drag that does not end.
+std::string stacks() {
+  static std::once_flag once;
+  std::call_once(once, [] { SymSetOptions(SYMOPT_DEFERRED_LOADS | SYMOPT_UNDNAME); SymInitialize(GetCurrentProcess(), nullptr, TRUE); });
+  std::string text;
+  const HANDLE all = CreateToolhelp32Snapshot(TH32CS_SNAPTHREAD, 0);
+  THREADENTRY32 entry{sizeof(entry)};
+  for (BOOL more = Thread32First(all, &entry); more; more = Thread32Next(all, &entry)) {
+    if (entry.th32OwnerProcessID != GetCurrentProcessId() || entry.th32ThreadID == GetCurrentThreadId()) continue;
+    const HANDLE thread = OpenThread(THREAD_SUSPEND_RESUME | THREAD_GET_CONTEXT | THREAD_QUERY_INFORMATION, FALSE, entry.th32ThreadID);
+    if (!thread) continue;
+    std::vector<DWORD64> places;
+    alignas(16) CONTEXT context{};
+    context.ContextFlags = CONTEXT_FULL;
+    if (SuspendThread(thread) != DWORD(-1)) {
+      if (GetThreadContext(thread, &context)) {
+        STACKFRAME64 frame{};
+        frame.AddrPC = {context.Rip, 0, AddrModeFlat};
+        frame.AddrFrame = {context.Rbp, 0, AddrModeFlat};
+        frame.AddrStack = {context.Rsp, 0, AddrModeFlat};
+        while (places.size() < 24 && StackWalk64(IMAGE_FILE_MACHINE_AMD64, GetCurrentProcess(), thread, &frame, &context, nullptr, SymFunctionTableAccess64, SymGetModuleBase64, nullptr) && frame.AddrPC.Offset) places.push_back(frame.AddrPC.Offset);
+      }
+      ResumeThread(thread);
+    }
+    CloseHandle(thread);
+    text += "\n  thread " + std::to_string(entry.th32ThreadID) + ":";
+    for (const auto place : places) {
+      alignas(SYMBOL_INFO) char room[sizeof(SYMBOL_INFO) + 256]{};
+      auto* symbol = reinterpret_cast<SYMBOL_INFO*>(room);
+      symbol->SizeOfStruct = sizeof(SYMBOL_INFO);
+      symbol->MaxNameLen = 255;
+      IMAGEHLP_MODULE64 module{sizeof(module)};
+      DWORD64 into = 0;
+      text += std::string(" ") + (SymGetModuleInfo64(GetCurrentProcess(), place, &module) ? module.ModuleName : "?") + "!" + (SymFromAddr(GetCurrentProcess(), place, &into, symbol) ? symbol->Name + ("+" + std::to_string(into)) : std::to_string(place - module.BaseOfImage));
+    }
+  }
+  CloseHandle(all);
+  return text;
+}
 
 // ---- what the files are dropped on, in a process of its own ------------------------------------------------------------------------
 void write(const fs::path& path, const std::string& text) { { std::ofstream out(path.native() + L".part", std::ios::binary); out << text; } fs::rename(path.native() + L".part", path); }
@@ -137,7 +179,8 @@ class Taker final : public IDropTarget {
   std::wstring mode_;
   fs::path folder_;
 };
-// drag_out_test target <virtual|real|none> <folder>: a window at 700,300 until <folder>\end is there.
+// drag_out_test target <virtual|real|none|accepts|bare> <folder>: a window at 700,300 until <folder>\end is there. accepts: only by
+// WM_DROPFILES; bare: it knows nothing of drags.
 int target(const std::wstring& mode, const fs::path& folder) {
   SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
   if (FAILED(OleInitialize(nullptr))) return 3;
@@ -151,7 +194,8 @@ int target(const std::wstring& mode, const fs::path& folder) {
   const HWND window = CreateWindowExW(WS_EX_TOPMOST | WS_EX_NOACTIVATE, type.lpszClassName, L"target", WS_POPUP, 700, 300, 240, 240, nullptr, nullptr, type.hInstance, nullptr);
   ShowWindow(window, SW_SHOWNOACTIVATE);
   Taker taker(mode, folder);
-  if (FAILED(RegisterDragDrop(window, &taker))) return 4;
+  if (mode == L"accepts") DragAcceptFiles(window, TRUE);
+  else if (mode != L"bare" && FAILED(RegisterDragDrop(window, &taker))) return 4;
   write(folder / L"ready.txt", "ready");
   MSG message{};
   for (const auto began = GetTickCount64(); !fs::exists(folder / L"end") && GetTickCount64() - began < 60000;) {
@@ -362,6 +406,7 @@ struct App {
   }
   bool over(const std::string& what) { return until([&] { return get<bool>([&] { return std::find(ended.begin(), ended.end(), what) != ended.end(); }); }, 20000); }
   int ups() { return get<int>([&] { return int(std::count_if(mouse.begin(), mouse.end(), [](const auto& event) { return event.first == WM_LBUTTONUP; })); }); }
+  std::string stuck() { return told() + stacks(); }
   std::string told() { std::lock_guard lock(mutex); std::string text; for (const auto& one : ended) text += one + "; "; if (refused) text += "refused " + *refused; for (const auto& [what, times] : seen) text += ", " + what + " " + std::to_string(times); return text + " | " + around(); }
   // Who has the mouse and the drag, for a step that failed.
   std::string around() {
@@ -465,7 +510,7 @@ void live(int explorers) {
     app.run([&] {
       app.press();
       move(kOutside);
-      require(into.has(L"entered.txt"), "the drag did not reach the other program: " + app.told());
+      require(into.has(L"entered.txt"), "the drag did not reach the other program: " + app.stuck());
       require(app.requests == 0, "bytes were asked for while the pointer passed by");
       require(app.count("leave") == 0, "the picture was told that the pointer left while the button is held");
       Sleep(200);
@@ -573,6 +618,21 @@ void live(int explorers) {
     });
     require(app.requests == 0, "bytes were asked for without a drop");
   }
+  for (const std::wstring mode : {L"bare", L"accepts"}) {  // Windows that know nothing of drags, or only of files on the disk.
+    Target into(mode, folder / mode);
+    App app(folder);
+    app.items = several;
+    app.run([&] {
+      app.press();
+      move(kOutside);
+      require(until([] { return DragOut::Active(); }), "no drag began: " + app.stuck());
+      Sleep(300);
+      button(false);
+      require(until([&] { return app.over("grab-1 cancelled"); }, 1), "a drag over a window that takes none did not end: " + app.stuck());
+      require(until([&] { return app.ups() == 1; }), "the picture was not told that the button is up");
+    });
+    require(app.requests == 0, "bytes were asked for without a drop");
+  }
   {  // The desktop's answer to "which files" comes late: the button is up before it.
     Target into(L"virtual", folder / L"8");
     App app(folder);
@@ -617,8 +677,14 @@ void explorer(const fs::path& folder, const std::wstring& name) {
       cabinet = find.found;
       return cabinet != nullptr;
     }, 20000), "no window of File Explorer");
-    SetWindowPos(cabinet, HWND_TOPMOST, 600, 100, 420, 600, SWP_NOACTIVATE | SWP_SHOWWINDOW);
-    Sleep(2500);
+    // It takes the place its last window had once it is ready: moved until it stays.
+    require(until([&] {
+      SetWindowPos(cabinet, HWND_TOPMOST, 600, 100, 420, 600, SWP_NOACTIVATE | SWP_SHOWWINDOW);
+      Sleep(1000);
+      const HWND under = WindowFromPoint({860, 560});
+      return under && GetAncestor(under, GA_ROOT) == cabinet;
+    }, 15000), "the folder's window does not come to its place");
+    Sleep(1000);
     const std::vector<Item> large{several[0], several[1], several[2], {L"big.bin", false, made(6'000'000, 3)}};
     App app(folder);
     app.items = large;
@@ -627,7 +693,7 @@ void explorer(const fs::path& folder, const std::wstring& name) {
       move({860, 560});
       Sleep(400);
       button(false);
-      require(app.over("grab-1 dropped"), "File Explorer did not take the files: " + app.told());
+      require(app.over("grab-1 dropped"), "File Explorer did not take the files: " + app.stuck());
       require(until([&] { std::error_code ignored; return fs::exists(shown / L"big.bin", ignored) && fs::file_size(shown / L"big.bin", ignored) == 6'000'000 && !app.get<bool>([&] { return app.offer->reading() && app.requests < 3; }); }, 30000), "the files did not arrive in the folder: " + app.told());
       Sleep(500);
     });
