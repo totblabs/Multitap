@@ -2,12 +2,12 @@
 // and new connections, in an order drawn from a seed. Every action must give pictures again in its time; a stream that
 // ends by itself, a picture that stands still and a process that keeps growing (samples.csv of run.ps1) are faults.
 // With names of actions ("again", "size,drag") only these are drawn: many more of a thing that goes wrong rarely.
-// "count" is drawn only when it is named.
+// "count" and "states" are drawn only when they are named.
 //   node soak.mjs <origin> <control> <out folder> <minutes> [seed] [names]
 import { appendFileSync, existsSync, readFileSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { execFileSync } from 'node:child_process';
-import { act, connect, now, oneDisplay, out, signIn, signOut, sleep, state, twoDisplays, until } from './viewer.mjs';
+import { act, connect, desktop, now, oneDisplay, out, signIn, signOut, sleep, state, twoDisplays, until } from './viewer.mjs';
 
 const minutes = Number(process.argv[5]), seed = Number(process.argv[6] ?? 1); if (!(minutes > 0)) throw Error('how many minutes?');
 let random = seed >>> 0; const roll = n => { random = (Math.imul(random, 1664525) + 1013904223) >>> 0; return Math.floor(random / 2 ** 32 * n); };
@@ -33,6 +33,20 @@ const actions = {
   // back with one). The desktop is at rest both times, its own screens on; the new connection after it must show pictures.
   // The server takes ten such requests a minute from one account and this makes two: one every 13 s at most.
   count: [0, async () => { await stream.stop(); await until('the session to be gone', 10_000, async () => (await state()).sessions.length === 0); await sleep(Math.max(0, countAt + 13_000 - now())); countAt = now(); const two = await twoDisplays(), one = await oneDisplay(); stream = await start(); return { twoMs: two.ms, ms: one.ms, firstPictureMs: stream.firstPictureMs }; }],
+  // What the list says of the desktop in the four seconds after its stream is ended, read every 25 ms. The apps decide
+  // from it whether the next connection may start: one asked for within a second (a setting changed in the window)
+  // must wait for the desktop, not be told that it cannot do this. Every change is kept with its time.
+  states: [0, async () => {
+    const began = now(), seen = []; let last = ''; stream.send({ type: 'session.stop' });
+    while (now() - began < 4000) {
+      const d = await desktop(), c = d.host?.capabilities ?? {};
+      const key = JSON.stringify([d.sessionCleanup?.pending === true ? d.sessionCleanup.phase ?? 'pending' : '', d.host?.connected === true, d.connectionModes?.stream ?? d.canConnect, c.streaming === true, c.virtualMonitorControl === true, c.virtualDisplayReady === true, c.interactiveSession === true, c.viewportFailureReason ?? '', c.monitors?.length ?? -1, d.display?.supported === true, d.display?.activeCount ?? -1, d.display?.stale === true, d.display?.busy === true]);
+      if (key !== last) { last = key; seen.push([Math.round(now() - began), ...JSON.parse(key)]); }
+      await sleep(25);
+    }
+    await until('the end', 8000, () => stream.closed); await until('the session to be gone', 10_000, async () => (await state()).sessions.length === 0);
+    stream = await start(); return { fields: 'ms cleanup online canStream streaming control displayReady interactive reason monitors supported count stale busy', states: seen, firstPictureMs: stream.firstPictureMs };
+  }],
 };
 const only = (process.argv[7] ?? '').split(',').filter(Boolean); for (const name of only) if (!actions[name]) throw Error(`no action ${name}`);
 const draw = Object.entries(actions).flatMap(([name, [weight]]) => Array(only.includes(name) ? weight || 1 : only.length ? 0 : weight).fill(name));

@@ -5151,6 +5151,14 @@ class AppLocalizationsEn extends AppLocalizations {
       'No desktop can send the wake signal for the server right now.';
 
   @override
+  String get localPcsHostTooOldWake =>
+      'The local PC\'s Host is too old. Start the PC by hand once and update its Host.';
+
+  @override
+  String get serverDoesntKnowLocalPcsNetwork =>
+      'The server doesn\'t know the local PC\'s network yet. Start it by hand once, wired to the network.';
+
+  @override
   String get localPcMustConnectedBy =>
       'The local PC must be connected by wired Ethernet.';
 

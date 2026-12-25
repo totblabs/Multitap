@@ -314,6 +314,31 @@ int countRpcCases(){
     require(parsed&&!parsed->ok&&parsed->stage==8&&parsed->error==1&&parsed->foreignCount==1&&parsed->displaysReturned&&parsed->restored&&!parsed->stateKept&&!parsed->consoleIdentified,"Count diagnostic did not round-trip");
     auto bad=packet;std::get<Json::Object>(bad.value)["ok"].value=true;require(!parseDisplayV2CountDiagnostic(bad),"An ok result with a failure stage was accepted");
     auto extra=packet;std::get<Json::Object>(std::get<Json::Object>(extra.value)["v2"].value)["text"].value=std::string("free text");require(!parseDisplayV2CountDiagnostic(extra),"Free text in the count diagnostic was accepted");++passed;}
+  // A failed capture check says what it last saw; a layout that did not
+  // settle keeps error 0, and another stage never takes the look.
+  {DisplayV2CaptureLook look;require(displayV2CaptureCode(look)==1'100'000,"A look that failed is not told as one");
+    look.read=true;look.deviceReady=true;look.standby=true;look.monitors=1;require(displayV2CaptureCode(look)==1'001'010,"A right look is packed wrongly");
+    look.standby=false;look.active=true;look.standbyMiss=3;look.error="native_display_topology_mismatch";require(displayV2CaptureCode(look)==1'030'113,"An owned output that came on is packed wrongly");
+    look.active=false;look.standbyMiss=5;look.monitors=0;require(displayV2CaptureCode(look)==1'050'003,"No other display on is packed wrongly");
+    look=DisplayV2CaptureLook{};look.read=true;require(displayV2CaptureCode(look)%10==1,"A device that is not ready is not told");
+    look.deviceReady=true;look.error="native_display_snapshot_invalid";require(displayV2CaptureCode(look)%10==2,"A snapshot that was not usable is not told");
+    look.error="native_display_configuration_untrusted";require(displayV2CaptureCode(look)%10==4,"An untrusted configuration is not told");
+    look.error="no_interactive_session";require(displayV2CaptureCode(look)%10==5,"Another session is not told");
+    look.error="native_display_activation_pending";look.pending=true;require(displayV2CaptureCode(look)%10==6,"A pending change is not told");
+    look.error="native_topology_recovery_required";look.recovery=true;require(displayV2CaptureCode(look)%10==7,"A needed recovery is not told");
+    look.recovery=false;look.error="native_display_not_ready";require(displayV2CaptureCode(look)%10==8,"A state that is not ready is not told");
+    look.error="something_else";require(displayV2CaptureCode(look)%10==9,"Another reason is not told");
+    look.error.clear();look.pending=false;look.standbyMiss=42;look.monitors=64;require(displayV2CaptureCode(look)==1'090'090,"Large values are not bounded");
+    DisplayV2Result capture;capture.stage=displayV2Stage::verify;capture.reason="display_v2_capture_unavailable";
+    require(displayV2CountDiagnostic(capture,1'030'113).error==1'030'113&&displayV2CountDiagnostic(capture).error==0,"The capture check's look is not the row's error");
+    DisplayV2Result unsettled;unsettled.stage=displayV2Stage::verify;unsettled.reason="display_v2_verify_failed";
+    require(displayV2CountDiagnostic(unsettled,1'030'113).error==0,"A layout that did not settle took a capture look");
+    DisplayV2Result applied;applied.stage=displayV2Stage::apply;applied.error=87;applied.reason="display_v2_capture_unavailable";
+    require(displayV2CountDiagnostic(applied,1'030'113).error==87,"Another stage took a capture look");
+    DisplayV2Result fine;fine.ok=true;require(displayV2CountDiagnostic(fine,1'030'113).error==0,"A count that worked carries an error");
+    const auto value=displayV2CountDiagnostic(capture,1'030'113);
+    const auto packet=JsonParser::parse(R"({"type":"worker.display.result","ok":false,"nativeStage":)"+std::to_string(value.stage)+",\"nativeError\":"+std::to_string(value.error)+displayV2CountDiagnosticFields(value)+'}');
+    const auto parsed=parseDisplayV2CountDiagnostic(packet);require(parsed&&parsed->stage==7&&parsed->error==1'030'113,"The look did not round-trip to the service");++passed;}
   return passed;
 }
 }

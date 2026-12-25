@@ -165,10 +165,51 @@ struct DisplayV2CountDiagnostic {
   bool ok=false;uint32_t stage=0,error=0,foreignCount=0;
   bool consoleIdentified=false,displaysReturned=false,restored=false,stateKept=false;
 };
-inline DisplayV2CountDiagnostic displayV2CountDiagnostic(const DisplayV2Result& result){
+// The last look of the capture check after a count change that never saw the
+// new outputs (stage 7, "display_v2_capture_unavailable"). Until Host 1.1.99
+// that failure and a layout that did not settle were both written as stage 7,
+// error 0, and a failure seen once on a new installation (2026-12-25) could
+// not be told apart or explained. The look goes into the row's error as
+// decimal places, left to right:
+//   1  a capture check (never 0, so it differs from "did not settle")
+//   1  the look itself failed (no state was read)
+//   the standby miss (nativeStandbyMiss: 3 an owned output on, 4 an owned
+//      output not available, 5 no other display on, ...)
+//   1  standby was seen      1  an owned output was on
+//   how many outputs the state listed (9 = more)
+//   what the state said: 0 nothing, 1 device not ready, 2 the service's
+//      snapshot not usable, 3 the layout did not match, 4 configuration not
+//      trusted, 5 not the console's session, 6 a change pending, 7 recovery
+//      needed, 8 not ready, 9 another reason.
+// 1001010 is a look that was right in all of this (standby, one output): then
+// only a size differed.
+struct DisplayV2CaptureLook {
+  bool read=false,deviceReady=false,standby=false,active=false,pending=false,recovery=false;
+  uint32_t standbyMiss=0;size_t monitors=0;std::string error;
+};
+inline uint32_t displayV2CaptureCode(const DisplayV2CaptureLook& look){
+  uint32_t state=0;
+  if(look.read){
+    if(!look.deviceReady)state=1;
+    else if(look.error=="native_display_snapshot_invalid")state=2;
+    else if(look.error=="native_display_topology_mismatch")state=3;
+    else if(look.error=="native_display_configuration_untrusted")state=4;
+    else if(look.error=="interactive_console_required"||look.error=="no_interactive_session"||look.error=="administrator_required")state=5;
+    else if(look.error=="native_display_change_pending"||look.error=="native_display_activation_pending")state=6;
+    else if(look.recovery)state=7;
+    else if(look.error=="native_display_not_ready")state=8;
+    else if(!look.error.empty())state=9;
+    else if(look.pending)state=6;
+  }
+  return 1'000'000u+(look.read?0u:100'000u)+std::min<uint32_t>(look.standbyMiss,9)*10'000u+(look.standby?1'000u:0u)+(look.active?100u:0u)+uint32_t(std::min<size_t>(look.monitors,9))*10u+state;
+}
+// [captureLook]: displayV2CaptureCode of the count's capture check, 0 when it
+// passed or was not reached.
+inline DisplayV2CountDiagnostic displayV2CountDiagnostic(const DisplayV2Result& result,uint32_t captureLook=0){
   DisplayV2CountDiagnostic value;value.ok=result.ok;
   value.stage=result.ok?0:std::min<uint32_t>(result.stage?result.stage:displayV2Stage::internal,displayV2Stage::internal);
   value.error=result.ok?0:value.stage==displayV2Stage::foreign?result.foreignDifference:uint32_t(result.error);
+  if(!result.ok&&value.stage==displayV2Stage::verify&&result.reason=="display_v2_capture_unavailable"&&captureLook)value.error=captureLook;
   value.foreignCount=std::min<uint32_t>(result.foreignBefore,64);value.consoleIdentified=result.consoleIdentified;value.displaysReturned=result.displaysReturned;
   value.restored=result.restore&&(result.restore->outcome==DisplayV2Outcome::restored||result.restore->outcome==DisplayV2Outcome::consoleOnly);
   value.stateKept=result.stateKept;return value;

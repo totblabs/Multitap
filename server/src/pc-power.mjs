@@ -234,11 +234,13 @@ export class PcPower {
     if (adapters && this.store.db.prepare("SELECT 1 FROM desktops WHERE id=? AND kind='pc'").get(id)) {
       this.store.db.prepare('INSERT INTO pc_wake(desktop_id,host_id,adapters,reported_at) VALUES(?,?,?,?) ON CONFLICT(desktop_id) DO UPDATE SET host_id=excluded.host_id,adapters=excluded.adapters,reported_at=excluded.reported_at')
         .run(id, host.identity.id, JSON.stringify(adapters), this.now());
-      // The PC's own networks stay as last named while a hello names none: what a Host reads in the moment its
-      // adapter is down (going to sleep, a cable out) must not make the PC one that cannot be started. Until a
-      // first network is named, '[]' marks that this Host tells them.
-      if (relay) this.store.db.prepare(relay.own.length ? 'UPDATE pc_wake SET networks=? WHERE desktop_id=?' : "UPDATE pc_wake SET networks=? WHERE desktop_id=? AND networks=''").run(JSON.stringify(relay.own), id);
     }
+    // The PC's own networks stay as last named while a hello names none: what a Host reads in the moment its
+    // adapter is down (going to sleep, a cable out) must not make the PC one that cannot be started. Until a
+    // first network is named, '[]' marks that this Host tells them. The mark is written also when this hello
+    // carries no adapter list (they could not be read now): a row left by an older Host would otherwise go on
+    // reading as "its Host is from before wake-relay-v1". Only a PC has a row; for a VM this changes nothing.
+    if (relay) this.store.db.prepare(relay.own.length ? 'UPDATE pc_wake SET networks=? WHERE desktop_id=?' : "UPDATE pc_wake SET networks=? WHERE desktop_id=? AND networks=''").run(JSON.stringify(relay.own), id);
     // The Host tells its networks again when they change, only to a broker that said it reads them.
     if (relay) this.relay.send(host.ws, { type: 'host.wake.ready', protocol: wakeRelayProtocol });
     this.changed();
@@ -313,12 +315,15 @@ export class PcPower {
   // or nobody ('none': 켜기 would end as wake_send_failed, and a client can say
   // so before asking). The address itself goes only to the administrator
   // console and to such a Host, which broadcasts it on the PC's own network.
+  // wakeNetwork, only beside 'none': why nobody would send, as what the PC told of its own network ('known': no
+  // connected Host is on it now; 'none': its Host has named no network yet; 'untold': its Host is from before
+  // wake-relay-v1). A state only, never a network key.
   listView(desktopId, actor) {
     const online = this.relay.hostConnected(desktopId), host = this.relay.hosts.get(desktopId), operation = this.operations.get(desktopId);
     const wake = this.adapters(desktopId).length > 0;
     const actions = online ? hostActions.filter(action => host.pcPower?.has(action)) : wake ? ['start'] : [];
     const wakeSender = !wake ? null : !this.blocked() ? 'server' : this.relays(desktopId).length ? 'host' : 'none';
-    return { protocol: pcPowerProtocol, actions, wake, ...(wakeSender ? { wakeSender } : {}), busy: active(operation), ...(operation && operation.actor === actor ? { task: this.taskPublic(operation) } : {}) };
+    return { protocol: pcPowerProtocol, actions, wake, ...(wakeSender ? { wakeSender } : {}), ...(wakeSender === 'none' ? { wakeNetwork: this.network(desktopId) } : {}), busy: active(operation), ...(operation && operation.actor === actor ? { task: this.taskPublic(operation) } : {}) };
   }
   // The VM power answer's shape (power, powerTask, powerBusy, canForceStop).
   view(desktopId, actor, operation = this.operations.get(desktopId)) {

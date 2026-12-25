@@ -16,10 +16,13 @@ const hostUpdatePollInterval = Duration(seconds: 2);
 /// done in Proxmox, or one Windows was late for, is off for a few seconds.
 const desktopOffAfter = Duration(seconds: 15);
 
-/// Display states a Host passes through while it restores its outputs after
-/// its connection to the relay was lost (stream stop, console restore, fresh
-/// probe). States that need the user (locked, login, console, administrator,
-/// configuration, verification, restart) are never waited for.
+/// Display states a Host passes through while it works on its own outputs:
+/// after its connection to the relay was lost (stream stop, console restore,
+/// fresh probe), in the second after it ended a stream (its outputs are
+/// switched off and for about half a second it lists none), and in the
+/// seconds after its service started. States that need the user (locked,
+/// login, console, administrator, configuration, verification, restart) are
+/// never waited for.
 bool streamPreparationTransient(StreamPreparation? value) =>
     value == null ||
     value == StreamPreparation.maintenance ||
@@ -186,14 +189,17 @@ Future<DesktopMachine> waitForStreamDisplayControl(
                     value.interactiveSession != false &&
                     value.status != MachineStatus.poweredOff &&
                     !value.powerBusy &&
-                    (recovering
-                        ? streamPreparationTransient(value.streamPreparation)
-                        : !value.display.busy &&
-                              (value.streamPreparation == null ||
-                                  value.streamPreparation ==
-                                      StreamPreparation.maintenance ||
-                                  value.streamPreparation ==
-                                      StreamPreparation.checking)));
+                    // Every wait outwaits a Host that is working on its
+                    // display, not only a recovering one: a connection asked
+                    // for 0.9 s after this window's own stream ended (a
+                    // setting changed in the window, 2026-12-24) met the
+                    // Host's half second without outputs, and one asked for
+                    // as a restarted desktop came back met its first seconds;
+                    // both failed at once as display_not_supported and
+                    // connected a second later. A count somebody is changing
+                    // is not waited for here: that request says display_busy.
+                    (recovering || !value.display.busy) &&
+                    streamPreparationTransient(value.streamPreparation));
 
   var latest = machine;
   BrokerException? gatewayFailure;
@@ -315,7 +321,9 @@ Future<DesktopMachine> waitForStreamDisplayControl(
   BrokerException timedOut() =>
       gatewayFailure ??
       BrokerException(
-        machine.sessionCleanup.pending
+        // By the last read: a cleanup that ended while this waited is not
+        // what the wait ran out on.
+        latest.sessionCleanup.pending
             ? 'session_cleanup_pending'
             : updatePending(latest)
             ? 'host_update'
@@ -332,6 +340,15 @@ Future<DesktopMachine> waitForStreamDisplayControl(
                   latest.canConfigureDisplays &&
                   !latest.independentDisplayStreaming
             ? 'track_streaming_unavailable'
+            // A wait of its own that ran out on a Host still working on its
+            // display says what the list says of that Host (a display that
+            // stays not ready, a repair that is needed), not that it is
+            // being set up. A recovering window keeps its own text.
+            : !recovering &&
+                  latest.hostOnline == true &&
+                  (latest.streamPreparation == StreamPreparation.display ||
+                      latest.streamPreparation == StreamPreparation.recovery)
+            ? streamDisplayRefusal(latest).code
             : 'host_maintenance',
         409,
       );
@@ -417,6 +434,67 @@ Future<void> askWhileRecovering(
 bool singleStreamDisplayReady(DesktopMachine machine) =>
     streamDisplayCountReady(machine, 1);
 
+/// Why a desktop whose Host is connected offers no monitor count now, as the
+/// failure its connection ends with, in the broker's order for a Host it
+/// refuses a stream to (relay unavailableReason): setting up, nobody signed
+/// in, no virtual display ready, not streaming for another reason. Nobody
+/// signed in comes before the display: a Host without an unlocked Windows
+/// session reads no display at all and reports it not ready too, and the way
+/// in is the Console, which only that answer offers. Only a Host that could
+/// stream and still offers no count is one without count control; saying
+/// that of the others sent people to a wrong cause.
+BrokerException streamDisplayRefusal(DesktopMachine machine) {
+  if (machine.streamPreparation == StreamPreparation.maintenance) {
+    return const BrokerException('host_maintenance', 409);
+  }
+  if (machine.interactiveSession == false) {
+    return const BrokerException('no_interactive_session', 409);
+  }
+  if (machine.virtualDisplayReady == false) {
+    return const BrokerException('virtual_display_required', 409);
+  }
+  if (machine.status != MachineStatus.ready) {
+    return const BrokerException('streaming_unavailable', 409);
+  }
+  return const BrokerException('display_not_supported');
+}
+
+/// What the list said of a desktop when its connection could not be
+/// prepared, as one number for that row (streamEnd, `error`): the two
+/// failures of 2026-12-24 left nothing to tell which state they had met.
+/// Decimal places, left to right:
+///   1  always (so a state is never 0)
+///   the Host: 0 not said, 1 connected, 2 away
+///   somebody signed in to Windows: 0 not said, 1 yes, 2 no
+///   a virtual display ready: 0 not said, 1 yes, 2 no
+///   two places, a sum: 1 count control offered, 2 the list's display entry
+///      supported, 4 that entry stale, 8 a count being changed, 16 the
+///      earlier connection still being cleaned up, 32 a power task running
+///   two places: 00 the Host states nothing, else 1 + the index of its state
+///      in [StreamPreparation] (01 restart ... 09 recovery, 10 display,
+///      13 maintenance, 14 checking)
+int desktopStateCode(DesktopMachine machine) {
+  int said(bool? value) => value == null
+      ? 0
+      : value
+      ? 1
+      : 2;
+  final flags =
+      (machine.virtualMonitorControl ? 1 : 0) +
+      (machine.display.supported ? 2 : 0) +
+      (machine.display.stale ? 4 : 0) +
+      (machine.display.busy ? 8 : 0) +
+      (machine.sessionCleanup.pending ? 16 : 0) +
+      (machine.powerBusy ? 32 : 0);
+  final preparation = machine.streamPreparation;
+  return 10000000 +
+      said(machine.hostOnline) * 1000000 +
+      said(machine.interactiveSession) * 100000 +
+      said(machine.virtualDisplayReady) * 10000 +
+      flags * 100 +
+      (preparation == null ? 0 : preparation.index + 1);
+}
+
 bool streamDisplayCountReady(DesktopMachine machine, int count) =>
     !machine.sessionCleanup.pending &&
     (count == 1 || count == 2) &&
@@ -462,9 +540,10 @@ Future<DesktopMachine> prepareStreamDisplayCount(
           : null,
     );
   }
-  if (!machine.virtualMonitorControl ||
-      !machine.display.supported ||
-      configure == null) {
+  if (!machine.virtualMonitorControl || !machine.display.supported) {
+    throw streamDisplayRefusal(machine);
+  }
+  if (configure == null) {
     throw const BrokerException('display_not_supported');
   }
   final fresh = await configure(count).timeout(
