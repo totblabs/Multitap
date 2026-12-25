@@ -633,6 +633,42 @@ void live(int explorers) {
     });
     require(app.requests == 0, "bytes were asked for without a drop");
   }
+  for (const bool drop : {false, true}) {  // A command window, whose program does not look after its window itself.
+    STARTUPINFOW start{sizeof(start)};
+    start.dwFlags = STARTF_USEPOSITION | STARTF_USESHOWWINDOW;
+    start.wShowWindow = SW_SHOWNOACTIVATE;
+    start.dwX = 640;
+    start.dwY = 260;
+    wchar_t title[] = L"drag-out-command", line[] = L"conhost.exe cmd.exe /k title drag-out-command";
+    start.lpTitle = title;
+    PROCESS_INFORMATION info{};
+    require(CreateProcessW(nullptr, line, nullptr, nullptr, FALSE, CREATE_NEW_CONSOLE, nullptr, nullptr, &start, &info), "no command window");
+    CloseHandle(info.hThread);
+    HWND window = nullptr;
+    const bool there = until([&] { window = FindWindowW(L"ConsoleWindowClass", nullptr); return window && IsWindowVisible(window) && GetWindowTextLengthW(window) > 0 && (window = FindWindowW(nullptr, L"drag-out-command")) != nullptr; }, 15000);
+    if (there) { SetWindowPos(window, HWND_TOPMOST, 640, 260, 500, 400, SWP_NOACTIVATE | SWP_SHOWWINDOW); Sleep(500); }
+    App app(folder);
+    app.items = several;
+    app.withReal = drop;
+    std::exception_ptr failure;
+    try {
+      require(there && WindowFromPoint(kOutside) == window, "the command window is not there");
+      app.run([&] {
+        app.press();
+        move(kOutside);
+        require(until([] { return DragOut::Active(); }), "no drag began: " + app.stuck());
+        Sleep(300);
+        button(false);
+        require(until([&] { return app.get<bool>([&] { return !app.ended.empty(); }); }, 20000), "a drag over a command window did not end: " + app.stuck());
+        require(until([&] { return app.ups() == 1; }), "the picture was not told that the button is up");
+      });
+      std::cout << "over a command window" << (drop ? ", real files" : "") << ": " << app.told() << "\n";
+    } catch (...) { failure = std::current_exception(); }
+    PostMessageW(window, WM_CLOSE, 0, 0);
+    if (WaitForSingleObject(info.hProcess, 3000) != WAIT_OBJECT_0) TerminateProcess(info.hProcess, 1);
+    CloseHandle(info.hProcess);
+    if (failure) std::rethrow_exception(failure);
+  }
   {  // The desktop's answer to "which files" comes late: the button is up before it.
     Target into(L"virtual", folder / L"8");
     App app(folder);
