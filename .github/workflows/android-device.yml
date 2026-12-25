@@ -19,6 +19,10 @@ on:
         description: Android API levels
         type: string
         default: '[28, 31, 34, 36]'
+      steps:
+        description: Only these steps, with commas (install,open,server,signIn,connect first); empty runs them all
+        type: string
+        default: ''
   push:
     branches: ['android-device-*']
 
@@ -101,6 +105,7 @@ jobs:
           API: ${{ matrix.api }}
           IMAGE: ${{ matrix.api < 30 && 'default' || 'google_apis' }}
           MULTITAP_THROWAWAY_MACHINE: 'yes'
+          STEPS: ${{ inputs.steps }}
         run: bash tools/android-device-qa/emulator.sh app.apk device
       - name: Results
         if: always()
