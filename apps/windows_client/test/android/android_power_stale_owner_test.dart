@@ -69,9 +69,20 @@ BrokerDesktop _offlinePc({
   ),
 );
 
-class _Broker extends FakeBroker implements SessionRenewalBrokerApi {
+class _Broker extends FakeBroker
+    implements SessionRenewalBrokerApi, PowerDiagnosticsBrokerApi {
   _Broker(super.inventory, this.clock);
   final _Clock clock;
+
+  /// Power actions the app refused without asking: (desktop, action, code).
+  final refused = <(String, String, String)>[];
+  @override
+  void recordPowerRefused(
+    String token,
+    String desktopId,
+    String action,
+    String code,
+  ) => refused.add((desktopId, action, code));
   final requests = <_PowerCall>[];
   final polls = <_PowerCall>[];
   final logins = <BrokerSession>[];
@@ -390,6 +401,8 @@ void main() {
       findsOneWidget,
     );
     expect(broker.requests, isEmpty, reason: 'Nothing is sent.');
+    // The press leaves one record with why (it reaches no server route).
+    expect(broker.refused, [(_pcId, 'start', 'pc_wake_host_old')]);
     await _tap(tester, find.byKey(const Key('pc-wake-help-close')));
     expect(tester.takeException(), isNull);
   });

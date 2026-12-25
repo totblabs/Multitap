@@ -78,6 +78,7 @@
 #include "gpu_h264.hpp"
 #include "stream_refresh.hpp"
 #include "refresh_ceiling_store.hpp"
+#include "host_awake_store.hpp"
 #include <dxgi1_4.h>
 #include "qemu_console.hpp"
 #include "qemu_console_protocol.hpp"
@@ -3692,6 +3693,8 @@ inline void WINAPI serviceMain(DWORD, LPWSTR*) {
     if(!qaService)resetServer=std::make_unique<NativeRecoveryResetServer>([&](HANDLE pipe,const Json& request){std::lock_guard lock(bridgeLifetime);return performNativeRecoveryReset(pipe,request,bridge.get(),nativeDisplay);},nativeResetClientAllowed);
 #endif
     reportService(SERVICE_RUNNING);recordHostEvent("serviceState",{{"running",1}});
+    // host-awake-v1: a saved "절전하지 않기" holds from here on, whether a broker is connected or not.
+    if(!qaService)try{serviceHostAwake().start();}catch(...){ }
     // hostAction 299: the service could not set its own failure actions (fixed record, ok:false only).
     if(!qaService)if(const DWORD recovery=ensureServiceRecovery())recordHostEvent("hostAction",{{"action",uint32_t(299)},{"ok",false},{"error",uint32_t(recovery)}});
 #if defined(MULTITAP_NATIVE_DISPLAY) && defined(MULTITAP_PRIVATE_SIGNIN_DIAGNOSTIC_TRIAL)
@@ -3773,13 +3776,15 @@ inline void WINAPI serviceMain(DWORD, LPWSTR*) {
 #ifdef MULTITAP_NATIVE_DISPLAY
           if(privateDiagnostics)bridge->diagnosticActivity(privateDiagnostics->busyFlag());
 #endif
-        } agent = std::make_unique<Agent>([](const auto&) {}, bridge.get(),AgentBridge::Send{},&brokerStatus); {const auto* active=bridge.get();agent->enableHostUpdate([active](const std::wstring& origin){return serviceHostUpdateEnvironment(origin,[active]{return active->hostUpdateSessionActive();});});agent->enableHostPower(serviceHostPowerEnvironment);} agent->onMachineChanged([held=credentials]{try{(void)holdCopiedCredentials(held);}catch(...){ }serviceConfigurationChanges.request(hostServiceReloadControl);SetEvent(serviceChangeEvent);}); agent->start(credentials); loaded = true; boot.mark(BootStage::config); }else brokerStatus.waiting(); } catch (...) {try{releaseConnection();}catch(...){ }brokerStatus.waiting("credentials_unavailable");} }
+        } agent = std::make_unique<Agent>([](const auto&) {}, bridge.get(),AgentBridge::Send{},&brokerStatus); {const auto* active=bridge.get();agent->enableHostUpdate([active](const std::wstring& origin){return serviceHostUpdateEnvironment(origin,[active]{return active->hostUpdateSessionActive();});});agent->enableHostPower([]{auto environment=serviceHostPowerEnvironment();environment.awake=[]{return serviceHostAwake().active();};environment.setAwake=[](bool on){return serviceHostAwake().set(on);};return environment;});} agent->onMachineChanged([held=credentials]{try{(void)holdCopiedCredentials(held);}catch(...){ }serviceConfigurationChanges.request(hostServiceReloadControl);SetEvent(serviceChangeEvent);}); agent->start(credentials); loaded = true; boot.mark(BootStage::config); }else brokerStatus.waiting(); } catch (...) {try{releaseConnection();}catch(...){ }brokerStatus.waiting("credentials_unavailable");} }
       loopPart(ServiceLoopPart::connection);
       loopGuard.run(ServiceLoopStep::maintenance,[&]{if(catalogMaintenance&&catalogMaintenance->changed()&&bridge)bridge->maintenanceChanged();});loopPart(ServiceLoopPart::maintenance);
       loopGuard.run(ServiceLoopStep::profileRecovery,[&]{if(bridge)bridge->recoverPendingStreamProfile();});loopPart(ServiceLoopPart::profileRecovery);
       loopGuard.run(ServiceLoopStep::displayV2Recovery,[&]{if(bridge)bridge->recoverDisplayV2();});loopPart(ServiceLoopPart::displayV2Recovery);
       loopGuard.run(ServiceLoopStep::displayAdapters,[&]{if(bridge)bridge->maintainDisplayAdapters();});loopPart(ServiceLoopPart::displayAdapters);
       loopGuard.run(ServiceLoopStep::renderObservation,[&]{renderObservation.post(bridge&&bridge->streaming(),GetTickCount64());});loopPart(ServiceLoopPart::renderObservation);
+      // host-awake-v1: Host settings wrote the choice and told the service (control 129); read with or without a broker.
+      if(serviceConfigurationChanges.takeSettingsRequest())try{serviceHostAwake().reload();}catch(...){ }
       loopGuard.run(ServiceLoopStep::capabilities,[&]{if(agent&&bridge){const bool changed=bridge->readinessChanged(),requested=serviceConfigurationChanges.takeCapabilitiesRequest();if(requested)bridge->refreshDeviceObservations();if(changed||requested)agent->announceCapabilities();if(boot.window(GetTickCount64()))bridge->bootProbe();}});loopPart(ServiceLoopPart::capabilities);
       if(const auto record=boot.take(GetTickCount64()))recordBootTimeline(*record);
       {const auto now=GetTickCount64();loopPass.part(ServiceLoopPart::boot,now);if(const auto slow=loopPass.ended(now))if(const auto row=heldPass.held(slow->passMs,now,slow->partMs,uint32_t(slow->part)))recordHeld(HeldStage::loopPass,*row);}

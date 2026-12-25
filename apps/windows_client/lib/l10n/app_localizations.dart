@@ -8262,7 +8262,7 @@ abstract class AppLocalizations {
   /// No description provided for @serverHasntReceivedLocalPcs.
   ///
   /// In ko, this message translates to:
-  /// **'서버가 이 로컬 PC의 랜카드 정보를 아직 받지 못했어요.'**
+  /// **'서버가 로컬 PC의 랜카드 정보를 아직 받지 못했어요.'**
   String get serverHasntReceivedLocalPcs;
 
   /// No description provided for @wakeSignalWasSentBut.
@@ -19958,6 +19958,96 @@ abstract class AppLocalizations {
   /// In ko, this message translates to:
   /// **'자동은 PC가 그리는 속도에 맞춰 {top} fps까지 올려요.'**
   String frameRateLearnedHint(Object top);
+
+  /// No description provided for @keepAwake.
+  ///
+  /// In ko, this message translates to:
+  /// **'절전하지 않기'**
+  String get keepAwake;
+
+  /// No description provided for @keepAwakeIsOn.
+  ///
+  /// In ko, this message translates to:
+  /// **'{name}: 스스로 절전하지 않아요.'**
+  String keepAwakeIsOn(Object name);
+
+  /// No description provided for @keepAwakeIsOff.
+  ///
+  /// In ko, this message translates to:
+  /// **'{name}: Windows 설정대로 절전해요.'**
+  String keepAwakeIsOff(Object name);
+
+  /// No description provided for @couldntChangeKeepAwake.
+  ///
+  /// In ko, this message translates to:
+  /// **'절전하지 않기를 바꾸지 못했어요. PC가 켜져 있는지 확인하세요.'**
+  String get couldntChangeKeepAwake;
+
+  /// No description provided for @pcCouldntChangeKeepAwake.
+  ///
+  /// In ko, this message translates to:
+  /// **'PC가 절전하지 않기를 바꾸지 못했어요. 잠시 뒤 다시 해 보세요.'**
+  String get pcCouldntChangeKeepAwake;
+
+  /// No description provided for @keepAwakeHostHint.
+  ///
+  /// In ko, this message translates to:
+  /// **'켜 두면 PC가 스스로 절전에 들어가지 않아 밖에서 계속 연결할 수 있어요. Windows 전원 설정은 바꾸지 않아요.'**
+  String get keepAwakeHostHint;
+
+  /// No description provided for @keepAwakeTurnOn.
+  ///
+  /// In ko, this message translates to:
+  /// **'켜기'**
+  String get keepAwakeTurnOn;
+
+  /// No description provided for @keepAwakeTurnOff.
+  ///
+  /// In ko, this message translates to:
+  /// **'끄기'**
+  String get keepAwakeTurnOff;
+
+  /// No description provided for @turningKeepAwakeOn.
+  ///
+  /// In ko, this message translates to:
+  /// **'절전하지 않기를 켜는 중'**
+  String get turningKeepAwakeOn;
+
+  /// No description provided for @turningKeepAwakeOff.
+  ///
+  /// In ko, this message translates to:
+  /// **'절전하지 않기를 끄는 중'**
+  String get turningKeepAwakeOff;
+
+  /// No description provided for @keepAwakeTurnedOn.
+  ///
+  /// In ko, this message translates to:
+  /// **'절전하지 않기를 켰어요. PC가 스스로 절전에 들어가지 않아요.'**
+  String get keepAwakeTurnedOn;
+
+  /// No description provided for @keepAwakeTurnedOff.
+  ///
+  /// In ko, this message translates to:
+  /// **'절전하지 않기를 껐어요. Windows 설정대로 절전해요.'**
+  String get keepAwakeTurnedOff;
+
+  /// No description provided for @keepAwakeSavedAppliesLater.
+  ///
+  /// In ko, this message translates to:
+  /// **'저장했어요. Host 서비스가 다시 시작되면 적용돼요.'**
+  String get keepAwakeSavedAppliesLater;
+
+  /// No description provided for @couldntSaveKeepAwake.
+  ///
+  /// In ko, this message translates to:
+  /// **'절전하지 않기를 저장하지 못했어요. 다시 해 보세요.'**
+  String get couldntSaveKeepAwake;
+
+  /// No description provided for @keepAwakeHint.
+  ///
+  /// In ko, this message translates to:
+  /// **'PC가 켜져 있을 때 전원 메뉴에서 ‘절전하지 않기’를 켜 두면 스스로 절전하지 않아요.'**
+  String get keepAwakeHint;
 }
 
 class _AppLocalizationsDelegate

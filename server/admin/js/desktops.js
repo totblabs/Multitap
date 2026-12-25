@@ -212,6 +212,12 @@ export function wakeFacts(wake) {
   const unsent = ready && wake.route && !wake.route.server && !wake.route.relays;
   return el('span', { class: 'wake-fact', title }, `${unsent ? t(wake.route.network === 'known' ? 'desktops.wakeNoRelay' : wake.route.network === 'none' ? 'desktops.wakeNoOwn' : 'desktops.wakeNoNetwork') : ready ? t('desktops.wakeReady') : t('desktops.wakeOff')} · ${wake.adapters.map(a => a.mac).join(', ')}`);
 }
+// 절전하지 않기 of a local PC (desktop.awake, host-awake-v1): 켜짐 or 꺼짐 while the PC is on and its Host can
+// hold it; otherwise nothing is known now. It is changed in the app's power menu; the title says so.
+export function awakeFact(awake) {
+  return el('span', { class: 'awake-fact', title: t(awake === true ? 'desktops.awakeOnTitle' : awake === false ? 'desktops.awakeOffTitle' : 'desktops.awakeUnknownTitle') },
+    t(awake === true ? 'desktops.awakeOn' : awake === false ? 'desktops.awakeOff' : 'desktops.awakeUnknown'));
+}
 // 화면 보기 (Console) opens the VM's own screen in the browser Console, which
 // serves the VMs assigned to the account that signs in there.
 function consoleLink(ctx, desktop, cls = 'primary') {
@@ -393,7 +399,7 @@ function moreTab(ctx, desktop) {
       el('div', { class: 'perf-list' }, stats.map((session, index) => { const head = sessionHeadline(session, desktop);
         return el('details', { class: 'perf-session', 'data-keep-open': 'perf:' + (session.sessionId ?? index), open: index === 0 }, el('summary', {}, el('span', { class: 'perf-title' }, el('strong', {}, session.account ?? t('common.71')), el('small', {}, head.meta)), metricRow(head.s)), sessionDetail(session)); })))
     : el('p', { class: 'field-hint' }, t('desktops.97'));
-  return [vm ? displayPanel(ctx, desktop) : facts([[t('desktops.98'), wakeFacts(desktop.wake)], [t('desktops.99'), el('span', { title: t('desktops.100') }, t('desktops.consoleNone'))]], 'form-table'),
+  return [vm ? displayPanel(ctx, desktop) : facts([[t('desktops.98'), wakeFacts(desktop.wake)], [t('desktops.awake'), awakeFact(desktop.awake)], [t('desktops.99'), el('span', { title: t('desktops.100') }, t('desktops.consoleNone'))]], 'form-table'),
     devicePanel(ctx, desktop), perfPanel];
 }
 // The window of one desktop (dom.js detailWindow): its tabs and the actions of its bar.

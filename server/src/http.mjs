@@ -1009,6 +1009,22 @@ export async function buildServer({ store, vault, proxmox = new Proxmox(), publi
         }
         throw new HttpError(405, 'method_not_allowed');
       }
+      // host-awake-v1 (pc-power.mjs): 절전하지 않기 of an approved PC that is on, by the assignment rule of its power.
+      const awakeMatch = /^\/api\/v1\/desktops\/([^/]+)\/power\/awake$/.exec(path);
+      if (awakeMatch) {
+        let id; try { id = desktopId(decodeURIComponent(awakeMatch[1])); } catch { throw new HttpError(404, 'desktop_not_found'); }
+        if (req.method !== 'PUT') throw new HttpError(405, 'method_not_allowed');
+        const authorize = () => {
+          if (!store.authenticate(hash)) throw new HttpError(401, 'session_expired');
+          const desktop = store.assignedDesktop(user.id, id);
+          if (!desktop) throw new HttpError(404, 'desktop_not_found');
+          return desktop;
+        };
+        authorize();
+        const input = await body(req, 1024); fields(input, ['enabled']);
+        if (!powerAttempts.take(user.id, Date.now())) throw new HttpError(429, 'too_many_power_attempts');
+        send(200, await pcPower.setAwake(authorize, user.id, input.enabled)); return;
+      }
       const powerMatch = /^\/api\/v1\/desktops\/([^/]+)\/power(?:\/tasks\/([^/]+))?$/.exec(path);
       if (powerMatch) {
         let id; try { id = desktopId(decodeURIComponent(powerMatch[1])); } catch { throw new HttpError(404, 'desktop_not_found'); }

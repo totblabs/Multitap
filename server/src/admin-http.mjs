@@ -324,6 +324,8 @@ export function adminRoutes({ store, vault, proxmox, proxmoxReadMs = 15000, rela
         if (relay) inventory.desktops = relay.decorate(inventory.desktops);
         // wake-relay-v1: how a PC's wake packet would leave now (pc-power.mjs wakeRoute).
         if (relay?.pcPower) inventory.desktops = inventory.desktops.map(d => d.kind === 'pc' && d.wake ? { ...d, wake: { ...d.wake, route: relay.pcPower.wakeRoute(d.id) } } : d);
+        // host-awake-v1: 절전하지 않기 of a PC that is on (true or false; null while it is off or its Host cannot).
+        if (relay?.pcPower) inventory.desktops = inventory.desktops.map(d => d.kind === 'pc' ? { ...d, awake: relay.pcPower.awakeOf(d.id) } : d);
         const ids = new Set(inventory.desktops.map(d => d.id)); inventory.assignments = inventory.assignments.filter(a => ids.has(a.desktop_id));
         const hostUpdates = relay?.hostUpdate ? hostUpdateSummary(await relay.hostUpdate.views([...ids]), relay.hostAutoUpdate?.view()) : undefined;
         send(200, { ...inventory, ...(hostUpdates ? { hostUpdates } : {}), ...(relay?.previews ? { desktopPreviews: { enabled: relay.previews.enabled() } } : {}), proxmox: metadata(), onboarding: store.onboarding(user), preservedUnavailableAssignments: inventory.users.reduce((sum, account) => sum + account.unavailableAssignmentCount, 0), audit: store.auditLog() }); return true;

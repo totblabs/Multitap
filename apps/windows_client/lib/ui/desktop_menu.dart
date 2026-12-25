@@ -95,6 +95,8 @@ class DesktopActions {
     this.consoleReason,
     this.favorite,
     this.toggleFavorite,
+    this.awake,
+    this.toggleAwake,
     this.groups,
     this.group,
     this.setGroup,
@@ -183,6 +185,13 @@ class DesktopActions {
   /// (the menu then lists no row). [toggleFavorite] flips it (optimistically).
   final bool? favorite;
   final VoidCallback? toggleFavorite;
+
+  /// 절전하지 않기 of an approved PC that is on (host-awake-v1): whether its
+  /// Host keeps it from going to sleep by itself; null lists no row (a PC
+  /// that is off, a Host or a broker before it). [toggleAwake] flips it and
+  /// is null while a change is being sent.
+  final bool? awake;
+  final VoidCallback? toggleAwake;
 }
 
 /// Which part of the tile menu a trigger opens. ▾ chooses how to connect, ⋯
@@ -579,6 +588,20 @@ class _DesktopMenuState extends State<DesktopMenu> {
           onPressed: actions.reboot,
           disabledReason: actions.powerReason,
         ),
+        // A PC that is on: whether it may go to sleep by itself.
+        if (actions.pcPower && actions.awake != null) ...[
+          divider(),
+          item(
+            key: 'power-awake-$id',
+            icon: actions.awake!
+                ? Icons.bedtime_off_outlined
+                : Icons.bedtime_outlined,
+            color: p.amber,
+            label: l10n.keepAwake,
+            note: actions.awake! ? l10n.onLabel : null,
+            onPressed: actions.toggleAwake,
+          ),
+        ],
         if (!actions.pcPower) ...[
           divider(),
           item(

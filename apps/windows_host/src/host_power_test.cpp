@@ -4,8 +4,12 @@
 // it: nothing here can restart or shut down a machine. The Windows reads are
 // the read-only wired-adapter and network listings at the end; the one thing
 // sent is a wake packet for an address no adapter has, on this machine's own
-// network, to see that the real send leaves (wake-relay-v1).
+// network, to see that the real send leaves (wake-relay-v1), and one power request made and taken back within
+// a second (host-awake-v1: what a film player holds while it plays).
 #include "host_power.hpp"
+#include <powrprof.h>
+#include <algorithm>
+#include <atomic>
 #include <chrono>
 #include <fstream>
 #include <iostream>
@@ -236,6 +240,174 @@ int main() {
     require(f.broadcasts.size() == before && f.sent.size() == answers + 10, "a request without a valid id is neither run nor answered");
     Fixture plain; plain.power.wake(wake("[\"D8:BB:C1:12:34:56\"]", "[\"" + keyA + "\"]"));
     require(plain.sent == std::vector<std::string>{woke(0, "networks_unavailable")}, "a Host that cannot read its networks answers so");
+  }
+  {
+    // host-awake-v1: the choice, with a counted request and a file in memory.
+    struct Awake {
+      int held = 0, asks = 0, saves = 0; bool refuse = false, failSave = false, failLoad = false; std::optional<bool> file;
+      host::HostAwake awake{{[this](bool on) { ++asks; if (refuse) return false; held += on ? 1 : -1; return true; },
+                             [this]() -> std::optional<bool> { if (failLoad) throw std::runtime_error("fixture"); return file; },
+                             [this](bool on) { ++saves; if (failSave) throw std::runtime_error("fixture"); file = on; }}};
+    };
+    require(std::string(host::hostAwakeCodes[0]).empty() && std::string(host::hostAwakeCodes[1]) == "invalid_request" && std::string(host::hostAwakeCodes[2]) == "request_failed" && std::string(host::hostAwakeCodes[3]) == "save_failed", "the codes keep their numbers");
+    require(host::hostAwakeBytes(true) == "{\"awake\":true}" && host::hostAwakeParse("{\"awake\":false}") == std::optional(false) && !host::hostAwakeParse("{\"awake\":true}\n") && !host::hostAwakeParse(""), "the file is one of two exact lines");
+    Awake fresh; fresh.awake.start();
+    require(!fresh.awake.active() && fresh.asks == 0 && fresh.held == 0 && fresh.saves == 0, "a Host nobody asked keeps nothing awake and asks Windows nothing");
+    require(std::string(fresh.awake.set(false)).empty() && fresh.asks == 0 && fresh.saves == 0 && !fresh.file, "turning off what is off asks and writes nothing");
+    require(std::string(fresh.awake.set(true)).empty() && fresh.awake.active() && fresh.held == 1 && fresh.asks == 1 && fresh.file == std::optional(true), "turning it on asks Windows once and saves the choice");
+    require(std::string(fresh.awake.set(true)).empty() && fresh.held == 1 && fresh.asks == 1 && fresh.saves == 1, "turning on what is on asks and writes nothing more");
+    require(fresh.awake.active() && fresh.asks == 1, "looking at a held request asks nothing");
+    require(std::string(fresh.awake.set(false)).empty() && !fresh.awake.active() && fresh.held == 0 && fresh.asks == 2 && fresh.file == std::optional(false), "turning it off takes the request back once and saves");
+    Awake saved; saved.file = true; saved.awake.start();
+    require(saved.awake.active() && saved.held == 1 && saved.asks == 1 && saved.saves == 0, "a service start takes the saved choice");
+    Awake savedOff; savedOff.file = false; savedOff.awake.start();
+    require(!savedOff.awake.active() && savedOff.asks == 0, "a saved off asks nothing");
+    Awake unreadable; unreadable.failLoad = true; unreadable.file = true; unreadable.awake.start();
+    require(!unreadable.awake.active() && unreadable.asks == 0, "a choice that cannot be read is no choice");
+    Awake refused; refused.refuse = true;
+    require(std::string(refused.awake.set(true)) == "request_failed" && !refused.awake.active() && refused.saves == 0 && !refused.file, "a request Windows refuses is not saved as a choice");
+    refused.refuse = false;
+    require(!refused.awake.active() && refused.held == 0, "and is not asked again behind the person's back");
+    Awake later; later.file = true; later.refuse = true; later.awake.start();
+    require(!later.awake.active() && later.held == 0, "a saved choice Windows refuses at the start does not hold");
+    later.refuse = false;
+    require(later.awake.active() && later.held == 1, "and is asked again at the next look");
+    Awake unsaved; unsaved.failSave = true;
+    require(std::string(unsaved.awake.set(true)) == "save_failed" && !unsaved.awake.active() && unsaved.held == 0 && unsaved.asks == 2 && !unsaved.file, "a choice that cannot be saved is taken back from Windows");
+    Awake stuck; stuck.file = true; stuck.awake.start(); stuck.refuse = true;
+    require(std::string(stuck.awake.set(false)) == "request_failed" && stuck.awake.active() && stuck.held == 1 && stuck.file == std::optional(true), "a request Windows does not take back stays the choice");
+    stuck.refuse = false; stuck.failSave = true;
+    require(std::string(stuck.awake.set(false)) == "save_failed" && stuck.awake.active() && stuck.held == 1 && stuck.file == std::optional(true), "an off that cannot be saved leaves it on");
+    // Host settings writes the file too: the service reads it again when told, and a choice asked by an app is
+    // written whenever the file does not say it.
+    Awake local; local.awake.start();
+    local.awake.reload();
+    require(!local.awake.active() && local.asks == 0, "nothing written, nothing taken");
+    local.file = true; local.awake.reload();
+    require(local.awake.active() && local.held == 1 && local.asks == 1 && local.saves == 0, "a choice written at the PC is taken without a restart, and not written back");
+    local.awake.reload();
+    require(local.held == 1 && local.asks == 1, "the same file again asks nothing");
+    local.failLoad = true; local.awake.reload();
+    require(local.awake.active() && local.held == 1, "a file that cannot be read now changes nothing");
+    local.failLoad = false; local.file = false; local.awake.reload();
+    require(!local.awake.active() && local.held == 0 && local.asks == 2, "turned off at the PC: the request is given back");
+    Awake untold; untold.file = true; untold.awake.start(); untold.file = false;
+    require(std::string(untold.awake.set(true)).empty() && untold.file == std::optional(true) && untold.saves == 1 && untold.held == 1 && untold.asks == 1, "a file changed behind a service that was not told is written again when an app asks for what the service holds");
+    Awake stale; stale.awake.start(); stale.file = true;
+    require(std::string(stale.awake.set(false)).empty() && stale.file == std::optional(false) && stale.saves == 1 && stale.asks == 0, "and an off is written over a file that says on");
+    Awake late; late.refuse = true; late.file = true; late.awake.reload();
+    require(!late.awake.active() && late.held == 0, "a choice written at the PC that Windows refuses does not hold");
+    late.refuse = false;
+    require(late.awake.active() && late.held == 1, "and is asked again at the next look");
+    host::HostAwake bare{{}}; bare.start();
+    require(!bare.active() && std::string(bare.set(true)) == "request_failed" && std::string(bare.set(false)).empty(), "a HostAwake without Windows refuses on and has nothing to turn off");
+
+    // host.awake.set through HostPower, and the hello.
+    struct Messages {
+      bool on = false; const char* answer = ""; bool fail = false; std::vector<bool> asked; std::vector<std::string> sent;
+      host::HostPower power{[this] { host::HostPowerEnvironment environment{[](bool) -> DWORD { return ERROR_SUCCESS; }, [] { return std::vector<host::WakeAdapter>{{"D8:BB:C1:12:34:56", true, true, "{wired}"}}; }};
+                                     environment.awake = [this] { return on; };
+                                     environment.setAwake = [this](bool want) -> const char* { asked.push_back(want); if (fail) throw std::runtime_error("fixture"); if (!*answer) on = want; return answer; };
+                                     return environment; }(),
+                            [this](const std::string& message) { sent.push_back(message); }};
+    };
+    const auto set = [](const std::string& enabled, const std::string& requestId = id) { return host::JsonParser::parse("{\"type\":\"host.awake.set\",\"requestId\":\"" + requestId + "\"" + (enabled.empty() ? "" : ",\"enabled\":" + enabled) + "}"); };
+    const auto answered = [](bool enabled, const std::string& code) { return "{\"type\":\"host.awake.result\",\"requestId\":\"" + id + "\",\"enabled\":" + (enabled ? "true" : "false") + ",\"code\":\"" + code + "\"}"; };
+    Messages m;
+    require(m.power.hello() == helloStart + ",\"awake\":{\"protocol\":\"host-awake-v1\",\"enabled\":false}}", "the hello tells that this Host can keep its machine awake, and that it does not now");
+    m.power.awake(set("true"));
+    require(m.asked == std::vector<bool>{true} && m.sent == std::vector<std::string>{answered(true, "")}, "a true turns it on and is answered with what holds");
+    require(m.power.hello() == helloStart + ",\"awake\":{\"protocol\":\"host-awake-v1\",\"enabled\":true}}", "the next hello tells it");
+    m.power.awake(set("false"));
+    require(m.asked == std::vector<bool>{true, false} && m.sent.back() == answered(false, ""), "a false turns it off");
+    for (const std::string wrong : {std::string(), std::string("1"), std::string("\"true\""), std::string("null"), std::string("[true]")}) {
+      const auto asks = m.asked.size(), answers = m.sent.size();
+      m.power.awake(set(wrong));
+      require(m.asked.size() == asks && m.sent.size() == answers + 1 && m.sent.back() == answered(false, "invalid_request"), "only a true or a false is a choice");
+    }
+    m.answer = "request_failed"; m.power.awake(set("true"));
+    require(m.sent.back() == answered(false, "request_failed"), "a refusal is answered with its code and with what holds");
+    m.answer = "save_failed"; m.power.awake(set("true"));
+    require(m.sent.back() == answered(false, "save_failed"), "so is a failed save");
+    m.answer = ""; m.fail = true; m.power.awake(set("true"));
+    require(m.sent.back() == answered(false, "request_failed"), "a failure inside is a refusal");
+    const auto answers = m.sent.size(), asks = m.asked.size();
+    m.power.awake(set("true", "not-an-id")); m.power.awake(set("true", ""));
+    require(m.sent.size() == answers && m.asked.size() == asks, "a request without a valid id is neither run nor answered");
+    // What it holds is told again when it is no longer what was told (changed in Host settings, or taken by
+    // Windows after a refusal), only to a broker that answered the hello. No watcher thread in these: again() is
+    // what the watcher calls.
+
+    {
+      bool on = false; std::vector<std::string> sent;
+      host::HostPowerEnvironment environment{[](bool) -> DWORD { return ERROR_SUCCESS; }, [] { return std::vector<host::WakeAdapter>{{"D8:BB:C1:12:34:56", true, true, "{wired}"}}; }};
+      environment.awake = [&on] { return on; };
+      environment.setAwake = [&on](bool want) -> const char* { on = want; return ""; };
+      host::HostPower power{environment, [&sent](const std::string& message) { sent.push_back(message); }, std::chrono::milliseconds(0)};
+      require(!power.again(), "nothing is told again before the first hello");
+      (void)power.hello();
+      on = true;
+      require(!power.again(), "a broker that did not answer the hello is not told again");
+      power.ready();
+      const auto told = power.again();
+      require(told && *told == helloStart + ",\"awake\":{\"protocol\":\"host-awake-v1\",\"enabled\":true}}", "a choice changed at the PC is told with the whole hello");
+      require(!power.again(), "and told once");
+      power.awake(set("false"));
+      require(sent.size() == 1 && !power.again(), "what an answer told is not told again");
+      on = true;
+      require(power.again().has_value() && !power.again(), "a later change is told again, once");
+      (void)power.hello(); on = false;
+      require(!power.again(), "a new channel's broker must answer again first");
+    }
+    // The telling order, with the real watcher thread: a look that read "off" while an app's request was being
+    // answered "on" must not tell the broker "off" after that answer.
+    {
+      std::atomic<bool> on{false}, armed{false}, entered{false}, answeredOn{false}; std::mutex guard; std::vector<std::string> sent;
+      const auto here = std::this_thread::get_id();
+      host::HostPowerEnvironment environment{[](bool) -> DWORD { return ERROR_SUCCESS; }, [] { return std::vector<host::WakeAdapter>{{"D8:BB:C1:12:34:56", true, true, "{wired}"}}; }};
+      environment.awake = [&] {
+        const bool value = on.load();
+        if (std::this_thread::get_id() != here && armed.exchange(false)) {
+          // The watcher has read "off": the answer to "on" may pass it now, if anything lets it.
+          entered = true;
+          for (int i = 0; i < 300 && !answeredOn; ++i) std::this_thread::sleep_for(std::chrono::milliseconds(1));
+        }
+        return value;
+      };
+      environment.setAwake = [&on](bool want) -> const char* { on = want; return ""; };
+      host::HostPower power{environment, [&](const std::string& message) { std::lock_guard lock(guard); sent.push_back(message); }, std::chrono::milliseconds(5)};
+      (void)power.hello(); power.ready();
+      armed = true;
+      for (int i = 0; i < 3000 && !entered; ++i) std::this_thread::sleep_for(std::chrono::milliseconds(1));
+      require(entered, "the watcher looks by itself");
+      power.awake(set("true")); answeredOn = true;
+      std::this_thread::sleep_for(std::chrono::milliseconds(80));
+      power.stop();
+      std::lock_guard lock(guard);
+      require(!sent.empty() && sent.front() == answered(true, ""), "the request is answered with what holds");
+      require(std::none_of(sent.begin(), sent.end(), [](const std::string& message) { return message.find("\"enabled\":false") != std::string::npos; }), "nothing read before the answer is told after it");
+    }
+    Fixture plain;
+    require(plain.power.hello().find("\"awake\"") == std::string::npos, "a Host that cannot keep its machine awake does not say it can");
+    plain.power.awake(set("true"));
+    require(plain.sent == std::vector<std::string>{answered(false, "invalid_request")}, "and refuses the request");
+    Relay both;
+    require(both.power.hello().find("\"awake\"") == std::string::npos && both.power.hello().ends_with("\"own\":[\"" + keyA + "\"]}}"), "the relay networks alone add no awake field");
+  }
+  {
+    // The real request to Windows, made and taken back at once. Windows' own execution state must show it while
+    // it holds (another program may hold one of its own before and after: those two values are only printed).
+    const auto state = [] { ULONG flags = 0; return CallNtPowerInformation(SystemExecutionState, nullptr, 0, &flags, sizeof flags) == 0 ? std::optional<ULONG>(flags) : std::nullopt; };
+    const auto before = state();
+    const bool made = host::windowsAwakeRequest(true);
+    const auto during = state();
+    const bool takenBack = host::windowsAwakeRequest(false);
+    const auto after = state();
+    require(made && takenBack, "Windows takes the power request and gives it back");
+    require(during && (*during & ES_SYSTEM_REQUIRED), "while it holds, Windows' execution state says the system is required");
+    std::cout << "system required (Windows' execution state) before, during, after the request: " << (before ? int((*before & ES_SYSTEM_REQUIRED) != 0) : -1) << ' ' << (during ? int((*during & ES_SYSTEM_REQUIRED) != 0) : -1) << ' ' << (after ? int((*after & ES_SYSTEM_REQUIRED) != 0) : -1) << '\n';
+    const bool second = host::windowsAwakeRequest(true) && host::windowsAwakeRequest(false);
+    require(second, "and a second time with the same request object");
   }
   {
     // Read only: this machine's networks, then one real send on each for an address no adapter has (locally
