@@ -2037,8 +2037,9 @@ that long) is cancelled for both peers; the channel continues.
 object with OleSetClipboard (never OleFlushClipboard, which would render every
 file) offering `FileGroupDescriptorW` (every entry as a relative path with
 attributes, size and write time), `FileContents` (one `IStream` per file),
-`Preferred DropEffect` = copy, `ZoneIdentifier` and `UntrustedDragDrop` =
-Internet zone, and `IDataObjectAsyncCapability` (Explorer extracts on a
+`Preferred DropEffect` = copy, `ZoneIdentifier` = Internet zone (never
+`UntrustedDragDrop`: it names a URL action, and Explorer then asks about a
+"website" inside a drop, or takes the drop and saves nothing), and `IDataObjectAsyncCapability` (Explorer extracts on a
 background thread). CF_HDROP is not offered for a pulled offer: it would force
 a full download at copy time, so applications that take only CF_HDROP cannot
 paste one, which is why small copies are pushed. `IStream::Read` requests
@@ -2347,7 +2348,8 @@ under way goes on.
   them.
 - **The answer.** `clipboard.drop.result {requestId, result, reason?}`: `taken`,
   `refused` (nothing there takes files) or `failed` with one of the reasons of
-  `clipboard.error`. After `taken` the files stay readable, because the target
+  `clipboard.error`. Explorer that says yes and neither begins a copy nor asks
+  for anything within a second saves nothing: `clipboard_transfer_failed`. After `taken` the files stay readable, because the target
   may still be copying; after the other two the drop is gone. The client may take
   a drop back with `clipboard.offer.withdraw`. If the desktop neither asks for
   the files nor answers within 30 s, the client gives up and says so.

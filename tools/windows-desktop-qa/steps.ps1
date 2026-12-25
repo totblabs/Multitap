@@ -5,7 +5,7 @@ $steps = New-Object System.Collections.Generic.List[object]; $began = Get-Date; 
 Add-Type -AssemblyName System.Windows.Forms, System.Drawing, UIAutomationClient, UIAutomationTypes
 # Windows PowerShell puts a byte order mark on a program's standard input otherwise; the Host takes JSON only.
 [Console]::InputEncoding = New-Object Text.UTF8Encoding $false
-Add-Type -Namespace Probe -Name Mouse -MemberDefinition '[DllImport("user32.dll")] public static extern bool SetCursorPos(int x, int y); [DllImport("user32.dll")] public static extern void mouse_event(uint flags, int x, int y, uint data, UIntPtr extra); [DllImport("user32.dll")] public static extern bool SetProcessDPIAware();'
+Add-Type -Namespace Probe -Name Mouse -MemberDefinition '[DllImport("user32.dll")] public static extern bool SetCursorPos(int x, int y); [DllImport("user32.dll")] public static extern void mouse_event(uint flags, int x, int y, uint data, UIntPtr extra); [DllImport("user32.dll")] public static extern bool SetProcessDPIAware(); [DllImport("user32.dll")] public static extern int GetSystemMetrics(int index);'
 [void][Probe.Mouse]::SetProcessDPIAware()
 # The keyboard as a real one gives it: every key with its scan code (SendKeys leaves it out).
 Add-Type -Namespace Probe -Name Keys -MemberDefinition '[DllImport("user32.dll")] static extern void keybd_event(byte key, byte scan, uint flags, UIntPtr extra); [DllImport("user32.dll")] static extern uint MapVirtualKey(uint key, uint type); [DllImport("user32.dll", CharSet = CharSet.Unicode)] static extern short VkKeyScan(char letter);
@@ -64,7 +64,8 @@ function Click-Words($ids, [string]$pattern, [int]$seconds, [switch]$Button) {
 
 function Save-Screen([string]$name) {
   try {
-    $b = [Windows.Forms.Screen]::PrimaryScreen.Bounds; $image = New-Object Drawing.Bitmap $b.Width, $b.Height; $g = [Drawing.Graphics]::FromImage($image)
+    # Asked of Windows each time: [Windows.Forms.Screen] keeps the size it read first, and the Host changes it.
+    $b = New-Object Drawing.Rectangle 0, 0, [Probe.Mouse]::GetSystemMetrics(0), [Probe.Mouse]::GetSystemMetrics(1); $image = New-Object Drawing.Bitmap $b.Width, $b.Height; $g = [Drawing.Graphics]::FromImage($image)
     $g.CopyFromScreen($b.Location, [Drawing.Point]::Empty, $b.Size); $image.Save((Join-Path $Out "$name.png")); $g.Dispose(); $image.Dispose()
   } catch { "screen $name not saved: $_" }
 }

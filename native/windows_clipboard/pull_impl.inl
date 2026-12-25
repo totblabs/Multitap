@@ -1073,7 +1073,8 @@ const UINT cfDescriptor() { static const UINT f = RegisterClipboardFormatW(CFSTR
 const UINT cfContents() { static const UINT f = RegisterClipboardFormatW(CFSTR_FILECONTENTS); return f; }
 const UINT cfPreferred() { static const UINT f = RegisterClipboardFormatW(CFSTR_PREFERREDDROPEFFECT); return f; }
 const UINT cfZone() { static const UINT f = RegisterClipboardFormatW(CFSTR_ZONEIDENTIFIER); return f; }
-const UINT cfUntrusted() { static const UINT f = RegisterClipboardFormatW(CFSTR_UNTRUSTEDDRAGDROP); return f; }
+// CFSTR_UNTRUSTEDDRAGDROP is not offered: it names a URL action, and Explorer then asks inside the drop whether files "from this website"
+// may be copied, or, with a value it does not know, answers "taken" and saves nothing. ZoneIdentifier says where the files come from.
 // Delayed content of the peer stays out of clipboard history, the cloud clipboard and clipboard monitors: Windows'
 // history service reads every format of a new clipboard at once, which would pull the peer's files and show the transfer
 // card on a copy alone, without any paste. Each is a DWORD 0; the monitor format's presence is the signal.
@@ -1122,6 +1123,8 @@ class PullDataObject final : public IDataObject, public IDataObjectAsyncCapabili
   }
   STDMETHODIMP_(ULONG) AddRef() override { return ULONG(InterlockedIncrement(&refs_)); }
   STDMETHODIMP_(ULONG) Release() override { const LONG left = InterlockedDecrement(&refs_); if (left == 0) delete this; return ULONG(left); }
+  // Somebody asked for the list or the data, or began a background copy.
+  bool used() const { return used_; }
 
   STDMETHODIMP GetData(FORMATETC* format, STGMEDIUM* medium) override {
     if (!format || !medium) return E_POINTER;
@@ -1133,12 +1136,14 @@ class PullDataObject final : public IDataObject, public IDataObjectAsyncCapabili
     if (FAILED(query)) return query;
     for (const auto& extra : tree_->extras) {
       if (extra.format != format->cfFormat) continue;
+      used_ = true;
       std::string failure; HGLOBAL memory = nullptr;
       try { memory = extra.render(failure); } catch (const std::exception& error) { failure = error.what(); } catch (...) { failure = "clipboard_transfer_failed"; }
       if (!memory) return failure == "clipboard_cancelled" || failure == "clipboard_changed" || failure == "clipboard_offer_expired" ? E_ABORT : hresultOfReason(failure.empty() ? "clipboard_transfer_failed" : failure);
       medium->tymed = TYMED_HGLOBAL; medium->hGlobal = memory; return S_OK;
     }
     if (format->cfFormat == cfContents() || format->cfFormat == cfDescriptor()) {
+      used_ = true;
       // The list: fixed, or (a deferred offer) asked for now and waited for.
       std::shared_ptr<const PullOffer::Impl::Listing> held; const std::vector<Item>* entries = &tree_->entries;
       const std::vector<int64_t>* mtimes = &tree_->mtimes; const std::vector<int64_t>* ordinals = &tree_->ordinalOfEntry;
@@ -1170,7 +1175,7 @@ class PullDataObject final : public IDataObject, public IDataObjectAsyncCapabili
     for (const auto& extra : tree_->extras) if (extra.format == format->cfFormat) return (format->tymed & TYMED_HGLOBAL) ? S_OK : DV_E_TYMED;
     if (!tree_->virtualFiles) return DV_E_FORMATETC;
     if (format->cfFormat == cfContents()) return (format->tymed & TYMED_ISTREAM) ? S_OK : DV_E_TYMED;
-    if (format->cfFormat == cfDescriptor() || format->cfFormat == cfPreferred() || format->cfFormat == cfZone() || format->cfFormat == cfUntrusted())
+    if (format->cfFormat == cfDescriptor() || format->cfFormat == cfPreferred() || format->cfFormat == cfZone())
       return (format->tymed & TYMED_HGLOBAL) ? S_OK : DV_E_TYMED;
     return DV_E_FORMATETC;
   }
@@ -1191,7 +1196,6 @@ class PullDataObject final : public IDataObject, public IDataObjectAsyncCapabili
       formats.push_back({CLIPFORMAT(cfContents()), nullptr, DVASPECT_CONTENT, -1, TYMED_ISTREAM});
       formats.push_back({CLIPFORMAT(cfPreferred()), nullptr, DVASPECT_CONTENT, -1, TYMED_HGLOBAL});
       formats.push_back({CLIPFORMAT(cfZone()), nullptr, DVASPECT_CONTENT, -1, TYMED_HGLOBAL});
-      formats.push_back({CLIPFORMAT(cfUntrusted()), nullptr, DVASPECT_CONTENT, -1, TYMED_HGLOBAL});
     }
     for (const auto& extra : tree_->extras) formats.push_back({extra.format, nullptr, DVASPECT_CONTENT, -1, TYMED_HGLOBAL});
     for (const UINT privacy : {cfNoMonitor(), cfNoHistory(), cfNoCloud()}) formats.push_back({CLIPFORMAT(privacy), nullptr, DVASPECT_CONTENT, -1, TYMED_HGLOBAL});
@@ -1204,7 +1208,7 @@ class PullDataObject final : public IDataObject, public IDataObjectAsyncCapabili
   // Asynchronous extraction: Explorer copies on a background thread and shows its own progress and cancel button.
   STDMETHODIMP SetAsyncMode(BOOL async) override { async_ = async != FALSE; return S_OK; }
   STDMETHODIMP GetAsyncMode(BOOL* async) override { if (!async) return E_POINTER; *async = TRUE; return S_OK; }
-  STDMETHODIMP StartOperation(IBindCtx*) override { if (!inOperation_) { inOperation_ = true; notify(true, S_OK); } return S_OK; }
+  STDMETHODIMP StartOperation(IBindCtx*) override { used_ = true; if (!inOperation_) { inOperation_ = true; notify(true, S_OK); } return S_OK; }
   STDMETHODIMP InOperation(BOOL* inOperation) override { if (!inOperation) return E_POINTER; *inOperation = inOperation_ ? TRUE : FALSE; return S_OK; }
   STDMETHODIMP EndOperation(HRESULT result, IBindCtx*, DWORD) override { if (inOperation_) { inOperation_ = false; notify(false, result); } return S_OK; }
 
@@ -1242,7 +1246,7 @@ class PullDataObject final : public IDataObject, public IDataObjectAsyncCapabili
     }
     GlobalUnlock(memory); return memory;
   }
-  std::shared_ptr<const VirtualTree> tree_; LONG refs_ = 1; bool async_ = true, inOperation_ = false;
+  std::shared_ptr<const VirtualTree> tree_; LONG refs_ = 1; bool async_ = true, inOperation_ = false; std::atomic<bool> used_{false};
 };
 }
 
@@ -1439,6 +1443,7 @@ bool PullOffer::rendering() const { std::lock_guard lock(impl_->m); return !impl
 size_t PullOffer::fileCount() const { return impl_->fileEntry.size(); }
 uint64_t PullOffer::totalBytes() const { return impl_->total; }
 IDataObject* PullOffer::dataObject() { object_->AddRef(); return object_; }
+bool PullOffer::used() const { return static_cast<const PullDataObject*>(object_)->used(); }
 uint64_t PullOffer::deliveredBytes() const { std::lock_guard lock(impl_->m); return impl_->delivered; }
 uint64_t PullOffer::consumedBytes() const { std::lock_guard lock(impl_->m); return impl_->consumed; }
 bool PullOffer::reading() const {

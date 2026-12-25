@@ -139,7 +139,7 @@ std::string bodyOf(const std::filesystem::path& path) { std::ifstream in(path, s
 struct Room {
   Pc pc; ClipboardWorkerAccess access; std::atomic<bool> explorer{true}, allowed{true}; std::atomic<size_t> window{0x100}, touched{0}, puts{0}; std::atomic<bool> held{false};
   std::filesystem::path root; std::unique_ptr<ClipboardWorker> worker; std::string place;
-  std::function<clip::DropResult(IDataObject*, const clip::DropHooks&)> put = [](IDataObject*, const clip::DropHooks&) { return clip::DropResult::taken; };
+  std::function<clip::DropResult(IDataObject*, const clip::DropHooks&)> put = [](IDataObject* data, const clip::DropHooks&) { (void)namesOf(data); return clip::DropResult::taken; };
   explicit Room(const std::filesystem::path& root) : root(root) {
     const auto touch = [this] { ++touched; return DWORD(0); };
     access.read = [touch](HWND, bool, bool) { touch(); return clip::Snapshot{}; };
@@ -178,6 +178,27 @@ void explorerCase(const std::filesystem::path& root) {
   room.pc.drop("drop-2", ",\"x\":1,\"y\":0,\"track\":\"1\""); require(room.pc.outcome("drop-2") == "taken" && room.place == "1000,0,1", "a drop on another output");
   room.pc.drop("drop-3", ",\"x\":1,\"y\":0,\"track\":\"9\""); require(room.pc.outcome("drop-3") == "failed/clipboard_transfer_failed", "a drop on an output that is not shown");
   room.worker.reset(); require(room.touched == 0, "a drop touched the clipboard");
+}
+// The marks on the data: where the files come from, and never the one that makes Explorer ask about a website or save nothing without a word.
+DWORD markOf(IDataObject* data, const wchar_t* name) {
+  FORMATETC f{CLIPFORMAT(format(name)), nullptr, DVASPECT_CONTENT, -1, TYMED_HGLOBAL}; STGMEDIUM medium{}; if (data->QueryGetData(&f) != S_OK || FAILED(data->GetData(&f, &medium))) return 0;
+  const DWORD value = *static_cast<const DWORD*>(GlobalLock(medium.hGlobal)); GlobalUnlock(medium.hGlobal); ReleaseStgMedium(&medium); return value;
+}
+bool listed(IDataObject* data, const wchar_t* name) {
+  IEnumFORMATETC* all = nullptr; bool found = false; if (FAILED(data->EnumFormatEtc(DATADIR_GET, &all))) return false;
+  FORMATETC f{}; while (all->Next(1, &f, nullptr) == S_OK) found = found || f.cfFormat == CLIPFORMAT(format(name)); all->Release(); return found;
+}
+void savesNothingCase(const std::filesystem::path& root) {
+  Room room(root); room.pc.files = two; DWORD zone = 0, website = 1; bool named = true, known = false;
+  room.put = [&](IDataObject* data, const clip::DropHooks&) { zone = markOf(data, CFSTR_ZONEIDENTIFIER); website = markOf(data, CFSTR_UNTRUSTEDDRAGDROP); named = listed(data, CFSTR_UNTRUSTEDDRAGDROP); known = listed(data, CFSTR_ZONEIDENTIFIER); return clip::DropResult::taken; };
+  room.access.dropUseWait = std::chrono::milliseconds(150); room.open(); room.pc.drop("drop-1");
+  require(room.pc.outcome("drop-1") == "failed/clipboard_transfer_failed" && room.pc.recorded(ClipboardDiagnostic::dropFailed), "Explorer said yes and saved nothing, and the PC was told it did");
+  require(zone == 3 && known && !website && !named, "the marks on dropped files");
+  // Explorer that begins a background copy and reads later, and another program that reads later: both took it.
+  room.put = [](IDataObject* data, const clip::DropHooks&) { IDataObjectAsyncCapability* later = nullptr; if (SUCCEEDED(data->QueryInterface(IID_PPV_ARGS(&later)))) { later->StartOperation(nullptr); later->EndOperation(S_OK, nullptr, DROPEFFECT_COPY); later->Release(); } return clip::DropResult::taken; };
+  room.pc.drop("drop-2"); require(room.pc.outcome("drop-2") == "taken", "a background copy that has begun");
+  room.explorer = false; room.put = [](IDataObject*, const clip::DropHooks&) { return clip::DropResult::taken; };
+  room.pc.drop("drop-3"); require(room.pc.outcome("drop-3") == "taken", "a program that reads later");
 }
 void programCase(const std::filesystem::path& root) {
   Room room(root); room.explorer = false; room.pc.files = two; std::vector<std::string> bodies; bool before = false;
@@ -229,7 +250,7 @@ void takenBackCase(const std::filesystem::path& root) {
   room.open(); room.pc.drop("drop-1"); while (!inside) Sleep(1);
   room.pc.say("{\"type\":\"clipboard.offer.withdraw\",\"requestId\":\"drop-1\"}");
   require(room.pc.outcome("drop-1", std::chrono::milliseconds(300)) == "nothing", "a drop taken back was answered");
-  room.put = [](IDataObject*, const clip::DropHooks&) { return clip::DropResult::taken; };
+  room.put = [](IDataObject* data, const clip::DropHooks&) { (void)namesOf(data); return clip::DropResult::taken; };
   for (int i = 0; i < 200 && room.pc.outcome("drop-2", std::chrono::milliseconds(10)) == "nothing"; ++i) if (!i) room.pc.drop("drop-2");
   require(room.pc.outcome("drop-2") == "taken", "the drop after one that was taken back");
 }
@@ -282,7 +303,7 @@ void stuckCase(const std::filesystem::path& root) {
 void lifeCases(const std::filesystem::path& root) {
   // The latest four are kept: a program may still be reading the third while the seventh arrives.
   Room room(root); room.pc.files = two; std::vector<IDataObject*> kept;
-  room.put = [&](IDataObject* data, const clip::DropHooks&) { data->AddRef(); kept.push_back(data); return clip::DropResult::taken; };
+  room.put = [&](IDataObject* data, const clip::DropHooks&) { data->AddRef(); kept.push_back(data); (void)namesOf(data); return clip::DropResult::taken; };
   room.open(); for (int i = 1; i <= 6; ++i) { room.pc.drop("drop-" + number(uint64_t(i))); require(room.pc.outcome("drop-" + number(uint64_t(i))) == "taken", "six drops in a row"); }
   FORMATETC f{CLIPFORMAT(format(CFSTR_FILEDESCRIPTORW)), nullptr, DVASPECT_CONTENT, -1, TYMED_HGLOBAL};
   require(kept.size() == 6 && FAILED(kept[0]->QueryGetData(&f)) && FAILED(kept[1]->QueryGetData(&f)) && kept[2]->QueryGetData(&f) == S_OK && kept[5]->QueryGetData(&f) == S_OK, "which drops are kept");
@@ -299,7 +320,7 @@ int main() {
   const auto root = std::filesystem::path(temporary) / (L"multitap-drop-test-" + std::to_wstring(GetCurrentProcessId()));
   try {
     std::filesystem::create_directories(root);
-    explorerCase(root / L"a"); programCase(root / L"b"); slowListCase(root / L"c"); refusalCases(root / L"d"); takenBackCase(root / L"e"); whileCopyingCases(root / L"h"); lifeCases(root / L"f"); stuckCase(root / L"g");
+    explorerCase(root / L"a"); savesNothingCase(root / L"i"); programCase(root / L"b"); slowListCase(root / L"c"); refusalCases(root / L"d"); takenBackCase(root / L"e"); whileCopyingCases(root / L"h"); lifeCases(root / L"f"); stuckCase(root / L"g");
     std::error_code ignored; std::filesystem::remove_all(root, ignored);
     std::cout << "{\"kind\":\"clipboard-drop\",\"passed\":" << checks << ",\"failed\":0,\"pointerTouched\":false,\"clipboardTouched\":false}\n"; return 0;
   } catch (const std::exception& failure) {

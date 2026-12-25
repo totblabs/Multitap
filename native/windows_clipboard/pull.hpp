@@ -343,6 +343,8 @@ class PullOffer : public std::enable_shared_from_this<PullOffer> {
   size_t fileCount() const; uint64_t totalBytes() const;
   // The OLE data object (FileGroupDescriptorW, FileContents, Preferred DropEffect, ZoneIdentifier ...). AddRef'd.
   IDataObject* dataObject();
+  // Whether anybody asked the data object for its list or its data, or began a background copy with it.
+  bool used() const;
   // The application delivers what the offering side sent for range `rangeId`.
   void deliver(uint64_t rangeId, uint64_t offset, const std::vector<uint8_t>& bytes);
   // The offering side sent clipboard.item.end with the SHA-256 of the delivered range.
