@@ -117,17 +117,22 @@ static int window(const fs::path& out, bool takes) {
 static DWORD shellProcess() { DWORD id = 0; if (HWND w = GetShellWindow()) GetWindowThreadProcessId(w, &id); return id; }
 // The shell as it runs on a desktop whose user is an administrator with account control on: without the administrator's rights, medium level,
 // while this program (as the Host's worker) keeps them.
+static HANDLE ordinary = nullptr;
+static bool startOrdinary(std::wstring line) { STARTUPINFOW si{sizeof si}; PROCESS_INFORMATION pi{}; if (!CreateProcessAsUserW(ordinary, nullptr, line.data(), nullptr, nullptr, FALSE, 0, nullptr, nullptr, &si, &pi)) { say("explorer " + std::to_string(GetLastError())); return false; } CloseHandle(pi.hThread); CloseHandle(pi.hProcess); return true; }
 static bool ordinaryShell() {
-  HANDLE own = nullptr, plain = nullptr; if (!OpenProcessToken(GetCurrentProcess(), TOKEN_ALL_ACCESS, &own)) return false;
-  if (!CreateRestrictedToken(own, LUA_TOKEN, 0, nullptr, 0, nullptr, 0, nullptr, &plain)) { say("restricted token " + std::to_string(GetLastError())); return false; }
+  HANDLE own = nullptr; if (!OpenProcessToken(GetCurrentProcess(), TOKEN_ALL_ACCESS, &own)) return false;
+  if (!CreateRestrictedToken(own, LUA_TOKEN, 0, nullptr, 0, nullptr, 0, nullptr, &ordinary)) { say("restricted token " + std::to_string(GetLastError())); return false; }
   BYTE sid[SECURITY_MAX_SID_SIZE]; DWORD size = sizeof sid; CreateWellKnownSid(WinMediumLabelSid, nullptr, sid, &size); TOKEN_MANDATORY_LABEL label{{sid, SE_GROUP_INTEGRITY}};
-  if (!SetTokenInformation(plain, TokenIntegrityLevel, &label, sizeof label + GetLengthSid(sid))) { say("level " + std::to_string(GetLastError())); return false; }
-  if (const DWORD old = shellProcess()) if (HANDLE p = OpenProcess(PROCESS_TERMINATE | SYNCHRONIZE, FALSE, old)) { TerminateProcess(p, 1); WaitForSingleObject(p, 5000); CloseHandle(p); }
-  wchar_t line[] = L"explorer.exe"; STARTUPINFOW si{sizeof si}; PROCESS_INFORMATION pi{}; if (!CreateProcessAsUserW(plain, nullptr, line, nullptr, nullptr, FALSE, 0, nullptr, nullptr, &si, &pi)) { say("explorer " + std::to_string(GetLastError())); return false; }
-  for (int i = 0; i < 100; ++i) { Sleep(200); if (const DWORD now = shellProcess()) { if (levelOf(now) != 0x2000) { Sleep(800); if (levelOf(shellProcess()) != 0x2000) { say("the shell came back with level " + std::to_string(levelOf(shellProcess()))); return false; } } Sleep(3000); return true; } } return false;
+  if (!SetTokenInformation(ordinary, TokenIntegrityLevel, &label, sizeof label + GetLengthSid(sid))) { say("level " + std::to_string(GetLastError())); return false; }
+  // Windows would start the shell again by itself, with the rights of the whole sign-in.
+  HKEY key = nullptr; const DWORD no = 0; if (!RegOpenKeyExW(HKEY_LOCAL_MACHINE, L"SOFTWARE\\Microsoft\\Windows NT\\CurrentVersion\\Winlogon", 0, KEY_SET_VALUE, &key)) { RegSetValueExW(key, L"AutoRestartShell", 0, REG_DWORD, reinterpret_cast<const BYTE*>(&no), sizeof no); RegCloseKey(key); }
+  system("taskkill /f /im explorer.exe"); Sleep(3000); if (shellProcess()) { say("a shell is back by itself, level " + std::to_string(levelOf(shellProcess()))); return false; }
+  if (!startOrdinary(L"explorer.exe")) return false;
+  for (int i = 0; i < 100 && !shellProcess(); ++i) Sleep(200);
+  Sleep(5000); const int level = levelOf(shellProcess()); say("the shell has level " + std::to_string(level) + ", this program " + std::to_string(levelOf(GetCurrentProcessId()))); return level == 0x2000;
 }
 static HWND explorer(const fs::path& folder) {
-  ShellExecuteW(nullptr, L"explore", folder.c_str(), nullptr, nullptr, SW_SHOWNORMAL);
+  if (ordinary) startOrdinary(L"explorer.exe \"" + folder.wstring() + L"\""); else ShellExecuteW(nullptr, L"explore", folder.c_str(), nullptr, nullptr, SW_SHOWNORMAL);
   for (int i = 0; i < 150; ++i) { Sleep(100); struct S { std::wstring want; HWND found; } s{folder.filename().wstring(), nullptr};
     EnumWindows([](HWND w, LPARAM p) -> BOOL { auto* s = reinterpret_cast<S*>(p); wchar_t c[64]{}, t[256]{}; GetClassNameW(w, c, 64); GetWindowTextW(w, t, 256); if (IsWindowVisible(w) && !wcscmp(c, L"CabinetWClass") && std::wstring(t).find(s->want) != std::wstring::npos) { s->found = w; return FALSE; } return TRUE; }, LPARAM(&s));
     if (s.found) { Sleep(1500); return s.found; } } return nullptr;
@@ -171,7 +176,7 @@ int wmain(int argc, wchar_t** argv) {
     else { DWORD code = 0; GetExitCodeProcess(pi.hProcess, &code); result = code == 0 ? "PASS" : code == 1 ? "FAIL" : "exit " + std::to_string(code); if (code) picture(root / (std::wstring(target) + std::to_wstring(how) + L"-fail.bmp")); }
     CloseHandle(pi.hThread); CloseHandle(pi.hProcess); table += "RESULT " + label + ": " + result + "\n"; Sleep(300); };
   for (const Case& c : cases) run(c, "");
-  if (ordinaryShell()) { say("the shell has level " + std::to_string(levelOf(shellProcess())) + ", this program " + std::to_string(levelOf(GetCurrentProcessId()))); say(std::string("explorer window ") + (explorer(root / L"Folder window") ? "open" : "none")); for (const int i : {1, 4}) run(cases[i], ", ordinary shell"); }
+  if (ordinaryShell()) { say(std::string("explorer window ") + (explorer(root / L"Folder window") ? "open" : "none")); for (const int i : {1, 4}) run(cases[i], ", ordinary shell"); }
   else table += "RESULT ordinary shell: none\n";
   std::cout << table << "(end)" << std::endl; return 0;
 }
