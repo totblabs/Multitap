@@ -172,10 +172,18 @@ Usage now() {
   value.privateBytes = int64_t(memory.PrivateUsage);
   return value;
 }
-// Detached prestart threads and Media Foundation's own pool settle a little after a stop.
+// Detached prestart threads and Media Foundation's own pool settle a little after a stop: the sample is
+// taken once nothing more has been given back.
 Usage settled() {
   std::this_thread::sleep_for(std::chrono::milliseconds(1500));
-  return now();
+  Usage value = now();
+  for (int still = 0, looks = 0; still < 2 && looks < 40; ++looks) {
+    std::this_thread::sleep_for(std::chrono::milliseconds(250));
+    const Usage next = now();
+    still = next.privateBytes < value.privateBytes - (1ll << 20) || next.threads < value.threads ? 0 : still + 1;
+    value = next;
+  }
+  return value;
 }
 
 // Allowances over a whole phase, whatever its cycle count: a resource leaked once
@@ -192,8 +200,16 @@ void phase(const char* name, int cycles, const std::function<void(int)>& cycle) 
     if (trace && (i + 1) % 100 == 0) std::cout << "  " << name << " " << (i + 1) << " privateMB=" << now().privateBytes / 1048576.0 << std::endl;
   }
   const double seconds = std::chrono::duration<double>(Clock::now() - began).count();
-  const auto after = settled();
+  auto after = settled();
   const auto delta = [&](int64_t Usage::*field) { return after.*field - before.*field; };
+  // This process runs at idle priority: beside other work the last prepared decoder (63 MB) can still be on its way
+  // out here (seen 2026-12-25). It is given time; what is leaked never comes back.
+  const auto limit = Clock::now() + std::chrono::seconds(20);
+  while (Clock::now() < limit && (delta(&Usage::handles) > kHandles || delta(&Usage::threads) > kThreads ||
+                                  delta(&Usage::gdi) > kGui || delta(&Usage::user) > kGui || delta(&Usage::privateBytes) > kPrivateBytes)) {
+    std::this_thread::sleep_for(std::chrono::milliseconds(250));
+    after = now();
+  }
   std::string json = std::string("{\"phase\":\"") + name + "\",\"cycles\":" + std::to_string(cycles) + ",\"seconds\":" + std::to_string(seconds) +
       ",\"handles\":[" + std::to_string(before.handles) + "," + std::to_string(after.handles) + "],\"threads\":[" + std::to_string(before.threads) + "," + std::to_string(after.threads) +
       "],\"gdi\":[" + std::to_string(before.gdi) + "," + std::to_string(after.gdi) + "],\"user\":[" + std::to_string(before.user) + "," + std::to_string(after.user) +

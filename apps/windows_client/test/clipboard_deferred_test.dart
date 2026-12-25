@@ -1,4 +1,5 @@
 import 'dart:async';
+import 'dart:convert';
 
 import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
@@ -8,6 +9,7 @@ import 'package:multitap_client/data/clipboard_session.dart';
 import 'package:multitap_client/data/native_clipboard.dart';
 
 import 'clipboard_onpaste_test.dart' as paste;
+import 'clipboard_pull_test.dart' as pull;
 import 'clipboard_session_test.dart' as base;
 
 // manifest-on-paste-v1 in the session: a copy that is not small is announced without its list, and the list is made when the desktop
@@ -95,5 +97,48 @@ void main() {
     bridge.walk.completeError(PlatformException(code: 'clipboard_cancelled'));
     await base.settle();
     expect(session.ready, isTrue);
+  });
+
+  // Making the list may take minutes, and Explorer may ask "replace or skip" before the first file: copies made meanwhile go first.
+  test('copies made while a paste waits for its list, or before its first file, do not push it out', () async {
+    final socket = base.ClipboardSocket(), bridge = DeferredClipboard();
+    final session = ClipboardSession(
+      policy: const ClipboardPolicy.all(),
+      url: Uri.parse('wss://cloud.example.com/api/v1/sessions/${base.sessionId}/clipboard'),
+      token: 'test-token',
+      sessionId: base.sessionId,
+      bridge: bridge,
+      dialer: (url, token) async => socket,
+      pullLinger: Duration.zero,
+    );
+    addTearDown(session.close);
+    final starting = session.start();
+    await base.settle();
+    socket.emit({...paste.onPasteReady(), 'clipboardDeferred': clipboardDeferredProtocol});
+    await starting;
+    bridge.offerCapture = const ClipboardCapture(format: 'tree', items: [], offer: true, deferred: true);
+    Future<String> copy() async {
+      final offering = session.sendLocal();
+      final id = (await socket.nextMessage('clipboard.offer'))['requestId'] as String;
+      socket.emit({'type': 'clipboard.complete', 'requestId': id});
+      await offering;
+      return id;
+    }
+
+    final pasted = await copy();
+    socket.emit({'type': 'clipboard.manifest', 'requestId': 'pullh-1', 'offerId': pasted});
+    await base.settle();
+    for (var n = 0; n < 3; n++) {
+      await copy();
+    }
+    bridge.files[pasted] = [Uint8List.fromList([1, 2, 3])];
+    bridge.walk.complete(ClipboardManifest(items: [pull.tree('a.bin', 3)], tops: 1, skipped: 0));
+    expect((await socket.nextMessage('clipboard.manifest.begin'))['offerId'], pasted);
+    for (var n = 0; n < 3; n++) {
+      await copy();
+    }
+    socket.emit({'type': 'clipboard.pull', 'requestId': 'pullh-2', 'offerId': pasted, 'index': 0, 'offset': 0});
+    expect((await socket.nextMessage('clipboard.chunk'))['data'], base64Encode([1, 2, 3]));
+    expect(socket.sent.where((m) => m['type'] == 'clipboard.error'), isEmpty);
   });
 }

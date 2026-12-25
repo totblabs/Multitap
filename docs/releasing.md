@@ -29,7 +29,7 @@ git -C <public working folder> -c user.name=ToTB -c user.email=241687781+totblab
 git -C <public working folder> push origin main
 ```
 
-The push starts **Server tests** under Actions when the release changes `server/` (every release does: its version is there). It runs the server's tests on Linux, once as an ordinary account and once as root, in about 14 minutes. Both must pass before the tag. A failure is fixed in the source and exported again.
+The push starts **Server tests** under Actions when the release changes `server/` (every release does: its version is there). It runs the server's tests on Linux, once as an ordinary account and once as root, each in four parts side by side, in about 7 minutes. All of them must pass before the tag. A failure is fixed in the source and exported again.
 
 ### 2. Tag
 
@@ -47,7 +47,7 @@ curl.exe -fsSo catalog.json https://<that broker>/api/v1/downloads
 node tools/release/github-release-bundle.mjs stage catalog.json <client version> <Host version> <Android version> <new folder> <installer folder>...
 ```
 
-On GitHub, create a release for tag `vX.Y.Z`, attach the 11 files from the new folder, write the notes (below) and publish it. A finished release shows 14 files: these 11, the two the workflow adds in step 4 and the update feed from step 5.
+On GitHub, create a release for tag `vX.Y.Z`, attach the 11 files from the new folder, write the notes (below), clear **Set as the latest release** and publish it (`gh release create --latest=false`). Until step 5 the release before it stays the latest one, so running servers still find an update feed and `install.sh` still installs a version whose image exists. A finished release shows 14 files: these 11, the two the workflow adds in step 4 and the update feed from step 5.
 
 | Attachment | Contents |
 | --- | --- |
@@ -70,7 +70,7 @@ Write the notes in English first, then Korean, from this release's section of `C
 | The app for a Windows PC | `Multitap-X.Y.Z-windows-x64.exe` |
 | The app for an Android phone or tablet | `Multitap-X.Y.Z-android-arm64-v8a.apk` (most phones). `armeabi-v7a` is for older 32-bit devices, `x86_64` for emulators and x86 devices |
 | The Host, for each Windows desktop | `Multitap-Host-X.Y.Z-windows-x64.exe` |
-| The server | Nothing from this page. Install it with the one-line command in the README, and update it with `sudo multitap update` |
+| The server | Nothing from this page. Install it with the one-line command in the README, and update it from **Admin console → Updates** (or with `sudo multitap update`) |
 
 The `.json` files and the `.tar.gz` are for the updater and the server image. You do not need them.
 
@@ -102,7 +102,7 @@ node tools/release/docker-feed.mjs server <production dependency folder> <change
 
 Attach `<new folder>/server-updates-docker.json` to the release. The workflow does not rebuild a version that has this file.
 
-From step 3 until this step, the update check of Docker installs cannot find the feed in the new release and shows "check failed" for a while. Nothing else changes.
+Then edit the release and set it as the latest one (`gh release edit vX.Y.Z --latest`). From this moment every server is offered it.
 
 ### 6. Check `docker compose pull`
 
@@ -122,5 +122,7 @@ Under Actions → **Console update**, choose **Run workflow** and name the previ
 Run it twice, once for each kind of saved address: `another` (a second address of the machine) and `loopback` (`http://127.0.0.1:18480`, the address the container's own health check asks). `none` saves nothing.
 
 The update is done by the `multitap` command of the release it starts from. A release that changes that command (`deploy/docker/multitap`) is tried before its tag: run the workflow on its branch with `command` set to `checkout`.
+
+With `press` set to `switch` nobody presses anything: the run turns on **Automatic server updates** and waits for the server to take the newest release by itself, which it does 5 minutes after the last connection once the release has been out for 30 minutes. A release that changes what the server does itself (`server/src/server-auto-update.mjs`) is tried before its tag with `server` set to `checkout`, which puts the branch's server code under the number of the release to start from. After a release, run it once more with `server` set to `checkout` and the previous release's number, half an hour after the tag: there the new release also reads how the request of the server before it ended.
 
 The run must end with `PASS`. Its summary shows how long the update took and for how long the server did not answer. A failure here is fixed in a new version; the published one is not rebuilt.

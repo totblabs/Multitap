@@ -107,6 +107,17 @@ When Windows freezes or shows a blue screen, **Logs → Admin actions** in the a
 - If only one desktop stops, check the drivers and programs of that Windows first.
 - If several stop, look for what only they have in common, such as the same graphics card or driver.
 
+## A desktop does not turn on: no share of the graphics card
+
+When several desktops share one graphics card (vGPU), only so many can be on at a time: the card's memory divided by the memory each desktop gets. A 16 GB card that gives 2 GB to each serves 8.
+Turning on more shows **Couldn't turn on the desktop because the graphics card had no share for it**.
+
+1. Shut down another desktop that uses the graphics card.
+2. Turn on the desktop again.
+
+If this happens often, choose a type with less memory in Proxmox under **Hardware → PCI Device → MDev Type** of the VM, or remove the device from VMs that do not need a graphics card.
+**Logs → Admin actions** in the admin console shows which desktop could not be turned on, and when.
+
 ## Proxmox warnings in the admin console
 
 If a Proxmox certificate or token warning appears at the top of the admin console and in **To do now** on **Home**, follow [Certificate and token warnings](03-connect-proxmox.md#certificate-and-token-warnings) in chapter 3.

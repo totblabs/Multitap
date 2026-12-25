@@ -2,6 +2,7 @@ import 'dart:async';
 import 'dart:convert';
 import 'dart:math';
 
+import 'package:flutter/foundation.dart' show visibleForTesting;
 import 'package:flutter/services.dart';
 
 import 'clipboard_limits.dart';
@@ -102,6 +103,9 @@ class _Received {
   ]) : total = sizes.fold(0, (sum, size) => sum + size);
   final String id;
 
+  /// An offer of ours: the desktop it was copied in, when that is not this PC (desktop-copy-v1).
+  String? from;
+
   /// `tree` (files and folders), or `text`, `richtext`, `image` (on-paste offers of content).
   final String format;
   final List<int> sizes;
@@ -147,14 +151,15 @@ class _Received {
 /// What this side serves while the peer pastes: one file range read from the
 /// offer the platform kept, streamed with the sliding window.
 class _Serve {
-  _Serve(this.requestId, this.index, this.size, this.offset, this.window)
+  _Serve(this.requestId, this.offerId, this.index, this.size, this.offset, this.window)
     : sent = offset;
-  final String requestId;
+  final String requestId, offerId;
   final int index, size, offset;
   final ClipboardSendWindow window;
   int sent;
   int observation = 0;
   bool pumping = false, pumpAgain = false, ended = false;
+  bool reading = false; // the platform is reading bytes for it
   // Bytes read from the platform and not sent yet: one platform call reads several chunks (clipboardServeReadChunks).
   Uint8List? read;
   int readAt = 0;
@@ -180,6 +185,7 @@ class ClipboardPulls {
     required this.changed,
     required this.started,
     required this.failed,
+    this.failedRelayed,
     this.failedServing,
     required this.mayServe,
     this.linger = const Duration(milliseconds: 800),
@@ -236,16 +242,23 @@ class ClipboardPulls {
   /// A pull ended in failure with this code (a [ClipboardSession] failure code).
   final void Function(String code) failed;
 
+  /// The same of a copy that another desktop was pasting ([_relayed]): that desktop's session tells the user.
+  final void Function(String code)? failedRelayed;
+
+  void _pasteFailed(String offerId, String reason) =>
+      _relayed.contains(offerId) ? failedRelayed?.call(reason) : failed(reason);
+
   /// A pull this side served ended in failure. Every one updates what the
   /// user sees; [record] is true only for the first of a serving episode, so
   /// the ranges that fail together with it are one failed transfer.
-  final void Function(String code, {required bool record})? failedServing;
+  /// [offerId] is the copy or the drop it was a part of.
+  final void Function(String code, {required String offerId, required bool record})? failedServing;
 
-  void _servingFailed(int observation, String reason) {
+  void _servingFailed(int observation, String offerId, String reason) {
     final record = _sendingObservation.claimFailureReport(observation);
     final serving = failedServing;
     if (serving != null) {
-      serving(reason, record: record);
+      serving(reason, offerId: offerId, record: record);
     } else {
       failed(reason);
     }
@@ -262,6 +275,12 @@ class ClipboardPulls {
 
   final _offers = <String, _Received>{};
   final _receivedOffers = <String>{};
+
+  /// Offers whose latest reader is another desktop's paste (desktop-copy-v1), not one on this PC: this session fetches the bytes, and
+  /// the pasting desktop's session shows the transfer, its end and its failure.
+  final _relayed = <String>{};
+  void _readBy(String offerId, {required bool relayed}) =>
+      relayed ? _relayed.add(offerId) : _relayed.remove(offerId);
   final _operations = <String, int>{};
   final _operationFloors = <String, int>{};
   final _operationPulled = <String>{};
@@ -310,14 +329,15 @@ class ClipboardPulls {
   bool get userWaiting =>
       !_closed &&
       (_operationWaiting ||
-          _active != null ||
-          _queue.isNotEmpty ||
+          (_active != null && !_relayed.contains(_active!.offerId)) ||
+          _queue.any((pull) => !_relayed.contains(pull.offerId)) ||
           // Between two files of a paste in the VM only while the Host says it waits: its Explorer may be asking "replace or skip",
           // which the user answers in the remote view.
           (_lingering &&
+              !_relayed.contains(_between?.offer.id ?? _current) &&
               !(onPaste != null && (_between?.served ?? false) && !_pasteWaiting)) ||
           // A paste here waits for the list of a deferred copy; the VM's paste waits for this side's list.
-          _manifestIn != null ||
+          (_manifestIn != null && !_relayed.contains(_manifestIn!.offerId)) ||
           (_manifestServe != null && (onPaste == null || _pasteWaiting)) ||
           (_serve != null && (onPaste == null || _pasteWaiting)) ||
           (onPaste != null && _pasteWaiting));
@@ -344,16 +364,20 @@ class ClipboardPulls {
   /// for right away). A newer copy in the VM does not end such a paste; the
   /// Host keeps serving it (as RDP locks the clipboard data of a paste). An
   /// explicit withdraw still ends it.
-  bool pasting(String offerId) {
+  bool pasting(String offerId, {@visibleForTesting DateTime? at}) {
     if (_closed) return false;
     if (_active?.offerId == offerId ||
         _queue.any((pull) => pull.offerId == offerId) ||
         _operations.containsKey(offerId)) {
       return true;
     }
+    // Another desktop's paste (desktop-copy-v1) says nothing here while its Explorer asks "replace or skip" between two files: one
+    // with files still to come is held as long as the Host holds the paste of its own copy (OfferRegistry::pasteHold).
+    final offer = _offers[offerId];
+    final midway = _relayed.contains(offerId) && offer != null && offer.finished < offer.pulledFiles;
+    final quiet = midway ? const Duration(minutes: 15) : const Duration(seconds: 5);
     final ended = _rangeEndedAt[offerId];
-    return ended != null &&
-        DateTime.now().difference(ended) < const Duration(seconds: 5);
+    return ended != null && (at ?? DateTime.now()).difference(ended) < quiet;
   }
 
   /// The peer withdrew [offerId] (its clipboard changed): it is no longer answerable here.
@@ -363,6 +387,8 @@ class ClipboardPulls {
     // The relay has already failed a list request for it; the platform's wait for that list ends with the withdrawal (pullRetire).
     if (_manifestIn?.offerId == offerId) _manifestIn = null;
     _offers.remove(offerId);
+    _listedAt.remove(offerId);
+    _relayed.remove(offerId);
     _receivedOffers.remove(offerId);
     _retireOperation(offerId);
     _operationFloors.remove(offerId);
@@ -414,6 +440,7 @@ class ClipboardPulls {
         total: 0,
         listed: listing is _ManifestIn ? listing.walked : (listing as _ManifestServe).walked,
         listedBytes: listing is _ManifestServe ? listing.read : 0,
+        from: listing is _ManifestServe ? _offers[listing.offerId]?.from : null,
       );
     }
     final serve = _serve;
@@ -447,6 +474,7 @@ class ClipboardPulls {
           _operations.containsKey(_progressOfferId) &&
           onPaste == null,
       topLevel: sending ? const [] : received.topLevel,
+      from: sending ? received.from : null,
     );
   }
 
@@ -478,24 +506,48 @@ class ClipboardPulls {
   /// When a range of each own offer last ended (served to the peer), for [_servedNow].
   final _servedEndedAt = <String, DateTime>{};
 
+  /// When a paste last read the kept offer [offerId]: now while it is reading, null when none did.
+  DateTime? _lastRead(String offerId) {
+    final received = _receivedOffers.contains(offerId);
+    final reading = received
+        ? _active?.offerId == offerId ||
+            _manifestIn?.offerId == offerId ||
+            _queue.any((pull) => pull.offerId == offerId) ||
+            _operations.containsKey(offerId)
+        : (_serve != null && _lastServedOfferId == offerId) ||
+            _manifestServe?.offerId == offerId ||
+            _serveQueue.any((pull) => pull['offerId'] == offerId);
+    if (reading) return DateTime.now();
+    final listed = _listedAt[offerId];
+    final ended = (received ? _rangeEndedAt : _servedEndedAt)[offerId];
+    return listed == null || (ended != null && ended.isAfter(listed)) ? ended : listed;
+  }
+
+  /// When the list of a deferred offer was last over: the paste that asked for it reads the first file next.
+  final _listedAt = <String, DateTime>{};
+
   /// Received offers and this side's own offers are kept apart, the latest two of each (as the relay keeps two per source): a copy
   /// on one side never pushes out the other side's offer. Within a kind the oldest offer no paste is reading goes first, and the
   /// newest stays. An own offer the peer is pulling is such a paste too: dropping it here would refuse the next file of a long paste
-  /// into the VM (clipboard_offer_expired) when the user copies twice more meanwhile.
+  /// into the VM (clipboard_offer_expired) when the user copies twice more meanwhile. A paste is waited for between two files as long as
+  /// the offering side keeps its copy (OfferRegistry::pasteHold). While pastes are reading every older one, up to four stay, then the
+  /// one read the longest time ago goes (OfferRegistry::trimLocked and the relay do the same). Files dropped on the picture
+  /// (`drop-<n>`) are neither: the latest four of them are kept beside the copies, as the relay does.
   void _trimOffers() {
-    for (final received in const [true, false]) {
+    for (final (received, dropped, most, pasted) in const [(true, false, 2, 4), (false, false, 2, 4), (false, true, 4, 4)]) {
       while (true) {
         final keys = [
           for (final key in _offers.keys)
-            if (_receivedOffers.contains(key) == received) key,
+            if (_receivedOffers.contains(key) == received && key.startsWith('drop-') == dropped) key,
         ];
-        if (keys.length <= 2) break;
-        final id = keys
-                .take(keys.length - 1)
-                .where((key) => received ? !pasting(key) : !_servedNow(key))
-                .firstOrNull ??
-            keys.first;
-        _forgetOffer(id);
+        if (keys.length <= most) break;
+        final now = DateTime.now();
+        final read = {for (final key in keys.take(keys.length - 1)) key: _lastRead(key)};
+        final idle = read.keys
+            .where((key) => read[key] == null || now.difference(read[key]!) >= const Duration(minutes: 15))
+            .firstOrNull;
+        if (idle == null && keys.length <= pasted) break;
+        _forgetOffer(idle ?? read.keys.reduce((a, b) => read[b]!.isBefore(read[a]!) ? b : a));
       }
     }
   }
@@ -503,7 +555,9 @@ class ClipboardPulls {
   void _forgetOffer(String id) {
       _servedEndedAt.remove(id);
       _rangeEndedAt.remove(id);
+      _listedAt.remove(id);
       _offers.remove(id);
+      _relayed.remove(id);
       _deferredOffers.remove(id);
       _receivedOffers.remove(id);
       _retireOperation(id);
@@ -512,11 +566,20 @@ class ClipboardPulls {
       _operationRevisions.remove(id);
   }
 
+  /// Files the user dropped on the picture are answerable as [offerId] (no list yet: the peer asks for it).
+  void dropOffered(String offerId) => offerSent(offerId, const []);
+
+  /// The peer did not take the drop [offerId], or it never answered: nothing of it is served any more.
+  void dropEnded(String offerId) {
+    if (!_closed) _forgetOffer(offerId);
+  }
+
   /// This side withdrew its own idle offer [offerId] (dropped natively, withdrawn at the relay): it is not served any more.
   void ownOfferWithdrawn(String offerId) {
     if (_closed || _receivedOffers.contains(offerId) || _servedNow(offerId)) return;
     _offers.remove(offerId);
     _servedEndedAt.remove(offerId);
+    _listedAt.remove(offerId);
   }
 
   Future<void> _operation(ClipboardPullOperation event) async {
@@ -644,7 +707,9 @@ class ClipboardPulls {
     String offerId,
     List<ClipboardItem> entries, {
     String format = 'tree',
+    String? from,
   }) {
+    from ??= _offers[offerId]?.from; // (its list follows the announcement)
     final files = [
       for (final entry in entries)
         if (!entry.isDirectory) entry.size,
@@ -658,7 +723,7 @@ class ClipboardPulls {
           if (!entry.isDirectory) entry.name ?? '',
       ],
       format,
-    );
+    )..from = from;
     _trimOffers();
   }
 
@@ -668,6 +733,7 @@ class ClipboardPulls {
     try {
       switch (event) {
         case ClipboardPullRequest():
+          _readBy(event.offerId, relayed: event.relayed);
           await _request(event);
         case ClipboardPullOperation():
           await _operation(event);
@@ -690,9 +756,10 @@ class ClipboardPulls {
             _rangeObservations.remove(event.rangeId) ?? 0,
             _safe(event.reason),
           );
-          failed(event.reason);
+          (event.relayed ? failedRelayed : failed)?.call(event.reason);
           changed();
         case ClipboardPullManifest():
+          _readBy(event.offerId, relayed: event.relayed);
           await _requestManifest(event.offerId);
         case ClipboardPullManifestCancel():
           final asked = _manifestIn;
@@ -700,7 +767,7 @@ class ClipboardPulls {
             _manifestIn = null;
             send({'type': 'clipboard.cancel', 'requestId': asked.requestId});
             // The peer was silent too long: that paste failed (a paste that gave up is no failure to report).
-            if (event.reason == 'clipboard_timeout') failed('clipboard_timeout');
+            if (event.reason == 'clipboard_timeout') _pasteFailed(event.offerId, 'clipboard_timeout');
             changed();
           }
         case ClipboardPullManifestProgress():
@@ -755,7 +822,7 @@ class ClipboardPulls {
       try {
         await bridge.manifestFail(owner, request.offerId, reason);
       } catch (_) {}
-      if (reason != 'clipboard_cancelled') failed(reason);
+      if (reason != 'clipboard_cancelled') _pasteFailed(request.offerId, reason);
       changed();
     }
 
@@ -825,7 +892,7 @@ class ClipboardPulls {
           await bridge.manifestDeliver(owner, request.offerId, request.items);
         } on PlatformException catch (refused) {
           final reason = wireReason?.call(refused.code, refused.message) ?? refused.code;
-          failed(_safe(reason));
+          _pasteFailed(request.offerId, _safe(reason));
           changed();
           return;
         }
@@ -837,6 +904,7 @@ class ClipboardPulls {
           [for (final item in files) item.name ?? ''],
         );
         _deferredOffers.remove(request.offerId);
+        _listedAt[request.offerId] = DateTime.now();
         changed();
       case 'clipboard.error':
         _fields(value, ['type', 'requestId', 'reason']);
@@ -861,7 +929,7 @@ class ClipboardPulls {
         'clipboard_offer_expired',
       );
       await bridge.pullFail(event.rangeId, 'clipboard_offer_expired');
-      failed('clipboard_offer_expired');
+      _pasteFailed(event.offerId, 'clipboard_offer_expired');
       return;
     }
     if (_counter >= 999999999) {
@@ -1014,7 +1082,7 @@ class ClipboardPulls {
         try {
           send({'type': 'clipboard.cancel', 'requestId': pull.requestId});
         } catch (_) {}
-        failed('clipboard_transfer_failed');
+        _pasteFailed(pull.offerId, 'clipboard_transfer_failed');
         _startNext();
         _settled();
         changed();
@@ -1079,7 +1147,7 @@ class ClipboardPulls {
         _finishing = null;
         if (!_closed && observedTerminal) {
           if (outcome != null && currentRevision()) {
-            failed(outcome);
+            _pasteFailed(pull.offerId, outcome);
           }
           _startNext();
           _settled(ended: outcome == null ? _offers[pull.offerId] : null);
@@ -1092,6 +1160,7 @@ class ClipboardPulls {
   Future<void> _handle(Map<String, dynamic> value) async {
     final type = value['type'];
     final id = value['requestId'];
+    if (type == 'clipboard.cancel' || type == 'clipboard.error') _peerEnded.remove(id);
     if (type == 'clipboard.pull' || type == 'clipboard.manifest') {
       await _servePull(value);
       return;
@@ -1289,8 +1358,26 @@ class ClipboardPulls {
     return true;
   }
 
+  /// Requests of the peer it has ended while the end itself still waits in the pull lane ([peerEnds]).
+  final _peerEnded = <String>{};
+
+  /// The peer ends a file it asked for ([value] a clipboard.cancel or clipboard.error of that pull). The lane is held while the
+  /// platform reads, and that read may be waiting for another desktop's bytes (desktop-copy-v1): the session calls this as the message
+  /// arrives, ahead of the lane. The read stops now, what has not started never does, and the message then ends the pull in its turn.
+  void peerEnds(Map<String, dynamic>? value) {
+    final type = value?['type'], id = value?['requestId'];
+    if (_closed || (type != 'clipboard.cancel' && type != 'clipboard.error')) return;
+    if (id is! String || !clipboardPullIdPattern.hasMatch(id) || id.startsWith('$idPrefix-')) return;
+    _peerEnded.add(id);
+    final serve = _serve;
+    if (serve != null && serve.requestId == id && serve.reading) {
+      unawaited(bridge.pullClose(owner).catchError((Object _) {}));
+    }
+  }
+
   /// The peer pastes this side's deferred copy: walk it now and answer with the counts and the entry pages (or the reason it failed).
   Future<void> _serveManifest(String id, String offerId) async {
+    if (_peerEnded.contains(id)) return;
     final bridge = deferred!;
     final observation = _sendingObservation.request();
     void refuse(String reason) {
@@ -1315,7 +1402,9 @@ class ClipboardPulls {
     walking.done = true;
     try {
       if (walking.cancelled || !identical(_manifestServe, walking) || _closed) return;
-      if (manifest != null) {
+      // Pushed out or withdrawn while it was walked: its list does not bring it back.
+      if (!_offers.containsKey(offerId)) failure ??= 'clipboard_offer_expired';
+      if (manifest != null && failure == null) {
         // A list this side cannot send fails this paste only (as a copy that cannot be offered does), never the channel.
         try {
           validateTree?.call(manifest.items, manifest.tops);
@@ -1328,7 +1417,7 @@ class ClipboardPulls {
       if (failure != null || manifest == null) {
         final reason = _safe(failure);
         refuse(reason);
-        _servingFailed(observation, reason);
+        _servingFailed(observation, offerId, reason);
         return;
       }
       final items = manifest.items;
@@ -1369,6 +1458,7 @@ class ClipboardPulls {
       flush();
       servedAt = DateTime.now();
       _sendingObservation.rangeEnded(observation);
+      _listedAt[offerId] = servedAt!;
       offerSent(offerId, items);
     } finally {
       if (identical(_manifestServe, walking)) {
@@ -1386,6 +1476,7 @@ class ClipboardPulls {
     int index,
     int offset,
   ) async {
+    if (_peerEnded.contains(id)) return;
     final observation = _sendingObservation.request();
     void refuse(String reason) {
       _sendingObservation.failed(observation, reason);
@@ -1402,7 +1493,7 @@ class ClipboardPulls {
       size = await bridge.pullOpen(owner, offerId, index, offset);
     } on PlatformException catch (failure) {
       final reason = _safe(failure.code);
-      _servingFailed(observation, reason);
+      _servingFailed(observation, offerId, reason);
       return refuse(reason);
     }
     if (offset > size) {
@@ -1411,6 +1502,7 @@ class ClipboardPulls {
     }
     final serve = _Serve(
       id,
+      offerId,
       index,
       size,
       offset,
@@ -1487,7 +1579,7 @@ class ClipboardPulls {
 
   Future<void> _sendServed(_Serve serve) async {
     final chunkBytes = limits().chunkBytes;
-    while (identical(_serve, serve) && !_closed && !serve.ended) {
+    while (identical(_serve, serve) && !_closed && !serve.ended && !_peerEnded.contains(serve.requestId)) {
       if (serve.sent == serve.size) {
         if (!serve.window.canSendItemEnd) return;
         String digest;
@@ -1521,13 +1613,18 @@ class ClipboardPulls {
         // Reading ahead of the window is fine: the window bounds what is sent, the platform hashes what it read.
         final want = min(chunkBytes * clipboardServeReadChunks, serve.size - serve.sent);
         Uint8List block;
+        serve.reading = true;
         try {
           block = await bridge.pullRead(owner, want);
         } on PlatformException catch (failure) {
+          // (a read the peer or the user ended is no failure of the file)
+          if (!identical(_serve, serve) || _peerEnded.contains(serve.requestId)) return;
           await _failServe(serve, failure.code);
           return;
+        } finally {
+          serve.reading = false;
         }
-        if (!identical(_serve, serve)) return;
+        if (!identical(_serve, serve) || _peerEnded.contains(serve.requestId)) return;
         if (block.length != want) {
           await _failServe(serve, 'clipboard_selected_file_changed');
           return;
@@ -1573,7 +1670,7 @@ class ClipboardPulls {
         'reason': reason,
       });
     }
-    _servingFailed(serve.observation, reason);
+    _servingFailed(serve.observation, serve.offerId, reason);
     await _endServe(serve, closeNative: true);
   }
 

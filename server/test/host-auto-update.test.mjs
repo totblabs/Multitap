@@ -415,6 +415,17 @@ test('a desktop that was just started, and one the relay says was used between t
   await v.step(look); assert.deepEqual(v.asked(), ['a']);
 });
 
+test('while the server itself is about to be replaced no Host is asked; what was asked before goes on', async t => {
+  let held = true;
+  const w = world({ desktops: five, settings: on, options: { hold: () => held } }); t.after(w.close);
+  await w.idle(); await w.step(30 * minute); assert.deepEqual(w.asked(), []);
+  held = false; await w.step(look); assert.deepEqual(w.asked(), ['a']);
+  // Held again in the middle: the first one ends and is proven, and the others wait.
+  held = true; w.update('a'); for (let i = 0; i < 20; i++) await w.step(look);
+  assert.deepEqual(w.asked(), ['a']); assert.equal(w.auto.view().state === 'stopped', false);
+  held = false; await w.step(look); assert.deepEqual(w.asked(), ['a', 'b', 'c', 'd']);
+});
+
 test('a request the Host puts off is taken back at once and never sent later; a desktop that is busy twice is left to a person, and nothing stops', async t => {
   const w = world({ desktops: { a: {}, b: {} }, settings: on }); t.after(w.close);
   await w.idle(); assert.deepEqual(w.asked(), ['a']);
@@ -503,6 +514,27 @@ test('a person\'s failed attempt at this version keeps the desktop out, and it i
   // The failure was about an older version: this one is tried.
   v.updates.outcomes.set('b', { status: 'failed', code: 'install_failed', targetVersion: '1.9.0' });
   await v.step(look); assert.deepEqual(v.asked(), ['a', 'b']);
+});
+
+test('a desktop without its Host is marked as this module\'s for later, unless a person has to look at it', async t => {
+  const w = world({ desktops: { a: {}, b: { connected: false }, c: { connected: false }, pc: { connected: false, kind: 'pc' } }, settings: on }); t.after(w.close);
+  const later = () => ['a', 'b', 'c', 'pc'].filter(id => w.auto.later(id));
+  assert.deepEqual(later(), [], 'nothing is said before the first look');
+  // An earlier attempt at this version did not complete on c.
+  w.updates.outcomes.set('c', { status: 'failed', code: 'install_failed', targetVersion: '2.0.0' });
+  await w.step(); assert.deepEqual(later(), ['b']); assert.equal(w.auto.later('unknown'), false);
+  // Back with an older version it is asked, and is no longer one of them.
+  w.connect('b', '1.0.0'); await w.step(look); assert.deepEqual(later(), []);
+  // Off, a stopped version, or nothing published: nobody is promised anything.
+  w.hosts.delete('b'); await w.step(look); assert.deepEqual(later(), ['b']);
+  w.auto.round.stopped = true; assert.deepEqual(later(), []); w.auto.round.stopped = false;
+  await w.auto.setEnabled(false, 'admin-1'); assert.deepEqual(later(), []);
+  await w.auto.setEnabled(true, 'admin-1'); assert.deepEqual(later(), ['b']);
+  w.latest = null; await w.step(look); assert.deepEqual(later(), []);
+  // A desktop on which the round itself failed.
+  const v = world({ desktops: { a: {}, b: {} }, settings: on }); t.after(v.close);
+  await v.idle(); const [first] = v.asked(); v.install(first); v.back(first, '1.0.0'); v.hosts.delete(first); await v.step(look);
+  assert.deepEqual([v.auto.round.failed.map(item => item.desktopId), v.auto.later(first)], [[first], false]);
 });
 
 test('nothing published, a Host that cannot be updated remotely, and a damaged bookkeeping row', async t => {
@@ -616,6 +648,12 @@ test('the switch is an administrator\'s, is off at first, and what it did is in 
   view = await f.until(v => v.state === 'current', 'every desktop on the new version');
   assert.deepEqual({ remaining: view.remaining, updating: view.updating, failed: view.failed, version: view.version }, { remaining: 0, updating: 0, failed: [], version: '0.2.60' });
   assert.equal(f.store.auditLog().filter(row => row.event === 'host_update_completed').length, 3);
+  // A desktop that is turned off says in the list that the server updates it later; the ones that are there do not.
+  const listed = async () => Object.fromEntries((await f.client('alice', 'GET', '/desktops')).body.desktops.map(desktop => [desktop.id, desktop.hostUpdate.auto]));
+  assert.deepEqual(await listed(), { 'pve-151': undefined });
+  hosts['pve-151'].close(); await once(hosts['pve-151'], 'close');
+  await f.until(v => v.offline === 1, 'the desktop that left');
+  assert.deepEqual(await listed(), { 'pve-151': true });
   // Off again: said in the records, and a repeated press changes nothing.
   assert.deepEqual((await f.admin('PUT', '/host-updates/auto', { enabled: false })).body, { protocol: 'host-auto-update-v1', enabled: false, state: 'off' });
   await f.admin('PUT', '/host-updates/auto', { enabled: false });

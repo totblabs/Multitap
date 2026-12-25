@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.20)
-project(MultitapHost VERSION 1.1.102 LANGUAGES CXX)
+project(MultitapHost VERSION 1.1.104 LANGUAGES CXX)
 # No build-machine folder in the programs (__FILE__, std::source_location); before any target.
 include(../../native/cmake/msvc-source-paths.cmake)
 option(MULTITAP_SIGNIN_BACKEND "Compile the broker-admitted signin backend (machine preference defaults ON)" OFF)
@@ -956,6 +956,10 @@ target_link_libraries(MultitapHostCursorVideoProbe PRIVATE host_engine winhttp c
 target_compile_options(MultitapHostCursorVideoProbe PRIVATE /W4 /WX /permissive- /EHsc /utf-8)
 add_executable(MultitapHostClipboardTest src/clipboard_test.cpp)
 add_executable(MultitapHostClipboardPullCancelTest src/clipboard_pull_cancel_test.cpp)
+# Files dropped on the picture (file-drop-v1), the worker with stand-ins: no pointer, no button, no clipboard.
+add_executable(MultitapHostClipboardDropTest EXCLUDE_FROM_ALL src/clipboard_drop_test.cpp)
+target_link_libraries(MultitapHostClipboardDropTest PRIVATE host_engine host_clipboard winhttp crypt32 advapi32 shell32 ole32 user32 imm32 wtsapi32 userenv bcrypt ws2_32 iphlpapi setupapi cfgmgr32)
+target_compile_options(MultitapHostClipboardDropTest PRIVATE /W4 /WX /permissive- /EHsc /utf-8)
 # Received clipboard files on disk: relative-to-handle creation and removal, links refused.
 add_executable(MultitapHostClipboardFilesTest EXCLUDE_FROM_ALL src/clipboard_files_test.cpp)
 # The service's own list: controls 128/129 for SYSTEM and Administrators only (AccessCheck on descriptors; no service touched).

@@ -2241,6 +2241,10 @@ class AppLocalizationsKo extends AppLocalizations {
       'Windows가 꺼지지 않아서 아직 켜져 있어요.\n멈춘 것 같으면 전원 메뉴에서 정지를 누르세요.';
 
   @override
+  String get powerNoGraphicsShare =>
+      '그래픽카드를 나눠 받지 못해 켜지 못했어요.\n그래픽카드를 쓰는 다른 데스크톱을 끄고 다시 켜거나, 관리자에게 알려 주세요.';
+
+  @override
   String get powerActionsResultIsntConfirmed =>
       '전원 작업 결과를 아직 확인하지 못했어요. 다시 요청하지 말고 목록을 새로고침하세요.';
 
@@ -2532,6 +2536,9 @@ class AppLocalizationsKo extends AppLocalizations {
 
   @override
   String get hostOffline => 'Host 오프라인';
+
+  @override
+  String get hostOfflineServerUpdatesLater => 'Host 오프라인 · 켜지면 서버가 알아서 업데이트해요';
 
   @override
   String get remoteUpdateNotSupportedInstall =>
@@ -11603,4 +11610,82 @@ class AppLocalizationsKo extends AppLocalizations {
   @override
   String get keepAwakeHint =>
       'PC가 켜져 있을 때 전원 메뉴에서 ‘절전하지 않기’를 켜 두면 스스로 절전하지 않아요.';
+
+  @override
+  String get dropCopyTo => '%1에 복사';
+
+  @override
+  String get dropNeedsNewerHost => 'Host를 업데이트하면 파일을 놓을 수 있어요';
+
+  @override
+  String get dropNotAllowed => '관리자가 파일 보내기를 허용하지 않았어요';
+
+  @override
+  String get dropAfterCopy => '지금 하는 복사가 끝나면 놓을 수 있어요';
+
+  @override
+  String get dropPlaceTakesNoFiles => '여기에는 파일을 놓을 수 없어요. 폴더나 바탕 화면에 놓아 주세요.';
+
+  @override
+  String get couldntDropFiles => '파일을 놓지 못했어요. 다시 놓아 주세요.';
+
+  @override
+  String get dropDesktopBusy => '데스크톱이 아직 다른 일을 하고 있어요. 잠시 뒤 다시 놓아 주세요.';
+
+  @override
+  String get dropProgramTakesSmallFiles =>
+      '이 프로그램에는 큰 파일이나 폴더를 바로 놓을 수 없어요. 폴더나 바탕 화면에 놓은 뒤 여세요.';
+
+  @override
+  String sharedPictures(num count) {
+    return '사진 $count장';
+  }
+
+  @override
+  String sharedFiles(num count) {
+    return '파일 $count개';
+  }
+
+  @override
+  String get sharedChoosePlace => '놓을 곳 고르기';
+
+  @override
+  String get sharedTapPlace => '파일을 놓을 곳을 누르세요';
+
+  @override
+  String sharedOpenDesktop(Object items) {
+    return '보낼 데스크톱을 여세요 · $items';
+  }
+
+  @override
+  String get sharedSending => '보내는 중';
+
+  @override
+  String sharedSendingPercent(Object percent) {
+    return '보내는 중 $percent%';
+  }
+
+  @override
+  String get sharedTextCopied => '복사했어요. 데스크톱에서 붙여넣으세요.';
+
+  @override
+  String get sharedNothing => '보낼 수 있는 파일이 없어요';
+
+  @override
+  String get sharedTooMany => '한 번에 1,000개까지 보낼 수 있어요';
+
+  @override
+  String get sharedNoPicker => '사진 앱을 열지 못했어요';
+
+  @override
+  String get sharedNoSpace => '휴대폰 저장 공간이 부족해서 보내지 못했어요';
+
+  @override
+  String get sharedCantRead => '파일을 읽지 못했어요. 다시 공유해 주세요.';
+
+  @override
+  String get sharedPutAway => '보내지 않기';
+
+  @override
+  String get sendPhotosVideos => '사진·동영상 보내기';
 }

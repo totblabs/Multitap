@@ -55,6 +55,7 @@ import '../data/session_guide_memory.dart';
 import '../data/relative_mouse.dart';
 import '../data/usb_game_mouse.dart';
 import '../data/remote_cursor.dart';
+import '../data/file_drop.dart';
 import '../data/paste_target.dart';
 import '../data/transfer_notice_window.dart';
 import '../data/windows_wheel.dart';
@@ -201,6 +202,7 @@ class RemoteView extends StatefulWidget {
     this.pointerMemory,
     this.transferNoticeWindow,
     this.pasteTargetProbe,
+    this.fileDrop,
     this.sessionGuideEnabled = true,
     this.guideAccountKey,
     this.relativeMouseNative,
@@ -233,6 +235,10 @@ class RemoteView extends StatefulWidget {
   /// Where a paste on this PC goes (a test supplies a fake; Windows asks the runner).
   @visibleForTesting
   final PasteTargetProbe? pasteTargetProbe;
+
+  /// Files dragged from this PC over the window (a test supplies a fake; Windows uses the runner's, other platforms none).
+  @visibleForTesting
+  final FileDropSource? fileDrop;
   final bool sessionGuideEnabled;
   final String? guideAccountKey;
 
@@ -318,7 +324,9 @@ class _PendingRemotePress {
   PointerUpEvent? up;
 }
 
-class _RemoteViewState extends State<RemoteView> with WidgetsBindingObserver {
+class _RemoteViewState extends State<RemoteView>
+    with WidgetsBindingObserver
+    implements FileDropView {
   final _focus = FocusNode();
   final _presentation = WindowPresentation();
   RemoteSession? _session;
@@ -1016,6 +1024,8 @@ class _RemoteViewState extends State<RemoteView> with WidgetsBindingObserver {
       _scheduleGroupLayout();
       return;
     }
+    // Another set of monitors is another connection.
+    if (_copyKeepsConnection()) return;
     final dual = target == SessionDisplayMode.allMonitors;
     final attempt = _connectionAttempt, probe = ++_localDisplayProbe;
     final previousFullscreen = _presentation.fullscreen;
@@ -1045,7 +1055,7 @@ class _RemoteViewState extends State<RemoteView> with WidgetsBindingObserver {
       }
       if (dual) {
         await LocalDisplayLayout.read(covered: false);
-        if (!current() || _transferBlocked) return;
+        if (!current() || _copying) return;
         if (probe != _localDisplayProbe) {
           throw const BrokerException('local_display_layout_unavailable');
         }
@@ -1064,15 +1074,15 @@ class _RemoteViewState extends State<RemoteView> with WidgetsBindingObserver {
               allMonitors: dual,
             );
       await presentation.timeout(const Duration(seconds: 5));
-      if (!current() || _transferBlocked) return;
+      if (!current() || _copying) return;
       if (_presentation.fullscreen != (target != SessionDisplayMode.windowed)) {
         throw StateError('Presentation was not applied');
       }
       await WidgetsBinding.instance.endOfFrame;
-      if (!current() || _transferBlocked) return;
+      if (!current() || _copying) return;
       if (dual) {
         await LocalDisplayLayout.read();
-        if (!current() || _transferBlocked) return;
+        if (!current() || _copying) return;
         _allMonitorsAvailable = true;
       }
       _displayMode = target;
@@ -1369,7 +1379,7 @@ class _RemoteViewState extends State<RemoteView> with WidgetsBindingObserver {
 
   Future<void> _confirmDisconnect() async {
     if (_confirmingClose || _closingWindow) return;
-    if (_transferBlocked) {
+    if (_copying) {
       _showToast(l10n.filesBeingCopiedCancelCopy);
       return;
     }
@@ -1398,11 +1408,16 @@ class _RemoteViewState extends State<RemoteView> with WidgetsBindingObserver {
       _confirmingClose = false;
       _unholdPointer();
     }
-    if (mounted && confirmed == true && !_transferBlocked) await _closeView();
+    if (!mounted || confirmed != true) return;
+    if (_copying) {
+      _showToast(l10n.filesBeingCopiedCancelCopy);
+      return;
+    }
+    await _closeView();
   }
 
   Future<void> _closeView() async {
-    if (_closingWindow || _transferBlocked) return;
+    if (_closingWindow || _copying) return;
     _closingWindow = true;
     ++_connectionAttempt;
     _dismissSessionGuide();
@@ -1513,9 +1528,21 @@ class _RemoteViewState extends State<RemoteView> with WidgetsBindingObserver {
   /// a failed one, or sharing that stopped.
   ClipboardSession? _watchedClipboard;
   ClipboardTransferController? _transfer;
+
+  /// The paste of a copy is still held ([ClipboardTransferController.blocksInteraction]): the view is covered and takes no input.
   bool _transferBlocked = false;
+
+  /// Files are being copied. The desktop stays usable, but whatever would end the connection waits (or says why it does not happen).
+  bool _copying = false;
+
+  /// Something the person asked for would end the connection, and the copy with it: say so instead. True when it must not happen now.
+  bool _copyKeepsConnection() {
+    if (!_copying) return false;
+    if (mounted) _showToast(l10n.filesBeingCopiedTryAgain);
+    return true;
+  }
+
   bool _transferRebuildScheduled = false;
-  bool _transferPreservesPaste = false;
   bool _transferNoticeVisible = false, _transferOverlayRaise = false;
   OverlayEntry? _transferOverlay;
   TransferNoticeWindow? _noticeWindow;
@@ -1537,8 +1564,7 @@ class _RemoteViewState extends State<RemoteView> with WidgetsBindingObserver {
     _watchedClipboard = null;
     final transfer = _transfer;
     _transfer = null;
-    _transferBlocked = false;
-    _transferPreservesPaste = false;
+    _transferBlocked = _copying = false;
     _transferNoticeVisible = false;
     _session?.setClipboardTransferBlocked(false);
     _scheduleTransferRebuild();
@@ -1563,6 +1589,7 @@ class _RemoteViewState extends State<RemoteView> with WidgetsBindingObserver {
       _forgetClipboard();
       _watchedClipboard = clipboard;
       if (clipboard != null) {
+        clipboard.desktop = _machine.name;
         _transfer = ClipboardTransferController(
           clipboard: clipboard,
           window: _transferWindow,
@@ -1572,6 +1599,7 @@ class _RemoteViewState extends State<RemoteView> with WidgetsBindingObserver {
               (NativeTransferNoticeWindow.supported
                   ? const NativePasteTargetProbe()
                   : null),
+          pasteHeld: () => _session?.preparingClipboardPaste ?? false,
           dark: SessionChrome.of(context).dark,
           // A transfer that failed before it ever had a card: one toast says why.
           onFailureWithoutCard: (message) =>
@@ -1583,9 +1611,9 @@ class _RemoteViewState extends State<RemoteView> with WidgetsBindingObserver {
                 ),
               ),
         )..addListener(_transferChanged);
-        _transferChanged();
       }
     }
+    _transfer?.pasteHeldChanged();
     _transferChanged();
     _clipboardNotices.watch(
       () => mounted ? _session : null,
@@ -1604,29 +1632,24 @@ class _RemoteViewState extends State<RemoteView> with WidgetsBindingObserver {
     final requested = _transfer?.blocksInteraction ?? false;
     session?.setClipboardTransferBlocked(requested);
     final blocked = requested || (session?.clipboardTransferBlocked ?? false);
-    final preservesPaste =
-        blocked && (session?.preparingClipboardPaste ?? false);
+    final wasCopying = _copying;
+    _copying = blocked || (_transfer?.copying ?? false);
     final visible =
         _transfer != null && _transfer!.phase != TransferPhase.hidden;
     if (visible != _transferNoticeVisible ||
-        blocked != _transferBlocked ||
-        preservesPaste != _transferPreservesPaste) {
+        blocked != _transferBlocked) {
       _scheduleTransferRebuild();
     }
     _transferNoticeVisible = visible;
-    if (blocked == _transferBlocked &&
-        preservesPaste == _transferPreservesPaste) {
+    if (blocked == _transferBlocked) {
+      if (wasCopying && !_copying) _copyOver();
       return;
     }
-    if (blocked && !_transferBlocked) _transferOverlayRaise = true;
-    final wasPreserving = _transferPreservesPaste;
+    if (blocked) _transferOverlayRaise = true;
     _transferBlocked = blocked;
-    _transferPreservesPaste = preservesPaste;
-    if (wasPreserving && !preservesPaste) _release();
     if (blocked) {
       _dismissSessionGuide();
       _discardPointerMoves();
-      if (!preservesPaste && !wasPreserving) _release();
       _heldPointer = null;
       _pictureHeld.value = false;
       _popups.closeAll();
@@ -1642,10 +1665,14 @@ class _RemoteViewState extends State<RemoteView> with WidgetsBindingObserver {
       }
       if (_groupLayoutNeeded) _scheduleGroupLayout();
       if (mounted) _printChanged();
-      // The connection may have ended while the transfer still stood.
-      if (mounted) _watchEnd();
     }
+    if (wasCopying && !_copying) _copyOver();
     _syncPointer();
+  }
+
+  /// The last file copy is over. The connection may have ended while it still stood.
+  void _copyOver() {
+    if (mounted) _watchEnd();
   }
 
   void _scheduleTransferRebuild() {
@@ -1674,7 +1701,8 @@ class _RemoteViewState extends State<RemoteView> with WidgetsBindingObserver {
                   primaryRegion: _primaryRegion(
                     MediaQuery.devicePixelRatioOf(context),
                   ),
-                  requestFocus: !_transferPreservesPaste,
+                  // The held Ctrl+V lives as long as the picture has the keyboard.
+                  requestFocus: false,
                   onInteract: _release,
                 ),
               );
@@ -2412,10 +2440,7 @@ class _RemoteViewState extends State<RemoteView> with WidgetsBindingObserver {
   /// 화질·소리 panel makes, with 절약's frame rate and bitrate and the
   /// current sound choice. Never during a file copy.
   Future<void> _reconnectSaver() async {
-    if (_transferBlocked) {
-      _showToast(l10n.filesBeingCopiedTryAgain);
-      return;
-    }
+    if (_copyKeepsConnection()) return;
     final previous = _session;
     if (widget.onReconnect == null ||
         _reconnecting ||
@@ -2787,8 +2812,8 @@ class _RemoteViewState extends State<RemoteView> with WidgetsBindingObserver {
   }
 
   Future<void> _configureDisplays() async {
-    if (_transferBlocked ||
-        widget.onConfigureDisplays == null ||
+    if (_copyKeepsConnection()) return;
+    if (widget.onConfigureDisplays == null ||
         !_machine.canConfigureDisplays ||
         _session == null ||
         _session!.closed ||
@@ -2803,7 +2828,7 @@ class _RemoteViewState extends State<RemoteView> with WidgetsBindingObserver {
       builder: (_) => VirtualDisplayDialog(
         machine: _machine,
         onApply: (count) async {
-          if (_transferBlocked) {
+          if (_copying) {
             throw const BrokerException('operation_cancelled');
           }
           final attempt = _connectionAttempt;
@@ -3051,7 +3076,7 @@ class _RemoteViewState extends State<RemoteView> with WidgetsBindingObserver {
   /// one (the after-monitor-change card) they open as a dialog. Resolves
   /// true when new options were applied.
   Future<bool> _settings({Rect? anchor, VoidCallback? onBack}) async {
-    if (_transferBlocked) return false;
+    if (_transferBlocked || _copyKeepsConnection()) return false;
     final previous = _session;
     if (widget.onReconnect == null ||
         _reconnecting ||
@@ -3099,7 +3124,7 @@ class _RemoteViewState extends State<RemoteView> with WidgetsBindingObserver {
               .whenComplete(_unholdPointer);
       if (options == null ||
           !mounted ||
-          _transferBlocked ||
+          _copyKeepsConnection() ||
           _closingWindow ||
           !identical(previous, _session) ||
           attempt != _connectionAttempt ||
@@ -3157,6 +3182,7 @@ class _RemoteViewState extends State<RemoteView> with WidgetsBindingObserver {
     _presentation.onRestoredByUser = _restoredByUser;
     _presentation.onSizeMove = _sizeMoveChanged;
     if (_pointerControl) unawaited(_forgetPointerConfinement());
+    _fileDrop?.attach(this);
     if (_displayMode != SessionDisplayMode.allMonitors) {
       unawaited(_probeLocalDisplays());
     }
@@ -3251,7 +3277,7 @@ class _RemoteViewState extends State<RemoteView> with WidgetsBindingObserver {
     final session = _session;
     if (_closingWindow ||
         _reconnecting ||
-        _transferBlocked ||
+        _copying ||
         _presentationChanging ||
         _canTakeover ||
         _consoleHeld ||
@@ -3326,7 +3352,7 @@ class _RemoteViewState extends State<RemoteView> with WidgetsBindingObserver {
     bool current() =>
         mounted &&
         !_closingWindow &&
-        !_transferBlocked &&
+        !_copying &&
         !_reconnecting &&
         identical(previous, _session) &&
         attempt == _connectionAttempt &&
@@ -3570,7 +3596,7 @@ class _RemoteViewState extends State<RemoteView> with WidgetsBindingObserver {
     bool newIntent = false,
     bool initialPreparationRetry = false,
   }) async {
-    if (_transferBlocked) return;
+    if (_copying) return;
     if (_reconnecting || _closingWindow) return;
     if (initialPreparationRetry &&
         (!identical(_session, _initialPreparationSource) ||
@@ -3799,7 +3825,7 @@ class _RemoteViewState extends State<RemoteView> with WidgetsBindingObserver {
           // popups. Let that frame finish before registering a new consent
           // route, so the old content cannot immediately retire this dialog.
           await WidgetsBinding.instance.endOfFrame;
-          if (!mounted || !current() || _transferBlocked) return;
+          if (!mounted || !current() || _copying) return;
           // A retry may observe a new RDP session after this window opened.
           // Consent is required here too, before the progress dialog starts
           // its Windows handover request.
@@ -3823,7 +3849,7 @@ class _RemoteViewState extends State<RemoteView> with WidgetsBindingObserver {
                 ),
               ) ==
               true;
-          if (!current() || _transferBlocked) return;
+          if (!current() || _copying) return;
           if (!consent) {
             setState(() {
               _error = l10n.connectionCanceled;
@@ -3845,7 +3871,7 @@ class _RemoteViewState extends State<RemoteView> with WidgetsBindingObserver {
                 resume: () {
                   final prepare = widget.onPrepareConsole;
                   if (!current() ||
-                      _transferBlocked ||
+                      _copying ||
                       !_machine.canRecoverConsole ||
                       prepare == null) {
                     throw const BrokerException('desktop_changed');
@@ -4199,7 +4225,7 @@ class _RemoteViewState extends State<RemoteView> with WidgetsBindingObserver {
         _intentHasStreamed ||
         _initialPreparationRetryUsed ||
         !_retryAllowed ||
-        _transferBlocked ||
+        _copying ||
         _closingWindow ||
         _reconnecting ||
         widget.onReconnect == null ||
@@ -4214,7 +4240,7 @@ class _RemoteViewState extends State<RemoteView> with WidgetsBindingObserver {
       if (!mounted ||
           _closingWindow ||
           _reconnecting ||
-          _transferBlocked ||
+          _copying ||
           attempt != _connectionAttempt ||
           intent != _connectionIntent ||
           widget.machine.id != desktopId ||
@@ -4245,10 +4271,10 @@ class _RemoteViewState extends State<RemoteView> with WidgetsBindingObserver {
   /// that the Host disconnected. This avoids a failure card and a retry that
   /// fails as display_not_supported while the Host is still recovering.
   /// A second loss within a minute leaves the ordinary card; its 재연결
-  /// still waits quietly. While a transfer blocks the view a reconnect does
-  /// nothing ([_load]): the end is handled when the transfer is over.
+  /// still waits quietly. While files are being copied a reconnect does
+  /// nothing ([_load]): the end is handled when the copy is over.
   void _watchHostLoss() {
-    if (_transferBlocked) return;
+    if (_copying) return;
     final session = _session;
     // A Host update ended it: wait for the update and the Host within
     // [hostUpdateWait], then reconnect. Any other end keeps its own rule.
@@ -4345,7 +4371,7 @@ class _RemoteViewState extends State<RemoteView> with WidgetsBindingObserver {
     if (!session.closed ||
         !session.endedByDisplayChange ||
         identical(_displayChangeHandled, session) ||
-        _transferBlocked ||
+        _copying ||
         _closingWindow ||
         _reconnecting) {
       return;
@@ -4802,6 +4828,80 @@ class _RemoteViewState extends State<RemoteView> with WidgetsBindingObserver {
     );
   }
 
+  // file-drop-v1: files of this PC dropped on the picture land at that place of the desktop. What Windows shows beside the pointer
+  // follows what is really there: a panel, a card or a dialog over the picture takes no files.
+  late final FileDropSource? _fileDrop =
+      widget.fileDrop ??
+      (NativeFileDrop.supported ? NativeFileDrop.instance : null);
+
+  /// The place of the picture at [place] (physical pixels of the window's view); null where something else is, or no picture.
+  ({String? track, double x, double y})? _picturePoint(Offset place) {
+    final session = _session;
+    if (!mounted ||
+        session == null ||
+        session.closed ||
+        !_connected ||
+        _transferBlocked) {
+      return null;
+    }
+    final view = View.of(context);
+    final at = place / view.devicePixelRatio;
+    final picture = _pictureKey.currentContext?.findRenderObject();
+    if (picture is! RenderBox || !picture.attached || !picture.hasSize) {
+      return null;
+    }
+    final hit = HitTestResult();
+    WidgetsBinding.instance.hitTestInView(hit, at, view.viewId);
+    if (!hit.path.any((entry) => identical(entry.target, picture))) return null;
+    if (session.independentOutputs) {
+      final box = _viewportKey.currentContext?.findRenderObject();
+      final layout = _localLayout;
+      if (!_trackPointerLayoutReady || box is! RenderBox || layout == null) {
+        return null;
+      }
+      return layout.pointAt(box.globalToLocal(at), view.devicePixelRatio);
+    }
+    final local = picture.globalToLocal(at), size = picture.size;
+    if (size.isEmpty) return null;
+    return (
+      track: null,
+      x: (local.dx / size.width).clamp(0.0, 1.0),
+      y: (local.dy / size.height).clamp(0.0, 1.0),
+    );
+  }
+
+  @override
+  FileDropAnswer filesOver(Offset place) {
+    final clipboard = _session?.clipboard;
+    if (clipboard == null || !clipboard.ready) return const FileDropAnswer.no();
+    // The paste of an earlier copy is still held, and the picture covered.
+    if (_connected && _transferBlocked) {
+      return FileDropAnswer.no(l10n.dropAfterCopy);
+    }
+    if (_picturePoint(place) == null) return const FileDropAnswer.no();
+    if (!clipboard.takesDrops) return FileDropAnswer.no(l10n.dropNeedsNewerHost);
+    if (!clipboard.filesToRemote) return FileDropAnswer.no(l10n.dropNotAllowed);
+    return FileDropAnswer.copy(l10n.dropCopyTo, _machine.name);
+  }
+
+  @override
+  void filesDropped(Offset place, int token) {
+    final clipboard = _session?.clipboard, point = _picturePoint(place);
+    if (clipboard == null || point == null) {
+      if (mounted) {
+        _showToast(
+          l10n.couldntDropFiles,
+          icon: Icons.content_paste_off_rounded,
+          duration: const Duration(seconds: 5),
+        );
+      }
+      return;
+    }
+    unawaited(
+      clipboard.dropFiles(token, x: point.x, y: point.y, track: point.track),
+    );
+  }
+
   void _movePointer(
     ({String? track, double x, double y}) point, {
     required bool immediate,
@@ -4943,6 +5043,7 @@ class _RemoteViewState extends State<RemoteView> with WidgetsBindingObserver {
 
   @override
   void dispose() {
+    _fileDrop?.detach(this);
     _dismissSessionGuide();
     _waitClock.stop();
     _clearInitialViewportEntry();
@@ -5708,9 +5809,7 @@ class _RemoteViewState extends State<RemoteView> with WidgetsBindingObserver {
                 fit: StackFit.expand,
                 children: [
                   ExcludeFocus(
-                    excluding:
-                        (_transferBlocked && !_transferPreservesPaste) ||
-                        _screenTransitionStage != null,
+                    excluding: _screenTransitionStage != null,
                     child: AbsorbPointer(
                       absorbing:
                           _transferBlocked || _screenTransitionStage != null,

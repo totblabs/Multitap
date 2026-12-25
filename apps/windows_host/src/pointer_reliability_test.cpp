@@ -150,9 +150,30 @@ void sideButtons(){
  for(const auto* bad:{R"({"event":"button","button":"x3","down":true})",R"({"event":"button","button":"X1","down":true})",R"({"event":"button","button":"x1","down":"yes"})"})
   require(!input.apply(JsonParser::parse(bad))&&calls.size()==refused,"An unknown button reached the injector");
 }
+// file-drop-v1: while this Host puts files down it holds the pointer. The client's movements are passed over, a press waits.
+void heldPointerForADrop(){
+ std::mutex m;std::vector<INPUT> calls;RemoteInput input([&](INPUT& value)->UINT{std::lock_guard lock(m);calls.push_back(value);return 1;},false,[]{return RECT{0,0,1000,500};});input.area(RECT{100,50,900,450});
+ const auto count=[&]{std::lock_guard lock(m);return calls.size();};
+ const auto move=JsonParser::parse(R"({"event":"move","x":0.5,"y":0.5})"),press=JsonParser::parse(R"({"event":"button","button":"left","down":true,"x":0.5,"y":0.5})");
+ require(input.apply(move)&&count()==1,"A movement before the hold did not arrive");
+ input.holdPointer(true);
+ require(input.apply(move)&&input.apply(JsonParser::parse(R"({"event":"moveRelative","dx":5,"dy":5})"))&&count()==1,"A movement moved the held pointer");
+ require(input.apply(JsonParser::parse(R"({"event":"key","vk":65,"scan":30,"down":true,"extended":false})"))&&count()==2,"The keyboard was held as well");
+ std::atomic<bool> pressed{false};std::thread user([&]{pressed=input.apply(press);});
+ std::this_thread::sleep_for(std::chrono::milliseconds(80));require(!pressed&&count()==2,"A press landed under the held pointer");
+ input.holdPointer(false);user.join();require(pressed&&count()==3&&input.apply(move)&&count()==4,"The press was lost, or the pointer stayed held");
+ // Whoever holds it and never lets go: the pointer comes back by itself.
+ input.holdPointer(true);const auto began=std::chrono::steady_clock::now();require(input.apply(press),"The press after an endless hold");
+ const auto waited=std::chrono::steady_clock::now()-began;require(waited>std::chrono::seconds(1)&&waited<std::chrono::seconds(4),"An endless hold kept the pointer");
+ input.reset();
+ // The place of a drop is the pixel the client's pointer would be at.
+ const auto corner=input.place(1,1),middle=input.place(.5,.5);
+ require(corner&&corner->x==899&&corner->y==449&&middle&&middle->x==500&&middle->y==250&&!input.place(1.01,0)&&!input.place(0,-.01),"The place of a drop on the picture");
+ RemoteInput none(RemoteInput::Injector([](INPUT&)->UINT{return 1;}));require(!none.place(.5,.5),"A drop without a picture has a place");
+}
 }
 int main(){
- const struct{const char* name;void(*run)();}cases[]={{"rejected-move",rejectedMoveCannotClick},{"single-input",positionedButtonIsOneInput},{"malformed-pointer",malformedPointerCannotMove},{"unbound-area",unboundAreaCannotUseConsole},{"geometry-actions",geometryAndActionCases},{"invalid-types-geometry",invalidGeometryAndTypes},{"topology-loss-release",releaseAfterTopologyLoss},{"legacy-results",bareLegacyAndFailureResults},{"side-buttons",sideButtons}};
+ const struct{const char* name;void(*run)();}cases[]={{"held-pointer",heldPointerForADrop},{"rejected-move",rejectedMoveCannotClick},{"single-input",positionedButtonIsOneInput},{"malformed-pointer",malformedPointerCannotMove},{"unbound-area",unboundAreaCannotUseConsole},{"geometry-actions",geometryAndActionCases},{"invalid-types-geometry",invalidGeometryAndTypes},{"topology-loss-release",releaseAfterTopologyLoss},{"legacy-results",bareLegacyAndFailureResults},{"side-buttons",sideButtons}};
  unsigned passed=0,failed=0;
  for(const auto& value:cases)try{value.run();++passed;}catch(const std::exception& error){++failed;std::cerr<<value.name<<": "<<error.what()<<'\n';}
  std::cout<<"{\"kind\":\"positioned-pointer-reliability\",\"passed\":"<<passed<<",\"failed\":"<<failed<<",\"checks\":"<<checks<<",\"productionRemoteInput\":true,\"injector\":\"substituted\",\"osInputEmitted\":false}\n";return failed?1:0;

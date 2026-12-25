@@ -68,7 +68,7 @@ test('what fails after that brings the release before back', { skip }, t => {
   const m = machine(t), before = files(m);
   const noCopy = /The data could not be backed up, so nothing was updated\. [0-9.]+ is running again and your data is unchanged\./;
   // A copy that never ends is given up: no server may stay stopped for it.
-  for (const [extra, said] of [[{ FAKE_NO_CREATE: '1' }, /Could not make the container of 9\.9\.9\. [0-9.]+ is running and your data is unchanged\./], [{ FAKE_NO_STOP: '1' }, /The server could not be stopped, so nothing was updated\./], [{ FAKE_COPY_FAILS: '1' }, noCopy], [{ FAKE_COPY_STANDS: '1', MULTITAP_COPY_LIMIT: '2' }, noCopy]]) {
+  for (const [extra, said] of [[{ FAKE_NO_CREATE: '1' }, /Could not make the container of 9\.9\.9 \(Error response from daemon: no space left on device\)\. [0-9.]+ is running and your data is unchanged\./], [{ FAKE_NO_STOP: '1' }, /The server could not be stopped, so nothing was updated\./], [{ FAKE_COPY_FAILS: '1' }, noCopy], [{ FAKE_COPY_STANDS: '1', MULTITAP_COPY_LIMIT: '2' }, noCopy]]) {
     const failed = m.run(['update', '9.9.9'], extra);
     assert.equal(failed.status, 1, failed.out); assert.match(failed.out, said);
     assert.deepEqual(files(m), before); assert.equal(failed.state, 'running'); assert.equal(m.read('container-version').trim(), VERSION); assert.deepEqual(m.backups(), []);
@@ -113,7 +113,7 @@ test('a new version that does not stay is not kept, and what it said last is', {
   // Docker cannot start it at all (its port is taken): nobody waits three minutes for that.
   const from = lines(ended.calls).length, taken = m.run(['update', '9.9.8'], { FAKE_PORT_TAKEN: '9.9.8' });
   assert.equal(taken.status, 1, taken.out); assert.match(taken.out, /9\.9\.8 did not start\. Went back to [0-9.]+ and the server is running again\./);
-  assert.deepEqual(files(m), before); assert.equal(taken.state, 'running'); assert.equal(log(), 'log of 9.9.8\n');
+  assert.deepEqual(files(m), before); assert.equal(taken.state, 'running'); assert.equal(log(), 'Error response from daemon: address already in use\n');
   const calls = lines(taken.calls).slice(from), tried = calls.indexOf('start multitap-broker-1'), back = calls.indexOf('compose up -d');
   assert.ok(tried >= 0 && back > tried && back - tried < 8, calls.slice(tried, back + 1).join('\n'));
 });
@@ -130,11 +130,22 @@ test('what runs is what counts: settings that name a release which never ran do 
 });
 
 const flock = process.platform !== 'win32' && bash && spawnSync(bash, ['-c', 'command -v flock']).status === 0;
-test('a second update waits for the one under way', { skip: skip || !flock && 'no flock' }, async t => {
-  const m = machine(t), holder = spawn('flock', [join(m.opt, '.update.lock'), 'sh', '-c', 'echo held; sleep 1'], { stdio: ['ignore', 'pipe', 'inherit'] });
-  await new Promise(resolve => holder.stdout.once('data', resolve));
-  const second = m.run(['update', '9.9.9']);
-  assert.equal(second.status, 0, second.out); assert.match(second.out, /Waiting for another update to end\.\n[^]*Updated to 9\.9\.9\./);
+test('a second update waits for the one under way, and so do a backup, a restore and a change of the addresses', { skip: skip || !flock && 'no flock' }, async t => {
+  const m = machine(t);
+  const beside = async args => {
+    const holder = spawn('flock', [join(m.opt, '.update.lock'), 'sh', '-c', 'echo held; sleep 1'], { stdio: ['ignore', 'pipe', 'inherit'] });
+    await new Promise(resolve => holder.stdout.once('data', resolve));
+    return m.run(args);
+  };
+  const second = await beside(['update', '9.9.9']);
+  assert.equal(second.status, 0, second.out); assert.match(second.out, /Waiting for another update, backup, restore or address change to end\.\n[^]*Updated to 9\.9\.9\./);
   // The next one finds nothing in its way.
-  assert.doesNotMatch(m.run(['update', '9.9.8']).out, /Waiting for another update/);
+  assert.doesNotMatch(m.run(['update', '9.9.8']).out, /Waiting for another/);
+  const copied = await beside(['backup']);
+  assert.equal(copied.status, 0, copied.out); assert.match(copied.out, /to end\.\n[^]*Data backed up: /);
+  const copy = m.backups().find(name => !name.includes('-before-')); assert.ok(copy, String(m.backups()));
+  // Before the file is looked into, so that the release it is checked with is the one that restores it.
+  assert.match((await beside(['restore', join(m.opt, 'backups', copy), '--yes'])).out, /to end\.\n[^]*Checking the backup file\./);
+  const moved = await beside(['address', 'http://192.0.2.21:18480']);
+  assert.equal(moved.status, 0, moved.out); assert.match(moved.out, /to end\.\n[^]*Addresses changed\./);
 });

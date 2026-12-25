@@ -325,6 +325,26 @@ void main() {
       },
     );
 
+    cardTest('a copy of another desktop names that desktop, not this PC', (tester) async {
+      await mount(tester);
+      clipboard.begin(
+        const ClipboardProgress(
+          sending: true,
+          format: 'tree',
+          fileCount: 1,
+          fileIndex: 1,
+          transferred: _mb,
+          total: 100 * _mb,
+          fileName: 'report-final.pdf',
+          from: 'DesignPC',
+        ),
+      );
+      await advance(tester, 800);
+      expect(find.text('DesignPC → WorkPC'), findsOneWidget);
+      expect(find.text('PC → WorkPC'), findsNothing);
+      expect(window.last.title, 'DesignPC → WorkPC');
+    });
+
     cardTest('this PC to the VM reads the other way round', (tester) async {
       await mount(tester);
       clipboard.begin(_files(moved: _mb, sending: true, count: 1));

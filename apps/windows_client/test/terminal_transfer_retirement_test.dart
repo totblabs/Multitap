@@ -198,8 +198,8 @@ void main() {
       await connected(tester, old, socket);
       _mark(c, _Phase.connected, _Event.after);
       await tester.pump();
-      expect(old.clipboardTransferBlocked, isTrue,
-          reason: 'The real view/controller observes the active file transfer');
+      expect(old.clipboardTransferBlocked, isFalse,
+          reason: 'A running file transfer leaves the desktop usable');
 
       await _Progress(actions.requestClose(), c, _Phase.manualClose).verify(tester);
       await tester.pump();
@@ -305,7 +305,6 @@ void main() {
       await tester.pump();
       await connected(tester, old, oldSocket);
       await tester.pump();
-      expect(old.clipboardTransferBlocked, isTrue);
       _mark(c, _Phase.retire, _Event.before);
       final retirement = oldActions.retire();
       _mark(c, _Phase.retire, _Event.after);
@@ -360,7 +359,6 @@ void main() {
       await tester.pump();
       await connected(tester, old, socket);
       await tester.pump();
-      expect(old.clipboardTransferBlocked, isTrue);
       _mark(c, _Phase.retire, _Event.before);
       final retirement = actions.retire();
       _mark(c, _Phase.retire, _Event.after);

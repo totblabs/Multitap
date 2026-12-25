@@ -13,6 +13,7 @@
 #include <initializer_list>
 #include <list>
 #include <mutex>
+#include <shared_mutex>
 #include <stdexcept>
 #include <thread>
 
@@ -86,6 +87,30 @@ static std::vector<std::filesystem::path> CurrentFiles(const ClientClipboardAcce
 static std::vector<std::filesystem::path> ServedSelection(const ClientClipboardAccess& access,HWND window) {
   clip::ReadOptions options; options.text=false; options.files=true; options.foreignOnly=true;
   try { return access.readFormats(window,options).files; } catch(...) { return {}; }
+}
+// The items of an offer as the session sends them: a tree's entries, or the data items of a text or an image.
+static flutter::EncodableList OfferItems(const clip::SourceOffer& offer) {
+  flutter::EncodableList items; const bool tree=offer.format()=="tree";
+  for(size_t at=0;at<offer.items().size();++at) {
+    const auto& item=offer.items()[at];
+    M entry{{V("size"),V(static_cast<int64_t>(item.size))},{V("kind"),V(item.kind)}};
+    if(tree) {
+      std::wstring wire=item.name; std::replace(wire.begin(),wire.end(),L'\\',L'/');
+      entry[V("name")]=V(Utf8(wire)); entry[V("attrs")]=V(static_cast<int64_t>(item.attributes)); entry[V("mtime")]=V(offer.mtimeMs(at));
+    } else if(item.kind=="text") { if(item.units) entry[V("units")]=V(static_cast<int64_t>(item.units)); }  // (another desktop's text: not known)
+    else if(item.kind=="png") { entry[V("width")]=V(static_cast<int64_t>(item.width)); entry[V("height")]=V(static_cast<int64_t>(item.height)); }
+    items.emplace_back(std::move(entry));
+  }
+  return items;
+}
+// What a capture answers for a copy that is offered: its list, or (`offer` null) only that files were copied.
+// `from`: the name of the desktop it was copied in, when that is not this PC.
+static V OfferReceipt(const clip::SourceOffer* offer,DWORD sequence,size_t tops,const std::string& from={}) {
+  M result{{V("format"),V(offer?offer->format():std::string("tree"))},{V("items"),V(offer?OfferItems(*offer):flutter::EncodableList{})},{V("sequence"),V(int64_t(sequence))},
+           {V("tops"),V(int64_t(tops))},{V("skipped"),V(int64_t(offer?offer->skipped():0))},{V("offer"),V(true)}};
+  if(!offer) result[V("deferred")]=V(true);
+  if(!from.empty()) result[V("from")]=V(from);
+  return V(std::move(result));
 }
 static std::string FailureCode(const std::string& reason, bool capture, std::string& detail, bool pull = false) {
   // A pull tells the peer (and the user) that the file changed since the copy or that the offer is gone.
@@ -161,7 +186,7 @@ PublishCheck CheckDesktopRead(const std::vector<std::filesystem::path>& files) {
   return check;
 }
 struct ClientClipboardState::State {
-  explicit State(std::filesystem::path parent, ClientClipboardAccess access) : parent(std::move(parent)), access(std::move(access)), pending(this->access.pending) {}
+  explicit State(std::filesystem::path parent, ClientClipboardAccess access) : parent(std::move(parent)), access(std::move(access)), pending(this->access.pending) { gate->state=this; }
   std::mutex parentMutex; std::filesystem::path parent;  // Parent(), from the clipboard thread and the walks
   ClientClipboardAccess access;
   PendingClipboard pending;
@@ -195,13 +220,37 @@ struct ClientClipboardState::State {
   // virtual-file offers published on the clipboard (the newest is current; an older one may still be pasting).
   clip::OfferRegistry offers;
   std::mutex serveMutex; std::unique_ptr<clip::SourceOffer::Reader> reader; std::string readerOffer,readerOwner;  // the offer the reader belongs to, the session it serves
+  // Ends a read that waits for another desktop's bytes while it holds serveMutex: the session being read for, and whether to stop.
+  struct ReadStop { std::string owner,offer; std::atomic<bool> stop{false}; };
+  std::mutex readStopMutex; std::shared_ptr<ReadStop> readStop;
+  void StopRead(const std::string& owner) { std::lock_guard lock(readStopMutex); if(readStop&&(owner.empty()||readStop->owner==owner))readStop->stop=true; }
+  // Offers that are no longer served: whether one of them is being read. That read ends; serveMutex is not waited for otherwise, as the
+  // read of another copy may hold it for as long as another desktop stays silent.
+  bool StopReadOf(const std::vector<std::string>& ids) {
+    std::lock_guard lock(readStopMutex); if(!readStop||std::find(ids.begin(),ids.end(),readStop->offer)==ids.end())return false;
+    readStop->stop=true; return true;
+  }
   std::mutex pullMutex; std::vector<std::shared_ptr<clip::PullOffer>> pullOffers; std::shared_ptr<clip::PullOffer> currentOffer; std::map<const clip::PullOffer*,std::string> pullOwners;
+  // Older offers a paste may still be reading, no longer kept here (KeepOffer): they end with their session too.
+  std::vector<std::pair<std::weak_ptr<clip::PullOffer>,std::string>> readOn;
+  // An offer that was just published. Only the latest two stay answerable: a paste still reading an older one keeps that one itself.
+  void KeepOffer(const std::shared_ptr<clip::PullOffer>& offer,const std::string& scope) {
+    std::lock_guard lock(pullMutex);
+    pullOffers.push_back(offer);currentOffer=offer;pullOwners[offer.get()]=scope;
+    if(pullOffers.size()<=clip::maxLiveOffers)return;
+    readOn.erase(std::remove_if(readOn.begin(),readOn.end(),[](const auto& old){return old.first.expired();}),readOn.end());
+    const auto oldest=pullOwners.find(pullOffers.front().get());
+    if(oldest!=pullOwners.end()){readOn.emplace_back(pullOffers.front(),oldest->second);pullOwners.erase(oldest);}
+    pullOffers.erase(pullOffers.begin());
+  }
   std::shared_ptr<clip::Storage> offerStore;  // receipts of the files staged for CF_HDROP (on-paste revision)
   std::map<uint64_t, std::weak_ptr<clip::PullOffer>> ranges;
   std::atomic<uint64_t> nextOperation{0};
   // The walks of deferred copies no longer wanted (manifestCancel), by the VM's request id: a walk (manifestWalk, on the serve thread)
   // stops at its next step, also when the cancel came before it started. The latest few are kept.
   std::mutex walkMutex; std::deque<std::string> cancelledWalks;
+  // Files dropped on the picture that the session has not named an offer yet (HoldDrop, keepDrop).
+  std::mutex dropMutex; std::deque<std::pair<int64_t,std::vector<std::filesystem::path>>> heldDrops; int64_t lastDrop=0;
   bool WalkCancelled(const std::string& walk) { std::lock_guard lock(walkMutex); return std::find(cancelledWalks.begin(),cancelledWalks.end(),walk)!=cancelledWalks.end(); }
   std::mutex eventMutex; std::deque<PullEvent> events; std::function<void()> notify;
   std::atomic<DWORD>* ownSequence = nullptr;
@@ -212,11 +261,12 @@ struct ClientClipboardState::State {
   void Post(PullEvent event) { std::lock_guard lock(eventMutex); events.push_back(std::move(event)); if (notify) notify(); }
   void CloseOffers(bool withdraw,const std::string& scope={}) {
     std::vector<std::shared_ptr<clip::PullOffer>> old;std::shared_ptr<clip::PullOffer> current;bool haveCurrent=false;
-    offers.clear(scope);
+    offers.clear(scope); StopRead(scope);
     {std::lock_guard lock(serveMutex);if(scope.empty()||readerOwner==scope){reader.reset();readerOffer.clear();readerOwner.clear();}}
     {std::lock_guard lock(pullMutex);
       for(auto at=pullOffers.begin();at!=pullOffers.end();){const auto who=pullOwners.find(at->get());if(scope.empty()||(who!=pullOwners.end()&&who->second==scope)){old.push_back(*at);pullOwners.erase(at->get());at=pullOffers.erase(at);}else ++at;}
       if(currentOffer&&std::find(old.begin(),old.end(),currentOffer)!=old.end())current=std::move(currentOffer);
+      for(auto at=readOn.begin();at!=readOn.end();){if(!scope.empty()&&at->second!=scope){++at;continue;}if(auto live=at->first.lock())old.push_back(std::move(live));at=readOn.erase(at);}
       for(auto at=ranges.begin();at!=ranges.end();){const auto live=at->second.lock();if(!live||std::find(old.begin(),old.end(),live)!=old.end())at=ranges.erase(at);else ++at;}
       haveCurrent=bool(currentOffer);
     }
@@ -224,7 +274,11 @@ struct ClientClipboardState::State {
     if(ownSequence&&!haveCurrent)ownSequence->store(0);
     for(auto& offer:old)offer->shutdown("clipboard_transport_closed");
   }
-  ~State() { CloseOffers(false); }
+  // What the offers' hooks reach this state through. A copy of this session can be read by another window's thread (desktop-copy-v1),
+  // which may be inside a hook when this window closes: closing waits for that hook, and every later one does nothing.
+  struct Gate { std::shared_mutex m; State* state=nullptr; };
+  std::shared_ptr<Gate> gate=std::make_shared<Gate>();
+  ~State() { { std::unique_lock lock(gate->m); gate->state=nullptr; } CloseOffers(false); }
   // Virtual files staged for the copy being sent (deleted with the last reader of them).
   std::shared_ptr<clip::StagedSource> staged;
   void ReleaseSource() { sources.clear(); outgoing.reset(); staged.reset(); source_text.clear(); source_owner.clear(); source_offset = 0; sourceSerial=0;sourceKind=SourceKind::none; }
@@ -261,21 +315,23 @@ std::shared_ptr<clip::PullOffer> ClientClipboardState::State::MakeOffer(const M&
       } else if(part.kind=="png") { part.width=static_cast<uint32_t>(Number(*item,"width")); part.height=static_cast<uint32_t>(Number(*item,"height")); }
       entries.push_back(std::move(part));
     }
-    auto holder=std::make_shared<std::weak_ptr<clip::PullOffer>>(); State* st=&s;
+    auto holder=std::make_shared<std::weak_ptr<clip::PullOffer>>();
+    const auto within=[gate=s.gate](const auto& act) { std::shared_lock lock(gate->m); if(gate->state)act(gate->state); };
     clip::PullHooks hooks;
-    hooks.request=[st,holder](uint64_t id,const std::string& offer,size_t index,uint64_t offset) {
-      if(auto live=holder->lock()) {
+    hooks.request=[within,holder](uint64_t id,const std::string& offer,size_t index,uint64_t offset) { within([&](State* st) {
+      const auto live=holder->lock();
+      if(live) {
         std::lock_guard lock(st->pullMutex);
         for(auto at=st->ranges.begin();at!=st->ranges.end();) at=at->second.expired()?st->ranges.erase(at):std::next(at);
         st->ranges[id]=live;
       }
-      PullEvent event; event.kind="request"; event.rangeId=id; event.offerId=offer; event.index=index; event.offset=offset; st->Post(std::move(event));
-    };
-    hooks.cancel=[st](uint64_t id) { { std::lock_guard lock(st->pullMutex); st->ranges.erase(id); } PullEvent event; event.kind="cancel"; event.rangeId=id; st->Post(std::move(event)); };
-    hooks.ackChunk=[st](uint64_t id,size_t index,uint64_t end) { PullEvent event; event.kind="ack"; event.rangeId=id; event.index=index; event.end=end; st->Post(std::move(event)); };
-    hooks.failed=[st](uint64_t id,size_t index,const std::string& reason) { { std::lock_guard lock(st->pullMutex); st->ranges.erase(id); } PullEvent event; event.kind="failed"; event.rangeId=id; event.index=index; event.reason=reason; st->Post(std::move(event)); };
+      PullEvent event; event.kind="request"; event.rangeId=id; event.offerId=offer; event.index=index; event.offset=offset; event.relayed=live&&live->relayed(); st->Post(std::move(event));
+    }); };
+    hooks.cancel=[within](uint64_t id) { within([&](State* st) { { std::lock_guard lock(st->pullMutex); st->ranges.erase(id); } PullEvent event; event.kind="cancel"; event.rangeId=id; st->Post(std::move(event)); }); };
+    hooks.ackChunk=[within](uint64_t id,size_t index,uint64_t end) { within([&](State* st) { PullEvent event; event.kind="ack"; event.rangeId=id; event.index=index; event.end=end; st->Post(std::move(event)); }); };
+    hooks.failed=[within,holder](uint64_t id,size_t index,const std::string& reason) { within([&](State* st) { { std::lock_guard lock(st->pullMutex); st->ranges.erase(id); } PullEvent event; event.kind="failed"; event.rangeId=id; event.index=index; event.reason=reason; const auto live=holder->lock(); event.relayed=live&&live->relayed(); st->Post(std::move(event)); }); };
     auto operation=std::make_shared<uint64_t>(0);
-    hooks.operationState=[st,offerId,operation](bool started,HRESULT result) {
+    hooks.operationState=[within,offerId,operation](bool started,HRESULT result) { within([&](State* st) {
       if(started)*operation=++st->nextOperation;
       if(!*operation)return;
       PullEvent event;event.kind="operation";event.offerId=offerId;event.rangeId=*operation;
@@ -283,9 +339,9 @@ std::shared_ptr<clip::PullOffer> ClientClipboardState::State::MakeOffer(const M&
       event.reason=started?"start":!failure?"end":std::string(failure)=="clipboard_cancelled"?"end-cancelled":"end-failed";
       if(!started)*operation=0;
       st->Post(std::move(event));
-    };
-    hooks.manifest=[st](const std::string& offer) { PullEvent event; event.kind="manifest"; event.offerId=offer; st->Post(std::move(event)); };
-    hooks.manifestCancel=[st](const std::string& offer,const std::string& reason) { PullEvent event; event.kind="manifestCancel"; event.offerId=offer; event.reason=reason; st->Post(std::move(event)); };
+    }); };
+    hooks.manifest=[within,holder](const std::string& offer) { within([&](State* st) { PullEvent event; event.kind="manifest"; event.offerId=offer; const auto live=holder->lock(); event.relayed=live&&live->relayed(); st->Post(std::move(event)); }); };
+    hooks.manifestCancel=[within](const std::string& offer,const std::string& reason) { within([&](State* st) { PullEvent event; event.kind="manifestCancel"; event.offerId=offer; event.reason=reason; st->Post(std::move(event)); }); };
     std::shared_ptr<clip::PullOffer> offer;
     // The relay's pull queue: files asked for ahead of their reader (1 when absent: one pull at a time).
     size_t prefetchDepth=1; if(args.find(V("prefetchDepth"))!=args.end()) { const auto depth=Number(args,"prefetchDepth"); Require(depth>=1&&depth<=clip::maxPrefetchDepth); prefetchDepth=size_t(depth); }
@@ -297,6 +353,8 @@ std::shared_ptr<clip::PullOffer> ClientClipboardState::State::MakeOffer(const M&
       if(ownProgress) { if(!s.offerStore) s.offerStore=std::make_shared<clip::Storage>(s.Parent()); options.stagingParent=s.offerStore->parent(); options.storage=s.offerStore; options.refuseHdrop=s.inFront; }
       offer=clip::PullOffer::create(offerId,std::move(entries),std::move(mtimes),std::move(hooks),{},options);
     } else offer=clip::PullOffer::createContent(offerId,offerFormat,std::move(entries),std::move(hooks),{},std::move(policy));
+    // The desktop's name, for a session of another desktop that is given this copy (desktop-copy-v1).
+    if(args.find(V("desktop"))!=args.end()) { const auto desktop=String(args,"desktop"); Require(desktop.size()<=1024); offer->madeIn(desktop); }
     *holder=offer;
     return offer;
 }
@@ -351,10 +409,7 @@ V ClientClipboardState::Run(const std::string& method, const M& args, HWND owner
   if (method=="publishOffer") {
     auto offer=s.MakeOffer(args);
     const DWORD sequence=s.access.publishOffer(offer,std::nullopt);
-    { std::lock_guard lock(s.pullMutex);
-      s.pullOffers.push_back(offer); s.currentOffer=offer;s.pullOwners[offer.get()]=scope;
-      // Only the latest two stay answerable: a paste that is still reading an older one keeps it until then.
-      if(s.pullOffers.size()>clip::maxLiveOffers){s.pullOwners.erase(s.pullOffers.front().get());s.pullOffers.erase(s.pullOffers.begin());} }
+    s.KeepOffer(offer,scope);
     if(s.ownSequence) s.ownSequence->store(sequence);
     s.committed_scope=scope; s.committed_files.clear();
     return V(M{{V("sequence"),V(int64_t(sequence))}});
@@ -376,7 +431,7 @@ V ClientClipboardState::Run(const std::string& method, const M& args, HWND owner
   if (method=="dropOffers") {
     flutter::EncodableList ids; const auto dropped=s.offers.dropIdle();
     for(const auto& id:dropped) ids.emplace_back(V(id));
-    { std::lock_guard lock(s.serveMutex); if(std::find(dropped.begin(),dropped.end(),s.readerOffer)!=dropped.end()){ s.reader.reset(); s.readerOffer.clear(); s.readerOwner.clear(); } }
+    if(s.StopReadOf(dropped)) { std::lock_guard lock(s.serveMutex); if(std::find(dropped.begin(),dropped.end(),s.readerOffer)!=dropped.end()){ s.reader.reset(); s.readerOffer.clear(); s.readerOwner.clear(); } }
     return V(std::move(ids));
   }  // Diagnostics: is what this scope published still on the clipboard?
   if (method=="published") {
@@ -423,6 +478,22 @@ V ClientClipboardState::Run(const std::string& method, const M& args, HWND owner
       std::shared_ptr<clip::PullOffer> current; { std::lock_guard lock(s.pullMutex); current=s.currentOffer; }
       if((current&&s.access.offerCurrent(current))||s.access.localTreeCurrent()) { s.ReleaseSource(); return V(M{{V("own"),V(true)},{V("sequence"),V(int64_t(s.access.sequence()))}}); }
     }
+    // Another desktop's copy, published on this PC by its own session window of this client (desktop-copy-v1): it is passed on, not read.
+    // Our desktop's paste asks this session, and this one asks the other desktop, for the list first when there is none yet. Files and
+    // images need the files permission here as this PC's own do; the other desktop's was checked when its copy was published.
+    if(formats&&pull&&onPaste&&!offerId.empty()) {
+      const DWORD sequence=s.access.sequence(); const auto other=s.access.publishedOffer();
+      bool mine=!other; if(other) { std::lock_guard lock(s.pullMutex); mine=std::find(s.pullOffers.begin(),s.pullOffers.end(),other)!=s.pullOffers.end(); }
+      if(!mine&&(deferred||!other->deferredPending())) {
+        const bool binary=other->format()=="tree"||other->format()=="image";
+        if(!(binary?allowedFiles:allowedText)) throw std::runtime_error("clipboard_policy_denied");
+        std::shared_ptr<clip::SourceOffer> known; if(!other->deferredPending()) known=clip::SourceOffer::fromOffer(offerId,other);
+        const V receipt=OfferReceipt(known.get(),sequence,known?known->tops():0,other->madeIn());
+        if(known) s.offers.add(known,sequence,scope); else s.offers.addRelayed(offerId,other,sequence,scope);
+        s.source_owner=scope;s.sourceKind=State::SourceKind::offerOnly;
+        return receipt;
+      }
+    }
     // Our own window owns the clipboard: what this client published for the VM's copy (a placeholder for it, or the copy itself).
     // Reading it makes our own window render it on this thread: a placeholder still waiting for the VM's data holds this thread until
     // the data comes, one that was cancelled has none and fails the read. Automatic sharing never sends it back.
@@ -459,15 +530,13 @@ V ClientClipboardState::Run(const std::string& method, const M& args, HWND owner
     if(snapshot.virtualLater) {
       s.offers.addVirtual(offerId,snapshot.sequence,scope);
       s.source_owner=scope;s.sourceKind=State::SourceKind::offerOnly;
-      return V(M{{V("format"),V("tree")},{V("deferred"),V(true)},{V("items"),V(flutter::EncodableList{})},{V("sequence"),V(int64_t(snapshot.sequence))},
-                 {V("tops"),V(int64_t(0))},{V("skipped"),V(int64_t(0))},{V("offer"),V(true)}});
+      return OfferReceipt(nullptr,snapshot.sequence,0);
     }
     if(formats&&pull&&onPaste&&deferred&&!offerId.empty()&&!snapshot.files.empty()&&!snapshot.staged&&
        !clip::treeFitsWithin(snapshot.files,clip::Bounds::scale(),clip::eagerManifestEntries,clip::eagerManifestBytes)) {
       s.offers.addDeferred(offerId,snapshot.files,snapshot.sequence,scope);
       s.source_owner=scope;s.sourceKind=State::SourceKind::offerOnly;
-      return V(M{{V("format"),V("tree")},{V("deferred"),V(true)},{V("items"),V(flutter::EncodableList{})},{V("sequence"),V(int64_t(snapshot.sequence))},
-                 {V("tops"),V(int64_t(snapshot.files.size()))},{V("skipped"),V(int64_t(0))},{V("offer"),V(true)}});
+      return OfferReceipt(nullptr,snapshot.sequence,snapshot.files.size());
     }
     if(formats&&pull&&!offerId.empty()&&!snapshot.files.empty()) {
       auto scan=clip::scanTree(snapshot.files,clip::Bounds::scale());
@@ -475,29 +544,16 @@ V ClientClipboardState::Run(const std::string& method, const M& args, HWND owner
         // Only the manifest crosses now: every entry with its size, attributes and write time. The files are opened
         // when a pull reads them, and must still be the files that were copied.
         auto offer=clip::SourceOffer::fromScan(offerId,std::move(scan));
-        for(size_t at=0;at<offer->items().size();++at) {
-          const auto& item=offer->items()[at];
-          std::wstring wire=item.name; std::replace(wire.begin(),wire.end(),L'\\',L'/');
-          items.emplace_back(M{{V("size"),V(static_cast<int64_t>(item.size))},{V("kind"),V(item.kind)},{V("name"),V(Utf8(wire))},
-              {V("attrs"),V(static_cast<int64_t>(item.attributes))},{V("mtime"),V(offer->mtimeMs(at))}});
-        }
-        M result{{V("format"),V("tree")},{V("items"),V(std::move(items))},{V("sequence"),V(int64_t(snapshot.sequence))},{V("tops"),V(static_cast<int64_t>(offer->tops()))},
-            {V("skipped"),V(static_cast<int64_t>(offer->skipped()))},{V("offer"),V(true)}};
+        V result=OfferReceipt(offer.get(),snapshot.sequence,offer->tops());
         offer->keepAlive(snapshot.staged);
-        s.offers.add(std::shared_ptr<clip::SourceOffer>(std::move(offer)),onPaste?std::optional<DWORD>(snapshot.sequence):std::nullopt,scope); s.source_owner=scope;s.sourceKind=State::SourceKind::offerOnly; return V(std::move(result));
+        s.offers.add(std::shared_ptr<clip::SourceOffer>(std::move(offer)),onPaste?std::optional<DWORD>(snapshot.sequence):std::nullopt,scope); s.source_owner=scope;s.sourceKind=State::SourceKind::offerOnly; return result;
       }
       // (an on-paste pair never pushes files: what cannot be offered is refused as too long a path)
       if(onPaste) throw clip::PathTooLongError(scan.longestPath,clip::maxPasteChars);
     }
     if(formats&&pull&&onPaste&&!offerId.empty()) if(auto content=clip::SourceOffer::fromContent(offerId,snapshot,clip::Bounds::scale(),true)) {
-      for(const auto& item:content->items()) {
-        M entry{{V("size"),V(static_cast<int64_t>(item.size))},{V("kind"),V(item.kind)}};
-        if(item.kind=="text") entry[V("units")]=V(static_cast<int64_t>(item.units));
-        if(item.kind=="png") { entry[V("width")]=V(static_cast<int64_t>(item.width)); entry[V("height")]=V(static_cast<int64_t>(item.height)); }
-        items.emplace_back(std::move(entry));
-      }
-      M result{{V("format"),V(content->format())},{V("items"),V(std::move(items))},{V("sequence"),V(int64_t(snapshot.sequence))},{V("tops"),V(int64_t(0))},{V("skipped"),V(int64_t(0))},{V("offer"),V(true)}};
-      s.offers.add(std::shared_ptr<clip::SourceOffer>(std::move(content)),snapshot.sequence,scope); s.source_owner=scope;s.sourceKind=State::SourceKind::offerOnly; return V(std::move(result));
+      V result=OfferReceipt(content.get(),snapshot.sequence,0);
+      s.offers.add(std::shared_ptr<clip::SourceOffer>(std::move(content)),snapshot.sequence,scope); s.source_owner=scope;s.sourceKind=State::SourceKind::offerOnly; return result;
     }
     if(formats) if(auto outgoing=clip::Outgoing::capture(snapshot,clip::Bounds::scale())) {
       // Rich text, an image or a folder tree: the data items are addressed by ordinal; a tree lists every entry.
@@ -687,6 +743,21 @@ void ClientClipboardState::Pull(const std::string& method, const M& args) {
     std::lock_guard lock(s.walkMutex); s.cancelledWalks.push_back(walk); while(s.cancelledWalks.size()>32) s.cancelledWalks.pop_front();
     return;
   }
+  // Files dropped on the picture become an offer of this session beside its copies (OfferRegistry::addDropped): what the clipboard holds
+  // is neither read nor changed. One the desktop did not take leaves again.
+  if (method=="keepDrop") {
+    const auto offerId=String(args,"offerId");const auto token=int64_t(Number(args,"token")); Require(!owner.empty()&&clip::dropRequestId(offerId));
+    std::vector<std::filesystem::path> paths;
+    { std::lock_guard lock(s.dropMutex); for(auto at=s.heldDrops.begin();at!=s.heldDrops.end();++at) if(at->first==token){ paths=std::move(at->second);s.heldDrops.erase(at);break; } }
+    if (paths.empty()) throw std::runtime_error("clipboard_offer_expired");
+    s.offers.addDropped(offerId,std::move(paths),owner);
+    return;
+  }
+  if (method=="releaseDrop") {
+    const auto offerId=String(args,"offerId"); Require(clip::dropRequestId(offerId));
+    s.offers.remove(offerId);
+    return;
+  }
   // The VM's answer to a list request of its deferred offer: the list, a failure, or progress (the wait's idle clock restarts).
   if (method=="manifestDeliver"||method=="manifestFail"||method=="manifestProgress") {
     const auto offerId=String(args,"offerId"); std::shared_ptr<clip::PullOffer> found;
@@ -748,7 +819,9 @@ V ClientClipboardState::Serve(const std::string& method, const M& args, HWND rea
     // Still the copy selected: the same clipboard sequence, or the clipboard naming the same paths (read at most once).
     std::optional<bool> sameNow;
     const auto selected=[&]{
+      if (stub->dropped) return true;  // it never was on the clipboard
       if (s.access.sequence()==stub->sequence) return true;
+      if (stub->relayed) return s.access.publishedOffer()==stub->relayed;
       if (stub->virtualFiles()) return false;  // no paths to compare
       if (!sameNow) sameNow=clip::sameSelection(ServedSelection(s.access,readWindow),stub->selection);
       return *sameNow;
@@ -763,7 +836,13 @@ V ClientClipboardState::Serve(const std::string& method, const M& args, HWND rea
         s.offers.listing(offerId);  // a reading longer than OfferRegistry::pasteHold is still this paste
         PullEvent event; event.kind="manifestProgress"; event.offerId=offerId; event.index=entries; event.offset=bytes; s.Post(std::move(event));
       };
-      if (stub->virtualFiles()) offer=clip::stageDeferred(offerId,*stub,s.Parent(),clip::Bounds::scale(),alive,s.access.stageVirtual);
+      if (stub->relayed) {
+        // Another desktop's copy: its own list is asked for, as a paste on this PC would ask.
+        const auto failure=stub->relayed->awaitListFor([&]{alive(0);});
+        if (!failure.empty()) throw std::runtime_error(failure);
+        offer=std::shared_ptr<clip::SourceOffer>(clip::SourceOffer::fromOffer(offerId,stub->relayed));
+      }
+      else if (stub->virtualFiles()) offer=clip::stageDeferred(offerId,*stub,s.Parent(),clip::Bounds::scale(),alive,s.access.stageVirtual);
       else {
       clip::TreeScanControl control; control.progress=[&](size_t entries){alive(entries);};
       auto scan=clip::scanTree(stub->selection,clip::Bounds::scale(),control);
@@ -775,14 +854,7 @@ V ClientClipboardState::Serve(const std::string& method, const M& args, HWND rea
       const auto kept=s.offers.deferred(offerId); if (kept&&kept->listed) offer=kept->listed;
     } else s.offers.listing(offerId);
     if (s.WalkCancelled(walk)) throw std::runtime_error("clipboard_cancelled");
-    flutter::EncodableList items;
-    for (size_t at=0;at<offer->items().size();++at) {
-      const auto& item=offer->items()[at];
-      std::wstring wire=item.name; std::replace(wire.begin(),wire.end(),L'\\',L'/');
-      items.emplace_back(M{{V("size"),V(static_cast<int64_t>(item.size))},{V("kind"),V(item.kind)},{V("name"),V(Utf8(wire))},
-          {V("attrs"),V(static_cast<int64_t>(item.attributes))},{V("mtime"),V(offer->mtimeMs(at))}});
-    }
-    return V(M{{V("items"),V(std::move(items))},{V("tops"),V(static_cast<int64_t>(offer->tops()))},{V("skipped"),V(static_cast<int64_t>(offer->skipped()))}});
+    return V(M{{V("items"),V(OfferItems(*offer))},{V("tops"),V(static_cast<int64_t>(offer->tops()))},{V("skipped"),V(static_cast<int64_t>(offer->skipped()))}});
   }
   std::lock_guard lock(s.serveMutex);
   if (method=="pullOpen") {
@@ -791,8 +863,12 @@ V ClientClipboardState::Serve(const std::string& method, const M& args, HWND rea
     // Still the copy selected: the same clipboard sequence, or the clipboard naming the same paths (Windows renumbers it for more than a
     // new copy).
     auto reader=s.offers.openCurrent(offer->id(),static_cast<size_t>(Number(args,"index")),Number(args,"offset"),s.access.sequence,
-                                     [&s,readWindow]{ return ServedSelection(s.access,readWindow); });
+                                     [&s,readWindow]{ return ServedSelection(s.access,readWindow); },s.access.publishedOffer);
     s.reader=std::move(reader); s.readerOffer=offer->id(); s.readerOwner=String(args,"owner");
+    // Another desktop's copy is waited for while it is read: until its paste is cancelled, its session ends or the window closes.
+    { const auto stop=std::make_shared<State::ReadStop>(); stop->owner=s.readerOwner; stop->offer=s.readerOffer;
+      { std::lock_guard stopLock(s.readStopMutex); s.readStop=stop; }
+      s.reader->stopWhen([stop,closing=s.walkStop]{ return stop->stop.load()||(closing&&closing()); }); }
     return V(static_cast<int64_t>(s.reader->size()));
   }
   // One reader: the session that opened a file reads it and closes it. A request of an earlier session never reads another one's file.
@@ -820,10 +896,17 @@ std::vector<PullEvent> ClientClipboardState::TakePullEvents() {
   while (!state_->events.empty()) { out.push_back(std::move(state_->events.front())); state_->events.pop_front(); }
   return out;
 }
+int64_t ClientClipboardState::HoldDrop(std::vector<std::filesystem::path> paths) {
+  auto& s=*state_; std::lock_guard lock(s.dropMutex);
+  const int64_t token=++s.lastDrop; s.heldDrops.emplace_back(token,std::move(paths));
+  while(s.heldDrops.size()>clip::maxKeptDrops) s.heldDrops.pop_front();
+  return token;
+}
 void ClientClipboardState::SetPullNotify(std::function<void()> notify) { std::lock_guard lock(state_->eventMutex); state_->notify=std::move(notify); }
 void ClientClipboardState::SetInFront(std::function<bool()> inFront) { state_->inFront=std::move(inFront); }
 void ClientClipboardState::SetStageStop(std::function<bool()> stop) { state_->stageStop=std::move(stop); }
 void ClientClipboardState::SetWalkStop(std::function<bool()> stop) { state_->walkStop=std::move(stop); }
+void ClientClipboardState::StopRead(const std::string& owner) { if(!owner.empty())state_->StopRead(owner); }
 void ClientClipboardState::SetOwnSequenceSink(std::atomic<DWORD>* sink) { state_->ownSequence=sink;state_->pending.SetOwnSequenceSink([sink](DWORD sequence){if(sink)sink->store(sequence);}); }
 void ClientClipboardState::AttachPending(HWND writer){state_->pending.Attach(writer);}
 void ClientClipboardState::SetPendingRenderQueue(std::function<bool(std::function<void()>)> queue){state_->pending.SetRenderQueue(std::move(queue));}
@@ -847,7 +930,7 @@ V ClientClipboardState::PendingTransfer(const std::string& method,const M& args)
     auto policy=state_->pending.DelegatePolicy(lease);auto current=policy.allowed;
     auto offer=state_->MakeOffer(args,std::move(policy));offer->setCurrentCheck(std::move(current));
     state_->pending.BindDelegate(lease,request,offer);
-    {std::lock_guard lock(state_->pullMutex);state_->pullOffers.push_back(offer);state_->currentOffer=offer;state_->pullOwners[offer.get()]=lease.owner;if(state_->pullOffers.size()>clip::maxLiveOffers){state_->pullOwners.erase(state_->pullOffers.front().get());state_->pullOffers.erase(state_->pullOffers.begin());}}
+    state_->KeepOffer(offer,lease.owner);
     return V(M{{V("sequence"),V(int64_t(lease.sequence))},{V("pending"),V(true)}});
   }
   if(method=="begin"){
@@ -1046,6 +1129,7 @@ void ClientClipboardChannel::ClipboardChanged(){try{state_->watch.changed();}cat
 void ClientClipboardChannel::ForegroundLost(){state_->watch.close();}
 void ClientClipboardChannel::SetChanged(std::function<void(const std::string&,DWORD)> changed){state_->onChanged=std::move(changed);}
 void ClientClipboardChannel::SetPullHandler(std::function<void(const PullEvent&)> handler){state_->onPull=std::move(handler);}
+int64_t ClientClipboardChannel::HoldDrop(std::vector<std::filesystem::path> paths){return state_->core.HoldDrop(std::move(paths));}
 void ClientClipboardChannel::DeliverPullEvents(){ if(!state_->onPull)return; for(const auto& event:state_->core.TakePullEvents()) state_->onPull(event); }
 void ClientClipboardChannel::Enqueue(const flutter::MethodCall<V>& call,std::unique_ptr<flutter::MethodResult<V>> result) {
   const auto* args=std::get_if<M>(call.arguments()); if(!args){result->Error("invalid_arguments","Clipboard operation arguments required.");return;}
@@ -1053,12 +1137,13 @@ void ClientClipboardChannel::Enqueue(const flutter::MethodCall<V>& call,std::uni
   // Data, end and failure notices of a pulled range go straight to the library: they must not wait behind a read
   // that is waiting for exactly them.
   if(method=="pullData"||method=="pullEnd"||method=="pullFail"||method=="pullShutdown"||method=="pullAbort"||method=="pullSupersede"||method=="pullRetire"||
-     method=="manifestCancel"||method=="manifestDeliver"||method=="manifestFail"||method=="manifestProgress") {
+     method=="manifestCancel"||method=="manifestDeliver"||method=="manifestFail"||method=="manifestProgress"||method=="keepDrop"||method=="releaseDrop") {
     try { state_->core.Pull(method,*args); result->Success(); }
     catch(const std::exception& e) {
-      // A list the data object refused (manifestDeliver) names its clipboard_* reason; anything else is a failed operation.
+      // A list the data object refused (manifestDeliver) and dropped files that are gone (keepDrop) name their clipboard_* reason;
+      // anything else is a failed operation.
       const std::string reason=e.what();
-      if(method=="manifestDeliver"&&reason.rfind("clipboard_",0)==0&&reason.size()<=64){std::string detail;const auto code=FailureCode(reason,false,detail);result->Error(code,detail.empty()?"Windows clipboard operation failed.":detail);}
+      if((method=="manifestDeliver"||method=="keepDrop")&&reason.rfind("clipboard_",0)==0&&reason.size()<=64){std::string detail;const auto code=FailureCode(reason,false,detail);result->Error(code,detail.empty()?"Windows clipboard operation failed.":detail);}
       else result->Error("clipboard_transfer_failed","Windows clipboard operation failed.");
     }
     return;
@@ -1114,6 +1199,8 @@ void ClientClipboardChannel::Enqueue(const flutter::MethodCall<V>& call,std::uni
     return;
   }
   const bool serve=State::IsServe(method);
+  // What is being read for this paste may be waiting for another desktop's bytes, with the close behind it.
+  if(method=="pullClose")state_->core.StopRead(State::JobOwner(*args));
   {std::lock_guard lock(state_->mutex);
     auto& queue=serve?state_->serveJobs:state_->jobs;
     if(state_->stopped||queue.size()>=8){result->Error("clipboard_busy","Clipboard worker is busy.");return;}

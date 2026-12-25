@@ -607,7 +607,11 @@ void followsOutputs(){
   host::TrackSourcePipeline source(plan,false,[&]{return now;},[&]{return fixture.now();},[&](const auto& output){return std::make_unique<Still>(output,fixture);},[&](const std::wstring& name){return fixture.mode(name);});
   host::TrackSourceInput input(plan);std::vector<std::pair<uint8_t,RECT>> followed;RECT area{};
   source.onFollow([&](uint8_t id,RECT rect){followed.emplace_back(id,rect);input.follow(id,rect,[&](RECT value){area=value;});});
+  // file-drop-v1: a place on an output's picture, once the client shows the outputs, and where that output is now.
+  require(!input.place("0",.5,.5),"A drop had a place before the client showed the outputs");
   input.encodedReady();require(input.acknowledge(ack(plan)),"Follow fixture input did not start");
+  {const auto& r=plan.outputs[1].capture.bounds;const auto first=input.place("1",0,0),last=input.place("1",1,1);
+   require(first&&last&&first->x==r.left&&first->y==r.top&&last->x==r.right-1&&last->y==r.bottom-1&&!input.place("2",0,0)&&!input.place("",0,0)&&!input.place("1",1.5,0),"The place of a drop on an output");}
   // One step: per track, its tile packets (drops, adds) and video key flags, in wire order.
   struct Seen{std::array<std::vector<std::pair<unsigned,unsigned>>,2> tiles;std::array<std::vector<bool>,2> video;std::array<uint64_t,2> tilePts{},keyPts{};};
   const auto run=[&](bool lossless){source.lossless(lossless);now+=33333;Seen seen;
@@ -629,6 +633,7 @@ void followsOutputs(){
   {std::lock_guard lock(fixture.mutex);
     require(fixture.made.size()==4&&std::get<0>(fixture.made[2])==0&&host::sameRect(std::get<1>(fixture.made[2]),game)&&std::get<0>(fixture.made[3])==1&&host::sameRect(std::get<1>(fixture.made[3]),beside),"The followed captures were not made on the new rectangles");
     require(std::get<2>(fixture.made[2])==std::this_thread::get_id()&&std::get<2>(fixture.made[3])==std::get<2>(fixture.made[1])&&std::get<2>(fixture.made[3])!=std::this_thread::get_id(),"A followed capture was made off its output's thread");}
+  {const auto at=input.place("0",1,0);require(at&&at->x==game.right-1&&at->y==game.top,"The place of a drop did not follow its output");}
   // The step that followed leaves no video of the old captures; the next one
   // drops every tile of each followed output just before its IDR.
   if(after.video[0].empty()&&after.video[1].empty())after=run(true);

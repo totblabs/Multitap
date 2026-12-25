@@ -267,10 +267,24 @@ First check the features allowed for the current connection in **Guide** under *
 
 Text and images, and files, are allowed separately for each direction (PC → desktop, desktop → PC).
 Files are transferred when you paste, not when you copy.
+While large files are on their way, the lower right corner shows the progress and you can keep using the desktop. Cancel the transfer there.
 Pasting an image also needs the file permission for that direction.
+
+With two desktops open at once, you can paste in one what you copied in the other. The files are not stored on your PC.
+Keep the window of the desktop you copied from open until the paste has finished.
+For files, the desktop you copy from needs the desktop → PC file permission, and the one you paste in needs PC → desktop.
 
 When you first try it, start by copying a few characters.
 If a file does not paste, check the file permission and direction in **Guide**.
+
+### Drag and drop files
+
+Drag files or folders from File Explorer on your PC onto the desktop's picture, and they are copied to that place.
+You can drop them on an open folder, a folder icon or the desktop's background. The originals stay on your PC.
+You can also drop them on the window of a program that takes files. Many programs cannot take more than 16 MB in all or more than 256 files; drop those in a folder and open them there.
+
+This needs the file permission for PC → desktop. If files cannot be dropped, the reason appears next to the mouse.
+To bring files from the desktop to your PC, use copy and paste.
 
 ### Shared folders
 

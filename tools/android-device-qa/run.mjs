@@ -3,7 +3,8 @@
 //   node run.mjs <app.apk> <output folder> [--only=step,step]
 // Every step is written to result.json as passed or failed with a screenshot; nothing is tried again to pass.
 import { execFileSync, spawn, spawnSync } from 'node:child_process';
-import { mkdirSync, openSync, readFileSync, writeFileSync } from 'node:fs';
+import { createHash, randomBytes } from 'node:crypto';
+import { mkdirSync, openSync, readFileSync, unlinkSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 
 const [apk, out, ...rest] = process.argv.slice(2), app = 'me.totb.multitap_client', control = 'http://127.0.0.1:8081';
@@ -120,6 +121,40 @@ async function watch(ms) {
   return { looks: seen.length, unread: seen.filter(v => v[1] === null).length, stoodMs, seen };
 }
 
+// phone-share-v1, the way a person does it: the phone's own Files app, "Share", Multitap, the place on the desktop.
+const made = {};
+function downloads(...names) {
+  for (const name of names) if (!made[name]) {
+    // One is a real picture (this screen), the other as large as a long video.
+    const bytes = name.endsWith('.png') ? adb('exec-out', 'screencap', '-p') : randomBytes(60 << 20), path = join(out, name); writeFileSync(path, bytes);
+    adb('push', path, '/sdcard/Download/' + name); if (bytes.length > 20 << 20) unlinkSync(path);
+    made[name] = { path: name, size: bytes.length, sha256: createHash('sha256').update(bytes).digest('hex') };
+  }
+  if (Number(device.api) >= 29) sh('content', 'call', '--uri', 'content://media/', '--method', 'scan_volume', '--arg', 'external_primary');
+}
+async function share(...names) {
+  downloads(...names); sh('am', 'start', '-W', '-a', 'android.intent.action.VIEW_DOWNLOADS');
+  const { value: first } = await see(new RegExp('^' + names[0].replace('.', '\\.')), 20_000);
+  sh('input', 'swipe', first.x, first.y, first.x, first.y, '900'); await see(/^Share$/);
+  for (const name of names.slice(1)) { await press(new RegExp('^' + name.replace('.', '\\.'))); await see(new RegExp(`^${names.length} `)); }
+  await press(/^Share$/);
+  // The list of apps may be longer than the screen.
+  const from = Date.now(); let app = null;
+  for (let looks = 0; !app; looks++) { if (looks > 12) throw Error('Multitap is not among the apps to share with'); app = nodes().find(n => /^Multitap$/.test(n.label)); if (!app) { if (looks > 2) sh('input', 'swipe', '540', '1900', '540', '900', '250'); await sleep(700); } }
+  tap(app.x, app.y); return Date.now() - from;
+}
+// "Choose where", a tap on the picture, and what the desktop got, compared byte for byte.
+async function drop(x, y, ...names) {
+  const before = (await state()).drops.length; await press(/^Choose where$/); await see(/^Tap where the files should go/);
+  const p = picture(); if (!p) throw Error('no picture'); tap(Math.round(p.x + p.width * x), Math.round(p.y + p.height * y));
+  const { value: got, ms } = await until('the files at the desktop', 60_000, async () => { const d = (await state()).drops[before]; return d && (d.ms || d.error) ? d : null; });
+  if (got.error || got.result !== 'taken') throw Error('the desktop did not get them: ' + JSON.stringify(got));
+  const want = names.map(n => made[n]).sort((a, b) => a.path.localeCompare(b.path)), have = got.items.map(({ path, size, sha256 }) => ({ path, size, sha256 })).sort((a, b) => a.path.localeCompare(b.path));
+  if (JSON.stringify(want) !== JSON.stringify(have)) throw Error('not the same files: ' + JSON.stringify({ want, have }));
+  if (Math.abs(got.x - x) > 0.02 || Math.abs(got.y - y) > 0.02) throw Error('not the place that was tapped: ' + JSON.stringify(got));
+  return { ms, x: got.x, y: got.y, bytes: have.reduce((sum, f) => sum + f.size, 0), sendMs: got.ms };
+}
+
 const steps = {
   async install() { adb('install', '-r', apk); try { sh('pm', 'grant', app, 'android.permission.POST_NOTIFICATIONS'); } catch { /* before Android 13 */ } return version = sh('dumpsys', 'package', app).match(/versionName=(\S+)/)?.[1] ?? ''; },
   async open() { const ms = start(); await see(/Server setup needed/, 40_000); return { startMs: Number(ms) }; },
@@ -132,6 +167,12 @@ const steps = {
   async touch() {
     const p = picture(), before = await state(); if (!p) throw Error('no picture'); tap(p.x + p.width * 3 / 4, p.y + p.height / 4);
     const { ms } = await until('a click at the Host', 5000, async () => ((await state()).inputs.button ?? 0) > (before.inputs.button ?? 0)); return { ms, taps: (await state()).taps.slice(-3) };
+  },
+  // While a desktop is open. It stands still for this: a screen that never rests cannot be read.
+  async share() {
+    if (!since('1.1.63')) return 'from 1.1.63';
+    const { starts } = await state(); await act('hold');
+    try { const listMs = await share('probe-1.png'); const seen = await drop(0.25, 0.75, 'probe-1.png'); if ((await state()).starts !== starts) throw Error('a new session instead of the same one'); return { listMs, ...seen }; } finally { await act('move'); }
   },
   async udp() { const { ms } = await until('video on UDP', 15_000, async () => { const s = await state(); return s.path === 'udp' && s.udp.feedbacks > 5; }); return { ms, ...await moving('on UDP', 5000), udp: (await state()).udp }; },
   async loss() {
@@ -173,7 +214,13 @@ const steps = {
     if (!since('1.1.51') || Number(device.api) < 30) return { asked };
     const { value } = await until('the reason of the earlier end', 30_000, async () => (await (await fetch(control + '/events')).json()).find(e => e.event === 'appStarted' && e.values?.endReason !== undefined)); return { asked, ...value.values };
   },
-  async again() { return connect(); },
+  // Shared before any desktop is open: the list says so, and the files wait until one is.
+  async shareFirst() {
+    if (!since('1.1.63')) return 'from 1.1.63';
+    const listMs = await share('probe-1.png', 'probe-2.mp4'); const { value } = await see(/^Open the desktop/); const p = await connect(); await act('hold');
+    try { return { listMs, line: value.label, connectMs: p.ms, ...await drop(0.75, 0.25, 'probe-1.png', 'probe-2.mp4') }; } finally { await act('move'); }
+  },
+  async again() { if (picture()) return moving('still open', 5000); return connect(); },
 };
 
 const result = []; let stopped = false;

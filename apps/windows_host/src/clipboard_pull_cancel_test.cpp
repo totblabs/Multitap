@@ -344,6 +344,151 @@ void pullQueueChecks(const std::filesystem::path& root) {
   require(endPeer.waitFor([&] { return endPeer.count("clipboard.item.end", "pullc-1") == 1; }), "end: a 40-chunk queued pull waited for acknowledgements before its item end");
   endWorker.stop();
 }
+// A large file on its way to the PC holds up nothing else: a text copied on the PC arrives, a newer copy of the desktop is read, both while
+// the file waits for its acknowledgements; then the file goes on to its end, whole. What ends the channel ends the file with it.
+void servingLaneChecks(const std::filesystem::path& root) {
+  const auto file = root / L"src" / L"lane.bin", second = root / L"src" / L"newer.bin";
+  std::vector<uint8_t> content(12 * 1024 * 1024); for (size_t i = 0; i < content.size(); ++i) content[i] = uint8_t(i * 13 % 239);
+  const std::vector<uint8_t> newer(5000, uint8_t('n'));
+  for (const auto& [path, bytes] : std::vector<std::pair<std::filesystem::path, const std::vector<uint8_t>*>>{{file, &content}, {second, &newer}}) { std::ofstream out(path, std::ios::binary); out.write(reinterpret_cast<const char*>(bytes->data()), std::streamsize(bytes->size())); }
+  Peer peer;
+  std::atomic<DWORD> sequence{7}; std::mutex shared; std::wstring text;
+  auto access = standIn(file);
+  access.watch.sequence = [&] { return sequence.load(); };
+  access.readFormats = [&](HWND, const clip::ReadOptions&) { clip::Snapshot snapshot; snapshot.sequence = sequence; snapshot.files = {sequence == 7 ? file : second}; return snapshot; };
+  access.putText = [&](HWND, const std::wstring& value, std::optional<DWORD>) -> DWORD { std::lock_guard lock(shared); text = value; return sequence = 20; };
+  ClipboardWorker worker("qa-lane", [&](const std::string& out) { peer.output(out); }, [] { return true; }, root / L"transfers-lane", access);
+  const auto send = [&](const std::string& json) { worker.message(JsonParser::parse(json), 1); };
+  const std::string prefix = "0123456789abcdef0123456789abcdef-", first = prefix + "0000000000000001", copied = prefix + "0000000000000002", later = prefix + "0000000000000003";
+  const auto offered = [&](const std::string& id) {
+    send("{\"type\":\"clipboard.read\",\"requestId\":\"" + id + "\"}");
+    require(peer.waitFor([&] { return peer.count("clipboard.entries", id) == 1; }), "lane: the copy was not offered");
+    send("{\"type\":\"clipboard.complete\",\"requestId\":\"" + id + "\"}");
+  };
+  const auto pull = [&](const char* id, const std::string& offer) { send(std::string("{\"type\":\"clipboard.pull\",\"requestId\":\"") + id + "\",\"offerId\":\"" + offer + "\",\"index\":0,\"offset\":0}"); };
+  send(readyJson("qa-lane", true));
+  offered(first);
+  pull("pullc-1", first);
+  require(peer.waitFor([&] { return peer.count("clipboard.chunk", "pullc-1") >= 80; }), "lane: the large file was not served");
+  require(!peer.waitFor([&] { return peer.count("clipboard.item.end", "pullc-1") == 1; }, std::chrono::milliseconds(200)), "lane: the file did not wait for its acknowledgements");
+  // The PC copies a text.
+  const std::vector<uint8_t> hello{'h', 'e', 'l', 'l', 'o'};
+  send("{\"type\":\"clipboard.begin\",\"requestId\":\"" + copied + "\",\"format\":\"text\",\"size\":5}");
+  send("{\"type\":\"clipboard.chunk\",\"requestId\":\"" + copied + "\",\"index\":0,\"offset\":0,\"data\":\"" + clipboardBase64(hello) + "\"}");
+  send("{\"type\":\"clipboard.item.end\",\"requestId\":\"" + copied + "\",\"index\":0,\"sha256\":\"" + clipboardDigest(hello) + "\"}");
+  send("{\"type\":\"clipboard.commit\",\"requestId\":\"" + copied + "\"}");
+  require(peer.waitFor([&] { return peer.count("clipboard.applied", copied) == 1; }, std::chrono::seconds(3)), "lane: a text copied on the PC waited for the large file");
+  { std::lock_guard lock(shared); require(text == L"hello", "lane: another text arrived"); }
+  send("{\"type\":\"clipboard.complete\",\"requestId\":\"" + copied + "\"}");
+  // Then something new is copied in the desktop: the paste under way keeps its own copy.
+  sequence = 21;
+  offered(later);
+  require(peer.count("clipboard.error", "pullc-1") == 0, "lane: a newer copy ended the paste under way");
+  // A second file asked for waits its turn, one after another.
+  pull("pullc-2", later);
+  require(!peer.waitFor([&] { return peer.count("clipboard.chunk", "pullc-2") > 0; }, std::chrono::milliseconds(200)), "lane: files were not served in the order asked for");
+  // The acknowledgements come: the file goes on and is the one that was copied.
+  std::vector<uint8_t> got; size_t taken = 0; std::string digest;
+  while (digest.empty()) {
+    std::vector<Json> fresh;
+    require(peer.waitFor([&] { for (; taken < peer.packets.size(); ++taken) if (peer.packets[taken].get("requestId").string() == "pullc-1") fresh.push_back(peer.packets[taken]); return !fresh.empty(); }), "lane: the large file did not go on");
+    for (const auto& p : fresh) {
+      require(p.get("type").string() != "clipboard.error", "lane: the large file failed");
+      if (p.get("type").string() == "clipboard.item.end") { digest = p.get("sha256").string(); break; }
+      const auto chunk = clipboardChunk(p.get("data").string(), clip::formatsChunkBytes); require(p.get("offset").number(-1) == double(got.size()), "lane: a chunk is out of order");
+      got.insert(got.end(), chunk.begin(), chunk.end());
+      send("{\"type\":\"clipboard.chunk.ack\",\"requestId\":\"pullc-1\",\"index\":0,\"offset\":" + number(got.size()) + "}");
+    }
+  }
+  require(got == content && digest == clipboardDigest(content), "lane: the large file arrived changed");
+  require(peer.waitFor([&] { return peer.count("clipboard.item.end", "pullc-2") == 1; }), "lane: the file that waited was not served");
+  // The connection ends during a file: nothing more goes out for it, and the next connection is served again.
+  pull("pullc-3", first);
+  require(peer.waitFor([&] { return peer.count("clipboard.chunk", "pullc-3") >= 80; }), "lane: the third file was not served");
+  send("{\"type\":\"clipboard.channel.closed\"}");
+  std::this_thread::sleep_for(std::chrono::milliseconds(300));
+  size_t sent = 0; { std::lock_guard lock(peer.m); sent = peer.count("clipboard.chunk", "pullc-3"); }
+  require(!peer.waitFor([&] { return peer.count("clipboard.chunk", "pullc-3") > sent || peer.count("clipboard.error", "pullc-3") > 0; }, std::chrono::milliseconds(300)), "lane: a file went on after its connection had ended");
+  worker.message(JsonParser::parse(readyJson("qa-lane", true)), 2);
+  const std::string again = prefix + "0000000000000009";
+  worker.message(JsonParser::parse("{\"type\":\"clipboard.read\",\"requestId\":\"" + again + "\"}"), 2);
+  require(peer.waitFor([&] { return peer.count("clipboard.entries", again) == 1; }), "lane: the next connection was not served");
+  worker.message(JsonParser::parse("{\"type\":\"clipboard.complete\",\"requestId\":\"" + again + "\"}"), 2);
+  worker.message(JsonParser::parse("{\"type\":\"clipboard.pull\",\"requestId\":\"pullc-1\",\"offerId\":\"" + again + "\",\"index\":0,\"offset\":0}"), 2);
+  require(peer.waitFor([&] { return peer.count("clipboard.item.end", "pullc-1") == 2; }), "lane: the next connection's file was not served");
+  // Stopping while a file waits for acknowledgements returns at once.
+  const auto stopping = std::chrono::steady_clock::now();
+  worker.stop();
+  require(std::chrono::steady_clock::now() - stopping < std::chrono::seconds(2), "lane: the worker did not stop");
+  std::cout << "{\"servingLaneChecks\":true}\n";
+}
+// The relay takes the data of the oldest request only and ends the channel for any other. So a list asked for while a file is on its way
+// follows the file, and a file asked for after the list follows the list; the copy it belongs to stays although others were copied since.
+// A file leaves room in the channel's queue: with the count of sent messages behind, it waits, and goes on when the queue has emptied.
+void answerOrderChecks(const std::filesystem::path& root) {
+  const auto file = root / L"src" / L"order.bin", tiny = root / L"src" / L"small.bin", folder = root / L"src" / L"many";
+  std::vector<uint8_t> content(12 * 1024 * 1024); for (size_t i = 0; i < content.size(); ++i) content[i] = uint8_t(i * 11 % 241);
+  { std::ofstream out(file, std::ios::binary); out.write(reinterpret_cast<const char*>(content.data()), std::streamsize(content.size())); }
+  { std::ofstream out(tiny, std::ios::binary); out << "small"; }
+  std::filesystem::create_directories(folder);
+  constexpr size_t many = clip::eagerManifestEntries + 60;
+  for (size_t i = 0; i < many; ++i) { std::ofstream out(folder / (L"f" + std::to_wstring(i) + L".txt")); out << i; }
+  Peer peer; std::atomic<DWORD> sequence{7};
+  auto access = standIn(file);
+  access.watch.sequence = [&] { return sequence.load(); };
+  access.readFormats = [&](HWND, const clip::ReadOptions&) { clip::Snapshot snapshot; snapshot.sequence = sequence; snapshot.files = {sequence == 7 ? file : sequence == 8 ? folder : tiny}; return snapshot; };
+  ClipboardWorker worker("qa-order", [&](const std::string& out) { peer.output(out); }, [] { return true; }, root / L"transfers-order", access);
+  const auto send = [&](const std::string& json) { worker.message(JsonParser::parse(json), 1); };
+  auto ready = readyJson("qa-order", true); ready.insert(ready.size() - 1, ",\"clipboardDeferred\":\"manifest-on-paste-v1\"");
+  send(ready);
+  const std::string prefix = "0123456789abcdef0123456789abcdef-", large = prefix + "0000000000000001", listed = prefix + "0000000000000002", little = prefix + "0000000000000003";
+  const auto offered = [&](const std::string& id) {
+    send("{\"type\":\"clipboard.read\",\"requestId\":\"" + id + "\"}");
+    require(peer.waitFor([&] { return peer.count("clipboard.offer", id) == 1; }), "order: the copy was not offered");
+    send("{\"type\":\"clipboard.complete\",\"requestId\":\"" + id + "\"}");
+  };
+  const auto ask = [&](const char* type, const char* id, const std::string& offer) { send(std::string("{\"type\":\"") + type + "\",\"requestId\":\"" + id + "\",\"offerId\":\"" + offer + "\"" + (std::string(type) == "clipboard.pull" ? ",\"index\":0,\"offset\":0}" : "}")); };
+  const auto of = [&](const std::string& id) { size_t n = 0; for (const auto& p : peer.packets) n += p.get("requestId").string() == id; return n; };
+  offered(large);
+  ask("clipboard.pull", "pullc-1", large);
+  require(peer.waitFor([&] { return peer.count("clipboard.chunk", "pullc-1") >= 80; }), "order: the large file was not served");
+  sequence = 8; offered(listed);
+  { std::lock_guard lock(peer.m); for (const auto& p : peer.packets) if (p.get("requestId").string() == listed) require(p.get("deferred").boolean(), "order: the folder was not announced without its list"); }
+  ask("clipboard.manifest", "pullc-2", listed);
+  require(!peer.waitFor([&] { return of("pullc-2") > 0; }, std::chrono::milliseconds(300)), "order: a list was answered before the file ahead of it was out");
+  sequence = 9; offered(little);
+  ask("clipboard.pull", "pullc-3", little);
+  require(!peer.waitFor([&] { return of("pullc-2") || of("pullc-3"); }, std::chrono::milliseconds(400)), "order: a later request was answered before the file ahead of it was out");
+  // The file is taken to its end; then the list and the small file follow in that order.
+  size_t taken = 0; uint64_t got = 0; std::vector<std::string> sequenceOf;
+  for (bool over = false; !over;) {
+    std::vector<Json> fresh;
+    require(peer.waitFor([&] { for (; taken < peer.packets.size(); ++taken) if (peer.packets[taken].get("requestId").string().rfind("pullc-", 0) == 0) fresh.push_back(peer.packets[taken]); return !fresh.empty(); }), ("order: the answers stopped after " + (sequenceOf.empty() ? std::string("nothing") : sequenceOf.back()) + ", " + number(got) + " bytes, failures " + number(peer.stage(ClipboardDiagnostic::pullFailed))).c_str());
+    // (The channel tells how many messages have reached the socket; a list waits for that.)
+    { size_t out = 0; { std::lock_guard lock(peer.m); out = peer.packets.size(); } send("{\"type\":\"clipboard.flow\",\"sent\":" + number(out) + "}"); }
+    for (const auto& p : fresh) {
+      const auto id = p.get("requestId").string(), type = p.get("type").string();
+      if (type == "clipboard.error") throw std::runtime_error("order: " + id + " was refused: " + p.get("reason").string());
+      if (sequenceOf.empty() || sequenceOf.back() != id) sequenceOf.push_back(id);
+      if (type == "clipboard.chunk") {
+        const auto bytes = clipboardChunk(p.get("data").string(), clip::formatsChunkBytes).size(); if (id == "pullc-1") got += bytes;
+        send("{\"type\":\"clipboard.chunk.ack\",\"requestId\":\"" + id + "\",\"index\":0,\"offset\":" + number(id == "pullc-1" ? got : bytes) + "}");
+      }
+      if (type == "clipboard.item.end" && id == "pullc-3") over = true;
+    }
+  }
+  require(sequenceOf == std::vector<std::string>({"pullc-1", "pullc-2", "pullc-3"}), "order: the answers came mixed or in another order");
+  { std::lock_guard lock(peer.m); size_t entries = 0; for (const auto& p : peer.packets) if (p.get("type").string() == "clipboard.entries" && p.get("requestId").string() == "pullc-2") entries += std::get<Json::Array>(p.get("entries").value).size();
+    require(entries == many + 1, "order: the list is not whole"); }
+  // The channel tells that almost nothing has been sent: the file waits. Then the queue has emptied: it goes out.
+  send("{\"type\":\"clipboard.flow\",\"sent\":1}");
+  ask("clipboard.pull", "pullc-4", little);
+  require(!peer.waitFor([&] { return of("pullc-4") > 0; }, std::chrono::milliseconds(300)), "order: a file was put into a full queue");
+  send("{\"type\":\"clipboard.flow\",\"sent\":100000}");
+  require(peer.waitFor([&] { return peer.count("clipboard.item.end", "pullc-4") == 1; }), "order: the file did not go on with the queue empty");
+  worker.stop();
+  std::cout << "{\"answerOrderChecks\":true}\n";
+}
 // A paste that meets a UAC prompt or the lock screen while the PC pulls a file: the pull ends with the reason the PC shows for a
 // secure desktop (no_interactive_session), not as a failed transfer, and the record carries the same reason.
 void pullAwayChecks(const std::filesystem::path& root) {
@@ -457,7 +602,7 @@ int wmain(int argc, wchar_t** argv) {
     {
       // A copy of files is announced after 80 ms of quiet, text after the 250 ms the settled hint promises. The change notification
       // is posted to the worker's own message window; the "clipboard" is the stand-in sequence and formats above.
-      send("{\"type\":\"clipboard.cancel\",\"requestId\":\"pullc-2\"}");  // the second paste ends (the worker serves one thing at a time)
+      send("{\"type\":\"clipboard.cancel\",\"requestId\":\"pullc-2\"}");  // the second paste ends
       require(peer.waitFor([&] { return peer.stage(ClipboardDiagnostic::peerCancelled) == 2; }), "the second pull did not end");
       send("{\"type\":\"clipboard.watch\",\"sessionId\":\"qa-pull-cancel\",\"enabled\":true}");
       require(peer.waitFor([&] { return listening.load() != nullptr; }), "the watch did not start");
@@ -475,6 +620,8 @@ int wmain(int argc, wchar_t** argv) {
     }
     worker.stop();
     pullQueueChecks(root);
+    servingLaneChecks(root);
+    answerOrderChecks(root);
     pullAwayChecks(root);
     std::filesystem::remove_all(root);
     std::cout << "{\"passed\":true,\"clipboardTouched\":false}\n";

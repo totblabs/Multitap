@@ -101,6 +101,8 @@ inline constexpr char controlReach[] = "worker.input.reach";
 // The worker tells the service which rectangle of the desktop the stream's
 // picture is (it follows mode changes); the service hands it to the injector.
 inline constexpr char controlArea[] = "worker.input.area";
+// The worker holds the pointer for a moment to put files down (file-drop-v1, RemoteInput::holdPointer), or lets go of it: {"on":bool}.
+inline constexpr char controlHold[] = "worker.input.hold";
 inline constexpr char controlPrefix[] = "worker.input.";
 inline constexpr char injectorArea[] = "system.area";
 // Independent outputs. The client names an output and a position on its picture; only the worker's track plan
@@ -286,6 +288,7 @@ class ServiceSystemInput {
   static constexpr uint32_t askLimit = 8;                            // injectors asked for by the worker of one stream
   static constexpr size_t pendingLimit = 512;                       // inputs waiting for the worker's placement
   static constexpr auto pendingAge = std::chrono::milliseconds(2000);  // a placement that takes longer is not waited for
+  static constexpr auto holdLongest = std::chrono::milliseconds(2500);  // as RemoteInput's own hold of the pointer
 
   ServiceSystemInput() = default;
   ~ServiceSystemInput() { (void)close(); }
@@ -328,6 +331,12 @@ class ServiceSystemInput {
     if (type.rfind(controlPrefix, 0) != 0) return false;
     if (session.empty() || value.get("sessionId").string() != session) return true;
     if (type == controlTrack) { placed(value); return true; }
+    if (type == controlHold) {
+      const auto* on = std::get_if<bool>(&value.get("on").value);
+      std::lock_guard<std::mutex> lock(mutex_);
+      holdUntil_ = on && *on ? Clock::now() + holdLongest : Clock::time_point{};
+      return true;
+    }
     if (type == controlReach) {
       double worker = 0, window = 0;
       if (!secure::detail::wholeNumber(value.get("worker"), 0, 15, worker) || !secure::detail::wholeNumber(value.get("window"), 0, 15, window) ||
@@ -365,7 +374,7 @@ class ServiceSystemInput {
     const auto type = command.get("type").string();
     if (!secure::inputTypeAllowed(type)) return false;
     std::lock_guard<std::mutex> lock(mutex_);
-    if (!wanted_ || tracks_) return false;
+    if (!wanted_ || tracks_ || heldPointer(command, Clock::now())) return false;
     if (!helper_ || broken_ || !helper_->alive()) { ++counts_.fellBack; return false; }
     const auto text = jsonObject(command);
     if (text.size() > secure::ServiceSecure::inputLimit) { ++counts_.fellBack; return false; }
@@ -391,7 +400,7 @@ class ServiceSystemInput {
     const auto type = command.get("type").string();
     if (!secure::inputTypeAllowed(type)) return false;
     std::lock_guard<std::mutex> lock(mutex_);
-    if (!tracks_) return false;
+    if (!tracks_ || heldPointer(command, now)) return false;
     const bool secure = secureShown(), injector = injects();
     if (!secure && !injector) {
       // Nobody takes what waits any more: an injector that starts later must not get a press from before this reset.
@@ -452,6 +461,14 @@ class ServiceSystemInput {
   // reset: an input.reset that waits for the inputs before it. It is never the first one.
   struct Pending { uint32_t seq; Json command; Clock::time_point at; bool reset = false; };
   // Under mutex_, all of these.
+  // The worker holds the pointer: what the client does with it goes to the worker, which passes movements over and lets a button or the
+  // wheel wait until the hold is over (RemoteInput::apply). Put in by the injector it would move the files that are being put down.
+  static bool moves(const std::string& event) { return event == "move" || event == "moveRelative"; }
+  bool heldPointer(const Json& command, Clock::time_point now) const {
+    if (now >= holdUntil_ || command.get("type").string() != "input") return false;
+    const auto event = command.get("event").string();
+    return moves(event) || event == "button" || event == "wheel";
+  }
   bool secureShown() const { return secure_.routing && secure_.send && secure_.routing(); }
   bool injects() const { return wanted_ && helper_ && !broken_ && helper_->alive(); }
   // Placements the worker never answered are not waited for.
@@ -506,6 +523,8 @@ class ServiceSystemInput {
     std::lock_guard<std::mutex> lock(mutex_);
     while (!pending_.empty() && pending_.front().seq < uint32_t(seq)) dropFront();
     if (pending_.empty() || pending_.front().seq != uint32_t(seq)) return;
+    // A movement that was asked for before the worker began to hold the pointer: passed over, as the worker does with those after it.
+    if (Clock::now() < holdUntil_ && moves(pending_.front().command.get("event").string())) { takeFront(); return; }
     const auto message = ok && *ok ? trackInjectorMessage(pending_.front().command, desktop) : std::nullopt;
     if (!message || !deliver(*message, desktop)) { dropFront(); return; }
     if (const Json& client = pending_.front().command; client.get("event").string() == "button") {
@@ -523,7 +542,7 @@ class ServiceSystemInput {
   ServiceCounts counts_;
   std::set<std::string> buttons_;  // pressed through here and not let go of
   uint32_t seq_ = 0, asks_ = 0, lateSeq_ = 0;
-  Clock::time_point lateAt_{};
+  Clock::time_point lateAt_{}, holdUntil_{};
   std::optional<Reach> ask_;
   bool broken_ = false, closed_ = false, wanted_ = false, tracks_ = false;
 };

@@ -38,6 +38,10 @@ import { readRegisteredInventory } from './vm-relocate.mjs';
 // turns it off is somebody in Windows. The list is kept across a restart of this
 // server, and holds the VMs whose start after our own power cut failed as well.
 const actions = new Set(['start', 'shutdown', 'reboot', 'stop']);
+// How a start ended that the graphics card gave no share (a virtual GPU): instead of Proxmox's own words, which only say that QEMU ended.
+// Either Proxmox finds no free share of that kind, or the card's driver refuses the one Proxmox made because its memory is all given out.
+const cardRefused = 'graphics_card_refused';
+const cardRefusal = /\/mdev\/devices\/\S+.*error getting device|has no available instances of/i;
 const taskTypes = { start:['qmstart','hastart'], shutdown:['qmshutdown','hastop'], reboot:['qmreboot'], stop:['qmstop','hastop'] };
 const notShutDown = /^VM quit\/powerdown failed/;
 const validTask = (node, task, vmid, action) => {
@@ -287,6 +291,7 @@ export class PowerControl {
           }
           this.current(config.revision);
           if (!result || !['running','stopped'].includes(result.status) || (result.status === 'stopped' && typeof result.exitStatus !== 'string')) throw new HttpError(502, 'proxmox_invalid_response');
+          if (result.status === 'stopped' && result.exitStatus !== 'OK' && row.pve_task.split(':')[5] === 'qmstart' && await this.cardRefused(config.value, row)) result = { ...result, exitStatus: cardRefused };
           if (result.status === 'stopped') {
             const step = this.cycleStep(row, result.exitStatus);
             if (step && await this.cycleNext(row, step, config)) return this.store.db.prepare('SELECT * FROM power_tasks WHERE id=?').get(row.id);
@@ -298,13 +303,18 @@ export class PowerControl {
           // A late poll must not reactivate a shutdown after an atomic stop
           // reservation moved its guard to the replacement task.
           this.store.db.prepare('UPDATE power_tasks SET status=?,active=?,exit_status=?,checked_at=? WHERE id=? AND active=1').run(result.status, result.status === 'stopped' ? 0 : 1, result.status === 'stopped' ? result.exitStatus.slice(0,200) : null, this.now(), row.id);
-          if (result.status === 'stopped') { this.attemptAt = null; this.outdated++; }
+          if (result.status === 'stopped') { this.attemptAt = null; this.outdated++; if (result.exitStatus === cardRefused) this.store.audit('power_no_graphics', row.user_id, `${row.desktop_id}:${row.action}`); }
         }
       }
       return this.store.db.prepare('SELECT * FROM power_tasks WHERE id=?').get(row.id);
     })();
     this.polls.set(row.id, promise);
     try { return await promise; } finally { this.polls.delete(row.id); }
+  }
+  async cardRefused(config, row) {
+    if (typeof this.proxmox.taskLog !== 'function') return false;
+    try { return (await this.proxmox.taskLog(config, row.pve_node, row.pve_task)).some(line => cardRefusal.test(line)); }
+    catch { return false; } // the start failed all the same, without its reason
   }
   // The step that follows a finished Proxmox task of a power cycle, or null.
   cycleStep(row, exitStatus) {
@@ -482,14 +492,27 @@ export class PowerControl {
     if (!actions.has(action) || typeof cutPower !== 'boolean' || (cutPower && action !== 'reboot')) throw new HttpError(400, 'invalid_power_action');
     let desktop = authorize();
     this.mutationGuard(desktop.id);
-    if (this.mutations >= 4) throw new HttpError(503, 'power_busy');
+    // An office's desktops are turned on one after the other, a second apart, and Proxmox takes the later ones slowly.
+    if (this.mutations >= 32) throw new HttpError(503, 'power_busy');
     this.mutations++;
     try {
       await this.poll(this.active(desktop.id)); desktop = authorize();
       const pending = this.active(desktop.id);
       if (pending && !(action === 'stop' && this.supersedable(pending, desktop, actor))) throw new HttpError(409, 'power_in_progress');
-      await this.refreshSoon({ waitMs: this.submitMs }); desktop = authorize();
-      const before = this.view(desktop.id, actor).power;
+      await this.refreshSoon(); desktop = authorize();
+      let before = this.view(desktop.id, actor).power;
+      // Proxmox takes long to tell about every VM while it starts several at once: this one alone is asked then, and the first answer of
+      // the two counts. The same when the reading is there but Proxmox had not told about this VM in time. Not one that is gone or whose
+      // number another VM has.
+      const slow = 'proxmox_unreachable', unread = power => power.stale || power.error === slow;
+      if (unread(before)) {
+        const failed = this.store.db.prepare('SELECT pve_power_error FROM desktops WHERE id=?').get(desktop.id)?.pve_power_error;
+        const whole = this.refreshSoon({ waitMs: this.submitMs }), alone = !failed || failed === slow ? this.probe(desktop.id).catch(() => null) : null;
+        let live = await Promise.race([alone, whole.then(() => null, () => null)]);  // (its failure counts only when it is waited for)
+        if (!live && unread(this.view(desktop.id, actor).power)) { live = await alone; if (!live) await whole; }
+        desktop = authorize(); before = this.view(desktop.id, actor).power;
+        if (live && unread(before)) before = { ...before, state: live.state, stale: false, error: null };
+      }
       if (before.stale || before.error || before.state === 'unknown') throw new HttpError(503, 'power_status_unavailable');
       if (this.settling(desktop.id, before)) throw new HttpError(409, 'power_in_progress');
       if (before.state !== (action === 'start' ? 'stopped' : 'running')) throw new HttpError(409, 'invalid_power_state');

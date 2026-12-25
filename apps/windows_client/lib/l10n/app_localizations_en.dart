@@ -2360,6 +2360,10 @@ class AppLocalizationsEn extends AppLocalizations {
       'Windows didn\'t shut down, so the desktop is still on.\nIf it seems frozen, choose Stop in the power menu.';
 
   @override
+  String get powerNoGraphicsShare =>
+      'Couldn\'t turn on the desktop because the graphics card had no share for it.\nShut down another desktop that uses the card and try again, or tell your administrator.';
+
+  @override
   String get powerActionsResultIsntConfirmed =>
       'The power action\'s result isn\'t confirmed yet. Don\'t request it again; refresh the list.';
 
@@ -2674,6 +2678,10 @@ class AppLocalizationsEn extends AppLocalizations {
 
   @override
   String get hostOffline => 'Host offline';
+
+  @override
+  String get hostOfflineServerUpdatesLater =>
+      'Host offline · the server updates it once it\'s on';
 
   @override
   String get remoteUpdateNotSupportedInstall =>
@@ -12461,4 +12469,97 @@ class AppLocalizationsEn extends AppLocalizations {
   @override
   String get keepAwakeHint =>
       'While the PC is on, turn on Keep awake in its power menu and it won\'t go to sleep by itself.';
+
+  @override
+  String get dropCopyTo => 'Copy to %1';
+
+  @override
+  String get dropNeedsNewerHost => 'Update the Host to drop files here';
+
+  @override
+  String get dropNotAllowed => 'Your administrator doesn’t allow sending files';
+
+  @override
+  String get dropAfterCopy => 'Drop them once this copy is done';
+
+  @override
+  String get dropPlaceTakesNoFiles =>
+      'This place doesn’t take files. Drop them on a folder or the desktop.';
+
+  @override
+  String get couldntDropFiles =>
+      'Couldn’t drop the files. Try dropping them again.';
+
+  @override
+  String get dropDesktopBusy =>
+      'The desktop is still busy. Try dropping them again in a moment.';
+
+  @override
+  String get dropProgramTakesSmallFiles =>
+      'This program can’t take large files or folders directly. Drop them in a folder or on the desktop, then open them there.';
+
+  @override
+  String sharedPictures(num count) {
+    String _temp0 = intl.Intl.pluralLogic(
+      count,
+      locale: localeName,
+      other: '$count photos',
+      one: '1 photo',
+    );
+    return '$_temp0';
+  }
+
+  @override
+  String sharedFiles(num count) {
+    String _temp0 = intl.Intl.pluralLogic(
+      count,
+      locale: localeName,
+      other: '$count files',
+      one: '1 file',
+    );
+    return '$_temp0';
+  }
+
+  @override
+  String get sharedChoosePlace => 'Choose where';
+
+  @override
+  String get sharedTapPlace => 'Tap where the files should go';
+
+  @override
+  String sharedOpenDesktop(Object items) {
+    return 'Open the desktop · $items';
+  }
+
+  @override
+  String get sharedSending => 'Sending';
+
+  @override
+  String sharedSendingPercent(Object percent) {
+    return 'Sending $percent%';
+  }
+
+  @override
+  String get sharedTextCopied => 'Copied. Paste it on the desktop.';
+
+  @override
+  String get sharedNothing => 'There’s no file to send';
+
+  @override
+  String get sharedTooMany => 'You can send up to 1,000 files at a time';
+
+  @override
+  String get sharedNoPicker => 'Couldn’t open your photos';
+
+  @override
+  String get sharedNoSpace => 'Couldn’t send it: this phone is out of storage';
+
+  @override
+  String get sharedCantRead => 'Couldn’t read the file. Share it again.';
+
+  @override
+  String get sharedPutAway => 'Don’t send';
+
+  @override
+  String get sendPhotosVideos => 'Send photos and videos';
 }

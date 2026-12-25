@@ -23,7 +23,11 @@ class ClipboardProgress {
     this.topLevel = const [],
     this.listed,
     this.listedBytes = 0,
+    this.from,
   });
+
+  /// While sending: the name of the desktop the copy was made in, when it is not this PC (desktop-copy-v1).
+  final String? from;
 
   /// A copy whose list is walked when it is pasted (deferred manifest): the number of items walked so far while that runs; null
   /// otherwise.

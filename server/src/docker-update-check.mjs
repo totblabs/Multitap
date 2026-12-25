@@ -86,7 +86,7 @@ export function dockerUpdateCommands(version) {
 }
 
 export class DockerReleaseCheck {
-  constructor({ feed, currentVersion, publicKey = serverUpdatePublicKey, fetcher = fetch, now = Date.now, ttlMs = 60 * 60 * 1000, retryMs = 60 * 1000, forcedMs = 10 * 1000, waitMs = 3000, timeoutMs = 8000, allowInsecureHttp = false }) {
+  constructor({ feed, currentVersion, publicKey = serverUpdatePublicKey, fetcher = fetch, now = Date.now, ttlMs = 10 * 60 * 1000, retryMs = 60 * 1000, forcedMs = 10 * 1000, waitMs = 3000, timeoutMs = 8000, allowInsecureHttp = false }) {
     compareVersion(currentVersion, currentVersion);
     Object.assign(this, { feed: feedUrl(feed, { allowInsecureHttp }).href, currentVersion, publicKey, fetcher, now, ttlMs, retryMs, forcedMs, waitMs, timeoutMs, allowInsecureHttp });
     this.state = { phase: 'idle' }; this.inflight = null; this.finishedAt = 0;
@@ -201,6 +201,18 @@ export class DockerConsoleUpdate extends DockerReleaseCheck {
   }
   operation() { const text = readSmall(join(this.dir, 'state', 'update.json')); return text === null ? null : decodeConsoleOperation(text); }
   stuck(op, now) { return activePhases.has(op.state) && !(now - Date.parse(op.updatedAt) < this.stuckMs); }
+  // An update was asked for and may still be taken, or is under way.
+  installing(now = this.now(), op = this.operation()) { return (!!this.pending && now - this.pending.at < this.pickupMs) || (!!op && activePhases.has(op.state) && !this.stuck(op, now)); }
+  // The release the helper's last update brought here, and when: it ran on this machine, whatever the data says that
+  // somebody may have put back since (`multitap restore` of the copy made before that update).
+  brought() { const op = this.operation(); return op?.state === 'succeeded' && op.toVersion ? { version: op.toVersion, at: Date.parse(op.updatedAt) } : null; }
+  // How the last request the helper took ended without its release, also after that end was put away; null otherwise.
+  outcome(operationId) {
+    const op = this.operation();
+    if (!op || op.operationId !== operationId || op.state === 'succeeded' || op.toVersion === this.currentVersion) return null;
+    if (activePhases.has(op.state)) return this.stuck(op, this.now()) ? { state: 'failed', errorCode: 'update_interrupted' } : null;
+    return { state: op.state, errorCode: op.errorCode ?? 'update_failed' };
+  }
   // The request that was never taken is taken back, so that it cannot start later on its own.
   withdraw(operationId) {
     const target = join(this.dir, 'request', 'update.json');
@@ -222,7 +234,11 @@ export class DockerConsoleUpdate extends DockerReleaseCheck {
       this.lost = null;
     }
     if (!op || op.operationId === '' || op.operationId === this.dismissed) return result;
-    if (activePhases.has(op.state)) return this.stuck(op, now) ? { ...result, state: 'failed', errorCode: 'update_interrupted', operationId: op.operationId } : { ...result, state: op.state, operationId: op.operationId };
+    if (activePhases.has(op.state)) {
+      if (!this.stuck(op, now)) return { ...result, state: op.state, operationId: op.operationId };
+      // Cut off after its release had started: that release runs, and nothing of the update is left to do.
+      return op.toVersion === this.currentVersion ? result : { ...result, state: 'failed', errorCode: 'update_interrupted', operationId: op.operationId };
+    }
     const age = now - Date.parse(op.updatedAt);
     if (!(age >= -60000 && age < this.resultMs)) return result;
     // The new release reads the end of its own update; the one that came back after a failed one, why.
@@ -240,8 +256,8 @@ export class DockerConsoleUpdate extends DockerReleaseCheck {
   }
   apply({ releaseId, fromVersion } = {}) {
     if (!this.helperReady()) throw new HttpError(409, 'update_manual_docker');
-    const now = this.now(), op = this.operation();
-    if ((this.pending && now - this.pending.at < this.pickupMs) || (op && activePhases.has(op.state) && !this.stuck(op, now))) throw new HttpError(409, 'update_busy');
+    const now = this.now();
+    if (this.installing(now)) throw new HttpError(409, 'update_busy');
     // What the console shows must be the release offered: the end of a failed
     // update is put away by 업데이트 확인 first, as on the native updater.
     const s = this.state;

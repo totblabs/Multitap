@@ -170,6 +170,89 @@ test('A finished start whose result the lagging Proxmox snapshot does not show y
   assert.equal((await f.call('/desktops/pve-710/power')).body.powerBusy,false);
 });
 
+test('An administrator turns on many desktops in a minute; one desktop still takes ten actions',async t=>{
+  const adapter=adapterFixture();const f=await fixture(t,adapter);
+  const press=id=>f.call(`/desktops/${id}/power`,{method:'POST',data:{action:'reset'}});
+  for(let i=0;i<10;i++)assert.equal((await press('pve-710')).body.error.code,'invalid_power_action');
+  assert.equal((await press('pve-710')).body.error.code,'too_many_power_attempts');
+  assert.equal((await press('pve-712')).body.error.code,'invalid_power_action','another desktop has its own ten');
+});
+
+test('A start the graphics card gave no share says so, in one word of the server',async t=>{
+  let now=Date.now();const adapter=adapterFixture();const f=await fixture(t,adapter,{powerOptions:{now:()=>now}});
+  const refused=['swtpm_setup: Not overwriting existing state file.','kvm: -device vfio-pci,sysfsdev=/sys/bus/mdev/devices/00000000-0000-0000-0000-000000000184,id=hostpci0: vfio 00000000-0000-0000-0000-000000000184: error getting device from group 41: Input/output error','TASK ERROR: start failed: QEMU exited with code 1'];
+  const cases=[[refused,'graphics_card_refused'],[["TASK ERROR: pci device '0000:01:00.0' has no available instances of 'nvidia-47'"],'graphics_card_refused'],
+    // Proxmox cleans up a virtual GPU after any failed start: that alone says nothing about the card.
+    [['waited 10 seconds for mediated device driver finishing clean up','TASK ERROR: start failed: out of memory'],'start failed: QEMU exited with code 1'],
+    [new HttpError(502,'proxmox_unreachable'),'start failed: QEMU exited with code 1']];
+  for(const [log,expected] of cases){
+    now+=61000;const read=[];adapter.taskLog=async(_config,node,task)=>{read.push([node,task]);if(log instanceof Error)throw log;return log;};
+    adapter.result={status:'running',exitStatus:null};
+    const started=await f.call('/desktops/pve-710/power',{method:'POST',data:{action:'start'}});assert.equal(started.status,202,JSON.stringify(started.body));
+    now+=1500;adapter.result={status:'stopped',exitStatus:'start failed: QEMU exited with code 1'};
+    const ended=await f.call('/desktops/pve-710/power/tasks/'+started.body.powerTask.id);
+    assert.equal(ended.body.powerTask.status,'stopped');assert.equal(ended.body.powerTask.exitStatus,expected);assert.equal(read.length,1);
+  }
+  assert.deepEqual(f.store.db.prepare("SELECT subject FROM audit_events WHERE event='power_no_graphics'").all().map(row=>row.subject),['pve-710:start','pve-710:start'],'the console shows it too');
+  // A start that went well is not asked about.
+  now+=61000;adapter.taskLog=async()=>assert.fail('the log of a good start');adapter.result={status:'running',exitStatus:null};
+  const started=await f.call('/desktops/pve-710/power',{method:'POST',data:{action:'start'}});now+=1500;adapter.result={status:'stopped',exitStatus:'OK'};
+  assert.equal((await f.call('/desktops/pve-710/power/tasks/'+started.body.powerTask.id)).body.powerTask.exitStatus,'OK');
+});
+
+test('A power action asks Proxmox for its own VM when the reading of all of them does not come',async t=>{
+  let now=Date.now();const adapter=adapterFixture();const f=await fixture(t,adapter,{powerOptions:{now:()=>now}});
+  await f.call('/desktops');now+=60000;adapter.setInventory(new HttpError(502,'proxmox_unreachable'));
+  const asked=[];adapter.vmStatus=async(_config,node,vmid)=>{asked.push([node,vmid]);return {status:'stopped'};};
+  const started=await f.call('/desktops/pve-710/power',{method:'POST',data:{action:'start'}});
+  assert.equal(started.status,202,JSON.stringify(started.body));assert.deepEqual(asked.map(row=>row[1]),[710]);assert.equal(adapter.submissions.length,1);
+  // It does not answer either: nothing is sent.
+  adapter.vmStatus=async()=>{throw new HttpError(502,'proxmox_unreachable');};
+  assert.equal((await f.call('/desktops/pve-712/power',{method:'POST',data:{action:'shutdown'}})).body.error.code,'power_status_unavailable');
+  // One that is gone from Proxmox, or whose number another VM has, is not asked on its own.
+  now+=5001;adapter.setInventory([]);await f.call('/desktops');adapter.vmStatus=async()=>assert.fail('a VM whose own reading failed');now+=60000;adapter.setInventory(new HttpError(502,'proxmox_unreachable'));
+  assert.equal((await f.call('/desktops/pve-712/power',{method:'POST',data:{action:'shutdown'}})).body.error.code,'power_status_unavailable');
+  assert.equal(adapter.submissions.length,1);
+});
+
+test('A power action does not wait for the reading of all of them when its own VM answers first',async t=>{
+  let now=Date.now();const adapter=adapterFixture();const f=await fixture(t,adapter,{powerOptions:{now:()=>now,answerMs:50,submitMs:60000}});
+  await f.call('/desktops');now+=60000;
+  const read=adapter.inventory;let answer;const held=new Promise(resolve=>{answer=resolve;});adapter.inventory=async(...args)=>{await held;return read(...args);};t.after(()=>answer());
+  adapter.vmStatus=async()=>({status:'stopped'});
+  const began=performance.now(),started=await f.call('/desktops/pve-710/power',{method:'POST',data:{action:'start'}});
+  assert.equal(started.status,202,JSON.stringify(started.body));assert.ok(performance.now()-began<20000,'not until the whole reading is given up');
+  // Its own VM does not answer, the whole reading comes late: that one counts.
+  adapter.vmStatus=async()=>{throw new HttpError(502,'proxmox_unreachable');};
+  const late=f.call('/desktops/pve-712/power',{method:'POST',data:{action:'shutdown'}});await new Promise(resolve=>setTimeout(resolve,300));assert.equal(adapter.submissions.length,1);
+  answer();assert.equal((await late).status,202);assert.deepEqual(adapter.submissions.map(row=>row.action),['start','shutdown']);
+});
+
+test('A desktop Proxmox had not told about in time is asked about alone, one that is gone is not',async t=>{
+  let now=Date.now();const adapter=adapterFixture();const f=await fixture(t,adapter,{powerOptions:{now:()=>now}});
+  const slow=(id,error)=>({...vm(id,'unknown'),powerError:error}),rows=[vm(710),vm(711),vm(712,'running')];
+  adapter.setInventory([slow(710,'proxmox_unreachable'),slow(711,'proxmox_vm_not_found'),rows[2]]);now+=60000;
+  const seen=await f.call('/desktops/pve-710/power');assert.equal(seen.body.power.error,'proxmox_unreachable',JSON.stringify(seen.body.power));assert.equal(seen.body.power.stale,false);
+  const asked=[];adapter.vmStatus=async(config,node,vmid)=>{asked.push(vmid);return {status:'stopped'};};
+  const started=await f.call('/desktops/pve-710/power',{method:'POST',data:{action:'start'}});assert.equal(started.status,202,JSON.stringify(started.body));
+  assert.equal((await f.call('/desktops/pve-711/power',{method:'POST',as:'bobby',data:{action:'start'}})).body.error.code,'power_status_unavailable');
+  assert.deepEqual(asked,[710]);assert.equal(adapter.submissions.length,1);
+  // It does not answer alone either: refused, as before.
+  now+=60000;adapter.setInventory([vm(710),vm(711),slow(712,'proxmox_unreachable')]);adapter.vmStatus=async()=>{throw new HttpError(502,'proxmox_unreachable');};
+  assert.equal((await f.call('/desktops/pve-712/power',{method:'POST',data:{action:'shutdown'}})).body.error.code,'power_status_unavailable');assert.equal(adapter.submissions.length,1);
+});
+
+test('Twelve desktops turned on while Proxmox is still taking the first ones are all turned on',async t=>{
+  const adapter=adapterFixture();const f=await fixture(t,adapter);const ids=Array.from({length:12},(_,i)=>720+i),rows=[vm(710),vm(711),vm(712,'running'),...ids.map(id=>vm(id))];
+  f.store.syncProxmox(rows,'fixture');adapter.setInventory(rows);
+  for(const id of ids){const code=newToken();f.store.issueEnrollment('pve-'+id,machineUuid(id),tokenHash(code),'fixture');f.store.consumeEnrollment(tokenHash(code),machineUuid(id),{hostname:'fixture-host',version:'1.0.14',tokenHash:tokenHash(newToken())});f.store.assign('alice','pve-'+id,'fixture');}
+  const send=adapter.power;let waiting=0,go;const all=new Promise(resolve=>{go=resolve;});
+  adapter.power=async(...args)=>{if(++waiting===ids.length)go();await Promise.race([all,new Promise(resolve=>setTimeout(resolve,5000))]);return send(...args);};
+  const answers=await Promise.all(ids.map(id=>f.call(`/desktops/pve-${id}/power`,{method:'POST',data:{action:'start'}})));
+  assert.deepEqual(answers.map(row=>row.status),ids.map(()=>202),JSON.stringify(answers.find(row=>row.status!==202)?.body));
+  assert.equal(waiting,ids.length);assert.equal(adapter.submissions.length,ids.length);
+});
+
 test('Power snapshots use a bounded shared cache and label failed or missing observations without deleting assignments',async t=>{
   let now=Date.now();const adapter=adapterFixture();const f=await fixture(t,adapter,{powerOptions:{now:()=>now}});
   const results=await Promise.all(Array.from({length:8},()=>f.call('/desktops')));assert.equal(adapter.reads,1);
