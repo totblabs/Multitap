@@ -123,7 +123,7 @@ static const fs::path root = L"C:\\drop-probe";
 static void windows() { EnumWindows([](HWND w, LPARAM) -> BOOL { if (!IsWindowVisible(w)) return TRUE; wchar_t t[200]{}; GetWindowTextW(w, t, 200); RECT r{}; GetWindowRect(w, &r); if (r.right > r.left) say("window " + name(w) + " '" + ascii(t) + "' " + std::to_string(r.left) + "," + std::to_string(r.top) + " " + std::to_string(r.right - r.left) + "x" + std::to_string(r.bottom - r.top)); return TRUE; }, 0); }
 static std::string zoneOf(const fs::path& p) { std::ifstream f(p.wstring() + L":Zone.Identifier", std::ios::binary); if (!f) return "no mark"; std::string s((std::istreambuf_iterator<char>(f)), {}); for (char& c : s) if (c == '\r' || c == '\n') c = ' '; return s; }
 static DWORD shellProcess() { DWORD id = 0; if (HWND w = GetShellWindow()) GetWindowThreadProcessId(w, &id); return id; }
-// The shell as it runs on a desktop whose user is an administrator with account control on: without the administrator's rights, medium level,
+// Explorer as it runs on a desktop whose user is an administrator with account control on: without the administrator's rights, medium level,
 // while this program (as the Host's worker) keeps them.
 static HANDLE ordinary = nullptr;
 static bool startOrdinary(std::wstring line) { STARTUPINFOW si{sizeof si}; PROCESS_INFORMATION pi{}; if (!CreateProcessAsUserW(ordinary, nullptr, line.data(), nullptr, nullptr, FALSE, 0, nullptr, nullptr, &si, &pi)) { say("explorer " + std::to_string(GetLastError())); return false; } CloseHandle(pi.hThread); CloseHandle(pi.hProcess); return true; }
@@ -139,9 +139,7 @@ static bool ordinaryShell() {
   // Windows would start the shell again by itself, with the rights of the whole sign-in.
   HKEY key = nullptr; const DWORD no = 0; if (!RegOpenKeyExW(HKEY_LOCAL_MACHINE, L"SOFTWARE\\Microsoft\\Windows NT\\CurrentVersion\\Winlogon", 0, KEY_SET_VALUE, &key)) { RegSetValueExW(key, L"AutoRestartShell", 0, REG_DWORD, reinterpret_cast<const BYTE*>(&no), sizeof no); RegCloseKey(key); }
   system("taskkill /f /im explorer.exe"); Sleep(3000); if (shellProcess()) { say("a shell is back by itself, level " + std::to_string(levelOf(shellProcess()))); return false; }
-  if (!startOrdinary(L"explorer.exe")) return false;
-  for (int i = 0; i < 100 && !shellProcess(); ++i) Sleep(200); system("tasklist /v /fi \"imagename eq explorer.exe\"");
-  Sleep(5000); const int level = levelOf(shellProcess()); say("the shell has level " + std::to_string(level) + ", this program " + std::to_string(levelOf(GetCurrentProcessId()))); if (level == -1) { picture(root / L"no-shell.bmp"); windows(); } return level == 0x2000;
+  return true;
 }
 static HWND explorer(const fs::path& folder) {
   if (ordinary) startOrdinary(L"explorer.exe \"" + folder.wstring() + L"\""); else ShellExecuteW(nullptr, L"explore", folder.c_str(), nullptr, nullptr, SW_SHOWNORMAL);
@@ -180,7 +178,7 @@ int wmain(int argc, wchar_t** argv) {
     else { DWORD code = 0; GetExitCodeProcess(pi.hProcess, &code); result = code == 0 ? "PASS" : code == 1 ? "FAIL" : "exit " + std::to_string(code); if (code) picture(root / (std::wstring(target) + std::to_wstring(how) + L"-fail.bmp")); }
     CloseHandle(pi.hThread); CloseHandle(pi.hProcess); table += "RESULT " + label + ": " + result + "\n"; Sleep(300); };
   for (const Case& c : cases) run(c, "");
-  if (ordinaryShell()) { say(std::string("explorer window ") + (explorer(root / L"Folder window") ? "open" : "none")); for (const int i : {1, 4}) run(cases[i], ", ordinary shell"); }
-  else table += "RESULT ordinary shell: none\n";
+  if (HWND w = ordinaryShell() ? explorer(root / L"Folder window") : nullptr) { DWORD id = 0; GetWindowThreadProcessId(w, &id); say("the folder's window has level " + std::to_string(levelOf(id)) + ", this program " + std::to_string(levelOf(GetCurrentProcessId()))); run(cases[1], levelOf(id) == 0x2000 ? ", Explorer without rights" : ", Explorer with the same rights"); picture(root / L"ordinary.bmp"); }
+  else { table += "RESULT Explorer without rights: no window\n"; picture(root / L"no-window.bmp"); windows(); }
   std::cout << table << "(end)" << std::endl; return 0;
 }
