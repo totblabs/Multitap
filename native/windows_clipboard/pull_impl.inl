@@ -358,6 +358,28 @@ bool OfferRegistry::materialize(const std::string& id, std::shared_ptr<SourceOff
   }
   return false;
 }
+bool OfferRegistry::admit(const std::string& id, const std::function<DWORD()>& currentSequence,
+                          const std::function<std::vector<std::filesystem::path>()>& currentSelection) const {
+  Kept asked;
+  {
+    std::lock_guard lock(mutex_);
+    for (const auto& kept : offers_) if (kept.id == id) {
+      if (kept.offer && pastingLocked(kept)) { kept.servedAt = now_(); return true; }
+      asked = kept; break;
+    }
+  }
+  if (!asked.offer) return false;
+  bool selected = !asked.sequence || currentSequence() == *asked.sequence;
+  if (!selected && currentSelection && !asked.selection.empty()) { try { selected = sameSelection(currentSelection(), asked.selection); } catch (...) {} }
+  if (!selected) return false;
+  std::lock_guard lock(mutex_);
+  for (const auto& kept : offers_) if (kept.offer == asked.offer && kept.sequence == asked.sequence) { kept.servedAt = now_(); return true; }
+  return false;
+}
+void OfferRegistry::hold(const std::string& id) const {
+  std::lock_guard lock(mutex_);
+  for (const auto& kept : offers_) if (kept.id == id && pastingLocked(kept)) kept.servedAt = now_();
+}
 void OfferRegistry::served(const std::string& id) const {
   std::lock_guard lock(mutex_);
   for (const auto& kept : offers_) if (kept.id == id && kept.offer) kept.servedAt = now_();

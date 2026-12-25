@@ -10,6 +10,9 @@ import java.io.ByteArrayInputStream
 import java.io.IOException
 import java.io.InputStream
 import java.security.MessageDigest
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.LinkedBlockingQueue
+import java.util.concurrent.TimeUnit
 
 class SharedFilesTest {
     private fun names(vararg raw: String?, extensions: List<String?> = emptyList()) = SharedNames.windows(raw.toList(), extensions, "IMG_20261226_050000")
@@ -18,7 +21,7 @@ class SharedFilesTest {
         try { block() } catch (failure: SharedFailure) { assertEquals(code, failure.code); return }
         fail("no failure, expected $code")
     }
-    private val never: (SharedFile, () -> Boolean) -> SharedFile = { _, _ -> throw AssertionError("measured although the size is known") }
+    private val never: (SharedFile, SharedStop) -> SharedFile = { _, _ -> throw AssertionError("measured although the size is known") }
 
     @Test fun ordinaryNamesStayAsTheyAre() {
         assertEquals(listOf("20261226_051233.jpg", "회의록 최종.pdf", ".nomedia".trim('.'), "a.tar.gz"), names("20261226_051233.jpg", "회의록 최종.pdf", ".nomedia", "a.tar.gz"))
@@ -56,7 +59,7 @@ class SharedFilesTest {
         val bytes = ByteArray(200_001) { (it * 31).toByte() }
         val files = SharedFiles(listOf(SharedFile("a.bin", bytes.size.toLong(), 0) { ByteArrayInputStream(bytes) }), never)
         failsWith("clipboard_transfer_failed") { files.open(0, 0) } // the list comes first
-        files.measured { false }
+        files.measured(SharedStop())
         for (offset in listOf(0L, 1L, 65_536L, 200_000L, 200_001L)) files.open(0, offset).use { reader ->
             var got = ByteArray(0)
             while (true) { val part = reader.next(46_080); if (part.isEmpty()) break; got += part }
@@ -78,12 +81,12 @@ class SharedFilesTest {
             override fun skip(count: Long) = 0L
         }
         val files = SharedFiles(listOf(SharedFile("slow", 5_000, 0) { Slow() }), never)
-        files.measured { false }
+        files.measured(SharedStop())
         files.open(0, 1_000).use { assertArrayEquals(bytes.copyOfRange(1_000, 5_000), it.next(9_999)); it.digest() }
     }
 
     @Test fun aChangedOrUnreadableFileSaysSo() {
-        fun of(size: Long, open: () -> InputStream) = SharedFiles(listOf(SharedFile("f", size, 0, open)), never).also { it.measured { false } }
+        fun of(size: Long, open: () -> InputStream) = SharedFiles(listOf(SharedFile("f", size, 0) { open() }), never).also { it.measured(SharedStop()) }
         failsWith("clipboard_selected_file_changed") { of(10) { ByteArrayInputStream(ByteArray(4)) }.open(0, 0).next(10) }
         failsWith("clipboard_selected_file_changed") { of(10) { ByteArrayInputStream(ByteArray(4)) }.open(0, 8) }
         of(4) { ByteArrayInputStream(ByteArray(10)) }.open(0, 0).use { it.next(4); failsWith("clipboard_selected_file_changed") { it.digest() } }
@@ -100,11 +103,89 @@ class SharedFilesTest {
         val files = SharedFiles(listOf(SharedFile("known", 3, 1) { ByteArrayInputStream(ByteArray(3)) }, SharedFile("unknown", null, 2) { ByteArrayInputStream(ByteArray(7)) })) { file, _ ->
             spooled++; SharedFile(file.name, 7, file.mtime) { ByteArrayInputStream(ByteArray(7)) }
         }
-        assertEquals(listOf(3L, 7L), files.measured { false }.map { it.size })
-        assertEquals(listOf("known", "unknown"), files.measured { false }.map { it.name })
+        assertEquals(listOf(3L, 7L), files.measured(SharedStop()).map { it.size })
+        assertEquals(listOf("known", "unknown"), files.measured(SharedStop()).map { it.name })
         assertEquals(1, spooled)
         val stopped = SharedFiles(files.files) { _, _ -> throw AssertionError() }
-        failsWith("clipboard_cancelled") { stopped.measured { true } }
+        failsWith("clipboard_cancelled") { stopped.measured(SharedStop().apply { stop() }) }
         assertFalse(spooled > 1)
+    }
+
+    @Test fun whatWasMeasuredIsNotReadAgainWhenALaterFileFails() {
+        val read = ArrayList<String>(); var broken = true
+        val files = SharedFiles(listOf("a", "b", "c").map { SharedFile(it, null, 0) { ByteArrayInputStream(ByteArray(5)) } }) { file, _ ->
+            read += file.name
+            if (file.name == "b" && broken) throw SharedFailure("clipboard_file_unavailable")
+            SharedFile(file.name, 5, 0, file.open)
+        }
+        failsWith("clipboard_file_unavailable") { files.measured(SharedStop()) }
+        assertEquals(1, files.counted)
+        broken = false
+        assertEquals(listOf(5L, 5L, 5L), files.measured(SharedStop()).map { it.size })
+        assertEquals(listOf("a", "b", "b", "c"), read)
+        assertEquals(3, files.counted)
+    }
+
+    @Test fun aStopReachesTheWaitWheneverItComes() {
+        var ended = 0
+        SharedStop().apply { ends { ended++ }; assertFalse(check()); stop(); stop(); assertTrue(check()) }
+        assertEquals(1, ended)
+        SharedStop().apply { stop(); ends { ended++ } } // stopped before the wait began
+        assertEquals(2, ended)
+    }
+
+    /** The main thread's part of a lane: answers wait here until they are taken. */
+    private class Desk {
+        val posted = LinkedBlockingQueue<() -> Unit>()
+        val answers = ArrayList<Pair<Any?, String?>>()
+        val lane = SharedLane { posted.add(it) }
+        fun reply(value: Any?, failure: String?) { answers += value to failure }
+        fun run(within: Long = 3000): Boolean = posted.poll(within, TimeUnit.MILLISECONDS)?.let { it(); true } ?: false
+    }
+
+    @Test fun anAppThatDoesNotAnswerHoldsUpNothingElse() {
+        val cloud = CountDownLatch(1); val opened = CountDownLatch(1); val closed = CountDownLatch(1); var signalled = false
+        val stuck = SharedFiles(listOf(SharedFile("cloud.mp4", 9, 0) { stop ->
+            stop.ends { signalled = true }
+            opened.countDown(); cloud.await()
+            object : ByteArrayInputStream(ByteArray(9)) { override fun close() { closed.countDown() } }
+        }), never).also { it.measured(SharedStop()) }
+        val first = Desk()
+        first.lane.ask(first::reply) { first.lane.open(stuck.open(0, 0, first.lane.stop)) }
+        assertTrue(opened.await(3, TimeUnit.SECONDS))
+        // The session ends, or the person gives up: what was asked is answered now, not when the other app answers.
+        first.lane.end()
+        assertEquals(listOf<Pair<Any?, String?>>(null to "clipboard_cancelled"), first.answers)
+        assertTrue("the other app was not told", signalled)
+        first.lane.end()
+        first.lane.ask(first::reply) { 1 }
+        assertEquals("clipboard_transfer_failed", first.answers.last().second)
+        // Meanwhile another file is read.
+        val second = Desk(); val bytes = ByteArray(300) { it.toByte() }
+        val files = SharedFiles(listOf(SharedFile("a", 300, 0) { ByteArrayInputStream(bytes) }), never).also { it.measured(SharedStop()) }
+        second.lane.ask(second::reply) { second.lane.open(files.open(0, 0, second.lane.stop)) }
+        assertTrue(second.run()); assertEquals(300L to null, second.answers.last())
+        second.lane.ask(second::reply) { second.lane.file().next(300) }
+        assertTrue(second.run()); assertArrayEquals(bytes, second.answers.last().first as ByteArray)
+        second.lane.ask(second::reply) { second.lane.file().digest() }
+        assertTrue(second.run()); assertEquals(sha(bytes), second.answers.last().first)
+        second.lane.end()
+        // The other app answers after all: its file is closed and nobody hears of it.
+        cloud.countDown()
+        assertTrue("the late file stayed open", closed.await(3, TimeUnit.SECONDS))
+        first.run(200)
+        assertEquals(2, first.answers.size)
+    }
+
+    @Test fun aFailedReadClosesTheFileAndSaysWhy() {
+        val desk = Desk(); val closed = CountDownLatch(1)
+        val files = SharedFiles(listOf(SharedFile("short", 10, 0) { object : ByteArrayInputStream(ByteArray(4)) { override fun close() { closed.countDown() } } }), never).also { it.measured(SharedStop()) }
+        desk.lane.ask(desk::reply) { desk.lane.open(files.open(0, 0, desk.lane.stop)) }
+        desk.lane.ask(desk::reply) { desk.lane.file().next(10) }
+        desk.lane.ask(desk::reply) { desk.lane.file().next(1) }
+        repeat(3) { assertTrue(desk.run()) }
+        assertEquals(listOf(null, "clipboard_selected_file_changed", "clipboard_transfer_failed"), desk.answers.map { it.second })
+        assertTrue(closed.await(3, TimeUnit.SECONDS))
+        desk.lane.end()
     }
 }

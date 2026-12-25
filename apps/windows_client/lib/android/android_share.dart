@@ -68,8 +68,23 @@ class AndroidShare extends ChangeNotifier {
   Future<void> start() async {
     try {
       _take(SharedItems.of(await _channel.invokeMethod<Object?>('waiting')));
+      await _noted();
     } catch (_) {
       // No native side (tests, an older engine): nothing can be shared.
+    }
+  }
+
+  /// What the native side has to say, once: it keeps it until it is asked.
+  Future<void> _noted() async {
+    final what = await _channel.invokeMethod<Object?>('note');
+    if (_disposed) return;
+    switch (what) {
+      case 'text':
+        _tell(l10n.sharedTextCopied);
+      case 'too_many':
+        _tell(l10n.sharedTooMany);
+      case 'nothing':
+        _tell(l10n.sharedNothing);
     }
   }
 
@@ -78,17 +93,8 @@ class AndroidShare extends ChangeNotifier {
     switch (call.method) {
       case 'shared':
         _take(SharedItems.of(call.arguments));
-      case 'sharedText':
-        _tell(l10n.sharedTextCopied);
-      case 'shareFailed':
-        final reason = (call.arguments as Object?) is Map
-            ? (call.arguments as Map)['reason']
-            : null;
-        _tell(
-          reason == 'too_many'
-              ? l10n.sharedTooMany
-              : l10n.sharedNothing,
-        );
+      case 'noted':
+        await _noted();
     }
   }
 

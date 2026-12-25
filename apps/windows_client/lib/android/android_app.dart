@@ -1122,6 +1122,8 @@ class _AndroidHomeState extends State<AndroidHome> with WidgetsBindingObserver {
     _search.addListener(_searchTextChanged);
     _searchFocus.addListener(_searchFocusChanged);
     widget.share?.addListener(_shareChanged);
+    // What was said before this page was there (the share started the app).
+    WidgetsBinding.instance.addPostFrameCallback((_) => _shareChanged());
     HardwareKeyboard.instance.addHandler(_searchKey);
     unawaited(_restore());
     _installStatus = _updatePlatform.statuses.listen((code) {

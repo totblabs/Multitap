@@ -297,7 +297,9 @@ class MainActivity : FlutterActivity() {
         share?.dispose()
         val shares = AndroidShare(this, engine)
         share = shares
-        clipboard = AndroidClipboard(this, engine, shares::files)
+        val board = AndroidClipboard(this, engine, shares::files, shares::sweep)
+        clipboard = board
+        shares.held = board::holds
         network = AndroidNetwork(this, engine)
         update?.dispose()
         update = AndroidUpdate(this, engine)

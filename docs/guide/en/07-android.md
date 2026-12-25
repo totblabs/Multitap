@@ -242,10 +242,23 @@ Ask your administrator to check your USB sharing permission and the Host's USB s
 
 ## Copy and paste, and printing
 
-- **Copy and paste**: while the app is on screen, text goes both ways automatically. Files, folders and pictures are not copied. Use [Shared folders](#shared-folders) for files.
+- **Copy and paste**: while the app is on screen, text goes both ways automatically. Files, folders and pictures are not copied. [Send photos and files](#send-photos-and-files) with Share, or use [Shared folders](#shared-folders).
 - **Printing**: choose the **Multitap** printer on the desktop. The device receives the document and opens Android's print screen, where you pick a printer or save as PDF. Documents open one at a time while the app is on screen.
 
 **Menu → Settings → Guide** shows whether the printer, shared folders and copy and paste work on this connection.
+
+## Send photos and files
+
+Put photos and files from the phone where you want them on the desktop's picture.
+It works on connections with the file permission (PC → desktop).
+
+1. In the gallery or the file manager, choose what to send and tap **Share → Multitap**. You can choose several.
+2. If a desktop is open, tap **Choose where**. If not, open the desktop from the list first; the files wait.
+3. Tap the place on the picture. An open folder, the desktop and the window of a program that takes files all work.
+
+While connected, **Menu → Shared folder → Send photos and videos** lets you pick them directly.
+The app shows the progress, and the button beside it cancels. Stay connected until everything has gone.
+Text you share is copied; paste it on the desktop.
 
 ## Shared folders
 

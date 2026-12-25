@@ -195,7 +195,9 @@ const streamStatsNumeric = [...Object.keys(observabilityDiagnosticBounds), 'samp
 // and the round trip, decoder busy share and stalls not sent (a row of only stallDropped closes a session).
 // stall-v2: the Host's spacing of the two frames around the gap (stallPtsGapMs) and the longest
 // a changed picture waited on the Host before its encode (hostChangeLateMs); idle-screen gaps send no row.
-const streamStallNumeric = ['stallMs', 'stallQueue', 'stallQueueMax', 'stallOffers', 'stallFull', 'stallDecodes', 'stallDecodeMaxUs', 'stallPending', 'stallSkipped', 'stallWaitMs',
+// stall-part-v1: what the client's picture thread spent the longest part of the gap in (stallPart, a fixed code in the
+// client's remote_engine.h), how long that was, and the processor time the thread used during the gap (ms).
+const streamStallNumeric = ['stallMs', 'stallQueue', 'stallQueueMax', 'stallOffers', 'stallFull', 'stallDecodes', 'stallDecodeMaxUs', 'stallPending', 'stallSkipped', 'stallWaitMs', 'stallPart', 'stallPartMs', 'stallCpuMs',
   'stallPtsGapMs', 'stallArrivalMs', 'stallUdpLost', 'stallUdpKeys', 'stallUdpWaits', 'stallUdpSkips', 'stallUdpNacks', 'stallUdpFallbacks',
   'hostWindows', 'hostEncodeGapMs', 'hostCaptureGapMs', 'hostWaitMs', 'hostCaptureMs', 'hostConvertMs', 'hostEncodeMs', 'hostKeyFrames', 'hostKeyRequests', 'hostBitrateSteps', 'hostTargetMinKbps',
   'hostUdpBacklogKeys', 'hostUdpClientKeys', 'hostUdpRefused', 'hostChangeLateMs', 'stallDropped', ...hostLoopNumeric];
