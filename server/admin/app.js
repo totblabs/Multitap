@@ -33,6 +33,9 @@ const state = { user: null, csrf: '', route: { page: 'overview', id: null }, dat
   serverInfo: null, serverInfoLoading: false, serverInfoError: '', serverUpdatePending: false, serverUpdateSubmitting: false, serverRestart: null,
   resources: new Map(), ui: {}, expanded: new Map(), assignmentSaving: false };
 let modalRevision = 0, serverInfoRevision = 0, serverInfoAt = 0, serverApplyAt = 0, serverUpdateTimer = null, hostUpdateTimer = null, pollTimer = null, serverLost = false, serverLostAt = 0;
+// update-check-answer-v1: 업데이트 확인 was pressed and its answer has not been said yet. With nothing new the page
+// looks the same after the check as before it, so the one who pressed is told what came back.
+let serverCheckAsked = false;
 let modalDraftDirty = () => false;
 // One line for the sign-in page, set by what is about to end this sign-in on
 // purpose (a restore: the accounts become the backup's).
@@ -385,7 +388,7 @@ function showLogin({ completedMfa, entering = false } = {}) {
   activeModalSubmission = null;
   state.user = null; state.csrf = ''; state.data = null; state.resources.clear(); state.ui = {}; state.expanded.clear();
   state.pveBusy = false; state.pveError = ''; state.pveErrorCode = null; state.pveLoaded = false;
-  state.onboarding = null; state.assignmentSaving = false; inventoryDriftSeen = ''; serverApplyAt = 0;
+  state.onboarding = null; state.assignmentSaving = false; inventoryDriftSeen = ''; serverApplyAt = 0; serverCheckAsked = false;
   serverInfoRevision++; state.serverInfo = null; state.serverInfoLoading = false; state.serverInfoError = ''; $('#broker-version').textContent = '—'; $('#server-version-header').textContent = t('common.17');
   shutDetail();
   $('#console').hidden = true; $('#setup').hidden = true; $('#login').hidden = false; renderExpiryBanner();
@@ -463,7 +466,10 @@ async function loadServerInfo() {
     followServerVersion(info.version);
     // Right after 업데이트 was accepted the updater may still answer 'available' for a moment: that is not the end of it.
     const justApplied = info.update.state === 'available' && Date.now() - serverApplyAt < 8000;
-    if (!updateActive.has(info.update.state) && info.update.state !== 'unavailable' && !justApplied) state.serverUpdatePending = false;
+    if (!updateActive.has(info.update.state) && info.update.state !== 'unavailable' && !justApplied) {
+      state.serverUpdatePending = false;
+      if (serverCheckAsked) { serverCheckAsked = false; sayServerCheck(info); }
+    }
   } catch {
     if (!sessionCurrent(owner) || revision !== serverInfoRevision) return;
     serverUpdateBadge.fail(badgeTicket);
@@ -501,10 +507,17 @@ function restartServer() {
   };
   modal(t('system.restartConfirm'), announce ? [{ node: announce.node }] : [], announce ? announce.wrap(restart) : restart, { description: t('system.restartDescription'), save: t('system.restart'), danger: true, reload: false });
 }
+// The answer of a pressed 업데이트 확인, once. A failed installation that is still shown is not a failed check.
+function sayServerCheck(info) {
+  const u = info.update;
+  if (u.state === 'current') notice(t('app.checkedCurrent'));
+  else if (u.state === 'available' && u.latest?.version) notice(t('app.checkedNew', { version: u.latest.version }));
+  else if (u.state === 'failed' && !u.operationId && !u.latest && !u.releaseId && u.errorCode !== 'update_interrupted') notice(t('system.39'), true);
+}
 async function checkServerUpdate() {
   if (state.serverUpdateSubmitting) return; state.serverUpdateSubmitting = true; render();
   const owner = sessionOwner();
-  try { await api('/server-update/check', 'POST', {}); if (!sessionCurrent(owner)) return; state.serverUpdatePending = true; await loadServerInfo(); }
+  try { await api('/server-update/check', 'POST', {}); if (!sessionCurrent(owner)) return; state.serverUpdatePending = true; serverCheckAsked = true; await loadServerInfo(); }
   catch (error) { if (sessionCurrent(owner)) notice(error.message, true); } finally { if (sessionCurrent(owner)) { state.serverUpdateSubmitting = false; render(); } }
 }
 function applyServerUpdate() {
