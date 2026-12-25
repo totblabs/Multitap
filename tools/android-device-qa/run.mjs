@@ -233,7 +233,8 @@ const steps = {
   async again() {
     if (!since('1.1.63')) return connect();
     sh('input', 'keyevent', '3'); await sleep(1500); sh('am', 'start', '-W', '-a', 'android.intent.action.MAIN', '-c', 'android.intent.category.LAUNCHER', '-n', app + '/.MainActivity');
-    if (result.find(r => r.name === 'shareFirst')?.ok) return moving('still open', 15_000); return connect();
+    // (The files may have failed with the desktop open all the same: the picture says it.)
+    const seen = await until('the desktop', 5000, picture).catch(() => null); return seen ? moving('still open', 15_000) : connect();
   },
 };
 

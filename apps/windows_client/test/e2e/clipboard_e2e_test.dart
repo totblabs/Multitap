@@ -1485,6 +1485,15 @@ final scenarios = <String, Scenario>{
 /// and the arriving files replace the claim. A copy made on the PC meanwhile is never overwritten.
 Future<void> _claimScenario(Rig rig) async {
   await rig.peer(true).request({'cmd': 'setText', 'text': 'older PC content'});
+  if (rig.sync) {
+    // The older text is on its way to the desktop by itself: a copy made there before it landed would be replaced by it, and its bytes
+    // would be counted as the copy's own.
+    await rig.expectArrived(
+      toVm: true,
+      what: 'the older PC text',
+      check: (b) => b['kind'] == 'text' && b['text'] == 'older PC content',
+    );
+  }
   final big = await writeBigFile(
     rig.scratch('claim'),
     'claim.bin',

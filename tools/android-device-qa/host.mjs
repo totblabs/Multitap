@@ -3,7 +3,7 @@
 //   node host.mjs <folder for the clips> <public origin> [port] [control port] [UDP port]
 // SERVER_CLOCK_BEHIND=<hours> with node --import clock.mjs: this server's clock is behind the machine's.
 // The control port (loopback only) answers GET /state, /events and POST /do/<cut|refuse|accept|udpoff|udpon|hold|move|restart>
-// (hold: a desktop nothing moves on, whose picture comes only when it is asked for; move: the clip again)
+// (hold: a desktop nothing moves on, whose picture comes when it is asked for and once a second; move: the clip again)
 // (restart: the server stops as a process that is told to, is away for 3 s, and the next one starts: restart-resume-v1).
 import { randomUUID, randomBytes } from 'node:crypto';
 import { createServer } from 'node:http';
@@ -70,7 +70,7 @@ say('broker', VERSION, 'ready on', publicOrigin);
 const capabilities = { service: true, interactiveSession: true, streaming: true, virtualDisplayReady: true, virtualMonitorControl: true,
   dynamicResolution: true, viewportProvisioning: true, resizeProtocol: 'epoch-v1', initialViewportProtocol: 'epoch-v1', viewportEncoderLimitsProtocol: 'separate-v1',
   streamSizeProtocol: 'stream-size-v2', resizeAcceptProtocol: 'resize-accept-v1',
-  keyFrameProtocol: 'keyframe-v1', hostResumeProtocol: 'host-resume-v1', udpMediaProtocol: 'udp-media-v1', bitrateProtocol: 'bitrate-adaptive-v1', maxBitrate: 100000000, clipboard: true, clipboardSync: true,
+  keyFrameProtocol: 'keyframe-v1', hostResumeProtocol: 'host-resume-v1', udpMediaProtocol: 'udp-media-v1', bitrateProtocol: 'bitrate-adaptive-v1', maxBitrate: 100000000, clipboard: true, clipboardSync: true, hostChannelResumeProtocol: 'channel-resume-v1',
   monitors: [{ id: '0', width: 1920, height: 1080, primary: true, modes: [{ width: 1920, height: 1080, refreshRate: 60 }] }] };
 let host; const send = m => { if (host.readyState === 1) host.send(JSON.stringify(m)); };
 // host-resume-v1: after a restart of the server it comes back by itself and offers the stream it kept.
@@ -85,10 +85,11 @@ function dial() {
 }
 setInterval(() => send({ type: 'host.heartbeat', capabilities }), 10_000);
 
-let clip = null, epoch = 0, turn = 0, box = null, timer = null, at = 0, sent = 0, opening = true, wantKey = true, began = 0, udp = null, udpReady = false, udpOff = false, sessionId = '', clipboard = null, held = false, more = 0;
+let clip = null, epoch = 0, turn = 0, box = null, timer = null, at = 0, sent = 0, opening = true, wantKey = true, began = 0, udp = null, udpReady = false, udpOff = false, sessionId = '', clipboard = null, held = false, more = 0, sentAt = 0;
 function picture() {
-  // A decoder may show a picture only when a few more have come.
-  if (held) { if (wantKey) more = Math.max(more, 15); if (!more) { began = performance.now() - sent * 1000 / FPS; return; } }
+  // A decoder may show a picture only when a few more have come. A picture that stands still is sent again every second, as the Host
+  // does: the app ends a stream it has heard nothing of for 15 s.
+  if (held) { if (wantKey) more = Math.max(more, 15); if (!more && performance.now() - sentAt >= 1000) more = 1; if (!more) { began = performance.now() - sent * 1000 / FPS; return; } }
   const due = Math.floor((performance.now() - began) * FPS / 1000);
   while (sent <= due) {
     // The path changes with a key frame, as the Host's does; the first picture of a size is the WebSocket's.
@@ -96,7 +97,7 @@ function picture() {
     const { data, key } = clip[at], b = Buffer.alloc(12 + data.length);
     b[0] = 1; b[1] = key ? 1 : 0; b.writeUInt16LE(epoch, 2); b.writeBigUInt64LE(BigInt(Math.round(sent * 1e6 / FPS)), 4); data.copy(b, 12);
     if (state.path === 'udp') udp.media(b); else if (host.readyState === 1) host.send(b);
-    at = (at + 1) % clip.length; sent++; state.frames++; if (more) more--;
+    at = (at + 1) % clip.length; sent++; sentAt = performance.now(); state.frames++; if (more) more--;
   }
 }
 // What is asked for (a start's first size, or a later one) as a picture within the app's limits; then its frames.
