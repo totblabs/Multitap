@@ -446,8 +446,10 @@ export class Relay {
     if (host.capabilitiesPending) return 'capabilities_pending';
     const caps = host.capabilities;
     if (caps?.viewportFailureReason === 'host_maintenance') return 'host_maintenance';
-    if (caps && !caps.virtualDisplayReady) return 'virtual_display_required';
+    // Nobody signed in (or Windows locked) comes before the display: such a Host reads no display at all and
+    // reports it not ready too, and what helps there is the Console, not a look at the virtual display.
     if (caps && !caps.interactiveSession) return 'no_interactive_session';
+    if (caps && !caps.virtualDisplayReady) return 'virtual_display_required';
     return 'streaming_unavailable';
   }
   authorized(session) {
@@ -1485,7 +1487,7 @@ export class Relay {
       // Host program update (host-update-v1); see host-update.mjs.
       if (value.type === 'host.update.hello' || value.type === 'host.update.status') { this.hostUpdate?.message(host, value); return; }
       // PC power (pc-power-v1); see pc-power.mjs.
-      if (value.type === 'host.power.hello' || value.type === 'host.power.result' || value.type === 'host.wake.result') { this.pcPower?.message(host, value); return; }
+      if (value.type === 'host.power.hello' || value.type === 'host.power.result' || value.type === 'host.wake.result' || value.type === 'host.awake.result') { this.pcPower?.message(host, value); return; }
       // host-resume-v1: the sessions a returning Host kept (session-resume.mjs).
       if (value.type === 'host.session.resume') { this.resume.hostResume(host, value); return; }
       if (!session) return;

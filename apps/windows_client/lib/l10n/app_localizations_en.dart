@@ -5151,6 +5151,14 @@ class AppLocalizationsEn extends AppLocalizations {
       'No desktop can send the wake signal for the server right now.';
 
   @override
+  String get localPcsHostTooOldWake =>
+      'The local PC\'s Host is too old. Start the PC by hand once and update its Host.';
+
+  @override
+  String get serverDoesntKnowLocalPcsNetwork =>
+      'The server doesn\'t know the local PC\'s network yet. Start it by hand once, wired to the network.';
+
+  @override
   String get localPcMustConnectedBy =>
       'The local PC must be connected by wired Ethernet.';
 
@@ -12397,4 +12405,60 @@ class AppLocalizationsEn extends AppLocalizations {
   String frameRateLearnedHint(Object top) {
     return 'Auto goes up to $top fps, matched to what the PC draws.';
   }
+
+  @override
+  String get keepAwake => 'Keep awake';
+
+  @override
+  String keepAwakeIsOn(Object name) {
+    return '$name no longer goes to sleep by itself.';
+  }
+
+  @override
+  String keepAwakeIsOff(Object name) {
+    return '$name sleeps as Windows is set to.';
+  }
+
+  @override
+  String get couldntChangeKeepAwake =>
+      'Couldn\'t change Keep awake. Check that the PC is on.';
+
+  @override
+  String get pcCouldntChangeKeepAwake =>
+      'The PC couldn\'t change Keep awake. Try again in a moment.';
+
+  @override
+  String get keepAwakeHostHint =>
+      'While it is on, the PC doesn\'t go to sleep by itself, so it stays reachable from outside. No Windows power setting is changed.';
+
+  @override
+  String get keepAwakeTurnOn => 'Turn on';
+
+  @override
+  String get keepAwakeTurnOff => 'Turn off';
+
+  @override
+  String get turningKeepAwakeOn => 'Turning Keep awake on';
+
+  @override
+  String get turningKeepAwakeOff => 'Turning Keep awake off';
+
+  @override
+  String get keepAwakeTurnedOn =>
+      'Keep awake is on. The PC won\'t go to sleep by itself.';
+
+  @override
+  String get keepAwakeTurnedOff =>
+      'Keep awake is off. The PC sleeps as Windows is set to.';
+
+  @override
+  String get keepAwakeSavedAppliesLater =>
+      'Saved. It applies when the Host service starts again.';
+
+  @override
+  String get couldntSaveKeepAwake => 'Couldn\'t save Keep awake. Try again.';
+
+  @override
+  String get keepAwakeHint =>
+      'While the PC is on, turn on Keep awake in its power menu and it won\'t go to sleep by itself.';
 }

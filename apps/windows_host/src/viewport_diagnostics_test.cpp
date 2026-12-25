@@ -33,6 +33,20 @@ void sessionAndProbeGates(){
   require(viewportFailureReason(display,true,true,false)=="interactive_console_required","RDP/console gate was not distinguished");
   require(viewportFailureReason(display,true,false,true)=="viewport_probe_pending","An uncompleted worker probe invented a helper failure");
   display.error="viewport_ccd_validate_failed";require(viewportFailureReason(display,true,false,true)==display.error,"Capture unavailability hid an actual helper failure");
+  // A cache nobody has filled since it was emptied (a stream just ended): a check under way.
+  DisplayReadinessCache cache;bool capture=true,observed=true;
+  const auto ticket=cache.begin(123);require(cache.complete(ticket,readyDisplay(),Clock::now(),true),"A read display did not enter the cache");
+  auto read=cache.snapshot(123,true,&capture,&observed);
+  require(observed&&capture&&viewportFailureReason(read,true,capture,true,observed)==viewportFailureReason(read,true,true,true),"A read display was told as unread");
+  cache.invalidate();const auto unread=cache.snapshot(123,true,&capture,&observed);
+  require(!observed&&!capture&&!unread.streamable(),"An emptied cache kept its display");
+  require(viewportFailureReason(unread,true,capture,true,observed)=="viewport_probe_pending","A display nobody has read yet was called not ready");
+  require(viewportFailureReason(unread,true,capture,true)=="owned_virtual_display_not_ready","A read display without an owned output was called a check under way");
+  require(viewportFailureReason(unread,false,capture,true,observed)=="no_interactive_session"&&viewportFailureReason(unread,true,capture,false,observed)=="interactive_console_required","An unread display hid the state of the Windows session");
+  auto marked=unread;marked.error="native_topology_recovery_required";
+  require(viewportFailureReason(marked,true,capture,true,observed)==marked.error,"An unread display hid what the display manager said");
+  marked.error.clear();marked.recoveryRequired=true;require(viewportFailureReason(marked,true,capture,true,observed)=="viewport_recovery_required","An unread display hid a required recovery");
+  marked.recoveryRequired=false;marked.rebootRequired=true;require(viewportFailureReason(marked,true,capture,true,observed)=="reboot_required","An unread display hid a required restart");
 }
 void restartAndNativeCauses(){
   auto display=readyDisplay();display.rebootRequired=true;display.error="interactive_console_required";

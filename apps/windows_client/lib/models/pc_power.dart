@@ -12,6 +12,8 @@ class PcPowerState {
     this.actions = const {},
     this.wake = false,
     this.wakeSender,
+    this.wakeNetwork,
+    this.awake,
   });
 
   /// A broker before pc-power-v1, or a VM: no PC power at all.
@@ -33,13 +35,40 @@ class PcPowerState {
   /// it, which sends by itself or fails when asked.
   final String? wakeSender;
 
+  /// Beside a [wakeSender] of 'none', what the PC told the server of its own
+  /// network: 'known' (no connected Host is on it now), 'none' (its Host has
+  /// named no network yet: no cable, or no router) or 'untold' (its Host is
+  /// from before wake-relay-v1). Null from a server that does not say.
+  final String? wakeNetwork;
+
+  /// 절전하지 않기 (host-awake-v1): whether the PC's Host asks Windows not to
+  /// put the PC to sleep by itself. Told only while the PC is on and its Host
+  /// can do so; null otherwise (no switch is shown then).
+  final bool? awake;
+
+  /// This state with the server's answer to a changed 절전하지 않기.
+  PcPowerState withAwake(bool value) => PcPowerState(
+    supported: supported,
+    actions: actions,
+    wake: wake,
+    wakeSender: wakeSender,
+    wakeNetwork: wakeNetwork,
+    awake: value,
+  );
+
   /// Why 켜기 cannot work now, known before asking: no wake address, or
-  /// nobody to send the signal. Null: ask the server.
+  /// nobody to send the signal, and then why nobody (the PC's Host is too
+  /// old to name its network, has named none yet, or no desktop on that
+  /// network is on). Null: ask the server.
   String? get wakeRefusal => !wake
       ? 'pc_wake_unavailable'
-      : wakeSender == 'none'
-      ? 'pc_wake_no_sender'
-      : null;
+      : wakeSender != 'none'
+      ? null
+      : wakeNetwork == 'untold'
+      ? 'pc_wake_host_old'
+      : wakeNetwork == 'none'
+      ? 'pc_wake_no_network'
+      : 'pc_wake_no_sender';
 
   /// Lenient like the other optional list fields: anything unexpected is
   /// [absent], so the PC simply shows no power actions.
@@ -62,6 +91,11 @@ class PcPowerState {
           const {'server', 'host', 'none'}.contains(data['wakeSender'])
           ? data['wakeSender'] as String
           : null,
+      wakeNetwork:
+          const {'known', 'none', 'untold'}.contains(data['wakeNetwork'])
+          ? data['wakeNetwork'] as String
+          : null,
+      awake: data['awake'] is bool ? data['awake'] as bool : null,
     );
   }
 }
@@ -85,6 +119,8 @@ const pcPowerTaskCodes = {
 String? pcWakeFailure(String? code) => switch (code) {
   'pc_wake_unavailable' => l10n.serverHasntReceivedLocalPcs,
   'pc_wake_no_sender' => l10n.noDesktopOnNetworkSendsWake,
+  'pc_wake_host_old' => l10n.localPcsHostTooOldWake,
+  'pc_wake_no_network' => l10n.serverDoesntKnowLocalPcsNetwork,
   'wake_timeout' => l10n.wakeSignalWasSentBut,
   'wake_send_failed' => l10n.serverCouldntSendWakeSignal,
   _ => null,
@@ -97,4 +133,5 @@ List<String> get pcWakeRequirements => [
   l10n.deviceManagerNetworkAdapterPower,
   l10n.localPcMustSameNetwork,
   l10n.installLatestHostLocalPc,
+  l10n.keepAwakeHint,
 ];

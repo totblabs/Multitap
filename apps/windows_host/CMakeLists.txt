@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.20)
-project(MultitapHost VERSION 1.1.99 LANGUAGES CXX)
+project(MultitapHost VERSION 1.1.101 LANGUAGES CXX)
 # No build-machine folder in the programs (__FILE__, std::source_location); before any target.
 include(../../native/cmake/msvc-source-paths.cmake)
 option(MULTITAP_SIGNIN_BACKEND "Compile the broker-admitted signin backend (machine preference defaults ON)" OFF)
@@ -848,6 +848,10 @@ target_compile_options(MultitapHostRefreshCeilingTest PRIVATE /W4 /WX /permissiv
 add_executable(MultitapHostRefreshCeilingStoreTest EXCLUDE_FROM_ALL src/refresh_ceiling_store_test.cpp)
 target_link_libraries(MultitapHostRefreshCeilingStoreTest PRIVATE host_engine host_clipboard winhttp crypt32 advapi32 shell32 imm32 wtsapi32 userenv bcrypt ws2_32 iphlpapi setupapi cfgmgr32)
 target_compile_options(MultitapHostRefreshCeilingStoreTest PRIVATE /W4 /permissive- /EHsc /utf-8)
+# host-awake-v1: the file of the "절전하지 않기" choice (real private files when started as an administrator).
+add_executable(MultitapHostAwakeStoreTest EXCLUDE_FROM_ALL src/host_awake_store_test.cpp)
+target_link_libraries(MultitapHostAwakeStoreTest PRIVATE host_engine host_clipboard winhttp crypt32 advapi32 shell32 imm32 wtsapi32 userenv bcrypt ws2_32 iphlpapi setupapi cfgmgr32)
+target_compile_options(MultitapHostAwakeStoreTest PRIVATE /W4 /permissive- /EHsc /utf-8)
 add_executable(MultitapHostEncoderFrameRateTest EXCLUDE_FROM_ALL src/encoder_frame_rate_test.cpp)
 target_link_libraries(MultitapHostEncoderFrameRateTest PRIVATE host_engine)
 target_compile_options(MultitapHostEncoderFrameRateTest PRIVATE /W4 /WX /permissive- /EHsc /utf-8)

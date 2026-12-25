@@ -62,42 +62,60 @@ void main() {
     );
   }
 
+  // The recorded half second without outputs after a stop (samples 2 and 3:
+  // no cleanup pending, no count control, owned_virtual_display_not_ready)
+  // ended a connection asked for in it as display_not_supported (Client44,
+  // and again on 2026-12-24). It is waited for: the next sample is ready.
   testWidgets(
-    'recorded zero-output gap reproduces Client44 count preflight failure',
+    'the recorded zero-output gap after a stop is waited for, not refused',
     (t) async {
       expect(evidence['hostVersion'], '0.2.48');
       expect(machine(2).streamPreparation, StreamPreparation.display);
+      expect(machine(2).sessionCleanup.pending, isFalse);
+      expect(machine(2).virtualMonitorControl, isFalse);
+      expect(machine(3).streamPreparation, StreamPreparation.display);
       var reads = 0, mutations = 0;
-      final result =
-          waitForStreamDisplayControl(
-            machine(1),
-            refresh: () async {
-              reads++;
-              return machine(2);
-            },
-            current: () => true,
-          ).then(
-            (fresh) => prepareStreamDisplayCount(fresh, 1, (_) async {
-              mutations++;
-              return machine(4);
-            }),
-          );
-      final expected = expectLater(
-        result,
-        throwsA(
-          isA<BrokerException>().having(
-            (e) => e.code,
-            'code',
-            'display_not_supported',
-          ),
-        ),
+      DesktopMachine? ready;
+      unawaited(
+        waitForStreamDisplayControl(
+              machine(1),
+              refresh: () async => machine(++reads + 1),
+              current: () => true,
+            )
+            .then(
+              (fresh) => prepareStreamDisplayCount(fresh, 1, (_) async {
+                mutations++;
+                return machine(4);
+              }),
+            )
+            .then((value) => ready = value),
       );
       await t.pump(const Duration(milliseconds: 501));
-      await expected;
       expect(reads, 1);
+      expect(ready, isNull);
+      await t.pump(const Duration(milliseconds: 501));
+      expect(reads, 2);
+      expect(ready, isNull);
+      await t.pump(const Duration(milliseconds: 501));
+      await t.pump();
+      expect(reads, 3);
+      expect(ready?.canConfigureDisplays, isTrue);
       expect(mutations, 0);
     },
   );
+
+  test('the gap itself is told as a display that is not ready', () async {
+    await expectLater(
+      prepareStreamDisplayCount(machine(2), 1, (_) async => machine(4)),
+      throwsA(
+        isA<BrokerException>().having(
+          (e) => e.code,
+          'code',
+          'virtual_display_required',
+        ),
+      ),
+    );
+  });
 
   for (final count in [1, 2]) {
     testWidgets(

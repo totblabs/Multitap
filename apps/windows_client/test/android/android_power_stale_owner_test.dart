@@ -46,7 +46,11 @@ BrokerPowerResult _result(
   ),
 );
 
-BrokerDesktop _offlinePc({bool wake = true}) => BrokerDesktop(
+BrokerDesktop _offlinePc({
+  bool wake = true,
+  String? wakeSender,
+  String? wakeNetwork,
+}) => BrokerDesktop(
   id: _pcId,
   name: 'SYNTHETIC-PC',
   kind: 'pc',
@@ -60,12 +64,25 @@ BrokerDesktop _offlinePc({bool wake = true}) => BrokerDesktop(
     supported: true,
     actions: const {'start'},
     wake: wake,
+    wakeSender: wakeSender,
+    wakeNetwork: wakeNetwork,
   ),
 );
 
-class _Broker extends FakeBroker implements SessionRenewalBrokerApi {
+class _Broker extends FakeBroker
+    implements SessionRenewalBrokerApi, PowerDiagnosticsBrokerApi {
   _Broker(super.inventory, this.clock);
   final _Clock clock;
+
+  /// Power actions the app refused without asking: (desktop, action, code).
+  final refused = <(String, String, String)>[];
+  @override
+  void recordPowerRefused(
+    String token,
+    String desktopId,
+    String action,
+    String code,
+  ) => refused.add((desktopId, action, code));
   final requests = <_PowerCall>[];
   final polls = <_PowerCall>[];
   final logins = <BrokerSession>[];
@@ -365,6 +382,28 @@ void main() {
     expect(find.byKey(const ValueKey('session-end-ack')), findsOneWidget);
     expect(broker.logins, hasLength(1));
     expect(broker.renewalTokens, isEmpty);
+    expect(tester.takeException(), isNull);
+  });
+
+  testWidgets('a PC whose Host is too old to be started by another desktop says so and asks the server nothing', (tester) async {
+    final broker = _Broker(
+      [_offlinePc(wakeSender: 'none', wakeNetwork: 'untold')],
+      _Clock(),
+    );
+    final app = _App(broker);
+    await app.mount(tester);
+    await _tap(tester, find.byKey(const Key('desktop-power-$_pcId')));
+    await _tap(tester, find.byKey(const Key('power-start-$_pcId')));
+    expect(find.byKey(const Key('confirm-power-start-$_pcId')), findsNothing);
+    expect(find.byKey(const Key('pc-wake-help')), findsOneWidget);
+    expect(
+      find.text('로컬 PC의 Host가 오래됐어요. 직접 한 번 켜서 Host를 업데이트해 주세요.'),
+      findsOneWidget,
+    );
+    expect(broker.requests, isEmpty, reason: 'Nothing is sent.');
+    // The press leaves one record with why (it reaches no server route).
+    expect(broker.refused, [(_pcId, 'start', 'pc_wake_host_old')]);
+    await _tap(tester, find.byKey(const Key('pc-wake-help-close')));
     expect(tester.takeException(), isNull);
   });
 

@@ -97,6 +97,8 @@ if (-not $SkipTests) {
     # ... and the file a service start takes it from. Started as an administrator it writes and reads real private
     # files; here it shows that a file anyone could have planted is no answer.
     'MultitapHostRefreshCeilingStoreTest',
+    # host-awake-v1: the file of the keep-awake choice (the same two ways as the store above).
+    'MultitapHostAwakeStoreTest',
     # The picture's size and capture rate under load: the Host's own and the client decoder's (stream_size.hpp).
     'MultitapHostStreamSizeTest')
   & $cmake --build $tree --config Release --parallel $Parallel --target @tests; if ($LASTEXITCODE) { throw 'test build failed' }

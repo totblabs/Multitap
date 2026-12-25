@@ -16,6 +16,7 @@
 #include "host_service_restart.hpp"
 #include "host_prerequisites_native.hpp"
 #include "settings_progress.hpp"
+#include "host_awake_store.hpp"
 #include <mmdeviceapi.h>
 #include <iostream>
 #include "desktop_name.hpp"
@@ -62,6 +63,23 @@ template<class Apply, class Refresh>
 std::string settingsApplyWithCapabilitiesRefresh(Apply&& apply, Refresh&& refresh) {
   const bool requested=applyThenRequestCapabilities(std::forward<Apply>(apply),std::forward<Refresh>(refresh));
   return "{\"ok\":true,\"capabilitiesRefreshRequested\":"+std::string(booleanJson(requested))+'}';
+}
+// host-awake-v1 in Host settings (서버 연결 > 절전하지 않기): the choice as the file says it, and a change of it.
+// The file is the one the service takes the choice from (host_awake_store.hpp); after it is written the service
+// is told (control 129) and reads it again at once. A written choice the service could not be told of holds from
+// the service's next start. Only an administrator can read the private folder: anybody else is told nothing,
+// not "off".
+inline std::string keepAwakeStatus(bool administrator, const std::function<std::optional<bool>()>& load) {
+  if (!administrator) return "{\"enabled\":null}";
+  std::optional<bool> saved;
+  try { saved = load(); } catch (...) { saved.reset(); }
+  return std::string("{\"enabled\":") + booleanJson(saved.value_or(false)) + '}';
+}
+template<class Save, class Refresh> std::string keepAwakeRpc(const Json& request, Save&& save, Refresh&& refresh) {
+  const auto* fields = std::get_if<Json::Object>(&request.value); const auto* on = std::get_if<bool>(&request.get("enabled").value);
+  if (!fields || fields->size() != 2 || !on) throw std::runtime_error("invalid_request");
+  const bool told = applyThenRequestCapabilities([&] { save(*on); }, std::forward<Refresh>(refresh));
+  return std::string("{\"ok\":true,\"keepAwake\":{\"enabled\":") + booleanJson(*on) + ",\"serviceTold\":" + booleanJson(told) + "}}";
 }
 // installWinfsp (Host settings > 장치): the Host setup's own WinFsp step
 // (setup_winfsp.hpp: pinned MSI by size, SHA-256 and signature, msiexec with
@@ -219,7 +237,7 @@ inline std::string settingsStatus() {
     ",\"service\":{\"installed\":" + (service.presenceKnown?booleanJson(service.installed):"null") + ",\"running\":" + (service.runningKnown?booleanJson(service.running):"null") + ",\"state\":" + jsonQuote(service.key()) + ",\"queryError\":" + std::to_string(service.error) + ",\"restartProtocol\":"+jsonQuote(service_restart::protocol)+"},\"broker\":"+publicBrokerStatus()+",\"interactiveSession\":" + booleanJson(sessionUnlocked(interactiveSession())) +
     ",\"windowsAutologon\":"+autologon::windowsAutologonStatus()+",\"display\":{\"installed\":" + booleanJson(display.installed) + ",\"deviceReady\":" + booleanJson(display.deviceReady) + ",\"activeDisplay\":" + booleanJson(display.active) + ",\"owned\":" + booleanJson(display.owned) + ",\"ready\":" + booleanJson(display.streamable()) + ",\"standby\":" + booleanJson(display.standby) + ",\"foreignDeviceCount\":" + std::to_string(display.foreign) + ",\"remoteSession\":" + booleanJson(display.remoteSession) + ",\"configurationPending\":" + booleanJson(display.configurationPending) + ",\"recoveryRequired\":" + booleanJson(display.recoveryRequired) + ",\"rebootRequired\":" + booleanJson(display.rebootRequired) + ",\"error\":" + jsonQuote(display.error) + ",\"monitors\":" + monitors +
     ",\"provider\":"+jsonQuote(native?"native":"legacy")+",\"monitorControlSupported\":"+booleanJson(display.monitorControlSupported)+",\"viewportProvisioning\":"+booleanJson(display.viewportProvisioning)+
-    "},\"consoleTransfer\":"+publicConsoleTransfer(observeConsoleTransfer(display,native))+",\"connectionRequest\":" + connectionRequestStatus() + ",\"windowsAccount\":{\"configured\":"+booleanJson(account.configured)+",\"username\":"+jsonQuote(account.username)+",\"error\":"+jsonQuote(account.error)+",\"clearProtocol\":"+jsonQuote(account.clearProtocol)+",\"clearRevision\":"+jsonQuote(account.clearRevision)+"},\"devices\":"+observeDevices()+",\"displayAdapters\":"+observeDisplayAdapters()+'}';
+    "},\"consoleTransfer\":"+publicConsoleTransfer(observeConsoleTransfer(display,native))+",\"connectionRequest\":" + connectionRequestStatus() + ",\"windowsAccount\":{\"configured\":"+booleanJson(account.configured)+",\"username\":"+jsonQuote(account.username)+",\"error\":"+jsonQuote(account.error)+",\"clearProtocol\":"+jsonQuote(account.clearProtocol)+",\"clearRevision\":"+jsonQuote(account.clearRevision)+"},\"devices\":"+observeDevices()+",\"displayAdapters\":"+observeDisplayAdapters()+",\"keepAwake\":"+keepAwakeStatus(elevated(),loadHostAwake)+'}';
 }
 #ifdef MULTITAP_NATIVE_DISPLAY
 inline std::string nativeRecoveryResetRpc(const Json& request){
@@ -305,6 +323,7 @@ inline int settingsRpc() {
         std::cout<<serviceRestartRpc(request,service_restart::native)<<'\n';return 0;
       }
       else if (action == "saveRdpCredentials") {std::string password=request.get("password").string(),confirmation=request.get("passwordConfirmation").string();SettingsTextScrubber passwordScrubber{password},confirmationScrubber{confirmation};std::cout<<settingsApplyWithCapabilitiesRefresh([&]{saveWindowsAccount(request.get("username").string(),password,confirmation);},requestHostCapabilitiesRefresh)<<'\n';return 0;}
+      else if (action == "setKeepAwake") {std::cout<<keepAwakeRpc(request,saveHostAwake,requestHostCapabilitiesRefresh)<<'\n';return 0;}
       else if (action == "clearRdpCredentials") {std::cout<<"{\"ok\":false,\"error\":\"windows_login_clear_update_required\"}\n";return 0;}
       else if (action == "clearWindowsLoginV1") {std::cout<<windows_login_record::rpc(request,windows_login_record::nativeAccess(),requestHostCapabilitiesRefresh)<<'\n';return 0;}
       // A first password for a local account that has none (windows_account_password.hpp).

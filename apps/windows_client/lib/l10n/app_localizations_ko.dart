@@ -4814,7 +4814,7 @@ class AppLocalizationsKo extends AppLocalizations {
   String get noMoreDetails => '추가 정보가 없어요';
 
   @override
-  String get serverHasntReceivedLocalPcs => '서버가 이 로컬 PC의 랜카드 정보를 아직 받지 못했어요.';
+  String get serverHasntReceivedLocalPcs => '서버가 로컬 PC의 랜카드 정보를 아직 받지 못했어요.';
 
   @override
   String get wakeSignalWasSentBut => '켜기 신호를 보냈지만 4분 안에 켜지지 않았어요.';
@@ -4824,6 +4824,14 @@ class AppLocalizationsKo extends AppLocalizations {
 
   @override
   String get noDesktopOnNetworkSendsWake => '지금은 켜기 신호를 대신 보내 줄 데스크톱이 없어요.';
+
+  @override
+  String get localPcsHostTooOldWake =>
+      '로컬 PC의 Host가 오래됐어요. 직접 한 번 켜서 Host를 업데이트해 주세요.';
+
+  @override
+  String get serverDoesntKnowLocalPcsNetwork =>
+      '서버가 로컬 PC의 네트워크를 아직 몰라요. 유선 랜에 연결한 채 직접 한 번 켜 주세요.';
 
   @override
   String get localPcMustConnectedBy => '로컬 PC가 유선 랜으로 연결돼 있어야 해요.';
@@ -11543,4 +11551,56 @@ class AppLocalizationsKo extends AppLocalizations {
   String frameRateLearnedHint(Object top) {
     return '자동은 PC가 그리는 속도에 맞춰 $top fps까지 올려요.';
   }
+
+  @override
+  String get keepAwake => '절전하지 않기';
+
+  @override
+  String keepAwakeIsOn(Object name) {
+    return '$name: 스스로 절전하지 않아요.';
+  }
+
+  @override
+  String keepAwakeIsOff(Object name) {
+    return '$name: Windows 설정대로 절전해요.';
+  }
+
+  @override
+  String get couldntChangeKeepAwake => '절전하지 않기를 바꾸지 못했어요. PC가 켜져 있는지 확인하세요.';
+
+  @override
+  String get pcCouldntChangeKeepAwake =>
+      'PC가 절전하지 않기를 바꾸지 못했어요. 잠시 뒤 다시 해 보세요.';
+
+  @override
+  String get keepAwakeHostHint =>
+      '켜 두면 PC가 스스로 절전에 들어가지 않아 밖에서 계속 연결할 수 있어요. Windows 전원 설정은 바꾸지 않아요.';
+
+  @override
+  String get keepAwakeTurnOn => '켜기';
+
+  @override
+  String get keepAwakeTurnOff => '끄기';
+
+  @override
+  String get turningKeepAwakeOn => '절전하지 않기를 켜는 중';
+
+  @override
+  String get turningKeepAwakeOff => '절전하지 않기를 끄는 중';
+
+  @override
+  String get keepAwakeTurnedOn => '절전하지 않기를 켰어요. PC가 스스로 절전에 들어가지 않아요.';
+
+  @override
+  String get keepAwakeTurnedOff => '절전하지 않기를 껐어요. Windows 설정대로 절전해요.';
+
+  @override
+  String get keepAwakeSavedAppliesLater => '저장했어요. Host 서비스가 다시 시작되면 적용돼요.';
+
+  @override
+  String get couldntSaveKeepAwake => '절전하지 않기를 저장하지 못했어요. 다시 해 보세요.';
+
+  @override
+  String get keepAwakeHint =>
+      'PC가 켜져 있을 때 전원 메뉴에서 ‘절전하지 않기’를 켜 두면 스스로 절전하지 않아요.';
 }
