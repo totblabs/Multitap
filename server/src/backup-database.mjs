@@ -32,7 +32,7 @@ export const backupIncludedTables = Object.freeze(['users', 'desktops', 'desktop
 export const backupExcludedTables = Object.freeze(['sessions', 'session_activity', 'session_end_reasons', 'host_enrollments', 'power_tasks', 'mfa_failure_budgets', 'client_diagnostics', 'host_diagnostics', 'host_diagnostic_events', 'notices', 'notice_recipients', 'notice_deliveries']);
 // Settings that belong to one server's own run: the first-setup code and the
 // records of this feature itself.
-export const backupExcludedSettings = Object.freeze(['vm_away', 'vm_late_start', 'initial_setup_code', 'restore_pending', 'restore_last', 'backup_last_export', 'host_auto_update_round']);
+export const backupExcludedSettings = Object.freeze(['vm_away', 'vm_late_start', 'initial_setup_code', 'restore_pending', 'restore_last', 'backup_last_export', 'backup_elsewhere', 'host_auto_update_round', 'server_auto_update_round']);
 export const restorePendingSetting = 'restore_pending';
 
 const quote = name => '"' + String(name).replaceAll('"', '""') + '"';

@@ -2,8 +2,8 @@
 // of the sidebar's 설정 group that live here: Proxmox 연결, 서버 정보 and
 // 오픈소스 라이선스. Each is entered from the sidebar; there
 // is no 설정 overview page (nothing may hide one level down).
-import { el, icon, button, stateDot, panel, facts, date, disable, selectVisibleText } from './dom.js';
-import { messages, updateActive, updateLabels, deploymentLabels, hostUpdateCodeText } from './labels.js';
+import { el, icon, button, stateDot, panel, facts, date, hhmm, disable, selectVisibleText } from './dom.js';
+import { messages, updateActive, updateLabels, deploymentLabels, hostUpdateCodeText, serverUpdateCodeText } from './labels.js';
 import { hostUpdateEligible, hostUpdateView, hostUpdateButton, hostUpdateAll, hostUpdateAllLabel, hostUpdateFailed, hostBatchPanel, registeredHostIds } from './hosts.js';
 import { healthLine } from './overview.js';
 import { createShellSetup, enrollmentCommand, renewalCommand, enableConsoleCommand, dedicatedIdentity, decodeRenewalBlock, commandBox } from '../proxmox-shell-setup.js';
@@ -50,7 +50,8 @@ function serverUpdate(ctx) {
     // The line under the table: only while there is nothing to show yet, or for a failed read. A repeated read
     // (every 1.5 s during an update) must not add and remove it, and the restart of an update is told once, as
     // the progress on the right, not here as an error as well.
-    state.serverInfoLoading && !info ? el('p', { role: 'status', class: 'muted panel-foot' }, t('system.32')) : state.serverInfoError && !busy ? el('p', { class: 'is-error panel-foot', role: 'alert' }, state.serverInfoError) : null);
+    state.serverInfoLoading && !info ? el('p', { role: 'status', class: 'muted panel-foot' }, t('system.32')) : state.serverInfoError && !busy ? el('p', { class: 'is-error panel-foot', role: 'alert' }, state.serverInfoError) : null,
+    serverAutoRow(ctx));
   // This server runs a release newer than the newest one the feed lists (a pre-release, or a build of one's own).
   const ahead = !!info?.version && !!update?.latest?.version && update.state !== 'available' && newerVersion(info.version, update.latest.version);
   const release = panel({ title: update?.state === 'available' && update.latest ? t('system.33') + update.latest.version : ahead ? t('system.latestPublic') + update.latest.version : update?.latest ? t('common.34') + update.latest.version : t('common.8'), description: update?.latest?.releasedAt ? t('system.34', { date: date(update.latest.releasedAt) }) : null, className: 'server-release', actions: ['current', 'available'].includes(update?.state) || !connected ? [] : [stateDot(stateLabel, stateTone)] },
@@ -60,16 +61,61 @@ function serverUpdate(ctx) {
       busy ? el('div', { role: 'status', class: 'progress-block' }, el('p', {}, state.serverInfoError || updateLabels[update?.state] || t('system.37')), el('progress', { ...(update?.state === 'downloading' && update.totalBytes > 0 ? { max: update.totalBytes, value: update.downloadedBytes ?? 0 } : {}) })) : null,
       update?.errorCode ? el('p', { class: 'is-error', role: 'alert' }, manual ? (update.errorCode === 'update_signature_invalid' ? t('system.38') : t('system.39'))
         : update.errorCode === 'server_update_unavailable' ? messages.server_update_unavailable
-          : update.state === 'rolled_back' ? t('system.40') : update.state === 'recovery_required' ? t('system.41') : checkFailed ? t('system.39') : t('system.42')) : null,
+          : update.state === 'rolled_back' ? t(kind === 'docker' ? 'system.wentBack' : 'system.40') : update.state === 'recovery_required' ? t('system.41') : checkFailed ? t('system.39') : t('system.42')) : null,
       ...(manual ? [dockerSteps(update)] : update?.state === 'available' || busy ? [el('div', { class: 'actions' }, apply), el('p', { class: 'field-hint' }, t('system.43'))] : []))
       : el('div', {}, el('p', {}, t('system.44')), el('p', { class: 'muted' }, t('system.45'))));
   return { check, manual, body: [el('div', { class: 'detail-grid' }, current, release),
     ...(!connected ? [panel({ title: deploymentLabels[kind] + t('system.46'), actions: [copy] }, stepsList)] : [])] };
 }
 
-// Host 자동 업데이트 (server/src/host-auto-update.mjs, host-auto-update-v1): the switch and one line that says where
-// it stands. A server without it (an older one behind a newer page) shows no row.
+const row = (iconName, tone, title, text, actions = []) => el('div', { class: 'row-line' }, el('span', { class: 'tile' + (tone ? ' ' + tone : '') }, icon(iconName)),
+  el('div', { class: 'row-text' }, el('strong', {}, title), text ? el('small', {}, text) : null), actions.filter(Boolean).length ? el('div', { class: 'row-actions' }, actions) : null);
 const minutes = ms => Math.max(1, Math.round(ms / 60000));
+// A switch of this page and the line that says where it stands. While it is being set it shows what was asked for and
+// takes no other press, whatever redraws the page meanwhile.
+export function autoRow(ctx, { name, title, text, auto, path, taken, iconName = 'refresh' }) {
+  const ui = ctx.state.ui, key = name + 'Setting', setting = ui[key];
+  const set = async event => {
+    const input = event.target, enabled = input.checked === true;
+    input.disabled = true; ui[key] = enabled;
+    try { taken(await ctx.api(path, 'PUT', { enabled })); }
+    catch (error) { ctx.notice(error.message, true); }
+    ui[key] = undefined;
+    ctx.render();
+  };
+  const mark = name.replace(/[A-Z]/g, letter => '-' + letter.toLowerCase()) + '-update';
+  // A server that somebody took back to an older version has nothing wrong with it.
+  return row(iconName, auto.state === 'stopped' && auto.code !== 'went_back' ? 'bad' : '', title, text, [el('label', { class: 'switch-label' },
+    el('input', { type: 'checkbox', role: 'switch', class: 'switch-input', checked: typeof setting === 'boolean' ? setting : auto.enabled === true, disabled: typeof setting === 'boolean', 'aria-label': title, 'data-focus': mark, ['data-' + mark]: '', onchange: set }),
+    el('span', { class: 'switch-track', 'aria-hidden': 'true' }))]);
+}
+
+// 서버 자동 업데이트 (server/src/server-auto-update.mjs, server-auto-update-v1). Only where 업데이트 here can apply a
+// release: a server that shows commands instead has nothing to switch on.
+export function serverAutoText(auto) {
+  if (!auto?.enabled) return t('system.serverAutoOff');
+  const { version, state } = auto, next = version ? t('system.serverAutoNext', { version }) : t('system.serverAutoOn');
+  return state === 'current' ? t('system.serverAutoCurrent')
+    : state === 'settling' && version ? next + t('system.serverAutoSettling', { time: hhmm(auto.at) })
+    : state === 'waiting' && version ? next + t(auto.inUse ? 'system.serverAutoInUse' : 'system.serverAutoIdle', { minutes: minutes(auto.idleMs) })
+    : state === 'busy' && version ? next + t(auto.reason === 'host_update' ? 'system.serverAutoAfterHosts' : auto.reason === 'power' ? 'system.serverAutoAfterPower' : auto.reason === 'backup' ? 'system.serverAutoAfterBackup' : 'system.serverAutoAfterAccess')
+    : state === 'updating' ? t('system.serverAutoUpdating')
+    : state === 'retry' && version ? next + t('system.serverAutoRetry', { time: hhmm(auto.at) })
+    : state === 'stopped' && version ? t('system.serverAutoStopped', { version, reason: Object.hasOwn(serverUpdateCodeText, auto.code ?? '') ? serverUpdateCodeText[auto.code] : serverUpdateCodeText.update_failed })
+    : state === 'unreadable' ? t('system.serverAutoUnreadable')
+    : state === 'person' ? t('system.serverAutoPerson')
+    : state === 'unsupported' ? t('system.serverAutoUnsupported') : t('system.autoStarting');
+}
+function serverAutoRow(ctx) {
+  const update = ctx.state.serverInfo?.update, auto = update?.auto;
+  if (!auto || (update.applySupported !== true && auto.enabled !== true)) return null;
+  return el('div', { class: 'row-list' }, autoRow(ctx, { name: 'serverAuto', title: t('system.serverAutoTitle'), text: serverAutoText(auto), auto, path: '/server-update/auto',
+    // With nobody connected it can begin at once: the page follows it as it follows a press of 업데이트.
+    taken: view => { if (ctx.state.serverInfo?.update) ctx.state.serverInfo.update.auto = view; void ctx.loadServerInfo({ fresh: true }); } }));
+}
+
+// Host 자동 업데이트 (server/src/host-auto-update.mjs, host-auto-update-v1). A server without it (an older one behind a
+// newer page) shows no row.
 export function hostAutoText(auto, nameOf) {
   if (!auto?.enabled) return t('system.autoOff');
   // A desktop that is no longer in the list is named by its id; a line never names nothing.
@@ -89,31 +135,17 @@ export function hostAutoText(auto, nameOf) {
   return line + (auto.needsPerson && auto.state !== 'stopped' ? t('system.autoNeedsPerson', { count: auto.needsPerson }) : '') + (auto.offline && auto.state !== 'stopped' ? t('system.autoOffline', { count: auto.offline }) : '')
     + (auto.localPcs ? t('system.autoLocalPcs', { count: auto.localPcs }) : '');
 }
-function hostAutoRow(ctx, row) {
+function hostAutoRow(ctx) {
   const auto = ctx.state.data?.hostUpdates?.auto;
   if (!auto) return null;
-  // While it is being set the switch shows what was asked for and takes no other press, whatever redraws the page meanwhile.
-  const setting = ctx.state.ui.hostAutoSetting;
-  const set = async event => {
-    const input = event.target, enabled = input.checked === true;
-    input.disabled = true; ctx.state.ui.hostAutoSetting = enabled;
-    try { const view = await ctx.api('/host-updates/auto', 'PUT', { enabled }); if (ctx.state.data?.hostUpdates) ctx.state.data.hostUpdates.auto = view; }
-    catch (error) { ctx.notice(error.message, true); }
-    ctx.state.ui.hostAutoSetting = undefined;
-    ctx.render();
-  };
-  const toggle = el('label', { class: 'switch-label' },
-    el('input', { type: 'checkbox', role: 'switch', class: 'switch-input', checked: typeof setting === 'boolean' ? setting : auto.enabled === true, disabled: typeof setting === 'boolean', 'aria-label': t('system.autoTitle'), 'data-focus': 'host-auto-update', 'data-host-auto-update': '', onchange: set }),
-    el('span', { class: 'switch-track', 'aria-hidden': 'true' }));
-  return row('refresh', auto.state === 'stopped' ? 'bad' : '', t('system.autoTitle'), hostAutoText(auto, id => ctx.state.data.desktops.find(d => d.id === id)?.name), [toggle]);
+  return autoRow(ctx, { name: 'hostAuto', title: t('system.autoTitle'), text: hostAutoText(auto, id => ctx.state.data.desktops.find(d => d.id === id)?.name), auto, path: '/host-updates/auto',
+    taken: view => { if (ctx.state.data?.hostUpdates) ctx.state.data.hostUpdates.auto = view; } });
 }
 
 // Desktops whose Host can be updated from here (hosts.js), with the bulk
 // update and the ones that failed last time.
 function hostUpdates(ctx) {
   const data = ctx.state.data;
-  const row = (iconName, tone, title, text, actions = []) => el('div', { class: 'row-line' }, el('span', { class: 'tile' + (tone ? ' ' + tone : '') }, icon(iconName)),
-    el('div', { class: 'row-text' }, el('strong', {}, title), text ? el('small', {}, text) : null), actions.filter(Boolean).length ? el('div', { class: 'row-actions' }, actions) : null);
   const open = (label, cls, filter) => el('a', { href: ctx.hashFor('desktops'), class: 'button ' + cls, onclick: event => { if (event.ctrlKey || event.metaKey || event.shiftKey) return; event.preventDefault?.(); ctx.state.ui.desktops = { ...(ctx.state.ui.desktops ?? { byNode: false }), query: '', filter }; ctx.navigate('desktops'); } }, label);
   const registered = registeredHostIds(ctx), latest = data.hostUpdates?.latest, eligible = hostUpdateEligible(ctx);
   const views = (registered ? data.desktops.filter(d => registered.has(d.id)) : []).map(d => ({ d, view: hostUpdateView(ctx, d) }));
@@ -127,7 +159,7 @@ function hostUpdates(ctx) {
     .map(({ d, view }) => row('alert', 'bad', t('system.56', { name: d.name }), hostUpdateCodeText[view.operation.code] ?? t('system.57'), [hostUpdateButton(ctx, d, 'secondary small')]));
   if (views.some(({ view }) => ['waiting', 'dispatched', 'accepted', 'downloading', 'verifying', 'installing'].includes(view?.operation?.status))) ctx.scheduleHostUpdatePoll();
   const batch = ctx.state.ui.hostBatch ? hostBatchPanel(ctx, ctx.state.ui.hostBatch, () => { ctx.state.ui.hostBatch = null; ctx.render(); }) : null;
-  return [panel({ title: t('common.33'), className: 'settings-updates' }, el('div', { class: 'row-list' }, hostRow, failedRows, hostAutoRow(ctx, row))), batch];
+  return [panel({ title: t('common.33'), className: 'settings-updates' }, el('div', { class: 'row-list' }, hostRow, failedRows, hostAutoRow(ctx))), batch];
 }
 // How many things 업데이트 can apply now: a newer server (0 or 1) and the
 // desktops whose Host can be updated. The sidebar badge shows the sum.

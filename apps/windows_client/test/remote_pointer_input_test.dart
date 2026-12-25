@@ -8,6 +8,7 @@ import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:multitap_client/data/broker_api.dart';
+import 'package:multitap_client/data/file_drop.dart';
 import 'package:multitap_client/data/remote_session.dart';
 import 'package:multitap_client/data/session_windows.dart';
 import 'package:multitap_client/data/windows_wheel.dart';
@@ -72,8 +73,8 @@ class _PointerMedia extends SessionMedia {
   }
 }
 
-class _PointerFixture {
-  _PointerFixture({this.horizontalWheel = false});
+class PointerFixture {
+  PointerFixture({this.horizontalWheel = false});
   final bool horizontalWheel;
   final socket = SessionSocket();
   final media = _PointerMedia();
@@ -107,6 +108,7 @@ class _PointerFixture {
     bool childWindow = false,
     bool batchedFirstFrame = false,
     double ratio = 1,
+    FileDropSource? fileDrop,
   }) async {
     tester.view.devicePixelRatio = ratio;
     tester.view.physicalSize = const Size(1280, 720);
@@ -125,6 +127,7 @@ class _PointerFixture {
           machine: machine(1),
           load: () async => session,
           pointerElapsed: () => now,
+          fileDrop: fileDrop,
           windowActions: childWindow
               ? SessionWindowActions(closeWindow: () async {})
               : null,
@@ -184,7 +187,7 @@ class _PointerFixture {
 void main() {
   for (final enabled in [true, false]) {
     testWidgets('Trackpad scroll preserves distance, axis and position (horizontal $enabled)', (tester) async {
-      final fixture = _PointerFixture(horizontalWheel: enabled);
+      final fixture = PointerFixture(horizontalWheel: enabled);
       await fixture.mount(tester);
       try {
         final pad = await tester.createGesture(kind: PointerDeviceKind.trackpad);
@@ -221,7 +224,7 @@ void main() {
   }
 
   testWidgets('Trackpad handoff on a PC suppresses a duplicate wheel until a pinch ends', (tester) async {
-    final fixture = _PointerFixture(horizontalWheel: true);
+    final fixture = PointerFixture(horizontalWheel: true);
     await fixture.mount(tester);
     try {
       final point = fixture.point(tester, .4, .6);
@@ -249,7 +252,7 @@ void main() {
   testWidgets('A fine wheel reaches the desktop at its own size, not a notch a message', (tester) async {
     WindowsWheel.multiplier = 100;
     addTearDown(() => WindowsWheel.multiplier = null);
-    final fixture = _PointerFixture(horizontalWheel: true);
+    final fixture = PointerFixture(horizontalWheel: true);
     await fixture.mount(tester, ratio: 1.5);
     try {
       final point = fixture.point(tester, .4, .6);
@@ -282,7 +285,7 @@ void main() {
     testWidgets(
       'Trackpad cancellation preserves PC capture (mouse dragging $dragging)',
       (tester) async {
-        final fixture = _PointerFixture();
+        final fixture = PointerFixture();
         await fixture.mount(tester);
         try {
           final point = fixture.point(tester, .4, .6);
@@ -318,7 +321,7 @@ void main() {
 
 
   testWidgets('Trackpad pinch, cancelled input and a late update never leak scroll', (tester) async {
-    final fixture = _PointerFixture(horizontalWheel: true);
+    final fixture = PointerFixture(horizontalWheel: true);
     await fixture.mount(tester);
     try {
       final pad = await tester.createGesture(kind: PointerDeviceKind.trackpad);
@@ -346,7 +349,7 @@ void main() {
   });
 
   testWidgets('Horizontal wheel on a supported Host and no zero wheel on either axis', (tester) async {
-    final fixture = _PointerFixture(horizontalWheel: true);
+    final fixture = PointerFixture(horizontalWheel: true);
     await fixture.mount(tester);
     try {
       for (final delta in [Offset.zero, const Offset(-100, 0)]) {
@@ -364,7 +367,7 @@ void main() {
   });
 
   testWidgets('A ready session window accepts keyboard input without a picture click', (tester) async {
-    final fixture = _PointerFixture();
+    final fixture = PointerFixture();
     try {
       await fixture.mount(tester, claim: false, childWindow: true);
       await tester.pump();
@@ -379,7 +382,7 @@ void main() {
   });
 
   testWidgets('Batched stream metadata and first frame still claim after viewport discovery in the next build', (tester) async {
-    final fixture = _PointerFixture();
+    final fixture = PointerFixture();
     try {
       await fixture.mount(tester, claim: false, childWindow: true, batchedFirstFrame: true);
       await tester.pump();
@@ -392,7 +395,7 @@ void main() {
   });
 
   testWidgets('Initial native foreground refusal retries finitely and explicit focus release retires it', (tester) async {
-    final fixture = _PointerFixture();
+    final fixture = PointerFixture();
     fixture.media.claimReplies.addAll([false, false, true]);
     try {
       await fixture.mount(tester, claim: false, childWindow: true);
@@ -413,7 +416,7 @@ void main() {
 
   for (final accepted in [true, false]) {
     testWidgets('Initial native activation is bounded to three attempts, final accepted=$accepted', (tester) async {
-      final fixture = _PointerFixture();
+      final fixture = PointerFixture();
       fixture.media.claimReplies.addAll([false, false, accepted, true]);
       try {
         await fixture.mount(tester, claim: false, childWindow: true);
@@ -437,7 +440,7 @@ void main() {
 
   for (final loss in ['background', 'local-dialog']) {
     testWidgets('Initial keyboard retry cannot reclaim after $loss', (tester) async {
-      final fixture = _PointerFixture();
+      final fixture = PointerFixture();
       fixture.media.claimReplies.addAll([false, true]);
       try {
         await fixture.mount(tester, claim: false, childWindow: true);
@@ -466,7 +469,7 @@ void main() {
   }
 
   testWidgets('A first quick Down and Up waits for native ownership and reaches the VM in order', (tester) async {
-    final fixture = _PointerFixture();
+    final fixture = PointerFixture();
     final pending = Completer<bool>();
     try {
       await fixture.mount(tester, claim: false);
@@ -490,7 +493,7 @@ void main() {
   });
 
   testWidgets('Picture focus return routes native keys and a later capture release blocks them', (tester) async {
-    final fixture = _PointerFixture();
+    final fixture = PointerFixture();
     try {
       await fixture.mount(tester);
       FocusManager.instance.primaryFocus?.unfocus();
@@ -518,7 +521,7 @@ void main() {
   });
 
   testWidgets('A new picture claim waits for its held native release and its reset events before claiming again', (tester) async {
-    final fixture = _PointerFixture();
+    final fixture = PointerFixture();
     final release = Completer<void>();
     try {
       await fixture.mount(tester);
@@ -556,7 +559,7 @@ void main() {
   });
 
   testWidgets('Old native reset arriving after a new tap discards that uncertain tap but recovers keyboard after the release reply', (tester) async {
-    final fixture = _PointerFixture();
+    final fixture = PointerFixture();
     final release = Completer<void>();
     try {
       await fixture.mount(tester);
@@ -590,7 +593,7 @@ void main() {
 
   for (final loss in ['background', 'local-dialog']) {
     testWidgets('A genuine $loss while the old native release waits prevents a new claim', (tester) async {
-      final fixture = _PointerFixture();
+      final fixture = PointerFixture();
       final release = Completer<void>();
       try {
         await fixture.mount(tester);
@@ -625,7 +628,7 @@ void main() {
   }
 
   testWidgets('A local dialog during viewport resize stays authoritative after it closes and the new frame arrives', (tester) async {
-    final fixture = _PointerFixture();
+    final fixture = PointerFixture();
     try {
       await fixture.mount(tester);
       tester.view.physicalSize = const Size(1300, 720);
@@ -660,7 +663,7 @@ void main() {
 
   for (final loss in ['focus', 'lifecycle', 'native-reset', 'menu']) {
     testWidgets('A pending first click cannot replay after $loss', (tester) async {
-      final fixture = _PointerFixture();
+      final fixture = PointerFixture();
       final pending = Completer<bool>();
       try {
         await fixture.mount(tester, claim: false);
@@ -694,7 +697,7 @@ void main() {
   }
 
   testWidgets('A focused captured picture sends a quick Down and Up without awaiting another native claim', (tester) async {
-    final fixture = _PointerFixture();
+    final fixture = PointerFixture();
     await fixture.mount(tester);
     final pending = Completer<bool>();
     fixture.media.repeatedClaim = pending;
@@ -745,7 +748,7 @@ void main() {
   testWidgets(
     'Hover and drag deliver their final position after motion stops',
     (tester) async {
-      final fixture = _PointerFixture();
+      final fixture = PointerFixture();
       await fixture.mount(tester);
       try {
         await fixture.queue(tester);
@@ -781,9 +784,9 @@ void main() {
     IgnorePointer gate(WidgetTester tester) => tester.widget<IgnorePointer>(
       find.byKey(const Key('session-toolbar-pointer')),
     );
-    List<Map<String, dynamic>> buttons(_PointerFixture fixture) =>
+    List<Map<String, dynamic>> buttons(PointerFixture fixture) =>
         fixture.inputs.where((e) => e['event'] == 'button').toList();
-    double y(WidgetTester tester, _PointerFixture fixture, Offset at) {
+    double y(WidgetTester tester, PointerFixture fixture, Offset at) {
       final rect = fixture.bounds(tester);
       return ((at.dy - rect.top) / rect.height).clamp(0.0, 1.0);
     }
@@ -791,7 +794,7 @@ void main() {
     testWidgets(
       'keeps moving the remote over the handle and releases there once',
       (tester) async {
-        final fixture = _PointerFixture();
+        final fixture = PointerFixture();
         await fixture.mount(tester);
         try {
           final over = tester.getCenter(find.byKey(handle));
@@ -836,7 +839,7 @@ void main() {
     testWidgets(
       'releasing over a command of a pinned bar never runs it and sends one up first',
       (tester) async {
-        final fixture = _PointerFixture();
+        final fixture = PointerFixture();
         await fixture.mount(tester);
         try {
           await tester.tap(find.byKey(handle));
@@ -900,7 +903,7 @@ void main() {
     testWidgets('a release outside the window still reaches the remote', (
       tester,
     ) async {
-      final fixture = _PointerFixture();
+      final fixture = PointerFixture();
       await fixture.mount(tester);
       try {
         await fixture.mouse.down(fixture.point(tester, .5, .5));
@@ -921,7 +924,7 @@ void main() {
     testWidgets('a cancelled press resets remote input and frees the toolbar', (
       tester,
     ) async {
-      final fixture = _PointerFixture();
+      final fixture = PointerFixture();
       await fixture.mount(tester);
       try {
         await fixture.mouse.down(fixture.point(tester, .5, .5));
@@ -945,7 +948,7 @@ void main() {
   testWidgets(
     'Pending movement precedes each native key without merging keys',
     (tester) async {
-      final fixture = _PointerFixture();
+      final fixture = PointerFixture();
       await fixture.mount(tester);
       try {
         await fixture.queue(tester);
@@ -978,7 +981,7 @@ void main() {
   testWidgets(
     'Button and wheel boundaries replace pending movement before dispatch',
     (tester) async {
-      final fixture = _PointerFixture();
+      final fixture = PointerFixture();
       await fixture.mount(tester);
       try {
         await fixture.queue(tester);
@@ -1011,7 +1014,7 @@ void main() {
     testWidgets('$loss cancels queued movement before capture is reacquired', (
       tester,
     ) async {
-      final fixture = _PointerFixture();
+      final fixture = PointerFixture();
       await fixture.mount(tester);
       try {
         await fixture.queue(tester);
@@ -1051,7 +1054,7 @@ void main() {
   testWidgets(
     'Epoch replacement discards moves even when texture ID is reused',
     (tester) async {
-      final fixture = _PointerFixture();
+      final fixture = PointerFixture();
       await fixture.mount(tester);
       try {
         await fixture.queue(tester);
@@ -1105,11 +1108,11 @@ void main() {
   testWidgets(
     'Disposal and a new session cannot receive the old pending timer',
     (tester) async {
-      final old = _PointerFixture();
+      final old = PointerFixture();
       await old.mount(tester);
       await old.queue(tester);
       await old.mouse.removePointer();
-      final fresh = _PointerFixture();
+      final fresh = PointerFixture();
       await fresh.mount(tester, key: 'replacement-view');
       try {
         old.socket.sent.clear();
@@ -1127,7 +1130,7 @@ void main() {
   testWidgets('An old ordering revoker cannot unbind the current view', (
     tester,
   ) async {
-    final fixture = _PointerFixture();
+    final fixture = PointerFixture();
     await fixture.mount(tester);
     try {
       var oldFlushes = 0, oldDiscards = 0, newFlushes = 0, newDiscards = 0;

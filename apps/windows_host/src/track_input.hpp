@@ -43,6 +43,13 @@ class TrackSourceInput {
       mask|=1u<<output->media.id;
     }ready_=true;return true;
   }
+  // The desktop pixel of a place on output `id`'s picture (file-drop-v1); nothing before the client shows the outputs.
+  std::optional<POINT> place(const std::string& id,double x,double y){
+    std::lock_guard lock(mutex_);if(closed_||!ready_||!(x>=0&&x<=1)||!(y>=0&&y<=1))return std::nullopt;
+    for(size_t n=0;n<plan_.outputs.size();++n)if(id==std::to_string(plan_.outputs[n].media.id)){const auto& r=rects_[n];
+      return POINT{LONG(std::lround(r.left+x*(r.right-r.left-1))),LONG(std::lround(r.top+y*(r.bottom-r.top-1)))};}
+    return std::nullopt;
+  }
   bool apply(const Json& message,const std::function<void(const Json&)>& inject){
     if(!inject)return false;return applyPlaced(message,[&](const Json& converted,const std::optional<POINT>&){inject(converted);});
   }

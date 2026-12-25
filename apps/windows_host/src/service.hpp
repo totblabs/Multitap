@@ -2844,6 +2844,10 @@ inline int interactiveWorker(const std::wstring& pipeName, DWORD servicePid) {
   std::atomic<std::atomic<bool>*> diagnosticStop{&stopped};
   Agent worker([](const auto&) {}, nullptr, [&](bool text, std::vector<uint8_t> data) { if (!pipePacket(pipe.value, text, std::move(data), stopped, writeMutex)) stopped = true; });
   std::unique_ptr<ClipboardWorker> clipboard;std::string clipboardSession,logicalMonitor;Json streamCommand;
+  const auto makeClipboard=[&]{
+    ClipboardWorkerAccess access;access.dropPoint=[&worker](double x,double y,const std::string& track){return worker.dropPoint(x,y,track);};access.holdPointer=[&worker](bool held){worker.holdPointer(held);};
+    return std::make_unique<ClipboardWorker>(clipboardSession,[&](const std::string& payload){if(!pipePacket(pipe.value,true,{payload.begin(),payload.end()},stopped,writeMutex))throw std::runtime_error("Clipboard worker IPC closed");},clipboardDesktopReady,std::filesystem::path{},std::move(access));
+  };
   std::unique_ptr<NativeStreamProfileWorker> streamProfile;std::string streamSession,initialSession;std::optional<Json> initialPrepared;bool initialAttempted=false,initialGroupPrepared=false,profileRequired=false,cleanupHandled=false,cleanupResult=false;
   [[maybe_unused]] int64_t profileCancelDeadline=0;
   struct ProfileCancelDeadlineReset{int64_t& value;~ProfileCancelDeadlineReset(){value=0;}};
@@ -3428,7 +3432,7 @@ inline int interactiveWorker(const std::wstring& pipeName, DWORD servicePid) {
           try{
             const auto request=nativeInitialTrackViewport(command);if(!initialProfileTrackDisplayMatches(display,request,true))throw std::runtime_error("initial_profile_tracks_invalid");
             auto source=bindOwnedTrackSources(command,display,currentCaptureMonitors());
-            clipboardSession=request.sessionId;clipboard=std::make_unique<ClipboardWorker>(clipboardSession,[&](const std::string& payload){if(!pipePacket(pipe.value,true,{payload.begin(),payload.end()},stopped,writeMutex))throw std::runtime_error("Clipboard worker IPC closed");});
+            clipboardSession=request.sessionId;clipboard=makeClipboard();
             streamCommand=command;logicalMonitor=command.get("monitor").string();applyTrackScale(command,source);worker.localTrackStart(streamCommand,std::move(source));
           }catch(...){preparationFailure(16,0);clipboard.reset();unavailable();break;}
           continue;
@@ -3437,14 +3441,14 @@ inline int interactiveWorker(const std::wstring& pipeName, DWORD servicePid) {
           try{
             const auto request=nativeInitialTrackViewport(command);if(!streamProfile||!initialProfileTrackDisplayMatches(display,request,true))throw std::runtime_error("initial_profile_tracks_invalid");
             auto source=bindOwnedTrackSources(command,display,currentCaptureMonitors());
-            clipboardSession=request.sessionId;clipboard=std::make_unique<ClipboardWorker>(clipboardSession,[&](const std::string& payload){if(!pipePacket(pipe.value,true,{payload.begin(),payload.end()},stopped,writeMutex))throw std::runtime_error("Clipboard worker IPC closed");});
+            clipboardSession=request.sessionId;clipboard=makeClipboard();
             streamCommand=command;logicalMonitor=command.get("monitor").string();applyTrackScale(command,source);worker.localTrackStart(streamCommand,std::move(source));
           }catch(...){preparationFailure(16,0);clipboard.reset();unavailable();break;}
           continue;
         }
         try{
           const auto request=nativeInitialTrackViewport(command);StreamResizeBudget budget;budget.deadline=workerResizeDeadline(command,streamMonotonicMillis());budget.cancelled=[&stopped]{return stopped.load();};profileCancelDeadline=budget.deadline;ProfileCancelDeadlineReset cancelDeadlineReset{profileCancelDeadline};worker.suspendStreaming();
-          clipboardSession=request.sessionId;clipboard=std::make_unique<ClipboardWorker>(clipboardSession,[&](const std::string& payload){if(!pipePacket(pipe.value,true,{payload.begin(),payload.end()},stopped,writeMutex))throw std::runtime_error("Clipboard worker IPC closed");});
+          clipboardSession=request.sessionId;clipboard=makeClipboard();
           NativeWorkerTrackResult result;std::optional<TrackSourcePlan> source;
 #ifdef MULTITAP_NATIVE_DISPLAY
           if(nativeDisplaySelected()){
@@ -3464,7 +3468,7 @@ inline int interactiveWorker(const std::wstring& pipeName, DWORD servicePid) {
       CaptureSelection selection;try{selection=selectOwnedCapture(display,command.get("monitor").string(),currentCaptureMonitors());}catch(...){preparationFailure(12,0);unavailable();continue;}const RECT area=selection.bounds;
       auto& object=std::get<Json::Object>(command.value);const auto number=[&](const char* key,double value){Json child;child.value=value;object[key]=child;};number("captureLeft",area.left);number("captureTop",area.top);number("captureWidth",area.right-area.left);number("captureHeight",area.bottom-area.top);Json device;device.value=selection.monitors.size()==1?utf8(selection.monitors[0].name):"";object["displayDeviceName"]=device;
       Json::Array selectedDisplays;for(const auto& monitor:selection.monitors){Json item;Json::Object fields;const auto field=[&](const char* key,double value){Json child;child.value=value;fields[key]=child;};field("left",monitor.bounds.left);field("top",monitor.bounds.top);field("right",monitor.bounds.right);field("bottom",monitor.bounds.bottom);Json name;name.value=utf8(monitor.name);fields["name"]=name;Json identity;identity.value=utf8(monitor.identity);fields["identity"]=identity;item.value=std::move(fields);selectedDisplays.push_back(std::move(item));}Json captures;captures.value=std::move(selectedDisplays);object["captureDisplays"]=std::move(captures);
-      clipboardSession=command.get("sessionId").string();clipboard=std::make_unique<ClipboardWorker>(clipboardSession,[&](const std::string& payload){if(!pipePacket(pipe.value,true,{payload.begin(),payload.end()},stopped,writeMutex))throw std::runtime_error("Clipboard worker IPC closed");});
+      clipboardSession=command.get("sessionId").string();clipboard=makeClipboard();
       streamCommand=command;logicalMonitor=command.get("monitor").string();
     }
     if(command.get("type").string()=="stream.tracks.resize"){

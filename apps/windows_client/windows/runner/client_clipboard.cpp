@@ -202,6 +202,8 @@ struct ClientClipboardState::State {
   // The walks of deferred copies no longer wanted (manifestCancel), by the VM's request id: a walk (manifestWalk, on the serve thread)
   // stops at its next step, also when the cancel came before it started. The latest few are kept.
   std::mutex walkMutex; std::deque<std::string> cancelledWalks;
+  // Files dropped on the picture that the session has not named an offer yet (HoldDrop, keepDrop).
+  std::mutex dropMutex; std::deque<std::pair<int64_t,std::vector<std::filesystem::path>>> heldDrops; int64_t lastDrop=0;
   bool WalkCancelled(const std::string& walk) { std::lock_guard lock(walkMutex); return std::find(cancelledWalks.begin(),cancelledWalks.end(),walk)!=cancelledWalks.end(); }
   std::mutex eventMutex; std::deque<PullEvent> events; std::function<void()> notify;
   std::atomic<DWORD>* ownSequence = nullptr;
@@ -687,6 +689,21 @@ void ClientClipboardState::Pull(const std::string& method, const M& args) {
     std::lock_guard lock(s.walkMutex); s.cancelledWalks.push_back(walk); while(s.cancelledWalks.size()>32) s.cancelledWalks.pop_front();
     return;
   }
+  // Files dropped on the picture become an offer of this session beside its copies (OfferRegistry::addDropped): what the clipboard holds
+  // is neither read nor changed. One the desktop did not take leaves again.
+  if (method=="keepDrop") {
+    const auto offerId=String(args,"offerId");const auto token=int64_t(Number(args,"token")); Require(!owner.empty()&&clip::dropRequestId(offerId));
+    std::vector<std::filesystem::path> paths;
+    { std::lock_guard lock(s.dropMutex); for(auto at=s.heldDrops.begin();at!=s.heldDrops.end();++at) if(at->first==token){ paths=std::move(at->second);s.heldDrops.erase(at);break; } }
+    if (paths.empty()) throw std::runtime_error("clipboard_offer_expired");
+    s.offers.addDropped(offerId,std::move(paths),owner);
+    return;
+  }
+  if (method=="releaseDrop") {
+    const auto offerId=String(args,"offerId"); Require(clip::dropRequestId(offerId));
+    s.offers.remove(offerId);
+    return;
+  }
   // The VM's answer to a list request of its deferred offer: the list, a failure, or progress (the wait's idle clock restarts).
   if (method=="manifestDeliver"||method=="manifestFail"||method=="manifestProgress") {
     const auto offerId=String(args,"offerId"); std::shared_ptr<clip::PullOffer> found;
@@ -748,6 +765,7 @@ V ClientClipboardState::Serve(const std::string& method, const M& args, HWND rea
     // Still the copy selected: the same clipboard sequence, or the clipboard naming the same paths (read at most once).
     std::optional<bool> sameNow;
     const auto selected=[&]{
+      if (stub->dropped) return true;  // it never was on the clipboard
       if (s.access.sequence()==stub->sequence) return true;
       if (stub->virtualFiles()) return false;  // no paths to compare
       if (!sameNow) sameNow=clip::sameSelection(ServedSelection(s.access,readWindow),stub->selection);
@@ -819,6 +837,12 @@ std::vector<PullEvent> ClientClipboardState::TakePullEvents() {
   std::vector<PullEvent> out; std::lock_guard lock(state_->eventMutex);
   while (!state_->events.empty()) { out.push_back(std::move(state_->events.front())); state_->events.pop_front(); }
   return out;
+}
+int64_t ClientClipboardState::HoldDrop(std::vector<std::filesystem::path> paths) {
+  auto& s=*state_; std::lock_guard lock(s.dropMutex);
+  const int64_t token=++s.lastDrop; s.heldDrops.emplace_back(token,std::move(paths));
+  while(s.heldDrops.size()>clip::maxKeptDrops) s.heldDrops.pop_front();
+  return token;
 }
 void ClientClipboardState::SetPullNotify(std::function<void()> notify) { std::lock_guard lock(state_->eventMutex); state_->notify=std::move(notify); }
 void ClientClipboardState::SetInFront(std::function<bool()> inFront) { state_->inFront=std::move(inFront); }
@@ -1046,6 +1070,7 @@ void ClientClipboardChannel::ClipboardChanged(){try{state_->watch.changed();}cat
 void ClientClipboardChannel::ForegroundLost(){state_->watch.close();}
 void ClientClipboardChannel::SetChanged(std::function<void(const std::string&,DWORD)> changed){state_->onChanged=std::move(changed);}
 void ClientClipboardChannel::SetPullHandler(std::function<void(const PullEvent&)> handler){state_->onPull=std::move(handler);}
+int64_t ClientClipboardChannel::HoldDrop(std::vector<std::filesystem::path> paths){return state_->core.HoldDrop(std::move(paths));}
 void ClientClipboardChannel::DeliverPullEvents(){ if(!state_->onPull)return; for(const auto& event:state_->core.TakePullEvents()) state_->onPull(event); }
 void ClientClipboardChannel::Enqueue(const flutter::MethodCall<V>& call,std::unique_ptr<flutter::MethodResult<V>> result) {
   const auto* args=std::get_if<M>(call.arguments()); if(!args){result->Error("invalid_arguments","Clipboard operation arguments required.");return;}
@@ -1053,12 +1078,13 @@ void ClientClipboardChannel::Enqueue(const flutter::MethodCall<V>& call,std::uni
   // Data, end and failure notices of a pulled range go straight to the library: they must not wait behind a read
   // that is waiting for exactly them.
   if(method=="pullData"||method=="pullEnd"||method=="pullFail"||method=="pullShutdown"||method=="pullAbort"||method=="pullSupersede"||method=="pullRetire"||
-     method=="manifestCancel"||method=="manifestDeliver"||method=="manifestFail"||method=="manifestProgress") {
+     method=="manifestCancel"||method=="manifestDeliver"||method=="manifestFail"||method=="manifestProgress"||method=="keepDrop"||method=="releaseDrop") {
     try { state_->core.Pull(method,*args); result->Success(); }
     catch(const std::exception& e) {
-      // A list the data object refused (manifestDeliver) names its clipboard_* reason; anything else is a failed operation.
+      // A list the data object refused (manifestDeliver) and dropped files that are gone (keepDrop) name their clipboard_* reason;
+      // anything else is a failed operation.
       const std::string reason=e.what();
-      if(method=="manifestDeliver"&&reason.rfind("clipboard_",0)==0&&reason.size()<=64){std::string detail;const auto code=FailureCode(reason,false,detail);result->Error(code,detail.empty()?"Windows clipboard operation failed.":detail);}
+      if((method=="manifestDeliver"||method=="keepDrop")&&reason.rfind("clipboard_",0)==0&&reason.size()<=64){std::string detail;const auto code=FailureCode(reason,false,detail);result->Error(code,detail.empty()?"Windows clipboard operation failed.":detail);}
       else result->Error("clipboard_transfer_failed","Windows clipboard operation failed.");
     }
     return;

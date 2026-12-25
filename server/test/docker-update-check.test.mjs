@@ -150,13 +150,13 @@ test('real fetch follows a redirect chain with a manual redirect policy and an o
   assert.ok(performance.now() - started < 3000);
 });
 
-test('discovery caches an hour, retries failures after a minute, deduplicates and lets the administrator recheck', async () => {
+test('discovery caches ten minutes, retries failures after a minute, deduplicates and lets the administrator recheck', async () => {
   let version = '1.0.0', down = false;
   const f = check({ feed: () => down ? new Response('x', { status: 503 }) : json(envelope(release(version))) });
   const [a, b] = await Promise.all([f.instance.discover(), f.instance.discover()]);
   assert.equal(a.state, 'available'); assert.deepEqual(b, a); assert.equal(f.requests.length, 1, 'one request for concurrent administrators');
   version = '1.0.1';
-  f.advance(60 * 60 * 1000 - 1); assert.equal((await f.instance.discover()).latest.version, '1.0.0'); assert.equal(f.requests.length, 1);
+  f.advance(10 * 60 * 1000 - 1); assert.equal((await f.instance.discover()).latest.version, '1.0.0'); assert.equal(f.requests.length, 1);
   f.advance(1); assert.equal((await f.instance.discover()).latest.version, '1.0.1'); assert.equal(f.requests.length, 2);
   // 업데이트 확인 rechecks at once, but repeated presses within seconds reuse the answer.
   version = '1.0.2'; f.advance(10000);

@@ -101,6 +101,18 @@ class ClipboardNotStartedException extends ClipboardTransferException
 
 enum _CapturePhase { preparing, invoked, settled }
 
+/// Files dropped on the picture that the desktop has not answered yet.
+class _Drop {
+  _Drop(this.began, this.silence);
+  final Stopwatch began;
+
+  /// Runs until the desktop asks for the files or answers.
+  final Timer silence;
+
+  /// A failure of a file of this PC was reported meanwhile (the transfer card says why).
+  bool told = false;
+}
+
 class _CaptureOutcome {
   const _CaptureOutcome.notStarted() : capture = null, invoked = false;
   const _CaptureOutcome.returned(this.capture) : invoked = true;
@@ -226,6 +238,7 @@ class ClipboardSession extends ChangeNotifier {
     this.totalTimeout = const Duration(hours: 6),
     this.publishCheckDelay = const Duration(seconds: 3),
     this.pullLinger = const Duration(milliseconds: 800),
+    this.dropSilence = const Duration(seconds: 30),
     this.pullBetweenFiles = const Duration(seconds: 5),
     this.claimAfter = const Duration(milliseconds: 500),
     bool? sharedFolders,
@@ -328,6 +341,109 @@ class ClipboardSession extends ChangeNotifier {
 
   bool _deferredProtocol = false;
 
+  /// file-drop-v1 builds on the deferred manifest; only the Windows adapter can hold dropped files.
+  bool get _dropSupported {
+    final bridge = _bridge;
+    return _deferredSupported && bridge is ClipboardDropBridge && (bridge as ClipboardDropBridge).supportsDrop;
+  }
+
+  bool _dropProtocol = false;
+
+  /// Whether the desktop takes files dropped on its picture (its Host and the server know file-drop-v1).
+  bool get takesDrops => ready && !_closed && _dropProtocol;
+
+  /// Whether the administrator lets files go to this desktop.
+  bool get filesToRemote => _allowed.filesToRemote;
+
+  int _dropCount = 0;
+
+  /// Drops the desktop has not answered yet.
+  final _drops = <String, _Drop>{};
+
+  /// The user dropped files of this PC (held natively as [token]) at [x], [y] of the picture, or of the output [track]. The desktop asks
+  /// for them as for a paste and says what became of them; anything but "taken" is told once ([takePasteNotice]).
+  Future<void> dropFiles(int token, {required double x, required double y, String? track}) async {
+    if (!takesDrops || !filesToRemote) return _dropFailed(l10n.couldntDropFiles);
+    final id = 'drop-${++_dropCount}', began = Stopwatch()..start();
+    try {
+      await (_bridge as ClipboardDropBridge).keepDrop(_owner, id, token);
+    } catch (_) {
+      return _dropFailed(l10n.couldntDropFiles);
+    }
+    if (_closed) return;
+    _pulls?.dropOffered(id);
+    _drops[id] = _Drop(began, Timer(dropSilence, () => _dropSilent(id)));
+    _send({'type': 'clipboard.drop', 'requestId': id, 'x': x, 'y': y, 'track': ?track});
+  }
+
+  void _dropFailed(String notice) {
+    pasteNotice = notice;
+    notifyListeners();
+  }
+
+  /// The desktop neither asked for the files nor said what became of them: whatever it does later, they are not handed over any more.
+  void _dropSilent(String id) {
+    final drop = _drops.remove(id);
+    if (_closed || drop == null) return;
+    _releaseDrop(id);
+    try {
+      _send({'type': 'clipboard.offer.withdraw', 'requestId': id});
+    } catch (_) {}
+    _logDrop(drop, 5, 'clipboard_timeout');
+    _dropFailed(l10n.desktopDidntRespondTime);
+  }
+
+  void _releaseDrop(String id) {
+    _pulls?.dropEnded(id);
+    unawaited((_bridge as ClipboardDropBridge).releaseDrop(_owner, id).catchError((Object _) {}));
+  }
+
+  /// clipboard.drop.result: a program may go on reading what it took; what nothing took is over.
+  void _dropAnswered(Map<String, dynamic> value) {
+    final result = value['result'], failed = result == 'failed';
+    _fields(value, ['type', 'requestId', 'result', if (failed) 'reason']);
+    _require(_dropProtocol && (failed || result == 'taken' || result == 'refused'));
+    final id = value['requestId'] as String, drop = _drops.remove(id);
+    if (drop == null) return;
+    drop.silence.cancel();
+    if (result == 'taken') return _logDrop(drop, 2);
+    _releaseDrop(id);
+    if (result == 'refused') {
+      _logDrop(drop, 3);
+      return _dropFailed(l10n.dropPlaceTakesNoFiles);
+    }
+    final (code, detail) = specificLimit(_safeReason(value['reason']));
+    _logDrop(drop, 4, code);
+    // The card has said why when it was a file of this PC that could not be read or sent; a cancel was the user's own.
+    if (drop.told || code == 'clipboard_cancelled') return;
+    _dropFailed(switch (code) {
+      'clipboard_busy' => l10n.dropDesktopBusy,
+      'unsupported_clipboard_format' => l10n.dropProgramTakesSmallFiles,
+      'clipboard_timeout' ||
+      'clipboard_policy_denied' ||
+      'clipboard_limits_exceeded' ||
+      'no_interactive_session' => _failureStatus(code, detail),
+      _ => l10n.couldntDropFiles,
+    });
+  }
+
+  /// action 14: files dropped on the picture. stage = 2 taken, 3 the place took nothing, 4 failed (the code), 5 no answer; elapsedMs from
+  /// the drop to that.
+  void _logDrop(_Drop drop, int stage, [String? code]) {
+    final values = <String, Object>{
+      'action': 14,
+      'ok': stage == 2 || stage == 3 || code == 'clipboard_cancelled',
+      'remote': true,
+      'stage': stage,
+      'elapsedMs': drop.began.elapsedMilliseconds,
+    };
+    if (code == null) {
+      ProductLog.instance.record(LogEvent.clipboard, values);
+    } else {
+      ProductLog.instance.recordFailure(LogEvent.clipboard, clipboardPullDiagnosticCode(code), values);
+    }
+  }
+
   /// Whether the relay confirmed the deferred manifest for this pair (tests, diagnostics).
   bool get deferredManifest => _deferredProtocol;
 
@@ -352,6 +468,7 @@ class ClipboardSession extends ChangeNotifier {
     if (_pullQueueSupported)
       clipboardPullQueueHeader: clipboardPullQueueHeaderValue,
     if (_deferredSupported) clipboardDeferredHeader: clipboardDeferredHeaderValue,
+    if (_dropSupported) clipboardDropHeader: clipboardDropHeaderValue,
     clipboardLivePolicyHeader: clipboardLivePolicyHeaderValue,
   };
 
@@ -552,6 +669,7 @@ class ClipboardSession extends ChangeNotifier {
   bool get userWaiting {
     final transfer = _transfer;
     return _pasteWaiters > 0 ||
+        _drops.isNotEmpty ||
         (_pulls?.userWaiting ?? false) ||
         (transfer != null && !transfer.automatic);
   }
@@ -646,6 +764,9 @@ class ClipboardSession extends ChangeNotifier {
 
   /// After a pulled file ends, how long the progress notice waits for the next one.
   final Duration pullLinger;
+
+  /// How long a drop waits for the desktop to ask for its files or to answer (a Host asks at once).
+  final Duration dropSilence;
 
   /// The same while the paste still has bytes of other files to move (ClipboardPulls.betweenFiles).
   final Duration pullBetweenFiles;
@@ -1812,6 +1933,7 @@ class ClipboardSession extends ChangeNotifier {
           if (value.containsKey('clipboardIntent')) 'clipboardIntent',
           if (value.containsKey('clipboardPullQueue')) 'clipboardPullQueue',
           if (value.containsKey('clipboardDeferred')) 'clipboardDeferred',
+          if (value.containsKey('clipboardDrop')) 'clipboardDrop',
         ]);
         _require(
           !ready &&
@@ -1888,6 +2010,13 @@ class ClipboardSession extends ChangeNotifier {
         if (native is ClipboardDeferredBridge) {
           (native as ClipboardDeferredBridge).deferred = _deferredProtocol;
         }
+        _dropProtocol = value.containsKey('clipboardDrop');
+        _require(
+          !_dropProtocol ||
+              (_dropSupported &&
+                  _deferredProtocol &&
+                  value['clipboardDrop'] == clipboardDropProtocol),
+        );
         _limits = negotiated;
         if (native is ClipboardFormatsBridge) {
           (native as ClipboardFormatsBridge).formats = negotiated.formats;
@@ -1945,8 +2074,8 @@ class ClipboardSession extends ChangeNotifier {
                 );
               }
             },
-            failedServing: (code, {required record}) =>
-                _pullFailed(code, sending: true, record: record),
+            failedServing: (code, {required offerId, required record}) =>
+                _pullFailed(code, sending: true, record: record, offerId: offerId),
             mayServe: (format) => format == 'text' || format == 'richtext'
                 ? _allowed.textToRemote
                 : _allowed.filesToRemote,
@@ -2201,6 +2330,10 @@ class ClipboardSession extends ChangeNotifier {
         if (!_closed) notifyListeners();
         return;
       }
+      if (value['type'] == 'clipboard.drop.result') {
+        _dropAnswered(value);
+        return;
+      }
       if (value['type'] == 'clipboard.offer.withdraw') {
         _fields(value, ['type', 'requestId']);
         _require(_limits.onPaste);
@@ -2212,6 +2345,8 @@ class ClipboardSession extends ChangeNotifier {
       // alongside whatever transfer is running.
       if (_pulls != null &&
           clipboardPullIdPattern.hasMatch(value['requestId'] as String)) {
+        // The desktop is at work on a drop: from here on a paste's own time limits hold.
+        if (value['offerId'] case final String offer) _drops[offer]?.silence.cancel();
         try {
           await _pulls!.handle(value);
         } on ClipboardPullViolation {
@@ -2991,9 +3126,16 @@ class ClipboardSession extends ChangeNotifier {
   /// offer is gone): the user hears why; the channel and the video go on.
   /// [record] is false for a served range that failed together with an
   /// earlier one of the same paste: the user still sees it, the log has the
-  /// first one only.
-  void _pullFailed(String reason, {bool sending = false, bool record = true}) {
+  /// first one only. [offerId] is what a served range was a part of: a drop
+  /// among them has its reason with that, and is not told a second time.
+  void _pullFailed(
+    String reason, {
+    bool sending = false,
+    bool record = true,
+    String? offerId,
+  }) {
     if (_closed) return;
+    _drops[offerId]?.told = true;
     // A deferred list request ends with the limit its walk met (entries, path, depth): the limits message names it.
     final (code, detail) = specificLimit(reason);
     error = code;
@@ -3410,6 +3552,12 @@ class ClipboardSession extends ChangeNotifier {
     ready = false;
     error ??= reason;
     status = _failureStatus(error!, errorDetail);
+    // Files dropped just before the channel broke went nowhere, and nothing else would say so.
+    for (final drop in _drops.values) {
+      drop.silence.cancel();
+      if (reason != 'clipboard_session_closed' && !drop.told) pasteNotice = l10n.couldntDropFiles;
+    }
+    _drops.clear();
     // The coordinator must observe closure even while an old native operation
     // is finishing. It still waits for close() before creating a new owner.
     notifyListeners();

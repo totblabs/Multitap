@@ -68,7 +68,8 @@ class ClientClipboardState {
                                 const flutter::EncodableMap& arguments, HWND owner);
   // Paste-pull. Pull: data (pullData), end (pullEnd) and failure (pullFail) of a range, pullShutdown, and the on-paste revision's pullAbort
   // (the user cancelled: blocked renders and the streams of the paste end), pullSupersede (a newer copy: blocked renders end) and pullRetire
-  // (the peer withdrew an offer: its readers fail); any thread.
+  // (the peer withdrew an offer: its readers fail); any thread. Of dropped files (file-drop-v1): keepDrop {offerId, token} makes them an
+  // offer, releaseDrop {offerId} ends it.
   void Pull(const std::string& method, const flutter::EncodableMap& arguments);
   // pullOpen / pullRead / pullDigest / pullClose: reading an offered file for the peer's paste; any thread, one at a time.
   // manifestWalk: the list of a deferred copy; any thread, beside the others and beside each other.
@@ -76,6 +77,9 @@ class ClientClipboardState {
   flutter::EncodableValue Serve(const std::string& method, const flutter::EncodableMap& arguments, HWND readWindow);
   std::vector<PullEvent> TakePullEvents();
   void SetPullNotify(std::function<void()> notify);
+  // Files dropped on the picture (file-drop-v1): kept until the session says which offer they are (keepDrop), the latest few. Returns
+  // what the session names them by; the paths themselves never leave this process's native side. Any thread.
+  int64_t HoldDrop(std::vector<std::filesystem::path> paths);
   void SetOwnSequenceSink(std::atomic<DWORD>* sink);
   // Whether the application window is in front: a small file offer of the peer refuses CF_HDROP meanwhile (PullOptions::refuseHdrop).
   void SetInFront(std::function<bool()> inFront);
@@ -115,6 +119,8 @@ class ClientClipboardChannel {
   void SetPullHandler(std::function<void(const PullEvent&)> handler);
   // On pull_message: hands the pending pull events to the handler (platform thread).
   void DeliverPullEvents();
+  // See ClientClipboardState::HoldDrop.
+  int64_t HoldDrop(std::vector<std::filesystem::path> paths);
  private:
   struct State; std::unique_ptr<State> state_;
 };

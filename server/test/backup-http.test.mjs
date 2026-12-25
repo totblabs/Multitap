@@ -129,6 +129,41 @@ test('only a signed-in administrator, from this site, with its CSRF token reache
   assert.equal((await a.call('/backup/export/' + made.info.id, 'GET')).status, 401);
 });
 
+test('the reminder: a server without a file says so, a file or an administrator\'s word ends it, a restored one counts its file and not the word', { skip: rootStorage }, async t => {
+  const a = await site(t); await a.login('ownera', password.a);
+  const reminder = async (from = a) => (await from.call('/server-info')).body.backup, set = body => a.call('/backup/elsewhere', 'PUT', body);
+  assert.deepEqual(await reminder(), { last: null, elsewhere: false }); assert.equal((await a.call('/backup')).body.export.elsewhere, false);
+  assert.equal((await a.call('/backup/elsewhere')).status, 405);
+  for (const body of [{}, { enabled: 'true' }, { enabled: 1 }]) assert.equal((await set(body)).code, 'invalid_backup_elsewhere');
+  assert.equal((await set({ enabled: true, more: 1 })).status, 400);
+  assert.equal((await a.call('/backup/elsewhere', 'PUT', { enabled: true }, { headers: { 'X-CSRF-Token': '' } })).code, 'csrf_required');
+  assert.deepEqual(await reminder(), { last: null, elsewhere: false }, 'nothing refused was kept');
+  assert.deepEqual((await set({ enabled: true })).body, { enabled: true }); assert.deepEqual((await set({ enabled: true })).body, { enabled: true });
+  assert.deepEqual(await reminder(), { last: null, elsewhere: true }); assert.equal((await a.call('/backup')).body.export.elsewhere, true);
+  // Made and never downloaded: the only copy is on this server and goes away by itself.
+  const phrases = { passphrase, passphraseConfirmation: passphrase };
+  assert.equal((await a.call('/backup/export', 'POST', { password: password.a, ...phrases })).status, 201);
+  assert.deepEqual(await reminder(), { last: null, elsewhere: true }, 'a file nobody took is no backup');
+  const made = await exported(t, a), record = () => JSON.parse(a.store.setting('backup_last_export'));
+  // The server hears of the last byte a moment after the browser has it.
+  for (let n = 0; n < 100 && record().saved === null; n++) await new Promise(resolve => setTimeout(resolve, 20));
+  assert.equal(record().saved, made.info.createdAt); assert.deepEqual(await reminder(), { last: made.info.createdAt, elsewhere: true });
+  // A newer one that stays on the server does not take the place of the one that left it, and a record of an older server counts as it did.
+  assert.equal((await a.call('/backup/export', 'POST', { password: password.a, ...phrases })).status, 201);
+  assert.equal((await reminder()).last, made.info.createdAt); assert.notEqual(record().at, made.info.createdAt);
+  const kept = a.store.setting('backup_last_export'); a.store.db.prepare("UPDATE settings SET value=? WHERE key='backup_last_export'").run(JSON.stringify({ at: '2026-01-02T03:04:05.000Z', size: 1, actor: 'ownera' }));
+  assert.equal((await reminder()).last, '2026-01-02T03:04:05.000Z'); a.store.db.prepare("UPDATE settings SET value=? WHERE key='backup_last_export'").run(kept);
+  const said = events(a.store).filter(event => event.startsWith('backup_elsewhere')); assert.deepEqual(said, ['backup_elsewhere_on'], 'a second press of the same is no second record');
+  // Put on another server: the file it came from is a file outside it; that the old server was backed up another way says nothing of this one.
+  const b = await site(t, { seed: 'b' }); await b.login('ownerb', password.b);
+  const uploaded = await b.upload(made.bytes), uploadId = uploaded.body.uploadId;
+  assert.equal((await b.call('/backup/restore/inspect', 'POST', { uploadId, passphrase })).status, 200);
+  const applied = await b.call('/backup/restore/apply', 'POST', { uploadId, password: password.b, confirm: true, restoreAccess: false }); assert.equal(applied.status, 202, JSON.stringify(applied.body));
+  await b.settled(); assert.equal((await b.login('ownera', password.a)).status, 200);
+  const after = await reminder(b); assert.equal(after.elsewhere, false); assert.equal(after.last, JSON.parse(b.store.setting('restore_last')).backup.createdAt);
+  assert.ok(events(b.store).includes('backup_elsewhere_on'), 'what was done on the old server stays in its history');
+});
+
 test('making a file asks for the password again, says who and how large, and keeps every secret out of records', { skip: rootStorage }, async t => {
   const a = await site(t); await a.login('ownera', password.a);
   const attempt = body => a.call('/backup/export', 'POST', body);
