@@ -3323,6 +3323,7 @@
   "dropCopyTo": "Copy to %1",
   "dropNeedsNewerHost": "Update the Host to drop files here",
   "dropNotAllowed": "Your administrator doesn’t allow sending files",
+  "dropAfterCopy": "Drop them once this copy is done",
   "dropPlaceTakesNoFiles": "This place doesn’t take files. Drop them on a folder or the desktop.",
   "couldntDropFiles": "Couldn’t drop the files. Try dropping them again.",
   "dropDesktopBusy": "The desktop is still busy. Try dropping them again in a moment.",

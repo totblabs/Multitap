@@ -11618,6 +11618,9 @@ class AppLocalizationsKo extends AppLocalizations {
   String get dropNotAllowed => '관리자가 파일 보내기를 허용하지 않았어요';
 
   @override
+  String get dropAfterCopy => '지금 하는 복사가 끝나면 놓을 수 있어요';
+
+  @override
   String get dropPlaceTakesNoFiles => '여기에는 파일을 놓을 수 없어요. 폴더나 바탕 화면에 놓아 주세요.';
 
   @override

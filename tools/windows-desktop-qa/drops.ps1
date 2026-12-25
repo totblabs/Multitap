@@ -94,7 +94,8 @@ function Push-Aside {
   $frame = [ProbeView]::Frame($w); if ($frame -notlike "-$($script:half),0 *") { throw "the window went to $frame" }; $frame
 }
 function Wait-Same([string]$wanted, [string]$found, [int]$seconds) {
-  $null = Wait-For "$wanted in $found" $seconds { [ProbeFiles]::Differences([ProbeFiles]::Tree($wanted), [ProbeFiles]::Tree($found)) -eq '' }; [int]((Get-Date) - $script:let).TotalMilliseconds
+  $end = (Get-Date).AddSeconds($seconds); while ($true) { $said = try { [ProbeFiles]::Differences([ProbeFiles]::Tree($wanted), [ProbeFiles]::Tree($found)) } catch { "$_" }; if (-not $said) { break }; if ((Get-Date) -gt $end) { throw "$wanted in $found after $seconds s: $said" }; Start-Sleep -Milliseconds 300 }
+  [int]((Get-Date) - $script:let).TotalMilliseconds
 }
 
 App-Step 'dropMake' {
@@ -105,6 +106,8 @@ App-Step 'dropMake' {
 } -Needed
 App-Step 'dropConnect' {
   $opened = Open-Desktop; Start-Sleep 1; Read-Room; $frame = Push-Aside
+  # The app's own list and the machine's console go down: a drop on the bare desktop has to meet the desktop.
+  [Windows.Automation.AutomationElement]::RootElement.FindAll([Windows.Automation.TreeScope]::Children, [Windows.Automation.Condition]::TrueCondition) | Where-Object { $_.Current.ClassName -in 'ConsoleWindowClass', 'CASCADIA_HOSTING_WINDOW_CLASS' -or ($_.Current.ClassName -eq 'MULTITAP_CLIENT_WINDOW' -and $_.Current.Name -eq 'Multitap') } | ForEach-Object { [void][ProbeView]::ShowWindow([IntPtr]$_.Current.NativeWindowHandle, 7) }
   $x = $script:half; $w = $room.Width - $x; $script:source = Open-Folder $drag $x 0 $w ([int]($room.Height * 0.4)); $script:target = Open-Folder "$into\open" $x ([int]($room.Height * 0.41)) $w ([int]($room.Height * 0.4)); Rest-Mouse; Start-Sleep 2
   $explorer = Get-Process explorer | Select-Object -First 1; $worker = @(Get-Process MultitapHost | ForEach-Object { "$($_.SessionId):$([ProbeDrag]::Level($_.Id))" }) -join ' '
   [ordered]@{ readyMs = $opened.readyMs; screen = "$($room.Width)x$($room.Height)"; app = $frame; levels = "Explorer $([ProbeDrag]::Level($explorer.Id)), app $([ProbeDrag]::Level(@(App-Ids)[0])), Host $worker, this $([ProbeDrag]::Level($PID))" }
@@ -125,13 +128,16 @@ Drop-Step 'dropIcon' {
   Drop-On (Item-Place $script:source "$korean.txt") (Item-Place $script:target 'into here') 'drop-icon'; $said = Host-Said 15 20
   $null = Wait-For 'the file in the inner folder' 20 { (Test-Path "$into\icon\into here\$korean.txt") -and [ProbeFiles]::Hash("$into\icon\into here\$korean.txt") -eq [ProbeFiles]::Hash("$drag\$korean.txt") }; if (Test-Path "$into\icon\$korean.txt") { throw 'the file went into the outer folder' }; $said
 }
-# Explorer copies the folder in the background; the next drop comes while it does. Both have to arrive whole.
+# While a copy runs the app covers the picture and takes no files (the picture drop-while-second shows the words beside the
+# pointer). The copy goes on to its end, and the next drop works.
 Drop-Step 'dropWhileCopying' {
   Drop-On (Item-Place $script:source 'all') (Free-Place $script:target) 'drop-while-first'; $null = Host-Said 15 30; $letFirst = $script:let
-  Drop-On (Item-Place $script:source 'one.txt') (Free-Place $script:target) 'drop-while-second'; $after = [int]($script:let - $letFirst).TotalMilliseconds
-  $there = @(Get-ChildItem "$into\icon\all" -Recurse -File -ErrorAction SilentlyContinue).Count; $said = Host-Said 15 30
-  $null = Wait-For 'the second file in the folder' 60 { (Test-Path "$into\icon\one.txt") -and [ProbeFiles]::Hash("$into\icon\one.txt") -eq [ProbeFiles]::Hash("$drag\one.txt") }; $said.thereMs = [int]((Get-Date) - $script:let).TotalMilliseconds
-  $said.wholeMs = Wait-Same "$drag\all" "$into\icon\all" 180; $said.afterMs = $after; $said.filesThere = $there; $said
+  Drop-On (Item-Place $script:source 'one.txt') (Free-Place $script:target) 'drop-while-second'; $after = [int]($script:let - $letFirst).TotalMilliseconds; $second = $script:let
+  $there = @(Get-ChildItem "$into\icon\all" -Recurse -File -ErrorAction SilentlyContinue).Count; if ($there -ge 303) { throw 'the first copy was over before the second drop' }
+  $script:let = $letFirst; $whole = Wait-Same "$drag\all" "$into\icon\all" 180; $rows = @(Drop-Rows $second); if ($rows.Count) { throw "the drop during the copy went to the desktop: stage $($rows[0].values.stage)" }; Start-Sleep 2
+  if (Test-Path "$into\icon\one.txt") { throw 'the file of the drop during the copy is there' }; Drop-On (Item-Place $script:source 'one.txt') (Free-Place $script:target) 'drop-while-after'; $said = Host-Said 15 30
+  $null = Wait-For 'the file in the folder after the copy' 60 { (Test-Path "$into\icon\one.txt") -and [ProbeFiles]::Hash("$into\icon\one.txt") -eq [ProbeFiles]::Hash("$drag\one.txt") }; $said.thereMs = [int]((Get-Date) - $script:let).TotalMilliseconds
+  $said.wholeMs = $whole; $said.afterMs = $after; $said.filesThere = $there; $said
 }
 Drop-Step 'dropDesktop' {
   $bare = @([int]($script:half + ($room.Width - $script:half) * 0.5), [int]($room.Height * 0.88)); $desk = Join-Path ([Environment]::GetFolderPath('Desktop')) 'one.txt'; if (Test-Path $desk) { Remove-Item $desk }
@@ -165,7 +171,7 @@ Drop-Step 'dropAfterCut' {
   Remove-Item "$into\icon\*.txt" -ErrorAction SilentlyContinue; Drop-On (Item-Place $script:source 'one.txt') (Free-Place $script:target) 'drop-after-cut'; $said = Host-Said 15 20; $null = Wait-For 'the file in the folder' 20 { Test-Path "$into\icon\one.txt" }; $said
 }
 App-Step 'dropEnd' {
-  foreach ($w in $script:source, $script:target) { if ($w) { [void][ProbeView]::PostMessage($w, 0x10, [IntPtr]::Zero, [IntPtr]::Zero) } }; $w = Session-Window; [void][ProbeView]::SetWindowPos($w, [IntPtr]::Zero, 0, 0, 0, 0, 0x15); Start-Sleep 1; Close-Desktop
+  foreach ($w in $script:source, $script:target) { if ($w) { [void][ProbeView]::PostMessage($w, 0x10, [IntPtr]::Zero, [IntPtr]::Zero) } }; $w = Session-Window; [void][ProbeView]::SetWindowPos($w, [IntPtr]::Zero, 0, 0, 0, 0, 0x15); Start-Sleep 1; Close-Desktop -Click
   # What the app wrote down: every drop, with its answer (stage 2 taken, 3 refused) and how long the answer took.
   $rows = Wait-For 'the drops in the app''s own record' 90 { $v = App-Drops $began; if ($v.Count -ge 8) { ,$v } }; (@($rows | ForEach-Object { "$($_.values.stage) in $($_.values.elapsedMs) ms" }) -join ', ')
 }

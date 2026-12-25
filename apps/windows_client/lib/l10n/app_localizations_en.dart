@@ -12476,6 +12476,9 @@ class AppLocalizationsEn extends AppLocalizations {
   String get dropNotAllowed => 'Your administrator doesn’t allow sending files';
 
   @override
+  String get dropAfterCopy => 'Drop them once this copy is done';
+
+  @override
   String get dropPlaceTakesNoFiles =>
       'This place doesn’t take files. Drop them on a folder or the desktop.';
 

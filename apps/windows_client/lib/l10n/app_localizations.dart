@@ -20073,6 +20073,12 @@ abstract class AppLocalizations {
   /// **'관리자가 파일 보내기를 허용하지 않았어요'**
   String get dropNotAllowed;
 
+  /// No description provided for @dropAfterCopy.
+  ///
+  /// In ko, this message translates to:
+  /// **'지금 하는 복사가 끝나면 놓을 수 있어요'**
+  String get dropAfterCopy;
+
   /// No description provided for @dropPlaceTakesNoFiles.
   ///
   /// In ko, this message translates to:

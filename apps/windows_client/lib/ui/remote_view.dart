@@ -4856,9 +4856,12 @@ class _RemoteViewState extends State<RemoteView>
   @override
   FileDropAnswer filesOver(Offset place) {
     final clipboard = _session?.clipboard;
-    if (clipboard == null || !clipboard.ready || _picturePoint(place) == null) {
-      return const FileDropAnswer.no();
+    if (clipboard == null || !clipboard.ready) return const FileDropAnswer.no();
+    // A file copy that runs covers the picture until it is done.
+    if (_connected && _transferBlocked) {
+      return FileDropAnswer.no(l10n.dropAfterCopy);
     }
+    if (_picturePoint(place) == null) return const FileDropAnswer.no();
     if (!clipboard.takesDrops) return FileDropAnswer.no(l10n.dropNeedsNewerHost);
     if (!clipboard.filesToRemote) return FileDropAnswer.no(l10n.dropNotAllowed);
     return FileDropAnswer.copy(l10n.dropCopyTo, _machine.name);
