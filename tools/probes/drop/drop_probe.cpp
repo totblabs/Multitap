@@ -75,7 +75,7 @@ static void button(bool down) { INPUT i{}; i.type = INPUT_MOUSE; i.mi.dwFlags = 
 static std::string name(HWND w) { wchar_t c[128]{}; GetClassNameW(w, c, 128); std::string s; for (wchar_t* p = c; *p; ++p) s += char(*p); return s; }
 // how: 0 nothing but DoDragDrop, 1 a mouse move of one pixel while it runs, 2 a window of ours under the cursor takes a real press first
 static bool drop(const char* where, int how, POINT at, const std::vector<File>& files, const std::function<bool()>& arrived) {
-  move(at.x, at.y); Sleep(150); ShowWindow(FindWindowW(L"CASCADIA_HOSTING_WINDOW_CLASS", nullptr), SW_HIDE); POINT now{}; GetCursorPos(&now); HWND under = WindowFromPoint(now);
+  move(at.x, at.y); Sleep(150); for (const wchar_t* console : {L"CASCADIA_HOSTING_WINDOW_CLASS", L"ConsoleWindowClass"}) for (int i = 0; i < 5; ++i) { HWND w = FindWindowExW(nullptr, nullptr, console, nullptr); while (w && !IsWindowVisible(w)) w = FindWindowExW(nullptr, w, console, nullptr); if (!w) break; ShowWindow(w, SW_HIDE); Sleep(100); } POINT now{}; GetCursorPos(&now); HWND under = WindowFromPoint(now);
   auto* data = new Data(files); Source source; source.needed = how == 0 ? 1 : 2; HWND own = nullptr;
   if (how == 2) { own = CreateWindowExW(WS_EX_TOOLWINDOW | WS_EX_TOPMOST | WS_EX_LAYERED | WS_EX_NOACTIVATE, L"STATIC", L"drag", WS_POPUP, now.x - 8, now.y - 8, 16, 16, nullptr, nullptr, GetModuleHandleW(nullptr), nullptr); SetLayeredWindowAttributes(own, 0, 1, LWA_ALPHA); ShowWindow(own, SW_SHOWNOACTIVATE); pump(60, [] { return false; }); button(true); pump(60, [] { return false; }); ShowWindow(own, SW_HIDE); }
   std::atomic<bool> running{true};
