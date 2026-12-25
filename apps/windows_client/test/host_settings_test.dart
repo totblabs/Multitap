@@ -825,15 +825,17 @@ void main() {
   testWidgets('An old ACK ages out while a slow status process stays single', (
     t,
   ) async {
+    // The age counts on by the real clock (30 s is old): two seconds for a slow
+    // machine to open the page, then the same two seconds waited for.
     final api = FakeHostSettings(registered: true)
-      ..statusOverrides = {'broker': brokerEvidence(age: 29.9)};
+      ..statusOverrides = {'broker': brokerEvidence(age: 28)};
     await open(t, api);
     expect(serverLine(t), confirmed);
     final delayed = Completer<Map<String, dynamic>>();
     api.nextStatus = delayed;
     await t.pump(const Duration(seconds: 3));
     await t.runAsync(
-      () => Future<void>.delayed(const Duration(milliseconds: 150)),
+      () => Future<void>.delayed(const Duration(milliseconds: 2050)),
     );
     await t.pump(const Duration(seconds: 3));
     await t.pump();
