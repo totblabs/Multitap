@@ -150,6 +150,7 @@ class ClipboardTransferController extends ChangeNotifier {
     this.onFailureWithoutCard,
     this.remoteName = 'VM',
     this.pasteTargets,
+    this.pasteHeld,
     this.showAfter = const Duration(milliseconds: 700),
     this.textShowAfter = const Duration(milliseconds: 1500),
     this.doneFor = const Duration(seconds: 4),
@@ -199,6 +200,11 @@ class ClipboardTransferController extends ChangeNotifier {
   /// Where a paste on this PC goes (Windows); null shows no folder.
   final PasteTargetProbe? pasteTargets;
 
+  /// The view's input still keeps that Ctrl+V for the desktop. It gives it up after 30 s, and when the picture loses the keyboard;
+  /// the copy itself may go on after that. The view tells of a change through [pasteHeldChanged].
+  final bool Function()? pasteHeld;
+  void pasteHeldChanged() => _syncInteraction();
+
   /// How long 옮겼어요 stays: [doneFor], or [openFor] when it offers 폴더 열기.
   final Duration showAfter,
       textShowAfter,
@@ -244,21 +250,51 @@ class ClipboardTransferController extends ChangeNotifier {
   TransferCardView get view => _view;
   TransferPhase get phase => _view.phase;
 
-  /// A file paste is actually in progress. Announcing a copy, silent text and
-  /// images do not lock the remote view. This includes the short notice delay.
+  /// Files that somebody waits for are being copied. Announcing a copy, silent
+  /// text and images do not count. The desktop stays usable meanwhile; what
+  /// would end the connection, and the copy with it, waits.
+  bool get copying => _copying;
+  bool _copying = false;
+
+  /// The paste itself is still held: its Ctrl+V reaches the desktop only once
+  /// the copy is there, and what is typed or clicked until then must not come
+  /// before it. It is kept in order and sent after it ([RemoteInputGate]); once
+  /// that takes long enough for the card, the view is covered instead, so that
+  /// nothing piles up unseen. With the paste sent, the view is free again.
   bool get blocksInteraction => _blocksInteraction;
   bool _blocksInteraction = false;
 
+  /// The paste is held for [showAfter] already. Counted from the paste, not
+  /// from the card: one that goes out at once never covers the view, also
+  /// while the card of an earlier copy stands.
+  bool _heldLong = false;
+  Timer? _heldTimer;
+
   void _syncInteraction() {
+    if (_disposed ||
+        !clipboard.holdingPaste ||
+        !(pasteHeld?.call() ?? true)) {
+      _heldTimer?.cancel();
+      _heldTimer = null;
+      _heldLong = false;
+    } else {
+      _heldTimer ??= Timer(showAfter, () {
+        _heldLong = true;
+        _syncInteraction();
+      });
+    }
     final format = clipboard.progress?.format ?? _format;
-    final next =
+    final copying =
         !_disposed &&
         !clipboard.closed &&
         clipboard.transferring &&
         clipboard.userWaiting &&
         (format == 'files' || format == 'tree');
-    if (next == _blocksInteraction) return;
-    _blocksInteraction = next;
+    final blocks =
+        copying && _heldLong && _view.phase == TransferPhase.running;
+    if (copying == _copying && blocks == _blocksInteraction) return;
+    _copying = copying;
+    _blocksInteraction = blocks;
     notifyListeners();
   }
 
@@ -318,7 +354,7 @@ class ClipboardTransferController extends ChangeNotifier {
   /// transfer ends (and then says 취소했어요 briefly, without any error notice).
   void cancel() {
     if (_disposed ||
-        (_view.phase != TransferPhase.running && !blocksInteraction) ||
+        (_view.phase != TransferPhase.running && !copying) ||
         _view.cancelling) {
       return;
     }
@@ -485,11 +521,12 @@ class ClipboardTransferController extends ChangeNotifier {
       notifyListeners();
       _push();
     }
+    _syncInteraction();
     _lookForDestination();
   }
 
   String get _route => '$remoteName → PC';
-  String get _routeOut => 'PC → $remoteName';
+  String _routeOut(ClipboardProgress progress) => '${progress.from ?? 'PC'} → $remoteName';
 
   TransferCardView _compose(ClipboardProgress? progress) {
     final cancelling = _view.cancelling || _userCancelled;
@@ -562,7 +599,7 @@ class ClipboardTransferController extends ChangeNotifier {
       phase: TransferPhase.running,
       stage: stage,
       sending: progress.sending,
-      title: progress.sending ? _routeOut : _route,
+      title: progress.sending ? _routeOut(progress) : _route,
       subtitle: [?destination?.name, if (what.isNotEmpty) what].join(' · '),
       name: textual || !files ? null : progress.fileName,
       detail: detail,
@@ -626,7 +663,7 @@ class ClipboardTransferController extends ChangeNotifier {
       subtitle: destination != null
           ? l10n.inLabel(destination.name)
           : [
-              if (last != null) last.sending ? _routeOut : _route,
+              if (last != null) last.sending ? _routeOut(last) : _route,
               if (what.isNotEmpty) what,
             ].join(' · '),
       destination: destination,
@@ -676,7 +713,7 @@ class ClipboardTransferController extends ChangeNotifier {
         phase: TransferPhase.cancelled,
         sending: last?.sending ?? false,
         title: l10n.transferCanceled,
-        subtitle: last == null ? '' : (last.sending ? _routeOut : _route),
+        subtitle: last == null ? '' : (last.sending ? _routeOut(last) : _route),
       );
       _collapsed = false;
       _fading = false;
@@ -830,6 +867,7 @@ class ClipboardTransferController extends ChangeNotifier {
     if (_disposed) return;
     _disposed = true;
     clipboard.removeListener(_onSession);
+    _heldTimer?.cancel();
     _showTimer?.cancel();
     _sampleTimer?.cancel();
     _doneTimer?.cancel();
@@ -855,8 +893,9 @@ class ClipboardTransferController extends ChangeNotifier {
   }
 }
 
-/// A centered file-transfer surface. Its barrier covers the whole remote view,
-/// while a spanning view keeps the card on its primary monitor.
+/// Where a file transfer shows. While its paste is still held the card stands in the middle and a barrier covers the whole remote
+/// view (a spanning view keeps the card on its primary monitor). Once the paste is sent the card moves to the lower right corner,
+/// above the desktop's taskbar, and the desktop is free.
 class ClipboardTransferOverlay extends StatelessWidget {
   const ClipboardTransferOverlay({
     super.key,
@@ -882,9 +921,12 @@ class ClipboardTransferOverlay extends StatelessWidget {
           controller.phase != TransferPhase.hidden &&
           !controller.view.suppressed;
       if (!blocking && !visible) return const SizedBox.shrink();
-      Widget card = Center(
+      Widget card = Align(
+        alignment: blocking ? Alignment.center : Alignment.bottomRight,
         child: Padding(
-          padding: const EdgeInsets.all(24),
+          padding: blocking
+              ? const EdgeInsets.all(24)
+              : const EdgeInsets.fromLTRB(16, 16, 16, 64),
           child: FocusScope(
             autofocus: blocking && requestFocus,
             onKeyEvent: (_, event) {
@@ -897,8 +939,9 @@ class ClipboardTransferOverlay extends StatelessWidget {
               return KeyEventResult.ignored;
             },
             child: SingleChildScrollView(
-              child:
-                  blocking &&
+              child: MouseRegion(
+                cursor: SystemMouseCursors.basic,
+                child: blocking &&
                       (controller.phase == TransferPhase.hidden ||
                           controller.view.suppressed)
                   ? Listener(
@@ -938,10 +981,11 @@ class ClipboardTransferOverlay extends StatelessWidget {
                   : ClipboardTransferCard(
                       controller: controller,
                       dark: dark,
-                      maxWidth: 420,
-                      modal: true,
+                      maxWidth: blocking ? 420 : 360,
+                      modal: blocking,
                       onInteract: onInteract,
                     ),
+              ),
             ),
           ),
         ),

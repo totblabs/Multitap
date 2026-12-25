@@ -32,6 +32,9 @@ import { compareReleaseVersions } from './downloads.mjs';
 // - Virtual machines only. A local PC has a person in front of it whom the
 //   broker cannot see; its Host is updated by an administrator or its user.
 //
+// Which desktops it takes on once their Host is back (`later`): the desktop list
+// marks them (hostUpdate.auto), so that nobody turns a desktop on only for this.
+//
 // What was asked and how it ended is in the audit log like every other Host
 // update (host_update_requested ...:auto, actor "server"). The round's own
 // bookkeeping is one settings row, kept so that a restart of the broker
@@ -72,6 +75,8 @@ export class HostAutoUpdates {
     this.proofSince = this.round.spent && !this.round.proven ? this.startedAt : null;
     // The first desktop while its request has ended without an answer: { id, since }.
     this.unsure = null;
+    // The desktops without their Host that are this module's once it is back, as of the last look.
+    this.away = new Set();
     // Turned on by a person since the last look: a catalogue older than the round is taken as it is.
     this.adopt = false;
     // Every state of its own requests, at the moment it is taken (a look every tickMs would miss what a person's next request replaces).
@@ -80,6 +85,8 @@ export class HostAutoUpdates {
   }
   close() { this.closed = true; clearInterval(this.timer); if (this.pending) clearImmediate(this.pending); this.updates.watchers.delete(this.hook); }
   enabled() { try { return this.relay.store.setting(hostAutoUpdateSetting) === '1'; } catch { return false; } }
+  // Without its Host now, and asked by this module when it is back with an older version. (Which one it runs is not known before.)
+  later(desktopId) { return this.away.has(desktopId) && !this.round.stopped && this.enabled(); }
   // A connection, a console or a power action on the desktop, told when it happens (a look every tickMs misses a short one).
   used(desktopId) { if (typeof desktopId === 'string') this.usedAt.set(desktopId, this.now()); }
   async setEnabled(enabled, actor) {
@@ -201,7 +208,7 @@ export class HostAutoUpdates {
     // Nothing published: nothing to do. A catalogue that names an older Host than the one this round is about (a file
     // that is being replaced, or a server set back): the round stays, until a person turns the switch off and on.
     const behind = !!latest && !!this.round.version && compareReleaseVersions(latest.version, this.round.version) < 0;
-    if (!latest || (behind && !adopt)) { this.last = latest ? { state: 'behind', version: latest.version } : { state: 'none' }; if (before !== JSON.stringify(this.last)) this.changed(); return; }
+    if (!latest || (behind && !adopt)) { this.away.clear(); this.last = latest ? { state: 'behind', version: latest.version } : { state: 'none' }; if (before !== JSON.stringify(this.last)) this.changed(); return; }
     let dirty = false;
     if (this.round.version !== latest.version) { this.round = fresh(latest.version); this.mine.clear(); this.began.clear(); this.unsure = null; this.proofSince = null; dirty = true; }
     const round = this.round;
@@ -260,6 +267,7 @@ export class HostAutoUpdates {
       if (failure && !(failure instanceof HttpError)) { if (dirty) this.save(); throw failure; }
     }
     if (dirty) this.save();
+    this.away = new Set([...vms].filter(id => desktops[id] && !desktops[id].connected && !(id in round.open) && !failed.has(id) && !refused(id) && (round.tries[id] ?? 0) < this.tries));
     // remaining: still to be asked. needsPerson: connected with an older Host and not this module's any more.
     const open = count(), left = due(), remaining = left.filter(id => !(id in round.open)).length, needsPerson = [...vms].filter(id => desktops[id]?.newer).length - left.length;
     const state = round.stopped ? 'stopped' : open ? (round.proven ? 'updating' : 'first') : !round.proven && round.first && round.spent ? 'checking' : remaining ? 'waiting' : 'current';

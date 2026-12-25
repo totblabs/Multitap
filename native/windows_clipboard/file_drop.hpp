@@ -17,7 +17,7 @@
 
 namespace multitap::clipboard {
 enum class DropResult {
-  taken,      // the target took it (a target that copies in the background is still reading)
+  taken,      // the target says it took it (a target that copies in the background is still reading, one that saves nothing never will)
   refused,    // nothing at the point takes it, or the point cannot be reached (another window lies above every window of ours)
   busy,       // somebody is using the mouse of this desktop: a button is held (a drag), or the pointer does not stay where it is put
   cancelled,  // `cancelled` said so, or Escape

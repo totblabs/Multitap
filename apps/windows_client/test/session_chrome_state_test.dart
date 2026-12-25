@@ -276,6 +276,11 @@ class _FileClipboard extends ClipboardSession {
         sessionId: 'chrome-qa',
       );
   bool running = false;
+  void finishFiles() {
+    running = false;
+    notifyListeners();
+  }
+
   @override
   bool get busy => running;
   @override
@@ -303,6 +308,8 @@ class _PreparingClipboard extends _FileClipboard {
   bool get canSend => true;
   @override
   bool get userWaiting => waiting;
+  @override
+  bool get holdingPaste => waiting;
   @override
   Future<bool> preparePaste() async {
     waiting = true;
@@ -356,7 +363,7 @@ void main() {
           'vk': 0x56,
           'down': true,
         });
-        await tester.pump();
+        await tester.pump(const Duration(milliseconds: 800));
         expect(stream.session.preparingClipboardPaste, isTrue);
         expect(stream.session.clipboardTransferBlocked, isTrue);
         stream.media.events.add(
@@ -383,7 +390,7 @@ void main() {
   }
 
   testWidgets(
-    'a copy covers an already open close confirmation and a late answer cannot close its session',
+    'a copy that starts under an open close confirmation keeps its session, whatever is answered late',
     (tester) async {
       final stream = _Stream(viewport: false);
       var closes = 0;
@@ -409,16 +416,16 @@ void main() {
         await tester.pump();
         await tester.pump(const Duration(milliseconds: 800));
         await tester.pump();
+        // The question took the keyboard, so no Ctrl+V is held: no cover.
         expect(
           find.byKey(const Key('clipboard-transfer-barrier')),
-          findsOneWidget,
+          findsNothing,
         );
-        await tester.tap(find.text('연결 끊기'), warnIfMissed: false);
+        await tester.tap(find.text('연결 끊기'));
         await tester.pump();
-        expect(closes, 0);
-        Navigator.of(tester.element(confirmation)).pop(true);
-        await tester.pump();
-        await tester.pump();
+        await tester.pump(const Duration(milliseconds: 300));
+        expect(confirmation, findsNothing);
+        expect(find.text('파일 복사 중이에요. 복사를 취소한 뒤 연결을 끊으세요.'), findsOneWidget);
         expect(
           closes,
           0,
@@ -429,6 +436,106 @@ void main() {
         await tester.tap(find.byKey(const Key('clipboard-cancel')));
         await tester.pump();
         expect(clipboard.cancels, 1);
+      } finally {
+        await _unmount(tester, [stream]);
+      }
+    },
+  );
+
+  testWidgets(
+    'the cover goes with the paste it keeps: a paste given up leaves the desktop usable while the copy goes on',
+    (tester) async {
+      final stream = _Stream(viewport: false);
+      await _mount(tester, stream, mode: SessionDisplayMode.windowed);
+      try {
+        await stream.firstFrame(tester);
+        final clipboard = _PreparingClipboard()..running = true;
+        stream.session.clipboard = clipboard;
+        stream.session.notifyListeners();
+        await tester.pump();
+        await tester.tap(find.byKey(const Key('remote-image-bounds')));
+        await tester.pump();
+        for (final vk in [0x11, 0x56]) {
+          stream.media.events.add({
+            'type': 'input',
+            'event': 'key',
+            'vk': vk,
+            'down': true,
+          });
+        }
+        await tester.pump(const Duration(milliseconds: 800));
+        await tester.pump();
+        const cover = Key('clipboard-transfer-barrier');
+        expect(find.byKey(cover), findsOneWidget);
+        // The gate waits 30 s; the copy (and its card) goes on after that.
+        await tester.pump(const Duration(seconds: 30));
+        await tester.pump();
+        await tester.pump();
+        expect(clipboard.holdingPaste, isTrue);
+        expect(stream.session.preparingClipboardPaste, isFalse);
+        expect(stream.session.clipboardTransferBlocked, isFalse);
+        expect(find.byKey(cover), findsNothing);
+        expect(find.byKey(const Key('clipboard-transfer')), findsOneWidget);
+        stream.socket.sent.clear();
+        stream.media.events.add({
+          'type': 'input',
+          'event': 'key',
+          'vk': 0x42,
+          'down': true,
+        });
+        await tester.pump();
+        expect(
+          stream.socket.sent.where((e) => e['event'] == 'key').map((e) => e['vk']),
+          [0x42],
+        );
+        clipboard.finish();
+        await tester.pump();
+      } finally {
+        await _unmount(tester, [stream]);
+      }
+    },
+  );
+
+  testWidgets(
+    'while files are copied the picture settings and a new connection wait, and say so',
+    (tester) async {
+      final stream = _Stream(viewport: false);
+      final actions = SessionWindowActions(closeWindow: () async {});
+      var reconnects = 0;
+      await _mount(
+        tester,
+        stream,
+        mode: SessionDisplayMode.windowed,
+        windowActions: actions,
+        onReconnect: (_) async {
+          reconnects++;
+          return stream.session;
+        },
+      );
+      try {
+        await stream.firstFrame(tester);
+        final clipboard = _FileClipboard()..running = true;
+        stream.session.clipboard = clipboard;
+        stream.session.notifyListeners();
+        await tester.pump(const Duration(milliseconds: 800));
+        await tester.pump();
+        expect(find.byKey(const Key('clipboard-transfer-barrier')), findsNothing);
+        await _openBar(tester);
+        await tester.tap(find.byKey(_settings));
+        await _popup(tester);
+        await tester.tap(_row('remote-stream-settings'));
+        await _popup(tester);
+        expect(find.text('파일 복사 중이에요. 끝난 뒤 다시 시도하세요.'), findsOneWidget);
+        expect(find.byKey(const Key('stream-settings-panel')), findsNothing);
+        unawaited(actions.requestClose());
+        await _popup(tester);
+        expect(find.text('연결을 끊을까요?'), findsNothing);
+        expect(reconnects, 0);
+        clipboard.finishFiles();
+        await tester.pump(const Duration(seconds: 1));
+        unawaited(actions.requestClose());
+        await _popup(tester);
+        expect(find.text('연결을 끊을까요?'), findsOneWidget);
       } finally {
         await _unmount(tester, [stream]);
       }
@@ -495,10 +602,28 @@ void main() {
         );
         expect(keys.any((e) => e['vk'] == 0x41), isFalse);
         expect(stream.session.preparingClipboardPaste, isFalse);
-        expect(stream.session.captured, isFalse);
+        expect(
+          stream.session.captured,
+          isTrue,
+          reason: 'typing goes on after the paste without a click',
+        );
         expect(
           find.byKey(const Key('clipboard-transfer-barrier')),
           findsNothing,
+        );
+        stream.socket.sent.clear();
+        stream.media.events.add({
+          'type': 'input',
+          'event': 'key',
+          'vk': 0x42,
+          'down': true,
+        });
+        await tester.pump();
+        expect(
+          stream.socket.sent.where(
+            (e) => e['type'] == 'input' && e['event'] == 'key',
+          ).map((e) => e['vk']),
+          [0x42],
         );
       } finally {
         await _unmount(tester, [stream]);

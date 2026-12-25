@@ -30,6 +30,7 @@ HostUpdateState bulkState({
   bool sessionActive = false,
   HostUpdateOperation? operation,
   bool batch = false,
+  bool auto = false,
 }) => HostUpdateState(
   present: present,
   connected: connected,
@@ -41,6 +42,7 @@ HostUpdateState bulkState({
   sessionActive: sessionActive,
   operation: operation,
   batch: batch,
+  auto: auto,
 );
 HostUpdateOperation bulkOperation(
   String status, {
@@ -321,6 +323,25 @@ void main() {
       await bulkTick();
       c.dispose();
     }
+  });
+
+  test('A desktop without its Host says that the server updates it later', () {
+    final c = bulkController(FakeBulkApi(), [
+      bulkMachine('pve-149'),
+      bulkMachine('pve-170', state: bulkState(connected: false, auto: true)),
+    ]);
+    expect(c.rows.last.eligible, isFalse);
+    expect(c.rows.last.stage, '대상 아님');
+    expect(c.rows.last.message, 'Host 오프라인 · 켜지면 서버가 알아서 업데이트해요');
+    c.dispose();
+
+    HostUpdateState read(Map<String, Object?> more) =>
+        HostUpdateState.fromJson({'protocol': hostUpdateProtocol, ...more});
+    expect(read({'connected': false, 'auto': true}).auto, isTrue);
+    expect(read({'connected': false}).auto, isFalse);
+    expect(read({'connected': false, 'auto': 'yes'}).auto, isFalse);
+    // Only a desktop whose Host is away is described by it.
+    expect(read({'connected': true, 'auto': true}).auto, isFalse);
   });
 
   test('Each requested Host shows a short stage and the batch ends with a result summary', () async {

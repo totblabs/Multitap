@@ -14,8 +14,9 @@
 
 namespace multitap::clipboard {
 // ---- Hard bounds of the profile -------------------------------------------------------------------------
-// Offers kept by the offering peer (and the relay) per direction: the latest two.
-inline constexpr size_t maxLiveOffers = 2;
+// Offers kept by the offering peer (and the relay) per direction: the latest two, and up to maxPastingOffers while pastes are reading
+// every older one.
+inline constexpr size_t maxLiveOffers = 2, maxPastingOffers = 4;
 // Sets of files dropped on the desktop's picture (file-drop-v1): the desktop has the latest four at work at once, each on a thread of
 // its own. The PC and the relay keep more, so the desktop alone decides which one is over.
 inline constexpr size_t maxLiveDrops = 4, maxKeptDrops = 8;
@@ -65,8 +66,13 @@ bool shouldOffer(const TreeScan& scan, bool onPaste = false);
 // The manifest of a pull offer plus the identity of every file at copy time: volume serial, file ID, size and
 // last write time. Files are opened lazily, only when a pull reads them, and a file that no longer matches fails
 // that item with clipboard_selected_file_changed.
+class PullOffer;
 class SourceOffer {
  public:
+  // The offer of a copy of another remote desktop that this process published on its own clipboard (desktop-copy-v1): its entries are the
+  // other offer's, and a reader asks the other desktop for the bytes as a paste on this PC would. Nothing of it is kept on this PC. The
+  // other offer must have its list already (PullOffer::awaitListFor); it lives as long as this one.
+  static std::unique_ptr<SourceOffer> fromOffer(const std::string& id, std::shared_ptr<PullOffer> source);
   // The offer of an already walked tree (the caller decided with shouldOffer).
   static std::unique_ptr<SourceOffer> fromScan(const std::string& id, TreeScan scan);
   // The same, calling `progress` with the number of entries recorded so far every 256 entries (it may throw to abort): recording opens
@@ -90,6 +96,8 @@ class SourceOffer {
   int64_t mtimeMs(size_t entry) const;
   size_t tops() const; size_t skipped() const; uint64_t totalBytes() const;
   size_t fileCount() const;
+  // The other desktop's offer this one passes on (fromOffer); empty for a copy of this PC.
+  const std::shared_ptr<PullOffer>& source() const;
   // The copied paths themselves (what CF_HDROP named), for the "still the same copy" check of sameSelection.
   const std::vector<std::filesystem::path>& selection() const;
   // The entry (index into items()) of file ordinal `ordinal`, and the size of that file.
@@ -108,6 +116,9 @@ class SourceOffer {
     // SHA-256 (hex) of the bytes handed out by this reader; needs position() == size(). Re-checks that the file is
     // still the one that was offered (clipboard_selected_file_changed).
     std::string digest();
+    // Asked while next() waits for another desktop's bytes (fromOffer): true ends the wait with clipboard_cancelled. Files of this PC
+    // are never waited for. Set before the first next().
+    void stopWhen(std::function<bool()> stopped);
    private:
     friend class SourceOffer;
     Reader();
@@ -135,7 +146,7 @@ inline constexpr uint64_t eagerManifestBytes = hdropCompatBytes;
 inline constexpr std::chrono::milliseconds manifestIdle{30000};
 inline constexpr std::chrono::milliseconds manifestProgressEvery{1000};
 
-// The latest maxLiveOffers offers of one peer, oldest dropped first; ends with the session.
+// The latest maxLiveOffers offers of one peer, the oldest that no paste is reading dropped first; ends with the session.
 //
 // A paste in progress keeps its offer (RDP keeps clipboard data locked for a
 // paste the same way): an offer that served a range within pasteHold is "pasting". A newer copy does not
@@ -163,9 +174,12 @@ class OfferRegistry {
   // Files dropped on the desktop's picture (file-drop-v1): a deferred copy that never was on the clipboard. Neither a copy made meanwhile
   // nor the number of copies ends it (dropIdle and the copies' bound pass it over); the latest maxKeptDrops are kept.
   void addDropped(const std::string& id, std::vector<std::filesystem::path> paths, const std::string& scope = {});
+  // A copy of another desktop's whose list is not here yet (SourceOffer::fromOffer): the paste asks the other desktop for it first.
+  void addRelayed(const std::string& id, std::shared_ptr<PullOffer> source, DWORD sequence, const std::string& scope = {});
   // `listed`: the offer walked for an earlier request of this copy (null while it has no list yet). `selection` is empty for virtual files.
-  // `dropped`: it does not depend on what the clipboard holds (addDropped).
-  struct Deferred { std::vector<std::filesystem::path> selection; DWORD sequence = 0; std::shared_ptr<SourceOffer> listed; bool dropped = false; bool virtualFiles() const { return selection.empty(); } };
+  // `dropped`: it does not depend on what the clipboard holds (addDropped). `relayed`: another desktop's copy (addRelayed).
+  struct Deferred { std::vector<std::filesystem::path> selection; DWORD sequence = 0; std::shared_ptr<SourceOffer> listed; bool dropped = false;
+                    std::shared_ptr<PullOffer> relayed; bool virtualFiles() const { return selection.empty() && !relayed; } };
   // The copy `id` if it was announced deferred (with its list once walked); nothing for any other id.
   std::optional<Deferred> deferred(const std::string& id) const;
   // A paste asks for the list of deferred copy `id`: it is pasting from now on (a newer copy does not drop it while it is walked).
@@ -180,10 +194,11 @@ class OfferRegistry {
   // Metadata callbacks run outside our lock. A Reader already handed to a
   // paste retains its existing lifetime. An admitted range marks it pasting.
   // "Still selected": the clipboard sequence is the one the copy was read at, or (`currentSelection`, when given) the clipboard names
-  // exactly the copied paths (sameSelection).
+  // exactly the copied paths (sameSelection), or (`currentOffer`, for another desktop's copy) it is still that offer (publishedOffer).
   std::unique_ptr<SourceOffer::Reader> openCurrent(const std::string& id, size_t ordinal, uint64_t offset,
                                                  const std::function<DWORD()>& currentSequence,
-                                                 const std::function<std::vector<std::filesystem::path>()>& currentSelection = {}) const;
+                                                 const std::function<std::vector<std::filesystem::path>()>& currentSelection = {},
+                                                 const std::function<std::shared_ptr<PullOffer>()>& currentOffer = {}) const;
   // A range of `id` was served to its end (or is still being served): the paste goes on.
   void served(const std::string& id) const;
   bool pasting(const std::string& id) const;
@@ -200,7 +215,8 @@ class OfferRegistry {
  private:
   // `offer` is null for a deferred copy, which has its `selection` instead.
   struct Kept { std::string id; std::shared_ptr<SourceOffer> offer; std::optional<DWORD> sequence; mutable std::optional<Clock::time_point> servedAt;
-                std::vector<std::filesystem::path> selection; bool deferred = false; std::string scope; bool dropped = false; };
+                std::vector<std::filesystem::path> selection; bool deferred = false; std::string scope; bool dropped = false;
+                std::shared_ptr<PullOffer> relayed; };
   bool pastingLocked(const Kept& kept) const;
   void trimLocked();
   mutable std::mutex mutex_; std::deque<Kept> offers_;
@@ -253,6 +269,9 @@ inline const char* pullOperationFailure(HRESULT result) {
 struct PullTimeouts {
   // Longest wait of one IStream::Read with no byte arriving (also for a queued range that never starts).
   std::chrono::milliseconds idle{30000};
+  // Two readers of one copy (pasted in two places at once) take turns: the one being served goes on this long before a waiting one's
+  // turn. A turn costs a new request to the offering side, and a waiting reader's idle time runs meanwhile.
+  std::chrono::milliseconds turn{2000};
 };
 // Optional only for a pending-clipboard delegate. Its GetData runs on the
 // caller's owned delivery worker, with no detached render worker. allowed()
@@ -315,6 +334,15 @@ class PullOffer : public std::enable_shared_from_this<PullOffer> {
   // waits up to `limit` for it, serving COM calls meanwhile. Empty: the list is there (listed). clipboard_timeout: it is still on its
   // way, the request goes on and the next one who asks for the list waits for the same answer. Anything else: the reason it failed with.
   std::string awaitList(std::chrono::milliseconds limit);
+  // The list for another desktop's paste (SourceOffer::fromOffer): waited for as a paste here waits, `alive` called on this thread about
+  // every 250 ms meanwhile. What it throws ends this wait alone and comes out of here. Empty when the list is there, else the reason.
+  std::string awaitListFor(const std::function<void()>& alive);
+  // What was asked for last (a list, a file) is for another desktop's paste, not for one on this PC: the session showing this PC's
+  // transfers leaves it to the session that pastes.
+  bool relayed() const;
+  // The name the application shows for the desktop this copy was made in; it tells another desktop's session where a paste comes from.
+  void madeIn(const std::string& desktop);
+  std::string madeIn() const;
   // The list of a deferred offer (entries and write times as delivered); false while there is none.
   bool listed(std::vector<Item>& entries, std::vector<int64_t>& mtimeMs) const;
   // Whether CF_HDROP is offered (a small set, see PullOptions), and the copy for it made ahead: every file is pulled into the private
@@ -343,6 +371,8 @@ class PullOffer : public std::enable_shared_from_this<PullOffer> {
   size_t fileCount() const; uint64_t totalBytes() const;
   // The OLE data object (FileGroupDescriptorW, FileContents, Preferred DropEffect, ZoneIdentifier ...). AddRef'd.
   IDataObject* dataObject();
+  // Whether anybody asked the data object for its list or its data, or began a background copy with it.
+  bool used() const;
   // The application delivers what the offering side sent for range `rangeId`.
   void deliver(uint64_t rangeId, uint64_t offset, const std::vector<uint8_t>& bytes);
   // The offering side sent clipboard.item.end with the SHA-256 of the delivered range.
@@ -360,6 +390,7 @@ class PullOffer : public std::enable_shared_from_this<PullOffer> {
   std::chrono::steady_clock::time_point lastRead() const;
   struct Impl;
  private:
+  friend class SourceOffer;
   PullOffer();
   std::shared_ptr<Impl> impl_;
   IDataObject* object_ = nullptr;
@@ -373,6 +404,9 @@ DWORD publishPullOffer(const std::shared_ptr<PullOffer>& offer, std::optional<DW
 // Whether this offer's data object is still on the clipboard (OleIsCurrentClipboard); our own content must
 // never be sent back to the peer it came from.
 bool pullOfferIsCurrent(const std::shared_ptr<PullOffer>& offer);
+// The offer this process published last, whichever of its windows and threads that was, while it is still what the clipboard holds.
+// OLE answers "is this mine" only for the thread that asks (pullOfferIsCurrent), so this goes by the window that owns the clipboard.
+std::shared_ptr<PullOffer> publishedOffer();
 // Clears the clipboard if (and only if) this offer's data object is still on it. Returns the clipboard sequence after clearing it
 // (the caller marks it as its own change), 0 when the offer was not on the clipboard and nothing was touched.
 DWORD withdrawPullOffer(const std::shared_ptr<PullOffer>& offer);

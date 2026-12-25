@@ -2013,7 +2013,10 @@ sends it unprompted; the Host sends it as the answer to `clipboard.read`. The
 receiver publishes its OLE data object and answers `clipboard.applied`; the
 relay then sends `clipboard.complete`. The offer stays valid after that: the
 relay and the offering peer keep the latest two offers per direction (older
-ones answer `clipboard_offer_expired`) and drop them with the channel.
+ones answer `clipboard_offer_expired`) and drop them with the channel. The
+oldest offer that no paste is reading goes first. While pastes are reading
+every older one (a range within the last 15 minutes), up to four stay; past
+that the one read the longest time ago goes. `maxOffers` stays 2.
 
 **Pull.** The receiving peer asks for one file when something reads it:
 `clipboard.pull {requestId:'pullc-<n>'|'pullh-<n>', offerId, index, offset}`
@@ -2022,13 +2025,13 @@ is the ordinary windowed `clipboard.chunk` stream from `offset`, then
 `clipboard.item.end` whose `sha256` covers the delivered range. The receiver
 acknowledges as its reader consumes the data, so an unread stream stalls the
 sender after one window. One pull is active per pair (with the pull queue,
-four per requester, served in order, each with a 4 MiB / 128-unit window);
-another request is answered `clipboard_busy` and queued by the requester.
+four per requester, served in order, each with a 4 MiB / 128-unit window;
+the queues of the two requesters run beside each other); another request is answered `clipboard_busy` and queued by the requester.
 `clipboard.cancel {requestId}` from the requester (stream released, seek,
 timeout) or `clipboard.error {requestId, reason}` from either side
 (`clipboard_selected_file_changed`, `clipboard_offer_expired` and the usual
 peer reasons) ends a pull. The relay checks the profile, the id's letter and
-order, that the offer is one of the other peer's two newest, the direction's
+order, that the offer is one of those kept for the other peer, the direction's
 files permission, that `index` and `offset` are inside the manifest and the
 window rules. A pull idle for 15 minutes (a paused Explorer dialog may wait
 that long) is cancelled for both peers; the channel continues.
@@ -2037,8 +2040,9 @@ that long) is cancelled for both peers; the channel continues.
 object with OleSetClipboard (never OleFlushClipboard, which would render every
 file) offering `FileGroupDescriptorW` (every entry as a relative path with
 attributes, size and write time), `FileContents` (one `IStream` per file),
-`Preferred DropEffect` = copy, `ZoneIdentifier` and `UntrustedDragDrop` =
-Internet zone, and `IDataObjectAsyncCapability` (Explorer extracts on a
+`Preferred DropEffect` = copy, `ZoneIdentifier` = Internet zone (never
+`UntrustedDragDrop`: it names a URL action, and Explorer then asks about a
+"website" inside a drop, or takes the drop and saves nothing), and `IDataObjectAsyncCapability` (Explorer extracts on a
 background thread). CF_HDROP is not offered for a pulled offer: it would force
 a full download at copy time, so applications that take only CF_HDROP cannot
 paste one, which is why small copies are pushed. `IStream::Read` requests
@@ -2070,8 +2074,11 @@ writing fails with `clipboard_file_locked`; the other items still pull.
 
 Each file costs at least one round trip, so a folder with thousands of tiny
 files pastes slowly over a slow link (below the push threshold it is pushed).
-Explorer does not add the Internet-zone mark (`Zone.Identifier`) to files it
-extracts from the data object.
+Explorer adds the Internet-zone mark (`Zone.Identifier`) to the files it
+extracts: on Windows 11 and Server 2025 to those at the top of the copy, not
+to those inside a folder, and the files keep their time; on Server 2022 to all
+of them, and writing the mark gives each the time of the copy instead of the
+one in the list (`tools/probes/times`, 12-26).
 
 ### Virtual files as a copy source
 
@@ -2223,7 +2230,10 @@ A copy is silent: no file byte crosses the relay until a consumer pastes.
 - The Host reports an application in the VM that waits for the PC's data as
   `clipboard.paste.waiting {requestId:'wait-N', active}` (no names or
   content). Before Ctrl+V reaches the VM the client waits for its own
-  announcement to be applied; it does not prefetch file bytes. If the user
+  announcement to be applied; it does not prefetch file bytes. A paste of what
+  the desktop itself copied last waits for nothing: that copy does not have to
+  arrive on the PC first. While files are copied the picture stays usable; only
+  a held Ctrl+V keeps later input in its order. If the user
   cancels a PC-to-VM paste between file ranges, the client withdraws that
   offer, so a later paste needs a new copy.
 
@@ -2347,10 +2357,46 @@ under way goes on.
   them.
 - **The answer.** `clipboard.drop.result {requestId, result, reason?}`: `taken`,
   `refused` (nothing there takes files) or `failed` with one of the reasons of
-  `clipboard.error`. After `taken` the files stay readable, because the target
+  `clipboard.error`. Explorer that says yes and neither begins a copy nor asks
+  for anything within a second saves nothing: `clipboard_transfer_failed`. After `taken` the files stay readable, because the target
   may still be copying; after the other two the drop is gone. The client may take
   a drop back with `clipboard.offer.withdraw`. If the desktop neither asks for
   the files nor answers within 30 s, the client gives up and says so.
+
+### A copy pasted in another desktop (desktop-copy-v1)
+
+Files copied in one desktop can be pasted in another one that is open in the
+same Windows app. Nothing on the wire is new: each Host sees an ordinary copy,
+and the relay an ordinary offer and its pulls. Texts and images cross as this
+PC's own copies do: a long text or a large image is a placeholder on the PC's
+clipboard, and the second session reads it whole from the first desktop when it
+looks at the clipboard.
+
+- **Announcing it.** The first session publishes its desktop's offer on the PC's
+  clipboard as always. When the second session looks at the clipboard and finds
+  an offer of another session of this process (`publishedOffer`), it does not
+  read it but offers it to its own desktop, with the list when that is known and
+  deferred when it is not. This needs the on-paste revision with the deferred
+  manifest on the second pair. The first desktop's desktop-to-PC permission was
+  needed for the offer to be on the PC at all; the second desktop's PC-to-desktop
+  permission is checked as for the PC's own copies.
+- **The paste.** A list or a file the second desktop asks for is asked of the
+  first one, with the same asking ahead, acknowledging and SHA-256 check as for a
+  paste on the PC, and handed on as it arrives. Nothing is written to the PC's
+  disk. While the first desktop makes its list, the second one hears
+  `clipboard.manifest.progress` every second.
+- **Two pastes at once.** Readers of one copy (two desktops, or a desktop and
+  the PC) take turns of 2 s (`PullTimeouts::turn`); a file goes on at the
+  offset where its last turn ended.
+- **The end.** A cancel in the second desktop ends the read that waits for the
+  first one ahead of the pull lane that read holds, and cancels its pull; a list
+  that nobody waits for any more is cancelled at the first desktop too. A newer
+  copy does not end a paste that has begun: while files of it are still to come
+  the first session keeps it for 15 minutes, as a Host keeps the paste of its
+  own copy. When the first session ends, the paste fails with
+  `clipboard_offer_expired`.
+- **What the user sees.** The second session shows the transfer and its failure.
+  The first one fetches in silence (`relayed` in its native pull events).
 
 **Client presentation.** The client shows a transfer only when somebody waits
 for it: a manual send or receive, a paste in the VM that waits for the copy,

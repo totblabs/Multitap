@@ -10,6 +10,7 @@ import { tmpdir } from 'node:os';
 import { spawnSync } from 'node:child_process';
 import { WebSocket } from 'ws';
 import { Relay } from '../src/relay.mjs';
+import { maxServerTransfers } from '../src/clipboard.mjs';
 import { Store } from '../src/store.mjs';
 import { newToken,tokenHash } from '../src/security.mjs';
 
@@ -178,7 +179,7 @@ test('each administrator permission allows only its exact text/file transfer dir
 test('the server-wide transfer limit refuses one request and keeps the pair open',async t=>{
   const f=await ready(t);
   // Other users' transfers fill the relay.
-  f.relay.clipboard.activeTransfers=32;
+  f.relay.clipboard.activeTransfers=maxServerTransfers;
   f.client.json({type:'clipboard.read',requestId:'busy-read'});
   const refused=await f.client.take(v=>v.type==='clipboard.error');
   assert.equal(refused.requestId,'busy-read');assert.equal(refused.reason,'clipboard_busy');
