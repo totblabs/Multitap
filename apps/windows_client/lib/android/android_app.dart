@@ -774,6 +774,11 @@ class _AndroidHomeState extends State<AndroidHome> with WidgetsBindingObserver {
   final _favoritePending = <String, bool>{};
   final _favoriteDone = <String, (bool, DateTime)>{};
 
+  /// PCs whose 절전하지 않기 change is being sent, and the answers not yet
+  /// confirmed by a list read that began after them.
+  final _awakePending = <String>{};
+  final _awakeDone = <String, (bool, DateTime)>{};
+
   /// This account's desktop groups from the last list read (or save) of
   /// [_groupsOf]; null where the broker keeps none. A group change being
   /// sent and the answers not yet confirmed by a later list read, as for
@@ -949,6 +954,45 @@ class _AndroidHomeState extends State<AndroidHome> with WidgetsBindingObserver {
       }
     } finally {
       if (mounted) setState(() => _favoritePending.remove(machine.id));
+    }
+  }
+
+  /// 절전하지 않기 of a PC that is on (host-awake-v1): asks, then says in
+  /// one line what holds now (or that nothing changed, and why).
+  Future<void> _toggleAwake(DesktopMachine machine) async {
+    final api = _api, session = _session, now = machine.pcPower.awake;
+    if (api is! PcAwakeBrokerApi || session == null || now == null) return;
+    if (_awakePending.contains(machine.id)) return;
+    setState(() => _awakePending.add(machine.id));
+    try {
+      final held = await (api as PcAwakeBrokerApi).setPcAwake(
+        session.token,
+        machine.id,
+        !now,
+      );
+      if (!mounted) return;
+      _awakeDone[machine.id] = (held, DateTime.now());
+      _notice(
+        held
+            ? l10n.keepAwakeIsOn(machine.name)
+            : l10n.keepAwakeIsOff(machine.name),
+      );
+    } catch (error) {
+      if (error is BrokerException && error.status == 401) {
+        if (mounted && _session == session) _expired(error);
+      } else if (mounted) {
+        // The request's own reason (too many requests, another power action
+        // running, the server out of reach); the switch's words for its own.
+        _notice(
+          error is! BrokerException
+              ? l10n.couldntChangeKeepAwake
+              : error.status == 404
+              ? l10n.desktopNoLongerAssignedYou
+              : error.message,
+        );
+      }
+    } finally {
+      if (mounted) setState(() => _awakePending.remove(machine.id));
     }
   }
 
@@ -1724,6 +1768,7 @@ class _AndroidHomeState extends State<AndroidHome> with WidgetsBindingObserver {
               incoming.isBefore(previous));
         });
         _favoriteDone.removeWhere((_, done) => done.$2.isBefore(started));
+        _awakeDone.removeWhere((_, done) => done.$2.isBefore(started));
         _checkedAt = DateTime.now();
         _listError = null;
         _refreshFailed = false;
@@ -2634,6 +2679,13 @@ class _AndroidHomeState extends State<AndroidHome> with WidgetsBindingObserver {
         reply.$5 == _serverRevision) {
       machine = machine.withHostUpdate(reply.$3);
     }
+    // 절전하지 않기 answered after the last list read began.
+    if (_awakeDone[desktop.id] case (
+      final held,
+      _,
+    ) when machine.pcPower.awake != null) {
+      machine = machine.withPcPower(machine.pcPower.withAwake(held));
+    }
     final mark = _favoritePending[desktop.id] ?? _favoriteDone[desktop.id]?.$1;
     var organized = mark == null
         ? machine
@@ -3417,6 +3469,16 @@ class _AndroidHomeState extends State<AndroidHome> with WidgetsBindingObserver {
         ? desktop.pcPower.wakeRefusal
         : null;
     if (wakeRefusal != null) {
+      // Nothing is asked of the server: the press leaves a record here.
+      final api = _api, session = _session;
+      if (api is PowerDiagnosticsBrokerApi && session != null) {
+        (api as PowerDiagnosticsBrokerApi).recordPowerRefused(
+          session.token,
+          desktop.id,
+          action,
+          wakeRefusal,
+        );
+      }
       await showPcWakeHelp(context, reason: pcWakeFailure(wakeRefusal)!);
       return;
     }
@@ -3938,6 +4000,13 @@ class _AndroidHomeState extends State<AndroidHome> with WidgetsBindingObserver {
       toggleFavorite: _favoritePending.containsKey(desktop.id)
           ? null
           : () => unawaited(_toggleFavorite(m)),
+      // 절전하지 않기 only for a PC that is on and whose Host can hold it.
+      awake: _api is PcAwakeBrokerApi && pc && m.hostOnline == true
+          ? m.pcPower.awake
+          : null,
+      toggleAwake: _awakePending.contains(desktop.id)
+          ? null
+          : () => unawaited(_toggleAwake(m)),
       // 그룹 only where the broker keeps groups; a change shows at once.
       groups: _shownGroups,
       group: m.organize.group,

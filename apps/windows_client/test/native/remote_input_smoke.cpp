@@ -138,12 +138,31 @@ int wmain(int argc, wchar_t** argv) {
     const bool joined = front_thread && front_thread != GetCurrentThreadId() && AttachThreadInput(GetCurrentThreadId(), front_thread, TRUE);
     ShowWindow(window, SW_SHOW); SetForegroundWindow(window);
     if (joined) AttachThreadInput(GetCurrentThreadId(), front_thread, FALSE);
+    // A panel of the shell in front (Search, Start) cannot be joined, and while it is open Windows gives the
+    // foreground to nobody else: with the Search panel open the test failed twice (2026-12-25), and a hot key of
+    // this window, tried then as a second way, arrived and did not bring the window forward either. Such a panel
+    // goes away only by the person's own key or click, so the test still ends here, and it names the program
+    // in front so that the reason can be read in the batch's one line.
     if (!Wait([&] { return GetForegroundWindow() == window; })) {
       DWORD foreground_pid = 0;
       GetWindowThreadProcessId(GetForegroundWindow(), &foreground_pid);
       std::cerr << "Foreground guard ownPid=" << GetCurrentProcessId()
-                << " foregroundPid=" << foreground_pid << " hwnd=" << GetForegroundWindow() << '\n';
-      Check(false, "QA window could not obtain foreground; no input sent");
+                << " foregroundPid=" << foreground_pid << " hwnd=" << GetForegroundWindow()
+                << " joined=" << joined << '\n';
+      // The program in front, by its file name only (no window title: a title can hold a person's words).
+      std::string reason = "QA window could not obtain foreground (in front: ";
+      wchar_t path[MAX_PATH]{}; DWORD length = MAX_PATH;
+      const HANDLE process = foreground_pid ? OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, foreground_pid) : nullptr;
+      std::string name = "unknown";
+      if (process) {
+        if (QueryFullProcessImageNameW(process, 0, path, &length)) {
+          const std::wstring whole(path, length); const size_t slash = whole.find_last_of(L'\\');
+          name.clear(); for (const wchar_t c : whole.substr(slash == std::wstring::npos ? 0 : slash + 1)) name += c < 128 ? char(c) : '?';
+        }
+        CloseHandle(process);
+      }
+      reason += name + "); no input sent";
+      Check(false, reason.c_str());
     }
     std::vector<flutter::EncodableMap> events;
     RemoteInput input([&](auto event) {

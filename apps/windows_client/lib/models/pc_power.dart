@@ -13,6 +13,7 @@ class PcPowerState {
     this.wake = false,
     this.wakeSender,
     this.wakeNetwork,
+    this.awake,
   });
 
   /// A broker before pc-power-v1, or a VM: no PC power at all.
@@ -39,6 +40,21 @@ class PcPowerState {
   /// named no network yet: no cable, or no router) or 'untold' (its Host is
   /// from before wake-relay-v1). Null from a server that does not say.
   final String? wakeNetwork;
+
+  /// 절전하지 않기 (host-awake-v1): whether the PC's Host asks Windows not to
+  /// put the PC to sleep by itself. Told only while the PC is on and its Host
+  /// can do so; null otherwise (no switch is shown then).
+  final bool? awake;
+
+  /// This state with the server's answer to a changed 절전하지 않기.
+  PcPowerState withAwake(bool value) => PcPowerState(
+    supported: supported,
+    actions: actions,
+    wake: wake,
+    wakeSender: wakeSender,
+    wakeNetwork: wakeNetwork,
+    awake: value,
+  );
 
   /// Why 켜기 cannot work now, known before asking: no wake address, or
   /// nobody to send the signal, and then why nobody (the PC's Host is too
@@ -79,6 +95,7 @@ class PcPowerState {
           const {'known', 'none', 'untold'}.contains(data['wakeNetwork'])
           ? data['wakeNetwork'] as String
           : null,
+      awake: data['awake'] is bool ? data['awake'] as bool : null,
     );
   }
 }
@@ -116,4 +133,5 @@ List<String> get pcWakeRequirements => [
   l10n.deviceManagerNetworkAdapterPower,
   l10n.localPcMustSameNetwork,
   l10n.installLatestHostLocalPc,
+  l10n.keepAwakeHint,
 ];
