@@ -285,19 +285,7 @@ class HostPower {
   // renewed, or Windows did not know the gateway yet at the first hello), or when what it holds of 절전하지 않기
   // is no longer what it told (changed in Host settings, or a choice Windows refused before and takes now).
   // Networks that cannot be read now change nothing, and neither does a look that a new channel's hello overtook.
-  std::optional<std::string> again() {
-    std::optional<std::vector<WakeAdapter>> adapters; uint64_t channel = 0;
-    { std::lock_guard lock(relayMutex_); if (!told_ || !ready_) return std::nullopt; adapters = adapters_; channel = channel_; }
-    const auto relay = readRelay(adapters);
-    const auto awake = readAwake();
-    std::lock_guard lock(relayMutex_);
-    if (!ready_ || channel != channel_) return std::nullopt;
-    const bool networks = relay && relay != relay_, held = awake && awake != awakeTold_;
-    if (!networks && !held) return std::nullopt;
-    if (networks) relay_ = relay;
-    if (awake) awakeTold_ = awake;
-    return hostPowerHello(adapters_, relay_, awake ? awake : awakeTold_);
-  }
+  std::optional<std::string> again() { return look(false); }
   // host.wake.request {requestId, macs, networks}: the packets for these addresses on each of this machine's
   // networks the broker named. Always answered: how many packets the network took, and a fixed code when none.
   void wake(const Json& message) {
@@ -340,12 +328,14 @@ class HostPower {
     std::string code;
     if (!wanted || !environment_.awake || !environment_.setAwake) code = "invalid_request";
     else { try { code = environment_.setAwake(*wanted); } catch (...) { code = "request_failed"; } }
-    const auto held = readAwake(); const bool now = held.value_or(false);
-    // The answer tells what holds: the watcher has nothing to tell again for it.
-    if (held) { std::lock_guard lock(relayMutex_); awakeTold_ = held; }
     uint32_t index = 0;
     for (size_t i = 0; i < hostAwakeCodes.size(); ++i) if (code == hostAwakeCodes[i]) index = uint32_t(i);
     recordHostEvent("hostAction", {{"action", 289}, {"stage", wanted && *wanted ? 1 : 0}, {"error", index}, {"ok", code.empty()}});
+    // From the reading to the answer in the telling order (tellMutex_). The answer tells what holds: the watcher
+    // has nothing to tell again for it.
+    std::lock_guard tell(tellMutex_);
+    const auto held = readAwake(); const bool now = held.value_or(false);
+    if (held) { std::lock_guard lock(relayMutex_); awakeTold_ = held; }
     try { send_("{\"type\":\"host.awake.result\",\"requestId\":" + jsonQuote(id) + ",\"enabled\":" + (now ? "true" : "false") + ",\"code\":" + jsonQuote(code) + '}'); } catch (...) { }
   }
   void request(const Json& message) {
@@ -379,17 +369,42 @@ class HostPower {
     try { if (environment_.networks) return wakeRelayOf(environment_.networks(), adapters); } catch (...) { }
     return std::nullopt;
   }
+  // One look. With send, the hello leaves here, before anything read later can be told (the watcher's way).
+  std::optional<std::string> look(bool send) {
+    std::optional<std::vector<WakeAdapter>> adapters; uint64_t channel = 0;
+    { std::lock_guard lock(relayMutex_); if (!told_ || !ready_) return std::nullopt; adapters = adapters_; channel = channel_; }
+    // Asks Windows for every adapter: outside every lock.
+    const auto relay = readRelay(adapters);
+    std::lock_guard tell(tellMutex_);
+    const auto awake = readAwake();
+    std::optional<std::string> message;
+    {
+      std::lock_guard lock(relayMutex_);
+      if (!ready_ || channel != channel_) return std::nullopt;
+      const bool networks = relay && relay != relay_, held = awake && awake != awakeTold_;
+      if (!networks && !held) return std::nullopt;
+      if (networks) relay_ = relay;
+      if (awake) awakeTold_ = awake;
+      message = hostPowerHello(adapters_, relay_, awake ? awake : awakeTold_);
+    }
+    if (send) send_(*message);
+    return message;
+  }
   void watch() {
     std::unique_lock lock(relayMutex_);
     while (!watchWake_.wait_for(lock, watch_, [this] { return stopping_; })) {
       lock.unlock();
-      try { if (const auto message = again()) send_(*message); } catch (...) { }
+      try { (void)look(true); } catch (...) { }
       lock.lock();
     }
   }
   HostPowerEnvironment environment_; Send send_; std::mutex mutex_;
   // What the last hello of this channel told (hello, ready, again and the watcher run on different threads).
   // channel_ counts the hellos, so a look that began before a new channel's hello tells nothing.
+  // The telling order of 절전하지 않기: held from the reading of what Windows holds until that reading has been
+  // sent (the watcher's hello, an answer to host.awake.set). Without it a look that read "off" just before an
+  // app's request was answered "on" told the broker "off" after the answer. Taken before relayMutex_, never inside.
+  std::mutex tellMutex_;
   std::mutex relayMutex_; std::optional<std::vector<WakeAdapter>> adapters_; std::optional<WakeRelay> relay_; std::optional<bool> awakeTold_; bool told_ = false, ready_ = false, stopping_ = false; uint64_t channel_ = 0;
   std::chrono::milliseconds watch_; std::condition_variable watchWake_; std::thread watcher_;
 };
