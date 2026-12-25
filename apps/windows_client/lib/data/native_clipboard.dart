@@ -258,7 +258,8 @@ class ClipboardManifest {
 }
 
 /// Deferred manifest (manifest-on-paste-v1, like RDP): a copy of files that is not small is announced without its list; the list is
-/// walked when the peer pastes. Only the Windows adapter can. [deferred] is set once the relay confirmed it for the pair: capture then
+/// walked when the peer pastes. The Windows adapter announces such copies; the Android one only hands over files put down on the picture
+/// (phone-share-v1), whose list is asked for the same way. [deferred] is set once the relay confirmed it for the pair: capture then
 /// returns such copies as [ClipboardCapture.deferred].
 abstract interface class ClipboardDeferredBridge {
   bool get supportsDeferred;
@@ -857,7 +858,7 @@ class NativeClipboardBridge
   @override
   bool get supportsPullQueue => _windows && supportsOnPaste;
   @override
-  bool get supportsDeferred => _windows && supportsOnPaste;
+  bool get supportsDeferred => supportsOnPaste;
   @override
   bool deferred = false;
 

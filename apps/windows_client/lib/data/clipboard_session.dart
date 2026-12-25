@@ -103,7 +103,7 @@ enum _CapturePhase { preparing, invoked, settled }
 
 /// Files dropped on the picture that the desktop has not answered yet.
 class _Drop {
-  _Drop(this.began, this.silence);
+  _Drop(this.began, this.silence, this.ended);
   final Stopwatch began;
 
   /// Runs until the desktop asks for the files or answers.
@@ -111,6 +111,9 @@ class _Drop {
 
   /// A failure of a file of this PC was reported meanwhile (the transfer card says why).
   bool told = false;
+
+  /// Whether the desktop took the files, once that is known.
+  final void Function(bool taken)? ended;
 }
 
 class _CaptureOutcome {
@@ -347,7 +350,7 @@ class ClipboardSession extends ChangeNotifier {
 
   bool _deferredProtocol = false;
 
-  /// file-drop-v1 builds on the deferred manifest; only the Windows adapter can hold dropped files.
+  /// file-drop-v1 builds on the deferred manifest: files dropped on the picture (Windows), or shared to the app and put down there (Android).
   bool get _dropSupported {
     final bridge = _bridge;
     return _deferredSupported && bridge is ClipboardDropBridge && (bridge as ClipboardDropBridge).supportsDrop;
@@ -361,25 +364,43 @@ class ClipboardSession extends ChangeNotifier {
   /// Whether the administrator lets files go to this desktop.
   bool get filesToRemote => _allowed.filesToRemote;
 
+  /// Files were dropped and the desktop has not said yet what became of them.
+  bool get dropPending => _drops.isNotEmpty;
+
+  /// Android shows no transfer card: its view follows [dropPending] and [progress], and what went wrong with a file is told as a notice.
+  bool get _cardless {
+    final bridge = _bridge;
+    return bridge is NativeClipboardBridge && bridge.android;
+  }
+
+  /// The drops whose failed file was told, once each: a program may ask for every file of one.
+  final _dropsTold = <String>{};
+
   int _dropCount = 0;
 
   /// Drops the desktop has not answered yet.
   final _drops = <String, _Drop>{};
 
   /// The user dropped files of this PC (held natively as [token]) at [x], [y] of the picture, or of the output [track]. The desktop asks
-  /// for them as for a paste and says what became of them; anything but "taken" is told once ([takePasteNotice]).
-  Future<void> dropFiles(int token, {required double x, required double y, String? track}) async {
-    if (!takesDrops || !filesToRemote) return _dropFailed(l10n.couldntDropFiles);
+  /// for them as for a paste and says what became of them; anything but "taken" is told once ([takePasteNotice]). [ended] hears it too.
+  Future<void> dropFiles(int token, {required double x, required double y, String? track, void Function(bool taken)? ended}) async {
+    void failed() {
+      ended?.call(false);
+      _dropFailed(l10n.couldntDropFiles);
+    }
+
+    if (!takesDrops || !filesToRemote) return failed();
     final id = 'drop-${++_dropCount}', began = Stopwatch()..start();
     try {
       await (_bridge as ClipboardDropBridge).keepDrop(_owner, id, token);
     } catch (_) {
-      return _dropFailed(l10n.couldntDropFiles);
+      return failed();
     }
-    if (_closed) return;
+    if (_closed) return ended?.call(false);
     _pulls?.dropOffered(id);
-    _drops[id] = _Drop(began, Timer(dropSilence, () => _dropSilent(id)));
+    _drops[id] = _Drop(began, Timer(dropSilence, () => _dropSilent(id)), ended);
     _send({'type': 'clipboard.drop', 'requestId': id, 'x': x, 'y': y, 'track': ?track});
+    if (_cardless) notifyListeners();
   }
 
   void _dropFailed(String notice) {
@@ -396,6 +417,7 @@ class ClipboardSession extends ChangeNotifier {
       _send({'type': 'clipboard.offer.withdraw', 'requestId': id});
     } catch (_) {}
     _logDrop(drop, 5, 'clipboard_timeout');
+    drop.ended?.call(false);
     _dropFailed(l10n.desktopDidntRespondTime);
   }
 
@@ -412,6 +434,8 @@ class ClipboardSession extends ChangeNotifier {
     final id = value['requestId'] as String, drop = _drops.remove(id);
     if (drop == null) return;
     drop.silence.cancel();
+    drop.ended?.call(result == 'taken');
+    if (_cardless) notifyListeners();
     if (result == 'taken') return _logDrop(drop, 2);
     _releaseDrop(id);
     if (result == 'refused') {
@@ -2121,9 +2145,9 @@ class ClipboardSession extends ChangeNotifier {
         }
         ready = true;
         final bridge = _bridge;
-        // Android shares text only (files never move to or from a phone): a
-        // files-only grant neither reads this device's clipboard nor asks for
-        // a VM copy. The channel itself keeps the relay's whole policy.
+        // Android's clipboard shares text only: a files-only grant neither
+        // reads this device's clipboard nor asks for a VM copy. Files shared
+        // to the app go as drops ([dropFiles]) under the relay's whole policy.
         final shared = bridge is NativeClipboardBridge && bridge.android
             ? ClipboardPolicy(
                 textToRemote: _allowed.textToRemote,
@@ -3174,6 +3198,13 @@ class ClipboardSession extends ChangeNotifier {
     errorDetail = detail;
     failureQuiet = quiet;
     status = _failureStatus(code, detail);
+    if (_cardless && code != 'clipboard_cancelled' && offerId != null && offerId.startsWith('drop-') && _dropsTold.add(offerId)) {
+      pasteNotice = switch (code) {
+        'clipboard_disk_full' => l10n.sharedNoSpace,
+        'clipboard_file_unavailable' => l10n.sharedCantRead,
+        _ => status,
+      };
+    }
     if (record) {
       // action 8: a pulled file did not arrive. Pull-wire reasons the
       // diagnostic code set lacks (clipboard_offer_expired,
@@ -3587,6 +3618,7 @@ class ClipboardSession extends ChangeNotifier {
     // Files dropped just before the channel broke went nowhere, and nothing else would say so.
     for (final drop in _drops.values) {
       drop.silence.cancel();
+      drop.ended?.call(false);
       if (reason != 'clipboard_session_closed' && !drop.told) pasteNotice = l10n.couldntDropFiles;
     }
     _drops.clear();

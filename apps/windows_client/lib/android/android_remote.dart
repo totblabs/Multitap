@@ -65,6 +65,7 @@ import 'android_reconnect.dart';
 import 'android_remote_notice.dart';
 import 'android_session_ui.dart';
 import 'android_session_keepalive.dart';
+import 'android_share.dart';
 import 'android_sharp_picture.dart';
 import 'android_store.dart';
 import 'android_toolbar.dart';
@@ -138,6 +139,7 @@ class AndroidRemoteView extends StatefulWidget {
     this.driveUnavailable,
     this.onConnectStep,
     this.driveFiles,
+    this.share,
     this.sharpPicture = const NativeAndroidSharpPicture(),
     this.reconnectJitter,
     this.awaitBrokerRestart,
@@ -286,6 +288,10 @@ class AndroidRemoteView extends StatefulWidget {
 
   /// 선명하게's engine side (SharpPicture.kt); tests substitute it.
   final AndroidSharpPicture sharpPicture;
+
+  /// Files another app shared to this one, for a place on this desktop
+  /// (phone-share-v1).
+  final AndroidShare? share;
 
   /// Tests fix the reconnect jitter (0..1, see androidReconnectDelay).
   @visibleForTesting
@@ -537,6 +543,7 @@ class _AndroidRemoteViewState extends State<AndroidRemoteView>
       _mouseSideButton,
     );
     WidgetsBinding.instance.addObserver(this);
+    widget.share?.addListener(_shareChanged);
     // Where Android's folder picker cannot open: this app's own folder list.
     _driveFiles.chooser = _chooseFolder;
     _readDensity();
@@ -4068,21 +4075,128 @@ class _AndroidRemoteViewState extends State<AndroidRemoteView>
 
   /// 폴더·USB: the Windows 폴더·USB panel itself in the menu card, with this
   /// device's words. Folders are picked with Android's own folder picker.
+  /// Before it, where files may go to this desktop: pictures picked here.
   Widget _sharePanel(RemoteSession session) => AndroidToolbarPanel(
     key: const Key('android-share-panel'),
     title: SessionTool.drives.label,
     children: [
-      _sharedPanel(
-        SessionSharePanel(
-          embedded: true,
-          drive: session.drive,
-          driveUnavailable: _driveReason(session),
-          driveWording: androidDriveWording(_driveFiles),
-          dialogContext: context,
+      if (_sendsFiles(session))
+        _sharedPanel(
+          SessionPanelRow(
+            key: const Key('android-send-pictures'),
+            icon: Icons.add_photo_alternate_outlined,
+            title: l10n.sendPhotosVideos,
+            onTap: _pickPictures,
+          ),
         ),
-      ),
+      if (session.drive != null || _driveReason(session) != null)
+        _sharedPanel(
+          SessionSharePanel(
+            embedded: true,
+            drive: session.drive,
+            driveUnavailable: _driveReason(session),
+            driveWording: androidDriveWording(_driveFiles),
+            dialogContext: context,
+          ),
+        ),
     ],
   );
+
+  // phone-share-v1: files another app shared, or picked here, are put down on
+  // the picture like files dropped on it on Windows.
+  bool _placing = false;
+
+  void _shareChanged() {
+    if (!mounted) return;
+    setState(() {});
+    final note = widget.share?.takeNote();
+    if (note != null) _notice(note, duration: const Duration(seconds: 5));
+  }
+
+  /// Why this desktop takes no files now; null when it does.
+  String? get _shareRefusal {
+    final session = _session, clipboard = session?.clipboard;
+    if (session == null || !session.connection.clipboardPolicy.filesToRemote) {
+      return l10n.dropNotAllowed;
+    }
+    if (clipboard == null || !clipboard.ready) return l10n.dropDesktopBusy;
+    return clipboard.takesDrops ? null : l10n.dropNeedsNewerHost;
+  }
+
+  /// This desktop takes files put down on its picture, from this account.
+  bool _sendsFiles(RemoteSession session) =>
+      widget.share != null &&
+      !AndroidTvScope.of(context) &&
+      session.connection.clipboardPolicy.filesToRemote &&
+      session.clipboard?.takesDrops == true;
+
+  void _choosePlace() {
+    final refusal = _shareRefusal;
+    if (refusal != null) return _notice(refusal);
+    _release();
+    setState(() => _placing = true);
+  }
+
+  void _placeShare(Offset at) {
+    final share = widget.share, items = share?.waiting;
+    final point = _view?.normalize(at);
+    // Beside the picture: the question stays.
+    if (point == null || share == null || items == null) return;
+    setState(() => _placing = false);
+    final refusal = _shareRefusal;
+    if (refusal != null) return _notice(refusal);
+    unawaited(
+      _session!.clipboard!.dropFiles(
+        items.token,
+        x: point.dx,
+        y: point.dy,
+        track: _selectedOutput?.id,
+        // Not taken: they wait on, for another place.
+        ended: (taken) {
+          if (taken) share.discard(items.token);
+        },
+      ),
+    );
+  }
+
+  void _pickPictures() {
+    _foldBar();
+    final refusal = _shareRefusal;
+    if (refusal != null) return _notice(refusal);
+    unawaited(widget.share?.pick());
+  }
+
+  /// What the line at the top says about shared files; null for none.
+  Widget? _shareStrip(RemoteSession session) {
+    final clipboard = session.clipboard;
+    if (AndroidShareSending.active(clipboard)) {
+      return AndroidShareSending(
+        key: ObjectKey(clipboard),
+        clipboard: clipboard!,
+      );
+    }
+    final share = widget.share, items = share?.waiting;
+    if (share == null || items == null) return null;
+    if (_placing) {
+      return AndroidShareStrip(
+        key: const Key('android-share-placing'),
+        icon: Icons.touch_app_rounded,
+        label: l10n.sharedTapPlace,
+        onClose: () => setState(() => _placing = false),
+      );
+    }
+    return AndroidShareStrip(
+      key: const Key('android-share-waiting'),
+      icon: items.pictures
+          ? Icons.photo_library_outlined
+          : Icons.insert_drive_file_outlined,
+      label: items.label,
+      action: l10n.sharedChoosePlace,
+      onAction: _choosePlace,
+      onClose: () => share.discard(items.token),
+      closeLabel: l10n.sharedPutAway,
+    );
+  }
 
   /// The panel the session menu shows in its place, and how wide it may be.
   (Widget, double)? _openPanel(
@@ -4383,6 +4497,7 @@ class _AndroidRemoteViewState extends State<AndroidRemoteView>
     final drive = session.drive;
     final driveReason = _driveReason(session);
     final mapped = SessionSharePanel.mappedFolders(drive);
+    final sends = _sendsFiles(session);
     return [
       panel(
         'screen',
@@ -4391,22 +4506,22 @@ class _AndroidRemoteViewState extends State<AndroidRemoteView>
             ? l10n.screenWholeScreenZoomPan
             : l10n.screenViewScaleResolution,
       ),
-      if (drive != null || driveReason != null)
+      if (drive != null || driveReason != null || sends)
         SessionToolbarMenu.command(
           key: const Key('android-session-share'),
           keepOpenInOverflow: true,
           label: SessionTool.drives.label,
           tooltip: mapped > 0 ? l10n.text2(mapped) : l10n.useDevicesFoldersDesktop,
-          icon: drive != null
+          icon: drive != null || sends
               ? SessionTool.drives.icon
               : Icons.folder_off_rounded,
           active: mapped > 0,
           onInteract: _release,
           disabledReason: driveReason ?? l10n.availableOnceConnected,
-          onPressed: drive != null && pictured
+          onPressed: (drive != null || sends) && pictured
               ? () => _togglePanel('share')
               : null,
-          onPressedAt: drive != null && pictured
+          onPressedAt: (drive != null || sends) && pictured
               ? (_) async {
                   _togglePanel('share');
                   return false;
@@ -4685,6 +4800,10 @@ class _AndroidRemoteViewState extends State<AndroidRemoteView>
   }
 
   void _back() {
+    if (_placing) {
+      setState(() => _placing = false);
+      return;
+    }
     // 마우스 잠금 holds the mouse: Back takes it back, nothing else.
     if (_relativeMouse.capturing) {
       _relativeMouse.release();
@@ -4793,6 +4912,7 @@ class _AndroidRemoteViewState extends State<AndroidRemoteView>
     _pen.reset();
     _pen.signal(const {'type': 'unavailable'});
     WidgetsBinding.instance.removeObserver(this);
+    widget.share?.removeListener(_shareChanged);
     if (_driveFiles.chooser == _chooseFolder) _driveFiles.chooser = null;
     _session?.removeListener(_changed);
     _session?.caretUpdates.removeListener(_caretChanged);
@@ -5373,6 +5493,23 @@ class _AndroidRemoteViewState extends State<AndroidRemoteView>
                           (control) => control.inflate(6).overlaps(zoomRect),
                         ));
                 if (ready) _captureWhenIdle();
+                // Shared files: one line at the top, clear of the bubble.
+                final share = ready && !_barOpen && _tvPanel == null
+                    ? _shareStrip(session)
+                    : null;
+                final placing = share != null && _placing;
+                var shareTop = controls.top + 8;
+                if (bubble != null &&
+                    Rect.fromCenter(
+                      center: Offset(
+                        size.width / 2,
+                        shareTop + AndroidShareStrip.height / 2,
+                      ),
+                      width: math.min(size.width, 360),
+                      height: AndroidShareStrip.height,
+                    ).overlaps(bubble.inflate(6))) {
+                  shareTop = bubble.bottom + 8;
+                }
                 return Stack(
                   fit: StackFit.expand,
                   children: [
@@ -5716,11 +5853,30 @@ class _AndroidRemoteViewState extends State<AndroidRemoteView>
                           },
                         ),
                       ),
+                    // While a place is chosen nothing else takes a touch.
+                    if (placing)
+                      Positioned.fill(
+                        child: GestureDetector(
+                          key: const Key('android-share-place'),
+                          behavior: HitTestBehavior.opaque,
+                          onTapUp: (tap) => _placeShare(tap.localPosition),
+                          child: const ColoredBox(color: Color(0x40000000)),
+                        ),
+                      ),
+                    if (share != null)
+                      Positioned(
+                        left: math.max(12, controls.left),
+                        right: math.max(12, size.width - controls.right),
+                        top: shareTop,
+                        child: Center(child: share),
+                      ),
                     if (_noticeMessage != null)
                       Positioned(
                         left: math.max(12, area.left + 8),
                         right: math.max(12, size.width - area.right + 8),
-                        top: area.top + 48,
+                        top: share == null
+                            ? area.top + 48
+                            : shareTop + AndroidShareStrip.height + 8,
                         child: AndroidRemoteNotice(
                           key: const Key('android-remote-notice'),
                           message: _noticeMessage!,
