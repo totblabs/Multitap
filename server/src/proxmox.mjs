@@ -419,4 +419,11 @@ export class Proxmox {
     if (!result || typeof result !== 'object' || !['running', 'stopped'].includes(result.status)) throw new HttpError(502, 'proxmox_invalid_response');
     return { status: result.status === 'stopped' ? 'stopped' : 'running', exitStatus: result.status === 'stopped' ? String(result.exitstatus ?? 'unknown').slice(0, 200) : null };
   }
+  // The lines a finished task wrote (the first hundred): its exit status alone does not say why a start failed.
+  async taskLog(config, node, task) {
+    if (!/^[A-Za-z0-9_.-]+$/.test(node) || !/^UPID:[A-Za-z0-9_.:@!-]+:$/.test(task) || task.length > 400) throw new HttpError(400, 'invalid_task');
+    const lines = await this.call(config, `/nodes/${encodeURIComponent(node)}/tasks/${encodeURIComponent(task)}/log?limit=100`);
+    if (!Array.isArray(lines)) throw new HttpError(502, 'proxmox_invalid_response');
+    return lines.slice(0, 100).map(line => String(line?.t ?? '').slice(0, 1000));
+  }
 }

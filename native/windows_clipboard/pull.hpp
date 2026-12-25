@@ -16,6 +16,9 @@ namespace multitap::clipboard {
 // ---- Hard bounds of the profile -------------------------------------------------------------------------
 // Offers kept by the offering peer (and the relay) per direction: the latest two.
 inline constexpr size_t maxLiveOffers = 2;
+// Sets of files dropped on the desktop's picture (file-drop-v1): the desktop has the latest four at work at once, each on a thread of
+// its own. The PC and the relay keep more, so the desktop alone decides which one is over.
+inline constexpr size_t maxLiveDrops = 4, maxKeptDrops = 8;
 // Copies up to this size stay on the push model (CF_HDROP published as soon as the copy arrives, so every
 // application can paste them); larger ones are offered and pulled. Folders count with their entries.
 inline constexpr uint64_t pushBelowBytes = 16ull * 1024 * 1024;
@@ -24,6 +27,12 @@ inline constexpr size_t pushBelowEntries = 256;
 inline bool pullRequestId(const std::string& id) {
   if (id.size() < 7 || id.size() > 15 || id.compare(0, 4, "pull") != 0 || (id[4] != 'c' && id[4] != 'h') || id[5] != '-' || id[6] < '1' || id[6] > '9') return false;
   for (size_t i = 7; i < id.size(); ++i) if (id[i] < '0' || id[i] > '9') return false;
+  return true;
+}
+// The id of one set of dropped files (file-drop-v1): drop-<n>, n rising within the session.
+inline bool dropRequestId(const std::string& id) {
+  if (id.size() < 6 || id.size() > 14 || id.compare(0, 5, "drop-") != 0 || id[5] < '1' || id[5] > '9') return false;
+  for (size_t i = 6; i < id.size(); ++i) if (id[i] < '0' || id[i] > '9') return false;
   return true;
 }
 
@@ -151,8 +160,12 @@ class OfferRegistry {
   // A copy announced without its list: the copied paths and the clipboard sequence they were read at.
   void addDeferred(const std::string& id, std::vector<std::filesystem::path> selection, DWORD sequence, const std::string& scope = {});
   void addVirtual(const std::string& id, DWORD sequence, const std::string& scope = {});
+  // Files dropped on the desktop's picture (file-drop-v1): a deferred copy that never was on the clipboard. Neither a copy made meanwhile
+  // nor the number of copies ends it (dropIdle and the copies' bound pass it over); the latest maxKeptDrops are kept.
+  void addDropped(const std::string& id, std::vector<std::filesystem::path> paths, const std::string& scope = {});
   // `listed`: the offer walked for an earlier request of this copy (null while it has no list yet). `selection` is empty for virtual files.
-  struct Deferred { std::vector<std::filesystem::path> selection; DWORD sequence = 0; std::shared_ptr<SourceOffer> listed; bool virtualFiles() const { return selection.empty(); } };
+  // `dropped`: it does not depend on what the clipboard holds (addDropped).
+  struct Deferred { std::vector<std::filesystem::path> selection; DWORD sequence = 0; std::shared_ptr<SourceOffer> listed; bool dropped = false; bool virtualFiles() const { return selection.empty(); } };
   // The copy `id` if it was announced deferred (with its list once walked); nothing for any other id.
   std::optional<Deferred> deferred(const std::string& id) const;
   // A paste asks for the list of deferred copy `id`: it is pasting from now on (a newer copy does not drop it while it is walked).
@@ -187,7 +200,7 @@ class OfferRegistry {
  private:
   // `offer` is null for a deferred copy, which has its `selection` instead.
   struct Kept { std::string id; std::shared_ptr<SourceOffer> offer; std::optional<DWORD> sequence; mutable std::optional<Clock::time_point> servedAt;
-                std::vector<std::filesystem::path> selection; bool deferred = false; std::string scope; };
+                std::vector<std::filesystem::path> selection; bool deferred = false; std::string scope; bool dropped = false; };
   bool pastingLocked(const Kept& kept) const;
   void trimLocked();
   mutable std::mutex mutex_; std::deque<Kept> offers_;
@@ -293,11 +306,22 @@ class PullOffer : public std::enable_shared_from_this<PullOffer> {
   void failManifest(const std::string& reason);
   // The offering side is still walking (clipboard.manifest.progress): the idle clock restarts.
   void manifestProgress();
-  // The offering side is at work on another copy's list (clipboard.manifest.progress of that one): the relay serves one thing after the
-  // other, so what is read here waits behind it and its idle clock restarts.
+  // The offering side is at work on something else asked for before (another copy's list or file): it serves one thing after the
+  // other, so what is asked for here (the list, a file) waits behind it and its idle clock restarts.
   void laneAlive();
   // Whether this offer still waits for its list.
   bool deferredPending() const;
+  // A drop (file-drop-v1) wants to know what it puts down before it does: asks for the list of a deferred offer as a paste would and
+  // waits up to `limit` for it, serving COM calls meanwhile. Empty: the list is there (listed). clipboard_timeout: it is still on its
+  // way, the request goes on and the next one who asks for the list waits for the same answer. Anything else: the reason it failed with.
+  std::string awaitList(std::chrono::milliseconds limit);
+  // The list of a deferred offer (entries and write times as delivered); false while there is none.
+  bool listed(std::vector<Item>& entries, std::vector<int64_t>& mtimeMs) const;
+  // Whether CF_HDROP is offered (a small set, see PullOptions), and the copy for it made ahead: every file is pulled into the private
+  // transfer folder now, so a program that asks for real files gets them without waiting. Empty on success, clipboard_timeout when
+  // they are not all here within `limit`.
+  bool realFiles() const;
+  std::string prepareRealFiles(std::optional<std::chrono::milliseconds> limit = std::nullopt);
   ~PullOffer();
   const std::string& format() const;
   // Whether this offer's data object is still the clipboard; a blocking render (GetData) gives up when it is not. Set by
@@ -329,8 +353,11 @@ class PullOffer : public std::enable_shared_from_this<PullOffer> {
   void shutdown(const std::string& reason);
   // Counters for tests and the progress notice.
   uint64_t deliveredBytes() const; uint64_t consumedBytes() const;
-  // Whether a read is currently waiting for data.
+  // Whether an application is at work on this offer: it waits for data, copies in the background (StartOperation) and was heard of in the
+  // last five minutes (a question of Explorer's may be open), or read a part of it within the last ten seconds.
   bool reading() const;
+  // When an application last asked for something of it (the epoch: never).
+  std::chrono::steady_clock::time_point lastRead() const;
   struct Impl;
  private:
   PullOffer();

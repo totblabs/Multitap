@@ -149,7 +149,7 @@ MULTITAP_UDP_MEDIA=on
 
 | 연결하는 곳 | 언제, 왜 | 끄는 방법 |
 | --- | --- | --- |
-| `github.com`(프로젝트의 릴리스) | 관리자 페이지가 열려 있는 동안 최대 1시간에 한 번, 서명된 새 버전 정보 확인 | `.env`에 `MULTITAP_DOCKER_UPDATE_FEED=off` |
+| `github.com`(프로젝트의 릴리스) | 관리자 페이지가 열려 있는 동안 최대 10분에 한 번, 서버 자동 업데이트를 켜 두면 30분에 한 번, 서명된 새 버전 정보 확인 | `.env`에 `MULTITAP_DOCKER_UPDATE_FEED=off` |
 | `https://1.1.1.1/cdn-cgi/trace` | 공인 IP 따라가기가 켜져 있을 때만 10분마다, 서버의 공인 IPv4 확인 | 서버 접속 설정에서 공인 IP 따라가기 끄기 |
 | 연결한 Proxmox | 데스크톱 목록, 전원, Console | Proxmox 연결 지우기 |
 | 저장한 자기 주소 | 서버 접속 설정을 저장한 직후, 새 주소로 자기 자신에게 닿는지 확인 | (저장할 때만) |
@@ -164,6 +164,7 @@ MULTITAP_UDP_MEDIA=on
 - 브로커는 Docker나 root에 닿지 않습니다. `/opt/multitap/console/request`(브로커 계정의 폴더)에 요청 파일 하나를 남기고, `/opt/multitap/console/state`(root 폴더, 읽기 전용으로 마운트)에서 결과를 읽습니다.
 - systemd 경로 단위 `multitap-console.path`가 요청을 보고 `multitap console-run`(`multitap-console.service`)을 한 번 실행합니다.
 - 도우미는 요청을 만든 버전이 지금 실행 중이고, 요청한 버전이 그보다 새 버전이면서 GitHub가 말하는 공개 최신 버전일 때만 올립니다. 다른 버전, 예전 버전, 다른 명령은 하지 않습니다. 진행 단계와 끝난 결과(성공, 되돌림, 실패 이유)는 관리자 페이지에 나오고, 출력 전체는 `/opt/multitap/console/last-update.log`(root만)에 남습니다.
+- **서버 자동 업데이트** 스위치(처음에는 꺼짐, server-auto-update-v1)를 켜 두면 브로커가 같은 요청을 스스로 남깁니다. 언제 하는지는 [가이드 8장](guide/08-업데이트.md#서버-자동-업데이트)에 있습니다.
 - 도우미는 `multitap update`·`status`·`start`·`restart`가 설치하거나 고칩니다. 화면에 버튼 대신 명령이 보이는 서버는 `sudo multitap update`를 한 번 실행하면 그다음부터 버튼으로 됩니다.
 
 업데이트의 순서:
@@ -171,7 +172,7 @@ MULTITAP_UDP_MEDIA=on
 2. 서버를 멈추고 데이터를 `/opt/multitap/backups/multitap-data-<버전>-<날짜>-<시각>-before-update.tar.gz`로 복사한 뒤 새 컨테이너를 시작합니다. 서버가 없는 시간은 보통 1초쯤이고, 데이터가 크거나 디스크가 느리면 더 걸립니다. 보던 화면은 멈췄다가 이어집니다.
 3. 새 버전이 응답하지 않거나, 응답한 뒤 몇 초 안에 다시 멈추거나, 백업을 못 하면 앞 버전의 설정으로 돌아가 다시 실행합니다. 복사가 10분 안에 끝나지 않아도 같습니다(`MULTITAP_COPY_LIMIT=<초>`로 늘림). 되돌린 새 버전이 남긴 기록의 마지막 부분은 `/opt/multitap/update-failed.log`(root만)에 있습니다.
 
-서버가 멈춘 동안 터미널이 닫히거나 Ctrl+C를 눌러도 새 버전을 시작할 때까지 계속합니다. 업데이트는 한 번에 하나만 하고, 다른 업데이트가 진행 중이면 끝나기를 기다립니다.
+서버가 멈춘 동안 터미널이 닫히거나 Ctrl+C를 눌러도 새 버전을 시작할 때까지 계속합니다. 업데이트, `multitap backup`, `restore`, `address <주소>`는 한 번에 하나만 하고, 다른 하나가 진행 중이면 끝나기를 기다립니다(20분까지).
 
 Compose를 직접 운영하면 화면에 변경 내역과 실행할 명령이 나옵니다. 브로커가 직접 이미지를 받거나 재시작하지는 않습니다.
 
@@ -181,7 +182,7 @@ docker compose pull && docker compose up -d
 ```
 
 - 새 버전 정보는 프로젝트 GitHub Releases의 `server-updates-docker.json`에서 읽습니다. 피드 주소: `https://github.com/totblabs/Multitap/releases/latest/download/server-updates-docker.json`. 서버 업데이트용 Ed25519 키로 서명돼 있고, 브로커는 고정된 공개 키로 서명을 확인한 뒤에만 표시합니다. 서명이 맞지 않으면 "릴리스 서명이 맞지 않아 무시했어요"가 나옵니다.
-- 관리자 페이지가 열려 있는 동안 최대 1시간에 한 번 확인하고, **업데이트 확인** 버튼은 바로 확인합니다. 바깥으로 나가는 확인을 끄려면 `MULTITAP_DOCKER_UPDATE_FEED=off`, 같은 서명 파일의 다른 https 주소를 쓰려면 그 주소를 넣습니다.
+- 관리자 페이지가 열려 있는 동안 최대 10분에 한 번(서버 자동 업데이트를 켜 두면 페이지가 닫혀 있어도 30분에 한 번) 확인하고, **업데이트 확인** 버튼은 바로 확인합니다. 바깥으로 나가는 확인을 끄려면 `MULTITAP_DOCKER_UPDATE_FEED=off`, 같은 서명 파일의 다른 https 주소를 쓰려면 그 주소를 넣습니다.
 - 데이터 볼륨(`multitap-broker-data`)에 계정, 배정, `vault.key`, 다운로드가 있습니다. 이미지를 바꿔도 그대로 남습니다. `docker compose down -v`나 볼륨 삭제는 하지 않습니다.
 - 새 이미지는 시작할 때 자신의 설치 파일 중 볼륨에 없는 것만 더합니다. 이전 설치 파일과 목록 항목은 지우거나 바꾸지 않습니다. 한 번 확인한 파일은 `downloads/.verified-installers.json`에 적어 두고, 크기나 시각이 바뀌지 않았으면 다시 읽지 않습니다.
 - 이미지는 GitHub Release마다 Actions가 linux/amd64로 만들어 `ghcr.io/totblabs/multitap-broker:<버전>`과 `:latest`로 올립니다. 릴리스 순서는 [docs/releasing.md](releasing.md)에 있습니다.

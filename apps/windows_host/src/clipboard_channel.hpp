@@ -95,7 +95,7 @@ class ClipboardChannel {
       checked(WinHttpSetOption(request.handle,WINHTTP_OPTION_UPGRADE_TO_WEB_SOCKET,nullptr,0),"Clipboard relay WebSocket");
       // A fresh attempt repeats authenticated capability negotiation. No old
       // message or transfer survives it; released relays ignore unknown headers.
-      const auto authorization=L"Authorization: Host "+wide(credentials.token)+L"\r\nX-Multitap-Clipboard-Limits: 2\r\nX-Multitap-Clipboard-Formats: 2\r\nX-Multitap-Clipboard-Pull: 1\r\nX-Multitap-Clipboard-Scale: 1\r\nX-Multitap-Clipboard-OnPaste: 1\r\nX-Multitap-Clipboard-Settled: 1\r\nX-Multitap-Clipboard-Intent: 1\r\nX-Multitap-Clipboard-PullQueue: 1\r\nX-Multitap-Clipboard-Deferred: 1\r\n";
+      const auto authorization=L"Authorization: Host "+wide(credentials.token)+L"\r\nX-Multitap-Clipboard-Limits: 2\r\nX-Multitap-Clipboard-Formats: 2\r\nX-Multitap-Clipboard-Pull: 1\r\nX-Multitap-Clipboard-Scale: 1\r\nX-Multitap-Clipboard-OnPaste: 1\r\nX-Multitap-Clipboard-Settled: 1\r\nX-Multitap-Clipboard-Intent: 1\r\nX-Multitap-Clipboard-PullQueue: 1\r\nX-Multitap-Clipboard-Deferred: 1\r\nX-Multitap-Clipboard-Drop: 1\r\n";
       RoutedSideDial dial(request.handle,RouteSide::clipboard,&quitting_);
       checked(WinHttpSendRequest(request.handle,authorization.c_str(),DWORD(-1),WINHTTP_NO_REQUEST_DATA,0,0,0),"Clipboard relay connect");
       checked(WinHttpReceiveResponse(request.handle,nullptr),"Clipboard relay response");dial.answered();

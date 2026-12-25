@@ -10,6 +10,7 @@ import { powerForm } from './desktops.js';
 import { openLog } from './monitor.js';
 import { userForm } from './users.js';
 import { resourcePanel } from './resources.js';
+import { serverAutoText } from './system.js';
 import { t } from './i18n.js';
 
 const daysLeft = iso => { const time = Date.parse(iso); return Number.isFinite(time) ? Math.ceil((time - Date.now()) / 86400000) : null; };
@@ -94,8 +95,17 @@ function todoParts(ctx) {
   });
   if (unreachable.length) now.push(todoGroup('unreachable', 'bad', 'alert', t('overview.10', { unreachableCount: unreachable.length }), null, unreachable, { unit: t('common.93'), pair: true, link: go(ctx, t('overview.12'), 'desktops', desktopsView(ctx, 'bad'), 'quiet') }));
   if (requests.length) now.push(todoGroup('requests', 'warn', 'link', t('overview.13', { requestsCount: requests.length }), t('overview.14'), requestRows(ctx, requests), { unit: t('overview.15'), link: go(ctx, t('overview.16'), 'desktops', null, 'quiet') }));
-  if (update?.state === 'available' && update.latest) now.push(todoItem('info', 'server', t('overview.17', { version: update.latest.version }), t('overview.18'), [go(ctx, t('overview.19'), 'updates')]));
+  // With 서버 자동 업데이트 on the server does it itself, which is nothing to do now, and neither is a version that
+  // somebody took the server back from. That it has stopped otherwise is, and that it waits for somebody.
+  const auto = update?.auto?.enabled === true ? update.auto : null, left = auto?.state === 'stopped' && auto.code === 'went_back', itself = auto && (left || !['stopped', 'person', 'unsupported'].includes(auto.state));
+  if (auto && !left && ['stopped', 'person'].includes(auto.state)) now.push(todoItem('warn', 'server', t('system.serverAutoTitle'), serverAutoText(auto), [go(ctx, t('overview.19'), 'updates')]));
+  else if (update?.state === 'available' && update.latest) (itself ? later : now).push(todoItem('info', 'server', t('overview.17', { version: update.latest.version }), itself ? t('system.serverAutoTitle') + ': ' + serverAutoText(auto) : t('overview.18'), [go(ctx, t('overview.19'), 'updates')]));
   if (eligible.length) now.push(todoItem('info', 'download', t('overview.20', { eligibleCount: eligible.length }), t('overview.21', { value: hostUpdates?.latest?.version ?? '' }), [go(ctx, t('overview.22'), 'desktops', desktopsView(ctx, 'update'))]));
+  // backup-reminder-v1 (server/src/backup.mjs): nothing outside this server holds the accounts, assignments and Host
+  // registrations. Said only once there is something to lose, and not where the server is backed up another way.
+  const backup = ctx.state.serverInfo?.backup, backupDays = backup?.last ? Math.floor((Date.now() - Date.parse(backup.last)) / 86400000) : null;
+  if (backup && backup.elsewhere !== true && assignments.length && (backupDays === null || backupDays >= 30))
+    (backupDays === null ? now : later).push(todoItem('warn', 'server', backupDays === null ? t('overview.backupNone') : t('overview.backupOld', { days: backupDays }), t(backupDays === null ? 'overview.backupNoneText' : 'overview.backupOldText'), [go(ctx, t('common.13'), 'backup')]));
   if (dayFailures.length) now.push(todoItem('warn', 'activity', t('overview.24', { dayFailuresCount: dayFailures.length }), null, [button(t('overview.26'), () => openLog(ctx, { days: 1 }), 'secondary')]));
   const token = tokenDays !== null && tokenDays <= 30 ? todoItem(tokenDays <= 7 ? 'bad' : 'info', 'key', tokenDays <= 0 ? t('common.18') : t('common.19', { tokenDays }), t('overview.27'), [go(ctx, t('overview.28'), 'proxmox')]) : null;
   if (token) (tokenDays <= 7 ? now : later).push(token);

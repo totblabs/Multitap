@@ -1006,6 +1006,7 @@ bool FlutterWindow::OnCreate() {
     if (paste_target_worker_) paste_target_worker_->Handle(call, std::move(result));
     else result->Success(flutter::EncodableValue());
   });
+  ConfigureFileDrop();
   // print-v1: print or save what the VM printed (client_print.h).
   print_worker_ = std::make_unique<multitap::ClientPrintChannel>(GetHandle());
   print_channel_ = std::make_unique<flutter::MethodChannel<flutter::EncodableValue>>(
@@ -1676,6 +1677,60 @@ bool FlutterWindow::OnCreate() {
   return true;
 }
 
+// file-drop-v1. Dart: watch {enabled} while it shows a desktop. To Dart: over {x, y} (physical pixels of the view), answered with
+// {allowed, text, name}; left; drop {x, y, token, count}, the token naming the paths the clipboard worker holds (HoldDrop).
+void FlutterWindow::ConfigureFileDrop() {
+  using V = flutter::EncodableValue;
+  using M = flutter::EncodableMap;
+  file_drop_channel_ = std::make_unique<flutter::MethodChannel<V>>(
+      flutter_controller_->engine()->messenger(), "multitap/file-drop", &flutter::StandardMethodCodec::GetInstance());
+  file_drop_channel_->SetMethodCallHandler([this](const auto& call, auto result) {
+    const auto* args = std::get_if<M>(call.arguments());
+    const auto value = args ? args->find(V("enabled")) : M::const_iterator{};
+    const bool* enabled = args && value != args->end() ? std::get_if<bool>(&value->second) : nullptr;
+    if (call.method_name() != "watch" || !enabled) { result->NotImplemented(); return; }
+    if (!*enabled) { file_drop_.reset(); result->Success(V(false)); return; }
+    if (!file_drop_) {
+      multitap::FileDropTarget::Hooks hooks;
+      hooks.ask = [this](POINT at) {
+        if (!file_drop_channel_) return;
+        const auto answer = [target = std::weak_ptr<multitap::FileDropTarget>(file_drop_)](multitap::FileDropAnswer value) {
+          if (const auto live = target.lock()) live->Answer(std::move(value));
+        };
+        file_drop_channel_->InvokeMethod("over", std::make_unique<V>(M{{V("x"), V(int64_t(at.x))}, {V("y"), V(int64_t(at.y))}}),
+            std::make_unique<flutter::MethodResultFunctions<V>>(
+                [answer](const V* reply) {
+                  multitap::FileDropAnswer value;
+                  if (const auto* map = reply ? std::get_if<M>(reply) : nullptr) {
+                    const auto text = [&](const char* key) {
+                      const auto found = map->find(V(key));
+                      const auto* string = found == map->end() ? nullptr : std::get_if<std::string>(&found->second);
+                      return string ? NoticeWide(*string) : std::wstring();
+                    };
+                    const auto allowed = map->find(V("allowed"));
+                    if (const bool* yes = allowed == map->end() ? nullptr : std::get_if<bool>(&allowed->second)) value.allowed = *yes;
+                    value.text = text("text"); value.name = text("name");
+                  }
+                  answer(std::move(value));
+                },
+                [answer](const std::string&, const std::string&, const V*) { answer({}); }, [answer] { answer({}); }));
+      };
+      hooks.left = [this] { if (file_drop_channel_) file_drop_channel_->InvokeMethod("left", nullptr); };
+      hooks.dropped = [this](POINT at, std::vector<std::filesystem::path> paths) {
+        if (!file_drop_channel_ || !clipboard_worker_) return;
+        const auto count = int64_t(paths.size());
+        const auto token = clipboard_worker_->HoldDrop(std::move(paths));
+        file_drop_channel_->InvokeMethod("drop", std::make_unique<V>(M{{V("x"), V(int64_t(at.x))}, {V("y"), V(int64_t(at.y))},
+            {V("token"), V(token)}, {V("count"), V(count)}}));
+      };
+      file_drop_ = std::make_shared<multitap::FileDropTarget>(GetHandle(), flutter_controller_->view()->GetNativeWindow(),
+          std::move(hooks), multitap::clipboard::maxEntries);
+      if (!file_drop_->registered()) file_drop_.reset();
+    }
+    result->Success(V(file_drop_ != nullptr));
+  });
+}
+
 void FlutterWindow::BindThumbnail() {
   if (!thumbnails_ || !thumbnail_target_ || !remote_media_) return;
   thumbnail_ticket_=std::make_shared<multitap::ThumbnailWriter::Ticket>(thumbnails_->Own(*thumbnail_target_));
@@ -1752,7 +1807,9 @@ void FlutterWindow::OnDestroy() {
   retire(sessions_channel_); retire(close_channel_); retire(window_channel_);
   retire(clipboard_channel_); retire(remote_channel_); retire(drive_channel_); retire(usb_channel_);
   retire(input_channel_); retire(credential_channel_); retire(relative_channel_);
-  retire(print_channel_); retire(transfer_notice_channel_);
+  retire(print_channel_); retire(transfer_notice_channel_); retire(file_drop_channel_);
+  // While the window still is one: Windows refers to it by its handle.
+  file_drop_.reset();
   relative_channel_.reset();
   if (GetHandle()) {
     KillTimer(GetHandle(), kSessionCloseTimer);
@@ -1779,6 +1836,7 @@ void FlutterWindow::OnDestroy() {
   // The card and the taskbar progress of this window go with it; no callback into the closed channel runs afterwards.
   transfer_notice_channel_.reset();
   paste_target_channel_.reset(); paste_target_worker_.reset();
+  file_drop_channel_.reset();
   print_channel_.reset(); print_worker_.reset();
   drive_channel_.reset(); drive_worker_.reset();
   // Every captured USB device goes back to Windows with the window.

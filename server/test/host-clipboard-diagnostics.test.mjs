@@ -44,6 +44,17 @@ test('The admin console names a clipboard transfer: side, format, size and the f
   assert.equal(ok.failure, false);
 });
 
+test('The admin console names what became of files dropped from the PC', () => {
+  const [taken, refused, failed] = hostEntries([{ desktopId: 'pve-149', diagnostics: { version: '0.2.78', events: [
+    { time: '2026-12-25T00:08:54.000Z', event: 'hostAction', values: { action: 253, stage: 15, ok: true, error: 0, cause: 0, format: 6, items: 1, kib: 240 } },
+    { time: '2026-12-25T00:08:56.000Z', event: 'hostAction', values: { action: 253, stage: 16, ok: false, error: 0, cause: 0, format: 6, items: 2, kib: 90 } },
+    { time: '2026-12-25T00:08:59.000Z', event: 'hostAction', values: { action: 253, stage: 17, ok: false, error: 2, cause: 0, format: 6, items: 0, kib: 0 } },
+  ] } }]);
+  assert.deepEqual(taken.detail.slice(0, 3), ['PC에서 끌어 놓은 파일을 받음', '놓은 곳: 폴더나 바탕 화면', '240ms 걸림']); assert.equal(taken.failure, false);
+  assert.ok(refused.detail.includes('놓은 곳: 다른 프로그램') && !refused.detail.some(line => line.includes('ms')));
+  assert.equal(failed.failure, true); assert.equal(failed.detail.length, 2); assert.equal(failed.detail.some(line => /MB|KB|텍스트/.test(line)), false, 'a drop is not shown as a size or a kind of content');
+});
+
 test('A failed clipboard write preserves bounded Windows detail through the report and console', () => {
   const detail = 5 | (2 << 16) | (1 << 20);
   const safe = safeDiagnosticReport(report([{
@@ -112,6 +123,6 @@ test('The observation reasons and format bits are the header constants', { skip:
   const bits = header.slice(header.indexOf('namespace ClipboardFormats'), header.indexOf('}', header.indexOf('namespace ClipboardFormats')));
   assert.deepEqual([...bits.matchAll(/(\w+)\s*=\s*(\d+)/g)].map(match => Number(match[2])), hostClipboardFormatBits.map(([bit]) => bit));
   const stages = header.slice(header.indexOf('changeSkipped = 10'), header.indexOf('}', header.indexOf('changeSkipped = 10')));
-  assert.deepEqual([...stages.matchAll(/=\s*(\d+)/g)].map(match => Number(match[1])), [10, 11, 12, 13, 14]);
-  for (let stage = 10; stage <= 14; stage++) assert.ok(hostClipboardStageText[stage], `stage ${stage}`);
+  assert.deepEqual([...stages.matchAll(/=\s*(\d+)/g)].map(match => Number(match[1])), [10, 11, 12, 13, 14, 15, 16, 17]);
+  for (let stage = 10; stage <= 17; stage++) assert.ok(hostClipboardStageText[stage], `stage ${stage}`);
 });

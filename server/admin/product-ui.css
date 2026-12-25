@@ -12,7 +12,7 @@ body:has(#console:not([hidden])){height:100svh;overflow:hidden}
    an amber bar on the left and a pale amber row. Its head is the left end of
    the dark top bar and holds the logo. */
 #console>.sidebar{grid-column:1;grid-row:1/-1;display:flex;flex-direction:column;min-height:0;border-right:1px solid var(--line);background:var(--sidebar);overflow-y:auto;overscroll-behavior:contain;scrollbar-width:thin}
-#console .sidebar-head{position:sticky;top:0;z-index:1;display:flex;align-items:center;justify-content:space-between;gap:8px;flex:none;height:var(--h-top);margin-right:-1px;padding:0 8px 0 18px;background:var(--gnb)}
+#console .sidebar-head{position:sticky;top:0;z-index:1;display:flex;align-items:center;justify-content:space-between;gap:8px;flex:none;height:var(--h-top);padding:0 8px 0 18px;background:var(--gnb)}
 #console :is(.sidebar-head,.topbar) .brand{flex:1;gap:9px;color:var(--gnb-ink)}
 #console :is(.sidebar-head,.topbar) .brand-mark{width:22px;height:22px;background:var(--amber)}
 #console :is(.sidebar-head,.topbar) .wordmark-name{font-size:15px;letter-spacing:-.03em}

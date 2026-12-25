@@ -46,16 +46,18 @@ test('server access unavailable identifies the local management service and can 
 });
 
 test('server update errors distinguish unavailable service, metadata check and actual apply failures', async t => {
-  for (const [name, update, expected] of [
+  for (const [name, update, expected, kind = 'systemd'] of [
     ['unavailable', { state: 'unavailable', errorCode: 'server_update_unavailable' }, /업데이트 서비스에 연결하지 못했어요/],
     ['check', { state: 'failed', errorCode: 'update_signature_invalid' }, /새 버전을 확인하지 못했어요/],
     ['apply-before-operation', { state: 'failed', errorCode: 'update_disk_space', releaseId: 'a'.repeat(64), latest: { version: '0.8.2', changelog: '변경' } }, /업데이트를 완료하지 못했어요/],
     ['apply', { state: 'failed', errorCode: 'update_failed', operationId: 'fixture-operation' }, /업데이트를 완료하지 못했어요/],
     ['rollback', { state: 'rolled_back', errorCode: 'update_health_failed', operationId: 'fixture-operation' }, /이전 버전과 데이터를 복구/],
+    // `multitap update` goes back to the release before and leaves the data as it is: nothing is said about data.
+    ['rollback-docker', { state: 'rolled_back', errorCode: 'update_health_failed', operationId: 'fixture-operation' }, /^업데이트를 완료하지 못해 이전 버전으로 되돌렸어요\. 서버는 다시 실행 중이에요\.$/, 'docker'],
   ]) await t.test(name, async t => {
     const { user, inventory } = workspaceFixture();
-    const f = await loadAdmin(t, 'update-error-' + name, user, inventory, { deploymentKind: 'systemd', respond: url => {
-      if (url.endsWith('/server-info')) return { ok: true, status: 200, json: async () => ({ service: 'multitap-broker', version: '0.8.1', deployment: { kind: 'systemd', configured: true }, update: { feedConfigured: true, applySupported: false, ...update }, checkedAt: '2026-11-04T01:00:00.000Z' }) };
+    const f = await loadAdmin(t, 'update-error-' + name, user, inventory, { deploymentKind: kind, respond: url => {
+      if (url.endsWith('/server-info')) return { ok: true, status: 200, json: async () => ({ service: 'multitap-broker', version: '0.8.1', deployment: { kind, configured: true }, update: { feedConfigured: true, applySupported: false, ...update }, checkedAt: '2026-11-04T01:00:00.000Z' }) };
     } });
     f.navigate('updates'); await f.settle();
     assert.match(f.content.querySelector('.server-release [role="alert"]').textContent, expected);
