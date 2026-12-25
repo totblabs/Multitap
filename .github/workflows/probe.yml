@@ -9,7 +9,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [windows-2025, windows-2022]
+        os: [windows-2025, windows-2022, windows-11-arm]
     runs-on: ${{ matrix.os }}
     timeout-minutes: 12
     steps:
@@ -18,7 +18,7 @@ jobs:
         shell: cmd
         working-directory: tools/probes/drop
         run: |
-          for /f "usebackq delims=" %%i in (`"C:\Program Files (x86)\Microsoft Visual Studio\Installer\vswhere.exe" -latest -products * -property installationPath`) do call "%%i\VC\Auxiliary\Build\vcvars64.bat"
+          for /f "usebackq delims=" %%i in (`"C:\Program Files (x86)\Microsoft Visual Studio\Installer\vswhere.exe" -latest -products * -property installationPath`) do call "%%i\VC\Auxiliary\Build\${{ matrix.os == 'windows-11-arm' && 'vcvarsarm64.bat' || 'vcvars64.bat' }}"
           cl /nologo /DNOMINMAX /DUNICODE /D_UNICODE /EHsc /O1 /std:c++17 /utf-8 /W4 /permissive- /MT drop_probe.cpp /Fe:drop.exe user32.lib gdi32.lib ole32.lib shell32.lib shlwapi.lib uuid.lib || exit /b 1
       - name: Drops
         shell: cmd
