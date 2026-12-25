@@ -20198,6 +20198,96 @@ abstract class AppLocalizations {
   /// In ko, this message translates to:
   /// **'사진·동영상 보내기'**
   String get sendPhotosVideos;
+
+  /// No description provided for @saveCopiedFiles.
+  ///
+  /// In ko, this message translates to:
+  /// **'복사한 파일 받기'**
+  String get saveCopiedFiles;
+
+  /// No description provided for @saveRunning.
+  ///
+  /// In ko, this message translates to:
+  /// **'받는 중'**
+  String get saveRunning;
+
+  /// No description provided for @saveRunningPercent.
+  ///
+  /// In ko, this message translates to:
+  /// **'받는 중 {percent}%'**
+  String saveRunningPercent(Object percent);
+
+  /// No description provided for @saveDone.
+  ///
+  /// In ko, this message translates to:
+  /// **'{name} 저장함'**
+  String saveDone(Object name);
+
+  /// No description provided for @saveDoneFiles.
+  ///
+  /// In ko, this message translates to:
+  /// **'파일 {count}개 저장함'**
+  String saveDoneFiles(num count);
+
+  /// No description provided for @savePartly.
+  ///
+  /// In ko, this message translates to:
+  /// **'파일 {total}개 중 {count}개 저장함'**
+  String savePartly(Object count, Object total);
+
+  /// No description provided for @saveNothingCopied.
+  ///
+  /// In ko, this message translates to:
+  /// **'데스크톱에서 복사한 파일이 없어요'**
+  String get saveNothingCopied;
+
+  /// No description provided for @saveNoSpace.
+  ///
+  /// In ko, this message translates to:
+  /// **'저장 공간이 부족해서 받지 못했어요'**
+  String get saveNoSpace;
+
+  /// No description provided for @saveNeedsStorage.
+  ///
+  /// In ko, this message translates to:
+  /// **'저장 공간 권한이 있어야 받을 수 있어요'**
+  String get saveNeedsStorage;
+
+  /// No description provided for @saveInterrupted.
+  ///
+  /// In ko, this message translates to:
+  /// **'연결이 끊겨서 다 받지 못했어요'**
+  String get saveInterrupted;
+
+  /// No description provided for @saveCopyGone.
+  ///
+  /// In ko, this message translates to:
+  /// **'데스크톱에서 다시 복사한 뒤 받아 주세요'**
+  String get saveCopyGone;
+
+  /// No description provided for @saveNoApp.
+  ///
+  /// In ko, this message translates to:
+  /// **'이 파일을 열 수 있는 앱이 없어요'**
+  String get saveNoApp;
+
+  /// No description provided for @saveFailed.
+  ///
+  /// In ko, this message translates to:
+  /// **'파일을 저장하지 못했어요'**
+  String get saveFailed;
+
+  /// No description provided for @saveCantRead.
+  ///
+  /// In ko, this message translates to:
+  /// **'데스크톱에서 파일을 읽지 못했어요'**
+  String get saveCantRead;
+
+  /// No description provided for @saveAfterSending.
+  ///
+  /// In ko, this message translates to:
+  /// **'보내기가 끝나면 받을 수 있어요'**
+  String get saveAfterSending;
 }
 
 class _AppLocalizationsDelegate

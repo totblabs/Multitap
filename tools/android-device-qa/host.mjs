@@ -5,7 +5,8 @@
 // The control port (loopback only) answers GET /state, /events and POST /do/<cut|refuse|accept|udpoff|udpon|hold|move|restart>
 // (hold: a desktop nothing moves on, whose picture comes when it is asked for and once a second; move: the clip again)
 // (restart: the server stops as a process that is told to, is away for 3 s, and the next one starts: restart-resume-v1).
-import { randomUUID, randomBytes } from 'node:crypto';
+import { createHash, randomUUID, randomBytes } from 'node:crypto';
+import { crc32, deflateSync } from 'node:zlib';
 import { createServer } from 'node:http';
 import { createRequire } from 'node:module';
 import { once } from 'node:events';
@@ -131,7 +132,7 @@ function received(d, binary) {
   if (m.type === 'session.start') {
     stop(); state.starts++; state.streaming = true; sessionId = m.sessionId;
     const own = m.decoderLimits ?? {}; box = { ...own, maxWidth: Math.min(m.width, own.maxWidth ?? Infinity), maxHeight: Math.min(m.height, own.maxHeight ?? Infinity) };
-    if (m.clipboardUrl) clipboard = new ClipboardHost(`ws://127.0.0.1:${port}${new URL(m.clipboardUrl).pathname}`, hostToken, say, state.drops);
+    if (m.clipboardUrl) clipboard = new ClipboardHost(`ws://127.0.0.1:${port}${new URL(m.clipboardUrl).pathname}`, hostToken, say, state.drops, () => copied);
     void show(m.initialViewport ?? { width: 1280, height: 720, fps: m.fps }, box);
   } else if (m.type === 'stream.resize') {
     if (m.resizeAcceptProtocol) send({ type: 'stream.resize.accepted', sessionId, requestId: m.requestId, resizeId: m.resizeId, epoch: m.epoch });
@@ -151,7 +152,22 @@ function events() {
   const rows = store.db.prepare('SELECT report FROM client_diagnostics ORDER BY received_at').all();
   return rows.flatMap(r => { try { const j = JSON.parse(r.report); return (j.events ?? []).map(e => ({ platform: j.platform, ...e })); } catch { return []; } });
 }
+// What was copied on the desktop (phone-save-v1): a folder with a large and an empty file and one beside it, or one picture.
+let copied = [];
+function copy(files) { copied = files; state.copied = files.map(({ path, bytes }) => ({ path, size: bytes.length, sha256: createHash('sha256').update(bytes).digest('hex') })); }
+// A PNG of one colour, 64 x 64.
+function png() {
+  const part = (kind, data) => { const body = Buffer.concat([Buffer.from(kind), data]), size = Buffer.alloc(4), sum = Buffer.alloc(4); size.writeUInt32BE(data.length); sum.writeUInt32BE(crc32(body)); return Buffer.concat([size, body, sum]); };
+  const head = Buffer.alloc(13); head.writeUInt32BE(64, 0); head.writeUInt32BE(64, 4); head[8] = 8; head[9] = 2;
+  const line = Buffer.concat([Buffer.from([0]), Buffer.alloc(64 * 3, 160)]);
+  return Buffer.concat([Buffer.from([137, 80, 78, 71, 13, 10, 26, 10]), part('IHDR', head), part('IDAT', deflateSync(Buffer.concat(Array(64).fill(line)))), part('IEND', Buffer.alloc(0))]);
+}
 const acts = {
+  copyfolder() { copy([{ path: 'Reports/desk-1.bin', bytes: randomBytes(8 << 20) }, { path: 'Reports/2026/empty.txt', bytes: Buffer.alloc(0) }, { path: 'desk-2.txt', bytes: Buffer.from('from the desktop') }]); },
+  copypicture() { copy([{ path: 'desk-3.png', bytes: png() }]); },
+  copyimage() { copy([{ path: '', bytes: png(), image: { width: 64, height: 64 } }]); },
+  copymany() { copy([{ path: 'many.txt', bytes: Buffer.from('one more of the same name') }]); },
+  copynothing() { copy([]); },
   cut() { for (const s of server.relay.sessions.values()) if (s.ws) { state.cuts++; s.ws.terminate(); } },
   refuse() { refuse = true; }, accept() { refuse = false; },
   udpoff() { udpOff = true; wantKey = true; }, udpon() { udpOff = false; wantKey = true; },

@@ -40,6 +40,7 @@
 #include <mutex>
 #include <string>
 #include <vector>
+#include "part_clock.h"
 #include "render_environment.h"
 #include "video_bounds.h"
 #include "video_memory.h"
@@ -331,6 +332,10 @@ class Converter {
   // published before its ticket is (Completed / Wait / Notify). A device without
   // fences keeps the wait, and the ticket is 0.
   void set_deferred(bool on) { deferred_ = on && EnsureFence(); }
+  // stall-part-v1: the calling thread's clock; waiting for the GPU is a part of its own.
+  void set_parts(PartClock* parts) { parts_ = parts; }
+  // Tests: how many times a caller waited for the GPU (Finish, or Wait for a ticket).
+  uint64_t waits() const { return waits_; }
   bool deferred() const { return deferred_; }
   // The ticket of the last conversion, once; 0 when it finished before returning.
   uint64_t TakeTicket() { const uint64_t value = ticket_; ticket_ = 0; return value; }
@@ -342,6 +347,8 @@ class Converter {
   // Waits for a ticket as Finish waits for everything.
   HRESULT Wait(uint64_t ticket) {
     if (!ticket || !fence_) return S_OK;
+    ++waits_;
+    const PartScope part(parts_, PartClock::gpu);
     const auto result = video::waitForGpuCompletion(std::chrono::seconds(2),
       [] { return std::chrono::steady_clock::now(); },
       [] {},
@@ -425,30 +432,33 @@ class Converter {
   }
   // A BGRA picture (this device's) scaled to out_width x out_height: the
   // republish of a picture that is still the video size under a larger
-  // lossless source.
-  HRESULT Scale(const Frame& source, uint32_t out_width, uint32_t out_height, std::shared_ptr<Frame>& out) {
+  // lossless source. `finish` false: the caller draws more on it and then
+  // finishes everything at once; the picture is not complete before that.
+  HRESULT Scale(const Frame& source, uint32_t out_width, uint32_t out_height, std::shared_ptr<Frame>& out, bool finish = true) {
     HRESULT hr = EnsureShaders();
     if (FAILED(hr)) return hr;
     if (FAILED(hr = EnsurePool(out_pool_, out_width, out_height))) return hr;
     out = out_pool_->Acquire();
     if (!out) return E_PENDING;
     if (FAILED(hr = Pass(ps_scale_.Get(), nullptr, nullptr, source.view.Get(), *out, Colour{}))) { out.reset(); return hr; }
-    if (FAILED(hr = Finish())) { out.reset(); return hr; }
+    if (finish && FAILED(hr = Finish())) { out.reset(); return hr; }
     return S_OK;
   }
-  // A new pooled frame with `source`'s pixels (same size).
-  HRESULT Clone(const Frame& source, std::shared_ptr<Frame>& out) {
+  // A new pooled frame with `source`'s pixels (same size). `finish` as in Scale.
+  HRESULT Clone(const Frame& source, std::shared_ptr<Frame>& out, bool finish = true) {
     HRESULT hr = EnsurePool(out_pool_, source.width, source.height);
     if (FAILED(hr)) return hr;
     out = out_pool_->Acquire();
     if (!out) return E_PENDING;
     device_->context->CopyResource(out->texture.Get(), source.texture.Get());
-    if (FAILED(hr = Finish())) { out.reset(); return hr; }
+    if (finish && FAILED(hr = Finish())) { out.reset(); return hr; }
     return S_OK;
   }
   // Waits until the GPU finished everything submitted so far (a shared texture
   // is read by Flutter's own device, without a keyed mutex).
   HRESULT Finish() {
+    ++waits_;
+    const PartScope part(parts_, PartClock::gpu);
     const auto finish_began = std::chrono::steady_clock::now();
     const auto timed = [&](HRESULT value) { finish_ms_ = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - finish_began).count(); return value; };
     if (!query_) {
@@ -585,6 +595,8 @@ class Converter {
   ComPtr<ID3D11DeviceContext4> fence_context_;
   uint64_t fence_value_ = 0, ticket_ = 0;
   bool deferred_ = false, fence_refused_ = false;
+  PartClock* parts_ = nullptr;
+  uint64_t waits_ = 0;
 };
 
 // Lossless tiles on the GPU. Tile pixels are kept as BGRA in a texture of the

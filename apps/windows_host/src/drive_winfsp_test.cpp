@@ -26,7 +26,7 @@ class Mem final : public Backend {
   struct Node { std::string name; bool dir = false; uint64_t size = 0; std::map<uint64_t, std::array<uint8_t, 4096>> pages; int64_t modified = 1761300000000, created = 1761200000000; };
   std::mutex mutex; std::map<std::string, Node> nodes;  // lower-case path -> node ("" is the root)
   std::vector<Call> calls; std::map<std::string, std::string> fail;  // op name -> error code
-  uint32_t page = 3; std::chrono::milliseconds delay{0}; std::atomic<int> inflight{0}, peak{0}; std::atomic<bool> hold{false};
+  uint32_t page = 3; std::chrono::milliseconds delay{0}; std::atomic<int> inflight{0}, peak{0}, together{0}; std::atomic<bool> hold{false};
   std::atomic<size_t> reads{0}, readBytes{0}, flushes{0}; bool space = true; std::mutex threadsMutex_; std::vector<std::thread> threads_;
   Mem() { nodes[""] = Node{"", true}; }
   static std::string leaf(const std::string& p) { const auto s = p.rfind('/'); return s == std::string::npos ? p : p.substr(s + 1); }
@@ -47,6 +47,8 @@ class Mem final : public Backend {
     threads_.emplace_back([this, call, promise] {
       const int now = ++inflight; int seen = peak; while (now > seen && !peak.compare_exchange_weak(seen, now)) {}
       while (hold) std::this_thread::sleep_for(std::chrono::milliseconds(2));
+      // [together] calls have to be on their way at once before any is answered (a busy machine starts the threads of one read late).
+      for (int waited = 0; peak < together && waited < 5000; ++waited) std::this_thread::sleep_for(std::chrono::milliseconds(1));
       std::this_thread::sleep_for(delay);
       auto r = run(call); --inflight; promise->set_value(std::move(r));
     });
@@ -441,11 +443,11 @@ void readAhead() {
   CHECK_EQ(mem.reads.load(), 2u);                                                                    // two blocks for four reads, no read-ahead (not sequential)
   CHECK_EQ(mem.readBytes.load(), 2u * 262144);
   // A 1 MiB read goes out as four parallel block reads (the relay carries 8 at once).
-  mem.delay = std::chrono::milliseconds(15); mem.peak = 0; const size_t before = mem.reads;
+  mem.delay = std::chrono::milliseconds(1); mem.together = 4; mem.peak = 0; const size_t before = mem.reads;
   CHECK_EQ(v.read(ctx, text, 20ULL << 20, 1 << 20), 0); CHECK(text.size() == (1 << 20));
   CHECK(mem.peak >= 4); CHECK_EQ(mem.reads - before, 4u);
   // Sequential reading prefetches ahead (bounded), later reads hit the cache.
-  mem.delay = std::chrono::milliseconds(0);
+  mem.delay = std::chrono::milliseconds(0); mem.together = 0;
   const size_t sequentialStart = mem.reads;
   for (uint64_t off = 24ULL << 20; off < (26ULL << 20); off += 65536) CHECK_EQ(v.read(ctx, text, off, 65536), 0);
   const size_t fetched = mem.reads - sequentialStart;

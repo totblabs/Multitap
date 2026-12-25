@@ -9,6 +9,25 @@ List<int> record(int serial, {int gapMs = 1000, int agoMs = 0, int kind = 1}) =>
 ];
 
 void main() {
+  test('A gap names the part of its work the picture thread spent it in', () {
+    final watch = StallWatch(hostCoverUs: 0, spacingUs: 0);
+    // Full queue, one decode, the thread waiting 900 ms for the GPU with 12 ms of processor time.
+    watch.engine([
+      [...record(1), 16, 3, 900, 12],
+      // Kind 2 (Flutter's take) has no part; neither has an earlier engine's record.
+      [...record(1, kind: 2), 0, 0, 0, 0],
+      [...record(2), 16],
+      // Another length is not a record.
+      [...record(3), 16, 3],
+    ], null, 5000000);
+    final events = watch.take(5000000) + watch.take(9000000);
+    expect(events, hasLength(3));
+    final part = events.firstWhere((e) => e['stallKind'] == 1 && e.containsKey('stallPart'));
+    expect([part['stallPart'], part['stallPartMs'], part['stallCpuMs'], part['stallPtsGapMs']], [3, 900, 12, 16]);
+    expect(events.where((e) => e.containsKey('stallPart')), hasLength(1));
+    expect(part.keys.every(streamStallFields.contains), isTrue);
+  });
+
   test('A stall becomes one event once the Host window covering it arrived', () {
     final watch = StallWatch();
     // Arrivals every 16 ms, then nothing for 900 ms.

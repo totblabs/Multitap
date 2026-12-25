@@ -570,6 +570,14 @@ target_compile_definitions(multitap_layout_qa PRIVATE MULTITAP_WINDOW_LAYOUT_QA=
 add_dependencies(multitap_layout_qa flutter_assemble)
 set_target_properties(multitap_layout_qa PROPERTIES OUTPUT_NAME "MultitapWindowLayoutQA" RUNTIME_OUTPUT_DIRECTORY_RELEASE "${CMAKE_BINARY_DIR}/layout-qa")
 
+# stall-part-v1 (part_clock.h) and the screen rate read away from the picture threads (screen_rate.h).
+add_executable(multitap_part_clock_test EXCLUDE_FROM_ALL "../../test/native/part_clock_test.cpp")
+target_include_directories(multitap_part_clock_test PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}")
+target_compile_definitions(multitap_part_clock_test PRIVATE NOMINMAX)
+target_compile_features(multitap_part_clock_test PRIVATE cxx_std_17)
+target_compile_options(multitap_part_clock_test PRIVATE /W4 /WX /utf-8)
+set_target_properties(multitap_part_clock_test PROPERTIES RUNTIME_OUTPUT_DIRECTORY_RELEASE "${CMAKE_BINARY_DIR}/qa")
+
 add_executable(multitap_process_load_smoke EXCLUDE_FROM_ALL "../../test/native/process_load_smoke.cpp")
 target_include_directories(multitap_process_load_smoke PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}")
 target_compile_definitions(multitap_process_load_smoke PRIVATE NOMINMAX)

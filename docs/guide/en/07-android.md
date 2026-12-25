@@ -242,7 +242,7 @@ Ask your administrator to check your USB sharing permission and the Host's USB s
 
 ## Copy and paste, and printing
 
-- **Copy and paste**: while the app is on screen, text goes both ways automatically. Files, folders and pictures are not copied. [Send photos and files](#send-photos-and-files) with Share, or use [Shared folders](#shared-folders).
+- **Copy and paste**: while the app is on screen, text goes both ways automatically. Files, folders and pictures do not cross by themselves. [Send photos and files](#send-photos-and-files) of the phone with Share, and take those of the desktop with [Get copied files](#get-files-from-the-desktop). To use a whole folder on both, attach a [shared folder](#shared-folders).
 - **Printing**: choose the **Multitap** printer on the desktop. The device receives the document and opens Android's print screen, where you pick a printer or save as PDF. Documents open one at a time while the app is on screen.
 
 **Menu → Settings → Guide** shows whether the printer, shared folders and copy and paste work on this connection.
@@ -259,6 +259,18 @@ It works on connections with the file permission (PC → desktop).
 While connected, **Menu → Shared folder → Send photos and videos** lets you pick them directly.
 The app shows the progress, and the button beside it cancels. Stay connected until everything has gone.
 Text you share is copied; paste it on the desktop.
+
+## Get files from the desktop
+
+Save files and folders copied on the desktop on the phone.
+It works on connections with the file permission (desktop → PC).
+
+1. On the desktop, copy files or folders (Ctrl+C, or right-click → **Copy**). You can choose several.
+2. Tap **Menu → Shared folder → Get copied files**.
+3. When they are here, tap **Open**, or the share button beside it to hand them to another app.
+
+Files go to **Multitap** in the phone's **Downloads**. A picture that was copied itself, such as a screenshot, goes to **Multitap** in **Pictures**.
+A file of the same name is kept, and the new one gets a number. You can use the desktop meanwhile.
 
 ## Shared folders
 

@@ -2386,6 +2386,17 @@ side counts at once, whether that app has answered or not. Names are made fit fo
 Windows, and two alike get a number. A phone has no other files to offer: its own
 clipboard still carries text only.
 
+**To a phone (phone-save-v1).** A phone has no place to paste files into, so a copy
+of the desktop comes only when the person asks for it ("Get copied files"); nothing
+is said or read before that. The Android client then sends an ordinary
+`clipboard.read` without `expectedSequence`, which brings the Host's offer of
+whatever is on its clipboard. That one offer is not put on the phone's clipboard:
+`AndroidSaves` reads it as a paste would (the list if it is a deferred one, then one
+file after another with `clipboard.pull`) and writes it to Download/Multitap, a
+copied picture to Pictures/Multitap. A file is seen by other apps once its digest
+was checked, and one that cannot be had is left out while the rest go on. The
+offers of automatic reads are refused as before.
+
 ### A copy pasted in another desktop (desktop-copy-v1)
 
 Files copied in one desktop can be pasted in another one that is open in the

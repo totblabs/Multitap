@@ -65,6 +65,7 @@ import 'android_reconnect.dart';
 import 'android_remote_notice.dart';
 import 'android_session_ui.dart';
 import 'android_session_keepalive.dart';
+import 'android_save.dart';
 import 'android_share.dart';
 import 'android_sharp_picture.dart';
 import 'android_store.dart';
@@ -4075,7 +4076,8 @@ class _AndroidRemoteViewState extends State<AndroidRemoteView>
 
   /// 폴더·USB: the Windows 폴더·USB panel itself in the menu card, with this
   /// device's words. Folders are picked with Android's own folder picker.
-  /// Before it, where files may go to this desktop: pictures picked here.
+  /// Before it, where files may cross: pictures picked here, and what was
+  /// copied there.
   Widget _sharePanel(RemoteSession session) => AndroidToolbarPanel(
     key: const Key('android-share-panel'),
     title: SessionTool.drives.label,
@@ -4087,6 +4089,15 @@ class _AndroidRemoteViewState extends State<AndroidRemoteView>
             icon: Icons.add_photo_alternate_outlined,
             title: l10n.sendPhotosVideos,
             onTap: _pickPictures,
+          ),
+        ),
+      if (_savesCopies(session))
+        _sharedPanel(
+          SessionPanelRow(
+            key: const Key('android-save-copied'),
+            icon: Icons.download_rounded,
+            title: l10n.saveCopiedFiles,
+            onTap: _save.running ? null : _saveCopied,
           ),
         ),
       if (session.drive != null || _driveReason(session) != null)
@@ -4123,6 +4134,8 @@ class _AndroidRemoteViewState extends State<AndroidRemoteView>
     final session = _session, clipboard = session?.clipboard;
     if (session == null || !_filesAllowed(session)) return l10n.dropNotAllowed;
     if (clipboard == null || !clipboard.ready) return l10n.dropDesktopBusy;
+    // One way at a time: the relay serves one file after another.
+    if (_save.running) return l10n.dropAfterCopy;
     return clipboard.takesDrops ? null : l10n.dropNeedsNewerHost;
   }
 
@@ -4141,6 +4154,10 @@ class _AndroidRemoteViewState extends State<AndroidRemoteView>
       !AndroidTvScope.of(context) &&
       _filesAllowed(session) &&
       session.clipboard?.takesDrops == true;
+
+  /// Files copied on this desktop may be saved on this device.
+  bool _savesCopies(RemoteSession session) =>
+      !AndroidTvScope.of(context) && session.clipboard?.savesCopies == true;
 
   void _choosePlace() {
     final refusal = _shareRefusal;
@@ -4178,15 +4195,40 @@ class _AndroidRemoteViewState extends State<AndroidRemoteView>
     unawaited(widget.share?.pick());
   }
 
-  /// What the line at the top says about shared files; null for none.
-  Widget? _shareStrip(RemoteSession session) {
+  // phone-save-v1: files copied on the desktop, saved on this device.
+  late final _save = AndroidSave(
+    (message) => _notice(message, duration: const Duration(seconds: 5)),
+  )..addListener(_saveChanged);
+  void _saveChanged() {
+    if (mounted) setState(() {});
+  }
+
+  void _saveCopied() {
+    _foldBar();
+    final clipboard = _session?.clipboard;
+    if (clipboard == null || !clipboard.savesCopies) {
+      return _notice(l10n.clipboardIsntAvailableConnection);
+    }
+    if (AndroidShareSending.active(clipboard)) {
+      return _notice(l10n.saveAfterSending);
+    }
+    unawaited(_save.start(clipboard));
+  }
+
+  /// The lines at the top about files on their way: what is being sent, or
+  /// what is (or was just) saved here and what waits to be put down.
+  List<Widget> _shareStrips(RemoteSession session) {
     final clipboard = session.clipboard;
     if (AndroidShareSending.active(clipboard)) {
-      return AndroidShareSending(
-        key: ObjectKey(clipboard),
-        clipboard: clipboard!,
-      );
+      return [
+        AndroidShareSending(key: ObjectKey(clipboard), clipboard: clipboard!),
+      ];
     }
+    return [if (!_placing) ?_save.strip(), ?_shareStrip()];
+  }
+
+  /// Shared files that wait for their place; null for none.
+  Widget? _shareStrip() {
     final share = widget.share, items = share?.waiting;
     if (share == null || items == null) return null;
     if (_placing) {
@@ -4509,7 +4551,7 @@ class _AndroidRemoteViewState extends State<AndroidRemoteView>
     final drive = session.drive;
     final driveReason = _driveReason(session);
     final mapped = SessionSharePanel.mappedFolders(drive);
-    final sends = _sendsFiles(session);
+    final sends = _sendsFiles(session) || _savesCopies(session);
     return [
       panel(
         'screen',
@@ -4925,6 +4967,7 @@ class _AndroidRemoteViewState extends State<AndroidRemoteView>
     _pen.signal(const {'type': 'unavailable'});
     WidgetsBinding.instance.removeObserver(this);
     widget.share?.removeListener(_shareChanged);
+    _save.dispose();
     if (_driveFiles.chooser == _chooseFolder) _driveFiles.chooser = null;
     _session?.removeListener(_changed);
     _session?.caretUpdates.removeListener(_caretChanged);
@@ -5507,18 +5550,20 @@ class _AndroidRemoteViewState extends State<AndroidRemoteView>
                 if (ready) _captureWhenIdle();
                 // Shared files: one line at the top, clear of the bubble.
                 final share = ready && !_barOpen && _tvPanel == null
-                    ? _shareStrip(session)
-                    : null;
-                final placing = share != null && _placing;
+                    ? _shareStrips(session)
+                    : const <Widget>[];
+                final placing = share.isNotEmpty && _placing;
+                final shareHeight =
+                    share.length * (AndroidShareStrip.height + 6) - 6;
                 var shareTop = controls.top + 8;
                 if (bubble != null &&
                     Rect.fromCenter(
                       center: Offset(
                         size.width / 2,
-                        shareTop + AndroidShareStrip.height / 2,
+                        shareTop + shareHeight / 2,
                       ),
                       width: math.min(size.width, 360),
-                      height: AndroidShareStrip.height,
+                      height: shareHeight,
                     ).overlaps(bubble.inflate(6))) {
                   shareTop = bubble.bottom + 8;
                 }
@@ -5875,20 +5920,26 @@ class _AndroidRemoteViewState extends State<AndroidRemoteView>
                           child: const ColoredBox(color: Color(0x40000000)),
                         ),
                       ),
-                    if (share != null)
+                    if (share.isNotEmpty)
                       Positioned(
                         left: math.max(12, controls.left),
                         right: math.max(12, size.width - controls.right),
                         top: shareTop,
-                        child: Center(child: share),
+                        child: Center(
+                          child: Column(
+                            mainAxisSize: MainAxisSize.min,
+                            spacing: 6,
+                            children: share,
+                          ),
+                        ),
                       ),
                     if (_noticeMessage != null)
                       Positioned(
                         left: math.max(12, area.left + 8),
                         right: math.max(12, size.width - area.right + 8),
-                        top: share == null
+                        top: share.isEmpty
                             ? area.top + 48
-                            : shareTop + AndroidShareStrip.height + 8,
+                            : shareTop + shareHeight + 8,
                         child: AndroidRemoteNotice(
                           key: const Key('android-remote-notice'),
                           message: _noticeMessage!,
