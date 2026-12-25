@@ -35,7 +35,7 @@ public static class ProbeDrag {
     try { int size; if (!OpenProcessToken(process, 8, out token)) return -2; try { return GetTokenInformation(token, 25, data, 256, out size) ? Marshal.ReadInt32(GetSidSubAuthority(Marshal.ReadIntPtr(data), 0)) : -3; } finally { CloseHandle(token); } } finally { Marshal.FreeHGlobal(data); CloseHandle(process); } }
 }
 '@
-$drag = 'C:\probe drag'; $into = 'C:\probe dropped'; $given = 'C:\probe given'; $script:half = 0; $script:program = $null; $script:let = Get-Date
+$drag = 'C:\probe drag'; $into = 'C:\probe dropped'; $given = 'C:\probe given'; $script:half = 0; $script:list = $null; $script:program = $null; $script:let = Get-Date
 $shell = New-Object -ComObject Shell.Application
 $script:room = $null
 function Read-Room { $script:room = [Drawing.Rectangle]::new(0, 0, [ProbeDrag]::Width, [ProbeDrag]::Height) }
@@ -46,12 +46,16 @@ function Open-Folder([string]$path, [int]$x, [int]$y, [int]$w, [int]$h) {
   if (-not (& $of)) { $null = Start-Process explorer.exe "`"$path`"" }; $window = Wait-For "the window of $path" 30 $of; $handle = [IntPtr][long]$window.HWND
   [void][ProbeView]::ShowWindow($handle, 9); [void][ProbeView]::SetWindowPos($handle, [IntPtr](-1), $x, $y, $w, $h, 0x40); $handle
 }
+# The window that has to give or take the files must be the one on top there.
+function Need-Top([IntPtr]$window, [int[]]$at) { $top = [ProbeDrag]::TopAt($at[0], $at[1]); if ($top -ne $window) { throw "another window ($top) lies over $window at $($at -join ',')" } }
 function Item-Place([IntPtr]$window, [string]$name) {
   $item = Wait-For "$name in its window" 20 {
     $list = [Windows.Automation.AutomationElement]::FromHandle($window).FindAll([Windows.Automation.TreeScope]::Descendants, (New-Object Windows.Automation.PropertyCondition ([Windows.Automation.AutomationElement]::ControlTypeProperty), ([Windows.Automation.ControlType]::ListItem)))
     $list | Where-Object { ($_.Current.Name -eq $name -or $_.Current.Name -eq [IO.Path]::GetFileNameWithoutExtension($name)) -and -not $_.Current.BoundingRectangle.IsEmpty } | Select-Object -First 1
   }
-  $r = $item.Current.BoundingRectangle; @([int]($r.X + [Math]::Min(30, $r.Width / 2)), [int]($r.Y + [Math]::Min(20, $r.Height / 2)))
+  # In a low window the list may have moved past it.
+  try { $item.GetCurrentPattern([Windows.Automation.ScrollItemPattern]::Pattern).ScrollIntoView(); Start-Sleep -Milliseconds 300 } catch { }
+  $r = $item.Current.BoundingRectangle; $at = @([int]($r.X + [Math]::Min(30, $r.Width / 2)), [int]($r.Y + [Math]::Min(20, $r.Height / 2))); Need-Top $window $at; $at
 }
 # The free part of a folder's window: under its last item, above the bar that scrolls sideways.
 function Free-Place([IntPtr]$window) {
@@ -62,8 +66,6 @@ function Free-Place([IntPtr]$window) {
   $left = $r.Bottom - 20 - $under; if ($left -lt 12) { throw "no free place in the folder: its list ends at $($r.Bottom), its last item at $under" }
   @([int]($r.Left + $r.Width * 0.6), [int]($under + $left / 2))
 }
-# The window that has to take the drop must be the one on top there.
-function Need-Top([IntPtr]$window, [int[]]$at) { $top = [ProbeDrag]::TopAt($at[0], $at[1]); if ($top -ne $window) { throw "another window ($top) lies over $window at $($at -join ',')" } }
 # For a failure: every window on the screen, what the app wrote down, and where files of the drops are.
 function Tell-Drops([string]$name) {
   $lines = @("== $name $((Get-Date).ToString('HH:mm:ss.fff'))"); try {
@@ -93,8 +95,12 @@ function Push-Aside {
   $w = Session-Window; if (-not $w) { throw 'no window of the desktop' }; $script:half = [int]($room.Width / 2); [void][ProbeView]::SetWindowPos($w, [IntPtr]::Zero, -$script:half, 0, 0, 0, 0x15); Start-Sleep 1
   $frame = [ProbeView]::Frame($w); if ($frame -notlike "-$($script:half),0 *") { throw "the window went to $frame" }; $frame
 }
+# Explorer of Windows 11 gives the files the time they had; the one before (Server 2022, Windows 10) the time of the copy.
+$script:keepsTimes = [Environment]::OSVersion.Version.Build -ge 22000
+function Read-Tree([string]$root, [bool]$times) { $tree = [ProbeFiles]::Tree($root); if (-not $times) { foreach ($key in @($tree.Keys)) { $tree[$key] = $tree[$key] -replace ' \d{4}-\d\d-\d\d \d\d:\d\d:\d\d ', ' ' } }; $tree }
+function Times-Kept([string]$wanted, [string]$found) { if ([ProbeFiles]::Differences((Read-Tree $wanted $true), (Read-Tree $found $true))) { 'the time of the copy' } else { 'as they were' } }
 function Wait-Same([string]$wanted, [string]$found, [int]$seconds) {
-  $end = (Get-Date).AddSeconds($seconds); while ($true) { $said = try { [ProbeFiles]::Differences([ProbeFiles]::Tree($wanted), [ProbeFiles]::Tree($found)) } catch { "$_" }; if (-not $said) { break }; if ((Get-Date) -gt $end) { throw "$wanted in $found after $seconds s: $said" }; Start-Sleep -Milliseconds 300 }
+  $end = (Get-Date).AddSeconds($seconds); while ($true) { $said = try { [ProbeFiles]::Differences((Read-Tree $wanted $script:keepsTimes), (Read-Tree $found $script:keepsTimes)) } catch { "$_" }; if (-not $said) { break }; if ((Get-Date) -gt $end) { throw "$wanted in $found after $seconds s: $said" }; Start-Sleep -Milliseconds 300 }
   [int]((Get-Date) - $script:let).TotalMilliseconds
 }
 
@@ -107,7 +113,10 @@ App-Step 'dropMake' {
 App-Step 'dropConnect' {
   $opened = Open-Desktop; Start-Sleep 1; Read-Room; $frame = Push-Aside
   # The app's own list and the machine's console go down: a drop on the bare desktop has to meet the desktop.
-  [Windows.Automation.AutomationElement]::RootElement.FindAll([Windows.Automation.TreeScope]::Children, [Windows.Automation.Condition]::TrueCondition) | Where-Object { $_.Current.ClassName -in 'ConsoleWindowClass', 'CASCADIA_HOSTING_WINDOW_CLASS' -or ($_.Current.ClassName -eq 'MULTITAP_CLIENT_WINDOW' -and $_.Current.Name -eq 'Multitap') } | ForEach-Object { [void][ProbeView]::ShowWindow([IntPtr]$_.Current.NativeWindowHandle, 7) }
+  foreach ($window in [Windows.Automation.AutomationElement]::RootElement.FindAll([Windows.Automation.TreeScope]::Children, [Windows.Automation.Condition]::TrueCondition)) {
+    $list = $window.Current.ClassName -eq 'MULTITAP_CLIENT_WINDOW' -and $window.Current.Name -eq 'Multitap'; if ($window.Current.BoundingRectangle.X -lt -20000 -or -not ($list -or $window.Current.ClassName -in 'ConsoleWindowClass', 'CASCADIA_HOSTING_WINDOW_CLASS')) { continue }
+    $handle = [IntPtr]$window.Current.NativeWindowHandle; if ($list) { $script:list = $handle }; [void][ProbeView]::ShowWindow($handle, 7)
+  }
   $x = $script:half; $w = $room.Width - $x; $script:source = Open-Folder $drag $x 0 $w ([int]($room.Height * 0.4)); $script:target = Open-Folder "$into\open" $x ([int]($room.Height * 0.41)) $w ([int]($room.Height * 0.4)); Rest-Mouse; Start-Sleep 2
   $explorer = Get-Process explorer | Select-Object -First 1; $worker = @(Get-Process MultitapHost | ForEach-Object { "$($_.SessionId):$([ProbeDrag]::Level($_.Id))" }) -join ' '
   [ordered]@{ readyMs = $opened.readyMs; screen = "$($room.Width)x$($room.Height)"; app = $frame; levels = "Explorer $([ProbeDrag]::Level($explorer.Id)), app $([ProbeDrag]::Level(@(App-Ids)[0])), Host $worker, this $([ProbeDrag]::Level($PID))" }
@@ -120,7 +129,7 @@ Drop-Step 'dropFile' {
 }
 # A folder with 300 small files, a big one and an empty folder.
 Drop-Step 'dropFolder' {
-  Drop-On (Item-Place $script:source 'all') (Free-Place $script:target) 'drop-folder'; $said = Host-Said 15 30; Start-Sleep 2; Save-Screen 'drop-folder-copying'; $said.wholeMs = Wait-Same "$drag\all" "$into\open\all" 180; $said
+  Drop-On (Item-Place $script:source 'all') (Free-Place $script:target) 'drop-folder'; $said = Host-Said 15 30; Start-Sleep 2; Save-Screen 'drop-folder-copying'; $said.wholeMs = Wait-Same "$drag\all" "$into\open\all" 180; $said.times = Times-Kept "$drag\all" "$into\open\all"; $said
 }
 # On the icon of a folder: into that one, not into the one its window shows.
 Drop-Step 'dropIcon' {
@@ -146,7 +155,7 @@ Drop-Step 'dropDesktop' {
 }
 # A program of its own: it copies the files it is given (as real files, the way an upload field takes them) to C:\probe given.
 function Open-Program([switch]$Refuses) {
-  Close-Program; $script:program = Start-Process powershell.exe -ArgumentList (@('-NoProfile', '-Sta', '-ExecutionPolicy', 'Bypass', '-File', "`"$here\drop-window.ps1`"", '-Out', "`"$given`"", '-X', $script:half, '-Y', [int]($room.Height * 0.41), '-Width', ($room.Width - $script:half), '-Height', [int]($room.Height * 0.4)) + @(if ($Refuses) { '-Refuses' })) -PassThru -WindowStyle Hidden
+  Close-Program; [void][ProbeView]::ShowWindow($script:target, 7); $script:program = Start-Process powershell.exe -ArgumentList (@('-NoProfile', '-Sta', '-ExecutionPolicy', 'Bypass', '-File', "`"$here\drop-window.ps1`"", '-Out', "`"$given`"", '-X', $script:half, '-Y', [int]($room.Height * 0.41), '-Width', ($room.Width - $script:half), '-Height', [int]($room.Height * 0.4)) + @(if ($Refuses) { '-Refuses' })) -PassThru -WindowStyle Hidden
   $script:window = [IntPtr][long](Wait-For 'the window of the program' 30 { Get-Content "$given\ready" -ErrorAction SilentlyContinue }); Start-Sleep -Milliseconds 500; @([int]($script:half + ($room.Width - $script:half) / 2), [int]($room.Height * 0.65))
 }
 function Close-Program { if ($script:program -and -not $script:program.HasExited) { Stop-Process -Id $script:program.Id -Force }; $script:program = $null; Remove-Item "$given\*" -Recurse -Force }
@@ -168,10 +177,12 @@ App-Step 'dropNot' {
 # The connection is still a good one: it was cut, and a drop works at the resumed one.
 Drop-Step 'dropAfterCut' {
   $id = (Server-State).sessions[0].id; $null = Invoke-RestMethod -Method Post "$control/cut"; $null = Wait-For 'the app again' 15 { (Server-State).sessions | Where-Object { $_.attached -and $_.ready -and $_.id -eq $id } }; Start-Sleep 5
-  Remove-Item "$into\icon\*.txt" -ErrorAction SilentlyContinue; Drop-On (Item-Place $script:source 'one.txt') (Free-Place $script:target) 'drop-after-cut'; $said = Host-Said 15 20; $null = Wait-For 'the file in the folder' 20 { Test-Path "$into\icon\one.txt" }; $said
+  Remove-Item "$into\icon\*.txt" -ErrorAction SilentlyContinue; $script:target = Open-Folder "$into\icon" $script:half ([int]($room.Height * 0.41)) ($room.Width - $script:half) ([int]($room.Height * 0.4)); Start-Sleep 1; Drop-On (Item-Place $script:source 'one.txt') (Free-Place $script:target) 'drop-after-cut'; $said = Host-Said 15 20; $null = Wait-For 'the file in the folder' 20 { Test-Path "$into\icon\one.txt" }; $said
 }
 App-Step 'dropEnd' {
-  foreach ($w in $script:source, $script:target) { if ($w) { [void][ProbeView]::PostMessage($w, 0x10, [IntPtr]::Zero, [IntPtr]::Zero) } }; $w = Session-Window; [void][ProbeView]::SetWindowPos($w, [IntPtr]::Zero, 0, 0, 0, 0, 0x15); Start-Sleep 1; Close-Desktop -Click
+  foreach ($w in $script:source, $script:target) { if ($w) { [void][ProbeView]::PostMessage($w, 0x10, [IntPtr]::Zero, [IntPtr]::Zero) } }; $w = Session-Window; [void][ProbeView]::SetWindowPos($w, [IntPtr]::Zero, 0, 0, 0, 0, 0x15); Start-Sleep 1
+  # The app puts its list down by itself on some machines and brings that one back; the one this test put down it does not.
+  if ($script:list) { [void][ProbeView]::ShowWindow($script:list, 4) }; Close-Desktop -Click
   # What the app wrote down: every drop, with its answer (stage 2 taken, 3 refused) and how long the answer took.
   $rows = Wait-For 'the drops in the app''s own record' 90 { $v = App-Drops $began; if ($v.Count -ge 8) { ,$v } }; (@($rows | ForEach-Object { "$($_.values.stage) in $($_.values.elapsedMs) ms" }) -join ', ')
 }
