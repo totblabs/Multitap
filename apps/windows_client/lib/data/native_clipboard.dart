@@ -269,6 +269,17 @@ abstract interface class ClipboardDeferredBridge {
   Future<void> manifestProgress(String owner, String offerId);
 }
 
+/// Files dropped on the picture (file-drop-v1): the platform holds their paths under a token until they become an offer of the session.
+abstract interface class ClipboardDropBridge {
+  bool get supportsDrop;
+
+  /// The files dropped as [token] are offered as [offerId] from now on, beside the copies: neither clipboard changes.
+  Future<void> keepDrop(String owner, String offerId, int token);
+
+  /// Nobody reads them any more.
+  Future<void> releaseDrop(String owner, String offerId);
+}
+
 abstract interface class ClipboardOnPasteBridge {
   bool get supportsOnPaste;
   set onPaste(bool value);
@@ -474,6 +485,7 @@ class NativeClipboardBridge
         ClipboardOnPasteBridge,
         ClipboardPullQueueBridge,
         ClipboardDeferredBridge,
+        ClipboardDropBridge,
         ClipboardClaimBridge,
         ClipboardPendingBridge,
         ClipboardWatchOwnership {
@@ -888,6 +900,17 @@ class NativeClipboardBridge
   @override
   Future<void> manifestProgress(String owner, String offerId) =>
       _channel.invokeMethod<void>('manifestProgress', {'owner': owner, 'offerId': offerId});
+
+  @override
+  bool get supportsDrop => supportsDeferred;
+
+  @override
+  Future<void> keepDrop(String owner, String offerId, int token) =>
+      _channel.invokeMethod<void>('keepDrop', {'owner': owner, 'offerId': offerId, 'token': token});
+
+  @override
+  Future<void> releaseDrop(String owner, String offerId) =>
+      _channel.invokeMethod<void>('releaseDrop', {'owner': owner, 'offerId': offerId});
 
   /// Files asked for ahead of their reader in the offers published from now on: 1, or the relay's pull queue depth.
   @override

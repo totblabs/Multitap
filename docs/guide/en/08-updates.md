@@ -4,7 +4,7 @@
 
 The server, the Host and the clients are updated separately.
 A badge only tells you a new version exists; the install starts when you choose it.
-Only a server whose administrator turned on [automatic Host updates](#automatic-host-updates) updates the Hosts of VMs by itself.
+With [automatic server updates](#automatic-server-updates) or [automatic Host updates](#automatic-host-updates) turned on by an administrator, the server does them by itself.
 When you sign in and a newer app exists, the app opens the update window once. Closing it keeps only the badge for the rest of that sign-in.
 
 ## What do you update?
@@ -14,48 +14,52 @@ When you sign in and a newer app exists, the app opens the update window once. C
 | The Multitap app on your PC | Windows PC | [Windows client](#windows-client) |
 | The Multitap app on your phone | Android device | [Android client](#android-client) |
 | The Host on a desktop | **⋯** on the desktop card in the app | [One Host at a time](#host--from-the-windows-client-one-at-a-time) |
-| The relay and sign-in server | Admin console + Linux server | [Server update](#server--installed-with-the-install-command) |
+| The relay and sign-in server | Admin console | [Server update](#server--installed-with-the-install-command) |
 
 The app, the Host and the server are separate programs.
 Updating the app does not update the others.
 
-> **Before you start:** save your work. Updating the server or a Host can briefly drop remote connections.
+> **Before you start:** save your work. During a server update open desktops pause for a moment; a Host update ends the connection to that desktop for a moment.
 
 ## Server — installed with the install command
 
-**Where: check the version in the admin console, then run the command on the Linux server**
-
-A server installed with the install command from chapter 2 updates with one line: `multitap update`.
+**Where: the admin console**
 
 1. Open **Updates** in the left menu of the admin console.
 2. Click **Check for updates**.
-3. Read the new version's changes.
-4. On the **Linux server**, run this command.
+3. Read the new version's changes and click **Update**.
+4. Click **Update** again in the window that asks. While people are signed in, **Notify first** sends a notice before it starts.
+5. The page shows each step. At the end it reloads with the new version.
 
-   ```sh
-   sudo multitap update
-   ```
+Open desktops pause while the server changes over, and go on.
 
-   To update to the version the admin console shows instead of the newest, add the version. For example: `sudo multitap update 1.2.3`
+**Check:** **Version** in the admin console is the new one, and existing users and desktop assignments are still there.
+Also connect once to a desktop you use every day.
 
-5. Open the admin console again and check the running version.
+### Updating with the command
 
-`multitap update` works in this order.
+If the page shows a command instead of the button, or you cannot open the admin console, run this on the **Linux server**.
 
-1. It downloads the server image of the new version. If that fails, the current server stays as it is.
-2. It stops the server and copies the data volume to `/opt/multitap/backups` (`…-before-update.tar.gz`). The app and Host setup files stay on the server, so this copy leaves them out.
-3. It switches to the new version's `compose.yaml` and `multitap` command and starts the server with the new version.
-4. It waits for the new version to answer. If it does not answer, it goes back to the previous version.
-5. It keeps the 3 most recent pre-update copies, and the server images of the current and the previous version. What it removes is shown.
+```sh
+sudo multitap update
+```
+
+After you have run it once, the button in the admin console works from then on.
+To update to a version other than the newest, add the version. For example: `sudo multitap update 1.2.3`
+It ends with **✔ Updated to (version). Your data is unchanged.**
+
+### What an update does
+
+The button and the command work in the same order.
+
+1. While the server keeps running, the new version is prepared (the server image, the app and Host setup files, `compose.yaml`). If that fails, the current server stays as it is.
+2. The server stops and the data volume is copied to `/opt/multitap/backups` (`…-before-update.tar.gz`). The app and Host setup files stay on the server, so this copy leaves them out.
+3. The server starts with the new version. It is usually away for about a second, and longer with a lot of data or a slow disk.
+4. The new version has to answer. If it does not, or stops again soon after, the server goes back to the previous version.
+5. The 3 most recent pre-update copies are kept, and the server images of the current and the previous version.
 
 Copies you made yourself with `sudo multitap backup` and the safety backups of a restore are never removed automatically. Delete them from `/opt/multitap/backups` when you no longer need them.
 `sudo multitap status` shows the free disk space and says when it is low.
-
-**Check:** you see **✔ Updated to (version). Your data is unchanged.**, you can sign in to the new version, and existing users and desktop assignments are still there.
-Also connect once to a desktop you use every day.
-
-The `docker compose` commands under **Updates** in the admin console are for installs that use Compose directly.
-On a server installed with the install command, use `multitap update`. It also updates `compose.yaml` to the new version.
 
 Accounts, desktop assignments, the server's secret key and downloads stay in the data volume.
 **Do not run `docker compose down -v` or delete the data volume.**
@@ -92,9 +96,26 @@ For status and logs, use `sudo docker compose ps` and `sudo docker compose logs 
 
 </details>
 
+### Automatic server updates
+
+With the **Automatic server updates** switch on the admin console's **Updates** page turned on, the server updates itself when a new version is out.
+It is off at first. It does the same as the **Update** button.
+
+- It updates once the new version has been out for 30 minutes and nobody has been connected, by streaming or Console, for 5 minutes.
+- After a day without such a time it updates with people connected. Open desktops pause and go on.
+- It waits for a Host update, a desktop power action, a backup or restore, and a change of the server access settings to end.
+- A version that did not run properly, so that the server went back to the previous one, is not tried again. Neither is one that you took the server back from yourself.
+- After putting the whole server back from a Proxmox backup or snapshot, turn the switch off to keep the new version from being installed again. Nothing on that server says that it ever ran there.
+- When it fails before anything was changed, for example during the download, it tries again an hour later, and stops after three times.
+- After an update that you started and that did not finish, it waits for a day so that you can see the result. **Check for updates** lets it go on at once.
+- When it has stopped, the reason is beside the switch. Check it, then turn the switch off and on to try again. A newer version also starts it again.
+
+The switch is there only on a server whose **Update** button works on this page.
+Turning the switch on and off, each update the server made by itself, and a stop are listed under **Logs → Admin actions**.
+
 ### Backup before a server update
 
-On a server installed with the install command, `multitap update` makes a backup before it updates.
+On a server installed with the install command, every update makes a backup first.
 To make one yourself, run this on the **Linux server**.
 
 ```sh

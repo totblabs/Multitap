@@ -990,9 +990,12 @@ void main() {
           'sessionId': 'resize-session',
         };
         await control(about('session.resuming'));
-        await control(about('session.resumed'));
-        expect(session.resuming, isFalse);
+        // Both in one turn: on a busy machine the session's own reading (every
+        // 100 ms) could come between two and send the key again (App tests at
+        // GitHub, 2026-12-25).
+        socket.incoming.add(jsonEncode(about('session.resumed')));
         await control(hostKey);
+        expect(session.resuming, isFalse);
         expect(legs.single.keys, hasLength(1));
         await reading();
         await reading();

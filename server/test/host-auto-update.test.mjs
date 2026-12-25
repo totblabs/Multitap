@@ -415,6 +415,17 @@ test('a desktop that was just started, and one the relay says was used between t
   await v.step(look); assert.deepEqual(v.asked(), ['a']);
 });
 
+test('while the server itself is about to be replaced no Host is asked; what was asked before goes on', async t => {
+  let held = true;
+  const w = world({ desktops: five, settings: on, options: { hold: () => held } }); t.after(w.close);
+  await w.idle(); await w.step(30 * minute); assert.deepEqual(w.asked(), []);
+  held = false; await w.step(look); assert.deepEqual(w.asked(), ['a']);
+  // Held again in the middle: the first one ends and is proven, and the others wait.
+  held = true; w.update('a'); for (let i = 0; i < 20; i++) await w.step(look);
+  assert.deepEqual(w.asked(), ['a']); assert.equal(w.auto.view().state === 'stopped', false);
+  held = false; await w.step(look); assert.deepEqual(w.asked(), ['a', 'b', 'c', 'd']);
+});
+
 test('a request the Host puts off is taken back at once and never sent later; a desktop that is busy twice is left to a person, and nothing stops', async t => {
   const w = world({ desktops: { a: {}, b: {} }, settings: on }); t.after(w.close);
   await w.idle(); assert.deepEqual(w.asked(), ['a']);

@@ -286,6 +286,7 @@ void main() {
       powerTaskFailure('VM quit/powerdown failed - got timeout'),
       'power_windows_still_on',
     );
+    expect(powerTaskFailure('graphics_card_refused'), 'power_no_graphics');
     expect(powerTaskFailure('VM is locked (backup)'), 'power_task_failed');
     expect(powerTaskFailure(null), 'power_task_failed');
   });

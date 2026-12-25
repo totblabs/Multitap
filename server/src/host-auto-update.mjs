@@ -58,8 +58,9 @@ const fresh = version => ({ version, tries: {}, open: {}, failed: [], stopped: f
 
 export class HostAutoUpdates {
   // now: a clock that only goes forward (nothing here is a date; a corrected system clock must not make a desktop idle).
-  constructor(relay, updates, { now = () => performance.now(), tickMs = 15000, idleMs = 10 * 60000, settleMs = 2 * 60000, proofMs = 10 * 60000, parallel = 3, failures = 2, tries = 2, onChange = () => {} } = {}) {
-    Object.assign(this, { relay, updates, now, tickMs, idleMs, settleMs, proofMs, parallel, failures, tries, onChange });
+  constructor(relay, updates, { now = () => performance.now(), tickMs = 15000, idleMs = 10 * 60000, settleMs = 2 * 60000, proofMs = 10 * 60000, parallel = 3, failures = 2, tries = 2, hold = () => false, onChange = () => {} } = {}) {
+    // hold: this server is being updated (http.mjs), and nobody new is asked until it is back.
+    Object.assign(this, { relay, updates, now, tickMs, idleMs, settleMs, proofMs, parallel, failures, tries, hold, onChange });
     // A broker that has just started knows nothing of the minutes before: every desktop counts as used at its start.
     this.startedAt = now(); this.usedAt = new Map();
     // Each Host's present connection and when it was first seen: a desktop that was just started is not idle yet.
@@ -240,7 +241,7 @@ export class HostAutoUpdates {
     const ready = waiting.filter(id => desktops[id].available && !desktops[id].sessionActive && !u.busy(id) && now - used(id) >= this.idleMs + this.tickMs)
       .sort((a, b) => used(a) - used(b) || (a < b ? -1 : 1));
     const count = () => Object.keys(round.open).length;
-    const room = round.stopped ? 0 : round.proven ? (round.strikes ? 1 : this.parallel) - count() : round.first || count() ? 0 : 1;
+    const room = round.stopped || this.hold() ? 0 : round.proven ? (round.strikes ? 1 : this.parallel) - count() : round.first || count() ? 0 : 1;
     for (const id of ready.slice(0, Math.max(0, room))) {
       if (!this.enabled() || round.stopped) break;
       const previous = u.operations.get(id); let failure = null;

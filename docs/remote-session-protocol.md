@@ -2304,6 +2304,54 @@ announced without walking it, and its list is walked when a paste asks for it.
 - **Progress.** While a list is walked the client card says "목록 확인 중 · N개"
   (N from the progress messages: real counts, no percentage).
 
+### Dropped files (file-drop-v1)
+
+Files dragged from the PC and let go of over the picture are put down at that
+place of the desktop. A drop is no copy: neither clipboard changes, and a copy
+under way goes on.
+
+- **Selection.** Both peers send `X-Multitap-Clipboard-Drop: 1` on top of the
+  deferred manifest (only the Windows app and Hosts with `file_drop.hpp` do);
+  the relay then answers `clipboardDrop:'file-drop-v1'` in `clipboard.ready`.
+  Without it the client refuses the drag while it is still over the window and
+  says why.
+- **The drop.** `clipboard.drop {requestId:'drop-<n>', x, y, track?}` from the
+  client, ids rising by any step. `x` and `y` are the place on the picture from
+  0 to 1 as in a pointer event, `track` the output when the picture is one of
+  several. The files permission of the PC-to-desktop direction applies. The
+  relay keeps the drop as an offer without its list, apart from the copies:
+  eight of them, and a ninth takes the place of the one that was taken and has
+  not been read for the longest time.
+- **Reading it.** The Host asks for the list (`clipboard.manifest`) and the
+  files (`clipboard.pull`) with the drop's id as the `offerId`, exactly as for a
+  paste of a deferred offer. The client reads the paths it kept at the moment of
+  the drop, whatever its clipboard holds by then. The client answers one request
+  after the other and the relay refuses a fifth open one, so the Host keeps what
+  is too many to itself, for pastes and drops together, first come first served.
+  It keeps four drops. When all four are still being read, or when the client is
+  busy with something else and does not come to the list within 3 s, it answers
+  `clipboard_busy` and puts nothing down.
+- **Putting it down.** The Host resolves the place to a desktop pixel, looks at
+  the window there and runs an ordinary OLE drag that ends on it (copy only).
+  Every drop has a thread of its own, because what reads it does so through that
+  thread for as long as it copies.
+  Explorer (a folder, the desktop) gets virtual files and copies them in the
+  background; for another program a small set (16 MiB, 256 entries) is brought
+  over first, 20 s at most, and offered as real files (`CF_HDROP`). A program
+  that takes nothing of a larger set is answered
+  `unsupported_clipboard_format` instead of `refused`. If another window has come between, nothing is
+  dropped. OLE needs a pressed mouse button in a window of the dragging thread:
+  the press lands on a small window of the Host's at that point. The Host holds
+  the pointer for that moment: movements from the client are passed over, and
+  buttons and the wheel wait, 2.5 s at most, whichever of its processes injects
+  them.
+- **The answer.** `clipboard.drop.result {requestId, result, reason?}`: `taken`,
+  `refused` (nothing there takes files) or `failed` with one of the reasons of
+  `clipboard.error`. After `taken` the files stay readable, because the target
+  may still be copying; after the other two the drop is gone. The client may take
+  a drop back with `clipboard.offer.withdraw`. If the desktop neither asks for
+  the files nor answers within 30 s, the client gives up and says so.
+
 **Client presentation.** The client shows a transfer only when somebody waits
 for it: a manual send or receive, a paste in the VM that waits for the copy,
 or a paste on this PC pulling virtual files. A background copy shows no card
@@ -2331,12 +2379,16 @@ closed relay ends the transfer with `clipboard_cancelled` /
   of this process) and in bit 20 a failed retry after releasing this process's
   own hold. Action 3 distinguishes a protocol failure (1), a pull violation
   (2), a handler exception (3), socket termination (4) and relay termination
-  (6). Actions 12 and 13 record pull ranges.
+  (6). Actions 12 and 13 record pull ranges. Action 14 records what became of a
+  drop: stage 2 taken, 3 refused, 4 failed, 5 no answer, with `elapsedMs` from
+  the drop.
 - Host: `hostAction` 253 (`apps/windows_host/src/clipboard_diagnostic.hpp`),
   one record per transfer start, end and failure with fixed numbers only:
   `stage` (1 receive begin, 2 send begin, 3 receive end, 4 send end, 5 receive
   failed, 6 send failed, 7 the PC reported a failure, 8 the PC cancelled, 9 a
-  paste request failed), `format` (1 text, 2 files, 3 rich text, 4 image, 5
+  paste request failed; 15 dropped files were taken, 16 refused, 17 failed, with
+  `items` 1 Explorer or 2 another program under the place and `kib` the
+  milliseconds from the request to the answer), `format` (1 text, 2 files, 3 rich text, 4 image, 5
   folder, 6 offered files), `items`, `kib`, `error` (the reason exchanged with
   the peer), `cause` (the internal condition) and optionally `win32`. The
   worker sends `clip.diag` over its pipe and the service journals it.

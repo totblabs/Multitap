@@ -247,6 +247,19 @@ class RemoteInput {
   // The desktop pixel of the last position the client named, whether or not Windows took the input there
   // (it drops a movement over a window above this process, and the pointer stays where it was).
   std::optional<POINT> aimed() { std::lock_guard lock(mutex_); return aimed_; }
+  // The desktop pixel of a place on the streamed picture; nothing while no picture is streamed.
+  std::optional<POINT> place(double x, double y) {
+    std::lock_guard lock(mutex_);
+    if (!(x >= 0 && x <= 1) || !(y >= 0 && y <= 1) || area_.right - area_.left < 2 || area_.bottom - area_.top < 2) return std::nullopt;
+    return POINT{LONG(std::lround(area_.left + x * double(area_.right - area_.left - 1))), LONG(std::lround(area_.top + y * double(area_.bottom - area_.top - 1)))};
+  }
+  // file-drop-v1: this Host holds the pointer for a moment to put files down (file_drop.hpp). The client's movements are passed over
+  // meanwhile (the next one says where the pointer is); a button or the wheel waits, so nothing the user presses is lost.
+  // It never lasts longer than holdLongest, whatever became of the one who asked.
+  void holdPointer(bool held) {
+    { std::lock_guard lock(holdMutex_); holdUntil_ = held ? std::chrono::steady_clock::now() + holdLongest : std::chrono::steady_clock::time_point{}; }
+    holdEnded_.notify_all();
+  }
   // Another process injected this input (system_input.hpp). What it lets go of may have been pressed here, before
   // that process took over, or a moment after: it is let go of here too (a second release does nothing). A finger
   // that was put down here cannot go on there, so it ends.
@@ -272,10 +285,11 @@ class RemoteInput {
     }
   }
   bool apply(const Json& message) {
+    const auto kind = message.get("event").string();
+    if (heldPointer(kind)) return true;
     std::lock_guard lock(mutex_);
     if (releasePending_) resetLocked();
     if (releasePending_) return false;
-    const auto kind = message.get("event").string();
     INPUT input{};
     if (kind == "key") {
       const double virtualKey = message.get("vk").number(-1), scanCode = message.get("scan").number(0);
@@ -389,6 +403,18 @@ class RemoteInput {
   size_t touchHeld() { return touch_.held(); }
   RemoteTouch::Stats touchStats() { return touch_.stats(); }
  private:
+  static constexpr std::chrono::milliseconds holdLongest{2500};
+  // True: a movement while the pointer is held, which nobody injects. A button or wheel returns once the hold is over.
+  bool heldPointer(const std::string& kind) {
+    const bool moves = kind == "move" || kind == "moveRelative";
+    if (!moves && kind != "button" && kind != "wheel") return false;
+    std::unique_lock lock(holdMutex_);
+    const auto held = [this] { return std::chrono::steady_clock::now() < holdUntil_; };
+    if (moves) return held();
+    while (held()) { const auto until = holdUntil_; holdEnded_.wait_until(lock, until); }
+    return false;
+  }
+  std::mutex holdMutex_; std::condition_variable holdEnded_; std::chrono::steady_clock::time_point holdUntil_{};
   // virtualKey: the scan code was filled in here; Windows keeps the sent virtual key.
   struct Key { WORD scan; bool extended; bool virtualKey = false; };
   // The keypad's digits and point by scan code (0x47 to 0x53 without E0, less - and +).
@@ -467,6 +493,19 @@ class Agent {
   // back whatever this worker muted, before the worker reports its stop.
   void speakerMuteRecovered(std::vector<uint32_t> values) { std::lock_guard lock(speakerRecoveredMutex_); speakerRecovered_ = std::move(values); }
   void speakerMuteEnd() noexcept { speakerMute_.end(); }
+  // file-drop-v1, the session worker only: the desktop pixel of a place on the picture the client sees (of output `track` when there are
+  // several), and the client's pointer on hold while files are put down there.
+  std::optional<POINT> dropPoint(double x, double y, const std::string& track) {
+    if (const auto input = trackInput_.load()) return input->place(track, x, y);
+    return track.empty() ? input_.place(x, y) : std::nullopt;
+  }
+  // The service holds what it would hand to its SYSTEM injector (system_input.hpp), this process what it injects itself.
+  void holdPointer(bool held) {
+    input_.holdPointer(held);
+    std::string session; { std::lock_guard lock(inputSessionMutex_); session = inputSession_; }
+    if (!local_ || bridge_ || session.empty()) return;
+    try { text(std::string("{\"type\":\"") + sysinput::controlHold + "\",\"sessionId\":" + jsonQuote(session) + ",\"on\":" + (held ? "true" : "false") + '}'); } catch (...) {}
+  }
   // Set before starting this agent; called only on a failed capture path.
   void captureDiagnostic(std::function<void(uint32_t,uint32_t)> sink){captureDiagnostic_=std::move(sink);}
   void start(Credentials credentials) { stop(true); credentials_ = std::move(credentials); updater_.reset(); if (hostUpdateEnvironment_) updater_ = std::make_unique<HostUpdater>(hostUpdateEnvironment_(credentials_.origin), [this](const std::string& message) { text(message); }); power_.reset(); if (hostPowerEnvironment_) power_ = std::make_unique<HostPower>(hostPowerEnvironment_(), [this](const std::string& message) { text(message); }); closing_ = false; stopped_ = false; worker_ = std::thread([this] { run(); }); }
@@ -891,9 +930,12 @@ class Agent {
     if (!local_ || bridge_ || !marker || !*marker || !seq || !std::isfinite(*seq) || *seq < 1 || *seq > 2147483647.0 || std::floor(*seq) != *seq) return {};
     return uint32_t(*seq);
   }
+  // The stream whose input the service may hand to its injector, for holdPointer (another thread).
+  std::mutex inputSessionMutex_; std::string inputSession_;
   // The rectangle the stream's picture is on the desktop, for the injector's pointer positions.
   void systemInputArea(const std::string& session, const RECT& area) {
     if (!local_ || bridge_ || session.empty()) return;
+    { std::lock_guard lock(inputSessionMutex_); inputSession_ = session; }
     try { text(std::string("{\"type\":\"") + sysinput::controlArea + "\",\"sessionId\":" + jsonQuote(session) + ",\"left\":" + std::to_string(area.left) + ",\"top\":" + std::to_string(area.top) + ",\"right\":" + std::to_string(area.right) + ",\"bottom\":" + std::to_string(area.bottom) + '}'); } catch (...) {}
   }
   // Lossless tiles are sent only for the session whose client opted in (ping

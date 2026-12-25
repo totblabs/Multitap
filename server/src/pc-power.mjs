@@ -188,6 +188,7 @@ export class PcPower {
   changed() { try { this.onChange(); } catch { /* A watcher cannot fail power bookkeeping. */ } }
   audit(event, actor, detail) { try { this.store.audit(event, actor, detail); } catch { /* Audit I/O cannot fail a power state change. */ } }
   busy(desktopId) { return active(this.operations.get(desktopId)); }
+  working() { for (const operation of this.operations.values()) if (active(operation)) return true; return false; }
   // Whether this broker's own record says the PC is off or restarting since
   // `since` (hostMissingAfterUpdate): an action under way, a 종료 its Host
   // accepted (or whose answer the closing channel cut off), or a 다시 시작

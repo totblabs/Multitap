@@ -55,7 +55,7 @@ function installer(t) {
   const copy = join(m.root, 'install.sh');
   writeFileSync(copy, text);
   const run = (extra = {}) => {
-    const result = spawnSync(bash, ['-c', 'PATH="$FAKE_BIN:$PATH"; exec bash "$SCRIPT"', 'install'], { encoding: 'utf8', input: '', timeout: 120000,
+    const result = spawnSync(bash, ['-c', 'PATH="$FAKE_BIN:$PATH"; exec timeout -k 5 100 bash "$SCRIPT"', 'install'], { encoding: 'utf8', input: '', timeout: 120000,
       env: { ...process.env, LANG: 'C.UTF-8', NO_COLOR: '1', MULTITAP_LANG: 'en', MULTITAP_LOCAL: posix(local), MULTITAP_DIR: posix(dir), MULTITAP_UNIT_DIR: posix(m.units), FAKE_ROOT: posix(m.fake), FAKE_APP: posix(fileURLToPath(new URL('..', import.meta.url))),
         FAKE_BIN: posix(bin), SCRIPT: posix(copy), NODE: posix(process.execPath), FAKE_VERSION: VERSION, ...extra } });
     const log = existsSync(join(system, 'install.log')) ? readFileSync(join(system, 'install.log'), 'utf8') : '';
