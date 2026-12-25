@@ -2071,8 +2071,10 @@ writing fails with `clipboard_file_locked`; the other items still pull.
 
 Each file costs at least one round trip, so a folder with thousands of tiny
 files pastes slowly over a slow link (below the push threshold it is pushed).
-Explorer does not add the Internet-zone mark (`Zone.Identifier`) to files it
-extracts from the data object.
+Explorer of Windows 11 and Server 2025 does not add the Internet-zone mark
+(`Zone.Identifier`) to files it extracts from the data object. The one of
+Windows 10 and Server 2022 does, and writing the mark gives the file the time
+of the copy instead of the one in the list (`tools/probes/times`, 12-26).
 
 ### Virtual files as a copy source
 

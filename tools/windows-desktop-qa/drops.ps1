@@ -181,8 +181,10 @@ Drop-Step 'dropAfterCut' {
 }
 App-Step 'dropEnd' {
   foreach ($w in $script:source, $script:target) { if ($w) { [void][ProbeView]::PostMessage($w, 0x10, [IntPtr]::Zero, [IntPtr]::Zero) } }; $w = Session-Window; [void][ProbeView]::SetWindowPos($w, [IntPtr]::Zero, 0, 0, 0, 0, 0x15); Start-Sleep 1
-  # The app puts its list down by itself on some machines and brings that one back; the one this test put down it does not.
-  if ($script:list) { [void][ProbeView]::ShowWindow($script:list, 4) }; Close-Desktop -Click
+  # With the mouse: another window may have the keyboard. The app brings its list back when it put it down itself; the one this test put
+  # down comes back afterwards (over the question it would take the click).
+  [void][ProbeView]::PostMessage($w, 0x10, [IntPtr]::Zero, [IntPtr]::Zero); Start-Sleep 1; $null = Click-Words $apps '^Disconnect$' 10; $null = Wait-For 'the end of the session' 15 { -not (Server-State).sessions }
+  if ($script:list) { [void][ProbeView]::ShowWindow($script:list, 4) }; $null = Wait-For 'the desktop list' 15 { Find-Words $apps $card }
   # What the app wrote down: every drop, with its answer (stage 2 taken, 3 refused) and how long the answer took.
   $rows = Wait-For 'the drops in the app''s own record' 90 { $v = App-Drops $began; if ($v.Count -ge 8) { ,$v } }; (@($rows | ForEach-Object { "$($_.values.stage) in $($_.values.elapsedMs) ms" }) -join ', ')
 }

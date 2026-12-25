@@ -62,9 +62,8 @@ $room = [ProbeView]::LargestScreen(); Start-Sleep 2; Write-Host "       the scre
 foreach ($p in Get-Process MultitapHostSettings -ErrorAction SilentlyContinue) { foreach ($w in [ProbeView]::Windows($p.Id)) { [void][ProbeView]::ShowWindow($w.Key, 6) } }; Clear-View
 App-Step 'appInstall' { Run-Setup $appInstaller } -Needed
 First-Use
-# -Click: the button with the mouse, where another window may have the keyboard.
-function Close-Desktop([string]$picture, [switch]$Click) {
-  [void][ProbeView]::PostMessage((Session-Window), 0x10, [IntPtr]::Zero, [IntPtr]::Zero); Start-Sleep 1; if ($picture) { Save-Screen $picture }; if ($Click) { $null = Click-Words $apps '^Disconnect$' 10 } else { [Probe.Keys]::Press(13, 0) }
+function Close-Desktop([string]$picture) {
+  [void][ProbeView]::PostMessage((Session-Window), 0x10, [IntPtr]::Zero, [IntPtr]::Zero); Start-Sleep 1; if ($picture) { Save-Screen $picture }; [Probe.Keys]::Press(13, 0)
   $null = Wait-For 'the end of the session' 15 { -not (Server-State).sessions }; $null = Wait-For 'the desktop list' 15 { Find-Words $apps $card }
 }
 function End-App { $script:stopped = $null; App-Step 'appEnd' { App-Ids | ForEach-Object { Stop-Process -Id $_ -Force }; $null = Wait-For 'the end of the session' 60 { -not ((Server-State).sessions | Where-Object attached) }; 'ended' } }
