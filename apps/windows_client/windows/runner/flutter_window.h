@@ -14,6 +14,7 @@
 #include <vector>
 
 #include "win32_window.h"
+#include "opening_picture.h"
 #include "thumbnail_writer.h"
 #include "password_ime.h"
 #include "remote_media_session.h"
@@ -58,6 +59,8 @@ class FlutterWindow : public Win32Window, private multitap::tray::Delegate {
   // Reopens at the placement saved before an update, when the installer
   // relaunched exactly this version (update-handoff-v1). Call before showing.
   void RestoreUpdatePlacement();
+  // opening-picture-v1: this window on the screen before its engine is made.
+  void OpenAtOnce();
   // Call only from the outer application message pump, never from a window or
   // engine callback: a nested message pump can run while a child is closing.
   void CollectClosedSessionWindows();
@@ -229,6 +232,7 @@ class FlutterWindow : public Win32Window, private multitap::tray::Delegate {
   std::unique_ptr<flutter::EventChannel<flutter::EncodableValue>> remote_events_;
   std::unique_ptr<flutter::EventSink<flutter::EncodableValue>> remote_sink_;
   multitap::WindowPresentation presentation_;
+  multitap::OpeningPicture opening_;
   // A remote window's place on the screen, for the next time (session_place.h).
   multitap::session_place::Keeper place_;
   bool placed_by_user_ = false;

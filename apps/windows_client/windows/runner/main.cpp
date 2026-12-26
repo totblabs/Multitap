@@ -117,10 +117,6 @@ int APIENTRY wWinMain(_In_ HINSTANCE instance, _In_opt_ HINSTANCE prev,
     return EXIT_FAILURE;
   }
   window.SetQuitOnClose(true);
-#if !defined(MULTITAP_WINDOW_LAYOUT_QA) && !defined(MULTITAP_SESSION_WINDOWS_QA)
-  // After an update the installer relaunched: reopen where the window was.
-  window.RestoreUpdatePlacement();
-#endif
   single_instance.Register(window.GetHandle());
   window.SetOnLeaving([&single_instance, &window] { single_instance.Withdraw(window.GetHandle()); });
 #ifdef MULTITAP_WINDOW_LAYOUT_QA

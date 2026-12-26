@@ -61,8 +61,8 @@ try {
     $own = $env:TEMP; if ([version][regex]::Match((Split-Path $From -Leaf), '\d+\.\d+\.\d+').Value -lt [version]'1.1.76') { New-Item -ItemType Directory -Force C:\t | Out-Null; $env:TEMP = $env:TMP = 'C:\t' }
     try { Run-Setup $From } finally { $env:TEMP = $env:TMP = $own }
   } -Needed
+  if ($env:STARTS_REPLACE) { App-Step 'replace' { $null = Wait-For 'the app opened by the setup' 20 { App-Ids }; $null = Wait-For 'its first screen' 40 { Find-Words $apps 'Server setup needed' }; $script:old = Measure-Starts; New-Item -ItemType Directory -Force (Join-Path $Out 'before') | Out-Null; Move-Item (Join-Path $Out 'start*') (Join-Path $Out 'before'); End-App; Copy-Item (Join-Path $env:STARTS_REPLACE '*') (Split-Path $app) -Recurse -Force; $null = Start-Process $app; $script:old } -Needed }
   if (-not $Person) { App-Step 'firstScreen' { $null = Wait-For 'the app opened by the setup' 20 { App-Ids }; $null = Wait-For 'its first screen' 40 { Find-Words $apps 'Server setup needed' }; Measure-Starts } }
-  if ($env:STARTS_ONLY) { App-Step 'samples' { Sample-Starts }; $script:stopped = 'only the starts' }
   First-Use
   App-Step 'connect' { Connect } -Needed
   App-Step 'click' {

@@ -7,18 +7,45 @@ concurrency:
   group: starts-${{ github.ref }}
   cancel-in-progress: true
 jobs:
+  build:
+    runs-on: windows-2025
+    timeout-minutes: 40
+    permissions:
+      contents: read
+    steps:
+      - shell: pwsh
+        run: git config --global core.autocrlf false
+      - uses: actions/checkout@v4
+      - shell: pwsh
+        run: |
+          $version = [regex]::Match((Get-Content -Raw tools/setup-flutter.ps1), "(?m)^\`$sdkVersion = '([^']+)'").Groups[1].Value
+          git clone --quiet --depth 1 --branch $version https://github.com/flutter/flutter.git "$env:RUNNER_TEMP\flutter"
+          Set-Location apps/windows_client
+          & "$env:RUNNER_TEMP\flutter\bin\flutter.bat" --suppress-analytics pub get
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          & "$env:RUNNER_TEMP\flutter\bin\flutter.bat" --suppress-analytics build windows --release --no-pub
+          exit $LASTEXITCODE
+      - uses: actions/upload-artifact@v4
+        with:
+          name: built
+          path: apps/windows_client/build/windows/x64/runner/Release
+          retention-days: 7
   starts:
+    needs: build
     strategy:
       fail-fast: false
       matrix:
         os: [windows-2022, windows-2025]
-        machine: [1]
     runs-on: ${{ matrix.os }}
-    timeout-minutes: 15
+    timeout-minutes: 45
     permissions:
       contents: read
     steps:
       - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          name: built
+          path: built
       - shell: pwsh
         env:
           GH_TOKEN: ${{ github.token }}
@@ -28,13 +55,13 @@ jobs:
       - shell: powershell
         env:
           MULTITAP_THROWAWAY_MACHINE: 'yes'
-          STARTS_ONLY: 'yes'
+          STARTS_REPLACE: ${{ github.workspace }}\built
         run: |
           & tools\windows-app-qa\run.ps1 -Installer (Get-ChildItem installer -Filter *.exe).FullName -Out app
           exit $LASTEXITCODE
       - uses: actions/upload-artifact@v4
         if: always()
         with:
-          name: app-${{ matrix.os }}-${{ matrix.machine }}
+          name: app-${{ matrix.os }}
           path: app
           retention-days: 14
