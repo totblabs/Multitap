@@ -134,6 +134,21 @@ class _OutageClipboard extends ClipboardSession {
   Future<void> close({String reason = 'clipboard_transport_closed'}) async {}
 }
 
+/// What the runner says of the remote window that comes after this one.
+Future<void> tellNextDesktop(WidgetTester tester, String? name) async {
+  await TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger
+      .handlePlatformMessage(
+        'multitap/window/events',
+        const StandardMethodCodec().encodeSuccessEnvelope({
+          'type': 'nextDesktop',
+          'name': name,
+        }),
+        (_) {},
+      );
+  await tester.pump();
+  await tester.pump();
+}
+
 class _View {
   _View({
     this.monitors = 1,
@@ -522,6 +537,44 @@ void main() {
       }
     },
   );
+
+  testWidgets('desktop-switch-v1: 다음 데스크톱 is on the bar in full screen '
+      'while another desktop is open', (tester) async {
+    const next = Key('session-next-desktop');
+    for (final fullscreen in [false, true]) {
+      final view = _View(fullscreen: fullscreen);
+      await view.mount(tester);
+      try {
+        await view.open(tester);
+        expect(find.byKey(next), findsNothing);
+        await tellNextDesktop(tester, '설계실');
+        // A window has the taskbar; the keys go to the next one as well.
+        expect(find.byKey(next), fullscreen ? findsOneWidget : findsNothing);
+        if (!fullscreen) continue;
+        expect(
+          find.byTooltip('다음 데스크톱: 설계실\nCtrl+Alt+Shift+Tab'),
+          findsOneWidget,
+        );
+        expect(
+          tester.getRect(find.byKey(next)).left,
+          lessThan(
+            tester.getRect(find.byKey(const Key('session-minimize'))).left,
+          ),
+        );
+        view.calls.clear();
+        await tester.tap(find.byKey(next));
+        await tester.pump();
+        await tester.pump(const Duration(milliseconds: 50));
+        expect(view.calls.where((call) => call == 'nextDesktop'), hasLength(1));
+        expect(view.session.captured, isFalse);
+        // The other one closed.
+        await tellNextDesktop(tester, null);
+        expect(find.byKey(next), findsNothing);
+      } finally {
+        await view.close(tester);
+      }
+    }
+  });
 
   testWidgets('최소화 and 창 모드로 only in full screen (a window has its title '
       'bar)', (tester) async {

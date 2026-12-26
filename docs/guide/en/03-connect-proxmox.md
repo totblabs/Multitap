@@ -17,12 +17,12 @@ Open the **Multitap admin console** and the **Proxmox web UI** in the browser on
 The commands in this chapter go into **the Shell of a Proxmox node**.
 Do not confuse it with the Linux server terminal from the previous chapter or a Windows VM console.
 
-![Proxmox connection page](../images/admin-proxmox.png)
+![Proxmox connection page](../images/en/admin-proxmox.webp)
 
 The picture above is **an example after the connection is made**.
 At first you see the connection setup page below.
 
-![Proxmox connection setup page at first, with the command to copy](../images/admin-proxmox-setup.png)
+![Proxmox connection setup page at first, with the command to copy](../images/en/admin-proxmox-setup.webp)
 
 ## Step 1. Copy the setup command
 

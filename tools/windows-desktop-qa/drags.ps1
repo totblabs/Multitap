@@ -257,6 +257,45 @@ if ($drags) { Drag-Step 'dragFromSecond' {
   $said = [ordered]@{ files = 0 }; foreach ($file in (Second-Says).files) { $at = Join-Path $desk $file.path.Replace('/', '\'); $null = Wait-For "$at from the other desktop" 60 { (Test-Path -LiteralPath $at) -and (Get-Item -LiteralPath $at).Length -eq $file.size -and [ProbeFiles]::Hash($at) -eq (Short-Hash $file.sha256) }; $said.files++ }
   $said.thereMs = [int]((Get-Date) - $script:let).TotalMilliseconds; Need-Free; $said.ends = (Second-Says).ends -join ' '; if ((Second-Says).ends[-1] -ne 'dropped') { throw "the drag ended as $($said.ends)" }; $said
 } }
+# desktop-switch-v1: Ctrl+Alt+Shift+Tab goes to the other desktop's window and the keyboard goes along; the keys held through it
+# are up everywhere afterwards. F24 shows where a key goes: nothing on either desktop does anything with it.
+$next = [version]((Get-Item $app).VersionInfo.ProductVersion -replace '\+.*') -ge [version]'1.1.102'
+function Front-Desktop([string]$title, [string]$when) {
+  In-Second { param($title, $when) $at = Get-Date; $null = Wait-For "$title in front ($when)" 5 { $w = [ProbeView]::GetForegroundWindow(); foreach ($id in App-Ids) { foreach ($v in [ProbeView]::Windows($id)) { if ($v.Key -eq $w -and $v.Value -like "$title*") { $true } } } }; [int]((Get-Date) - $at).TotalMilliseconds } @($title, $when)
+}
+function Chord-There { In-Second { [Probe.Keys]::Chord(9, @(17, 18, 16)) } }
+function Second-Keys { [int](Second-Says).inputs.key }
+# F24 held at the PC is down on the real desktop (and the other one hears nothing), or the other one hears it (and here it stays up).
+function Need-Keyboard([switch]$Second, [string]$when) {
+  $had = Second-Keys; $null = In-Second { [Probe.Keys]::Hold(135, $true) }; Start-Sleep -Milliseconds 400; $here = [bool]([Probe.Held]::GetAsyncKeyState(135) -band 0x8000); $null = In-Second { [Probe.Keys]::Hold(135, $false) }; Start-Sleep -Milliseconds 300
+  $there = (Second-Keys) - $had; if ($here -eq [bool]$Second -or ($there -gt 0) -ne [bool]$Second) { throw "$when`: the key was $(if (-not $here) { 'not ' })down on the first desktop and the second one heard $there" }
+}
+function Need-KeysUp([string]$when) {
+  $down = @(17, 18, 16, 9, 135 | Where-Object { [Probe.Held]::GetAsyncKeyState($_) -band 0x8000 }); if ($down.Count) { throw "$when`: down on the first desktop: $($down -join ', ')" }
+  $down = @(In-Second { Add-Type -Namespace Probe -Name HeldHere -MemberDefinition '[DllImport("user32.dll")] public static extern short GetAsyncKeyState(int key);' -ErrorAction SilentlyContinue; 17, 18, 16, 9, 135 | Where-Object { [Probe.HeldHere]::GetAsyncKeyState($_) -band 0x8000 } } | Where-Object { $_ }); if ($down.Count) { throw "$when`: down at the PC: $($down -join ', ')" }
+}
+if ($next) { Drag-Step 'nextDesktop' {
+  Need-Both; $null = In-Second { Click 1280 760; Start-Sleep -Milliseconds 600 }; $said = [ordered]@{}
+  $null = Front-Desktop 'Second desktop' 'after a click'; Need-Keyboard -Second -when 'after a click'
+  $null = Chord-There; $said.firstMs = Front-Desktop 'Probe desktop' 'after the keys'; Need-Keyboard -when 'after the keys'; Need-KeysUp 'after the keys'; Save-Screen 'next-first'
+  $null = Chord-There; $said.secondMs = Front-Desktop 'Second desktop' 'after the keys again'; Need-Keyboard -Second -when 'after the keys again'; Need-KeysUp 'after the keys again'
+  # The three held down, Tab twice, and a third time as fast as a hand can: round two windows, that ends at the first one.
+  $null = In-Second { foreach ($k in 17, 18, 16) { [Probe.Keys]::Hold($k, $true) }; foreach ($pause in 400, 60, 0) { [Probe.Keys]::Hold(9, $true); Start-Sleep -Milliseconds 40; [Probe.Keys]::Hold(9, $false); Start-Sleep -Milliseconds $pause }; foreach ($k in 16, 18, 17) { [Probe.Keys]::Hold($k, $false) } }
+  Start-Sleep 1; $null = Front-Desktop 'Probe desktop' 'after three Tabs'; Need-Keyboard -when 'after three Tabs'; Need-KeysUp 'after three Tabs'
+  # Ctrl kept down after the switch belongs to the desktop that is in front now.
+  $null = In-Second { foreach ($k in 17, 18, 16, 9) { [Probe.Keys]::Hold($k, $true) }; foreach ($k in 9, 16, 18) { [Probe.Keys]::Hold($k, $false) }; Start-Sleep 1; [Probe.Keys]::Press(135, 0) }
+  $null = Front-Desktop 'Second desktop' 'with Ctrl held'; $null = In-Second { [Probe.Keys]::Hold(17, $false) }; Start-Sleep -Milliseconds 400; Need-KeysUp 'after Ctrl was let go'
+  # From a window that gave the keyboard back to the PC (Ctrl+Alt+Shift+F12): the same keys, and the next one takes the keyboard.
+  $null = In-Second { [Probe.Keys]::Chord(123, @(17, 18, 16)) }; Start-Sleep 1; $had = Second-Keys; $null = In-Second { [Probe.Keys]::Press(135, 0) }; Start-Sleep -Milliseconds 400; if ((Second-Keys) -ne $had) { throw 'the keyboard was not given back to the PC' }
+  $null = Chord-There; $said.freeMs = Front-Desktop 'Probe desktop' 'without the keyboard'; Need-Keyboard -when 'without the keyboard'; Need-KeysUp 'without the keyboard'
+  # Alt down last and up last: Windows takes an Alt alone for the way into a window's menu.
+  $null = In-Second { [Probe.Keys]::Chord(123, @(17, 18, 16)); Start-Sleep 1; foreach ($k in 17, 16, 18, 9) { [Probe.Keys]::Hold($k, $true) }; foreach ($k in 9, 16, 17, 18) { [Probe.Keys]::Hold($k, $false) } }
+  $said.altLastMs = Front-Desktop 'Second desktop' 'with Alt last'; Need-Keyboard -Second -when 'with Alt last'; Need-KeysUp 'with Alt last'
+  # From full screen and back into it.
+  $null = In-Second { $w = [ProbeView]::GetForegroundWindow(); [void][ProbeView]::ShowWindow($w, 3); Start-Sleep 4; Save-Screen 'next-full' }; $null = Chord-There; $said.fromFullMs = Front-Desktop 'Probe desktop' 'from full screen'; Need-Keyboard -when 'from full screen'
+  $null = Chord-There; $said.toFullMs = Front-Desktop 'Second desktop' 'back in full screen'; Need-Keyboard -Second -when 'back in full screen'
+  if (-not (In-Second { [ProbeView]::FullScreen([ProbeView]::GetForegroundWindow()) })) { throw 'full screen was left by the switch' }; $null = In-Second { [Probe.Keys]::Chord(123, @(17, 18, 16)); Start-Sleep 2 }; Need-KeysUp 'at the end'; $said
+} }
 Drag-Step 'dragEnd' {
   # What the app wrote down: every drag that ended on the PC (stage 2) and the ones that ended nowhere (3).
   $from = $began.ToUniversalTime().ToString('yyyy-MM-ddTHH:mm:ss.fffZ'); $rows = Wait-For 'the drags in the app''s own record' 90 { $v = @(Invoke-RestMethod "$control/events" | ForEach-Object { $_ } | Where-Object { $_.event -eq 'clipboard' -and $_.values.action -eq 16 -and [string]::CompareOrdinal($_.time, $from) -ge 0 }); if ($v.Count -ge 9) { , $v } }

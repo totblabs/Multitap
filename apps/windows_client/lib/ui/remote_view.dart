@@ -1429,6 +1429,7 @@ class _RemoteViewState extends State<RemoteView>
       return;
     }
     _viewportDebounce?.cancel();
+    unawaited(_presentation.leaving(true));
     _release();
     _session?.removeListener(_changed);
     await _dropPrintOffer();
@@ -1436,6 +1437,7 @@ class _RemoteViewState extends State<RemoteView>
     if (mounted) {
       await widget.windowActions!.closeWindow();
       _closingWindow = false;
+      if (mounted) unawaited(_presentation.leaving(false));
     }
   }
 
@@ -1465,6 +1467,7 @@ class _RemoteViewState extends State<RemoteView>
       _serverRestartRetry?.cancel();
       _hostUpdateTimer?.cancel();
       _initialViewportDeadline?.cancel();
+      if (widget.windowActions != null) unawaited(_presentation.leaving(true));
       _release();
       owner.session?.removeListener(_changed);
       final clipboard = owner.session?.clipboard;
@@ -3184,6 +3187,7 @@ class _RemoteViewState extends State<RemoteView>
     _presentation.addListener(_presentationChanged);
     _presentation.onMaximizeRequested = _maximizeRequested;
     _presentation.onRestoredByUser = _restoredByUser;
+    _presentation.onSwitchedTo = _switchedTo;
     _presentation.onSizeMove = _sizeMoveChanged;
     if (_pointerControl) unawaited(_forgetPointerConfinement());
     _fileDrop?.attach(this);
@@ -4546,6 +4550,27 @@ class _RemoteViewState extends State<RemoteView>
     });
   }
 
+  /// desktop-switch-v1: the user came here from another desktop's window with
+  /// the shortcut or that window's bar. That is a request for this desktop,
+  /// so its picture takes the keyboard as it does in a newly opened window.
+  void _switchedTo() {
+    final session = _session;
+    if (!mounted || session == null || session.captured) return;
+    _initialKeyboardRetry?.cancel();
+    _initialKeyboardFor = null;
+    _initialKeyboardQueued = null;
+    // The bar may have had the focus when this window was left.
+    if (_pointerFree && !_focus.hasFocus) _focus.requestFocus();
+    // The focus moves in a microtask of its own. What does not allow it yet
+    // (the window is only just active, its size settles) is over soon: the
+    // next change of the session, or of the window's state, asks again.
+    scheduleMicrotask(() {
+      if (mounted && identical(session, _session)) {
+        _queueInitialKeyboard(session);
+      }
+    });
+  }
+
   /// Maximize (button, caption double-click, Win+Up) in a remote window means
   /// "use the whole monitor": the same path as choosing fullscreen.
   void _maximizeRequested() {
@@ -4718,7 +4743,9 @@ class _RemoteViewState extends State<RemoteView>
     );
     // gamepad-v1: only the focused window's pads drive the desktop.
     _gamepads?.setActive(state == AppLifecycleState.resumed);
-    if (state != AppLifecycleState.resumed) {
+    if (state == AppLifecycleState.resumed) {
+      if (_session case final session?) _queueInitialKeyboard(session);
+    } else {
       _release();
       // A press whose release never comes back must not leave the toolbar
       // ignoring the pointer.
@@ -5763,6 +5790,13 @@ class _RemoteViewState extends State<RemoteView>
                         // A window has its own title bar; full screen has
                         // none, so the bar carries the window's buttons: —
                         // 최소화 and ❐ 창 모드로 (also in the 화면 panel).
+                        nextDesktop: _presentation.nextDesktop,
+                        onNextDesktop: _presentation.fullscreen
+                            ? () {
+                                _release();
+                                unawaited(_presentation.goToNextDesktop());
+                              }
+                            : null,
                         onMinimize: _presentation.fullscreen
                             ? () {
                                 _release();

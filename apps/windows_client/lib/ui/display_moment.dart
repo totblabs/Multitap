@@ -67,6 +67,12 @@ class DisplayMoments {
     });
   }
 
+  /// Another sign-in: what an earlier one saw says nothing about its desktops.
+  void forget() {
+    dispose();
+    _ready.clear();
+  }
+
   void dispose() {
     for (final timer in _running.values) {
       timer.cancel();

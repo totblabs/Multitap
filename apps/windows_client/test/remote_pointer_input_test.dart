@@ -468,6 +468,68 @@ void main() {
     });
   }
 
+  // desktop-switch-v1: Ctrl+Alt+Shift+Tab, or another window's bar, led here.
+  Future<void> switchedTo(WidgetTester tester) => TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger.handlePlatformMessage(
+    'multitap/window/events', const StandardMethodCodec().encodeSuccessEnvelope({'type': 'switchedTo'}), (_) {});
+  for (final order in ['window active first', 'told first']) {
+    testWidgets('A window the shortcut led to takes the keyboard again: $order', (tester) async {
+      final fixture = PointerFixture();
+      try {
+        await fixture.mount(tester, claim: false, childWindow: true);
+        await tester.pump();
+        expect(fixture.session.captured, isTrue);
+        tester.binding.handleAppLifecycleStateChanged(AppLifecycleState.inactive);
+        await tester.pump();
+        await tester.pump(const Duration(seconds: 1));
+        expect(fixture.session.captured, isFalse);
+        final claims = fixture.media.captures.where((enabled) => enabled).length;
+        if (order == 'told first') {
+          await switchedTo(tester);
+          await tester.pump();
+          expect(fixture.media.captures.where((enabled) => enabled), hasLength(claims), reason: 'not before the window is active');
+          tester.binding.handleAppLifecycleStateChanged(AppLifecycleState.resumed);
+        } else {
+          tester.binding.handleAppLifecycleStateChanged(AppLifecycleState.resumed);
+          await tester.pump();
+          expect(fixture.session.captured, isFalse, reason: 'coming back with the mouse still needs a click');
+          await switchedTo(tester);
+        }
+        await tester.pump();
+        await tester.pump();
+        expect(fixture.session.captured, isTrue);
+        expect(fixture.media.captures.where((enabled) => enabled), hasLength(claims + 1));
+        // Told again while it has the keyboard: nothing to do.
+        await switchedTo(tester);
+        await tester.pump();
+        await tester.pump(const Duration(seconds: 1));
+        expect(fixture.media.captures.where((enabled) => enabled), hasLength(claims + 1));
+      } finally {
+        tester.binding.handleAppLifecycleStateChanged(AppLifecycleState.resumed);
+        await fixture.close(tester);
+      }
+    });
+  }
+
+  testWidgets('The shortcut does not take the keyboard from an open question', (tester) async {
+    final fixture = PointerFixture();
+    try {
+      await fixture.mount(tester, claim: false, childWindow: true);
+      await tester.pump();
+      final context = tester.element(find.byType(RemoteView));
+      unawaited(showDialog<void>(context: context, builder: (_) => const AlertDialog(title: Text('Local settings'), content: TextField(autofocus: true))));
+      await tester.pump();
+      await tester.pump(const Duration(seconds: 1));
+      final claims = fixture.media.captures.where((enabled) => enabled).length;
+      await switchedTo(tester);
+      await tester.pump();
+      await tester.pump(const Duration(seconds: 1));
+      expect(fixture.media.captures.where((enabled) => enabled), hasLength(claims));
+      expect(tester.widget<EditableText>(find.byType(EditableText)).focusNode.hasFocus, isTrue);
+    } finally {
+      await fixture.close(tester);
+    }
+  });
+
   testWidgets('A first quick Down and Up waits for native ownership and reaches the VM in order', (tester) async {
     final fixture = PointerFixture();
     final pending = Completer<bool>();

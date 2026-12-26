@@ -66,7 +66,7 @@ If it is already running, choose **Open Host settings** from the Multitap icon i
 
 Choose the language of Host settings with the **Language** button at the top: **Auto**, **한국어** or **English**. **Auto** follows the Windows language.
 
-![Host's server connection screen, where you enter the server address and request a connection](../images/host-server.png)
+![Host's server connection screen, where you enter the server address and request a connection](../images/en/host-server.webp)
 
 1. Open Host settings.
 2. Open **Server connection**.
@@ -160,7 +160,7 @@ If a copied VM tries to connect with the original registration, the server refus
 
 **Where: back in Host settings in that Windows**
 
-![Host Windows sign-in screen](../images/host-windows-login.png)
+![The Host's Windows sign-in page before an account is saved](../images/en/host-windows-login.webp)
 
 The picture above shows the screen **before an account is saved**.
 If an account is already saved and you want to change it, press **Change account**.
@@ -209,25 +209,21 @@ To give the account a password instead, cancel the confirmation window, enter a 
 The virtual display lets Windows make a screen even without a physical monitor.
 The number of monitors and the resolution are prepared to match the client when you connect.
 
-![Host virtual display settings](../images/host-display.png)
+![The Host's virtual display page with one virtual monitor ready](../images/en/host-display.webp)
 
 1. Open **Virtual display** in Host settings.
 2. Press **Refresh virtual display status**.
 3. Check the ready state and any restart notice.
-4. If setup is needed, press **Set up virtual display**.
-5. Read the notice about the screen switching.
-6. Press **Set up** in the confirmation window.
-7. Check the result.
+4. If it says there is no driver yet, press **Finish installation** and check the result.
 
-If it is already ready, you do not need to set it up again.
-If **Set up virtual display in the Proxmox console** appears, do it in the VM's **Console** in the Proxmox web interface.
+If it is already ready, there is nothing more to do.
 
 Streaming uses only the Multitap virtual display.
 It uses 1 or 2 displays to match the client's monitors, and restores the previous display state when the connection ends.
 
 ## Step 6. Check devices
 
-![Host device status screen](../images/host-devices.png)
+![Host device status screen](../images/en/host-devices.webp)
 
 1. Open **Devices** in Host settings.
 2. Check the state and next step for the devices you need.

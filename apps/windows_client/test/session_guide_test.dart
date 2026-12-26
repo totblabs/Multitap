@@ -198,6 +198,13 @@ void main() {
     expect(content.tips[3].message, contains('붙여넣을 때 전송'));
   });
 
+  test('the keys to the next desktop and back to the PC are in the guide', () {
+    final tip = SessionGuideContent.shortcuts;
+    expect(tip.availability, SessionGuideAvailability.ready);
+    expect(tip.message, contains('Ctrl+Alt+Shift+Tab'));
+    expect(tip.message, contains('Ctrl+Alt+Shift+F12'));
+  });
+
   test('clipboard instructions retain asymmetric text/file directions', () {
     final content = SessionGuideContent.fromFacts(
       clipboardGranted: true,

@@ -21,9 +21,11 @@ void main() {
         messenger.setMockMethodCallHandler(events, null);
       });
       final presentation = WindowPresentation();
-      var requested = 0, restored = 0;
+      var requested = 0, restored = 0, switched = 0, told = 0;
       presentation.onMaximizeRequested = () => requested++;
       presentation.onRestoredByUser = () => restored++;
+      presentation.onSwitchedTo = () => switched++;
+      presentation.addListener(() => told++);
       await presentation.enter(fullscreen: false);
       await presentation.maximizeToFullscreen(true);
       expect(
@@ -53,7 +55,27 @@ void main() {
       await t.pump();
       expect(restored, 1);
       expect(requested, 1);
+      // desktop-switch-v1: which desktop's window comes after this one.
+      expect(presentation.nextDesktop, isNull);
+      told = 0;
+      await emit({'type': 'nextDesktop', 'name': '설계실'});
+      await t.pump();
+      expect((presentation.nextDesktop, told), ('설계실', 1));
+      await presentation.goToNextDesktop();
+      expect(calls.last.method, 'nextDesktop');
+      for (final none in [null, '', 7]) {
+        await emit({'type': 'nextDesktop', 'name': none});
+        await t.pump();
+        expect(presentation.nextDesktop, isNull, reason: '$none');
+      }
+      expect(switched, 0);
+      await emit({'type': 'switchedTo'});
+      await t.pump();
+      expect((switched, requested, restored), (1, 1, 1));
+      final asked = calls.where((c) => c.method == 'nextDesktop').length;
       presentation.dispose();
+      await presentation.goToNextDesktop();
+      expect(calls.where((c) => c.method == 'nextDesktop'), hasLength(asked));
       await t.pump();
       expect(
         calls.map((c) => '${c.method}:${c.arguments}'),
@@ -65,6 +87,10 @@ void main() {
       await emit({'type': 'restoredByUser'});
       await t.pump();
       expect(restored, 1, reason: 'and what the runner says of its window');
+      await emit({'type': 'switchedTo'});
+      await emit({'type': 'nextDesktop', 'name': '설계실'});
+      await t.pump();
+      expect((switched, presentation.nextDesktop), (1, null));
     },
   );
 }

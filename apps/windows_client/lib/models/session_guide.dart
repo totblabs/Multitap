@@ -2,7 +2,7 @@ import '../data/clipboard_policy.dart';
 import '../data/remote_session.dart';
 import '../l10n/l10n.dart';
 
-enum SessionGuideFeature { printer, usb, folders, clipboard }
+enum SessionGuideFeature { printer, usb, folders, clipboard, shortcuts }
 
 enum SessionGuideAvailability { ready, preparing, unavailable }
 
@@ -28,7 +28,7 @@ class SessionGuideContent {
     final clipboard = session.clipboard;
     final clipboardReady =
         clipboard != null && clipboard.ready && !clipboard.closed;
-    return SessionGuideContent.fromFacts(
+    final facts = SessionGuideContent.fromFacts(
       printerGranted: connection.printWebSocketUrl != null,
       printerReady: printer != null && printer.queueReady && !printer.closed,
       printerFailed: printer?.closed == true || printer?.queueReason != null,
@@ -46,7 +46,17 @@ class SessionGuideContent {
           ? clipboard.effectivePolicy
           : connection.clipboardPolicy,
     );
+    return SessionGuideContent([...facts.tips, shortcuts]);
   }
+
+  /// The two keys of a remote window that nothing else on it names: to the
+  /// next desktop's window, and the keyboard back to the PC. Always there.
+  static SessionGuideTip get shortcuts => SessionGuideTip(
+    SessionGuideFeature.shortcuts,
+    l10n.shortcuts,
+    l10n.guideShortcuts,
+    SessionGuideAvailability.ready,
+  );
 
   /// What an Android device can use in this connection: printing (through
   /// the device's own print screen), copy and paste of text, and, in a

@@ -13,7 +13,7 @@ You set assignments and sharing in **Users** in the admin console.
 At first you can stop after **Create user → Assign desktops**.
 Turn on sharing features such as copy and USB later, only the ones you need.
 
-![Admin console screen where you assign desktops to a user and choose sharing](../images/admin-users.png)
+![Admin console screen where you assign desktops to a user and choose sharing](../images/en/admin-users.webp)
 
 ## Admin console menu
 
@@ -41,7 +41,7 @@ Admin accounts are grouped in **Admins** at the top of the **Users** list.
 
 ### Desktops screen
 
-![Desktops screen in the admin console, with approval requests and desktops that have problems at the top](../images/admin-desktops.png)
+![Desktops screen in the admin console, with approval requests and desktops that have problems at the top](../images/en/admin-desktop-list.webp)
 
 In **Desktops** you manage desktops and their Hosts together.
 
@@ -192,7 +192,7 @@ If the card appears but does not connect, look up the error shown on the card in
 
 You see this in **Monitoring** in the admin console.
 
-![Monitoring screen in the admin console, comparing connection time per person as bars](../images/admin-monitoring.png)
+![Monitoring screen in the admin console, comparing connection time per person as bars](../images/en/admin-monitoring.webp)
 
 | View | Shows |
 | --- | --- |
