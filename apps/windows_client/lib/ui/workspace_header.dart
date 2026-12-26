@@ -204,6 +204,76 @@ class WorkspaceHeader extends StatelessWidget {
         MediaQuery.sizeOf(context).width /
         MediaQuery.textScalerOf(context).scale(1);
     final compact = width < HeaderControl.compactWidth;
+    final idle = sessionAccess == null || isDemo
+        ? null
+        : SessionIdleHeader(activity: sessionAccess!);
+    // Too narrow for its name and switch in the row: a line of its own below.
+    final idleBelow = width < HeaderControl.idleSwitchWidth;
+    final row = Row(
+      children: [
+        Expanded(
+          child: Align(
+            alignment: Alignment.centerLeft,
+            child: FittedBox(
+              fit: BoxFit.scaleDown,
+              // The version lives in the account menu's first row and
+              // its "클라이언트 정보", not here as well.
+              child: Brand(onDark: p.dark),
+            ),
+          ),
+        ),
+        const SizedBox(width: 16),
+        if (hostUpdates > 0) ...[
+          _HostUpdateButton(
+            hostUpdates: hostUpdates,
+            compact: compact,
+            onPressed: onHostUpdates,
+          ),
+          const SizedBox(width: HeaderControl.gap),
+        ],
+        if (noticeBell != null) ...[
+          noticeBell!,
+          const SizedBox(width: HeaderControl.gap),
+        ],
+        _UpdateButton(
+          update: update,
+          compact: compact,
+          onPressed: onUpdates,
+        ),
+        const SizedBox(width: HeaderControl.gap),
+        if (idle != null && !idleBelow) ...[
+          idle,
+          const SizedBox(width: HeaderControl.gap),
+        ],
+        // 설정: right of auto sign-out, left of the account button.
+        IconButton(
+          key: const Key('open-app-settings'),
+          tooltip: l10n.settings,
+          onPressed: () => unawaited(
+            showAppSettings(
+              context,
+              touch: false,
+              onManageMfa: onManageMfa,
+              onChangePassword: onChangePassword,
+            ),
+          ),
+          style: HeaderControl.quiet(p),
+          icon: const Icon(Icons.settings_outlined),
+        ),
+        const SizedBox(width: HeaderControl.gap),
+        _AccountMenu(
+          compact: compact,
+          isDemo: isDemo,
+          label: accountLabel,
+          server: server,
+          version: version,
+          onClientInfo: onClientInfo,
+          onLog: onLog,
+          onSignOut: onSignOut,
+          signOutReason: signOutReason,
+        ),
+      ],
+    );
     return Container(
       key: const Key('workspace-header'),
       // Translucent over the scene; no backdrop blur.
@@ -213,74 +283,13 @@ class WorkspaceHeader extends StatelessWidget {
       child: Center(
         child: ConstrainedBox(
           constraints: BoxConstraints(maxWidth: columnWidth),
-          child: Row(
-            children: [
-              Expanded(
-                child: Align(
-                  alignment: Alignment.centerLeft,
-                  child: FittedBox(
-                    fit: BoxFit.scaleDown,
-                    // The version lives in the account menu's first row and
-                    // its "클라이언트 정보", not here as well.
-                    child: Brand(onDark: p.dark),
-                  ),
+          child: idle == null || !idleBelow
+              ? row
+              : Column(
+                  mainAxisSize: MainAxisSize.min,
+                  crossAxisAlignment: CrossAxisAlignment.end,
+                  children: [row, const SizedBox(height: 6), idle],
                 ),
-              ),
-              const SizedBox(width: 16),
-              if (hostUpdates > 0) ...[
-                _HostUpdateButton(
-                  hostUpdates: hostUpdates,
-                  compact: compact,
-                  onPressed: onHostUpdates,
-                ),
-                const SizedBox(width: HeaderControl.gap),
-              ],
-              if (noticeBell != null) ...[
-                noticeBell!,
-                const SizedBox(width: HeaderControl.gap),
-              ],
-              _UpdateButton(
-                update: update,
-                compact: compact,
-                onPressed: onUpdates,
-              ),
-              const SizedBox(width: HeaderControl.gap),
-              if (sessionAccess != null && !isDemo) ...[
-                SessionIdleHeader(
-                  activity: sessionAccess!,
-                  wide: width >= HeaderControl.idleSwitchWidth,
-                ),
-                const SizedBox(width: HeaderControl.gap),
-              ],
-              // 설정: right of auto sign-out, left of the account button.
-              IconButton(
-                key: const Key('open-app-settings'),
-                tooltip: l10n.settings,
-                onPressed: () => unawaited(
-                  showAppSettings(
-                    context,
-                    touch: false,
-                    onManageMfa: onManageMfa,
-                    onChangePassword: onChangePassword,
-                  ),
-                ),
-                style: HeaderControl.quiet(p),
-                icon: const Icon(Icons.settings_outlined),
-              ),
-              const SizedBox(width: HeaderControl.gap),
-              _AccountMenu(
-                compact: compact,
-                isDemo: isDemo,
-                label: accountLabel,
-                server: server,
-                version: version,
-                onClientInfo: onClientInfo,
-                onLog: onLog,
-                onSignOut: onSignOut,
-                signOutReason: signOutReason,
-              ),
-            ],
-          ),
         ),
       ),
     );
