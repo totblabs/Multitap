@@ -26,10 +26,11 @@ function Start-Second([string]$box, [int]$width = 1600, [int]$height = 900) {
   $second.id = Wait-For 'the second session' 90 { $line = @(& query.exe session 2>$null) -match "\s$($second.name)\s+(\d+)\s+Active"; if ($line -and "$line" -match "\s$($second.name)\s+(\d+)\s") { [int]$Matches[1] } }
   $null = Wait-For 'the desktop of the second session' 90 { Get-Process explorer -ErrorAction SilentlyContinue | Where-Object SessionId -eq $second.id }
   Send-Back; Start-ScheduledTask 'probe-second'; $null = Wait-For 'the worker in the second session' 60 { Test-Path "$box\ready" }
-  [ordered]@{ session = $second.id; says = Get-Content "$box\ready" -Raw }
+  [ordered]@{ session = $second.id; says = [IO.File]::ReadAllText("$box\ready") }
 }
-# The window that shows the second session: behind everything, in the corner.
-function Send-Back { $w = $second.client; $w.Refresh(); if ($w.MainWindowHandle -ne 0) { [void][Probe.Client]::SetWindowPos($w.MainWindowHandle, [IntPtr]1, 0, 0, 0, 0, 0x13) } }
+# The window that shows the second session: behind everything and beside the screen. The pointer of this session may never come over it: it
+# would move the pointer of the other one.
+function Send-Back { $w = $second.client; $w.Refresh(); if ($w.MainWindowHandle -ne 0) { [void][Probe.Client]::SetWindowPos($w.MainWindowHandle, [IntPtr]1, -3000, 0, 0, 0, 0x11) } }
 # Runs a script there and gives back what it said. What it throws is thrown here.
 function In-Second([scriptblock]$run, [object[]]$with = @(), [int]$seconds = 60) {
   $n = ++$second.count; $box = $second.box; $file = "$box\ask\$n.json"

@@ -1,0 +1,128 @@
+# Files dragged from the desktop to the PC (run.ps1 -App ... -Devices drags): a real drag of the mouse that begins on a file in
+# the app's picture, leaves the window and ends in a folder of the PC, on its bare desktop and in a program that takes files.
+#
+# The mouse at the PC and the one on the desktop have to be two here: the PC's pointer is over its own folder while the
+# desktop's stays where it left the picture. So the app runs in a second session of this machine, signed in over Remote
+# Desktop (second-person.ps1), and shows the first one, whose real Host streams it. What lies where on the desktop is asked
+# in this session; the mouse is moved in the second one only.
+. (Join-Path $here 'files.ps1'); . (Join-Path $here 'explorer.ps1'); . (Join-Path $here 'second-person.ps1')
+$desk = 'C:\probe desk'; $other = 'C:\probe other'; $pc = 'C:\probe pc'; $script:let = Get-Date; $script:map = $null; $script:source = $null
+# For a failure: both screens' windows, what the Host and the app wrote down, and where files are.
+function Tell-Drags([string]$name) {
+  $lines = @("== $name $((Get-Date).ToString('HH:mm:ss.fff'))"); $look = { [Windows.Automation.AutomationElement]::RootElement.FindAll([Windows.Automation.TreeScope]::Children, [Windows.Automation.Condition]::TrueCondition) | ForEach-Object { "window $($_.Current.ClassName) '$($_.Current.Name)' $($_.Current.BoundingRectangle) process $($_.Current.ProcessId)" } }
+  try {
+    $lines += & $look; $lines += 'the second session:'; $lines += In-Second $look
+    $lines += Get-ChildItem $desk, $other, $pc -Recurse -File -ErrorAction SilentlyContinue | Where-Object { $_.FullName -notlike '*\many\*' } | Select-Object -First 60 | ForEach-Object { "file $($_.FullName) $($_.Length)" }
+    $lines += Host-Rows $script:let 253 | ForEach-Object { "host $($_ | ConvertTo-Json -Compress -Depth 6)" }
+    $lines += Invoke-RestMethod "$control/events" | ForEach-Object { $_ } | Where-Object { $_.event -eq 'clipboard' } | Select-Object -Last 20 | ForEach-Object { "app $($_ | ConvertTo-Json -Compress -Depth 6)" }
+  } catch { $lines += "$_" }; $lines | Add-Content (Join-Path $Out 'drags.txt') -Encoding UTF8
+}
+function Drag-Step([string]$name, [scriptblock]$run) { App-Step $name $run; if ($steps[$steps.Count - 1].error) { Tell-Drags $name; try { In-Second { [ProbeDrag]::Release() } } catch { } } }
+# Where a place of the desktop is in the second session: the pointer is moved to two places there, and the desktop's own followed.
+function Read-Map {
+  $at = foreach ($place in @(220, 260), @(820, 600)) { $null = In-Second { param($x, $y) [ProbeDrag]::Move($x - 3, $y); Start-Sleep -Milliseconds 100; [ProbeDrag]::Move($x, $y); Start-Sleep -Milliseconds 700 } $place; , [ProbeDrag]::At() }
+  $script:map = @{ x = 220 - $at[0][0]; y = 260 - $at[0][1] }; $wide = $at[1][0] - $at[0][0]; $high = $at[1][1] - $at[0][1]
+  if ([Math]::Abs($wide - 600) -gt 2 -or [Math]::Abs($high - 340) -gt 2) { throw "600x340 at the PC were ${wide}x$high on the desktop ($($at[0] -join ',') and $($at[1] -join ','))" }; "the picture begins at $($script:map.x),$($script:map.y)"
+}
+function At-Pc([int[]]$at) { @(($at[0] + $script:map.x), ($at[1] + $script:map.y)) }
+# Drags what lies at a place of the desktop to a place of the PC. The moment before it lets go is kept as a picture.
+function Drag-To([int[]]$from, [int[]]$to, [string]$picture, [switch]$Hold) {
+  $begin = At-Pc $from; $script:let = Get-Date; $null = In-Second { param($x0, $y0, $x1, $y1) [ProbeDrag]::Take($x0, $y0, $x1, $y1); Start-Sleep -Milliseconds 300 } ($begin + $to); Save-Screen "$picture-desktop"
+  if (-not $Hold) { In-Second { [ProbeDrag]::Release() } }
+}
+function Grab-Rows { @(Host-Rows $script:let 253 | Where-Object { $_.values.stage -in 18, 19 }) }
+function Host-Found([int]$items) { $row = Wait-For 'what the Host says about the drag' 10 { Grab-Rows | Select-Object -First 1 }; if ($row.values.stage -ne 18 -or $row.values.items -ne $items) { throw "the Host found $($row.values | ConvertTo-Json -Compress)" }; [ordered]@{ items = $row.values.items; hostMs = $row.values.kib } }
+# The button is up on the desktop again, and nothing holds its pointer.
+function Need-Free { Start-Sleep -Milliseconds 500; $held = [Probe.Held]::GetAsyncKeyState(1); if ($held -band 0x8000) { throw 'the button is still down on the desktop' } }
+Add-Type -Namespace Probe -Name Held -MemberDefinition '[DllImport("user32.dll")] public static extern short GetAsyncKeyState(int key);'
+function Folder-Free([string]$path) { In-Second { param($path) $w = Open-Folder $path 1010 0 590 430; Start-Sleep 1; Free-Place $w } @($path) }
+function Wait-There([string]$wanted, [string]$found, [int]$seconds) {
+  $null = Wait-For "$found, the same as $wanted" $seconds { (Test-Path $found) -and [ProbeFiles]::Hash($found) -eq [ProbeFiles]::Hash($wanted) }; [int]((Get-Date) - $script:let).TotalMilliseconds
+}
+function Whole-Tree([string]$wanted, [string]$found, [int]$seconds) {
+  $end = (Get-Date).AddSeconds($seconds); while ($true) { $said = try { [ProbeFiles]::Differences([ProbeFiles]::Tree($wanted), [ProbeFiles]::Tree($found)) } catch { "$_" }; if (-not $said) { break }; if ((Get-Date) -gt $end) { throw "$wanted in $found after $seconds s: $said" }; Start-Sleep -Milliseconds 300 }
+  [int]((Get-Date) - $script:let).TotalMilliseconds
+}
+
+App-Step 'dragMake' {
+  foreach ($root in $desk, $other, $pc) { if (Test-Path $root) { Remove-Item $root -Recurse -Force } }
+  [ProbeFiles]::Fill("$desk\one.txt", 2000, 1); [ProbeFiles]::Fill("$desk\two.txt", 700000, 6); [ProbeFiles]::Fill("$desk\$korean.txt", 3000, 2); [ProbeFiles]::Fill("$desk\all\big.bin", 60MB, 3); [ProbeFiles]::Fill("$desk\all\empty.txt", 0, 4); [ProbeFiles]::Fill("$desk\all\$korean $picture.txt", 100, 5)
+  foreach ($i in 1..300) { [ProbeFiles]::Fill("$desk\all\many\$([Math]::Floor($i / 50))\file $i.dat", 97 * $i, $i) }; $null = New-Item -ItemType Directory "$desk\all\nothing in it", $other
+  # The PC's folders belong to the person there.
+  foreach ($name in 'file', 'folder', 'two', 'during', 'given', 'after') { $null = New-Item -ItemType Directory "$pc\$name" }; & icacls.exe $pc /grant '*S-1-5-32-545:(OI)(CI)M' /t | Out-Null; "$(@(Get-ChildItem $desk -Recurse -File).Count) files"
+} -Needed
+# One sign-in for an account: the app of this session ends, the one of the second signs in.
+App-Step 'dragSecond' { App-Ids | ForEach-Object { Stop-Process -Id $_ -Force }; $null = Wait-For 'the app to end' 20 { -not (App-Ids) }; Start-Second (Join-Path $Out 'second') } -Needed
+App-Step 'dragSignIn' {
+  In-Second { param($app) $null = Start-Process $app; $null = Wait-For 'the first screen' 60 { Find-Words $apps 'Server setup needed' }; Give-Address } @($app) 120
+  In-Second { Sign-In; $null = Wait-For 'the desktop list' 30 { Find-Words $apps 'Probe desktop' }; 'signed in' } @() 90
+} -Needed
+App-Step 'dragConnect' {
+  $script:asked = Get-Date; In-Second { param($card) $null = Click-Words $apps $card 30; $null = Wait-For 'the question' 15 { Find-Words $apps '^Connect to Probe desktop' }; Click-Words $apps '^Connect$' 10 } @($card)
+  $null = Wait-For 'the stream' 30 { (Server-State).sessions | Where-Object { $_.attached -and $_.ready } }
+  # The window that shows the desktop on the left, the PC's own folders on the right. The desktop takes the window's size.
+  $said = In-Second {
+    $w = Wait-For 'the window of the desktop' 20 { Session-Window }; Start-Sleep 2; $list = $null
+    foreach ($id in App-Ids) { foreach ($v in [ProbeView]::Windows($id)) { if ($v.Value -eq 'Multitap') { [void][ProbeView]::ShowWindow($v.Key, 7) } } }
+    [void][ProbeView]::ShowWindow($w, 9); [void][ProbeView]::SetWindowPos($w, [IntPtr]::Zero, 0, 0, 1000, 760, 0x44); [void][ProbeView]::SetForegroundWindow($w); Start-Sleep 3
+    $note = [ProbeView]::Amber($w); if ($note) { Click $note[0] $note[1]; Start-Sleep 1 }; [ProbeView]::Frame($w)
+  }
+  $null = Wait-For 'the desktop in the size of the window' 30 { [ProbeDrag]::Width -lt 1010 }; Start-Sleep 3; Send-Back
+  # This machine's own console would lie over what is dragged; the test picture has the corner above on the left.
+  Clear-View; $script:source = Open-Folder $desk 250 0 ([ProbeDrag]::Width - 250) ([int]([ProbeDrag]::Height * 0.55)); Start-Sleep 2; $map = Read-Map
+  [ordered]@{ app = $said; desktop = "$([ProbeDrag]::Width)x$([ProbeDrag]::Height)"; map = $map }
+} -Needed
+Drag-Step 'dragFile' {
+  [Windows.Forms.Clipboard]::SetText('what was copied before'); Start-Sleep 2; $to = Folder-Free "$pc\file"; Drag-To (Item-Place $script:source 'one.txt') $to 'drag-file'; $said = Host-Found 1
+  $said.thereMs = Wait-There "$desk\one.txt" "$pc\file\one.txt" 20; Need-Free; if (@(Get-ChildItem "$pc\file").Count -ne 1) { throw "in the folder: $((Get-ChildItem "$pc\file").Name -join ', ')" }; if (-not (Test-Path "$desk\one.txt")) { throw 'the file is gone from the desktop' }
+  $said.time = ((Get-Item "$pc\file\one.txt").LastWriteTimeUtc - (Get-Item "$desk\one.txt").LastWriteTimeUtc).TotalSeconds
+  $held = [Windows.Forms.Clipboard]::GetText(); $there = In-Second { [Windows.Forms.Clipboard]::GetText() }; if ($held -ne 'what was copied before' -or $there -ne $held) { throw "the clipboards hold `"$held`" and `"$there`"" }; $said
+}
+# A folder with 300 small files, a big one and an empty folder.
+Drag-Step 'dragFolder' { $to = Folder-Free "$pc\folder"; Drag-To (Item-Place $script:source 'all') $to 'drag-folder'; $said = Host-Found 1; $said.wholeMs = Whole-Tree "$desk\all" "$pc\folder\all" 180; Need-Free; $said }
+# Two files picked with Ctrl.
+Drag-Step 'dragTwo' {
+  $a = At-Pc (Item-Place $script:source 'one.txt'); $b = At-Pc (Item-Place $script:source 'two.txt'); $to = Folder-Free "$pc\two"
+  In-Second { param($x0, $y0, $x1, $y1) Click $x0 $y0; Start-Sleep -Milliseconds 400; [Probe.Keys]::Hold(17, $true); Start-Sleep -Milliseconds 100; Click $x1 $y1; Start-Sleep -Milliseconds 200; [Probe.Keys]::Hold(17, $false); Start-Sleep -Milliseconds 400 } ($a + $b)
+  Drag-To (Item-Place $script:source 'two.txt') $to 'drag-two'; $said = Host-Found 2; $null = Wait-There "$desk\one.txt" "$pc\two\one.txt" 20; $said.thereMs = Wait-There "$desk\two.txt" "$pc\two\two.txt" 20; $said
+}
+Drag-Step 'dragDesktop' {
+  $at = In-Second { foreach ($w in @($shell.Windows())) { $w.Quit() }; Start-Sleep 1; $file = Join-Path ([Environment]::GetFolderPath('Desktop')) 'one.txt'; if (Test-Path $file) { Remove-Item $file }; 'ready' }
+  Drag-To (Item-Place $script:source 'one.txt') @(1300, 650) 'drag-desktop'; $said = Host-Found 1; $said.there = In-Second { $file = Join-Path ([Environment]::GetFolderPath('Desktop')) 'one.txt'; $null = Wait-For 'the file on the bare desktop' 20 { (Test-Path $file) -and (Get-Item $file).Length -eq 2000 }; [ProbeFiles]::Hash($file) }
+  if ($said.there -ne [ProbeFiles]::Hash("$desk\one.txt")) { throw 'another file' }; $said
+}
+# A program that takes files by their names, as an upload field does.
+Drag-Step 'dragProgram' {
+  In-Second { param($given) $script:program = Start-Process powershell.exe -ArgumentList '-NoProfile', '-Sta', '-ExecutionPolicy', 'Bypass', '-File', "`"$here\drop-window.ps1`"", '-Out', "`"$given`"", '-X', 1020, '-Y', 100, '-Width', 500, '-Height', 400 -PassThru -WindowStyle Hidden; Wait-For 'the window of the program' 30 { Test-Path "$given\ready" } } @("$pc\given")
+  Start-Sleep 1; Drag-To (Item-Place $script:source "$korean.txt") @(1270, 320) 'drag-program'; $said = Host-Found 1; $null = Wait-For 'the file at the program' 20 { Test-Path "$pc\given\done" }; if ([ProbeFiles]::Hash("$pc\given\$korean.txt") -ne [ProbeFiles]::Hash("$desk\$korean.txt")) { throw 'the program read another file' }
+  $said.got = [IO.File]::ReadAllText("$pc\given\done"); In-Second { Stop-Process -Id $script:program.Id -Force }; Need-Free; $said
+}
+# A second file while the first copy still runs; the desktop stays usable.
+Drag-Step 'dragWhileCopying' {
+  $to = Folder-Free "$pc\during"; Drag-To (Item-Place $script:source 'all') $to 'drag-while-first'; $null = Host-Found 1; $first = $script:let; $to = Folder-Free "$pc\during"
+  Drag-To (Item-Place $script:source 'one.txt') $to 'drag-while-second'; $there = @(Get-ChildItem "$pc\during\all" -Recurse -File -ErrorAction SilentlyContinue).Count; $said = Host-Found 1; $said.thereMs = Wait-There "$desk\one.txt" "$pc\during\one.txt" 120; $said.filesThere = $there; $script:let = $first; $said.wholeMs = Whole-Tree "$desk\all" "$pc\during\all" 180; $said
+}
+# Out of the picture and back in: the desktop's own drag goes on, into another folder of the desktop, and the PC gets nothing.
+Drag-Step 'dragBack' {
+  $null = Folder-Free "$pc\after"; $window = Open-Folder $other 250 ([int]([ProbeDrag]::Height * 0.56)) ([ProbeDrag]::Width - 250) ([int]([ProbeDrag]::Height * 0.38)); Start-Sleep 1; $into = At-Pc (Free-Place $window)
+  Drag-To (Item-Place $script:source 'two.txt') @(1300, 300) 'drag-back' -Hold; $said = Host-Found 1; In-Second { param($x, $y) [ProbeDrag]::Carry(1300, 300, $x, $y); [ProbeDrag]::Release() } $into
+  $null = Wait-For 'the file in the other folder of the desktop' 20 { Test-Path "$other\two.txt" }; Need-Free; if (Test-Path "$pc\after\two.txt") { throw 'the PC got it too' }; if (-not (Test-Path "$desk\two.txt")) { Copy-Item "$other\two.txt" "$desk\two.txt" }; $said
+}
+# Escape outside the picture, and a selection drawn with the mouse that leaves it: nothing goes to the PC, and the desktop can be used at once.
+Drag-Step 'dragNot' {
+  $place = Folder-Free "$pc\after"; Drag-To (Item-Place $script:source 'one.txt') $place 'drag-escape' -Hold; $null = Host-Found 1; In-Second { [Probe.Keys]::Press(27, 0); Start-Sleep -Milliseconds 400; [ProbeDrag]::Release() }; Need-Free
+  Drag-To (Free-Place $script:source) $place 'drag-selection'; Need-Free; Start-Sleep 2; $rows = @(Grab-Rows); if ($rows.Count) { throw "a selection was taken for files: $($rows[0].values | ConvertTo-Json -Compress)" }
+  $got = @(Get-ChildItem "$pc\after"); if ($got.Count) { throw "the PC got $($got.Name -join ', ')" }; if (-not (Test-Path "$desk\one.txt")) { throw 'the file is gone from the desktop' }; 'nothing was dropped'
+}
+# The connection was cut and resumed: a drag works at the resumed one.
+Drag-Step 'dragAfterCut' {
+  $id = (Server-State).sessions[0].id; $null = Invoke-RestMethod -Method Post "$control/cut"; $null = Wait-For 'the app again' 15 { (Server-State).sessions | Where-Object { $_.attached -and $_.ready -and $_.id -eq $id } }; Start-Sleep 5
+  $to = Folder-Free "$pc\after"; Drag-To (Item-Place $script:source 'one.txt') $to 'drag-after-cut'; $said = Host-Found 1; $said.thereMs = Wait-There "$desk\one.txt" "$pc\after\one.txt" 20; $said
+}
+App-Step 'dragEnd' {
+  # What the app wrote down: every drag that ended on the PC (stage 2) and the ones that ended nowhere (3).
+  $from = $began.ToUniversalTime().ToString('yyyy-MM-ddTHH:mm:ss.fffZ'); $rows = Wait-For 'the drags in the app''s own record' 90 { $v = @(Invoke-RestMethod "$control/events" | ForEach-Object { $_ } | Where-Object { $_.event -eq 'clipboard' -and $_.values.action -eq 16 -and [string]::CompareOrdinal($_.time, $from) -ge 0 }); if ($v.Count -ge 9) { , $v } }
+  $crash = @(Get-WinEvent -FilterHashtable @{ LogName = 'Application'; Id = 1000, 1002; StartTime = $began } -ErrorAction SilentlyContinue | Where-Object { $_.Message -match 'Multitap|explorer' }); if ($crash) { throw "a program ended: $($crash[0].Message -replace '\s+', ' ')" }
+  (@($rows | ForEach-Object { "$($_.values.stage) in $($_.values.elapsedMs) ms" }) -join ', ')
+}
+End-Second
