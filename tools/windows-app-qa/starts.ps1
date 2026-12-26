@@ -24,7 +24,7 @@ public static class StartWatch {
           var at = now(); for (var i = 0; i < Math.Min(needed / IntPtr.Size, modules.Length); i++) if (known.Add(modules[i])) { name.Clear(); GetModuleBaseNameW(handle, modules[i], name, 260); seen.modules.Add(at + " " + name); }
         }
         bool made = false, shown = false;
-        EnumWindows((window, value) => { uint of; GetWindowThreadProcessId(window, out of); if (of == id) { name.Clear(); GetClassNameW(window, name, 260); if (name.ToString().StartsWith("FLUTTER_RUNNER")) { made = true; shown |= IsWindowVisible(window); } } return true; }, IntPtr.Zero);
+        EnumWindows((window, value) => { uint of; GetWindowThreadProcessId(window, out of); if (of == id) { name.Clear(); GetClassNameW(window, name, 260); if (name.ToString() == "MULTITAP_CLIENT_WINDOW") { made = true; shown |= IsWindowVisible(window); } } return true; }, IntPtr.Zero);
         if (made && seen.madeMs < 0) seen.madeMs = now();
         if (shown) { seen.shownMs = now(); process.Refresh(); seen.processorMs = (int)process.TotalProcessorTime.TotalMilliseconds; Io io; if (GetProcessIoCounters(handle, out io)) { seen.reads = (int)io.reads; seen.readBytes = (long)io.readBytes; } break; }
         System.Threading.Thread.Sleep(2);

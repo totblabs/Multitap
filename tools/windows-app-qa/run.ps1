@@ -60,7 +60,7 @@ try {
     $own = $env:TEMP; if ([version][regex]::Match((Split-Path $From -Leaf), '\d+\.\d+\.\d+').Value -lt [version]'1.1.76') { New-Item -ItemType Directory -Force C:\t | Out-Null; $env:TEMP = $env:TMP = 'C:\t' }
     try { Run-Setup $From } finally { $env:TEMP = $env:TMP = $own }
   } -Needed
-  if (-not $Person) { App-Step 'starts' { $null = Wait-For 'the app opened by the setup' 20 { App-Ids }; $null = Wait-For 'its first screen' 40 { Find-Words $apps 'Server setup needed' }; Measure-Starts } }
+  if (-not $Person) { App-Step 'firstScreen' { $null = Wait-For 'the app opened by the setup' 20 { App-Ids }; $null = Wait-For 'its first screen' 40 { Find-Words $apps 'Server setup needed' }; Measure-Starts } }
   if ($env:STARTS_ONLY) { $script:stopped = 'only the starts' }
   First-Use
   App-Step 'connect' { Connect } -Needed
