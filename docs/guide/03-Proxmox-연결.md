@@ -17,12 +17,12 @@ PC 브라우저에 **Multitap 관리자 페이지**와 **Proxmox 웹**을 각각
 이 장의 명령은 **Proxmox 노드의 Shell**에 입력합니다.
 앞 장에서 사용한 Linux 서버 터미널이나 Windows VM 콘솔과 구분하세요.
 
-![Proxmox 연동 화면](images/admin-proxmox.png)
+![Proxmox 연동 화면](images/ko/admin-proxmox.webp)
 
 위 그림은 **연결을 마친 뒤의 예시**입니다.
 처음에는 아래와 같은 연결 설정 화면이 보입니다.
 
-![처음 보이는 Proxmox 연결 설정 화면과 복사할 명령어](images/admin-proxmox-setup.png)
+![처음 보이는 Proxmox 연결 설정 화면과 복사할 명령어](images/ko/admin-proxmox-setup.webp)
 
 ## 1단계. 설정 명령어 복사
 

@@ -1390,6 +1390,7 @@
   "selectUsbDeviceToolbarConnected": "{usbState}Select a USB device in the toolbar.\nA connected device can be used only on the desktop.",
   "selectPcFolderToolbarSharing": "{folderState}Select a PC folder in the toolbar.\nSharing ends when you disconnect.",
   "filesTransferredWhenYouPaste": "\nFiles are transferred when you paste.",
+  "guideShortcuts": "Ctrl+Alt+Shift+Tab · go to the next desktop window\nCtrl+Alt+Shift+F12 · keyboard back to your PC",
   "useCtrlCCtrlV": "{clipboardState}Use Ctrl+C / Ctrl+V.\n{n}{policy}",
   "desktopHasNoSoundDevice2": "This desktop has no sound device\nTell your administrator",
   "restartDesktopUseSoundDevice": "Restart the desktop to use the sound device.",
@@ -3357,5 +3358,8 @@
   "saveNoApp": "No app here can open this file",
   "saveFailed": "Couldn’t save the file",
   "saveCantRead": "The desktop couldn’t read the file",
-  "saveAfterSending": "You can get them once sending is done"
+  "saveAfterSending": "You can get them once sending is done",
+  "trayCloseFirst": "Close the open window, then choose again",
+  "nextDesktop": "Next desktop",
+  "nextDesktopNamed": "Next desktop: {name}"
 }

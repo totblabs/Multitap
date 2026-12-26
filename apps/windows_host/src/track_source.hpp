@@ -206,6 +206,34 @@ inline std::unique_ptr<CaptureTopologyWatch> watchTrackSourceTopology(const Trac
   auto check=[outputs=plan.outputs,observed]{const auto monitors=observed();for(const auto& output:outputs)validateCaptureSelection(output.capture,monitors);};
   check();return std::make_unique<CaptureTopologyWatch>(std::move(check),std::chrono::milliseconds(100));
 }
+// track-settle-v1. Windows may lay the displays out once more a moment after a change was confirmed, more likely while the
+// change before it still settles (display_v2.hpp, settleConfirmed). A running stream follows its outputs then
+// (TrackSourcePipeline::follow). One that was just beginning, the restart after a resize, looked once and ended with
+// capture_failed: GitHub 51950461709, 3 of 113 connections with two outputs, each time the first resize, within 1.5 s of the
+// start. So a stream that begins gives its outputs the same time to settle, and reads them where they are then. The
+// announced tracks stay as they are, as for follow. Returns the outputs that moved. Throws what the first look found when they do not settle.
+inline std::vector<std::pair<uint8_t,RECT>> settleTrackSources(TrackSourcePlan& plan,const std::function<std::vector<CaptureMonitor>()>& observed,
+    const std::function<std::optional<RECT>(const std::wstring&)>& modes,const std::atomic<bool>& stop,uint32_t* waitedMs=nullptr,std::chrono::milliseconds limit=captureFollowSettle){
+  std::vector<std::pair<uint8_t,RECT>> moved;std::string reason;
+  const auto check=[&]{const auto monitors=observed();for(const auto& output:plan.outputs)validateCaptureSelection(output.capture,monitors);};
+  try{check();return moved;}catch(const std::exception& error){reason=error.what();}
+  const auto began=Clock::now(),deadline=began+limit;
+  const auto observe=[&]()->std::optional<std::vector<RECT>>{
+    try{const auto monitors=observed();std::vector<RECT> rects;
+      for(const auto& output:plan.outputs){const auto& selected=output.capture.monitors.front();const auto rect=followedOwnedOutput(selected,monitors,modes(selected.name));if(!rect)return std::nullopt;rects.push_back(*rect);}
+      return rects;}catch(...){return std::nullopt;}};
+  for(;;){
+    const auto settled=settledOwnedOutputs(observe,[](std::chrono::milliseconds step){std::this_thread::sleep_for(step);},[]{return Clock::now();},deadline,stop);
+    if(!settled)throw std::runtime_error(reason);
+    for(size_t n=0;n<plan.outputs.size();++n){auto& output=plan.outputs[n];const RECT rect=(*settled)[n];if(sameRect(rect,output.capture.bounds))continue;
+      output.capture.bounds=output.capture.monitors.front().bounds=rect;
+      const auto known=std::find_if(moved.begin(),moved.end(),[&](const auto& value){return value.first==output.media.id;});
+      if(known==moved.end())moved.emplace_back(output.media.id,rect);else known->second=rect;}
+    try{check();break;}catch(const std::exception&){if(Clock::now()+captureFollowStep>=deadline)throw std::runtime_error(reason);std::this_thread::sleep_for(captureFollowStep);}
+  }
+  if(waitedMs)*waitedMs=uint32_t(std::chrono::duration_cast<std::chrono::milliseconds>(Clock::now()-began).count());
+  return moved;
+}
 // The thread of one output after the first: its capture and encoder are made,
 // used and destroyed on it (a screen DC is released by the thread that got it;
 // encoder sessions stay on one thread), in the loop thread's COM apartment and
@@ -279,6 +307,9 @@ class TrackSourcePipeline {
           auto made=startCapture(output,retry);
           auto state=std::make_unique<State>(output,std::move(made),plan_.fps);
           state->wgcRetry=retry;
+          // Settled at another size than announced (settleTrackSources): scaled into the picture, so no tiles, as after a follow.
+          const auto& rect=output.capture.bounds;const auto& t=output.media;
+          state->tilesAllowed=uint32_t(rect.right-rect.left)==t.sourceWidth&&uint32_t(rect.bottom-rect.top)==t.sourceHeight;
           return state;
         };
         if(states_.empty()){states_.push_back(make());continue;}

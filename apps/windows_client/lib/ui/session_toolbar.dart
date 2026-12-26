@@ -61,6 +61,8 @@ class SessionToolbar extends StatefulWidget {
     this.modeLabel,
     this.latencyMs,
     this.fullscreen = false,
+    this.nextDesktop,
+    this.onNextDesktop,
     this.onMinimize,
     this.onRestore,
     this.onDisconnect,
@@ -122,6 +124,11 @@ class SessionToolbar extends StatefulWidget {
   /// bar (full screen): — 최소화 and ❐ 창 모드로, side by side as on a title
   /// bar.
   final VoidCallback? onMinimize, onRestore;
+
+  /// desktop-switch-v1: another desktop's window is open, called
+  /// [nextDesktop]; the button before those goes there.
+  final String? nextDesktop;
+  final VoidCallback? onNextDesktop;
   final VoidCallback? onDisconnect;
 
   /// "마우스 잠금" is on: the folded handle shows the keys that release it
@@ -598,8 +605,18 @@ class SessionToolbarState extends State<SessionToolbar> {
 
   static const _pinKey = Key('pin-session-toolbar');
 
-  /// The window's own buttons, as on a title bar: — then ❐.
+  /// The window's own buttons, as on a title bar: — then ❐. Before them the
+  /// next desktop's window, while another one is open: full screen has no
+  /// taskbar to choose it on.
   List<SessionMenuItem> _windowItems() => [
+    if (widget.onNextDesktop != null && widget.nextDesktop != null)
+      SessionMenuItem(
+        l10n.nextDesktopNamed(widget.nextDesktop!),
+        key: const Key('session-next-desktop'),
+        icon: SessionTool.next.icon,
+        value: 'Ctrl+Alt+Shift+Tab',
+        onSelected: widget.onNextDesktop,
+      ),
     if (widget.onMinimize != null)
       SessionMenuItem(
         SessionTool.minimize.label,
@@ -1044,7 +1061,9 @@ class SessionToolbarState extends State<SessionToolbar> {
     Widget command(SessionMenuItem item) => _iconButton(
       chrome,
       key: item.key!,
-      tooltip: item.label,
+      tooltip: item.value == null
+          ? item.label
+          : '${item.label}\n${item.value}',
       icon: item.icon!,
       active: item.checked,
       onPressed: item.onSelected!,

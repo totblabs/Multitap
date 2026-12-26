@@ -41,6 +41,7 @@ import 'android/android_session_contract_test.dart' show AndroidNativeFake;
 import 'drive_session_test.dart' show FakeFiles;
 import 'remote_session_test.dart'
     show SessionSocket, SessionMedia, info, packet;
+import 'session_toolbar_items_test.dart' show tellNextDesktop;
 import 'stream_display_entry_test.dart' show entryMachine;
 import 'usb_redirection_test.dart' show FakeBackend;
 
@@ -61,6 +62,7 @@ const sessionToolOrder = [
   ('gameMouse', '마우스 잠금'),
   ('pin', '툴바 열어 두기'),
   ('guide', '사용안내'),
+  ('next', '다음 데스크톱'),
   ('minimize', '최소화'),
   ('restore', '창 모드로'),
   ('disconnect', '연결 끊기'),
@@ -69,9 +71,17 @@ const sessionToolOrder = [
 /// Only Windows: the PC's own devices (폴더·USB with its 공유 폴더 and USB
 /// 장치 tabs), which Android does not redirect; 툴바 열어 두기 (Android's
 /// menu is a card, not a bar, and its three buttons are always there); and
-/// the window's buttons in full screen (최소화, 창 모드로). 설정 is on
-/// both: Android's menu has the same row with the same panel.
-const windowsOnly = {'share', 'drives', 'usb', 'pin', 'minimize', 'restore'};
+/// the window's buttons in full screen (다음 데스크톱, 최소화, 창 모드로).
+/// 설정 is on both: Android's menu has the same row with the same panel.
+const windowsOnly = {
+  'share',
+  'drives',
+  'usb',
+  'pin',
+  'next',
+  'minimize',
+  'restore',
+};
 
 /// Only Android: nothing of the vocabulary. Its extras are the
 /// cluster's one-tap buttons and [androidPanelExtras] below, which are not
@@ -96,6 +106,8 @@ const _windowsBar = {
   'screen': 'stream-menu-화면',
   'share': 'remote-share',
   'more': 'remote-settings',
+  // While another desktop's window is open.
+  'next': 'session-next-desktop',
   'minimize': 'session-minimize',
   'restore': 'session-restore',
   'disconnect': 'session-disconnect',
@@ -445,6 +457,7 @@ void main() {
   testWidgets('Windows: the bar shows the groups, and each panel its '
       'entries, in the shared order and names', (tester) async {
     final view = await _windows(tester);
+    await tellNextDesktop(tester, '설계실');
     const bar = Key('session-command-bar');
     // 마우스 잠금 is the only mouse entry: nothing is called 마우스 가두기
     // or 게임 마우스.
@@ -489,7 +502,7 @@ void main() {
         reason: id,
       );
     }
-    for (final id in ['minimize', 'restore', 'disconnect']) {
+    for (final id in ['next', 'minimize', 'restore', 'disconnect']) {
       final key = find.byKey(Key(_windowsBar[id]!));
       final tooltips = [
         ...find.ancestor(of: key, matching: find.byType(Tooltip)).evaluate(),

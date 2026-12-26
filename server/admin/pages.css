@@ -197,7 +197,7 @@ summary>.perf-title::before{content:"";width:5px;height:5px;flex:none;align-self
 .setup-step>div{display:flex;flex-direction:column;gap:1px;min-width:0}
 .setup-step strong{color:var(--ink);font-size:13px;font-weight:700}
 .setup-step p{font-size:13px}
-.shell-setup :is(.shell-command,.connection-import-field,.import-status){margin-left:46px}
+.shell-setup :is(.shell-command,.connection-import-field,.import-status,.shell-http-warning){margin-left:46px}
 /* 연결하기: in the bar at the bottom of the box, on the right; what it does is said beside it. */
 .shell-setup>.actions{flex-direction:row-reverse;justify-content:space-between;gap:8px 16px;margin:0;padding:12px var(--pad);border-top:1px solid var(--line);background:var(--surface-2)}
 .shell-setup>.actions small{color:var(--muted);font-size:12.5px}
@@ -289,7 +289,7 @@ summary>.perf-title::before{content:"";width:5px;height:5px;flex:none;align-self
   .pve-detail:nth-child(n){border-top:0;border-right:0;border-bottom:1px solid var(--line-soft)}.pve-detail:last-child{border-bottom:0}
   .shell-command{flex-wrap:wrap}
   .shell-command code{flex:1 1 180px}
-  .shell-setup :is(.shell-command,.connection-import-field,.import-status){margin-left:var(--pad)}
+  .shell-setup :is(.shell-command,.connection-import-field,.import-status,.shell-http-warning){margin-left:var(--pad)}
   .onboarding-steps{flex-wrap:wrap}
   .onboarding-steps li{flex-basis:100%;border-right:0;border-bottom:1px solid var(--line-soft)}
   .onboarding-steps li:last-child{border-bottom:0}

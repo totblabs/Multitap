@@ -42,7 +42,9 @@ enum SessionTool {
   pin(Icons.push_pin_outlined, 3),
   guide(Icons.help_outline_rounded, 3),
 
-  /// The window's own buttons, on the bar only in full screen (no title bar).
+  /// The window's own buttons, on the bar only in full screen (no title bar):
+  /// the next desktop's window (while another one is open), 최소화, 창 모드로.
+  next(Icons.swap_horiz_rounded, 4),
   minimize(Icons.remove_rounded, 4),
   restore(Icons.filter_none_rounded, 4),
   disconnect(Icons.logout_rounded, 5);
@@ -60,6 +62,7 @@ enum SessionTool {
     SessionTool.gameMouse => l10n.mouseLock,
     SessionTool.pin => l10n.keepToolbarOpen,
     SessionTool.guide => l10n.guide,
+    SessionTool.next => l10n.nextDesktop,
     SessionTool.minimize => l10n.minimize2,
     SessionTool.restore => l10n.windowed2,
     SessionTool.disconnect => l10n.disconnect,

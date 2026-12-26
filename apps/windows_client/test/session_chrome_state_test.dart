@@ -443,6 +443,44 @@ void main() {
   );
 
   testWidgets(
+    'a window whose desktop is being left says so before the connection is cleaned up',
+    (tester) async {
+      final stream = _Stream(viewport: false);
+      final calls = <String>[];
+      final actions = SessionWindowActions(
+        closeWindow: () async => calls.add('close'),
+      );
+      await _mount(
+        tester,
+        stream,
+        mode: SessionDisplayMode.windowed,
+        windowActions: actions,
+        window: (call) async {
+          if (call.method == 'leaving') calls.add('leaving ${call.arguments}');
+          return false;
+        },
+      );
+      try {
+        await stream.firstFrame(tester);
+        unawaited(actions.requestClose());
+        await _popup(tester);
+        expect(calls, isEmpty, reason: 'only asked so far');
+        await tester.tap(find.text('연결 끊기'));
+        await tester.pump();
+        expect(calls.first, 'leaving true');
+        for (var n = 0; n < 40 && !calls.contains('close'); n++) {
+          await tester.pump(const Duration(milliseconds: 100));
+        }
+        await tester.pump();
+        // The runner kept this window: it can be gone to again.
+        expect(calls, ['leaving true', 'close', 'leaving false']);
+      } finally {
+        await _unmount(tester, [stream]);
+      }
+    },
+  );
+
+  testWidgets(
     'the cover goes with the paste it keeps: a paste given up leaves the desktop usable while the copy goes on',
     (tester) async {
       final stream = _Stream(viewport: false);

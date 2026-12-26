@@ -35,6 +35,8 @@ class _Fixture {
   int opens = 0, connects = 0;
   SessionDisplayMode? openedMode;
   final prepared = <String?>[];
+  final refused = <(String, int)>[];
+  DesktopChoice? choice;
   Future<RemoteSession> connect(String id, {StreamOptions options = const StreamOptions()}) async {
     connects++;
     throw const BrokerException('host_unavailable');
@@ -57,6 +59,8 @@ class _Fixture {
           localMonitors: 1, onConnect: connect,
           onOpenWindow: detached ? open : null,
           onPrepareWindow: (machine) => prepared.add(machine?.id),
+          onConnectRefused: (id, reason) => refused.add((id, reason)),
+          desktopChoice: choice,
         ),
       ),
     ));
@@ -121,6 +125,61 @@ void main() {
       } finally { await f.close(t); }
     });
   }
+
+  testWidgets('a desktop that is not ready any more when the question is answered: said, and recorded', (t) async {
+    final f = _Fixture();
+    try {
+      await f.mount(t);
+      await t.tap(find.byKey(const Key('open-qa')));
+      await t.pumpAndSettle();
+      f.machines = [_machine(off: true)];
+      f.changed.value++;
+      await t.pump();
+      expect(f.refused, isEmpty);
+      await t.tap(find.byKey(const Key('confirm-connect-qa')));
+      await t.pumpAndSettle();
+      expect((f.opens, f.connects), (0, 0));
+      expect(find.text('연결 준비 상태가 바뀌었어요. 목록을 다시 확인하세요.'), findsOneWidget);
+      expect(f.refused, [('qa', 4)]);
+    } finally { await f.close(t); }
+  });
+
+  testWidgets('a choice in the tray menu starts once; the one from before this screen came does not', (t) async {
+    final f = _Fixture()..choice = (id: 'qa', serial: 1);
+    final dialog = find.byKey(const Key('connect-confirm-dialog'));
+    Future<void> build() async {
+      f.changed.value++;
+      await t.pumpAndSettle();
+    }
+    try {
+      await f.mount(t);
+      expect(dialog, findsNothing);
+      f.choice = (id: 'qa', serial: 2);
+      await build();
+      expect(dialog, findsOneWidget);
+      await t.tap(find.byKey(const Key('cancel-connect-qa')));
+      await t.pumpAndSettle();
+      await build();
+      expect(dialog, findsNothing, reason: 'the same choice, only the list is new');
+      f.choice = (id: 'qa', serial: 3);
+      await build();
+      expect(dialog, findsOneWidget);
+      await acceptStreamConnect(t, 'qa');
+      expect((f.opens, f.connects, f.refused.length), (1, 0, 0));
+      // With another window over the list it is said, and nothing opens.
+      await t.pumpAndSettle();
+      await t.tap(find.byKey(const Key('stream-modes-qa')));
+      await t.pumpAndSettle();
+      await t.tap(find.byKey(const Key('stream-settings-qa')));
+      await t.pumpAndSettle();
+      expect(find.byType(StreamSettingsDialog), findsOneWidget);
+      f.choice = (id: 'qa', serial: 4);
+      await build();
+      expect(dialog, findsNothing);
+      expect(find.text('열려 있는 창을 닫고 다시 골라 주세요'), findsOneWidget);
+      expect(f.refused, [('qa', 1)]);
+    } finally { await f.close(t); }
+  });
 
   testWidgets('the window is made ahead only while the question waits, and goes away with a no', (t) async {
     final f = _Fixture();

@@ -97,7 +97,8 @@ inline void recordCardGap(const CardGap& gap) noexcept {
 static_assert([] {
   constexpr uint32_t stages[]{streamStartCheckStage, workerLoopExceptionStage, 41, 42, gpucapture::gpuPathStage, secureDesktopNoticeStage, 45,
                               secure::inputRecordStage, audioCaptureRecordStage, cursor::cursorRecordStage, speakerMuteRecordStage,
-                              captureTopologyRecordStage, wgcFailedStage, wgcRecoveredStage, tileMotionRecordStage, arrivalRateRecordStage, displayScaleSlowStage, slowCommandStage};
+                              captureTopologyRecordStage, wgcFailedStage, wgcRecoveredStage, tileMotionRecordStage, arrivalRateRecordStage, displayScaleSlowStage, slowCommandStage,
+                              trackCaptureStartStage, trackCaptureRunStage, trackSettledStage};
   for (size_t i = 0; i < std::size(stages); ++i) for (size_t j = i + 1; j < std::size(stages); ++j) if (stages[i] == stages[j]) return false;
   return true;
 }(), "two worker records share a stage");
@@ -596,20 +597,40 @@ class Agent {
     const bool adaptiveRate=adaptiveTracksBitrateRequest(command).adaptive;
     {std::lock_guard lock(trackRateMutex_);trackRates_.reset();trackRepairs_={};}
     capture_=std::thread([this,plan=std::move(plan),input,sizesV2,cursorSeparated,speakerMute,adaptiveRate]{
-      std::thread audio;std::atomic<bool> audioGo{false},audioEnabled{false};std::shared_ptr<TrackSourcePipeline> pipeline;
+      std::thread audio;std::atomic<bool> audioGo{false},audioEnabled{false};std::shared_ptr<TrackSourcePipeline> pipeline;bool announced=false;
+      // Whether the stream was told to stop before its own cleanup below says so: such an end is no failure.
+      std::optional<bool> stopAsked;
+      const auto ended=[&](const char* what){
+        if(stopAsked.value_or(streamStop_)||stopped_||!captureDiagnostic_)return;
+        try{
+          uint32_t code=streamCaptureFailureCode(what);if(!code)if(const uint32_t result=wgcFailureCode(what);result&0x80000000u)code=result;
+          captureDiagnostic_(announced?trackCaptureRunStage:trackCaptureStartStage,code);
+          // Stage 250 for each output: the monitors as Windows reports them now, for an output that was not there.
+          std::optional<std::vector<CaptureMonitor>> seen;try{seen=currentCaptureMonitors();}catch(...){ }
+          for(const auto& output:plan.outputs)if(output.capture.monitors.size()==1){const auto& own=output.capture.monitors.front();captureDiagnostic_(captureTopologyRecordStage,captureTopologyObservation(own,seen,currentDisplayModeRect(own.name),false));}
+        }catch(...){ }};
       speakerMuteFlush();
       try{
         StreamPowerActivity power;StreamPriority priority;Runtime runtime;
         struct CaptureCleanup{
-          std::atomic<bool>& stop;std::atomic<bool>& go;std::thread& audio;std::shared_ptr<TrackSourcePipeline>& pipeline;
-          ~CaptureCleanup(){stop=true;go=true;if(audio.joinable())audio.join();pipeline.reset();}
-        }cleanup{streamStop_,audioGo,audio,pipeline};
+          std::atomic<bool>& stop;std::atomic<bool>& go;std::thread& audio;std::shared_ptr<TrackSourcePipeline>& pipeline;std::optional<bool>& asked;
+          ~CaptureCleanup(){asked=stop.exchange(true);go=true;if(audio.joinable())audio.join();pipeline.reset();}
+        }cleanup{streamStop_,audioGo,audio,pipeline,stopAsked};
         const auto beginning=Clock::now();
         const auto micros=[beginning]{return uint64_t(std::chrono::duration_cast<std::chrono::microseconds>(Clock::now()-beginning).count());};
         // audio-opus-tracks-v1 (opus_audio.hpp): Opus where the broker granted it
         // and the encoder starts; otherwise PCM, and the metadata says which.
         std::optional<OpusAudioEncoder> opusEncoder;if(plan.audio&&plan.audioOpus)opusEncoder=OpusAudioEncoder::create();
         auto sent=plan;sent.audioOpus=opusEncoder.has_value();
+        // track-settle-v1 (track_source.hpp): Windows may have moved the outputs since the change was confirmed.
+        {std::function<std::vector<CaptureMonitor>()> monitors=currentCaptureMonitors;
+#ifdef MULTITAP_TRACK_SOURCE_TEST
+         if(trackMonitors_)monitors=trackMonitors_;
+#endif
+         uint32_t waited=0;const auto moved=settleTrackSources(sent,monitors,currentDisplayModeRect,streamStop_,&waited);
+         for(const auto& [id,rect]:moved){input->follow(id,rect,[this](RECT area){input_.area(area);});
+           if(captureDiagnostic_)try{captureDiagnostic_(41,(uint32_t(std::min<LONG>(rect.right-rect.left,0xffff))<<16)|uint32_t(std::min<LONG>(rect.bottom-rect.top,0xffff)));}catch(...){ }}
+           if(waited&&captureDiagnostic_)try{captureDiagnostic_(trackSettledStage,waited);}catch(...){ }}
         std::promise<bool> audioReady;auto ready=audioReady.get_future();
         if(plan.audio)audio=std::thread([this,beginning,&audioGo,&audioEnabled,&pipeline,promise=std::move(audioReady),opus=std::move(opusEncoder),speakerMute]()mutable{
           const auto com=CoInitializeEx(nullptr,COINIT_MULTITHREADED);bool announced=false;
@@ -688,7 +709,7 @@ class Agent {
           };
           pipeline->onSecure(std::move(hooks));
         }
-        text(trackSourceInfo(sent,available));audioEnabled=available;audioGo=true;
+        text(trackSourceInfo(sent,available));announced=true;audioEnabled=available;audioGo=true;
         auto measured=Clock::now(),next=measured;FramePacer pacer;FrameCap cap;
         Clock::time_point lastWork{};  // last tick that emitted media
         cursor::PointerAsk pointerAsk;  // worker.pointer.absent (pointer_device.hpp), as for one output
@@ -729,9 +750,10 @@ class Agent {
       }catch(const std::exception& error){
         // A locked session (and a notice at its limit) ends as for one output: no_interactive_session, which the
         // client explains, not capture_failed ("Host가 화면을 준비하지 못했어요").
+        ended(error.what());
         const std::string reason=std::string_view(error.what())==secureDesktopUnavailable?"no_interactive_session":streamCapturePublicFailure(error.what(),"capture_failed",sizesV2);
         try{if(active_&&!stopped_)text("{\"type\":\"stream.unavailable\",\"sessionId\":"+jsonQuote(plan.sessionId)+",\"reason\":"+jsonQuote(reason)+'}');}catch(...){ }}
-      catch(...){try{if(active_&&!stopped_)text("{\"type\":\"stream.unavailable\",\"sessionId\":"+jsonQuote(plan.sessionId)+",\"reason\":\"capture_failed\"}");}catch(...){ }}
+      catch(...){ended("");try{if(active_&&!stopped_)text("{\"type\":\"stream.unavailable\",\"sessionId\":"+jsonQuote(plan.sessionId)+",\"reason\":\"capture_failed\"}");}catch(...){ }}
       streamStop_=true;audioGo=true;if(audio.joinable())audio.join();input->close();input_.reset();active_=false;
     });
   }
