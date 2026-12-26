@@ -110,7 +110,10 @@ Drag-Step 'dragWhileCopying' {
 Drag-Step 'dragBack' {
   $null = Folder-Free "$pc\after"; $window = Open-Folder $other 250 ([int]([ProbeDrag]::Height * 0.56)) ([ProbeDrag]::Width - 250) ([int]([ProbeDrag]::Height * 0.38)); Start-Sleep 2; $into = At-Pc (Free-Place $window 0.25); [ProbeMouse]::Watch(); $null = [ProbeMouse]::Lines(); $null = In-Second { [ProbeMouse]::Watch(); $null = [ProbeMouse]::Lines() }
   Drag-To (Item-Place $script:source 'two.txt') @(1300, 300) 'drag-back' -Hold; $said = Host-Found 1; In-Second { param($x, $y) [ProbeDrag]::Carry(1300, 300, $x, $y); Start-Sleep -Milliseconds 300 } $into; Save-Screen 'drag-back-over'; In-Second { [ProbeDrag]::Release() }
-  try { $null = Wait-For 'the file in the other folder of the desktop' 20 { Test-Path "$other\two.txt" } } catch { @('== the mouse on the desktop') + [ProbeMouse]::Lines() + '== the mouse at the PC' + (In-Second { [ProbeMouse]::Lines() }) | Add-Content (Join-Path $Out 'drags.txt') -Encoding UTF8; throw }; Need-Free; if (Test-Path "$pc\after\two.txt") { throw 'the PC got it too' }; if (-not (Test-Path "$desk\two.txt")) { Copy-Item "$other\two.txt" "$desk\two.txt" }; $said
+  try { $null = Wait-For 'the file in the other folder of the desktop' 20 { Test-Path "$other\two.txt" } } catch { @('== the mouse on the desktop') + [ProbeMouse]::Lines() + '== the mouse at the PC' + (In-Second { [ProbeMouse]::Lines() }) | Add-Content (Join-Path $Out 'drags.txt') -Encoding UTF8; throw }
+  # One press and one release at the PC are one of each on the desktop, however the pointer went.
+  $seen = [ProbeMouse]::Lines(); $said.presses = @($seen | Where-Object { $_ -like '* DOWN *' }).Count; $said.releases = @($seen | Where-Object { $_ -like '* UP *' }).Count
+  if ($said.presses -ne 1 -or $said.releases -ne 1) { $seen | Add-Content (Join-Path $Out 'drags.txt') -Encoding UTF8; throw "the desktop saw $($said.presses) presses and $($said.releases) releases" }; Need-Free; if (Test-Path "$pc\after\two.txt") { throw 'the PC got it too' }; if (-not (Test-Path "$desk\two.txt")) { Copy-Item "$other\two.txt" "$desk\two.txt" }; $said
 }
 # Escape outside the picture, and a selection drawn with the mouse that leaves it: nothing goes to the PC, and the desktop can be used at once.
 Drag-Step 'dragNot' {
