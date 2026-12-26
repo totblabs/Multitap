@@ -17,7 +17,9 @@ function Tell-Drags([string]$name) {
     $lines += Invoke-RestMethod "$control/events" | ForEach-Object { $_ } | Where-Object { $_.event -eq 'clipboard' } | Select-Object -Last 20 | ForEach-Object { "app $($_ | ConvertTo-Json -Compress -Depth 6)" }
   } catch { $lines += "$_" }; $lines | Add-Content (Join-Path $Out 'drags.txt') -Encoding UTF8
 }
-function Drag-Step([string]$name, [scriptblock]$run) { App-Step $name $run; if ($steps[$steps.Count - 1].error) { Tell-Drags $name; try { In-Second { [ProbeDrag]::Release() } } catch { } } }
+# PROBE_DRAGS names the drags to do; none: all.
+function Drag-Step([string]$name, [scriptblock]$run) {
+  if ($env:PROBE_DRAGS -and $name -notin $env:PROBE_DRAGS.Split(',')) { return }; App-Step $name $run; if ($steps[$steps.Count - 1].error) { Tell-Drags $name; try { In-Second { [ProbeDrag]::Release() } } catch { } } }
 # Where a place of the desktop is in the second session: the pointer is moved to two places there, and the desktop's own followed.
 function Read-Map {
   $at = foreach ($place in @(220, 260), @(820, 600)) { $null = In-Second { param($x, $y) [ProbeDrag]::Move($x - 3, $y); Start-Sleep -Milliseconds 100; [ProbeDrag]::Move($x, $y); Start-Sleep -Milliseconds 700 } $place; , [ProbeDrag]::At() }
@@ -126,7 +128,7 @@ Drag-Step 'dragAfterCut' {
   $id = (Server-State).sessions[0].id; $null = Invoke-RestMethod -Method Post "$control/cut"; $null = Wait-For 'the app again' 15 { (Server-State).sessions | Where-Object { $_.attached -and $_.ready -and $_.id -eq $id } }; Start-Sleep 5
   $to = Folder-Free "$pc\after"; Drag-To (Item-Place $script:source 'one.txt') $to 'drag-after-cut'; $said = Host-Found 1; $said.thereMs = Wait-There "$desk\one.txt" "$pc\after\one.txt" 20; $said
 }
-App-Step 'dragEnd' {
+Drag-Step 'dragEnd' {
   # What the app wrote down: every drag that ended on the PC (stage 2) and the ones that ended nowhere (3).
   $from = $began.ToUniversalTime().ToString('yyyy-MM-ddTHH:mm:ss.fffZ'); $rows = Wait-For 'the drags in the app''s own record' 90 { $v = @(Invoke-RestMethod "$control/events" | ForEach-Object { $_ } | Where-Object { $_.event -eq 'clipboard' -and $_.values.action -eq 16 -and [string]::CompareOrdinal($_.time, $from) -ge 0 }); if ($v.Count -ge 9) { , $v } }
   $crash = @(Get-WinEvent -FilterHashtable @{ LogName = 'Application'; Id = 1000, 1002; StartTime = $began } -ErrorAction SilentlyContinue | Where-Object { $_.Message -match 'Multitap|explorer' }); if ($crash) { throw "a program ended: $($crash[0].Message -replace '\s+', ' ')" }

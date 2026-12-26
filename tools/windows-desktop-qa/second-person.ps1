@@ -16,6 +16,8 @@ function Start-Second([string]$box, [int]$width = 1600, [int]$height = 900) {
   foreach ($group in 'S-1-5-32-545', 'S-1-5-32-555') { Add-LocalGroupMember -SID $group -Member $second.name }
   & icacls.exe $box /grant "$($second.name):(OI)(CI)M" /t | Out-Null; & icacls.exe $PSScriptRoot\.. /grant "$($second.name):(OI)(CI)RX" /t /q | Out-Null
   $server = 'HKLM:\SYSTEM\CurrentControlSet\Control\Terminal Server'; Set-Value $server fDenyTSConnections 0; Set-Value "$server\WinStations\RDP-Tcp" UserAuthentication 0; Set-Value 'HKCU:\Software\Microsoft\Terminal Server Client' AuthenticationLevelOverride 0
+  # Remote Desktop would tie the two clipboards together by itself, beside the app: what is copied goes through the app only.
+  Set-Value "$server\WinStations\RDP-Tcp" fDisableClip 1; Set-Value 'HKLM:\SOFTWARE\Policies\Microsoft\Windows NT\Terminal Services' fDisableClip 1
   Set-Service TermService -StartupType Manual; Start-Service TermService
   $null = Wait-For 'Remote Desktop to answer' 30 { $c = New-Object Net.Sockets.TcpClient; try { $c.Connect('127.0.0.1', 3389); $true } catch { $false } finally { $c.Dispose() } }
   & cmdkey.exe /generic:TERMSRV/127.0.0.2 /user:"$env:COMPUTERNAME\$($second.name)" /pass:$word | Out-Null
