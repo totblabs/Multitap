@@ -195,6 +195,11 @@ function Test-Icons {
   $icon = Join-Path ([Environment]::GetFolderPath($(if ($ordinary) { 'CommonDesktopDirectory' } else { 'Desktop' }))) 'Multitap.lnk'; if (($new -or -not $ordinary) -and (Link-Target $icon) -ne $app) { throw "$icon opens $(Link-Target $icon)" }
   $menu = Join-Path ([Environment]::GetFolderPath('CommonPrograms')) 'Multitap.lnk'; if ($new -and (Link-Target $menu) -ne $app) { throw "$menu opens $(Link-Target $menu)" }; $icon
 }
+# The server's address, on the app's first screen.
+function Give-Address {
+  if (-not @(Fields)) { $null = Click-Words $apps 'Server setup needed' 5 }; Type-Into 0 $origin; $null = Click-Words $apps '^Test connection$' 10; $null = Click-Words $apps '^Use HTTP for this address$' 15
+  $said = Wait-For 'the answer of the server' 20 { Find-Words $apps '^Connection (OK|confirmed)' }; $words = $said.Current.Name; $null = Click-Words $apps '^Save$' 10; $words
+}
 # The first start, the server's address and the sign-in.
 function First-Use {
   App-Step 'open' {
@@ -206,9 +211,6 @@ function First-Use {
     $null = Wait-For 'the first screen' 40 { Find-Words $apps 'Server setup needed' }; $took = [int]((Get-Date) - $at).TotalMilliseconds
     [ordered]@{ ms = $took; account = (Get-Process Multitap -IncludeUserName | Select-Object -First 1).UserName; files = App-Data }
   } -Needed
-  App-Step 'address' {
-    if (-not @(Fields)) { $null = Click-Words $apps 'Server setup needed' 5 }; Type-Into 0 $origin; $null = Click-Words $apps '^Test connection$' 10; $null = Click-Words $apps '^Use HTTP for this address$' 15
-    $said = Wait-For 'the answer of the server' 20 { Find-Words $apps '^Connection (OK|confirmed)' }; $words = $said.Current.Name; $null = Click-Words $apps '^Save$' 10; $words
-  } -Needed
+  App-Step 'address' { Give-Address } -Needed
   App-Step 'signIn' { Sign-In; $at = Get-Date; $null = Wait-For 'the desktop list' 30 { Find-Words $apps 'Probe desktop' }; [int]((Get-Date) - $at).TotalMilliseconds } -Needed
 }

@@ -52,6 +52,8 @@ int run(int argc,wchar_t** argv){
     if(argc==2&&std::wstring(argv[1])==L"--print-default")return printDefaultHelper();
     // ime-state-v1: the console session's 한/영 mode on the service's question, started with the session user's own token.
     if(argc==2&&std::wstring(argv[1])==L"--ime-state")return ime::helperEntry();
+    // file-drag-v1: which files the console session drags, read with the session user's own token.
+    if(argc==2&&std::wstring(argv[1])==L"--drag-files")return dragfiles::helperEntry();
     if(argc>=2&&std::wstring(argv[1])==L"--service"){std::wstring name=L"MultitapHost";bool qa=false;for(int i=2;i<argc;i++){if(std::wstring(argv[i])==L"--name"&&i+1<argc)name=argv[++i];else if(std::wstring(argv[i])==L"--qa")qa=true;else throw std::runtime_error("Invalid service argument");}return runService(name,qa);}
     SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
     // thumbnail-capture-v1: one launcher picture, started by the service with the session user's own token.

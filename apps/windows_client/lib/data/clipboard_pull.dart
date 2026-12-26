@@ -532,13 +532,13 @@ class ClipboardPulls {
   /// into the VM (clipboard_offer_expired) when the user copies twice more meanwhile. A paste is waited for between two files as long as
   /// the offering side keeps its copy (OfferRegistry::pasteHold). While pastes are reading every older one, up to four stay, then the
   /// one read the longest time ago goes (OfferRegistry::trimLocked and the relay do the same). Files dropped on the picture
-  /// (`drop-<n>`) are neither: the latest four of them are kept beside the copies, as the relay does.
+  /// (`drop-<n>`) and dragged out of it (`grab-<n>`) are neither: the latest four of each are kept beside the copies, as the relay does.
   void _trimOffers() {
-    for (final (received, dropped, most, pasted) in const [(true, false, 2, 4), (false, false, 2, 4), (false, true, 4, 4)]) {
+    for (final (received, dragged, most, pasted) in const [(true, false, 2, 4), (false, false, 2, 4), (false, true, 4, 4), (true, true, 4, 4)]) {
       while (true) {
         final keys = [
           for (final key in _offers.keys)
-            if (_receivedOffers.contains(key) == received && key.startsWith('drop-') == dropped) key,
+            if (_receivedOffers.contains(key) == received && (key.startsWith('drop-') || key.startsWith('grab-')) == dragged) key,
         ];
         if (keys.length <= most) break;
         final now = DateTime.now();
@@ -572,6 +572,30 @@ class ClipboardPulls {
   /// The peer did not take the drop [offerId], or it never answered: nothing of it is served any more.
   void dropEnded(String offerId) {
     if (!_closed) _forgetOffer(offerId);
+  }
+
+  /// The desktop drags files, and the pointer has left the picture: a drag of this PC may ask for their list and read them.
+  void grabOffered(String offerId) {
+    _offers[offerId] = _Received(offerId, const [], 0, const [], 'tree');
+    _deferredOffers.add(offerId);
+    _receivedOffers.add(offerId);
+    _touchOperation(offerId);
+    _trimOffers();
+  }
+
+  /// Nothing on this PC took the files of [offerId]: a list still asked for is not wanted any more.
+  void grabEnded(String offerId) {
+    if (_closed) return;
+    final asked = _manifestIn;
+    if (asked != null && asked.offerId == offerId) {
+      _manifestIn = null;
+      try {
+        send({'type': 'clipboard.cancel', 'requestId': asked.requestId});
+      } catch (_) {}
+    }
+    if (_current == offerId) _current = null;
+    _forgetOffer(offerId);
+    changed();
   }
 
   /// This side withdrew its own idle offer [offerId] (dropped natively, withdrawn at the relay): it is not served any more.

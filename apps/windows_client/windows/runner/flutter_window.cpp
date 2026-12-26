@@ -1677,8 +1677,16 @@ bool FlutterWindow::OnCreate() {
   return true;
 }
 
+namespace {
+const char* DragOutName(multitap::DragOutEnd end) {
+  return end == multitap::DragOutEnd::dropped ? "dropped" : end == multitap::DragOutEnd::back ? "back" : "cancelled";
+}
+}  // namespace
+
 // file-drop-v1. Dart: watch {enabled} while it shows a desktop. To Dart: over {x, y} (physical pixels of the view), answered with
 // {allowed, text, name}; left; drop {x, y, token, count}, the token naming the paths the clipboard worker holds (HoldDrop).
+// file-drag-v1. Dart: arm when the left button goes down in the picture, disarm; drag {owner, offerId}, the kept offer the press goes on
+// with (answered started, back or cancelled). To Dart: outside {outside}; dragEnded {owner, offerId, result}.
 void FlutterWindow::ConfigureFileDrop() {
   using V = flutter::EncodableValue;
   using M = flutter::EncodableMap;
@@ -1686,10 +1694,35 @@ void FlutterWindow::ConfigureFileDrop() {
       flutter_controller_->engine()->messenger(), "multitap/file-drop", &flutter::StandardMethodCodec::GetInstance());
   file_drop_channel_->SetMethodCallHandler([this](const auto& call, auto result) {
     const auto* args = std::get_if<M>(call.arguments());
+    if (call.method_name() == "arm") { if (drag_out_) drag_out_->Arm(); result->Success(); return; }
+    if (call.method_name() == "disarm") { if (drag_out_) drag_out_->Disarm(); result->Success(); return; }
+    if (call.method_name() == "drag") {
+      const auto text = [&](const char* key) {
+        const auto found = args ? args->find(V(key)) : M::const_iterator{};
+        const auto* string = args && found != args->end() ? std::get_if<std::string>(&found->second) : nullptr;
+        return string ? *string : std::string();
+      };
+      const auto offer = text("offerId");
+      auto end = std::optional(multitap::DragOutEnd::cancelled);
+      if (drag_out_ && clipboard_worker_) end = drag_out_->Start(text("owner") + '/' + offer, clipboard_worker_->DragOffer(text("owner"), offer));
+      result->Success(V(std::string(end ? DragOutName(*end) : "started")));
+      return;
+    }
     const auto value = args ? args->find(V("enabled")) : M::const_iterator{};
     const bool* enabled = args && value != args->end() ? std::get_if<bool>(&value->second) : nullptr;
     if (call.method_name() != "watch" || !enabled) { result->NotImplemented(); return; }
-    if (!*enabled) { file_drop_.reset(); result->Success(V(false)); return; }
+    if (!*enabled) { file_drop_.reset(); drag_out_.reset(); result->Success(V(false)); return; }
+    if (!drag_out_) {
+      multitap::DragOut::Hooks hooks;
+      hooks.outside = [this](bool outside) {
+        if (file_drop_channel_) file_drop_channel_->InvokeMethod("outside", std::make_unique<V>(M{{V("outside"), V(outside)}}));
+      };
+      hooks.ended = [this](const std::string& id, multitap::DragOutEnd end) {
+        if (file_drop_channel_) file_drop_channel_->InvokeMethod("dragEnded",
+            std::make_unique<V>(M{{V("owner"), V(id.substr(0, id.rfind('/')))}, {V("offerId"), V(id.substr(id.rfind('/') + 1))}, {V("result"), V(std::string(DragOutName(end)))}}));
+      };
+      drag_out_ = std::make_unique<multitap::DragOut>(GetHandle(), flutter_controller_->view()->GetNativeWindow(), std::move(hooks));
+    }
     if (!file_drop_) {
       multitap::FileDropTarget::Hooks hooks;
       hooks.ask = [this](POINT at) {
@@ -1715,6 +1748,7 @@ void FlutterWindow::ConfigureFileDrop() {
                 },
                 [answer](const std::string&, const std::string&, const V*) { answer({}); }, [answer] { answer({}); }));
       };
+      hooks.refuse = [] { return multitap::DragOut::Active(); };
       hooks.left = [this] { if (file_drop_channel_) file_drop_channel_->InvokeMethod("left", nullptr); };
       hooks.dropped = [this](POINT at, std::vector<std::filesystem::path> paths) {
         if (!file_drop_channel_ || !clipboard_worker_) return;
@@ -1810,6 +1844,7 @@ void FlutterWindow::OnDestroy() {
   retire(print_channel_); retire(transfer_notice_channel_); retire(file_drop_channel_);
   // While the window still is one: Windows refers to it by its handle.
   file_drop_.reset();
+  drag_out_.reset();
   relative_channel_.reset();
   if (GetHandle()) {
     KillTimer(GetHandle(), kSessionCloseTimer);
@@ -2102,6 +2137,14 @@ FlutterWindow::MessageHandler(HWND hwnd, UINT const message,
   }
   if (message == multitap::ClientClipboardChannel::pull_message) {
     if (clipboard_worker_) clipboard_worker_->DeliverPullEvents();
+    return 0;
+  }
+  if (message == multitap::DragOut::message) {
+    if (drag_out_) drag_out_->Finished();
+    return 0;
+  }
+  if (message == WM_TIMER && wparam == multitap::DragOut::timer) {
+    if (drag_out_) drag_out_->Tick();
     return 0;
   }
   if (message == multitap::ClientPrintChannel::completed_message) {

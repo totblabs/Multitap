@@ -1,0 +1,60 @@
+name: Drags
+on:
+  workflow_dispatch:
+  push:
+    branches: [drags-1]
+permissions: {}
+concurrency:
+  group: drags-${{ github.ref }}
+  cancel-in-progress: true
+jobs:
+  files:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions:
+      contents: write
+    steps:
+      - env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release download dev-drags --repo "$GITHUB_REPOSITORY" --pattern '*.zip' --dir swap
+          gh release download v1.2.110 --repo "$GITHUB_REPOSITORY" --pattern 'Multitap-Host-*.exe' --dir installer
+          gh release download v1.2.110 --repo "$GITHUB_REPOSITORY" --pattern 'Multitap-[0-9]*-windows-x64.exe' --dir installer/app
+          (cd swap && for z in *.zip; do mkdir ${z%.zip} && unzip -q $z -d ${z%.zip} && rm $z; done); ls -R swap | head -40
+          mkdir all && mv swap installer all/
+      - uses: actions/upload-artifact@v4
+        with:
+          name: files
+          path: all
+          retention-days: 1
+  drags:
+    needs: files
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [windows-2022, windows-2025]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 40
+    permissions:
+      contents: read
+    env:
+      MULTITAP_THROWAWAY_MACHINE: 'yes'
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          name: files
+          path: .
+      - shell: pwsh
+        run: cd server; npm ci --ignore-scripts --no-audit --no-fund
+      - run: node tools/probes/second/patch.mjs
+      - name: Drags
+        shell: powershell
+        run: |
+          & tools\windows-desktop-qa\run.ps1 -Installer (Get-ChildItem installer -Filter *.exe).FullName -Out desktop -App (Get-ChildItem installer\app -Filter *.exe).FullName -Devices drags
+          exit $LASTEXITCODE
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: desktop-${{ matrix.os }}
+          path: desktop

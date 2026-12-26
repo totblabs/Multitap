@@ -22,7 +22,7 @@ std::string readyJson(bool drop) {
          ",\"maxTextBytes\":" + number(clip::maxTextBytes) + ",\"maxTextUnits\":" + number(clip::maxTextUnits) + ",\"maxEntries\":" + number(clip::maxEntries) +
          ",\"maxDepth\":" + number(clip::maxDepth) + ",\"maxPathChars\":" + number(clip::maxPathChars) + ",\"maxRichBytes\":" + number(clip::maxRichBytes) +
          ",\"onPasteProfile\":1,\"pushTextBytes\":" + number(clip::pushTextBytes) + ",\"pushImageBytes\":" + number(clip::pushImageBytes) + "}"
-         ",\"clipboardPullQueue\":\"pull-queue-4-v1\",\"clipboardDeferred\":\"manifest-on-paste-v1\"" + (drop ? ",\"clipboardDrop\":\"file-drop-v1\"" : "") + "}";
+         ",\"clipboardPullQueue\":\"pull-queue-4-v1\",\"clipboardDeferred\":\"manifest-on-paste-v1\"" + (drop ? ",\"clipboardDrop\":\"file-drop-v1\",\"clipboardDrag\":\"file-drag-v1\"" : "") + "}";
 }
 // The PC behind the relay: it answers the list and the files of what was dropped, strictly in order, on a thread of its own as the pipe
 // does. The relay's part: a request out of order ends the connection, and a fifth one that is open at a time is refused.
@@ -44,6 +44,12 @@ class Pc {
   std::optional<Json> result(const std::string& id, std::chrono::milliseconds limit = std::chrono::seconds(8)) {
     std::optional<Json> found; std::unique_lock lock(m);
     cv.wait_for(lock, limit, [&] { for (const auto& p : packets) if (p.get("type").string() == "clipboard.drop.result" && p.get("requestId").string() == id) found = p; return found.has_value(); });
+    return found;
+  }
+  // The first message of `type` for `id` that this side sent.
+  std::optional<Json> heard(const std::string& type, const std::string& id, std::chrono::milliseconds limit = std::chrono::seconds(8)) {
+    std::optional<Json> found; std::unique_lock lock(m);
+    cv.wait_for(lock, limit, [&] { for (const auto& p : packets) if (!found && p.get("type").string() == type && p.get("requestId").string() == id) found = p; return found.has_value(); });
     return found;
   }
   std::string outcome(const std::string& id, std::chrono::milliseconds limit = std::chrono::seconds(8)) {
@@ -313,6 +319,47 @@ void lifeCases(const std::filesystem::path& root) {
   room.pc.say("{\"type\":\"clipboard.channel.closed\"}"); require(FAILED(kept[5]->QueryGetData(&f)), "a drop outlived its connection");
   for (auto* data : kept) data->Release();
 }
+// Files dragged out of the picture (file-drag-v1): the service names their paths, the PC hears how many there are and reads them as a
+// paste reads a deferred copy, whatever the clipboard holds meanwhile.
+void dragCases(const std::filesystem::path& root) {
+  std::filesystem::create_directories(root / L"폴더"); const auto one = root / L"보고서.txt", inside = root / L"폴더" / L"b.bin"; std::ofstream(one, std::ios::binary) << "hello"; std::ofstream(inside, std::ios::binary) << std::string(100000, 'y');
+  const auto paths = [&](const std::string& id, const std::string& result, const std::vector<std::filesystem::path>& list, bool more) {
+    std::string quoted; for (const auto& path : list) quoted += (quoted.empty() ? "" : ",") + jsonQuote(utf8(path.wstring()));
+    return "{\"type\":\"clipboard.grab.paths\",\"requestId\":\"" + id + "\",\"result\":\"" + result + "\",\"ms\":35,\"more\":" + (more ? "true" : "false") + ",\"paths\":[" + quoted + "]}"; };
+  const auto told = [](const std::optional<Json>& value) { return value ? value->get("result").string() + "/" + value->get("reason").string() + "/" + number(uint64_t(value->get("count").number(0))) : "nothing"; };
+  Room room(root / L"t"); room.open(); auto& pc = room.pc;
+  // The worker takes up the ready on its own thread; a drag comes long after it.
+  const auto until = GetTickCount64() + 5000; do pc.say(paths("grab-99", "none", {}, false)); while (!pc.heard("clipboard.grab.result", "grab-99", std::chrono::milliseconds(20)) && GetTickCount64() < until);
+  pc.say(paths("grab-1", "files", {one}, true)); pc.say(paths("grab-1", "files", {root / L"폴더"}, false));
+  const auto first = told(pc.heard("clipboard.grab.result", "grab-1")); require(first == "files//2", ("the dragged files were not told: " + first).c_str());
+  require(pc.recorded(ClipboardDiagnostic::dragFound), "the dragged files left no record");
+  pc.say("{\"type\":\"clipboard.grab.end\",\"requestId\":\"grab-1\",\"result\":\"dropped\"}");
+  pc.say("{\"type\":\"clipboard.manifest\",\"requestId\":\"pullc-1\",\"offerId\":\"grab-1\"}");
+  const auto list = pc.heard("clipboard.manifest.begin", "pullc-1"), entries = pc.heard("clipboard.entries", "pullc-1");
+  require(list && list->get("offerId").string() == "grab-1" && list->get("entries").number() == 3 && list->get("files").number() == 2 && list->get("tops").number() == 2 && list->get("bytes").number() == 100005 && entries, "the list of what was dragged");
+  const auto& rows = std::get<Json::Array>(entries->get("entries").value); int bin = -1, files = 0; for (const auto& row : rows) { if (row.get("path").string() == "폴더/b.bin") bin = files; files += row.get("kind").string() == "file"; }
+  require(rows.size() == 3 && bin >= 0, "the folder's file is not in the list");
+  pc.say("{\"type\":\"clipboard.pull\",\"requestId\":\"pullc-2\",\"offerId\":\"grab-1\",\"index\":" + number(uint64_t(bin)) + ",\"offset\":0}");
+  for (uint64_t at = 0; at < 100000; at += clip::formatsChunkBytes) pc.say("{\"type\":\"clipboard.chunk.ack\",\"requestId\":\"pullc-2\",\"index\":" + number(uint64_t(bin)) + ",\"offset\":" + number(std::min<uint64_t>(100000, at + clip::formatsChunkBytes)) + "}");
+  const std::string body(100000, 'y'); const auto end = pc.heard("clipboard.item.end", "pullc-2");
+  require(end && end->get("sha256").string() == clipboardDigest({body.begin(), body.end()}), "the dragged file did not go out whole");
+  // The drag came back into the picture, or was given up: those files are nobody's.
+  int pull = 3;
+  for (const std::string word : {"back", "cancelled"}) {
+    const auto id = "grab-" + number(uint64_t(pull)), ask = "pullc-" + number(uint64_t(pull)); pc.say(paths(id, "files", {one}, false)); require(told(pc.heard("clipboard.grab.result", id)) == "files//1", "another drag was not told");
+    pc.say("{\"type\":\"clipboard.grab.end\",\"requestId\":\"" + id + "\",\"result\":\"" + word + "\"}"); pc.say("{\"type\":\"clipboard.manifest\",\"requestId\":\"" + ask + "\",\"offerId\":\"" + id + "\"}");
+    const auto refusal = pc.heard("clipboard.error", ask); require(refusal && refusal->get("reason").string() == "clipboard_offer_expired", "files that were not dropped could be read"); ++pull;
+  }
+  // No files in the drag, a helper that could not look, too many, and a list that began for another question.
+  pc.say(paths("grab-6", "none", {}, false)); require(told(pc.heard("clipboard.grab.result", "grab-6")) == "none//0", "a drag without files");
+  pc.say(paths("grab-7", "failed", {}, false)); require(told(pc.heard("clipboard.grab.result", "grab-7")) == "failed/clipboard_transfer_failed/0" && pc.recorded(ClipboardDiagnostic::dragFailed), "a helper that could not look");
+  room.allowed = false; pc.say(paths("grab-8", "failed", {}, false)); require(told(pc.heard("clipboard.grab.result", "grab-8")) == "failed/no_interactive_session/0", "a locked desktop"); room.allowed = true;
+  pc.say(paths("grab-9", "files", {one, one}, true)); pc.say(paths("grab-10", "files", {one}, false)); require(told(pc.heard("clipboard.grab.result", "grab-10")) == "files//1" && !pc.heard("clipboard.grab.result", "grab-9", std::chrono::milliseconds(50)), "the pages of two questions were mixed");
+  const auto recorded = pc.count("clipboard.grab.result"); for (const std::string odd : {"grab-0", "drop-3", "grab-1x"}) pc.say(paths(odd, "none", {}, false)); Sleep(50); require(pc.count("clipboard.grab.result") == recorded, "an answer to a stray question");
+  room.worker.reset(); require(room.touched == 0, "a drag touched the clipboard");
+  // A pair that does not know it.
+  Room old(root / L"o"); old.open(false); old.pc.say(paths("grab-1", "none", {}, false)); require(!old.pc.heard("clipboard.grab.result", "grab-1", std::chrono::milliseconds(100)), "a server without it heard of it");
+}
 }  // namespace
 int main() {
   SetErrorMode(SEM_FAILCRITICALERRORS | SEM_NOGPFAULTERRORBOX);
@@ -320,7 +367,7 @@ int main() {
   const auto root = std::filesystem::path(temporary) / (L"multitap-drop-test-" + std::to_wstring(GetCurrentProcessId()));
   try {
     std::filesystem::create_directories(root);
-    explorerCase(root / L"a"); savesNothingCase(root / L"i"); programCase(root / L"b"); slowListCase(root / L"c"); refusalCases(root / L"d"); takenBackCase(root / L"e"); whileCopyingCases(root / L"h"); lifeCases(root / L"f"); stuckCase(root / L"g");
+    explorerCase(root / L"a"); savesNothingCase(root / L"i"); programCase(root / L"b"); slowListCase(root / L"c"); refusalCases(root / L"d"); takenBackCase(root / L"e"); whileCopyingCases(root / L"h"); lifeCases(root / L"f"); dragCases(root / L"drag"); stuckCase(root / L"g");
     std::error_code ignored; std::filesystem::remove_all(root, ignored);
     std::cout << "{\"kind\":\"clipboard-drop\",\"passed\":" << checks << ",\"failed\":0,\"pointerTouched\":false,\"clipboardTouched\":false}\n"; return 0;
   } catch (const std::exception& failure) {

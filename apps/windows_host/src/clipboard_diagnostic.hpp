@@ -21,7 +21,10 @@ inline constexpr uint32_t receiveBegin = 1, sendBegin = 2, receiveEnd = 3, sendE
                           changeSkipped = 10, changeAnnounced = 11, readEmpty = 12, watchFailed = 13, changeDropped = 14,
                           // Files the PC's user dropped on the picture (file-drop-v1): a program here took them, nothing under the place takes files,
                           // or it failed (`error`). `items`: 1 Explorer was under the place, 2 another program; `kib`: milliseconds from the request.
-                          dropTaken = 15, dropRefused = 16, dropFailed = 17;
+                          dropTaken = 15, dropRefused = 16, dropFailed = 17,
+                          // The PC's pointer left its window with the button held (file-drag-v1): the files being dragged here were found, or could
+                          // not be asked for (`error`). `items`: how many; `kib`: milliseconds. No drag, or one without files, is not recorded.
+                          dragFound = 18, dragFailed = 19;
 }
 // error of the observation stages above (1-based index into hostClipboardNoteText in the admin console).
 namespace ClipboardNote {

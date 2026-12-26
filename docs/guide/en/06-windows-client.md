@@ -284,7 +284,11 @@ You can drop them on an open folder, a folder icon or the desktop's background. 
 You can also drop them on the window of a program that takes files. Many programs cannot take more than 16 MB in all or more than 256 files; drop those in a folder and open them there.
 
 This needs the file permission for PC → desktop. If files cannot be dropped, the reason appears next to the mouse.
-To bring files from the desktop to your PC, use copy and paste.
+
+It works the other way round too.
+Hold a file on the desktop, leave the window and let go over a folder, the Windows desktop or a mail on your PC: the file is copied there. The original on the desktop stays.
+Files are sent after you let go. Go back into the window and the drag continues on the desktop; press **Esc** to cancel.
+This needs the file permission for desktop → PC. With one monitor in full screen there is nowhere to go: switch to a window, or use copy and paste.
 
 ### Shared folders
 
