@@ -9831,6 +9831,21 @@ class AppLocalizationsKo extends AppLocalizations {
   String get keepUsing => '계속 사용';
 
   @override
+  String get autoSignOutPostponed => '자동 로그아웃을 미뤘어요';
+
+  @override
+  String get autoSignOutTurnOff => '끄기';
+
+  @override
+  String get autoSignOutTurningOff => '자동 로그아웃을 끄는 중…';
+
+  @override
+  String get autoSignOutTurnedOff => '자동 로그아웃을 껐어요';
+
+  @override
+  String get autoSignOutWhere => '끄려면 데스크톱 목록 위쪽의 자동 로그아웃을 누르세요.';
+
+  @override
   String get checkingAutoSignOut => '자동 로그아웃 확인 중';
 
   @override

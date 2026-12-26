@@ -1,5 +1,8 @@
 #include "host_observation_log.hpp"
+#include <atomic>
+#include <chrono>
 #include <iostream>
+#include <set>
 #include <thread>
 
 namespace {
@@ -17,6 +20,64 @@ std::string stageRow(unsigned order){
   for(const auto* key:{"admitMs","workerMs","displayMs","mediaMs","frameMs","mediaPreMs","mediaDeviceMs","mediaCaptureMs","mediaWgcMs","mediaEncoderMs","mediaSetupMs","mediaAudioMs","mediaWorkerMs","mediaCapGdiMs","mediaCapDeviceMs","mediaCapItemMs","mediaCapPoolMs","mediaCapSessionMs","mediaCapStartMs","mediaEncoderOpenMs","mediaCapListMs"})
     values+=",\""+std::string(key)+"\":4000000000";
   return "{\"time\":\"2026-12-18T10:00:00.000Z\",\"event\":\"hostAction\",\"values\":"+values+"}}";
+}
+// journal-thread-v1: the writer of the service's rows, on a disk of this test's own.
+struct Disk {
+  std::mutex mutex;std::condition_variable freed;std::vector<std::string> rows;bool stuck=false;int refusals=0,asked=0;
+  bool write(const std::string& row){std::unique_lock lock(mutex);++asked;freed.wait(lock,[&]{return !stuck;});if(refusals>0){--refusals;return false;}rows.push_back(row);return true;}
+  void hold(bool on){{std::lock_guard lock(mutex);stuck=on;}freed.notify_all();}
+  template<class Done> bool until(Done done){for(int n=0;n<1000;++n){{std::lock_guard lock(mutex);if(done())return true;}std::this_thread::sleep_for(std::chrono::milliseconds(5));}return false;}
+};
+host::HostLogWriter::Row numbered(unsigned n,const char* event="hostAction"){return {event,"{\"action\":200,\"items\":"+std::to_string(n)+"}",{}};}
+unsigned number(const std::string& row){return unsigned(host::JsonParser::parse(row).get("values").get("items").number());}
+void writerCases(int& checks) {
+  using Left=host::HostLogWriter::Left;
+  {// Without its thread the caller writes, and a repeated row is told apart as before.
+    host::HostLogWriter writer;auto row=numbered(1),again=numbered(1),changed=numbered(2);
+    require(writer.leave(row,true)==Left::yours&&!host::safeHostLogRecord(host::JsonParser::parse(row.record)).empty(),"A row without a writer was not given back whole");
+    require(writer.leave(again,true)==Left::repeated&&writer.leave(again,false)==Left::yours&&writer.leave(changed,true)==Left::yours,"A repeated row was not told apart");
+    writer.unwritten(changed);require(writer.leave(changed,true)==Left::yours,"A row that was never written counted as said");++checks;}
+  {// A disk that does not answer: whoever has a row goes on at once, and the rows arrive in order later.
+    Disk disk;disk.hold(true);host::HostLogWriter writer;writer.start([&](const std::string& row){return disk.write(row);});
+    const auto began=std::chrono::steady_clock::now();for(unsigned n=0;n<300;++n){auto row=numbered(n);require(writer.leave(row,false)==Left::taken,"The writer did not take a row");}
+    require(std::chrono::steady_clock::now()-began<std::chrono::milliseconds(500),"Leaving rows waited for the disk");
+    disk.hold(false);writer.stop();require(disk.rows.size()==300&&writer.lost()==0,"Rows were lost behind a slow disk");
+    for(unsigned n=0;n<300;++n)require(number(disk.rows[n])==n,"Rows changed places");
+    auto late=numbered(9);require(writer.leave(late,false)==Left::yours,"A writer that ended took a row");
+    writer.start([&](const std::string& row){return disk.write(row);});require(writer.leave(late,false)==Left::taken,"The writer did not start again");writer.stop();require(number(disk.rows.back())==9,"The last row was not written at the end");++checks;}
+  {// More than it keeps: the oldest go, the newest stay.
+    Disk disk;disk.hold(true);host::HostLogWriter writer;writer.start([&](const std::string& row){return disk.write(row);});
+    auto first=numbered(0);require(writer.leave(first,false)==Left::taken&&disk.until([&]{return disk.asked==1;}),"The first row did not reach the disk");
+    for(unsigned n=1;n<=700;++n){auto row=numbered(n);(void)writer.leave(row,false);}
+    require(!writer.written(30),"Rows that wait for the disk counted as written");
+    disk.hold(false);require(writer.written(5000),"The backlog was never written");writer.stop();
+    require(disk.rows.size()==host::HostLogWriter::most+2&&writer.lost()==700-host::HostLogWriter::most,"The backlog was not bounded");
+    require(number(disk.rows.front())==0&&number(disk.rows[1])==701-host::HostLogWriter::most&&number(disk.rows[host::HostLogWriter::most])==700,"The newest rows did not stay");
+    // The last row says what is missing, in a form the journal's readers take.
+    const auto gap=host::JsonParser::parse(disk.rows.back());require(!host::safeHostLogRecord(gap).empty()&&gap.get("values").get("action").number()==277&&gap.get("values").get("stage").number()==7&&number(disk.rows.back())==700-host::HostLogWriter::most,"The rows that were lost were not told");++checks;}
+  {// A state that was pushed out was never said: the same one is news again. One that stayed is not.
+    Disk disk;disk.hold(true);host::HostLogWriter writer;writer.start([&](const std::string& row){return disk.write(row);});
+    auto first=numbered(0),state=numbered(1,"displayObserved"),stays=numbered(2,"serviceState");require(writer.leave(first,false)==Left::taken&&disk.until([&]{return disk.asked==1;}),"The first row did not reach the disk");
+    require(writer.leave(state,true)==Left::taken&&writer.leave(stays,true)==Left::taken,"The writer did not take a state");
+    for(unsigned n=1;n<host::HostLogWriter::most;++n){auto row=numbered(n);(void)writer.leave(row,false);}
+    auto again=numbered(1,"displayObserved"),known=numbered(2,"serviceState");require(writer.leave(known,true)==Left::repeated&&writer.leave(again,true)==Left::taken,"A state that never reached the journal counted as said");
+    disk.hold(false);writer.stop();++checks;}
+  {// The file is in use for a moment: tried again. For longer: given up, and the same row is news again.
+    Disk disk;disk.refusals=2;host::HostLogWriter writer;writer.start([&](const std::string& row){return disk.write(row);});
+    auto row=numbered(5,"displayObserved");require(writer.leave(row,true)==Left::taken&&disk.until([&]{return disk.rows.size()==1;}),"A row was given up too early");
+    {std::lock_guard lock(disk.mutex);disk.refusals=host::HostLogWriter::tries;disk.asked=0;}
+    auto next=numbered(6,"displayObserved");require(writer.leave(next,true)==Left::taken&&disk.until([&]{return disk.asked==host::HostLogWriter::tries;}),"A row that fails was not tried again");
+    bool told=false;for(int n=0;n<400&&!told;++n){auto same=numbered(6,"displayObserved");told=writer.leave(same,true)==Left::taken;if(!told)std::this_thread::sleep_for(std::chrono::milliseconds(5));}
+    writer.stop();require(told&&disk.rows.size()==3&&number(disk.rows[1])==6&&writer.lost()==1,"A row that was given up stayed said");
+    require(number(disk.rows.back())==1&&writer.written(0),"The one row that was lost was not told");++checks;}
+  {// Many threads while it ends: every row is written once, by the writer or by the one who has it.
+    for(int round=0;round<20;++round){Disk disk;host::HostLogWriter writer;writer.start([&](const std::string& row){return disk.write(row);});
+      std::mutex mutex;std::vector<unsigned> mine;std::vector<std::thread> threads;
+      for(unsigned t=0;t<8;++t)threads.emplace_back([&,t]{for(unsigned n=0;n<50;++n){auto row=numbered(t*50+n);if(writer.leave(row,false)==Left::yours){std::lock_guard lock(mutex);mine.push_back(t*50+n);}}});
+      std::this_thread::sleep_for(std::chrono::microseconds(100*round));writer.stop();for(auto& thread:threads)thread.join();
+      std::multiset<unsigned> all(mine.begin(),mine.end());for(const auto& row:disk.rows)all.insert(number(row));
+      require(all.size()==400&&std::set<unsigned>(all.begin(),all.end()).size()==400,"A row was lost or written twice at the end");}
+    ++checks;}
 }
 std::vector<Json> drain(host::HostObservationLogBuffer& buffer){std::vector<Json> rows;while(buffer.pending())buffer.drain([&](const std::string& row){require(row.find("PRIVATE_SENTINEL")==std::string::npos,"Log retained private payload");rows.push_back(host::JsonParser::parse(row));});return rows;}
 }
@@ -60,5 +121,6 @@ int main(){try{
     require(shown.size()==20,"Observation rows pushed events out of the log view");
     for(size_t i=0;i<shown.size();++i)require(shown[i].get("event").string()=="hostAction"&&shown[i].get("values").get("items").number()==double(i),"Log view rows are not the events in order");
     ++checks;}
+  writerCases(checks);
   std::cout<<"Host observation log: "<<checks<<" cases passed; memory-only fixture, real journal disabled\n";return 0;
 }catch(const std::exception& error){std::cerr<<error.what()<<'\n';return 1;}}

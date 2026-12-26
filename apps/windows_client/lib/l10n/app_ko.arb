@@ -7130,6 +7130,20 @@
   },
   "keepUsing": "계속 사용",
   "@keepUsing": {},
+  "autoSignOutPostponed": "자동 로그아웃을 미뤘어요",
+  "@autoSignOutPostponed": {
+    "description": "Shown for ten seconds after somebody comes back during the last minute; beside it a button that turns the auto sign-out off."
+  },
+  "autoSignOutTurnOff": "끄기",
+  "@autoSignOutTurnOff": {},
+  "autoSignOutTurningOff": "자동 로그아웃을 끄는 중…",
+  "@autoSignOutTurningOff": {},
+  "autoSignOutTurnedOff": "자동 로그아웃을 껐어요",
+  "@autoSignOutTurnedOff": {},
+  "autoSignOutWhere": "끄려면 데스크톱 목록 위쪽의 자동 로그아웃을 누르세요.",
+  "@autoSignOutWhere": {
+    "description": "Under 'signed out after a long time with no input'."
+  },
   "checkingAutoSignOut": "자동 로그아웃 확인 중",
   "@checkingAutoSignOut": {},
   "autoSignOutOff": "자동 로그아웃 꺼짐",

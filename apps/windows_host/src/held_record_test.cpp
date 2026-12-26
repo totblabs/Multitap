@@ -7,6 +7,7 @@
 #include <iostream>
 #include <vector>
 #include <stdexcept>
+#include <thread>
 using namespace host;
 namespace {
 int checks = 0;
@@ -52,9 +53,40 @@ void relay() {
   require(watch.arrived(28815, true) == std::optional<Gap>(Gap{4800, 4700}), "The time the relay spent handing a packet on was not told");
   // No `handed` for the packet before (it cannot happen in the loop; the watch must not invent time): none of it.
   require(watch.arrived(31815, true) == std::optional<Gap>(Gap{3000, 0}), "Handing time was made up from an older packet");
-  // A stream that is no longer live, and the next one, start clean.
+  // What the relay waited in: the longest step of that packet, not the last one and not one of the packet before.
   watch.handed(31816);
-  require(!watch.arrived(40000, false) && !watch.arrived(50000, true), "A gap was measured across a stream that was not live");
+  require(!watch.arrived(31900, true), "An ordinary packet was a gap");
+  watch.did(RelayStep::control, 31950);
+  watch.did(RelayStep::send, 35850);
+  watch.did(RelayStep::commands, 35900);
+  watch.handed(35900);
+  require(watch.arrived(35901, true) == std::optional<Gap>(Gap{4001, 4000, RelayStep::send}), "The step the relay waited in was not told");
+  watch.handed(35901);
+  require(watch.arrived(38901, true) == std::optional<Gap>(Gap{3000, 0, RelayStep::none}), "A step of an earlier packet was told");
+  watch.did(RelayStep::clipboard, 38902);
+  watch.handed(38902);
+  require(watch.arrived(41000, true) == std::optional<Gap>(Gap{2099, 1, RelayStep::clipboard}), "The step and the time do not go together");
+  watch.handed(41000);
+  require(!watch.arrived(41001, true), "An ordinary packet was a gap");
+  // What the relay calls says it to the watch of its own thread, and nothing on any other.
+  {
+    RelayGapWatch own;
+    const uint64_t now = relayMillis();
+    require(!own.arrived(now - 5000, true), "A first packet was a gap");
+    {
+      const RelayWatching watching(own);
+      std::thread([] { relayDid(RelayStep::sendQueue); }).join();
+      relayDid(RelayStep::sendUdp);
+      relayDid(RelayStep::send);
+    }
+    relayDid(RelayStep::commands);
+    own.handed(now);
+    const auto gap = own.arrived(now + 1, true);
+    require(gap && gap->step == RelayStep::sendUdp && gap->handingMs == 5000, "A step of another thread, or of none, was noted");
+  }
+  // A stream that is no longer live, and the next one, start clean.
+  watch.handed(41002);
+  require(!watch.arrived(50000, false) && !watch.arrived(60000, true), "A gap was measured across a stream that was not live");
 }
 
 // The loop: which part made a pass slow, and a wait that came back late.
@@ -228,6 +260,12 @@ void idleLeaseRecheck() {
   require(!check.due(refresh),"A regular fresh report left a pending announcement");
 }
 
+// The loop's clock goes with the wall while Windows is awake, and is behind the uptime by what it slept (never ahead of it).
+void loopClock() {
+  const uint64_t awake = awakeMillis(), up = GetTickCount64(); Sleep(200); const uint64_t later = awakeMillis();
+  require(awake > 0 && awake <= up + 50, "The awake time is ahead of the uptime");
+  require(later - awake >= 150 && later - awake < 5000, "The awake time does not go with the clock");
+}
 // The capability report: a fresh tick as ever; an old one only under a stream whose video is being relayed.
 void reading() {
   require(nativeLeaseReadingAccepted(true, false) && nativeLeaseReadingAccepted(true, true), "A fresh publication was refused");
@@ -237,7 +275,7 @@ void reading() {
 }
 int main() {
   try {
-    gate(); relay(); pass(); reading(); idleLeaseRecheck(); idlePublicationDeadline();
+    gate(); relay(); pass(); loopClock(); reading(); idleLeaseRecheck(); idlePublicationDeadline();
     std::cout << "{\"kind\":\"host-held-record\",\"checks\":" << checks << "}\n";
     return 0;
   } catch (const std::exception& error) { std::cerr << "held record check failed: " << error.what() << "\n"; return 1; }

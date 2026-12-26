@@ -1128,6 +1128,7 @@ class _MultitapAppState extends State<MultitapApp> with WidgetsBindingObserver {
       SessionWindows.observeAuthentication(
         owner,
         human: _sessionAccess.human,
+        idleOff: () => unawaited(_sessionAccess.setIdleEnabled(false)),
         terminal: (code) => _retireAuthentication(session, code),
       );
       // A stream window of this sign-in asks for its VM's Console (Windows

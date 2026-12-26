@@ -400,7 +400,8 @@ class ClipboardSession extends ChangeNotifier {
 
   /// The user dropped files of this PC (held natively as [token]) at [x], [y] of the picture, or of the output [track]. The desktop asks
   /// for them as for a paste and says what became of them; anything but "taken" is told once ([takePasteNotice]). [ended] hears it too.
-  Future<void> dropFiles(int token, {required double x, required double y, String? track, void Function(bool taken)? ended}) async {
+  /// [from] names the other desktop they were dragged out of (desktop-drag-v1).
+  Future<void> dropFiles(int token, {required double x, required double y, String? track, String? from, void Function(bool taken)? ended}) async {
     void failed() {
       ended?.call(false);
       _dropFailed(l10n.couldntDropFiles);
@@ -414,7 +415,7 @@ class ClipboardSession extends ChangeNotifier {
       return failed();
     }
     if (_closed) return ended?.call(false);
-    _pulls?.dropOffered(id);
+    _pulls?.dropOffered(id, from: from);
     _drops[id] = _Drop(began, Timer(dropSilence, () => _dropSilent(id)), ended);
     _send({'type': 'clipboard.drop', 'requestId': id, 'x': x, 'y': y, 'track': ?track});
     if (_cardless) notifyListeners();

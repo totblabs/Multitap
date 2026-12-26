@@ -12,8 +12,10 @@
 // POST /wake (wake-relay-v1): this server sends no wake packet itself, as a Docker install. A made-up PC that is off, on the network the
 // real Host named, is started as an administrator's app does it: the real Host must send the packets. Listeners on this machine's own
 // addresses (UDP port 9) say how many of them Windows gave back to a program here.
+// POST /second (desktop-drag-v1): a second desktop, a stand-in (second-desktop.mjs), for the same account; GET /second says what was dropped
+// on it and what its own drags carry.
 // With "line" everything but the Host's and the administrator's own connections goes over a line that can be made bad: POST /line/<name>, GET /line (line.mjs).
-import { randomBytes, randomUUID } from 'node:crypto';
+import { createHash, randomBytes, randomUUID } from 'node:crypto';
 import { createSocket } from 'node:dgram';
 import { createServer } from 'node:http';
 import { once } from 'node:events';
@@ -26,12 +28,13 @@ import { buildServer, VERSION } from '../../server/src/http.mjs';
 import { hashPassword, newToken, tokenHash } from '../../server/src/security.mjs';
 import { saveCarried, takeCarried } from '../../server/src/session-carry.mjs';
 import { Line, seeded } from './line.mjs';
+import { SecondDesktop } from './second-desktop.mjs';
 
 const [publicOrigin, machineUuid, controlPort = '8181', withLine] = process.argv.slice(2);
 const say = (...a) => console.log(new Date().toISOString().slice(11, 23), ...a);
 setTimeout(() => { say('time is up'); process.exit(3); }, 7 * 60 * 60_000).unref();
 
-const vm = { vmid: 60000, node: 'synthetic', name: 'Probe desktop', status: 'running', machineUuid: machineUuid.toLowerCase() };
+const vm = { vmid: 60000, node: 'synthetic', name: 'Probe desktop', status: 'running', machineUuid: machineUuid.toLowerCase() }, vms = [vm];
 const store = new Store(':memory:'), vault = new Vault(randomBytes(32));
 const admin = store.addUser({ name: 'chief', role: 'admin', passwordHash: await hashPassword('Probe-admin-1280') });
 store.addUser({ name: 'probe', passwordHash: await hashPassword('Probe-desk-1280') });
@@ -43,7 +46,7 @@ store.updateAssignmentPolicy('probe', 'pve-60000', { ...(devices.includes('drops
 // The app refuses the desktop of the PC it runs on (same-pc-v1), as it should. Here both are one machine on purpose (run.ps1 -App).
 const listDesktops = store.listDesktops.bind(store);
 store.listDesktops = id => listDesktops(id).map(({ hostMachineTag, ...row }) => row);
-const proxmox = { inventory: async () => [vm], machineIdentity: async () => ({ machineUuid: vm.machineUuid, pveOsType: 'win11', osFamily: 'windows', osSource: 'proxmox-config' }) };
+const proxmox = { inventory: async () => vms, machineIdentity: async (config, vmid) => ({ machineUuid: (vms.find(v => v.vmid === vmid) ?? vm).machineUuid, pveOsType: 'win11', osFamily: 'windows', osSource: 'proxmox-config' }) };
 const port = Number(new URL(publicOrigin).port || 80), line = withLine === 'line' ? new Line(seeded(1)) : null, inner = line ? port + 10 : port;
 const directory = mkdtempSync(join(tmpdir(), 'multitap-probe-')); let server;
 async function start() {
@@ -146,6 +149,17 @@ async function awake(on) {
   const answer = await server.relay.pcPower.askAwake('pve-60000', on);
   return { step: 'awake', asked: on, answer, told: told() };
 }
+let second = null;
+function addSecond() {
+  if (second) return; const row = { vmid: 60001, node: 'synthetic', name: 'Second desktop', status: 'running', machineUuid: randomUUID() }, token = newToken(), enrollment = tokenHash(newToken());
+  vms.push(row); store.syncProxmox(vms, admin); store.assign('probe', 'pve-60001');
+  store.updateAssignmentPolicy('probe', 'pve-60001', { clipboardPolicy: { textToRemote: false, textToLocal: false, filesToRemote: true, filesToLocal: true } }, admin);
+  store.issueEnrollment('pve-60001', row.machineUuid, enrollment, admin); store.consumeEnrollment(enrollment, row.machineUuid, { hostname: 'SECOND', version: VERSION, tokenHash: tokenHash(token) });
+  second = new SecondDesktop({ port: inner, token, machineUuid: row.machineUuid, say });
+  second.files = [{ path: 'From second/report.bin', bytes: randomBytes(3 << 20) }, { path: 'From second/2026/empty.txt', bytes: Buffer.alloc(0) }, { path: 'note.txt', bytes: Buffer.from('from the second desktop') }];
+}
+const secondSays = () => second && { connected: server?.relay.hostConnected('pve-60001') === true, inputs: second.inputs, drops: second.drops, ends: second.ends, size: [second.width, second.height],
+  files: second.files.map(f => ({ path: f.path, size: f.bytes.length, sha256: createHash('sha256').update(f.bytes).digest('hex') })) };
 const state = () => {
   if (!server) return { version: VERSION, host: { connected: false }, sessions: [], events: [], hostRows: [] };
   const host = server.relay.hosts.get('pve-60000');
@@ -156,11 +170,13 @@ const state = () => {
 };
 const events = () => store.db.prepare('SELECT report FROM client_diagnostics ORDER BY received_at').all().flatMap(r => { try { return JSON.parse(r.report).events ?? []; } catch { return []; } });
 createServer(async (q, r) => {
-  const answer = (status, value) => { r.writeHead(status, { 'Content-Type': 'application/json' }); r.end(JSON.stringify(value)); };
+  const answer = (status, value) => { r.writeHead(status, { 'Content-Type': 'application/json; charset=utf-8' }); r.end(JSON.stringify(value)); };
   try {
     if (q.method === 'GET' && q.url === '/state') return answer(200, state());
     if (q.method === 'GET' && q.url === '/events') return answer(200, events());
     if (q.method === 'POST' && q.url === '/approve') return answer(200, await approve());
+    if (q.method === 'POST' && q.url === '/second') { addSecond(); return answer(200, secondSays()); }
+    if (q.method === 'GET' && q.url === '/second') return answer(200, secondSays());
     if (q.method === 'POST' && q.url === '/wake') return answer(200, await wake());
     if (q.method === 'POST' && (q.url === '/awake?on=1' || q.url === '/awake?on=0')) return answer(200, await awake(q.url.endsWith('1')));
     if (q.method === 'GET' && q.url === '/awake') return answer(200, await awake(null));

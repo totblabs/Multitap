@@ -2,7 +2,7 @@
 // and new connections, in an order drawn from a seed. Every action must give pictures again in its time; a stream that
 // ends by itself, a picture that stands still and a process that keeps growing (samples.csv of run.ps1) are faults.
 // With names of actions ("again", "size,drag") only these are drawn: many more of a thing that goes wrong rarely.
-// "count" and "states" are drawn only when they are named.
+// "count", "soon" and "states" are drawn only when they are named.
 //   node soak.mjs <origin> <control> <out folder> <minutes> [seed] [names]
 import { appendFileSync, existsSync, readFileSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
@@ -33,6 +33,14 @@ const actions = {
   // back with one). The desktop is at rest both times, its own screens on; the new connection after it must show pictures.
   // The server takes ten such requests a minute from one account and this makes two: one every 13 s at most.
   count: [0, async () => { await stream.stop(); await until('the session to be gone', 10_000, async () => (await state()).sessions.length === 0); await sleep(Math.max(0, countAt + 13_000 - now())); countAt = now(); const two = await twoDisplays(), one = await oneDisplay(); stream = await start(); return { twoMs: two.ms, ms: one.ms, firstPictureMs: stream.firstPictureMs }; }],
+  // The same, and the connection comes some moments after the count: the Host looks at its new screen by itself then, with a program of
+  // its own at the desktop. A connection that meets it must wait for it, not be refused.
+  soon: [0, async () => {
+    await stream.stop(); await until('the session to be gone', 10_000, async () => (await state()).sessions.length === 0); await sleep(Math.max(0, countAt + 13_000 - now())); countAt = now();
+    // The two rest long enough for the Host to have looked at them: only then its look after the change begins at one monitor.
+    await twoDisplays(); await sleep(11_000); await oneDisplay(); countAt = now(); const waitMs = roll(30) * 100, [w, h] = sizes[roll(sizes.length)].map(even); await sleep(waitMs);
+    try { stream = await connect(w, h, { audio: false }); await stream.pictures(20, 15_000); } catch (error) { throw Error(`${waitMs} ms after the count: ${error.message}`); } return { waitMs, firstPictureMs: stream.firstPictureMs };
+  }],
   // What the list says of the desktop in the four seconds after its stream is ended, read every 25 ms. The apps decide
   // from it whether the next connection may start: one asked for within a second (a setting changed in the window)
   // must wait for the desktop, not be told that it cannot do this. Every change is kept with its time.

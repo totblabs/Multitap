@@ -5,6 +5,7 @@
 #include <atomic>
 #include <optional>
 #include <utility>
+#include "drag_out_state.h"
 
 namespace multitap {
 namespace {
@@ -107,7 +108,12 @@ class FileDropTarget::Target final : public IDropTarget {
   HRESULT STDMETHODCALLTYPE DragEnter(IDataObject* data, DWORD, POINTL place, DWORD* effect) override {
     if (!effect) return E_POINTER;
     Forget();
-    if (!closed_ && !(hooks_.refuse && hooks_.refuse()) && HasFiles(data)) data_ = data;
+    // (Asking `data` lets other calls in meanwhile: the window may be going, and its hooks with it. Nothing of the drag is kept then.)
+    const auto ask = hooks_.dragged;
+    auto dragged = ask ? ask(data) : Dragged{};
+    const bool files = dragged.ours ? dragged.files != nullptr : HasFiles(data);
+    if (closed_) { *effect = DROPEFFECT_NONE; return S_OK; }
+    if (files) { data_ = data; files_ = std::move(dragged.files); }
     Moved(place);
     *effect = Effect(*effect);
     POINT screen{place.x, place.y};
@@ -119,7 +125,7 @@ class FileDropTarget::Target final : public IDropTarget {
     Moved(place);
     *effect = Effect(*effect);
     POINT screen{place.x, place.y};
-    if (picture_) picture_->DragOver(&screen, *effect);
+    if (picture_ && !closed_) picture_->DragOver(&screen, *effect);
     return S_OK;
   }
   HRESULT STDMETHODCALLTYPE DragLeave() override {
@@ -130,9 +136,20 @@ class FileDropTarget::Target final : public IDropTarget {
   }
   HRESULT STDMETHODCALLTYPE Drop(IDataObject* data, DWORD, POINTL place, DWORD* effect) override {
     if (!effect) return E_POINTER;
+    if (closed_) { *effect = DROPEFFECT_NONE; return S_OK; }
     *effect = Effect(*effect);
     POINT screen{place.x, place.y};
     if (picture_) picture_->Drop(data, &screen, *effect);
+    // (That lets other calls in too.)
+    if (closed_) { *effect = DROPEFFECT_NONE; return S_OK; }
+    if (*effect == DROPEFFECT_COPY && files_) {
+      ScreenToClient(view_, &screen);
+      auto files = std::move(files_);
+      const auto handed = hooks_.handed;
+      Forget();
+      if (handed) handed(screen, std::move(files));
+      return S_OK;
+    }
     std::vector<std::filesystem::path> paths;
     if (*effect == DROPEFFECT_COPY) paths = DroppedPaths(data, most_);
     if (paths.empty()) { *effect = DROPEFFECT_NONE; Left(); return S_OK; }
@@ -171,7 +188,7 @@ class FileDropTarget::Target final : public IDropTarget {
     Forget();
     if (had && left) left();
   }
-  void Forget() { late_ = asking_; data_.Reset(); at_.reset(); answer_ = {}; described_ = false; movedSince_ = false; askedAt_ = 0; }
+  void Forget() { late_ = asking_; data_.Reset(); files_.reset(); at_.reset(); answer_ = {}; described_ = false; movedSince_ = false; askedAt_ = 0; }
 
   std::atomic<ULONG> references_{1};
   HWND window_, view_;
@@ -179,6 +196,7 @@ class FileDropTarget::Target final : public IDropTarget {
   size_t most_;
   Microsoft::WRL::ComPtr<IDropTargetHelper> picture_;
   Microsoft::WRL::ComPtr<IDataObject> data_;
+  std::shared_ptr<clipboard::PullOffer> files_;  // of another desktop's window (Hooks::dragged)
   std::optional<POINT> at_;
   FileDropAnswer answer_;
   ULONGLONG askedAt_ = 0;
@@ -188,10 +206,11 @@ class FileDropTarget::Target final : public IDropTarget {
 FileDropTarget::FileDropTarget(HWND window, HWND view, Hooks hooks, size_t most)
     : window_(window), target_(new Target(window, view, std::move(hooks), most)) {
   registered_ = SUCCEEDED(RegisterDragDrop(window, target_));
+  if (registered_) SetPropW(window_, takes_files_property, HANDLE(1));
 }
 FileDropTarget::~FileDropTarget() {
   target_->Close();
-  if (registered_) RevokeDragDrop(window_);
+  if (registered_) { RemovePropW(window_, takes_files_property); RevokeDragDrop(window_); }
   target_->Release();
 }
 bool FileDropTarget::registered() const { return registered_; }

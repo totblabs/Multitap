@@ -115,7 +115,8 @@ say "install $from, then update to $newest ($([ "$PRESS" = switch ] && echo 'the
 
 # ---- 1. the documented install, of the old release ---------------------------
 raw="https://raw.githubusercontent.com/$REPOSITORY"
-curl -fsSL "$raw/v$from/deploy/docker/install.sh" -o "$work/install.sh" || fail "release $from has no install.sh"
+# (GitHub's own 503 is no result of this test: asked again for up to a minute, and each time said by curl.)
+curl -fsSL --retry 5 --retry-delay 5 --retry-max-time 60 "$raw/v$from/deploy/docker/install.sh" -o "$work/install.sh" || fail "install.sh of release $from did not download (curl's reason is above); nothing was tested"
 started=$SECONDS
 if ! MULTITAP_VERSION=$from MULTITAP_LAN_HTTP=1 MULTITAP_PUBLIC_HTTP=0 MULTITAP_LANG=en NO_COLOR=1 bash "$work/install.sh" >"$work/install.out" 2>&1 </dev/null; then
   grep -v -i 'setup code' "$work/install.out" | tail -n 40 >&2

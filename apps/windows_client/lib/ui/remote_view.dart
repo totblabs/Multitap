@@ -4901,7 +4901,7 @@ class _RemoteViewState extends State<RemoteView>
   }
 
   @override
-  void filesDropped(Offset place, int token) {
+  void filesDropped(Offset place, int token, {String? from}) {
     final clipboard = _session?.clipboard, point = _picturePoint(place);
     if (clipboard == null || point == null) {
       if (mounted) {
@@ -4914,7 +4914,13 @@ class _RemoteViewState extends State<RemoteView>
       return;
     }
     unawaited(
-      clipboard.dropFiles(token, x: point.x, y: point.y, track: point.track),
+      clipboard.dropFiles(
+        token,
+        x: point.x,
+        y: point.y,
+        track: point.track,
+        from: from,
+      ),
     );
   }
 

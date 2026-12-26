@@ -1018,7 +1018,7 @@ class ServiceBridge final : public AgentBridge {
     auto activity=maintenance_?maintenance_->reserveTopology():std::shared_ptr<CatalogActivity>{};
     if(maintenance_&&!activity){reply("qemu_console_busy");return;}
     if(consoleWorker_.joinable())consoleWorker_.join();
-    {std::lock_guard gate(probeMutex_);probeStopped_=true;if(probe_.joinable())probe_.join();}
+    {std::lock_guard gate(probeMutex_);endProbe(false);}
     auto operation=std::make_shared<ConsoleOperation>();operation->key=key;operation->qemu=true;operation->deadline=streamMonotonicMillis()+18000;
     operation->qemuSession=session;operation->qemuProof=proof;operation->qemuLease=lease;
     {std::lock_guard lock(consoleMutex_);consoleOperation_=operation;consoleRunning_=true;}
@@ -1100,7 +1100,7 @@ class ServiceBridge final : public AgentBridge {
     auto activity=maintenance_?maintenance_->reserveTopology():std::shared_ptr<CatalogActivity>{};
     if(maintenance_&&!activity){reply("qemu_console_busy");return;}
     if(consoleWorker_.joinable())consoleWorker_.join();
-    {std::lock_guard gate(probeMutex_);probeStopped_=true;if(probe_.joinable())probe_.join();}
+    {std::lock_guard gate(probeMutex_);endProbe(false);}
     auto operation=std::make_shared<ConsoleOperation>();operation->key=key;operation->qemu=true;operation->parked=true;operation->deadline=streamMonotonicMillis()+18000;
     operation->qemuProof=proof;
     {std::lock_guard lock(consoleMutex_);consoleOperation_=operation;consoleRunning_=true;}
@@ -1142,7 +1142,7 @@ class ServiceBridge final : public AgentBridge {
     if(plan.ready){reply(true,"");return;}
     if(!plan.eligible){reply(false,plan.reason);return;}
     if(consoleWorker_.joinable())consoleWorker_.join();
-    {std::lock_guard gate(probeMutex_);probeStopped_=true;if(probe_.joinable())probe_.join();}
+    {std::lock_guard gate(probeMutex_);endProbe(false);}
     auto operation=std::make_shared<ConsoleOperation>();operation->key=key;operation->plan=std::move(plan);operation->deadline=streamMonotonicMillis()+15000;
     {std::lock_guard lock(consoleMutex_);consoleOperation_=operation;consoleRunning_=true;}
     consoleWorker_=std::thread([this,operation,send=std::move(send),activity=std::move(activity)]()mutable{
@@ -1224,7 +1224,7 @@ class ServiceBridge final : public AgentBridge {
     if(!workerQuiescentNow()){recordHostEvent("hostAction",{{"action",uint32_t(220)},{"stage",uint32_t(3)},{"ok",false}});refuse("host_maintenance");return;}
     std::unique_lock<std::mutex> nativeProbeLock(probeMutex_,std::defer_lock);bool nativeReady=true;std::string profileLease;Json profileSnapshot;
     if(nativeDisplaySelected()){
-      nativeProbeLock.lock();probeStopped_=true;if(probe_.joinable())probe_.join();
+      nativeProbeLock.lock();endProbe(true);
       try{const auto snapshot=nativeDisplayLeaseSnapshot();profileSnapshot=snapshot;profileLease=nativeDisplayLeaseKey(snapshot);nativeReady=nativeActivationPublished(snapshot)&&nativeActivationGate_.readinessAllowed(std::to_string(interactiveSession())+":"+profileLease);}catch(...){nativeReady=false;}
     }
     refreshProbe_.yieldToStream();
@@ -1594,12 +1594,13 @@ class ServiceBridge final : public AgentBridge {
           return true;
         };
         const PipeWake pendingWake{relayWake_.value,deliverPending};
-        RelayGapWatch relayGap;HeldGate heldRelay;
+        RelayGapWatch relayGap;HeldGate heldRelay;const RelayWatching relayWatching(relayGap);
         while (!stopped_ && (relayRead=readPipePacket(pipe, text, bytes, stopped_,std::chrono::seconds(15),&resizeDeadline_,relayWake_.value?&pendingWake:nullptr))) {
           // host-held-v1 (held_record.hpp, stage 4). A resize and the stream's end are silences the worker means:
           // a packet that arrives during one is not live, and no gap is measured to it or from it.
-          if(const auto gap=relayGap.arrived(uint64_t(streamMonotonicMillis()),videoRelayed_.load()&&!stopping_&&resizeDeadline_.load()==0)){const auto now=GetTickCount64();if(const auto row=heldRelay.held(gap->gapMs,now,gap->handingMs))recordHeld(HeldStage::relayGap,*row);}
-          struct Handed{RelayGapWatch& watch;~Handed(){watch.handed(uint64_t(streamMonotonicMillis()));}}handed{relayGap};
+          if(const auto gap=relayGap.arrived(relayMillis(),videoRelayed_.load()&&!stopping_&&resizeDeadline_.load()==0)){const auto now=GetTickCount64();if(const auto row=heldRelay.held(gap->gapMs,now,gap->handingMs,uint32_t(gap->step)))recordHeld(HeldStage::relayGap,*row);}
+          struct Handed{RelayGapWatch& watch;~Handed(){watch.handed(relayMillis());}}handed{relayGap};
+          auto controlStep=RelayStep::control;
           uint32_t trackRecovery=0;
           if(trackSession)systemInput->settle();
           const auto deadline=resizeDeadline_.load();if(deadline>0&&deadline<=streamMonotonicMillis()){relayFacts.ended(WorkerRelayCause::resizeExpired);break;}
@@ -1607,6 +1608,7 @@ class ServiceBridge final : public AgentBridge {
           bool handledControl=false;
           if(text){auto value=JsonParser::parse(std::string(bytes.begin(),bytes.end()));
             enum class ControlAction{forward,handled,ended,invalid};
+            {const auto kind=value.get("type").string();controlStep=kind=="clip.packet"||kind=="clip.diag"?RelayStep::clipboard:kind=="stream.stats"||kind=="stream.tracks.stats"||kind=="worker.encoder.usage"?RelayStep::statistics:RelayStep::control;}
             const auto dispatch=[&]()->ControlAction{
               // Same-package worker diagnostic only. Valid, stale and malformed
               // observations are all consumed here and never reach the broker.
@@ -1656,9 +1658,11 @@ class ServiceBridge final : public AgentBridge {
           else if(initialPending()){relayFacts.ended(WorkerRelayCause::initialMediaPending);break;}
           else if(bytes.size()>=12&&bytes[0]==1){lastVideo=Clock::now();videoRelayed_=true;if(prepareStage<10){prepareStage=10;firstVideo=true;stages.frame=ConnectStages::Clock::now();}}
           if(!streamWorkerVideoAlive(lastVideo,Clock::now(),resizeDeadline_.load(),streamMonotonicMillis())){relayFacts.ended(WorkerRelayCause::videoWatchdog);break;}
+          relayDid(text?controlStep:RelayStep::media);
           if(handledControl)continue;
           if(stopping_)continue;
           if(trackSession){trackRate_.outgoing(text,bytes);const auto udp=udpTracks_.load();if(!(udp&&udp->outgoing(text,bytes,trackRecovery))&&!tracks_.send(text,std::move(bytes))){relayFacts.ended(WorkerRelayCause::trackSendFailed);break;}}else send_(text, std::move(bytes));
+          relayDid(RelayStep::send);
           // Its flushed log record follows the first video instead of delaying it.
           if(firstVideo){firstVideo=false;recordHostEvent("hostAction",{{"action",uint32_t(200)},{"ok",true},{"stage",uint32_t(10)},{"error",uint32_t(0)},
             {"admitMs",ConnectStages::logged(stages.admitMs())},{"workerMs",ConnectStages::logged(stages.workerMs())},{"displayMs",ConnectStages::logged(stages.displayMs())},
@@ -1675,6 +1679,7 @@ class ServiceBridge final : public AgentBridge {
             {"mediaEncoderOpenMs",mediaStageLogged(mediaStages,&MediaStartStages::encoderOpenMs)},{"mediaEarly",mediaStageLogged(mediaStages,&MediaStartStages::early)},
             {"mediaCapListMs",mediaStageLogged(mediaStages,&MediaStartStages::capListMs)},{"mediaCapHold",mediaStageLogged(mediaStages,&MediaStartStages::capHold)}});}
           if(!deliverPending())break;
+          relayDid(RelayStep::commands);
           if(terminal){stopping_=true;resizeDeadline_=0;const auto stop="{\"type\":\"session.stop\",\"sessionId\":"+jsonQuote(id_)+'}';if(!sendCommand(stop))break;terminal=false;}
         }
         relayFacts.readEnded(stopped_||stopping_,relayRead);
@@ -1916,7 +1921,9 @@ class ServiceBridge final : public AgentBridge {
   // boot-ready-v1: while booting, the loop re-probes a not-ready display when the
   // cache says it is due (5 s). Until now the next probe waited for the next
   // capabilities read, a heartbeat up to 10 s later. Same gates and interval.
+  // The same for a minute after an activation was ended before its answer: its recovery waits for the next look.
   void bootProbe(){const DWORD session=interactiveSession();probeDisplay(session,sessionUnlocked(session));}
+  bool activationEnded()const{return GetTickCount64()<activationEndedUntil_;}
   void maintenanceChanged(){invalidateDisplay();}
   // A capabilities request from Host settings (WinFsp installed, spooler started,
   // Windows account saved) publishes fresh facts, not the up-to-60-second cached ones.
@@ -2360,6 +2367,7 @@ class ServiceBridge final : public AgentBridge {
   std::atomic<unsigned> adapterCleanupRounds_{0};std::atomic<int64_t> adapterDueNext_{0};std::mutex adapterMutex_;std::string adapterInventory_,adapterFingerprint_;DisplayAdapterCleanup adapterLastCleanup_=DisplayAdapterCleanup::none;usb::ControllerOwner usbOwner_=usb::ControllerOwner::unknown;ULONGLONG usbOwnerAt_=0;
   std::thread profileRecoveryWorker_;RecoveryReadiness profileRecoveryRunning_;std::atomic<bool> profileRecoveryClosing_{false};
   int64_t restartProfileNext_=0;std::string restartProfileOperation_;unsigned restartProfileAttempts_=0;
+  std::atomic<DisplayLook> look_{DisplayLook::none};std::atomic<uint64_t> activationEndedUntil_{0};
   std::atomic<bool> probing_{false},probeStopped_{false};LoopWakeFlag readinessChanged_;std::thread probe_;std::mutex probeMutex_;DisplayReadinessCache displayCache_;
   struct ConsoleOperation{DisplayOperationKey key;StreamConsolePlan plan;std::atomic<int64_t> deadline{0};std::atomic<bool> cancelled{false};bool qemu=false,finished=false,quiet=false;QemuConsoleResult result;WinHandle unexited;
     QemuConsoleHold hold;DWORD qemuSession=UINT32_MAX;NativeConsoleModelProof qemuProof;std::string qemuLease;bool hadHold=false,rearmChecked=false;
@@ -2611,8 +2619,17 @@ class ServiceBridge final : public AgentBridge {
     (void)binding;(void)fence;(void)quiescent;
 #endif
   }
+  // activation-wait-v1 (native_display_activation.hpp): the look at the display ends, an activation with its own answer
+  // when that comes in time. probeMutex_ is held. 220 stage 6 = a stream waited for it (stale: ms; ok: the answer came).
+  void endProbe(bool stream){
+    uint32_t waited=0;const bool settled=!probing_||activationSettled([this]{return look_.load();},[](uint32_t ms){Sleep(ms);},waited);
+    if(stream&&waited)recordHostEvent("hostAction",{{"action",uint32_t(220)},{"stage",uint32_t(6)},{"ok",settled},{"stale",waited}});
+    probeStopped_=true;if(probe_.joinable())probe_.join();
+  }
   void probeDisplay(DWORD session,bool unlocked) {
     if(unlocked)bootTimeline().mark(BootStage::logon);
+    // One is under way. Not behind the lock: a stream that waits for its answer holds that (endProbe), and the service's loop asks here.
+    if(probing_)return;
     std::lock_guard gate(probeMutex_);
     // Read before the worker looks: a signal during the probe makes it due again.
     const auto key=displayProbeKey();
@@ -2629,7 +2646,7 @@ class ServiceBridge final : public AgentBridge {
 #ifdef MULTITAP_SESSION_STOP_TEST
     if(qemuAdmissionModel_){++qemuProbeAdmissions_;probing_=false;return;}
 #endif
-    probeStopped_=false;const auto ticket=displayCache_.begin(session,key);
+    look_=DisplayLook::beginning;probeStopped_=false;const auto ticket=displayCache_.begin(session,key);
     probe_=std::thread([this,session,ticket] {
       WorkerDisplayProbeResult result;
       result.display.error="viewport_probe_failed";
@@ -2637,6 +2654,7 @@ class ServiceBridge final : public AgentBridge {
 #ifdef MULTITAP_NATIVE_DISPLAY
       try{if(nativeDisplaySelected()){const auto snapshot=nativeDisplayLeaseSnapshot();activationKey=std::to_string(session)+":"+nativeDisplayLeaseKey(snapshot);activationGeneration=DWORD(snapshot.get("generation").number());activation=nativeActivationGate_.begin(activationKey);}}catch(...){ }
 #endif
+      look_=activation?DisplayLook::activating:DisplayLook::reading;
       try {
         UserWorker child(session,probeStopped_,&workerExited);std::mutex write;
         const std::string request=activation?"{\"type\":\"worker.native.activate\"}":"{\"type\":\"worker.probe\"}";
@@ -2674,7 +2692,8 @@ class ServiceBridge final : public AgentBridge {
       if(!result.cancelled&&!probeStopped_&&interactiveSession()==session&&sessionUnlocked(session)&&displayCache_.complete(ticket,std::move(result.display),Clock::now(),result.desktopAvailable,activationCommitted,&changed)) {
         if(changed||activation)readinessChanged_=true;if(maintenance_)maintenance_->consider(session,eligible);
       }
-      probing_=false;
+      if(activationCommitted)activationEndedUntil_=0;else if(activation&&(result.cancelled||probeStopped_))activationEndedUntil_=GetTickCount64()+60000;
+      look_=DisplayLook::none;probing_=false;
     });
   }
   static void requireWorker(bool success, const char* reason) { if (!success) throw std::runtime_error(reason); }
@@ -3646,6 +3665,9 @@ inline DWORD ensureServiceRecovery() noexcept {
 inline void WINAPI serviceMain(DWORD, LPWSTR*) {
   // First, so that it goes last: the main thread ends the process after everything below was let go of (runService).
   ServiceEnd::Main leaving(serviceEnd);
+  // journal-thread-v1 (operational_log.hpp). What the stop itself records is waited for before "stopped" is said; what the things
+  // below still record as they go is written if the process lasts that long.
+  HostLogWriting journal;
   // boot-ready-v1 (boot_timeline.hpp): its stages count from here.
   auto& boot=bootTimeline();
   serviceStopRequested=false;service_workers::ServiceLifetime physicalWorkers;
@@ -3660,6 +3682,7 @@ inline void WINAPI serviceMain(DWORD, LPWSTR*) {
   std::unique_ptr<service_workers::StopPendingHeartbeat> stopHeartbeat;
   try{stopHeartbeat=std::make_unique<service_workers::StopPendingHeartbeat>([]{reportService(SERVICE_STOP_PENDING,NO_ERROR,true);});}catch(...){physicalWorkers.closeAdmission();reportService(SERVICE_STOPPED,ERROR_NOT_ENOUGH_MEMORY);return;}
   operationalLogEnabled=!qaService;
+  if(operationalLogEnabled)journal.start();
   // hostAction 275 (process_exit_record.hpp): how the previous run ended, then
   // this run's marker; an unhandled exception notes its code before Windows ends us.
   std::optional<ServiceRunMarker> runMarker;
@@ -3769,10 +3792,10 @@ inline void WINAPI serviceMain(DWORD, LPWSTR*) {
     // the bridge, so no bridgeLifetime lock is taken under the display mutex.
     nativeDisplay.setRenderRearmIdle([&bridge]{return bridge&&bridge->renderRearmIdle();});
     // host-held-v1 (held_record.hpp, stages 2 and 3): this loop's own times.
-    ServiceLoopPass loopPass;HeldGate heldPass,heldWake;const auto loopPart=[&](ServiceLoopPart part){loopPass.part(part,GetTickCount64());};
+    ServiceLoopPass loopPass;HeldGate heldPass,heldWake;const auto loopPart=[&](ServiceLoopPart part){loopPass.part(part,awakeMillis());};
     for(bool firstPass=true;;firstPass=false) {const DWORD asked=serviceLoopWaitMs(firstPass);const DWORD event=WaitForMultipleObjects(2,events,FALSE,asked);if(event==WAIT_OBJECT_0){recordHostEvent("serviceState",{{"running",0},{"pending",1}});windowsAutologonRecovery.closeScheduling();break;}
       if (qaService) continue;
-      {const auto now=GetTickCount64();if(const auto late=loopPass.woke(now,asked))if(const auto row=heldWake.held(*late,now))recordHeld(HeldStage::loopWake,*row);}
+      {const auto now=awakeMillis();if(const auto late=loopPass.woke(now,asked))if(const auto row=heldWake.held(*late,now))recordHeld(HeldStage::loopWake,*row);}
       if(runMarker)runMarker->alive();loopPart(ServiceLoopPart::marker);
       windowsAutologonRecovery.tick();loopPart(ServiceLoopPart::autologon);
       nativeDisplay.tick();loopPart(ServiceLoopPart::nativeDisplay);
@@ -3814,9 +3837,9 @@ inline void WINAPI serviceMain(DWORD, LPWSTR*) {
       loopGuard.run(ServiceLoopStep::renderObservation,[&]{renderObservation.post(bridge&&bridge->streaming(),GetTickCount64());});loopPart(ServiceLoopPart::renderObservation);
       // host-awake-v1: Host settings wrote the choice and told the service (control 129); read with or without a broker.
       if(serviceConfigurationChanges.takeSettingsRequest())try{serviceHostAwake().reload();}catch(...){ }
-      loopGuard.run(ServiceLoopStep::capabilities,[&]{if(agent&&bridge){const bool changed=bridge->readinessChanged(),requested=serviceConfigurationChanges.takeCapabilitiesRequest();if(requested)bridge->refreshDeviceObservations();if(changed||requested)agent->announceCapabilities();if(boot.window(GetTickCount64()))bridge->bootProbe();}});loopPart(ServiceLoopPart::capabilities);
+      loopGuard.run(ServiceLoopStep::capabilities,[&]{if(agent&&bridge){const bool changed=bridge->readinessChanged(),requested=serviceConfigurationChanges.takeCapabilitiesRequest();if(requested)bridge->refreshDeviceObservations();if(changed||requested)agent->announceCapabilities();if(boot.window(GetTickCount64())||bridge->activationEnded())bridge->bootProbe();}});loopPart(ServiceLoopPart::capabilities);
       if(const auto record=boot.take(GetTickCount64()))recordBootTimeline(*record);
-      {const auto now=GetTickCount64();loopPass.part(ServiceLoopPart::boot,now);if(const auto slow=loopPass.ended(now))if(const auto row=heldPass.held(slow->passMs,now,slow->partMs,uint32_t(slow->part)))recordHeld(HeldStage::loopPass,*row);}
+      {const auto now=awakeMillis();loopPass.part(ServiceLoopPart::boot,now);if(const auto slow=loopPass.ended(now))if(const auto row=heldPass.held(slow->passMs,now,slow->partMs,uint32_t(slow->part)))recordHeld(HeldStage::loopPass,*row);}
     }
     // Close the scheduling/commit gate before an outstanding bridge probe can
     // publish fresh eligibility during teardown. Keep the manager alive until
@@ -3829,7 +3852,7 @@ inline void WINAPI serviceMain(DWORD, LPWSTR*) {
     resetServer.reset();
     closePrivateDiagnostics();
 #endif
-    if(catalogMaintenance)catalogMaintenance->shutdown();brokerStatus.stop();pendingConnection.reset();if (agent) agent->stop(); agent.reset();if(bridge)bridge->closeSchedulingAndJoin();if(signinRuntime)signinRuntime->closeSchedulingAndJoin();physicalWorkers.drain([](const service_workers::DrainFacts&){});bridge.reset();usb::servicePointerDevice()=nullptr;pointerDevice.reset();usb::serviceGamepads()=nullptr;gamepads.reset();signinRuntime.reset();profileCleanupHeartbeat.stop();catalogMaintenance.reset();brokerStatusServer.reset();nativeDisplay.shutdown(); WSACleanup(); windowsStop.reset();if(runMarker)runMarker->stopped();recordHostEvent("serviceState",{{"running",0},{"pending",0}});stopHeartbeat->stop(); reportService(SERVICE_STOPPED);
+    if(catalogMaintenance)catalogMaintenance->shutdown();brokerStatus.stop();pendingConnection.reset();if (agent) agent->stop(); agent.reset();if(bridge)bridge->closeSchedulingAndJoin();if(signinRuntime)signinRuntime->closeSchedulingAndJoin();physicalWorkers.drain([](const service_workers::DrainFacts&){});bridge.reset();usb::servicePointerDevice()=nullptr;pointerDevice.reset();usb::serviceGamepads()=nullptr;gamepads.reset();signinRuntime.reset();profileCleanupHeartbeat.stop();catalogMaintenance.reset();brokerStatusServer.reset();nativeDisplay.shutdown(); WSACleanup(); windowsStop.reset();if(runMarker)runMarker->stopped();recordHostEvent("serviceState",{{"running",0},{"pending",0}});(void)hostLogWriter().written(hostLogStopMs);stopHeartbeat->stop(); reportService(SERVICE_STOPPED);
   } catch (...) {
     nativeDisplay.setRenderRearmIdle({});
     physicalWorkers.closeAdmission();serviceStopRequested=true;SetEvent(serviceStopEvent);
@@ -3838,7 +3861,7 @@ inline void WINAPI serviceMain(DWORD, LPWSTR*) {
     resetServer.reset();
     closePrivateDiagnostics();
 #endif
-    profileCleanupHeartbeat.start([&]{return nativeDisplay.refreshOwnedCleanupLease();});if(catalogMaintenance)catalogMaintenance->shutdown();brokerStatus.stop();pendingConnection.reset(); if(agent)agent->stop();agent.reset();if(bridge)bridge->closeSchedulingAndJoin();if(signinRuntime)signinRuntime->closeSchedulingAndJoin();physicalWorkers.drain([](const service_workers::DrainFacts&){});bridge.reset();usb::servicePointerDevice()=nullptr;pointerDevice.reset();usb::serviceGamepads()=nullptr;gamepads.reset();signinRuntime.reset();profileCleanupHeartbeat.stop();catalogMaintenance.reset();brokerStatusServer.reset();nativeDisplay.shutdown();windowsStop.reset();if(runMarker)runMarker->failed(ERROR_SERVICE_SPECIFIC_ERROR);stopHeartbeat->stop();reportService(SERVICE_STOPPED, ERROR_SERVICE_SPECIFIC_ERROR); }
+    profileCleanupHeartbeat.start([&]{return nativeDisplay.refreshOwnedCleanupLease();});if(catalogMaintenance)catalogMaintenance->shutdown();brokerStatus.stop();pendingConnection.reset(); if(agent)agent->stop();agent.reset();if(bridge)bridge->closeSchedulingAndJoin();if(signinRuntime)signinRuntime->closeSchedulingAndJoin();physicalWorkers.drain([](const service_workers::DrainFacts&){});bridge.reset();usb::servicePointerDevice()=nullptr;pointerDevice.reset();usb::serviceGamepads()=nullptr;gamepads.reset();signinRuntime.reset();profileCleanupHeartbeat.stop();catalogMaintenance.reset();brokerStatusServer.reset();nativeDisplay.shutdown();windowsStop.reset();if(runMarker)runMarker->failed(ERROR_SERVICE_SPECIFIC_ERROR);(void)hostLogWriter().written(hostLogStopMs);stopHeartbeat->stop();reportService(SERVICE_STOPPED, ERROR_SERVICE_SPECIFIC_ERROR); }
   CloseHandle(serviceStopEvent); CloseHandle(serviceChangeEvent); serviceStopEvent = serviceChangeEvent = nullptr;
 }
 inline int runService(const std::wstring& name, bool qa) { if (name.empty() || name.size() > 64 || name.find_first_not_of(L"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789_") != std::wstring::npos) throw std::runtime_error("Invalid host service name"); serviceName = name; qaService = qa; SERVICE_TABLE_ENTRYW table[] = {{serviceName.data(), serviceMain}, {nullptr, nullptr}}; winCheck(StartServiceCtrlDispatcherW(table), "Start Windows service dispatcher"); serviceEnd.process(serviceEndWaitMs); }

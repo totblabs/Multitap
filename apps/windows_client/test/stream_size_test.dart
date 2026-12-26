@@ -1035,17 +1035,22 @@ void main() {
         );
         expect(session.publishDelayMs, isNull, reason: 'the engine said none');
         // 120 pictures a second, each ready 13 ms after its packet, on the
-        // hardware path; then a work screen's 5 a second.
-        var pictures = 0, rate = 12;
-        final feed = Timer.periodic(const Duration(milliseconds: 100), (_) {
-          pictures += rate;
-          media.extra = {
-            'publishDelayTotalMs': pictures * 13.0,
-            'publishDelayFrames': pictures,
+        // hardware path; then a work screen's 5 a second. Counted when the
+        // session reads them: a machine that runs the test late reads more
+        // pictures, not a slower stream.
+        final watch = Stopwatch()..start();
+        var readAt = 0, arrived = 0.0, perSecond = 120;
+        media.more = (_) {
+          final now = watch.elapsedMicroseconds;
+          arrived += perSecond * (now - readAt) / 1000000;
+          readAt = now;
+          return {
+            'publishDelayTotalMs': arrived.floor() * 13.0,
+            'publishDelayFrames': arrived.floor(),
             'texturePath': 1,
             'decodeTier': 1,
           };
-        });
+        };
         await Future<void>.delayed(const Duration(milliseconds: 3300));
         expect(session.publishDelayMs, closeTo(13, 0.01));
         await DecodeSettings.remember();
@@ -1054,17 +1059,14 @@ void main() {
         expect(fast.delayMs, closeTo(13, 0.01));
         expect(fast.behindShare, 1, reason: '13 ms against 8.3 ms a picture');
         expect((await store.loadPaths())['1002:164e']!.cpu.seconds, 0);
-        rate = 0;
-        await Future<void>.delayed(const Duration(milliseconds: 1200));
-        pictures += 5;
-        await Future<void>.delayed(const Duration(milliseconds: 1200));
+        perSecond = 5;
+        await Future<void>.delayed(const Duration(milliseconds: 2400));
         await DecodeSettings.remember();
         expect(
           (await store.loadPaths())['1002:164e']!.hardware.seconds,
           lessThan(fast.seconds + 1.3),
           reason: 'a slow stream is no measure of a path',
         );
-        feed.cancel();
         expect(session.decodeChoice, isNull, reason: 'a test media');
         await session.close();
         await running;
@@ -1238,18 +1240,21 @@ void main() {
         );
         // The CPU path at 45 pictures a second (the Host slowed it), first
         // with the decoder at ease, then busy 90 % of the time.
-        var pictures = 0, ticks = 0, busyMs = 0.0, share = 0.2;
-        final feed = Timer.periodic(const Duration(milliseconds: 100), (_) {
-          pictures += ++ticks % 2 == 0 ? 5 : 4;
-          busyMs += 100 * share;
-          media.extra = {
-            'publishDelayTotalMs': pictures * 9.0,
-            'publishDelayFrames': pictures,
+        final watch = Stopwatch()..start();
+        var readAt = 0, arrived = 0.0, busyMs = 0.0, share = 0.2;
+        media.more = (_) {
+          final now = watch.elapsedMicroseconds;
+          arrived += 45 * (now - readAt) / 1000000;
+          busyMs += (now - readAt) / 1000 * share;
+          readAt = now;
+          return {
+            'publishDelayTotalMs': arrived.floor() * 9.0,
+            'publishDelayFrames': arrived.floor(),
             'texturePath': 0,
             'decodeTier': 0,
             'decodeBusyMs': busyMs,
           };
-        });
+        };
         await Future<void>.delayed(const Duration(milliseconds: 2300));
         expect(
           DecodeSettings.reason,
@@ -1269,7 +1274,6 @@ void main() {
           (await store.loadPaths())['1002:164e']!.cpu.seconds,
           decided,
         );
-        feed.cancel();
         await session.close();
         await running;
         await media.events.close();
