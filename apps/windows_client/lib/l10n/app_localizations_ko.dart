@@ -5780,6 +5780,9 @@ class AppLocalizationsKo extends AppLocalizations {
   String get cleaningUpConnectionJustEnded => '연결 정리 중 · 누르면 끝나는 대로 연결해요';
 
   @override
+  String get checkingScreenForMoment => '화면 확인 중 · 누르면 끝나는 대로 연결해요';
+
+  @override
   String get screenRestoreNotConfirmed => '화면 복원 확인 안 됨';
 
   @override

@@ -9954,6 +9954,12 @@ abstract class AppLocalizations {
   /// **'연결 정리 중 · 누르면 끝나는 대로 연결해요'**
   String get cleaningUpConnectionJustEnded;
 
+  /// No description provided for @checkingScreenForMoment.
+  ///
+  /// In ko, this message translates to:
+  /// **'화면 확인 중 · 누르면 끝나는 대로 연결해요'**
+  String get checkingScreenForMoment;
+
   /// No description provided for @screenRestoreNotConfirmed.
   ///
   /// In ko, this message translates to:

@@ -11,6 +11,7 @@ Server 1.2.113 and Windows app 1.1.101. The Host stays at 1.1.106 and the Androi
 - **Pictures go straight to Windows (Windows app 1.1.101)** For every new picture the app drew its whole window again, so a PC with weak graphics and a large, fast monitor answered late. While no menu or notice lies over the picture, the app now hands it straight to Windows and draws nothing itself. When a menu or a notice opens, the app draws again. With all monitors in use the app draws as before.
 - **Esc folds the toolbar (Windows app 1.1.101)** A session toolbar opened with the mouse stayed open when Esc was pressed, although its handle names that key. Now it folds.
 - **A window minimized while it connects goes on connecting (Windows app 1.1.101)** A desktop window minimized at the last moment of its preparation could stand still until it was opened again. Now it connects while minimized.
+- **A press on Stream that did nothing (Windows app 1.1.101)** Right after a connection ended, and some seconds after the number of monitors changed, the Host looks at its display again for a moment (0.05–1 s). Meanwhile the **Stream** button of the card turned into **Refresh** and back, and a click made in that moment was lost. Now the button stays, and a press in that time connects as soon as the look is over. If the display is not ready after five seconds, the card says why, as before.
 
 ## [1.2.112](https://github.com/totblabs/Multitap/releases/tag/v1.2.112)
 

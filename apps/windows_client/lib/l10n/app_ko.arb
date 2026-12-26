@@ -4254,6 +4254,8 @@
   "@letAdministratorKnow": {},
   "cleaningUpConnectionJustEnded": "연결 정리 중 · 누르면 끝나는 대로 연결해요",
   "@cleaningUpConnectionJustEnded": {},
+  "checkingScreenForMoment": "화면 확인 중 · 누르면 끝나는 대로 연결해요",
+  "@checkingScreenForMoment": {},
   "screenRestoreNotConfirmed": "화면 복원 확인 안 됨",
   "@screenRestoreNotConfirmed": {},
   "cleaningUpLastConnection": "이전 연결 정리 중",
