@@ -275,16 +275,29 @@ inline void cancelHostConnectionV1(const std::string& revision){requireAdmin();a
 // One pass over the saved request: `changed` when a registration was committed
 // (the service reloads), `active` while the request still has broker work to do.
 struct PendingConnectionTick { bool changed = false, active = false; };
-inline PendingConnectionTick pendingConnectionTick(std::string& notified) {
-  auto access=nativeConnectionAccess();const bool applied=tickConnectionRequest(access);auto lock=connectionStateLock(access);auto current=access.load();
+// `notified`: the registration the service already uses.
+inline PendingConnectionTick connectionRequestPass(bool applied,const std::optional<ConnectionRequest>& current,std::string& notified) {
   PendingConnectionTick result;result.active=current&&current->active();
   if(applied||(current&&current->committed&&current->approved.hostId!=notified)){if(current)notified=current->approved.hostId;result.changed=true;}
   return result;
+}
+inline PendingConnectionTick pendingConnectionTick(std::string& notified) {
+  auto access=nativeConnectionAccess();const bool applied=tickConnectionRequest(access);auto lock=connectionStateLock(access);auto current=access.load();
+  return connectionRequestPass(applied,current,notified);
+}
+// The registration a finished request committed, read before the service loads its registration: that load then has it.
+// A finished request stays on the disk. Until Host 1.1.106 the first pass of every service run took it for a new
+// registration, and the service dropped the connection it had just made and began again: a tenth of a second, up to six
+// seconds after Windows had started (hostAction 277 stage 2 cause 5), because the old bridge's workers had to end first.
+inline std::string committedConnectionHost(const std::function<std::optional<ConnectionRequest>()>& load=loadConnectionRequest)noexcept{
+  try{if(const auto current=load();current&&current->committed)return current->approved.hostId;}catch(...){ }
+  return {};
 }
 // Where the worker looks. Tests substitute a private folder and the pass.
 struct PendingConnectionWatch {
   std::filesystem::path request=connectionRequestPath();
   std::function<PendingConnectionTick()> tick;  // empty: pendingConnectionTick
+  std::string notified{};  // committedConnectionHost
   DWORD activeMs=1000,unwatchedMs=1000;
 };
 // A registered Host normally has no request, and reading the request folder
@@ -302,7 +315,7 @@ class PendingConnectionWorker {
   PendingConnectionWorker(const PendingConnectionWorker&)=delete;
  private:
   void run(){
-    std::string notified;HANDLE folder=INVALID_HANDLE_VALUE;
+    std::string notified=watch_.notified;HANDLE folder=INVALID_HANDLE_VALUE;
     struct Close{HANDLE& handle;~Close(){if(handle!=INVALID_HANDLE_VALUE)FindCloseChangeNotification(handle);}}closer{folder};
     for(;;){
       // Armed before the file is checked, so a save in between still wakes the wait.

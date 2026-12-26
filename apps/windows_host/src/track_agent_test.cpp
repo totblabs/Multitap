@@ -266,7 +266,8 @@ int run(bool gpu){
         if(failSecond&&output.media.id==1)throw std::runtime_error("Fixture capture failure");
         return std::make_unique<Pixels>(observations,output,moving);
       },[]{return RECT{-1920,-200,1920,1080};});
-    agent=&source;
+    agent=&source;std::vector<std::pair<uint32_t,uint32_t>> rows;source.captureDiagnostic([&](uint32_t stage,uint32_t error){std::lock_guard lock(peer);rows.emplace_back(stage,error);});
+    const auto rowsOf=[&](uint32_t stage){std::lock_guard lock(peer);return std::count_if(rows.begin(),rows.end(),[&](const auto& row){return row.first==stage;});};
     // Session 0 animates; later sessions are static. The static startup bound is
     // a performance claim (priming, not the 1 s idle refresh): a broken priming
     // path takes >= 1 s on every attempt regardless of load, so the best of up
@@ -292,9 +293,11 @@ int run(bool gpu){
     std::cout<<"{\"movingSyntheticStartupMs\":"<<startupMs[0]<<",\"staticSyntheticStartupMs\":"<<staticBestMs<<",\"staticAttempts\":"<<sessions-1<<",\"actualNetwork\":false,\"actualWindowsCapture\":false}\n";
     require(staticBestMs<750,"Static source startup waited for the idle refresh instead of priming decoder output");
     std::promise<void> failure;auto failed=failure.get_future();{std::lock_guard lock(peer);done=&failure;signalled=false;failSecond=true;}
+    require(!rowsOf(host::trackCaptureStartStage)&&!rowsOf(host::trackCaptureRunStage),"A stream that was told to stop recorded a failure");
     auto start=command("12345678-1234-4234-8234-123456789abe");source.localTrackStart(start,host::bindOwnedTrackSources(start,display(),observed()));
     const bool failedAsExpected=failed.wait_for(ceiling)==std::future_status::ready;source.suspendStreaming();
     std::cout<<"{\"partialFailureReported\":"<<(failedAsExpected?"true":"false")<<",\"metadataCount\":"<<information<<",\"destroyedCaptures\":"<<observations.destroyed<<",\"comAliveOnDestroy\":"<<observations.comAliveOnDestroy<<"}\n";
+    require(rowsOf(host::trackCaptureStartStage)==1&&!rowsOf(host::trackCaptureRunStage)&&rowsOf(host::captureTopologyRecordStage)==2,"A stream of two outputs that failed left no record of why");
     require(failedAsExpected&&information==sessions&&observations.destroyed==2*sessions+1&&observations.comAliveOnDestroy==2*sessions+1,"Partial source initialization escaped its COM lifetime or published false metadata");
     source.stop();decoder.reset();
     if(!gpu)(void)soak();
