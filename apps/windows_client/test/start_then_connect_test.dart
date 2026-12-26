@@ -87,6 +87,9 @@ class _Launcher {
   var power = Completer<void>();
   bool connects = true;
 
+  /// A 새로고침 that failed: the list is empty and says why.
+  String? failed;
+
   Future<void> _power(String id, String action) {
     asked.add('$id $action');
     return power.future;
@@ -115,7 +118,8 @@ class _Launcher {
           displayName: 'alice',
           serverOrigin: 'https://vdi.example.com',
           localMonitors: 1,
-          machines: [machine],
+          machines: failed == null ? [machine] : const [],
+          error: failed,
           busy: false,
           onPower: _power,
           onOpenWindow: connects ? _open : null,
@@ -283,6 +287,24 @@ void main() {
       expect(launcher.opened, isEmpty);
     },
   );
+
+  testWidgets('A refresh that fails does not end the wait', (tester) async {
+    final launcher = _Launcher(_off);
+    await launcher.show(tester);
+    await launcher.answer(tester, 'confirm-power-connect');
+    launcher.power.complete();
+    await launcher.settle(tester);
+    await launcher.show(tester, _booting);
+    launcher.failed = '서버에 연결하지 못했어요.';
+    await launcher.show(tester);
+    expect(_waiting, findsNothing, reason: 'there is no list');
+    await launcher.seconds(tester, 5);
+    launcher.failed = null;
+    await launcher.show(tester);
+    expect(_waiting, findsOneWidget);
+    await launcher.show(tester, _ready);
+    expect(launcher.opened, [SessionDisplayMode.windowed]);
+  });
 
   testWidgets('종료 while it waits ends the wait', (tester) async {
     final launcher = _Launcher(_off);

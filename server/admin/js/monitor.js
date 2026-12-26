@@ -129,10 +129,12 @@ function adminWork(ctx, route) {
     for (const name of needs) void ctx.load(name);
   };
   const apply = (refocus = { key: 'query-apply' }) => {
+    // The days that are shown now: this box may still be the one of an earlier draw, so not that draw's `names`.
+    const before = auditRange(ui).names[0];
     terms.apply();
     if (ui.adminFrom && ui.adminTo && ui.adminFrom > ui.adminTo) [ui.adminFrom, ui.adminTo] = [ui.adminTo, ui.adminFrom];
     // Another text is looked for in the pages already read; other days start again from their newest record.
-    if (auditRange(ui).names[0] !== names[0]) ui.adminPages = 1;
+    if (auditRange(ui).names[0] !== before) ui.adminPages = 1;
     read({ refocus });
   };
   // A year that is still being typed (0002) is no day.

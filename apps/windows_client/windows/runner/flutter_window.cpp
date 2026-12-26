@@ -804,7 +804,8 @@ void FlutterWindow::ConfigureSessionWindows() {
           !CheckAuthenticationDeadline()) {
         result->Error("authentication_owner_changed", "Authentication owner retired."); return;
       }
-      LeadTo(child.get());
+      // The user asked for a connection: a window whose own is over starts it again.
+      LeadTo(child.get(), true);
       result->Success(V(M{{V("opened"), V(false)}})); return;
     }
     const auto encoded = flutter::StandardMessageCodec::GetInstance().EncodeMessage(payload->second);
@@ -2646,11 +2647,11 @@ void FlutterWindow::SwitchSessionWindow(const FlutterWindow* from) {
 
 // The user asked for this window (the shortcut, its card, the tray menu): the
 // keyboard goes along, also when it was outside the picture as it was left.
-void FlutterWindow::LeadTo(FlutterWindow* window) {
+void FlutterWindow::LeadTo(FlutterWindow* window, bool connect) {
   BringForward(window->GetHandle());
   if (window->window_sink_) {
     using V = flutter::EncodableValue;
-    window->window_sink_->Success(V(flutter::EncodableMap{{V("type"), V("switchedTo")}}));
+    window->window_sink_->Success(V(flutter::EncodableMap{{V("type"), V("switchedTo")}, {V("connect"), V(connect)}}));
   }
 }
 

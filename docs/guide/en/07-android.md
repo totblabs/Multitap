@@ -80,6 +80,7 @@ When you start a desktop, **Start and connect** connects you as soon as it is re
 A local PC that is on also has **Keep awake**. While it is on, the PC does not go to sleep by itself.
 **▾** has **Streaming settings…** and **Console**, and **⋯** has Host update and more.
 If you **Stop** a VM, unsaved work can be lost.
+When an action does not work, the card keeps a note such as **Couldn't start**. Tap **Details** beside it for the reason.
 
 When a card says **Windows seems frozen**, tap **Restart**. If Windows does not shut down within a minute, its power is cut and turned back on. If it is still working, for example installing updates, Multitap waits up to 5 minutes.
 

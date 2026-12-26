@@ -36,6 +36,10 @@ class WindowPresentation extends ChangeNotifier {
   /// That switch led to this window: its picture takes the keyboard.
   VoidCallback? onSwitchedTo;
 
+  /// The launcher was asked to connect to this window's desktop: a window
+  /// whose connection is over connects again. After [onSwitchedTo].
+  VoidCallback? onConnectAsked;
+
   bool _maximizeOptIn = false;
 
   /// Remote views treat maximize as fullscreen, like remote desktop clients.
@@ -76,6 +80,7 @@ class WindowPresentation extends ChangeNotifier {
           event is Map &&
           event['type'] == 'switchedTo') {
         onSwitchedTo?.call();
+        if (event['connect'] == true) onConnectAsked?.call();
       } else if (!_disposed &&
           _active == _lease &&
           event is Map &&

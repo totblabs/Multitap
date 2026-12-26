@@ -1836,6 +1836,58 @@ void main() {
     await tester.pumpWidget(const SizedBox.shrink());
   });
 
+  // A window that asks for the focus is brought back to the front, over the
+  // one its user has just gone to.
+  for (final (name, kept, state) in [
+    ('A bar kept open', true, AppLifecycleState.resumed),
+    ('An open bar whose window was left', false, AppLifecycleState.inactive),
+  ]) {
+    testWidgets('$name asks for no keys when the input comes back', (
+      tester,
+    ) async {
+      final memory = _Kept(SessionBarPreference(pinned: kept))..read.complete();
+      var captured = !kept;
+      late StateSetter update;
+      await tester.pumpWidget(
+        MaterialApp(
+          home: Scaffold(
+            body: StatefulBuilder(
+              builder: (_, setState) {
+                update = setState;
+                return SessionToolbar(
+                  title: 'TESTER',
+                  memory: memory,
+                  inputCaptured: captured,
+                  onInteract: () {},
+                  actions: const [],
+                );
+              },
+            ),
+          ),
+        ),
+      );
+      await tester.pump();
+      if (!kept) {
+        await tester.tap(find.byKey(_handle), kind: PointerDeviceKind.mouse);
+      }
+      await tester.pump();
+      expect(find.byKey(_bar), findsOneWidget);
+      update(() => captured = true);
+      await tester.pump();
+      FocusManager.instance.primaryFocus?.unfocus();
+      await tester.pump();
+      expect(FocusManager.instance.primaryFocus, isA<FocusScopeNode>());
+      tester.binding.handleAppLifecycleStateChanged(state);
+      update(() => captured = false);
+      await tester.pump();
+      await tester.pump();
+      expect(find.byKey(_bar), findsOneWidget);
+      expect(FocusManager.instance.primaryFocus, isA<FocusScopeNode>());
+      tester.binding.handleAppLifecycleStateChanged(AppLifecycleState.resumed);
+      await tester.pumpWidget(const SizedBox.shrink());
+    });
+  }
+
   testWidgets(
     'Keyboard focus and a native popup keep the bar open; Escape folds it',
     (tester) async {

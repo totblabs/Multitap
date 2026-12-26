@@ -96,6 +96,7 @@ class WorkspaceShell extends StatefulWidget {
     required this.onSignOut,
     required this.onRefresh,
     this.onRecheck,
+    this.onStartWaits,
     required this.machines,
     this.isDemo = false,
     required this.displayName,
@@ -226,6 +227,12 @@ class WorkspaceShell extends StatefulWidget {
   /// (자세히, a wait for cleanup or for a Console to end). Unlike [onRefresh]
   /// nobody asked for the list: its failure keeps the list. Null: [onRefresh].
   final VoidCallback? onRecheck;
+
+  /// True from the moment a desktop is waited for to be connected by itself
+  /// (켜고 연결, a cleanup, a Console that ends) until none is: the list has to
+  /// be followed for it also while this window is minimised or in the tray.
+  /// May be called while this widget is built.
+  final ValueChanged<bool>? onStartWaits;
   final List<DesktopMachine> machines;
   final bool isDemo, busy;
 
@@ -1256,20 +1263,20 @@ class _WorkspaceShellState extends State<WorkspaceShell> {
     for (final id in _focus.keys.toList()) {
       if (!ids.contains(id)) _focus.remove(id)!.dispose();
     }
-    _flows.removeWhere((id, _) => !ids.contains(id));
+    final listed = !identical(widget.machines, oldWidget.machines);
+    // A real list read, never a pushed CPU/RAM sample or the emptied list of a
+    // failed read, which says nothing about a desktop that is waited for.
+    final read = widget.listGeneration == 0
+        ? listed && widget.error == null
+        : widget.listGeneration != oldWidget.listGeneration;
+    if (read) _flows.removeWhere((id, _) => !ids.contains(id));
     _favoriteOverride.removeWhere((id, _) => !ids.contains(id));
     _favoriteSending.removeWhere((id) => !ids.contains(id));
     _groupOverride.removeWhere((id, _) => !ids.contains(id));
     _groupSending.removeWhere((id) => !ids.contains(id));
     _normalizeChip();
-    final listed = !identical(widget.machines, oldWidget.machines);
-    // The time of the last successful check: a real list read, never a
-    // pushed CPU/RAM sample or the emptied list of a failed read.
-    if (widget.listGeneration == 0
-        ? listed && widget.error == null
-        : widget.listGeneration != oldWidget.listGeneration) {
-      _listReceived = DateTime.now();
-    }
+    // The time of the last successful check.
+    if (read) _listReceived = DateTime.now();
     if (listed ||
         widget.busy != oldWidget.busy ||
         widget.error != oldWidget.error) {
@@ -1340,6 +1347,7 @@ class _WorkspaceShellState extends State<WorkspaceShell> {
     AppMenu.closed(_viewMenu);
     _evictThumbnails();
     _ticker?.cancel();
+    if (_startWaits) widget.onStartWaits?.call(false);
     for (final node in _focus.values) {
       node.dispose();
     }
@@ -1348,7 +1356,13 @@ class _WorkspaceShellState extends State<WorkspaceShell> {
 
   // --- power on, then connect -------------------------------------------
 
+  bool _startWaits = false;
+
   void _syncTicker() {
+    if (_startWaits != _flows.isNotEmpty) {
+      _startWaits = !_startWaits;
+      widget.onStartWaits?.call(_startWaits);
+    }
     if (_flows.isEmpty) {
       _ticker?.cancel();
       _ticker = null;
@@ -1359,6 +1373,10 @@ class _WorkspaceShellState extends State<WorkspaceShell> {
       for (final flow in _flows.values) {
         flow.seconds++;
       }
+      // Minimised or in the tray this window builds nothing by itself, and a
+      // desktop that got ready is opened as the new list is built.
+      final binding = WidgetsBinding.instance;
+      if (!binding.framesEnabled) binding.scheduleForcedFrame();
       // A cleanup normally clears in a second or two: look again soon.
       if (_flows.values.any(
         (f) => f.settle && !f.connecting && f.seconds.isEven,

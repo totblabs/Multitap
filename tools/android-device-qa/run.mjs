@@ -12,7 +12,11 @@ const only = rest.find(a => a.startsWith('--only='))?.slice(7).split(',');
 mkdirSync(out, { recursive: true });
 const sleep = ms => new Promise(r => setTimeout(r, ms)), began = Date.now();
 const say = (...a) => console.log(((Date.now() - began) / 1000).toFixed(1).padStart(6), ...a);
-const adb = (...a) => execFileSync('adb', a, { maxBuffer: 64 << 20, timeout: 120_000 });
+// An adb that stops answering says which command it was.
+const adbWithin = (ms, ...a) => {
+  try { return execFileSync('adb', a, { maxBuffer: 64 << 20, timeout: ms }); } catch (e) { throw e.code === 'ETIMEDOUT' ? Error(`adb ${a.join(' ').slice(0, 80)}: no answer in ${ms / 1000} s`) : e; }
+};
+const adb = (...a) => adbWithin(120_000, ...a);
 const sh = (...a) => adb('shell', ...a).toString();
 const state = async () => (await fetch(control + '/state')).json();
 const act = async name => { const r = await fetch(control + '/do/' + name, { method: 'POST' }); if (!r.ok) throw Error('control ' + name); };
@@ -293,7 +297,9 @@ const steps = {
   // question, then its picture; and back the same way.
   async others() {
     if (!since('1.1.68')) return 'from 1.1.68';
-    const look = name => writeFileSync(join(out, name + '.png'), adb('exec-out', 'screencap', '-p')), seen = {}, whole = picture();
+    const seen = {}, whole = picture();
+    // Pictures for whoever reads the run: one that does not come is noted, and the step goes on.
+    const look = name => { try { writeFileSync(join(out, name + '.png'), adbWithin(30_000, 'exec-out', 'screencap', '-p')); } catch (e) { (seen.noPicture ??= []).push(name + ': ' + e.message); } };
     const menu = async () => { await act('hold'); await press(/^Open menu/); await press(/^Another desktop/); };
     const go = async (name, desktop) => {
       const { starts } = await state(); await see(new RegExp('^' + name), 40_000); look('others-' + desktop); await press(new RegExp('^' + name));

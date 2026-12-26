@@ -21,10 +21,11 @@ void main() {
         messenger.setMockMethodCallHandler(events, null);
       });
       final presentation = WindowPresentation();
-      var requested = 0, restored = 0, switched = 0, told = 0;
+      var requested = 0, restored = 0, switched = 0, told = 0, connects = 0;
       presentation.onMaximizeRequested = () => requested++;
       presentation.onRestoredByUser = () => restored++;
       presentation.onSwitchedTo = () => switched++;
+      presentation.onConnectAsked = () => connects++;
       presentation.addListener(() => told++);
       await presentation.enter(fullscreen: false);
       await presentation.maximizeToFullscreen(true);
@@ -72,6 +73,12 @@ void main() {
       await emit({'type': 'switchedTo'});
       await t.pump();
       expect((switched, requested, restored), (1, 1, 1));
+      await emit({'type': 'switchedTo', 'connect': false});
+      await t.pump();
+      expect((switched, connects), (2, 0));
+      await emit({'type': 'switchedTo', 'connect': true});
+      await t.pump();
+      expect((switched, connects), (3, 1));
       final asked = calls.where((c) => c.method == 'nextDesktop').length;
       presentation.dispose();
       await presentation.goToNextDesktop();
@@ -87,10 +94,10 @@ void main() {
       await emit({'type': 'restoredByUser'});
       await t.pump();
       expect(restored, 1, reason: 'and what the runner says of its window');
-      await emit({'type': 'switchedTo'});
+      await emit({'type': 'switchedTo', 'connect': true});
       await emit({'type': 'nextDesktop', 'name': '설계실'});
       await t.pump();
-      expect((switched, presentation.nextDesktop), (1, null));
+      expect((switched, connects, presentation.nextDesktop), (3, 1, null));
     },
   );
 }

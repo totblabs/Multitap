@@ -14,7 +14,7 @@ import { join } from 'node:path';
 import { generateKeyPairSync, sign } from 'node:crypto';
 import { VERSION } from '../src/restore-cli.mjs';
 import { DockerConsoleUpdate } from '../src/docker-update-check.mjs';
-import { bash, commandMachine, posix } from './docker-command-fixture.mjs';
+import { bash, commandMachine, posix, script } from './docker-command-fixture.mjs';
 
 const skip = !bash && 'no bash';
 const seeded = ['MULTITAP_SERVER_ADDRESS=192.0.2.20', 'MULTITAP_PUBLISH_PORT=0.0.0.0:18480', 'MULTITAP_PUBLIC_ORIGIN=', 'MULTITAP_HTTP_ORIGIN=http://192.0.2.20:18480', 'MULTITAP_ALLOW_INSECURE_HTTP=1'];
@@ -116,6 +116,29 @@ test('a request the helper must not do changes nothing on the machine and says w
   // No request: nothing at all.
   const before = m.state(), idle = m.run(['console-run']);
   assert.equal(idle.status, 0); assert.deepEqual(m.state(), before);
+});
+
+test('the helper after an update is the new release\'s own: its command sets it up, and this one only where that cannot', { skip }, t => {
+  // The command where an install has it, in the test's folder.
+  const update = (own, extra = {}) => {
+    const m = commandMachine(t, { version: VERSION, env: seeded, prefix: 'multitap-console-helper-' }), bin = join(m.root, 'bin'), copy = join(m.root, 'multitap');
+    writeFileSync(copy, readFileSync(script, 'utf8').replaceAll('\r\n', '\n').replaceAll('/usr/local/bin/multitap', posix(join(bin, 'multitap'))));
+    // What the new release publishes: its compose.yaml, and its command.
+    writeFileSync(join(m.fake, 'compose.yaml'), 'name: multitap\n'); if (own !== null) writeFileSync(join(m.fake, 'multitap'), own);
+    const result = m.run(['update', '9.9.9'], { SCRIPT: posix(copy), MULTITAP_LOCAL: '', FAKE_RELEASE_FILES: '1', ...extra });
+    assert.equal(result.status, 0, result.out); assert.equal(m.dotenv().MULTITAP_VERSION, '9.9.9');
+    const helper = join(m.opt, 'console', 'state', 'helper.json');
+    return { asked: m.read('asked'), helper: existsSync(helper) ? readFileSync(helper, 'utf8').trim() : null, systemctl: result.systemctl };
+  };
+  const mine = '{"schema":1,"protocol":"console-update-v1","commands":["update"]}';
+  // The new command writes what it can do; nothing of the old one's writes over it.
+  const next = update('#!/usr/bin/env bash\nprintf \'%s %s\\n\' "$*" "$MULTITAP_DIR" >> "$FAKE_ROOT/asked"\nmkdir -p "$MULTITAP_DIR/console/state"\necho next > "$MULTITAP_DIR/console/state/helper.json"\n');
+  assert.match(next.asked, /^console-helper \S*\/opt\n$/); assert.equal(next.helper, 'next'); assert.equal(next.systemctl, '');
+  // A command that does not know it (a release from before the helper), and none at all.
+  const old = update('#!/usr/bin/env bash\nprintf \'%s\\n\' "$*" >> "$FAKE_ROOT/asked"\nexit 1\n');
+  assert.equal(old.asked, 'console-helper\n'); assert.equal(old.helper, mine); assert.match(old.systemctl, /^enable --now multitap-console\.path$/m);
+  const none = update(null);
+  assert.equal(none.asked, ''); assert.equal(none.helper, mine);
 });
 
 test('an update that does not finish: the image that cannot be had, and the release that does not answer, each end with the server running', { skip }, async t => {
