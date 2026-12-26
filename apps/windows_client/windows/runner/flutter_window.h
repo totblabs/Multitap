@@ -146,6 +146,7 @@ class FlutterWindow : public Win32Window, private multitap::tray::Delegate {
   void TellNextDesktops();
   void TellNextDesktop();
   static void BringForward(HWND window);
+  static void LeadTo(FlutterWindow* window);
   std::string session_name_;
   std::optional<std::string> told_next_;
   multitap::tray::SystemShell tray_shell_;

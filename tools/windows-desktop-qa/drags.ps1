@@ -247,6 +247,36 @@ if ($next) { Drag-Step 'nextList' {
   $null = Chord-There; $said.backMs = Front-Desktop 'Probe desktop' 'back from the list'; Need-Keyboard -when 'back from the list'; Need-KeysUp 'back from the list'
   $null = In-Second { foreach ($id in App-Ids) { foreach ($v in [ProbeView]::Windows($id)) { if ($v.Value -eq 'Multitap') { [void][ProbeView]::ShowWindow($v.Key, 7) } } } }; $said
 } }
+# come-back-keys-v1: back from another program of the PC the desktop has the keyboard it was left with, without a click, however its window
+# came back. Until something is typed there Alt+Tab is still the PC's and leads away as it led there; then it is the desktop's.
+$back = [version]((Get-Item $app).VersionInfo.ProductVersion -replace '\+.*') -ge [version]'1.1.103'
+function Alt-Tab { $null = In-Second { [Probe.Keys]::Hold(18, $true); Start-Sleep -Milliseconds 80; [Probe.Keys]::Hold(9, $true); Start-Sleep -Milliseconds 80; [Probe.Keys]::Hold(9, $false); Start-Sleep -Milliseconds 500; [Probe.Keys]::Hold(18, $false); Start-Sleep -Milliseconds 800 } }
+function Front-App { [bool](In-Second { $w = [ProbeView]::GetForegroundWindow(); foreach ($id in App-Ids) { foreach ($v in [ProbeView]::Windows($id)) { if ($v.Key -eq $w) { 'yes' } } } }) }
+function Key-Here { $null = In-Second { [Probe.Keys]::Hold(135, $true) }; Start-Sleep -Milliseconds 400; $down = [bool]([Probe.Held]::GetAsyncKeyState(135) -band 0x8000); $null = In-Second { [Probe.Keys]::Hold(135, $false) }; Start-Sleep -Milliseconds 300; $down }
+if ($back) { Drag-Step 'comeBack' {
+  $said = [ordered]@{}; $at = Folder-Free "$pc\after"
+  $leave = { param($when) $null = In-Second { param($x, $y) Click $x $y; Start-Sleep -Milliseconds 800 } $at; if (Front-App) { throw "${when}: the desktop stayed in front" }; if (Key-Here) { throw "${when}: a key for another program went to the desktop" } }
+  $null = In-Second { [void][ProbeView]::SetForegroundWindow((Session-Window)); Start-Sleep -Milliseconds 500; Click 700 620; Start-Sleep -Milliseconds 600 }; Need-Keyboard -when 'after a click'
+  & $leave 'left'; Alt-Tab; $said.backMs = Front-Desktop 'Probe desktop' 'back by Alt+Tab'; Need-Keyboard -when 'back by Alt+Tab'; Need-KeysUp 'back by Alt+Tab'
+  # There and away again, nothing typed between: neither the PC nor the desktop is left with a key down, and the desktop's windows stay as they are.
+  & $leave 'left again'; $was = [ProbeView]::GetForegroundWindow(); Alt-Tab; $null = Front-Desktop 'Probe desktop' 'a second time'; Alt-Tab
+  if (Front-App) { throw 'Alt+Tab did not lead away again' }; if ([ProbeView]::GetForegroundWindow() -ne $was) { throw 'the desktop switched its own windows' }; Need-KeysUp 'after leading away'
+  # Something typed first: Alt+Tab is the desktop's, and its window stays in front.
+  Alt-Tab; $null = Front-Desktop 'Probe desktop' 'a third time'; Need-Keyboard -when 'a third time'; Alt-Tab; if (-not (Front-App)) { throw 'Alt+Tab after a key was not the desktop''s' }
+  $said.desktopMoved = [ProbeView]::GetForegroundWindow() -ne $was; if ($said.desktopMoved) { Alt-Tab }; Need-KeysUp 'after the desktop''s own'
+  # Alt alone is the desktop's too: down and up there once it is let go of.
+  & $leave 'left for Alt'; Alt-Tab; $null = Front-Desktop 'Probe desktop' 'for Alt'; $null = [Probe.Held]::GetAsyncKeyState(18); $null = In-Second { [Probe.Keys]::Press(18, 0); Start-Sleep -Milliseconds 300 }; Start-Sleep -Milliseconds 300
+  $said.altSeen = [bool]([Probe.Held]::GetAsyncKeyState(18) -band 1); Need-KeysUp 'after Alt alone'; $null = In-Second { [Probe.Keys]::Press(27, 0) }
+  # Minimized and restored, and brought to the front as the taskbar does.
+  $null = In-Second { $w = Session-Window; [void][ProbeView]::ShowWindow($w, 6); Start-Sleep 2; [void][ProbeView]::ShowWindow($w, 9); [void][ProbeView]::SetForegroundWindow($w); Start-Sleep 1 }; $null = Front-Desktop 'Probe desktop' 'restored'; Need-Keyboard -when 'restored'
+  & $leave 'left for the taskbar'; $null = In-Second { [void][ProbeView]::SetForegroundWindow((Session-Window)); Start-Sleep -Milliseconds 600 }; $null = Front-Desktop 'Probe desktop' 'from the taskbar'; Need-Keyboard -when 'from the taskbar'
+  # Given back with the keys before the window was left: it stays with the PC until the desktop is asked for by its card.
+  $null = In-Second { [Probe.Keys]::Chord(123, @(17, 18, 16)); Start-Sleep -Milliseconds 600 }; & $leave 'given back'; Alt-Tab; $null = Front-Desktop 'Probe desktop' 'given back'; if (Key-Here) { throw 'the keyboard came back though it had been given back' }
+  $null = Chord-There; $null = Front-Desktop 'Multitap' 'to the list for the card'
+  $said.card = In-Second { param($card) Start-Sleep 1; $null = Click-Words $apps $card 15; $asked = try { Wait-For 'the question' 3 { Find-Words $apps '^Connect to Probe desktop' } } catch { $null }; if ($asked) { $null = Click-Words $apps '^Connect$' 10; 'asked' } else { 'at once' } } @($card)
+  $said.cardMs = Front-Desktop 'Probe desktop' 'from its card'; Start-Sleep -Milliseconds 500; Need-Keyboard -when 'from its card'; Need-KeysUp 'from its card'
+  $null = In-Second { foreach ($f in @($shell.Windows())) { $f.Quit() }; foreach ($id in App-Ids) { foreach ($v in [ProbeView]::Windows($id)) { if ($v.Value -eq 'Multitap') { [void][ProbeView]::ShowWindow($v.Key, 7) } } } }; $said
+} }
 if ($drags) { Drag-Step 'dragSecondOpen' {
   $null = Invoke-RestMethod -Method Post "$control/second"; $null = Wait-For 'the second desktop at the server' 10 { (Second-Says).connected }
   $said = In-Second {

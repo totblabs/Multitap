@@ -107,6 +107,10 @@ internal class UdpMediaLeg(
     private var wssKeys = 0L
     private var keyFailed = false
     @Volatile private var passes = 0L
+    // udp-rebind-v1: the proof under way, and where the grant's relays may be reached from this network.
+    private var rebind: UdpRebind? = null
+    private var rebindLookups: Lookups? = null
+    private val places = LinkedHashMap<Int, InetSocketAddress>()
 
     private val lock = Any()  // guards the fields below
     private var report = UdpProbe.Report()
@@ -128,10 +132,20 @@ internal class UdpMediaLeg(
     private var nackDelayUs = 0L
     private var hostKey: ByteArray? = null
     private var failed = false
+    private var again: UdpGrant? = null
 
     private val thread = Thread(::run, "Multitap UDP").apply { isDaemon = true; start() }
 
     fun hostKey(key: ByteArray) { synchronized(lock) { hostKey = key.copyOf() }; wake() }
+
+    /** The same leg's grant again, with the ticket of a resume (UdpRebind). Wiped like the first. */
+    fun rebind(grant: UdpGrant) {
+        synchronized(lock) {
+            again?.ticket?.fill(0); again = null
+            if (running) again = grant else grant.ticket.fill(0)
+        }
+        wake()
+    }
 
     fun read(): UdpReading {
         val path = gate.view()
@@ -169,38 +183,32 @@ internal class UdpMediaLeg(
         try { selector?.close() } catch (_: Throwable) {}
         ownKey?.wipe()
         direct.wipe()
-        synchronized(lock) { running = false; hostKey?.fill(0) }
+        synchronized(lock) { running = false; hostKey?.fill(0); again?.ticket?.fill(0); again = null }
     }
 
     private fun finish(code: Int) { synchronized(lock) { if (report.code == 0) report = report.copy(code = code) } }
 
+    private fun bindProof(grant: UdpGrant) = UdpCrypto.proof(1, "multitap-udp-bind-v1", grant.id, grant.ticket)
+    private fun ackProof(grant: UdpGrant) = UdpCrypto.proof(2, "multitap-udp-ack-v1", grant.id, grant.ticket)
+
     private fun loop() {
-        val bindProof = UdpCrypto.proof(1, "multitap-udp-bind-v1", grant.id, grant.ticket)
-        val ackProof = UdpCrypto.proof(2, "multitap-udp-ack-v1", grant.id, grant.ticket)
+        val bindProof = bindProof(grant)
+        val ackProof = ackProof(grant)
         grant.ticket.fill(0)
         // A provider that cannot do this would drop every datagram, silently: say so, and stay on WSS.
         if (!selfCheck()) { synchronized(lock) { failed = true }; return }
         if (!openSocket()) return finish(UdpProbe.PROBE_SOCKET_ERROR)
-        val count = grant.relays.size + grant.stun.size
         relays = arrayOfNulls(grant.relays.size)
-        val states = AtomicIntegerArray(count)  // 0 open, 1 resolved, 2 failed
-        val addresses = AtomicReferenceArray<InetAddress>(count)
-        startLookups(states, addresses)
-        val looked = BooleanArray(count)
+        val lookups = Lookups(grant.relays + grant.stun)
         val probe = UdpProbe(grant.relays.size, grant.id, bindProof, ackProof, steadyUs()) { relay, data, size -> send(relay, data, size) }
         val buffer = ByteBuffer.allocate(Udp.MAX_DATAGRAM + 1)
         val channel = channel!!
         val selector = selector!!
         while (!stopped) {
             ++passes
-            for (relay in 0 until count) {
-                val state = states.get(relay)
-                if (looked[relay] || state == 0) continue
-                looked[relay] = true
-                if (state != 1) continue
-                if(relay>=grant.relays.size){if(grant.direct)stun.server(InetSocketAddress(addresses.get(relay),grant.stun[relay-grant.relays.size].second));continue}
-                relays[relay] = InetSocketAddress(addresses.get(relay), grant.relays[relay].second)
-                probe.resolved(relay)
+            lookups.found { relay, address ->
+                if (relay < grant.relays.size) { relays[relay] = address; probe.resolved(relay) }
+                else if (grant.direct) stun.server(address)
             }
             try { selector.select(waitMs(probe)); selector.selectedKeys().clear() } catch (_: Exception) { probe.socketLost(); publish(probe); return }
             for (n in 0 until RECEIVE_BURST) {
@@ -210,6 +218,7 @@ internal class UdpMediaLeg(
                 datagram(probe, from, buffer.array(), buffer.position())
             }
             val now = steadyUs()
+            rebinding(probe, now)
             probe.tick(now)
             publish(probe)
             if (probe.over()) return
@@ -221,19 +230,58 @@ internal class UdpMediaLeg(
         }
     }
 
-    private fun startLookups(states: AtomicIntegerArray, addresses: AtomicReferenceArray<InetAddress>) {
-        for (relay in 0 until grant.relays.size+grant.stun.size) {
-            val host = if(relay<grant.relays.size)grant.relays[relay].first else grant.stun[relay-grant.relays.size].first
+    /** Each name on a thread of its own, left behind when it never returns. */
+    private inner class Lookups(private val names: List<Pair<String, Int>>) {
+        private val states = AtomicIntegerArray(names.size)  // 0 open, 1 resolved, 2 failed
+        private val addresses = AtomicReferenceArray<InetAddress>(names.size)
+        private val looked = BooleanArray(names.size)
+        init {
             val resolve = lookup
-            try {
+            for (n in names.indices) try {
                 Thread({
-                    val found = try { resolve(host) } catch (_: Throwable) { null }
-                    if (found != null) addresses.set(relay, found)
-                    states.set(relay, if (found != null) 1 else 2)
+                    val found = try { resolve(names[n].first) } catch (_: Throwable) { null }
+                    if (found != null) addresses.set(n, found)
+                    states.set(n, if (found != null) 1 else 2)
                     wake()
                 }, "Multitap UDP lookup").apply { isDaemon = true; start() }
-            } catch (_: Throwable) { states.set(relay, 2) }
+            } catch (_: Throwable) { states.set(n, 2) }
         }
+        /** Each name resolved since the last call, once. */
+        fun found(take: (Int, InetSocketAddress) -> Unit) {
+            for (n in names.indices) {
+                if (looked[n] || states.get(n) == 0) continue
+                looked[n] = true
+                if (states.get(n) == 1) take(n, InetSocketAddress(addresses.get(n), names[n].second))
+            }
+        }
+    }
+
+    // The names are looked up again: on another network the server may have another address, and a proof goes to
+    // the old one only when nothing answers for it. All of them are asked; the relay takes the first proof it reads.
+    private fun rebinding(probe: UdpProbe, now: Long) {
+        synchronized(lock) { again.also { again = null } }?.let { granted ->
+            // Not bound yet: the first ticket is still good wherever this leg sends from.
+            if (probe.bound() && granted.id.contentEquals(grant.id) && granted.relays.size == relays.size) {
+                rebind = UdpRebind(bindProof(granted), ackProof(granted), now)
+                places.clear(); rebindLookups = Lookups(granted.relays)
+            }
+            granted.ticket.fill(0)
+        }
+        val rebind = rebind ?: return
+        if (rebind.over(now)) { rebindOver(); return }
+        rebindLookups?.found { relay, address -> places[relay] = address; rebind.found() }
+        if (places.isEmpty() && rebind.unresolved(now)) relays[probe.chosen()]?.let { places[probe.chosen()] = it; rebind.found() }
+        if (rebind.due(now)) for (place in places.values) try { channel?.send(ByteBuffer.wrap(rebind.bind), place) } catch (_: Exception) {}
+    }
+    private fun rebindOver() { rebind = null; rebindLookups = null; places.clear() }
+
+    // The relay's answer: this leg goes on from here, to the address that answered.
+    private fun rebound(probe: UdpProbe, from: InetSocketAddress, data: ByteArray, size: Int): Boolean {
+        if (rebind?.answers(data, size) != true) return false
+        val (relay, address) = places.entries.firstOrNull { it.value.port == from.port && it.value.address == from.address } ?: return true
+        relays[relay] = address; probe.moved(relay); chosen = relay
+        rebindOver()
+        return true
     }
 
     private fun openSocket(): Boolean = try {
@@ -282,6 +330,7 @@ internal class UdpMediaLeg(
 
     private fun datagram(probe: UdpProbe, from: InetSocketAddress, data: ByteArray, size: Int) {
         if(grant.direct)stun.received(data,size,from,steadyUs())?.let { synchronized(lock){reflexive=it};return }
+        if (rebound(probe, from, data, size)) return
         val relay = relayOf(from)
         val now = steadyUs()
         if(grant.direct && receiver != null) {
@@ -384,6 +433,7 @@ internal class UdpMediaLeg(
         if (handoff.holding) return MIN_WAIT_MS
         val receiver = receiver
         var next = probe.nextUs()
+        rebind?.let { next = minOf(next, it.nextUs()) }
         if (receiver != null) next = minOf(next, receiver.nextTickUs())
         return udpWaitMs(next - steadyUs(), if (receiver != null) MEDIA_WAIT_MS else IDLE_WAIT_MS)
     }

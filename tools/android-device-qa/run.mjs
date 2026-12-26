@@ -108,6 +108,8 @@ function path(...netem) {
     shaped = true;
   } else root('tc', 'qdisc', 'replace', 'dev', 'lo', 'parent', '1:4', 'handle', '40:', 'netem', 'limit', '10000', ...netem);
 }
+// What the phone's connections go over by default now.
+function network() { const said = sh('dumpsys', 'connectivity'), id = said.match(/Active default network: (\w+)/)?.[1]; return said.split('\n').find(l => l.includes('NetworkAgentInfo') && l.includes(id))?.match(/Transports: (\w+)/)?.[1] ?? id; }
 // How long the picture stood still while something is done to the path: the time over three looks in a row or more that
 // found the square at one place. (Two can meet by chance: the square has about seventy places.) A look that could not
 // read the picture says nothing about it (`unread`).
@@ -133,7 +135,10 @@ function downloads(...names) {
   if (Number(device.api) >= 29) sh('content', 'call', '--uri', 'content://media/', '--method', 'scan_volume', '--arg', 'external_primary');
 }
 async function share(...names) {
-  downloads(...names); sh('am', 'start', '-W', '-a', 'android.intent.action.VIEW_DOWNLOADS');
+  downloads(...names);
+  // The Files app starts anew each time: Android 12 can kill one that was asleep right as it is opened, and gives up ("Sync transaction while in frozen state").
+  for (const files of ['com.google.android.documentsui', 'com.android.documentsui']) sh('am', 'force-stop', files);
+  sh('am', 'start', '-W', '-a', 'android.intent.action.VIEW_DOWNLOADS');
   const { value: first } = await see(new RegExp('^' + names[0].replace('.', '\\.')), 20_000);
   sh('input', 'swipe', first.x, first.y, first.x, first.y, '900'); await see(/^Share$/);
   for (const name of names.slice(1)) { await press(new RegExp('^' + name.replace('.', '\\.'))); await see(new RegExp(`^${names.length} `)); }
@@ -287,13 +292,14 @@ const steps = {
   // question, then its picture; and back the same way.
   async others() {
     if (!since('1.1.68')) return 'from 1.1.68';
-    const look = name => writeFileSync(join(out, name + '.png'), adb('exec-out', 'screencap', '-p')), seen = {};
+    const look = name => writeFileSync(join(out, name + '.png'), adb('exec-out', 'screencap', '-p')), seen = {}, whole = picture();
     const menu = async () => { await act('hold'); await press(/^Open menu/); await press(/^Another desktop/); };
     const go = async (name, desktop) => {
       const { starts } = await state(); await see(new RegExp('^' + name), 40_000); look('others-' + desktop); await press(new RegExp('^' + name));
       await see(new RegExp('^Connect to ' + name)); look('others-question-' + desktop); await press(/^Disconnect and connect$/); const at = Date.now(); await act('move');
       await until(name + ': session.start at its Host', 20_000, async () => { const s = await state(); return s.desktop === desktop && s.starts > starts; });
-      const startMs = Date.now() - at; await moving(name, 20_000); return { startMs, movesMs: Date.now() - at };
+      // Its picture has the whole screen as the one before it had: Android's own bars are gone here as well.
+      const startMs = Date.now() - at; await moving(name, 20_000, p => p.y === whole.y && p.height === whole.height); return { startMs, movesMs: Date.now() - at };
     };
     try {
       await menu(); const { value: off } = await until('the desktop without a Host', 10_000, () => nodes().find(n => /^Second desktop/.test(n.label)));
@@ -301,7 +307,7 @@ const steps = {
       await act('second'); seen.there = await go('Second desktop', 1); await menu(); seen.back = await go('Probe desktop', 0); return seen;
     } catch (e) {
       // Whatever stops it, the steps after it find the first desktop open.
-      look('others-stopped'); await act('move'); sh('am', 'force-stop', app); start(); await see(/^Sign in$/, 40_000); await signIn(); await see(/Probe desktop/, 30_000); await connect(); throw e;
+      look('others-stopped'); writeFileSync(join(out, 'others-stopped.txt'), adb('shell', 'dumpsys', 'activity', 'top')); await act('move'); sh('am', 'force-stop', app); start(); await see(/^Sign in$/, 40_000); await signIn(); await see(/Probe desktop/, 30_000); await connect(); throw e;
     } finally { await act('secondaway'); }
   },
   async udp() { const { ms } = await until('video on UDP', 15_000, async () => { const s = await state(); return s.path === 'udp' && s.udp.feedbacks > 5; }); return { ms, ...await moving('on UDP', 5000), udp: (await state()).udp }; },
@@ -334,12 +340,13 @@ const steps = {
   // Wi-Fi goes, the desktop goes on over mobile data, and Wi-Fi comes back (mobile data then rests after its own while).
   async handover() {
     const { starts } = await state(), seen = {}, wifi = async on => {
-      sh('svc', 'wifi', on ? 'enable' : 'disable'); const w = await watch(on ? 45_000 : 12_000), said = sh('dumpsys', 'connectivity'), id = said.match(/Active default network: (\w+)/)?.[1];
-      return { stoodMs: w.stoodMs, looks: w.looks, unread: w.unread, over: said.split('\n').find(l => l.includes('NetworkAgentInfo') && l.includes(id))?.match(/Transports: (\w+)/)?.[1] ?? id, path: (await state()).path };
+      sh('svc', 'wifi', on ? 'enable' : 'disable'); const w = await watch(on ? 45_000 : 12_000);
+      return { stoodMs: w.stoodMs, looks: w.looks, unread: w.unread, over: network(), path: (await state()).path };
     };
     try { seen.withoutWifi = await wifi(false); } finally { seen.wifiAgain = await wifi(true); }
-    const p = await moving('after both', 15_000); if ((await state()).starts !== starts) throw Error('a new session instead of the same one: ' + JSON.stringify(seen));
-    if (Math.max(seen.withoutWifi.stoodMs, seen.wifiAgain.stoodMs) > 5000) throw Error('the picture stood still: ' + JSON.stringify(seen)); return { ...seen, ...p };
+    // Up to 1.1.67 the app connects anew over the network that is left; from 1.1.68 on the same session goes on.
+    const p = await moving('after both', 15_000), same = (await state()).starts === starts; if (!same && since('1.1.68')) throw Error('a new session instead of the same one: ' + JSON.stringify(seen));
+    if (Math.max(seen.withoutWifi.stoodMs, seen.wifiAgain.stoodMs) > 5000) throw Error('the picture stood still: ' + JSON.stringify(seen)); return { same, ...seen, ...p };
   },
   // restart-resume-v1: the server is told to stop, and another one starts 3 s later.
   async serverRestart() {
@@ -353,6 +360,17 @@ const steps = {
     if (asked && since('1.1.51')) throw Error('asked about the sign-in of its own earlier run');
     if (!since('1.1.51') || Number(device.api) < 30) return { asked };
     const { value } = await until('the reason of the earlier end', 30_000, async () => (await (await fetch(control + '/events')).json()).find(e => e.event === 'appStarted' && e.values?.endReason !== undefined)); return { asked, ...value.values };
+  },
+  // The connection begins where no UDP goes through (a company's Wi-Fi can be like that) and the phone leaves that network: the next one is
+  // asked anew, and the picture comes over UDP there, in the same session.
+  async udpLater() {
+    if (!since('1.1.68')) return 'from 1.1.68';
+    path('loss', '100%'); try { await connect(); await sleep(6000); if ((await state()).path === 'udp') throw Error('UDP went through'); } finally { path('delay', '0ms'); }
+    const { starts } = await state(); sh('svc', 'wifi', 'disable');
+    try {
+      const { ms } = await until('video on UDP over the next network', 20_000, async () => { const s = await state(); return s.path === 'udp' && s.udp.feedbacks > 5; }), over = network();
+      const p = await moving('on UDP', 8000); if ((await state()).starts !== starts) throw Error('a new session instead of the same one'); return { ms, over, ...p };
+    } finally { sh('svc', 'wifi', 'enable'); await until('Wi-Fi again', 60_000, () => network() === 'WIFI').catch(() => null); }
   },
   // The icon on the home screen starts the app: the question comes once somebody has signed in.
   async shortcutCold() {

@@ -1731,6 +1731,37 @@ void main() {
       },
     );
 
+    // come-back-keys-v1.
+    for (final locked in [true, false]) {
+      testWidgets(
+        'Back in front with mouse lock ${locked ? 'on: a click hands both over' : 'off: the keyboard is there'}',
+        (tester) async {
+          final rig = _ViewRig(gameMouse: locked);
+          await rig.mount(tester);
+          locked ? await rig.engage(tester) : await rig.click(tester);
+          expect(rig.session.captured, isTrue);
+          final engaged = rig.native.engages;
+          tester.binding.handleAppLifecycleStateChanged(
+            AppLifecycleState.inactive,
+          );
+          await rig.settle(tester);
+          await rig.wait(tester, const Duration(seconds: 1));
+          expect(rig.session.captured, isFalse);
+          tester.binding.handleAppLifecycleStateChanged(
+            AppLifecycleState.resumed,
+          );
+          await rig.settle(tester);
+          await rig.wait(tester, const Duration(seconds: 1));
+          expect(rig.session.captured, !locked);
+          expect(rig.native.engages, engaged);
+          await rig.click(tester);
+          expect(rig.session.captured, isTrue);
+          expect(rig.native.engages, locked ? engaged + 1 : 0);
+          await rig.close(tester);
+        },
+      );
+    }
+
     testWidgets(
       'Off by default: clicks and a hidden cursor stay absolute, without capture',
       (tester) async {

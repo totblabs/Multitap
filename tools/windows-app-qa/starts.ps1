@@ -1,6 +1,7 @@
 # How long the app takes from a double click to its window and to its first screen, and where that time goes: when each of
-# its modules was loaded, when its window was made and shown, when the picture it opens with gave way to the app, and the
-# processor time spent until then. Dot-sourced by run.ps1.
+# its modules was loaded, when its window was made and shown, when the picture it opens with gave way to the app, the longest
+# time that window did not answer (Windows calls one "not responding" after five seconds), and the processor time spent
+# until then. Dot-sourced by run.ps1.
 Add-Type @'
 using System; using System.Collections.Generic; using System.Diagnostics; using System.Runtime.InteropServices; using System.Text;
 public static class StartWatch {
@@ -12,11 +13,13 @@ public static class StartWatch {
   [DllImport("user32.dll")] static extern bool IsWindowVisible(IntPtr window);
   [DllImport("user32.dll", CharSet = CharSet.Unicode)] static extern int GetClassNameW(IntPtr window, StringBuilder name, int size);
   [DllImport("user32.dll", CharSet = CharSet.Unicode)] static extern IntPtr FindWindowExW(IntPtr parent, IntPtr after, string type, string name);
+  [DllImport("user32.dll")] static extern IntPtr SendMessageTimeoutW(IntPtr window, uint message, IntPtr w, IntPtr l, uint flags, uint ms, out IntPtr result);
   [DllImport("winmm.dll")] static extern uint timeBeginPeriod(uint ms);
-  public sealed class Seen { public int madeMs = -1, shownMs = -1, contentMs = -1, processorMs, reads; public long readBytes; public List<string> modules = new List<string>(); }
+  public sealed class Seen { public int madeMs = -1, shownMs = -1, contentMs = -1, silentMs, processorMs, reads; public long readBytes; public List<string> modules = new List<string>(); }
   [StructLayout(LayoutKind.Sequential)] struct Io { public ulong reads, writes, others, readBytes, writeBytes, otherBytes; }
   [DllImport("kernel32.dll")] static extern bool GetProcessIoCounters(IntPtr process, out Io io);
   public static Seen Run(string program, int limitMs) {
+    var asked = IntPtr.Zero; var over = false; System.Threading.Thread asking = null;
     timeBeginPeriod(1); var seen = new Seen(); var known = new HashSet<IntPtr>(); var modules = new IntPtr[1024]; var name = new StringBuilder(260);
     using (var process = Process.Start(new ProcessStartInfo(program) { UseShellExecute = false, WorkingDirectory = @"C:\" })) {
       var id = (uint)process.Id; var handle = process.Handle; var started = process.StartTime;
@@ -26,12 +29,16 @@ public static class StartWatch {
           var at = now(); for (var i = 0; i < Math.Min(needed / IntPtr.Size, modules.Length); i++) if (known.Add(modules[i])) { name.Clear(); GetModuleBaseNameW(handle, modules[i], name, 260); seen.modules.Add(at + " " + name); }
         }
         bool made = false, shown = false, opening = false;
-        EnumWindows((window, value) => { uint of; GetWindowThreadProcessId(window, out of); if (of == id) { name.Clear(); GetClassNameW(window, name, 260); if (name.ToString() == "MULTITAP_CLIENT_WINDOW") { made = true; shown |= IsWindowVisible(window); opening |= FindWindowExW(window, IntPtr.Zero, "MULTITAP_OPENING_PICTURE", null) != IntPtr.Zero; } } return true; }, IntPtr.Zero);
+        EnumWindows((window, value) => { uint of; GetWindowThreadProcessId(window, out of); if (of == id) { name.Clear(); GetClassNameW(window, name, 260); if (name.ToString() == "MULTITAP_CLIENT_WINDOW") { made = true; asked = window; shown |= IsWindowVisible(window); opening |= FindWindowExW(window, IntPtr.Zero, "MULTITAP_OPENING_PICTURE", null) != IntPtr.Zero; } } return true; }, IntPtr.Zero);
         if (made && seen.madeMs < 0) seen.madeMs = now();
-        if (shown && seen.shownMs < 0) seen.shownMs = now();
+        if (shown && seen.shownMs < 0) {
+          seen.shownMs = now(); var window = asked;
+          asking = new System.Threading.Thread(() => { while (!System.Threading.Volatile.Read(ref over)) { var clock = Stopwatch.StartNew(); IntPtr answer; SendMessageTimeoutW(window, 0, IntPtr.Zero, IntPtr.Zero, 0, 20000, out answer); seen.silentMs = Math.Max(seen.silentMs, (int)clock.ElapsedMilliseconds); System.Threading.Thread.Sleep(5); } }); asking.Start();
+        }
         if (shown && !opening) { seen.contentMs = now(); process.Refresh(); seen.processorMs = (int)process.TotalProcessorTime.TotalMilliseconds; Io io; if (GetProcessIoCounters(handle, out io)) { seen.reads = (int)io.reads; seen.readBytes = (long)io.readBytes; } break; }
         System.Threading.Thread.Sleep(2);
       }
+      if (asking != null) { System.Threading.Thread.Sleep(1000); System.Threading.Volatile.Write(ref over, true); asking.Join(); }
     }
     return seen;
   }
@@ -60,5 +67,5 @@ function Measure-Starts([int]$times = 10) {
   $scene = @((Look-AtStart -Keep), (Look-AtStart), (Look-AtStart)); End-App; $all = foreach ($i in 1..$times) { Start-Sleep 2; $s = [StartWatch]::Run($app, 30000); if ($s.contentMs -lt 0) { throw "start $i showed no first screen in 30 s" }; Start-Sleep 3; End-App; $s }
   $all | ConvertTo-Json -Depth 4 | Set-Content (Join-Path $Out 'starts.json') -Encoding UTF8; $null = Start-Process $app; $null = Wait-For 'the first screen' 40 { Find-Words $apps 'Server setup needed' }
   $middle = { param($values) @($values | Sort-Object)[[int][Math]::Floor(@($values).Count / 2)] }
-  [ordered]@{ window = & $middle $all.shownMs; windowMost = ($all.shownMs | Measure-Object -Maximum).Maximum; first = $all[0].contentMs; middle = & $middle $all.contentMs; most = ($all.contentMs | Measure-Object -Maximum).Maximum; scene = & $middle $scene; sceneMost = ($scene | Measure-Object -Maximum).Maximum; made = & $middle $all.madeMs; processor = & $middle $all.processorMs; readKB = [int]((& $middle $all.readBytes) / 1KB) }
+  [ordered]@{ window = & $middle $all.shownMs; windowMost = ($all.shownMs | Measure-Object -Maximum).Maximum; first = $all[0].contentMs; middle = & $middle $all.contentMs; most = ($all.contentMs | Measure-Object -Maximum).Maximum; silent = & $middle $all.silentMs; silentMost = ($all.silentMs | Measure-Object -Maximum).Maximum; scene = & $middle $scene; sceneMost = ($scene | Measure-Object -Maximum).Maximum; made = & $middle $all.madeMs; processor = & $middle $all.processorMs; readKB = [int]((& $middle $all.readBytes) / 1KB) }
 }

@@ -2,6 +2,7 @@ import 'dart:async';
 import 'dart:convert';
 import 'dart:math' as math;
 
+import 'package:flutter/foundation.dart';
 import 'package:flutter/services.dart';
 
 /// udp-media-v1, docs/remote-session-protocol.md ("UDP media"). The socket lives in the
@@ -10,6 +11,10 @@ import 'package:flutter/services.dart';
 /// everything here catches everything: nothing UDP does reaches the session
 /// except media the leg delivered and the fixed numbers of [UdpMedia.report].
 const udpMediaProtocol = 'udp-media-v1';
+
+/// Beside a resume token: the broker gives this session's leg its grant again
+/// after a resume.
+const udpRebindProtocol = 'udp-rebind-v1';
 const udpDirectProtocol = 'udp-direct-v1';
 const udpTracksProtocol = 'udp-tracks-v1';
 bool udpTracksAdvertised(Object? capabilities) =>
@@ -238,6 +243,9 @@ abstract interface class UdpLeg {
   Future<void> hostKey(Uint8List key, {required bool keyed});
   Future<void> peer(List<(String, int)> candidates);
   Future<void> input(int sequence, int epoch, Uint8List bytes);
+
+  /// The leg's own grant again, with the ticket of a resume; see [UdpMedia.rebind].
+  Future<void> rebind(UdpGrant grant, String sessionId);
   Future<void> stop();
 }
 
@@ -249,15 +257,23 @@ class NativeUdpLeg implements UdpLeg {
   final _leg = ++_next;
 
   @override
+  Future<void> rebind(UdpGrant grant, String sessionId) =>
+      _channel.invokeMethod<void>('rebind', _granted(grant, sessionId));
+
+  Map<String, Object> _granted(UdpGrant grant, String sessionId) => {
+    'leg': _leg,
+    'relays': [
+      for (final (host, port) in grant.relays) {'host': host, 'port': port},
+    ],
+    'id': grant.id,
+    'ticket': grant.ticket,
+    'sessionId': sessionId,
+  };
+
+  @override
   Future<void> start(UdpGrant grant, String sessionId, int clockUs) =>
       _channel.invokeMethod<void>('start', {
-        'leg': _leg,
-        'relays': [
-          for (final (host, port) in grant.relays) {'host': host, 'port': port},
-        ],
-        'id': grant.id,
-        'ticket': grant.ticket,
-        'sessionId': sessionId,
+        ..._granted(grant, sessionId),
         'clockUs': clockUs,
         if (scope != null) ...scope!.fields,
         if (scope != null) 'primary': scope!.primary,
@@ -438,6 +454,9 @@ class UdpMedia {
   // A key went out at least once: the Host's answer to it is taken even after
   // [resumed] cleared [_keySent] to send it again.
   bool _keyOffered = false;
+
+  /// The Host may hold this leg's one key: only this leg goes on with it.
+  bool get keyOffered => _keyOffered;
   Uint8List? _publicKey;
   int _generation = 0;
 
@@ -497,6 +516,22 @@ class UdpMedia {
   /// the first takes no second, and its late answer to the first still counts.
   void resumed() {
     if (!_hostKey) _keySent = false;
+  }
+
+  /// udp-rebind-v1: after a resume the broker gives this leg's grant again, with
+  /// a new ticket. The connection may have come back over another network (a
+  /// phone that left Wi-Fi), and the relay sends the picture to the address it
+  /// knows: the leg proves the one it has now. Its keys stay.
+  void rebind(UdpGrant grant) {
+    void wipe() => grant.ticket.fillRange(0, grant.ticket.length, 0);
+    if (_closed || !listEquals(grant.id, _grant.id)) return wipe();
+    _call(() async {
+      try {
+        await _leg.rebind(grant, sessionId);
+      } finally {
+        wipe();
+      }
+    });
   }
 
   Future<void> _read() async {

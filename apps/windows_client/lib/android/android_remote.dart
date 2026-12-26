@@ -125,9 +125,16 @@ class AndroidRemoteHandle {
   final List<AndroidOtherDesktop> Function(String desktopId)? others;
 
   /// Told each time the list was read; [read] asks for that. While a desktop
-  /// is open nothing keeps the list current.
+  /// is open nothing keeps the list current but [othersShown].
   final Listenable? listed;
   final VoidCallback? read;
+
+  /// The session menu is open: what changes in the list is read at once, as
+  /// it is with the list itself on the screen.
+  bool get othersShown => _shown?.call() ?? false;
+  bool Function()? _shown;
+  @visibleForTesting
+  set debugShown(bool Function()? shown) => _shown = shown;
 
   /// One of the [others] was chosen: the list leads to [leaveFor] with it.
   final void Function(String desktopId)? choose;
@@ -590,6 +597,7 @@ class _AndroidRemoteViewState extends State<AndroidRemoteView>
     );
     WidgetsBinding.instance.addObserver(this);
     widget.handle?._leave = _leaveFor;
+    widget.handle?._shown = _menuShown;
     widget.handle?.listed?.addListener(_othersListed);
     widget.share?.addListener(_shareChanged);
     // Where Android's folder picker cannot open: this app's own folder list.
@@ -4969,6 +4977,8 @@ class _AndroidRemoteViewState extends State<AndroidRemoteView>
   }
 
   /// The list was read again: what an open menu says of the others.
+  bool _menuShown() => mounted && _barOpen;
+
   void _othersListed() {
     if (mounted && _barOpen) setState(() {});
   }
@@ -5102,6 +5112,7 @@ class _AndroidRemoteViewState extends State<AndroidRemoteView>
   @override
   void dispose() {
     if (widget.handle?._leave == _leaveFor) widget.handle?._leave = null;
+    if (widget.handle?._shown == _menuShown) widget.handle?._shown = null;
     widget.handle?.listed?.removeListener(_othersListed);
     _resumeTimer?.cancel();
     _planned?.complete();
@@ -5148,7 +5159,8 @@ class _AndroidRemoteViewState extends State<AndroidRemoteView>
     _field.removeListener(_typed);
     _field.dispose();
     _fieldFocus.dispose();
-    unawaited(SystemChrome.setEnabledSystemUIMode(SystemUiMode.edgeToEdge));
+    // (The phone's own bars come back with the list: AndroidVdiApp, which
+    // knows whether another desktop follows.)
     // The list follows the device's rotation again.
     if (_orientation != null && _orientation != AndroidOrientation.auto) {
       unawaited(

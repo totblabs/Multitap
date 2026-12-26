@@ -5,6 +5,7 @@ import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 
 import 'app.dart';
+import 'data/app_opening.dart';
 import 'data/client_settings.dart';
 import 'data/login_memory.dart';
 import 'data/own_sign_in.dart';
@@ -13,7 +14,6 @@ import 'data/desktop_thumbnails.dart';
 import 'data/appearance_settings.dart';
 import 'data/decode_settings.dart';
 import 'data/stream_observability.dart';
-import 'ui/components.dart' show SceneBackground;
 import 'ui/direct_picture.dart';
 import 'ui/themed_app.dart';
 import 'ui/host_settings_screen.dart';
@@ -45,20 +45,6 @@ Future<String?> _renderAdapter() async {
   }
 }
 
-/// The picture behind the first screen, read while the rest of the start goes
-/// on. Whatever fails here is met again, and handled, where it is needed.
-Future<void> _openScene() async {
-  try {
-    final settings = AppearanceSettings.windows();
-    SceneBackground.prepare(
-      await settings.loadScene(),
-      dark: await settings.load() != ThemeMode.light,
-    );
-  } catch (_) {
-    // The first screen reads it itself.
-  }
-}
-
 Future<void> main(List<String> arguments) async {
   WidgetsFlutterBinding.ensureInitialized();
   // The wheel setting this process's Flutter window read when it was made:
@@ -71,7 +57,6 @@ Future<void> main(List<String> arguments) async {
       executableName == 'multitaphostsettings.exe';
   SessionWindowLaunch? remoteWindow;
   final childWindow = arguments.contains('--remote-session-window');
-  if (Platform.isWindows && !hostMode && !childWindow) unawaited(_openScene());
   var bootstrapFailed = false;
   if (Platform.isWindows) SessionWindows.listen();
   runningClientBuild = await ClientBuildVersion.load();
@@ -204,6 +189,7 @@ Future<void> main(List<String> arguments) async {
       confirmExit: true,
     ),
   );
+  if (Platform.isWindows) unawaited(AppOpening.load());
 }
 
 class SessionBootstrapFailure extends StatefulWidget {
