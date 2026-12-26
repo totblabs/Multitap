@@ -108,10 +108,12 @@ class FileDropTarget::Target final : public IDropTarget {
   HRESULT STDMETHODCALLTYPE DragEnter(IDataObject* data, DWORD, POINTL place, DWORD* effect) override {
     if (!effect) return E_POINTER;
     Forget();
-    auto dragged = hooks_.dragged ? hooks_.dragged(data) : Dragged{};
+    // (Asking `data` lets other calls in meanwhile: the window may be going, and its hooks with it. Nothing of the drag is kept then.)
+    const auto ask = hooks_.dragged;
+    auto dragged = ask ? ask(data) : Dragged{};
     const bool files = dragged.ours ? dragged.files != nullptr : HasFiles(data);
-    // (Asking it lets other calls in meanwhile: the window may be going.)
-    if (!closed_ && files) { data_ = data; files_ = std::move(dragged.files); }
+    if (closed_) { *effect = DROPEFFECT_NONE; return S_OK; }
+    if (files) { data_ = data; files_ = std::move(dragged.files); }
     Moved(place);
     *effect = Effect(*effect);
     POINT screen{place.x, place.y};
@@ -123,7 +125,7 @@ class FileDropTarget::Target final : public IDropTarget {
     Moved(place);
     *effect = Effect(*effect);
     POINT screen{place.x, place.y};
-    if (picture_) picture_->DragOver(&screen, *effect);
+    if (picture_ && !closed_) picture_->DragOver(&screen, *effect);
     return S_OK;
   }
   HRESULT STDMETHODCALLTYPE DragLeave() override {
@@ -134,9 +136,12 @@ class FileDropTarget::Target final : public IDropTarget {
   }
   HRESULT STDMETHODCALLTYPE Drop(IDataObject* data, DWORD, POINTL place, DWORD* effect) override {
     if (!effect) return E_POINTER;
+    if (closed_) { *effect = DROPEFFECT_NONE; return S_OK; }
     *effect = Effect(*effect);
     POINT screen{place.x, place.y};
     if (picture_) picture_->Drop(data, &screen, *effect);
+    // (That lets other calls in too.)
+    if (closed_) { *effect = DROPEFFECT_NONE; return S_OK; }
     if (*effect == DROPEFFECT_COPY && files_) {
       ScreenToClient(view_, &screen);
       auto files = std::move(files_);

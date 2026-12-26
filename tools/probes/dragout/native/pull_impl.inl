@@ -1516,6 +1516,12 @@ std::string PullOffer::awaitListFor(const std::function<void()>& alive) {
   std::lock_guard lock(s.m);
   return s.listed ? std::string() : s.dead ? relayedReason(s.deadReason) : std::string("clipboard_transfer_failed");
 }
+void PullOffer::handOver() {
+  auto& s = *impl_; bool asked = false;
+  { std::lock_guard lock(s.m); s.relayed = true; asked = s.manifestAsking && !s.listed && !s.dead; }
+  // (Whoever gets the request takes a second one for the same list as word of whose it is.)
+  if (asked && s.hooks.manifest) { try { s.hooks.manifest(s.id); } catch (...) {} }
+}
 bool PullOffer::relayed() const { std::lock_guard lock(impl_->m); return impl_->relayed; }
 void PullOffer::madeIn(const std::string& desktop) { std::lock_guard lock(impl_->m); impl_->desktop = desktop; }
 std::string PullOffer::madeIn() const { std::lock_guard lock(impl_->m); return impl_->desktop; }

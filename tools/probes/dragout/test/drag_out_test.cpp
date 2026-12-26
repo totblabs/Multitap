@@ -649,6 +649,7 @@ void live(int explorers) {
     require(GetCapture() == nullptr && !DragOut::Active(), "the mouse stayed taken");
     std::cout << "read inside the drop: longest pause of the window " << app.longest << " ms\n";
   }
+  std::weak_ptr<clip::PullOffer> listed, onDisk;
   {  // A program that takes only files that are on the disk, and asks for them as soon as the pointer is over it.
     Target into(L"real", folder / L"2");
     App app(folder);
@@ -666,7 +667,10 @@ void live(int explorers) {
     const auto got = read(into.folder / L"dropped.txt");
     require(got.find(" 1200 " + sha256(several[0].bytes)) != std::string::npos && got.find("folder folder") != std::string::npos && got.find("empty.txt 0 ") != std::string::npos, "other real files arrived:\n" + got);
     require(app.ups() == 1, "the picture was not told that the button is up");
+    listed = app.offer;
+    onDisk = app.real;
   }
+  require(until([&] { return listed.expired() && onDisk.expired(); }), "the files of a drag that is over were kept");
   {  // Back over the picture with the button held: the desktop's own drag goes on there; then out again and dropped.
     Target into(L"virtual", folder / L"3");
     App app(folder);

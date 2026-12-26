@@ -353,6 +353,9 @@ class PullOffer : public std::enable_shared_from_this<PullOffer> {
   // What was asked for last (a list, a file) is for another desktop's paste, not for one on this PC: the session showing this PC's
   // transfers leaves it to the session that pastes.
   bool relayed() const;
+  // Dropped on another desktop's window: from now on what is asked for is for that one, a list under way included, whose request is told
+  // once more so that the session here learns it.
+  void handOver();
   // The name the application shows for the desktop this copy was made in; it tells another desktop's session where a paste comes from.
   void madeIn(const std::string& desktop);
   std::string madeIn() const;
