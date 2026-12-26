@@ -69,7 +69,9 @@ App-Step 'dragConnect' {
   }
   $null = Wait-For 'the desktop in the size of the window' 30 { [ProbeDrag]::Width -lt 1010 }; Start-Sleep 3; Send-Back
   # This machine's own console would lie over what is dragged; the test picture has the corner above on the left.
-  Clear-View; $script:source = Open-Folder $desk 250 0 ([ProbeDrag]::Width - 250) ([int]([ProbeDrag]::Height * 0.55)); Start-Sleep 2; $map = Read-Map
+  Clear-View; $script:source = Open-Folder $desk 250 0 ([ProbeDrag]::Width - 250) ([int]([ProbeDrag]::Height * 0.55)); Start-Sleep 2
+  # The app sends the mouse once its picture was clicked (here on the bare desktop).
+  In-Second { Click 700 620; Start-Sleep -Milliseconds 600 }; $map = try { Read-Map } catch { Tell-Drags 'dragConnect'; throw }
   [ordered]@{ app = $said; desktop = "$([ProbeDrag]::Width)x$([ProbeDrag]::Height)"; map = $map }
 } -Needed
 Drag-Step 'dragFile' {
