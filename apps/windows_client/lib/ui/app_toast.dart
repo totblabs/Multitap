@@ -73,6 +73,22 @@ SnackBar appToast(
   );
 }
 
+/// How long a notice of [message] stays up: long enough to read slowly,
+/// never shorter than [minimum], at most
+/// 15 s unless [minimum] asks for more.
+Duration readingTime(String message, Duration minimum) {
+  final characters = message.replaceAll(RegExp(r'\s'), '').length;
+  final reading = math.min(15000, 1000 + 150 * characters);
+  return Duration(milliseconds: math.max(minimum.inMilliseconds, reading));
+}
+
+/// A notice of the desktop list. One of a few words has Flutter's own four
+/// seconds; two sentences were gone before they were read.
+SnackBar noticeBar(String message) => SnackBar(
+  duration: readingTime(message, const Duration(seconds: 4)),
+  content: KeepAllText(message),
+);
+
 /// Shows [message] as the product toast on the nearest [ScaffoldMessenger]
 /// (nothing when there is none, as in a bare test host).
 void showAppToast(

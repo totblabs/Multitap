@@ -176,6 +176,8 @@ AndroidRelease releaseAt(Uri url) => AndroidRelease(
   url: url,
 );
 
+/// The window 업데이트 opens; it is at work from its first frame, so nothing
+/// here settles.
 Future<void> openDialog(
   WidgetTester tester,
   AndroidUpdates updates,
@@ -204,7 +206,9 @@ Future<void> openDialog(
     ),
   );
   await tester.tap(find.text('open'));
-  await tester.pumpAndSettle();
+  for (var i = 0; i < 5; i++) {
+    await tester.pump(const Duration(milliseconds: 50));
+  }
 }
 
 void main() {
@@ -269,28 +273,30 @@ void main() {
     final updates = InstantUpdates(origin);
     final platform = DeferredPreparationPlatform();
     await openDialog(tester, updates, platform);
-    await tester.tap(find.byKey(const Key('android-update-install')));
-    await tester.pump();
     platform.permission.completeError(StateError('fake permission lookup'));
     await tester.pumpAndSettle();
-    expect(find.byKey(const Key('android-update-install')), findsOneWidget);
+    expect(find.byKey(const Key('android-update-again')), findsOneWidget);
     expect(find.textContaining('설치 권한이나 다운로드 위치를 확인하지 못했어요'), findsOneWidget);
     expect(updates.downloads, 0);
     platform.permission = Completer<bool>();
-    await tester.tap(find.byKey(const Key('android-update-install')));
+    await tester.tap(find.byKey(const Key('android-update-again')));
     await tester.pump();
     platform.permission.complete(false);
     await tester.pumpAndSettle();
     expect(find.byKey(const Key('android-update-permission')), findsOneWidget);
     expect(platform.calls.where((c) => c == 'canInstall'), hasLength(2));
   });
-  testWidgets('install locks synchronously before permission and directory '
+  testWidgets('a retry locks synchronously before permission and directory '
       'awaits and starts only one download', (tester) async {
     final updates = InstantUpdates(origin);
     final platform = DeferredPreparationPlatform();
     await openDialog(tester, updates, platform);
+    platform.permission.completeError(StateError('fake permission lookup'));
+    await tester.pumpAndSettle();
+    platform.permission = Completer<bool>();
+    platform.calls.clear();
     final pressed = tester
-        .widget<FilledButton>(find.byKey(const Key('android-update-install')))
+        .widget<FilledButton>(find.byKey(const Key('android-update-again')))
         .onPressed!;
     // Same rendered callback can be invoked twice before the next frame.
     pressed();
@@ -324,8 +330,6 @@ void main() {
     final updates = InstantUpdates(origin);
     final platform = DeferredPreparationPlatform();
     await openDialog(tester, updates, platform);
-    await tester.tap(find.byKey(const Key('android-update-install')));
-    await tester.pump();
     await tester.tap(find.byKey(const Key('android-update-cancel')));
     // Complete while the popped route is still mounted for its reverse animation.
     expect(
@@ -348,8 +352,6 @@ void main() {
         final updates = InstantUpdates(origin);
         final platform = DeferredPreparationPlatform();
         await openDialog(tester, updates, platform);
-        await tester.tap(find.byKey(const Key('android-update-install')));
-        await tester.pump();
         platform.permission.complete(true);
         await tester.pump();
         expect(platform.calls, ['canInstall', 'directory']);
@@ -756,19 +758,12 @@ void main() {
     });
   });
 
-  testWidgets('dialog shows version and changelog; install hands off', (
-    tester,
-  ) async {
+  testWidgets('dialog names both versions and hands off', (tester) async {
     final platform = FakePlatform();
     final updates = InstantUpdates(origin);
     await openDialog(tester, updates, platform);
     expect(find.text('새 버전 0.1.0-preview.5'), findsOneWidget);
     expect(find.textContaining('현재 0.1.0-preview.4'), findsOneWidget);
-    expect(platform.calls.where((c) => c.startsWith('install')), isEmpty);
-    await tester.tap(find.byKey(const Key('android-update-install')));
-    for (var i = 0; i < 5; i++) {
-      await tester.pump(const Duration(milliseconds: 50));
-    }
     // Handed off: Android's confirmation is on its way, and the instruction
     // comes when Android reports that it opened.
     expect(
@@ -790,33 +785,91 @@ void main() {
     platform.dir?.deleteSync(recursive: true);
   });
 
-  testWidgets('without the install permission it explains and opens settings', (
-    tester,
+  /// 업데이트 in the panel for a newer release; [updates] does the download.
+  Future<void> pressed(
+    WidgetTester tester,
+    InstantUpdates updates,
+    FakePlatform platform,
   ) async {
-    final platform = FakePlatform(allowed: false);
-    await openDialog(tester, InstantUpdates(origin), platform);
-    await tester.tap(find.byKey(const Key('android-update-install')));
-    await tester.pumpAndSettle();
-    expect(find.byKey(const Key('android-update-permission')), findsOneWidget);
-    expect(
-      platform.calls.contains('directory'),
-      isFalse,
-      reason: 'no download',
+    var readers = 0;
+    await tester.pumpWidget(
+      MaterialApp(
+        home: Scaffold(
+          body: AndroidUpdatePanel(
+            server: origin.host,
+            current: '0.1.0-preview.4',
+            updates: () => readers++ > 0
+                ? updates
+                : AndroidUpdates(
+                    origin,
+                    transport: catalog([
+                      apk('0.1.0-preview.5', 'arm64-v8a', changelog: '새 기능'),
+                    ]),
+                  ),
+            platform: platform,
+          ),
+        ),
+      ),
     );
-    await tester.tap(find.byKey(const Key('android-update-settings')));
+    await tester.pump();
+    await tester.runAsync(
+      () => Future<void>.delayed(const Duration(milliseconds: 100)),
+    );
     await tester.pumpAndSettle();
+    expect(platform.calls, isEmpty, reason: 'Opening the panel only reads.');
+    await tester.tap(find.byKey(const Key('android-update-panel-install')));
+    for (var i = 0; i < 8; i++) {
+      await tester.pump(const Duration(milliseconds: 50));
+    }
+  }
+
+  const handedOver = 'install:Multitap-0.1.0-preview.5-android-arm64-v8a.apk';
+
+  testWidgets(
+    '업데이트 in the panel is the one question: it downloads at once and hands over to Android',
+    (tester) async {
+      final updates = InstantUpdates(origin), platform = FakePlatform();
+      await pressed(tester, updates, platform);
+      expect(updates.downloads, 1);
+      expect(platform.calls, ['canInstall', 'directory', handedOver]);
+      expect(
+        find.byKey(const Key('android-update-opening-installer')),
+        findsOneWidget,
+      );
+      // The notes stay in the panel behind, once.
+      expect(find.text('새 기능'), findsOneWidget);
+      platform.dir?.deleteSync(recursive: true);
+    },
+  );
+
+  testWidgets('without the install permission it explains, opens the settings '
+      'and goes on by itself once installs are allowed', (tester) async {
+    final updates = InstantUpdates(origin);
+    final platform = FakePlatform(allowed: false);
+    await pressed(tester, updates, platform);
+    expect(find.byKey(const Key('android-update-permission')), findsOneWidget);
+    expect(platform.calls, ['canInstall'], reason: 'no download');
+    await tester.tap(find.byKey(const Key('android-update-settings')));
+    await tester.pump();
     expect(platform.calls.last, 'settings');
-    platform.allowed = true;
+    // Back without having allowed it: the way to the settings stays.
     tester.binding.handleAppLifecycleStateChanged(AppLifecycleState.resumed);
     await tester.pumpAndSettle();
-    expect(find.byKey(const Key('android-update-note')), findsOneWidget);
-    expect(find.byKey(const Key('android-update-install')), findsOneWidget);
+    expect(find.byKey(const Key('android-update-permission')), findsOneWidget);
+    expect(updates.downloads, 0);
+    platform.allowed = true;
+    tester.binding.handleAppLifecycleStateChanged(AppLifecycleState.resumed);
+    for (var i = 0; i < 8; i++) {
+      await tester.pump(const Duration(milliseconds: 50));
+    }
+    expect(updates.downloads, 1);
+    expect(platform.calls.last, handedOver);
+    platform.dir?.deleteSync(recursive: true);
   });
 
   testWidgets('a refused package shows the fixed reason', (tester) async {
     final platform = FakePlatform(installError: 'package_mismatch');
     await openDialog(tester, InstantUpdates(origin), platform);
-    await tester.tap(find.byKey(const Key('android-update-install')));
     await tester.pumpAndSettle();
     expect(find.text(androidUpdateMessage('package_mismatch')), findsOneWidget);
     expect(find.text('다시 시도'), findsOneWidget);
@@ -896,15 +949,22 @@ void main() {
         findsOneWidget,
       );
       expect(find.text('새 기능'), findsOneWidget);
-      await tester.tap(find.byKey(const Key('android-update-panel-install')));
-      await tester.pumpAndSettle();
-      expect(find.byKey(const Key('android-update-dialog')), findsOneWidget);
-      await tester.tap(find.byKey(const Key('android-update-later')));
-      await tester.pumpAndSettle();
-      // Nothing was downloaded: only the catalog was read.
+      // Until here only the catalog was read; the press asks for the file.
       expect(transport.requested.map((u) => u.path).toSet(), {
         '/api/v1/downloads',
       });
+      await tester.tap(find.byKey(const Key('android-update-panel-install')));
+      for (var i = 0; i < 5; i++) {
+        await tester.pump(const Duration(milliseconds: 50));
+      }
+      expect(find.byKey(const Key('android-update-dialog')), findsOneWidget);
+      expect(
+        transport.requested.last.path,
+        '/downloads/Multitap-0.1.0-preview.5-android-arm64-v8a.apk',
+      );
+      await tester.tap(find.byKey(const Key('android-update-cancel')));
+      await tester.pumpAndSettle();
+      expect(find.byKey(const Key('android-update-dialog')), findsNothing);
     },
   );
 

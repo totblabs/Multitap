@@ -56,6 +56,7 @@ DesktopMachine machineFromBroker(
     powerAction: task?.action,
     powerTaskStatus: task?.status,
     powerExitStatus: task?.exitStatus,
+    powerTaskAt: task?.checkedAt,
     vmState: desktop.vmState,
     vmStateReason: desktop.vmStateReason,
     vmStateRevision: desktop.vmStateRevision,

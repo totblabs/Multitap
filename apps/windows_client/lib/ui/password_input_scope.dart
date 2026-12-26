@@ -6,7 +6,10 @@ import 'package:flutter/services.dart';
 /// Disables Windows IME composition only while this password field is focused.
 /// It never filters, normalizes or rewrites the supplied password.
 class PasswordInputScope extends StatefulWidget {
-  const PasswordInputScope({super.key, required this.builder});
+  const PasswordInputScope({super.key, this.focusNode, required this.builder});
+
+  /// The field's node when its screen has one; the scope's own otherwise.
+  final FocusNode? focusNode;
   final Widget Function(FocusNode) builder;
 
   /// Forgets the mode last sent, so the next focus change sends it again.
@@ -62,7 +65,7 @@ class _PasswordFocus {
 }
 
 class _PasswordInputScopeState extends State<PasswordInputScope> {
-  final _focus = FocusNode();
+  late final _focus = widget.focusNode ?? FocusNode();
 
   @override
   void initState() {
@@ -75,7 +78,7 @@ class _PasswordInputScopeState extends State<PasswordInputScope> {
     // The node no longer counts. If its field held the focus, the field's
     // Focus has already cleared it on detach, so password mode goes off now.
     _PasswordFocus.remove(_focus);
-    _focus.dispose();
+    if (widget.focusNode == null) _focus.dispose();
     super.dispose();
   }
 

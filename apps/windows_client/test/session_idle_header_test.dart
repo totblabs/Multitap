@@ -195,7 +195,9 @@ void main() {
     await _show(t, state, size: const Size(360, 200), phone: true);
     final node = t.getSemantics(_key('session-idle-button'));
     final data = node.getSemanticsData();
-    expect(data.label, contains('자동 로그아웃 29:43'));
+    // Whole minutes, not a time that changes every second.
+    expect(data.label, contains('자동 로그아웃까지 30분'));
+    expect(data.label, isNot(contains('29:43')));
     expect(data.flagsCollection.isToggled, ui.Tristate.isTrue);
     expect(data.hasAction(ui.SemanticsAction.tap), isTrue);
     expect(node.rect.size, const Size(328, 48));

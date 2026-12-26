@@ -5,7 +5,7 @@
 import { el, icon, button, stateDot, panel, facts, emptyState, loadingState, errorState, select, disable, tally, listHead, queryBox, queryField, queryText, board, detailWindow } from './dom.js';
 import { vmOrder, desktopKind, desktopLabel } from './desktops.js';
 import { vmSearchText, messages } from './labels.js';
-import { accountOwner, accountCurrent, requireAccountOwner, savedPermissions, sharingSentence, presetButtons, sharingSwitches, savedMark, saveUserSharing, removeAssignment, presetChoices, presetValue, assignable } from './permissions.js';
+import { accountOwner, accountCurrent, requireAccountOwner, savedPermissions, sharingSentence, presetButtons, sharingSwitches, savedMark, saveUserSharing, removeAssignment, presetChoices, presetValue, assignable, awaitsCheck } from './permissions.js';
 import { collect, logBoard } from './timeline.js';
 import { localPc, registeredHostIds } from './hosts.js';
 import { openLog } from './monitor.js';
@@ -41,7 +41,7 @@ export function userForm(ctx, user = null) {
   ];
   ctx.modal(user ? t('users.11') : t('common.139'), fields, async input => {
     const action = ctx.pageAction('user-form');
-    if (user) { await ctx.change(target.path, 'PUT', { ...input, expectedAccountId: target.expectedAccountId }); action.check(); await ctx.refresh(); action.check(); return; }
+    if (user) { await ctx.change(target.path, 'PUT', { ...input, expectedAccountId: target.expectedAccountId }); action.check(); await ctx.refresh({ sync: false }); action.check(); return; }
     await ctx.api('/users', 'POST', input); action.check(); await ctx.refresh(); action.check();
     // The new account's window opens next, on 데스크톱, so its desktops can be assigned right away.
     const made = findUser(ctx, input.username);
@@ -68,7 +68,7 @@ async function enableForm(ctx, user) {
   if (ctx.state.ui.accountEnabling) return;
   const ui = ctx.state.ui, action = ctx.pageAction('account-enable');
   ui.accountEnabling = true; ctx.render();
-  try { await ctx.change(target.path + '/enabled', 'PUT', { enabled: true, expectedAccountId: target.expectedAccountId }, t('users.23', { username: target.username })); action.check(); await ctx.refresh(); action.check(); }
+  try { await ctx.change(target.path + '/enabled', 'PUT', { enabled: true, expectedAccountId: target.expectedAccountId }, t('users.23', { username: target.username })); action.check(); await ctx.refresh({ sync: false }); action.check(); }
   catch (error) { if (action.current()) ctx.notice(error.message, true); }
   finally { if (action.current()) { ui.accountEnabling = false; if (ctx.state.user) ctx.render(); } }
 }
@@ -132,9 +132,10 @@ export function list(ctx) { return [pageHead(ctx), accountList(ctx)]; }
 // 데스크톱 배정: the registered desktops this account does not have yet. The
 // choice is saved at once and each new one starts with nothing shared.
 function assignDesktops(ctx, user) {
-  if (ctx.state.assignmentSaving || ctx.state.pveBusy) return;
+  if (ctx.state.assignmentSaving) return;
   let owner;
   try { owner = requireAccountOwner(ctx, user); } catch (error) { ctx.notice(error.message, true); return; }
+  if (awaitsCheck(ctx, owner.username)) return;
   if (!registeredHostIds(ctx)) { ctx.notice(messages.host_identity_required, true); return; }
   const has = new Set(ctx.state.data.assignments.filter(a => a.username === owner.username).map(a => a.desktop_id));
   const choices = assignable(ctx).filter(d => !has.has(d.id)).sort(assignmentOrder);
@@ -155,7 +156,7 @@ function assignDesktops(ctx, user) {
     ctx.state.assignmentSaving = true;
     try {
       const result = await ctx.api('/assignments/batch', 'PUT', { username: current.username, expectedAccountId: current.id, desktopIds: [...new Set([...saved, ...picked])] });
-      action.check(); await ctx.refresh(); action.check();
+      action.check(); await ctx.refresh({ sync: false }); action.check();
       ctx.notice(t('users.55', { username: current.username, value: result.added ?? picked.length }));
     } finally { if (action.current()) { ctx.state.assignmentSaving = false; if (ctx.state.user) ctx.render(); } }
   }, { save: t('common.35'), reload: false, description: t('common.48') });
@@ -173,7 +174,7 @@ function desktopsPanel(ctx, user) {
   const available = new Map(assignable(ctx).map(d => [d.id, d]));
   const assigned = ctx.state.data.assignments.filter(a => a.username === owner.username && available.has(a.desktop_id)).map(a => available.get(a.desktop_id)).sort(assignmentOrder);
   const current = accountCurrent(ctx, owner);
-  const locked = ctx.state.assignmentSaving ? t('users.57') : ctx.state.pveBusy ? t('common.149') : user.disabled ? t('common.51') : !current ? messages.account_identity_changed : null;
+  const locked = ctx.state.assignmentSaving ? t('users.57') : awaitsCheck(ctx, owner.username) ? t('common.149') : user.disabled ? t('common.51') : !current ? messages.account_identity_changed : null;
   const ui = ctx.state.ui, live = new Set(liveSessions(ctx, user).map(s => s.desktopId));
   const rows = assigned.map(d => {
     const key = `${owner.id}:${d.id}`, open = ui.sharingOpen === key, value = savedPermissions(ctx, owner, d.id);
@@ -221,7 +222,7 @@ function accountWindow(ctx, user) {
     // The name alone; what it is (관리자, the account signed in here) and its memo stand after it as plain text.
     title: user.username,
     sub: [user.role === 'admin' ? roleText(user) : null, self ? t('users.75') : null, user.notes ? user.notes.split('\n')[0] : null].filter(Boolean).join(' · '), subTitle: [liveNames.length ? t('users.76', { join: liveNames.join(', ') }) : null, user.notes || null].filter(Boolean).join('\n') || null,
-    // While Proxmox is read the sharing and assignment buttons are off: the window says why, as a desktop's does.
+    // The window says that Proxmox is being read, as a desktop's does: a desktop may still join its list or leave it.
     badges: [state, ctx.state.pveBusy ? el('small', { class: 'win-busy', role: 'status' }, t('desktops.105')) : null],
     tabs: [{ key: 'info', label: t('common.78'), nodes: info }, { key: 'desktops', label: t('common.5'), count: assignmentCount(ctx, user), nodes: desktopsPanel(ctx, user) }, { key: 'records', label: t('common.79'), nodes: [recent, activity] }],
     // Plain buttons, 삭제 first (as in the desktop window).

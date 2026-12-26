@@ -53,6 +53,7 @@ import '../data/initial_viewport.dart';
 import '../data/initial_viewport_entry.dart';
 import '../data/product_log.dart';
 import '../data/launcher_memory.dart';
+import '../data/session_bar_memory.dart';
 import '../data/session_guide_memory.dart';
 import '../data/relative_mouse.dart';
 import '../data/usb_game_mouse.dart';
@@ -258,8 +259,9 @@ class RemoteView extends StatefulWidget {
   final Future<void> Function()? onEndConsoles;
   final String? takeoverServer;
 
-  /// This PC's local memory (session windows only): an earlier client's
-  /// "마우스 가두기" choice is dropped from it, never read.
+  /// This PC's local memory (session windows only): how the session bar was
+  /// left. An earlier client's "마우스 가두기" choice is dropped from it, never
+  /// read.
   final LauncherMemory? pointerMemory;
   final Future<RemoteSession> Function() load;
   final Future<RemoteSession> Function(StreamOptions options)? onReconnect;
@@ -2558,6 +2560,16 @@ class _RemoteViewState extends State<RemoteView>
   }
 
   bool _settingsMenuOpen = false;
+
+  /// The bar as this account leaves it on this server.
+  SessionBarMemory? get _barMemory {
+    final memory = widget.pointerMemory;
+    return memory is SessionBarMemoryProvider
+        ? (memory as SessionBarMemoryProvider).sessionBar(
+            widget.guideAccountKey,
+          )
+        : null;
+  }
 
   /// The session bar itself (its 바 열어 두기 lives in the 설정 panel).
   SessionToolbarState? get _toolbar {
@@ -5832,6 +5844,7 @@ class _RemoteViewState extends State<RemoteView>
                       valueListenable: _pictureHeld,
                       builder: (context, held, _) => SessionToolbar(
                         key: _toolbarKey,
+                        memory: _barMemory,
                         // 마우스 잠금 holds the pointer in the picture, over the
                         // bar's grip too: the bar is reached after the key.
                         pointerHeld: held || _relativeCapturing,

@@ -1,9 +1,8 @@
-import 'dart:math' as math;
-
 import 'package:flutter/material.dart';
 
 import '../ui/session_menu.dart' show SessionChrome;
 import '../ui/app_theme.dart' show uiText;
+import '../ui/app_toast.dart' show readingTime;
 import '../ui/korean_text.dart';
 
 /// How long a notice of [message] stays up: long enough to read slowly,
@@ -12,11 +11,7 @@ import '../ui/korean_text.dart';
 Duration androidNoticeDuration(
   String message, [
   Duration minimum = const Duration(seconds: 3),
-]) {
-  final characters = message.replaceAll(RegExp(r'\s'), '').length;
-  final reading = math.min(15000, 1000 + 150 * characters);
-  return Duration(milliseconds: math.max(minimum.inMilliseconds, reading));
-}
+]) => readingTime(message, minimum);
 
 /// A remote-view message never owns the picture's pointer. Only its explicit
 /// action button participates in hit testing, including at enlarged text sizes.

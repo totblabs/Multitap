@@ -72,6 +72,15 @@ class VmResources {
     return (used / total).clamp(0.0, 1.0);
   }
 
+  /// When it was started (a PC: started or woke), by the broker's clock like
+  /// [checkedAt]. Null without an uptime.
+  DateTime? get startedAt {
+    final seconds = uptimeSeconds;
+    return seconds == null
+        ? null
+        : checkedAt?.subtract(Duration(seconds: seconds));
+  }
+
   /// How long the VM has run by [now]: the reported uptime plus the time
   /// since this sample arrived. Null while stale or without an uptime.
   Duration? uptimeAt(DateTime now) {

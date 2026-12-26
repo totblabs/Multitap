@@ -408,7 +408,6 @@ void main() {
   group('APK update', () {
     Future<void> start(WidgetTester t, updates.FakePlatform platform) async {
       await updates.openDialog(t, updates.InstantUpdates(updates.origin), platform);
-      await t.tap(find.byKey(const Key('android-update-install')));
       await _frames(t);
     }
 

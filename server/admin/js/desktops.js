@@ -6,7 +6,7 @@
 import { el, icon, button, stateDot, panel, facts, emptyState, loadingState, errorState, date, relative, timeTag, sinceText, disable, tally, listHead, queryBox, queryField, queryText, board, select, detailWindow } from './dom.js';
 import { osNames, powerNames, vmTags, vmPool, tagsHint, vmSearchText, messages, hostUpdateLabels } from './labels.js';
 import { hostCell, hostUpdateButton, hostUpdateView, hostUpdateFailed, hostUpdateDetail, hostUpdateEligible, hostUpdateAll, hostUpdateAllLabel, hostBatchPanel, enrollmentGuide, requestCards, displayPanel, devicePanel, enrolledHost, hostConnected, hostVersion, consoleState, localPc, registeredHostIds, validHostId, desktopStatus, statusOrder, renamePc } from './hosts.js';
-import { accountOwner, accountCurrent, requireAccountOwner, savedPermissions, sharingSentence, sharingName, sharingControl, saveDesktopSharing, removeAssignment, presetChoices, presetValue, assignable } from './permissions.js';
+import { accountOwner, accountCurrent, requireAccountOwner, savedPermissions, sharingSentence, sharingName, sharingControl, saveDesktopSharing, removeAssignment, presetChoices, presetValue, assignable, awaitsCheck } from './permissions.js';
 import { collect, logBoard, desktopHostList } from './timeline.js';
 import { sessionHeadline, metricRow, sessionDetail } from './perf.js';
 import { openLog } from './monitor.js';
@@ -124,7 +124,7 @@ export function desktopForm(ctx, desktop) {
 // One more account for this desktop. Saved at once; the new assignment starts
 // with nothing shared.
 export function assignDesktopUser(ctx, desktop) {
-  if (ctx.state.assignmentSaving || ctx.state.pveBusy || !desktop || desktop.kind === 'pc' && !localPc(desktop)) return;
+  if (ctx.state.assignmentSaving || !desktop || desktop.kind === 'pc' && !localPc(desktop)) return;
   if (!registeredHostIds(ctx)?.has(desktop.id)) { ctx.notice(messages.host_not_registered, true); return; }
   const assigned = new Set(ctx.state.data.assignments.filter(row => row.desktop_id === desktop.id).map(row => row.username));
   const users = ctx.state.data.users.filter(user => !user.disabled && !assigned.has(user.username));
@@ -141,6 +141,7 @@ export function assignDesktopUser(ctx, desktop) {
     if (!selectedOwner) throw new Error(messages.account_identity_changed);
     const user = requireAccountOwner(ctx, selectedOwner), target = ctx.desktopById(desktop.id);
     if (!target || !registeredHostIds(ctx)?.has(target.id) || target.kind === 'pc' && !localPc(target)) throw new Error(messages.host_not_registered);
+    if (awaitsCheck(ctx, user.username)) throw new Error(t('common.149'));
     const saved = new Set(ctx.state.data.assignments.filter(row => row.username === user.username).map(row => row.desktop_id));
     const available = new Set(assignable(ctx).map(d => d.id));
     const desktopIds = [...new Set([...saved].filter(id => available.has(id)).concat(desktop.id))];
@@ -149,7 +150,7 @@ export function assignDesktopUser(ctx, desktop) {
     try {
       const result = await ctx.api('/assignments/batch', 'PUT', { username: user.username, expectedAccountId: user.id, desktopIds });
       action.check();
-      await ctx.refresh(); action.check(); ctx.notice(result.added === 0 ? t('desktops.32') : t('desktops.33', { username: user.username, name: desktop.name }));
+      await ctx.refresh({ sync: false }); action.check(); ctx.notice(result.added === 0 ? t('desktops.32') : t('desktops.33', { username: user.username, name: desktop.name }));
     } finally { if (action.current()) { ctx.state.assignmentSaving = false; ctx.render(); } }
   }, { save: t('common.35'), reload: false, description: t('common.48') });
 }
@@ -157,7 +158,7 @@ export function assignDesktopUser(ctx, desktop) {
 // 쓰는 사람: the accounts of one desktop, each with its sharing as one named
 // choice. A change is saved at once (permissions.js saveDesktopSharing).
 function peoplePanel(ctx, desktop) {
-  const locked = ctx.state.assignmentSaving || ctx.state.pveBusy, busy = locked ? t('desktops.34') : null;
+  const busy = ctx.state.assignmentSaving ? t('users.57') : null;
   const rows = ctx.state.data.assignments.filter(a => a.desktop_id === desktop.id).map(a => {
     const user = ctx.userByName(a.username); let owner = null;
     try { owner = accountOwner(user); } catch { /* an account without a usable identity stays read-only */ }
@@ -175,7 +176,7 @@ function peoplePanel(ctx, desktop) {
           el('small', {}, t('desktops.35', { sharingName: sharingName(value) }), sharingName(value) === t('common.50') ? ` · ${sharingSentence(value)}` : null)),
         el('div', { class: 'row-actions' },
           disable(button(open ? t('common.31') : t('desktops.36'), toggle, 'quiet small', null, { 'aria-expanded': String(open), 'data-focus': 'share-toggle:' + key }), busy ?? (row.editable ? null : row.user?.disabled ? t('common.51') : messages.account_identity_changed)),
-          disable(button(t('common.52'), () => removeAssignment(ctx, row.owner, desktop), 'quiet small', null, { 'aria-label': t('common.53', { name: row.name }) }), busy ?? (row.user?.disabled ? t('common.51') : row.owner && accountCurrent(ctx, row.owner) ? null : messages.account_identity_changed)))),
+          disable(button(t('common.52'), () => removeAssignment(ctx, row.owner, desktop), 'quiet small', null, { 'aria-label': t('common.53', { name: row.name }) }), busy ?? (row.user?.disabled ? t('common.51') : awaitsCheck(ctx, row.name) ? t('common.149') : row.owner && accountCurrent(ctx, row.owner) ? null : messages.account_identity_changed)))),
       open ? sharingControl(ctx, { owner: row.owner, desktop, value, locked: busy, save: next => saveDesktopSharing(ctx, desktop, [{ owner: row.owner, value: next }]) }) : null);
   });
   // The same choice for everyone here, in one atomic request.
@@ -244,9 +245,10 @@ function consoleLink(ctx, desktop, cls = 'primary') {
 }
 
 // A problem the operator has to act on, as one plain bordered line above the form table: nobody can connect
-// (with why), or the last Host update did not install (with 다시 시도). Nothing when all is well: the form table
-// says the state. The action that fixes a desktop nobody can reach is the main button of the window's bar.
-const silentViewer = (ctx, desktop, status) => status.key === 'bad' && !['reboot', 'recovery'].includes(status.cause) ? consoleLink(ctx, desktop) : null;
+// (with why), Proxmox did not tell the power of a desktop without a Host (and its reason), or the last Host update
+// did not install (with 다시 시도). Nothing when all is well: the form table says the state. The action that fixes a
+// desktop nobody can reach is the main button of the window's bar.
+const silentViewer = (ctx, desktop, status) => status.cause === 'silent' ? consoleLink(ctx, desktop) : null;
 function problemLines(ctx, desktop, status) {
   const line = (title, text, action = null, extra = {}) => el('div', { class: 'dt-alert', role: 'alert', ...extra }, el('strong', {}, title), text ? el('span', {}, text) : null, action);
   const lines = [];
@@ -254,8 +256,11 @@ function problemLines(ctx, desktop, status) {
     const host = status.state.host;
     lines.push(status.cause === 'reboot' ? line(t('common.54'), t('desktops.51'))
       : status.cause === 'recovery' ? line(t('common.55'), t('desktops.53'))
+      : status.cause === 'missing' ? line(t('desktops.55'), t('desktops.vmMissing'))
+      : status.cause === 'replaced' ? line(t('desktops.55'), t('desktops.vmReplaced', { vmid: desktop.pve_vmid }))
         : line(t('desktops.55'), t('desktops.57', { value: host?.lastSeenAt ? t('desktops.56', { relative: relative(host.lastSeenAt) }) : '' })));
   }
+  if (status.key === 'check') lines.push(line(t('desktops.55'), [t('desktops.80'), messages[desktop.pve_power_error]].filter(Boolean).join(' '), null, { class: 'dt-alert is-check' }));
   const view = hostUpdateView(ctx, desktop);
   if (hostUpdateFailed(view)) {
     const operation = view.operation, detail = hostUpdateDetail(operation);
@@ -276,7 +281,8 @@ function detailActions(ctx, desktop, status) {
   if (localPc(desktop)) return [remove, edit, update, announce];
   const power = desktop.pve_power_status, viewer = silentViewer(ctx, desktop, status);
   const asked = status.key === 'off' ? 'start' : status.key === 'bad' && !viewer ? 'reboot' : null;
-  const actions = power === 'stopped' ? ['start'] : power === 'running' ? ['reboot', 'shutdown'] : ['start', 'reboot', 'shutdown'];
+  // A VM that is not there has no power to turn on or off.
+  const actions = ['missing', 'replaced'].includes(status.cause) ? [] : power === 'stopped' ? ['start'] : power === 'running' ? ['reboot', 'shutdown'] : ['start', 'reboot', 'shutdown'];
   return [remove, edit, update, viewer, ...actions.map(action => powerButton(ctx, desktop, action, action === asked ? 'primary' : 'secondary')), announce];
 }
 // 삭제: one desktop from its window's bar, or the checked ones of the list (선택 삭제).
@@ -433,7 +439,7 @@ function desktopWindow(ctx, desktop, status) {
     actions: acts.filter(node => node !== main), main });
 }
 
-const filters = ['all', 'bad', 'live', 'ok', 'off', 'update'];
+const filters = ['all', 'bad', 'check', 'live', 'ok', 'off', 'update'];
 // What the list shows: one state (or the desktops with a Host update), a search text, and whether it is grouped.
 const listUi = ctx => {
   const ui = ctx.state.ui.desktops ??= { query: '', filter: 'all', byNode: false };
@@ -457,7 +463,7 @@ function listBase(ctx) {
   return ctx.state.data.desktops.filter(d => ids?.has(d.id) && (localPc(d) || d.kind !== 'pc'));
 }
 const needsUpdate = (ctx, d) => !!hostUpdateView(ctx, d)?.available;
-// Problems first, then connected, available and off; VMs by number, then PCs by name.
+// Problems first (nobody can connect, then not known), then connected, available and off; VMs by number, then PCs by name.
 function listRows(ctx) {
   const ui = listUi(ctx), query = ui.query.trim().toLowerCase();
   return listBase(ctx).map(d => ({ d, status: desktopStatus(ctx, d) }))
@@ -511,7 +517,10 @@ function page(ctx, route) {
   const change = values => { ui.draft = { ...listDraft(ctx), ...values }; };
   const apply = (refocus = { key: 'query-apply' }) => { const next = listDraft(ctx); ui.filter = next.filter; ui.query = next.query; ui.draft = null; ctx.render({ refocus }); };
   const clear = () => { ui.query = ''; ui.filter = 'all'; ui.draft = null; ctx.render(); };
-  const states = [['all', t('desktops.113', { enrolledCount: enrolled.length })], ['bad', t('desktops.114', { count: count('bad') })], ['live', t('desktops.115', { count: count('live') })], ['ok', t('desktops.116', { count: count('ok') })], ['off', t('desktops.117', { count: count('off') })],
+  // 확인 필요 is a condition and a number only while there is such a desktop.
+  const unknown = count('check');
+  const states = [['all', t('desktops.113', { enrolledCount: enrolled.length })], ['bad', t('desktops.114', { count: count('bad') })],
+    ...(unknown || [ui.filter, draft.filter].includes('check') ? [['check', t('desktops.check', { count: unknown })]] : []), ['live', t('desktops.115', { count: count('live') })], ['ok', t('desktops.116', { count: count('ok') })], ['off', t('desktops.117', { count: count('off') })],
     ...(eligible.length || [ui.filter, draft.filter].includes('update') ? [['update', t('desktops.118', { eligibleCount: eligible.length })]] : [])];
   const query = queryBox(t('desktops.120'), [
     queryField(t('common.61'), select(t('common.61'), states, draft.filter, value => change({ filter: value }), { attrs: { 'data-focus': 'desktops-state' } })),
@@ -557,7 +566,7 @@ function page(ctx, route) {
   const narrowed = rows.length !== enrolled.length;
   const deleteSelected = disable(button(chosen.size ? t('desktops.deleteSelectedCount', { count: chosen.size }) : t('desktops.deleteSelected'), () => deleteDesktops(ctx, rows.filter(({ d }) => chosen.has(d.id)).map(({ d }) => d)), 'danger', 'trash', { 'data-focus': 'desktops-delete-selected' }),
     chosen.size ? null : t('desktops.deleteSelectedHint'));
-  const head = listHead(tally([[t('common.92'), enrolled.length, t('common.93')], [t('common.94'), count('bad'), '', count('bad') ? 'bad' : ''], [t('common.49'), count('live')], [t('common.95'), count('ok')], [t('common.96'), count('off')]],
+  const head = listHead(tally([[t('common.92'), enrolled.length, t('common.93')], [t('common.94'), count('bad'), '', count('bad') ? 'bad' : ''], unknown ? [t('common.17'), unknown] : null, [t('common.49'), count('live')], [t('common.95'), count('ok')], [t('common.96'), count('off')]],
       narrowed ? el('small', { class: 'vm-list-caption' }, t('common.97'), el('span', {}, t('desktops.127', { rowsCount: rows.length, enrolledCount: enrolled.length }))) : enrolled.length ? el('small', {}, t('desktops.128')) : null),
     [el('label', { class: 'switch-label' }, t('desktops.129'), el('input', { type: 'checkbox', role: 'switch', class: 'switch-input', checked: ui.byNode, 'data-focus': 'desktops-by-node', onchange: event => { ui.byNode = event.target.checked === true; ctx.render(); } }), el('span', { class: 'switch-track', 'aria-hidden': 'true' })),
       deleteSelected, refresh, addButton]);

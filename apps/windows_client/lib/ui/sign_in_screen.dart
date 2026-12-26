@@ -13,6 +13,7 @@ import 'app_form.dart';
 import 'app_theme.dart';
 import 'app_toast.dart';
 import 'components.dart';
+import 'keyboard_start.dart';
 import 'server_settings_dialog.dart';
 import 'password_input_scope.dart';
 import 'korean_text.dart';
@@ -78,7 +79,7 @@ class SignInScreen extends StatefulWidget {
 class _SignInScreenState extends State<SignInScreen> {
   final _id = TextEditingController();
   final _password = TextEditingController();
-  final _idFocus = FocusNode();
+  final _idFocus = FocusNode(), _passwordFocus = FocusNode();
   bool _idFocused = false;
   bool _rememberPassword = false;
   bool _submitting = false;
@@ -95,6 +96,9 @@ class _SignInScreenState extends State<SignInScreen> {
   bool _unreachable = false;
   int _editRevision = 0;
   int _loadSequence = 0;
+
+  /// The saved ID was read, or could not be: it says where typing starts.
+  bool _restored = false;
   String? _memoryError;
   Future<void> _memoryWrites = Future<void>.value();
 
@@ -162,6 +166,7 @@ class _SignInScreenState extends State<SignInScreen> {
     final sequence = ++_loadSequence;
     final revision = _editRevision;
     final origin = widget.serverOrigin;
+    _restored = false;
     if (origin == null) return;
     try {
       await _memoryWrites;
@@ -184,6 +189,10 @@ class _SignInScreenState extends State<SignInScreen> {
     } catch (_) {
       if (mounted && sequence == _loadSequence && revision == _editRevision) {
         setState(() => _memoryError = l10n.couldntLoadSavedSignInfo);
+      }
+    } finally {
+      if (mounted && sequence == _loadSequence) {
+        setState(() => _restored = true);
       }
     }
   }
@@ -340,13 +349,25 @@ class _SignInScreenState extends State<SignInScreen> {
   void dispose() {
     _editRevision++;
     _idFocus.dispose();
+    _passwordFocus.dispose();
     _id.dispose();
     _password.dispose();
     super.dispose();
   }
 
+  /// The field typing starts in; none while there is nothing to type into.
+  FocusNode? get _startField =>
+      !_restored || _serverOpen || widget.busy || _submitting
+      ? null
+      : _id.text.isEmpty
+      ? _idFocus
+      : _passwordFocus;
+
   @override
-  Widget build(BuildContext context) => Scaffold(
+  Widget build(BuildContext context) =>
+      KeyboardStart(node: _startField, child: _screen(context));
+
+  Widget _screen(BuildContext context) => Scaffold(
     body: SceneBackground(
       child: SafeArea(
         child: LayoutBuilder(
@@ -700,6 +721,7 @@ class _SignInScreenState extends State<SignInScreen> {
       ),
       SizedBox(height: compact ? 8 : 10),
       PasswordInputScope(
+        focusNode: _passwordFocus,
         builder: (focus) => TextField(
           key: const Key('sign-in-password'),
           focusNode: focus,

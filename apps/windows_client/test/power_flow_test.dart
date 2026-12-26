@@ -5,6 +5,7 @@ import 'dart:async';
 
 import 'package:multitap_client/app.dart';
 import 'package:multitap_client/data/broker_api.dart';
+import 'package:multitap_client/models/desktop_organize.dart';
 import 'package:multitap_client/models/stream_options.dart';
 import 'package:multitap_client/ui/workspace_shell.dart';
 
@@ -193,6 +194,84 @@ class ForcedStopBroker extends PowerBroker {
         exitStatus: 'OK',
       ),
     );
+  }
+}
+
+/// A broker whose list carries this account's last power task with its end
+/// until the next one, as the server does.
+class ReportingBroker extends PowerBroker {
+  ReportingBroker({required this.running, required this.exit});
+
+  /// The desktop runs with its Host connected, or is off.
+  bool running;
+
+  /// How the next task ends.
+  String exit;
+  BrokerPowerTask? task;
+  DateTime? lastUsedAt;
+  static final ended = DateTime.utc(2026, 12, 27, 3);
+
+  BrokerPowerSnapshot get _power => BrokerPowerSnapshot(
+    state: running ? 'running' : 'stopped',
+    stale: false,
+    checkedAt: ended,
+  );
+
+  BrokerPowerTask _task(String status, [String? exitStatus]) =>
+      BrokerPowerTask(
+        id: taskId,
+        desktopId: 'qa-vm',
+        action: action!,
+        status: status,
+        exitStatus: exitStatus,
+        checkedAt: ended,
+      );
+
+  @override
+  Future<List<BrokerDesktop>> desktops(String token) async => [
+    BrokerDesktop(
+      id: 'qa-vm',
+      name: 'QA VM',
+      kind: 'vm',
+      description: '',
+      os: 'Windows',
+      status: running ? 'ready' : 'host_offline',
+      canConnect: running,
+      hostConnected: running,
+      virtualMonitorControl: true,
+      display: const VirtualDisplayState(
+        supported: true,
+        activeCount: 1,
+        stale: false,
+      ),
+      monitors: const [
+        RemoteMonitor(id: '0', width: 1920, height: 1080, primary: true),
+      ],
+      power: _power,
+      powerTask: task,
+      organize: DesktopOrganize(supported: true, lastUsedAt: lastUsedAt),
+    ),
+  ];
+
+  @override
+  Future<BrokerPowerResult> requestPower(
+    String token,
+    String id,
+    String action,
+  ) async {
+    submitted++;
+    this.action = action;
+    return BrokerPowerResult(power: _power, task: _task('submitted'));
+  }
+
+  @override
+  Future<BrokerPowerResult> power(
+    String token,
+    String id, {
+    String? taskId,
+  }) async {
+    if (exit == 'OK') running = action == 'start';
+    return BrokerPowerResult(power: _power, task: task = _task('stopped', exit));
   }
 }
 
@@ -606,6 +685,106 @@ void main() {
       await failed;
       expect(api.submitted, 1);
       expect(api.polls, 1);
+    },
+  );
+
+  // The second line of the desktop's card, and what 자세히 says of its power.
+  String line(WidgetTester tester) =>
+      tester.widget<Text>(find.byKey(const Key('status-detail-qa-vm'))).data!;
+  final link = find.byKey(const Key('stream-state-qa-vm'));
+  Future<String> reason(WidgetTester tester) async {
+    await tester.tap(link);
+    await pumpWork(tester);
+    final said = tester
+        .widget<Text>(find.byKey(const Key('readiness-detail-0')))
+        .data!;
+    await tester.tap(find.byKey(const Key('close-readiness')));
+    await pumpWork(tester);
+    return said;
+  }
+
+  testWidgets(
+    'A 켜기 that failed is told for as long as it takes to read, and stays on the card with its reason until the next one',
+    (tester) async {
+      final api = ReportingBroker(
+        running: false,
+        exit: 'VM is locked (backup)',
+      );
+      await login(tester, api);
+      const usual = '‘켜기’를 누르면 데스크톱이 켜져요.';
+      expect(line(tester), usual);
+      expect(link, findsNothing, reason: 'Nothing failed, nothing new.');
+
+      Future<void> start() async {
+        await tester.tap(find.byKey(const Key('start-qa-vm')));
+        await pumpWork(tester);
+        await tester.tap(find.byKey(const Key('confirm-power-start-qa-vm')));
+        await tester.pump();
+        expect(find.text('켜지 못했어요'), findsNothing);
+        await tester.pump(const Duration(seconds: 1));
+        await pumpWork(tester);
+      }
+
+      await start();
+      final notice = find.descendant(
+        of: find.byType(SnackBar),
+        matching: find.textContaining('전원 작업을 끝내지 못했어요.'),
+      );
+      expect(notice, findsOneWidget);
+      // Two sentences: more than the four seconds of a short one.
+      await tester.pump(const Duration(seconds: 5));
+      await pumpWork(tester);
+      expect(notice, findsOneWidget);
+      await tester.pump(const Duration(seconds: 4));
+      await pumpWork(tester);
+      expect(notice, findsNothing);
+
+      expect(line(tester), '켜지 못했어요');
+      expect(
+        await reason(tester),
+        '켜지 못했어요\n계속되면 관리자에게 알려 주세요.\n'
+        'Proxmox: VM is locked (backup)',
+      );
+
+      api.exit = 'OK';
+      await start();
+      expect(api.submitted, 2);
+      expect(find.text('켜지 못했어요'), findsNothing);
+      expect(link, findsNothing);
+    },
+  );
+  testWidgets(
+    'A 종료 Windows did not follow stays on the ready card with its reason until the desktop is used again',
+    (tester) async {
+      final api = ReportingBroker(
+        running: true,
+        exit: 'VM quit/powerdown failed - got timeout',
+      );
+      await login(tester, api);
+      final usual = line(tester);
+      expect(usual, startsWith('기본 연결:'));
+      expect(link, findsNothing);
+      await tester.tap(find.byKey(const Key('desktop-power-qa-vm')));
+      await pumpWork(tester);
+      await tester.tap(find.byKey(const Key('power-shutdown-qa-vm')));
+      await pumpWork(tester);
+      await tester.tap(find.byKey(const Key('confirm-power-shutdown-qa-vm')));
+      await tester.pump(const Duration(seconds: 1));
+      await pumpWork(tester);
+      expect(api.action, 'shutdown');
+
+      expect(line(tester), '종료하지 못했어요');
+      expect(
+        await reason(tester),
+        'Windows가 꺼지지 않아서 아직 켜져 있어요.\n'
+        '멈춘 것 같으면 전원 메뉴에서 정지를 누르세요.',
+      );
+
+      api.lastUsedAt = ReportingBroker.ended.add(const Duration(minutes: 5));
+      tester.widget<WorkspaceShell>(find.byType(WorkspaceShell)).onRefresh();
+      await pumpWork(tester);
+      expect(line(tester), usual);
+      expect(link, findsNothing);
     },
   );
 }

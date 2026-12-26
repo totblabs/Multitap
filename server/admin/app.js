@@ -71,7 +71,7 @@ function pageAction(key) {
 // `group` names the sidebar heading a page stands under (the first crumb).
 const pageDefs = {
   overview: { title: t('common.1'), render: overview.render, needs: () => ['sessions', 'hosts', 'clientDiagnostics', 'hostRequests', 'resources', ...(state.data && !state.data.assignments?.length ? ['serverAccess'] : [])] },
-  log: { title: t('common.2'), render: monitor.log, needs: route => monitor.logNeeds(route) },
+  log: { title: t('common.2'), render: monitor.log, needs: route => monitor.logNeeds(ctx, route) },
   monitoring: { title: t('common.3'), render: usage.render, needs: route => usage.usageNeeds(ctx, route) },
   // 공지 (js/notices.js). The pages whose operations end every connection also read `notices`: 먼저 알리기
   // needs to know whether anybody is signed in (never during the first setup, which has no such read).
@@ -105,6 +105,8 @@ const resourceDefs = {
   clientDiagnostics: { path: () => '/client-diagnostics', valid: v => Array.isArray(v?.events) },
   clientDiagnosticsVm: { path: id => '/desktops/' + encodeURIComponent(id) + '/client-diagnostics', valid: v => Array.isArray(v?.events) },
   streamStats: { path: () => '/stream-stats', valid: v => Array.isArray(v?.sessions) },
+  // 기록 › 관리 작업 (js/monitor.js): the id is the rest of the path, a range of time and a page.
+  audit: { path: id => '/audit/' + id, valid: v => Array.isArray(v?.audit) && typeof v.more === 'boolean', maxAge: 20000 },
   // 모니터링 (js/usage.js): the id is the rest of the path, e.g. usageSummary:2026-11-04/2026-11-10.
   usageLive: { path: () => '/usage/live', valid: v => Array.isArray(v?.logins) && Array.isArray(v?.connections) && !!v.today && !!v.totals },
   usageSummary: { path: id => '/usage/summary/' + id, valid: v => Array.isArray(v?.users) && Array.isArray(v?.desktops) && Array.isArray(v?.days), maxAge: 20000 },
@@ -251,9 +253,9 @@ async function load(name, { force = false, maxAge } = {}) {
   if (name === 'hosts' && sessionCurrent(owner)) void followHosts();
 }
 // The inventory is read once and the Host list again every few seconds. Where the list says what the inventory
-// does not (a Host that connected after its approval or went away, its version after an update, a desktop that
-// was registered elsewhere), the inventory is read again, quietly: not during another read, not under an open
-// form, and once per difference (otherwise an approved desktop stays 응답 없음 until 새로고침).
+// does not (a Host that connected after its approval or went away, its version after an update, a VM that is off
+// by now, a desktop that was registered elsewhere), the inventory is read again, quietly: not during another
+// read, not under an open form, and once per difference (otherwise an approved desktop stays 응답 없음 until 새로고침).
 let inventoryDriftSeen = '', inventoryRereading = false;
 function inventoryDrift() {
   const rows = value('hosts')?.hosts, desktops = state.data?.desktops;
@@ -262,9 +264,11 @@ function inventoryDrift() {
   for (const row of rows) {
     if (typeof row?.desktopId !== 'string' || typeof row.connected !== 'boolean') continue;
     const d = known.get(row.desktopId);
-    if (!d) parts.push('+' + row.desktopId);
-    else if (row.connected !== (d.host?.connected === true)) parts.push(row.desktopId + (row.connected ? ':on' : ':off'));
+    if (!d) { parts.push('+' + row.desktopId); continue; }
+    if (row.connected !== (d.host?.connected === true)) parts.push(row.desktopId + (row.connected ? ':on' : ':off'));
     else if (row.connected && typeof row.version === 'string' && typeof d.host?.version === 'string' && row.version !== d.host.version) parts.push(row.desktopId + ':' + row.version);
+    // A Windows that shuts down loses its Host first; that its VM is off is known some seconds later.
+    if (typeof row.powerState === 'string' && row.powerState !== d.pve_power_status) parts.push(row.desktopId + ':' + row.powerState);
   }
   return parts.join(',');
 }
@@ -272,14 +276,14 @@ async function followHosts() {
   const drift = inventoryDrift();
   if (!drift) { inventoryDriftSeen = ''; return; }
   if (drift === inventoryDriftSeen || inventoryRereading || state.loading || state.pveBusy || !state.data || setupRequired() || $('#modal').open) return;
-  const owner = sessionOwner(), ticket = inventoryRevision;
+  const owner = sessionOwner(), ticket = ++inventoryRevision;
   inventoryRereading = true; inventoryDriftSeen = drift;
   try {
     const inventory = await api('/inventory');
-    if (!sessionCurrent(owner) || ticket !== inventoryRevision || state.loading || state.pveBusy || !state.data) return;
+    if (!sessionCurrent(owner) || state.loading || state.pveBusy || !state.data) return;
     // What the Proxmox check added to the connection's state stays.
     const unavailable = state.data.proxmox?.unavailableCount;
-    state.data = inventory; state.onboarding = inventory.onboarding || state.onboarding;
+    if (!showInventory(inventory, ticket)) return;
     if (state.data.proxmox && state.data.proxmox.unavailableCount === undefined && unavailable !== undefined) state.data.proxmox.unavailableCount = unavailable;
     render();
   } catch { if (sessionCurrent(owner)) inventoryDriftSeen = ''; /* the next read of the Host list tries again */ }
@@ -566,20 +570,29 @@ function followServerVersion(version) {
 
 // Inventory and Proxmox synchronisation.
 const setupRequired = () => state.onboarding?.proxmoxRequired === true && state.onboarding.complete !== true;
-async function refresh() {
-  if (state.loading || !state.user) return;
+// `sync: false` leaves Proxmox out: an account, an assignment and its sharing are kept by this server alone, and a
+// Proxmox that does not answer would hold the page that saved one for 15 s. While another refresh waits for that
+// answer the inventory alone is read as well, so that what was changed meanwhile shows at once.
+async function refresh({ sync = true } = {}) {
+  if (!state.user) return;
+  if (!sync || state.loading) return readInventory();
   const owner = sessionOwner(), revision = ++refreshRevision, inventoryTicket = ++inventoryRevision;
   const current = () => sessionCurrent(owner) && revision === refreshRevision;
   const latestInventory = () => current() && inventoryTicket === inventoryRevision;
   state.loading = true; $('#refresh').disabled = true;
   try {
-    const inventory = await api('/inventory'); if (!latestInventory()) return;
-    state.data = inventory; state.onboarding = state.data.onboarding || state.onboarding;
+    const inventory = await api('/inventory'); if (!current()) return;
+    showInventory(inventory, inventoryTicket);
     if (setupRequired() && !firstSetupPages.includes(state.route.page)) state.route = { page: 'proxmox', id: null };
     if (state.data.proxmox.configured && pageDefs[state.route.page].sync) await syncProxmox(); else render();
   }
   catch (error) { if (latestInventory()) notice(error.message, true); }
   finally { if (current()) { state.loading = false; $('#refresh').disabled = false; } }
+}
+async function readInventory() {
+  const owner = sessionOwner(), ticket = ++inventoryRevision;
+  try { const inventory = await api('/inventory'); if (sessionCurrent(owner) && showInventory(inventory, ticket)) render(); }
+  catch (error) { if (sessionCurrent(owner) && ticket === inventoryRevision) notice(error.message, true); }
 }
 async function readProxmoxStatus() {
   const owner = sessionOwner();
@@ -591,7 +604,15 @@ async function readProxmoxStatus() {
   if (result.onboarding) state.onboarding = result.onboarding;
   return status;
 }
-async function syncProxmox({ notify = true } = {}) {
+// Reads of the inventory overlap (a save reads it again while Proxmox is still being asked): one that answers after a
+// newer one was shown is left out. Returns whether `inventory` is what the page has now.
+let inventoryShown = 0;
+function showInventory(inventory, ticket) {
+  if (ticket < inventoryShown) return false;
+  inventoryShown = ticket; state.data = inventory; state.onboarding = inventory.onboarding || state.onboarding;
+  return true;
+}
+async function syncProxmox() {
   if (state.pveBusy || !state.user || !state.data?.proxmox.configured) return;
   const owner = sessionOwner();
   const firstSetup = setupRequired();
@@ -602,13 +623,19 @@ async function syncProxmox({ notify = true } = {}) {
     if (!sessionCurrent(owner)) return;
     inventoryTicket = ++inventoryRevision;
     const inventory = await api('/inventory');
-    if (!sessionCurrent(owner) || inventoryTicket !== inventoryRevision) return;
-    state.data = inventory; state.data.proxmox = result.proxmox; state.pveLoaded = true;
-    state.onboarding = result.onboarding || inventory.onboarding || state.onboarding;
+    if (!sessionCurrent(owner)) return;
+    // A newer read that was shown already began after the check's answer, so it has what the check found.
+    showInventory(inventory, inventoryTicket);
+    state.data.proxmox = result.proxmox; state.pveLoaded = true;
+    state.onboarding = result.onboarding || state.onboarding;
     const status = await readProxmoxStatus();
     if (!sessionCurrent(owner)) return;
     if (status.unavailableCount === null && Number.isSafeInteger(result.unavailable) && result.unavailable >= 0) status.unavailableCount = result.unavailable;
-    if (notify && status.unavailableCount > 0) notice(t('app.19', { unavailableCount: status.unavailableCount }), true);
+    if (status.unavailableCount > 0) {
+      // By name where the list has them, five at most; why stands with each desktop.
+      const names = state.data.desktops.filter(d => d.pve_power_error).map(d => d.name), first = names.slice(0, 5).join(', ');
+      notice(t('app.19', { unavailableCount: names.length || status.unavailableCount, names: names.length ? ': ' + (names.length > 5 ? t('desktops.deleteNamesMore', { names: first, more: names.length - 5 }) : first) : '' }), true);
+    }
     if (firstSetup && !setupRequired() && state.route.page === 'proxmox') { state.route = { page: 'overview', id: null }; pushHash(true); loadPage(); }
     return status;
   } catch (error) { if (sessionCurrent(owner) && (inventoryTicket === null || inventoryTicket === inventoryRevision)) { state.pveError = error.message; state.pveErrorCode = error.code ?? null; } }

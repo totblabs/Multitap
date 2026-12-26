@@ -1831,10 +1831,6 @@ class AppLocalizationsEn extends AppLocalizations {
   String get backRemoteScreen => 'Back to remote screen';
 
   @override
-  String get installPermissionConfirmedTapDownload =>
-      'Install permission confirmed. Tap ‘Download and install’.';
-
-  @override
   String get couldntCheckInstallPermissionDownload =>
       'Couldn\'t check the install permission or download location. Try again.';
 
@@ -1872,9 +1868,6 @@ class AppLocalizationsEn extends AppLocalizations {
 
   @override
   String get later => 'Later';
-
-  @override
-  String get downloadInstall => 'Download and install';
 
   @override
   String newVersion3(Object version) {
@@ -6185,6 +6178,22 @@ class AppLocalizationsEn extends AppLocalizations {
 
   @override
   String get pressStartStartDesktop => 'Press ‘Start’ to start the desktop.';
+
+  @override
+  String get powerStartFailed => 'Couldn\'t start';
+
+  @override
+  String get powerShutdownFailed => 'Couldn\'t shut down';
+
+  @override
+  String get powerRestartFailed => 'Couldn\'t restart';
+
+  @override
+  String get powerStopFailed => 'Couldn\'t stop';
+
+  @override
+  String get tellAdministratorIfItKeeps =>
+      'If it keeps happening, tell your administrator.';
 
   @override
   String get paused => 'Paused';
@@ -10599,6 +10608,11 @@ class AppLocalizationsEn extends AppLocalizations {
   @override
   String autoSignOut(Object left) {
     return 'Auto sign-out in $left';
+  }
+
+  @override
+  String autoSignOutMinutes(Object minutes) {
+    return 'Auto sign-out in $minutes min';
   }
 
   @override
