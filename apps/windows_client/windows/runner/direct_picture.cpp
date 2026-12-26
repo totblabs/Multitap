@@ -50,7 +50,7 @@ struct DirectPicture::Stage {
 void DirectPicture::Wake() { if (wake_) SetEvent(wake_); }
 
 bool DirectPicture::Show(HWND top, POINT at, uint32_t width, uint32_t height, Source source, Image handle) {
-  if (!top || !width || !height || !source.take || !source.route || !source.ask || !source.flutterTakes) return false;
+  if (!top || !width || !height || !source.take || !source.look || !source.route || !source.ask || !source.flutterTakes) return false;
   {
     std::lock_guard<std::mutex> lock(mutex_);
     if (stop_ || FAILED(stats_.failure)) return false;
@@ -114,7 +114,7 @@ bool DirectPicture::Picture(Stage& stage, const DecodedFrame& frame) {
   HRESULT hr = fail_at_ == kCopy ? E_FAIL : stage.chain->GetBuffer(0, IID_PPV_ARGS(&back));
   if (FAILED(hr)) { Fail(stage, kCopy, hr); return false; }
   // The converter finished a GPU picture before it was published, on this very device.
-  if (frame.gpu) stage.context->CopyResource(back.Get(), frame.gpu->texture.Get());
+  if (frame.gpu) { const D3D11_BOX all{0, 0, 0, stage.width, stage.height, 1}; stage.context->CopySubresourceRegion(back.Get(), 0, 0, 0, 0, frame.gpu->texture.Get(), 0, &all); }
   else stage.context->UpdateSubresource(back.Get(), 0, nullptr, frame.rgba.data(), frame.width * 4, 0);
   back.Reset();
   hr = fail_at_ == kPresent ? E_FAIL : stage.chain->Present(1, 0);
@@ -149,8 +149,10 @@ bool DirectPicture::DrawHandle(Stage& stage, const Image& image) {
 // The newest picture first, then the layer that shows it: nothing older is ever seen. False: not now.
 bool DirectPicture::Enter(Stage& stage, const Want& want) {
   const auto began = Clock::now();
+  const auto fits = [&](const std::shared_ptr<DecodedFrame>& f) { return f && f->width == want.width && f->height == want.height; };
+  if (!fits(want.source->look())) return false;  // (the queue stays as it is for Flutter)
   const auto frame = want.source->take(true);
-  if (!frame || frame->width != want.width || frame->height != want.height) return false;
+  if (!fits(frame)) return false;
   const bool gpu = frame->gpu != nullptr;
   if (gpu ? !frame->gpu->owner || !frame->gpu->texture : frame->rgba.size() != size_t(frame->width) * frame->height * 4) return false;
   if (!stage.device || (gpu ? stage.shared != frame->gpu->owner : stage.shared != nullptr)) {
@@ -251,8 +253,8 @@ void DirectPicture::Run() noexcept {
       const auto frame = stage.source->take(false);
       if (!frame) { WaitForSingleObject(wake_, INFINITE); continue; }
       if (frame->width != stage.width || frame->height != stage.height || (frame->gpu ? stage.shared != frame->gpu->owner : stage.shared != nullptr)) {
-        // Not a picture for this place any more: Flutter shows it (it is the newest).
-        std::lock_guard<std::mutex> lock(mutex_); if (want_.change == want.change) { want_.on = false; ++want_.change; }
+        // Not a picture for this place: Flutter shows it (it is the newest), until one fits again (Enter).
+        HandOver(stage);
         continue;
       }
       Picture(stage, *frame);

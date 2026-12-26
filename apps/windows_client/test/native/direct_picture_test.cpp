@@ -41,6 +41,7 @@ struct Stream : std::enable_shared_from_this<Stream> {
   DirectPicture::Source Source() {
     DirectPicture::Source s; const auto self = shared_from_this();
     s.take = [self](bool newest) { std::lock_guard<std::mutex> lock(self->mutex); std::shared_ptr<DecodedFrame> f; if (newest) { self->waiting.clear(); return self->latest; } if (!self->waiting.empty()) { f = self->waiting.front(); self->waiting.pop_front(); } return f; };
+    s.look = [self] { std::lock_guard<std::mutex> lock(self->mutex); return self->latest; };
     s.route = [self](void* event) { { std::lock_guard<std::mutex> lock(self->mutex); self->came = event; } if (event) SetEvent(event); else self->Ask(); };
     s.ask = [self] { self->Ask(); };
     s.flutterTakes = [self] { std::lock_guard<std::mutex> lock(self->mutex); return self->takes; };
@@ -120,6 +121,7 @@ int wmain() {
     // Another size: such a picture goes to Flutter; the new place takes it.
     Check(p.Show(top, {20, 10}, W, H, s->Source(), {}) && Within(1000ms, shows(200, 200, kBlue)), "back", kind);
     s->Came(make(320, 200, kGreen)); Check(Within(1000ms, shows(200, 200, kRed)) && !p.showing(), "another size is Flutter's", kind);
+    s->Came(make(W, H, kBlue)); Check(Within(1000ms, shows(200, 200, kBlue)) && p.showing(), "it is back when a picture fits again", kind); s->Came(make(320, 200, kGreen)); Check(Within(1000ms, shows(200, 200, kRed)), "and away", kind);
     Check(p.Show(top, {0, 0}, 320, 200, s->Source(), {}) && Within(1000ms, shows(5, 5, kGreen)) && seen(321, 100) == kRed, "the new size", std::string(kind) + " " + Hex(seen(5, 5)));
     // Another stream in the same window.
     auto next = std::make_shared<Stream>(); next->Came(make(W, H, kBlue)); Check(p.Show(top, {0, 0}, W, H, next->Source(), {}) && Within(1000ms, shows(5, 5, kBlue)), "another stream", kind);

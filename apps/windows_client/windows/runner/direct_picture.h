@@ -11,7 +11,7 @@
 // is the one thing over the picture that stays: Dart hands its image over
 // (premultiplied, with its shadow) and it lies above the picture.
 //
-// Dart decides when the picture is uncovered (lib/data/direct_picture.dart).
+// Dart decides when the picture is uncovered (lib/ui/direct_picture.dart).
 // Anything else - a menu, a notice, another size - is Flutter's: it is asked to
 // draw the newest picture first, and only then this one is taken away, so the
 // window never shows an old picture. Any failure does the same for good.
@@ -36,6 +36,8 @@ class DirectPicture {
   struct Source {
     // The next picture to show, by the rules of the engine's queue; null: nothing new. `newest`: the newest again.
     std::function<std::shared_ptr<DecodedFrame>(bool newest)> take;
+    // The newest picture, without taking anything from the queue.
+    std::function<std::shared_ptr<DecodedFrame>()> look;
     // Set: an event to signal when a picture waits, instead of asking Flutter. Null: Flutter again, which is asked at once.
     std::function<void(void* came)> route;
     // Asks Flutter for the newest picture, and how many pictures it has taken so far.
@@ -71,7 +73,7 @@ class DirectPicture {
   void Leave();
   // The window goes away. Joins the thread.
   void Close();
-  // Pictures go here now, not to Flutter.
+  // Pictures go here now, not to Flutter. (Pictures of another size than Show was given are Flutter's, until one fits again.)
   bool showing() const { return showing_; }
   Stats stats() const { std::lock_guard<std::mutex> lock(mutex_); return stats_; }
   // Tests only: the next one fails at this step.
