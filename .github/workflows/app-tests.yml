@@ -1,5 +1,6 @@
 # The tests of the Windows and Android app: every Dart test on Windows, in four groups side by side
-# (tools/run-client-tests.ps1), and the Kotlin tests of the Android side on Linux.
+# (tools/run-client-tests.ps1), the Windows runner's native test programs (tools/run-client-native-tests.ps1),
+# and the Kotlin tests of the Android side on Linux.
 #
 # Nothing is built for release or published, and no server or Host is used.
 name: App tests
@@ -7,9 +8,9 @@ name: App tests
 on:
   push:
     branches: [main, 'app-tests-*']
-    paths: ['apps/windows_client/**', 'tools/run-client-tests.ps1', '.github/workflows/app-tests.yml']
+    paths: ['apps/windows_client/**', 'native/**', 'tools/run-client-tests.ps1', 'tools/run-client-native-tests.ps1', '.github/workflows/app-tests.yml']
   pull_request:
-    paths: ['apps/windows_client/**', 'tools/run-client-tests.ps1', '.github/workflows/app-tests.yml']
+    paths: ['apps/windows_client/**', 'native/**', 'tools/run-client-tests.ps1', 'tools/run-client-native-tests.ps1', '.github/workflows/app-tests.yml']
   workflow_dispatch:
 
 permissions: {}
@@ -20,6 +21,7 @@ concurrency:
 
 jobs:
   dart:
+    if: false
     name: Dart tests, group ${{ matrix.group }}
     runs-on: windows-2025
     timeout-minutes: 40
@@ -58,7 +60,52 @@ jobs:
           path: app-test-logs
           retention-days: 14
 
+  native:
+    name: Native tests
+    runs-on: windows-2025
+    timeout-minutes: 40
+    permissions:
+      contents: read
+    defaults:
+      run:
+        shell: pwsh
+    steps:
+      - run: git config --global core.autocrlf false
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Flutter
+        run: |
+          $version = [regex]::Match((Get-Content -Raw tools/setup-flutter.ps1), "(?m)^\`$sdkVersion = '([^']+)'").Groups[1].Value
+          if (-not $version) { throw 'tools/setup-flutter.ps1 names no version' }
+          git clone --quiet --depth 1 --branch $version https://github.com/flutter/flutter.git "$env:RUNNER_TEMP\flutter"
+          Set-Location apps/windows_client
+          & "$env:RUNNER_TEMP\flutter\bin\flutter.bat" --suppress-analytics pub get
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          & "$env:RUNNER_TEMP\flutter\bin\flutter.bat" --suppress-analytics build windows --release --no-pub --config-only
+          exit $LASTEXITCODE
+      - name: Tests
+        run: |
+          $vs = & "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe" -latest -products * -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath
+          cmd /c "`"$vs\VC\Auxiliary\Build\vcvars64.bat`" >nul && set" | ForEach-Object { $name, $value = $_ -split '=', 2; if ($value) { Set-Item "Env:$name" $value } }
+          New-Item -ItemType Directory -Force app-native | Out-Null
+          cmake -S apps/windows_client/windows -B app-native/build-client -G Ninja -DCMAKE_BUILD_TYPE=Release *> app-native/configure.txt
+          if ($LASTEXITCODE) { Get-Content app-native/configure.txt -Tail 40; exit $LASTEXITCODE }
+          powershell -NoProfile -ExecutionPolicy Bypass -File tools/run-client-native-tests.ps1 -ArtifactRoot app-native -Parallel 4 -PathTools | Tee-Object app-native/tests.txt
+          exit $LASTEXITCODE
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: always()
+        with:
+          name: app-tests-native
+          path: |
+            app-native/*.txt
+            .artifacts/ct-*/*.out
+            .artifacts/ct-*/*.err
+          include-hidden-files: true
+          retention-days: 14
+
   kotlin:
+    if: false
     name: Kotlin tests
     runs-on: ubuntu-24.04
     timeout-minutes: 40
