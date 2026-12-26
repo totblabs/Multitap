@@ -246,6 +246,23 @@ class _MultitapAppState extends State<MultitapApp> with WidgetsBindingObserver {
   /// A refresh the user pressed is waiting through that restart (one line).
   bool _restartShown = false;
   bool _foreground = true;
+
+  /// The launcher waits for a desktop to connect to it by itself (켜고 연결).
+  bool _startWaits = false;
+
+  /// Whether the list is kept up to date by itself: while it can be seen, and
+  /// while a desktop is waited for, so that it opens when it is ready and not
+  /// when the window is shown again.
+  bool get _followsList => _foreground || _startWaits;
+
+  void _followStarts(bool waits) {
+    _startWaits = waits;
+    // Not from within the launcher's build, which may be what ended the wait.
+    scheduleMicrotask(() {
+      if (!mounted || _foreground) return;
+      _startWaits ? _startDesktopUpdates() : _stopDesktopUpdates();
+    });
+  }
   DesktopUpdates? _desktopUpdates;
   StreamSubscription<void>? _desktopChanges, _catalogFeed;
   StreamSubscription<String>? _terminalAuthFeed;
@@ -654,7 +671,7 @@ class _MultitapAppState extends State<MultitapApp> with WidgetsBindingObserver {
         );
       }
       if (_session != null &&
-          _foreground &&
+          _followsList &&
           !_busy &&
           !_quietRefreshing &&
           _powerRequests.isEmpty &&
@@ -747,7 +764,7 @@ class _MultitapAppState extends State<MultitapApp> with WidgetsBindingObserver {
 
   void _startDesktopUpdates() {
     final session = _session, origin = _origin;
-    if (!_foreground ||
+    if (!_followsList ||
         session == null ||
         origin == null ||
         _desktopUpdates != null ||
@@ -781,7 +798,7 @@ class _MultitapAppState extends State<MultitapApp> with WidgetsBindingObserver {
           // This notice may be a lock/logoff or assignment change; cached
           // permission cannot stay visible while its new snapshot is pending.
           _withdrawThumbnailPolicies();
-          if (_foreground &&
+          if (_followsList &&
               !_busy &&
               !_quietRefreshing &&
               _powerRequests.isEmpty &&
@@ -879,13 +896,13 @@ class _MultitapAppState extends State<MultitapApp> with WidgetsBindingObserver {
     // by itself.
     _foreground = _visible(state);
     if (!_sessionAccess.check()) return;
-    if (_foreground) {
+    if (_followsList) {
       _startDesktopUpdates();
-      _readLocalDisplays();
     } else {
       _stopDesktopUpdates();
     }
-    if (_foreground &&
+    if (_foreground) _readLocalDisplays();
+    if (_followsList &&
         _session != null &&
         !_busy &&
         !_quietRefreshing &&
@@ -1762,7 +1779,7 @@ class _MultitapAppState extends State<MultitapApp> with WidgetsBindingObserver {
       if (succeeded &&
           mounted &&
           _session == session &&
-          _foreground &&
+          _followsList &&
           !_busy &&
           !_quietRefreshing &&
           _powerRequests.isEmpty &&
@@ -1771,7 +1788,7 @@ class _MultitapAppState extends State<MultitapApp> with WidgetsBindingObserver {
         scheduleMicrotask(() {
           if (mounted &&
               _session == session &&
-              _foreground &&
+              _followsList &&
               !_busy &&
               !_quietRefreshing &&
               _powerRequests.isEmpty &&
@@ -2928,6 +2945,7 @@ class _MultitapAppState extends State<MultitapApp> with WidgetsBindingObserver {
             signOutError: _previewOpen ? null : _signOutError,
             onRefresh: _refresh,
             onRecheck: () => unawaited(_refresh(check: true)),
+            onStartWaits: _previewOpen ? null : _followStarts,
             onChangePassword: _previewOpen ? null : _changePassword,
             onManageMfa: !_previewOpen && _canManageMfa ? _manageMfa : null,
             onConnect: _previewOpen ? null : _connect,

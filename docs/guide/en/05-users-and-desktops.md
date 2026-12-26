@@ -206,6 +206,7 @@ You see this in **Monitoring** in the admin console.
 > **Connection time** is the time connected to a desktop. It includes time away from the desk, so it is not the same as time worked.
 
 Sign-in and connection history is kept on the server for 2 years. It includes the IP address the user connected from.
+What administrators and the server did stays in **Logs → Admin actions** in the left menu for 180 days. Choose **From** and **To** to look up older entries, and go on with **Show more**.
 Deleting an account deletes its history too.
 A day follows the server's time zone, which is shown at the bottom of the screen.
 A connection marked **Estimated** has an end time the server estimated (when the client disappeared without a word or the server was off).
@@ -228,6 +229,8 @@ Assignments, sharing and the Host registration stay. You do not need to approve 
 The server finds the VM by the VM's unique ID it recorded when the Host was approved.
 If several VMs have the same unique ID, it does not follow any of them.
 Each move is recorded as **Desktop VM moved** in **Logs → Admin actions**, with the node and VM number before and after.
+
+When Proxmox no longer has the VM, the desktop says **VM not found in Proxmox**. If the VM was deleted or turned into a template, delete the desktop too.
 
 ## Deleting a desktop
 

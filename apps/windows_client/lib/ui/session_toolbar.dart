@@ -543,17 +543,32 @@ class SessionToolbarState extends State<SessionToolbar> {
 
   /// The open bar takes the keys, so Escape folds it as its handle says, also
   /// when it was opened with the mouse. Only when nothing else has them: a
-  /// field or a panel keeps them.
+  /// field or a panel keeps them. A bar kept open does not fold, so the keys
+  /// stay with the picture. Nor does a window that was just left ask for them:
+  /// the engine would bring it back in front of the one its user went to.
   void _takeKeys() {
-    if (_view != _View.bar) return;
+    if (_view != _View.bar || _pinned) return;
     WidgetsBinding.instance.addPostFrameCallback((_) {
-      if (!mounted || _view != _View.bar || widget.inputCaptured) return;
+      if (!mounted ||
+          _view != _View.bar ||
+          _pinned ||
+          widget.inputCaptured ||
+          !_windowActive) {
+        return;
+      }
       final focused = FocusManager.instance.primaryFocus;
       if (focused == null || focused is FocusScopeNode) {
         _barFocus.requestFocus();
       }
     });
   }
+
+  static bool get _windowActive => switch (WidgetsBinding
+      .instance
+      .lifecycleState) {
+    null || AppLifecycleState.resumed => true,
+    _ => false,
+  };
 
   /// Folds the bar; the handle under the bar does this even while the bar
   /// is kept open (바 열어 두기 only stops it folding by itself).

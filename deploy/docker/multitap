@@ -995,7 +995,7 @@ go_back() { # go_back <release before> <console state> <error code> <what is sai
   fail "$(t "업데이트하지 못했고, 되돌린 $1 버전도 응답하지 않아요. 기록: multitap logs  백업: $DIR/backups" "The update failed, and $1 does not answer after going back either. Log: multitap logs  Backups: $DIR/backups")"
 }
 update_server() { # update_server [release]: back up, then move to that release (the newest public one without it)
-  local current target arrow policy seed name others started line said='' trouble=''
+  local current target arrow policy seed name others started line said='' trouble='' brought=no
   [[ $COPY_LIMIT =~ ^[1-9][0-9]{0,5}$ ]] || fail "$(t "MULTITAP_COPY_LIMIT에는 초를 숫자로 적어요: $COPY_LIMIT" "MULTITAP_COPY_LIMIT is a number of seconds: $COPY_LIMIT")"
   one_update || fail "$(t "진행 중인 다른 작업이 끝나지 않아서 시작하지 않았어요. 지금 서버는 그대로예요." "What was under way has not ended, so this update did not start. The current server is unchanged.")"
   # What runs is what counts: an update that the power cut off can leave the settings naming a release that never ran.
@@ -1043,7 +1043,7 @@ update_server() { # update_server [release]: back up, then move to that release 
       warn "$(t "$target 버전의 설정 파일(compose.yaml)을 받지 못해 지금 것을 그대로 써요." "Could not get the compose.yaml of $target; the one here stays in use.")"
     fi
     if release_file "$target" deploy/docker/multitap /usr/local/bin/multitap.new; then
-      chmod 0755 /usr/local/bin/multitap.new && mv /usr/local/bin/multitap.new /usr/local/bin/multitap || true
+      { chmod 0755 /usr/local/bin/multitap.new && mv /usr/local/bin/multitap.new /usr/local/bin/multitap && brought=yes; } || true
     fi
     rm -f /usr/local/bin/multitap.new
   fi
@@ -1115,7 +1115,8 @@ update_server() { # update_server [release]: back up, then move to that release 
   # nothing is removed, so the way back stays.
   [ "$target" = "$current" ] || prune_images "$target" "$current"
   unusable_policy || adopt_host_timer
-  install_console_helper
+  # The helper is the new release's: its own command sets it up, which can know more than this one does.
+  if [ "$brought" = no ] || ! /usr/local/bin/multitap console-helper; then install_console_helper; fi
 }
 
 # ---- the admin console's server update ---------------------------------------

@@ -3226,6 +3226,7 @@ class _RemoteViewState extends State<RemoteView>
     _presentation.onMaximizeRequested = _maximizeRequested;
     _presentation.onRestoredByUser = _restoredByUser;
     _presentation.onSwitchedTo = _switchedTo;
+    _presentation.onConnectAsked = _connectAsked;
     _presentation.onSizeMove = _sizeMoveChanged;
     if (_pointerControl) unawaited(_forgetPointerConfinement());
     _fileDrop?.attach(this);
@@ -4605,6 +4606,26 @@ class _RemoteViewState extends State<RemoteView>
   void _switchedTo() {
     _comesBack = false;
     _claimKeyboard();
+  }
+
+  /// 연결 or 켜고 연결 in the launcher, agreed to there, while this window is
+  /// still open: only one window shows a desktop, so it came to the front. A
+  /// connection that is over starts again as with 다시 연결 on its card. One
+  /// that is up or on its way stays, and what the card asks first (someone
+  /// else's connection, an open Console) is still asked.
+  void _connectAsked() {
+    final session = _session;
+    if (!mounted ||
+        _initialPreparationPending ||
+        !(_error != null || session?.closed == true) ||
+        !_retryAllowed ||
+        !(session?.canRetry ?? true) ||
+        _canTakeover ||
+        _consoleHeld ||
+        (_displayDisconnected && session == null)) {
+      return;
+    }
+    unawaited(_load(reconnect: true, newIntent: true));
   }
 
   void _claimKeyboard() {

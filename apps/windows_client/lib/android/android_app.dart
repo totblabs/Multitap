@@ -3565,6 +3565,7 @@ class _AndroidHomeState extends State<AndroidHome> with WidgetsBindingObserver {
           options: _quality.options,
           maxBitrate: desktop.maxBitrate,
           driveUnavailable: desktop.driveUnavailable,
+          localPc: desktop.kind == 'pc',
           onConnectStep: (stage, ok, reason) =>
               step(stage, ok: ok, reason: reason),
           // 설정 in the session: remembered for the next connection too.

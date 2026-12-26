@@ -417,7 +417,10 @@ export class Proxmox {
     if (!/^[A-Za-z0-9_.-]+$/.test(node) || !/^UPID:[A-Za-z0-9_.:@!-]+:$/.test(task) || task.length > 400) throw new HttpError(400, 'invalid_task');
     const result = await this.call(config, `/nodes/${encodeURIComponent(node)}/tasks/${encodeURIComponent(task)}/status`);
     if (!result || typeof result !== 'object' || !['running', 'stopped'].includes(result.status)) throw new HttpError(502, 'proxmox_invalid_response');
-    return { status: result.status === 'stopped' ? 'stopped' : 'running', exitStatus: result.status === 'stopped' ? String(result.exitstatus ?? 'unknown').slice(0, 200) : null };
+    // A task that ended with warnings (WARNINGS: 1) did its work: Proxmox itself lists it as done and not among the errors. A VM
+    // whose start warns every time would otherwise be reported as not started while it runs.
+    const exit = String(result.exitstatus ?? 'unknown').slice(0, 200);
+    return { status: result.status === 'stopped' ? 'stopped' : 'running', exitStatus: result.status !== 'stopped' ? null : /^WARNINGS: \d+$/.test(exit) ? 'OK' : exit };
   }
   // The lines a finished task wrote (the first hundred): its exit status alone does not say why a start failed.
   async taskLog(config, node, task) {

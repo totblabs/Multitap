@@ -69,6 +69,18 @@ test('A search in 관리 작업 does not say that there is nothing while older r
   await f.search('없는 말'); assert.match(f.content.querySelector('#log-panel .empty').textContent, /^조건에 맞는 기록이 없어요/);
 });
 
+test('A search within chosen days looks through the pages already read; other days start again from the newest', async t => {
+  const old = { id: 4, created_at: noon(85), event: 'clipboard_policy_changed', actor: 'fixture-owner', subject: 'fixture-owner:pve-149' };
+  const f = await open(t, 'log-days-search', [old]);
+  await f.pick({ from: dayText(noon(88)) });
+  f.click(f.content, '더 보기'); await f.settle(); f.click(f.content, '더 보기'); await f.settle();
+  assert.equal(f.shown().length, 446); assert.equal(f.more(), null);
+  const before = f.reads().length;
+  await f.search('클립보드'); assert.equal(f.shown().length, 1); assert.match(f.bar().textContent, /총 1건/);
+  assert.equal(f.reads().length, before, 'all of these days is here already');
+  await f.search(''); await f.pick({ from: '' }); assert.equal(f.shown().length, 200, 'one page, not as many as the days before had');
+});
+
 test('A page of 관리 작업 that could not be read says so and is read again', async t => {
   const { user, inventory } = ownerFixture();
   inventory.audit = Array.from({ length: 250 }, (_, n) => ({ id: 500 - n, created_at: noon(0) - n * 60000, event: 'user_updated', actor: user.id, subject: user.id }));

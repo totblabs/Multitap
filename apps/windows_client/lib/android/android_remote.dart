@@ -186,6 +186,7 @@ class AndroidRemoteView extends StatefulWidget {
     this.relativeMouseNative,
     this.usbGameMouseNative,
     this.driveUnavailable,
+    this.localPc = false,
     this.onConnectStep,
     this.driveFiles,
     this.share,
@@ -325,6 +326,9 @@ class AndroidRemoteView extends StatefulWidget {
   /// Why the desktop cannot take shared folders although this account may
   /// share them (the inventory's fixed code); null where it does not apply.
   final String? driveUnavailable;
+
+  /// An approved local PC, not a VM: it has no Console to sign in with.
+  final bool localPc;
 
   /// Records one step of this view that makes no request (the launcher's
   /// connection record, HttpBrokerApi.recordConnectStep): 30 closing (reason
@@ -5425,11 +5429,17 @@ class _AndroidRemoteViewState extends State<AndroidRemoteView>
   @override
   Widget build(BuildContext context) {
     final session = _session;
-    final failed =
+    final said =
         _error ??
         (session?.closed == true && !_reconnecting
             ? session?.error ?? session?.status
             : null);
+    // A 로컬 PC has no Console: the signed-out text names the PC itself.
+    final failed =
+        widget.localPc &&
+            said == const BrokerException('no_interactive_session').message
+        ? signedOutLocalPcMessage
+        : said;
     // While the resolution changes, or the connection is made again, the
     // previous picture stays up at its own size until the new texture has a
     // frame (AndroidPictureContinuity).

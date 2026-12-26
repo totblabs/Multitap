@@ -124,6 +124,7 @@ Nothing happens until you run it in the confirmation window.
 
 On a card that is off, the power symbol in the middle of the picture and the **Start** button below do the same thing.
 If a power action is disabled, check the reason shown.
+When an action does not work, the card keeps a note such as **Couldn't start**. Click **Details** beside it for the reason.
 
 ## Connect via streaming
 
@@ -174,6 +175,7 @@ The numeric keypad follows the **NumLock** of your own keyboard: with its light 
 2. To send it to the desktop again, click inside the screen.
 
 Opening the toolbar or moving to another window also returns input to your PC.
+When you come back to the desktop window from another program, you can type at once without a click. A window whose input you gave back with `Ctrl+Alt+Shift+F12`, or that has mouse lock on, needs a click inside the screen.
 With several desktops open, `Ctrl+Alt+Shift+Tab` goes to the next desktop window. The keyboard goes along, so you can type at once without a click. With only one open, the desktop list comes up, and the same keys take you back from the list to that desktop.
 `Ctrl+Alt+Del` cannot be sent over streaming. Open Task Manager with `Ctrl+Shift+Esc`.
 
@@ -193,7 +195,7 @@ The handle shows the latency. There are five items.
 | **Disconnect** | Ends the current connection. The desktop's power and work stay as they are. |
 
 The toolbar folds when you use an item or click the desktop screen. `Esc` folds it too.
-To keep it open, turn on **Keep toolbar open** in **Settings**.
+To keep it open, turn on **Keep toolbar open** in **Settings**. You can drag the handle left or right. Both stay as they are for the next connection.
 In full screen there is no window title bar, so the toolbar also shows **Minimize** and **Windowed** buttons. While another desktop is open, a **Next desktop** button comes before them.
 In a narrow window, the middle items are grouped into one **Menu**.
 
@@ -312,7 +314,7 @@ Sharing ends when you disconnect.
 1. Open the print window on the desktop.
 2. Choose **Multitap Printer** and print.
 3. Check the preview that appears on your PC.
-4. Choose a printer and the number of copies, then click **Print**.
+4. Choose a printer and the number of copies, then click **Print**. `Enter` prints too, and `Esc` cancels.
 
 To keep it as a file, click **Save as PDF**.
 
