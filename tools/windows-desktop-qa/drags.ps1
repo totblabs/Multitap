@@ -82,11 +82,11 @@ App-Step 'dragConnect' {
 $direct = [version]((Get-Item $app).VersionInfo.ProductVersion -replace '\+.*') -ge [version]'1.1.101'
 # The test picture's four quarters, and how dark the handle's place in the middle above is, as the second session's screen shows them.
 function See-Picture([string]$name) {
-  $seen = In-Second { param($x, $y)
-    $b = New-Object Drawing.Bitmap 1000, 260; $g = [Drawing.Graphics]::FromImage($b); $g.CopyFromScreen(0, 0, 0, 0, $b.Size); $g.Dispose()
+  $seen = In-Second { param($x, $y, $middle)
+    $b = New-Object Drawing.Bitmap 1100, 260; $g = [Drawing.Graphics]::FromImage($b); $g.CopyFromScreen(0, 0, 0, 0, $b.Size); $g.Dispose()
     $said = foreach ($at in @(30, 30), @(170, 30), @(30, 130), @(170, 130)) { $p = $b.GetPixel($x + $at[0], $y + $at[1]); ($p.R -shr 7), ($p.G -shr 7), ($p.B -shr 7) -join '' }
-    $p = $b.GetPixel($x + 492, $y + 6); $q = $b.GetPixel($x + 492 - 120, $y + 6); $b.Dispose(); [ordered]@{ quarters = $said -join ' '; handle = [int](($p.R + $p.G + $p.B) / 3); beside = [int](($q.R + $q.G + $q.B) / 3) }
-  } @($script:map.x, $script:map.y)
+    $p = $b.GetPixel($x + $middle, $y + 6); $q = $b.GetPixel($x + $middle - 120, $y + 6); $b.Dispose(); [ordered]@{ quarters = $said -join ' '; handle = [int](($p.R + $p.G + $p.B) / 3); beside = [int](($q.R + $q.G + $q.B) / 3) }
+  } @($script:map.x, $script:map.y, [int]([ProbeDrag]::Width / 2))
   if ($seen.quarters -ne '100 010 001 110') { throw "${name}: the quarters are $($seen.quarters)" }; $seen
 }
 # Processor time a second (ms) of the app and of the desktop of its session over some seconds.
@@ -115,6 +115,22 @@ if ($direct) { Drag-Step 'directPicture' {
   $said = [ordered]@{ directFrames = $row.values.directFrames; decodeFps10 = $row.values.decodeFps10; path = $row.values.texturePath; entered = $row.values.directEntered; late = $row.values.directLate; failure = $row.values.directFailure; handle = "$($folded.handle)/$($folded.beside)"; bar = "$($bar.handle)/$($bar.beside)"; again = "$($again.handle)/$($again.beside)"; straight = $straight; flutter = $flutter; straight2 = $straight2; open = $open; shut = $shut }
   if ($folded.handle -gt $folded.beside - 40 -or $again.handle -gt $again.beside - 40) { throw "the handle is not over the picture: $($said | ConvertTo-Json -Compress -Depth 5)" }
   if ($open.wrong -or $shut.wrong) { throw "the picture blinked: $($said | ConvertTo-Json -Compress -Depth 5)" }; $said
+} }
+# The same over what a person does with the window: moved, larger, over the whole screen, away and back, and as it was.
+if ($direct) { Drag-Step 'directWindow' {
+  $since = Get-Date; $said = [ordered]@{}
+  $place = { param($x, $y, $w, $h) $v = Session-Window; [void][ProbeView]::ShowWindow($v, 9); [void][ProbeView]::SetWindowPos($v, [IntPtr]::Zero, $x, $y, $w, $h, 0x44) }
+  $look = { param($name) Start-Sleep 3; $null = Read-Map; Start-Sleep 1; $seen = See-Picture $name; $said[$name] = "$([ProbeDrag]::Width)x$([ProbeDrag]::Height) at $($script:map.x),$($script:map.y) $($seen.handle)/$($seen.beside)"; if ($seen.handle -gt $seen.beside - 40) { throw "${name}: the handle is not over the picture: $($said | ConvertTo-Json -Compress)" } }
+  In-Second $place @(60, 40, 1000, 760); & $look 'moved'
+  In-Second $place @(0, 0, 1300, 840); $null = Wait-For 'the desktop in the larger size' 30 { [ProbeDrag]::Width -gt 1200 }; & $look 'larger'
+  In-Second { [void][ProbeView]::ShowWindow((Session-Window), 3) }; $null = Wait-For 'the desktop over the whole screen' 30 { [ProbeDrag]::Width -gt 1500 }; & $look 'whole'
+  In-Second { $v = Session-Window; [void][ProbeView]::ShowWindow($v, 6); Start-Sleep 3; [void][ProbeView]::ShowWindow($v, 9); [void][ProbeView]::SetForegroundWindow($v) }; & $look 'back'
+  In-Second $place @(0, 0, 1000, 760); In-Second $place @(0, 0, 1000, 760); $null = Wait-For 'the desktop in the first size' 30 { [ProbeDrag]::Width -lt 1010 }; & $look 'first'
+  $script:source = Open-Folder $desk 250 0 ([ProbeDrag]::Width - 250) ([int]([ProbeDrag]::Height * 0.55)); Start-Sleep 1; In-Second { Click 700 620; Start-Sleep -Milliseconds 600 }
+  # Each change of the size gives the picture to Flutter and takes it again.
+  $sum = { param($name) (@(App-Rows $since) | ForEach-Object { $_.values.$name } | Measure-Object -Sum).Sum }
+  $null = Wait-For 'the pictures that went straight again' 60 { (& $sum 'directEntered') -ge 4 }; $said.entered = & $sum 'directEntered'; $said.late = & $sum 'directLate'
+  $failed = @(App-Rows $since | Where-Object { $_.values.directFailure }); if ($failed.Count) { throw "it was given up: $($failed[0].values.directFailure) at $($failed[0].values.directStep): $($said | ConvertTo-Json -Compress)" }; $said
 } }
 Drag-Step 'dragFile' {
   [Windows.Forms.Clipboard]::SetText('what was copied before'); Start-Sleep 2; $to = Folder-Free "$pc\file"; Drag-To (Item-Place $script:source 'one.txt') $to 'drag-file'; $said = Host-Found 1

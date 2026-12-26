@@ -39,7 +39,7 @@ jobs:
       contents: read
     env:
       MULTITAP_THROWAWAY_MACHINE: 'yes'
-      PROBE_DRAGS: 'directPicture,dragFile'
+      PROBE_DRAGS: 'directPicture,directWindow,dragFile'
     steps:
       - uses: actions/checkout@v4
       - uses: actions/download-artifact@v4
