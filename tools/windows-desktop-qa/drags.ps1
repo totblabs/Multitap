@@ -110,6 +110,8 @@ if ($direct) { Drag-Step 'directPicture' {
   $since = Get-Date; $middle = @(($script:map.x + 492), ($script:map.y + 6)); In-Second { [ProbeDrag]::Move(700, 640) }; Start-Sleep 3; $folded = See-Picture 'direct-folded'; $straight = Read-Cost 8
   $row = Wait-For 'pictures that went straight' 40 { App-Rows $since | Where-Object { $_.values.directFrames -gt 0 } | Select-Object -Last 1 }
   $open = Change-Over $middle 0; $bar = See-Picture 'direct-bar'; $flutter = Read-Cost 8; $shut = Change-Over $middle 27; In-Second { [ProbeDrag]::Move(700, 640) }; Start-Sleep 2; $again = See-Picture 'direct-again'; $straight2 = Read-Cost 8
+  # The bar took the input from the desktop; a click into the picture (its bare part) gives it back.
+  In-Second { Click 700 620; Start-Sleep -Milliseconds 600 }
   $said = [ordered]@{ directFrames = $row.values.directFrames; decodeFps10 = $row.values.decodeFps10; path = $row.values.texturePath; entered = $row.values.directEntered; late = $row.values.directLate; failure = $row.values.directFailure; handle = "$($folded.handle)/$($folded.beside)"; bar = "$($bar.handle)/$($bar.beside)"; again = "$($again.handle)/$($again.beside)"; straight = $straight; flutter = $flutter; straight2 = $straight2; open = $open; shut = $shut }
   if ($folded.handle -gt $folded.beside - 40 -or $again.handle -gt $again.beside - 40) { throw "the handle is not over the picture: $($said | ConvertTo-Json -Compress -Depth 5)" }
   if ($open.wrong -or $shut.wrong) { throw "the picture blinked: $($said | ConvertTo-Json -Compress -Depth 5)" }; $said
