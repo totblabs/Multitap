@@ -655,6 +655,44 @@ void followsOutputs(){
   {std::lock_guard lock(fixture.mutex);require(fixture.made.size()==5&&std::get<0>(fixture.made[4])==1&&host::sameRect(std::get<1>(fixture.made[4]),beside),"A capture that saw another frame size was not rebuilt on its rectangle");}
   require(!rebuilt.video[1].empty()&&rebuilt.video[1].front(),"A rebuilt capture's first video was not an IDR");
 }
+// track-settle-v1: a stream that begins while Windows still lays the displays out again waits for its outputs and takes
+// them where they are then. Until Host 1.1.106 its only look ended it with capture_failed.
+void settlesOutputs(){
+  namespace tiles=multitap::lossless;
+  std::atomic<bool> stop=false;uint32_t waited=0;
+  const auto fresh=[]{return host::bindOwnedTrackSources(command(),display(),observed());};
+  const auto now=[](FollowFixture& f){return [&f]{return f.now();};};const auto mode=[](FollowFixture& f){return [&f](const std::wstring& name){return f.mode(name);};};
+  // Nothing moved: one look, no wait.
+  {FollowFixture fixture;auto plan=fresh();require(host::settleTrackSources(plan,now(fixture),mode(fixture),stop,&waited).empty()&&waited==0,"Outputs that did not move were waited for");}
+  // Both outputs were laid out elsewhere with their sizes, and one of them once more while it was waited for.
+  const auto usual=fresh();const auto shifted=[&](size_t n,LONG dx,LONG dy){auto r=usual.outputs[n].capture.bounds;OffsetRect(&r,dx,dy);return r;};
+  {FollowFixture fixture;auto plan=fresh();fixture.move(1,shifted(0,-200,50));fixture.move(2,shifted(1,-200,0));
+   std::thread again([&]{std::this_thread::sleep_for(std::chrono::milliseconds(40));fixture.move(1,shifted(0,-200,0));});
+   const auto moved=host::settleTrackSources(plan,now(fixture),mode(fixture),stop,&waited);again.join();
+   require(moved.size()==2&&moved[0].first==plan.outputs[0].media.id&&host::sameRect(moved[0].second,shifted(0,-200,0))&&host::sameRect(moved[1].second,shifted(1,-200,0)),"The outputs were not read where they settled");
+   for(size_t n=0;n<2;++n)require(host::sameRect(plan.outputs[n].capture.bounds,moved[n].second)&&host::sameRect(plan.outputs[n].capture.monitors.front().bounds,moved[n].second)&&plan.outputs[n].media.sourceWidth==usual.outputs[n].media.sourceWidth&&plan.outputs[n].media.width==usual.outputs[n].media.width,"A settled output was not captured where it is, or its announced track changed");
+   require(waited>=100&&waited<4000,"The wait for the outputs was not reported");
+   // The stream begins on them: its topology check passes, its captures are made there, and tiles come as usual.
+   uint64_t clock=0;host::TrackSourcePipeline source(plan,false,[&]{return clock;},now(fixture),[&](const auto& output){return std::make_unique<Still>(output,fixture);},mode(fixture));
+   std::array<bool,2> added{};
+   for(unsigned n=0;n<240&&(!added[0]||!added[1]);++n){source.lossless(true);clock+=33333;for(auto& bytes:source.step()){wire::Packet packet;require(wire::parse(bytes.data(),bytes.size(),packet),"A settled stream emitted an invalid packet");if(tiles::isTilePayload(packet.payload,packet.size)&&tiles::read16(packet.payload+22))added[packet.track]=true;}}
+   require(added[0]&&added[1],"Outputs settled at their announced size made no tiles");
+   std::lock_guard lock(fixture.mutex);require(fixture.made.size()==2&&host::sameRect(std::get<1>(fixture.made[0]),moved[0].second)&&host::sameRect(std::get<1>(fixture.made[1]),moved[1].second),"A settled stream captured the old places");}
+  // One output settled at another size: scaled into its announced picture, without tiles; the other keeps them.
+  {FollowFixture fixture;auto plan=fresh();auto smaller=usual.outputs[1].capture.bounds;smaller.right=smaller.left+800;smaller.bottom=smaller.top+450;fixture.move(2,smaller);
+   const auto moved=host::settleTrackSources(plan,now(fixture),mode(fixture),stop,&waited);require(moved.size()==1&&moved[0].first==plan.outputs[1].media.id&&host::sameRect(moved[0].second,smaller),"An output of another size was not taken");
+   uint64_t clock=0;host::TrackSourcePipeline source(plan,false,[&]{return clock;},now(fixture),[&](const auto& output){return std::make_unique<Still>(output,fixture);},mode(fixture));
+   std::array<unsigned,2> made{},video{};
+   for(unsigned n=0;n<240;++n){source.lossless(true);clock+=33333;for(auto& bytes:source.step()){wire::Packet packet;require(wire::parse(bytes.data(),bytes.size(),packet),"A settled stream emitted an invalid packet");(tiles::isTilePayload(packet.payload,packet.size)?made:video)[packet.track]++;}}
+   require(made[0]&&!made[1]&&video[0]&&video[1],"An output scaled into its announced picture made tiles, or the other made none");}
+  // An output that is gone ends the stream with what the first look found, once the time is over; a stop ends the wait at once.
+  {FollowFixture fixture;auto plan=fresh();std::string first;{std::lock_guard lock(fixture.mutex);fixture.monitors.erase(fixture.monitors.begin()+2);}
+   try{host::validateCaptureSelection(plan.outputs[1].capture,fixture.now());}catch(const std::exception& error){first=error.what();}
+   const auto ends=[&](std::chrono::milliseconds limit){const auto began=host::Clock::now();std::string said;try{host::settleTrackSources(plan,now(fixture),mode(fixture),stop,nullptr,limit);}catch(const std::exception& error){said=error.what();}
+     require(!first.empty()&&said==first,"A missing output did not end the start with the first finding");return host::Clock::now()-began;};
+   const auto took=ends(std::chrono::milliseconds(400));require(took>=std::chrono::milliseconds(250)&&took<std::chrono::seconds(3),"The wait for a missing output did not keep its time");
+   stop=true;require(ends(std::chrono::seconds(30))<std::chrono::seconds(3),"A stop did not end the wait for the outputs");stop=false;}
+}
 // Informational: two 1920x1080 outputs with a full-frame moving texture through
 // the real encoders (x264 here, no GPU), stepped back to back. Public API only.
 struct Texture final:host::TrackCapture {
@@ -697,10 +735,10 @@ void exportPhases(const std::filesystem::path& directory,const std::array<Phase,
 int wmain(int argc,wchar_t** argv){
   try{host::Runtime runtime;
     if(argc==2&&std::wstring(argv[1])==L"--benchmark"){benchmark();return 0;}
-    if(argc==2&&std::wstring(argv[1])==L"--follow-only"){followsOutputs();std::cout<<"{\"kind\":\"track-follow\",\"checks\":"<<checks<<"}\n";return 0;}
+    if(argc==2&&std::wstring(argv[1])==L"--follow-only"){followsOutputs();settlesOutputs();std::cout<<"{\"kind\":\"track-follow\",\"checks\":"<<checks<<"}\n";return 0;}
     // The tunnel alone (loopback WinHTTP against the fake broker): no encoder, decoder or capture.
     if(argc==2&&std::wstring(argv[1])==L"--tunnel-only"){tunnelContracts();liveTunnelResume();return 0;}
-    contracts();relativeInput();tunnelContracts();liveTunnelResume();opusAndKeyFrames();retrySecondaryCapture();concurrentOutputs();cursorShownSize();cursorRecords();followsOutputs();restartsTiles();const std::array<Phase,2> phases{pipeline(1),pipeline(2)};
+    contracts();relativeInput();tunnelContracts();liveTunnelResume();opusAndKeyFrames();retrySecondaryCapture();concurrentOutputs();cursorShownSize();cursorRecords();followsOutputs();settlesOutputs();restartsTiles();const std::array<Phase,2> phases{pipeline(1),pipeline(2)};
     if(argc==3&&std::wstring(argv[1])==L"--fixture-output")exportPhases(argv[2],phases);else if(argc==3&&std::wstring(argv[1])==L"--broker")liveRejectedTunnel(argv[2]);else require(argc==1,"Unknown source QA arguments");
     std::cout<<"{\"checks\":"<<checks<<",\"actualSourceEncoders\":4,\"actualClientDecoders\":4,\"gpuPathIdenticalPixels\":true,\"nativeSourcePackets\":32,\"sourceCapture\":\"synthetic owned-output fixture\",\"inputInjection\":\"recorded callback only\",\"actualWindowsCapture\":false,\"actualPhysicalPresentation\":false,\"windowsDisplayChanges\":0}\n";return 0;
   }catch(const std::exception& error){std::cerr<<error.what()<<'\n';return 1;}

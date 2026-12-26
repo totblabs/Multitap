@@ -69,6 +69,7 @@
 #include "display_v2.hpp"
 #include "display_v2_capture.hpp"
 #include "display_v2_rpc.hpp"
+#include "worker_desktop_wait.hpp"
 #include "display_v2_state_rpc.hpp"
 #include "display_v2_tracks.hpp"
 #include "display_v2_trace.hpp"
@@ -491,7 +492,7 @@ class ServiceBridge final : public AgentBridge {
   signin::native::Handle signinWorkerQuery(){std::lock_guard lock(signinWorkerMutex_);HANDLE copy=nullptr;if(!signinWorkerQuery_.value||!DuplicateHandle(GetCurrentProcess(),signinWorkerQuery_.value,GetCurrentProcess(),&copy,PROCESS_QUERY_LIMITED_INFORMATION|SYNCHRONIZE,FALSE,0))return {};return signin::native::Handle(copy);}
   bool signinOriginalRestored(){try{std::lock_guard lifecycle(lifecycleMutex_);return workerQuiescentNow()&&v2Session_&&nativeDisplay_&&nativeDisplay_->streamStopClean(nativeStopInstance_)&&!displayV2FileStore(displayV2StatePath()).load();}catch(...){return false;}}
   void diagnosticActivityChanged(){invalidateDisplay();readinessChanged_=true;}
-  void closeSchedulingAndJoin() { stopMainAdapters();profileRecoveryClosing_=true;drives_.closeSchedulingAndJoin();stop();{std::lock_guard launch(profileRecoveryLaunchMutex_);if(profileRecoveryWorker_.joinable())profileRecoveryWorker_.join();}probeStopped_ = true; if (probe_.joinable()) probe_.join(); ime_.stop(); dragFiles_.stop(); }
+  void closeSchedulingAndJoin() { stopMainAdapters();profileRecoveryClosing_=true;drives_.closeSchedulingAndJoin();look_.stop();stop();{std::lock_guard launch(profileRecoveryLaunchMutex_);if(profileRecoveryWorker_.joinable())profileRecoveryWorker_.join();}look_.stop(); if (probe_.joinable()) probe_.join(); ime_.stop(); dragFiles_.stop(); }
   ~ServiceBridge() override { closeSchedulingAndJoin(); }
   // Display manager v2: one protected state file; if it exists and no stream is
   // active, an interactive worker restores it once per (backed-off) attempt.
@@ -749,7 +750,7 @@ class ServiceBridge final : public AgentBridge {
         }
         idleLeaseRecheck_.request({});
         if(!reading.fresh()){const auto now=GetTickCount64();std::lock_guard lock(heldLeaseMutex_);if(const auto row=heldLease_.held(reading.ageMs,now))recordHeld(HeldStage::leaseTick,*row);}
-        leaseKey=nativeDisplayLeaseKey(reading.snapshot);verified=nativeActivationPublished(reading.snapshot)&&nativeActivationGate_.readinessAllowed(std::to_string(session)+":"+leaseKey);
+        leaseKey=nativeDisplayLeaseKey(reading.snapshot);verified=nativeActivationPublished(reading.snapshot)&&nativeActivationGate_.readinessReported(std::to_string(session)+":"+leaseKey);
         leaseSnapshot=std::move(reading.snapshot);
       }catch(...){ }
       if(!verified){display.active=false;display.viewportProvisioning=false;display.monitorControlSupported=false;display.configurationPending=true;if(display.error.empty())display.error="native_display_activation_pending";}
@@ -834,6 +835,11 @@ class ServiceBridge final : public AgentBridge {
     invalidateDisplay();
     displayOperationWorker_ = std::thread([this, operation, send = std::move(send),activity=std::move(activity)] {
       (void)activity;
+      // activation-wait-v1, for a change of the count too: the Host's own look at the outputs of the change before (an activation,
+      // one to seven seconds after it) could be under way. The change then ended as display_count_mismatch and the look as a recovery,
+      // and the desktop took nobody for more than half a minute (GitHub 51941956042). No new look begins meanwhile
+      // (displayOperationRunning_), and the change's own time starts after this.
+      {std::lock_guard gate(probeMutex_);endProbe(7);}
       bool ok = false; std::string reason = "worker_failed"; DisplayState display; bool desktop = false;uint32_t nativeStage=0,nativeError=0;
       const bool nativeCount=nativeDisplay_&&nativeDisplaySelected();
       // Display manager v2 (docs/display-manager-v2.md, "Output count"): the
@@ -1018,7 +1024,7 @@ class ServiceBridge final : public AgentBridge {
     auto activity=maintenance_?maintenance_->reserveTopology():std::shared_ptr<CatalogActivity>{};
     if(maintenance_&&!activity){reply("qemu_console_busy");return;}
     if(consoleWorker_.joinable())consoleWorker_.join();
-    {std::lock_guard gate(probeMutex_);endProbe(false);}
+    {std::lock_guard gate(probeMutex_);endProbe();}
     auto operation=std::make_shared<ConsoleOperation>();operation->key=key;operation->qemu=true;operation->deadline=streamMonotonicMillis()+18000;
     operation->qemuSession=session;operation->qemuProof=proof;operation->qemuLease=lease;
     {std::lock_guard lock(consoleMutex_);consoleOperation_=operation;consoleRunning_=true;}
@@ -1100,7 +1106,7 @@ class ServiceBridge final : public AgentBridge {
     auto activity=maintenance_?maintenance_->reserveTopology():std::shared_ptr<CatalogActivity>{};
     if(maintenance_&&!activity){reply("qemu_console_busy");return;}
     if(consoleWorker_.joinable())consoleWorker_.join();
-    {std::lock_guard gate(probeMutex_);endProbe(false);}
+    {std::lock_guard gate(probeMutex_);endProbe();}
     auto operation=std::make_shared<ConsoleOperation>();operation->key=key;operation->qemu=true;operation->parked=true;operation->deadline=streamMonotonicMillis()+18000;
     operation->qemuProof=proof;
     {std::lock_guard lock(consoleMutex_);consoleOperation_=operation;consoleRunning_=true;}
@@ -1142,7 +1148,7 @@ class ServiceBridge final : public AgentBridge {
     if(plan.ready){reply(true,"");return;}
     if(!plan.eligible){reply(false,plan.reason);return;}
     if(consoleWorker_.joinable())consoleWorker_.join();
-    {std::lock_guard gate(probeMutex_);endProbe(false);}
+    {std::lock_guard gate(probeMutex_);endProbe();}
     auto operation=std::make_shared<ConsoleOperation>();operation->key=key;operation->plan=std::move(plan);operation->deadline=streamMonotonicMillis()+15000;
     {std::lock_guard lock(consoleMutex_);consoleOperation_=operation;consoleRunning_=true;}
     consoleWorker_=std::thread([this,operation,send=std::move(send),activity=std::move(activity)]()mutable{
@@ -1224,7 +1230,7 @@ class ServiceBridge final : public AgentBridge {
     if(!workerQuiescentNow()){recordHostEvent("hostAction",{{"action",uint32_t(220)},{"stage",uint32_t(3)},{"ok",false}});refuse("host_maintenance");return;}
     std::unique_lock<std::mutex> nativeProbeLock(probeMutex_,std::defer_lock);bool nativeReady=true;std::string profileLease;Json profileSnapshot;
     if(nativeDisplaySelected()){
-      nativeProbeLock.lock();endProbe(true);
+      nativeProbeLock.lock();endProbe(6);
       try{const auto snapshot=nativeDisplayLeaseSnapshot();profileSnapshot=snapshot;profileLease=nativeDisplayLeaseKey(snapshot);nativeReady=nativeActivationPublished(snapshot)&&nativeActivationGate_.readinessAllowed(std::to_string(interactiveSession())+":"+profileLease);}catch(...){nativeReady=false;}
     }
     refreshProbe_.yieldToStream();
@@ -1885,12 +1891,12 @@ class ServiceBridge final : public AgentBridge {
     for(const auto& event:events)if(event.type==WTS_SESSION_LOGON||event.type==WTS_SESSION_LOGOFF)initialFallback_.clear();
     for(const auto& event:events)if(event.type==WTS_SESSION_UNLOCK||event.type==WTS_SESSION_LOGON||event.type==WTS_CONSOLE_CONNECT){
       if(event.session==current){std::lock_guard lock(profileRecoveryMutex_);(void)profileRetry_.rearm(event.session);}
-      restartProfileAttempts_=0;v2RecoveryAttempts_=0;v2RecoveryIneligible_=0;v2RecoveryNext_=0;
+      restartProfileAttempts_=0;v2RecoveryAttempts_=0;v2RecoveryIneligible_=0;v2RecoveryNext_=0;desktopAwaited_=true;
     }
     if(activeStream)for(const auto& event:events)if(event.type&&(event.session==session_||event.session==0xffffffff))recordHostEvent("hostAction",{{"action",uint32_t(201)},{"stage",uint32_t(event.type)},{"ok",!workerSessionMustRestart(session_,current,unlocked,{event})},{"active",true},{"changed",workerSessionMustRestart(session_,current,unlocked,{event})}});
     {std::lock_guard lock(displayOperationMutex_);if(displayOperationRunning_&&displayOperation_&&workerSessionMustRestart(displayOperation_->session,current,unlocked,events))displayOperation_->cancelled=true;}
     if (activeStream && !workerSessionMustRestart(session_, current, unlocked, events)) return;
-    invalidateDisplay();
+    invalidateDisplay();look_.stop();  // an activation too: it was for the session as it was
     if (activeStream) { unavailable(workerSessionStopReason(session_, current, unlocked, sameInteractiveConsole(current))); stop(); }
     scheduleProfileRecovery(current,unlocked);
     probeDisplay(current, unlocked);
@@ -2367,8 +2373,9 @@ class ServiceBridge final : public AgentBridge {
   std::atomic<unsigned> adapterCleanupRounds_{0};std::atomic<int64_t> adapterDueNext_{0};std::mutex adapterMutex_;std::string adapterInventory_,adapterFingerprint_;DisplayAdapterCleanup adapterLastCleanup_=DisplayAdapterCleanup::none;usb::ControllerOwner usbOwner_=usb::ControllerOwner::unknown;ULONGLONG usbOwnerAt_=0;
   std::thread profileRecoveryWorker_;RecoveryReadiness profileRecoveryRunning_;std::atomic<bool> profileRecoveryClosing_{false};
   int64_t restartProfileNext_=0;std::string restartProfileOperation_;unsigned restartProfileAttempts_=0;
-  std::atomic<DisplayLook> look_{DisplayLook::none};std::atomic<uint64_t> activationEndedUntil_{0};
-  std::atomic<bool> probing_{false},probeStopped_{false};LoopWakeFlag readinessChanged_;std::thread probe_;std::mutex probeMutex_;DisplayReadinessCache displayCache_;
+  DisplayProbeLook look_;std::atomic<uint64_t> activationEndedUntil_{0};
+  std::atomic<bool> desktopAwaited_{true};  // welcome-wait-v1: no worker has found its desktop since this began or somebody signed in or unlocked
+  std::atomic<bool> probing_{false};LoopWakeFlag readinessChanged_;std::thread probe_;std::mutex probeMutex_;DisplayReadinessCache displayCache_;
   struct ConsoleOperation{DisplayOperationKey key;StreamConsolePlan plan;std::atomic<int64_t> deadline{0};std::atomic<bool> cancelled{false};bool qemu=false,finished=false,quiet=false;QemuConsoleResult result;WinHandle unexited;
     QemuConsoleHold hold;DWORD qemuSession=UINT32_MAX;NativeConsoleModelProof qemuProof;std::string qemuLease;bool hadHold=false,rearmChecked=false;
     // Console park (qemu_console_route.hpp): no worker and no lease; the SDK owner is stopped while the hold lasts.
@@ -2427,7 +2434,7 @@ class ServiceBridge final : public AgentBridge {
   NativeActivationGate nativeActivationGate_;TrackSourceTunnel tracks_;std::atomic<std::shared_ptr<UdpTracksSession>> udpTracks_;
   TrackBitrateSession trackRate_;std::atomic<bool> pendingTrackRate_{false};
   std::mutex displayOperationMutex_;std::shared_ptr<PendingDisplayOperation> displayOperation_;std::atomic<bool> displayOperationRunning_{false};std::thread displayOperationWorker_;
-  void invalidateDisplay(){displayCache_.invalidate();capabilityInputs_.invalidate();probeStopped_=true;readinessChanged_=true;}
+  void invalidateDisplay(){displayCache_.invalidate();capabilityInputs_.invalidate();look_.outdated();readinessChanged_=true;}
   std::atomic<bool> videoRelayed_{false};std::mutex heldLeaseMutex_;HeldGate heldLease_;  // host-held-v1 (held_record.hpp, stage 1)
   void performExpiredProfileRecovery(const NativeStreamProfileRecord& profile,DWORD workerSession)noexcept{
 #ifdef MULTITAP_NATIVE_DISPLAY
@@ -2620,11 +2627,13 @@ class ServiceBridge final : public AgentBridge {
 #endif
   }
   // activation-wait-v1 (native_display_activation.hpp): the look at the display ends, an activation with its own answer
-  // when that comes in time. probeMutex_ is held. 220 stage 6 = a stream waited for it (stale: ms; ok: the answer came).
-  void endProbe(bool stream){
-    uint32_t waited=0;const bool settled=!probing_||activationSettled([this]{return look_.load();},[](uint32_t ms){Sleep(ms);},waited);
-    if(stream&&waited)recordHostEvent("hostAction",{{"action",uint32_t(220)},{"stage",uint32_t(6)},{"ok",settled},{"stale",waited}});
-    probeStopped_=true;if(probe_.joinable())probe_.join();
+  // when that comes in time. probeMutex_ is held. 220 stage 6 = a stream waited for it, 7 = a change of the count did (stale: ms;
+  // ok: the answer came).
+  void endProbe(uint32_t record=0){
+    uint32_t waited=0,more=0;bool settled=true;
+    do{more=0;settled=!probing_||activationSettled([this]{return look_.now();},[](uint32_t ms){Sleep(ms);},more);waited+=more;}while(settled&&!look_.stopIdle());
+    if(record&&waited)recordHostEvent("hostAction",{{"action",uint32_t(220)},{"stage",record},{"ok",settled},{"stale",waited}});
+    look_.stop();if(probe_.joinable())probe_.join();
   }
   void probeDisplay(DWORD session,bool unlocked) {
     if(unlocked)bootTimeline().mark(BootStage::logon);
@@ -2646,30 +2655,34 @@ class ServiceBridge final : public AgentBridge {
 #ifdef MULTITAP_SESSION_STOP_TEST
     if(qemuAdmissionModel_){++qemuProbeAdmissions_;probing_=false;return;}
 #endif
-    look_=DisplayLook::beginning;probeStopped_=false;const auto ticket=displayCache_.begin(session,key);
+    look_.begin();const auto ticket=displayCache_.begin(session,key);
     probe_=std::thread([this,session,ticket] {
       WorkerDisplayProbeResult result;
       result.display.error="viewport_probe_failed";
-      bool activation=false,commandBegan=false,workerExited=false;std::string activationKey;uint32_t activationGeneration=0;
+      bool activation=false,commandBegan=false,workerExited=false,waitEnded=false,desktopNotYet=false;const bool awaiting=desktopAwaited_;std::string activationKey;uint32_t activationGeneration=0;
 #ifdef MULTITAP_NATIVE_DISPLAY
       try{if(nativeDisplaySelected()){const auto snapshot=nativeDisplayLeaseSnapshot();activationKey=std::to_string(session)+":"+nativeDisplayLeaseKey(snapshot);activationGeneration=DWORD(snapshot.get("generation").number());activation=nativeActivationGate_.begin(activationKey);}}catch(...){ }
 #endif
-      look_=activation?DisplayLook::activating:DisplayLook::reading;
+      look_.decided(activation&&!awaiting);  // while it only waits for the desktop, nothing is being switched
       try {
-        UserWorker child(session,probeStopped_,&workerExited);std::mutex write;
+        UserWorker child(session,look_.stopped(),&workerExited);std::mutex write;
         const std::string request=activation?"{\"type\":\"worker.native.activate\"}":"{\"type\":\"worker.probe\"}";
-        commandBegan=true;
-        if(pipePacket(child.pipe.value,true,{request.begin(),request.end()},probeStopped_,write)){
-          result=readWorkerDisplayProbe(child.pipe.value,probeStopped_);
+        // welcome-wait-v1: first until the desktop shows. Ended from outside, or without an answer (which could still come
+        // and be read as the command's), nothing is begun.
+        if(awaiting){const auto wait=awaitWorkerDesktop(child.pipe.value,write);look_.decided(activation);waitEnded=look_.stopped();
+          if(!waitEnded&&!wait)throw std::runtime_error("worker_desktop_wait_unanswered");desktopNotYet=wait&&!wait->available;}
+        if(waitEnded)result.cancelled=true;else commandBegan=true;
+        if(commandBegan&&pipePacket(child.pipe.value,true,{request.begin(),request.end()},look_.stopped(),write)){
+          result=readWorkerDisplayProbe(child.pipe.value,look_.stopped());
           // speaker_mute.hpp: this worker's start gave an earlier worker's leftover mute back (a crash, a power loss).
           for(const auto value:result.speakerMute)recordSpeakerMuteEvent(value);
-          if(result.desktopAvailable)bootTimeline().mark(BootStage::worker);
+          if(result.desktopAvailable){bootTimeline().mark(BootStage::worker);if(!look_.stopped())desktopAwaited_=false;}
         }
       } catch(const WindowsOperationError& error){
         if(activation)result.nativeActivationDiagnostic=NativeActivationDiagnostic{"native_activation_worker_unavailable",error.systemError(),commandBegan,false};
       } catch (...) {}
 #ifdef MULTITAP_NATIVE_DISPLAY
-      if(activation&&nativeDisplay_)nativeDisplay_->observeActivation(activationGeneration,result.nativeActivationDiagnostic.value_or(NativeActivationDiagnostic{"native_activation_worker_unavailable",0,commandBegan&&!result.nativeActivationAcknowledged,false}));
+      if(activation&&!waitEnded&&nativeDisplay_)nativeDisplay_->observeActivation(activationGeneration,result.nativeActivationDiagnostic.value_or(NativeActivationDiagnostic{"native_activation_worker_unavailable",0,commandBegan&&!result.nativeActivationAcknowledged,false}));
       if(activation&&result.nativeActivationDiagnostic&&result.nativeActivationDiagnostic->ccd){const auto& detail=*result.nativeActivationDiagnostic->ccd;
         // 265: stage=sample*10+role, error=issue, expected=index, width/height=mode types.
         recordHostEvent("hostAction",{{"action",uint32_t(265)},{"stage",detail.stage},{"error",detail.issue},{"expected",detail.index},{"width",detail.expected},{"height",detail.observed},{"ok",false}});}
@@ -2681,20 +2694,39 @@ class ServiceBridge final : public AgentBridge {
         result.display.recoveryRequired=true;result.display.configurationPending=true;result.display.error="native_topology_recovery_required";
       }
       const bool eligible=result.display.streamable()&&result.desktopAvailable&&result.privileged&&sameInteractiveConsole(session);
-      bool activationCommitted=false;
-      if(eligible&&activation&&nativeDisplay_&&!result.cancelled&&!probeStopped_&&interactiveSession()==session&&sessionUnlocked(session)){
+      bool activationCommitted=false;const size_t reportedMonitors=result.display.monitors.size();
+      if(eligible&&activation&&nativeDisplay_&&!result.cancelled&&!look_.stopped()&&interactiveSession()==session&&sessionUnlocked(session)){
         activationCommitted=nativeDisplay_->activationReady(activationGeneration);
         if(!activationCommitted){result.display.active=false;result.display.recoveryRequired=true;result.display.configurationPending=true;result.display.error="native_topology_recovery_required";}
       }else if(eligible&&activation&&nativeDisplay_)(void)nativeActivationGate_.rearmUncommitted(activationKey);  // stopped before the commit
       // Announced when the report would change (it was after every probe); an
       // activation also moved the gate the report reads, so it always is.
-      bool changed=false;
-      if(!result.cancelled&&!probeStopped_&&interactiveSession()==session&&sessionUnlocked(session)&&displayCache_.complete(ticket,std::move(result.display),Clock::now(),result.desktopAvailable,activationCommitted,&changed)) {
-        if(changed||activation)readinessChanged_=true;if(maintenance_)maintenance_->consider(session,eligible);
-      }
-      if(activationCommitted)activationEndedUntil_=0;else if(activation&&(result.cancelled||probeStopped_))activationEndedUntil_=GetTickCount64()+60000;
-      look_=DisplayLook::none;probing_=false;
+      bool changed=false;desktopNotYet=desktopNotYet&&!result.desktopAvailable;
+      const bool kept=!result.cancelled&&!look_.stopped()&&interactiveSession()==session&&sessionUnlocked(session)&&displayCache_.complete(ticket,std::move(result.display),Clock::now(),result.desktopAvailable,activationCommitted||desktopNotYet,&changed);
+      if(kept&&maintenance_)maintenance_->consider(session,eligible);
+      if(activationCommitted)activationEndedUntil_=0;else if(activation&&!waitEnded&&(result.cancelled||look_.stopped()))activationEndedUntil_=GetTickCount64()+60000;
+      // 301: an activation that did not count, which leaves the desktop in recovery or waiting for the next look. cause=reason
+      // (nativeActivationReasonCode), pending=ended from outside, changed=the outputs may have been switched, active=answered.
+      if(activation&&!activationCommitted&&!waitEnded){const auto& told=result.nativeActivationDiagnostic;
+        recordHostEvent("hostAction",{{"action",uint32_t(301)},{"stage",uint32_t(1)},{"ok",false},{"cause",told?nativeActivationReasonCode(told->reason):uint32_t(0)},{"error",told?uint32_t(told->systemError):uint32_t(0)},
+          {"pending",result.cancelled||look_.stopped().load()},{"changed",told&&told->attempted},{"active",result.nativeActivationAcknowledged},{"monitors",uint32_t(reportedMonitors)}});}
+      look_.ended();probing_=false;
+      // Only now: a loop woken earlier meets this look and begins none. An answer that was not kept (its facts grew old, the
+      // session changed) leaves the report without one, so the next look follows at once and not with the next report.
+      if(!kept||changed||activation||desktopNotYet)readinessChanged_=true;
     });
+  }
+  // Asks this worker to watch for its desktop. 302: how long the welcome screen (a secure desktop) still showed after the
+  // worker had started. stale = ms, ok = the desktop came. nullopt: no answer.
+  std::optional<DesktopWait> awaitWorkerDesktop(HANDLE pipe,std::mutex& write)noexcept{
+    try{
+      const auto request=desktopWaitRequest();if(!pipePacket(pipe,true,{request.begin(),request.end()},look_.stopped(),write))return std::nullopt;
+      const std::atomic<int64_t> deadline{streamMonotonicMillis()+int64_t(workerDesktopWaitMs)+3000};bool text=false;std::vector<uint8_t> bytes;
+      if(!readPipePacket(pipe,text,bytes,look_.stopped(),std::chrono::milliseconds(workerDesktopWaitMs+3000),&deadline)||!text||bytes.size()>1024)return std::nullopt;
+      const auto wait=parseDesktopWait(std::string(bytes.begin(),bytes.end()));
+      if(wait&&(wait->waitedMs||!wait->available))recordHostEvent("hostAction",{{"action",uint32_t(302)},{"stage",uint32_t(1)},{"ok",wait->available},{"stale",wait->waitedMs}});
+      return wait;
+    }catch(...){return std::nullopt;}
   }
   static void requireWorker(bool success, const char* reason) { if (!success) throw std::runtime_error(reason); }
   // windows-session-end (worker_session_end.hpp): the reason a worker that ended with nobody asking is reported
@@ -3440,6 +3472,10 @@ inline int interactiveWorker(const std::wstring& pipeName, DWORD servicePid) {
     }
     if(command.get("type").string()=="worker.display.prepare") { configureWorkerDisplays(pipe.value, command, stopped, writeMutex); break; }
     if(command.get("type").string()=="worker.catalog.prepare") {configureWorkerCatalog(pipe.value,command,stopped,writeMutex);break;}
+    if(const auto limit=desktopWaitLimit(command)){
+      const auto reply=desktopWaitReply(awaitDesktop(interactiveDesktopAvailable,[&]{DWORD waiting=0;return !stopped&&PeekNamedPipe(pipe.value,nullptr,0,nullptr,&waiting,nullptr);},[](uint32_t ms){Sleep(ms);},GetTickCount64,*limit));
+      if(!pipePacket(pipe.value,true,{reply.begin(),reply.end()},stopped,writeMutex))break;continue;
+    }
     if(command.get("type").string()=="worker.probe"||command.get("type").string()=="worker.native.activate"){
       const bool activation=command.get("type").string()=="worker.native.activate";
       const auto result=activation?bootstrapNativeDisplays(nativeWorkerBootstrapAccess()):NativeBootstrapResult{workerDisplayProbeAtRest()};
@@ -3780,7 +3816,7 @@ inline void WINAPI serviceMain(DWORD, LPWSTR*) {
     if(!qaService){gamepads=std::make_unique<usb::GamepadDevices>();usb::serviceGamepads()=gamepads.get();}
     // The display probe's change signals (display_change_signals.hpp).
     std::optional<DisplayChangeSignals> displaySignals;if(!qaService)displaySignals.emplace();
-    bool loaded = false; HANDLE events[] = {serviceStopEvent, serviceChangeEvent};if(!qaService)pendingConnection=std::make_unique<PendingConnectionWorker>([]{serviceConfigurationChanges.request(hostServiceReloadControl);SetEvent(serviceChangeEvent);});
+    bool loaded = false; HANDLE events[] = {serviceStopEvent, serviceChangeEvent};if(!qaService){PendingConnectionWatch watch;watch.notified=committedConnectionHost();pendingConnection=std::make_unique<PendingConnectionWorker>([]{serviceConfigurationChanges.request(hostServiceReloadControl);SetEvent(serviceChangeEvent);},std::move(watch));}
     // Every step is contained (service_loop_guard.hpp): one throwing step used
     // to stop the whole service with an error the SCM recovery does not act on.
     ServiceLoopGuard loopGuard;

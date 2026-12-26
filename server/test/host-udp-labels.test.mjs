@@ -97,6 +97,20 @@ test('A command the stream worker left waiting, and one that kept it, are named'
   assert.ok(!empty.detail.some(text => text.includes('명령')), 'an empty record stays as its numbers');
 });
 
+test('A stream of several monitors and the first moments of a Host are told in words', () => {
+  const [start, run, settled, came, none, stream, count, activation] = entries([
+    { action: 200, stage: 257, ok: false, error: 26 }, { action: 200, stage: 258, ok: false, error: 0 }, { action: 200, stage: 259, ok: true, error: 113 },
+    { action: 302, stage: 1, ok: true, stale: 1325 }, { action: 302, stage: 1, ok: false, stale: 5010 },
+    { action: 220, stage: 6, ok: true, stale: 700 }, { action: 220, stage: 7, ok: true, stale: 1100 }, { action: 301, stage: 1, ok: false, cause: 246, pending: true }]);
+  assert.equal(start.detail[0], '여러 모니터 스트리밍이 시작하다가 끝남'); assert.equal(start.detail.length, 2); assert.equal(start.failure, true);
+  assert.deepEqual(run.detail, ['여러 모니터 스트리밍이 도중에 끝남']);
+  assert.deepEqual(settled.detail, ['Windows가 모니터를 놓기를 0.1초 기다렸다가 시작']); assert.notEqual(settled.failure, true);
+  assert.equal(came.title, 'Host 작업 · 시작할 때 바탕 화면을 기다림'); assert.deepEqual(came.detail, ['환영 화면이 1.3초 뒤에 걷힘']);
+  assert.deepEqual(none.detail, ['5.0초를 기다려도 바탕 화면이 나오지 않음']); assert.notEqual(none.failure, true, 'a desktop that does not show yet is no fault');
+  assert.deepEqual(stream.detail, ['새 연결이 화면 확인을 0.7초 기다림']); assert.deepEqual(count.detail, ['모니터 수 변경이 화면 확인을 1.1초 기다림']);
+  assert.equal(activation.title, 'Host 작업 · 가상 화면 켜기가 끝나지 않음'); assert.equal(activation.failure, true);
+});
+
 test('The command and request labels cover what the Host records', { skip: !hostSources }, () => {
   const held = readFileSync(source('held_record.hpp'), 'utf8'), commands = readFileSync(source('worker_commands.hpp'), 'utf8'), stages = readFileSync(source('stream_prepare_diagnostics.hpp'), 'utf8');
   assert.match(held, /`cause`: 1 sign-in, 2 a resize, 3 input,\r?\n\/\/ +4 a game controller, 5 anything else/);
@@ -104,7 +118,8 @@ test('The command and request labels cover what the Host records', { skip: !host
   assert.match(commands, /return code << 24 \| uint32_t\(ms > 0xffffffu \? 0xffffffu : ms\);/);
   const codes = [...new Set([...commands.slice(commands.indexOf('inline uint32_t slowCommandCode')).split('\n}')[0].matchAll(/return (\d+);/g)].map(match => Number(match[1])))].filter(code => code);
   assert.deepEqual(codes.sort((a, b) => a - b), Object.keys(hostSlowCommandText).map(Number));
-  assert.match(stages, /displayScaleSlowStage=55,slowCommandStage=56;/);
+  assert.match(stages, /displayScaleSlowStage=55,slowCommandStage=56,trackSettledStage=59;/);
+  assert.match(stages, /trackCaptureStartStage=57,trackCaptureRunStage=58;/);
 });
 
 test('The stand-still labels cover every stage and part the Host records', { skip: !hostSources }, () => {

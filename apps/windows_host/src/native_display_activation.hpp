@@ -1,6 +1,7 @@
 #pragma once
 #include "native_display_topology.hpp"
 #include "native_activation_diagnostic.hpp"
+#include <atomic>
 #include <mutex>
 namespace host {
 inline std::string nativeDisplayLeaseKey(const Json& snapshot){
@@ -13,10 +14,12 @@ inline std::string nativeDisplayLeaseKey(const Json& snapshot){
 }
 class NativeActivationGate {
  public:
-  bool begin(const std::string& key){std::lock_guard lock(mutex_);if(key.empty()||key==attempted_)return false;attempted_=key;blocked_=true;return true;}
+  bool begin(const std::string& key,uint64_t nowMs=GetTickCount64()){std::lock_guard lock(mutex_);if(key.empty()||key==attempted_)return false;attempted_=key;blocked_=true;running_=true;beganMs_=nowMs;return true;}
   void observed(const std::string& key,bool acknowledged,bool applied,bool verifiedReady=false){
     std::lock_guard lock(mutex_);
-    if(attempted_!=key||!acknowledged)return;
+    if(attempted_!=key)return;
+    running_=false;
+    if(!acknowledged)return;
     // A fresh CCD verification can succeed without SetDisplayConfig when the
     // requested topology is already active. Retain that generation just like
     // a verified apply; otherwise each periodic probe reblocks streaming.
@@ -24,6 +27,10 @@ class NativeActivationGate {
     if(!applied){attempted_.clear();blocked_=false;}
   }
   bool readinessAllowed(const std::string& key)const{std::lock_guard lock(mutex_);return !key.empty()&&(attempted_!=key||!blocked_);}
+  // The capability report (steady-look-v1). While an activation is under way its lease keeps the readiness it had, for as
+  // long as whoever asks for the display waits for the answer (activationWaitMs). It used to be reported as not ready
+  // for that moment, and the card in the app changed under the pointer: a press on it was lost (GitHub 51943656529).
+  bool readinessReported(const std::string& key,uint64_t nowMs=GetTickCount64())const;
   bool rearmAfterConsole(const std::string& key){
     std::lock_guard lock(mutex_);
     // Only a known successful activation of this exact lease may be retried
@@ -41,7 +48,7 @@ class NativeActivationGate {
     if(key.empty()||attempted_!=key||blocked_)return false;
     attempted_.clear();return true;
   }
- private:mutable std::mutex mutex_;std::string attempted_;bool blocked_=false;
+ private:mutable std::mutex mutex_;std::string attempted_;bool blocked_=false,running_=false;uint64_t beganMs_=0;
 };
 // activation-wait-v1: what the service's own look at the display is doing. After the outputs changed, that look is an
 // activation: the new lease counts as not ready from its beginning to its end (NativeActivationGate), about a second.
@@ -50,6 +57,10 @@ class NativeActivationGate {
 // Whoever wants the display therefore waits for it first; a look that only reads is ended at once as before.
 enum class DisplayLook : uint8_t { none, beginning, reading, activating };
 inline constexpr uint32_t activationWaitMs = 5000;
+inline bool NativeActivationGate::readinessReported(const std::string& key,uint64_t nowMs)const{
+  std::lock_guard lock(mutex_);
+  return !key.empty()&&(attempted_!=key||!blocked_||(running_&&nowMs-beganMs_<activationWaitMs));
+}
 template<class Look,class Nap> bool activationSettled(Look&& look,Nap&& nap,uint32_t& waitedMs,uint32_t limitMs=activationWaitMs){
   constexpr uint32_t step=10;
   for(waitedMs=0;;waitedMs+=step){
@@ -57,6 +68,26 @@ template<class Look,class Nap> bool activationSettled(Look&& look,Nap&& nap,uint
     if(waitedMs>=limitMs)return false;nap(step);
   }
 }
+// The service's one look at the display: what it is doing, and whether it is to end early. What the look was to find
+// out can grow old under it (a stream's end, a change of the count: invalidateDisplay). A look that only reads is then
+// ended at once, a new one follows. An activation is never ended for that: its worker is switching the outputs, and an
+// ended one is a recovery, seconds in which the desktop takes nobody. Until Host 1.1.106 a count change ended it just
+// before it began to wait for it (GitHub 51948369056: waited 40 ms, refused, 1.1 s of recovery). Its answer is still not
+// kept for the report (DisplayReadinessCache's ticket is old), only the outputs it verified are. A look that still waits for
+// its desktop (worker_desktop_wait.hpp) is decided twice: as one that reads while it waits, then as what it is.
+class DisplayProbeLook {
+ public:
+  void begin(){std::lock_guard lock(mutex_);look_=DisplayLook::beginning;stale_=false;stopped_=false;}
+  void decided(bool activation){std::lock_guard lock(mutex_);look_=activation?DisplayLook::activating:DisplayLook::reading;if(stale_&&!activation)stopped_=true;}
+  void ended(){std::lock_guard lock(mutex_);look_=DisplayLook::none;}
+  void outdated(){std::lock_guard lock(mutex_);stale_=true;if(look_==DisplayLook::reading)stopped_=true;}
+  void stop(){std::lock_guard lock(mutex_);stopped_=true;}
+  // For whoever wants the display: ends the look unless it switches the outputs, or may be about to (false: wait for it, activationSettled).
+  bool stopIdle(){std::lock_guard lock(mutex_);if(look_==DisplayLook::beginning||look_==DisplayLook::activating)return false;stopped_=true;return true;}
+  DisplayLook now()const{std::lock_guard lock(mutex_);return look_;}
+  const std::atomic<bool>& stopped()const{return stopped_;}
+ private:mutable std::mutex mutex_;DisplayLook look_=DisplayLook::none;bool stale_=false;std::atomic<bool> stopped_{false};
+};
 inline bool nativeActivationPublished(const Json& snapshot){
   for(const auto* field:{"activationVerified","configurationPending","recoveryRequired"})if(!std::holds_alternative<bool>(snapshot.get(field).value))return false;
   if(!snapshot.get("activationVerified").boolean()||snapshot.get("configurationPending").boolean()||snapshot.get("recoveryRequired").boolean())return false;

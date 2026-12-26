@@ -22,7 +22,7 @@ inline std::string streamPreparationPacket(const std::string& session,uint32_t s
   if(session.empty()||session.size()>80||session.find_first_not_of("abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_-")!=std::string::npos||!stage||stage>255)throw std::runtime_error("invalid_stream_diagnostic");
   return "{\"type\":\"worker.stream.failure\",\"sessionId\":"+jsonQuote(session)+",\"stage\":"+std::to_string(stage)+",\"error\":"+std::to_string(error)+'}';
 }
-inline constexpr uint32_t displayScaleSlowStage=55,slowCommandStage=56;
+inline constexpr uint32_t displayScaleSlowStage=55,slowCommandStage=56,trackSettledStage=59;
 // The worker sends observations through the same packet as failures: stage 41 (the capture followed a new
 // mode), 42 (the GPU priority that was applied) and 43 (the GPU path that was chosen, gpu_capture.hpp). Those
 // are ok records; only a GPU path that broke (reasons 5-8) and every other stage are failures. Recorded
@@ -53,6 +53,7 @@ inline bool streamObservationOk(uint32_t stage,uint32_t error)noexcept{
   // 56: one command kept the worker's command loop for half a second or more (worker_commands.hpp slowCommandRecord):
   // the commands behind it waited. An observation; the stream goes on.
   if(stage==slowCommandStage)return true;
+  if(stage==trackSettledStage)return true;
   // 47: the stream's sound capture (audio_capture_control.hpp): started, restarting and a changed default
   // device are observations; a failed capture is a failure, which the capture itself answers by opening again.
   if(stage==audioCaptureRecordStage)return audioCaptureRecordOk(error);
@@ -82,13 +83,21 @@ inline std::optional<std::pair<uint32_t,uint32_t>> streamPreparationObservation(
 // Field 2026-11-26, a PC with its own monitor: 38 ms after a resize's own result said ok, the worker was stopping,
 // with exit code 0 and no record. Nothing told the Broker, and the client waited out the 90 s of its resize.
 inline constexpr uint32_t streamStartCheckStage=19,workerLoopExceptionStage=20;
+// 57, 58: a stream of independent outputs ended by an exception of its capture thread (agent.hpp, localTrackStart): 57
+//     before its outputs were announced (a start, or the restart after a resize), 58 while it ran. error likewise, or the HRESULT (wgcFailureCode). Until
+//     Host 1.1.106 such an end left only the reason the client is told (GitHub 51950461709: capture_failed, four times).
+// 59 (trackSettledStage): its outputs were not where the change before left them, and were waited for (track_source.hpp, settleTrackSources):
+//     error = ms. An observation; stage 241 has the size of each output that moved.
+inline constexpr uint32_t trackCaptureStartStage=57,trackCaptureRunStage=58;
 inline uint32_t streamCaptureFailureCode(const std::string& text){
   // 14-20: the topology check of a running capture (capture_selection.hpp); before they all recorded 0.
   // 21-25: what a stream start checks before its capture thread (agent.hpp, startStream).
-  static const std::array<const char*,25> known{"No initial virtual display frame","Virtual display geometry changed; reconnect","Virtual display geometry changed; reconnect the session","Interactive desktop is locked, secure or unavailable","Desktop capture is unavailable","Selected display rectangle cuts a monitor","Capture monitor pixel geometry mismatch","Selected displays are not contiguous","Desktop capture failed; check the interactive desktop","frame_layout_unsupported","frame_memory_unavailable","frame_memory_insufficient","encoder_format_unsupported",
+  // 26-31: a stream of independent outputs (track_source.hpp).
+  static const std::array<const char*,31> known{"No initial virtual display frame","Virtual display geometry changed; reconnect","Virtual display geometry changed; reconnect the session","Interactive desktop is locked, secure or unavailable","Desktop capture is unavailable","Selected display rectangle cuts a monitor","Capture monitor pixel geometry mismatch","Selected displays are not contiguous","Desktop capture failed; check the interactive desktop","frame_layout_unsupported","frame_memory_unavailable","frame_memory_insufficient","encoder_format_unsupported",
     "Selected virtual monitor changed; reconnect the session","A console or unselected monitor intersects the capture area","Cannot validate the selected virtual monitor topology","Virtual monitors must be adjacent; gaps or console displays are not captured","Overlapping virtual monitors cannot be captured","Selected monitor lies outside the validated capture area","Invalid owned virtual monitor geometry",
-    "Validated virtual display geometry required","Validated owned monitor selection is required","Invalid monitor coordinate","Only the selected owned virtual monitors can be captured","Invalid stream epoch"};
-  for(size_t i=0;i<known.size();++i)if(text==known[i])return uint32_t(i+1);return 0;
+    "Validated virtual display geometry required","Validated owned monitor selection is required","Invalid monitor coordinate","Only the selected owned virtual monitors can be captured","Invalid stream epoch",
+    "capture_failed","invalid_track_request","encoder_failed","track_output_backpressure","Track capture stalled","capture_backend_changed"};
+  for(size_t i=0;i<known.size();++i)if(text==known[i])return uint32_t(i+1); return 0;
 }
 // Only fixed public codes from the negotiated v2 vocabulary cross the wire.
 // Legacy peers and arbitrary native exception messages retain their category.

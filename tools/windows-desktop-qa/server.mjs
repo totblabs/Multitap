@@ -150,18 +150,23 @@ async function awake(on) {
   return { step: 'awake', asked: on, answer, told: told() };
 }
 // POST /monitors?n=2: what the app's own count change does, asked by the administrator at a desktop nobody uses. The next connection
-// for one picture has to change it back first.
-let chief = null;
-async function monitors(count) {
-  const app = async (path, body) => { const answer = await fetch(publicOrigin + path, { method: body ? 'POST' : 'GET', body: body && JSON.stringify(body), headers: { ...(body ? { 'Content-Type': 'application/json' } : {}), ...(chief ? { Authorization: `Bearer ${chief}` } : {}) } }); return { status: answer.status, body: await answer.json().catch(() => null) }; };
-  if (!chief) { let login = await app('/api/v1/auth/login', { username: 'chief', password: 'Probe-admin-1280' });
+// for one picture has to change it back first. by=1, 2, ...: another administrator (one of them may ask ten times a minute).
+const chiefs = {};
+async function monitors(count, by = 0) {
+  const name = `chief${by || ''}`, chief = chiefs[name];
+  if (by && chief === undefined) { store.addUser({ name, role: 'admin', passwordHash: await hashPassword('Probe-admin-1280') }); chiefs[name] = null; }
+  const app = async (path, body) => { const answer = await fetch(publicOrigin + path, { method: body ? 'POST' : 'GET', body: body && JSON.stringify(body), headers: { ...(body ? { 'Content-Type': 'application/json' } : {}), ...(chiefs[name] ? { Authorization: `Bearer ${chiefs[name]}` } : {}) } }); return { status: answer.status, body: await answer.json().catch(() => null) }; };
+  if (!chief) { let login = await app('/api/v1/auth/login', { username: name, password: 'Probe-admin-1280' });
     // An earlier step signed this administrator in: that sign-in ends here.
     if (login.body?.error?.code === 'login_confirmation_required') login = await app('/api/v1/auth/login/confirm', { challengeToken: login.body.error.details.challengeToken, confirm: true });
-    if (login.status !== 200) return { step: 'login', ...login }; chief = login.body.sessionToken; }
-  const asked = await app('/api/v1/desktops/pve-60000/display', { count }); if (asked.status === 401) chief = null; if (asked.status >= 300) return { ok: false, ...asked };
+    if (login.status !== 200) return { step: 'login', ...login }; chiefs[name] = login.body.sessionToken; }
+  const asked = await app('/api/v1/desktops/pve-60000/display', { count }); if (asked.status === 401) chiefs[name] = null; if (asked.status >= 300) return { ok: false, ...asked };
+  const operation = asked.body?.display?.operation?.id;
   for (let i = 0; i < 150; i++) {
     const d = (await app('/api/v1/desktops')).body?.desktops?.find(one => one.id === 'pve-60000'), ids = d?.host?.capabilities?.monitors?.length;
     if (d?.display?.activeCount === count && !d.display.stale && !d.display.busy && ids === count) return { ok: true, afterMs: i * 100 };
+    // The Host's own answer, when it is a refusal.
+    const said = operation && (await app(`/api/v1/desktops/pve-60000/display/operations/${operation}`)).body?.display?.operation; if (said?.status === 'failed') return { ok: false, asked: asked.status, status: said.status, error: said.error, afterMs: i * 100 };
     await new Promise(done => setTimeout(done, 100));
   }
   return { ok: false, asked: asked.status };
@@ -193,7 +198,7 @@ createServer(async (q, r) => {
     if (q.method === 'GET' && q.url === '/events') return answer(200, events());
     if (q.method === 'POST' && q.url === '/approve') return answer(200, await approve());
     if (q.method === 'POST' && q.url === '/second') { addSecond(); return answer(200, secondSays()); }
-    if (q.method === 'POST' && q.url.startsWith('/monitors')) return answer(200, await monitors(Number(new URL(q.url, publicOrigin).searchParams.get('n'))));
+    if (q.method === 'POST' && q.url.startsWith('/monitors')) { const asks = new URL(q.url, publicOrigin).searchParams; return answer(200, await monitors(Number(asks.get('n')), Number(asks.get('by') ?? 0))); }
     if (q.method === 'GET' && q.url === '/second') return answer(200, secondSays());
     if (q.method === 'POST' && q.url === '/wake') return answer(200, await wake());
     if (q.method === 'POST' && (q.url === '/awake?on=1' || q.url === '/awake?on=0')) return answer(200, await awake(q.url.endsWith('1')));
