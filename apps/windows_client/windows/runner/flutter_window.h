@@ -131,9 +131,13 @@ class FlutterWindow : public Win32Window, private multitap::tray::Delegate {
   bool session_leaving_ = false;
   // The one of [key], or null.
   FlutterWindow* OpenSessionWindow(const std::string& key) const;
+  // Open, and its user is not leaving it.
+  bool SwitchTarget() const { return SessionUsable() && !session_leaving_; }
   // desktop-switch-v1, of the dashboard: the remote window that comes after
-  // [from] (null: it is the only one), and going there.
+  // [from] (null: it is the only one), the one used last (null: none is
+  // open), and going on from [from], which may be the dashboard itself.
   FlutterWindow* NextSessionWindow(const FlutterWindow* from) const;
+  FlutterWindow* LatestSessionWindow() const;
   void SwitchSessionWindow(const FlutterWindow* from);
   // Every remote window hears which desktop comes after it.
   void TellNextDesktops();

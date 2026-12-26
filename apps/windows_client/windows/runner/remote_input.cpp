@@ -167,7 +167,7 @@ class KeyboardHook {
   RemoteInput* wanted_ = nullptr;
   RemoteInput* active_ = nullptr;
   CarriedKeys carried_;
-  HWND watched_ = nullptr;  // the remote window in front
+  HWND watched_ = nullptr;  // the window in front that knows the shortcut
   uint64_t serial_ = 0, settled_ = 0;
 };
 
