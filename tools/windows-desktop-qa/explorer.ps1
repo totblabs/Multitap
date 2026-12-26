@@ -72,6 +72,8 @@ function Open-Folder([string]$path, [int]$x, [int]$y, [int]$w, [int]$h) {
   if (-not (& $of)) { $null = Start-Process explorer.exe "`"$path`"" }; $window = Wait-For "the window of $path" 30 $of; $handle = [IntPtr][long]$window.HWND
   [void][ProbeView]::ShowWindow($handle, 9); [void][ProbeView]::SetWindowPos($handle, [IntPtr](-1), $x, $y, $w, $h, 0x40); $handle
 }
+# A window may have missed that a file came back into its folder.
+function Refresh-Folder([IntPtr]$window) { foreach ($w in @($shell.Windows())) { if ([IntPtr][long]$w.HWND -eq $window) { $w.Refresh() } }; Start-Sleep 1 }
 # The window that has to give or take the files must be the one on top there.
 function Need-Top([IntPtr]$window, [int[]]$at) { $top = [ProbeDrag]::TopAt($at[0], $at[1]); if ($top -ne $window) { throw "another window ($top) lies over $window at $($at -join ',')" } }
 function Item-Place([IntPtr]$window, [string]$name) {

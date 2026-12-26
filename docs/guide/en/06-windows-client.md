@@ -365,6 +365,6 @@ Change the app settings with **⚙** (Settings) at the top of the desktop list.
 With no keyboard, mouse or gamepad input for 30 minutes, you are signed out automatically and the connection is closed.
 A warning appears 1 minute before; click **Keep using** to stay.
 The time left and the **Auto sign-out** switch are at the top of the desktop list. Turned off, you stay signed in this time; it is on again the next time you sign in. When you come back after the notice of the last minute, a **Turn off** button is in its place for ten seconds, in the window of a desktop too.
-In a narrow window only the time left is shown. Click it for the switch.
+In a narrow window it is on a line of its own below the buttons.
 
 [Guide contents](README.md)

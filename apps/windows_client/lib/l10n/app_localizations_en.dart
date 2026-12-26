@@ -10591,29 +10591,7 @@ class AppLocalizationsEn extends AppLocalizations {
       'Signs you out of Multitap when there\'s no keyboard, mouse or touch input. Turn it off to stay signed in this time.';
 
   @override
-  String get cantCheckServerSetting => 'Can\'t check the server setting.';
-
-  @override
-  String get changingSetting => 'Changing the setting.';
-
-  @override
-  String get youStaySignedWithoutInput2 =>
-      'This time you stay signed in without input.';
-
-  @override
-  String get checkingTimeLeft => 'Checking the time left.';
-
-  @override
-  String withoutInputYoureSignedOut(Object left) {
-    return 'Without input, you\'re signed out in $left.';
-  }
-
-  @override
   String get autoSignOut2 => 'Auto sign-out';
-
-  @override
-  String get couldntChangeSettingTryAgain =>
-      'Couldn\'t change the setting. Try again.';
 
   @override
   String get couldntConfirmScreenWasRestored =>
