@@ -41,8 +41,9 @@ function clipOf(width, height) {
 const state = { version: VERSION, frames: 0, keyRequests: 0, starts: 0, stops: 0, resets: 0, inputs: {}, taps: [], text: [], lastInputAt: null, streaming: false, source: null, encoded: null, resizes: [], sessions: 0, cuts: 0, path: 'websocket', udp: null, restarts: [], drops: [] };
 
 const store = new Store(':memory:'), machineUuid = randomUUID();
+const secondUuid = randomUUID();
 store.syncProxmox([{ node: 'synthetic', vmid: 60000, name: 'Probe desktop', status: 'running', machineUuid },
-  { node: 'synthetic', vmid: 60001, name: 'Second desktop', status: 'stopped', machineUuid: randomUUID() }], 'synthetic');
+  { node: 'synthetic', vmid: 60001, name: 'Second desktop', status: 'stopped', machineUuid: secondUuid }], 'synthetic');
 store.addUser({ name: 'probe', passwordHash: await hashPassword('Probe-desk-1280') });
 store.assign('probe', 'pve-60000'); store.assign('probe', 'pve-60001');
 // Files may go to the desktop and come from it; no text, so neither clipboard is looked at.
@@ -50,6 +51,10 @@ store.updateAssignmentPolicy('probe', 'pve-60000', { clipboardPolicy: { textToRe
 const hostToken = newToken(), enrollment = tokenHash(newToken());
 store.issueEnrollment('pve-60000', machineUuid, enrollment, 'synthetic');
 store.consumeEnrollment(enrollment, machineUuid, { hostname: 'Probe', version: '1.1.86', tokenHash: tokenHash(hostToken) });
+// The list names only desktops whose Host was registered once.
+const secondEnrollment = tokenHash(newToken());
+store.issueEnrollment('pve-60001', secondUuid, secondEnrollment, 'synthetic');
+store.consumeEnrollment(secondEnrollment, secondUuid, { hostname: 'Second', version: '1.1.86', tokenHash: tokenHash(newToken()) });
 const vault = new Vault(randomBytes(32)); let server, refuse = false, restarting = false;
 async function start(carried = null) {
 server = await buildServer({ store, vault, proxmox: Object.freeze({}),

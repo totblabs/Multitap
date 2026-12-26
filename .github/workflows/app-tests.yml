@@ -116,6 +116,16 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
+      # What Gradle downloaded before: Maven Central refuses a machine whose address asked too often (429).
+      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            ~/.gradle/caches/modules-2
+            ~/.gradle/wrapper
+          key: gradle-tests-${{ hashFiles('apps/windows_client/android/**/*.gradle.kts', 'apps/windows_client/android/gradle/wrapper/*', 'apps/windows_client/pubspec.lock', 'tools/setup-flutter.ps1') }}
+          restore-keys: |
+            gradle-tests-
+            gradle-
       - name: Tests
         run: |
           version=$(sed -n "s/^\$sdkVersion = '\(.*\)'/\1/p" tools/setup-flutter.ps1)
