@@ -215,11 +215,20 @@ struct Item { std::wstring name; bool folder; Bytes bytes; };
 constexpr UINT kWork = WM_APP + 1;
 constexpr POINT kInside{400, 420}, kOutside{820, 420}, kAbove{820, 140};
 
+// The mouse as a real one gives it, not only the pointer put elsewhere: Windows says of the buttons then what it has noted of them.
+void place(int x, int y) {
+  INPUT input{};
+  input.type = INPUT_MOUSE;
+  input.mi.dx = LONG((x * 65536LL + 32768) / GetSystemMetrics(SM_CXSCREEN));
+  input.mi.dy = LONG((y * 65536LL + 32768) / GetSystemMetrics(SM_CYSCREEN));
+  input.mi.dwFlags = MOUSEEVENTF_MOVE | MOUSEEVENTF_ABSOLUTE;
+  SendInput(1, &input, sizeof(input));
+}
 void move(POINT at) {
   // As a hand does it: a drag begins with a movement, and a window learns of the pointer by one.
   POINT from{};
   GetCursorPos(&from);
-  for (int step = 1; step <= 8; ++step) { SetCursorPos(from.x + (at.x - from.x) * step / 8, from.y + (at.y - from.y) * step / 8); Sleep(12); }
+  for (int step = 1; step <= 8; ++step) { place(from.x + (at.x - from.x) * step / 8, from.y + (at.y - from.y) * step / 8); Sleep(12); }
 }
 void button(bool down) { INPUT input{}; input.type = INPUT_MOUSE; input.mi.dwFlags = down ? MOUSEEVENTF_LEFTDOWN : MOUSEEVENTF_LEFTUP; SendInput(1, &input, sizeof(input)); }
 
@@ -572,6 +581,7 @@ void live(int explorers) {
       const auto before = app.get<size_t>([&] { return app.mouse.size(); });
       move({kInside.x + 40, kInside.y + 20});
       require(until([&] { return app.get<bool>([&] { return app.mouse.size() > before && app.mouse.back().second.x == kInside.x + 40 - 300 && app.mouse.back().second.y == kInside.y + 20 - 300; }); }), "the picture does not get the mouse again");
+      require(app.get<bool>([&] { return app.held && app.invented.empty(); }), "the press does not go on in the picture: " + app.get<std::string>([&] { return app.invented; }));
       fs::remove(into.folder / L"entered.txt");
       move(kOutside);
       require(into.has(L"entered.txt"), "the second way out did not become a drag: " + app.told());
@@ -589,7 +599,7 @@ void live(int explorers) {
       app.press();
       move(kOutside);
       require(into.has(L"entered.txt"), "the drag did not reach the other program: " + app.told());
-      SetCursorPos(kInside.x + 10, kInside.y + 10);
+      place(kInside.x + 10, kInside.y + 10);
       button(false);
       require(app.over("grab-1 back"), "the way back was not told: " + app.told());
       require(until([&] { return app.ups() == 1; }), "the picture was not told that the button is up: " + app.told());
