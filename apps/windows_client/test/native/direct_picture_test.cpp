@@ -167,6 +167,9 @@ int wmain() {
   // Fails while it shows.
   { auto s = std::make_shared<Stream>(); DirectPicture p; p.WarpForTests(); s->Came(Colour(W, H, kGreen)); p.Show(top, {0, 0}, W, H, s->Source(), {}); Check(Within(1000ms, shows(200, 200, kGreen)), "shows"); const auto asked = s->Asked(); p.FailForTests(DirectPicture::kPresent); s->Came(Colour(W, H, kBlue));
     Check(Within(1000ms, shows(200, 200, kRed)) && s->Asked() - asked >= 2 && p.stats().step == DirectPicture::kPresent, "a failure in between"); }
+  // The card is reset while the picture stands still: nobody presents, so nobody is told. Flutter has the stream again all the same.
+  { auto s = std::make_shared<Stream>(); DirectPicture p; p.WarpForTests(); s->Came(Colour(W, H, kGreen)); p.Show(top, {0, 0}, W, H, s->Source(), {}); Check(Within(1000ms, shows(200, 200, kGreen)), "stands still"); Pump(1300ms); Check(Near(seen(200, 200), kGreen) && SUCCEEDED(p.stats().failure), "and stays while the card is there");
+    p.FailForTests(DirectPicture::kLost); Check(Within(2000ms, shows(200, 200, kRed)) && p.stats().step == DirectPicture::kLost, "a card that is gone", std::to_string(p.stats().step)); }
   // Fifty times on and off, with pictures coming all the time.
   { auto s = std::make_shared<Stream>(); DirectPicture p; p.WarpForTests(); std::atomic<bool> stop{false}; std::thread pictures([&] { const auto a = Colour(W, H, kGreen), b = Colour(W, H, kBlue); for (int i = 0; !stop; ++i) { s->Came(i % 2 ? a : b); Sleep(4); } });
     for (int i = 0; i < 50; ++i) { p.Show(top, {0, 0}, W, H, s->Source(), Half(40 + i, 20, i, 0)); Pump(std::chrono::milliseconds(i * 7 % 60)); if (i % 3) p.Leave(); Pump(std::chrono::milliseconds(i * 5 % 40)); }

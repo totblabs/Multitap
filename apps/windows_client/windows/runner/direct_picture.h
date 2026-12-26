@@ -18,7 +18,6 @@
 #include "remote_decoder.h"
 #include <atomic>
 #include <chrono>
-#include <condition_variable>
 #include <cstdint>
 #include <functional>
 #include <memory>
@@ -58,11 +57,14 @@ class DirectPicture {
     int step = 0;  // where it failed (Step)
     double enterMs = 0, leaveMs = 0;  // the last ones
   };
-  enum Step { kNone = 0, kDevice, kSwapChain, kTarget, kVisual, kCopy, kPresent, kHandle };
+  enum Step { kNone = 0, kDevice, kSwapChain, kTarget, kVisual, kCopy, kPresent, kHandle, kLost };
   // How long Flutter may take to draw the newest picture before this one is taken away all the same. (Whatever covers
   // the picture is drawn by the same frames, so nothing is held up by it.) Shorter when the stream has ended: Flutter
   // draws something else then.
   static constexpr std::chrono::milliseconds kHandover{200}, kEnded{50};
+  // How often it is looked whether the card is still there while no picture comes or goes: one that was reset says so
+  // only when it is asked, and what stood on the screen is gone with it.
+  static constexpr unsigned long kLook = 1000;
 
   DirectPicture() = default;
   ~DirectPicture() { Close(); }
@@ -106,7 +108,6 @@ class DirectPicture {
   void HandOver(Stage& stage);
 
   mutable std::mutex mutex_;
-  std::condition_variable unused_;
   Want want_;
   std::shared_ptr<Image> handle_;
   uint64_t handle_change_ = 0;

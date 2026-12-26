@@ -246,6 +246,7 @@ void DirectPicture::Run() noexcept {
   const bool com = SUCCEEDED(CoInitializeEx(nullptr, COINIT_MULTITHREADED));
   SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_ABOVE_NORMAL);
   Stage stage;
+  const auto lost = [&] { const HRESULT why = fail_at_ == kLost ? E_FAIL : stage.device->GetDeviceRemovedReason(); if (FAILED(why)) Fail(stage, kLost, why); };
   try {
     for (;;) {
       Want want; std::shared_ptr<Image> handle; uint64_t handleChange = 0;
@@ -273,11 +274,11 @@ void DirectPicture::Run() noexcept {
       if (!stage.may) {
         const HANDLE either[] = {stage.ready, wake_};
         // (A screen that is off asks for no pictures.)
-        if (WaitForMultipleObjects(2, either, FALSE, INFINITE) == WAIT_OBJECT_0) stage.may = true;
+        if (WaitForMultipleObjects(2, either, FALSE, kLook) == WAIT_OBJECT_0) stage.may = true; else lost();
         continue;
       }
       const auto frame = stage.source->take(false);
-      if (!frame) { WaitForSingleObject(wake_, INFINITE); continue; }
+      if (!frame) { if (WaitForSingleObject(wake_, kLook) == WAIT_TIMEOUT) lost(); continue; }
       if (frame->width != stage.width || frame->height != stage.height || (frame->gpu ? stage.shared != frame->gpu->owner : stage.shared != nullptr)) {
         // Not a picture for this place: Flutter shows it (it is the newest), until one fits again (Enter).
         HandOver(stage);
