@@ -17,9 +17,8 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: |
           mkdir -p all/swap/host all/installer
-          gh release download dev-drags --repo "$GITHUB_REPOSITORY" --pattern host.zip --dir dl
-          gh release download v1.2.111 --repo "$GITHUB_REPOSITORY" --pattern 'Multitap-Host-*.exe' --dir all/installer
-          { unzip -q dl/host.zip -d all/swap/host || [ $? -eq 1 ]; }; ls -R all
+          gh release download v1.2.112 --repo "$GITHUB_REPOSITORY" --pattern 'Multitap-Host-*.exe' --dir all/installer
+          mkdir -p all/swap/host; ls -R all
       - uses: actions/upload-artifact@v4
         with:
           name: files
@@ -30,8 +29,8 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        seed: [11, 12, 13]
-        host: [released, repaired]
+        seed: [21, 22, 23, 24]
+        host: [released]
     runs-on: windows-2025
     timeout-minutes: 50
     permissions:
@@ -53,7 +52,7 @@ jobs:
       - name: Soon
         shell: powershell
         run: |
-          & tools\windows-desktop-qa\run.ps1 -Installer (Get-ChildItem installer -Filter *.exe).FullName -Out desktop -SoakMinutes 14 -Seed ${{ matrix.seed }} -SoakOnly soon
+          & tools\windows-desktop-qa\run.ps1 -Installer (Get-ChildItem installer -Filter *.exe).FullName -Out desktop -SoakMinutes 12 -Seed ${{ matrix.seed }} -SoakOnly twice
           exit $LASTEXITCODE
       - uses: actions/upload-artifact@v4
         if: always()

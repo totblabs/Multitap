@@ -185,11 +185,18 @@ function Sign-In {
   # What was typed did not reach the app: say which program had the keyboard, and keep the picture of it.
   if (Find-Words $apps '^Enter your ID and password') { Copy-Item (Join-Path $Out 'typed.png') (Join-Path $Out 'typed-lost.png') -Force; throw "the app did not get what was typed; in front before, after the ID, after the password: $($front -join ', ')" }
 }
-# A step that fails also says which words the app has on the screen.
+# A step that fails also says which words the app has on the screen, and keeps what it reported to the server and (where it runs in
+# a second session, tools/windows-desktop-qa/second-person.ps1) the picture of that session.
+function Keep-Said([string]$name) {
+  if ($control) { try { Invoke-RestMethod "$control/events" | ForEach-Object { $_ } | ForEach-Object { $_ | ConvertTo-Json -Compress -Depth 6 } | Set-Content (Join-Path $Out "app-$name.txt") -Encoding UTF8 } catch { Write-Host "       nothing kept of the app: $_" } }
+  if ($second -and $second.id) { try {
+    $said = In-Second { param($file) $b = New-Object Drawing.Bitmap ([Windows.Forms.SystemInformation]::VirtualScreen.Width), ([Windows.Forms.SystemInformation]::VirtualScreen.Height); $g = [Drawing.Graphics]::FromImage($b); $g.CopyFromScreen(0, 0, 0, 0, $b.Size); $b.Save($file); $g.Dispose(); $b.Dispose(); (Words | Select-Object -First 60) -join ' | ' } @((Join-Path $second.box "$name.png"))
+    Write-Host "       on the screen of the second session: $said" } catch { Write-Host "       nothing kept of the second session: $_" } }
+}
 function App-Step([string]$name, [scriptblock]$run, [switch]$Needed) {
   if ($script:stopped) { $steps.Add([ordered]@{ name = $name; ok = $false; skipped = $script:stopped }); return }
   $ok = @(Step $name $run)[-1]
-  if (-not $ok) { try { Write-Host "       on the screen: $((Words | Select-Object -First 60) -join ' | ')" } catch { }; if ($Needed) { $script:stopped = "$name failed" } }
+  if (-not $ok) { try { Write-Host "       on the screen: $((Words | Select-Object -First 60) -join ' | ')" } catch { }; Keep-Said $name; if ($Needed) { $script:stopped = "$name failed" } }
 }
 
 # The icon is on the desktop the person sees: this account's own, or everyone's when another account approved. Setups before
@@ -219,10 +226,10 @@ function First-Use {
   App-Step 'signIn' { Sign-In; $at = Get-Date; $null = Wait-For 'the desktop list' 30 { Find-Words $apps 'Probe desktop' }; [int]((Get-Date) - $at).TotalMilliseconds } -Needed
   App-Step 'autoSignOut' {
     if ([version]((Get-Item $app).VersionInfo.ProductVersion -replace '\+.*') -lt [version]'1.1.99') { return 'from 1.1.99' }
-    # On the first screen: by name with its switch, or in a narrow window the time left, which opens the switch.
+    # On the first screen, by name with its switch. (In a narrow window of 1.1.99 the time left opened the switch.)
     $switch = { foreach ($id in App-Ids) { $of = New-Object Windows.Automation.PropertyCondition ([Windows.Automation.AutomationElement]::ProcessIdProperty), $id
         foreach ($w in [Windows.Automation.AutomationElement]::RootElement.FindAll([Windows.Automation.TreeScope]::Children, $of)) { $w.FindAll([Windows.Automation.TreeScope]::Descendants, (New-Object Windows.Automation.PropertyCondition ([Windows.Automation.AutomationElement]::NameProperty), 'Auto sign-out')) | Where-Object { $p = $null; $_.TryGetCurrentPattern([Windows.Automation.TogglePattern]::Pattern, [ref]$p) } | Select-Object -First 1 } } }
-    $null = Wait-For 'the time left' 10 { Find-Words $apps '^Auto sign-out in \d+:\d\d' }; $narrow = -not (& $switch); if ($narrow) { $null = Click-Words $apps '^Auto sign-out in \d+:\d\d' 5 }
+    $null = Wait-For 'the time left' 10 { Find-Words $apps '^Auto sign-out in \d+:\d\d' }; $narrow = -not (& $switch); if ($narrow -and [version]((Get-Item $app).VersionInfo.ProductVersion -replace '\+.*') -ge [version]'1.1.100') { throw 'its switch is not on the list itself' }; if ($narrow) { $null = Click-Words $apps '^Auto sign-out in \d+:\d\d' 5 }
     $r = (Wait-For 'the switch' 5 $switch).Current.BoundingRectangle; $x = [int]($r.X + $r.Width / 2); $y = [int]($r.Y + $r.Height / 2); $at = Get-Date
     Click $x $y; $null = Wait-For 'auto sign-out off' 10 { Find-Words $apps '^Auto sign-out off' }; $ms = [int]((Get-Date) - $at).TotalMilliseconds; Save-Screen 'auto-sign-out-off'
     Click $x $y; $null = Wait-For 'auto sign-out on again' 10 { Find-Words $apps '^Auto sign-out in \d+:\d\d' }; if ($narrow) { [Probe.Keys]::Press(27, 0); Start-Sleep -Milliseconds 500 }

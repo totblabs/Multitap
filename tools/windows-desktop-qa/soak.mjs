@@ -2,17 +2,17 @@
 // and new connections, in an order drawn from a seed. Every action must give pictures again in its time; a stream that
 // ends by itself, a picture that stands still and a process that keeps growing (samples.csv of run.ps1) are faults.
 // With names of actions ("again", "size,drag") only these are drawn: many more of a thing that goes wrong rarely.
-// "count", "soon" and "states" are drawn only when they are named.
+// "count", "soon", "twice" and "states" are drawn only when they are named.
 //   node soak.mjs <origin> <control> <out folder> <minutes> [seed] [names]
 import { appendFileSync, existsSync, readFileSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { execFileSync } from 'node:child_process';
-import { act, connect, desktop, now, oneDisplay, out, signIn, signOut, sleep, state, twoDisplays, until } from './viewer.mjs';
+import { act, connect, desktop, now, oneDisplay, out, settled, signIn, signOut, sleep, state, twoDisplays, until } from './viewer.mjs';
 
 const minutes = Number(process.argv[5]), seed = Number(process.argv[6] ?? 1); if (!(minutes > 0)) throw Error('how many minutes?');
 let random = seed >>> 0; const roll = n => { random = (Math.imul(random, 1664525) + 1013904223) >>> 0; return Math.floor(random / 2 ** 32 * n); };
 const sizes = [[1600, 900], [1280, 800], [1920, 1080], [1366, 768], [1080, 1920], [2560, 1440], [1024, 768], [1920, 1200], [800, 600], [2160, 1350]];
-const began = now(), end = began + minutes * 60_000, rows = []; let stream, files = 0, countAt = -1e9;
+const began = now(), end = began + minutes * 60_000, rows = []; let stream, files = 0, countAt = -1e9, asked = 0;
 const note = row => { rows.push(row); appendFileSync(join(out, 'soak.jsonl'), JSON.stringify(row) + '\n'); if (!row.ok) console.log('FAIL', JSON.stringify(row)); };
 const even = v => v - v % 2;
 
@@ -40,6 +40,23 @@ const actions = {
     // The two rest long enough for the Host to have looked at them: only then its look after the change begins at one monitor.
     await twoDisplays(); await sleep(11_000); await oneDisplay(); countAt = now(); const waitMs = roll(30) * 100, [w, h] = sizes[roll(sizes.length)].map(even); await sleep(waitMs);
     try { stream = await connect(w, h, { audio: false }); await stream.pictures(20, 15_000); } catch (error) { throw Error(`${waitMs} ms after the count: ${error.message}`); } return { waitMs, firstPictureMs: stream.firstPictureMs };
+  }],
+  // Eight changes of the count, each up to seven seconds after the one before (by several administrators: the server takes ten a minute
+  // from one). The Host looks at its new screens by itself in those seconds; a change that meets that look must wait for it. Once
+  // (12-26) it was refused, and the desktop then took nobody for more than half a minute. A desktop that says it is not
+  // ready yet is asked again: that is no fault.
+  twice: [0, async () => {
+    await stream.stop(); await until('the session to be gone', 10_000, async () => (await state()).sessions.length === 0); const took = [];
+    for (let n = 0; n < 8; n++) {
+      const waitMs = n ? roll(70) * 100 : 0, count = n % 2 ? 1 : 2; await sleep(waitMs); let answer, notYet = 0;
+      for (const at = now(); ; notYet++) { await until('the desktop to be free', 45_000, async () => settled(await desktop()), 50); answer = await (await act(`monitors?n=${count}&by=${1 + asked++ % 6}`)).json(); if (answer.ok || answer.error || now() - at > 30_000) break; await sleep(400); }
+      if (!answer.ok) {
+        const at = now(); while (now() - at < 90_000 && !(await (await act(`monitors?n=${count}&by=${1 + asked++ % 6}`)).json()).ok) await sleep(1500);
+        throw Error(`change ${n + 1} to ${count}, ${waitMs} ms after the one before: ${JSON.stringify(answer)}; the desktop took it again after ${Math.round(now() - at)} ms`);
+      }
+      took.push([waitMs, answer.afterMs, notYet]);
+    }
+    stream = await start(); return { took, firstPictureMs: stream.firstPictureMs };
   }],
   // What the list says of the desktop in the four seconds after its stream is ended, read every 25 ms. The apps decide
   // from it whether the next connection may start: one asked for within a second (a setting changed in the window)
