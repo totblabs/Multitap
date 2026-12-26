@@ -1173,8 +1173,10 @@ void desktopToDesktop(const fs::path& root){
     publish("copy-2");flow=UINT64_MAX;require(until([&]{return read.done;},5000ms)&&read.ok&&std::get<std::vector<uint8_t>>(read.value)==std::vector<uint8_t>(big.begin(),big.begin()+1000000));require(call(*second,"pullClose",M{}).ok);}
   {const auto newer=call(*second,"capture",SessionWindow::capture("relay-3"));require(newer.ok&&std::get<bool>(std::get<M>(newer.value).at(V("deferred"))));}
   // The first desktop never answers the list: the paste there is cancelled at its next step.
-  answerList=false;listCancels=0;{Answer waiting,stopped;second->send("manifestWalk",M{{V("offerId"),V(std::string("relay-3"))},{V("walk"),V(std::string("w3"))}},waiting);until([]{return false;},1300ms);require(!waiting.done);
-    require(std::count_if(second->events.begin(),second->events.end(),[](const auto& event){return event.kind=="manifestProgress"&&event.offerId=="relay-3";})>=1);  // the second desktop is told that it goes on
+  answerList=false;listCancels=0;{Answer waiting,stopped;second->send("manifestWalk",M{{V("offerId"),V(std::string("relay-3"))},{V("walk"),V(std::string("w3"))}},waiting);const auto asking=std::chrono::steady_clock::now();
+    // The second desktop is told that it goes on, about once a second.
+    require(until([&]{return std::any_of(second->events.begin(),second->events.end(),[](const auto& event){return event.kind=="manifestProgress"&&event.offerId=="relay-3";});},5000ms)&&!waiting.done);
+    require(std::chrono::steady_clock::now()-asking>=900ms);
     second->send("manifestCancel",M{{V("walk"),V(std::string("w3"))}},stopped);require(until([&]{return waiting.done;},1000ms)&&waiting.code=="clipboard_cancelled");
     require(until([&]{return listCancels==1;},1500ms));}  // and the first desktop stops making it: nobody waits for it
   answerList=true;
