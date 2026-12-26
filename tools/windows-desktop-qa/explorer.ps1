@@ -46,9 +46,16 @@ function Item-Place([IntPtr]$window, [string]$name) {
     $list = [Windows.Automation.AutomationElement]::FromHandle($window).FindAll([Windows.Automation.TreeScope]::Descendants, (New-Object Windows.Automation.PropertyCondition ([Windows.Automation.AutomationElement]::ControlTypeProperty), ([Windows.Automation.ControlType]::ListItem)))
     $list | Where-Object { ($_.Current.Name -eq $name -or $_.Current.Name -eq [IO.Path]::GetFileNameWithoutExtension($name)) -and -not $_.Current.BoundingRectangle.IsEmpty } | Select-Object -First 1
   }
-  # In a low window the list may have moved past it.
-  try { $item.GetCurrentPattern([Windows.Automation.ScrollItemPattern]::Pattern).ScrollIntoView(); Start-Sleep -Milliseconds 300 } catch { }
-  $r = $item.Current.BoundingRectangle; $at = @([int]($r.X + [Math]::Min(30, $r.Width / 2)), [int]($r.Y + [Math]::Min(20, $r.Height / 2))); Need-Top $window $at; $at
+  # In a low window the list may have moved past it. Only then it is moved: Windows shows as much of the row as fits, which in a narrow window
+  # shoves the names out on the left, and the press would land in the panel beside the list.
+  $list = [Windows.Automation.AutomationElement]::FromHandle($window).FindFirst([Windows.Automation.TreeScope]::Descendants, (New-Object Windows.Automation.PropertyCondition ([Windows.Automation.AutomationElement]::ClassNameProperty), 'UIItemsView')); $r = $item.Current.BoundingRectangle
+  if ($list) {
+    $l = $list.Current.BoundingRectangle
+    if ($r.Top -lt $l.Top -or $r.Bottom -gt $l.Bottom - 18) { try { $item.GetCurrentPattern([Windows.Automation.ScrollItemPattern]::Pattern).ScrollIntoView(); Start-Sleep -Milliseconds 300 } catch { } }
+    try { $scroll = $list.GetCurrentPattern([Windows.Automation.ScrollPattern]::Pattern); if ($scroll.Current.HorizontallyScrollable -and $scroll.Current.HorizontalScrollPercent -gt 0) { $scroll.SetScrollPercent(0, -1); Start-Sleep -Milliseconds 300 } } catch { }
+    $r = $item.Current.BoundingRectangle; if ($r.X -lt $l.Left - 40) { throw "$name begins at $($r.X), left of its list ($($l.Left))" }
+  }
+  $at = @([int]($r.X + [Math]::Min(30, $r.Width / 2)), [int]($r.Y + [Math]::Min(20, $r.Height / 2))); Need-Top $window $at; $at
 }
 # The free part of a folder's window: under its last item, above the bar that scrolls sideways.
 function Free-Place([IntPtr]$window) {

@@ -172,7 +172,11 @@ function Wait-Calm {
 }
 # The machine's own console can lie over an app that the setup opened: clicks and keys would go there.
 # So can Windows' own note about this machine's paging file.
-function Clear-View { Get-Process SystemProperties* -ErrorAction SilentlyContinue | Stop-Process -Force; Get-Process WindowsTerminal, conhost, OpenConsole -ErrorAction SilentlyContinue | ForEach-Object { foreach ($w in [ProbeView]::Windows($_.Id)) { [void][ProbeView]::ShowWindow($w.Key, 6) } }; Start-Sleep -Milliseconds 500 }
+function Clear-View {
+  # A console window belongs to its program, not to conhost, when Windows is asked: every one of them by its class.
+  [Windows.Automation.AutomationElement]::RootElement.FindAll([Windows.Automation.TreeScope]::Children, (New-Object Windows.Automation.PropertyCondition ([Windows.Automation.AutomationElement]::ClassNameProperty), 'ConsoleWindowClass')) | ForEach-Object { [void][ProbeView]::ShowWindow([IntPtr]$_.Current.NativeWindowHandle, 6) }
+  Get-Process SystemProperties* -ErrorAction SilentlyContinue | Stop-Process -Force; Get-Process WindowsTerminal, conhost, OpenConsole -ErrorAction SilentlyContinue | ForEach-Object { foreach ($w in [ProbeView]::Windows($_.Id)) { [void][ProbeView]::ShowWindow($w.Key, 6) } }; Start-Sleep -Milliseconds 500
+}
 Add-Type -Name ProbeFront -Namespace '' -MemberDefinition '[DllImport("user32.dll")] public static extern IntPtr GetForegroundWindow(); [DllImport("user32.dll")] public static extern uint GetWindowThreadProcessId(IntPtr window, out int id);' -ErrorAction SilentlyContinue
 function Front { $w = [ProbeFront]::GetForegroundWindow(); $id = 0; [void][ProbeFront]::GetWindowThreadProcessId($w, [ref]$id); "$((Get-Process -Id $id -ErrorAction SilentlyContinue).ProcessName) ($id)" }
 function Sign-In {
