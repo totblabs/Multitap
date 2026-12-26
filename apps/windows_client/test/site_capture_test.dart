@@ -1206,6 +1206,12 @@ void main() {
                   TooltipVisibility(visible: false, child: child!),
               home: AndroidRemoteView(
                 name: _w(lang, '디자인 1', 'Design 1'),
+                desktopId: 'pve-101',
+                handle: AndroidRemoteHandle(
+                  others: (_) => [
+                    (id: 'pve-102', name: _w(lang, '개발', 'Dev'), state: null),
+                  ],
+                ),
                 token: 'not-persisted',
                 options: const StreamOptions(),
                 density: () async => null,

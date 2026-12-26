@@ -104,15 +104,45 @@ class _SessionTouchContacts implements AndroidTouchContacts {
   }
 }
 
-/// What the desktop list asks of the remote view that is over it.
+/// One more desktop of the list, as the session menu names it; [state] says
+/// why it cannot be connected to at once (꺼짐), null while it can. One that
+/// only its card in the list can help ([opens] is false) is named with that
+/// reason and not left for.
+typedef AndroidOtherDesktop = ({
+  String id,
+  String name,
+  String? state,
+  bool opens,
+});
+
+/// What the desktop list and the remote view that is over it ask of each
+/// other.
 class AndroidRemoteHandle {
-  Future<bool> Function(String next, VoidCallback leaving)? _leave;
+  AndroidRemoteHandle({this.others, this.listed, this.read, this.choose});
+
+  /// The desktops beside the one with this id (다른 데스크톱 in the session
+  /// menu), in the order the app's icon names them.
+  final List<AndroidOtherDesktop> Function(String desktopId)? others;
+
+  /// Told each time the list was read; [read] asks for that. While a desktop
+  /// is open nothing keeps the list current.
+  final Listenable? listed;
+  final VoidCallback? read;
+
+  /// One of the [others] was chosen: the list leads to [leaveFor] with it.
+  final void Function(String desktopId)? choose;
+
+  Future<bool> Function(String next, VoidCallback leaving, int source)? _leave;
 
   /// Asks once whether to leave this desktop for [next]; at a yes [leaving]
   /// runs and the view closes. False: it could not ask, something else is
-  /// open over it. Null: no remote view.
-  Future<bool?> leaveFor(String next, VoidCallback leaving) async =>
-      await _leave?.call(next, leaving);
+  /// open over it. Null: no remote view. [source]: see
+  /// [_AndroidRemoteViewState._close].
+  Future<bool?> leaveFor(
+    String next,
+    VoidCallback leaving, {
+    int source = 5,
+  }) async => await _leave?.call(next, leaving, source);
 }
 
 /// Android presentation; authorization, epochs and relay framing stay in
@@ -560,6 +590,7 @@ class _AndroidRemoteViewState extends State<AndroidRemoteView>
     );
     WidgetsBinding.instance.addObserver(this);
     widget.handle?._leave = _leaveFor;
+    widget.handle?.listed?.addListener(_othersListed);
     widget.share?.addListener(_shareChanged);
     // Where Android's folder picker cannot open: this app's own folder list.
     _driveFiles.chooser = _chooseFolder;
@@ -825,11 +856,24 @@ class _AndroidRemoteViewState extends State<AndroidRemoteView>
   final _serverRestart = ServerRestartWait();
   Timer? _serverRestartRetry;
 
+  /// What came while the question before leaving was open ([_close]): an end
+  /// of the connection, or its next try. A no goes on with it.
+  VoidCallback? _heldByQuestion;
+
   /// [auto]: a quiet reconnect after the connection dropped (the last
   /// picture stays up; see [_sessionEnded]). [again]: the retry of a connect
   /// that met a server restart.
   Future<void> _connect({bool auto = false, bool again = false}) async {
-    if (_loading || _closing || _allowPop || !mounted) return;
+    if (_loading || _allowPop || !mounted) return;
+    if (_closing) {
+      _heldByQuestion = () {
+        // Given up meanwhile: the view says so already.
+        if (!auto || _reconnecting) {
+          unawaited(_connect(auto: auto, again: again));
+        }
+      };
+      return;
+    }
     if (!auto) _stopReconnecting();
     _serverRestartRetry?.cancel();
     if (!auto && !again) _serverRestart.reset();
@@ -1439,7 +1483,13 @@ class _AndroidRemoteViewState extends State<AndroidRemoteView>
     if (mounted && identical(session, _session) && session.closed) {
       _retireTyping();
     }
-    if (_allowPop || _closing || _resumeConnect || !mounted) return;
+    if (_allowPop || _resumeConnect || !mounted) return;
+    if (_closing) {
+      _heldByQuestion = () {
+        if (identical(session, _session)) _sessionEnded(session);
+      };
+      return;
+    }
     final preparing =
         session.canRetryInitialPreparation ||
         (_preparingAgain && session.canRetryInitialDisplayPreparation);
@@ -4527,7 +4577,8 @@ class _AndroidRemoteViewState extends State<AndroidRemoteView>
   /// The session menu's entries: the Windows bar's, in [SessionTool] order,
   /// less what a phone cannot do: 화면 ·
   /// 배율 (where the Host sets Windows' scale) · 설정 · 마우스 잠금 (where
-  /// granted) · 사용안내. Nothing Android-only: no 클립보드 or 키 조합 (the
+  /// granted) · 사용안내 · 다른 데스크톱. Nothing Android-only: no 클립보드 or
+  /// 키 조합 (the
   /// PC has neither; Win, Ctrl, Alt, Esc and Ctrl+Alt+Del are on the key
   /// row). 키보드 and 입력 방식 are the cluster's one-tap buttons.
   List<SessionToolbarMenu> _barActions(
@@ -4568,6 +4619,10 @@ class _AndroidRemoteViewState extends State<AndroidRemoteView>
     final driveReason = _driveReason(session);
     final mapped = SessionSharePanel.mappedFolders(drive);
     final sends = _sendsFiles(session) || _savesCopies(session);
+    final here = widget.desktopId;
+    final others = here == null || AndroidTvScope.of(context)
+        ? const <AndroidOtherDesktop>[]
+        : widget.handle?.others?.call(here) ?? const [];
     return [
       panel(
         'screen',
@@ -4599,6 +4654,32 @@ class _AndroidRemoteViewState extends State<AndroidRemoteView>
               : null,
         ),
       panel('more', SessionTool.more, l10n.settingsPictureQualityMouse),
+      // On Windows the other desktops have windows of their own (다음
+      // 데스크톱); a phone shows one, so this leaves it for another.
+      if (others.isNotEmpty)
+        SessionToolbarMenu(
+          key: const Key('android-session-others'),
+          label: l10n.otherDesktop,
+          tooltip: l10n.chooseToSwitch,
+          icon: SessionTool.next.icon,
+          onInteract: () {
+            _release();
+            widget.handle?.read?.call();
+          },
+          items: [
+            for (final other in others)
+              SessionMenuItem(
+                other.name,
+                key: Key('other-desktop-${other.id}'),
+                icon: Icons.desktop_windows_rounded,
+                value: other.opens ? other.state : null,
+                disabledReason: other.opens ? null : other.state,
+                onSelected: other.opens
+                    ? () => widget.handle?.choose?.call(other.id)
+                    : null,
+              ),
+          ],
+        ),
     ];
   }
 
@@ -4778,8 +4859,9 @@ class _AndroidRemoteViewState extends State<AndroidRemoteView>
 
   /// [source]: who asked (the record of a view that closed, [_step] 30):
   /// 1 Back, 2 the session bar's 연결 끊기, 3 the menu's, 4 a command, 5 a
-  /// shortcut on the phone's screen ([next]: the desktop it stands for, which
-  /// opens after this one without another question; [leaving] runs at a yes).
+  /// shortcut on the phone's screen, 6 the menu's 다른 데스크톱 ([next]: the
+  /// desktop chosen there, which opens after this one without another
+  /// question; [leaving] runs at a yes).
   Future<void> _close({
     int source = 0,
     String? next,
@@ -4823,13 +4905,11 @@ class _AndroidRemoteViewState extends State<AndroidRemoteView>
     _closing = false;
     if (!mounted) return;
     if (!approved) {
-      final ended = _session;
-      if (ended != null && ended.closed && identical(ended, _endedSession)) {
-        // It ended while the question was open, which held its end back:
-        // what that end calls for (a quiet reconnect) happens now.
-        _sessionEnded(ended);
-        return;
-      }
+      final held = _heldByQuestion;
+      _heldByQuestion = null;
+      // A connection that waits for the return to the app connects from
+      // there ([_settleViewport], which waited for the answer as well).
+      if (!_resumeConnect) held?.call();
       if (_viewportSettling || _resumeConnect) {
         _settleViewport();
       } else {
@@ -4853,7 +4933,7 @@ class _AndroidRemoteViewState extends State<AndroidRemoteView>
     if (mounted) Navigator.pop(context);
   }
 
-  Future<bool> _leaveFor(String next, VoidCallback leaving) async {
+  Future<bool> _leaveFor(String next, VoidCallback leaving, int source) async {
     // A menu or a question of this view is open: the person ends that first.
     if (!mounted ||
         _closing ||
@@ -4861,8 +4941,13 @@ class _AndroidRemoteViewState extends State<AndroidRemoteView>
         ModalRoute.of(context)?.isCurrent != true) {
       return false;
     }
-    await _close(source: 5, next: next, leaving: leaving);
+    await _close(source: source, next: next, leaving: leaving);
     return true;
+  }
+
+  /// The list was read again: what an open menu says of the others.
+  void _othersListed() {
+    if (mounted && _barOpen) setState(() {});
   }
 
   Future<void> _stopFromNotification() async {
@@ -4994,6 +5079,7 @@ class _AndroidRemoteViewState extends State<AndroidRemoteView>
   @override
   void dispose() {
     if (widget.handle?._leave == _leaveFor) widget.handle?._leave = null;
+    widget.handle?.listed?.removeListener(_othersListed);
     _planned?.complete();
     _planned = null;
     _sharpReductionTimer?.cancel();

@@ -12643,6 +12643,12 @@ class AppLocalizationsEn extends AppLocalizations {
   String get shortcutNotListed => 'That desktop isn’t in your list';
 
   @override
+  String get otherDesktop => 'Another desktop';
+
+  @override
+  String get chooseToSwitch => 'Choose one to connect';
+
+  @override
   String connectionEndsForNext(String name) {
     return 'The connection to $name ends.';
   }

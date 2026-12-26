@@ -3365,5 +3365,7 @@
   "addToHomeScreen": "Add to Home screen",
   "couldntAddToHomeScreen": "Couldn’t add it to the Home screen",
   "shortcutNotListed": "That desktop isn’t in your list",
+  "otherDesktop": "Another desktop",
+  "chooseToSwitch": "Choose one to connect",
   "connectionEndsForNext": "The connection to {name} ends."
 }

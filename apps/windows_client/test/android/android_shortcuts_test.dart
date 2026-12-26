@@ -25,6 +25,7 @@ BrokerDesktop _desktop(
   String id, {
   String? name,
   bool on = true,
+  bool host = true,
   bool favorite = false,
   DateTime? used,
 }) => BrokerDesktop(
@@ -33,12 +34,16 @@ BrokerDesktop _desktop(
   kind: 'vm',
   description: '',
   os: 'Windows',
-  status: on ? 'online' : 'powered_off',
-  canConnect: on,
-  canStream: on,
-  hostConnected: on,
-  interactiveSession: on,
-  virtualDisplayReady: on,
+  status: !on
+      ? 'powered_off'
+      : host
+      ? 'online'
+      : 'host_offline',
+  canConnect: on && host,
+  canStream: on && host,
+  hostConnected: on && host,
+  interactiveSession: on && host,
+  virtualDisplayReady: on && host,
   organize: DesktopOrganize(
     supported: true,
     favorite: favorite,
@@ -60,7 +65,13 @@ String _key(String desktop, [String server = _server]) =>
 /// A broker whose list can take its time.
 class _Broker extends FakeBroker {
   _Broker(super.inventory);
-  Completer<void>? slow;
+  Completer<void>? slow, slowSignOut;
+
+  @override
+  Future<void> logout(String token) async {
+    await slowSignOut?.future;
+    await super.logout(token);
+  }
 
   @override
   Future<List<BrokerDesktop>> desktops(String token) async {
@@ -86,6 +97,9 @@ class _Phone {
   /// Every list the icon was given, and what was asked for the home screen.
   final icon = <List<Map<Object?, Object?>>>[];
   final pinned = <Map<Object?, Object?>>[];
+
+  /// What the phone has once: the system bars, and the network's signals.
+  final bars = <Object?>[], network = <String>[];
   Duration later = Duration.zero;
 
   int count(String call) => api.calls.where((v) => v == call).length;
@@ -111,6 +125,16 @@ class _Phone {
         case 'forgetPassword':
           kept = null;
       }
+      return null;
+    });
+    messenger.setMockMethodCallHandler(SystemChannels.platform, (call) async {
+      if (call.method == 'SystemChrome.setEnabledSystemUIMode') {
+        bars.add(call.arguments);
+      }
+      return null;
+    });
+    messenger.setMockMethodCallHandler(_network, (call) async {
+      network.add(call.method);
       return null;
     });
     messenger.setMockMethodCallHandler(AndroidShortcuts.channel, (call) async {
@@ -139,6 +163,11 @@ class _Phone {
       ),
     );
     await t.pumpAndSettle();
+  }
+
+  Future<void> leave() async {
+    await t.tap(find.byKey(const Key('confirm-leave-for')));
+    await settle();
   }
 
   Future<void> signOut() async {
@@ -208,6 +237,7 @@ class _Phone {
   }
 }
 
+const _network = MethodChannel('multitap/network');
 final _question = find.byKey(const Key('connect-confirm-dialog'));
 final _leave = find.byKey(const Key('leave-for-dialog'));
 
@@ -232,6 +262,8 @@ void main() {
       AndroidStore.channel,
       AndroidShortcuts.channel,
       AndroidSessionKeepalive.channel,
+      SystemChannels.platform,
+      _network,
     ]) {
       messenger.setMockMethodCallHandler(channel, null);
     }
@@ -303,6 +335,23 @@ void main() {
       await p.signOut();
       expect(p.icon.last, isEmpty);
     });
+
+    phone(
+      'is emptied without waiting for the server to answer a sign-out',
+      [_desktop('a')],
+      (p) async {
+        await p.signIn();
+        final slow = p.api.slowSignOut = Completer<void>();
+        for (final key in ['account-menu', 'sign-out', 'confirm-sign-out']) {
+          await p.t.ensureVisible(find.byKey(Key(key)));
+          await p.t.tap(find.byKey(Key(key)));
+          await p.settle();
+        }
+        expect(p.icon.last, isEmpty);
+        slow.complete();
+        await p.settle();
+      },
+    );
 
     phone(
       'keeps its desktops over a sign-out and a start with a kept password',
@@ -498,6 +547,142 @@ void main() {
       await p.settle();
       expect(find.byType(AndroidRemoteView), findsNothing);
       expect(p.count('connect'), 1);
+    });
+
+    // 다른 데스크톱 in the session menu goes the same way.
+    phone(
+      'like one chosen in its menu: named with its state, read again, opened',
+      [
+        _desktop('a'),
+        _desktop('b', on: false),
+        _desktop('c', used: DateTime.utc(2026, 12, 20)),
+      ],
+      (p) async {
+        await streaming(p);
+        final handle = p.t
+            .widget<AndroidRemoteView>(find.byType(AndroidRemoteView))
+            .handle!;
+        expect(handle.others!('a'), [
+          (id: 'c', name: 'VM c', state: null, opens: true),
+          (id: 'b', name: 'VM b', state: '꺼짐', opens: true),
+        ]);
+        var told = 0;
+        void listed() => told++;
+        handle.listed!.addListener(listed);
+        final reads = p.count('desktops');
+        p.api.inventory = [_desktop('a'), _desktop('b'), _desktop('c')];
+        handle.read!();
+        await p.settle();
+        handle.listed!.removeListener(listed);
+        expect(p.count('desktops'), reads + 1);
+        expect(told, greaterThan(0));
+        expect([for (final other in handle.others!('a')) other.state], [
+          null,
+          null,
+        ]);
+        handle.choose!('b');
+        await p.settle();
+        expect(find.text('VM b에 연결할까요?'), findsOneWidget);
+        await p.t.tap(find.byKey(const Key('confirm-leave-for')));
+        await p.connected(2);
+        expect(
+          p.t
+              .widget<AndroidRemoteView>(find.byType(AndroidRemoteView))
+              .desktopId,
+          'b',
+        );
+      },
+    );
+
+    // The view before stays until its way out was drawn, and gives back the
+    // system bars and the network's signals only then.
+    phone('gives the next one the whole screen and the network', both, (
+      p,
+    ) async {
+      await streaming(p);
+      expect(p.bars.last, 'SystemUiMode.immersiveSticky');
+      expect(p.network, ['listen']);
+      await p.choose('b');
+      await p.leave();
+      await p.connected(2);
+      expect(p.network, ['listen', 'cancel', 'listen']);
+      expect(p.bars.last, 'SystemUiMode.immersiveSticky');
+    });
+
+    phone(
+      'of one that cannot be connected to says why, and nothing is left',
+      [_desktop('a'), _desktop('b', host: false)],
+      (p) async {
+        await streaming(p);
+        final other = p.t
+            .widget<AndroidRemoteView>(find.byType(AndroidRemoteView))
+            .handle!
+            .others!('a')
+            .single;
+        expect(other.opens, isFalse);
+        expect(other.state, isNot('실행 중'));
+        await p.choose('b');
+        expect(_leave, findsNothing);
+        expect(find.text('VM b: ${other.state}'), findsOneWidget);
+        expect(find.byType(AndroidRemoteView), findsOneWidget);
+      },
+    );
+
+    phone('asks by what the server says now', both, (p) async {
+      await streaming(p);
+      p.api.inventory = [_desktop('a'), _desktop('b', host: false)];
+      await p.choose('b');
+      expect(_leave, findsNothing, reason: 'the list was from before');
+    });
+
+    phone(
+      'waits for a list read after the yes, also behind one on its way',
+      both,
+      (p) async {
+        await streaming(p);
+        await p.choose('b');
+        final slow = p.api.slow = Completer<void>();
+        p.t
+            .widget<AndroidRemoteView>(find.byType(AndroidRemoteView))
+            .handle!
+            .read!();
+        await p.settle();
+        p.api.inventory = [_desktop('a'), _desktop('b', on: false)];
+        await p.leave();
+        expect(find.byType(AndroidRemoteView), findsNothing);
+        expect(find.byType(Dialog), findsNothing);
+        slow.complete();
+        await p.settle();
+        expect(find.textContaining('켤까요'), findsOneWidget);
+        expect(p.count('connect'), 1);
+      },
+    );
+
+    phone('asks again when the list came long after the yes', both, (p) async {
+      await streaming(p);
+      await p.choose('b');
+      final slow = p.api.slow = Completer<void>();
+      await p.leave();
+      p.later = const Duration(seconds: 31);
+      slow.complete();
+      await p.settle();
+      expect(p.count('connect'), 1);
+      expect(_question, findsOneWidget);
+    });
+
+    phone('opens nothing once the app is left after the yes', both, (p) async {
+      await streaming(p);
+      await p.choose('b');
+      final slow = p.api.slow = Completer<void>();
+      await p.leave();
+      await p.away();
+      slow.complete();
+      await p.t.pump(const Duration(seconds: 2));
+      await p.back();
+      await p.settle();
+      expect(p.count('connect'), 1);
+      expect(_question, findsNothing);
+      expect(find.byType(AndroidRemoteView), findsNothing);
     });
 
     phone(

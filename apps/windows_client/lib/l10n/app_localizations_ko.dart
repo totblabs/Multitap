@@ -11763,6 +11763,12 @@ class AppLocalizationsKo extends AppLocalizations {
   String get shortcutNotListed => '목록에 없는 데스크톱이에요';
 
   @override
+  String get otherDesktop => '다른 데스크톱';
+
+  @override
+  String get chooseToSwitch => '골라서 바로 연결';
+
+  @override
   String connectionEndsForNext(String name) {
     return '$name 연결은 끊겨요.';
   }

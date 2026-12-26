@@ -8665,6 +8665,10 @@
   "@couldntAddToHomeScreen": {},
   "shortcutNotListed": "목록에 없는 데스크톱이에요",
   "@shortcutNotListed": {},
+  "otherDesktop": "다른 데스크톱",
+  "@otherDesktop": {},
+  "chooseToSwitch": "골라서 바로 연결",
+  "@chooseToSwitch": {},
   "connectionEndsForNext": "{name} 연결은 끊겨요.",
   "@connectionEndsForNext": {
     "placeholders": {

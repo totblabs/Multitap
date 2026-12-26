@@ -101,6 +101,7 @@ You can also put a single desktop on the Home screen as an icon of its own.
 3. Confirm in the window Android shows.
 
 If you are signed out, the question comes after you sign in. If you are connected to another desktop, you are asked once whether to disconnect it and connect.
+If a Console is open, choosing a desktop closes the Console screen. Windows stays on.
 With **Remember password** off, the list on the app's icon is emptied when you sign out. Icons on the Home screen stay.
 If your Home app does not take icons from apps, **Add to Home screen** is not shown.
 
@@ -132,6 +133,7 @@ Tap a row to open its panel in the same place, and tap **Back** at the top to re
 | **Screen** | **Whole screen** and **Pan**, Windows **Scale** (five steps from 100 to 200%), **Resolution** (**Auto (recommended)**, **A bit sharper**, **Sharp** or a fixed size) |
 | **Shared folder** | Connects a folder on this device to the desktop. It appears only on connections that allow it. See [Shared folders](#shared-folders). |
 | **Settings** | **Picture quality**, **Mouse lock**, **Input mode** (including pointer speed), **Guide** |
+| **Another desktop** | Your other desktops by name. Choose one and, after one question, this connection ends and the other one opens. A desktop you cannot connect to right now is listed with the reason. Not shown if you have only one desktop. |
 | **Disconnect** | Ends the connection. |
 
 The Android menu has **Shared folder**, but no USB devices.
