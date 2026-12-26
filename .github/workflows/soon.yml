@@ -17,8 +17,9 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: |
           mkdir -p all/swap/host all/installer
+          gh release download dev-host --repo "$GITHUB_REPOSITORY" --pattern host.zip --dir dl
           gh release download v1.2.112 --repo "$GITHUB_REPOSITORY" --pattern 'Multitap-Host-*.exe' --dir all/installer
-          echo none > all/swap/host/none.txt
+          { unzip -q dl/host.zip -d all/swap/host || [ $? -eq 1 ]; }; ls -R all
       - uses: actions/upload-artifact@v4
         with:
           name: files
@@ -30,7 +31,7 @@ jobs:
       fail-fast: false
       matrix:
         seed: [31, 32, 33, 34, 35, 36]
-        host: [released]
+        host: [repaired]
     runs-on: windows-2025
     timeout-minutes: 50
     permissions:

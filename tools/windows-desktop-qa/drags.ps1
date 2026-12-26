@@ -89,7 +89,7 @@ if ($env:PROBE_DRAGS -and 'connectAgain' -in $env:PROBE_DRAGS.Split(',')) { App-
     $null = In-Second { param($card, $file) foreach ($id in App-Ids) { foreach ($v in [ProbeView]::Windows($id)) { if ($v.Value -eq 'Multitap') { [void][ProbeView]::ShowWindow($v.Key, 9); [void][ProbeView]::SetForegroundWindow($v.Key) } } }; $null = Click-Words $apps $card 30
       # No question: what stands there right then, and what the button was at that moment.
       $asked = try { Wait-For 'the question' 2 { Find-Words $apps '^Connect to Probe desktop' } } catch { $null }
-      if (-not $asked) { $at = [Windows.Forms.Cursor]::Position; $b = New-Object Drawing.Bitmap 1600, 900; $g = [Drawing.Graphics]::FromImage($b); $g.CopyFromScreen(0, 0, 0, 0, $b.Size); $b.Save($file); $g.Dispose(); $b.Dispose(); throw "no question 2 s after the press at $($at.X),$($at.Y): $((Words | Select-Object -Skip 18) -join ' | ')" }
+      if (-not $asked) { $at = [Windows.Forms.Cursor]::Position; $b = New-Object Drawing.Bitmap 1600, 900; $g = [Drawing.Graphics]::FromImage($b); $g.CopyFromScreen(0, 0, 0, 0, $b.Size); $b.Save($file); $g.Dispose(); $b.Dispose(); $said = (Words | Select-Object -Skip 18) -join ' | '; $null = Click-Words $apps $card 5; $second = try { Wait-For 'the question' 3 { Find-Words $apps '^Connect to Probe desktop' } } catch { $null }; throw "no question 2 s after the press at $($at.X),$($at.Y) (a second press brought it: $([bool]$second)): $said" }
       Click-Words $apps '^Connect$' 10 } @($card, (Join-Path $second.box "no-question-$i.png"))
     $null = Wait-For "the stream ($i)" 30 { (Server-State).sessions | Where-Object { $_.attached -and $_.ready } }; $ms += [int]((Get-Date) - $let).TotalMilliseconds; Start-Sleep 2
   }

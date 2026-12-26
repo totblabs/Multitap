@@ -2,17 +2,17 @@
 // and new connections, in an order drawn from a seed. Every action must give pictures again in its time; a stream that
 // ends by itself, a picture that stands still and a process that keeps growing (samples.csv of run.ps1) are faults.
 // With names of actions ("again", "size,drag") only these are drawn: many more of a thing that goes wrong rarely.
-// "count", "soon", "twice" and "states" are drawn only when they are named.
+// "count", "soon", "twice", "two" and "states" are drawn only when they are named.
 //   node soak.mjs <origin> <control> <out folder> <minutes> [seed] [names]
 import { appendFileSync, existsSync, readFileSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { execFileSync } from 'node:child_process';
-import { act, connect, desktop, now, oneDisplay, out, signIn, signOut, sleep, state, twoDisplays, until } from './viewer.mjs';
+import { act, connect, connectBoth, desktop, now, oneDisplay, out, signIn, signOut, sleep, state, twoDisplays, until } from './viewer.mjs';
 
 const minutes = Number(process.argv[5]), seed = Number(process.argv[6] ?? 1); if (!(minutes > 0)) throw Error('how many minutes?');
 let random = seed >>> 0; const roll = n => { random = (Math.imul(random, 1664525) + 1013904223) >>> 0; return Math.floor(random / 2 ** 32 * n); };
 const sizes = [[1600, 900], [1280, 800], [1920, 1080], [1366, 768], [1080, 1920], [2560, 1440], [1024, 768], [1920, 1200], [800, 600], [2160, 1350]];
-const began = now(), end = began + minutes * 60_000, rows = []; let stream, files = 0, countAt = -1e9, asked = 0;
+const began = now(), end = began + minutes * 60_000, rows = []; let stream, files = 0, countAt = -1e9, asked = 0, last = false;
 const note = row => { rows.push(row); appendFileSync(join(out, 'soak.jsonl'), JSON.stringify(row) + '\n'); if (!row.ok) console.log('FAIL', JSON.stringify(row)); };
 const even = v => v - v % 2;
 
@@ -58,6 +58,21 @@ const actions = {
     }
     stream = await start(); return { took, firstPictureMs: stream.firstPictureMs };
   }],
+  // Two monitors in one connection. The Host's connections are cut, and as soon as the pictures are back both monitors get new sizes,
+  // four times. Once (12-26, GitHub 51943746140) the size 25 ms after such a return ended the connection with capture_failed. The first
+  // failure ends the run: the Host keeps its last rows only.
+  two: [0, async () => {
+    await stream.stop(); await until('the session to be gone', 10_000, async () => (await state()).sessions.length === 0); await sleep(Math.max(0, countAt + 13_000 - now())); countAt = now();
+    await twoDisplays(); const both = await connectBoth([[1600, 900], [1280, 800]]), rounds = [];
+    try {
+      for (let n = 0; n < 4; n++) {
+        const was = both.resumed ?? 0, from = now(), keys = both.both(40_000); await act('cut-host'); await act('cut-tracks');
+        await until('session.resumed', 40_000, () => both.live() && (both.resumed ?? 0) > was); await keys; const back = Math.round(now() - from), waitMs = roll(4) * 50; await sleep(waitMs);
+        const { infoMs } = await both.sizes(n % 2 ? [[1600, 900], [1280, 800]] : [[1280, 800], [1600, 900]]); rounds.push([back, waitMs, Math.round(infoMs)]); await sleep(1000 + roll(3000)); both.live();
+      }
+    } catch (error) { last = true; throw Error(`round ${rounds.length + 1}: ${error.message}`); }
+    await both.stop(); await until('the session to be gone', 10_000, async () => (await state()).sessions.length === 0); stream = await start(); return { rounds, firstPictureMs: both.firstPictureMs };
+  }],
   // What the list says of the desktop in the four seconds after its stream is ended, read every 25 ms. The apps decide
   // from it whether the next connection may start: one asked for within a second (a setting changed in the window)
   // must wait for the desktop, not be told that it cannot do this. Every change is kept with its time.
@@ -100,7 +115,7 @@ let nextLine = now() + 600_000, nextInput = now() + 600_000;
 while (now() < end) {
   const name = draw[roll(draw.length)], at = now(), row = { at: new Date().toISOString(), name, ok: true };
   try { row.value = await actions[name][1](); } catch (error) { row.ok = false; row.error = String(error.message ?? error).slice(0, 500); row.closed = stream.closed; row.messages = stream.messages.slice(-8); }
-  row.ms = Math.round(now() - at); note(row);
+  row.ms = Math.round(now() - at); note(row); if (last) break;
   if (!row.ok) { // Not tried again: the next action starts from a new connection.
     try { stream.ws?.terminate(); await sleep(2000); await until('the session to be gone', 60_000, async () => (await state()).sessions.length === 0, 500).catch(() => act('cut')); stream = await start(); }
     // Only what follows a new connection counts: three times without one ends the run.
