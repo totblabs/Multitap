@@ -16,6 +16,7 @@ $origin = 'http://127.0.0.1:8080'; $control = 'http://127.0.0.1:8081'
 . (Join-Path $here '..\windows-desktop-qa\steps.ps1')
 . (Join-Path $here 'app.ps1')
 . (Join-Path $here 'starts.ps1')
+. (Join-Path $here 'samples.ps1')
 
 if ($Person) {
   $ordinary = New-Account $Person 'S-1-5-32-545'; $approver = New-Account 'approver' 'S-1-5-32-544'
@@ -61,7 +62,7 @@ try {
     try { Run-Setup $From } finally { $env:TEMP = $env:TMP = $own }
   } -Needed
   if (-not $Person) { App-Step 'firstScreen' { $null = Wait-For 'the app opened by the setup' 20 { App-Ids }; $null = Wait-For 'its first screen' 40 { Find-Words $apps 'Server setup needed' }; Measure-Starts } }
-  if ($env:STARTS_ONLY) { $script:stopped = 'only the starts' }
+  if ($env:STARTS_ONLY) { App-Step 'samples' { Sample-Starts }; $script:stopped = 'only the starts' }
   First-Use
   App-Step 'connect' { Connect } -Needed
   App-Step 'click' {
