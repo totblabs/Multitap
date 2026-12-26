@@ -575,14 +575,19 @@ void FlutterWindow::ConfigureSessionWindows() {
       result->Success();
       return;
     }
-    if (call.method_name()=="humanActivity" || call.method_name()=="authenticationEnded") {
+    if (call.method_name()=="humanActivity" || call.method_name()=="idleOff" || call.method_name()=="authenticationEnded") {
       const auto* args=std::get_if<M>(call.arguments());
       const auto* owner=args?CredentialArgument(*args,"owner"):nullptr;
-      if(!args || args->size()!=(call.method_name()=="humanActivity"?1u:2u)) {result->Error("invalid_arguments","Exact authentication event required.");return;}
+      if(!args || args->size()!=(call.method_name()=="authenticationEnded"?2u:1u)) {result->Error("invalid_arguments","Exact authentication event required.");return;}
       if(!session_owner_ || !owner || *owner!=authentication_owner_ || authentication_retired_ ||
           !AuthenticationOwnerValid(*owner) || session_owner_->authentication_owner_!=*owner ||
           session_owner_->authentication_retired_) {result->Error("authentication_owner_changed","Authentication owner retired.");return;}
       if(call.method_name()=="humanActivity") {AuthenticationHuman();result->Success();return;}
+      if(call.method_name()=="idleOff") {
+        // idle-notice-v1: the launcher turns the auto sign-out off for this sign-in; its policy comes back to every window.
+        session_owner_->sessions_channel_->InvokeMethod("authenticationEvent",std::make_unique<V>(M{{V("owner"),V(*owner)},{V("kind"),V("idleOff")}}));
+        result->Success();return;
+      }
       const auto* reason=CredentialArgument(*args,"reason");
       if(!reason || (*reason!="pc_login_replaced"&&*reason!="session_idle_timeout"&&*reason!="session_reauthentication_required")) {result->Error("invalid_arguments","Fixed authentication reason required.");return;}
       // Hide every video synchronously, before any Dart cleanup future runs.
@@ -1708,7 +1713,8 @@ const char* DragOutName(multitap::DragOutEnd end) {
 }  // namespace
 
 // file-drop-v1. Dart: watch {enabled} while it shows a desktop. To Dart: over {x, y} (physical pixels of the view), answered with
-// {allowed, text, name}; left; drop {x, y, token, count}, the token naming the paths the clipboard worker holds (HoldDrop).
+// {allowed, text, name}; left; drop {x, y, token, count}, the token naming the paths the clipboard worker holds (HoldDrop), or the files of
+// another desktop's window (desktop-drag-v1; count 0, their list may still be on its way), with `from`, the name of that desktop.
 // file-drag-v1. Dart: arm when the left button goes down in the picture, disarm; drag {owner, offerId}, the kept offer the press goes on
 // with (answered started, back, cancelled or held). To Dart: outside {outside}; dragEnded {owner, offerId, result}.
 void FlutterWindow::ConfigureFileDrop() {
@@ -1772,14 +1778,29 @@ void FlutterWindow::ConfigureFileDrop() {
                 },
                 [answer](const std::string&, const std::string&, const V*) { answer({}); }, [answer] { answer({}); }));
       };
-      hooks.refuse = [] { return multitap::DragOut::Active(); };
+      // desktop-drag-v1: files dragged out of another desktop's window. This window's own stay its desktop's.
+      hooks.dragged = [window = GetHandle()](IDataObject* data) {
+        auto from = multitap::DragOut::From(data);
+        multitap::FileDropTarget::Dragged dragged;
+        dragged.ours = from.has_value();
+        if (from && from->window != window) dragged.files = std::move(from->offer);
+        return dragged;
+      };
+      const auto tell = [this](POINT at, int64_t token, int64_t count, const std::string& from = {}) {
+        M values{{V("x"), V(int64_t(at.x))}, {V("y"), V(int64_t(at.y))}, {V("token"), V(token)}, {V("count"), V(count)}};
+        if (!from.empty()) values[V("from")] = V(from);
+        file_drop_channel_->InvokeMethod("drop", std::make_unique<V>(std::move(values)));
+      };
+      hooks.handed = [this, tell](POINT at, std::shared_ptr<multitap::clipboard::PullOffer> files) {
+        if (!file_drop_channel_ || !clipboard_worker_) return;
+        const auto from = files->madeIn();
+        tell(at, clipboard_worker_->HoldDrop(std::move(files)), 0, from);
+      };
       hooks.left = [this] { if (file_drop_channel_) file_drop_channel_->InvokeMethod("left", nullptr); };
-      hooks.dropped = [this](POINT at, std::vector<std::filesystem::path> paths) {
+      hooks.dropped = [this, tell](POINT at, std::vector<std::filesystem::path> paths) {
         if (!file_drop_channel_ || !clipboard_worker_) return;
         const auto count = int64_t(paths.size());
-        const auto token = clipboard_worker_->HoldDrop(std::move(paths));
-        file_drop_channel_->InvokeMethod("drop", std::make_unique<V>(M{{V("x"), V(int64_t(at.x))}, {V("y"), V(int64_t(at.y))},
-            {V("token"), V(token)}, {V("count"), V(count)}}));
+        tell(at, clipboard_worker_->HoldDrop(std::move(paths)), count);
       };
       file_drop_ = std::make_shared<multitap::FileDropTarget>(GetHandle(), flutter_controller_->view()->GetNativeWindow(),
           std::move(hooks), multitap::clipboard::maxEntries);

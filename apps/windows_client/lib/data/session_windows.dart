@@ -196,7 +196,7 @@ class SessionWindows {
   static bool _retireRequested = false;
   static Future<void> Function()? _retire;
   static String? _authenticationOwner;
-  static void Function()? _human;
+  static void Function()? _human, _idleOff;
   static void Function(String)? _terminal;
   static void Function(SessionAccess)? _deadline;
   static String newAuthenticationOwner() {
@@ -210,11 +210,13 @@ class SessionWindows {
   static void observeAuthentication(
     String? owner, {
     void Function()? human,
+    void Function()? idleOff,
     void Function(String)? terminal,
     void Function(SessionAccess)? deadline,
   }) {
     _authenticationOwner = owner;
     _human = human;
+    _idleOff = idleOff;
     _terminal = terminal;
     _deadline = deadline;
   }
@@ -226,6 +228,11 @@ class SessionWindows {
       });
   static Future<void> forwardHuman(String owner) =>
       channel.invokeMethod<void>('humanActivity', {'owner': owner});
+
+  /// idle-notice-v1, from a session window: its user turns the auto sign-out
+  /// off. The launcher does it, and its policy comes back to every window.
+  static Future<void> forwardIdleOff(String owner) =>
+      channel.invokeMethod<void>('idleOff', {'owner': owner});
   static Future<void> forwardTerminal(String owner, String reason) =>
       channel.invokeMethod<void>('authenticationEnded', {
         'owner': owner,
@@ -288,6 +295,7 @@ class SessionWindows {
           return;
         }
         if (value['kind'] == 'human') _human?.call();
+        if (value['kind'] == 'idleOff') _idleOff?.call();
         if (value['kind'] == 'terminal' &&
             const {
               'pc_login_replaced',

@@ -315,10 +315,17 @@ void OfferRegistry::addVirtual(const std::string& id, DWORD sequence, const std:
 }
 void OfferRegistry::addDropped(const std::string& id, std::vector<std::filesystem::path> paths, const std::string& scope) {
   require(!id.empty() && !paths.empty(), "clipboard_empty");
+  keepDropped({id, nullptr, std::nullopt, std::nullopt, std::move(paths), true, scope, true});
+}
+void OfferRegistry::addDropped(const std::string& id, std::shared_ptr<PullOffer> source, const std::string& scope) {
+  require(!id.empty() && source != nullptr, "clipboard_empty");
+  keepDropped({id, nullptr, std::nullopt, std::nullopt, {}, true, scope, true, std::move(source)});
+}
+void OfferRegistry::keepDropped(Kept drop) {
   std::lock_guard lock(mutex_);
   // Every session counts its drops from one: what an earlier session left under this id is over.
-  offers_.erase(std::remove_if(offers_.begin(), offers_.end(), [&](const Kept& kept) { return kept.id == id; }), offers_.end());
-  offers_.push_back({id, nullptr, std::nullopt, std::nullopt, std::move(paths), true, scope, true});
+  offers_.erase(std::remove_if(offers_.begin(), offers_.end(), [&](const Kept& kept) { return kept.id == drop.id; }), offers_.end());
+  offers_.push_back(std::move(drop));
   trimLocked();
 }
 std::shared_ptr<SourceOffer> stageDeferred(const std::string& offerId, const OfferRegistry::Deferred& copy, const std::filesystem::path& parent, const Bounds& bounds,
@@ -1184,6 +1191,9 @@ const UINT cfZone() { static const UINT f = RegisterClipboardFormatW(CFSTR_ZONEI
 const UINT cfNoMonitor() { static const UINT f = RegisterClipboardFormatW(L"ExcludeClipboardContentFromMonitorProcessing"); return f; }
 const UINT cfNoHistory() { static const UINT f = RegisterClipboardFormatW(L"CanIncludeInClipboardHistory"); return f; }
 const UINT cfNoCloud() { static const UINT f = RegisterClipboardFormatW(L"CanUploadToCloudClipboard"); return f; }
+// PullOffer::mark, for this process alone: never listed by EnumFormatEtc.
+struct DragMark { DWORD process, reserved; uint64_t value; };
+const UINT cfMark() { static const UINT f = RegisterClipboardFormatW(L"Multitap.DragMark"); return f; }
 inline bool privacyFormat(UINT format) { return format == cfNoMonitor() || format == cfNoHistory() || format == cfNoCloud(); }
 
 // The data object Explorer pastes from. Content is virtual: the descriptor lists every entry, FileContents hands
@@ -1228,6 +1238,7 @@ class PullDataObject final : public IDataObject, public IDataObjectAsyncCapabili
   STDMETHODIMP_(ULONG) Release() override { const LONG left = InterlockedDecrement(&refs_); if (left == 0) delete this; return ULONG(left); }
   // Somebody asked for the list or the data, or began a background copy.
   bool used() const { return used_; }
+  void mark(uint64_t value) { mark_ = value; }
 
   STDMETHODIMP GetData(FORMATETC* format, STGMEDIUM* medium) override {
     if (!format || !medium) return E_POINTER;
@@ -1237,6 +1248,11 @@ class PullDataObject final : public IDataObject, public IDataObjectAsyncCapabili
     const Keep keep(this);
     const HRESULT query = QueryGetData(format);
     if (FAILED(query)) return query;
+    if (format->cfFormat == cfMark()) {
+      const DragMark mark{GetCurrentProcessId(), 0, mark_};
+      medium->tymed = TYMED_HGLOBAL; medium->hGlobal = block(&mark, sizeof(mark));
+      return medium->hGlobal ? S_OK : E_OUTOFMEMORY;
+    }
     for (const auto& extra : tree_->extras) {
       if (extra.format != format->cfFormat) continue;
       used_ = true;
@@ -1274,7 +1290,7 @@ class PullDataObject final : public IDataObject, public IDataObjectAsyncCapabili
     if (!format) return E_POINTER;
     if (tree_->status) { const HRESULT status = tree_->status(); if (FAILED(status)) return status; }
     if (format->dwAspect != DVASPECT_CONTENT) return DV_E_DVASPECT;
-    if (privacyFormat(format->cfFormat)) return (format->tymed & TYMED_HGLOBAL) ? S_OK : DV_E_TYMED;
+    if (privacyFormat(format->cfFormat) || (mark_ && format->cfFormat == cfMark())) return (format->tymed & TYMED_HGLOBAL) ? S_OK : DV_E_TYMED;
     for (const auto& extra : tree_->extras) if (extra.format == format->cfFormat) return (format->tymed & TYMED_HGLOBAL) ? S_OK : DV_E_TYMED;
     if (!tree_->virtualFiles) return DV_E_FORMATETC;
     if (format->cfFormat == cfContents()) return (format->tymed & TYMED_ISTREAM) ? S_OK : DV_E_TYMED;
@@ -1328,9 +1344,10 @@ class PullDataObject final : public IDataObject, public IDataObjectAsyncCapabili
     if (tree_->operation) { try { tree_->operation(started); } catch (...) {} }
     if (tree_->operationState) { try { tree_->operationState(started, result); } catch (...) {} }
   }
-  HGLOBAL dword(DWORD value) {
-    HGLOBAL memory = GlobalAlloc(GMEM_MOVEABLE | GMEM_ZEROINIT, sizeof(DWORD));
-    if (memory) { if (auto* p = static_cast<DWORD*>(GlobalLock(memory))) { *p = value; GlobalUnlock(memory); } }
+  HGLOBAL dword(DWORD value) { return block(&value, sizeof(value)); }
+  HGLOBAL block(const void* value, size_t size) {
+    HGLOBAL memory = GlobalAlloc(GMEM_MOVEABLE | GMEM_ZEROINIT, size);
+    if (memory) { if (auto* p = GlobalLock(memory)) { memcpy(p, value, size); GlobalUnlock(memory); } }
     return memory;
   }
   // FILEGROUPDESCRIPTORW with every entry, folders included, as relative paths (parents first).
@@ -1349,7 +1366,7 @@ class PullDataObject final : public IDataObject, public IDataObjectAsyncCapabili
     }
     GlobalUnlock(memory); return memory;
   }
-  std::shared_ptr<const VirtualTree> tree_; LONG refs_ = 1; bool async_ = true, inOperation_ = false; std::atomic<bool> used_{false};
+  std::shared_ptr<const VirtualTree> tree_; LONG refs_ = 1; bool async_ = true, inOperation_ = false; std::atomic<bool> used_{false}; std::atomic<uint64_t> mark_{0};
 };
 }
 
@@ -1499,6 +1516,12 @@ std::string PullOffer::awaitListFor(const std::function<void()>& alive) {
   std::lock_guard lock(s.m);
   return s.listed ? std::string() : s.dead ? relayedReason(s.deadReason) : std::string("clipboard_transfer_failed");
 }
+void PullOffer::handOver() {
+  auto& s = *impl_; bool asked = false;
+  { std::lock_guard lock(s.m); s.relayed = true; asked = s.manifestAsking && !s.listed && !s.dead; }
+  // (Whoever gets the request takes a second one for the same list as word of whose it is.)
+  if (asked && s.hooks.manifest) { try { s.hooks.manifest(s.id); } catch (...) {} }
+}
 bool PullOffer::relayed() const { std::lock_guard lock(impl_->m); return impl_->relayed; }
 void PullOffer::madeIn(const std::string& desktop) { std::lock_guard lock(impl_->m); impl_->desktop = desktop; }
 std::string PullOffer::madeIn() const { std::lock_guard lock(impl_->m); return impl_->desktop; }
@@ -1587,6 +1610,17 @@ size_t PullOffer::fileCount() const { return impl_->fileEntry.size(); }
 uint64_t PullOffer::totalBytes() const { return impl_->total; }
 IDataObject* PullOffer::dataObject() { object_->AddRef(); return object_; }
 bool PullOffer::used() const { return static_cast<const PullDataObject*>(object_)->used(); }
+void PullOffer::mark(uint64_t value) { static_cast<PullDataObject*>(object_)->mark(value); }
+uint64_t PullOffer::markOf(IDataObject* data) {
+  FORMATETC format{CLIPFORMAT(cfMark()), nullptr, DVASPECT_CONTENT, -1, TYMED_HGLOBAL};
+  STGMEDIUM medium{};
+  if (!data || FAILED(data->GetData(&format, &medium))) return 0;
+  DragMark mark{};
+  if (medium.tymed == TYMED_HGLOBAL && medium.hGlobal && GlobalSize(medium.hGlobal) >= sizeof(mark))
+    if (const auto* p = GlobalLock(medium.hGlobal)) { memcpy(&mark, p, sizeof(mark)); GlobalUnlock(medium.hGlobal); }
+  ReleaseStgMedium(&medium);
+  return mark.process == GetCurrentProcessId() ? mark.value : 0;
+}
 uint64_t PullOffer::deliveredBytes() const { std::lock_guard lock(impl_->m); return impl_->delivered; }
 uint64_t PullOffer::consumedBytes() const { std::lock_guard lock(impl_->m); return impl_->consumed; }
 bool PullOffer::reading() const {

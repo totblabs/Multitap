@@ -118,6 +118,13 @@ void main() {
 
     expect(await servedFrom('theirs', 'pullh-1'), 'DesignPC');
     expect(await servedFrom('mine', 'pullh-2'), isNull);
+    // Dragged out of its window and dropped here (desktop-drag-v1); files of this PC name none.
+    for (final (index, from) in ['DesignPC', null].indexed) {
+      pulls.dropOffered('drop-$index', from: from);
+      pulls.offerSent('drop-$index', items);
+      bridge.files['drop-$index'] = [Uint8List(4)];
+      expect(await servedFrom('drop-$index', 'pullh-${index + 3}'), from);
+    }
   });
 
   test('a paste the peer ends stops the read under way, and what waits behind it never starts', () async {

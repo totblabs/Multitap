@@ -429,6 +429,62 @@ void draggedFiles(const fs::path& root){
   }
   DestroyWindow(window);fs::remove_all(root/L"dragged-state");
 }
+// desktop-drag-v1: files dragged out of one desktop's window and dropped on another's. The second session's drop is the first one's offer:
+// its list and its bytes are asked of the first desktop only when the second one reads them, whatever the clipboard holds.
+void handedFiles(const fs::path& root){
+  clip::Snapshot board;board.owner=reinterpret_cast<HWND>(static_cast<uintptr_t>(0x20));board.sequence=7;multitap::ClientClipboardAccess access;int reads=0;
+  access.read=[&](HWND,bool,bool){++reads;return board;};access.readFormats=[&](HWND,const clip::ReadOptions&){++reads;return board;};
+  access.sequence=[&]{return board.sequence;};access.owner=[&]{return board.owner;};
+  const HWND window=messageWindow(L"QA handed");const std::vector<uint8_t> bytes{'h','a','n','d','e','d'};
+  const auto entry=[](const char* kind,const char* name,int64_t size){return V(M{{V("size"),V(size)},{V("kind"),V(std::string(kind))},{V("name"),V(std::string(name))},{V("attrs"),V(int64_t(32))},{V("mtime"),V(int64_t(1700000001000))}});};
+  const flutter::EncodableList list{entry("dir","\xED\x8F\xB4\xEB\x8D\x94",0),entry("file","\xED\x8F\xB4\xEB\x8D\x94/\xEC\x95\x88.txt",6)};
+  {
+    auto first=std::make_unique<multitap::ClientClipboardState>(root/L"handed-first",access);multitap::ClientClipboardState second(root/L"handed-second",access);
+    const std::string from="qa-first",to="qa-second";
+    const auto next=[&](const std::string& kind)->std::optional<multitap::PullEvent>{
+      for(int i=0;i<400;++i){for(const auto& event:first->TakePullEvents())if(event.kind==kind)return event;Sleep(5);}return std::nullopt;};
+    const auto drag=[&](const std::string& id){first->Pull("keepDrag",M{{V("owner"),V(from)},{V("offerId"),V(id)},{V("prefetchDepth"),V(int64_t(4))},{V("desktop"),V(std::string("First-PC"))}});return first->DragOffer(from,id).offer;};
+    const auto keep=[&](const std::string& id,int64_t token){second.Pull("keepDrop",M{{V("owner"),V(to)},{V("offerId"),V(id)},{V("token"),V(token)}});};
+    const auto serve=[&](const char* method,M fields=M{}){fields[V("owner")]=V(to);return second.Serve(method,fields,window);};
+    const auto reasonOf=[&](const std::function<void()>& act)->std::string{try{act();}catch(const std::exception& error){return error.what();}return "";};
+    // What a serving thread of the second window does, while this one is the first window's.
+    const auto beside=[&](const std::function<void()>& act){return std::thread([act]{act();});};
+    const auto token=second.HoldDrop(drag("grab-1"));keep("drop-1",token);rejects([&]{keep("drop-2",token);});
+    require(first->TakePullEvents().empty()&&second.TakePullEvents().empty());  // nothing is asked before the desktop wants it
+    board.sequence=8;  // something is copied on this PC meanwhile
+    M closing;closing[V("owner")]=V(to);require(std::get<flutter::EncodableList>(second.Run("dropOffers",closing,window)).empty());
+    M listed;std::string failed;
+    auto walk=beside([&]{failed=reasonOf([&]{listed=std::get<M>(serve("manifestWalk",M{{V("offerId"),V(std::string("drop-1"))},{V("walk"),V(std::string("walk-1"))}}));});});
+    const auto asked=next("manifest");
+    if(asked)first->Pull("manifestDeliver",M{{V("owner"),V(from)},{V("offerId"),V(asked->offerId)},{V("items"),V(list)}});
+    walk.join();require(asked&&asked->offerId=="grab-1"&&asked->relayed&&failed.empty());
+    const auto& items=std::get<flutter::EncodableList>(listed.at(V("items")));
+    require(items.size()==2&&std::get<int64_t>(listed.at(V("tops")))==1&&std::get<std::string>(std::get<M>(items[1]).at(V("name")))=="\xED\x8F\xB4\xEB\x8D\x94/\xEC\x95\x88.txt");
+    std::vector<uint8_t> got;int64_t size=0;std::string digest;
+    auto read=beside([&]{failed=reasonOf([&]{
+      size=std::get<int64_t>(serve("pullOpen",M{{V("offerId"),V(std::string("drop-1"))},{V("index"),V(int64_t(0))},{V("offset"),V(int64_t(0))}}));
+      got=std::get<std::vector<uint8_t>>(serve("pullRead",M{{V("length"),V(int32_t(6))}}));digest=std::get<std::string>(serve("pullDigest"));serve("pullClose");});});
+    const auto wanted=next("request");
+    if(wanted){
+      first->Pull("pullData",M{{V("owner"),V(from)},{V("rangeId"),V(int64_t(wanted->rangeId))},{V("offset"),V(int64_t(0))},{V("bytes"),V(bytes)}});
+      first->Pull("pullEnd",M{{V("owner"),V(from)},{V("rangeId"),V(int64_t(wanted->rangeId))},{V("digest"),V(sha256Of(bytes))}});
+    }
+    read.join();require(wanted&&wanted->offerId=="grab-1"&&wanted->relayed&&failed.empty()&&size==6&&got==bytes&&digest==sha256Of(bytes));
+    require(reads==0);  // the clipboard has no part in it
+    // Dropped while the drag itself still waits for its list: the first session hears that the list is another desktop's now.
+    {const auto slow=drag("grab-3");std::string late;auto waits=beside([&]{late=slow->awaitList(std::chrono::milliseconds(30));});
+     const auto own=next("manifest");waits.join();require(own&&own->offerId=="grab-3"&&!own->relayed&&late=="clipboard_timeout");
+     const auto held=second.HoldDrop(slow);const auto told=next("manifest");require(told&&told->offerId=="grab-3"&&told->relayed);
+     first->Pull("manifestDeliver",M{{V("owner"),V(from)},{V("offerId"),V(std::string("grab-3"))},{V("items"),V(list)}});
+     (void)held;(void)second.HoldDrop(slow);Sleep(20);for(const auto& event:first->TakePullEvents())require(event.kind!="manifest");}
+    // The first desktop's window closes before the second desktop has asked: the files are gone, and the drop says so.
+    keep("drop-2",second.HoldDrop(drag("grab-2")));first.reset();
+    failed=reasonOf([&]{serve("manifestWalk",M{{V("offerId"),V(std::string("drop-2"))},{V("walk"),V(std::string("walk-2"))}});});
+    require(failed=="clipboard_offer_expired");
+    second.Run("closeOffers",closing,window);
+  }
+  DestroyWindow(window);fs::remove_all(root/L"handed-first");fs::remove_all(root/L"handed-second");
+}
 // Through the channel as the application runs it: the capture on the clipboard thread, the paste's walk on the file-serving thread,
 // which reads what the clipboard names now with a window of its own thread.
 void channelServeWindow(const fs::path& root){
@@ -1221,6 +1277,7 @@ int wmain(int argc,wchar_t** argv){try{
   onPasteCapture(root);
   droppedFiles(root);
   draggedFiles(root);
+  handedFiles(root);
   servedSelection(root);
   channelServeWindow(root);
   stagingStops(root);

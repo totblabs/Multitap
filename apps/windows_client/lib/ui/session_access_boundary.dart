@@ -255,6 +255,8 @@ class _SessionAccessBoundaryState extends State<SessionAccessBoundary> {
                     title: l10n.signedOutMultitap,
                     body: [
                       Text(pcLoginTerminalMessage(reason)),
+                      if (reason == 'session_idle_timeout')
+                        Text(l10n.autoSignOutWhere),
                       // 확인 waits until the open connections are closed (up
                       // to half a minute): said, with a moving mark. What
                       // could not be confirmed takes its place.
@@ -297,7 +299,7 @@ class _SessionAccessBoundaryState extends State<SessionAccessBoundary> {
                 ),
               ),
             ),
-          if (state.warning)
+          if (state.warning || state.idleNotice != null)
             // Under the header (64 px), never over it.
             Positioned(
               left: 16,
@@ -306,10 +308,15 @@ class _SessionAccessBoundaryState extends State<SessionAccessBoundary> {
               child: SafeArea(
                 child: Align(
                   alignment: Alignment.topCenter,
-                  child: _IdleWarning(
-                    remaining: state.remaining,
-                    onKeep: state.human,
-                  ),
+                  child: state.warning
+                      ? _IdleWarning(
+                          remaining: state.remaining,
+                          onKeep: state.human,
+                        )
+                      : _IdleNotice(
+                          notice: state.idleNotice!,
+                          onOff: () => unawaited(state.turnIdleOff()),
+                        ),
                 ),
               ),
             ),
@@ -329,15 +336,91 @@ class _IdleWarning extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
-    // The card is dark in both themes, so the dark theme's colours on it.
-    const onCard = AppPalette(true);
     final left = remaining;
     // Rounded up: the last second reads 1, never 0 while time is left.
     final seconds = left == null ? null : (left.inMilliseconds / 1000).ceil();
+    return _IdleCard(
+      key: const Key('idle-warning'),
+      icon: Icons.timer_outlined,
+      text: seconds == null || seconds <= 0
+          ? l10n.youllSignedOutSoonIf
+          : l10n.youllSignedOutInSeconds(seconds),
+      textKey: const Key('idle-warning-text'),
+      action: FilledButton(
+        key: const Key('idle-warning-keep'),
+        onPressed: onKeep,
+        style: AppButtons.filled(_IdleCard.palette),
+        child: KeepAllText(l10n.keepUsing),
+      ),
+    );
+  }
+}
+
+/// After the warning (IdleNotice): it ended because somebody came back, who
+/// may not know that the auto sign-out can be turned off. For some seconds,
+/// in the warning's place.
+class _IdleNotice extends StatelessWidget {
+  const _IdleNotice({required this.notice, required this.onOff});
+  final IdleNotice notice;
+  final VoidCallback onOff;
+
+  @override
+  Widget build(BuildContext context) {
+    final busy = notice == IdleNotice.turningOff;
+    return Semantics(
+      container: true,
+      liveRegion: true,
+      child: _IdleCard(
+        key: const Key('idle-notice'),
+        icon: switch (notice) {
+          IdleNotice.turnedOff => Icons.timer_off_outlined,
+          IdleNotice.failed => Icons.error_outline_rounded,
+          _ => Icons.timer_outlined,
+        },
+        text: switch (notice) {
+          IdleNotice.postponed => l10n.autoSignOutPostponed,
+          IdleNotice.turningOff => l10n.autoSignOutTurningOff,
+          IdleNotice.turnedOff => l10n.autoSignOutTurnedOff,
+          IdleNotice.failed => l10n.couldntChangeAutoSignOut,
+        },
+        textKey: const Key('idle-notice-text'),
+        action: notice == IdleNotice.turnedOff
+            ? null
+            : TextButton(
+                key: const Key('idle-notice-off'),
+                onPressed: busy ? null : onOff,
+                style: TextButton.styleFrom(
+                  foregroundColor: _IdleCard.palette.amber,
+                ),
+                child: KeepAllText(l10n.autoSignOutTurnOff),
+              ),
+      ),
+    );
+  }
+}
+
+/// The card both use.
+class _IdleCard extends StatelessWidget {
+  const _IdleCard({
+    super.key,
+    required this.icon,
+    required this.text,
+    required this.textKey,
+    this.action,
+  });
+
+  /// The card is dark in both themes, so the dark theme's colours on it.
+  static const palette = AppPalette(true);
+  final IconData icon;
+  final String text;
+  final Key textKey;
+  final Widget? action;
+
+  @override
+  Widget build(BuildContext context) {
     return ConstrainedBox(
       constraints: const BoxConstraints(maxWidth: 540),
       child: Material(
-        key: const Key('idle-warning'),
         color: AppPalette.of(context).toast,
         elevation: 6,
         shadowColor: const Color(0x80000000),
@@ -346,18 +429,18 @@ class _IdleWarning extends StatelessWidget {
           side: const BorderSide(color: AppPalette.toastEdge),
         ),
         child: Padding(
-          padding: const EdgeInsets.fromLTRB(14, 8, 8, 8),
+          padding: action == null
+              ? const EdgeInsets.fromLTRB(14, 14, 16, 14)
+              : const EdgeInsets.fromLTRB(14, 8, 8, 8),
           child: Row(
             mainAxisSize: MainAxisSize.min,
             children: [
-              Icon(Icons.timer_outlined, size: 18, color: onCard.amber),
+              Icon(icon, size: 18, color: palette.amber),
               const SizedBox(width: 10),
               Flexible(
                 child: KeepAllText(
-                  seconds == null || seconds <= 0
-                      ? l10n.youllSignedOutSoonIf
-                      : l10n.youllSignedOutInSeconds(seconds),
-                  key: const Key('idle-warning-text'),
+                  text,
+                  key: textKey,
                   style: uiText(
                     size: 13,
                     height: 1.45,
@@ -368,13 +451,10 @@ class _IdleWarning extends StatelessWidget {
                   ),
                 ),
               ),
-              const SizedBox(width: 12),
-              FilledButton(
-                key: const Key('idle-warning-keep'),
-                onPressed: onKeep,
-                style: AppButtons.filled(onCard),
-                child: KeepAllText(l10n.keepUsing),
-              ),
+              if (action case final action?) ...[
+                const SizedBox(width: 12),
+                action,
+              ],
             ],
           ),
         ),

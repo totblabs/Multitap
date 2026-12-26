@@ -20,13 +20,17 @@ abstract interface class FileDropView {
   FileDropAnswer filesOver(Offset place);
 
   /// The user let go of the files: [token] names them for
-  /// ClipboardSession.dropFiles (their paths stay native).
-  void filesDropped(Offset place, int token);
+  /// ClipboardSession.dropFiles (their paths stay native). [from] is the name
+  /// of the other desktop whose window they were dragged out of
+  /// (desktop-drag-v1): its session is asked for them as this desktop reads
+  /// them.
+  void filesDropped(Offset place, int token, {String? from});
 }
 
 /// file-drag-v1, the other way round: files dragged out of the picture into another program of this PC. Told to a view that is this too.
 abstract interface class FileDragView {
-  /// While a press that [FileDragSource.arm] announced is held: the pointer went over another program's window, or came back.
+  /// While a press that [FileDragSource.arm] announced is held: the pointer went over another program's window or another desktop's, or
+  /// came back.
   void pointerOutside(bool outside);
 
   /// The drag that [FileDragSource.drag] began is over: `dropped`, `back` or `cancelled`.
@@ -131,8 +135,10 @@ class NativeFileDrop implements FileDropSource, FileDragSource {
           'name': answer.name,
         };
       case 'drop':
-        final token = (values as Map)['token'];
-        if (token is int) view?.filesDropped(place, token);
+        final token = (values as Map)['token'], from = values['from'];
+        if (token is int) {
+          view?.filesDropped(place, token, from: from is String ? from : null);
+        }
     }
     return null;
   }

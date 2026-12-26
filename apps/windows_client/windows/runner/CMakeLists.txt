@@ -418,7 +418,7 @@ target_compile_options(multitap_file_drop_target_test PRIVATE /utf-8 /EHsc /W4 /
 target_link_libraries(multitap_file_drop_target_test PRIVATE "user32.lib" "shell32.lib" "ole32.lib" "oleaut32.lib" "uuid.lib")
 set_target_properties(multitap_file_drop_target_test PROPERTIES RUNTIME_OUTPUT_DIRECTORY_RELEASE "${CMAKE_BINARY_DIR}/qa")
 # The files dragged out of a desktop's picture. `live` moves the pointer: only on a machine made for tests (tools/windows-desktop-qa).
-add_executable(multitap_drag_out_test EXCLUDE_FROM_ALL "../../test/native/drag_out_test.cpp" "drag_out.cpp" "../../../../native/windows_clipboard/clipboard.cpp")
+add_executable(multitap_drag_out_test EXCLUDE_FROM_ALL "../../test/native/drag_out_test.cpp" "drag_out.cpp" "file_drop_target.cpp" "../../../../native/windows_clipboard/clipboard.cpp")
 target_include_directories(multitap_drag_out_test PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}" "../../../../native/windows_clipboard")
 target_compile_definitions(multitap_drag_out_test PRIVATE NOMINMAX UNICODE _UNICODE)
 target_compile_features(multitap_drag_out_test PRIVATE cxx_std_17)

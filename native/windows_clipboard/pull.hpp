@@ -178,6 +178,8 @@ class OfferRegistry {
   // Files dropped on the desktop's picture (file-drop-v1): a deferred copy that never was on the clipboard. Neither a copy made meanwhile
   // nor the number of copies ends it (dropIdle and the copies' bound pass it over); the latest maxKeptDrops are kept.
   void addDropped(const std::string& id, std::vector<std::filesystem::path> paths, const std::string& scope = {});
+  // The same of files dragged here out of another desktop's window (desktop-drag-v1): that desktop's offer is passed on, as addRelayed.
+  void addDropped(const std::string& id, std::shared_ptr<PullOffer> source, const std::string& scope = {});
   // A copy of another desktop's whose list is not here yet (SourceOffer::fromOffer): the paste asks the other desktop for it first.
   void addRelayed(const std::string& id, std::shared_ptr<PullOffer> source, DWORD sequence, const std::string& scope = {});
   // `listed`: the offer walked for an earlier request of this copy (null while it has no list yet). `selection` is empty for virtual files.
@@ -229,6 +231,7 @@ class OfferRegistry {
                 std::shared_ptr<PullOffer> relayed; };
   bool pastingLocked(const Kept& kept) const;
   void trimLocked();
+  void keepDropped(Kept drop);
   mutable std::mutex mutex_; std::deque<Kept> offers_;
   std::function<Clock::time_point()> now_ = [] { return Clock::now(); };
 };
@@ -350,6 +353,9 @@ class PullOffer : public std::enable_shared_from_this<PullOffer> {
   // What was asked for last (a list, a file) is for another desktop's paste, not for one on this PC: the session showing this PC's
   // transfers leaves it to the session that pastes.
   bool relayed() const;
+  // Dropped on another desktop's window: from now on what is asked for is for that one, a list under way included, whose request is told
+  // once more so that the session here learns it.
+  void handOver();
   // The name the application shows for the desktop this copy was made in; it tells another desktop's session where a paste comes from.
   void madeIn(const std::string& desktop);
   std::string madeIn() const;
@@ -381,6 +387,10 @@ class PullOffer : public std::enable_shared_from_this<PullOffer> {
   size_t fileCount() const; uint64_t totalBytes() const;
   // The OLE data object (FileGroupDescriptorW, FileContents, Preferred DropEffect, ZoneIdentifier ...). AddRef'd.
   IDataObject* dataObject();
+  // desktop-drag-v1: a number the data object carries, by which this process knows it again when another of its windows is handed it
+  // (OLE hands over a stand-in). markOf: that number, or 0 for the data object of anybody else and for one without a mark.
+  void mark(uint64_t value);
+  static uint64_t markOf(IDataObject* data);
   // Whether anybody asked the data object for its list or its data, or began a background copy with it.
   bool used() const;
   // The application delivers what the offering side sent for range `rangeId`.
