@@ -5,6 +5,8 @@ import { isIPv4 } from 'node:net';
 // here is ever a reason to refuse or end a connection: anything uncertain just
 // leaves the session on WebSocket.
 export const udpMediaProtocol = 'udp-media-v1';
+// Beside every resume token (session-resume.mjs): this broker gives a client that came back its grant again.
+export const udpRebindProtocol = 'udp-rebind-v1';
 export const maxUdpRelays = 4;
 
 // Host capability: exactly the marker.

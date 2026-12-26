@@ -76,6 +76,7 @@ If you tap **Cancel** in the confirmation window, no request is sent.
 On a small screen it shows a preview icon instead of text.
 
 Use **⏻** on the card to choose an allowed power action (**Start**, **Shut down**, **Restart**, **Stop**).
+When you start a desktop, **Start and connect** connects you as soon as it is ready. Keep the app open until then.
 A local PC that is on also has **Keep awake**. While it is on, the PC does not go to sleep by itself.
 **▾** has **Streaming settings…** and **Console**, and **⋯** has Host update and more.
 If you **Stop** a VM, unsaved work can be lost.

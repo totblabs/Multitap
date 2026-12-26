@@ -5,6 +5,7 @@ import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 
 import 'app.dart';
+import 'data/app_opening.dart';
 import 'data/client_settings.dart';
 import 'data/login_memory.dart';
 import 'data/own_sign_in.dart';
@@ -188,6 +189,7 @@ Future<void> main(List<String> arguments) async {
       confirmExit: true,
     ),
   );
+  if (Platform.isWindows) unawaited(AppOpening.load());
 }
 
 class SessionBootstrapFailure extends StatefulWidget {

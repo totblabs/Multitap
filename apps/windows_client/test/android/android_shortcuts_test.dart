@@ -238,6 +238,8 @@ class _Phone {
 }
 
 const _network = MethodChannel('multitap/network');
+const _shown = 'SystemUiMode.edgeToEdge';
+const _hidden = 'SystemUiMode.immersiveSticky';
 final _question = find.byKey(const Key('connect-confirm-dialog'));
 final _leave = find.byKey(const Key('leave-for-dialog'));
 
@@ -627,18 +629,25 @@ void main() {
     );
 
     // The view before stays until its way out was drawn, and gives back the
-    // system bars and the network's signals only then.
+    // network's signals only then. The system bars stay hidden between the
+    // two: Android 12 left them over the second one when they came back and
+    // were hidden again at once.
     phone('gives the next one the whole screen and the network', both, (
       p,
     ) async {
       await streaming(p);
-      expect(p.bars.last, 'SystemUiMode.immersiveSticky');
+      expect(p.bars, [_shown, _hidden]);
       expect(p.network, ['listen']);
       await p.choose('b');
       await p.leave();
       await p.connected(2);
       expect(p.network, ['listen', 'cancel', 'listen']);
-      expect(p.bars.last, 'SystemUiMode.immersiveSticky');
+      expect(p.bars, [_shown, _hidden, _hidden]);
+      // Left for the list, they are back.
+      p.t.state<NavigatorState>(find.byType(Navigator).first).pop();
+      await p.settle();
+      expect(find.byType(AndroidRemoteView), findsNothing);
+      expect(p.bars, [_shown, _hidden, _hidden, _shown]);
     });
 
     phone(
@@ -683,9 +692,11 @@ void main() {
         await p.leave();
         expect(find.byType(AndroidRemoteView), findsNothing);
         expect(find.byType(Dialog), findsNothing);
+        expect(p.bars.last, _hidden, reason: 'the next one may follow at once');
         slow.complete();
         await p.settle();
         expect(find.textContaining('켤까요'), findsOneWidget);
+        expect(p.bars.last, _shown);
         expect(p.count('connect'), 1);
       },
     );
@@ -700,6 +711,7 @@ void main() {
       await p.settle();
       expect(p.count('connect'), 1);
       expect(_question, findsOneWidget);
+      expect(p.bars.last, _shown);
     });
 
     phone('opens nothing once the app is left after the yes', both, (p) async {
@@ -715,6 +727,7 @@ void main() {
       expect(p.count('connect'), 1);
       expect(_question, findsNothing);
       expect(find.byType(AndroidRemoteView), findsNothing);
+      expect(p.bars.last, _shown);
     });
 
     phone(

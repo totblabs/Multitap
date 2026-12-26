@@ -508,6 +508,8 @@ void main() {
       await t.tap(find.byKey(const Key('start-qa-vm')));
       await pumpWork(t);
       expect(find.text('데스크톱을 켤까요?'), findsOneWidget);
+      // Beside it stands 켜고 연결 (start_then_connect_test.dart).
+      expect(find.byKey(const Key('confirm-power-connect-qa-vm')), findsOneWidget);
       expect(api.submitted, 0, reason: 'The main action asks once first.');
       await t.tap(find.byKey(const Key('confirm-power-start-qa-vm')));
       await t.pump();

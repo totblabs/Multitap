@@ -5470,6 +5470,16 @@ class AppLocalizationsKo extends AppLocalizations {
   String get youCanConnectOnceIts => '켜진 뒤에 연결할 수 있어요.';
 
   @override
+  String get startThenConnect => '켜고 연결';
+
+  @override
+  String get startsThenConnects => '켜고 연결은 Windows가 준비되면 바로 연결해요.';
+
+  @override
+  String get startsLocalPcThenConnects =>
+      '네트워크로 로컬 PC를 켜요. 켜고 연결은 준비되면 바로 연결해요.';
+
+  @override
   String get cutsPowerRightAwayUnsaved =>
       '전원을 바로 끊어요. 저장하지 않은 작업이 사라질 수 있어요. Windows가 응답하지 않을 때만 쓰세요.';
 

@@ -291,8 +291,8 @@ void FlutterWindow::RestoreUpdatePlacement() {
 
 bool FlutterWindow::ApplyUpdatePlacement(const WINDOWPLACEMENT& placement, int show_command) {
   SetInitialPlacement(placement, show_command);
-  // Create() can deliver the one-shot frame callback before main restores the
-  // update placement. That restoration hides the HWND while moving it; show
+  // The one-shot frame callback can arrive before the update placement is
+  // restored. That restoration hides the HWND while moving it; show
   // the saved placement now if the first frame has already arrived. A pending
   // first frame still owns its normal Show(), and retired authentication wins.
   if (!GetHandle() || !first_frame_completed_ ||
@@ -413,7 +413,21 @@ void FlutterWindow::GiveLaunch(const std::string& owner, flutter::EncodableValue
   if (first_frame_completed_) ShowFirstFrame();
 }
 
+namespace {
+// From this process's start to the first screen of its first window; -1 until then, and -2 for good where that
+// window was minimized first: it draws nothing until it is restored, and that wait is the person's.
+int64_t opened_ms = -1;
+}  // namespace
+
 void FlutterWindow::ShowFirstFrame() {
+  if (!session_owner_ && opened_ms == -1) {
+    FILETIME now{};
+    GetSystemTimeAsFileTime(&now);
+    const uint64_t at = (uint64_t(now.dwHighDateTime) << 32) | now.dwLowDateTime, made = multitap::earlier_ends::ProcessCreated(GetCurrentProcess());
+    if (made && at >= made) opened_ms = static_cast<int64_t>((at - made) / 10000);
+  }
+  // On the screen since OnCreate; it may have been minimized or put away since.
+  if (opening_.Remove()) return;
 #ifndef MULTITAP_SESSION_WINDOWS_QA
   if((session_owner_?session_owner_:this)->CheckAuthenticationDeadline() && !authentication_retired_) this->Show();
 #endif
@@ -790,10 +804,7 @@ void FlutterWindow::ConfigureSessionWindows() {
           !CheckAuthenticationDeadline()) {
         result->Error("authentication_owner_changed", "Authentication owner retired."); return;
       }
-#ifndef MULTITAP_SESSION_WINDOWS_QA
-      ShowWindow(child->GetHandle(), IsIconic(child->GetHandle()) ? SW_RESTORE : SW_SHOW);
-      SetForegroundWindow(child->GetHandle());
-#endif
+      LeadTo(child.get());
       result->Success(V(M{{V("opened"), V(false)}})); return;
     }
     const auto encoded = flutter::StandardMessageCodec::GetInstance().EncodeMessage(payload->second);
@@ -834,10 +845,26 @@ void FlutterWindow::ConfigureSessionWindows() {
   });
 }
 
+void FlutterWindow::OpenAtOnce() {
+  // The caption and the picture in the colours the app is about to have.
+  SetDarkAppearance(multitap::ReadDarkAppearance());
+  // After an update the installer relaunched: reopen where the window was.
+  RestoreUpdatePlacement();
+  // Without the picture the window stays hidden until its first frame.
+  if (!opening_.Show(GetHandle(), dark_appearance(), IDI_APP_ICON)) return;
+  Show();
+  opening_.Fit();
+  opening_.Paint();
+}
+
 bool FlutterWindow::OnCreate() {
   if (!Win32Window::OnCreate()) {
     return false;
   }
+
+#if !defined(MULTITAP_WINDOW_LAYOUT_QA) && !defined(MULTITAP_SESSION_WINDOWS_QA)
+  if (!session_owner_) OpenAtOnce();
+#endif
 
   RECT frame = GetClientArea();
 
@@ -1325,12 +1352,21 @@ bool FlutterWindow::OnCreate() {
       const auto* text_field = multitap::MediaField(*args, "textInput");
       const auto* text_enabled = text_field ? std::get_if<bool>(text_field) : nullptr;
       if (text_field && !text_enabled) { result->Error("invalid_arguments", "Text input flag must be boolean."); return; }
+      // come-back-keys-v1: "again" for a window that is back in front with the
+      // keyboard it was left with, "used" once its picture was clicked.
+      const auto flag = [&](const char* name) {
+        const auto* field = multitap::MediaField(*args, name);
+        const auto* value = field ? std::get_if<bool>(field) : nullptr;
+        return value && *value;
+      };
+      if (flag("used")) { remote_input_->Used(); result->Success(V(remote_input_->captured())); return; }
+      const bool again = flag("again");
       bool accepted=false;const HRESULT hr=remote_media_->Capture(lease,[&]{
         // Configure only the lease admitted by the media owner. A stale call
         // must never change another session's Unicode capture policy.
         const bool text=*enabled && text_enabled && *text_enabled;
         remote_input_->SetTextInputEnabled(text);
-        const bool captured=remote_input_->Capture(flutter_controller_->view()->GetNativeWindow(),*enabled);
+        const bool captured=remote_input_->Capture(flutter_controller_->view()->GetNativeWindow(),*enabled,again);
         // Again: a capture that ended just before this one took the policy with it.
         remote_input_->SetTextInputEnabled(captured && text);
         return captured;
@@ -1515,6 +1551,11 @@ bool FlutterWindow::OnCreate() {
     }
     if (call.method_name() == "productVersion") {
       result->Success(flutter::EncodableValue(FLUTTER_VERSION)); return;
+    }
+    if (call.method_name() == "openedMs") {
+      // Null when it is not known (app_opening.dart).
+      if (opened_ms < 0) result->Success(); else result->Success(flutter::EncodableValue(opened_ms));
+      return;
     }
     if (call.method_name() == "machineUuid") {
       // The PC's SMBIOS UUID as the Host registers it (machine_uuid.h), or null when it cannot be read. The app
@@ -1752,6 +1793,7 @@ bool FlutterWindow::OnCreate() {
   });
   ConfigureRelativeMouse();
   SetChildContent(flutter_controller_->view()->GetNativeWindow(), !waiting_for_launch_);
+  opening_.Fit();
 
   flutter_controller_->engine()->SetNextFrameCallback([&]() {
     first_frame_completed_ = true;
@@ -2111,6 +2153,8 @@ FlutterWindow::MessageHandler(HWND hwnd, UINT const message,
     // A close that arrives while Windows ends the session passes every question.
     if (message == WM_CLOSE && session_ending_) close_guard_.RequestClose();
   }
+  if (message == WM_SIZE) opening_.Fit();
+  if (message == WM_SIZE && wparam == SIZE_MINIMIZED && !session_owner_ && opened_ms == -1) opened_ms = -2;
   // Hidden windows (backlog #62): any move, resize, minimize, show, z-order or
   // activation change of this client's windows can hide or reveal a session.
   if (message == WM_WINDOWPOSCHANGED || message == WM_SIZE || message == WM_SHOWWINDOW ||
@@ -2597,11 +2641,16 @@ void FlutterWindow::SwitchSessionWindow(const FlutterWindow* from) {
 #endif
   auto* const next = from == this ? LatestSessionWindow() : NextSessionWindow(from);
   if (!next) { if (from != this) RestoreFromTray(); return; }
-  BringForward(next->GetHandle());
-  // The keyboard goes along; without this the next window waits for a click.
-  if (next->window_sink_) {
+  LeadTo(next);
+}
+
+// The user asked for this window (the shortcut, its card, the tray menu): the
+// keyboard goes along, also when it was outside the picture as it was left.
+void FlutterWindow::LeadTo(FlutterWindow* window) {
+  BringForward(window->GetHandle());
+  if (window->window_sink_) {
     using V = flutter::EncodableValue;
-    next->window_sink_->Success(V(flutter::EncodableMap{{V("type"), V("switchedTo")}}));
+    window->window_sink_->Success(V(flutter::EncodableMap{{V("type"), V("switchedTo")}}));
   }
 }
 
@@ -2627,10 +2676,7 @@ bool FlutterWindow::TrayDesktopOpen(const std::string& key) { return OpenSession
 // A desktop's row in the tray menu. Its open window comes to the front; for
 // any other the app's window does, and the app asks there before it connects.
 void FlutterWindow::TrayDesktop(const multitap::tray::DesktopRow& desktop) {
-  if (const auto* open = OpenSessionWindow(desktop.key)) {
-    BringForward(open->GetHandle());
-    return;
-  }
+  if (auto* const open = OpenSessionWindow(desktop.key)) return LeadTo(open);
   RestoreFromTray();
   if (tray_channel_)
     tray_channel_->InvokeMethod("desktop", std::make_unique<flutter::EncodableValue>(desktop.id));
@@ -2670,7 +2716,7 @@ void FlutterWindow::DeliverThumbnails() {
 
 void FlutterWindow::ReleaseForegroundOwnership() {
   if (clipboard_worker_) clipboard_worker_->ForegroundLost();
-  if (remote_input_) remote_input_->Capture(nullptr, false);
+  if (remote_input_) remote_input_->Leave();
   if (cursor_presenter_) cursor_presenter_->Refresh();
   UnregisterHotKey(GetHandle(), 4312);
 }

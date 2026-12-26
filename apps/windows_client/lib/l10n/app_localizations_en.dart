@@ -5851,6 +5851,17 @@ class AppLocalizationsEn extends AppLocalizations {
   String get youCanConnectOnceIts => 'You can connect once it\'s on.';
 
   @override
+  String get startThenConnect => 'Start and connect';
+
+  @override
+  String get startsThenConnects =>
+      'With Start and connect, you\'re connected as soon as Windows is ready.';
+
+  @override
+  String get startsLocalPcThenConnects =>
+      'Starts the local PC over the network. With Start and connect, you\'re connected as soon as it\'s ready.';
+
+  @override
   String get cutsPowerRightAwayUnsaved =>
       'Cuts the power right away. Unsaved work may be lost. Use this only when Windows isn\'t responding.';
 

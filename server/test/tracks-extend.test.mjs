@@ -206,7 +206,7 @@ test('Resume for tracks is granted only with the Host\'s tracks-resume-v1 and on
     const f = await fixture(t), hostWs = await host(f, resumeHost);
     assert.equal((await f.call('/desktops', { token: f.alice })).body.desktops[0].host.capabilities.trackResumeProtocol, 'tracks-resume-v1');
     const s = await tracks(f, hostWs, resume);
-    assert.equal(s.connection.sessionResumeProtocol, 'session-resume-v1'); assert.equal(s.connection.resumeGraceMs, 15000);
+    assert.equal(s.connection.sessionResumeProtocol, 'session-resume-v1'); assert.equal(s.connection.resumeGraceMs, 15000 + 2 * f.server.relay.heartbeatMs);
     assert.equal(s.start.trackResumeProtocol, 'tracks-resume-v1');
     assert.match((await s.client.take(type('session.resume.token'))).token, tokenPattern);
   }

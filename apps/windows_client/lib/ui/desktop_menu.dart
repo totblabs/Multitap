@@ -25,23 +25,52 @@ String? stopUnavailableReason(DesktopMachine m) => !m.canStop && m.canShutdown
     ? l10n.stopIsntAvailableServerYet
     : null;
 
+/// What a person answered to the question before a power action.
+enum PowerAnswer {
+  /// 취소, Esc or a click beside the question: nothing is sent.
+  no,
+
+  /// The action alone.
+  act,
+
+  /// 켜고 연결: power on, then connect as soon as the desktop is ready.
+  /// Agreed to in this question, so none follows when it is.
+  actThenConnect,
+}
+
 /// The one question before 켜기, 종료, 다시 시작 or 정지.
 /// 정지 cuts the power, so it asks in the danger tone and Enter stays on
-/// 취소. Resolves true only for the main button. [pc]: an approved PC
-/// (pc-power-v1), the same question about the PC. [unreachable]: the desktop
-/// does not answer ([DesktopMachine.unreachable]), so "save your work first"
-/// is not said; a 'power-cycle' also says that the power may be cut.
-Future<bool> confirmPowerAction(
+/// 취소. [pc]: an approved PC (pc-power-v1), the same question about the PC.
+/// [unreachable]: the desktop does not answer ([DesktopMachine.unreachable]),
+/// so "save your work first" is not said; a 'power-cycle' also says that the
+/// power may be cut. [connects]: this list can also connect to the desktop,
+/// so 켜기 comes with 켜고 연결 beside it (its main button).
+Future<PowerAnswer> confirmPowerAction(
   BuildContext context, {
   required String action,
   required String desktopId,
   required String name,
   bool pc = false,
   bool unreachable = false,
-}) {
+  bool connects = false,
+}) async {
   final label = powerActionLabel(action);
   final noun = pc ? l10n.localPc2 : l10n.desktop3;
-  return showAppConfirm(
+  if (action == 'start' && connects) {
+    return await showDialog<PowerAnswer>(
+          context: context,
+          builder: (_) => _StartQuestion(
+            desktopId: desktopId,
+            title: l10n.start2(noun),
+            name: name,
+            message: pc
+                ? l10n.startsLocalPcThenConnects
+                : l10n.startsThenConnects,
+          ),
+        ) ??
+        PowerAnswer.no;
+  }
+  final confirmed = await showAppConfirm(
     context,
     icon: switch (action) {
       'reboot' || 'power-cycle' => Icons.restart_alt_rounded,
@@ -64,6 +93,50 @@ Future<bool> confirmPowerAction(
     confirmKey: Key('confirm-power-$action-$desktopId'),
     cancelKey: Key('cancel-power-$action-$desktopId'),
   );
+  return confirmed ? PowerAnswer.act : PowerAnswer.no;
+}
+
+/// 취소, 켜기 and 켜고 연결.
+class _StartQuestion extends StatelessWidget {
+  const _StartQuestion({
+    required this.desktopId,
+    required this.title,
+    required this.name,
+    required this.message,
+  });
+  final String desktopId, title, name, message;
+
+  @override
+  Widget build(BuildContext context) {
+    final p = AppPalette.of(context);
+    return AppDialog(
+      icon: Icons.power_settings_new_rounded,
+      title: title,
+      subtitle: name,
+      body: [AppDialog.message(context, message)],
+      actions: [
+        TextButton(
+          key: Key('cancel-power-start-$desktopId'),
+          onPressed: () => Navigator.pop(context, PowerAnswer.no),
+          style: AppButtons.quiet(p),
+          child: KeepAllText(l10n.cancel),
+        ),
+        OutlinedButton(
+          key: Key('confirm-power-start-$desktopId'),
+          onPressed: () => Navigator.pop(context, PowerAnswer.act),
+          style: AppButtons.outlined(p),
+          child: KeepAllText(l10n.start, maxLines: 1),
+        ),
+        FilledButton(
+          key: Key('confirm-power-connect-$desktopId'),
+          autofocus: true,
+          onPressed: () => Navigator.pop(context, PowerAnswer.actThenConnect),
+          style: AppButtons.filled(p),
+          child: KeepAllText(l10n.startThenConnect, maxLines: 1),
+        ),
+      ],
+    );
+  }
 }
 
 /// Everything a launcher tile or list row can do for one desktop. A null

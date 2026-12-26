@@ -41,6 +41,7 @@ import '../ui/components.dart';
 import '../ui/desktop_menu.dart'
     show
         DesktopActions,
+        PowerAnswer,
         confirmPowerAction,
         powerActionLabel,
         stopUnavailableReason;
@@ -451,6 +452,11 @@ class _StartFlow {
   final DateTime began;
   int seconds = 0;
   bool powered = false, connecting = false;
+
+  /// Made by 켜고 연결, and how many seconds in a row its desktop has waited
+  /// for a person ([startNeedsPerson]).
+  bool start = false;
+  int needsPerson = 0;
 
   /// Waits only for the previous connection's cleanup (no power request).
   bool settle = false;
@@ -2877,8 +2883,21 @@ class _AndroidHomeState extends State<AndroidHome> with WidgetsBindingObserver {
 
   /// The view of the desktop opened last is gone from the screen. It stays
   /// until its way out was drawn, and only then gives back what the phone has
-  /// once: the system bars, the screen's turning, the network's signals.
+  /// once: the screen's turning, the network's signals.
   Future<void>? _viewGone;
+
+  /// The next desktop is being opened, until its view is there.
+  Object? _following;
+
+  /// The phone's own bars come back once no desktop is on the screen and none
+  /// follows. Not for the moment between two: hidden again while they still
+  /// come back, Android 11 and 12 can leave them over the second picture (the
+  /// end of their way in takes back the order to hide them).
+  void _barsBack() {
+    if (_remoteRoute == null && _nextDesktop == null && _following == null) {
+      unawaited(SystemChrome.setEnabledSystemUIMode(SystemUiMode.edgeToEdge));
+    }
+  }
 
   /// How long after its yes a desktop still opens without another question.
   static const _nextWait = Duration(seconds: 30);
@@ -2970,20 +2989,29 @@ class _AndroidHomeState extends State<AndroidHome> with WidgetsBindingObserver {
     if (next == null) return;
     if (!mounted || _session != next.session || !_foreground) {
       _nextDesktop = null;
-      return;
+      return _barsBack();
     }
     if (_openingDesktop != null || _refreshing) return;
     _nextDesktop = null;
     final desktop = _find(next.id);
-    if (desktop == null) return _notice(l10n.shortcutNotListed);
-    if (!_streamConnectPromptOpen &&
+    if (desktop != null &&
+        !_streamConnectPromptOpen &&
         ModalRoute.of(context)?.isCurrent != false &&
         widget.clock().difference(next.at) < _nextWait &&
         _readiness(_machine(desktop)).phase == TilePhase.ready) {
-      unawaited(_requestStreamConnect(desktop, agreed: true));
-    } else {
-      _openChosen(desktop);
+      final following = _following = Object();
+      unawaited(
+        _requestStreamConnect(desktop, agreed: true).whenComplete(() {
+          if (_following != following) return;
+          _following = null;
+          _barsBack();
+        }),
+      );
+      return;
     }
+    _barsBack();
+    if (desktop == null) return _notice(l10n.shortcutNotListed);
+    _openChosen(desktop);
   }
 
   /// 홈 화면에 추가: Android itself asks where, and shows the result.
@@ -3613,7 +3641,8 @@ class _AndroidHomeState extends State<AndroidHome> with WidgetsBindingObserver {
         ),
       );
       _remoteRoute = remoteRoute;
-      _viewGone = remoteRoute.completed;
+      _following = null;
+      _viewGone = remoteRoute.completed.then((_) => _barsBack());
       step(24);
       await Navigator.of(context).push(remoteRoute);
       if (_remoteRoute == remoteRoute) _remoteRoute = null;
@@ -3785,20 +3814,37 @@ class _AndroidHomeState extends State<AndroidHome> with WidgetsBindingObserver {
       await showPcWakeHelp(context, reason: pcWakeFailure(wakeRefusal)!);
       return;
     }
-    if (!await confirmPowerAction(
-          context,
-          action: action,
-          desktopId: desktop.id,
-          name: desktop.name,
-          pc: pc,
-          unreachable: _machine(desktop).unreachable,
-        ) ||
-        !current()) {
-      return;
+    final answer = await confirmPowerAction(
+      context,
+      action: action,
+      desktopId: desktop.id,
+      name: desktop.name,
+      pc: pc,
+      unreachable: _machine(desktop).unreachable,
+      connects: !_machine(desktop).samePc,
+    );
+    if (answer == PowerAnswer.no || !current()) return;
+    // Another power action of this desktop is not the way to the connection
+    // that was being waited for.
+    if (action != 'start') _dropFlow(desktop.id);
+    // 켜고 연결: agreed to here, so the wait's own card and its 취소 take over
+    // from the first second, and no question follows.
+    final flow =
+        answer == PowerAnswer.actThenConnect && !_flows.containsKey(desktop.id)
+        ? (_StartFlow(widget.clock())..start = true)
+        : null;
+    if (flow != null) {
+      setState(() => _flows[desktop.id] = flow);
+      _syncTicker();
     }
     try {
       await _runPower(desktop, action);
+      if (flow != null && mounted && _flows[desktop.id] == flow) {
+        setState(() => flow.powered = true);
+        _advanceFlows();
+      }
     } catch (error) {
+      if (flow != null) _dropFlow(desktop.id, flow);
       if (!current()) return;
       if (error is BrokerException && error.code == 'power_superseded') return;
       final wake = error is BrokerException ? pcWakeFailure(error.code) : null;
@@ -3856,6 +3902,8 @@ class _AndroidHomeState extends State<AndroidHome> with WidgetsBindingObserver {
         for (final id in expired) {
           _flows.remove(id);
         }
+        // The tile now says what to do instead.
+        _flows.removeWhere(_waitsForPerson);
       });
       if (expired.isNotEmpty) {
         _notice(l10n.autoConnectStoppedBecauseDesktop);
@@ -3874,11 +3922,34 @@ class _AndroidHomeState extends State<AndroidHome> with WidgetsBindingObserver {
     });
   }
 
+  /// Counted once a second: a start that was to connect by itself and whose
+  /// desktop has needed a person for some seconds.
+  bool _waitsForPerson(String id, _StartFlow flow) {
+    if (!flow.start || !flow.powered || flow.connecting) return false;
+    final desktop = _find(id);
+    final machine = desktop == null ? null : _machine(desktop);
+    flow.needsPerson =
+        machine != null && startNeedsPerson(machine, _readiness(machine))
+        ? flow.needsPerson + 1
+        : 0;
+    return flow.needsPerson >= startNeedsPersonSeconds;
+  }
+
   void _cancelFlow(String id) {
     if (_flows.remove(id) == null) return;
     setState(() {});
     _syncTicker();
     _notice(l10n.autoConnectCanceled);
+  }
+
+  /// Ends a wait without a word: what ended it says why itself.
+  void _dropFlow(String id, [_StartFlow? flow]) {
+    final waiting = _flows[id];
+    if (!mounted || waiting == null || (flow != null && waiting != flow)) {
+      return;
+    }
+    setState(() => _flows.remove(id));
+    _syncTicker();
   }
 
   /// The agreed connections whose desktop is ready now. Not while the app is

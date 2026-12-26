@@ -63,7 +63,8 @@ class Stream {
     if (data[0] !== 1) return;
     const key = !!(data[1] & 1), epoch = data.readUInt16LE(2); this.frames++; this.bytes += data.length; this.epoch = epoch; this.times.push(now()); if (key) this.keys++;
     if (this.times.length > 20_000) this.times.splice(0, 10_000);
-    if (this.file) { if (key && epoch !== this.file.not) this.file.ready = true; if (this.file.ready && this.file.left > 0) { this.file.left--; appendFileSync(this.file.name, data.subarray(12)); appendFileSync(this.file.name + '.at', Date.now() + '\n'); } }
+    // The kept pictures are of one size: the next one the desktop is given ends them.
+    if (this.file) { if (key && epoch !== this.file.not && !this.file.ready) { this.file.ready = true; this.file.epoch = epoch; } if (this.file.ready && epoch !== this.file.epoch) this.file.left = 0; if (this.file.ready && this.file.left > 0) { this.file.left--; appendFileSync(this.file.name, data.subarray(12)); appendFileSync(this.file.name + '.at', Date.now() + '\n'); } }
   }
   send(value) { this.ws.send(JSON.stringify(value)); }
   get info() { return this.infos.at(-1); }
