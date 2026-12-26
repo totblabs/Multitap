@@ -76,6 +76,44 @@ App-Step 'dragConnect' {
   In-Second { Click 700 620; Start-Sleep -Milliseconds 600 }; $map = try { Read-Map } catch { Tell-Drags 'dragConnect'; throw }
   [ordered]@{ app = $said; desktop = "$([ProbeDrag]::Width)x$([ProbeDrag]::Height)"; map = $map }
 } -Needed
+# direct-present-v1: while nothing lies over the picture the app hands it straight to Windows (from 1.1.101). What is on the screen must be
+# the same as when Flutter draws it, the toolbar's folded handle included, without a moment of anything else when it changes over; and
+# what it saves: the processor time of the app and of its session's desktop, folded and with the bar open (then Flutter draws again).
+$direct = [version]((Get-Item $app).VersionInfo.ProductVersion -replace '\+.*') -ge [version]'1.1.101'
+# The test picture's four quarters, and how dark the handle's place in the middle above is, as the second session's screen shows them.
+function See-Picture([string]$name) {
+  $seen = In-Second { param($x, $y)
+    $b = New-Object Drawing.Bitmap 1000, 260; $g = [Drawing.Graphics]::FromImage($b); $g.CopyFromScreen(0, 0, 0, 0, $b.Size); $g.Dispose()
+    $said = foreach ($at in @(30, 30), @(170, 30), @(30, 130), @(170, 130)) { $p = $b.GetPixel($x + $at[0], $y + $at[1]); ($p.R -shr 7), ($p.G -shr 7), ($p.B -shr 7) -join '' }
+    $p = $b.GetPixel($x + 492, $y + 6); $q = $b.GetPixel($x + 492 - 120, $y + 6); $b.Dispose(); [ordered]@{ quarters = $said -join ' '; handle = [int](($p.R + $p.G + $p.B) / 3); beside = [int](($q.R + $q.G + $q.B) / 3) }
+  } @($script:map.x, $script:map.y)
+  if ($seen.quarters -ne '100 010 001 110') { throw "${name}: the quarters are $($seen.quarters)" }; $seen
+}
+# Processor time a second (ms) of the app and of the desktop of its session over some seconds.
+function Read-Cost([int]$seconds) {
+  $ids = @(App-Ids); $session = (Get-Process -Id $ids[0]).SessionId; $dwm = @(Get-Process dwm | Where-Object { $_.SessionId -eq $session })[0].Id
+  $sum = { param($of) (@($of | ForEach-Object { (Get-Process -Id $_).TotalProcessorTime.TotalMilliseconds }) | Measure-Object -Sum).Sum }
+  $a = & $sum $ids; $d = & $sum @($dwm); $at = Get-Date; Start-Sleep $seconds; $wall = ((Get-Date) - $at).TotalSeconds; [ordered]@{ app = [int](((& $sum $ids) - $a) / $wall); desktop = [int](((& $sum @($dwm)) - $d) / $wall) }
+}
+# Presses at a place (or a key) and looks at the red quarter all the while: how often it was read, and how often it was not red.
+function Change-Over([int[]]$press, [int]$key) {
+  In-Second { param($x, $y, $px, $py, $key)
+    $b = New-Object Drawing.Bitmap 1, 1; $g = [Drawing.Graphics]::FromImage($b); $clock = [Diagnostics.Stopwatch]::StartNew(); $read = 0; $wrong = @(); $done = $false
+    while ($clock.ElapsedMilliseconds -lt 2500) {
+      if (-not $done -and $clock.ElapsedMilliseconds -gt 300) { $done = $true; if ($key) { [Probe.Keys]::Press($key, 0) } else { Click $px $py } }
+      $g.CopyFromScreen($x + 30, $y + 30, 0, 0, $b.Size); $p = $b.GetPixel(0, 0); $read++; if ($p.R -lt 150 -or $p.G -gt 100 -or $p.B -gt 100) { $wrong += "$($clock.ElapsedMilliseconds) ms $($p.R),$($p.G),$($p.B)" }
+    }
+    $g.Dispose(); $b.Dispose(); [ordered]@{ read = $read; wrong = $wrong.Count; first = @($wrong | Select-Object -First 3) -join '; ' }
+  } @($script:map.x, $script:map.y, $press[0], $press[1], $key)
+}
+if ($direct) { Drag-Step 'directPicture' {
+  $since = Get-Date; $middle = @(($script:map.x + 492), ($script:map.y + 6)); In-Second { [ProbeDrag]::Move(700, 640) }; Start-Sleep 3; $folded = See-Picture 'direct-folded'; $straight = Read-Cost 8
+  $row = Wait-For 'pictures that went straight' 40 { App-Rows $since | Where-Object { $_.values.directFrames -gt 0 } | Select-Object -Last 1 }
+  $open = Change-Over $middle 0; $bar = See-Picture 'direct-bar'; $flutter = Read-Cost 8; $shut = Change-Over $middle 27; In-Second { [ProbeDrag]::Move(700, 640) }; Start-Sleep 2; $again = See-Picture 'direct-again'; $straight2 = Read-Cost 8
+  $said = [ordered]@{ directFrames = $row.values.directFrames; decodeFps10 = $row.values.decodeFps10; path = $row.values.texturePath; entered = $row.values.directEntered; late = $row.values.directLate; failure = $row.values.directFailure; handle = "$($folded.handle)/$($folded.beside)"; bar = "$($bar.handle)/$($bar.beside)"; again = "$($again.handle)/$($again.beside)"; straight = $straight; flutter = $flutter; straight2 = $straight2; open = $open; shut = $shut }
+  if ($folded.handle -gt $folded.beside - 40 -or $again.handle -gt $again.beside - 40) { throw "the handle is not over the picture: $($said | ConvertTo-Json -Compress -Depth 5)" }
+  if ($open.wrong -or $shut.wrong) { throw "the picture blinked: $($said | ConvertTo-Json -Compress -Depth 5)" }; $said
+} }
 Drag-Step 'dragFile' {
   [Windows.Forms.Clipboard]::SetText('what was copied before'); Start-Sleep 2; $to = Folder-Free "$pc\file"; Drag-To (Item-Place $script:source 'one.txt') $to 'drag-file'; $said = Host-Found 1
   $said.thereMs = Wait-There "$desk\one.txt" "$pc\file\one.txt" 20; Need-Free; if (@(Get-ChildItem "$pc\file").Count -ne 1) { throw "in the folder: $((Get-ChildItem "$pc\file").Name -join ', ')" }; if (-not (Test-Path "$desk\one.txt")) { throw 'the file is gone from the desktop' }
