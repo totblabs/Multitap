@@ -10,10 +10,12 @@ import '../data/notices.dart';
 import '../data/own_sign_in.dart';
 import 'android_notices.dart';
 import 'android_share.dart';
+import 'android_shortcuts.dart';
 import '../data/broker_probe.dart';
 import '../data/broker_transport.dart';
 import '../ui/broker_transport_controls.dart';
 import '../data/client_settings.dart';
+import '../data/client_tray.dart' show trayDesktopsOf;
 import '../data/product_log.dart';
 import '../data/server_save_log.dart';
 import '../data/console_resume.dart';
@@ -218,6 +220,7 @@ class _AndroidVdiAppState extends State<AndroidVdiApp>
       }
     });
     unawaited(_share.start());
+    unawaited(_shortcuts.start());
     unawaited(_load());
   }
 
@@ -289,6 +292,7 @@ class _AndroidVdiAppState extends State<AndroidVdiApp>
     _sessionAccess.dispose();
     _noticeHost.dispose();
     _share.dispose();
+    _shortcuts.dispose();
     AndroidApplication.channel.setMethodCallHandler(null);
     AndroidApplication.hardwareNavigation = false;
     _appearance?.dispose();
@@ -307,6 +311,9 @@ class _AndroidVdiAppState extends State<AndroidVdiApp>
 
   /// What another app shared to this one, for a place on a desktop.
   final _share = AndroidShare();
+
+  /// The desktops in the app icon's menu and on the home screen.
+  late final _shortcuts = AndroidShortcuts(widget.clock);
 
   // Built once: a new ThemeData never equals the last, and a rebuild would run
   // a theme animation over the whole screen.
@@ -365,6 +372,7 @@ class _AndroidVdiAppState extends State<AndroidVdiApp>
           mfaHost: _mfa,
           noticeHost: _noticeHost,
           share: _share,
+          shortcuts: _shortcuts,
           store: _store,
           apiFactory: widget.apiFactory,
           updatesFactory: widget.updatesFactory,
@@ -515,6 +523,7 @@ class AndroidHome extends StatefulWidget {
     this.mfaHost,
     this.noticeHost,
     this.share,
+    this.shortcuts,
   });
   final Future<ProductRelease?> Function(String server)?
   hostUpdateReleaseLoader;
@@ -525,6 +534,9 @@ class AndroidHome extends StatefulWidget {
 
   /// Files another app shared to this one (android_share.dart).
   final AndroidShare? share;
+
+  /// The desktops on the phone's own screen (android_shortcuts.dart).
+  final AndroidShortcuts? shortcuts;
   final DesktopWatchFactory? desktopWatchFactory;
   final AndroidStore store;
 
@@ -1128,6 +1140,7 @@ class _AndroidHomeState extends State<AndroidHome> with WidgetsBindingObserver {
     _search.addListener(_searchTextChanged);
     _searchFocus.addListener(_searchFocusChanged);
     widget.share?.addListener(_shareChanged);
+    widget.shortcuts?.addListener(_shortcutsChanged);
     // What was said before this page was there (the share started the app).
     WidgetsBinding.instance.addPostFrameCallback((_) => _shareChanged());
     HardwareKeyboard.instance.addHandler(_searchKey);
@@ -1436,6 +1449,8 @@ class _AndroidHomeState extends State<AndroidHome> with WidgetsBindingObserver {
       _stopWatch();
     }
     if (_foreground && !_streaming) unawaited(_refresh(quiet: true));
+    // A shortcut that brought the app back.
+    _shortcutChosen();
     if (_foreground && _session != null) unawaited(_checkUpdates());
     // Back from the background: fresh pictures at once.
     if (_foreground && returned) unawaited(_previews.poll());
@@ -1536,6 +1551,7 @@ class _AndroidHomeState extends State<AndroidHome> with WidgetsBindingObserver {
       _id.text = memory.username;
       _password.text = memory.password ?? '';
       _remember = memory.password != null;
+      _offerShortcuts();
     } catch (_) {
       if (current()) {
         _error = l10n.couldntLoadSavedSignDetails;
@@ -1551,6 +1567,8 @@ class _AndroidHomeState extends State<AndroidHome> with WidgetsBindingObserver {
           AndroidServerDialog(initial: _origin, save: _store.saveOrigin),
     );
     if (result == null || !mounted) return;
+    // The desktops of the server before are not on this one.
+    if (result != _origin) unawaited(widget.shortcuts?.show(const []));
     setState(() => _busy = true);
     try {
       await _selectOrigin(result);
@@ -1563,6 +1581,8 @@ class _AndroidHomeState extends State<AndroidHome> with WidgetsBindingObserver {
   void _idChanged(String _) {
     final revision = ++_memoryRevision;
     _password.clear();
+    // Kept with the password (_offerShortcuts), so gone with it.
+    unawaited(widget.shortcuts?.show(const []));
     final origin = _origin;
     if (origin == null) return;
     unawaited(
@@ -1578,6 +1598,7 @@ class _AndroidHomeState extends State<AndroidHome> with WidgetsBindingObserver {
     ++_loginInputRevision;
     final revision = ++_memoryRevision;
     setState(() => _remember = value);
+    _offerShortcuts();
     final origin = _origin;
     if (value || origin == null) return;
     unawaited(
@@ -1721,6 +1742,11 @@ class _AndroidHomeState extends State<AndroidHome> with WidgetsBindingObserver {
         'available': desktops.length,
       });
       _keepAlive(authenticated);
+      // The desktop chosen on the phone's screen, before a newer app offers
+      // itself.
+      WidgetsBinding.instance.addPostFrameCallback(
+        (_) => _shortcutChosen(read: true),
+      );
       _startUpdateChecks();
       _startWatch();
       _bindPreviews();
@@ -1829,6 +1855,7 @@ class _AndroidHomeState extends State<AndroidHome> with WidgetsBindingObserver {
       _revision.value++;
     } finally {
       if (mounted) setState(() => _refreshing = false);
+      if (_shortcutRead != null) _shortcutChosen(read: true);
       if (mounted && _refreshAgain && !_streaming) {
         _refreshAgain = false;
         unawaited(_refresh(quiet: true));
@@ -2301,6 +2328,7 @@ class _AndroidHomeState extends State<AndroidHome> with WidgetsBindingObserver {
         _password.text = saved.password ?? '';
         _remember = saved.password != null;
       });
+      _offerShortcuts();
     } catch (_) {}
   }
 
@@ -2757,7 +2785,135 @@ class _AndroidHomeState extends State<AndroidHome> with WidgetsBindingObserver {
   });
 
   /// Every list this home shows, before anything is built from it.
-  void _momentsListed() => _moments.listed(_desktops.map(_machine));
+  void _momentsListed() {
+    _moments.listed(_desktops.map(_machine));
+    _offerShortcuts();
+  }
+
+  // --- the phone's own screen (android_shortcuts.dart) ----------------------
+
+  /// What holding the app's icon names. After a sign-out the desktops stay
+  /// there as long as this phone keeps the password (비밀번호 기억), and go
+  /// with it otherwise: they are the way back in, one press before the list.
+  void _offerShortcuts() {
+    final shortcuts = widget.shortcuts, origin = _origin;
+    if (shortcuts == null || origin == null) return;
+    if (_session != null) {
+      unawaited(
+        shortcuts.show([
+          for (final desktop in trayDesktopsOf(
+            _desktops.map(_machine),
+            origin,
+            limit: _desktops.length,
+          ))
+            HomeShortcut.of(origin, desktop.id, desktop.name),
+        ]),
+      );
+    } else if (!_remember) {
+      unawaited(shortcuts.show(const []));
+    }
+  }
+
+  /// The desktop list is read before a shortcut is answered (while the app was
+  /// away nothing kept it current), for at most [_shortcutWait].
+  Timer? _shortcutRead;
+  static const _shortcutWait = Duration(seconds: 3);
+  final _remote = AndroidRemoteHandle();
+
+  /// Agreed to while another desktop was open: it opens once that is closed.
+  String? _nextDesktop;
+
+  void _shortcutsChanged() {
+    if (mounted) setState(() {});
+    _shortcutChosen();
+  }
+
+  void _shortcutChosen({bool read = false}) {
+    if (read) {
+      _shortcutRead?.cancel();
+      _shortcutRead = null;
+    }
+    final shortcuts = widget.shortcuts, session = _session;
+    final chosen = shortcuts?.waiting;
+    if (chosen == null ||
+        !mounted ||
+        !_foreground ||
+        session == null ||
+        _signingOut ||
+        _changingPassword == session) {
+      return;
+    }
+    if (!read && !_streaming) {
+      _shortcutRead ??= Timer(
+        _shortcutWait,
+        () => _shortcutChosen(read: true),
+      );
+      // One that is running already answers it as well.
+      if (!_refreshing) unawaited(_refresh(quiet: true));
+      return;
+    }
+    shortcuts!.take();
+    final origin = _origin!;
+    final desktop = _desktops
+        .where((value) => HomeShortcut.of(origin, value.id, '').id == chosen)
+        .firstOrNull;
+    if (desktop == null) return _notice(l10n.shortcutNotListed);
+    if (_streaming) {
+      unawaited(_leaveFor(desktop));
+    } else {
+      _openChosen(desktop);
+    }
+  }
+
+  /// What the desktop's own button does now: the question before connecting,
+  /// or 켜기 while it is off. Where the button does neither, 자세히 says why.
+  void _openChosen(BrokerDesktop desktop) {
+    if (_streamConnectPromptOpen ||
+        ModalRoute.of(context)?.isCurrent == false) {
+      return _notice(l10n.trayCloseFirst);
+    }
+    final primary = _actionsFor(desktop).primary;
+    if (primary != null) return primary();
+    // Already on its way: its card says how far it is.
+    if (_flows.containsKey(desktop.id)) return;
+    unawaited(_details(desktop.id));
+  }
+
+  /// Another desktop is on screen: one question covers leaving it and opening
+  /// this one. The one on screen is simply back in front.
+  Future<void> _leaveFor(BrokerDesktop desktop) async {
+    if (_openingDesktop == desktop.id) return;
+    final asked = await _remote.leaveFor(
+      desktop.name,
+      () => _nextDesktop = desktop.id,
+    );
+    if (asked != true && mounted) {
+      _notice(asked == null ? l10n.anotherConnectionOpening : l10n.trayCloseFirst);
+    }
+  }
+
+  /// The view of the desktop before it is gone and the list was read again.
+  void _openNext() {
+    final next = _nextDesktop;
+    _nextDesktop = null;
+    final desktop = next == null || !mounted ? null : _find(next);
+    if (desktop == null || _session == null) return;
+    if (_readiness(_machine(desktop)).phase == TilePhase.ready) {
+      unawaited(_requestStreamConnect(desktop, agreed: true));
+    } else {
+      _openChosen(desktop);
+    }
+  }
+
+  /// 홈 화면에 추가: Android itself asks where, and shows the result.
+  Future<void> _addToHome(BrokerDesktop desktop) async {
+    final shortcuts = widget.shortcuts, origin = _origin;
+    if (shortcuts == null || origin == null) return;
+    final asked = await shortcuts.pin(
+      HomeShortcut.of(origin, desktop.id, desktop.name.trim()),
+    );
+    if (!asked && mounted) _notice(l10n.couldntAddToHomeScreen);
+  }
 
   BrokerDesktop? _find(String id) {
     final matches = _desktops.where((desktop) => desktop.id == id);
@@ -2945,9 +3101,11 @@ class _AndroidHomeState extends State<AndroidHome> with WidgetsBindingObserver {
 
   /// One fresh user intent, before remote routing or a queued cleanup flow.
   /// Automatic resumes/retries stay inside the already approved remote view.
+  /// [agreed]: the question was answered over the desktop shown before.
   Future<void> _requestStreamConnect(
     BrokerDesktop desktop, {
     bool settle = false,
+    bool agreed = false,
   }) async {
     final session = _session, api = _api, origin = _origin;
     if (session == null || api == null) return;
@@ -3013,7 +3171,8 @@ class _AndroidHomeState extends State<AndroidHome> with WidgetsBindingObserver {
       // to be brought over from RDP, this question is that one.
       accepted = asksHandOver
           ? await _askHandOver(assigned)
-          : await showAppConfirm(
+          : agreed ||
+                await showAppConfirm(
               context,
               dialogKey: const Key('connect-confirm-dialog'),
               title: l10n.connect(assigned.name),
@@ -3284,6 +3443,7 @@ class _AndroidHomeState extends State<AndroidHome> with WidgetsBindingObserver {
         builder: (_) => AndroidRemoteView(
           onAuthenticationEnded: (code) => _retireAuthentication(session, code),
           onBrokerNotices: () => _notices?.signal(),
+          handle: _remote,
           share: widget.share,
           name: desktop.name,
           desktopId: desktop.id,
@@ -3394,6 +3554,7 @@ class _AndroidHomeState extends State<AndroidHome> with WidgetsBindingObserver {
       // cannot be connected after its stream ended shows here.
       final after = mounted ? _find(desktop.id) : null;
       step(26, ok: after != null && _readiness(_machine(after)).canStream);
+      _openNext();
     }
   }
 
@@ -3969,6 +4130,7 @@ class _AndroidHomeState extends State<AndroidHome> with WidgetsBindingObserver {
       _remember = false;
       _error = _passwordChanged;
     });
+    _offerShortcuts();
     _syncTicker();
     _stopUpdateChecks();
     _stopKeeping();
@@ -4076,6 +4238,9 @@ class _AndroidHomeState extends State<AndroidHome> with WidgetsBindingObserver {
       toggleFavorite: _favoritePending.containsKey(desktop.id)
           ? null
           : () => unawaited(_toggleFavorite(m)),
+      addToHome: widget.shortcuts?.canPin == true && !m.samePc
+          ? () => unawaited(_addToHome(desktop))
+          : null,
       // 절전하지 않기 only for a PC that is on and whose Host can hold it.
       awake: _api is PcAwakeBrokerApi && pc && m.hostOnline == true
           ? m.pcPower.awake
@@ -4102,6 +4267,8 @@ class _AndroidHomeState extends State<AndroidHome> with WidgetsBindingObserver {
   @override
   void dispose() {
     widget.share?.removeListener(_shareChanged);
+    widget.shortcuts?.removeListener(_shortcutsChanged);
+    _shortcutRead?.cancel();
     if (widget.mfaHost == null) {
       _mfa.dispose();
     } else {

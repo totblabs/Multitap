@@ -75,10 +75,15 @@ abstract interface class TrayDesktops {
 /// As many desktops as the menu names (client_tray.h kMaxMenuDesktops).
 const trayDesktopLimit = 8;
 
-/// The desktops the menu names: favourites as the list has them, then the ones
+/// The desktops the menu names (and an Android phone's app icon,
+/// android_shortcuts.dart): favourites as the list has them, then the ones
 /// used last, then the rest of the list. Never the PC the app runs on, nor a
 /// PC nobody approved: neither can be connected to.
-List<TrayDesktop> trayDesktopsOf(Iterable<DesktopMachine> machines, Uri origin) {
+List<TrayDesktop> trayDesktopsOf(
+  Iterable<DesktopMachine> machines,
+  Uri origin, {
+  int limit = trayDesktopLimit,
+}) {
   final all = [
     for (final machine in machines)
       if (!machine.samePc &&
@@ -104,7 +109,7 @@ List<TrayDesktop> trayDesktopsOf(Iterable<DesktopMachine> machines, Uri origin) 
     for (final machine in [
       ...all.where((machine) => machine.organize.favorite),
       ...rest,
-    ].take(trayDesktopLimit))
+    ].take(limit))
       TrayDesktop(
         id: machine.id,
         key: SessionWindows.keyOf(origin, machine.id),

@@ -11752,4 +11752,18 @@ class AppLocalizationsKo extends AppLocalizations {
   String nextDesktopNamed(String name) {
     return '다음 데스크톱: $name';
   }
+
+  @override
+  String get addToHomeScreen => '홈 화면에 추가';
+
+  @override
+  String get couldntAddToHomeScreen => '홈 화면에 추가하지 못했어요';
+
+  @override
+  String get shortcutNotListed => '목록에 없는 데스크톱이에요';
+
+  @override
+  String connectionEndsForNext(String name) {
+    return '$name 연결은 끊겨요.';
+  }
 }

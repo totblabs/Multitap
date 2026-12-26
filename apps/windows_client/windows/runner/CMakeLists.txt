@@ -66,6 +66,10 @@ add_executable(${BINARY_NAME} WIN32
   "${MULTITAP_RUNNER_MANIFEST}"
 )
 
+# C++/WinRT takes its coroutines from <coroutine> only with C++20; with C++17 it asks for the experimental header, which newer
+# compilers refuse (STL1011). Every target of this folder with this file.
+set_source_files_properties("client_print.cpp" "../../test/native/client_print_smoke.cpp" PROPERTIES COMPILE_OPTIONS "/std:c++20")
+
 # Apply the standard set of build settings. This can be removed for applications
 # that need different build settings.
 apply_standard_settings(${BINARY_NAME})

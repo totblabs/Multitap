@@ -95,6 +95,7 @@ class DesktopActions {
     this.consoleReason,
     this.favorite,
     this.toggleFavorite,
+    this.addToHome,
     this.awake,
     this.toggleAwake,
     this.groups,
@@ -185,6 +186,10 @@ class DesktopActions {
   /// (the menu then lists no row). [toggleFavorite] flips it (optimistically).
   final bool? favorite;
   final VoidCallback? toggleFavorite;
+
+  /// 홈 화면에 추가 (Android, android_shortcuts.dart): this desktop on the
+  /// phone's own screen; null lists no row.
+  final VoidCallback? addToHome;
 
   /// 절전하지 않기 of an approved PC that is on (host-awake-v1): whether its
   /// Host keeps it from going to sleep by itself; null lists no row (a PC
@@ -549,6 +554,14 @@ class _DesktopMenuState extends State<DesktopMenu> {
           onPressed: actions.toggleFavorite,
         ),
       ?groupMenu,
+      if (actions.addToHome != null)
+        item(
+          key: 'home-screen-$id',
+          icon: Icons.add_to_home_screen_rounded,
+          color: p.blue,
+          label: l10n.addToHomeScreen,
+          onPressed: actions.addToHome,
+        ),
       item(
         key: 'details-$id',
         icon: Icons.fact_check_outlined,

@@ -20306,6 +20306,30 @@ abstract class AppLocalizations {
   /// In ko, this message translates to:
   /// **'다음 데스크톱: {name}'**
   String nextDesktopNamed(String name);
+
+  /// No description provided for @addToHomeScreen.
+  ///
+  /// In ko, this message translates to:
+  /// **'홈 화면에 추가'**
+  String get addToHomeScreen;
+
+  /// No description provided for @couldntAddToHomeScreen.
+  ///
+  /// In ko, this message translates to:
+  /// **'홈 화면에 추가하지 못했어요'**
+  String get couldntAddToHomeScreen;
+
+  /// No description provided for @shortcutNotListed.
+  ///
+  /// In ko, this message translates to:
+  /// **'목록에 없는 데스크톱이에요'**
+  String get shortcutNotListed;
+
+  /// No description provided for @connectionEndsForNext.
+  ///
+  /// In ko, this message translates to:
+  /// **'{name} 연결은 끊겨요.'**
+  String connectionEndsForNext(String name);
 }
 
 class _AppLocalizationsDelegate

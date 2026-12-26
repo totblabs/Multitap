@@ -8658,5 +8658,19 @@
         "type": "String"
       }
     }
+  },
+  "addToHomeScreen": "홈 화면에 추가",
+  "@addToHomeScreen": {},
+  "couldntAddToHomeScreen": "홈 화면에 추가하지 못했어요",
+  "@couldntAddToHomeScreen": {},
+  "shortcutNotListed": "목록에 없는 데스크톱이에요",
+  "@shortcutNotListed": {},
+  "connectionEndsForNext": "{name} 연결은 끊겨요.",
+  "@connectionEndsForNext": {
+    "placeholders": {
+      "name": {
+        "type": "String"
+      }
+    }
   }
 }

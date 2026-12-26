@@ -90,6 +90,20 @@ If the list is empty, ask your administrator for a desktop assignment. If you se
 
 ![My desktops list on Android](../images/en/android-launcher.webp)
 
+### Open a desktop from the Home screen
+
+Press and hold the app's icon to see up to four of your desktops: your favourites first, then the ones used last. Choose one and the app opens with the same question as the connect button on its card.
+
+You can also put a single desktop on the Home screen as an icon of its own.
+
+1. Tap **⋯** on the card.
+2. Tap **Add to Home screen**.
+3. Confirm in the window Android shows.
+
+If you are signed out, the question comes after you sign in. If you are connected to another desktop, you are asked once whether to disconnect it and connect.
+With **Remember password** off, the list on the app's icon is emptied when you sign out. Icons on the Home screen stay.
+If your Home app does not take icons from apps, **Add to Home screen** is not shown.
+
 ## Three amber buttons
 
 A small group of amber (yellow) buttons floats on the desktop screen.

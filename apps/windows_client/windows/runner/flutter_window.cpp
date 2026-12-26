@@ -1905,7 +1905,7 @@ void FlutterWindow::OnDestroy() {
   // an already retired object's state must never be reset for reuse.
   if(!GetHandle() && !flutter_controller_ && !session_started_ && !session_teardown_in_progress_) return;
   if(GetHandle())KillTimer(GetHandle(),kAuthenticationIdleTimer);
-  if(session_owner_&&GetHandle())multitap::RemoteInput::WatchSwitchKeys(GetHandle(),false);
+  if(GetHandle())multitap::RemoteInput::WatchSwitchKeys(GetHandle(),false);
   authentication_deadline_tick_=0;authentication_retired_=true;
   if (cloak_hook_) { UnhookWinEvent(cloak_hook_); cloak_hook_ = nullptr; }
   if (visibility_owner_ == this) visibility_owner_ = nullptr;
@@ -2307,11 +2307,11 @@ FlutterWindow::MessageHandler(HWND hwnd, UINT const message,
   }
   // Alt let go of after Ctrl+Alt+Shift+Tab, with the Tab kept from Windows,
   // looks like Alt alone: Windows would open the window's own menu for it and
-  // give that the next keys. A remote window has no use for that menu by Alt.
-  if (session_owner_ && message == WM_SYSCOMMAND && (wparam & 0xFFF0) == SC_KEYMENU && lparam == 0) return 0;
+  // give that the next keys. Alt+Space still opens it.
+  if (message == WM_SYSCOMMAND && (wparam & 0xFFF0) == SC_KEYMENU && lparam == 0) return 0;
   if (message == multitap::kNextDesktopMessage) {
     // Ctrl+Alt+Shift+Tab; a second one can come from the window left first.
-    if (session_owner_) session_owner_->SwitchSessionWindow(this);
+    (session_owner_ ? session_owner_ : this)->SwitchSessionWindow(this);
     return 0;
   }
   if ((message == WM_HOTKEY && wparam == 4312) || message == kReleaseKey) {
@@ -2338,7 +2338,7 @@ FlutterWindow::MessageHandler(HWND hwnd, UINT const message,
     const bool foreground = LOWORD(wparam) != WA_INACTIVE &&
         GetAncestor(GetForegroundWindow(), GA_ROOT) == hwnd;
     password_ime_.Activate(flutter_controller_->view()->GetNativeWindow(), foreground);
-    if (session_owner_) multitap::RemoteInput::WatchSwitchKeys(hwnd, foreground);
+    multitap::RemoteInput::WatchSwitchKeys(hwnd, foreground && (session_owner_ || LatestSessionWindow()));
     if (!foreground) ReleaseForegroundOwnership();
     else if (presentation_.fullscreen())
       RegisterHotKey(hwnd, 4312, MOD_CONTROL | MOD_ALT | MOD_SHIFT | MOD_NOREPEAT, VK_F12);
@@ -2565,24 +2565,38 @@ FlutterWindow* FlutterWindow::NextSessionWindow(const FlutterWindow* from) const
   if (at == session_windows_.end()) return nullptr;
   const size_t here = static_cast<size_t>(at - session_windows_.begin());
   const size_t next = multitap::NextWindow(session_windows_.size(), here,
-      [&](size_t i) { return session_windows_[i]->SessionUsable() && !session_windows_[i]->session_leaving_; });
+      [&](size_t i) { return session_windows_[i]->SwitchTarget(); });
   return next == here ? nullptr : session_windows_[next].get();
 }
 
+FlutterWindow* FlutterWindow::LatestSessionWindow() const {
+  struct Search { const FlutterWindow* dashboard; FlutterWindow* found; } search{this, nullptr};
+  // Windows lists the windows from the front to the back, minimized ones last.
+  EnumThreadWindows(GetCurrentThreadId(), [](HWND window, LPARAM data) -> BOOL {
+    auto& search = *reinterpret_cast<Search*>(data);
+    for (const auto& child : search.dashboard->session_windows_)
+      if (child->GetHandle() == window && child->SwitchTarget()) search.found = child.get();
+    return !search.found;
+  }, reinterpret_cast<LPARAM>(&search));
+  return search.found;
+}
+
 // desktop-switch-v1. The keys can be pressed again before the first press is
-// done with: they go on from the remote window that is in front by then. With
-// no other remote window the list of desktops comes up, where one is opened.
+// done with: they go on from the window of this app that is in front by then.
+// With no other remote window the list of desktops comes up, where one is
+// opened, and from the list the keys go back to the remote window used last.
 void FlutterWindow::SwitchSessionWindow(const FlutterWindow* from) {
   // Behind its own dialog a window counts as in front.
   const HWND front = GetAncestor(GetForegroundWindow(), GA_ROOTOWNER);
+  if (front && front == GetHandle()) from = this;
   for (const auto& child : session_windows_)
     if (child->GetHandle() && child->GetHandle() == front) from = child.get();
 #ifndef MULTITAP_SESSION_WINDOWS_QA
   // Another program is in front by now: it stays there.
   if (from->GetHandle() != front) return;
 #endif
-  auto* const next = NextSessionWindow(from);
-  if (!next) { RestoreFromTray(); return; }
+  auto* const next = from == this ? LatestSessionWindow() : NextSessionWindow(from);
+  if (!next) { if (from != this) RestoreFromTray(); return; }
   BringForward(next->GetHandle());
   // The keyboard goes along; without this the next window waits for a click.
   if (next->window_sink_) {
@@ -2593,6 +2607,9 @@ void FlutterWindow::SwitchSessionWindow(const FlutterWindow* from) {
 
 void FlutterWindow::TellNextDesktops() {
   for (const auto& child : session_windows_) child->TellNextDesktop();
+  // The list may be in front while a remote window opens or closes.
+  if (GetHandle() && GetAncestor(GetForegroundWindow(), GA_ROOT) == GetHandle())
+    multitap::RemoteInput::WatchSwitchKeys(GetHandle(), LatestSessionWindow() != nullptr);
 }
 
 void FlutterWindow::TellNextDesktop() {
