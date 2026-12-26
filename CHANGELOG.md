@@ -10,6 +10,7 @@ Server 1.2.116 and Android app 1.1.68. The Windows app stays at 1.1.102 and the 
 
 - **Connect from the phone's Home screen (Android app 1.1.68)** Press and hold the Multitap icon to see up to four of your desktops. **Add to Home screen** in a card's **⋯** menu puts one desktop there as an icon of its own. Choose one and the app opens and asks whether to connect. If another desktop is connected, you are asked once whether to disconnect it and connect.
 - **To another desktop while connected (Android app 1.1.68)** Until now you had to disconnect and choose from the list again. Now **Another desktop** in the session menu names your other desktops: choose one, answer one question, and it opens.
+- **With a screen reader (Android app 1.1.68)** TalkBack was told that the **⋯** menu of a card had opened a little away from where it was drawn, so it could read another row than the one under your finger. Both are the same now.
 - **Building with a new Visual Studio** Building the Windows app with the latest Visual Studio (MSVC 14.52) stopped at its printing code. It builds now.
 
 ## [1.2.115](https://github.com/totblabs/Multitap/releases/tag/v1.2.115)
