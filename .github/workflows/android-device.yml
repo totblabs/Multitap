@@ -107,7 +107,7 @@ jobs:
         run: |
           echo 'KERNEL=="kvm", GROUP="kvm", MODE="0666", OPTIONS+="static_node=kvm"' | sudo tee /etc/udev/rules.d/99-kvm.rules > /dev/null
           sudo udevadm control --reload-rules; sudo udevadm trigger --name-match=kvm
-          sudo apt-get update -qq; sudo apt-get install -y -qq ffmpeg > /dev/null
+          sudo apt-get update -qq; sudo apt-get install -y -qq ffmpeg xvfb libgl1-mesa-dri libglx-mesa0 libegl-mesa0 > /dev/null
           (cd server; npm ci --ignore-scripts --no-audit --no-fund)
           node --version; ls -l /dev/kvm
       - name: The app on Android
