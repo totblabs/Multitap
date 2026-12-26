@@ -53,6 +53,7 @@ jobs:
         run: |
           gh release download v1.2.115 --repo $env:GITHUB_REPOSITORY --pattern 'Multitap-[0-9]*-windows-x64.exe' --dir installer
           cd server; npm ci --ignore-scripts --no-audit --no-fund
+          if (-not (Get-Command ffmpeg -ErrorAction SilentlyContinue)) { choco install ffmpeg -y --no-progress | Select-Object -Last 3; if ($LASTEXITCODE) { exit $LASTEXITCODE } }
       - shell: powershell
         env:
           MULTITAP_THROWAWAY_MACHINE: 'yes'
