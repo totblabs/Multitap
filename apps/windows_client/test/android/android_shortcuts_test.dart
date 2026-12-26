@@ -594,6 +594,38 @@ void main() {
       },
     );
 
+    // Nothing says the change here (this broker pushes none): the list's own
+    // reading does, for as long as the menu is open.
+    phone(
+      'with the menu open the other desktops are kept current, not without',
+      [_desktop('a'), _desktop('b', on: false)],
+      (p) async {
+        await streaming(p);
+        final handle = p.t
+            .widget<AndroidRemoteView>(find.byType(AndroidRemoteView))
+            .handle!;
+        List<String?> states() => [
+          for (final other in handle.others!('a')) other.state,
+        ];
+        var reads = p.count('desktops');
+        p.api.inventory = [_desktop('a'), _desktop('b')];
+        await p.t.pump(androidFallbackPollInterval * 2);
+        expect(p.count('desktops'), reads, reason: 'nobody looks');
+        expect(states(), ['꺼짐']);
+        // Without a picture this view has no menu to open; when it says so is
+        // in android_other_desktop_test.dart.
+        handle.debugShown = () => true;
+        await p.t.pump(androidFallbackPollInterval);
+        await p.settle();
+        expect(p.count('desktops'), reads + 1);
+        expect(states(), [null]);
+        handle.debugShown = () => false;
+        reads = p.count('desktops');
+        await p.t.pump(androidFallbackPollInterval * 2);
+        expect(p.count('desktops'), reads);
+      },
+    );
+
     // The view before stays until its way out was drawn, and gives back the
     // system bars and the network's signals only then.
     phone('gives the next one the whole screen and the network', both, (

@@ -14,6 +14,7 @@ import 'package:flutter_test/flutter_test.dart';
 import 'package:multitap_client/android/android_remote.dart';
 import 'package:multitap_client/android/android_session_keepalive.dart';
 import 'package:multitap_client/android/android_store.dart';
+import 'package:multitap_client/android/android_toolbar.dart';
 import 'package:multitap_client/android/android_tv.dart';
 import 'package:multitap_client/data/broker_api.dart';
 import 'package:multitap_client/data/remote_session.dart';
@@ -400,6 +401,28 @@ void main() {
       await p.frames();
       expect(p.loads, 2);
     });
+  });
+
+  phone('the list is asked for as long as the menu is open', (p) async {
+    await p.open();
+    expect(p.handle.othersShown, isFalse);
+    await p.menu();
+    expect(p.handle.othersShown, isTrue);
+    await p.press(_row);
+    expect(p.handle.othersShown, isTrue);
+    // Back goes to the menu, then closes it.
+    final bar = p.t.state<AndroidSessionBarState>(
+      find.byType(AndroidSessionBar),
+    );
+    bar.back();
+    await p.frames();
+    expect(p.handle.othersShown, isTrue);
+    bar.back();
+    await p.frames();
+    expect(p.handle.othersShown, isFalse);
+    await p.menu();
+    await p.close();
+    expect(p.handle.othersShown, isFalse, reason: 'the desktop was left');
   });
 
   phone('with one desktop there is no row', (p) async {

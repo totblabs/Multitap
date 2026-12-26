@@ -283,17 +283,26 @@ const steps = {
     } finally { await act('move'); }
     return { ...seen, ...await moving('still open', 15_000) };
   },
-  // The desktops beside this one, in the session menu: one question to leave, then what the other one needs (it is off).
+  // The desktops beside this one, in the session menu. One without a Host cannot be chosen and says why. Once it has one: a
+  // question, then its picture; and back the same way.
   async others() {
     if (!since('1.1.68')) return 'from 1.1.68';
-    const { stops } = await state(); await act('hold');
+    const look = name => writeFileSync(join(out, name + '.png'), adb('exec-out', 'screencap', '-p')), seen = {};
+    const menu = async () => { await act('hold'); await press(/^Open menu/); await press(/^Another desktop/); };
+    const go = async (name, desktop) => {
+      const { starts } = await state(); await see(new RegExp('^' + name), 40_000); look('others-' + desktop); await press(new RegExp('^' + name));
+      await see(new RegExp('^Connect to ' + name)); look('others-question-' + desktop); await press(/^Disconnect and connect$/); const at = Date.now(); await act('move');
+      await until(name + ': session.start at its Host', 20_000, async () => { const s = await state(); return s.desktop === desktop && s.starts > starts; });
+      const startMs = Date.now() - at; await moving(name, 20_000); return { startMs, movesMs: Date.now() - at };
+    };
     try {
-      await press(/^Open menu/); await press(/^Another desktop/); await see(/^Second desktop/); writeFileSync(join(out, 'others.png'), adb('exec-out', 'screencap', '-p'));
-      await press(/^Second desktop/); await see(/^Connect to Second desktop/); writeFileSync(join(out, 'others-question.png'), adb('exec-out', 'screencap', '-p')); await press(/^Disconnect and connect$/);
-      await see(/^Start the /);
-    } finally { await act('move'); }
-    const { value: no } = await until('the Cancel button in the question', 10_000, () => nodes().filter(n => n.enabled && /^Cancel$/.test(n.label)).at(-1)); tap(no.x, no.y);
-    const { ms } = await until('the end of the first one at the Host', 10_000, async () => (await state()).stops > stops); return { endedMs: ms, ...await connect() };
+      await menu(); const { value: off } = await until('the desktop without a Host', 10_000, () => nodes().find(n => /^Second desktop/.test(n.label)));
+      seen.off = off.label; if (off.enabled) throw Error('a desktop without a Host can be chosen: ' + off.label);
+      await act('second'); seen.there = await go('Second desktop', 1); await menu(); seen.back = await go('Probe desktop', 0); return seen;
+    } catch (e) {
+      // Whatever stops it, the steps after it find the first desktop open.
+      look('others-stopped'); await act('move'); sh('am', 'force-stop', app); start(); await see(/^Sign in$/, 40_000); await signIn(); await see(/Probe desktop/, 30_000); await connect(); throw e;
+    } finally { await act('secondaway'); }
   },
   async udp() { const { ms } = await until('video on UDP', 15_000, async () => { const s = await state(); return s.path === 'udp' && s.udp.feedbacks > 5; }); return { ms, ...await moving('on UDP', 5000), udp: (await state()).udp }; },
   async loss() {
@@ -329,8 +338,9 @@ const steps = {
       return { stoodMs: w.stoodMs, looks: w.looks, unread: w.unread, over: said.split('\n').find(l => l.includes('NetworkAgentInfo') && l.includes(id))?.match(/Transports: (\w+)/)?.[1] ?? id, path: (await state()).path };
     };
     try { seen.withoutWifi = await wifi(false); } finally { seen.wifiAgain = await wifi(true); }
-    const p = await moving('after both', 15_000); if ((await state()).starts !== starts) throw Error('a new session instead of the same one: ' + JSON.stringify(seen));
-    if (Math.max(seen.withoutWifi.stoodMs, seen.wifiAgain.stoodMs) > 5000) throw Error('the picture stood still: ' + JSON.stringify(seen)); return { ...seen, ...p };
+    // Up to 1.1.68 the app connects anew over the network that is left; from 1.1.69 on the same session goes on.
+    const p = await moving('after both', 15_000), same = (await state()).starts === starts; if (!same && since('1.1.69')) throw Error('a new session instead of the same one: ' + JSON.stringify(seen));
+    if (Math.max(seen.withoutWifi.stoodMs, seen.wifiAgain.stoodMs) > 5000) throw Error('the picture stood still: ' + JSON.stringify(seen)); return { same, ...seen, ...p };
   },
   // restart-resume-v1: the server is told to stop, and another one starts 3 s later.
   async serverRestart() {
