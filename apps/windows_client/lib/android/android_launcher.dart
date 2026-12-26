@@ -471,17 +471,37 @@ class AndroidWorkspaceHeader extends StatelessWidget {
       30,
       sessionAccess?.policy?.idleTimeout.inMinutes ?? 30,
     );
-    final timerWidth =
-        math.max(
-          textWidth('$timerMinutes:00', timerStyle),
-          textWidth(l10n.off, timerStyle),
-        ) +
-        32;
+    // Its icon, its margins and the switch, beside the longer of the texts.
+    double idleWidth(List<String> texts, double beside) =>
+        texts.map((text) => textWidth(text, timerStyle)).reduce(math.max) +
+        beside +
+        SessionIdleHeader.switchWidth;
+    final shortIdle = idleWidth([l10n.autoSignOut2], 32);
+    final fullIdle = idleWidth([
+      l10n.autoSignOut('$timerMinutes:00'),
+      l10n.autoSignOutOff,
+    ], 44);
     final actionsWidth =
-        152.0 +
-        (supportedIdle ? timerWidth + 4 : 0) +
-        (noticeBell == null ? 0 : noticeBellWidth);
+        152.0 + (noticeBell == null ? 0 : noticeBellWidth);
     final wordmarkWidth = 36 + textWidth('Multitap', wordStyle);
+    final idleHeader = !supportedIdle
+        ? null
+        : (bool timed) => AndroidTvFocus(
+            builder: (context, focused) => SessionIdleHeader(
+              activity: sessionAccess!,
+              timed: timed,
+              touch: true,
+              ink: focused && AndroidTvScope.of(context)
+                  ? AndroidTvFocus.ink(context)
+                  : null,
+              style: AndroidTvFocus.style(
+                context,
+                _touch(HeaderControl.quiet(p)).copyWith(
+                  padding: const WidgetStatePropertyAll(EdgeInsets.zero),
+                ),
+              ),
+            ),
+          );
 
     return Container(
       key: const Key('workspace-header'),
@@ -496,29 +516,54 @@ class AndroidWorkspaceHeader extends StatelessWidget {
           constraints: BoxConstraints(maxWidth: columnWidth),
           child: LayoutBuilder(
             builder: (context, constraints) {
+              // Auto sign-out by name with its switch: in this row where it
+              // fits beside the wordmark (a tablet, a television), in a row
+              // of its own below on a phone. A phone on its side has no
+              // height for one: there the time gives way when the filters
+              // and tools ([middle]: 260 of text, the rest icons) need it.
+              final timed = middle == null
+                  ? constraints.maxWidth >=
+                        wordmarkWidth + actionsWidth + fullIdle + 16
+                  : constraints.maxWidth >=
+                        378 +
+                            actionsWidth +
+                            MediaQuery.textScalerOf(context).scale(260);
+              final below = middle == null && !timed;
+              final inlineIdle = idleHeader == null || below
+                  ? 0.0
+                  : (timed ? fullIdle : shortIdle) + 4;
               final showWordmark =
                   middle == null &&
-                  constraints.maxWidth >= wordmarkWidth + actionsWidth + 12;
-              return Row(
+                  constraints.maxWidth >=
+                      wordmarkWidth + actionsWidth + inlineIdle + 12;
+              final row = Row(
                 children: [
                   if (middle == null) Semantics(
                     label: 'Multitap',
                     child: ExcludeSemantics(
-                      child: Row(
-                        mainAxisSize: MainAxisSize.min,
-                        children: [
-                          const ProductMark(size: 28),
-                          if (showWordmark) ...[
-                            const SizedBox(width: 8),
-                            Text(
-                              'Multitap',
-                              key: const Key('android-header-wordmark'),
-                              style: wordStyle,
-                              maxLines: 1,
-                              softWrap: false,
-                            ),
-                          ],
-                        ],
+                      // Large text never makes this row taller than its
+                      // buttons.
+                      child: ConstrainedBox(
+                        constraints: const BoxConstraints(maxHeight: 48),
+                        child: FittedBox(
+                          fit: BoxFit.scaleDown,
+                          child: Row(
+                            mainAxisSize: MainAxisSize.min,
+                            children: [
+                              const ProductMark(size: 28),
+                              if (showWordmark) ...[
+                                const SizedBox(width: 8),
+                                Text(
+                                  'Multitap',
+                                  key: const Key('android-header-wordmark'),
+                                  style: wordStyle,
+                                  maxLines: 1,
+                                  softWrap: false,
+                                ),
+                              ],
+                            ],
+                          ),
+                        ),
                       ),
                     ),
                   ),
@@ -562,36 +607,31 @@ class AndroidWorkspaceHeader extends StatelessWidget {
                         ),
                     ],
                   ),
-                  if (supportedIdle) ...[
+                  if (idleHeader != null && !below) ...[
                     const SizedBox(width: 4),
                     SizedBox(
                       key: const Key('android-header-countdown-slot'),
-                      width: timerWidth,
+                      width: timed ? fullIdle : shortIdle,
                       height: 48,
-                      child: AndroidTvFocus(
-                        builder: (context, focused) => SessionIdleHeader(
-                          activity: sessionAccess!,
-                          wide: false,
-                          touch: true,
-                          ink: focused && AndroidTvScope.of(context)
-                              ? AndroidTvFocus.ink(context)
-                              : null,
-                          style: AndroidTvFocus.style(
-                            context,
-                            _touch(HeaderControl.quiet(p)).copyWith(
-                              padding: const WidgetStatePropertyAll(
-                                EdgeInsets.zero,
-                              ),
-                            ),
-                          ),
-                        ),
-                      ),
+                      child: idleHeader(timed),
                     ),
                   ],
                   const SizedBox(width: 4),
                   settingsButton,
                   const SizedBox(width: 4),
                   accountMenu,
+                ],
+              );
+              if (idleHeader == null || !below) return row;
+              return Column(
+                mainAxisSize: MainAxisSize.min,
+                children: [
+                  row,
+                  SizedBox(
+                    key: const Key('android-header-countdown-slot'),
+                    height: 48,
+                    child: idleHeader(true),
+                  ),
                 ],
               );
             },

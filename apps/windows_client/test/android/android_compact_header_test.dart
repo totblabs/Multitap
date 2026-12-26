@@ -178,7 +178,8 @@ void main() {
               dark: enabled,
             );
             final header = t.getRect(find.byKey(const Key('workspace-header')));
-            expect(header.height, 56);
+            // Its own line below the buttons.
+            expect(header.height, 104);
             final update = t.getRect(
               find.byKey(const Key('android-header-update-action')),
             );
@@ -193,11 +194,21 @@ void main() {
               expect(header.contains(rect.bottomRight), isTrue);
             }
             expect(update.center.dy, closeTo(account.center.dy, .01));
-            expect(timer.center.dy, closeTo(account.center.dy, .01));
-            expect(update.overlaps(timer), isFalse);
-            expect(timer.overlaps(account), isFalse);
+            expect(timer.top, account.bottom);
+            expect(timer.height, greaterThanOrEqualTo(48));
+            expect(timer.left, 16);
+            expect(timer.right, width - 16);
+            expect(header.contains(timer.bottomRight), isTrue);
             expect(find.byKey(const Key('session-idle-badge')), findsOneWidget);
-            expect(find.text(enabled ? '30:00' : '꺼짐'), findsOneWidget);
+            expect(
+              find.text(enabled ? '자동 로그아웃 30:00' : '자동 로그아웃 꺼짐'),
+              findsOneWidget,
+            );
+            expect(
+              t.widget<Switch>(find.byKey(const Key('session-idle-switch')))
+                  .value,
+              enabled,
+            );
             _singleTimerLine(t);
             expect(find.text('내 계정'), findsNothing);
             expect(find.text('내 작업 공간'), findsNothing);
@@ -241,7 +252,7 @@ void main() {
       );
       policy.now = policy.now.add(const Duration(seconds: 1));
       await t.pump(const Duration(seconds: 1));
-      expect(find.text('29:59'), findsOneWidget);
+      expect(find.text('자동 로그아웃 29:59'), findsOneWidget);
       _singleTimerLine(t);
       expect(t.getRect(find.byKey(const Key('account-menu'))), before);
       expect(
@@ -251,7 +262,7 @@ void main() {
       expect(policy.records, 0);
       policy.now = _initial.add(const Duration(minutes: 29, seconds: 1));
       await t.pump(const Duration(seconds: 1));
-      expect(find.text('0:59'), findsOneWidget);
+      expect(find.text('자동 로그아웃 0:59'), findsOneWidget);
       _singleTimerLine(t);
       expect(policy.records, 0);
       await t.pumpWidget(const SizedBox.shrink());
