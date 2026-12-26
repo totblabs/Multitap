@@ -40,7 +40,8 @@ class RemoteInput {
   bool RelativeTogglePending(WPARAM generation) const;
   // desktop-switch-v1: [window] is in front, or no longer. Meanwhile
   // Ctrl+Alt+Shift+Tab is taken from Windows there also while no capture is on
-  // (the toolbar is in use, the connection has ended, a question is open).
+  // (the toolbar is in use, the connection has ended, a question is open, or
+  // it is the list of desktops).
   static void WatchSwitchKeys(HWND window, bool in_front);
   // How long a key waited for the window thread at most, since the last asking.
   DWORD TakeLongestWait();
