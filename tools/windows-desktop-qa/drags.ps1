@@ -115,7 +115,9 @@ Drag-Step 'dragBack' {
   try { $null = Wait-For 'the file in the other folder of the desktop' 20 { Test-Path "$other\two.txt" } } catch { @('== the mouse on the desktop') + [ProbeMouse]::Lines() + '== the mouse at the PC' + (In-Second { [ProbeMouse]::Lines() }) | Add-Content (Join-Path $Out 'drags.txt') -Encoding UTF8; throw }
   # One press and one release at the PC are one of each on the desktop, however the pointer went.
   $seen = [ProbeMouse]::Lines(); $said.presses = @($seen | Where-Object { $_ -like '* DOWN *' }).Count; $said.releases = @($seen | Where-Object { $_ -like '* UP *' }).Count
-  if ($said.presses -ne 1 -or $said.releases -ne 1) { $seen | Add-Content (Join-Path $Out 'drags.txt') -Encoding UTF8; throw "the desktop saw $($said.presses) presses and $($said.releases) releases" }; Need-Free; if (Test-Path "$pc\after\two.txt") { throw 'the PC got it too' }; if (-not (Test-Path "$desk\two.txt")) { Copy-Item "$other\two.txt" "$desk\two.txt" }; $said
+  if ($said.presses -ne 1 -or $said.releases -ne 1) { $seen | Add-Content (Join-Path $Out 'drags.txt') -Encoding UTF8; throw "the desktop saw $($said.presses) presses and $($said.releases) releases" }; Need-Free; if (Test-Path "$pc\after\two.txt") { throw 'the PC got it too' }; 
+  # Within one drive Explorer moves it, and the file may be seen at both places for a moment: put back once that is over.
+  Start-Sleep 2; if (-not (Test-Path "$desk\two.txt")) { Copy-Item "$other\two.txt" "$desk\two.txt" }; $said
 }
 # Escape outside the picture, and a selection drawn with the mouse that leaves it: nothing goes to the PC, and the desktop can be used at once.
 Drag-Step 'dragNot' {
@@ -169,7 +171,8 @@ if ($drags) { Drag-Step 'dragSecondOpen' {
 } }
 function Need-Both { if (-not $script:both) { throw 'the second desktop is not open' } }
 if ($drags) { Drag-Step 'dragToSecond' {
-  Need-Both; $had = @((Second-Says).drops).Count; Drag-To (Item-Place $script:source 'two.txt') @(1280, 700) 'drag-to-second'; $said = Host-Found 1; $drop = Next-Drop $had 30; $same = Need-Same $drop $desk @('two.txt'); foreach ($k in $same.Keys) { $said[$k] = $same[$k] }
+  Need-Both; if (-not (Test-Path "$desk\two.txt")) { throw 'the file to drag is not on the desktop' }; Refresh-Folder $script:source
+  $had = @((Second-Says).drops).Count; Drag-To (Item-Place $script:source 'two.txt') @(1280, 700) 'drag-to-second'; $said = Host-Found 1; $drop = Next-Drop $had 30; $same = Need-Same $drop $desk @('two.txt'); foreach ($k in $same.Keys) { $said[$k] = $same[$k] }
   Need-Free; if (-not (Test-Path "$desk\two.txt")) { throw 'the file is gone from the desktop' }; $said
 } }
 if ($drags) { Drag-Step 'dragTreeToSecond' { Need-Both; $had = @((Second-Says).drops).Count; Drag-To (Item-Place $script:source 'all') @(1280, 700) 'drag-tree-to-second'; $null = Host-Found 1; $drop = Next-Drop $had 240; Need-Free; Need-Same $drop $desk @('all') } }

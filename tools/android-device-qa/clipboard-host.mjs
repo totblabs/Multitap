@@ -84,11 +84,11 @@ export class ClipboardHost {
     const file = this.offers.get(offerId)?.[index]; if (!file) { this.send({ type: 'clipboard.error', requestId, reason: 'clipboard_offer_expired' }); this.next(); return; }
     this.serving = { id: requestId, index, bytes: file.bytes, at: offset, from: offset, written: offset }; this.pump();
   }
-  // At most four pieces on their way. The end follows the last piece at once, as from a Host: the app acknowledges every few pieces
-  // only, so the last ones never are.
+  // As much on its way as from a Host (4 MiB, 128 pieces: clipboard_worker.hpp): the app acknowledges about every 1 MiB, so a smaller
+  // window would wait for ever. The end follows the last piece at once: the last ones are never acknowledged.
   pump() {
     const s = this.serving, piece = 45000;
-    while (s.at < s.bytes.length && s.at - s.written < piece * 4) { const end = Math.min(s.bytes.length, s.at + piece); this.send({ type: 'clipboard.chunk', requestId: s.id, index: s.index, offset: s.at, data: s.bytes.subarray(s.at, end).toString('base64') }); s.at = end; }
+    while (s.at < s.bytes.length && s.at - s.written < Math.min(piece * 128, 4 * 1024 * 1024)) { const end = Math.min(s.bytes.length, s.at + piece); this.send({ type: 'clipboard.chunk', requestId: s.id, index: s.index, offset: s.at, data: s.bytes.subarray(s.at, end).toString('base64') }); s.at = end; }
     if (s.at === s.bytes.length) { this.serving = null; this.send({ type: 'clipboard.item.end', requestId: s.id, index: s.index, sha256: createHash('sha256').update(s.bytes.subarray(s.from)).digest('hex') }); this.next(); }
   }
   async drop({ requestId, x, y }) {
