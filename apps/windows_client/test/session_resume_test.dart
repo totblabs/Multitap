@@ -269,6 +269,84 @@ void main() {
   );
 
   testWidgets(
+    'A phone whose network is gone goes on over the next one, with the same stream',
+    (t) async {
+      final first = SessionSocket(), dials = Dials()..gate = Completer<void>();
+      var releases = 0;
+      final session = resumable(
+        first,
+        dials,
+        reservation: BrokerSessionReservation(() async => releases++),
+      );
+      await streaming(t, session, first, token: tokenA);
+      await settle(t);
+      // The system says so; the socket itself has not noticed anything.
+      unawaited(session.networkLost());
+      await settle(t);
+      expect(session.closed, isFalse, reason: session.diagnosticCode);
+      expect(session.resuming, isTrue);
+      // Said once more while the new socket is on its way: that one stays.
+      await session.networkLost();
+      await settle(t);
+      dials.gate!.complete();
+      await settle(t);
+      expect(dials.calls, [tokenA]);
+      expect(first.wasClosed, isTrue);
+      final second = dials.sockets.single;
+      second.incoming.add(message('session.resumed', tokenB));
+      second.incoming.add(packet());
+      await settle(t);
+      expect(session.resuming, isFalse);
+      expect(session.transportResumes, 1);
+      // Back on the first network, and the other one goes.
+      unawaited(session.networkLost());
+      await settle(t);
+      expect(dials.calls, [tokenA, tokenB]);
+      expect(session.closed, isFalse, reason: session.diagnosticCode);
+      expect(releases, 0, reason: 'the broker keeps the desktop for it');
+      await session.close();
+      await settle(t);
+      expect(releases, 1);
+      expect(session.diagnosticCode, 'client_stopped');
+    },
+  );
+
+  testWidgets(
+    'Without another network the stream ends after the window, to be connected again',
+    (t) async {
+      final first = SessionSocket(), clock = ManualClock();
+      final dials = Dials()..failure = const SocketException('no network');
+      final session = resumable(first, dials, clock: clock);
+      await streaming(t, session, first, token: tokenA);
+      await settle(t);
+      unawaited(session.networkLost());
+      await settle(t);
+      await tick(t, clock, 14);
+      expect(session.closed, isFalse);
+      expect(session.resuming, isTrue);
+      await tick(t, clock, 2);
+      expect(session.closed, isTrue);
+      expect(session.canAutomaticallyReconnect, isTrue);
+      expect(session.endedByHostLoss, isFalse);
+    },
+  );
+
+  testWidgets(
+    'A lost network ends a stream its broker cannot keep, as before',
+    (t) async {
+      final first = SessionSocket(), dials = Dials();
+      final session = resumable(first, dials, granted: false);
+      await streaming(t, session, first);
+      unawaited(session.networkLost());
+      await settle(t);
+      expect(dials.calls, isEmpty);
+      expect(session.closed, isTrue);
+      expect(session.diagnosticCode, 'network_error');
+      expect(session.canAutomaticallyReconnect, isTrue);
+    },
+  );
+
+  testWidgets(
     'A window closed while its socket is being replaced still tells the broker over HTTP',
     (t) async {
       // The stop message has no socket to travel on at that moment. Without

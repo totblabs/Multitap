@@ -2,7 +2,8 @@
 // app asks for, for the Android app on an emulator (run.mjs). Memory database and a throwaway account.
 //   node host.mjs <folder for the clips> <public origin> [port] [control port] [UDP port]
 // SERVER_CLOCK_BEHIND=<hours> with node --import clock.mjs: this server's clock is behind the machine's.
-// The control port (loopback only) answers GET /state, /events and POST /do/<cut|refuse|accept|udpoff|udpon|hold|move|restart>
+// The control port (loopback only) answers GET /state, /events and POST /do/<cut|refuse|accept|udpoff|udpon|hold|move|restart|second|secondaway>
+// (second: the desktop that is off gets a Host as well, until secondaway; the picture goes where the last session began)
 // (hold: a desktop nothing moves on, whose picture comes when it is asked for and once a second; move: the clip again)
 // (restart: the server stops as a process that is told to, is away for 3 s, and the next one starts: restart-resume-v1).
 import { createHash, randomUUID, randomBytes } from 'node:crypto';
@@ -38,11 +39,12 @@ function clipOf(width, height) {
   })));
   return clips.get(key);
 }
-const state = { version: VERSION, frames: 0, keyRequests: 0, starts: 0, stops: 0, resets: 0, inputs: {}, taps: [], text: [], lastInputAt: null, streaming: false, source: null, encoded: null, resizes: [], sessions: 0, cuts: 0, path: 'websocket', udp: null, restarts: [], drops: [] };
+const state = { version: VERSION, frames: 0, keyRequests: 0, starts: 0, stops: 0, resets: 0, desktop: 0, inputs: {}, taps: [], text: [], lastInputAt: null, streaming: false, source: null, encoded: null, resizes: [], sessions: 0, cuts: 0, path: 'websocket', udp: null, restarts: [], drops: [] };
 
 const store = new Store(':memory:'), machineUuid = randomUUID();
+const secondUuid = randomUUID();
 store.syncProxmox([{ node: 'synthetic', vmid: 60000, name: 'Probe desktop', status: 'running', machineUuid },
-  { node: 'synthetic', vmid: 60001, name: 'Second desktop', status: 'stopped', machineUuid: randomUUID() }], 'synthetic');
+  { node: 'synthetic', vmid: 60001, name: 'Second desktop', status: 'stopped', machineUuid: secondUuid }], 'synthetic');
 store.addUser({ name: 'probe', passwordHash: await hashPassword('Probe-desk-1280') });
 store.assign('probe', 'pve-60000'); store.assign('probe', 'pve-60001');
 // Files may go to the desktop and come from it; no text, so neither clipboard is looked at.
@@ -50,7 +52,11 @@ store.updateAssignmentPolicy('probe', 'pve-60000', { clipboardPolicy: { textToRe
 const hostToken = newToken(), enrollment = tokenHash(newToken());
 store.issueEnrollment('pve-60000', machineUuid, enrollment, 'synthetic');
 store.consumeEnrollment(enrollment, machineUuid, { hostname: 'Probe', version: '1.1.86', tokenHash: tokenHash(hostToken) });
-const vault = new Vault(randomBytes(32)); let server, refuse = false, restarting = false;
+// The list names only desktops whose Host was registered once.
+const secondEnrollment = tokenHash(newToken()), secondToken = newToken();
+store.issueEnrollment('pve-60001', secondUuid, secondEnrollment, 'synthetic');
+store.consumeEnrollment(secondEnrollment, secondUuid, { hostname: 'Second', version: '1.1.86', tokenHash: tokenHash(secondToken) });
+const vault = new Vault(randomBytes(32)); let server, refuse = false;
 async function start(carried = null) {
 server = await buildServer({ store, vault, proxmox: Object.freeze({}),
   publicOrigin, allowInsecureHttp: true, relayOptions: { carried, udp: { host: '127.0.0.1', port: Number(udpPort), media: true, logger: console,
@@ -74,18 +80,20 @@ const capabilities = { service: true, interactiveSession: true, streaming: true,
   streamSizeProtocol: 'stream-size-v2', resizeAcceptProtocol: 'resize-accept-v1',
   keyFrameProtocol: 'keyframe-v1', hostResumeProtocol: 'host-resume-v1', udpMediaProtocol: 'udp-media-v1', bitrateProtocol: 'bitrate-adaptive-v1', maxBitrate: 100000000, clipboard: true, clipboardSync: true, hostChannelResumeProtocol: 'channel-resume-v1',
   monitors: [{ id: '0', width: 1920, height: 1080, primary: true, modes: [{ width: 1920, height: 1080, refreshRate: 60 }] }] };
-let host; const send = m => { if (host.readyState === 1) host.send(JSON.stringify(m)); };
+const desks = [{ token: hostToken, uuid: machineUuid, on: true }, { token: secondToken, uuid: secondUuid, on: false }];
+let desk = desks[0]; // the one whose picture is (or was last) asked for
+const tell = (to, m) => { if (to.host?.readyState === 1) to.host.send(JSON.stringify(m)); }, send = m => tell(desk, m);
 // host-resume-v1: after a restart of the server it comes back by itself and offers the stream it kept.
-function dial() {
-  host = new WebSocket(`ws://127.0.0.1:${port}/api/v1/hosts/channel`, { perMessageDeflate: false, headers: {
-    Authorization: 'Host ' + hostToken, 'X-Multitap-Host-Protocol': 'capabilities-v1', 'X-Multitap-Host-Machine': machineUuid } });
+function dial(mine) {
+  const host = mine.host = new WebSocket(`ws://127.0.0.1:${port}/api/v1/hosts/channel`, { perMessageDeflate: false, headers: {
+    Authorization: 'Host ' + mine.token, 'X-Multitap-Host-Protocol': 'capabilities-v1', 'X-Multitap-Host-Machine': mine.uuid } });
   let opened = false;
-  host.on('open', () => { opened = true; restarting = false; send({ type: 'host.capabilities', capabilities }); if (state.streaming) send({ type: 'host.session.resume', sessions: [sessionId] }); });
+  host.on('open', () => { opened = true; mine.restarting = false; tell(mine, { type: 'host.capabilities', capabilities }); if (state.streaming && mine === desk) send({ type: 'host.session.resume', sessions: [sessionId] }); });
   host.on('error', e => say('host error', e.message));
-  host.on('close', c => { say('host closed', c); if (!restarting) process.exit(4); setTimeout(dial, opened ? 0 : 250); });
-  host.on('message', received);
+  host.on('close', c => { say('host closed', desks.indexOf(mine), c); if (!mine.on) return; if (!mine.restarting) process.exit(4); setTimeout(dial, opened ? 0 : 250, mine); });
+  host.on('message', (d, binary) => received(mine, d, binary));
 }
-setInterval(() => send({ type: 'host.heartbeat', capabilities }), 10_000);
+setInterval(() => { for (const one of desks) tell(one, { type: 'host.heartbeat', capabilities }); }, 10_000);
 
 let clip = null, epoch = 0, turn = 0, box = null, timer = null, at = 0, sent = 0, opening = true, wantKey = true, began = 0, udp = null, udpReady = false, udpOff = false, sessionId = '', clipboard = null, held = false, more = 0, sentAt = 0;
 function picture() {
@@ -98,7 +106,7 @@ function picture() {
     if (wantKey) { while (!clip[at].key) at = (at + 1) % clip.length; wantKey = opening && udpReady; state.path = udpReady && !udpOff && !opening ? 'udp' : 'websocket'; opening = false; }
     const { data, key } = clip[at], b = Buffer.alloc(12 + data.length);
     b[0] = 1; b[1] = key ? 1 : 0; b.writeUInt16LE(epoch, 2); b.writeBigUInt64LE(BigInt(Math.round(sent * 1e6 / FPS)), 4); data.copy(b, 12);
-    if (state.path === 'udp') udp.media(b); else if (host.readyState === 1) host.send(b);
+    if (state.path === 'udp') udp.media(b); else if (desk.host.readyState === 1) desk.host.send(b);
     at = (at + 1) % clip.length; sent++; sentAt = performance.now(); state.frames++; if (more) more--;
   }
 }
@@ -116,10 +124,12 @@ async function show(wanted, limits) {
   timer = setInterval(picture, 10);
 }
 function stop() { turn++; clearInterval(timer); timer = null; clipboard?.close(); clipboard = null; udp?.close(); udp = null; udpReady = false; state.streaming = false; state.path = 'websocket'; }
-function received(d, binary) {
+function received(from, d, binary) {
   if (binary) return;
   const m = JSON.parse(d.toString());
   if (/\.ack$/.test(m.type)) return;
+  // What the desktop that was left still hears is about its own stream, which is over.
+  if (from !== desk && m.type !== 'session.start') { if (m.type === 'session.stop') state.stops++; say('HOST', desks.indexOf(from), 'GOT', m.type, 'after its stream'); return; }
   if (m.type === 'input') {
     const e = m.event ?? 'none'; state.inputs[e] = (state.inputs[e] ?? 0) + 1; state.lastInputAt = Date.now();
     if (e === 'button' || e === 'move') state.taps = [...state.taps.slice(-19), { ...m, type: undefined }];
@@ -131,9 +141,9 @@ function received(d, binary) {
   if (m.type === 'stream.decoder' || m.type === 'stream.feedback') return;
   say('HOST GOT', m.type, ...(m.type === 'session.start' || m.type === 'stream.resize' ? [JSON.stringify({ ...m, sessionId: undefined })] : []));
   if (m.type === 'session.start') {
-    stop(); state.starts++; state.streaming = true; sessionId = m.sessionId;
+    stop(); desk = from; state.desktop = desks.indexOf(from); state.starts++; state.streaming = true; sessionId = m.sessionId;
     const own = m.decoderLimits ?? {}; box = { ...own, maxWidth: Math.min(m.width, own.maxWidth ?? Infinity), maxHeight: Math.min(m.height, own.maxHeight ?? Infinity) };
-    if (m.clipboardUrl) clipboard = new ClipboardHost(`ws://127.0.0.1:${port}${new URL(m.clipboardUrl).pathname}`, hostToken, say, state.drops, () => copied);
+    if (m.clipboardUrl) clipboard = new ClipboardHost(`ws://127.0.0.1:${port}${new URL(m.clipboardUrl).pathname}`, desk.token, say, state.drops, () => copied);
     void show(m.initialViewport ?? { width: 1280, height: 720, fps: m.fps }, box);
   } else if (m.type === 'stream.resize') {
     if (m.resizeAcceptProtocol) send({ type: 'stream.resize.accepted', sessionId, requestId: m.requestId, resizeId: m.resizeId, epoch: m.epoch });
@@ -147,7 +157,7 @@ function received(d, binary) {
   } else if (m.type === 'udp.key') udp?.key(m);
   else if (m.type === 'input.reset') state.resets++;
 }
-dial();
+dial(desks[0]);
 
 function events() {
   const rows = store.db.prepare('SELECT report FROM client_diagnostics ORDER BY received_at').all();
@@ -173,8 +183,9 @@ const acts = {
   refuse() { refuse = true; }, accept() { refuse = false; },
   udpoff() { udpOff = true; wantKey = true; }, udpon() { udpOff = false; wantKey = true; },
   hold() { held = true; }, move() { held = false; },
+  second() { if (!desks[1].on) { desks[1].on = true; dial(desks[1]); } }, secondaway() { desks[1].on = false; desks[1].host?.close(); },
   async restart(away = 3000) {
-    const row = { streams: 0, taken: 0 }; state.restarts.push(row); restarting = true; let kept = null;
+    const row = { streams: 0, taken: 0 }; state.restarts.push(row); for (const one of desks) one.restarting = true; let kept = null;
     row.streams = server.relay.carry(value => { kept = JSON.parse(JSON.stringify(value)); }); await new Promise(done => server.close(done)); await delay(away); await start(kept); row.taken = server.relay.carriedSessions;
   },
 };

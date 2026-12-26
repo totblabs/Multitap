@@ -25,11 +25,14 @@ jobs:
           if ($LASTEXITCODE) { exit $LASTEXITCODE }
           & "$env:RUNNER_TEMP\flutter\bin\flutter.bat" --suppress-analytics build windows --release --no-pub
           # Its last step looks for an installer that is not in this repository; the program is there by then.
-          $exe = 'build/windows/x64/runner/Release/Multitap.exe'; if (-not (Test-Path $exe)) { exit 1 }; Get-FileHash $exe; exit 0
+          $exe = 'build/windows/x64/runner/Release/Multitap.exe'; if (-not (Test-Path $exe)) { exit 1 }
+          # What the installed app is made of: the program, the Dart code and the assets (its fonts hold the icons the code names).
+          New-Item -ItemType Directory made/data | Out-Null; Copy-Item $exe made; Copy-Item build/windows/app.so made/data -ErrorAction Stop; Copy-Item build/flutter_assets made/data -Recurse -ErrorAction Stop
+          Get-ChildItem made -Recurse -File | Select-Object Length, Name | Format-Table | Out-String | Write-Host; exit 0
       - uses: actions/upload-artifact@v4
         with:
           name: built
-          path: apps/windows_client/build/windows/x64/runner/Release/Multitap.exe
+          path: apps/windows_client/made
           retention-days: 7
   starts:
     needs: build

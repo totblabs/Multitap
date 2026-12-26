@@ -195,7 +195,9 @@ async function asked() {
 async function fromTheIcon() {
   const { item, ...held } = await hold('Probe desktop'), seen = { held };
   writeFileSync(join(out, 'shortcut-menu.png'), adb('exec-out', 'screencap', '-p')); tap(item.x, item.y); seen.menuMs = await asked();
-  await manage(); await press(/^Add to Home screen$/); await until("Android's own question", 15_000, () => !front());
+  await manage(); const { value: row } = await see(/^Add to Home screen$/);
+  writeFileSync(join(out, 'shortcut-card.png'), adb('exec-out', 'screencap', '-p')); const now = named('Add to Home screen'); tap(row.x, row.y);
+  await until("Android's own question", 15_000, () => !front()).catch(e => { throw Error(`${e.message}; the row was at ${[row.x, row.y, row.w, row.h]}, then at ${now && [now.x, now.y, now.w, now.h]}`); });
   writeFileSync(join(out, 'shortcut-pin.png'), adb('exec-out', 'screencap', '-p')); await press(/^add (automatically|to home screen)$/i);
   await until('the app again', 15_000, () => { if (front()) return true; const p = sh('dumpsys', 'shortcut'); return /\bPin\b/.test(p.split(app).slice(1).join('')); });
   const told = sh('dumpsys', 'shortcut'); if (told.includes('10.0.2.2')) throw Error("the server's address is in what the launcher can read");
@@ -233,8 +235,11 @@ const steps = {
   // The desktop in the menu of the app's icon, then on the home screen by itself.
   async shortcut() {
     if (!since('1.1.68')) return 'from 1.1.68';
-    // Whatever stops it, the steps after it find the app in front.
-    try { return await fromTheIcon(); } finally { if (!front()) start(); }
+    // Whatever stops it, the steps after it find the list in front.
+    try { return await fromTheIcon(); } catch (e) {
+      writeFileSync(join(out, 'shortcut-stopped.png'), adb('exec-out', 'screencap', '-p')); if (!front()) start();
+      const open = nodes().find(n => n.enabled && /^(Dismiss|Cancel)$/.test(n.label)); if (open) tap(open.x, open.y); throw e;
+    } finally { if (!front()) start(); }
   },
   connect,
   async touch() {
@@ -278,17 +283,26 @@ const steps = {
     } finally { await act('move'); }
     return { ...seen, ...await moving('still open', 15_000) };
   },
-  // The desktops beside this one, in the session menu: one question to leave, then what the other one needs (it is off).
+  // The desktops beside this one, in the session menu. One without a Host cannot be chosen and says why. Once it has one: a
+  // question, then its picture; and back the same way.
   async others() {
     if (!since('1.1.68')) return 'from 1.1.68';
-    const { stops } = await state(); await act('hold');
+    const look = name => writeFileSync(join(out, name + '.png'), adb('exec-out', 'screencap', '-p')), seen = {};
+    const menu = async () => { await act('hold'); await press(/^Open menu/); await press(/^Another desktop/); };
+    const go = async (name, desktop) => {
+      const { starts } = await state(); await see(new RegExp('^' + name), 40_000); look('others-' + desktop); await press(new RegExp('^' + name));
+      await see(new RegExp('^Connect to ' + name)); look('others-question-' + desktop); await press(/^Disconnect and connect$/); const at = Date.now(); await act('move');
+      await until(name + ': session.start at its Host', 20_000, async () => { const s = await state(); return s.desktop === desktop && s.starts > starts; });
+      const startMs = Date.now() - at; await moving(name, 20_000); return { startMs, movesMs: Date.now() - at };
+    };
     try {
-      await press(/^Open menu/); await press(/^Another desktop/); await see(/^Second desktop/); writeFileSync(join(out, 'others.png'), adb('exec-out', 'screencap', '-p'));
-      await press(/^Second desktop/); await see(/^Connect to Second desktop/); writeFileSync(join(out, 'others-question.png'), adb('exec-out', 'screencap', '-p')); await press(/^Disconnect and connect$/);
-      await see(/^Start the /);
-    } finally { await act('move'); }
-    const { value: no } = await until('the Cancel button in the question', 10_000, () => nodes().filter(n => n.enabled && /^Cancel$/.test(n.label)).at(-1)); tap(no.x, no.y);
-    const { ms } = await until('the end of the first one at the Host', 10_000, async () => (await state()).stops > stops); return { endedMs: ms, ...await connect() };
+      await menu(); const { value: off } = await until('the desktop without a Host', 10_000, () => nodes().find(n => /^Second desktop/.test(n.label)));
+      seen.off = off.label; if (off.enabled) throw Error('a desktop without a Host can be chosen: ' + off.label);
+      await act('second'); seen.there = await go('Second desktop', 1); await menu(); seen.back = await go('Probe desktop', 0); return seen;
+    } catch (e) {
+      // Whatever stops it, the steps after it find the first desktop open.
+      look('others-stopped'); await act('move'); sh('am', 'force-stop', app); start(); await see(/^Sign in$/, 40_000); await signIn(); await see(/Probe desktop/, 30_000); await connect(); throw e;
+    } finally { await act('secondaway'); }
   },
   async udp() { const { ms } = await until('video on UDP', 15_000, async () => { const s = await state(); return s.path === 'udp' && s.udp.feedbacks > 5; }); return { ms, ...await moving('on UDP', 5000), udp: (await state()).udp }; },
   async loss() {

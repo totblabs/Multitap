@@ -38,19 +38,27 @@ public static class StartWatch {
 }
 '@
 function End-App { App-Ids | ForEach-Object { foreach ($w in [ProbeView]::Windows($_)) { [void][ProbeView]::PostMessage($w.Key, 0x10, [IntPtr]::Zero, [IntPtr]::Zero) } }; $null = Wait-For 'the app to end' 20 { -not (App-Ids) } }
-# What is on the screen while the app opens, every tenth of a second: start-<ms>.png.
-function Look-AtStart([int]$ms = 3000) {
+# What is on the screen while the app opens, every tenth of a second (start-<ms>.png), and when the picture behind the first
+# screen had come: the first look from which the right side of the window is what it is at the end.
+function Look-AtStart([int]$ms = 3500, [switch]$Keep) {
   End-App; Start-Sleep 2; $area = [Windows.Forms.Screen]::PrimaryScreen.Bounds; $shots = @(); $at = [Diagnostics.Stopwatch]::StartNew(); $null = Start-Process $app
   while ($at.ElapsedMilliseconds -lt $ms) {
     $b = New-Object Drawing.Bitmap $area.Width, $area.Height; $g = [Drawing.Graphics]::FromImage($b); $when = $at.ElapsedMilliseconds; $g.CopyFromScreen($area.X, $area.Y, 0, 0, $b.Size); $g.Dispose()
     $shots += , @($when, $b); Start-Sleep -Milliseconds ([Math]::Max(1, 100 - ($at.ElapsedMilliseconds - $when)))
   }
-  foreach ($s in $shots) { $s[1].Save((Join-Path $Out ('start-{0:d4}.png' -f [int]$s[0])), [Drawing.Imaging.ImageFormat]::Png); $s[1].Dispose() }
+  $window = App-Ids | ForEach-Object { [ProbeView]::Windows($_) } | Select-Object -First 1; $x, $y, $w, $h = [int[]]([ProbeView]::Frame($window.Key) -split '[, x]'); $last = $shots[-1][1]; $since = -1
+  foreach ($s in $shots) {
+    $same = $true; foreach ($i in 0..7) { foreach ($j in 0..5) { $a = $s[1].GetPixel($x + $w * (74 + 3 * $i) / 100, $y + $h * (30 + 10 * $j) / 100); $z = $last.GetPixel($x + $w * (74 + 3 * $i) / 100, $y + $h * (30 + 10 * $j) / 100)
+      if ([Math]::Abs($a.R - $z.R) + [Math]::Abs($a.G - $z.G) + [Math]::Abs($a.B - $z.B) -gt 12) { $same = $false } } }
+    if (-not $same) { $since = -1 } elseif ($since -lt 0) { $since = $s[0] }
+  }
+  foreach ($s in $shots) { if ($Keep) { $s[1].Save((Join-Path $Out ('start-{0:d4}.png' -f [int]$s[0])), [Drawing.Imaging.ImageFormat]::Png) }; $s[1].Dispose() }
+  [int]$since
 }
 # Ten starts one after the other, each ended as a person ends it, before anybody has signed in.
 function Measure-Starts([int]$times = 10) {
-  Look-AtStart; End-App; $all = foreach ($i in 1..$times) { Start-Sleep 2; $s = [StartWatch]::Run($app, 30000); if ($s.contentMs -lt 0) { throw "start $i showed no first screen in 30 s" }; Start-Sleep 3; End-App; $s }
+  $scene = @((Look-AtStart -Keep), (Look-AtStart), (Look-AtStart)); End-App; $all = foreach ($i in 1..$times) { Start-Sleep 2; $s = [StartWatch]::Run($app, 30000); if ($s.contentMs -lt 0) { throw "start $i showed no first screen in 30 s" }; Start-Sleep 3; End-App; $s }
   $all | ConvertTo-Json -Depth 4 | Set-Content (Join-Path $Out 'starts.json') -Encoding UTF8; $null = Start-Process $app; $null = Wait-For 'the first screen' 40 { Find-Words $apps 'Server setup needed' }
   $middle = { param($values) @($values | Sort-Object)[[int][Math]::Floor(@($values).Count / 2)] }
-  [ordered]@{ window = & $middle $all.shownMs; windowMost = ($all.shownMs | Measure-Object -Maximum).Maximum; first = $all[0].contentMs; middle = & $middle $all.contentMs; most = ($all.contentMs | Measure-Object -Maximum).Maximum; made = & $middle $all.madeMs; processor = & $middle $all.processorMs; readKB = [int]((& $middle $all.readBytes) / 1KB) }
+  [ordered]@{ window = & $middle $all.shownMs; windowMost = ($all.shownMs | Measure-Object -Maximum).Maximum; first = $all[0].contentMs; middle = & $middle $all.contentMs; most = ($all.contentMs | Measure-Object -Maximum).Maximum; scene = & $middle $scene; sceneMost = ($scene | Measure-Object -Maximum).Maximum; made = & $middle $all.madeMs; processor = & $middle $all.processorMs; readKB = [int]((& $middle $all.readBytes) / 1KB) }
 }

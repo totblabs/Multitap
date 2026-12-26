@@ -275,7 +275,7 @@ class DirectPictureSwitch {
         if (shown == null || !shown.samePlace(waiting)) return;
         _shown = null;
         _waiting = shown;
-        return _enter();
+        return await _enter();
       }
       if (await waiting.media.direct(waiting.texture, waiting.place, grip)) {
         return;

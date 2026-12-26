@@ -10,6 +10,13 @@ class SceneBackground extends StatelessWidget {
   const SceneBackground({super.key, required this.child});
   final Widget child;
 
+  /// Reads a scene before the first screen asks for it. Opening the picture
+  /// takes longer than drawing everything in front of it, so without this the
+  /// first screen stands on a plain ground for a moment.
+  static void prepare(BackgroundScene scene, {required bool dark}) {
+    AssetImage(scene.asset(dark: dark)).resolve(ImageConfiguration.empty);
+  }
+
   @override
   Widget build(BuildContext context) => Stack(
     fit: StackFit.expand,
