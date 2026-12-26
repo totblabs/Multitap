@@ -7130,6 +7130,20 @@
   },
   "keepUsing": "계속 사용",
   "@keepUsing": {},
+  "autoSignOutPostponed": "자동 로그아웃을 미뤘어요",
+  "@autoSignOutPostponed": {
+    "description": "Shown for ten seconds after somebody comes back during the last minute; beside it a button that turns the auto sign-out off."
+  },
+  "autoSignOutTurnOff": "끄기",
+  "@autoSignOutTurnOff": {},
+  "autoSignOutTurningOff": "자동 로그아웃을 끄는 중…",
+  "@autoSignOutTurningOff": {},
+  "autoSignOutTurnedOff": "자동 로그아웃을 껐어요",
+  "@autoSignOutTurnedOff": {},
+  "autoSignOutWhere": "끄려면 데스크톱 목록 위쪽의 자동 로그아웃을 누르세요.",
+  "@autoSignOutWhere": {
+    "description": "Under 'signed out after a long time with no input'."
+  },
   "checkingAutoSignOut": "자동 로그아웃 확인 중",
   "@checkingAutoSignOut": {},
   "autoSignOutOff": "자동 로그아웃 꺼짐",
@@ -7144,24 +7158,8 @@
   "@youStaySignedWithoutInput": {},
   "signsYouOutMultitapWhen": "키보드·마우스·터치 입력이 없으면 Multitap에서 로그아웃해요. 끄면 이번 로그인에서는 로그아웃하지 않아요.",
   "@signsYouOutMultitapWhen": {},
-  "cantCheckServerSetting": "서버 설정을 확인할 수 없어요.",
-  "@cantCheckServerSetting": {},
-  "changingSetting": "설정을 바꾸는 중이에요.",
-  "@changingSetting": {},
-  "youStaySignedWithoutInput2": "이번 로그인에서는 입력이 없어도 로그아웃하지 않아요.",
-  "@youStaySignedWithoutInput2": {},
-  "checkingTimeLeft": "남은 시간을 확인하고 있어요.",
-  "@checkingTimeLeft": {},
-  "withoutInputYoureSignedOut": "입력이 없으면 {left} 후 로그아웃해요.",
-  "@withoutInputYoureSignedOut": {
-    "placeholders": {
-      "left": {}
-    }
-  },
   "autoSignOut2": "자동 로그아웃",
   "@autoSignOut2": {},
-  "couldntChangeSettingTryAgain": "설정을 바꾸지 못했어요. 다시 시도해 주세요.",
-  "@couldntChangeSettingTryAgain": {},
   "couldntConfirmScreenWasRestored": "화면 복원을 확인하지 못했어요",
   "@couldntConfirmScreenWasRestored": {},
   "connectionsBlockedUntilRestoreConfirmed": "{cleanupCause}\n복원이 확인될 때까지 연결을 막아 둬요.",

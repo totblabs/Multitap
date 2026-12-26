@@ -88,7 +88,7 @@ void main() {
           expect(
             find.descendant(
               of: find.byKey(const Key('session-idle-badge')),
-              matching: find.text('꺼짐'),
+              matching: find.text('자동 로그아웃'),
             ),
             findsOneWidget,
           );

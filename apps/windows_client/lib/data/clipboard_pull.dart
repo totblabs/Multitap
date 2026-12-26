@@ -575,7 +575,8 @@ class ClipboardPulls {
   }
 
   /// Files the user dropped on the picture are answerable as [offerId] (no list yet: the peer asks for it).
-  void dropOffered(String offerId) => offerSent(offerId, const []);
+  /// [from]: the other desktop they were dragged out of.
+  void dropOffered(String offerId, {String? from}) => offerSent(offerId, const [], from: from);
 
   /// The peer did not take the drop [offerId], or it never answered: nothing of it is served any more.
   void dropEnded(String offerId) {
@@ -794,6 +795,8 @@ class ClipboardPulls {
           changed();
         case ClipboardPullManifest():
           _readBy(event.offerId, relayed: event.relayed);
+          // The list was asked for already, by a drag that was then dropped on another desktop's window: it shows the transfer now.
+          if (_manifestIn?.offerId == event.offerId || _manifestWaiting.contains(event.offerId)) return changed();
           await _requestManifest(event.offerId);
         case ClipboardPullManifestCancel():
           final asked = _manifestIn, waited = _manifestWaiting.remove(event.offerId);
@@ -834,8 +837,6 @@ class ClipboardPulls {
     }
 
     if (!_deferredOffers.contains(offerId) || !_offers.containsKey(offerId)) return refuse('clipboard_offer_expired');
-    // Already asked (the platform asks once per attempt).
-    if (_manifestIn?.offerId == offerId || _manifestWaiting.contains(offerId)) return;
     if (_counter >= 999999999) return refuse('clipboard_session_limit');
     // A running copy of many files may have asked for all the pulls the relay takes at once: refused, this paste or drag would fail,
     // so it waits its turn. (The platform's patience for a list counts from the last piece of any copy.)

@@ -72,8 +72,11 @@ Future<void> _show(
             child: Column(
               mainAxisSize: MainAxisSize.min,
               children: [
-                SessionIdleBadge(activity: activity, compact: compact),
-                SessionIdleControl(activity: activity, touch: touch),
+                SessionIdleHeader(
+                  activity: activity,
+                  timed: !compact,
+                  touch: touch,
+                ),
               ],
             ),
           ),
@@ -113,7 +116,6 @@ void main() {
       Switch control() => t.widget<Switch>(find.byType(Switch));
       expect(control().value, isTrue);
       expect(control().onChanged, isNull);
-      expect(find.text('설정을 바꾸는 중이에요.'), findsOneWidget);
       await t.tap(find.byType(Switch));
       expect(state.changes, 1);
       state.response!.complete();
@@ -137,8 +139,10 @@ void main() {
     final control = t.widget<Switch>(find.byType(Switch));
     expect(control.value, isTrue);
     expect(control.onChanged, isNotNull);
-    expect(find.byKey(const Key('session-idle-error')), findsOneWidget);
+    await t.pump(const Duration(milliseconds: 300));
+    expect(find.text('test-only failure'), findsOneWidget);
     expect(find.textContaining('synthetic transport'), findsNothing);
+    await t.pumpAndSettle(const Duration(seconds: 1));
   });
 
   testWidgets('unknown policy and read-only child never expose a switch', (
@@ -186,15 +190,15 @@ void main() {
 
   for (final dark in [false, true]) {
     for (final touch in [false, true]) {
-      testWidgets('220px menu with large text: dark=$dark touch=$touch', (
+      testWidgets('220px line with large text: dark=$dark touch=$touch', (
         t,
       ) async {
-        final state = _Activity()..error = 'test-only failure';
+        final state = _Activity();
         addTearDown(state.dispose);
         await _show(t, state, width: 220, scale: 2, dark: dark, touch: touch);
-        expect(find.text('자동 로그아웃'), findsOneWidget);
+        expect(find.text('자동 로그아웃 23:09'), findsOneWidget);
+        expect(t.getRect(find.byType(FittedBox).last).right, lessThan(221));
         expect(find.byType(Switch), findsOneWidget);
-        expect(find.byKey(const Key('session-idle-error')), findsOneWidget);
         expect(t.takeException(), isNull);
       });
     }

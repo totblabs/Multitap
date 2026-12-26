@@ -152,6 +152,57 @@ void main() {
     expect(session.ready, isTrue);
   });
 
+  test('files dropped on another desktop are fetched for it, and nothing is shown for them here', () async {
+    await connect();
+    final grab = session.grabFiles();
+    await socket.nextMessage('clipboard.grab');
+    socket.emit({'type': 'clipboard.grab.result', 'requestId': 'grab-1', 'result': 'files', 'count': 1});
+    expect(await grab.files, isTrue);
+    session.grabEnded(grab, 'dropped');
+    // The other desktop's session asks as it reads them, first for their list.
+    bridge.platform(const ClipboardPullManifest('grab-1', relayed: true));
+    final asked = await socket.nextMessage('clipboard.manifest');
+    expect(asked['offerId'], 'grab-1');
+    expect(session.userWaiting, isFalse);
+    socket.emit({'type': 'clipboard.manifest.begin', 'requestId': asked['requestId'], 'offerId': 'grab-1', 'entries': 1, 'files': 1, 'bytes': 3, 'tops': 1, 'skipped': 0});
+    socket.emit({
+      'type': 'clipboard.entries',
+      'requestId': asked['requestId'],
+      'start': 0,
+      'entries': [
+        {'kind': 'file', 'path': 'a.txt', 'attrs': 0, 'size': 3, 'mtime': 0},
+      ],
+    });
+    await base.settle();
+    expect(bridge.lists.single.$1, 'grab-1');
+    bridge.platform(const ClipboardPullRequest(5, 'grab-1', 0, 0, relayed: true));
+    final pull = await socket.nextMessage('clipboard.pull');
+    expect(pull['offerId'], 'grab-1');
+    expect(session.userWaiting, isFalse, reason: 'the desktop they were dropped on shows them');
+  });
+
+  test('dropped on another desktop while their list is still on its way: from then on that one shows it', () async {
+    await connect();
+    final grab = session.grabFiles();
+    await socket.nextMessage('clipboard.grab');
+    socket.emit({'type': 'clipboard.grab.result', 'requestId': 'grab-1', 'result': 'files', 'count': 1});
+    expect(await grab.files, isTrue);
+    // The drag itself asked for the list, over a program of this PC as it seemed.
+    bridge.platform(const ClipboardPullManifest('grab-1'));
+    final asked = await socket.nextMessage('clipboard.manifest');
+    expect(session.userWaiting, isTrue);
+    // Let go of over the other desktop's window: the platform says whose the request is now.
+    bridge.platform(const ClipboardPullManifest('grab-1', relayed: true));
+    await base.settle();
+    expect(session.userWaiting, isFalse);
+    expect(socket.sent.where((m) => m['type'] == 'clipboard.manifest'), isEmpty, reason: 'it is asked for once');
+    expect(bridge.failed, isEmpty);
+    socket.emit({'type': 'clipboard.error', 'requestId': asked['requestId'], 'reason': 'clipboard_transfer_failed'});
+    await base.settle();
+    expect(session.error, 'clipboard_transfer_failed');
+    expect(session.failureQuiet, isTrue, reason: 'the other desktop tells of it');
+  });
+
   test('a press that drags no files is nobody\'s business; a desktop that cannot tell is recorded', () async {
     await connect();
     Future<bool> answered(Map<String, dynamic> result) async {

@@ -183,6 +183,9 @@ void checkQuiescent(const flutter::EncodableMap& stats) {
 }
 void actualEngine() {
   host::Runtime runtime;
+  // The counts below are those of a 60 Hz screen: this machine's own may be faster (a session's display of 240 Hz lets more pictures wait).
+  multitap::RemoteEngine::test_refresh_hz = 60;
+  struct Reset { ~Reset() { multitap::RemoteEngine::test_refresh_hz = 0; } } reset;
   FakeRegistrar registrar;
   multitap::RemoteEngine engine(&registrar);
   HeldPixel previous;

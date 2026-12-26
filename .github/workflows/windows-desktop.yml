@@ -46,7 +46,7 @@ on:
         type: number
         default: 1
       only:
-        description: Only these actions in that use, such as again (connections made anew) or size,drag; count (the number of virtual monitors at rest) and states (what the list says right after an end) run only when named; empty draws from all
+        description: Only these actions in that use, such as again (connections made anew) or size,drag; count (the number of virtual monitors at rest), soon (a connection some moments after such a change) and states (what the list says right after an end) run only when named; empty draws from all
         type: string
         default: ''
       app:

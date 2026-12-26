@@ -115,7 +115,9 @@ Drag-Step 'dragBack' {
   try { $null = Wait-For 'the file in the other folder of the desktop' 20 { Test-Path "$other\two.txt" } } catch { @('== the mouse on the desktop') + [ProbeMouse]::Lines() + '== the mouse at the PC' + (In-Second { [ProbeMouse]::Lines() }) | Add-Content (Join-Path $Out 'drags.txt') -Encoding UTF8; throw }
   # One press and one release at the PC are one of each on the desktop, however the pointer went.
   $seen = [ProbeMouse]::Lines(); $said.presses = @($seen | Where-Object { $_ -like '* DOWN *' }).Count; $said.releases = @($seen | Where-Object { $_ -like '* UP *' }).Count
-  if ($said.presses -ne 1 -or $said.releases -ne 1) { $seen | Add-Content (Join-Path $Out 'drags.txt') -Encoding UTF8; throw "the desktop saw $($said.presses) presses and $($said.releases) releases" }; Need-Free; if (Test-Path "$pc\after\two.txt") { throw 'the PC got it too' }; if (-not (Test-Path "$desk\two.txt")) { Copy-Item "$other\two.txt" "$desk\two.txt" }; $said
+  if ($said.presses -ne 1 -or $said.releases -ne 1) { $seen | Add-Content (Join-Path $Out 'drags.txt') -Encoding UTF8; throw "the desktop saw $($said.presses) presses and $($said.releases) releases" }; Need-Free; if (Test-Path "$pc\after\two.txt") { throw 'the PC got it too' }; 
+  # Within one drive Explorer moves it, and the file may be seen at both places for a moment: put back once that is over.
+  Start-Sleep 2; if (-not (Test-Path "$desk\two.txt")) { Copy-Item "$other\two.txt" "$desk\two.txt" }; $said
 }
 # Escape outside the picture, and a selection drawn with the mouse that leaves it: nothing goes to the PC, and the desktop can be used at once.
 Drag-Step 'dragNot' {
@@ -128,6 +130,57 @@ Drag-Step 'dragAfterCut' {
   $id = (Server-State).sessions[0].id; $null = Invoke-RestMethod -Method Post "$control/cut"; $null = Wait-For 'the app again' 15 { (Server-State).sessions | Where-Object { $_.attached -and $_.ready -and $_.id -eq $id } }; Start-Sleep 5
   $to = Folder-Free "$pc\after"; Drag-To (Item-Place $script:source 'one.txt') $to 'drag-after-cut'; $said = Host-Found 1; $said.thereMs = Wait-There "$desk\one.txt" "$pc\after\one.txt" 20; $said
 }
+# desktop-drag-v1: into another desktop's window, and out of it into this one. The other desktop is a stand-in Host on the same server
+# (second-desktop.mjs): what reaches it is known by length and SHA-256, and what it gives is dropped by the real Host into a real folder.
+$script:both = $false; $drags = [version]((Get-Item $app).VersionInfo.ProductVersion -replace '\+.*') -ge [version]'1.1.100'
+function Second-Says { Invoke-RestMethod "$control/second" }
+function Short-Hash([string]$whole) { $whole.Substring(0, 16).ToUpper() }
+# What lies in the second desktop's folder of the list, with what it should be there.
+function Need-Same($drop, [string]$root, [string[]]$tops) {
+  if ($drop.error -or $drop.result -ne 'taken') { throw "the other desktop says $($drop | Select-Object result, error | ConvertTo-Json -Compress)" }
+  $wanted = @{}; foreach ($top in $tops) { foreach ($file in Get-ChildItem "$root\$top" -Recurse -File) { $wanted[$file.FullName.Substring($root.Length + 1).Replace('\', '/')] = $file } }
+  $files = @($drop.items | Where-Object { $_.kind -ne 'dir' }); if ($files.Count -ne $wanted.Count) { throw "$($files.Count) files arrived, $($wanted.Count) were dragged" }
+  foreach ($file in $files) { $its = $wanted[$file.path]; if (-not $its -or $file.size -ne $its.Length -or (Short-Hash $file.sha256) -ne [ProbeFiles]::Hash($its.FullName)) { throw "$($file.path) is another file there ($($file.size) bytes)" } }
+  [ordered]@{ files = $files.Count; bytes = ($files | Measure-Object size -Sum).Sum; ms = $drop.ms; at = "$($drop.x),$($drop.y)" }
+}
+function Next-Drop([int]$had, [int]$seconds) { Wait-For 'the files at the other desktop' $seconds { $d = @((Second-Says).drops); if ($d.Count -gt $had -and ($d[-1].error -or $null -ne $d[-1].ms)) { $d[-1] } } }
+if ($drags) { Drag-Step 'dragSecondOpen' {
+  $null = Invoke-RestMethod -Method Post "$control/second"; $null = Wait-For 'the second desktop at the server' 10 { (Second-Says).connected }
+  $said = In-Second {
+    foreach ($id in App-Ids) { foreach ($v in [ProbeView]::Windows($id)) { if ($v.Value -eq 'Multitap') { [void][ProbeView]::ShowWindow($v.Key, 9); [void][ProbeView]::SetForegroundWindow($v.Key) } } }
+    Start-Sleep 1; if (-not (Find-Words $apps '^Second desktop')) { $null = Click-Words $apps '^Refresh' 10 }
+    $name = Wait-For 'the second desktop in the list' 20 { Find-Words $apps '^Second desktop' }; $r = $name.Current.BoundingRectangle
+    # Its own button: the one nearest to its name.
+    $best = $null; $near = 1e9; foreach ($id in App-Ids) { $of = New-Object Windows.Automation.PropertyCondition ([Windows.Automation.AutomationElement]::ProcessIdProperty), $id
+      foreach ($w in [Windows.Automation.AutomationElement]::RootElement.FindAll([Windows.Automation.TreeScope]::Children, $of)) { foreach ($e in $w.FindAll([Windows.Automation.TreeScope]::Descendants, [Windows.Automation.Condition]::TrueCondition)) {
+        if ($e.Current.Name -notmatch '^Stream$' -or $e.Current.BoundingRectangle.IsEmpty) { continue }; $b = $e.Current.BoundingRectangle; $far = [Math]::Abs($b.X - $r.X) + [Math]::Abs($b.Y - $r.Y); if ($far -lt $near) { $near = $far; $best = $b } } } }
+    if (-not $best) { throw 'no button on the card of the second desktop' }; Click ([int]($best.X + $best.Width / 2)) ([int]($best.Y + $best.Height / 2))
+    $null = Wait-For 'the question' 15 { Find-Words $apps '^Connect to Second desktop' }; Click-Words $apps '^Connect$' 10
+  }
+  $null = Wait-For 'both streams' 30 { @((Server-State).sessions | Where-Object { $_.attached -and $_.ready }).Count -eq 2 }
+  # Its window over the lower right corner of the other one, reaching to where the PC's folder was.
+  $place = In-Second {
+    $w = Wait-For 'the window of the second desktop' 20 { foreach ($id in App-Ids) { foreach ($v in [ProbeView]::Windows($id)) { if ($v.Value -like 'Second desktop*') { return $v.Key } } } }; Start-Sleep 2
+    foreach ($id in App-Ids) { foreach ($v in [ProbeView]::Windows($id)) { if ($v.Value -eq 'Multitap') { [void][ProbeView]::ShowWindow($v.Key, 7) } } }; foreach ($f in @($shell.Windows())) { $f.Quit() }
+    [void][ProbeView]::ShowWindow($w, 9); [void][ProbeView]::SetWindowPos($w, [IntPtr]::Zero, 960, 420, 640, 470, 0x44); [void][ProbeView]::SetForegroundWindow($w); Start-Sleep 3
+    $note = [ProbeView]::Amber($w); if ($note) { Click $note[0] $note[1]; Start-Sleep 1 }; Click 1280 760; Start-Sleep -Milliseconds 600; [ProbeView]::Frame($w)
+  }
+  $null = Wait-For 'the click at the second desktop' 10 { (Second-Says).inputs.button -ge 2 }; $script:both = $true
+  # The folder of the first desktop keeps clear of that corner.
+  $script:source = Open-Folder $desk 250 0 ([ProbeDrag]::Width - 250) ([int]([ProbeDrag]::Height * 0.5)); Start-Sleep 2; Save-Screen 'drag-second-open'; [ordered]@{ window = $place; size = (Second-Says).size -join 'x' }
+} }
+function Need-Both { if (-not $script:both) { throw 'the second desktop is not open' } }
+if ($drags) { Drag-Step 'dragToSecond' {
+  Need-Both; if (-not (Test-Path "$desk\two.txt")) { throw 'the file to drag is not on the desktop' }; Refresh-Folder $script:source
+  $had = @((Second-Says).drops).Count; Drag-To (Item-Place $script:source 'two.txt') @(1280, 700) 'drag-to-second'; $said = Host-Found 1; $drop = Next-Drop $had 30; $same = Need-Same $drop $desk @('two.txt'); foreach ($k in $same.Keys) { $said[$k] = $same[$k] }
+  Need-Free; if (-not (Test-Path "$desk\two.txt")) { throw 'the file is gone from the desktop' }; $said
+} }
+if ($drags) { Drag-Step 'dragTreeToSecond' { Need-Both; $had = @((Second-Says).drops).Count; Drag-To (Item-Place $script:source 'all') @(1280, 700) 'drag-tree-to-second'; $null = Host-Found 1; $drop = Next-Drop $had 240; Need-Free; Need-Same $drop $desk @('all') } }
+if ($drags) { Drag-Step 'dragFromSecond' {
+  Need-Both; $to = At-Pc (Free-Place $script:source); $script:let = Get-Date; $null = In-Second { param($x, $y) Click 1280 760; Start-Sleep -Milliseconds 400; [ProbeDrag]::Take(1200, 700, $x, $y); Start-Sleep -Milliseconds 500 } $to; Save-Screen 'drag-from-second'; In-Second { [ProbeDrag]::Release() }
+  $said = [ordered]@{ files = 0 }; foreach ($file in (Second-Says).files) { $at = Join-Path $desk $file.path.Replace('/', '\'); $null = Wait-For "$at from the other desktop" 60 { (Test-Path -LiteralPath $at) -and (Get-Item -LiteralPath $at).Length -eq $file.size -and [ProbeFiles]::Hash($at) -eq (Short-Hash $file.sha256) }; $said.files++ }
+  $said.thereMs = [int]((Get-Date) - $script:let).TotalMilliseconds; Need-Free; $said.ends = (Second-Says).ends -join ' '; if ((Second-Says).ends[-1] -ne 'dropped') { throw "the drag ended as $($said.ends)" }; $said
+} }
 Drag-Step 'dragEnd' {
   # What the app wrote down: every drag that ended on the PC (stage 2) and the ones that ended nowhere (3).
   $from = $began.ToUniversalTime().ToString('yyyy-MM-ddTHH:mm:ss.fffZ'); $rows = Wait-For 'the drags in the app''s own record' 90 { $v = @(Invoke-RestMethod "$control/events" | ForEach-Object { $_ } | Where-Object { $_.event -eq 'clipboard' -and $_.values.action -eq 16 -and [string]::CompareOrdinal($_.time, $from) -ge 0 }); if ($v.Count -ge 9) { , $v } }

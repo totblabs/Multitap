@@ -76,9 +76,8 @@ Future<GlobalKey> _show(
           brightness: dark ? Brightness.dark : Brightness.light,
         ),
         home: Scaffold(
-          body: Align(
-            alignment: Alignment.topCenter,
-            child: phone
+          body: Column(children: [
+            phone
                 ? AndroidWorkspaceHeader(
                     side: 16,
                     columnWidth: 1280,
@@ -107,7 +106,7 @@ Future<GlobalKey> _show(
                     onChangePassword: () {},
                     onSignOut: () {},
                   ),
-          ),
+          ]),
         ),
       ),
     ),
@@ -189,6 +188,42 @@ void main() {
     semantics.dispose();
   });
 
+  testWidgets('a phone reads its line as one switch', (t) async {
+    final state = _Activity();
+    addTearDown(state.dispose);
+    final semantics = t.ensureSemantics();
+    await _show(t, state, size: const Size(360, 200), phone: true);
+    final node = t.getSemantics(_key('session-idle-button'));
+    final data = node.getSemanticsData();
+    expect(data.label, contains('자동 로그아웃 29:43'));
+    expect(data.flagsCollection.isToggled, ui.Tristate.isTrue);
+    expect(data.hasAction(ui.SemanticsAction.tap), isTrue);
+    expect(node.rect.size, const Size(328, 48));
+    semantics.dispose();
+  });
+
+  for (final (name, size) in [
+    ('tablet', const Size(800, 200)),
+    ('small-tablet', const Size(600, 200)),
+  ]) {
+    testWidgets('a $name has it beside its buttons', (t) async {
+      final state = _Activity();
+      addTearDown(state.dispose);
+      final shot = await _show(t, state, size: size, phone: true);
+      expect(find.text('자동 로그아웃 29:43'), findsOneWidget);
+      expect(find.text('Multitap'), findsOneWidget);
+      expect(t.getSize(_key('workspace-header')).height, 56);
+      await _capture(t, shot, name);
+      final account = t.getRect(_key('account-menu'));
+      await t.tap(_key('session-idle-button'));
+      await t.pumpAndSettle();
+      expect(state.asked, [false]);
+      expect(find.text('자동 로그아웃 꺼짐'), findsOneWidget);
+      expect(t.getRect(_key('account-menu')), account);
+      expect(t.takeException(), isNull);
+    });
+  }
+
   testWidgets('waits for the server, and a refusal is told', (t) async {
     final state = _Activity()..response = Completer<void>();
     addTearDown(state.dispose);
@@ -213,35 +248,38 @@ void main() {
     (false, const Size(800, 420)),
     (true, const Size(360, 420)),
   ]) {
-    testWidgets('no room for it: the time opens the switch, phone=$phone', (
+    testWidgets('no room beside the buttons: a line of its own, phone=$phone', (
       t,
     ) async {
       final state = _Activity();
       addTearDown(state.dispose);
       final shot = await _show(t, state, size: size, phone: phone);
-      expect(find.text('29:43'), findsOneWidget);
-      expect(find.byType(Switch), findsNothing);
+      // Name, time and switch at once: nothing has to be opened first.
+      expect(find.text('자동 로그아웃 29:43'), findsOneWidget);
+      expect(t.widget<Switch>(_key('session-idle-switch')).value, isTrue);
+      final press = phone ? 'session-idle-button' : 'session-idle-switch';
+      final before = t.getRect(_key(press));
+      final toggle = t.getRect(_key('session-idle-switch'));
       if (phone) {
-        expect(t.getSize(_key('session-idle-open')).height, 48);
-        expect(
-          t.getSize(_key('session-idle-open')).width,
-          greaterThanOrEqualTo(48),
-        );
+        // The whole line answers a finger, its switch at the far end.
+        expect(before, const Rect.fromLTWH(16, 52, 328, 48));
+        expect(toggle.right, closeTo(before.right, 2));
       }
-      await t.tap(_key('session-idle-open'));
-      await t.pumpAndSettle();
-      expect(find.text('자동 로그아웃'), findsOneWidget);
-      expect(find.text('입력이 없으면 29:43 후 로그아웃해요.'), findsOneWidget);
+      expect(
+        before.top,
+        greaterThanOrEqualTo(t.getRect(_key('open-app-settings')).bottom),
+      );
       await _capture(t, shot, phone ? 'phone' : 'narrow');
-      await t.tap(_key('session-idle-switch'));
+      await t.tap(_key(press));
       await t.pumpAndSettle();
       expect(state.asked, [false]);
-      expect(find.text('이번 로그인에서는 입력이 없어도 로그아웃하지 않아요.'), findsOneWidget);
+      expect(find.text('자동 로그아웃 꺼짐'), findsOneWidget);
+      expect(t.widget<Switch>(_key('session-idle-switch')).value, isFalse);
+      expect(t.getRect(_key('session-idle-switch')), toggle);
       await _capture(t, shot, phone ? 'phone-off' : 'narrow-off');
-      await t.sendKeyEvent(LogicalKeyboardKey.escape);
+      await t.tap(_key(press));
       await t.pumpAndSettle();
-      expect(find.byType(Switch), findsNothing);
-      expect(find.text('꺼짐'), findsOneWidget);
+      expect(state.asked, [false, true]);
       expect(t.takeException(), isNull);
     });
   }

@@ -84,6 +84,8 @@ class ClientClipboardState {
   // Files dropped on the picture (file-drop-v1): kept until the session says which offer they are (keepDrop), the latest few. Returns
   // what the session names them by; the paths themselves never leave this process's native side. Any thread.
   int64_t HoldDrop(std::vector<std::filesystem::path> paths);
+  // The same of files dragged here out of another desktop's window (desktop-drag-v1): the offer of that window's session.
+  int64_t HoldDrop(std::shared_ptr<clipboard::PullOffer> files);
   // The files being dragged out of the picture as `offerId` (keepDrag); without an offer when they are gone. Any thread.
   DragOutOffer DragOffer(const std::string& owner, const std::string& offerId);
   void SetOwnSequenceSink(std::atomic<DWORD>* sink);
@@ -130,6 +132,7 @@ class ClientClipboardChannel {
   void DeliverPullEvents();
   // See ClientClipboardState::HoldDrop.
   int64_t HoldDrop(std::vector<std::filesystem::path> paths);
+  int64_t HoldDrop(std::shared_ptr<clipboard::PullOffer> files);
   // See ClientClipboardState::DragOffer.
   DragOutOffer DragOffer(const std::string& owner, const std::string& offerId);
  private:

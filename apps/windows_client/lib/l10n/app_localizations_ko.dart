@@ -9831,6 +9831,21 @@ class AppLocalizationsKo extends AppLocalizations {
   String get keepUsing => '계속 사용';
 
   @override
+  String get autoSignOutPostponed => '자동 로그아웃을 미뤘어요';
+
+  @override
+  String get autoSignOutTurnOff => '끄기';
+
+  @override
+  String get autoSignOutTurningOff => '자동 로그아웃을 끄는 중…';
+
+  @override
+  String get autoSignOutTurnedOff => '자동 로그아웃을 껐어요';
+
+  @override
+  String get autoSignOutWhere => '끄려면 데스크톱 목록 위쪽의 자동 로그아웃을 누르세요.';
+
+  @override
   String get checkingAutoSignOut => '자동 로그아웃 확인 중';
 
   @override
@@ -9850,27 +9865,7 @@ class AppLocalizationsKo extends AppLocalizations {
       '키보드·마우스·터치 입력이 없으면 Multitap에서 로그아웃해요. 끄면 이번 로그인에서는 로그아웃하지 않아요.';
 
   @override
-  String get cantCheckServerSetting => '서버 설정을 확인할 수 없어요.';
-
-  @override
-  String get changingSetting => '설정을 바꾸는 중이에요.';
-
-  @override
-  String get youStaySignedWithoutInput2 => '이번 로그인에서는 입력이 없어도 로그아웃하지 않아요.';
-
-  @override
-  String get checkingTimeLeft => '남은 시간을 확인하고 있어요.';
-
-  @override
-  String withoutInputYoureSignedOut(Object left) {
-    return '입력이 없으면 $left 후 로그아웃해요.';
-  }
-
-  @override
   String get autoSignOut2 => '자동 로그아웃';
-
-  @override
-  String get couldntChangeSettingTryAgain => '설정을 바꾸지 못했어요. 다시 시도해 주세요.';
 
   @override
   String get couldntConfirmScreenWasRestored => '화면 복원을 확인하지 못했어요';

@@ -17035,6 +17035,36 @@ abstract class AppLocalizations {
   /// **'계속 사용'**
   String get keepUsing;
 
+  /// Shown for ten seconds after somebody comes back during the last minute; beside it a button that turns the auto sign-out off.
+  ///
+  /// In ko, this message translates to:
+  /// **'자동 로그아웃을 미뤘어요'**
+  String get autoSignOutPostponed;
+
+  /// No description provided for @autoSignOutTurnOff.
+  ///
+  /// In ko, this message translates to:
+  /// **'끄기'**
+  String get autoSignOutTurnOff;
+
+  /// No description provided for @autoSignOutTurningOff.
+  ///
+  /// In ko, this message translates to:
+  /// **'자동 로그아웃을 끄는 중…'**
+  String get autoSignOutTurningOff;
+
+  /// No description provided for @autoSignOutTurnedOff.
+  ///
+  /// In ko, this message translates to:
+  /// **'자동 로그아웃을 껐어요'**
+  String get autoSignOutTurnedOff;
+
+  /// Under 'signed out after a long time with no input'.
+  ///
+  /// In ko, this message translates to:
+  /// **'끄려면 데스크톱 목록 위쪽의 자동 로그아웃을 누르세요.'**
+  String get autoSignOutWhere;
+
   /// No description provided for @checkingAutoSignOut.
   ///
   /// In ko, this message translates to:
@@ -17065,47 +17095,11 @@ abstract class AppLocalizations {
   /// **'키보드·마우스·터치 입력이 없으면 Multitap에서 로그아웃해요. 끄면 이번 로그인에서는 로그아웃하지 않아요.'**
   String get signsYouOutMultitapWhen;
 
-  /// No description provided for @cantCheckServerSetting.
-  ///
-  /// In ko, this message translates to:
-  /// **'서버 설정을 확인할 수 없어요.'**
-  String get cantCheckServerSetting;
-
-  /// No description provided for @changingSetting.
-  ///
-  /// In ko, this message translates to:
-  /// **'설정을 바꾸는 중이에요.'**
-  String get changingSetting;
-
-  /// No description provided for @youStaySignedWithoutInput2.
-  ///
-  /// In ko, this message translates to:
-  /// **'이번 로그인에서는 입력이 없어도 로그아웃하지 않아요.'**
-  String get youStaySignedWithoutInput2;
-
-  /// No description provided for @checkingTimeLeft.
-  ///
-  /// In ko, this message translates to:
-  /// **'남은 시간을 확인하고 있어요.'**
-  String get checkingTimeLeft;
-
-  /// No description provided for @withoutInputYoureSignedOut.
-  ///
-  /// In ko, this message translates to:
-  /// **'입력이 없으면 {left} 후 로그아웃해요.'**
-  String withoutInputYoureSignedOut(Object left);
-
   /// No description provided for @autoSignOut2.
   ///
   /// In ko, this message translates to:
   /// **'자동 로그아웃'**
   String get autoSignOut2;
-
-  /// No description provided for @couldntChangeSettingTryAgain.
-  ///
-  /// In ko, this message translates to:
-  /// **'설정을 바꾸지 못했어요. 다시 시도해 주세요.'**
-  String get couldntChangeSettingTryAgain;
 
   /// No description provided for @couldntConfirmScreenWasRestored.
   ///

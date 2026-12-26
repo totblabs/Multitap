@@ -136,6 +136,8 @@ inline std::atomic<ServiceRunMarker*> serviceRunMarker{nullptr};
 inline LPTOP_LEVEL_EXCEPTION_FILTER& serviceRunPreviousFilter() { static LPTOP_LEVEL_EXCEPTION_FILTER previous = nullptr; return previous; }
 inline LONG WINAPI serviceRunCrashFilter(EXCEPTION_POINTERS* info) {
   if (auto* marker = serviceRunMarker.load()) marker->crashed(info && info->ExceptionRecord ? uint32_t(info->ExceptionRecord->ExceptionCode) : 0u);
+  // The rows of the last moments are the ones read after a crash, and other threads still run: the journal's writer gets a moment.
+  (void)hostLogWriter().written(500);
   const auto previous = serviceRunPreviousFilter();
   return previous ? previous(info) : EXCEPTION_CONTINUE_SEARCH;
 }

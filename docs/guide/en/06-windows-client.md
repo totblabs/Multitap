@@ -290,6 +290,9 @@ Hold a file on the desktop, leave the window and let go over a folder, the Windo
 Files are sent after you let go. Go back into the window and the drag continues on the desktop; press **Esc** to cancel.
 This needs the file permission for desktop → PC. With one monitor in full screen there is nowhere to go: switch to a window, or use copy and paste.
 
+With two desktops open side by side, you can also drag files straight from one window into the other.
+The desktop they leave needs the file permission for desktop → PC, the one that takes them the one for PC → desktop. The files are not stored on your PC; keep both windows open until they have arrived.
+
 ### Shared folders
 
 1. In **Folders and USB** on the toolbar, open the **Shared folders** tab.
@@ -361,7 +364,7 @@ Change the app settings with **⚙** (Settings) at the top of the desktop list.
 
 With no keyboard, mouse or gamepad input for 30 minutes, you are signed out automatically and the connection is closed.
 A warning appears 1 minute before; click **Keep using** to stay.
-The time left and the **Auto sign-out** switch are at the top of the desktop list. Turned off, you stay signed in this time; it is on again the next time you sign in.
-In a narrow window only the time left is shown. Click it for the switch.
+The time left and the **Auto sign-out** switch are at the top of the desktop list. Turned off, you stay signed in this time; it is on again the next time you sign in. When you come back after the notice of the last minute, a **Turn off** button is in its place for ten seconds, in the window of a desktop too.
+In a narrow window it is on a line of its own below the buttons.
 
 [Guide contents](README.md)

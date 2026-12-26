@@ -20,10 +20,17 @@
 ///  1. the hardware path, until it has [DecodePathRule.enoughSeconds] of
 ///     fast stream on record;
 ///  2. the hardware path while it keeps up: a picture is ready within one
-///     picture's time in all but a [DecodePathRule.behindShare] of that time;
+///     picture's time in all but a [DecodePathRule.behindShare] of that time,
+///     and on average within [DecodePathRule.soonMs];
 ///  3. otherwise the CPU path, to measure it;
 ///  4. then the CPU path if it is clearly sooner and has room, else the
 ///     hardware path.
+///
+/// One picture's time alone let slow graphics pass (field 2026-12-26, the
+/// integrated graphics of the PC above at 58 pictures a second and at 100): a
+/// picture took 16-20 ms and 8 ms on the hardware path, both just within its
+/// time, and 2-4.7 ms on the CPU path. Over all records the PC with a card is
+/// at 4.7 ms (nine in ten under 6 ms) and the integrated graphics at 13.7 ms.
 ///
 /// The share of pictures shown is deliberately not the measure: it follows
 /// how pictures arrive (bursts) as much as the path, and it ranked the NVIDIA
@@ -117,13 +124,14 @@ enum DecodePathReason {
   /// The hardware path keeps up.
   hardwareKeepsUp(2),
 
-  /// The hardware path falls behind; the CPU path is being measured.
+  /// The hardware path falls behind or is late; the CPU path is being
+  /// measured.
   cpuMeasuring(3),
 
   /// The CPU path is sooner here.
   cpuSooner(4),
 
-  /// The hardware path falls behind, and the CPU path is no better.
+  /// The hardware path falls behind or is late, and the CPU path is no better.
   hardwareStill(5),
 
   /// The graphics adapter is not known, so nothing is measured or remembered.
@@ -156,6 +164,10 @@ class DecodePathRule {
   /// of its fast time.
   static const behindShare = 0.2;
 
+  /// And while a picture is ready this soon on average: later, every movement
+  /// is seen later, also where the stream is slow enough to keep up with.
+  static const soonMs = 7.0;
+
   /// The CPU path is taken when its delay is at most this share of the
   /// hardware path's and it was busy in less than [overloadedShare].
   static const soonerShare = 0.75, overloadedShare = 0.1;
@@ -167,13 +179,13 @@ class DecodePathRule {
     if (hardware.seconds < enoughSeconds) {
       return DecodePathReason.hardwareUnmeasured;
     }
-    if (hardware.behindShare < behindShare) {
+    if (hardware.behindShare < behindShare && hardware.delayMs <= soonMs) {
       return DecodePathReason.hardwareKeepsUp;
     }
     if (cpu.seconds < enoughSeconds) return DecodePathReason.cpuMeasuring;
     final sooner =
         cpu.busyShare < overloadedShare &&
-        cpu.behindShare < hardware.behindShare &&
+        cpu.behindShare <= hardware.behindShare &&
         cpu.delayMs <= hardware.delayMs * soonerShare;
     return sooner ? DecodePathReason.cpuSooner : DecodePathReason.hardwareStill;
   }
