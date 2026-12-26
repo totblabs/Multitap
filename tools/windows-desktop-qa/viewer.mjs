@@ -46,7 +46,7 @@ class Stream {
     return new Promise((done, fail) => {
       const ws = this.ws = new WebSocket(this.answer.webSocketUrl, { headers: { Authorization: 'Bearer ' + token, ...(this.resume ? { 'X-Multitap-Resume': this.resume } : {}) }, perMessageDeflate: false });
       ws.once('open', () => done(Math.round(now() - began))); ws.on('error', error => { this.error = String(error.message ?? error); fail(error); });
-      ws.on('close', (code, reason) => { if (this.ws === ws) this.closed = { code, reason: String(reason) }; });
+      ws.on('close', (code, reason) => { if (this.ws === ws) this.closed = { code, reason: String(reason), at: Math.round(now()) }; });
       ws.on('message', (data, binary) => binary ? this.media(data) : this.told(JSON.parse(data)));
     });
   }

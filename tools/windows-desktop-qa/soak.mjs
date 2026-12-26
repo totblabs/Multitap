@@ -70,7 +70,7 @@ const actions = {
         await until('session.resumed', 40_000, () => both.live() && (both.resumed ?? 0) > was); await keys; const back = Math.round(now() - from), waitMs = roll(4) * 50; await sleep(waitMs);
         const { infoMs } = await both.sizes(n % 2 ? [[1600, 900], [1280, 800]] : [[1280, 800], [1600, 900]]); rounds.push([back, waitMs, Math.round(infoMs)]); await sleep(1000 + roll(3000)); both.live();
       }
-    } catch (error) { last = true; throw Error(`round ${rounds.length + 1}: ${error.message}`); }
+    } catch (error) { last = true; throw Error(`round ${rounds.length + 1}: ${error.message}; ${JSON.stringify(both.messages.slice(-8))}`); }
     await both.stop(); await until('the session to be gone', 10_000, async () => (await state()).sessions.length === 0); stream = await start(); return { rounds, firstPictureMs: both.firstPictureMs };
   }],
   // What the list says of the desktop in the four seconds after its stream is ended, read every 25 ms. The apps decide
@@ -114,7 +114,7 @@ console.log(`soak: ${minutes} minutes, seed ${seed}${only.length ? `, only ${onl
 let nextLine = now() + 600_000, nextInput = now() + 600_000;
 while (now() < end) {
   const name = draw[roll(draw.length)], at = now(), row = { at: new Date().toISOString(), name, ok: true };
-  try { row.value = await actions[name][1](); } catch (error) { row.ok = false; row.error = String(error.message ?? error).slice(0, 500); row.closed = stream.closed; row.messages = stream.messages.slice(-8); }
+  try { row.value = await actions[name][1](); } catch (error) { row.ok = false; row.error = String(error.message ?? error).slice(0, 1200); row.closed = stream.closed; row.messages = stream.messages.slice(-8); }
   row.ms = Math.round(now() - at); note(row); if (last) break;
   if (!row.ok) { // Not tried again: the next action starts from a new connection.
     try { stream.ws?.terminate(); await sleep(2000); await until('the session to be gone', 60_000, async () => (await state()).sessions.length === 0, 500).catch(() => act('cut')); stream = await start(); }
