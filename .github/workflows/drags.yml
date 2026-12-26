@@ -20,7 +20,7 @@ jobs:
           gh release download dev-drags --repo "$GITHUB_REPOSITORY" --pattern app.zip --dir swap
           gh release download v1.2.111 --repo "$GITHUB_REPOSITORY" --pattern 'Multitap-Host-*.exe' --dir installer
           gh release download v1.2.111 --repo "$GITHUB_REPOSITORY" --pattern 'Multitap-[0-9]*-windows-x64.exe' --dir installer/app
-          (cd swap && for z in *.zip; do mkdir ${z%.zip} && unzip -q $z -d ${z%.zip} && rm $z; done); ls -R swap | head -40
+          (cd swap && for z in *.zip; do mkdir ${z%.zip} && { unzip -q $z -d ${z%.zip} || [ $? -eq 1 ]; } && rm $z; done); ls -R swap | head -40
           mkdir all && mv swap installer all/
       - uses: actions/upload-artifact@v4
         with:
