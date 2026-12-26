@@ -10,6 +10,7 @@
 #include "change_watch.hpp"
 #include "pull.hpp"
 #include "pending_clipboard.hpp"
+#include "drag_out.h"
 #include <atomic>
 #include <vector>
 
@@ -71,7 +72,8 @@ class ClientClipboardState {
   // Paste-pull. Pull: data (pullData), end (pullEnd) and failure (pullFail) of a range, pullShutdown, and the on-paste revision's pullAbort
   // (the user cancelled: blocked renders and the streams of the paste end), pullSupersede (a newer copy: blocked renders end) and pullRetire
   // (the peer withdrew an offer: its readers fail); any thread. Of dropped files (file-drop-v1): keepDrop {offerId, token} makes them an
-  // offer, releaseDrop {offerId} ends it.
+  // offer, releaseDrop {offerId} ends it. Of files dragged out of the picture (file-drag-v1): keepDrag {offerId, prefetchDepth, desktop}
+  // makes the offer DragOffer gives to the drag, releaseDrag {offerId} ends it.
   void Pull(const std::string& method, const flutter::EncodableMap& arguments);
   // pullOpen / pullRead / pullDigest / pullClose: reading an offered file for the peer's paste; any thread, one at a time.
   // manifestWalk: the list of a deferred copy; any thread, beside the others and beside each other.
@@ -82,6 +84,8 @@ class ClientClipboardState {
   // Files dropped on the picture (file-drop-v1): kept until the session says which offer they are (keepDrop), the latest few. Returns
   // what the session names them by; the paths themselves never leave this process's native side. Any thread.
   int64_t HoldDrop(std::vector<std::filesystem::path> paths);
+  // The files being dragged out of the picture as `offerId` (keepDrag); without an offer when they are gone. Any thread.
+  DragOutOffer DragOffer(const std::string& owner, const std::string& offerId);
   void SetOwnSequenceSink(std::atomic<DWORD>* sink);
   // Whether the application window is in front: a small file offer of the peer refuses CF_HDROP meanwhile (PullOptions::refuseHdrop).
   void SetInFront(std::function<bool()> inFront);
@@ -106,7 +110,7 @@ class ClientClipboardState {
 class ClientClipboardChannel {
  public:
   static constexpr UINT completed_message = WM_APP + 181;
-  static constexpr UINT pull_message = WM_APP + 182;
+  static constexpr UINT pull_message = WM_APP + 195;
   // state_access and state_parent are for tests (an in-memory clipboard); the application passes neither.
   explicit ClientClipboardChannel(HWND reply_window, clipboard::ChangeWatchAccess access = {},
       std::function<bool()> foreground = {}, ClientClipboardAccess state_access = {},
@@ -126,6 +130,8 @@ class ClientClipboardChannel {
   void DeliverPullEvents();
   // See ClientClipboardState::HoldDrop.
   int64_t HoldDrop(std::vector<std::filesystem::path> paths);
+  // See ClientClipboardState::DragOffer.
+  DragOutOffer DragOffer(const std::string& owner, const std::string& offerId);
  private:
   struct State; std::unique_ptr<State> state_;
 };

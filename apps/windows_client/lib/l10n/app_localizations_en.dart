@@ -766,9 +766,6 @@ class AppLocalizationsEn extends AppLocalizations {
   }
 
   @override
-  String get idleAutoSignOut => 'Idle auto sign-out';
-
-  @override
   String get serverSetupNeeded => 'Server setup needed';
 
   @override
@@ -10575,7 +10572,7 @@ class AppLocalizationsEn extends AppLocalizations {
 
   @override
   String get signsYouOutMultitapWhen =>
-      'Signs you out of Multitap when there\'s no keyboard, mouse or touch input.';
+      'Signs you out of Multitap when there\'s no keyboard, mouse or touch input. Turn it off to stay signed in this time.';
 
   @override
   String get cantCheckServerSetting => 'Can\'t check the server setting.';
@@ -10584,7 +10581,8 @@ class AppLocalizationsEn extends AppLocalizations {
   String get changingSetting => 'Changing the setting.';
 
   @override
-  String get youStaySignedWithoutInput2 => 'You stay signed in without input.';
+  String get youStaySignedWithoutInput2 =>
+      'This time you stay signed in without input.';
 
   @override
   String get checkingTimeLeft => 'Checking the time left.';

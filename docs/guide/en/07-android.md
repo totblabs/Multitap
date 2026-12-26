@@ -294,9 +294,13 @@ Change the app settings with **⚙** (Settings) at the top of your desktop list.
 | Item | What it does |
 | --- | --- |
 | **Language** | Choose **Auto**, **한국어** or **English**. **Auto** follows the device's system language. |
-| **Auto sign-out** | Turns auto sign-out on or off for the current sign-in. With no input for 30 minutes you are signed out, with a warning 1 minute before. |
 | **Two-step verification** | Also asks for an authenticator app code when you sign in. |
 | **Change password** | Changes your Multitap sign-in password. |
+
+### Auto sign-out
+
+With no input for 30 minutes you are signed out, with a warning 1 minute before.
+Tap the time left at the top of the desktop list (for example **29:43**) for the **Auto sign-out** switch. Turned off, you stay signed in this time; it is on again the next time you sign in.
 
 ## Android TV
 

@@ -172,7 +172,11 @@ function Wait-Calm {
 }
 # The machine's own console can lie over an app that the setup opened: clicks and keys would go there.
 # So can Windows' own note about this machine's paging file.
-function Clear-View { Get-Process SystemProperties* -ErrorAction SilentlyContinue | Stop-Process -Force; Get-Process WindowsTerminal, conhost, OpenConsole -ErrorAction SilentlyContinue | ForEach-Object { foreach ($w in [ProbeView]::Windows($_.Id)) { [void][ProbeView]::ShowWindow($w.Key, 6) } }; Start-Sleep -Milliseconds 500 }
+function Clear-View {
+  # A console window belongs to its program, not to conhost, when Windows is asked: every one of them by its class.
+  [Windows.Automation.AutomationElement]::RootElement.FindAll([Windows.Automation.TreeScope]::Children, (New-Object Windows.Automation.PropertyCondition ([Windows.Automation.AutomationElement]::ClassNameProperty), 'ConsoleWindowClass')) | ForEach-Object { [void][ProbeView]::ShowWindow([IntPtr]$_.Current.NativeWindowHandle, 6) }
+  Get-Process SystemProperties* -ErrorAction SilentlyContinue | Stop-Process -Force; Get-Process WindowsTerminal, conhost, OpenConsole -ErrorAction SilentlyContinue | ForEach-Object { foreach ($w in [ProbeView]::Windows($_.Id)) { [void][ProbeView]::ShowWindow($w.Key, 6) } }; Start-Sleep -Milliseconds 500
+}
 Add-Type -Name ProbeFront -Namespace '' -MemberDefinition '[DllImport("user32.dll")] public static extern IntPtr GetForegroundWindow(); [DllImport("user32.dll")] public static extern uint GetWindowThreadProcessId(IntPtr window, out int id);' -ErrorAction SilentlyContinue
 function Front { $w = [ProbeFront]::GetForegroundWindow(); $id = 0; [void][ProbeFront]::GetWindowThreadProcessId($w, [ref]$id); "$((Get-Process -Id $id -ErrorAction SilentlyContinue).ProcessName) ($id)" }
 function Sign-In {
@@ -195,6 +199,11 @@ function Test-Icons {
   $icon = Join-Path ([Environment]::GetFolderPath($(if ($ordinary) { 'CommonDesktopDirectory' } else { 'Desktop' }))) 'Multitap.lnk'; if (($new -or -not $ordinary) -and (Link-Target $icon) -ne $app) { throw "$icon opens $(Link-Target $icon)" }
   $menu = Join-Path ([Environment]::GetFolderPath('CommonPrograms')) 'Multitap.lnk'; if ($new -and (Link-Target $menu) -ne $app) { throw "$menu opens $(Link-Target $menu)" }; $icon
 }
+# The server's address, on the app's first screen.
+function Give-Address {
+  if (-not @(Fields)) { $null = Click-Words $apps 'Server setup needed' 5 }; Type-Into 0 $origin; $null = Click-Words $apps '^Test connection$' 10; $null = Click-Words $apps '^Use HTTP for this address$' 15
+  $said = Wait-For 'the answer of the server' 20 { Find-Words $apps '^Connection (OK|confirmed)' }; $words = $said.Current.Name; $null = Click-Words $apps '^Save$' 10; $words
+}
 # The first start, the server's address and the sign-in.
 function First-Use {
   App-Step 'open' {
@@ -206,9 +215,17 @@ function First-Use {
     $null = Wait-For 'the first screen' 40 { Find-Words $apps 'Server setup needed' }; $took = [int]((Get-Date) - $at).TotalMilliseconds
     [ordered]@{ ms = $took; account = (Get-Process Multitap -IncludeUserName | Select-Object -First 1).UserName; files = App-Data }
   } -Needed
-  App-Step 'address' {
-    if (-not @(Fields)) { $null = Click-Words $apps 'Server setup needed' 5 }; Type-Into 0 $origin; $null = Click-Words $apps '^Test connection$' 10; $null = Click-Words $apps '^Use HTTP for this address$' 15
-    $said = Wait-For 'the answer of the server' 20 { Find-Words $apps '^Connection (OK|confirmed)' }; $words = $said.Current.Name; $null = Click-Words $apps '^Save$' 10; $words
-  } -Needed
+  App-Step 'address' { Give-Address } -Needed
   App-Step 'signIn' { Sign-In; $at = Get-Date; $null = Wait-For 'the desktop list' 30 { Find-Words $apps 'Probe desktop' }; [int]((Get-Date) - $at).TotalMilliseconds } -Needed
+  App-Step 'autoSignOut' {
+    if ([version]((Get-Item $app).VersionInfo.ProductVersion -replace '\+.*') -lt [version]'1.1.99') { return 'from 1.1.99' }
+    # On the first screen: by name with its switch, or in a narrow window the time left, which opens the switch.
+    $switch = { foreach ($id in App-Ids) { $of = New-Object Windows.Automation.PropertyCondition ([Windows.Automation.AutomationElement]::ProcessIdProperty), $id
+        foreach ($w in [Windows.Automation.AutomationElement]::RootElement.FindAll([Windows.Automation.TreeScope]::Children, $of)) { $w.FindAll([Windows.Automation.TreeScope]::Descendants, (New-Object Windows.Automation.PropertyCondition ([Windows.Automation.AutomationElement]::NameProperty), 'Auto sign-out')) | Where-Object { $p = $null; $_.TryGetCurrentPattern([Windows.Automation.TogglePattern]::Pattern, [ref]$p) } | Select-Object -First 1 } } }
+    $null = Wait-For 'the time left' 10 { Find-Words $apps '^Auto sign-out in \d+:\d\d' }; $narrow = -not (& $switch); if ($narrow) { $null = Click-Words $apps '^Auto sign-out in \d+:\d\d' 5 }
+    $r = (Wait-For 'the switch' 5 $switch).Current.BoundingRectangle; $x = [int]($r.X + $r.Width / 2); $y = [int]($r.Y + $r.Height / 2); $at = Get-Date
+    Click $x $y; $null = Wait-For 'auto sign-out off' 10 { Find-Words $apps '^Auto sign-out off' }; $ms = [int]((Get-Date) - $at).TotalMilliseconds; Save-Screen 'auto-sign-out-off'
+    Click $x $y; $null = Wait-For 'auto sign-out on again' 10 { Find-Words $apps '^Auto sign-out in \d+:\d\d' }; if ($narrow) { [Probe.Keys]::Press(27, 0); Start-Sleep -Milliseconds 500 }
+    [ordered]@{ narrow = $narrow; offMs = $ms; switch = "$($r.Width)x$($r.Height)" }
+  }
 }

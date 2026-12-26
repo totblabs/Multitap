@@ -20,6 +20,10 @@ abstract final class HeaderControl {
   /// only: the update button loses its label and the account its name.
   static const compactWidth = 600.0;
 
+  /// From this width on there is room for auto sign-out by name with its
+  /// switch, beside both update buttons and a long account name.
+  static const idleSwitchWidth = 1000.0;
+
   static OutlinedBorder get shape =>
       RoundedRectangleBorder(borderRadius: BorderRadius.circular(radius));
 
@@ -242,15 +246,13 @@ class WorkspaceHeader extends StatelessWidget {
               ),
               const SizedBox(width: HeaderControl.gap),
               if (sessionAccess != null && !isDemo) ...[
-                SessionIdleBadge(
+                SessionIdleHeader(
                   activity: sessionAccess!,
-                  compact: true,
-                  flat: true,
+                  wide: width >= HeaderControl.idleSwitchWidth,
                 ),
                 const SizedBox(width: HeaderControl.gap),
               ],
-              // 설정: right of the timer, left of the
-              // account button.
+              // 설정: right of auto sign-out, left of the account button.
               IconButton(
                 key: const Key('open-app-settings'),
                 tooltip: l10n.settings,
@@ -258,7 +260,6 @@ class WorkspaceHeader extends StatelessWidget {
                   showAppSettings(
                     context,
                     touch: false,
-                    sessionAccess: isDemo ? null : sessionAccess,
                     onManageMfa: onManageMfa,
                     onChangePassword: onChangePassword,
                   ),

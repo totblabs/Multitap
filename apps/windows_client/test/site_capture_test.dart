@@ -34,6 +34,7 @@ import 'package:multitap_client/android/android_touch.dart';
 import 'package:multitap_client/android/android_updates.dart';
 import 'package:multitap_client/app.dart';
 import 'package:multitap_client/data/appearance_settings.dart';
+import 'package:multitap_client/data/session_activity.dart';
 import 'package:multitap_client/data/broker_api.dart';
 import 'package:multitap_client/data/broker_probe.dart';
 import 'package:multitap_client/data/desktop_previews.dart';
@@ -379,9 +380,38 @@ class _Previews implements DesktopPreviewSource {
   }
 }
 
+/// Signed in with auto sign-out on, 29:43 left.
+class _Idle extends SessionActivity {
+  @override
+  bool get idleSupported => true;
+  @override
+  bool get idleEnabled => true;
+  @override
+  bool get canChangeIdle => true;
+  @override
+  Duration? get remaining => const Duration(minutes: 29, seconds: 43);
+}
+
 class _AndroidBroker extends FakeBroker implements DesktopPreviewBrokerApi {
   _AndroidBroker(super.inventory, this.pictures);
   final Map<String, Uint8List> pictures;
+  @override
+  Future<BrokerSession> login(String username, String password) async {
+    final base = await super.login(username, password), now = DateTime.now();
+    return BrokerSession(
+      token: base.token,
+      expiresAt: base.expiresAt,
+      username: base.username,
+      pcSessionPolicy: base.pcSessionPolicy,
+      sessionAccess: SessionAccess(
+        serverTime: now,
+        idleTimeout: const Duration(minutes: 30),
+        warning: const Duration(minutes: 1),
+        idleDeadline: now.add(const Duration(minutes: 29, seconds: 43)),
+      ),
+    );
+  }
+
   @override
   bool previewOffered(String token, String desktopId) =>
       pictures.containsKey(desktopId);
@@ -744,6 +774,8 @@ void main() {
       await _fonts(t);
       debugDisableShadows = false;
       addTearDown(t.view.reset);
+      final idle = _Idle();
+      addTearDown(idle.dispose);
       final pictures = await t.runAsync(
         () async => {
           'pve-101': await _picture(0),
@@ -796,6 +828,8 @@ void main() {
                   onRefresh: () {},
                   displayName: 'alice',
                   serverOrigin: _origin.toString(),
+                  sessionAccess: idle,
+                  onChangePassword: (_, _, _) async {},
                   machines: _machines(lang),
                   localMonitors: 2,
                   launcherMemory: SessionLauncherMemory(),

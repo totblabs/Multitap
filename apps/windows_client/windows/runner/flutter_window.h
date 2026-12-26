@@ -31,6 +31,7 @@
 #include "transfer_notice.h"
 #include "paste_target.h"
 #include "file_drop_target.h"
+#include "drag_out.h"
 #include "drive_channel.h"
 #include "usb_capture.h"
 #include "product_update_task.hpp"
@@ -238,6 +239,8 @@ class FlutterWindow : public Win32Window, private multitap::tray::Delegate {
   // file-drop-v1: files dragged onto the picture; the target exists while a desktop is shown in this window (file_drop_target.h).
   void ConfigureFileDrop();
   std::shared_ptr<multitap::FileDropTarget> file_drop_;
+  // file-drag-v1: files dragged out of the picture (drag_out.h), over the same channel and as long as the target.
+  std::unique_ptr<multitap::DragOut> drag_out_;
   std::unique_ptr<flutter::MethodChannel<flutter::EncodableValue>> file_drop_channel_;
   // drive-v1: folders shared with a streaming VM (drive_channel.h).
   std::unique_ptr<multitap::ClientDriveChannel> drive_worker_;

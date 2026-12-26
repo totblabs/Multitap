@@ -3,9 +3,12 @@
 // lives in a private temporary folder with a substituted clock; the workers are
 // this executable's own children (exit codes set with ExitProcess, no real crash,
 // so no error report appears); the crash filter is called with a made-up record.
+// And how the service's own process ends (service_end.hpp).
 #include "host_diagnostics.hpp"
 #include "process_exit_record.hpp"
+#include "service_end.hpp"
 #include <iostream>
+#include <thread>
 
 using namespace host;
 namespace {
@@ -114,6 +117,25 @@ void workerExits() {
   require(ended.observed && !ended.ownExit && !sessionWorkerExit(ended, false) && !workerCrashExit(ended), "A worker the Host ended was recorded as unexpected");
 }
 
+// A global object of this program: an ordinary return from main destroys it, and this one says so by the exit code.
+struct Global { bool armed = false; ~Global() { if (armed) TerminateProcess(GetCurrentProcess(), 77); } } global;
+// The child: another thread is serviceMain, which has said "stopped" and still lets go of something for `holdMs`.
+int endingChild(DWORD holdMs, bool plain) {
+  global.armed = true;
+  HANDLE stopped = CreateEventW(nullptr, TRUE, FALSE, nullptr);
+  std::thread([=] { { ServiceEnd::Main leaving(serviceEnd); SetEvent(stopped); Sleep(holdMs); } Sleep(60000); }).detach();
+  WaitForSingleObject(stopped, 5000);
+  if (plain) return 0;
+  serviceEnd.process(1000);
+}
+void serviceEnds() {
+  require(runChild(L"ending 100 plain", 30000).code == 77, "The child's global object was not destroyed by an ordinary return: this test proves nothing");
+  const auto waited = runChild(L"ending 500 ended", 30000);
+  require(waited.ownExit && waited.code == 0 && waited.runMs >= 500 && waited.runMs < 1500, "The process did not wait for serviceMain, or destroyed its global objects (" + std::to_string(waited.code) + ", " + std::to_string(waited.runMs) + " ms)");
+  const auto held = runChild(L"ending 30000 ended", 30000);
+  require(held.ownExit && held.code == 0 && held.runMs >= 1000 && held.runMs < 5000, "A serviceMain that does not return held the process, or its global objects were destroyed (" + std::to_string(held.code) + ", " + std::to_string(held.runMs) + " ms)");
+}
+
 void recordAndReport() {
   std::vector<std::string> rows;
   const auto sink = [&](auto values) {
@@ -141,6 +163,7 @@ void recordAndReport() {
 int wmain(int argc, wchar_t** argv) {
   if (argc >= 3 && std::wstring(argv[1]) == L"--child") {
     if (std::wstring(argv[2]) == L"linger") { Sleep(15000); return 0; }
+    if (argc == 5 && std::wstring(argv[2]) == L"ending") return endingChild(DWORD(_wtoi(argv[3])), std::wstring(argv[4]) == L"plain");
     if (argc == 5 && std::wstring(argv[2]) == L"exit") { Sleep(DWORD(_wtoi(argv[3]))); ExitProcess(UINT(wcstoul(argv[4], nullptr, 16))); }
     return 2;
   }
@@ -148,7 +171,7 @@ int wmain(int argc, wchar_t** argv) {
   std::filesystem::create_directories(folder);
   struct Remove { std::filesystem::path path; ~Remove() { std::error_code ignored; std::filesystem::remove_all(path, ignored); } } remove{folder};
   int failures = 0;
-  const std::pair<const char*, std::function<void()>> parts[] = {{"previous run", previousRunDecisions}, {"marker", [&] { markerLifecycle(folder); }}, {"worker exits", workerExits}, {"record and report", recordAndReport}};
+  const std::pair<const char*, std::function<void()>> parts[] = {{"previous run", previousRunDecisions}, {"marker", [&] { markerLifecycle(folder); }}, {"worker exits", workerExits}, {"service end", serviceEnds}, {"record and report", recordAndReport}};
   for (const auto& [name, part] : parts) { try { part(); } catch (const std::exception& error) { ++failures; std::cout << "FAIL " << name << ": " << error.what() << '\n'; } }
   std::cout << checks << " checks, " << failures << " failures\n";
   return failures ? 1 : 0;
