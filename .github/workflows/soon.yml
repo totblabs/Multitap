@@ -1,0 +1,62 @@
+name: Soon
+on:
+  push:
+    branches: ['soon-*']
+permissions: {}
+concurrency:
+  group: soon-${{ github.ref }}
+  cancel-in-progress: true
+jobs:
+  files:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions:
+      contents: write
+    steps:
+      - env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          mkdir -p all/swap/host all/installer
+          gh release download dev-host --repo "$GITHUB_REPOSITORY" --pattern host.zip --dir dl
+          gh release download v1.2.115 --repo "$GITHUB_REPOSITORY" --pattern 'Multitap-Host-*.exe' --dir all/installer
+          { unzip -q dl/host.zip -d all/swap/host || [ $? -eq 1 ]; }; ls -R all
+      - uses: actions/upload-artifact@v4
+        with:
+          name: files
+          path: all
+          retention-days: 1
+  soon:
+    needs: files
+    strategy:
+      fail-fast: false
+      matrix:
+        seed: [1, 2, 3]
+        host: [released, repaired]
+    runs-on: windows-2022
+    timeout-minutes: 110
+    permissions:
+      contents: read
+    env:
+      MULTITAP_THROWAWAY_MACHINE: 'yes'
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          name: files
+          path: .
+      - shell: pwsh
+        run: cd server; npm ci --ignore-scripts --no-audit --no-fund
+      - run: node tools/probes/second/patch.mjs
+      - if: matrix.host == 'released'
+        shell: pwsh
+        run: Remove-Item swap -Recurse -Force
+      - name: Soon
+        shell: powershell
+        run: |
+          & tools\windows-desktop-qa\run.ps1 -Installer (Get-ChildItem installer -Filter *.exe).FullName -Out desktop -SoakMinutes 60 -Seed ${{ matrix.seed }} -SoakOnly 'drag,size,cut,first'
+          exit $LASTEXITCODE
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: desktop-${{ matrix.host }}-${{ matrix.seed }}
+          path: desktop
