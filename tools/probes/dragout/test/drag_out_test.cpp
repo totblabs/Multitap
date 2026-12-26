@@ -12,6 +12,7 @@
 #include <wrl/client.h>
 #include <algorithm>
 #include <cstdlib>
+#include <cwchar>
 #include <filesystem>
 #include <fstream>
 #include <iostream>
@@ -829,7 +830,16 @@ void live(int explorers) {
     require(CreateProcessW(nullptr, line, nullptr, nullptr, FALSE, CREATE_NEW_CONSOLE, nullptr, nullptr, &start, &info), "no command window");
     CloseHandle(info.hThread);
     HWND window = nullptr;
-    const bool there = until([&] { window = FindWindowW(L"ConsoleWindowClass", nullptr); return window && IsWindowVisible(window) && GetWindowTextLengthW(window) > 0 && (window = FindWindowW(nullptr, L"drag-out-command")) != nullptr; }, 15000);
+    // (Windows may put a word before the name, for an administrator's window for one.)
+    const bool there = until([&] {
+      window = nullptr;
+      for (HWND next = nullptr; (next = FindWindowExW(nullptr, next, L"ConsoleWindowClass", nullptr)) != nullptr;) {
+        wchar_t name[200]{};
+        GetWindowTextW(next, name, 200);
+        if (IsWindowVisible(next) && std::wcsstr(name, L"drag-out-command")) window = next;
+      }
+      return window != nullptr;
+    }, 15000);
     // (It may take its place again once its program runs.)
     const bool placed = there && until([&] { SetWindowPos(window, HWND_TOPMOST, 640, 260, 500, 400, SWP_NOACTIVATE | SWP_SHOWWINDOW); Sleep(500); return WindowFromPoint(kOutside) == window; }, 15000);
     App app(folder);
