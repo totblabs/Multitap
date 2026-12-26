@@ -51,11 +51,11 @@ App-Step 'dragMake' {
   # The PC's folders belong to the person there.
   foreach ($name in 'file', 'folder', 'two', 'during', 'given', 'after') { $null = New-Item -ItemType Directory "$pc\$name" }; & icacls.exe $pc /grant '*S-1-5-32-545:(OI)(CI)M' /t | Out-Null; "$(@(Get-ChildItem $desk -Recurse -File).Count) files"
 } -Needed
-# One sign-in for an account: the app of this session ends, the one of the second signs in.
+# One sign-in for an account: the app of this session ends, and the one of the second takes its place.
 App-Step 'dragSecond' { App-Ids | ForEach-Object { Stop-Process -Id $_ -Force }; $null = Wait-For 'the app to end' 20 { -not (App-Ids) }; Start-Second (Join-Path $Out 'second') } -Needed
 App-Step 'dragSignIn' {
   In-Second { param($app) $null = Start-Process $app; $null = Wait-For 'the first screen' 60 { Find-Words $apps 'Server setup needed' }; Give-Address } @($app) 120
-  In-Second { Sign-In; $null = Wait-For 'the desktop list' 30 { Find-Words $apps 'Probe desktop' }; 'signed in' } @() 90
+  In-Second { Sign-In; $null = Click-Words $apps '^Sign out and sign in$' 15; $null = Wait-For 'the desktop list' 30 { Find-Words $apps 'Probe desktop' }; 'signed in' } @() 90
 } -Needed
 App-Step 'dragConnect' {
   $script:asked = Get-Date; In-Second { param($card) $null = Click-Words $apps $card 30; $null = Wait-For 'the question' 15 { Find-Words $apps '^Connect to Probe desktop' }; Click-Words $apps '^Connect$' 10 } @($card)
