@@ -1676,6 +1676,68 @@ void main() {
     },
   );
 
+  // Its handle says "(Esc)", but Escape only worked once a key had moved into
+  // the bar: opened with the mouse it stayed open (seen 12-26).
+  testWidgets('Escape folds a bar that was opened with the mouse', (
+    tester,
+  ) async {
+    final other = FocusNode();
+    addTearDown(other.dispose);
+    var captured = true;
+    late StateSetter update;
+    await tester.pumpWidget(
+      MaterialApp(
+        home: Scaffold(
+          body: StatefulBuilder(
+            builder: (_, setState) {
+              update = setState;
+              return Stack(
+                children: [
+                  Align(
+                    alignment: Alignment.bottomCenter,
+                    child: Focus(focusNode: other, child: const SizedBox.square(dimension: 8)),
+                  ),
+                  SessionToolbar(
+                    title: 'TESTER',
+                    inputCaptured: captured,
+                    onInteract: () {},
+                    actions: const [],
+                  ),
+                ],
+              );
+            },
+          ),
+        ),
+      ),
+    );
+    // The session lets go of the desktop's input a moment after the press.
+    await tester.tap(find.byKey(_handle), kind: PointerDeviceKind.mouse);
+    await tester.pump();
+    expect(find.byKey(_bar), findsOneWidget);
+    update(() => captured = false);
+    await tester.pump();
+    await tester.pump();
+    await tester.sendKeyEvent(LogicalKeyboardKey.escape);
+    await tester.pump();
+    expect(find.byKey(_bar), findsNothing);
+    // And at once when it had none.
+    await tester.tap(find.byKey(_handle), kind: PointerDeviceKind.mouse);
+    await tester.pump();
+    await tester.pump();
+    await tester.sendKeyEvent(LogicalKeyboardKey.escape);
+    await tester.pump();
+    expect(find.byKey(_bar), findsNothing);
+    // Something else that has the keys keeps them.
+    other.requestFocus();
+    await tester.pump();
+    await tester.tap(find.byKey(_handle), kind: PointerDeviceKind.mouse);
+    await tester.pump();
+    await tester.pump();
+    expect(find.byKey(_bar), findsOneWidget);
+    expect(other.hasFocus, isTrue);
+    await tester.pumpWidget(const SizedBox.shrink());
+  });
+
   testWidgets(
     'Keyboard focus and a native popup keep the bar open; Escape folds it',
     (tester) async {

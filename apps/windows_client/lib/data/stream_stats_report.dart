@@ -1,4 +1,5 @@
 import 'audio_stats.dart';
+import 'direct_picture_media.dart';
 import 'frame_watch.dart';
 import 'gamepad.dart';
 import 'host_loop_stats.dart';
@@ -133,6 +134,15 @@ const streamStatsFields = <String>{
   'rasterMaxUs',
   'frameSpanUs',
   'frameSpanMaxUs',
+  // direct-present-v1: pictures handed straight to Windows in this window
+  // (of those textureFps10 counts), the times that began, the times Flutter
+  // did not draw in time at the end of it; and why this window gave it up: the
+  // Windows code and the step (windows/runner/direct_picture.h).
+  'directFrames',
+  'directEntered',
+  'directLate',
+  'directFailure',
+  'directStep',
   // How the client renders: hardware GPU (false = WARP / basic render
   // driver), texture path (0 = CPU pixel buffer, 1 = GPU surface), the
   // composition rate Flutter paces frames at, client in a Remote Desktop session.
@@ -434,6 +444,7 @@ class StreamStatsSample {
     this.wlanAnswerMs,
     this.gpuPrepareMs,
     this.keyWaitMs,
+    this.direct,
     this.heldCallMs,
     this.heldCall,
     this.heldMessage,
@@ -525,6 +536,7 @@ class StreamStatsSample {
 
   /// Told in the reading they became known in (see RemoteSession).
   final int? wlanAnswerMs, gpuPrepareMs, keyWaitMs;
+  final DirectPictureTick? direct;
   final int? heldCallMs, heldCall, heldMessage;
 
   /// Where H.264 decodes (0 CPU, 1 hardware on the render adapter, 2 on
@@ -720,6 +732,7 @@ class StreamStatsWindow {
   var _queued = _Sum(), _skipped = _Sum(), _wlanScans = _Sum();
   var _showing = _Showing();
   var _wlanLinks = _Sum(), _wlanHops = _Sum(), _wlanRearms = _Sum();
+  var _directFrames = _Sum(), _directEntered = _Sum(), _directLate = _Sum();
   var _wlanNegDbm = _Max(), _wlanLinkMbps = _Min(), _wlanLocationMs = _Min();
   int? _wlanChannel, _wlanScanSet, _wlanLocation;
   var _wlanAnswer = _Max(), _gpuPrepare = _Max(), _keyWait = _Max();
@@ -793,6 +806,9 @@ class StreamStatsWindow {
     _wlanAnswer.add(sample.wlanAnswerMs?.toDouble());
     _gpuPrepare.add(sample.gpuPrepareMs?.toDouble());
     _keyWait.add(sample.keyWaitMs?.toDouble());
+    _directFrames.add(sample.direct?.frames);
+    _directEntered.add(sample.direct?.entered);
+    _directLate.add(sample.direct?.late);
     final heldMs = sample.heldCallMs;
     if (heldMs != null && heldMs > (_heldCallMs ?? -1)) {
       _heldCallMs = heldMs;
@@ -972,6 +988,11 @@ class StreamStatsWindow {
       'wlanAnswerMs': _wlanAnswer.scaled(1),
       'gpuPrepareMs': _gpuPrepare.scaled(1),
       'keyWaitMs': _keyWait.scaled(1),
+      'directFrames': _directFrames.value,
+      'directEntered': _directEntered.value,
+      'directLate': _directLate.value,
+      'directFailure': last.direct?.failure,
+      'directStep': last.direct?.step,
       'heldCallMs': _heldCallMs,
       'heldCall': _heldCall,
       'heldMessage': _heldMessage,
@@ -1051,6 +1072,9 @@ class StreamStatsWindow {
     _wlanLinks = _Sum();
     _wlanHops = _Sum();
     _wlanRearms = _Sum();
+    _directFrames = _Sum();
+    _directEntered = _Sum();
+    _directLate = _Sum();
     _wlanNegDbm = _Max();
     _wlanLinkMbps = _Min();
     _wlanLocationMs = _Min();

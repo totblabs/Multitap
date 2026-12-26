@@ -13,6 +13,7 @@ import 'data/desktop_thumbnails.dart';
 import 'data/appearance_settings.dart';
 import 'data/decode_settings.dart';
 import 'data/stream_observability.dart';
+import 'ui/direct_picture.dart';
 import 'ui/themed_app.dart';
 import 'ui/host_settings_screen.dart';
 import 'data/product_log.dart';
@@ -134,12 +135,14 @@ Future<void> main(List<String> arguments) async {
   }
   if (remoteWindow != null) {
     runApp(
-      ThemedApp(
-        appearance: appearance,
-        title: '${remoteWindow.name} · Multitap',
-        home: SessionWindow(
-          launch: remoteWindow,
-          preferences: FileLauncherMemory.windows(),
+      DirectPictureRoot(
+        child: ThemedApp(
+          appearance: appearance,
+          title: '${remoteWindow.name} · Multitap',
+          home: SessionWindow(
+            launch: remoteWindow,
+            preferences: FileLauncherMemory.windows(),
+          ),
         ),
       ),
     );

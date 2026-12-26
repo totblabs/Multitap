@@ -76,6 +76,82 @@ App-Step 'dragConnect' {
   In-Second { Click 700 620; Start-Sleep -Milliseconds 600 }; $map = try { Read-Map } catch { Tell-Drags 'dragConnect'; throw }
   [ordered]@{ app = $said; desktop = "$([ProbeDrag]::Width)x$([ProbeDrag]::Height)"; map = $map }
 } -Needed
+# Only when it is named: connects again and again (PROBE_AGAIN times), with the desktop back at two monitors before each, so that the app has
+# to change their number first. Once (12-26) the app stood still between that change and its connection.
+if ($env:PROBE_DRAGS -and 'connectAgain' -in $env:PROBE_DRAGS.Split(',')) { App-Step 'connectAgain' {
+  $times = [int]$(if ($env:PROBE_AGAIN) { $env:PROBE_AGAIN } else { 10 }); $ms = @()
+  foreach ($i in 1..$times) {
+    In-Second { [void][ProbeView]::PostMessage((Session-Window), 0x10, [IntPtr]::Zero, [IntPtr]::Zero); Start-Sleep 1; $null = Click-Words $apps '^Disconnect$' 10 }
+    $null = Wait-For "the end of the session ($i)" 15 { -not (Server-State).sessions }; $asked = Get-Date
+    $null = Wait-For "two monitors again ($i)" 60 { $a = Invoke-RestMethod -Method Post "$control/monitors?n=2"; if ($a.ok) { $a } else { Write-Host "       two monitors ($i): $($a | ConvertTo-Json -Compress -Depth 5)"; Start-Sleep 3 } }
+    # (The server takes ten changes a minute from one person.)
+    Start-Sleep -Milliseconds ([Math]::Max(1000, 6500 - ((Get-Date) - $asked).TotalMilliseconds)); $let = Get-Date
+    $null = In-Second { param($card, $file) foreach ($id in App-Ids) { foreach ($v in [ProbeView]::Windows($id)) { if ($v.Value -eq 'Multitap') { [void][ProbeView]::ShowWindow($v.Key, 9); [void][ProbeView]::SetForegroundWindow($v.Key) } } }; $null = Click-Words $apps $card 30
+      # No question: what stands there right then, and what the button was at that moment.
+      $asked = try { Wait-For 'the question' 2 { Find-Words $apps '^Connect to Probe desktop' } } catch { $null }
+      if (-not $asked) { $at = [Windows.Forms.Cursor]::Position; $b = New-Object Drawing.Bitmap 1600, 900; $g = [Drawing.Graphics]::FromImage($b); $g.CopyFromScreen(0, 0, 0, 0, $b.Size); $b.Save($file); $g.Dispose(); $b.Dispose(); throw "no question 2 s after the press at $($at.X),$($at.Y): $((Words | Select-Object -Skip 18) -join ' | ')" }
+      Click-Words $apps '^Connect$' 10 } @($card, (Join-Path $second.box "no-question-$i.png"))
+    $null = Wait-For "the stream ($i)" 30 { (Server-State).sessions | Where-Object { $_.attached -and $_.ready } }; $ms += [int]((Get-Date) - $let).TotalMilliseconds; Start-Sleep 2
+  }
+  [ordered]@{ times = $times; ms = $ms -join ' ' }
+} }
+# direct-present-v1: while nothing lies over the picture the app hands it straight to Windows (from 1.1.101). What is on the screen must be
+# the same as when Flutter draws it, the toolbar's folded handle included, without a moment of anything else when it changes over; and
+# what it saves: the processor time of the app and of its session's desktop, folded and with the bar open (then Flutter draws again).
+$direct = [version]((Get-Item $app).VersionInfo.ProductVersion -replace '\+.*') -ge [version]'1.1.101'
+# The test picture's four quarters, and how dark the handle's place in the middle above is, as the second session's screen shows them.
+function See-Picture([string]$name) {
+  $seen = In-Second { param($x, $y, $middle)
+    $b = New-Object Drawing.Bitmap 1100, 260; $g = [Drawing.Graphics]::FromImage($b); $g.CopyFromScreen(0, 0, 0, 0, $b.Size); $g.Dispose()
+    $said = foreach ($at in @(30, 30), @(170, 30), @(30, 130), @(170, 130)) { $p = $b.GetPixel($x + $at[0], $y + $at[1]); ($p.R -shr 7), ($p.G -shr 7), ($p.B -shr 7) -join '' }
+    $p = $b.GetPixel($x + $middle, $y + 6); $q = $b.GetPixel($x + $middle - 120, $y + 6); $b.Dispose(); [ordered]@{ quarters = $said -join ' '; handle = [int](($p.R + $p.G + $p.B) / 3); beside = [int](($q.R + $q.G + $q.B) / 3) }
+  } @($script:map.x, $script:map.y, [int]([ProbeDrag]::Width / 2))
+  if ($seen.quarters -ne '100 010 001 110') { throw "${name}: the quarters are $($seen.quarters)" }; $seen
+}
+# Processor time a second (ms) of the app and of the desktop of its session over some seconds.
+function Read-Cost([int]$seconds) {
+  $ids = @(App-Ids); $session = (Get-Process -Id $ids[0]).SessionId; $dwm = @(Get-Process dwm | Where-Object { $_.SessionId -eq $session })[0].Id
+  $sum = { param($of) (@($of | ForEach-Object { (Get-Process -Id $_).TotalProcessorTime.TotalMilliseconds }) | Measure-Object -Sum).Sum }
+  $a = & $sum $ids; $d = & $sum @($dwm); $at = Get-Date; Start-Sleep $seconds; $wall = ((Get-Date) - $at).TotalSeconds; [ordered]@{ app = [int](((& $sum $ids) - $a) / $wall); desktop = [int](((& $sum @($dwm)) - $d) / $wall) }
+}
+# Presses at a place (or a key) and looks at the red quarter all the while: how often it was read, and how often it was not red.
+function Change-Over([int[]]$press, [int]$key) {
+  In-Second { param($x, $y, $px, $py, $key)
+    $b = New-Object Drawing.Bitmap 1, 1; $g = [Drawing.Graphics]::FromImage($b); $clock = [Diagnostics.Stopwatch]::StartNew(); $read = 0; $wrong = @(); $done = $false
+    while ($clock.ElapsedMilliseconds -lt 2500) {
+      if (-not $done -and $clock.ElapsedMilliseconds -gt 300) { $done = $true; if ($key) { [Probe.Keys]::Press($key, 0) } else { Click $px $py } }
+      $g.CopyFromScreen($x + 30, $y + 30, 0, 0, $b.Size); $p = $b.GetPixel(0, 0); $read++; if ($p.R -lt 150 -or $p.G -gt 100 -or $p.B -gt 100) { $wrong += "$($clock.ElapsedMilliseconds) ms $($p.R),$($p.G),$($p.B)" }
+    }
+    $g.Dispose(); $b.Dispose(); [ordered]@{ read = $read; wrong = $wrong.Count; first = @($wrong | Select-Object -First 3) -join '; ' }
+  } @($script:map.x, $script:map.y, $press[0], $press[1], $key)
+}
+if ($direct) { Drag-Step 'directPicture' {
+  $since = Get-Date; $middle = @(($script:map.x + 492), ($script:map.y + 6)); In-Second { [ProbeDrag]::Move(700, 640) }; Start-Sleep 3; $folded = See-Picture 'direct-folded'; $straight = Read-Cost 8
+  $row = Wait-For 'pictures that went straight' 40 { App-Rows $since | Where-Object { $_.values.directFrames -gt 0 } | Select-Object -Last 1 }
+  $open = Change-Over $middle 0; $bar = See-Picture 'direct-bar'; $flutter = Read-Cost 8; $shut = Change-Over $middle 27; In-Second { [ProbeDrag]::Move(700, 640) }; Start-Sleep 2; $again = See-Picture 'direct-again'; $straight2 = Read-Cost 8
+  # The bar took the input from the desktop; a click into the picture (its bare part) gives it back.
+  In-Second { Click 700 620; Start-Sleep -Milliseconds 600 }
+  $said = [ordered]@{ directFrames = $row.values.directFrames; decodeFps10 = $row.values.decodeFps10; path = $row.values.texturePath; entered = $row.values.directEntered; late = $row.values.directLate; failure = $row.values.directFailure; handle = "$($folded.handle)/$($folded.beside)"; bar = "$($bar.handle)/$($bar.beside)"; again = "$($again.handle)/$($again.beside)"; straight = $straight; flutter = $flutter; straight2 = $straight2; open = $open; shut = $shut }
+  if ($folded.handle -gt $folded.beside - 40 -or $again.handle -gt $again.beside - 40) { throw "the handle is not over the picture: $($said | ConvertTo-Json -Compress -Depth 5)" }
+  if ($open.wrong -or $shut.wrong) { throw "the picture blinked: $($said | ConvertTo-Json -Compress -Depth 5)" }; $said
+} }
+# The same over what a person does with the window: moved, larger, over the whole screen, away and back, and as it was.
+if ($direct) { Drag-Step 'directWindow' {
+  $since = Get-Date; $said = [ordered]@{}
+  $place = { param($x, $y, $w, $h) $v = Session-Window; [void][ProbeView]::ShowWindow($v, 9); [void][ProbeView]::SetWindowPos($v, [IntPtr]::Zero, $x, $y, $w, $h, 0x44) }
+  # (Over the whole screen the app sends the mouse again after a click, as it does after connecting.)
+  $look = { param($name) Start-Sleep 3; In-Second { Click 700 620; Start-Sleep -Milliseconds 600 }; $null = Read-Map; Start-Sleep 1; $seen = See-Picture $name; $said[$name] = "$([ProbeDrag]::Width)x$([ProbeDrag]::Height) at $($script:map.x),$($script:map.y) $($seen.handle)/$($seen.beside)"; if ($seen.handle -gt $seen.beside - 40) { throw "${name}: the handle is not over the picture: $($said | ConvertTo-Json -Compress)" } }
+  In-Second $place @(60, 40, 1000, 760); & $look 'moved'
+  In-Second $place @(0, 0, 1300, 840); $null = Wait-For 'the desktop in the larger size' 30 { [ProbeDrag]::Width -gt 1200 }; & $look 'larger'
+  In-Second { [void][ProbeView]::ShowWindow((Session-Window), 3) }; $null = Wait-For 'the desktop over the whole screen' 30 { [ProbeDrag]::Width -gt 1500 }; & $look 'whole'
+  In-Second { $v = Session-Window; [void][ProbeView]::ShowWindow($v, 6); Start-Sleep 3; [void][ProbeView]::ShowWindow($v, 9); [void][ProbeView]::SetForegroundWindow($v) }; & $look 'back'
+  In-Second $place @(0, 0, 1000, 760); In-Second $place @(0, 0, 1000, 760); $null = Wait-For 'the desktop in the first size' 30 { [ProbeDrag]::Width -lt 1010 }; & $look 'first'
+  $script:source = Open-Folder $desk 250 0 ([ProbeDrag]::Width - 250) ([int]([ProbeDrag]::Height * 0.55)); Start-Sleep 1
+  # Each change of the size gives the picture to Flutter and takes it again.
+  $sum = { param($name) (@(App-Rows $since) | ForEach-Object { $_.values.$name } | Measure-Object -Sum).Sum }
+  $null = Wait-For 'the pictures that went straight again' 60 { (& $sum 'directEntered') -ge 3 -and (App-Rows $since | Select-Object -Last 1).values.directFrames -gt 0 }; $said.entered = & $sum 'directEntered'; $said.late = & $sum 'directLate'
+  $failed = @(App-Rows $since | Where-Object { $_.values.directFailure }); if ($failed.Count) { throw "it was given up: $($failed[0].values.directFailure) at $($failed[0].values.directStep): $($said | ConvertTo-Json -Compress)" }; $said
+} }
 Drag-Step 'dragFile' {
   [Windows.Forms.Clipboard]::SetText('what was copied before'); Start-Sleep 2; $to = Folder-Free "$pc\file"; Drag-To (Item-Place $script:source 'one.txt') $to 'drag-file'; $said = Host-Found 1
   $said.thereMs = Wait-There "$desk\one.txt" "$pc\file\one.txt" 20; Need-Free; if (@(Get-ChildItem "$pc\file").Count -ne 1) { throw "in the folder: $((Get-ChildItem "$pc\file").Name -join ', ')" }; if (-not (Test-Path "$desk\one.txt")) { throw 'the file is gone from the desktop' }
