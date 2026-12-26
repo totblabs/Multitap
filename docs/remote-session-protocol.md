@@ -2189,7 +2189,12 @@ anything else is `clipboard_read_failed`, `clipboard_write_failed` or
 `clipboard_transfer_failed`, never a limit.
 
 **Durations and rates.** A scale pair has no total duration: a transfer ends
-only after 30 s without a message, a pull after 15 minutes. The Host serves one
+only after 30 s without a message, a pull after 15 minutes. A Host
+(1.1.104) sends the files of a paste of the PC from a thread of its own and goes
+on taking copies, lists and answers meanwhile; what the PC asks for is answered
+in the order it was asked. A copy it announces meanwhile travels behind up to
+4 MiB of a file: the 30 s count from the last piece the PC took, for at most five
+minutes. A Host before that serves one
 transfer at a time, so a copy that reaches it while it serves a paste of the PC
 waits there unanswered: the relay and the app count that paste's messages as the
 copy's own until the paste ends, and a paste that stops moving no longer covers
@@ -2298,7 +2303,9 @@ announced without walking it, and its list is walked when a paste asks for it.
   else is `clipboard_offer_expired`.
   The copy is pasting from the moment its walk starts (a list request is a
   paste): a newer copy does not end a paste under way (OfferRegistry::pasteHold),
-  and neither does the pasting side's own next copy, which waits its turn.
+  and neither does the pasting side's own next copy, which waits its turn. At the
+  Host (1.1.104) a file that waits behind others is under way as well: the check
+  above is made when it is asked for, not at its turn.
 - **Walking.** The offering peer's walk lets other work through at every step:
   the Host pumps its STA (Explorer's calls into published offers, the cancel),
   the client walks without the lock its clipboard thread takes and stops at its
@@ -2321,7 +2328,8 @@ place of the desktop. A drop is no copy: neither clipboard changes, and a copy
 under way goes on.
 
 - **Selection.** Both peers send `X-Multitap-Clipboard-Drop: 1` on top of the
-  deferred manifest (only the Windows app and Hosts with `file_drop.hpp` do);
+  deferred manifest (the Windows app, the Android app from 1.1.63 and Hosts with
+  `file_drop.hpp` do);
   the relay then answers `clipboardDrop:'file-drop-v1'` in `clipboard.ready`.
   Without it the client refuses the drag while it is still over the window and
   says why.
@@ -2362,6 +2370,77 @@ under way goes on.
   may still be copying; after the other two the drop is gone. The client may take
   a drop back with `clipboard.offer.withdraw`. If the desktop neither asks for
   the files nor answers within 30 s, the client gives up and says so.
+
+**From a phone (phone-share-v1).** On Android the files come from another app's
+"Share" (or the system's photo picker) instead of a drag. `ShareActivity`, in
+the other app's task, hands them with the right to read them to the app's one
+activity and is gone. Only `content:` addresses are taken, up to 1,000 at a time.
+They wait, unread, until the person has tapped the place; from there it is the
+drop above. The list and the files are read as the Host asks for them, straight
+from the app that owns them. A file whose size its owner does not know is copied
+to the app's cache first, because a list needs sizes; the copy is deleted when
+the files neither wait nor belong to a drop. Another app may take long to answer
+(a picture still in the cloud): the Host hears `clipboard.manifest.progress` every
+second meanwhile, for up to ten minutes without a byte, and an end from either
+side counts at once, whether that app has answered or not. Names are made fit for
+Windows, and two alike get a number. A phone has no other files to offer: its own
+clipboard still carries text only.
+
+**To a phone (phone-save-v1).** A phone has no place to paste files into, so a copy
+of the desktop comes only when the person asks for it ("Get copied files"); nothing
+is said or read before that. The Android client then sends an ordinary
+`clipboard.read` without `expectedSequence`, which brings the Host's offer of
+whatever is on its clipboard. That one offer is not put on the phone's clipboard:
+`AndroidSaves` reads it as a paste would (the list if it is a deferred one, then one
+file after another with `clipboard.pull`) and writes it to Download/Multitap, a
+copied picture to Pictures/Multitap. A file is seen by other apps once its digest
+was checked, and one that cannot be had is left out while the rest go on. The
+offers of automatic reads are refused as before.
+
+### Files dragged out (file-drag-v1)
+
+The other way round: files the desktop is dragging go on as a drag of the PC when
+the pointer leaves the picture with the button held. No clipboard changes.
+
+- **Selection.** Both peers send `X-Multitap-Clipboard-Drag: 1` on top of
+  file-drop-v1 (the Windows app from 1.1.99 and Hosts from 1.1.105 do); the relay
+  then answers `clipboardDrag:'file-drag-v1'` in `clipboard.ready`. The files
+  permission of the desktop-to-PC direction applies.
+- **The question.** While a left press that began in the picture is held, the
+  client looks every 15 ms whether the pointer is over a window of another
+  program of the PC (another window of the app is not one: a second monitor of the
+  desktop may be shown there). It then sends `clipboard.grab {requestId:'grab-<n>'}`,
+  ids rising by any step.
+- **The answer.** Windows tells what a drag carries only to the window under the
+  pointer, and nothing to an elevated one. So the Host's service keeps a helper with
+  the signed-in user's own token (`--drag-files`), which puts a small, all but
+  transparent window under the pointer, reads the paths, and says that it takes
+  nothing. `clipboard.grab.result {requestId, result}` is `files` with `count` (what
+  was picked up, not what is inside), `none` (no drag, or one of something else:
+  the press stays what it was) or `failed` with a `reason`. The files are then an
+  offer without its list beside the copies, four of them at the relay and at both
+  peers. Without an answer within 5 s the client says `back` (below) and goes on as
+  with `none`.
+- **The drag of the PC.** An ordinary OLE drag (copy only) with virtual files; a
+  small set (16 MiB, 256 entries) whose list has come within 0.4 s also as real files
+  (`CF_HDROP`), which are brought over when the button is let go of and not for a
+  pointer that passes by. The list and the bytes are read with `clipboard.manifest`
+  and `clipboard.pull` as for a paste; the list request counts as one of the four
+  pulls, and waits for a free place when a copy has them all. The drag runs on a thread of its own, because
+  a program may read the files inside its drop and their bytes come through the
+  window's thread. A program that does not answer keeps the drag for 3 s at most
+  after it should have ended.
+- **The end.** `clipboard.grab.end {requestId, result}`: `dropped` (the files stay
+  readable, because the program may still be copying), `back` (the pointer is over
+  the app again and the desktop's own drag goes on; it can leave again with the next
+  id) or `cancelled`. What was still being read of a set that is `back` or
+  `cancelled` ends for both sides: `clipboard.error` to the client and
+  `clipboard.cancel` to the Host. A drag of the PC that ends by itself while the
+  button is held (its list cannot be read) is told as `back` when the pointer is over
+  the app again and as `cancelled` when the button is up, not before: until then the
+  desktop's own drag must not drop anything where the pointer left the picture. The button that goes up outside the picture is sent as an
+  ordinary button event at the last place of the pointer. There the helper's window
+  still stands, so nothing on the desktop takes the files.
 
 ### A copy pasted in another desktop (desktop-copy-v1)
 

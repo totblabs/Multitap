@@ -766,9 +766,6 @@ class AppLocalizationsEn extends AppLocalizations {
   }
 
   @override
-  String get idleAutoSignOut => 'Idle auto sign-out';
-
-  @override
   String get serverSetupNeeded => 'Server setup needed';
 
   @override
@@ -10575,7 +10572,7 @@ class AppLocalizationsEn extends AppLocalizations {
 
   @override
   String get signsYouOutMultitapWhen =>
-      'Signs you out of Multitap when there\'s no keyboard, mouse or touch input.';
+      'Signs you out of Multitap when there\'s no keyboard, mouse or touch input. Turn it off to stay signed in this time.';
 
   @override
   String get cantCheckServerSetting => 'Can\'t check the server setting.';
@@ -10584,7 +10581,8 @@ class AppLocalizationsEn extends AppLocalizations {
   String get changingSetting => 'Changing the setting.';
 
   @override
-  String get youStaySignedWithoutInput2 => 'You stay signed in without input.';
+  String get youStaySignedWithoutInput2 =>
+      'This time you stay signed in without input.';
 
   @override
   String get checkingTimeLeft => 'Checking the time left.';
@@ -12497,4 +12495,128 @@ class AppLocalizationsEn extends AppLocalizations {
   @override
   String get dropProgramTakesSmallFiles =>
       'This program can’t take large files or folders directly. Drop them in a folder or on the desktop, then open them there.';
+
+  @override
+  String sharedPictures(num count) {
+    String _temp0 = intl.Intl.pluralLogic(
+      count,
+      locale: localeName,
+      other: '$count photos',
+      one: '1 photo',
+    );
+    return '$_temp0';
+  }
+
+  @override
+  String sharedFiles(num count) {
+    String _temp0 = intl.Intl.pluralLogic(
+      count,
+      locale: localeName,
+      other: '$count files',
+      one: '1 file',
+    );
+    return '$_temp0';
+  }
+
+  @override
+  String get sharedChoosePlace => 'Choose where';
+
+  @override
+  String get sharedTapPlace => 'Tap where the files should go';
+
+  @override
+  String sharedOpenDesktop(Object items) {
+    return 'Open the desktop · $items';
+  }
+
+  @override
+  String get sharedSending => 'Sending';
+
+  @override
+  String sharedSendingPercent(Object percent) {
+    return 'Sending $percent%';
+  }
+
+  @override
+  String get sharedTextCopied => 'Copied. Paste it on the desktop.';
+
+  @override
+  String get sharedNothing => 'There’s no file to send';
+
+  @override
+  String get sharedTooMany => 'You can send up to 1,000 files at a time';
+
+  @override
+  String get sharedNoPicker => 'Couldn’t open your photos';
+
+  @override
+  String get sharedNoSpace => 'Couldn’t send it: this phone is out of storage';
+
+  @override
+  String get sharedCantRead => 'Couldn’t read the file. Share it again.';
+
+  @override
+  String get sharedPutAway => 'Don’t send';
+
+  @override
+  String get sendPhotosVideos => 'Send photos and videos';
+
+  @override
+  String get saveCopiedFiles => 'Get copied files';
+
+  @override
+  String get saveRunning => 'Getting';
+
+  @override
+  String saveRunningPercent(Object percent) {
+    return 'Getting $percent%';
+  }
+
+  @override
+  String saveDone(Object name) {
+    return 'Saved $name';
+  }
+
+  @override
+  String saveDoneFiles(num count) {
+    String _temp0 = intl.Intl.pluralLogic(
+      count,
+      locale: localeName,
+      other: 'Saved $count files',
+      one: 'Saved 1 file',
+    );
+    return '$_temp0';
+  }
+
+  @override
+  String savePartly(Object count, Object total) {
+    return 'Saved $count of $total files';
+  }
+
+  @override
+  String get saveNothingCopied => 'No file is copied on the desktop';
+
+  @override
+  String get saveNoSpace => 'Couldn’t get it: this phone is out of storage';
+
+  @override
+  String get saveNeedsStorage => 'Storage permission is needed to get files';
+
+  @override
+  String get saveInterrupted => 'The connection dropped before it was all here';
+
+  @override
+  String get saveCopyGone => 'Copy it again on the desktop, then get it';
+
+  @override
+  String get saveNoApp => 'No app here can open this file';
+
+  @override
+  String get saveFailed => 'Couldn’t save the file';
+
+  @override
+  String get saveCantRead => 'The desktop couldn’t read the file';
+
+  @override
+  String get saveAfterSending => 'You can get them once sending is done';
 }

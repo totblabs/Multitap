@@ -56,6 +56,20 @@ int main() {
       now += clip::OfferRegistry::pasteHold + std::chrono::seconds(1);  // quiet past the hold
       expired([&] { held.openCurrent("paste", 0, 0, [&] { return selected; }); });
       require(held.dropIdle().size() == 2 && held.size() == 0, "A quiet paste kept its offer past the hold");
+      // A file asked for that waits behind others: admitted while its copy is selected, it stays; asked for later, it does not begin.
+      selected = 20; held.add(text("waits"), selected); held.add(text("late"), selected);
+      require(held.admit("waits", [&] { return selected; }) && held.pasting("waits"), "A range that waits was not admitted");
+      selected = 21;
+      require(!held.admit("late", [&] { return selected; }) && !held.pasting("late"), "A copy that is gone was admitted");
+      require(held.admit("waits", [&] { return selected; }), "A paste under way was refused its next range");
+      require(!held.admit("unknown", [&] { return selected; }), "An unknown copy was admitted");
+      now += clip::OfferRegistry::pasteHold - std::chrono::seconds(1);
+      held.hold("waits"); held.hold("late");
+      now += std::chrono::seconds(30);
+      require(held.pasting("waits") && !held.pasting("late"), "Holding lost a waiting paste, or began one");
+      require(held.dropIdle() == std::vector<std::string>{"late"} && held.find("waits"), "A newer copy ended a paste that waits its turn");
+      now += clip::OfferRegistry::pasteHold; held.hold("waits");
+      require(!held.pasting("waits"), "Holding revived a paste that was over");
     }
 
     {

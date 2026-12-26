@@ -284,7 +284,11 @@ You can drop them on an open folder, a folder icon or the desktop's background. 
 You can also drop them on the window of a program that takes files. Many programs cannot take more than 16 MB in all or more than 256 files; drop those in a folder and open them there.
 
 This needs the file permission for PC → desktop. If files cannot be dropped, the reason appears next to the mouse.
-To bring files from the desktop to your PC, use copy and paste.
+
+It works the other way round too.
+Hold a file on the desktop, leave the window and let go over a folder, the Windows desktop or a mail on your PC: the file is copied there. The original on the desktop stays.
+Files are sent after you let go. Go back into the window and the drag continues on the desktop; press **Esc** to cancel.
+This needs the file permission for desktop → PC. With one monitor in full screen there is nowhere to go: switch to a window, or use copy and paste.
 
 ### Shared folders
 
@@ -350,7 +354,6 @@ Change the app settings with **⚙** (Settings) at the top of the desktop list.
 | Item | What it does |
 | --- | --- |
 | **Language** | Choose **Auto**, **한국어** or **English**. **Auto** follows the Windows language. |
-| **Auto sign-out** | Turns auto sign-out on or off for the current sign-in. |
 | **Two-step verification** | Also asks for an authenticator app code when you sign in. |
 | **Change password** | Changes your Multitap sign-in password. |
 
@@ -358,6 +361,7 @@ Change the app settings with **⚙** (Settings) at the top of the desktop list.
 
 With no keyboard, mouse or gamepad input for 30 minutes, you are signed out automatically and the connection is closed.
 A warning appears 1 minute before; click **Keep using** to stay.
-You can turn this off for the current sign-in only with the **Auto sign-out** switch in **⚙** Settings.
+The time left and the **Auto sign-out** switch are at the top of the desktop list. Turned off, you stay signed in this time; it is on again the next time you sign in.
+In a narrow window only the time left is shown. Click it for the switch.
 
 [Guide contents](README.md)

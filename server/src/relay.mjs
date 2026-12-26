@@ -48,6 +48,7 @@ import { carriedFrom, restoreCarried } from './session-carry.mjs';
 import { hostRedialDetail, SessionResume, sessionResumeProtocol, hostResumeProtocol, trackResumeProtocol, resumeHeader, sessionResumeCapability, requestedSessionResume, negotiateSessionResume, hostResumeCapability, trackResumeCapability, letsGo } from './session-resume.mjs';
 import { ChannelResume, channelResumeProtocol, channelResumeHeader, hostChannelResumeCapability } from './channel-resume.mjs';
 import { HostReadyWaits, hostReadyProtocol } from './host-ready-wait.mjs';
+import { DisplaySettleWaits, observeDisplayReady } from './display-settle.mjs';
 import { ImeState, imeStateProtocol, imeStateCapability } from './ime-state.mjs';
 
 const MAX_MESSAGE = 4 * 1024 * 1024;
@@ -141,7 +142,7 @@ function signinInput(value, sessionId, textAllowed) {
 // Only a silent peer is pinged, so released Hosts are protected as well.
 
 export class Relay {
-  constructor({ store, vault, proxmox, publicOrigin, brokerVersion = null, carried = null, heartbeatMs = 10000, authorizationMs = 250, resizeReadyMs = 15000, viewportReadyMs = 90000, trackMediaMs = 10000, displayReadyMs = 30000, consoleReadyMs = 25000, stopReadyMs = 45000, stopPollMs = 1000, consoleProofReadMs = 10000, clipboardOptions = {}, printOptions = {}, driveOptions = {}, usbOptions = {}, consoleOptions = {}, qemuConsoleOptions = {}, imeOptions = {}, udp = null, hostRoute = null, udpHostRoute = hostRoute, resumeGraceMs = 15000, hostResumeGraceMs = 30000, previewOptions = {}, hostReadyOptions = {}, signinOptions = null, takeoverContextOptions = {}, hostRedialMs = 700 }) {
+  constructor({ store, vault, proxmox, publicOrigin, brokerVersion = null, carried = null, heartbeatMs = 10000, authorizationMs = 250, resizeReadyMs = 15000, viewportReadyMs = 90000, trackMediaMs = 10000, displayReadyMs = 30000, consoleReadyMs = 25000, stopReadyMs = 45000, stopPollMs = 1000, consoleProofReadMs = 10000, clipboardOptions = {}, printOptions = {}, driveOptions = {}, usbOptions = {}, consoleOptions = {}, qemuConsoleOptions = {}, imeOptions = {}, udp = null, hostRoute = null, udpHostRoute = hostRoute, resumeGraceMs = 15000, hostResumeGraceMs = 30000, previewOptions = {}, hostReadyOptions = {}, displaySettleOptions = {}, signinOptions = null, takeoverContextOptions = {}, hostRedialMs = 700 }) {
     Object.assign(this, { store, vault, proxmox, publicOrigin, heartbeatMs, resizeReadyMs, viewportReadyMs, trackMediaMs, displayReadyMs, hostRoute, consoleProofReadMs, hostRedialMs });
     // Explicit constructor-injected qualification seam only. No environment,
     // version inference or ordinary readiness relaxation enables this feature.
@@ -153,6 +154,8 @@ export class Relay {
     this.signinOffers = new SigninEligibilityOffers({ isCurrentHost: host => this.hostAuthenticated(host) && host.signinNegotiated === true });
     // host-ready-wait-v1 (host-ready-wait.mjs): clients waiting for a Host after a restart.
     this.hostReadyWaits = new HostReadyWaits({ reported: id => this.hostReported(id), installing: id => this.hostUpdate?.ending(id) === true, ...hostReadyOptions });
+    // display-settle-v1 (display-settle.mjs): stream requests waiting for a virtual display that is being set up.
+    this.displaySettles = new DisplaySettleWaits({ unreadySince: id => this.displayUnreadySince(id), ...displaySettleOptions });
     // session-resume-v1 / host-resume-v1 (session-resume.mjs).
     this.resume = new SessionResume(this, { clientGraceMs: resumeGraceMs, hostGraceMs: hostResumeGraceMs });
     // channel-resume-v1: the side channels of a resumed stream pair again (channel-resume.mjs).
@@ -240,6 +243,12 @@ export class Relay {
     const host = this.hosts.get(desktopId);
     return this.hostAuthenticated(host) && !host.capabilitiesPending;
   }
+  // display-settle-v1: since when a stream is refused only because the virtual display is not ready.
+  displayUnreadySince(desktopId) {
+    const host = this.hosts.get(desktopId);
+    if (!this.hostAuthenticated(host) || this.modes(host).stream || this.unavailableReason(host, 'stream') !== 'virtual_display_required') return null;
+    return host.displayUnreadyAt ?? null;
+  }
   hasSession(desktopId) {
     for (const session of this.sessions.values()) if (session.desktopId === desktopId) return true;
     return false;
@@ -263,7 +272,7 @@ export class Relay {
   }
   hostEvent(desktopId, kind, detail) {
     try { this.onHostEvent(desktopId, kind, detail); } catch { /* A listener cannot break the control channel. */ }
-    this.hostReadyWaits?.wake(desktopId);
+    this.hostReadyWaits?.wake(desktopId); this.displaySettles?.wake(desktopId);
   }
   config() {
     const encrypted = this.store.setting('proxmox');
@@ -601,7 +610,8 @@ export class Relay {
     const valid = typeof value.ok === 'boolean' && caps && (value.ok ? value.count === operation.count && caps.virtualDisplayReady && caps.monitors?.length === operation.count : displayFailures.has(value.reason));
     if (!valid) { this.cancelDisplay(operation, 'display_result_invalid'); return; }
     if (!this.authorized(operation)) this.cancelDisplay(operation, 'authorization_revoked');
-    host.capabilities = caps; host.capabilitiesPending = false; host.capabilitiesAt = Date.now();
+    observeDisplayReady(host, caps); host.capabilities = caps; host.capabilitiesPending = false; host.capabilitiesAt = Date.now();
+    this.displaySettles.wake(operation.desktopId);
     operation.checkedAt = Date.now();
     if (operation.status === 'pending') { operation.status = value.ok ? 'succeeded' : 'failed'; operation.error = value.ok ? null : value.reason; }
     this.displayBusy.delete(operation.desktopId);
@@ -1454,7 +1464,7 @@ export class Relay {
         const capabilities = validCapabilities(value.capabilities);
         if (capabilities && host.signinNegotiated && capabilities.signinServiceProtocol !== signinServiceProtocol) { host.signinNegotiated = false; this.signinWithdraw(host); }
         observeThumbnailPrivacy(host, capabilities);
-        if (capabilities) { host.capabilities = capabilities; host.capabilitiesPending = !this.qemuConsole.capabilities(host); host.capabilitiesAt = host.capabilitiesPending ? 0 : Date.now(); this.sessionStop.capabilities(host); this.qemuConsole.resume(host); this.hostEvent(identity.desktop_id, 'ready'); }
+        if (capabilities) { observeDisplayReady(host, capabilities); host.capabilities = capabilities; host.capabilitiesPending = !this.qemuConsole.capabilities(host); host.capabilitiesAt = host.capabilitiesPending ? 0 : Date.now(); this.sessionStop.capabilities(host); this.qemuConsole.resume(host); this.hostEvent(identity.desktop_id, 'ready'); }
         const resources = validHostResources(value.resources); // host-resources-v1, optional
         if (resources) host.resources = { ...resources, at: Date.now() };
         seen(version); this.send(ws, { type: 'host.heartbeat.ack' }); return;
@@ -1462,7 +1472,7 @@ export class Relay {
       if (value.type === 'host.capabilities') {
         const capabilities = validCapabilities(value.capabilities);
         observeThumbnailPrivacy(host, capabilities);
-        if (capabilities) { host.capabilities = capabilities; host.capabilitiesPending = !this.qemuConsole.capabilities(host); host.capabilitiesAt = host.capabilitiesPending ? 0 : Date.now(); this.sessionStop.capabilities(host); this.qemuConsole.resume(host); this.hostEvent(identity.desktop_id, 'ready'); }
+        if (capabilities) { observeDisplayReady(host, capabilities); host.capabilities = capabilities; host.capabilitiesPending = !this.qemuConsole.capabilities(host); host.capabilitiesAt = host.capabilitiesPending ? 0 : Date.now(); this.sessionStop.capabilities(host); this.qemuConsole.resume(host); this.hostEvent(identity.desktop_id, 'ready'); }
         // host-route-v1: released Hosts read only the fields they know.
         const wasSigninNegotiated = host.signinNegotiated === true;
         host.signinNegotiated = this.signinEnabled && capabilities?.signinServiceProtocol === signinServiceProtocol;
@@ -2211,7 +2221,7 @@ export class Relay {
   close() {
     this.stopping = true;
     clearInterval(this.timer); clearInterval(this.heartbeat);
-    this.hostReadyWaits.close();
+    this.hostReadyWaits.close(); this.displaySettles.close();
     for (const session of this.sessions.values()) this.stop(session, 'server_stopping');
     for (const operation of this.displayBusy.values()) this.cancelDisplay(operation, 'server_stopping');
     for (const host of this.hosts.values()) this.dropHost(host, 'server_stopping');

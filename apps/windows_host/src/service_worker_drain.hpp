@@ -14,7 +14,7 @@
 #include "service_worker_drain_policy.hpp"
 
 namespace host::service_workers {
-enum class Role { userWorker, autologonRecovery, driveMount, driveFileSystem, displayHelper, signinRestoration, driveUnmount, secureDesktopHelper, systemInput, imeState };
+enum class Role { userWorker, autologonRecovery, driveMount, driveFileSystem, displayHelper, signinRestoration, driveUnmount, secureDesktopHelper, systemInput, imeState, dragFiles };
 class Registry;
 class Creation;
 class CleanupPermit;

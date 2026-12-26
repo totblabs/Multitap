@@ -1485,6 +1485,15 @@ final scenarios = <String, Scenario>{
 /// and the arriving files replace the claim. A copy made on the PC meanwhile is never overwritten.
 Future<void> _claimScenario(Rig rig) async {
   await rig.peer(true).request({'cmd': 'setText', 'text': 'older PC content'});
+  if (rig.sync) {
+    // The older text is on its way to the desktop by itself: a copy made there before it landed would be replaced by it, and its bytes
+    // would be counted as the copy's own.
+    await rig.expectArrived(
+      toVm: true,
+      what: 'the older PC text',
+      check: (b) => b['kind'] == 'text' && b['text'] == 'older PC content',
+    );
+  }
   final big = await writeBigFile(
     rig.scratch('claim'),
     'claim.bin',
@@ -2223,6 +2232,50 @@ final onPasteScenarios = <String, ({Scenario run, bool dropWaiting, int delayMs}
       expect(rig.session.error, isNull);
     },
   ),
+  // The Host sends the files of a paste beside everything else; its answers to the PC still come in the order asked for (a list asked
+  // for during a file follows the file), or the relay would end the channel.
+  'a large file on its way to the PC holds up neither a copy of the PC nor the next copy of the VM': (
+    dropWaiting: false,
+    delayMs: 20,
+    run: (rig) async {
+      final sep = Platform.pathSeparator;
+      final large = await _makeFiles(rig, {'large.bin': 20 * mib});
+      await _onPasteOffer(rig, false, large);
+      final forLarge = rig.scratch('lane-large'), inVm = rig.scratch('lane-vm'), forMany = rig.scratch('lane-many');
+      int sent() => rig.host.events.where((e) => e['event'] == 'emit' && e['type'] == 'clipboard.chunk').length;
+      final before = sent();
+      var largeDone = false;
+      final first = rig.client
+          .request({'cmd': 'paste', 'dest': forLarge.path})
+          .then<Object?>((value) => value, onError: (Object error) => error)
+          .whenComplete(() => largeDone = true);
+      await eventually(() => sent() > before + 4, 'the large file to move');
+      // Copied on the PC and pasted in the VM meanwhile.
+      final small = await _makeFiles(rig, {'small.bin': 70001});
+      await _onPasteOffer(rig, true, small);
+      await rig.host.request({'cmd': 'paste', 'dest': inVm.path});
+      expect(largeDone, isFalse, reason: 'the copy of the PC waited for the large file: ${_hostTrace(rig)}');
+      expect(await File('${inVm.path}${sep}small.bin').readAsBytes(), await File(small.single).readAsBytes());
+      // A folder of many files copied in the VM (announced without its list) and pasted on the PC while the large file still goes.
+      final many = Directory('${rig.scratch('lane-source').path}${sep}many')..createSync();
+      for (var i = 0; i < 300; i++) {
+        File('${many.path}${sep}f$i.txt').writeAsStringSync('$i');
+      }
+      await _onPasteOffer(rig, false, [many.path]);
+      expect(largeDone, isFalse, reason: 'the next copy of the VM waited for the large file: ${_hostTrace(rig)}');
+      final second = rig.client
+          .request({'cmd': 'paste', 'dest': forMany.path})
+          .then<Object?>((value) => value, onError: (Object error) => error);
+      expect(await first, isA<Map<dynamic, dynamic>>(), reason: _hostTrace(rig));
+      expect(await second, isA<Map<dynamic, dynamic>>(), reason: _hostTrace(rig));
+      expect(await File('${forLarge.path}${sep}large.bin').readAsBytes(), await File(large.single).readAsBytes());
+      for (var i = 0; i < 300; i++) {
+        expect(File('${forMany.path}${sep}many${sep}f$i.txt').readAsStringSync(), '$i');
+      }
+      expect(rig.session.ready, isTrue);
+      expect(rig.session.error, isNull);
+    },
+  ),
   'cancel a slow paste, then paste a newer copy without closing the channel': (
     dropWaiting: false,
     delayMs: 20,
@@ -2359,6 +2412,42 @@ final onPasteScenarios = <String, ({Scenario run, bool dropWaiting, int delayMs}
           }
         },
       ),
+  // A paste goes on although its copy is no longer one of the latest two. (With a Host before 1.1.104 the VM's newer copies reach the PC
+  // only after the file, so this case ends at its own check there.)
+  'two newer copies do not cut a slow paste off': (
+    dropWaiting: false,
+    delayMs: 20,
+    run: (rig) async {
+      for (final toVm in [true, false]) {
+        final paths = await _makeFiles(rig, {'oldest.bin': 40 * mib});
+        await _onPasteOffer(rig, toVm, paths);
+        final first = rig.scratch('oldest');
+        final chunks = _chunks(rig);
+        var over = false;
+        final paste = rig
+            .peer(!toVm)
+            .request({'cmd': 'paste', 'dest': first.path}, timeout: const Duration(seconds: 60))
+            .then<Object?>((value) => value, onError: (Object error) => error)
+            .whenComplete(() => over = true);
+        await eventually(() => rig.session.transferring && _chunks(rig) > chunks + 4, 'the oldest paste to move bytes');
+        var last = '';
+        for (final name in ['second.bin', 'third.bin']) {
+          final copied = await _makeFiles(rig, {name: 23456});
+          await _onPasteOffer(rig, toVm, copied);
+          last = copied.single;
+        }
+        final way = toVm ? 'PC to VM' : 'VM to PC';
+        expect(over, isFalse, reason: 'the $way paste was over before the third copy: this run says nothing');
+        final result = await paste;
+        expect(result, isA<Map<dynamic, dynamic>>(), reason: 'the $way paste goes on after two newer copies: $result; host: ${_hostTrace(rig)}');
+        expect(await File('${first.path}${Platform.pathSeparator}oldest.bin').readAsBytes(), await File(paths.single).readAsBytes());
+        final next = rig.scratch('third');
+        await rig.peer(!toVm).request({'cmd': 'paste', 'dest': next.path});
+        expect(await File('${next.path}${Platform.pathSeparator}third.bin').readAsBytes(), await File(last).readAsBytes());
+        expect(rig.session.ready, isTrue);
+      }
+    },
+  ),
   // A paste under way keeps its copy, as RDP locks a paste's clipboard data (OfferRegistry::pasteHold): a newer copy does not cut it
   // off, and the next paste gets the newer files. (Until 2026-11-13 this scenario expected the older paste to fail, the opposite of
   // that rule; it failed on the code before the deferred manifest too.)

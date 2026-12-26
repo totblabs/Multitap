@@ -1,7 +1,9 @@
 // file-drop-v1 in the real session view: which places of the window take files, and where on the desktop they land. Media, socket and the
 // clipboard are fakes; Windows' own drag is not part of it.
+import 'dart:async';
 import 'dart:convert';
 
+import 'package:flutter/gestures.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
@@ -20,7 +22,14 @@ import 'remote_session_test.dart' show SessionSocket;
 import 'stream_display_entry_test.dart' show entryMachine;
 import 'track_stream_test.dart' as track_fixture;
 
-class _Drags implements FileDropSource {
+class _Drags implements FileDropSource, FileDragSource {
+  final told = <String>[];
+  @override
+  void arm() => told.add('arm');
+  @override
+  void disarm() => told.add('disarm');
+  @override
+  Future<String> drag(String owner, String offerId) async => 'started';
   FileDropView? view;
   @override
   void attach(FileDropView view) => this.view = view;
@@ -40,7 +49,18 @@ class _Clipboard extends ClipboardSession {
       ) {
     ready = true;
   }
-  bool takes = true, allowed = true, running = false, holding = false;
+  bool takes = true, allowed = true, running = false, gives = false;
+  int asked = 0;
+  @override
+  bool get givesDrags => ready && gives;
+  @override
+  ClipboardGrab grabFiles() {
+    asked++;
+    return super.grabFiles();
+  }
+
+  /// A Ctrl+V in the desktop that waits for the copy.
+  Completer<bool>? paste;
   final drops = <(int, double, double, String?)>[];
   @override
   bool get takesDrops => ready && takes;
@@ -51,18 +71,32 @@ class _Clipboard extends ClipboardSession {
   @override
   bool get userWaiting => running;
   @override
-  bool get holdingPaste => running && holding;
+  bool get automatic => true;
+  @override
+  bool get canSend => true;
+  @override
+  bool get holdingPaste => paste != null;
+  @override
+  Future<bool> preparePaste() async {
+    final held = paste = Completer<bool>();
+    notifyListeners();
+    try {
+      return await held.future;
+    } finally {
+      paste = null;
+      notifyListeners();
+    }
+  }
   @override
   ClipboardProgress? get progress => running
       ? const ClipboardProgress(sending: true, format: 'tree', fileCount: 303, fileIndex: 19, transferred: 60, total: 64)
       : null;
-  void copy(bool runs, {bool holds = false}) {
+  void copy(bool runs) {
     running = runs;
-    holding = holds;
     notifyListeners();
   }
   @override
-  Future<void> dropFiles(int token, {required double x, required double y, String? track}) async =>
+  Future<void> dropFiles(int token, {required double x, required double y, String? track, void Function(bool taken)? ended}) async =>
       drops.add((token, x, y, track));
   @override
   Future<void> close({String reason = 'clipboard_transport_closed'}) async {}
@@ -124,18 +158,27 @@ void main() {
     expect(find.text(l10n.couldntDropFiles), findsOneWidget);
     expect(view.filesOver(at(.5, .5)).allowed, isTrue);
 
-    // While the paste of a copy is held the picture is covered: the reason stands beside the pointer.
-    clipboard.copy(true, holds: true);
+    // A Ctrl+V held for the copy covers the picture: the reason stands beside the pointer.
+    clipboard.copy(true);
+    await fixture.mouse.down(fixture.point(t, .5, .5));
     await t.pump();
+    await fixture.mouse.up();
+    await t.pump();
+    for (final vk in [0x11, 0x56]) {
+      fixture.media.events.add({'type': 'input', 'event': 'key', 'vk': vk, 'down': true});
+    }
+    await t.pump();
+    expect(fixture.session.preparingClipboardPaste, isTrue);
     await t.pump(const Duration(seconds: 1));
     answer = view.filesOver(at(.5, .5));
     expect((answer.allowed, answer.text), (false, l10n.dropAfterCopy));
     view.filesDropped(at(.5, .5), 9);
     expect(clipboard.drops, hasLength(1));
     // Once the paste is sent its files are on their way, and more can be dropped meanwhile.
-    clipboard.copy(true);
+    clipboard.paste!.complete(true);
     await t.pump();
     await t.pump(const Duration(seconds: 1));
+    expect(fixture.session.preparingClipboardPaste, isFalse);
     expect(view.filesOver(at(.5, .5)).allowed, isTrue);
     view.filesDropped(at(.5, .5), 10);
     expect(clipboard.drops, hasLength(2));
@@ -146,6 +189,54 @@ void main() {
 
     await fixture.close(t);
     expect(drags.view, isNull);
+  });
+
+  testWidgets('only a left press in the picture is watched for files that leave the window', (t) async {
+    final fixture = pointer.PointerFixture(), drags = _Drags(), clipboard = _Clipboard();
+    fixture.session.clipboard = clipboard;
+    await fixture.mount(t, fileDrop: drags);
+    final view = drags.view! as FileDragView, mouse = fixture.mouse;
+    // A desktop that does not give files: nothing is looked at.
+    await mouse.down(fixture.point(t, .5, .5));
+    await t.pump();
+    await mouse.up();
+    await t.pump();
+    expect(drags.told, isEmpty);
+
+    clipboard.gives = true;
+    await mouse.down(fixture.point(t, .5, .5));
+    await t.pump();
+    expect(drags.told, ['arm']);
+    view.pointerOutside(true);
+    await t.pump();
+    expect(clipboard.asked, 1);
+    await mouse.moveTo(fixture.point(t, .9, .5));
+    await t.pump();
+    expect(drags.told, ['arm']);
+    await mouse.up();
+    await t.pump();
+    expect(drags.told, ['arm', 'disarm']);
+    // Not held: the pointer is where it likes.
+    view.pointerOutside(true);
+    await t.pump();
+    expect(clipboard.asked, 1);
+
+    // The right button drags nothing out.
+    final right = TestPointer(90, PointerDeviceKind.mouse, 90, kSecondaryMouseButton), at = fixture.point(t, .5, .5);
+    await t.sendEventToBinding(right.addPointer(location: at));
+    await t.sendEventToBinding(right.down(at));
+    await t.pump();
+    await t.sendEventToBinding(right.up());
+    await t.pump();
+    await t.sendEventToBinding(right.removePointer(location: at));
+    expect(drags.told, ['arm', 'disarm']);
+
+    // A view that goes with the button held lets go of the press.
+    await mouse.down(fixture.point(t, .5, .5));
+    await t.pump();
+    expect(drags.told, ['arm', 'disarm', 'arm']);
+    await fixture.close(t);
+    expect(drags.told, ['arm', 'disarm', 'arm', 'disarm']);
   });
 
   testWidgets('with two monitors the drop names the one it was let go on', (t) async {

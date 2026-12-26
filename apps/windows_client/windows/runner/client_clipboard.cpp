@@ -266,6 +266,7 @@ struct ClientClipboardState::State {
     {std::lock_guard lock(pullMutex);
       for(auto at=pullOffers.begin();at!=pullOffers.end();){const auto who=pullOwners.find(at->get());if(scope.empty()||(who!=pullOwners.end()&&who->second==scope)){old.push_back(*at);pullOwners.erase(at->get());at=pullOffers.erase(at);}else ++at;}
       if(currentOffer&&std::find(old.begin(),old.end(),currentOffer)!=old.end())current=std::move(currentOffer);
+      for(auto at=dragOffers.begin();at!=dragOffers.end();)if(scope.empty()||at->second==scope){old.push_back(std::move(at->first));at=dragOffers.erase(at);}else ++at;
       for(auto at=readOn.begin();at!=readOn.end();){if(!scope.empty()&&at->second!=scope){++at;continue;}if(auto live=at->first.lock())old.push_back(std::move(live));at=readOn.erase(at);}
       for(auto at=ranges.begin();at!=ranges.end();){const auto live=at->second.lock();if(!live||std::find(old.begin(),old.end(),live)!=old.end())at=ranges.erase(at);else ++at;}
       haveCurrent=bool(currentOffer);
@@ -285,12 +286,53 @@ struct ClientClipboardState::State {
   void CancelReceive() { receiver.reset(); incoming.reset(); store.reset(); sizes.clear(); expected.clear(); digests.clear(); receiver_owner.clear(); request.clear(); format.clear(); text.clear(); text_size=0; text_finished=false; receive_sequence.reset(); }
   std::filesystem::path Parent();
   std::shared_ptr<clip::PullOffer> MakeOffer(const M& args,clip::PullRenderPolicy policy={});
+  // How an offer reaches this state (and through it the session). `holder` gets the offer once it is made.
+  clip::PullHooks MakeHooks(const std::string& offerId,const std::shared_ptr<std::weak_ptr<clip::PullOffer>>& holder);
+  // Files dragged out of a desktop's picture (file-drag-v1): offers that never are on the clipboard. The latest maxLiveDrops, one that
+  // is still being read before one that is not. Under pullMutex.
+  std::deque<std::pair<std::shared_ptr<clip::PullOffer>,std::string>> dragOffers;
+  // Under pullMutex: the offers of `owner` (empty: of every session), with what was dragged.
+  std::vector<std::shared_ptr<clip::PullOffer>> Kept(const std::string& owner,bool dragged=true) {
+    std::vector<std::shared_ptr<clip::PullOffer>> kept;
+    for(const auto& offer:pullOffers)if(owner.empty()||pullOwners[offer.get()]==owner)kept.push_back(offer);
+    if(dragged)for(const auto& [offer,who]:dragOffers)if(owner.empty()||who==owner)kept.push_back(offer);
+    return kept;
+  }
 };
 std::filesystem::path ClientClipboardState::State::Parent() {
   std::lock_guard lock(parentMutex);
   if (!parent.empty()) return parent;
   PWSTR local = nullptr; Require(SUCCEEDED(SHGetKnownFolderPath(FOLDERID_LocalAppData,KF_FLAG_DEFAULT,nullptr,&local)));
   parent=std::filesystem::path(local)/L"Multitap"/L"ClipboardReceives"; CoTaskMemFree(local); return parent;
+}
+clip::PullHooks ClientClipboardState::State::MakeHooks(const std::string& offerId,const std::shared_ptr<std::weak_ptr<clip::PullOffer>>& holder) {
+  const auto within=[gate=gate](const auto& act) { std::shared_lock lock(gate->m); if(gate->state)act(gate->state); };
+  clip::PullHooks hooks;
+  hooks.request=[within,holder](uint64_t id,const std::string& offer,size_t index,uint64_t offset) { within([&](State* st) {
+    const auto live=holder->lock();
+    if(live) {
+      std::lock_guard lock(st->pullMutex);
+      for(auto at=st->ranges.begin();at!=st->ranges.end();) at=at->second.expired()?st->ranges.erase(at):std::next(at);
+      st->ranges[id]=live;
+    }
+    PullEvent event; event.kind="request"; event.rangeId=id; event.offerId=offer; event.index=index; event.offset=offset; event.relayed=live&&live->relayed(); st->Post(std::move(event));
+  }); };
+  hooks.cancel=[within](uint64_t id) { within([&](State* st) { { std::lock_guard lock(st->pullMutex); st->ranges.erase(id); } PullEvent event; event.kind="cancel"; event.rangeId=id; st->Post(std::move(event)); }); };
+  hooks.ackChunk=[within](uint64_t id,size_t index,uint64_t end) { within([&](State* st) { PullEvent event; event.kind="ack"; event.rangeId=id; event.index=index; event.end=end; st->Post(std::move(event)); }); };
+  hooks.failed=[within,holder](uint64_t id,size_t index,const std::string& reason) { within([&](State* st) { { std::lock_guard lock(st->pullMutex); st->ranges.erase(id); } PullEvent event; event.kind="failed"; event.rangeId=id; event.index=index; event.reason=reason; const auto live=holder->lock(); event.relayed=live&&live->relayed(); st->Post(std::move(event)); }); };
+  auto operation=std::make_shared<uint64_t>(0);
+  hooks.operationState=[within,offerId,operation](bool started,HRESULT result) { within([&](State* st) {
+    if(started)*operation=++st->nextOperation;
+    if(!*operation)return;
+    PullEvent event;event.kind="operation";event.offerId=offerId;event.rangeId=*operation;
+    const auto failure=clip::pullOperationFailure(result);
+    event.reason=started?"start":!failure?"end":std::string(failure)=="clipboard_cancelled"?"end-cancelled":"end-failed";
+    if(!started)*operation=0;
+    st->Post(std::move(event));
+  }); };
+  hooks.manifest=[within,holder](const std::string& offer) { within([&](State* st) { PullEvent event; event.kind="manifest"; event.offerId=offer; const auto live=holder->lock(); event.relayed=live&&live->relayed(); st->Post(std::move(event)); }); };
+  hooks.manifestCancel=[within](const std::string& offer,const std::string& reason) { within([&](State* st) { PullEvent event; event.kind="manifestCancel"; event.offerId=offer; event.reason=reason; st->Post(std::move(event)); }); };
+  return hooks;
 }
 std::shared_ptr<clip::PullOffer> ClientClipboardState::State::MakeOffer(const M& args,clip::PullRenderPolicy policy) {
   auto& s=*this;
@@ -316,32 +358,7 @@ std::shared_ptr<clip::PullOffer> ClientClipboardState::State::MakeOffer(const M&
       entries.push_back(std::move(part));
     }
     auto holder=std::make_shared<std::weak_ptr<clip::PullOffer>>();
-    const auto within=[gate=s.gate](const auto& act) { std::shared_lock lock(gate->m); if(gate->state)act(gate->state); };
-    clip::PullHooks hooks;
-    hooks.request=[within,holder](uint64_t id,const std::string& offer,size_t index,uint64_t offset) { within([&](State* st) {
-      const auto live=holder->lock();
-      if(live) {
-        std::lock_guard lock(st->pullMutex);
-        for(auto at=st->ranges.begin();at!=st->ranges.end();) at=at->second.expired()?st->ranges.erase(at):std::next(at);
-        st->ranges[id]=live;
-      }
-      PullEvent event; event.kind="request"; event.rangeId=id; event.offerId=offer; event.index=index; event.offset=offset; event.relayed=live&&live->relayed(); st->Post(std::move(event));
-    }); };
-    hooks.cancel=[within](uint64_t id) { within([&](State* st) { { std::lock_guard lock(st->pullMutex); st->ranges.erase(id); } PullEvent event; event.kind="cancel"; event.rangeId=id; st->Post(std::move(event)); }); };
-    hooks.ackChunk=[within](uint64_t id,size_t index,uint64_t end) { within([&](State* st) { PullEvent event; event.kind="ack"; event.rangeId=id; event.index=index; event.end=end; st->Post(std::move(event)); }); };
-    hooks.failed=[within,holder](uint64_t id,size_t index,const std::string& reason) { within([&](State* st) { { std::lock_guard lock(st->pullMutex); st->ranges.erase(id); } PullEvent event; event.kind="failed"; event.rangeId=id; event.index=index; event.reason=reason; const auto live=holder->lock(); event.relayed=live&&live->relayed(); st->Post(std::move(event)); }); };
-    auto operation=std::make_shared<uint64_t>(0);
-    hooks.operationState=[within,offerId,operation](bool started,HRESULT result) { within([&](State* st) {
-      if(started)*operation=++st->nextOperation;
-      if(!*operation)return;
-      PullEvent event;event.kind="operation";event.offerId=offerId;event.rangeId=*operation;
-      const auto failure=clip::pullOperationFailure(result);
-      event.reason=started?"start":!failure?"end":std::string(failure)=="clipboard_cancelled"?"end-cancelled":"end-failed";
-      if(!started)*operation=0;
-      st->Post(std::move(event));
-    }); };
-    hooks.manifest=[within,holder](const std::string& offer) { within([&](State* st) { PullEvent event; event.kind="manifest"; event.offerId=offer; const auto live=holder->lock(); event.relayed=live&&live->relayed(); st->Post(std::move(event)); }); };
-    hooks.manifestCancel=[within](const std::string& offer,const std::string& reason) { within([&](State* st) { PullEvent event; event.kind="manifestCancel"; event.offerId=offer; event.reason=reason; st->Post(std::move(event)); }); };
+    auto hooks=s.MakeHooks(offerId,holder);
     std::shared_ptr<clip::PullOffer> offer;
     // The relay's pull queue: files asked for ahead of their reader (1 when absent: one pull at a time).
     size_t prefetchDepth=1; if(args.find(V("prefetchDepth"))!=args.end()) { const auto depth=Number(args,"prefetchDepth"); Require(depth>=1&&depth<=clip::maxPrefetchDepth); prefetchDepth=size_t(depth); }
@@ -720,20 +737,20 @@ void ClientClipboardState::Pull(const std::string& method, const M& args) {
   auto& s=*state_;
   std::string owner;if(args.find(V("owner"))!=args.end()){owner=String(args,"owner");Require(Identifier(owner));}
   if (method=="pullShutdown") {
-    std::vector<std::shared_ptr<clip::PullOffer>> live; { std::lock_guard lock(s.pullMutex); for(const auto& offer:s.pullOffers)if(owner.empty()||s.pullOwners[offer.get()]==owner)live.push_back(offer); }
+    std::vector<std::shared_ptr<clip::PullOffer>> live; { std::lock_guard lock(s.pullMutex); live=s.Kept(owner); }
     const auto reason=String(args,"reason");
     for (auto& offer:live) offer->shutdown(reason);
     return;
   }
   if (method=="pullAbort"||method=="pullSupersede") {
-    std::vector<std::shared_ptr<clip::PullOffer>> live; { std::lock_guard lock(s.pullMutex); for(const auto& offer:s.pullOffers)if(owner.empty()||s.pullOwners[offer.get()]==owner)live.push_back(offer); }
+    std::vector<std::shared_ptr<clip::PullOffer>> live; { std::lock_guard lock(s.pullMutex); live=s.Kept(owner,method=="pullAbort"); }
     // A newer copy passes over a paste already waiting for a deferred offer's list (it has begun); the user's cancel ends it too.
     for (auto& offer:live) { if (method=="pullAbort") offer->abortRenders("clipboard_cancelled",true); else offer->supersedeRenders("clipboard_offer_expired"); }
     return;
   }
   if (method=="pullRetire") {
     const auto offerId=String(args,"offerId"); std::shared_ptr<clip::PullOffer> found;
-    { std::lock_guard lock(s.pullMutex); for (auto& offer:s.pullOffers) if (offer->id()==offerId&&(owner.empty()||s.pullOwners[offer.get()]==owner)) found=offer; }
+    { std::lock_guard lock(s.pullMutex); for (auto& offer:s.Kept(owner)) if (offer->id()==offerId) found=offer; }
     if (found) { found->abortRenders("clipboard_offer_expired",true); found->shutdown("clipboard_offer_expired"); }
     return;
   }
@@ -753,6 +770,26 @@ void ClientClipboardState::Pull(const std::string& method, const M& args) {
     s.offers.addDropped(offerId,std::move(paths),owner);
     return;
   }
+  // The desktop drags files and the pointer has left the picture (file-drag-v1): their offer, without its list. DragOffer gives it to the
+  // drag. One that nothing took leaves again.
+  if (method=="keepDrag") {
+    const auto offerId=String(args,"offerId"); Require(!owner.empty()&&clip::grabRequestId(offerId));
+    M made=args; made[V("deferred")]=V(true); made[V("ownProgress")]=V(true);
+    auto offer=s.MakeOffer(made); std::vector<std::shared_ptr<clip::PullOffer>> gone;
+    { std::lock_guard lock(s.pullMutex); s.dragOffers.emplace_back(std::move(offer),owner);
+      while(s.dragOffers.size()>clip::maxLiveDrops) {
+        const auto last=std::prev(s.dragOffers.end()); auto at=std::find_if(s.dragOffers.begin(),last,[](const auto& kept){return !kept.first->reading();});
+        if(at==last)at=std::min_element(s.dragOffers.begin(),last,[](const auto& a,const auto& b){return a.first->lastRead()<b.first->lastRead();});
+        gone.push_back(std::move(at->first)); s.dragOffers.erase(at); } }
+    for(auto& old:gone)old->shutdown("clipboard_offer_expired");
+    return;
+  }
+  if (method=="releaseDrag") {
+    const auto offerId=String(args,"offerId"); Require(clip::grabRequestId(offerId)); std::shared_ptr<clip::PullOffer> found;
+    { std::lock_guard lock(s.pullMutex); for(auto at=s.dragOffers.begin();at!=s.dragOffers.end();++at)if(at->first->id()==offerId&&(owner.empty()||at->second==owner)){found=std::move(at->first);s.dragOffers.erase(at);break;} }
+    if(found)found->shutdown("clipboard_offer_expired");
+    return;
+  }
   if (method=="releaseDrop") {
     const auto offerId=String(args,"offerId"); Require(clip::dropRequestId(offerId));
     s.offers.remove(offerId);
@@ -761,12 +798,12 @@ void ClientClipboardState::Pull(const std::string& method, const M& args) {
   // The VM's answer to a list request of its deferred offer: the list, a failure, or progress (the wait's idle clock restarts).
   if (method=="manifestDeliver"||method=="manifestFail"||method=="manifestProgress") {
     const auto offerId=String(args,"offerId"); std::shared_ptr<clip::PullOffer> found;
-    { std::lock_guard lock(s.pullMutex); for (auto& offer:s.pullOffers) if (offer->id()==offerId&&(owner.empty()||s.pullOwners[offer.get()]==owner)) found=offer; }
+    { std::lock_guard lock(s.pullMutex); for (auto& offer:s.Kept(owner)) if (offer->id()==offerId) found=offer; }
     if (!found) return;
     if (method=="manifestProgress") {
       // The VM is at work on this list: the files other pastes asked for come after it, so their waits go on.
       std::vector<std::shared_ptr<clip::PullOffer>> behind;
-      { std::lock_guard lock(s.pullMutex); for (auto& offer:s.pullOffers) if (offer!=found&&(owner.empty()||s.pullOwners[offer.get()]==owner)) behind.push_back(offer); }
+      { std::lock_guard lock(s.pullMutex); for (auto& offer:s.Kept(owner)) if (offer!=found) behind.push_back(offer); }
       for (auto& offer:behind) offer->laneAlive();
       found->manifestProgress(); return;
     }
@@ -901,6 +938,26 @@ int64_t ClientClipboardState::HoldDrop(std::vector<std::filesystem::path> paths)
   const int64_t token=++s.lastDrop; s.heldDrops.emplace_back(token,std::move(paths));
   while(s.heldDrops.size()>clip::maxKeptDrops) s.heldDrops.pop_front();
   return token;
+}
+DragOutOffer ClientClipboardState::DragOffer(const std::string& owner,const std::string& offerId) {
+  auto& s=*state_; DragOutOffer out;
+  { std::lock_guard lock(s.pullMutex); for(const auto& [offer,who]:s.dragOffers)if(who==owner&&offer->id()==offerId)out.offer=offer; }
+  if(!out.offer)return out;
+  // On the drag's thread, which this state may not outlive.
+  out.real=[gate=s.gate,offer=out.offer,offerId](std::function<bool()> refuse)->std::shared_ptr<clip::PullOffer> {
+    std::shared_lock lock(gate->m); auto* st=gate->state; if(!st)return nullptr;
+    std::vector<clip::Item> entries; std::vector<int64_t> mtimes; if(!offer->listed(entries,mtimes))return nullptr;
+    auto holder=std::make_shared<std::weak_ptr<clip::PullOffer>>();
+    clip::PullOptions options; options.explorerProgress=false; options.prefetchDepth=clip::maxPrefetchDepth; options.refuseHdrop=std::move(refuse);
+    options.storage=std::make_shared<clip::Storage>(st->Parent()); options.stagingParent=options.storage->parent();
+    std::shared_ptr<clip::PullOffer> files;
+    try { files=clip::PullOffer::create(offerId,std::move(entries),std::move(mtimes),st->MakeHooks(offerId,holder),{},options); } catch(...) { return nullptr; }
+    *holder=files; if(!files->realFiles())return nullptr;
+    std::lock_guard kept(st->pullMutex);
+    for(auto& [kept_offer,who]:st->dragOffers)if(kept_offer==offer){kept_offer=files;return files;}
+    return nullptr;
+  };
+  return out;
 }
 void ClientClipboardState::SetPullNotify(std::function<void()> notify) { std::lock_guard lock(state_->eventMutex); state_->notify=std::move(notify); }
 void ClientClipboardState::SetInFront(std::function<bool()> inFront) { state_->inFront=std::move(inFront); }
@@ -1130,6 +1187,7 @@ void ClientClipboardChannel::ForegroundLost(){state_->watch.close();}
 void ClientClipboardChannel::SetChanged(std::function<void(const std::string&,DWORD)> changed){state_->onChanged=std::move(changed);}
 void ClientClipboardChannel::SetPullHandler(std::function<void(const PullEvent&)> handler){state_->onPull=std::move(handler);}
 int64_t ClientClipboardChannel::HoldDrop(std::vector<std::filesystem::path> paths){return state_->core.HoldDrop(std::move(paths));}
+DragOutOffer ClientClipboardChannel::DragOffer(const std::string& owner,const std::string& offerId){return state_->core.DragOffer(owner,offerId);}
 void ClientClipboardChannel::DeliverPullEvents(){ if(!state_->onPull)return; for(const auto& event:state_->core.TakePullEvents()) state_->onPull(event); }
 void ClientClipboardChannel::Enqueue(const flutter::MethodCall<V>& call,std::unique_ptr<flutter::MethodResult<V>> result) {
   const auto* args=std::get_if<M>(call.arguments()); if(!args){result->Error("invalid_arguments","Clipboard operation arguments required.");return;}
@@ -1137,7 +1195,8 @@ void ClientClipboardChannel::Enqueue(const flutter::MethodCall<V>& call,std::uni
   // Data, end and failure notices of a pulled range go straight to the library: they must not wait behind a read
   // that is waiting for exactly them.
   if(method=="pullData"||method=="pullEnd"||method=="pullFail"||method=="pullShutdown"||method=="pullAbort"||method=="pullSupersede"||method=="pullRetire"||
-     method=="manifestCancel"||method=="manifestDeliver"||method=="manifestFail"||method=="manifestProgress"||method=="keepDrop"||method=="releaseDrop") {
+     method=="manifestCancel"||method=="manifestDeliver"||method=="manifestFail"||method=="manifestProgress"||method=="keepDrop"||method=="releaseDrop"||
+     method=="keepDrag"||method=="releaseDrag") {
     try { state_->core.Pull(method,*args); result->Success(); }
     catch(const std::exception& e) {
       // A list the data object refused (manifestDeliver) and dropped files that are gone (keepDrop) name their clipboard_* reason;

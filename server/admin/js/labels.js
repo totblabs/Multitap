@@ -193,7 +193,9 @@ export const hostClipboardStageText = { 1: t('labels.hostClipboardStageText.1'),
   // Observation of this desktop's own copies (no transfer): see clipboard_diagnostic.hpp ClipboardNote / ClipboardFormats.
   10: t('labels.hostClipboardStageText.10'), 11: t('labels.hostClipboardStageText.11'), 12: t('labels.hostClipboardStageText.12'), 13: t('labels.hostClipboardStageText.13'), 14: t('labels.hostClipboardStageText.14'),
   // Files dropped on the picture (file-drop-v1): items 1 Explorer / 2 another program was under the place, kib = milliseconds.
-  15: t('labels.hostClipboardStageText.15'), 16: t('labels.hostClipboardStageText.16'), 17: t('labels.hostClipboardStageText.17') };
+  15: t('labels.hostClipboardStageText.15'), 16: t('labels.hostClipboardStageText.16'), 17: t('labels.hostClipboardStageText.17'),
+  // Files dragged out of the picture (file-drag-v1): items how many, kib = milliseconds.
+  18: t('labels.hostClipboardStageText.18'), 19: t('labels.hostClipboardStageText.19') };
 // hostAction 253 stage 10-14: error indexes this table (1-based); items is a bit mask of what was on the clipboard.
 export const hostClipboardNoteText = [t('labels.38'), t('labels.39'), t('labels.40'), t('labels.41'), t('labels.42'), t('labels.43'), t('labels.44'), t('labels.45'), t('labels.46')];
 export const hostClipboardFormatBits = [[1, t('labels.47')], [2, t('labels.48')], [4, t('labels.49')], [8, t('labels.50')], [16, t('labels.51')], [32, 'HTML']];

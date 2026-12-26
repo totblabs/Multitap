@@ -48,8 +48,11 @@ $hostExe = Join-Path $tree 'MultitapHost.exe'
 $before = if (Test-Path -LiteralPath $hostExe) { (Get-FileHash -LiteralPath $hostExe).Hash.ToLowerInvariant() } else { '' }
 
 # One build for all of them; a target that does not compile does not stop the others.
+# Below normal, as in build-native.ps1: it uses every core for minutes, and somebody may be looking at this machine over a stream.
+$self = Get-Process -Id $PID; $priority = $self.PriorityClass; $self.PriorityClass = 'BelowNormal'
 $buildLog = & $ninja -C $tree -j $Parallel -k 0 @names 2>&1 | Out-String
 $buildCode = $LASTEXITCODE
+$self.PriorityClass = $priority
 $buildFailures = @($buildLog -split "`n" | Where-Object { $_ -match '^FAILED: ' })
 "build: $($names.Count) targets, ninja exit $buildCode, $($buildFailures.Count) failed steps"
 

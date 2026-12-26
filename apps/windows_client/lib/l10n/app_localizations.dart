@@ -1376,12 +1376,6 @@ abstract class AppLocalizations {
   /// **'계정 메뉴 · {account}'**
   String accountMenu(Object account);
 
-  /// No description provided for @idleAutoSignOut.
-  ///
-  /// In ko, this message translates to:
-  /// **'유휴 자동 로그아웃'**
-  String get idleAutoSignOut;
-
   /// No description provided for @serverSetupNeeded.
   ///
   /// In ko, this message translates to:
@@ -17068,7 +17062,7 @@ abstract class AppLocalizations {
   /// No description provided for @signsYouOutMultitapWhen.
   ///
   /// In ko, this message translates to:
-  /// **'키보드·마우스·터치 입력이 없으면 Multitap에서 로그아웃해요.'**
+  /// **'키보드·마우스·터치 입력이 없으면 Multitap에서 로그아웃해요. 끄면 이번 로그인에서는 로그아웃하지 않아요.'**
   String get signsYouOutMultitapWhen;
 
   /// No description provided for @cantCheckServerSetting.
@@ -17086,7 +17080,7 @@ abstract class AppLocalizations {
   /// No description provided for @youStaySignedWithoutInput2.
   ///
   /// In ko, this message translates to:
-  /// **'입력이 없어도 로그아웃하지 않아요.'**
+  /// **'이번 로그인에서는 입력이 없어도 로그아웃하지 않아요.'**
   String get youStaySignedWithoutInput2;
 
   /// No description provided for @checkingTimeLeft.
@@ -20108,6 +20102,186 @@ abstract class AppLocalizations {
   /// In ko, this message translates to:
   /// **'이 프로그램에는 큰 파일이나 폴더를 바로 놓을 수 없어요. 폴더나 바탕 화면에 놓은 뒤 여세요.'**
   String get dropProgramTakesSmallFiles;
+
+  /// No description provided for @sharedPictures.
+  ///
+  /// In ko, this message translates to:
+  /// **'사진 {count}장'**
+  String sharedPictures(num count);
+
+  /// No description provided for @sharedFiles.
+  ///
+  /// In ko, this message translates to:
+  /// **'파일 {count}개'**
+  String sharedFiles(num count);
+
+  /// No description provided for @sharedChoosePlace.
+  ///
+  /// In ko, this message translates to:
+  /// **'놓을 곳 고르기'**
+  String get sharedChoosePlace;
+
+  /// No description provided for @sharedTapPlace.
+  ///
+  /// In ko, this message translates to:
+  /// **'파일을 놓을 곳을 누르세요'**
+  String get sharedTapPlace;
+
+  /// No description provided for @sharedOpenDesktop.
+  ///
+  /// In ko, this message translates to:
+  /// **'보낼 데스크톱을 여세요 · {items}'**
+  String sharedOpenDesktop(Object items);
+
+  /// No description provided for @sharedSending.
+  ///
+  /// In ko, this message translates to:
+  /// **'보내는 중'**
+  String get sharedSending;
+
+  /// No description provided for @sharedSendingPercent.
+  ///
+  /// In ko, this message translates to:
+  /// **'보내는 중 {percent}%'**
+  String sharedSendingPercent(Object percent);
+
+  /// No description provided for @sharedTextCopied.
+  ///
+  /// In ko, this message translates to:
+  /// **'복사했어요. 데스크톱에서 붙여넣으세요.'**
+  String get sharedTextCopied;
+
+  /// No description provided for @sharedNothing.
+  ///
+  /// In ko, this message translates to:
+  /// **'보낼 수 있는 파일이 없어요'**
+  String get sharedNothing;
+
+  /// No description provided for @sharedTooMany.
+  ///
+  /// In ko, this message translates to:
+  /// **'한 번에 1,000개까지 보낼 수 있어요'**
+  String get sharedTooMany;
+
+  /// No description provided for @sharedNoPicker.
+  ///
+  /// In ko, this message translates to:
+  /// **'사진 앱을 열지 못했어요'**
+  String get sharedNoPicker;
+
+  /// No description provided for @sharedNoSpace.
+  ///
+  /// In ko, this message translates to:
+  /// **'휴대폰 저장 공간이 부족해서 보내지 못했어요'**
+  String get sharedNoSpace;
+
+  /// No description provided for @sharedCantRead.
+  ///
+  /// In ko, this message translates to:
+  /// **'파일을 읽지 못했어요. 다시 공유해 주세요.'**
+  String get sharedCantRead;
+
+  /// No description provided for @sharedPutAway.
+  ///
+  /// In ko, this message translates to:
+  /// **'보내지 않기'**
+  String get sharedPutAway;
+
+  /// No description provided for @sendPhotosVideos.
+  ///
+  /// In ko, this message translates to:
+  /// **'사진·동영상 보내기'**
+  String get sendPhotosVideos;
+
+  /// No description provided for @saveCopiedFiles.
+  ///
+  /// In ko, this message translates to:
+  /// **'복사한 파일 받기'**
+  String get saveCopiedFiles;
+
+  /// No description provided for @saveRunning.
+  ///
+  /// In ko, this message translates to:
+  /// **'받는 중'**
+  String get saveRunning;
+
+  /// No description provided for @saveRunningPercent.
+  ///
+  /// In ko, this message translates to:
+  /// **'받는 중 {percent}%'**
+  String saveRunningPercent(Object percent);
+
+  /// No description provided for @saveDone.
+  ///
+  /// In ko, this message translates to:
+  /// **'{name} 저장함'**
+  String saveDone(Object name);
+
+  /// No description provided for @saveDoneFiles.
+  ///
+  /// In ko, this message translates to:
+  /// **'파일 {count}개 저장함'**
+  String saveDoneFiles(num count);
+
+  /// No description provided for @savePartly.
+  ///
+  /// In ko, this message translates to:
+  /// **'파일 {total}개 중 {count}개 저장함'**
+  String savePartly(Object count, Object total);
+
+  /// No description provided for @saveNothingCopied.
+  ///
+  /// In ko, this message translates to:
+  /// **'데스크톱에서 복사한 파일이 없어요'**
+  String get saveNothingCopied;
+
+  /// No description provided for @saveNoSpace.
+  ///
+  /// In ko, this message translates to:
+  /// **'저장 공간이 부족해서 받지 못했어요'**
+  String get saveNoSpace;
+
+  /// No description provided for @saveNeedsStorage.
+  ///
+  /// In ko, this message translates to:
+  /// **'저장 공간 권한이 있어야 받을 수 있어요'**
+  String get saveNeedsStorage;
+
+  /// No description provided for @saveInterrupted.
+  ///
+  /// In ko, this message translates to:
+  /// **'연결이 끊겨서 다 받지 못했어요'**
+  String get saveInterrupted;
+
+  /// No description provided for @saveCopyGone.
+  ///
+  /// In ko, this message translates to:
+  /// **'데스크톱에서 다시 복사한 뒤 받아 주세요'**
+  String get saveCopyGone;
+
+  /// No description provided for @saveNoApp.
+  ///
+  /// In ko, this message translates to:
+  /// **'이 파일을 열 수 있는 앱이 없어요'**
+  String get saveNoApp;
+
+  /// No description provided for @saveFailed.
+  ///
+  /// In ko, this message translates to:
+  /// **'파일을 저장하지 못했어요'**
+  String get saveFailed;
+
+  /// No description provided for @saveCantRead.
+  ///
+  /// In ko, this message translates to:
+  /// **'데스크톱에서 파일을 읽지 못했어요'**
+  String get saveCantRead;
+
+  /// No description provided for @saveAfterSending.
+  ///
+  /// In ko, this message translates to:
+  /// **'보내기가 끝나면 받을 수 있어요'**
+  String get saveAfterSending;
 }
 
 class _AppLocalizationsDelegate

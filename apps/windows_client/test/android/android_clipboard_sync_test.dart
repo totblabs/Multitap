@@ -161,7 +161,8 @@ class AndroidClipboardFake {
 Map<String, bool> _policy({bool toRemote = true, bool toLocal = true}) => {
   'textToRemote': toRemote,
   'textToLocal': toLocal,
-  // Files are granted: they still never move to or from a phone.
+  // Files are granted: a copy of files still never moves to or from a phone
+  // (only what is shared to the app goes, android_share_test.dart).
   'filesToRemote': true,
   'filesToLocal': true,
 };
@@ -205,6 +206,10 @@ void main() {
       if (onPaste) 'limits': onpaste.onPasteLimits(),
       if (onPaste && headers.containsKey(clipboardSettledHeader))
         'clipboardSettled': clipboardSettledProtocol,
+      if (onPaste && headers.containsKey(clipboardDeferredHeader))
+        'clipboardDeferred': clipboardDeferredProtocol,
+      if (onPaste && headers.containsKey(clipboardDropHeader))
+        'clipboardDrop': clipboardDropProtocol,
     });
     await starting;
   }
@@ -306,6 +311,9 @@ void main() {
       clipboardScaleHeader: clipboardScaleHeaderValue,
       clipboardOnPasteHeader: clipboardOnPasteHeaderValue,
       clipboardSettledHeader: clipboardSettledHeaderValue,
+      // Files shared to this app are put down on the desktop (phone-share-v1).
+      clipboardDeferredHeader: clipboardDeferredHeaderValue,
+      clipboardDropHeader: clipboardDropHeaderValue,
       clipboardLivePolicyHeader: clipboardLivePolicyHeaderValue,
     });
   });

@@ -15,6 +15,7 @@
 #include <mferror.h>
 #include <wmcodecdsp.h>
 #include <algorithm>
+#include <atomic>
 #include <chrono>
 #include <cmath>
 #include <cstring>
@@ -116,7 +117,11 @@ std::vector<uint8_t> envelope(const uint8_t* bytes, size_t size, uint64_t pts, b
 struct Registrar final : flutter::TextureRegistrar {
   std::mutex mutex; std::map<int64_t, flutter::TextureVariant*> textures; int64_t next = 0;
   int64_t RegisterTexture(flutter::TextureVariant* texture) override { std::lock_guard<std::mutex> lock(mutex); textures.emplace(++next, texture); return next; }
-  bool MarkTextureFrameAvailable(int64_t id) override { std::lock_guard<std::mutex> lock(mutex); return textures.count(id) != 0; }
+  std::atomic<int> hold_ms{0};  // the next announcement of a picture takes this long
+  bool MarkTextureFrameAvailable(int64_t id) override {
+    if (const int ms = hold_ms.exchange(0)) std::this_thread::sleep_for(std::chrono::milliseconds(ms));
+    std::lock_guard<std::mutex> lock(mutex); return textures.count(id) != 0;
+  }
   void UnregisterTexture(int64_t id, std::function<void()> callback) override { { std::lock_guard<std::mutex> lock(mutex); textures.erase(id); } if (callback) callback(); }
   bool UnregisterTexture(int64_t id) override { UnregisterTexture(id, {}); return true; }
 };
@@ -568,6 +573,33 @@ void pipeline(uint32_t width, uint32_t height) {
   require(!cpu.pipelined, "The CPU path held a picture back");
 }
 
+// stall-part-v1: a gap says where the decoding thread was. Nothing came: it waited. Flutter took long to
+// be told of a picture: that, while the next packets stood in the queue.
+void stallParts() {
+  const auto units = encode(640, 360, 4);
+  Registrar registrar; multitap::RemoteMediaSession owner(&registrar, {}, nullptr);
+  int64_t lease = 1, texture = -1;
+  check(owner.Start(lease, 640, 360, false, texture, {}, false), "Start");
+  const auto send = [&](size_t i) { push(owner, lease, envelope(units[i].bytes.data(), units[i].bytes.size(), units[i].pts, i == 0)); };
+  const auto shown = [&](int64_t count) { require(until([&] { return integer(stats(owner, lease), "decodedFrames") >= count; }), "Picture not decoded"); };
+  const auto newest = [&] {
+    const auto s = stats(owner, lease); const auto at = s.find(V("stalls")); require(at != s.end(), "No stall list");
+    std::vector<int64_t> found;
+    for (const auto& item : std::get<flutter::EncodableList>(at->second)) {
+      std::vector<int64_t> values; for (const auto& value : std::get<flutter::EncodableList>(item)) values.push_back(value.LongValue());
+      require(values.size() == 18, "A stall record of another length"); if (values[0] == 1) found = values;
+    }
+    return found;
+  };
+  send(0); shown(1); require(newest().empty(), "A stall before the second picture");
+  std::this_thread::sleep_for(std::chrono::milliseconds(400)); send(1); shown(2);
+  auto record = newest();
+  require(record.size() == 18 && record[15] == multitap::PartClock::waiting && record[16] >= 300 && record[16] <= record[2] + 1 && record[17] < 200, "A gap without packets is not one of waiting");
+  registrar.hold_ms = 400; send(2); std::this_thread::sleep_for(std::chrono::milliseconds(50)); send(3); shown(4);
+  record = newest();
+  require(record.size() == 18 && record[1] == 2 && record[15] == multitap::PartClock::handover && record[16] >= 300, "A gap spent telling Flutter of a picture is not named so");
+  std::cout << "{\"case\":\"stallParts\",\"waitedMs\":" << record[16] << ",\"cpuMs\":" << record[17] << "}" << std::endl;
+}
 struct Result { std::string json; };
 // `tiles`: tile indices sent as one packet (pts one before the next picture).
 std::string run(uint32_t width, uint32_t height, bool hardware) {
@@ -694,6 +726,8 @@ int main() {
       try { pipeline(size.first, size.second); pacing(size.first, size.second); }
       catch (const std::exception& error) { ++failures; std::cout << "{\"size\":\"" << size.first << "x" << size.second << "\",\"case\":\"pipeline\",\"failed\":\"" << error.what() << "\"}" << std::endl; }
     }
+    try { stallParts(); }
+    catch (const std::exception& error) { ++failures; std::cout << "{\"case\":\"stallParts\",\"failed\":\"" << error.what() << "\"}" << std::endl; }
     try { presenting(); }
     catch (const std::exception& error) { ++failures; std::cout << "{\"case\":\"presenting\",\"failed\":\"" << error.what() << "\"}" << std::endl; }
     try { presentingPace(); }

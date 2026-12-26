@@ -36,6 +36,10 @@ inline bool dropRequestId(const std::string& id) {
   for (size_t i = 6; i < id.size(); ++i) if (id[i] < '0' || id[i] > '9') return false;
   return true;
 }
+// The id of one set of files dragged out of the desktop's picture (file-drag-v1): grab-<n>, n rising within the session.
+inline bool grabRequestId(const std::string& id) {
+  return id.size() >= 6 && id.size() <= 14 && id.compare(0, 5, "grab-") == 0 && dropRequestId("drop-" + id.substr(5));
+}
 
 // ---- On paste (a copy is silent, data moves when pasted) --------------------------------------------------
 // Text (and rich text) up to this many bytes of UTF-8, and images up to this many bytes of PNG, are still pushed at copy time (silently);
@@ -199,6 +203,12 @@ class OfferRegistry {
                                                  const std::function<DWORD()>& currentSequence,
                                                  const std::function<std::vector<std::filesystem::path>()>& currentSelection = {},
                                                  const std::function<std::shared_ptr<PullOffer>()>& currentOffer = {}) const;
+  // A range of `id` is asked for and waits behind others: when that copy is still the one selected (as above) the paste has begun, and a
+  // newer copy no longer ends it. Called where the clipboard may be read; openCurrent then needs no `currentSelection`.
+  bool admit(const std::string& id, const std::function<DWORD()>& currentSequence,
+             const std::function<std::vector<std::filesystem::path>()>& currentSelection = {}) const;
+  // A paste that waits its turn goes on (pasteHold counts anew); one that is over, or never began, stays so.
+  void hold(const std::string& id) const;
   // A range of `id` was served to its end (or is still being served): the paste goes on.
   void served(const std::string& id) const;
   bool pasting(const std::string& id) const;

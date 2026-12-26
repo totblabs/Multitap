@@ -38,6 +38,21 @@ bool AuthenticationOwnerValid(const std::string& value) {
 
 constexpr UINT kSessionWindowsChanged = WM_APP + 184;
 constexpr UINT kSessionWindowClose = WM_APP + 185;
+constexpr UINT kReleaseKey = WM_APP + 180;  // posted by RemoteInput
+// What is posted to this window, and its timers. Each number is used once: the first branch of MessageHandler that knows one takes it,
+// and the one that was meant would never see it.
+template <typename T, size_t N>
+constexpr bool EachOnce(const T (&numbers)[N]) {
+  for (size_t i = 0; i < N; ++i) for (size_t j = 0; j < i; ++j) if (numbers[i] == numbers[j]) return false;
+  return true;
+}
+constexpr UINT kPosted[]{kReleaseKey, kSessionWindowsChanged, kSessionWindowClose, multitap::ClientClipboardChannel::completed_message,
+    multitap::ClientClipboardChannel::pull_message, multitap::DragOut::message, multitap::ProductUpdateTask::completed_message,
+    multitap::ProductUpdateTask::close_message, multitap::ThumbnailWriter::completed_message, multitap::kRelativeMouseToggleMessage,
+    multitap::kGameMouseWakeMessage, multitap::kGamepadMessage, multitap::ClientDriveChannel::completed_message,
+    multitap::ClientPrintChannel::completed_message, multitap::UsbCaptureChannel::completed_message,
+    multitap::StreamSizeQueryChannel::completed_message, multitap::PasteTargetChannel::completed_message};
+static_assert(EachOnce(kPosted), "two messages of this window have the same number");
 constexpr UINT_PTR kSessionCloseTimer = 19040;
 constexpr UINT_PTR kAuthenticationIdleTimer = 19042;
 // A streaming window also refreshes its launcher picture about once a minute,
@@ -52,6 +67,9 @@ constexpr UINT kQuietExitMs = 4000;
 // A session window made ahead (spare-window-v1) that nobody opened goes away.
 constexpr UINT_PTR kSpareWindowTimer = 19047;
 constexpr UINT kSpareWindowMs = 60000;
+constexpr UINT_PTR kTimers[]{kSessionCloseTimer, kAuthenticationIdleTimer, kThumbnailTimer, kQuietExitTimer, kSpareWindowTimer,
+    multitap::DragOut::timer, multitap::StreamSizeQueryChannel::timeout_timer, multitap::RelativeMouse::kTimer};
+static_assert(EachOnce(kTimers), "two timers of this window have the same number");
 // Windows ending the session waits this long at most for the app's quiet exit
 // (the ends of the open connections and of the sign-in).
 constexpr DWORD kSessionEndWaitMs = 2000;
@@ -1193,7 +1211,7 @@ bool FlutterWindow::OnCreate() {
       // meant before hardware decoding existed).
       {const auto hw=stats.find(V("hardwareDecode"));stats[V("gpuHardware")]=V(hw!=stats.end()&&std::get_if<bool>(&hw->second)&&std::get<bool>(hw->second));}
       if(render_environment_.known)stats[V("renderHardware")]=V(render_environment_.hardware);
-      if(const auto hz=multitap::CompositionRefreshHz())stats[V("displayHz")]=V(hz);
+      if(const auto hz=multitap::ScreenRate::Instance().Hz();hz>0)stats[V("displayHz")]=V(hz);
       // This PC's Wi-Fi while the stream runs (wlan_streaming.h): what the adapter took, the
       // Win32 code of a refusal, and the scans that completed since the last reading.
       // wlan-watch-v1, while a Wi-Fi adapter is connected: its channel, signal (dBm below zero)
@@ -1677,8 +1695,22 @@ bool FlutterWindow::OnCreate() {
   return true;
 }
 
+namespace {
+const char* DragOutName(multitap::DragOutEnd end) {
+  switch (end) {
+    case multitap::DragOutEnd::dropped: return "dropped";
+    case multitap::DragOutEnd::back: return "back";
+    case multitap::DragOutEnd::held: return "held";
+    case multitap::DragOutEnd::cancelled: break;
+  }
+  return "cancelled";
+}
+}  // namespace
+
 // file-drop-v1. Dart: watch {enabled} while it shows a desktop. To Dart: over {x, y} (physical pixels of the view), answered with
 // {allowed, text, name}; left; drop {x, y, token, count}, the token naming the paths the clipboard worker holds (HoldDrop).
+// file-drag-v1. Dart: arm when the left button goes down in the picture, disarm; drag {owner, offerId}, the kept offer the press goes on
+// with (answered started, back, cancelled or held). To Dart: outside {outside}; dragEnded {owner, offerId, result}.
 void FlutterWindow::ConfigureFileDrop() {
   using V = flutter::EncodableValue;
   using M = flutter::EncodableMap;
@@ -1686,10 +1718,35 @@ void FlutterWindow::ConfigureFileDrop() {
       flutter_controller_->engine()->messenger(), "multitap/file-drop", &flutter::StandardMethodCodec::GetInstance());
   file_drop_channel_->SetMethodCallHandler([this](const auto& call, auto result) {
     const auto* args = std::get_if<M>(call.arguments());
+    if (call.method_name() == "arm") { if (drag_out_) drag_out_->Arm(); result->Success(); return; }
+    if (call.method_name() == "disarm") { if (drag_out_) drag_out_->Disarm(); result->Success(); return; }
+    if (call.method_name() == "drag") {
+      const auto text = [&](const char* key) {
+        const auto found = args ? args->find(V(key)) : M::const_iterator{};
+        const auto* string = args && found != args->end() ? std::get_if<std::string>(&found->second) : nullptr;
+        return string ? *string : std::string();
+      };
+      const auto offer = text("offerId");
+      auto end = std::optional(multitap::DragOutEnd::cancelled);
+      if (drag_out_ && clipboard_worker_) end = drag_out_->Start(text("owner") + '/' + offer, clipboard_worker_->DragOffer(text("owner"), offer));
+      result->Success(V(std::string(end ? DragOutName(*end) : "started")));
+      return;
+    }
     const auto value = args ? args->find(V("enabled")) : M::const_iterator{};
     const bool* enabled = args && value != args->end() ? std::get_if<bool>(&value->second) : nullptr;
     if (call.method_name() != "watch" || !enabled) { result->NotImplemented(); return; }
-    if (!*enabled) { file_drop_.reset(); result->Success(V(false)); return; }
+    if (!*enabled) { file_drop_.reset(); drag_out_.reset(); result->Success(V(false)); return; }
+    if (!drag_out_) {
+      multitap::DragOut::Hooks hooks;
+      hooks.outside = [this](bool outside) {
+        if (file_drop_channel_) file_drop_channel_->InvokeMethod("outside", std::make_unique<V>(M{{V("outside"), V(outside)}}));
+      };
+      hooks.ended = [this](const std::string& id, multitap::DragOutEnd end) {
+        if (file_drop_channel_) file_drop_channel_->InvokeMethod("dragEnded",
+            std::make_unique<V>(M{{V("owner"), V(id.substr(0, id.rfind('/')))}, {V("offerId"), V(id.substr(id.rfind('/') + 1))}, {V("result"), V(std::string(DragOutName(end)))}}));
+      };
+      drag_out_ = std::make_unique<multitap::DragOut>(GetHandle(), flutter_controller_->view()->GetNativeWindow(), std::move(hooks));
+    }
     if (!file_drop_) {
       multitap::FileDropTarget::Hooks hooks;
       hooks.ask = [this](POINT at) {
@@ -1715,6 +1772,7 @@ void FlutterWindow::ConfigureFileDrop() {
                 },
                 [answer](const std::string&, const std::string&, const V*) { answer({}); }, [answer] { answer({}); }));
       };
+      hooks.refuse = [] { return multitap::DragOut::Active(); };
       hooks.left = [this] { if (file_drop_channel_) file_drop_channel_->InvokeMethod("left", nullptr); };
       hooks.dropped = [this](POINT at, std::vector<std::filesystem::path> paths) {
         if (!file_drop_channel_ || !clipboard_worker_) return;
@@ -1810,6 +1868,7 @@ void FlutterWindow::OnDestroy() {
   retire(print_channel_); retire(transfer_notice_channel_); retire(file_drop_channel_);
   // While the window still is one: Windows refers to it by its handle.
   file_drop_.reset();
+  drag_out_.reset();
   relative_channel_.reset();
   if (GetHandle()) {
     KillTimer(GetHandle(), kSessionCloseTimer);
@@ -2104,6 +2163,14 @@ FlutterWindow::MessageHandler(HWND hwnd, UINT const message,
     if (clipboard_worker_) clipboard_worker_->DeliverPullEvents();
     return 0;
   }
+  if (message == multitap::DragOut::message) {
+    if (drag_out_) drag_out_->Finished();
+    return 0;
+  }
+  if (message == WM_TIMER && wparam == multitap::DragOut::timer) {
+    if (drag_out_) drag_out_->Tick();
+    return 0;
+  }
   if (message == multitap::ClientPrintChannel::completed_message) {
     if (print_worker_) print_worker_->Complete();
     return 0;
@@ -2149,7 +2216,7 @@ FlutterWindow::MessageHandler(HWND hwnd, UINT const message,
       default: return 0;
     }
   }
-  if ((message == WM_HOTKEY && wparam == 4312) || message == WM_APP + 180) {
+  if ((message == WM_HOTKEY && wparam == 4312) || message == kReleaseKey) {
     if (remote_input_) remote_input_->Capture(nullptr, false);
     if (cursor_presenter_) cursor_presenter_->Refresh();
     // session-mode-v1: only here did the user leave full screen; the restore

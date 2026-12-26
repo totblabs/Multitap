@@ -3,7 +3,8 @@
 //   node run.mjs <app.apk> <output folder> [--only=step,step]
 // Every step is written to result.json as passed or failed with a screenshot; nothing is tried again to pass.
 import { execFileSync, spawn, spawnSync } from 'node:child_process';
-import { mkdirSync, openSync, readFileSync, writeFileSync } from 'node:fs';
+import { createHash, randomBytes } from 'node:crypto';
+import { mkdirSync, openSync, readFileSync, unlinkSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 
 const [apk, out, ...rest] = process.argv.slice(2), app = 'me.totb.multitap_client', control = 'http://127.0.0.1:8081';
@@ -120,6 +121,42 @@ async function watch(ms) {
   return { looks: seen.length, unread: seen.filter(v => v[1] === null).length, stoodMs, seen };
 }
 
+// phone-share-v1, the way a person does it: the phone's own Files app, "Share", Multitap, the place on the desktop.
+const made = {};
+function downloads(...names) {
+  for (const name of names) if (!made[name]) {
+    // One is a real picture (this screen), the other as large as a long video.
+    const bytes = name.endsWith('.png') ? adb('exec-out', 'screencap', '-p') : randomBytes(60 << 20), path = join(out, name); writeFileSync(path, bytes);
+    adb('push', path, '/sdcard/Download/' + name); if (bytes.length > 20 << 20) unlinkSync(path);
+    made[name] = { path: name, size: bytes.length, sha256: createHash('sha256').update(bytes).digest('hex') };
+  }
+  if (Number(device.api) >= 29) sh('content', 'call', '--uri', 'content://media/', '--method', 'scan_volume', '--arg', 'external_primary');
+}
+async function share(...names) {
+  downloads(...names); sh('am', 'start', '-W', '-a', 'android.intent.action.VIEW_DOWNLOADS');
+  const { value: first } = await see(new RegExp('^' + names[0].replace('.', '\\.')), 20_000);
+  sh('input', 'swipe', first.x, first.y, first.x, first.y, '900'); await see(/^Share$/);
+  for (const name of names.slice(1)) { await press(new RegExp('^' + name.replace('.', '\\.'))); await see(new RegExp(`^${names.length} `)); }
+  await press(/^Share$/);
+  // The list of apps may be longer than the screen.
+  const from = Date.now(); let app = null;
+  for (let looks = 0; !app; looks++) { if (looks > 12) throw Error('Multitap is not among the apps to share with'); app = nodes().find(n => /^Multitap$/.test(n.label)); if (!app) { if (looks > 2) sh('input', 'swipe', '540', '1900', '540', '900', '250'); await sleep(700); } }
+  tap(app.x, app.y); return Date.now() - from;
+}
+// "Choose where", a tap on the picture, and what the desktop got, compared byte for byte.
+async function drop(x, y, ...names) {
+  // Where the picture is, before the question: it dims the picture. A question left open would dim it for the steps after this one.
+  const before = (await state()).drops.length, { value: p } = await until('the picture under the shared files', 15_000, picture); await press(/^Choose where$/);
+  try { await see(/^Tap where the files should go/); } catch (e) { sh('input', 'keyevent', '4'); throw e; }
+  tap(Math.round(p.x + p.width * x), Math.round(p.y + p.height * y));
+  const { value: got, ms } = await until('the files at the desktop', 60_000, async () => { const d = (await state()).drops[before]; return d && (d.ms || d.error) ? d : null; });
+  if (got.error || got.result !== 'taken') throw Error('the desktop did not get them: ' + JSON.stringify(got));
+  const want = names.map(n => made[n]).sort((a, b) => a.path.localeCompare(b.path)), have = got.items.map(({ path, size, sha256 }) => ({ path, size, sha256 })).sort((a, b) => a.path.localeCompare(b.path));
+  if (JSON.stringify(want) !== JSON.stringify(have)) throw Error('not the same files: ' + JSON.stringify({ want, have }));
+  if (Math.abs(got.x - x) > 0.02 || Math.abs(got.y - y) > 0.02) throw Error('not the place that was tapped: ' + JSON.stringify(got));
+  return { ms, x: got.x, y: got.y, bytes: have.reduce((sum, f) => sum + f.size, 0), sendMs: got.ms };
+}
+
 const steps = {
   async install() { adb('install', '-r', apk); try { sh('pm', 'grant', app, 'android.permission.POST_NOTIFICATIONS'); } catch { /* before Android 13 */ } return version = sh('dumpsys', 'package', app).match(/versionName=(\S+)/)?.[1] ?? ''; },
   async open() { const ms = start(); await see(/Server setup needed/, 40_000); return { startMs: Number(ms) }; },
@@ -128,10 +165,55 @@ const steps = {
     await press(/^Test connection$/); await press(/^Use HTTP for this address$/); const { value } = await see(/Connection OK/); await press(/^Save$/); return value.label;
   },
   async signIn() { await signIn(); const { ms } = await see(/Probe desktop/, 30_000); return { listMs: ms }; },
+  // The time left in the header opens the switch; off and on again, as the server says.
+  async autoSignOut() {
+    if (!since('1.1.65')) return 'from 1.1.65';
+    const time = /^Auto sign-out in \d+:\d\d/; await press(time); await see(/^Without input, you're signed out in/);
+    const { value: control } = await until('the switch', 10_000, () => nodes().filter(n => n.enabled && /^Auto sign-out$/.test(n.label)).sort((a, b) => b.x - a.x)[0]);
+    tap(control.x, control.y); const { ms } = await see(/^This time you stay signed in without input/, 10_000); writeFileSync(join(out, 'auto-sign-out.png'), adb('exec-out', 'screencap', '-p'));
+    tap(control.x, control.y); await see(/^Without input, you're signed out in/, 10_000); sh('input', 'keyevent', '4'); await see(time); return { offMs: ms, control: [control.w, control.h] };
+  },
   connect,
   async touch() {
     const p = picture(), before = await state(); if (!p) throw Error('no picture'); tap(p.x + p.width * 3 / 4, p.y + p.height / 4);
     const { ms } = await until('a click at the Host', 5000, async () => ((await state()).inputs.button ?? 0) > (before.inputs.button ?? 0)); return { ms, taps: (await state()).taps.slice(-3) };
+  },
+  // While a desktop is open. It stands still for this: a screen that never rests cannot be read.
+  async share() {
+    if (!since('1.1.63')) return 'from 1.1.63';
+    const { starts } = await state(); await act('hold');
+    try { const listMs = await share('probe-1.png'); const seen = await drop(0.25, 0.75, 'probe-1.png'); if ((await state()).starts !== starts) throw Error('a new session instead of the same one'); return { listMs, ...seen }; } finally { await act('move'); }
+  },
+  // phone-save-v1: what was copied on the desktop, from the menu into this device's downloads, compared byte for byte.
+  async save() {
+    if (!since('1.1.64')) return 'from 1.1.64';
+    const home = '/sdcard/Download/Multitap', here = path => sh('sha256sum', `'${home}/${path}'`).split(' ')[0], seen = {};
+    const ask = async () => { await press(/^Open menu/); await press(/^Shared folder/); await press(/^Get copied files$/); };
+    const same = async (rename = p => p) => { for (const f of (await state()).copied) { const got = here(rename(f.path)); if (got !== f.sha256) throw Error(`not the same file: ${f.path} ${got}`); } };
+    await act('hold');
+    try {
+      await act('copynothing'); await ask();
+      // Android 9 asks for its storage permission, once, before anything is asked of the desktop.
+      if (Number(device.api) < 29) await press(/^allow$/i, 10_000);
+      seen.nothingMs = (await see(/^No file is copied on the desktop/)).ms;
+      await act('copyfolder'); await ask();
+      seen.folderMs = (await see(/^Saved 3 files$/, 60_000)).ms; await same();
+      // The same again: beside it, not into it.
+      await ask(); await see(/^Saved 3 files$/, 60_000); await same(p => p.replace(/^Reports\//, 'Reports (1)/').replace(/^desk-2\.txt$/, 'desk-2 (1).txt'));
+      seen.files = sh('find', home, '-type', 'f').trim().split(/\r?\n/).map(p => p.slice(home.length + 1)).sort();
+      const sums = where => sh('sha256sum', where).trim().split(/\r?\n/).map(line => line.split(/\s+/)[0]), one = async () => (await state()).copied[0].sha256;
+      // A picture that was copied itself, not its file: among the pictures.
+      await act('copyimage'); await ask(); await see(/^Saved Multi.*\.png$/, 30_000); if (!sums("'/sdcard/Pictures/Multitap/'*.png").includes(await one())) throw Error('the copied picture is not there');
+      // Android numbers a name that is taken up to (31) only.
+      sh(`echo x > '${home}/many.txt'; for i in $(seq 1 31); do echo x > "${home}/many ($i).txt"; done`);
+      await act('copymany'); await ask(); await see(/^Saved many/, 30_000); if (!sums(`'${home}/'many*`).includes(await one())) throw Error('the file with a name taken 32 times is not there');
+      seen.many = sh(`ls '${home}'`).trim().split(/\r?\n/).filter(n => /^many/.test(n)).length;
+      await act('copypicture'); await ask(); await see(/^Saved desk-3\.png$/, 30_000); await same();
+      await press(/^Open$/); seen.opened = (await until('another app with the picture', 15_000, () => !front() && sh('dumpsys', 'window').match(/mCurrentFocus=.* ([\w.]+)\//)?.[1])).value;
+      // A picture app that has only just come up may not hear the first Back, or shows its album with it: pressed again, as a person would.
+      seen.backs = 0; while (!front()) { if (++seen.backs > 4) throw Error('Back does not lead to this app again'); await sleep(1500); if (!front()) sh('input', 'keyevent', '4'); for (let wait = 0; wait < 8 && !front(); ++wait) await sleep(250); }
+    } finally { await act('move'); }
+    return { ...seen, ...await moving('still open', 15_000) };
   },
   async udp() { const { ms } = await until('video on UDP', 15_000, async () => { const s = await state(); return s.path === 'udp' && s.udp.feedbacks > 5; }); return { ms, ...await moving('on UDP', 5000), udp: (await state()).udp }; },
   async loss() {
@@ -173,7 +255,26 @@ const steps = {
     if (!since('1.1.51') || Number(device.api) < 30) return { asked };
     const { value } = await until('the reason of the earlier end', 30_000, async () => (await (await fetch(control + '/events')).json()).find(e => e.event === 'appStarted' && e.values?.endReason !== undefined)); return { asked, ...value.values };
   },
-  async again() { return connect(); },
+  // A text shared while the app is not running: it is in the phone's clipboard, and the app that opens says so.
+  async shareText() {
+    if (!since('1.1.63')) return 'from 1.1.63';
+    sh('am', 'force-stop', app); await until('the app to end', 10_000, () => !running());
+    sh('am', 'start', '-n', app + '/.ShareActivity', '-a', 'android.intent.action.SEND', '-t', 'text/plain', '--es', 'android.intent.extra.TEXT', 'hello-from-the-phone');
+    const { value, ms } = await see(/^Copied\. Paste it/, 40_000); await see(/^Sign in$/, 40_000); await signIn(); await see(/Probe desktop/, 30_000); return { said: value.label, ms };
+  },
+  // Shared before any desktop is open: the list says so, and the files wait until one is.
+  async shareFirst() {
+    if (!since('1.1.63')) return 'from 1.1.63';
+    const listMs = await share('probe-1.png', 'probe-2.mp4'); const { value } = await see(/^Open the desktop/); const p = await connect(); await act('hold');
+    try { return { listMs, line: value.label, connectMs: p.ms, ...await drop(0.75, 0.25, 'probe-1.png', 'probe-2.mp4') }; } finally { await act('move'); }
+  },
+  // The app's icon after a share began it: the same window, with the desktop still open.
+  async again() {
+    if (!since('1.1.63')) return connect();
+    sh('input', 'keyevent', '3'); await sleep(1500); sh('am', 'start', '-W', '-a', 'android.intent.action.MAIN', '-c', 'android.intent.category.LAUNCHER', '-n', app + '/.MainActivity');
+    // (The files may have failed with the desktop open all the same: the picture says it.)
+    const seen = await until('the desktop', 5000, picture).catch(() => null); return seen ? moving('still open', 15_000) : connect();
+  },
 };
 
 const result = []; let stopped = false;

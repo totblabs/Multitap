@@ -113,6 +113,36 @@ void main() {
     _Fit('clipboardConnectedAgain', 13, 296),
     // A session this view replaced had folders shared (two lines at most).
     _Fit('folderSharingEndedAddAgain', 13, 296),
+    // phone-share-v1: the line over the picture or the list (336 less its
+    // icon, gaps, cross and what it does), and what is told (two lines).
+    _Fit('sharedPictures', 13, 140, bold: true, sample: '1000'),
+    _Fit('sharedFiles', 13, 140, bold: true, sample: '1000'),
+    _Fit('sharedTapPlace', 13, 240, bold: true),
+    _Fit('sharedOpenDesktop', 13, 240, bold: true, sample: '100 photos'),
+    _Fit('sharedSendingPercent', 13, 240, bold: true, sample: '100'),
+    _Fit('sharedTextCopied', 13, 296),
+    _Fit('sharedNothing', 13, 296),
+    _Fit('sharedTooMany', 13, 296),
+    _Fit('sharedNoPicker', 13, 296),
+    _Fit('sharedNoSpace', 13, 296),
+    _Fit('sharedCantRead', 13, 296),
+    _Fit('sendPhotosVideos', 14, 240, bold: true),
+    // phone-save-v1: the same line with two things to do and the cross, and
+    // what is told (two lines).
+    _Fit('saveCopiedFiles', 14, 240, bold: true),
+    _Fit('saveRunningPercent', 13, 240, bold: true, sample: '100'),
+    _Fit('saveDoneFiles', 13, 118, bold: true, sample: '1000'),
+    _Fit('savePartly', 13, 150, bold: true, sample: '99'),
+    _Fit('saveNothingCopied', 13, 296),
+    _Fit('saveNoSpace', 13, 296),
+    _Fit('saveNeedsStorage', 13, 296),
+    _Fit('saveInterrupted', 13, 296),
+    _Fit('saveCopyGone', 13, 296),
+    _Fit('saveNoApp', 13, 296),
+    _Fit('saveFailed', 13, 296),
+    _Fit('saveCantRead', 13, 296),
+    _Fit('saveAfterSending', 13, 296),
+    _Fit('dropAfterCopy', 13, 296),
     // This device refused a new picture size (two lines at most).
     _Fit('couldntPrepareNewScreenSize', 13, 296),
     _Fit('shareFolderDesktopAsDrive', 17, 240, bold: true, sample: 'Documents'),
@@ -161,7 +191,12 @@ void main() {
       for (final fit in fits) {
         final raw = arb[fit.key];
         expect(raw, isA<String>(), reason: '$lang ${fit.key}');
-        final text = (raw as String).replaceAllMapped(
+        // Of a plural its longest form.
+        final plain = (raw as String).replaceFirstMapped(
+          RegExp(r'^\{\w+, plural, .*other\{(.*)\}\}$'),
+          (match) => match[1]!,
+        );
+        final text = plain.replaceAllMapped(
           RegExp(r'\{[a-zA-Z0-9_]+\}'),
           (_) => fit.sample ?? 'XXXXXX',
         );

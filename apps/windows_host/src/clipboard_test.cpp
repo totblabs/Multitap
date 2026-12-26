@@ -377,16 +377,16 @@ void pullScenarios(Isolated& station,const std::filesystem::path& root){
     pullMessage("pullc-5",1,0);
     for(int i=0;i<500;++i){{std::lock_guard lock(m);if(digests.count("pullc-5"))break;}pumpFor(std::chrono::milliseconds(10));}
     {std::lock_guard lock(m);require(!digests["pullc-5"].empty(),"Another file of the offer was not served");}
-    // A pull that arrives while another transfer is being received is refused alone (clipboard_busy); that transfer is not
-    // cancelled or reset and still commits.
+    // A pull that arrives while another transfer is being received is served beside it; that transfer is not cancelled or reset and
+    // still commits.
     protocol.send(R"({"type":"clipboard.begin","requestId":"busy-text","format":"text","size":1})");
     pullMessage("pullc-7",1,0);
-    for(int i=0;i<500;++i){{std::lock_guard lock(m);if(errors.count("pullc-7"))break;}pumpFor(std::chrono::milliseconds(10));}
-    {std::lock_guard lock(m);require(errors["pullc-7"]=="clipboard_busy","A pull during an active transfer was not refused as busy");require(!errors.count("busy-text"),"The refused pull cancelled the other transfer");}
+    for(int i=0;i<500;++i){{std::lock_guard lock(m);if(errors.count("pullc-7")||digests.count("pullc-7"))break;}pumpFor(std::chrono::milliseconds(10));}
+    {std::lock_guard lock(m);require(digests.count("pullc-7")&&!errors.count("pullc-7"),"A pull during an active transfer was not served");require(!errors.count("busy-text"),"The pull cancelled the other transfer");}
     protocol.send(R"({"type":"clipboard.chunk","requestId":"busy-text","index":0,"offset":0,"data":"YQ=="})");protocol.send("{\"type\":\"clipboard.item.end\",\"requestId\":\"busy-text\",\"index\":0,\"sha256\":"+jsonQuote(clipboardDigest({(uint8_t)97}))+'}');
     protocol.send(R"({"type":"clipboard.commit","requestId":"busy-text"})");
     for(int i=0;i<500;++i){{std::lock_guard lock(m);if(errors.count("applied:busy-text")||errors.count("busy-text"))break;}pumpFor(std::chrono::milliseconds(10));}
-    {std::lock_guard lock(m);require(errors.count("applied:busy-text")&&!errors.count("busy-text"),"The transfer that was running during the refused pull did not complete");}
+    {std::lock_guard lock(m);require(errors.count("applied:busy-text")&&!errors.count("busy-text"),"The transfer that was running during the pull did not complete");}
     // Revoked permission: a pull with the files direction withdrawn is refused.
     protocol.send(R"({"type":"clipboard.ready","sessionId":"isolated-qa-session","protocol":"clipboard-v1","limits":{"chunkBytes":46080,"maxFiles":128,"maxFileBytes":4294967296,"maxTotalBytes":8589934592,"maxTextUnits":1048576,"maxTextBytes":1048576,"limitsProfile":2,"formatsProfile":2,"maxEntries":10000,"maxDepth":32,"maxPathChars":160,"maxRichBytes":8388608,"maxImageBytes":268435456,"maxImagePixels":64000000,"windowBytes":1048576,"windowUnits":32,"pullProfile":1,"maxOffers":2},"clipboardPolicy":{"textToRemote":true,"filesToRemote":true,"textToLocal":true,"filesToLocal":false},"clipboardSync":false})");
     pullMessage("pullc-6",1,0);

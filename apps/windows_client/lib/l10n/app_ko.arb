@@ -553,8 +553,6 @@
       "account": {}
     }
   },
-  "idleAutoSignOut": "유휴 자동 로그아웃",
-  "@idleAutoSignOut": {},
   "serverSetupNeeded": "서버 설정 필요",
   "@serverSetupNeeded": {},
   "changeServer": "서버 변경",
@@ -7144,13 +7142,13 @@
   },
   "youStaySignedWithoutInput": "입력이 없어도 로그아웃하지 않아요. 다른 곳에서 로그인하거나 로그인이 만료되면 로그아웃돼요.",
   "@youStaySignedWithoutInput": {},
-  "signsYouOutMultitapWhen": "키보드·마우스·터치 입력이 없으면 Multitap에서 로그아웃해요.",
+  "signsYouOutMultitapWhen": "키보드·마우스·터치 입력이 없으면 Multitap에서 로그아웃해요. 끄면 이번 로그인에서는 로그아웃하지 않아요.",
   "@signsYouOutMultitapWhen": {},
   "cantCheckServerSetting": "서버 설정을 확인할 수 없어요.",
   "@cantCheckServerSetting": {},
   "changingSetting": "설정을 바꾸는 중이에요.",
   "@changingSetting": {},
-  "youStaySignedWithoutInput2": "입력이 없어도 로그아웃하지 않아요.",
+  "youStaySignedWithoutInput2": "이번 로그인에서는 입력이 없어도 로그아웃하지 않아요.",
   "@youStaySignedWithoutInput2": {},
   "checkingTimeLeft": "남은 시간을 확인하고 있어요.",
   "@checkingTimeLeft": {},
@@ -8553,5 +8551,98 @@
   "dropDesktopBusy": "데스크톱이 아직 다른 일을 하고 있어요. 잠시 뒤 다시 놓아 주세요.",
   "@dropDesktopBusy": {},
   "dropProgramTakesSmallFiles": "이 프로그램에는 큰 파일이나 폴더를 바로 놓을 수 없어요. 폴더나 바탕 화면에 놓은 뒤 여세요.",
-  "@dropProgramTakesSmallFiles": {}
+  "@dropProgramTakesSmallFiles": {},
+  "sharedPictures": "사진 {count}장",
+  "@sharedPictures": {
+    "placeholders": {
+      "count": {}
+    }
+  },
+  "sharedFiles": "파일 {count}개",
+  "@sharedFiles": {
+    "placeholders": {
+      "count": {}
+    }
+  },
+  "sharedChoosePlace": "놓을 곳 고르기",
+  "@sharedChoosePlace": {},
+  "sharedTapPlace": "파일을 놓을 곳을 누르세요",
+  "@sharedTapPlace": {},
+  "sharedOpenDesktop": "보낼 데스크톱을 여세요 · {items}",
+  "@sharedOpenDesktop": {
+    "placeholders": {
+      "items": {}
+    }
+  },
+  "sharedSending": "보내는 중",
+  "@sharedSending": {},
+  "sharedSendingPercent": "보내는 중 {percent}%",
+  "@sharedSendingPercent": {
+    "placeholders": {
+      "percent": {}
+    }
+  },
+  "sharedTextCopied": "복사했어요. 데스크톱에서 붙여넣으세요.",
+  "@sharedTextCopied": {},
+  "sharedNothing": "보낼 수 있는 파일이 없어요",
+  "@sharedNothing": {},
+  "sharedTooMany": "한 번에 1,000개까지 보낼 수 있어요",
+  "@sharedTooMany": {},
+  "sharedNoPicker": "사진 앱을 열지 못했어요",
+  "@sharedNoPicker": {},
+  "sharedNoSpace": "휴대폰 저장 공간이 부족해서 보내지 못했어요",
+  "@sharedNoSpace": {},
+  "sharedCantRead": "파일을 읽지 못했어요. 다시 공유해 주세요.",
+  "@sharedCantRead": {},
+  "sharedPutAway": "보내지 않기",
+  "@sharedPutAway": {},
+  "sendPhotosVideos": "사진·동영상 보내기",
+  "@sendPhotosVideos": {},
+  "saveCopiedFiles": "복사한 파일 받기",
+  "@saveCopiedFiles": {},
+  "saveRunning": "받는 중",
+  "@saveRunning": {},
+  "saveRunningPercent": "받는 중 {percent}%",
+  "@saveRunningPercent": {
+    "placeholders": {
+      "percent": {}
+    }
+  },
+  "saveDone": "{name} 저장함",
+  "@saveDone": {
+    "placeholders": {
+      "name": {}
+    }
+  },
+  "saveDoneFiles": "파일 {count}개 저장함",
+  "@saveDoneFiles": {
+    "placeholders": {
+      "count": {}
+    }
+  },
+  "savePartly": "파일 {total}개 중 {count}개 저장함",
+  "@savePartly": {
+    "placeholders": {
+      "count": {},
+      "total": {}
+    }
+  },
+  "saveNothingCopied": "데스크톱에서 복사한 파일이 없어요",
+  "@saveNothingCopied": {},
+  "saveNoSpace": "저장 공간이 부족해서 받지 못했어요",
+  "@saveNoSpace": {},
+  "saveNeedsStorage": "저장 공간 권한이 있어야 받을 수 있어요",
+  "@saveNeedsStorage": {},
+  "saveInterrupted": "연결이 끊겨서 다 받지 못했어요",
+  "@saveInterrupted": {},
+  "saveCopyGone": "데스크톱에서 다시 복사한 뒤 받아 주세요",
+  "@saveCopyGone": {},
+  "saveNoApp": "이 파일을 열 수 있는 앱이 없어요",
+  "@saveNoApp": {},
+  "saveFailed": "파일을 저장하지 못했어요",
+  "@saveFailed": {},
+  "saveCantRead": "데스크톱에서 파일을 읽지 못했어요",
+  "@saveCantRead": {},
+  "saveAfterSending": "보내기가 끝나면 받을 수 있어요",
+  "@saveAfterSending": {}
 }

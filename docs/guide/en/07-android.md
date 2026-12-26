@@ -242,10 +242,35 @@ Ask your administrator to check your USB sharing permission and the Host's USB s
 
 ## Copy and paste, and printing
 
-- **Copy and paste**: while the app is on screen, text goes both ways automatically. Files, folders and pictures are not copied. Use [Shared folders](#shared-folders) for files.
+- **Copy and paste**: while the app is on screen, text goes both ways automatically. Files, folders and pictures do not cross by themselves. [Send photos and files](#send-photos-and-files) of the phone with Share, and take those of the desktop with [Get copied files](#get-files-from-the-desktop). To use a whole folder on both, attach a [shared folder](#shared-folders).
 - **Printing**: choose the **Multitap** printer on the desktop. The device receives the document and opens Android's print screen, where you pick a printer or save as PDF. Documents open one at a time while the app is on screen.
 
 **Menu → Settings → Guide** shows whether the printer, shared folders and copy and paste work on this connection.
+
+## Send photos and files
+
+Put photos and files from the phone where you want them on the desktop's picture.
+It works on connections with the file permission (PC → desktop).
+
+1. In the gallery or the file manager, choose what to send and tap **Share → Multitap**. You can choose several.
+2. If a desktop is open, tap **Choose where**. If not, open the desktop from the list first; the files wait.
+3. Tap the place on the picture. An open folder, the desktop and the window of a program that takes files all work.
+
+While connected, **Menu → Shared folder → Send photos and videos** lets you pick them directly.
+The app shows the progress, and the button beside it cancels. Stay connected until everything has gone.
+Text you share is copied; paste it on the desktop.
+
+## Get files from the desktop
+
+Save files and folders copied on the desktop on the phone.
+It works on connections with the file permission (desktop → PC).
+
+1. On the desktop, copy files or folders (Ctrl+C, or right-click → **Copy**). You can choose several.
+2. Tap **Menu → Shared folder → Get copied files**.
+3. When they are here, tap **Open**, or the share button beside it to hand them to another app.
+
+Files go to **Multitap** in the phone's **Downloads**. A picture that was copied itself, such as a screenshot, goes to **Multitap** in **Pictures**.
+A file of the same name is kept, and the new one gets a number. You can use the desktop meanwhile.
 
 ## Shared folders
 
@@ -269,9 +294,13 @@ Change the app settings with **⚙** (Settings) at the top of your desktop list.
 | Item | What it does |
 | --- | --- |
 | **Language** | Choose **Auto**, **한국어** or **English**. **Auto** follows the device's system language. |
-| **Auto sign-out** | Turns auto sign-out on or off for the current sign-in. With no input for 30 minutes you are signed out, with a warning 1 minute before. |
 | **Two-step verification** | Also asks for an authenticator app code when you sign in. |
 | **Change password** | Changes your Multitap sign-in password. |
+
+### Auto sign-out
+
+With no input for 30 minutes you are signed out, with a warning 1 minute before.
+Tap the time left at the top of the desktop list (for example **29:43**) for the **Auto sign-out** switch. Turned off, you stay signed in this time; it is on again the next time you sign in.
 
 ## Android TV
 

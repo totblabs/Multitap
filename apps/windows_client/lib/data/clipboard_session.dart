@@ -103,7 +103,7 @@ enum _CapturePhase { preparing, invoked, settled }
 
 /// Files dropped on the picture that the desktop has not answered yet.
 class _Drop {
-  _Drop(this.began, this.silence);
+  _Drop(this.began, this.silence, this.ended);
   final Stopwatch began;
 
   /// Runs until the desktop asks for the files or answers.
@@ -111,6 +111,9 @@ class _Drop {
 
   /// A failure of a file of this PC was reported meanwhile (the transfer card says why).
   bool told = false;
+
+  /// Whether the desktop took the files, once that is known.
+  final void Function(bool taken)? ended;
 }
 
 class _CaptureOutcome {
@@ -221,6 +224,22 @@ class _Sent {
   }
 }
 
+/// What the desktop is dragging as the pointer leaves the picture (file-drag-v1).
+class ClipboardGrab {
+  ClipboardGrab._(this.id);
+
+  /// The offer the files are read by.
+  final String id;
+  final _began = Stopwatch()..start();
+  final _answer = Completer<bool>();
+  Timer? _silence;
+  int _answeredMs = 0, _count = 0;
+
+  /// Whether the desktop drags files now; false for anything else, a press that drags nothing, and no answer.
+  Future<bool> get files => _answer.future;
+  bool get answered => _answer.isCompleted;
+}
+
 /// Explicit, session-scoped clipboard actions. Connecting never reads either
 /// clipboard; native access starts only in sendLocal or a requested receive.
 /// This channel can fail independently without interrupting video or input.
@@ -239,6 +258,7 @@ class ClipboardSession extends ChangeNotifier {
     this.publishCheckDelay = const Duration(seconds: 3),
     this.pullLinger = const Duration(milliseconds: 800),
     this.dropSilence = const Duration(seconds: 30),
+    this.grabSilence = const Duration(seconds: 5),
     this.pullBetweenFiles = const Duration(seconds: 5),
     this.claimAfter = const Duration(milliseconds: 500),
     bool? sharedFolders,
@@ -347,7 +367,7 @@ class ClipboardSession extends ChangeNotifier {
 
   bool _deferredProtocol = false;
 
-  /// file-drop-v1 builds on the deferred manifest; only the Windows adapter can hold dropped files.
+  /// file-drop-v1 builds on the deferred manifest: files dropped on the picture (Windows), or shared to the app and put down there (Android).
   bool get _dropSupported {
     final bridge = _bridge;
     return _deferredSupported && bridge is ClipboardDropBridge && (bridge as ClipboardDropBridge).supportsDrop;
@@ -361,31 +381,279 @@ class ClipboardSession extends ChangeNotifier {
   /// Whether the administrator lets files go to this desktop.
   bool get filesToRemote => _allowed.filesToRemote;
 
+  /// Files were dropped and the desktop has not said yet what became of them.
+  bool get dropPending => _drops.isNotEmpty;
+
+  /// Android shows no transfer card: its view follows [dropPending] and [progress], and what went wrong with a file is told as a notice.
+  bool get _cardless {
+    final bridge = _bridge;
+    return bridge is NativeClipboardBridge && bridge.android;
+  }
+
+  /// The drops whose failed file was told, once each: a program may ask for every file of one.
+  final _dropsTold = <String>{};
+
   int _dropCount = 0;
 
   /// Drops the desktop has not answered yet.
   final _drops = <String, _Drop>{};
 
   /// The user dropped files of this PC (held natively as [token]) at [x], [y] of the picture, or of the output [track]. The desktop asks
-  /// for them as for a paste and says what became of them; anything but "taken" is told once ([takePasteNotice]).
-  Future<void> dropFiles(int token, {required double x, required double y, String? track}) async {
-    if (!takesDrops || !filesToRemote) return _dropFailed(l10n.couldntDropFiles);
+  /// for them as for a paste and says what became of them; anything but "taken" is told once ([takePasteNotice]). [ended] hears it too.
+  Future<void> dropFiles(int token, {required double x, required double y, String? track, void Function(bool taken)? ended}) async {
+    void failed() {
+      ended?.call(false);
+      _dropFailed(l10n.couldntDropFiles);
+    }
+
+    if (!takesDrops || !filesToRemote) return failed();
     final id = 'drop-${++_dropCount}', began = Stopwatch()..start();
     try {
       await (_bridge as ClipboardDropBridge).keepDrop(_owner, id, token);
     } catch (_) {
-      return _dropFailed(l10n.couldntDropFiles);
+      return failed();
     }
-    if (_closed) return;
+    if (_closed) return ended?.call(false);
     _pulls?.dropOffered(id);
-    _drops[id] = _Drop(began, Timer(dropSilence, () => _dropSilent(id)));
+    _drops[id] = _Drop(began, Timer(dropSilence, () => _dropSilent(id)), ended);
     _send({'type': 'clipboard.drop', 'requestId': id, 'x': x, 'y': y, 'track': ?track});
+    if (_cardless) notifyListeners();
+  }
+
+  /// file-drag-v1 builds on the dropped files: a drag that leaves the picture goes on as one of this PC.
+  bool get _dragSupported {
+    final bridge = _bridge;
+    return _dropSupported && bridge is ClipboardDragBridge && (bridge as ClipboardDragBridge).supportsDrag;
+  }
+
+  bool _dragProtocol = false;
+
+  /// The native owner of this session's offers (NativeFileDrop.drag).
+  String get owner => _owner;
+
+  /// Whether files dragged out of the picture can be dropped on this PC: its Host and the server know file-drag-v1, and the
+  /// administrator lets files leave the desktop.
+  bool get givesDrags => ready && !_closed && _dragProtocol && _allowed.filesToLocal;
+
+  int _grabCount = 0;
+
+  /// The drags the desktop was asked about, until [grabEnded].
+  final _grabs = <String, ClipboardGrab>{};
+
+  /// The pointer left the picture with the button held: does the desktop drag files, and which? Only while [givesDrags]. Every grab is
+  /// ended with [grabEnded], one that turned out to be no files by itself.
+  ClipboardGrab grabFiles() {
+    final grab = ClipboardGrab._('grab-${++_grabCount}');
+    _grabs[grab.id] = grab;
+    grab._silence = Timer(grabSilence, () => _grabAnswered(grab, 5, 'clipboard_timeout'));
+    try {
+      _send({'type': 'clipboard.grab', 'requestId': grab.id});
+    } catch (_) {
+      _grabAnswered(grab, 4, 'clipboard_unavailable');
+    }
+    return grab;
+  }
+
+  /// The desktop drags no files, could not tell ([code]) or did not answer.
+  void _grabAnswered(ClipboardGrab grab, int stage, [String? code]) {
+    if (grab.answered) return;
+    grab._silence?.cancel();
+    _grabs.remove(grab.id);
+    grab._answer.complete(false);
+    if (code == null) return;
+    _logGrab(grab, stage, code);
+    // The press stays what it was (its button may be down for long): the Host's window goes away.
+    if (stage == 5) _sendGrabEnd(grab.id, 'back');
+  }
+
+  Future<void> _grabResult(Map<String, dynamic> value) async {
+    final result = value['result'];
+    _fields(value, ['type', 'requestId', 'result', if (result == 'files') 'count', if (result == 'failed') 'reason']);
+    _require(_dragProtocol && (result == 'files' || result == 'none' || result == 'failed'));
+    // One this side no longer waits for says nothing any more.
+    final grab = _grabs[value['requestId']];
+    if (grab == null || grab.answered) return;
+    grab._silence?.cancel();
+    grab._answeredMs = grab._began.elapsedMilliseconds;
+    if (result != 'files') {
+      return _grabAnswered(grab, 4, result == 'failed' ? specificLimit(_safeReason(value['reason'])).$1 : null);
+    }
+    final count = value['count'];
+    _require(count is int && count >= 1);
+    grab._count = count as int;
+    _pulls?.grabOffered(grab.id);
+    try {
+      await (_bridge as ClipboardDragBridge).keepDrag(_owner, grab.id);
+    } catch (_) {
+      if (!identical(_grabs[grab.id], grab)) return;
+      _pulls?.grabEnded(grab.id);
+      _sendGrabEnd(grab.id, 'back');
+      return _grabAnswered(grab, 4, 'clipboard_transfer_failed');
+    }
+    if (!grab.answered) grab._answer.complete(true);
+  }
+
+  /// How the drag [grab] went on: `dropped` (a program of this PC took the files and may go on reading them), `back` (the pointer is in
+  /// the picture again, and the desktop's own drag goes on) or `cancelled`.
+  void grabEnded(ClipboardGrab grab, String result) {
+    if (!identical(_grabs.remove(grab.id), grab)) return;
+    grab._silence?.cancel();
+    if (!grab.answered) grab._answer.complete(false);
+    if (_closed) return;
+    if (result != 'dropped') {
+      _pulls?.grabEnded(grab.id);
+      unawaited((_bridge as ClipboardDragBridge).releaseDrag(_owner, grab.id).catchError((Object _) {}));
+    }
+    _sendGrabEnd(grab.id, result);
+    // (Where the pointer went and came back is nobody's business.)
+    if (result != 'back' && grab._count > 0) _logGrab(grab, result == 'dropped' ? 2 : 3);
+  }
+
+  void _sendGrabEnd(String id, String result) {
+    if (_closed) return;
+    try {
+      _send({'type': 'clipboard.grab.end', 'requestId': id, 'result': result});
+    } catch (_) {}
+  }
+
+  /// action 16: files dragged out of the picture. stage = 2 dropped on this PC, 3 dropped nowhere, 4 failed (the code), 5 the desktop did
+  /// not answer; mapped = what was dragged there, elapsedMs until the desktop said so. Presses that drag no files are not told.
+  void _logGrab(ClipboardGrab grab, int stage, [String? code]) {
+    final values = <String, Object>{
+      'action': 16,
+      'ok': code == null,
+      'remote': false,
+      'stage': stage,
+      'mapped': grab._count,
+      'elapsedMs': grab._answeredMs > 0 ? grab._answeredMs : grab._began.elapsedMilliseconds,
+    };
+    if (code == null) {
+      ProductLog.instance.record(LogEvent.clipboard, values);
+    } else {
+      ProductLog.instance.recordFailure(LogEvent.clipboard, clipboardPullDiagnosticCode(code), values);
+    }
   }
 
   void _dropFailed(String notice) {
     pasteNotice = notice;
     notifyListeners();
   }
+
+  /// Whether what was copied on the desktop can be saved on this device (phone-save-v1): the platform can, and the administrator lets
+  /// files leave the desktop.
+  bool get savesCopies {
+    final bridge = _bridge;
+    return ready && !_closed && _pulls != null && _limits.onPaste && _allowed.filesToLocal && bridge is ClipboardSaveBridge && (bridge as ClipboardSaveBridge).supportsSave;
+  }
+
+  bool _saving = false, _saveCancelled = false;
+
+  /// Reads the desktop's clipboard once and saves the files (or the picture) in it on this device. Never throws: what came of it is
+  /// the answer, `clipboard_empty` when no file was copied there. While it runs, [progress] and [cancelTransfer] are its own.
+  Future<ClipboardSaved> saveCopied() async {
+    // The relay serves one file at a time between this device and the desktop: files on their way there go first.
+    if (_saving || dropPending || (_pulls?.active ?? false)) return const ClipboardSaved(failure: 'clipboard_busy');
+    if (!savesCopies) return ClipboardSaved(failure: ready ? 'clipboard_policy_denied' : 'clipboard_unavailable');
+    final bridge = _bridge as ClipboardSaveBridge;
+    final ended = Completer<ClipboardSaved>(), began = Stopwatch()..start();
+    _Transfer? copy;
+    // (The saves of every session arrive here: only this one's counts.)
+    final events = bridge.saves.listen((saved) {
+      if (saved.offerId == copy?.id && !ended.isCompleted) ended.complete(saved);
+    });
+    // The platform says how far it came when the channel ends; if it cannot, the connection is what ended it.
+    unawaited(_closeStarted.future.then((_) => Future<void>.delayed(const Duration(seconds: 2))).then((_) {
+      if (!ended.isCompleted) ended.complete(const ClipboardSaved(failure: 'clipboard_transfer_failed'));
+    }));
+    _saving = true;
+    _saveCancelled = false;
+    var result = const ClipboardSaved(failure: 'clipboard_empty');
+    try {
+      await bridge.saveAllowed(_owner);
+      // A copy that is crossing now ends first (the desktop's own newest one is likely what is asked for).
+      while (_transfer != null && !_closed) {
+        try {
+          await _transfer!.done.future;
+        } catch (_) {}
+        await Future<void>.delayed(Duration.zero);
+      }
+      await _receiveRemote(save: (transfer) => copy = transfer);
+      final format = copy!.format;
+      if (copy!.offer) {
+        await bridge.saveStart(_owner, copy!.id);
+        result = await ended.future;
+      } else if (format == 'image') {
+        result = await ended.future;
+      }
+    } on PlatformException catch (failure) {
+      result = ClipboardSaved(failure: failure.code);
+    } on ClipboardTransferException catch (failure) {
+      // Nothing there, or something that is no file (it is on this device's clipboard already when it was text).
+      final nothing = failure.code == 'clipboard_empty' || failure.code == 'unsupported_clipboard_format';
+      result = ClipboardSaved(failure: nothing ? 'clipboard_empty' : failure.code);
+    } finally {
+      _saving = false;
+      unawaited(events.cancel());
+    }
+    if (result.failure == 'clipboard_cancelled' && !_saveCancelled) {
+      // Nobody here ended it: the relay gave up on a desktop that sent nothing more.
+      result = ClipboardSaved(
+        offerId: result.offerId,
+        saved: result.saved,
+        total: result.total,
+        name: result.name,
+        folder: result.folder,
+        shareable: result.shareable,
+        failure: 'clipboard_timeout',
+      );
+    }
+    final failure = result.failure;
+    // action 15: what was copied on the desktop was to be saved on this device. shares = files that are there, mapped = files of the
+    // copy, elapsedMs from the request to the end; the code when something is missing (an empty clipboard is no failure).
+    final values = <String, Object>{
+      'action': 15,
+      'ok': failure == null || failure == 'clipboard_cancelled' || failure == 'clipboard_empty',
+      'remote': false,
+      'auto': false,
+      'shares': result.saved,
+      'mapped': result.total,
+      'elapsedMs': began.elapsedMilliseconds,
+    };
+    if (failure == null) {
+      ProductLog.instance.record(LogEvent.clipboard, values);
+    } else {
+      final detail = clipboardPullDiagnosticDetail(failure);
+      ProductLog.instance.recordFailure(LogEvent.clipboard, clipboardPullDiagnosticCode(failure), {...values, if (detail != 0) 'error': detail});
+    }
+    if (!_closed) notifyListeners();
+    return result;
+  }
+
+  /// Why a save has less than was copied, in words.
+  String savedFailure(String code) => switch (code) {
+    'storage_permission' => l10n.saveNeedsStorage,
+    'clipboard_empty' => l10n.saveNothingCopied,
+    'clipboard_disk_full' => l10n.saveNoSpace,
+    'clipboard_unavailable' || 'clipboard_transport_closed' || 'clipboard_session_closed' || 'clipboard_transfer_failed' => l10n.saveInterrupted,
+    'clipboard_offer_expired' || 'clipboard_changed' => l10n.saveCopyGone,
+    'clipboard_read_failed' ||
+    'clipboard_file_unavailable' ||
+    'clipboard_file_locked' ||
+    'clipboard_selected_file_changed' ||
+    'clipboard_hash_mismatch' => l10n.saveCantRead,
+    'clipboard_busy' ||
+    'clipboard_timeout' ||
+    'clipboard_pair_timeout' ||
+    'clipboard_policy_denied' ||
+    'clipboard_policy_changed' ||
+    'authorization_revoked' ||
+    'no_interactive_session' ||
+    'clipboard_limits_exceeded' ||
+    'clipboard_session_limit' => _failureStatus(code, null),
+    _ => l10n.saveFailed,
+  };
+
+  Future<void> openSaved({bool share = false}) => (_bridge as ClipboardSaveBridge).openSaved(_owner, share: share);
 
   /// The desktop neither asked for the files nor said what became of them: whatever it does later, they are not handed over any more.
   void _dropSilent(String id) {
@@ -396,6 +664,7 @@ class ClipboardSession extends ChangeNotifier {
       _send({'type': 'clipboard.offer.withdraw', 'requestId': id});
     } catch (_) {}
     _logDrop(drop, 5, 'clipboard_timeout');
+    drop.ended?.call(false);
     _dropFailed(l10n.desktopDidntRespondTime);
   }
 
@@ -412,6 +681,8 @@ class ClipboardSession extends ChangeNotifier {
     final id = value['requestId'] as String, drop = _drops.remove(id);
     if (drop == null) return;
     drop.silence.cancel();
+    drop.ended?.call(result == 'taken');
+    if (_cardless) notifyListeners();
     if (result == 'taken') return _logDrop(drop, 2);
     _releaseDrop(id);
     if (result == 'refused') {
@@ -475,6 +746,7 @@ class ClipboardSession extends ChangeNotifier {
       clipboardPullQueueHeader: clipboardPullQueueHeaderValue,
     if (_deferredSupported) clipboardDeferredHeader: clipboardDeferredHeaderValue,
     if (_dropSupported) clipboardDropHeader: clipboardDropHeaderValue,
+    if (_dragSupported) clipboardDragHeader: clipboardDragHeaderValue,
     clipboardLivePolicyHeader: clipboardLivePolicyHeaderValue,
   };
 
@@ -790,6 +1062,9 @@ class ClipboardSession extends ChangeNotifier {
 
   /// How long a drop waits for the desktop to ask for its files or to answer (a Host asks at once).
   final Duration dropSilence;
+
+  /// How long the pointer may be outside before the desktop has said what it drags (a Host answers within its own second).
+  final Duration grabSilence;
 
   /// The same while the paste still has bytes of other files to move (ClipboardPulls.betweenFiles).
   final Duration pullBetweenFiles;
@@ -1548,6 +1823,17 @@ class ClipboardSession extends ChangeNotifier {
     bool automatic = false,
     int? expectedSequence,
     bool textImageOnly = true,
+  }) => _receiveRemote(
+    automatic: automatic,
+    expectedSequence: expectedSequence,
+    textImageOnly: textImageOnly,
+  );
+
+  Future<void> _receiveRemote({
+    bool automatic = false,
+    int? expectedSequence,
+    bool textImageOnly = true,
+    void Function(_Transfer transfer)? save,
   }) async {
     if (expectedSequence != null) {
       _require(
@@ -1594,6 +1880,15 @@ class ClipboardSession extends ChangeNotifier {
     }
     final operation = transfer.done.future;
     transfer.sourceSequence = expectedSequence;
+    if (save != null) {
+      save(transfer);
+      try {
+        await (_bridge as ClipboardSaveBridge).saveNext(_owner, transfer.id);
+      } on PlatformException {
+        if (_current(transfer)) await _finish(transfer, 'clipboard_busy');
+      }
+      if (!_current(transfer)) return operation;
+    }
     final manualPending =
         !automatic && _intentProtocol && _pendingClipboard != null;
     try {
@@ -1964,6 +2259,7 @@ class ClipboardSession extends ChangeNotifier {
           if (value.containsKey('clipboardPullQueue')) 'clipboardPullQueue',
           if (value.containsKey('clipboardDeferred')) 'clipboardDeferred',
           if (value.containsKey('clipboardDrop')) 'clipboardDrop',
+          if (value.containsKey('clipboardDrag')) 'clipboardDrag',
         ]);
         _require(
           !ready &&
@@ -2047,6 +2343,13 @@ class ClipboardSession extends ChangeNotifier {
                   _deferredProtocol &&
                   value['clipboardDrop'] == clipboardDropProtocol),
         );
+        _dragProtocol = value.containsKey('clipboardDrag');
+        _require(
+          !_dragProtocol ||
+              (_dragSupported &&
+                  _dropProtocol &&
+                  value['clipboardDrag'] == clipboardDragProtocol),
+        );
         _limits = negotiated;
         if (native is ClipboardFormatsBridge) {
           (native as ClipboardFormatsBridge).formats = negotiated.formats;
@@ -2121,9 +2424,9 @@ class ClipboardSession extends ChangeNotifier {
         }
         ready = true;
         final bridge = _bridge;
-        // Android shares text only (files never move to or from a phone): a
-        // files-only grant neither reads this device's clipboard nor asks for
-        // a VM copy. The channel itself keeps the relay's whole policy.
+        // Android's clipboard shares text only: a files-only grant neither
+        // reads this device's clipboard nor asks for a VM copy. Files shared
+        // to the app go as drops ([dropFiles]) under the relay's whole policy.
         final shared = bridge is NativeClipboardBridge && bridge.android
             ? ClipboardPolicy(
                 textToRemote: _allowed.textToRemote,
@@ -2363,6 +2666,10 @@ class ClipboardSession extends ChangeNotifier {
       }
       if (value['type'] == 'clipboard.drop.result') {
         _dropAnswered(value);
+        return;
+      }
+      if (value['type'] == 'clipboard.grab.result') {
+        await _grabResult(value);
         return;
       }
       if (value['type'] == 'clipboard.offer.withdraw') {
@@ -3174,6 +3481,13 @@ class ClipboardSession extends ChangeNotifier {
     errorDetail = detail;
     failureQuiet = quiet;
     status = _failureStatus(code, detail);
+    if (_cardless && code != 'clipboard_cancelled' && offerId != null && offerId.startsWith('drop-') && _dropsTold.add(offerId)) {
+      pasteNotice = switch (code) {
+        'clipboard_disk_full' => l10n.sharedNoSpace,
+        'clipboard_file_unavailable' => l10n.sharedCantRead,
+        _ => status,
+      };
+    }
     if (record) {
       // action 8: a pulled file did not arrive. Pull-wire reasons the
       // diagnostic code set lacks (clipboard_offer_expired,
@@ -3210,7 +3524,7 @@ class ClipboardSession extends ChangeNotifier {
         transfer.stage == 'localCommit') {
       return;
     }
-    unawaited(cancelTransfer());
+    unawaited(_cancelTransfer());
   }
 
   /// The user cancels what the user waits for. A paste that pulls files and a
@@ -3219,7 +3533,12 @@ class ClipboardSession extends ChangeNotifier {
   /// transfer and leave the paste, so the view stayed blocked until a second
   /// press. The paste ends first; the transfer ends with it only when somebody
   /// waits for it too (a manual one, or a paste in the desktop held for it).
-  Future<void> cancelTransfer() async {
+  Future<void> cancelTransfer() {
+    _saveCancelled = true;
+    return _cancelTransfer();
+  }
+
+  Future<void> _cancelTransfer() async {
     final transfer = _transfer;
     final pulls = _pulls;
     final pasting =
@@ -3587,9 +3906,15 @@ class ClipboardSession extends ChangeNotifier {
     // Files dropped just before the channel broke went nowhere, and nothing else would say so.
     for (final drop in _drops.values) {
       drop.silence.cancel();
+      drop.ended?.call(false);
       if (reason != 'clipboard_session_closed' && !drop.told) pasteNotice = l10n.couldntDropFiles;
     }
     _drops.clear();
+    for (final grab in _grabs.values.toList()) {
+      grab._silence?.cancel();
+      if (!grab.answered) grab._answer.complete(false);
+    }
+    _grabs.clear();
     // The coordinator must observe closure even while an old native operation
     // is finishing. It still waits for close() before creating a new owner.
     notifyListeners();

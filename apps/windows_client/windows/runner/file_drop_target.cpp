@@ -107,7 +107,7 @@ class FileDropTarget::Target final : public IDropTarget {
   HRESULT STDMETHODCALLTYPE DragEnter(IDataObject* data, DWORD, POINTL place, DWORD* effect) override {
     if (!effect) return E_POINTER;
     Forget();
-    if (!closed_ && HasFiles(data)) data_ = data;
+    if (!closed_ && !(hooks_.refuse && hooks_.refuse()) && HasFiles(data)) data_ = data;
     Moved(place);
     *effect = Effect(*effect);
     POINT screen{place.x, place.y};

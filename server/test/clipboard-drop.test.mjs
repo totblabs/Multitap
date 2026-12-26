@@ -6,10 +6,11 @@ import { WebSocket } from 'ws';
 import { Relay } from '../src/relay.mjs';
 import { Store } from '../src/store.mjs';
 import { newToken,tokenHash } from '../src/security.mjs';
-import { clipboardDropProtocol, maxKeptDrops } from '../src/clipboard.mjs';
+import { clipboardDragProtocol, clipboardDropProtocol, maxKeptDrops, maxKeptGrabs } from '../src/clipboard.mjs';
 
 // Files dropped on the picture (file-drop-v1, X-Multitap-Clipboard-Drop: 1 on top of the deferred manifest): clipboard.drop hands the Host
 // the place; the Host asks for the list and the files as for a paste and says what became of it. Neither clipboard changes.
+// And the other way round (file-drag-v1, X-Multitap-Clipboard-Drag: 1 on top of that): files the desktop drags go on at the PC.
 const caps={service:true,interactiveSession:true,streaming:true,virtualDisplayReady:true,clipboard:true,clipboardSync:true};
 const digest=bytes=>createHash('sha256').update(bytes).digest('hex');
 const all={textToRemote:true,textToLocal:true,filesToRemote:true,filesToLocal:true};
@@ -33,7 +34,7 @@ async function socket(url,authorization,options={}){
 }
 const onPaste={'X-Multitap-Clipboard-Limits':'2','X-Multitap-Clipboard-Formats':'2','X-Multitap-Clipboard-Pull':'1','X-Multitap-Clipboard-Scale':'1','X-Multitap-Clipboard-OnPaste':'1','X-Multitap-Clipboard-PullQueue':'1'};
 const deferred={...onPaste,'X-Multitap-Clipboard-Deferred':'1'};
-const flags=side=>side==='drop'?{...deferred,'X-Multitap-Clipboard-Drop':'1'}:side==='deferred'?deferred:side==='drop-only'?{...onPaste,'X-Multitap-Clipboard-Drop':'1'}:undefined;
+const flags=side=>side==='drag'?{...deferred,'X-Multitap-Clipboard-Drop':'1','X-Multitap-Clipboard-Drag':'1'}:side==='drag-only'?{...deferred,'X-Multitap-Clipboard-Drag':'1'}:side==='drop'?{...deferred,'X-Multitap-Clipboard-Drop':'1'}:side==='deferred'?deferred:side==='drop-only'?{...onPaste,'X-Multitap-Clipboard-Drop':'1'}:undefined;
 async function ready(t,{client='drop',host='drop',policy=all,relayOptions={}}={}){
   const store=new Store(':memory:'),tokens={},users={};
   for(const name of ['alice']){users[name]=store.addUser({name,passwordHash:'fixture-only'});tokens[name]=newToken();store.createSession(store.findUser(name),tokenHash(tokens[name]),Date.now(),3600000);}
@@ -164,4 +165,95 @@ test('a malformed drop or answer ends the pair',async t=>{
       p[side].json(value);assert.equal(await reasonOf(p[side]),'clipboard_invalid_message');
     });
   await t.test('a number that does not rise',async t=>{const p=await ready(t);p.client.json(drop(2));await p.host.take(v=>v.type==='clipboard.drop');p.client.json(drop(2));assert.equal(await reasonOf(p.client),'clipboard_invalid_message');});
+});
+
+const grab=n=>({type:'clipboard.grab',requestId:'grab-'+n}),grabbed=(n,result,more={})=>({type:'clipboard.grab.result',requestId:'grab-'+n,result,...more}),grabEnd=(n,result)=>({type:'clipboard.grab.end',requestId:'grab-'+n,result});
+const drag=(t,more={})=>ready(t,{client:'drag',host:'drag',...more});
+// The desktop drags one file, and the client hears of it.
+async function dragged(p,n,count=1){p.client.json(grab(n));assert.deepEqual(await p.host.take(v=>v.type==='clipboard.grab'),grab(n));p.host.json(grabbed(n,'files',{count}));assert.deepEqual(await p.client.take(v=>v.type==='clipboard.grab.result'),grabbed(n,'files',{count}));}
+// Whether the list of the grabbed set may still be asked for; the question is taken back.
+async function readable(p,n,pull){
+  p.client.json({type:'clipboard.manifest',requestId:'pullc-'+pull,offerId:'grab-'+n});const v=await Promise.race([p.host.take(v=>v.requestId==='pullc-'+pull),p.client.take(v=>v.requestId==='pullc-'+pull)]);
+  if(v.type==='clipboard.manifest'){p.client.json({type:'clipboard.cancel',requestId:'pullc-'+pull});await p.host.take(v=>v.type==='clipboard.cancel');}else assert.equal(v.reason,'clipboard_offer_expired');
+  return v.type==='clipboard.manifest';
+}
+
+test('dragging out is offered only to a pair whose peers both announced it on top of dropping',async t=>{
+  const both=await drag(t);
+  assert.equal(clipboardDragProtocol,'file-drag-v1');
+  for(const value of [both.clientReady,both.hostReady]){assert.equal(value.clipboardDrag,clipboardDragProtocol);assert.equal(value.clipboardDrop,clipboardDropProtocol);}
+  for(const [client,host] of [['drag','drop'],['drop','drag'],['drag-only','drag']])await t.test(client+'/'+host,async t=>{
+    const p=await ready(t,{client,host});
+    assert.equal(p.clientReady.clipboardDrag,undefined);assert.equal(p.hostReady.clipboardDrag,undefined);
+    p.client.json(grab(1));assert.equal(await reasonOf(p.client),'clipboard_invalid_message');
+  });
+});
+
+test('files dragged out are read by the PC like a paste and stay readable once dropped',async t=>{
+  const p=await drag(t),bytes=Buffer.from('안녕');
+  await dragged(p,1);
+  p.client.json(grabEnd(1,'dropped'));assert.deepEqual(await p.host.take(v=>v.type==='clipboard.grab.end'),grabEnd(1,'dropped'));
+  p.client.json({type:'clipboard.manifest',requestId:'pullc-1',offerId:'grab-1'});await p.host.take(v=>v.type==='clipboard.manifest'&&v.offerId==='grab-1');
+  p.host.json({type:'clipboard.manifest.begin',requestId:'pullc-1',offerId:'grab-1',entries:1,files:1,bytes:bytes.length,tops:1,skipped:0});p.host.json({type:'clipboard.entries',requestId:'pullc-1',start:0,entries:one(bytes.length)});
+  assert.deepEqual((await p.client.take(v=>v.type==='clipboard.entries')).entries,one(bytes.length));
+  p.client.json({type:'clipboard.pull',requestId:'pullc-2',offerId:'grab-1',index:0,offset:0});await p.host.take(v=>v.type==='clipboard.pull');
+  p.host.json({type:'clipboard.chunk',requestId:'pullc-2',index:0,offset:0,data:bytes.toString('base64')});p.host.json({type:'clipboard.item.end',requestId:'pullc-2',index:0,sha256:digest(bytes)});
+  assert.equal((await p.client.take(v=>v.type==='clipboard.chunk')).data,bytes.toString('base64'));await p.client.take(v=>v.type==='clipboard.item.end');
+});
+
+test('files that came back or were let go of are nobody\'s any more, also while they are being read',async t=>{
+  const p=await drag(t);
+  await dragged(p,1);p.client.json(grabEnd(1,'back'));await p.host.take(v=>v.type==='clipboard.grab.end');assert.equal(await readable(p,1,1),false);
+  await dragged(p,2);p.client.json({type:'clipboard.manifest',requestId:'pullc-2',offerId:'grab-2'});await p.host.take(v=>v.type==='clipboard.manifest');
+  p.client.json(grabEnd(2,'cancelled'));assert.deepEqual(await p.client.take(v=>v.requestId==='pullc-2'),{type:'clipboard.error',requestId:'pullc-2',reason:'clipboard_offer_expired'});await p.host.take(v=>v.type==='clipboard.grab.end');
+  await dragged(p,3);assert.equal(await readable(p,3,3),true);
+});
+
+test('the desktop hears that nobody reads a dragged set any more that ended on the PC, and only the reader of one it withdrew itself',async t=>{
+  const p=await drag(t);await dragged(p,1);
+  p.client.json({type:'clipboard.manifest',requestId:'pullc-1',offerId:'grab-1'});await p.host.take(v=>v.type==='clipboard.manifest');
+  p.host.json({type:'clipboard.manifest.begin',requestId:'pullc-1',offerId:'grab-1',entries:2,files:2,bytes:200000,tops:2,skipped:0});p.host.json({type:'clipboard.entries',requestId:'pullc-1',start:0,entries:[...one(100000),{...one(100000)[0],path:'b.txt'}]});await p.client.take(v=>v.type==='clipboard.entries');
+  for(const n of [2,3]){p.client.json({type:'clipboard.pull',requestId:'pullc-'+n,offerId:'grab-1',index:n-2,offset:0});await p.host.take(v=>v.type==='clipboard.pull');}
+  const data=Buffer.alloc(30000).toString('base64');p.host.json({type:'clipboard.chunk',requestId:'pullc-2',index:0,offset:0,data});await p.client.take(v=>v.type==='clipboard.chunk');
+  p.client.json(grabEnd(1,'back'));
+  const heard=[];for(let i=0;i<3;i++)heard.push(await p.host.take(v=>v.type==='clipboard.cancel'||v.type==='clipboard.grab.end'));
+  assert.deepEqual(heard,[{type:'clipboard.cancel',requestId:'pullc-2'},{type:'clipboard.cancel',requestId:'pullc-3'},grabEnd(1,'back')]);
+  for(const n of [2,3])assert.deepEqual(await p.client.take(v=>v.requestId==='pullc-'+n),{type:'clipboard.error',requestId:'pullc-'+n,reason:'clipboard_offer_expired'});
+  // What was on its way when it heard changes nothing.
+  p.host.json({type:'clipboard.chunk',requestId:'pullc-2',index:0,offset:30000,data});
+  await dragged(p,2);assert.equal(await readable(p,2,4),true);
+});
+
+test('nothing dragged, and an answer that comes too late',async t=>{
+  const p=await drag(t);
+  p.client.json(grab(1));await p.host.take(v=>v.type==='clipboard.grab');p.host.json(grabbed(1,'none'));assert.deepEqual(await p.client.take(v=>v.type==='clipboard.grab.result'),grabbed(1,'none'));
+  p.client.json(grab(2));await p.host.take(v=>v.type==='clipboard.grab');p.host.json(grabbed(2,'failed',{reason:'clipboard_busy'}));assert.deepEqual(await p.client.take(v=>v.type==='clipboard.grab.result'),grabbed(2,'failed',{reason:'clipboard_busy'}));
+  // The button was let go of before the desktop answered; then a newer question.
+  p.client.json(grab(3));await p.host.take(v=>v.type==='clipboard.grab');p.client.json(grabEnd(3,'cancelled'));await p.host.take(v=>v.type==='clipboard.grab.end');p.host.json(grabbed(3,'files',{count:1}));
+  p.client.json(grab(4));await p.host.take(v=>v.type==='clipboard.grab');p.client.json(grab(5));await p.host.take(v=>v.requestId==='grab-5');p.host.json(grabbed(4,'files',{count:1}));p.host.json(grabbed(5,'files',{count:2}));
+  assert.deepEqual(await p.client.take(v=>v.type==='clipboard.grab.result'),grabbed(5,'files',{count:2}));
+  assert.equal(await readable(p,3,1),false);assert.equal(await readable(p,4,2),false);assert.equal(await readable(p,5,3),true);
+});
+
+test('dragged sets and copies do not push each other out',async t=>{
+  const p=await drag(t),prefix='0123456789abcdef0123456789abcdef-',id=n=>prefix+n.toString(16).padStart(16,'0');
+  const copy=async n=>{p.client.json({type:'clipboard.read',requestId:id(n)});await p.host.take(v=>v.type==='clipboard.read');p.host.json({type:'clipboard.offer',requestId:id(n),format:'tree',deferred:true});await p.client.take(v=>v.type==='clipboard.offer');p.client.json({type:'clipboard.applied',requestId:id(n)});await p.host.take(v=>v.type==='clipboard.complete');};
+  await copy(1);for(let n=1;n<=maxKeptGrabs+1;n++){await dragged(p,n);p.client.json(grabEnd(n,'dropped'));await p.host.take(v=>v.type==='clipboard.grab.end');}await copy(2);
+  const left=[];for(let n=1;n<=maxKeptGrabs+1;n++)if(await readable(p,n,n))left.push(n);assert.deepEqual(left,[2,3,4,5]);
+  for(const [n,pull] of [[1,20],[2,21]]){p.client.json({type:'clipboard.manifest',requestId:'pullc-'+pull,offerId:id(n)});assert.equal((await p.host.take(v=>v.requestId==='pullc-'+pull)).type,'clipboard.manifest');p.client.json({type:'clipboard.cancel',requestId:'pullc-'+pull});await p.host.take(v=>v.type==='clipboard.cancel');}
+});
+
+test('files the administrator does not let out of the desktop are not dragged out',async t=>{
+  const p=await drag(t,{policy:{...all,filesToLocal:false}});
+  p.client.json(grab(1));assert.equal(await reasonOf(p.client),'clipboard_policy_denied');
+});
+
+test('a malformed question, answer or end ends the pair',async t=>{
+  for(const [side,value] of [['client',{...grab(1),x:0.5}],['client',grab(0)],['host',grab(1)],['client',grabbed(1,'none')],['client',grabEnd(1,'taken')],['host',grabEnd(1,'dropped')],
+    ['host',grabbed(1,'files')],['host',grabbed(1,'files',{count:0})],['host',grabbed(1,'files',{count:1.5})],['host',grabbed(1,'none',{count:1})],['host',grabbed(1,'failed')],['host',grabbed(1,'failed',{reason:'because'})],['host',grabbed(1,'maybe')]])
+    await t.test(side+' '+JSON.stringify(value),async t=>{
+      const p=await drag(t);if(side==='host'&&value.type==='clipboard.grab.result'){p.client.json(grab(1));await p.host.take(v=>v.type==='clipboard.grab');}
+      p[side].json(value);assert.equal(await reasonOf(p[side]),'clipboard_invalid_message');
+    });
+  await t.test('a number that does not rise',async t=>{const p=await drag(t);p.client.json(grab(2));await p.host.take(v=>v.type==='clipboard.grab');p.client.json(grab(2));assert.equal(await reasonOf(p.client),'clipboard_invalid_message');});
 });

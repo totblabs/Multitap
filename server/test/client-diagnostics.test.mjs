@@ -381,7 +381,7 @@ test('client-load fields (tenths of a percent) are kept; unknown integer fields 
 
 test('stream-stall-v1 rows survive upload with their fixed fields, are acknowledged, and stay routine in retention',()=>{
   const store=new Store(':memory:');accounts(store);const alice=store.findUser('alice'),now=Date.now();
-  const stall={stallKind:1,stallMs:1029,stallKey:1,stallQueue:8,stallQueueMax:8,stallOffers:3,stallFull:5,stallDecodes:2,stallDecodeMaxUs:18000,stallPending:1,stallSkipped:0,stallWaitMs:0,
+  const stall={stallKind:1,stallMs:1029,stallKey:1,stallQueue:8,stallQueueMax:8,stallOffers:3,stallFull:5,stallDecodes:2,stallDecodeMaxUs:18000,stallPending:1,stallSkipped:0,stallWaitMs:0,stallPart:5,stallPartMs:940,stallCpuMs:16,
     stallPtsGapMs:16,hostChangeLateMs:21,stallArrivalMs:612,stallUdpLost:0,stallUdpKeys:2,stallUdpWaits:1,stallUdpSkips:1,stallUdpNacks:4,stallUdpFallbacks:0,udpActivePath:1,
     hostWindows:2,hostEncodeGapMs:40,hostCaptureGapMs:35,hostWaitMs:12,hostCaptureMs:3,hostConvertMs:2,hostEncodeMs:9,hostKeyFrames:2,hostKeyRequests:2,hostBitrateSteps:1,hostTargetMinKbps:18000,
     hostUdpBacklogKeys:0,hostUdpClientKeys:2,hostUdpRefused:0,rttMs:9,decoderBusy:274,stallDropped:0};
