@@ -287,6 +287,16 @@ test('what held the client\'s window thread is kept inside its bounds',()=>{
   for(const key of Object.keys(told))assert.equal(dropped[key],undefined,key);
 });
 
+test('direct-present-v1: what went straight to Windows is kept inside its bounds',()=>{
+  const told={directFrames:1800,directEntered:2,directLate:0,directFailure:0x887a0005,directStep:6};
+  const value=statsReport(1);Object.assign(value.events[0].values,told);
+  const safe=safeClientDiagnosticReport(value).events[0].values;
+  for(const [key,expected] of Object.entries(told))assert.equal(safe[key],expected,key);
+  const bad=statsReport(2);Object.assign(bad.events[0].values,{directFrames:1000001,directEntered:-1,directLate:0.5,directFailure:0x100000000,directStep:'6'});
+  const dropped=safeClientDiagnosticReport(bad).events[0].values;
+  for(const key of Object.keys(told))assert.equal(dropped[key],undefined,key);
+});
+
 test('stream-stats-v1 rows keep only integer/boolean fields, are acknowledged, and stay routine in retention',()=>{
   const store=new Store(':memory:');accounts(store);const alice=store.findUser('alice'),now=Date.now();
   try {

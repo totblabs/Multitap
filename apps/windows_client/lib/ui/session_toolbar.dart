@@ -5,6 +5,7 @@ import 'package:flutter/gestures.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 
+import 'direct_picture.dart';
 import 'session_menu.dart';
 import 'session_panels.dart' show SessionKeycaps;
 import 'session_tools.dart';
@@ -261,6 +262,8 @@ class SessionToolbarState extends State<SessionToolbar> {
       _handleHover = false;
       _cancelRepeats();
     }
+    // Input is back on this PC now, so the bar can take the keys.
+    if (oldWidget.inputCaptured && !widget.inputCaptured) _takeKeys();
     if (widget.layoutKey != oldWidget.layoutKey) {
       _reset(fold: true);
     } else if (widget.contentKey != oldWidget.contentKey) {
@@ -491,6 +494,21 @@ class SessionToolbarState extends State<SessionToolbar> {
     setState(() {
       _view = _View.bar;
       _handleHover = false;
+    });
+    _takeKeys();
+  }
+
+  /// The open bar takes the keys, so Escape folds it as its handle says, also
+  /// when it was opened with the mouse. Only when nothing else has them: a
+  /// field or a panel keeps them.
+  void _takeKeys() {
+    if (_view != _View.bar) return;
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      if (!mounted || _view != _View.bar || widget.inputCaptured) return;
+      final focused = FocusManager.instance.primaryFocus;
+      if (focused == null || focused is FocusScopeNode) {
+        _barFocus.requestFocus();
+      }
     });
   }
 
@@ -1520,12 +1538,16 @@ class SessionToolbarState extends State<SessionToolbar> {
                         ),
                         child: _expanded(chrome, built!.bar, limit),
                       )
-                    : _handle(chrome, limit, (
-                        child: look!.child,
-                        size: handleSize,
-                        fill: look.fill,
-                        edge: look.edge,
-                      )),
+                    // The one thing that may lie over a picture Windows
+                    // shows itself (direct_picture.dart).
+                    : DirectPictureGrip(
+                        child: _handle(chrome, limit, (
+                          child: look!.child,
+                          size: handleSize,
+                          fill: look.fill,
+                          edge: look.edge,
+                        )),
+                      ),
               ),
             ),
             // The handle under the bar, at the bar's centre: one more press

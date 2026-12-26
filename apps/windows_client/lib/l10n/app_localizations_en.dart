@@ -6185,6 +6185,10 @@ class AppLocalizationsEn extends AppLocalizations {
       'Cleaning up · press to connect when done';
 
   @override
+  String get checkingScreenForMoment =>
+      'Checking the screen · press to connect when done';
+
+  @override
   String get screenRestoreNotConfirmed => 'Restore not confirmed';
 
   @override

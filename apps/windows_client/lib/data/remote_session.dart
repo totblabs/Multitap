@@ -23,6 +23,7 @@ import 'connect_race.dart';
 import 'clipboard_session.dart';
 import 'decode_path_choice.dart';
 import 'decode_settings.dart';
+import 'direct_picture_media.dart';
 import 'frame_watch.dart';
 import 'show_rate.dart';
 import 'show_rate_settings.dart';
@@ -208,6 +209,7 @@ class NativeRemoteMedia
         HeldPictureMedia,
         DecoderPrestartMedia,
         UdpPathMedia,
+        DirectPictureMedia,
         AudioFormatMedia {
   NativeRemoteMedia({
     this.audioEnabled = true,
@@ -433,6 +435,7 @@ class NativeRemoteMedia
     _activeLease = lease;
     try {
       final card = !_cardAsked || await _cardReady();
+      if (_directAsked) await _directBack();
       if (_activeLease != lease || generation != _generation) {
         throw PlatformException(code: 'session_replaced');
       }
@@ -516,6 +519,65 @@ class NativeRemoteMedia
   @override
   Future<void> cursorView(CursorView view) =>
       _leased('cursorView', view.toJson());
+
+  /// The pictures went straight to Windows since the last start.
+  bool _directAsked = false;
+
+  /// The start of an engine holds the thread that draws the window: Flutter has
+  /// the newest picture in it before that. (The runner takes a fifth of a second
+  /// at most for it, direct_picture.h.)
+  Future<void> _directBack() async {
+    _directAsked = false;
+    final waited = Stopwatch()..start();
+    try {
+      while (await _channel.invokeMethod<Object?>('directBack') == false &&
+          waited.elapsedMilliseconds < 400) {
+        await Future<void>.delayed(const Duration(milliseconds: 4));
+      }
+    } catch (_) {
+      // (The start says what is wrong.)
+    }
+  }
+
+  @override
+  Future<bool> direct(
+    int texture,
+    DirectPlace place,
+    DirectGripImage? grip,
+  ) async {
+    _directAsked = true;
+    return await _channel.invokeMethod<bool>('direct', {
+        'lease': _lease,
+        'texture': texture,
+        'left': place.left,
+        'top': place.top,
+        'width': place.width,
+        'height': place.height,
+        ..._handle(grip),
+      }) ??
+      false;
+  }
+
+  @override
+  Future<void> directGrip(DirectGripImage? grip) =>
+      _channel.invokeMethod<void>('directHandle', {
+        'lease': _lease,
+        ..._handle(grip),
+      });
+
+  @override
+  Future<void> directLeave() =>
+      _channel.invokeMethod<void>('directLeave', {'lease': _lease});
+
+  static Map<String, Object> _handle(DirectGripImage? grip) => grip == null
+      ? const {}
+      : {
+          'handle': grip.rgba,
+          'handleWidth': grip.width,
+          'handleHeight': grip.height,
+          'handleLeft': grip.left,
+          'handleTop': grip.top,
+        };
 
   Future<void> _leased(String method, Map<String, Object> arguments) async {
     final lease = _lease, generation = _generation;
@@ -1201,6 +1263,30 @@ class RemoteSession extends ChangeNotifier {
   List<StreamTrack> get tracks => _tracks?.tracks ?? const [];
   Map<String, int> get trackTextures => _tracks?.textures ?? const {};
   bool get independentOutputs => _tracks != null;
+
+  /// direct-present-v1: the one picture that is shown now and could go straight
+  /// to Windows; null while none is, while another size is on its way or the
+  /// connection comes back, and with every monitor in the window.
+  ({DirectPictureMedia media, int texture, int width, int height})?
+  get directPicture {
+    final media = _media, texture = textureId;
+    return media is DirectPictureMedia &&
+            texture != null &&
+            frameReady &&
+            !_pictureChanging &&
+            !independentOutputs &&
+            !closed &&
+            !resuming &&
+            !resizing &&
+            heldTextureId == null
+        ? (
+            media: media as DirectPictureMedia,
+            texture: texture,
+            width: width,
+            height: height,
+          )
+        : null;
+  }
   bool _initialFramePending = true;
   bool _hasStreamed = false;
 
@@ -1354,6 +1440,10 @@ class RemoteSession extends ChangeNotifier {
   /// The times, in the tick, the two settings were found no longer in force
   /// on a connection that had not changed (they are set again at once).
   int? wlanRearmsTick;
+
+  /// direct-present-v1: what went straight to Windows in the last second.
+  DirectPictureTick? directTick;
+  final _directTally = DirectPictureTally.window;
   int? wlanScanSetTick, wlanScanLocationTick, wlanScanLocationMsTick;
 
   /// Told once, in the tick it became known: how long the WLAN service took to
@@ -4538,6 +4628,7 @@ class RemoteSession extends ChangeNotifier {
     wlanAnswerMsTick = within('wlanAnswerMs', 0, 3600000);
     gpuPrepareMsTick = within('gpuPrepareMs', 0, 3600000);
     keyWaitMsTick = within('keyWaitMs', 0, 3600000);
+    directTick = _directTally.take(stats);
     heldCallMsTick = within('heldCallMs', 0, 3600000);
     heldCallTick = within('heldCall', 1, 99);
     heldMessageTick = within('heldMessage', 1, 0xffff);
@@ -4684,6 +4775,7 @@ class RemoteSession extends ChangeNotifier {
         wlanAnswerMs: wlanAnswerMsTick,
         gpuPrepareMs: gpuPrepareMsTick,
         keyWaitMs: keyWaitMsTick,
+        direct: directTick,
         heldCallMs: heldCallMsTick,
         heldCall: heldCallTick,
         heldMessage: heldMessageTick,

@@ -185,11 +185,18 @@ function Sign-In {
   # What was typed did not reach the app: say which program had the keyboard, and keep the picture of it.
   if (Find-Words $apps '^Enter your ID and password') { Copy-Item (Join-Path $Out 'typed.png') (Join-Path $Out 'typed-lost.png') -Force; throw "the app did not get what was typed; in front before, after the ID, after the password: $($front -join ', ')" }
 }
-# A step that fails also says which words the app has on the screen.
+# A step that fails also says which words the app has on the screen, and keeps what it reported to the server and (where it runs in
+# a second session, tools/windows-desktop-qa/second-person.ps1) the picture of that session.
+function Keep-Said([string]$name) {
+  if ($control) { try { Invoke-RestMethod "$control/events" | ForEach-Object { $_ } | ForEach-Object { $_ | ConvertTo-Json -Compress -Depth 6 } | Set-Content (Join-Path $Out "app-$name.txt") -Encoding UTF8 } catch { Write-Host "       nothing kept of the app: $_" } }
+  if ($second -and $second.id) { try {
+    $said = In-Second { param($file) $b = New-Object Drawing.Bitmap ([Windows.Forms.SystemInformation]::VirtualScreen.Width), ([Windows.Forms.SystemInformation]::VirtualScreen.Height); $g = [Drawing.Graphics]::FromImage($b); $g.CopyFromScreen(0, 0, 0, 0, $b.Size); $b.Save($file); $g.Dispose(); $b.Dispose(); (Words | Select-Object -First 60) -join ' | ' } @((Join-Path $second.box "$name.png"))
+    Write-Host "       on the screen of the second session: $said" } catch { Write-Host "       nothing kept of the second session: $_" } }
+}
 function App-Step([string]$name, [scriptblock]$run, [switch]$Needed) {
   if ($script:stopped) { $steps.Add([ordered]@{ name = $name; ok = $false; skipped = $script:stopped }); return }
   $ok = @(Step $name $run)[-1]
-  if (-not $ok) { try { Write-Host "       on the screen: $((Words | Select-Object -First 60) -join ' | ')" } catch { }; if ($Needed) { $script:stopped = "$name failed" } }
+  if (-not $ok) { try { Write-Host "       on the screen: $((Words | Select-Object -First 60) -join ' | ')" } catch { }; Keep-Said $name; if ($Needed) { $script:stopped = "$name failed" } }
 }
 
 # The icon is on the desktop the person sees: this account's own, or everyone's when another account approved. Setups before
