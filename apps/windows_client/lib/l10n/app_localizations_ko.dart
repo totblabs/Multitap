@@ -4928,6 +4928,10 @@ class AppLocalizationsKo extends AppLocalizations {
   String get filesTransferredWhenYouPaste => '\n파일은 붙여넣을 때 전송해요.';
 
   @override
+  String get guideShortcuts =>
+      'Ctrl+Alt+Shift+Tab · 다음 데스크톱 창으로\nCtrl+Alt+Shift+F12 · 키보드를 PC로 돌리기';
+
+  @override
   String useCtrlCCtrlV(Object clipboardState, Object n, Object policy) {
     return '${clipboardState}Ctrl+C / Ctrl+V를 사용하세요.\n$n$policy';
   }
@@ -5778,6 +5782,9 @@ class AppLocalizationsKo extends AppLocalizations {
 
   @override
   String get cleaningUpConnectionJustEnded => '연결 정리 중 · 누르면 끝나는 대로 연결해요';
+
+  @override
+  String get checkingScreenForMoment => '화면 확인 중 · 누르면 끝나는 대로 연결해요';
 
   @override
   String get screenRestoreNotConfirmed => '화면 복원 확인 안 됨';
@@ -11734,4 +11741,15 @@ class AppLocalizationsKo extends AppLocalizations {
 
   @override
   String get saveAfterSending => '보내기가 끝나면 받을 수 있어요';
+
+  @override
+  String get trayCloseFirst => '열려 있는 창을 닫고 다시 골라 주세요';
+
+  @override
+  String get nextDesktop => '다음 데스크톱';
+
+  @override
+  String nextDesktopNamed(String name) {
+    return '다음 데스크톱: $name';
+  }
 }

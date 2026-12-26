@@ -2,6 +2,7 @@
 // Never calls Capture(true), installs hooks, creates windows, changes focus or
 // calls SendInput. The OS hook/own-window smoke target is deliberately separate.
 #include "remote_input.h"
+#include <initializer_list>
 #include <iostream>
 #include <stdexcept>
 #include <string>
@@ -44,7 +45,10 @@ struct RemoteInputTestPeer {
   }
   static void Deliver(RemoteInput& input) { input.Deliver(true); }
   // A capture without a hook: what Windows has down is given.
-  static void Begin(RemoteInput& input) { RemoteInput::Lock lock; input.Begin({}); }
+  static void Begin(RemoteInput& input, const KeysDown& outside = {}, const KeysDown& carried = {}) {
+    RemoteInput::Lock lock;
+    input.Begin(outside, carried);
+  }
   static bool InvalidMessage(RemoteInput& input) {
     KBDLLHOOKSTRUCT key{};
     key.vkCode = VK_HANGUL;
@@ -582,6 +586,146 @@ void KeysThatWait() {
   Check(!input.captured(), "Memory test acquired an OS hook");
 }
 
+multitap::KeysDown Keys(std::initializer_list<int> down) {
+  multitap::KeysDown keys{};
+  for (const int vk : down) keys[static_cast<size_t>(vk)] = true;
+  return keys;
+}
+// The shortcut is posted to the window; without one it waits in this thread's queue.
+int Switches() {
+  MSG message{};
+  int count = 0;
+  while (PeekMessageW(&message, reinterpret_cast<HWND>(-1), multitap::kNextDesktopMessage, multitap::kNextDesktopMessage, PM_REMOVE)) ++count;
+  return count;
+}
+
+void NextDesktopKeys() {
+  std::vector<Event> events;
+  RemoteInput input([&](auto event) { events.push_back(std::move(event)); });
+  const auto type = [&](size_t i) { return std::get<std::string>(events.at(i).at(V("type"))); };
+  struct Modifier { UINT vk, scan; };
+  constexpr Modifier left[]{{VK_LCONTROL, 0x1d}, {VK_LMENU, 0x38}, {VK_LSHIFT, 0x2a}};
+  constexpr Modifier right[]{{VK_RSHIFT, 0x36}, {VK_RCONTROL, 0x1d}, {VK_RMENU, 0x38}};
+  Switches();
+  // Either side, in any order.
+  for (const auto& hand : {left, right}) {
+    events.clear();
+    Peer::Begin(input);
+    for (size_t i = 0; i < 3; ++i) Check(Peer::Dispatch(input, hand[i].vk, hand[i].scan, true), "A modifier was not captured");
+    Check(events.size() == 3 && Switches() == 0, "The modifiers alone did something");
+    Check(Peer::Dispatch(input, VK_TAB, 0x0f, true, 0, true, true), "The shortcut's Tab reached Windows");
+    Check(Switches() == 1, "Ctrl+Alt+Shift+Tab did not go to the next desktop once");
+    // The desktop left behind gets its modifiers up and never sees the Tab.
+    Check(events.size() == 5 && type(3) == "input.reset" && type(4) == "capture.released", "The desktop left behind kept its keys down");
+    Check(!input.captured(), "The window left behind kept the keyboard");
+  }
+  // One of the three missing: Tab is the desktop's.
+  for (size_t missing = 0; missing < 3; ++missing) {
+    events.clear();
+    Peer::Begin(input);
+    for (size_t i = 0; i < 3; ++i) if (i != missing) Peer::Dispatch(input, left[i].vk, left[i].scan, true);
+    Check(Peer::Dispatch(input, VK_TAB, 0x0f, true) && events.size() == 3, "Tab with two modifiers did not reach the desktop");
+    WireKey(events[2], VK_TAB, 0x0f, true, false);
+    // The third one now, Tab repeating: the Tab was the desktop's and stays so.
+    Peer::Dispatch(input, left[missing].vk, left[missing].scan, true);
+    Peer::Dispatch(input, VK_TAB, 0x0f, true);
+    Check(events.size() == 5 && Switches() == 0 && input.captured(), "A Tab the desktop had down became the shortcut");
+    input.Capture(nullptr, false);
+  }
+  // Ctrl was down before the capture: it counts.
+  Peer::Begin(input, Keys({VK_LCONTROL}));
+  Peer::Dispatch(input, VK_LMENU, 0x38, true);
+  Peer::Dispatch(input, VK_LSHIFT, 0x2a, true);
+  Peer::Dispatch(input, VK_TAB, 0x0f, true);
+  Check(Switches() == 1 && !input.captured(), "Ctrl from before the capture did not count");
+
+  // The next desktop, the four keys still down and Windows knowing of none.
+  const auto all = Keys({VK_LCONTROL, VK_LMENU, VK_LSHIFT, VK_TAB});
+  events.clear();
+  Peer::Begin(input, {}, all);
+  Check(Peer::Dispatch(input, VK_TAB, 0x0f, true) && events.empty() && Switches() == 0, "The repeating Tab went on by itself");
+  for (const auto& [vk, scan] : {Modifier{VK_TAB, 0x0f}, left[1], left[2], left[0]})
+    Check(Peer::Dispatch(input, vk, scan, false), "A release reached Windows without its press");
+  Check(events.empty(), "The next desktop heard of the shortcut");
+  // Afterwards they are ordinary keys.
+  Check(Peer::Dispatch(input, VK_LCONTROL, 0x1d, true) && Peer::Dispatch(input, 'C', 0x2e, true) && events.size() == 2,
+        "A key after the shortcut was not ordinary");
+  WireKey(events[0], VK_LCONTROL, 0x1d, true, false);
+  input.Capture(nullptr, false);
+
+  // Tab again with the others still down: on to the window after it.
+  events.clear();
+  Peer::Begin(input, {}, all);
+  Peer::Dispatch(input, VK_TAB, 0x0f, false);
+  Check(Peer::Dispatch(input, VK_TAB, 0x0f, true) && Switches() == 1 && !input.captured(), "A second Tab did not go on");
+  Check(events.size() == 2 && type(0) == "input.reset" && type(1) == "capture.released", "The window passed by was told keys");
+
+  // Ctrl kept down for a copy there: the desktop hears Ctrl first, and its
+  // release goes to the desktop but not to Windows.
+  events.clear();
+  Peer::Begin(input, {}, Keys({VK_LCONTROL}));
+  Check(Peer::Dispatch(input, 'C', 0x2e, true) && events.size() == 2, "Ctrl carried over was not told before C");
+  WireKey(events[0], VK_LCONTROL, 0x1d, true, false);
+  Check(Peer::Dispatch(input, 'C', 0x2e, false), "C was not captured");
+  Check(Peer::Dispatch(input, VK_LCONTROL, 0x1d, false), "A carried release reached Windows");
+  WireKey(events.back(), VK_LCONTROL, 0x1d, false, false);
+  Check(!Peer::Held(input, VK_LCONTROL), "Ctrl stayed down on the next desktop");
+  input.Capture(nullptr, false);
+  // One that Windows does have down is released there too.
+  Peer::Begin(input, Keys({VK_LCONTROL}));
+  Check(!Peer::Dispatch(input, VK_LCONTROL, 0x1d, false), "Windows kept Ctrl down");
+  input.Capture(nullptr, false);
+}
+
+void KeysBetweenWindows() {
+  using multitap::CarriedKeys;
+  using Take = CarriedKeys::Take;
+  const HWND window = reinterpret_cast<HWND>(uintptr_t(0x1234));
+  const auto all = Keys({VK_LCONTROL, VK_LMENU, VK_LSHIFT, VK_TAB});
+  const multitap::KeysDown none{};
+  CarriedKeys keys;
+  Check(!keys.any() && keys.Key(VK_TAB, true, all, 5) == Take::kPass, "Keys were kept without the shortcut");
+  // Released before the next window has the keyboard: they go nowhere, then it is over.
+  keys.Begin(all, window, 1000);
+  Check(keys.active(1000) && keys.window() == window, "The shortcut's keys were not kept");
+  Check(keys.Key(VK_TAB, true, none, 1030) == Take::kKeep, "A repeat was not kept");
+  for (const UINT vk : {VK_TAB, VK_LSHIFT, VK_LMENU}) Check(keys.Key(vk, false, none, 1100) == Take::kKeep && keys.any(), "A release was not kept");
+  Check(keys.Key('X', true, none, 1100) == Take::kPass && keys.Key('X', false, none, 1110) == Take::kPass, "Another key was kept");
+  Check(keys.Key(VK_LCONTROL, false, none, 1200) == Take::kKeep && !keys.any(), "It did not end with the last release");
+  // Tab a second time before the next window has it.
+  keys.Begin(all, window, 1000);
+  keys.Key(VK_TAB, false, none, 1050);
+  Check(keys.Key(VK_TAB, true, none, 1100) == Take::kSwitch, "A second Tab was lost between the windows");
+  Check(keys.TakeDown(1150) == all && !keys.any(), "The next window was not told what is down");
+  // Only two of the three left: that Tab is an ordinary one.
+  keys.Begin(all, window, 1000);
+  keys.Key(VK_TAB, false, none, 1050); keys.Key(VK_LSHIFT, false, none, 1050);
+  Check(keys.Key(VK_TAB, true, none, 1100) == Take::kPass, "Tab with two modifiers was the shortcut");
+  Check(keys.TakeDown(1100) == Keys({VK_LCONTROL, VK_LMENU}), "A released key was still down");
+  // Ctrl went down before the first window's capture: Windows has it.
+  keys.Begin(Keys({VK_LMENU, VK_LSHIFT}), window, 1000);
+  Check(keys.Key(VK_TAB, true, Keys({VK_LCONTROL}), 1100) == Take::kSwitch, "What Windows has down did not count");
+  Check(keys.Key(VK_LCONTROL, false, none, 1150) == Take::kPass, "Windows was not told of its own key");
+  // Nothing for three seconds: nothing is assumed any more. The clock may wrap.
+  keys.Begin(all, window, DWORD(0) - 100);
+  Check(keys.active(CarriedKeys::kLongest - 101) && !keys.active(CarriedKeys::kLongest - 100), "The time limit is wrong over the clock's wrap");
+  Check(keys.Key(VK_LCONTROL, false, none, CarriedKeys::kLongest) == Take::kPass && !keys.any(), "An old press was still believed");
+  keys.Begin(all, window, 1000);
+  Check(keys.TakeDown(1000 + CarriedKeys::kLongest) == none, "Old presses were handed on");
+}
+
+void NextInOrder() {
+  std::vector<bool> usable{true, true, true};
+  const auto next = [&](size_t from) { return multitap::NextWindow(usable.size(), from, [&](size_t i) { return bool(usable[i]); }); };
+  Check(next(0) == 1 && next(1) == 2 && next(2) == 0, "The windows do not follow round");
+  usable[1] = false;
+  Check(next(0) == 2 && next(2) == 0 && next(1) == 2, "A closing window was not passed by");
+  usable[2] = false;
+  Check(next(0) == 0, "The only window has another after it");
+  usable = {true};
+  Check(next(0) == 0, "One window alone has another after it");
+}
+
 int main() {
   try {
     DedicatedLanguageKeys();
@@ -592,6 +736,9 @@ int main() {
     ReentrantCaptureReturn();
     KeysDownBeforeCapture();
     KeysThatWait();
+    NextDesktopKeys();
+    KeysBetweenWindows();
+    NextInOrder();
     std::cout << "{\"kind\":\"substituted-keyboard-dispatch\",\"checks\":" << checks
               << ",\"osHookInstalled\":false,\"osInputInjected\":false,"
                  "\"physicalKeyboardVerified\":false,\"guestImeVerified\":false}\n";

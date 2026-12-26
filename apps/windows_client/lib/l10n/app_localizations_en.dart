@@ -5258,6 +5258,10 @@ class AppLocalizationsEn extends AppLocalizations {
       '\nFiles are transferred when you paste.';
 
   @override
+  String get guideShortcuts =>
+      'Ctrl+Alt+Shift+Tab · go to the next desktop window\nCtrl+Alt+Shift+F12 · keyboard back to your PC';
+
+  @override
   String useCtrlCCtrlV(Object clipboardState, Object n, Object policy) {
     return '${clipboardState}Use Ctrl+C / Ctrl+V.\n$n$policy';
   }
@@ -6183,6 +6187,10 @@ class AppLocalizationsEn extends AppLocalizations {
   @override
   String get cleaningUpConnectionJustEnded =>
       'Cleaning up · press to connect when done';
+
+  @override
+  String get checkingScreenForMoment =>
+      'Checking the screen · press to connect when done';
 
   @override
   String get screenRestoreNotConfirmed => 'Restore not confirmed';
@@ -12613,4 +12621,15 @@ class AppLocalizationsEn extends AppLocalizations {
 
   @override
   String get saveAfterSending => 'You can get them once sending is done';
+
+  @override
+  String get trayCloseFirst => 'Close the open window, then choose again';
+
+  @override
+  String get nextDesktop => 'Next desktop';
+
+  @override
+  String nextDesktopNamed(String name) {
+    return 'Next desktop: $name';
+  }
 }

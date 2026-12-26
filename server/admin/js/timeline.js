@@ -458,10 +458,18 @@ export function hostEntries(hostList) {
       // What kept the stream worker: a change of the Windows scale (ms), or one command (code << 24 | ms).
       : v.action === 200 && v.stage === 255 && Number.isInteger(v.error) && v.error > 0 ? [t('timeline.248', { value: (v.error / 1000).toFixed(1) })]
       : v.action === 200 && v.stage === 256 && Number.isInteger(v.error) && v.error > 0 ? [t('timeline.249', { value: ((v.error & 0xffffff) / 1000).toFixed(1), command: hostSlowCommandText[v.error >>> 24] ?? v.error >>> 24 })]
+      // A stream of several monitors (stages 257 and 258: why it ended; 259: ms it waited for its monitors,
+      // apps/windows_host/src/stream_prepare_diagnostics.hpp).
+      : v.action === 200 && (v.stage === 257 || v.stage === 258) ? [t(v.stage === 257 ? 'timeline.257' : 'timeline.258'), v.error ? valueText('error', v.error) : null]
+      : v.action === 200 && v.stage === 259 && Number.isInteger(v.error) && v.error > 0 ? [t('timeline.259', { value: (v.error / 1000).toFixed(1) })]
+      // The desktop at the Host's start (302, apps/windows_host/src/worker_desktop_wait.hpp), and who waited for the Host's own look (220).
+      : v.action === 302 && Number.isInteger(v.stale) ? [t(v.ok ? 'timeline.260' : 'timeline.261', { value: (v.stale / 1000).toFixed(1) })]
+      : v.action === 220 && (v.stage === 6 || v.stage === 7) && Number.isInteger(v.stale) ? [t(v.stage === 6 ? 'timeline.262' : 'timeline.263', { value: (v.stale / 1000).toFixed(1) })]
       // A launcher picture (hostAction 280): what the Host answered and the picture's size, never the picture.
       : displayTrace ? displayTrace.detail : null;
     // 282 waits and skips are recorded ok:false; only an unorderly re-arm or a re-arm that cannot happen is a problem.
-    const rearmFailure = row.event === 'hostAction' && v.action === 282 ? (v.stage === 2 ? v.ok === false : v.stage === 3 && [2, 3, 7].includes(v.error)) : null;
+    // 302: a desktop that does not show yet is no problem either.
+    const rearmFailure = row.event === 'hostAction' && v.action === 302 ? false : row.event === 'hostAction' && v.action === 282 ? (v.stage === 2 ? v.ok === false : v.stage === 3 && [2, 3, 7].includes(v.error)) : null;
     const rawDiagnostic = (gpuObservation ?? displayTrace)?.detail.find(value => typeof value === 'string' && value.startsWith(t('timeline.91')));
     const detail = update ? update.filter(value => value && value !== rawDiagnostic) : Object.entries(row.values ?? {}).filter(([key]) => !(action && key === 'action')).map(([key, value]) => valueText(key, value));
     out.push({ key: `host:${host.desktopId}:${index}:${row.time}`, time: Date.parse(row.time), source: 'host', event: row.event, title: gpuObservation?.title ?? displayTrace?.title ?? encoderUsage?.title ?? (action ? t('timeline.206', { action }) : own(hostEvents, row.event) ?? row.event), detail, ...(rawDiagnostic ? {rawDiagnostic} : {}), failure: gpuObservation ? gpuObservation.failure : displayTrace ? displayTrace.failure : rearmFailure !== null ? rearmFailure : !renderObservation && row.values?.ok === false, desktopId: host.desktopId, account: null, version: row.version ?? host.diagnostics.version });

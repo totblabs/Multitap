@@ -44,6 +44,7 @@ import '../ui/desktop_menu.dart'
         stopUnavailableReason;
 import '../ui/pc_power_help.dart';
 import '../ui/desktop_readiness.dart';
+import '../ui/display_moment.dart';
 import '../ui/desktop_groups.dart';
 import '../ui/desktop_tile.dart'
     show
@@ -435,6 +436,11 @@ HttpBrokerApi androidBrokerApi(
 );
 
 class _StartFlow {
+  _StartFlow(this.began);
+
+  /// When the connection was agreed to. The phone counts no seconds while it
+  /// sleeps, so the wait is also read from the clock.
+  final DateTime began;
   int seconds = 0;
   bool powered = false, connecting = false;
 
@@ -1707,6 +1713,8 @@ class _AndroidHomeState extends State<AndroidHome> with WidgetsBindingObserver {
         _listError = null;
         _password.clear();
       });
+      _moments.forget();
+      _momentsListed();
       ProductLog.instance.record(LogEvent.signIn, {'ok': true});
       ProductLog.instance.record(LogEvent.inventory, {
         'ok': true,
@@ -1787,6 +1795,7 @@ class _AndroidHomeState extends State<AndroidHome> with WidgetsBindingObserver {
         _listError = null;
         _refreshFailed = false;
       });
+      _momentsListed();
       _previews.listed(_desktops.map(_machine));
       _restartWait.reset();
       _restartFromUser = false;
@@ -2735,8 +2744,20 @@ class _AndroidHomeState extends State<AndroidHome> with WidgetsBindingObserver {
   DesktopReadiness _readiness(DesktopMachine machine) => DesktopReadiness.of(
     machine,
     consoleRecovery: _api is ConsoleRecoveryApi,
+    displayMoment: _moments.holds(machine.id),
     server: _origin?.authority ?? l10n.server,
   );
+
+  /// Desktops whose Host looks at its display for a moment, as in the Windows
+  /// launcher: the card keeps its button, and a press then waits.
+  late final _moments = DisplayMoments(() {
+    if (!mounted) return;
+    setState(_advanceFlows);
+    _revision.value++;
+  });
+
+  /// Every list this home shows, before anything is built from it.
+  void _momentsListed() => _moments.listed(_desktops.map(_machine));
 
   BrokerDesktop? _find(String id) {
     final matches = _desktops.where((desktop) => desktop.id == id);
@@ -2822,7 +2843,9 @@ class _AndroidHomeState extends State<AndroidHome> with WidgetsBindingObserver {
     }
     _endActivity(intent);
     if (!current() || _flows.containsKey(desktop.id)) return;
-    setState(() => _flows[desktop.id] = _StartFlow()..powered = true);
+    setState(
+      () => _flows[desktop.id] = _StartFlow(widget.clock())..powered = true,
+    );
     _syncTicker();
     unawaited(_refresh(quiet: true));
   }
@@ -2967,6 +2990,7 @@ class _AndroidHomeState extends State<AndroidHome> with WidgetsBindingObserver {
 
     if (!eligible(assigned)) {
       step(27, ok: false, reason: 4);
+      _notice(l10n.connectionReadinessChangedCheckList);
       return;
     }
     step(20);
@@ -3005,15 +3029,20 @@ class _AndroidHomeState extends State<AndroidHome> with WidgetsBindingObserver {
     if (!accepted || !current()) return;
     final latest = _find(desktop.id);
     if (latest == null || latest.kind != assigned.kind || !eligible(latest)) {
+      // The desktop's state changed while the question was open: said, not
+      // left as a yes that did nothing.
       step(27, ok: false, reason: 4);
+      _notice(l10n.connectionReadinessChangedCheckList);
       return;
     }
-    if (!settle) {
+    // Ready when it was pressed, and for a moment not when it was answered:
+    // the yes waits for the moment to pass, as after a press during it.
+    if (!settle && (asksHandOver || !_readiness(_machine(latest)).settling)) {
       await _open(latest, handOverAgreed: asksHandOver);
       return;
     }
     setState(
-      () => _flows[desktop.id] = _StartFlow()
+      () => _flows[desktop.id] = _StartFlow(widget.clock())
         ..powered = true
         ..settle = true,
     );
@@ -3090,6 +3119,7 @@ class _AndroidHomeState extends State<AndroidHome> with WidgetsBindingObserver {
             if (item.id == desktopId) result else item,
         ],
       );
+      _momentsListed();
       _revision.value++;
       return _machine(result);
     } on BrokerException catch (error) {
@@ -3125,6 +3155,9 @@ class _AndroidHomeState extends State<AndroidHome> with WidgetsBindingObserver {
     setState(() {
       _openingDesktop = desktop.id;
       _streaming = true;
+      // Another desktop was chosen: one that still waited does not open by
+      // itself after this one.
+      _flows.removeWhere((id, _) => id != desktop.id);
     });
     bool owner() =>
         mounted && intent == _connectionIntent && _openingDesktop == desktop.id;
@@ -3227,6 +3260,7 @@ class _AndroidHomeState extends State<AndroidHome> with WidgetsBindingObserver {
               if (item.id == desktop.id) desktop else item,
           ],
         );
+        _momentsListed();
         if (_handOverNeeded(_machine(desktop))) {
           final resumed = await showDialog<DesktopMachine>(
             context: context,
@@ -3549,6 +3583,12 @@ class _AndroidHomeState extends State<AndroidHome> with WidgetsBindingObserver {
 
   // --- power on, then connect --------------------------------------------
 
+  /// How long an agreed connection has waited, in seconds.
+  int _waited(_StartFlow flow) {
+    final byClock = widget.clock().difference(flow.began).inSeconds;
+    return byClock > flow.seconds ? byClock : flow.seconds;
+  }
+
   void _syncTicker() {
     if (_flows.isEmpty) {
       _ticker?.cancel();
@@ -3561,6 +3601,7 @@ class _AndroidHomeState extends State<AndroidHome> with WidgetsBindingObserver {
       final expired = <String>[];
       for (final entry in _flows.entries) {
         entry.value.seconds++;
+        entry.value.seconds = _waited(entry.value);
         if (!entry.value.connecting &&
             entry.value.seconds > _startTimeout.inSeconds) {
           expired.add(entry.key);
@@ -3578,7 +3619,10 @@ class _AndroidHomeState extends State<AndroidHome> with WidgetsBindingObserver {
       // cleanup normally clears in a second or two, so every 2 s for that.
       final waiting = _flows.values.any((f) => f.powered && !f.connecting);
       final settling = _flows.values.any((f) => f.settle && !f.connecting);
-      if (waiting && ++ticks % (settling ? 2 : 3) == 0 && !_streaming) {
+      if (waiting &&
+          ++ticks % (settling ? 2 : 3) == 0 &&
+          !_streaming &&
+          _foreground) {
         unawaited(_refresh(quiet: true));
       }
       _syncTicker();
@@ -3592,11 +3636,19 @@ class _AndroidHomeState extends State<AndroidHome> with WidgetsBindingObserver {
     _notice(l10n.autoConnectCanceled);
   }
 
+  /// The agreed connections whose desktop is ready now. Not while the app is
+  /// away or another page or question is open: the desktop would open by
+  /// itself later, or over what the person is doing.
   void _advanceFlows() {
-    if (_streamConnectPromptOpen) return;
+    if (_streamConnectPromptOpen ||
+        !_foreground ||
+        ModalRoute.of(context)?.isCurrent == false) {
+      return;
+    }
     for (final entry in _flows.entries.toList()) {
       final flow = entry.value;
       if (flow.connecting || !flow.powered || _openingDesktop != null) continue;
+      if (_waited(flow) > _startTimeout.inSeconds) continue;
       final desktop = _find(entry.key);
       if (desktop == null) continue;
       final readiness = _readiness(_machine(desktop));
@@ -4064,6 +4116,7 @@ class _AndroidHomeState extends State<AndroidHome> with WidgetsBindingObserver {
           .whenComplete(() => closingApi?.close()),
     );
     HardwareKeyboard.instance.removeHandler(_searchKey);
+    _moments.dispose();
     _search.dispose();
     _searchFocus.dispose();
     _stopWatch(sync: false);

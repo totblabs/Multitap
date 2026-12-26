@@ -39,6 +39,7 @@ import '../data/track_stream.dart';
 import '../data/initial_viewport.dart';
 import 'desktop_menu.dart';
 import 'desktop_readiness.dart';
+import 'display_moment.dart';
 import 'desktop_tile.dart';
 import 'readiness_dialog.dart';
 import 'session_cleanup_dialog.dart';
@@ -80,6 +81,10 @@ enum _TileWork { console, window, hostUpdate }
 
 /// Assigned desktops in the user's saved launcher view. Connections
 /// start only from their explicit controls or the focused desktop's Enter.
+/// A desktop chosen in the tray icon's menu; the same one chosen again is
+/// another choice.
+typedef DesktopChoice = ({String id, int serial});
+
 class WorkspaceShell extends StatefulWidget {
   const WorkspaceShell({
     super.key,
@@ -120,6 +125,7 @@ class WorkspaceShell extends StatefulWidget {
     this.thumbnails,
     this.previews,
     this.catalogChanges,
+    this.desktopChoice,
     this.liveChannel,
     this.listGeneration = 0,
     this.administrator = false,
@@ -131,6 +137,7 @@ class WorkspaceShell extends StatefulWidget {
     this.onFavorite,
     this.onAwake,
     this.onPowerRefused,
+    this.onConnectRefused,
     this.groups,
     this.onSaveGroups,
     this.onSetGroup,
@@ -174,6 +181,10 @@ class WorkspaceShell extends StatefulWidget {
   /// (켜기 of a PC nobody can wake now), with the reason's fixed code.
   final void Function(String desktopId, String action, String code)?
   onPowerRefused;
+
+  /// Records 연결 that this screen did not take, with why: 1 another question
+  /// or window is open, 4 the desktop is not ready (any more).
+  final void Function(String desktopId, int reason)? onConnectRefused;
   final SessionActivity? sessionAccess;
 
   /// The newer client version on this server, or null (header badge). Polled
@@ -307,6 +318,10 @@ class WorkspaceShell extends StatefulWidget {
   /// The broker's live channel says the public download catalog changed:
   /// the update badge is recomputed at once instead of on its timer.
   final Stream<void>? catalogChanges;
+
+  /// The desktop chosen last outside this screen (the tray icon's menu). A
+  /// new one starts it once; one from before this screen came does not.
+  final DesktopChoice? desktopChoice;
 
   /// Whether that live channel is connected. The update timer is only the
   /// fallback while it is not; connecting checks once more.
@@ -796,6 +811,7 @@ class _WorkspaceShellState extends State<WorkspaceShell> {
   @override
   void initState() {
     super.initState();
+    _moments.listed(widget.machines);
     _search.addListener(_searchTextChanged);
     _searchFocus.addListener(_searchFocusChanged);
     HardwareKeyboard.instance.addHandler(_launcherKey);
@@ -823,6 +839,36 @@ class _WorkspaceShellState extends State<WorkspaceShell> {
         },
       );
     }
+  }
+
+  /// A desktop chosen in the tray menu does what its own button on this screen
+  /// does now: the question before connecting, or 켜기 while it is off. Where
+  /// the button does neither, 자세히 says why. A window that is open over this
+  /// screen is not covered with another question.
+  void _openChosen(String desktopId) {
+    if (!mounted) return;
+    void say(String text) => ScaffoldMessenger.maybeOf(
+      context,
+    )?.showSnackBar(SnackBar(content: KeepAllText(text)));
+    // The question about this very desktop is on screen already.
+    if (_streamConnectPromptFor == desktopId) return;
+    if (_confirming ||
+        _streamConnectPromptOpen ||
+        ModalRoute.of(context)?.isCurrent == false) {
+      widget.onConnectRefused?.call(desktopId, 1);
+      return say(l10n.trayCloseFirst);
+    }
+    final machine = widget.machines
+        .where((value) => value.id == desktopId)
+        .firstOrNull;
+    if (machine == null) return say(l10n.connectionReadinessChangedCheckList);
+    final readiness = _readiness(machine);
+    final primary = _actionsFor(machine, readiness).primary;
+    if (primary != null) return primary();
+    // Already on its way: its card says how far it is.
+    if (_flows[machine.id] != null || _working[machine.id] != null) return;
+    widget.onConnectRefused?.call(machine.id, 4);
+    _details(machine);
   }
 
   void _bindCatalog() {
@@ -1232,7 +1278,12 @@ class _WorkspaceShellState extends State<WorkspaceShell> {
       });
     }
     if (!_preselected) _preselect();
+    if (listed) _moments.listed(widget.machines);
     _advanceFlows();
+    final choice = widget.desktopChoice;
+    if (choice != null && choice != oldWidget.desktopChoice) {
+      WidgetsBinding.instance.addPostFrameCallback((_) => _openChosen(choice.id));
+    }
     if (widget.catalogChanges != oldWidget.catalogChanges ||
         widget.liveChannel != oldWidget.liveChannel) {
       oldWidget.liveChannel?.removeListener(_liveChanged);
@@ -1278,6 +1329,7 @@ class _WorkspaceShellState extends State<WorkspaceShell> {
     _previews.stop();
     _previewLifecycle?.dispose();
     _updateClock?.cancel();
+    _moments.dispose();
     unawaited(_catalogPush?.cancel());
     widget.liveChannel?.removeListener(_liveChanged);
     _updateRecent?.cancel();
@@ -1419,6 +1471,9 @@ class _WorkspaceShellState extends State<WorkspaceShell> {
 
   bool _confirming = false;
   bool _streamConnectPromptOpen = false;
+
+  /// The desktop that question is about.
+  String? _streamConnectPromptFor;
   int _streamConnectPromptRevision = 0;
 
   Future<void> _connectReady(
@@ -1448,6 +1503,7 @@ class _WorkspaceShellState extends State<WorkspaceShell> {
     }
 
     if (!eligible(current)) {
+      widget.onConnectRefused?.call(current.id, 4);
       ScaffoldMessenger.maybeOf(context)?.showSnackBar(
         SnackBar(content: KeepAllText(l10n.connectionReadinessChangedCheckList)),
       );
@@ -1498,6 +1554,7 @@ class _WorkspaceShellState extends State<WorkspaceShell> {
     }
 
     _streamConnectPromptOpen = true;
+    _streamConnectPromptFor = current.id;
     var accepted = false;
     try {
       accepted = asksHandover
@@ -1513,6 +1570,7 @@ class _WorkspaceShellState extends State<WorkspaceShell> {
             );
     } finally {
       _streamConnectPromptOpen = false;
+      _streamConnectPromptFor = null;
       ahead?.cancel();
     }
     if (!accepted || !owned()) {
@@ -1526,14 +1584,21 @@ class _WorkspaceShellState extends State<WorkspaceShell> {
       // The desktop's state changed while the question was open: said, the
       // same way as before the question.
       leaveNoneBehind();
+      widget.onConnectRefused?.call(current.id, 4);
       messenger?.showSnackBar(
         SnackBar(content: KeepAllText(l10n.connectionReadinessChangedCheckList)),
       );
       return;
     }
-    // Agreed only for the state that was asked about: a screen that needs the
-    // takeover only now gets its own question later.
-    await connect(latest, asksHandover);
+    if (_readiness(latest).settling) {
+      // Ready when it was pressed, and for a moment not when it was answered:
+      // the yes waits for the moment to pass.
+      _settleAndConnect(latest, mode);
+    } else {
+      // Agreed only for the state that was asked about: a screen that needs
+      // the takeover only now gets its own question later.
+      await connect(latest, asksHandover);
+    }
     // Nor does a yes that opened nothing after all.
     leaveNoneBehind();
   }
@@ -1649,6 +1714,14 @@ class _WorkspaceShellState extends State<WorkspaceShell> {
       flow.connecting = true;
       WidgetsBinding.instance.addPostFrameCallback((_) {
         if (!mounted || _flows[entry.key] != flow) return;
+        final latest = widget.machines
+            .where((m) => m.id == entry.key)
+            .firstOrNull;
+        if (latest != null && _readiness(latest).settling) {
+          // Not ready again since: it goes on waiting.
+          flow.connecting = false;
+          return;
+        }
         unawaited(
           _openDesktop(machine, mode: flow.mode).whenComplete(() {
             if (!mounted || _flows[entry.key] != flow) return;
@@ -2156,8 +2229,16 @@ class _WorkspaceShellState extends State<WorkspaceShell> {
     m,
     consoleRecovery: widget.onPrepareConsole != null,
     preview: widget.isDemo,
+    displayMoment: _moments.holds(m.id),
     server: _serverHost,
   );
+
+  /// Desktops whose Host looks at its display for a moment.
+  late final _moments = DisplayMoments(() {
+    if (!mounted) return;
+    setState(_advanceFlows);
+    _listChanges.value++;
+  });
 
   void _details(DesktopMachine machine) {
     // The desktop is the PC this app runs on: one plain notice, in place of

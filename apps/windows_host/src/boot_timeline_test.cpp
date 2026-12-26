@@ -3,6 +3,7 @@
 // service, display, network or input is touched.
 #include "boot_timeline.hpp"
 #include "service_loop_guard.hpp"
+#include "worker_desktop_wait.hpp"
 #include <iostream>
 
 using namespace host;
@@ -56,10 +57,35 @@ void loopCases() {
   flag = true;
   require(WaitForSingleObject(event.value, 0) == WAIT_OBJECT_0 && flag.exchange(false) && !flag.exchange(false), "A readiness change did not wake the loop at once");
 }
+// welcome-wait-v1 (worker_desktop_wait.hpp): the worker watches for its desktop, and what the service and it say.
+void desktopWaitCases() {
+  uint32_t clock = 0, looks = 0; const auto nap = [&](uint32_t ms) { clock += ms; }; const auto now = [&] { return uint64_t(clock); };
+  auto wait = awaitDesktop([&] { ++looks; return true; }, [] { return true; }, nap, now);
+  require(wait.available && !wait.waitedMs && looks == 1 && !clock, "A desktop that shows was waited for");
+  wait = awaitDesktop([&] { return clock >= 1300; }, [] { return true; }, nap, now);
+  require(wait.available && wait.waitedMs == 1300 && clock == 1300, "The desktop was not seen as soon as it showed");
+  clock = 0; wait = awaitDesktop([] { return false; }, [] { return true; }, nap, now);
+  require(!wait.available && wait.waitedMs == workerDesktopWaitMs && clock == workerDesktopWaitMs, "The wait for a desktop that never shows had no end");
+  clock = 0; wait = awaitDesktop([] { return false; }, [&] { return clock < 200; }, nap, now);
+  require(!wait.available && wait.waitedMs == 200, "The worker waited on after the service had let go of it");
+  // Naps that take longer than they were asked for: the limit is one of time.
+  clock = 0; wait = awaitDesktop([] { return false; }, [] { return true; }, [&](uint32_t) { clock += 31; }, now);
+  require(!wait.available && wait.waitedMs == clock && clock >= workerDesktopWaitMs && clock < workerDesktopWaitMs + 31, "A slow timer made the wait longer than its limit");
+  const auto limit = desktopWaitLimit(JsonParser::parse(desktopWaitRequest()));
+  require(limit && *limit == workerDesktopWaitMs, "The worker did not take the service's request");
+  for (const char* other : {"{\"type\":\"worker.probe\"}", "{\"type\":\"worker.desktop.await\"}", "{\"type\":\"worker.desktop.await\",\"limitMs\":0}", "{\"type\":\"worker.desktop.await\",\"limitMs\":5001}", "{\"type\":\"worker.desktop.await\",\"limitMs\":2.5}", "{\"type\":\"worker.desktop.await\",\"limitMs\":\"5000\"}"})
+    require(!desktopWaitLimit(JsonParser::parse(other)), "Another command was taken for the wait");
+  for (const auto& told : {DesktopWait{true, 0}, DesktopWait{true, 1325}, DesktopWait{false, workerDesktopWaitMs + 900}}) {
+    const auto read = parseDesktopWait(desktopWaitReply(told));
+    require(read && read->available == told.available && read->waitedMs == told.waitedMs, "The worker's answer was not read as it was meant");
+  }
+  for (const char* other : {"", "{}", "{\"type\":\"worker.display\",\"available\":true,\"waitedMs\":0}", "{\"type\":\"worker.desktop\",\"available\":1,\"waitedMs\":0}", "{\"type\":\"worker.desktop\",\"available\":true}", "{\"type\":\"worker.desktop\",\"available\":true,\"waitedMs\":60001}"})
+    require(!parseDesktopWait(other), "Another answer was taken for the desktop's");
+}
 }
 int main() {
   try {
-    timelineCases(); fieldCases(); loopCases();
+    timelineCases(); fieldCases(); loopCases(); desktopWaitCases();
     std::cout << "{\"kind\":\"boot-timeline\",\"checks\":" << checks << ",\"serviceStarted\":false,\"networkUsed\":false}\n";
     return 0;
   } catch (const std::exception& error) { std::cerr << "Boot timeline: " << error.what() << '\n'; return 1; }

@@ -2,6 +2,7 @@ import '../models/desktop_machine.dart';
 import '../models/host_update.dart';
 import '../models/stream_preparation.dart';
 import '../l10n/l10n.dart';
+import 'display_moment.dart';
 
 /// What a launcher tile shows first. Derived only from broker fields the
 /// client already has; nothing here is a measurement or an estimate.
@@ -71,8 +72,9 @@ class DesktopReadiness {
   final bool cleanup, cleanupStalled;
 
   /// The previous connection's cleanup is still running (normally a second
-  /// or two). The tile looks ready and a press connects as soon as it clears
-  /// (a blocking "이전 연결을 정리하고 있어요" card would be in the way).
+  /// or two), or the Host looks at its display for a moment
+  /// ([DisplayMoments]). The tile looks ready and a press connects as soon as
+  /// it clears (a blocking "이전 연결을 정리하고 있어요" card would be in the way).
   final bool settling;
 
   /// Streaming opens through the console hand-over dialog first.
@@ -181,6 +183,8 @@ class DesktopReadiness {
     DesktopMachine m, {
     bool consoleRecovery = false,
     bool preview = false,
+    // The display was ready until a moment ago (DisplayMoments.holds).
+    bool displayMoment = false,
     String? server,
     DateTime? now,
   }) {
@@ -196,6 +200,7 @@ class DesktopReadiness {
         ? null
         : m.hostMissingAfterUpdate;
     final step = _prepareStep(m);
+    final looking = displayMoment && DisplayMoments.looking(m);
     final cleanup = m.sessionCleanup;
     final stalled = cleanup.pending && m.cleanupStalled;
     final console =
@@ -354,6 +359,13 @@ class DesktopReadiness {
           label,
           CheckState.warn,
           l10n.readyOnceScreenUsedRdp,
+        );
+      }
+      if (looking) {
+        return ReadinessCheck(
+          label,
+          CheckState.pending,
+          l10n.checkingStreamingScreen,
         );
       }
       if (step != null) {
@@ -674,6 +686,15 @@ class DesktopReadiness {
               ? l10n.ifSigningAutomaticallyYouCan
               : l10n.signFromConsoleAfterRestart,
           primary: ReadinessAction.console,
+        );
+      }
+      if (looking) {
+        return make(
+          TilePhase.ready,
+          l10n.running,
+          l10n.readyConnect,
+          l10n.checkingScreenForMoment,
+          settling: true,
         );
       }
       if (step != null) {

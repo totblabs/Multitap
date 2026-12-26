@@ -122,6 +122,25 @@ class FlutterWindow : public Win32Window, private multitap::tray::Delegate {
   void TrayToggle() override;
   void TrayOpen() override;
   void TrayExit() override;
+  void TrayDesktop(const multitap::tray::DesktopRow& desktop) override;
+  bool TrayDesktopOpen(const std::string& key) override;
+  // A remote window that is open and not on its way out.
+  bool SessionUsable() const;
+  // Its user is leaving the desktop: open until the connection is cleaned up,
+  // and no place to go to any more.
+  bool session_leaving_ = false;
+  // The one of [key], or null.
+  FlutterWindow* OpenSessionWindow(const std::string& key) const;
+  // desktop-switch-v1, of the dashboard: the remote window that comes after
+  // [from] (null: it is the only one), and going there.
+  FlutterWindow* NextSessionWindow(const FlutterWindow* from) const;
+  void SwitchSessionWindow(const FlutterWindow* from);
+  // Every remote window hears which desktop comes after it.
+  void TellNextDesktops();
+  void TellNextDesktop();
+  static void BringForward(HWND window);
+  std::string session_name_;
+  std::optional<std::string> told_next_;
   multitap::tray::SystemShell tray_shell_;
   std::unique_ptr<multitap::tray::Host> tray_;
   HICON tray_icon_ = nullptr;

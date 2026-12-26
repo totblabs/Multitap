@@ -261,6 +261,15 @@ int main(int argc,char** argv){if(argc==2&&std::string(argv[1])=="--identity-pro
     gate.observed(key,true,true,false);require(!gate.rearmUncommitted(key)&&!gate.begin(key),"An unverified activation was begun again");
     ++passed;}
   {NativeActivationGate gate;const auto key=nativeDisplayLeaseKey(leaseSnapshot());require(gate.begin(key)&&!gate.readinessAllowed(key),"In-progress display transition was advertised ready");gate.observed(key,false,false);require(!gate.readinessAllowed(key),"Later read-only readiness erased lost activation proof");gate.observed(key,true,true,false);require(!gate.readinessAllowed(key),"Failed mutation became ready without verified restoration");gate.observed(key,true,true,true);require(gate.readinessAllowed(key)&&!gate.begin(key),"Verified applied output did not release readiness gate");++passed;}
+  {// steady-look-v1: the report keeps the readiness the lease had while its activation runs, not longer than a request waits, and never over its result.
+    const auto key=nativeDisplayLeaseKey(leaseSnapshot());NativeActivationGate gate;
+    require(gate.readinessReported(key,1000)&&!gate.readinessReported({},1000)&&gate.begin(key,1000),"Report fixture did not begin");
+    require(!gate.readinessAllowed(key)&&gate.readinessReported(key,1000)&&gate.readinessReported(key,1000+activationWaitMs-1),"A running activation was reported as a display that is not ready");
+    require(!gate.readinessReported(key,1000+activationWaitMs),"A stuck activation was reported ready for longer than a request waits for it");
+    gate.observed("another-lease",true,true,true);require(gate.readinessReported(key,1001),"Another lease's answer ended this activation");
+    gate.observed(key,false,false);require(!gate.readinessReported(key,1001),"A lost answer was reported ready");
+    NativeActivationGate failed;require(failed.begin(key,1000),"Report fixture did not begin");failed.observed(key,true,true,false);require(!failed.readinessReported(key,1001),"A failed activation was reported ready");
+    NativeActivationGate done;require(done.begin(key,1000),"Report fixture did not begin");done.observed(key,true,true,true);require(done.readinessReported(key,900000)&&done.readinessAllowed(key),"A verified activation was not reported ready");++passed;}
   {NativeActivationGate gate;const auto key=nativeDisplayLeaseKey(leaseSnapshot());require(gate.begin(key),"No-op activation fixture did not begin");
     gate.observed(key,true,false,true);
     for(int probe=0;probe<120;++probe)require(gate.readinessAllowed(key)&&!gate.begin(key)&&gate.readinessAllowed(key),"A verified no-op activation reblocked ready streaming during periodic probes");
@@ -277,6 +286,24 @@ int main(int argc,char** argv){if(argc==2&&std::string(argv[1])=="--identity-pro
     require(activationSettled([&]{return look;},reads,waited)&&waited==30,"A look that turned out to read was waited for to its end");
     look=DisplayLook::reading;naps=0;require(activationSettled([&]{return look;},reads,waited)&&!waited&&!naps,"A look that only reads held a stream up");
     look=DisplayLook::none;require(activationSettled([&]{return look;},reads,waited)&&!waited&&!naps,"No look at all held a stream up");
+    // DisplayProbeLook: facts that grew old end a look that reads, never one that switches the outputs.
+    {DisplayProbeLook probe;require(probe.now()==DisplayLook::none&&!probe.stopped(),"A service began with a look");
+     probe.outdated();require(!probe.stopped(),"A stop was kept for a look that had not begun");
+     probe.begin();require(probe.now()==DisplayLook::beginning&&!probe.stopped(),"A look did not begin");
+     probe.decided(true);probe.outdated();require(probe.now()==DisplayLook::activating&&!probe.stopped(),"A count change ended the activation it was about to wait for");
+     uint32_t steps=0;require(activationSettled([&]{return probe.now();},[&](uint32_t){if(++steps==4)probe.ended();},waited)&&waited==40&&!probe.stopped(),"The wait did not see the activation end by itself");
+     probe.begin();probe.decided(false);require(!probe.stopped(),"A look that reads was ended for nothing");probe.outdated();require(probe.stopped(),"A look that only reads went on with old facts");
+     probe.ended();probe.begin();require(!probe.stopped(),"A new look inherited the end of the one before");
+     probe.outdated();require(!probe.stopped(),"A look was ended before it was known to switch nothing");probe.decided(false);require(probe.stopped(),"Facts that grew old at the start of a look that reads were forgotten");
+     probe.begin();probe.outdated();probe.decided(true);require(!probe.stopped(),"Facts that grew old at its start ended an activation");
+     probe.stop();require(probe.stopped()&&probe.now()==DisplayLook::activating,"A service that stops, or another session, could not end an activation");
+     probe.begin();probe.decided(true);require(!probe.stopped(),"An activation inherited the end of the one before");
+     // stopIdle: what whoever wants the display may end; and a look that waits for its desktop before it switches anything.
+     require(!probe.stopIdle()&&!probe.stopped(),"An activation was ended by whoever wanted the display");probe.ended();require(probe.stopIdle()&&probe.stopped(),"No look at all could not be passed");
+     probe.begin();require(!probe.stopIdle()&&!probe.stopped(),"A look that may be about to switch the outputs was ended");
+     probe.decided(false);require(probe.stopIdle()&&probe.stopped(),"A wait for the desktop held a stream up");probe.decided(true);require(probe.stopped(),"A wait that was ended went on into its activation");
+     probe.begin();probe.decided(false);probe.decided(true);probe.outdated();require(!probe.stopIdle()&&!probe.stopped(),"The activation after a wait for the desktop was ended");
+     probe.begin();probe.decided(false);probe.outdated();probe.decided(true);require(probe.stopped(),"Facts that grew old while the desktop was waited for were forgotten");}
     look=DisplayLook::activating;naps=0;require(!activationSettled([&]{return look;},[&](uint32_t ms){naps+=ms;},waited)&&waited==activationWaitMs&&naps==activationWaitMs,"A stuck activation held a stream for longer than the limit");++passed;}
   {NativeActivationGate gate;std::atomic<int> winners=0;std::barrier start(16);std::vector<std::thread> threads;
     for(int i=0;i<16;++i)threads.emplace_back([&]{start.arrive_and_wait();if(gate.begin("same-generation"))++winners;(void)gate.readinessAllowed("same-generation");});

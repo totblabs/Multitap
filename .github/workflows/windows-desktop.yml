@@ -46,7 +46,7 @@ on:
         type: number
         default: 1
       only:
-        description: Only these actions in that use, such as again (connections made anew) or size,drag; count (the number of virtual monitors at rest), soon (a connection some moments after such a change) and states (what the list says right after an end) run only when named; empty draws from all
+        description: Only these actions in that use, such as again (connections made anew) or size,drag; count (the number of virtual monitors at rest), soon (a connection some moments after such a change), twice (two such changes in a row), two (a connection with two monitors that is resized at once), welcome (the Host starting while Windows still shows another desktop) and states (what the list says right after an end) run only when named; empty draws from all
         type: string
         default: ''
       app:

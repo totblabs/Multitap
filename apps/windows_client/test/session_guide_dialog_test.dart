@@ -54,17 +54,20 @@ class _Dialog {
                     showPreference: showPreference,
                     preferenceNote: note,
                     presentation: presentation,
-                    content: SessionGuideContent.fromFacts(
-                      printerGranted: true,
-                      printerReady: true,
-                      usbGranted: true,
-                      usbReady: true,
-                      foldersGranted: true,
-                      foldersReady: true,
-                      clipboardGranted: true,
-                      clipboardReady: true,
-                      policy: const ClipboardPolicy.all(),
-                    ),
+                    content: SessionGuideContent([
+                      ...SessionGuideContent.fromFacts(
+                        printerGranted: true,
+                        printerReady: true,
+                        usbGranted: true,
+                        usbReady: true,
+                        foldersGranted: true,
+                        foldersReady: true,
+                        clipboardGranted: true,
+                        clipboardReady: true,
+                        policy: const ClipboardPolicy.all(),
+                      ).tips,
+                      SessionGuideContent.shortcuts,
+                    ]),
                   ),
                 );
                 completed = true;

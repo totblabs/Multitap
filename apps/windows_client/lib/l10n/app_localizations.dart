@@ -8457,6 +8457,12 @@ abstract class AppLocalizations {
   /// **'\n파일은 붙여넣을 때 전송해요.'**
   String get filesTransferredWhenYouPaste;
 
+  /// No description provided for @guideShortcuts.
+  ///
+  /// In ko, this message translates to:
+  /// **'Ctrl+Alt+Shift+Tab · 다음 데스크톱 창으로\nCtrl+Alt+Shift+F12 · 키보드를 PC로 돌리기'**
+  String get guideShortcuts;
+
   /// No description provided for @useCtrlCCtrlV.
   ///
   /// In ko, this message translates to:
@@ -9953,6 +9959,12 @@ abstract class AppLocalizations {
   /// In ko, this message translates to:
   /// **'연결 정리 중 · 누르면 끝나는 대로 연결해요'**
   String get cleaningUpConnectionJustEnded;
+
+  /// No description provided for @checkingScreenForMoment.
+  ///
+  /// In ko, this message translates to:
+  /// **'화면 확인 중 · 누르면 끝나는 대로 연결해요'**
+  String get checkingScreenForMoment;
 
   /// No description provided for @screenRestoreNotConfirmed.
   ///
@@ -20276,6 +20288,24 @@ abstract class AppLocalizations {
   /// In ko, this message translates to:
   /// **'보내기가 끝나면 받을 수 있어요'**
   String get saveAfterSending;
+
+  /// No description provided for @trayCloseFirst.
+  ///
+  /// In ko, this message translates to:
+  /// **'열려 있는 창을 닫고 다시 골라 주세요'**
+  String get trayCloseFirst;
+
+  /// No description provided for @nextDesktop.
+  ///
+  /// In ko, this message translates to:
+  /// **'다음 데스크톱'**
+  String get nextDesktop;
+
+  /// No description provided for @nextDesktopNamed.
+  ///
+  /// In ko, this message translates to:
+  /// **'다음 데스크톱: {name}'**
+  String nextDesktopNamed(String name);
 }
 
 class _AppLocalizationsDelegate

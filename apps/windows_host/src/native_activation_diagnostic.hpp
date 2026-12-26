@@ -36,6 +36,13 @@ inline bool nativeActivationReasonKnown(const std::string& reason){
   static const std::set<std::string> mismatch{"native_topology_foreign_changed","native_topology_target_unavailable","native_topology_source_changed","native_topology_transform_mismatch","native_topology_refresh_mismatch","native_topology_scanline_mismatch","native_topology_size_mismatch","native_topology_format_mismatch","native_topology_placement_mismatch"};
   return allowed.count(reason)!=0||mismatch.count(reason)!=0;
 }
+// hostAction 301 `cause`: why an activation did not count (service.hpp, probeDisplay): nativeTopologyReasonCode, and from
+// 241 on the reasons only an activation has. The numbers are kept: add at the end.
+inline uint32_t nativeActivationReasonCode(const std::string& reason){
+  static const std::array<const char*,6> own{"native_display_snapshot_invalid","native_display_configuration_untrusted","native_display_topology_mismatch","native_activation_observation_pending","native_activation_lease_changed","native_activation_worker_unavailable"};
+  for(size_t i=0;i<own.size();++i)if(reason==own[i])return uint32_t(241+i);
+  return nativeTopologyReasonCode(reason);
+}
 // Local worker ACK detail. stage=sample(1 before/2 all/3 after)*10+mode type.
 // issue: 1 absent, 2 range, 3 type, 4 identity, 5 clone conflict, 6 changed, 7 overflow.
 struct NativeCcdDiagnostic {uint32_t stage=0,index=0,expected=0,observed=0,issue=0;};

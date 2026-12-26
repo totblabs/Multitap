@@ -29,7 +29,7 @@ export async function signOut() { await api('/api/v1/auth/logout', {}); token = 
 export const desktop = async () => (await api('/api/v1/desktops')).desktops[0];
 // A new Host has two virtual monitors; the apps ask for one before a single-window connection (prepareStreamDisplayCount).
 // After a viewer that vanished, the desktop says for a moment that it puts its own screens back (sessionCleanup).
-const settled = d => d.sessionCleanup?.pending !== true && d.host?.capabilities?.virtualMonitorControl === true && d.display?.supported !== false;
+export const settled = d => d.sessionCleanup?.pending !== true && d.host?.capabilities?.virtualMonitorControl === true && d.display?.supported !== false;
 const single = d => settled(d) && d.display?.activeCount === 1 && !d.display.stale && !d.display.busy && d.host?.capabilities?.monitors?.length === 1 && d.host.capabilities.monitors[0].id === '0';
 export async function oneDisplay() {
   let last = (await until('the desktop to be free', 45_000, async () => { const d = await desktop(); return settled(d) && d; }, 250)).value; const before = last.host.capabilities.monitors.length; if (!single(last)) await api(`/api/v1/desktops/${last.id}/display`, { count: 1 });
@@ -46,7 +46,7 @@ class Stream {
     return new Promise((done, fail) => {
       const ws = this.ws = new WebSocket(this.answer.webSocketUrl, { headers: { Authorization: 'Bearer ' + token, ...(this.resume ? { 'X-Multitap-Resume': this.resume } : {}) }, perMessageDeflate: false });
       ws.once('open', () => done(Math.round(now() - began))); ws.on('error', error => { this.error = String(error.message ?? error); fail(error); });
-      ws.on('close', (code, reason) => { if (this.ws === ws) this.closed = { code, reason: String(reason) }; });
+      ws.on('close', (code, reason) => { if (this.ws === ws) this.closed = { code, reason: String(reason), at: Math.round(now()) }; });
       ws.on('message', (data, binary) => binary ? this.media(data) : this.told(JSON.parse(data)));
     });
   }

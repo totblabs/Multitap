@@ -50,6 +50,7 @@ import 'package:multitap_client/models/stream_options.dart';
 import 'package:multitap_client/models/vm_resources.dart';
 import 'package:multitap_client/ui/app_theme.dart';
 import 'package:multitap_client/ui/host_settings_screen.dart';
+import 'package:multitap_client/ui/stream_settings_dialog.dart';
 import 'package:multitap_client/ui/themed_app.dart';
 import 'package:multitap_client/ui/workspace_shell.dart';
 
@@ -60,6 +61,7 @@ import 'auth_flow_test.dart' show TestBroker;
 import 'drive_session_test.dart'
     as drive_fixture
     show DriveSocket, ready, sessionId;
+import 'host_encoder_settings_test.dart' show encoderFixture;
 import 'host_settings_test.dart' show FakeCloseGuard, FakeHostSettings;
 import 'remote_session_test.dart' show SessionSocket;
 import 'helpers/pump_work.dart';
@@ -380,6 +382,26 @@ class _Previews implements DesktopPreviewSource {
   }
 }
 
+/// A Host with nothing left to clean up, on the automatic encoder.
+class _PictureHost extends FakeHostSettings {
+  _PictureHost({super.registered}) {
+    displayAdapters = {
+      ...displayAdapters,
+      'duplicate': 0,
+      'unproven': 0,
+      'foreign': 0,
+      'extras': <Map<String, dynamic>>[],
+    };
+  }
+  @override
+  Future<Map<String, dynamic>> request(
+    String action, [
+    Map<String, dynamic> fields = const {},
+  ]) async => action == 'encoderSettings'
+      ? {'ok': true, 'encoderSettings': encoderFixture(backend: 'auto')}
+      : super.request(action, fields);
+}
+
 /// Signed in with auto sign-out on, 29:43 left.
 class _Idle extends SessionActivity {
   @override
@@ -392,23 +414,36 @@ class _Idle extends SessionActivity {
   Duration? get remaining => const Duration(minutes: 29, seconds: 43);
 }
 
-class _AndroidBroker extends FakeBroker implements DesktopPreviewBrokerApi {
+class _AndroidBroker extends FakeBroker
+    implements DesktopPreviewBrokerApi, SessionActivityBrokerApi {
   _AndroidBroker(super.inventory, this.pictures);
   final Map<String, Uint8List> pictures;
+
+  /// The auto sign-out switch shows only where the server takes a change.
+  @override
+  Future<SessionAccess> setIdleEnabled(String token, bool enabled) =>
+      throw UnimplementedError();
+  @override
+  Future<SessionAccess> recordHumanActivity(String token) async => _idleNow();
+  static SessionAccess _idleNow() {
+    final now = DateTime.now();
+    return SessionAccess(
+      serverTime: now,
+      idleTimeout: const Duration(minutes: 30),
+      warning: const Duration(minutes: 1),
+      idleDeadline: now.add(const Duration(minutes: 29, seconds: 43)),
+    );
+  }
+
   @override
   Future<BrokerSession> login(String username, String password) async {
-    final base = await super.login(username, password), now = DateTime.now();
+    final base = await super.login(username, password);
     return BrokerSession(
       token: base.token,
       expiresAt: base.expiresAt,
       username: base.username,
       pcSessionPolicy: base.pcSessionPolicy,
-      sessionAccess: SessionAccess(
-        serverTime: now,
-        idleTimeout: const Duration(minutes: 30),
-        warning: const Duration(minutes: 1),
-        idleDeadline: now.add(const Duration(minutes: 29, seconds: 43)),
-      ),
+      sessionAccess: _idleNow(),
     );
   }
 
@@ -902,26 +937,60 @@ void main() {
         await t.tap(find.byKey(const Key('remote-settings')));
         await t.pumpAndSettle();
         await shot(t, lang, 'client-toolbar-settings');
+        // 화질, opened from that panel.
+        final settings = t.getRect(find.byKey(const Key('remote-settings')));
+        await t.tapAt(const Offset(20, 700));
+        await t.pumpAndSettle();
+        unawaited(
+          showStreamSettingsPanel(
+            t.element(find.byType(ToolbarV2Bar)),
+            anchor: settings,
+            machine: _machines(lang).first,
+            initialOptions: StreamOptions.recommended,
+            onBack: () {},
+          ),
+        );
+        await t.pumpAndSettle();
+        await shot(t, lang, 'client-quality');
 
         // Host settings: the overview of an approved desktop.
         size(t, const Size(680, 760));
-        final host = FakeHostSettings(registered: true)
+        // As a Host of today reports its own virtual display.
+        const display = <String, dynamic>{
+          'provider': 'native',
+          'installed': true,
+          'deviceReady': true,
+          'owned': true,
+          'activeDisplay': true,
+          'ready': true,
+          'standby': false,
+          'recoveryRequired': false,
+          'rebootRequired': false,
+          'foreignDeviceCount': 0,
+          'remoteSession': false,
+          'monitors': [
+            {'id': '0', 'width': 1920, 'height': 1080},
+          ],
+        };
+        final broker = <String, dynamic>{
+          'state': 'online',
+          'online': true,
+          'heartbeatAgeSeconds': 1,
+          'lastReadyAt': DateTime.now().millisecondsSinceEpoch,
+          'lastHeartbeatAt': DateTime.now().millisecondsSinceEpoch,
+          'failureReason': '',
+        };
+        final host = _PictureHost(registered: true)
           ..displays = 1
           ..credentialsConfigured = true
           ..credentialUsername = 'tester'
           ..statusOverrides = {
-            'version': '1.1.8',
+            'version': '1.1.107',
+            'display': display,
             'desktopName': _w(lang, '디자인 1', 'Design 1'),
             'desktopId': 'pve-101',
             'serverOrigin': _origin.toString(),
-            'broker': {
-              'state': 'online',
-              'online': true,
-              'heartbeatAgeSeconds': 1,
-              'lastReadyAt': DateTime.now().millisecondsSinceEpoch,
-              'lastHeartbeatAt': DateTime.now().millisecondsSinceEpoch,
-              'failureReason': '',
-            },
+            'broker': broker,
             'windowsAutologon': {
               'schema': 1,
               'supported': true,
@@ -961,9 +1030,9 @@ void main() {
           await shot(t, lang, name);
         }
         // Before approval: the server page where the address is entered.
-        final fresh = FakeHostSettings()
+        final fresh = _PictureHost()
           ..displays = 1
-          ..statusOverrides = {'version': '1.1.8'};
+          ..statusOverrides = {'version': '1.1.107', 'display': display};
         await t.pumpWidget(
           RepaintBoundary(
             key: boundary,
@@ -990,6 +1059,44 @@ void main() {
           await t.pumpAndSettle();
         }
         await shot(t, lang, 'host-server-new');
+        // Approved, no Windows account saved yet.
+        final unsaved = _PictureHost(registered: true)
+          ..displays = 1
+          ..statusOverrides = {
+            'version': '1.1.107',
+            'display': display,
+            'serverOrigin': _origin.toString(),
+            'broker': broker,
+            'windowsAutologon': {
+              'schema': 1,
+              'supported': true,
+              'administrator': true,
+              'state': 'off',
+              'reason': 'none',
+              'revision': List.filled(64, 'a').join(),
+              'accountLabel': '',
+              'enabled': false,
+              'loggedIn': false,
+            },
+          };
+        await t.pumpWidget(
+          RepaintBoundary(
+            key: boundary,
+            child: ThemedApp(
+              key: UniqueKey(),
+              appearance: AppAppearance(),
+              title: 'Multitap Host',
+              home: HostSettingsScreen(
+                api: unsaved,
+                closeGuard: FakeCloseGuard(),
+              ),
+            ),
+          ),
+        );
+        await t.pumpAndSettle();
+        await t.tap(find.byKey(const Key('host-nav-5')));
+        await t.pumpAndSettle();
+        await shot(t, lang, 'host-windows-login-new');
         await t.pumpWidget(const SizedBox.shrink());
         await t.pumpAndSettle();
       }

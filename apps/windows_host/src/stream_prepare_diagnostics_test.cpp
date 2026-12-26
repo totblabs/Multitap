@@ -10,8 +10,9 @@ int main(){using namespace host;try{
   require(streamObservationNoHardwareCapture(43,2)&&streamObservationNoHardwareCapture(43,(9u<<8)|2u)&&streamObservationNoHardwareCapture(43,0x80020002u)&&streamObservationOk(43,2));++cases;
   for(const auto [stage,error]:{std::pair<uint32_t,uint32_t>{43,1},{43,3},{43,5},{43,0x200},{42,2},{41,2},{243,2},{3,2}})require(!streamObservationNoHardwareCapture(stage,error));++cases;
   // 55 and 56 tell what took the worker's time; the stream goes on, so neither may read as a failure.
-  require(streamObservationOk(displayScaleSlowStage,3800)&&streamObservationOk(slowCommandStage,(3u<<24)|2838u)&&!streamObservationOk(57,0));++cases;
+  require(streamObservationOk(displayScaleSlowStage,3800)&&streamObservationOk(slowCommandStage,(3u<<24)|2838u)&&!streamObservationOk(57,0)&&!streamObservationOk(58,0)&&streamObservationOk(59,0)&&streamObservationOk(59,8000));++cases;
   require(streamCaptureFailureCode("No initial virtual display frame")==1&&streamCaptureFailureCode("PRIVATE_SENTINEL")==0&&streamPreparationReasonCode("worker_failed")==1&&streamPreparationReasonCode("capture_failed")==2&&streamPreparationReasonCode("PRIVATE_SENTINEL")==0);++cases;
+  require(streamCaptureFailureCode("Invalid stream epoch")==25&&streamCaptureFailureCode("capture_failed")==26&&streamCaptureFailureCode("capture_backend_changed")==31);++cases;
   require(streamPreparationPacket(session,7,streamCaptureFailureCode("PRIVATE_SENTINEL")).find("PRIVATE_SENTINEL")==std::string::npos);++cases;
   require(streamProfileFailureCode("native_stream_profile_validate_failed")==10&&streamProfileFailureCode("native_stream_profile_query_failed")==15&&streamProfileFailureCode("PRIVATE_SENTINEL")==0);++cases;
   const auto viewport=JsonParser::parse(R"({"ok":false,"nativeStage":5,"nativeError":4294967295,"profileStage":2})");
