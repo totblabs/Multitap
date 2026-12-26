@@ -76,6 +76,21 @@ App-Step 'dragConnect' {
   In-Second { Click 700 620; Start-Sleep -Milliseconds 600 }; $map = try { Read-Map } catch { Tell-Drags 'dragConnect'; throw }
   [ordered]@{ app = $said; desktop = "$([ProbeDrag]::Width)x$([ProbeDrag]::Height)"; map = $map }
 } -Needed
+# Only when it is named: connects again and again (PROBE_AGAIN times), with the desktop back at two monitors before each, so that the app has
+# to change their number first. Once (12-26) the app stood still between that change and its connection.
+if ($env:PROBE_DRAGS -and 'connectAgain' -in $env:PROBE_DRAGS.Split(',')) { App-Step 'connectAgain' {
+  $times = [int]$(if ($env:PROBE_AGAIN) { $env:PROBE_AGAIN } else { 10 }); $ms = @()
+  foreach ($i in 1..$times) {
+    In-Second { [void][ProbeView]::PostMessage((Session-Window), 0x10, [IntPtr]::Zero, [IntPtr]::Zero); Start-Sleep 1; $null = Click-Words $apps '^Disconnect$' 10 }
+    $null = Wait-For "the end of the session ($i)" 15 { -not (Server-State).sessions }; $asked = Get-Date
+    $null = Wait-For "two monitors again ($i)" 60 { $a = Invoke-RestMethod -Method Post "$control/monitors?n=2"; if ($a.ok) { $a } else { Write-Host "       two monitors ($i): $($a | ConvertTo-Json -Compress -Depth 5)"; Start-Sleep 3 } }
+    # (The server takes ten changes a minute from one person.)
+    Start-Sleep -Milliseconds ([Math]::Max(1000, 6500 - ((Get-Date) - $asked).TotalMilliseconds)); $let = Get-Date
+    In-Second { param($card) foreach ($id in App-Ids) { foreach ($v in [ProbeView]::Windows($id)) { if ($v.Value -eq 'Multitap') { [void][ProbeView]::ShowWindow($v.Key, 9); [void][ProbeView]::SetForegroundWindow($v.Key) } } }; $null = Click-Words $apps $card 30; $null = Wait-For 'the question' 15 { Find-Words $apps '^Connect to Probe desktop' }; Click-Words $apps '^Connect$' 10 } @($card)
+    $null = Wait-For "the stream ($i)" 30 { (Server-State).sessions | Where-Object { $_.attached -and $_.ready } }; $ms += [int]((Get-Date) - $let).TotalMilliseconds; Start-Sleep 2
+  }
+  [ordered]@{ times = $times; ms = $ms -join ' ' }
+} }
 # direct-present-v1: while nothing lies over the picture the app hands it straight to Windows (from 1.1.101). What is on the screen must be
 # the same as when Flutter draws it, the toolbar's folded handle included, without a moment of anything else when it changes over; and
 # what it saves: the processor time of the app and of its session's desktop, folded and with the bar open (then Flutter draws again).
@@ -130,7 +145,7 @@ if ($direct) { Drag-Step 'directWindow' {
   $script:source = Open-Folder $desk 250 0 ([ProbeDrag]::Width - 250) ([int]([ProbeDrag]::Height * 0.55)); Start-Sleep 1
   # Each change of the size gives the picture to Flutter and takes it again.
   $sum = { param($name) (@(App-Rows $since) | ForEach-Object { $_.values.$name } | Measure-Object -Sum).Sum }
-  $null = Wait-For 'the pictures that went straight again' 60 { (& $sum 'directEntered') -ge 4 }; $said.entered = & $sum 'directEntered'; $said.late = & $sum 'directLate'
+  $null = Wait-For 'the pictures that went straight again' 60 { (& $sum 'directEntered') -ge 3 -and (App-Rows $since | Select-Object -Last 1).values.directFrames -gt 0 }; $said.entered = & $sum 'directEntered'; $said.late = & $sum 'directLate'
   $failed = @(App-Rows $since | Where-Object { $_.values.directFailure }); if ($failed.Count) { throw "it was given up: $($failed[0].values.directFailure) at $($failed[0].values.directStep): $($said | ConvertTo-Json -Compress)" }; $said
 } }
 Drag-Step 'dragFile' {
