@@ -489,6 +489,24 @@ struct Target {
     return false;
   }
 };
+// Another window of this process, from `x` to 940. (Not a STATIC: to its own thread the pointer is never over one, but over what is below.)
+HWND beside(int x, int y) {
+  static const ATOM type = [] {
+    WNDCLASSW value{};
+    value.lpfnWndProc = DefWindowProcW;
+    value.hInstance = GetModuleHandleW(nullptr);
+    value.lpszClassName = L"Multitap.DragOutBeside";
+    value.hbrBackground = HBRUSH(COLOR_WINDOW + 1);
+    value.hCursor = LoadCursorW(nullptr, IDC_ARROW);
+    return RegisterClassW(&value);
+  }();
+  require(type != 0, "no window class");
+  const HWND window = CreateWindowExW(WS_EX_TOPMOST | WS_EX_NOACTIVATE, L"Multitap.DragOutBeside", L"beside", WS_POPUP, x, y, 940 - x, 240, nullptr, nullptr, GetModuleHandleW(nullptr), nullptr);
+  ShowWindow(window, SW_SHOWNOACTIVATE);
+  return window;
+}
+// Where the app's own window ends (App): one that begins there touches it, and the pointer is over nothing else on its way.
+constexpr int kEdge = 540;
 // Another desktop's window of the app, on the same thread: it is handed the files as the offer they are (desktop-drag-v1).
 struct Other {
   HWND window;
@@ -496,8 +514,7 @@ struct Other {
   std::atomic<int> asked{0}, left{0}, paths{0}, taken{0};
   std::shared_ptr<clip::PullOffer> files;
   bool takes;
-  Other(App& app, bool takes = true, int y = 300) : takes(takes) {
-    window = CreateWindowExW(WS_EX_TOPMOST | WS_EX_NOACTIVATE, L"STATIC", L"other", WS_POPUP, 700, y, 240, 240, nullptr, nullptr, GetModuleHandleW(nullptr), nullptr);
+  Other(App& app, bool takes = true, int x = kEdge, int y = 300) : window(beside(x, y)), takes(takes) {
     multitap::FileDropTarget::Hooks hooks;
     // The session answers a message later.
     hooks.ask = [this, &app](POINT) { ++asked; app.post([this] { if (target) target->Answer({this->takes, L"", L""}); }); };
@@ -510,7 +527,6 @@ struct Other {
     hooks.handed = [this](POINT, std::shared_ptr<clip::PullOffer> offer) { files = std::move(offer); ++taken; };
     target = std::make_unique<multitap::FileDropTarget>(window, window, std::move(hooks), clip::maxEntries);
     require(target->registered(), "the other window takes no files");
-    ShowWindow(window, SW_SHOWNOACTIVATE);
   }
   ~Other() { target.reset(); DestroyWindow(window); }
 };
@@ -885,7 +901,7 @@ void live(int explorers) {
     app.items = several;
     app.withReal = real;
     app.chunkDelay = 5;
-    Other other(app);
+    Other other(app, true, real ? 700 : kEdge);  // with and without another program's window between the two
     std::string got;
     app.run([&] {
       app.press();
@@ -906,7 +922,7 @@ void live(int explorers) {
   {  // Over the other desktop and back: the first one's own drag goes on. And let go of where the other one takes nothing.
     App app(folder);
     app.items = several;
-    Other other(app), refuses(app, false, 20);
+    Other other(app), refuses(app, false, 700, 20);
     app.run([&] {
       app.press();
       move(kOutside);
@@ -924,8 +940,7 @@ void live(int explorers) {
     require(!other.taken && !refuses.taken && refuses.left == 1 && app.requests == 0, "files were handed over that were not dropped: " + app.told());
   }
   {  // A window of the app that takes no files, over which a desktop's drag simply goes on.
-    const HWND plain = CreateWindowExW(WS_EX_TOPMOST | WS_EX_NOACTIVATE, L"STATIC", L"plain", WS_POPUP, 700, 300, 240, 240, nullptr, nullptr, GetModuleHandleW(nullptr), nullptr);
-    ShowWindow(plain, SW_SHOWNOACTIVATE);
+    const HWND plain = beside(kEdge, 300);
     App app(folder);
     app.items = several;
     std::exception_ptr failure;
