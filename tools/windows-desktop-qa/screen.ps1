@@ -1,5 +1,6 @@
 # The picture on the test desktop: red, green / blue, yellow quarters and a white square that walks along the middle
-# line. It writes down what reaches it (keys, buttons) and its own size: <out>\screen-events.txt, one JSON line each.
+# line. It writes down what reaches it (keys, buttons), its own size and when it had drawn itself in that size
+# (milliseconds since 1970): <out>\screen-events.txt, one JSON line each.
 # -Small: 240 x 160 in the corner above, so that other windows have the rest; while <out>\busy exists 640 x 400 of a
 # detailed picture that slides by, which takes a real amount of data.
 param([Parameter(Mandatory)][string]$Out, [switch]$Small)
@@ -10,6 +11,10 @@ using System; using System.Drawing; using System.Windows.Forms; using System.IO;
 public class ProbeScreen : Form {
   [DllImport("user32.dll")] static extern bool SetProcessDpiAwarenessContext(IntPtr value);
   public static void Aware() { SetProcessDpiAwarenessContext(new IntPtr(-4)); }
+  [DllImport("user32.dll")] static extern int GetSystemMetrics(int index);
+  [DllImport("user32.dll")] static extern bool SetWindowPos(IntPtr window, IntPtr after, int x, int y, int w, int h, uint flags);
+  // Asked of Windows each time: Screen.PrimaryScreen keeps what it read and misses a change that comes while this program starts.
+  static Rectangle Whole { get { return new Rectangle(0, 0, GetSystemMetrics(0), GetSystemMetrics(1)); } }
   readonly string file; readonly bool small; readonly System.Windows.Forms.Timer timer = new System.Windows.Forms.Timer(); int step; Size last; Bitmap busy; readonly string busyFile;
   public ProbeScreen(string file, bool small) {
     this.file = file; this.small = small; busyFile = Path.Combine(Path.GetDirectoryName(file), "busy"); Text = "Multitap probe screen"; FormBorderStyle = FormBorderStyle.None; TopMost = true; KeyPreview = true;
@@ -26,12 +31,19 @@ public class ProbeScreen : Form {
     using (var g = Graphics.FromImage(p)) using (var font = new Font("Segoe UI", 11)) for (int y = 8; y < 400; y += 24) for (int x = y % 48 * 4; x < 2560; x += 330) g.DrawString("The quick brown fox " + x + " jumps over " + y, font, (x / 330 + y / 24) % 2 == 0 ? Brushes.White : Brushes.Black, x, y);
     return p;
   }
-  void Fit() { if (small && step % 30 == 0 && File.Exists(busyFile) != (busy != null)) { if (busy == null) busy = Detail(); else { busy.Dispose(); busy = null; } Invalidate(); }
-    var b = Screen.PrimaryScreen.Bounds; var at = busy != null ? new Rectangle(b.X, b.Y, 640, 400) : small ? new Rectangle(b.X, b.Y, 240, 160) : b; if (Bounds != at) Bounds = at; if (last != b.Size) { last = b.Size; Line("{\"event\":\"size\",\"width\":" + b.Width + ",\"height\":" + b.Height + ",\"screens\":" + Screen.AllScreens.Length + "}"); Invalidate(); } }
+  // The small picture stays above the windows that open later, whatever Windows did to its place meanwhile.
+  void Fit() { if (small && step % 30 == 0 && IsHandleCreated) SetWindowPos(Handle, new IntPtr(-1), 0, 0, 0, 0, 0x13);
+    if (small && step % 30 == 0 && File.Exists(busyFile) != (busy != null)) { if (busy == null) busy = Detail(); else { busy.Dispose(); busy = null; } Invalidate(); }
+    var b = Whole; var at = busy != null ? new Rectangle(b.X, b.Y, 640, 400) : small ? new Rectangle(b.X, b.Y, 240, 160) : b; if (Bounds != at) Bounds = at; if (last != b.Size) { last = b.Size; Line("{\"event\":\"size\",\"width\":" + b.Width + ",\"height\":" + b.Height + ",\"screens\":" + GetSystemMetrics(80) + "}"); Invalidate(); } }
   void Write(string what, int code, bool down) { Line("{\"event\":\"" + what + "\",\"code\":" + code + ",\"down\":" + (down ? "true" : "false") + "}"); }
   void Press(MouseEventArgs e, bool down) { Line("{\"event\":\"button\",\"button\":\"" + e.Button + "\",\"x\":" + e.X + ",\"y\":" + e.Y + ",\"down\":" + (down ? "true" : "false") + "}"); }
   void Line(string value) { File.AppendAllText(file, value + "\n"); }
+  Size drawn;
   protected override void OnPaint(PaintEventArgs e) {
+    Draw(e); if (drawn == Size || small) return; drawn = Size;
+    BeginInvoke(new Action(() => Line("{\"event\":\"painted\",\"width\":" + drawn.Width + ",\"height\":" + drawn.Height + ",\"at\":" + DateTimeOffset.UtcNow.ToUnixTimeMilliseconds() + "}")));
+  }
+  void Draw(PaintEventArgs e) {
     int w = Width, h = Height; var g = e.Graphics;
     if (busy != null) { int from = step * 6 % busy.Width; g.CompositingMode = System.Drawing.Drawing2D.CompositingMode.SourceCopy; g.DrawImageUnscaled(busy, -from, 0); if (from > busy.Width - w) g.DrawImageUnscaled(busy, busy.Width - from, 0); return; }
     g.FillRectangle(Brushes.Red, 0, 0, w / 2, h / 2); g.FillRectangle(Brushes.Lime, w / 2, 0, w - w / 2, h / 2);

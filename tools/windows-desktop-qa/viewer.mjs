@@ -1,7 +1,8 @@
 // A viewer without a window, shared by client.mjs and soak.mjs: signs in, connects to the desktop as the apps do, and
 // keeps count of (and, when asked, the bytes of) the pictures it is sent.
 //   node client.mjs|soak.mjs <origin> <control> <out folder> ...
-import { appendFileSync, readFileSync, writeFileSync, existsSync } from 'node:fs';
+import { appendFileSync, readFileSync, rmSync, writeFileSync, existsSync } from 'node:fs';
+import { execFile } from 'node:child_process';
 import { createRequire } from 'node:module';
 import { join } from 'node:path';
 
@@ -16,6 +17,9 @@ export const api = async (path, body) => {
 };
 export const state = async () => (await fetch(control + '/state')).json();
 export const act = name => fetch(`${control}/${name}`, { method: 'POST' });
+// A Host from 1.1.91 on reaches the windows of SYSTEM processes.
+const reachesSystem = () => process.env.HOST_VERSION.split('.').reduce((sum, n) => sum * 1000 + Number(n), 0) >= 1_001_091;
+const task = name => new Promise((done, fail) => execFile('schtasks.exe', ['/run', '/tn', name], error => error ? fail(error) : done()));
 // What screen.ps1 wrote down at the desktop.
 export const seen = () => existsSync(join(out, 'screen-events.txt')) ? readFileSync(join(out, 'screen-events.txt'), 'utf8').trim().split('\n').filter(Boolean).map(v => JSON.parse(v)) : [];
 export async function until(what, ms, test, every = 20) { const began = now(); for (;;) { const value = await test(); if (value) return { value, ms: Math.round(now() - began) }; if (now() - began > ms) throw Error(`${what}: not within ${ms} ms`); await sleep(every); } }
@@ -59,21 +63,60 @@ class Stream {
     if (data[0] !== 1) return;
     const key = !!(data[1] & 1), epoch = data.readUInt16LE(2); this.frames++; this.bytes += data.length; this.epoch = epoch; this.times.push(now()); if (key) this.keys++;
     if (this.times.length > 20_000) this.times.splice(0, 10_000);
-    if (this.file) { if (key && epoch !== this.file.not) this.file.ready = true; if (this.file.ready && this.file.left > 0) { this.file.left--; appendFileSync(this.file.name, data.subarray(12)); } }
+    if (this.file) { if (key && epoch !== this.file.not) this.file.ready = true; if (this.file.ready && this.file.left > 0) { this.file.left--; appendFileSync(this.file.name, data.subarray(12)); appendFileSync(this.file.name + '.at', Date.now() + '\n'); } }
   }
   send(value) { this.ws.send(JSON.stringify(value)); }
   get info() { return this.infos.at(-1); }
-  // Pictures from the next key frame on, of another epoch than `not`; <what>-<width>x<height>.h264, for frames.mjs.
-  keep(what, width, height, count, not = -1) { const path = join(out, `${what}-${width}x${height}.h264`); writeFileSync(path, ''); this.file = { name: path, left: count, ready: false, not }; }
+  // Pictures from the next key frame on, of another epoch than `not`; <what>-<width>x<height>.h264, for frames.mjs, and
+  // beside it when each came.
+  keep(what, width, height, count, not = -1) { const path = join(out, `${what}-${width}x${height}.h264`); writeFileSync(path, ''); writeFileSync(path + '.at', ''); this.file = { name: path, left: count, ready: false, not }; }
   rate(ms) { const from = now() - ms, inside = this.times.filter(t => t > from); let gap = 0; for (let n = 1; n < inside.length; n++) gap = Math.max(gap, inside[n] - inside[n - 1]); return { fps: +(inside.length * 1000 / ms).toFixed(1), longestGapMs: Math.round(gap) }; }
   live() { if (this.closed) throw Error('the stream ended: ' + JSON.stringify(this.closed)); return true; }
   async pictures(more, ms) { const before = this.frames; return (await until(`${more} more pictures`, ms, () => this.live() && this.frames >= before + more)).ms; }
 
   async click() {
-    const before = seen().length, epoch = this.info.epoch ?? 0, send = value => this.send({ type: 'input', ...(epoch ? { epoch } : {}), ...value });
-    for (const down of [true, false]) { send({ event: 'button', button: 'left', down, x: 0.25, y: 0.75 }); await sleep(60); }
-    for (const down of [true, false]) { send({ event: 'key', vk: 65, scan: 30, down, extended: false }); await sleep(60); }
+    const before = seen().length;
+    for (const down of [true, false]) { this.send({ type: 'input', event: 'button', button: 'left', down, ...this.at(0.25, 0.75) }); await sleep(60); }
+    for (const down of [true, false]) { this.send({ type: 'input', event: 'key', vk: 65, scan: 30, down, extended: false, ...this.at() }); await sleep(60); }
     return (await until('a click and the A key at the desktop', 8000, () => { const got = seen().slice(before), click = got.find(v => v.event === 'button' && v.down), key = got.find(v => v.event === 'key' && v.code === 65 && v.down); return click && key && { click, key }; })).value;
+  }
+  // What an input at a place of the picture says besides itself.
+  at(x, y) { const epoch = this.info.epoch ?? 0; return { ...(epoch ? { epoch } : {}), ...(x === undefined ? {} : { x, y }) }; }
+  // A window of a SYSTEM process is in front (above.ps1), as when Windows asks before it installs a driver. The pointer
+  // goes there, then one click and one key, as a person gives them after reading it; then the desktop's own window gets its click and key as before.
+  async above() {
+    const version = process.env.HOST_VERSION, able = reachesSystem();
+    const before = seen().length, got = event => seen().slice(before).filter(v => v.event === event), close = join(out, 'above-close'); rmSync(close, { force: true });
+    await task('MultitapProbeAbove');
+    const shown = (await until('the window above', 40_000, () => got('aboveShown')[0])).value; if (!shown.system) throw Error('its process is not SYSTEM');
+    await sleep(1500); this.send({ type: 'input', event: 'move', ...this.at(0.62, 0.25) }); await sleep(600);
+    for (const down of [true, false]) { this.send({ type: 'input', event: 'button', button: 'left', down, ...this.at(0.62, 0.25) }); await sleep(60); }
+    await sleep(300);
+    for (const down of [true, false]) { this.send({ type: 'input', event: 'key', vk: 73, scan: 23, down, extended: false, ...this.at() }); await sleep(60); }
+    const taken = { button: () => got('aboveButton').some(v => v.down) && got('aboveButton').some(v => !v.down), key: () => got('aboveKey').some(v => v.code === 73 && v.down) && got('aboveKey').some(v => v.code === 73 && !v.down) };
+    const reached = await until('the click and the key', 5000, () => taken.button() && taken.key()).then(v => v.ms, () => false);
+    writeFileSync(close, ''); await until('the window above to close', 10_000, () => got('aboveClosed')[0]); await sleep(300);
+    if (reached === false && able) throw Error(`the window of a SYSTEM process got${taken.button() ? '' : ' no click'}${taken.key() ? '' : ' no key'}`);
+    if (reached !== false && !able) throw Error('a Host before 1.1.91 reached it: this test proves nothing');
+    return { reached: reached !== false, version, after: await this.click() };
+  }
+  // The question itself: a SYSTEM process stores a driver (.inf) of a publisher this Windows does not trust yet, and
+  // Windows asks ("Would you like to install this device software?"). It is answered with a click on Install in the stream.
+  async question(driver) {
+    const able = reachesSystem(), before = seen().length, got = event => seen().slice(before).filter(v => v.event === event), answered = [], refuse = join(out, 'question-refuse'), close = join(out, 'question-close');
+    for (const file of [refuse, close]) rmSync(file, { force: true });
+    writeFileSync(join(out, 'question-driver.txt'), driver); await task('MultitapProbeQuestion'); await until('the watcher', 40_000, () => got('questionWatch')[0]);
+    for (;;) {
+      const n = answered.length; await until('a question or the end', 60_000, () => got('questionEnd')[0] || got('question').length > n, 100); const asks = got('question')[n]; if (!asks) break;
+      await sleep(1500); this.live(); const [px, py] = asks.buttons.Install, { sourceWidth, sourceHeight } = this.info, place = this.at(px / (sourceWidth - 1), py / (sourceHeight - 1));
+      this.send({ type: 'input', event: 'move', ...place }); await sleep(150); for (const down of [true, false]) { this.send({ type: 'input', event: 'button', button: 'left', down, ...place }); await sleep(60); }
+      const ms = await until('the answer', 8000, () => got('questionGone').length > n).then(v => v.ms, () => false);
+      answered.push({ process: asks.process, user: asks.user, reached: ms !== false, ms });
+      if (ms === false) { writeFileSync(refuse, ''); await until('the question to go away', 30_000, () => got('questionGone').length > n); }
+    }
+    writeFileSync(close, ''); const exit = got('questionEnd')[0]?.exit ?? null; if (!answered.length) throw Error(`Windows asked nothing (pnputil ended with ${exit})`); if (!answered.every(a => a.user === 'SYSTEM')) throw Error('not a window of SYSTEM: ' + JSON.stringify(answered));
+    const value = { exit, answered, after: await this.click() };
+    if (able && !answered.every(a => a.reached)) throw Error('the question did not take the click: ' + JSON.stringify(value)); if (!able && answered.some(a => a.reached)) throw Error('a Host before 1.1.91 reached it: this test proves nothing'); return value;
   }
   async size(width, height, keep) {
     const infos = this.info; if (keep) this.keep(keep, width, height, 60, infos.epoch ?? 0);
@@ -92,8 +135,29 @@ class Stream {
     const frames = this.frames, back = now(); await this.open(); await until('session.resumed', 5000, () => this.live() && this.resume !== resume); await until('a picture', 15_000, () => this.live() && this.frames > frames);
     const ms = Math.round(now() - (away ? back : from)); await this.pictures(20, 10_000); return ms;
   }
-  async cutHost() {
-    const was = this.resumed ?? 0, from = now(); await act('cut-host'); await until('session.resumed', 40_000, () => this.live() && (this.resumed ?? 0) > was); const ms = Math.round(now() - from); await this.pictures(20, 15_000); return ms;
+  // The F key and the left button go down at the desktop. letGo(): the person lets go, also while nothing passes it on.
+  async hold() {
+    const before = seen().length, last = (event, mine) => seen().slice(before).findLast(v => v.event === event && mine(v))?.down, down = () => [last('key', v => v.code === 70), last('button', v => v.button === 'Left')];
+    const tell = on => { this.send({ type: 'input', event: 'key', vk: 70, scan: 33, down: on, extended: false, ...this.at() }); this.send({ type: 'input', event: 'button', button: 'left', down: on, ...this.at(0.25, 0.75) }); };
+    tell(true); await until('a held key and button at the desktop', 8000, () => down().every(v => v === true));
+    return { letGo: () => tell(false), stays: () => { if (!down().every(v => v === true)) throw Error('what is still held was let go of'); }, up: async () => (await until('the key and the button up at the desktop', 8000, () => down().every(v => v === false))).ms };
+  }
+  // The Host's line breaks while a key and a button are down. holding: 'lets go', the person lets go of them before the
+  // Host is back; 'keeps', afterwards (a drag goes on). Nothing is held without it.
+  async cutHost(holding = null) {
+    const held = holding && await this.hold(), away = this.resumings ?? 0, was = this.resumed ?? 0; if (held) await sleep(2000); const from = now(); await act('cut-host');
+    if (holding === 'lets go') { await until('session.resuming', 5000, () => this.live() && (this.resumings ?? 0) > away); held.letGo(); }
+    await until('session.resumed', 40_000, () => this.live() && (this.resumed ?? 0) > was); const ms = Math.round(now() - from); if (!held) { await this.pictures(20, 15_000); return ms; }
+    if (holding === 'keeps') { await this.pictures(20, 15_000); await sleep(1000); held.stays(); held.letGo(); }
+    const upMs = await held.up(); await this.pictures(20, 15_000); return { resumedAfterMs: ms, upMs };
+  }
+  // The server stops and another one starts `away` ms later. The viewer asks again as the apps do; the stream is the same one.
+  async restart(away = 3000) {
+    const { resume } = this; if (!resume) throw Error('no resume token'); const from = now(), answer = act(`restart?away=${away}`).then(v => v.json()); await until('the socket to end', 5000, () => this.closed);
+    const ended = this.closed, frames = this.frames; let dials = 0, wait = 250;
+    for (;;) { this.closed = null; dials++; try { await this.open(); break; } catch (error) { if (now() - from > 15_000) throw Error(`not again within 15 s: ${error.message}`); await sleep(wait); wait = Math.min(1000, wait * 2); } }
+    await until('session.resumed', 5000, () => this.live() && this.resume !== resume); const resumedMs = Math.round(now() - from); await until('a picture', 30_000, () => this.live() && this.frames > frames); const pictureMs = Math.round(now() - from);
+    await this.pictures(20, 10_000); return { ended, dials, resumedMs, pictureMs, server: await answer };
   }
   async stop() { this.send({ type: 'session.stop' }); await until('the end', 8000, () => this.closed); return this.closed; }
 }
@@ -118,6 +182,7 @@ class Tracks extends Stream {
     own.frames++; this.frames++; this.bytes += data.length; own.times.push(now()); this.times.push(now()); if (data[5] & 1) { own.keys++; own.keyed = true; }
     if (!this.readied && this.layout.tracks.every(t => this.tracks[t.id].keyed)) { this.readied = true; this.send({ type: 'stream.tracks.ready', topologyEpoch: this.layout.topologyEpoch, tracks: this.layout.tracks.map(t => ({ id: t.id, epoch: t.epoch })) }); }
   }
+  at(x, y) { const { topologyEpoch, tracks: [first] } = this.layout; return { topologyEpoch, ...(x === undefined ? {} : { track: first.id, epoch: first.epoch, x, y }) }; }
   counts() { return Object.fromEntries(Object.entries(this.tracks).map(([id, t]) => [id, { frames: t.frames, keys: t.keys }])); }
   // A new key frame on each of them: that is what a viewer needs after a break.
   async both(ms) { const before = this.counts(); return (await until('a key frame on each monitor', ms, () => this.live() && Object.entries(this.tracks).every(([id, t]) => t.keys > (before[id]?.keys ?? 0)))).ms; }

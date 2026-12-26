@@ -1,6 +1,42 @@
 # The Windows app used as a person uses it, for the tests that do (run.ps1 here, tools/windows-desktop-qa/run.ps1 -App):
 # its setup, its windows and fields, the first use. steps.ps1 comes first; the caller sets $origin.
 $app = Join-Path $env:ProgramFiles 'Multitap\Client\Multitap.exe'; $stopped = ''
+# A company's PC: the person has an ordinary account, and someone else's administrator account approves the installation.
+# $ordinary is then who uses the app and $approver who runs its setup and its removal; without them this account does both.
+$ordinary = $null; $approver = $null
+function New-Account([string]$name, [string]$group) {
+  $secret = ConvertTo-SecureString ('Pq-' + [guid]::NewGuid().ToString('N').Substring(0, 12) + '-7') -AsPlainText -Force
+  $null = New-LocalUser -Name $name -Password $secret -PasswordNeverExpires; Add-LocalGroupMember -SID $group -Member $name; New-Object Management.Automation.PSCredential "$env:COMPUTERNAME\$name", $secret
+}
+# A program that asks for an administrator cannot be started with a name and a password: Windows gives such a start the
+# account's ordinary half. The token of a batch logon is the whole one, as after someone typed the password in the question.
+Add-Type @'
+using System; using System.ComponentModel; using System.Runtime.InteropServices; using System.Text;
+public static class ProbeLogon {
+  [StructLayout(LayoutKind.Sequential, CharSet = CharSet.Unicode)] struct Startup { public int Size; public string Reserved, Desktop, Title; public int X, Y, Width, Height, Columns, Rows, Fill, Flags; public short Show, More; public IntPtr Bytes, In, Out, Error; }
+  [StructLayout(LayoutKind.Sequential)] struct Started { public IntPtr Process, Thread; public int Id, ThreadId; }
+  [DllImport("advapi32.dll", CharSet = CharSet.Unicode, SetLastError = true)] static extern bool LogonUserW(string user, string domain, string password, int type, int provider, out IntPtr token);
+  [DllImport("advapi32.dll", CharSet = CharSet.Unicode, SetLastError = true)] static extern bool CreateProcessWithTokenW(IntPtr token, int logon, string file, StringBuilder command, int flags, IntPtr environment, string folder, ref Startup startup, out Started started);
+  [DllImport("kernel32.dll")] static extern bool CloseHandle(IntPtr handle);
+  public static int Start(string user, string password, string command) {
+    IntPtr token; if (!LogonUserW(user, ".", password, 4, 0, out token)) throw new Win32Exception();
+    var startup = new Startup(); startup.Size = Marshal.SizeOf(typeof(Startup)); Started started;
+    try { if (!CreateProcessWithTokenW(token, 1, null, new StringBuilder(command, 32000), 0, IntPtr.Zero, "C:\\", ref startup, out started)) throw new Win32Exception(); } finally { CloseHandle(token); }
+    CloseHandle(started.Thread); CloseHandle(started.Process); return started.Id;
+  }
+}
+'@
+# The setup and the removal: by $approver when there is one.
+function Start-Approved([string]$file, [string]$arguments) {
+  if ($approver) { $started = [Diagnostics.Process]::GetProcessById([ProbeLogon]::Start($approver.GetNetworkCredential().UserName, $approver.GetNetworkCredential().Password, "`"$file`" $arguments")); $null = $started.Handle; return $started }
+  $how = @{ FilePath = $file; PassThru = $true }; if ($arguments) { $how.ArgumentList = $arguments }; Start-Process @how
+}
+function Start-App { if ($ordinary) { $null = Start-Process $app -Credential $ordinary -LoadUserProfile -WorkingDirectory 'C:\' } else { $null = Start-Process $app } }
+# Where the app of the person who uses it keeps its files.
+function App-Data { if (-not $ordinary) { return Join-Path $env:LOCALAPPDATA 'Multitap' }
+  $sid = (New-Object Security.Principal.NTAccount $ordinary.UserName).Translate([Security.Principal.SecurityIdentifier]).Value
+  Join-Path (Get-ItemProperty "HKLM:\SOFTWARE\Microsoft\Windows NT\CurrentVersion\ProfileList\$sid").ProfileImagePath 'AppData\Local\Multitap' }
+function Link-Target([string]$path) { if (Test-Path -LiteralPath $path) { (New-Object -ComObject WScript.Shell).CreateShortcut($path).TargetPath } }
 Add-Type -ReferencedAssemblies System.Drawing, System.Windows.Forms @'
 using System; using System.Collections.Generic; using System.Drawing; using System.Drawing.Imaging; using System.Runtime.InteropServices; using System.Text;
 public static class ProbeView {
@@ -32,6 +68,7 @@ public static class ProbeView {
   }
   // The window covers its whole screen.
   [DllImport("user32.dll")] static extern bool GetWindowRect(IntPtr window, out Rect rect);
+  public static string Frame(IntPtr window) { Rect r; return GetWindowRect(window, out r) ? r.Left + "," + r.Top + " " + (r.Right - r.Left) + "x" + (r.Bottom - r.Top) : ""; }
   public static bool FullScreen(IntPtr window) { Rect r; if (!GetWindowRect(window, out r)) return false; var b = System.Windows.Forms.Screen.FromHandle(window).Bounds; return r.Left <= b.Left && r.Top <= b.Top && r.Right >= b.Right && r.Bottom >= b.Bottom; }
   // The largest screen this machine offers up to 1920x1080: the app's windows need the room.
   public static string LargestScreen() {
@@ -103,14 +140,28 @@ function Words { foreach ($id in App-Ids) { $of = New-Object Windows.Automation.
 function Session-Window { foreach ($id in App-Ids) { foreach ($w in [ProbeView]::Windows($id)) { if ($w.Value -like 'Probe desktop*') { return $w.Key } } } }
 
 # The setup paints its headings; its buttons say how it ended: "Close" alone after a success, "Try again" beside it otherwise.
+# From app 1.1.92 on the setup ends by itself once the app it started shows a window (within 60 s): nobody presses Close then (closedItself).
 function Run-Setup([string]$file) {
-  $at = Get-Date; $setup = Start-Process $file -PassThru; $ids = { @($setup.Id) + @(Get-CimInstance Win32_Process -Filter "ParentProcessId=$($setup.Id)" | ForEach-Object { [int]$_.ProcessId }) }
+  $at = Get-Date; $setup = Start-Approved $file; $ids = { @($setup.Id) + @(Get-CimInstance Win32_Process -Filter "ParentProcessId=$($setup.Id)" | ForEach-Object { [int]$_.ProcessId }) }
   $null = Click-Words $ids '^Start install$' 60 -Button; $null = Click-Words $ids '^Install$' 10 -Button; $asked = Get-Date
-  $null = Wait-For 'the end of the installation' 180 { $b = Find-Words $ids '^Close$|^Try again$' -Button; if ($b -and $b.Current.IsEnabled) { $b } }; $took = [int]((Get-Date) - $asked).TotalSeconds; Save-Screen 'setup-end'
-  if (Find-Words $ids '^Try again$' -Button) { throw "the setup could not install (its log: $(Get-Content (Join-Path $env:LOCALAPPDATA 'Multitap\Logs\Installer\install-client.log') -Tail 1 -ErrorAction SilentlyContinue))" }
-  $null = Click-Words $ids '^Close$' 10 -Button; if (-not $setup.WaitForExit(30000)) { throw 'the setup window stays after Close' }
+  $ended = Wait-For 'the end of the installation' 180 { if ($setup.HasExited) { 'gone' } else { $b = Find-Words $ids '^Close$|^Try again$' -Button; if ($b -and $b.Current.IsEnabled) { $b } } }; $took = [int]((Get-Date) - $asked).TotalSeconds; Save-Screen 'setup-end'
+  $itself = $ended -is [string]
+  # A setup that is gone without having finished (it crashed, or was ended) is not one that closed itself.
+  if ($itself -and $setup.ExitCode -ne 0) { throw "the setup ended with exit $($setup.ExitCode) (its log: $(Get-Content (Join-Path $env:LOCALAPPDATA 'Multitap\Logs\Installer\install-client.log') -Tail 1 -ErrorAction SilentlyContinue))" }
+  if (-not $itself -and (Find-Words $ids '^Try again$' -Button)) { throw "the setup could not install (its log: $(Get-Content (Join-Path $env:LOCALAPPDATA 'Multitap\Logs\Installer\install-client.log') -Tail 1 -ErrorAction SilentlyContinue))" }
+  $version = (Get-Item $app).VersionInfo.ProductVersion
+  if (-not $itself) {
+    if ([version]($version -replace '\+.*') -ge [version]'1.1.92') {
+      # A setup that leaves its window behind the app it opened is the fault this looks for.
+      if (-not $setup.WaitForExit(70000)) { Save-Screen 'setup-stayed'; throw 'the setup window stayed after it opened the app' }
+      if ($setup.ExitCode -ne 0) { throw "the setup ended with exit $($setup.ExitCode)" }
+      $itself = $true
+    } else {
+      $null = Click-Words $ids '^Close$' 10 -Button; if (-not $setup.WaitForExit(30000)) { throw 'the setup window stays after Close' }
+    }
+  }
   $entry = Get-ItemProperty 'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall\MultitapClient'
-  [ordered]@{ exit = $setup.ExitCode; version = (Get-Item $app).VersionInfo.ProductVersion; listed = $entry.DisplayVersion; seconds = $took; temp = $env:TEMP; running = @(App-Ids).Count }
+  [ordered]@{ exit = $setup.ExitCode; version = $version; listed = $entry.DisplayVersion; seconds = $took; closedItself = $itself; temp = $env:TEMP; running = @(App-Ids).Count }
 }
 # Right after an installation this machine is busy for a while, and the server runs on it too: checking a password, which
 # takes two seconds here, took thirteen, and more than the fifteen the app waits. So first wait until it is calm.
@@ -120,8 +171,16 @@ function Wait-Calm {
   [int]((Get-Date) - $at).TotalSeconds
 }
 # The machine's own console can lie over an app that the setup opened: clicks and keys would go there.
-function Clear-View { Get-Process WindowsTerminal, conhost, OpenConsole -ErrorAction SilentlyContinue | ForEach-Object { foreach ($w in [ProbeView]::Windows($_.Id)) { [void][ProbeView]::ShowWindow($w.Key, 6) } }; Start-Sleep -Milliseconds 500 }
-function Sign-In { Clear-View; Type-Into 0 'probe'; Type-Into 1 'Probe-desk-1280'; $null = Click-Words $apps '^Sign in$' 15 }
+# So can Windows' own note about this machine's paging file.
+function Clear-View { Get-Process SystemProperties* -ErrorAction SilentlyContinue | Stop-Process -Force; Get-Process WindowsTerminal, conhost, OpenConsole -ErrorAction SilentlyContinue | ForEach-Object { foreach ($w in [ProbeView]::Windows($_.Id)) { [void][ProbeView]::ShowWindow($w.Key, 6) } }; Start-Sleep -Milliseconds 500 }
+Add-Type -Name ProbeFront -Namespace '' -MemberDefinition '[DllImport("user32.dll")] public static extern IntPtr GetForegroundWindow(); [DllImport("user32.dll")] public static extern uint GetWindowThreadProcessId(IntPtr window, out int id);' -ErrorAction SilentlyContinue
+function Front { $w = [ProbeFront]::GetForegroundWindow(); $id = 0; [void][ProbeFront]::GetWindowThreadProcessId($w, [ref]$id); "$((Get-Process -Id $id -ErrorAction SilentlyContinue).ProcessName) ($id)" }
+function Sign-In {
+  Clear-View; $front = @(Front); Type-Into 0 'probe'; $front += Front; Type-Into 1 'Probe-desk-1280'; $front += Front; Save-Screen 'typed'
+  $null = Click-Words $apps '^Sign in$' 15; Start-Sleep 1
+  # What was typed did not reach the app: say which program had the keyboard, and keep the picture of it.
+  if (Find-Words $apps '^Enter your ID and password') { Copy-Item (Join-Path $Out 'typed.png') (Join-Path $Out 'typed-lost.png') -Force; throw "the app did not get what was typed; in front before, after the ID, after the password: $($front -join ', ')" }
+}
 # A step that fails also says which words the app has on the screen.
 function App-Step([string]$name, [scriptblock]$run, [switch]$Needed) {
   if ($script:stopped) { $steps.Add([ordered]@{ name = $name; ok = $false; skipped = $script:stopped }); return }
@@ -129,14 +188,23 @@ function App-Step([string]$name, [scriptblock]$run, [switch]$Needed) {
   if (-not $ok) { try { Write-Host "       on the screen: $((Words | Select-Object -First 60) -join ' | ')" } catch { }; if ($Needed) { $script:stopped = "$name failed" } }
 }
 
+# The icon is on the desktop the person sees: this account's own, or everyone's when another account approved. Setups before
+# 1.1.78 put it on the approver's desktop, and nothing in the Start menu.
+function Test-Icons {
+  $new = [version]((Get-Item $app).VersionInfo.ProductVersion -replace '\+.*') -ge [version]'1.1.78'
+  $icon = Join-Path ([Environment]::GetFolderPath($(if ($ordinary) { 'CommonDesktopDirectory' } else { 'Desktop' }))) 'Multitap.lnk'; if (($new -or -not $ordinary) -and (Link-Target $icon) -ne $app) { throw "$icon opens $(Link-Target $icon)" }
+  $menu = Join-Path ([Environment]::GetFolderPath('CommonPrograms')) 'Multitap.lnk'; if ($new -and (Link-Target $menu) -ne $app) { throw "$menu opens $(Link-Target $menu)" }; $icon
+}
 # The first start, the server's address and the sign-in.
 function First-Use {
   App-Step 'open' {
     # The setup opens the app by itself after a first installation. Closed and opened again from the desktop, as on the next day.
     $null = Wait-For 'the app opened by the setup' 20 { App-Ids }; $null = Wait-For 'its first screen' 40 { Find-Words $apps 'Server setup needed' }; Save-Screen 'first-screen'
     App-Ids | ForEach-Object { foreach ($w in [ProbeView]::Windows($_)) { [void][ProbeView]::PostMessage($w.Key, 0x10, [IntPtr]::Zero, [IntPtr]::Zero) } }; $null = Wait-For 'the app to end' 20 { -not (App-Ids) }
-    $at = Get-Date; $null = Start-Process (Join-Path ([Environment]::GetFolderPath('Desktop')) 'Multitap.lnk')
-    $null = Wait-For 'the first screen' 40 { Find-Words $apps 'Server setup needed' }; [int]((Get-Date) - $at).TotalMilliseconds
+    $icon = Test-Icons
+    $at = Get-Date; if ($ordinary) { Start-App } else { $null = Start-Process $icon }
+    $null = Wait-For 'the first screen' 40 { Find-Words $apps 'Server setup needed' }; $took = [int]((Get-Date) - $at).TotalMilliseconds
+    [ordered]@{ ms = $took; account = (Get-Process Multitap -IncludeUserName | Select-Object -First 1).UserName; files = App-Data }
   } -Needed
   App-Step 'address' {
     if (-not @(Fields)) { $null = Click-Words $apps 'Server setup needed' 5 }; Type-Into 0 $origin; $null = Click-Words $apps '^Test connection$' 10; $null = Click-Words $apps '^Use HTTP for this address$' 15

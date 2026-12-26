@@ -1,16 +1,21 @@
 # The Host on a Windows that never had it (a machine made for this, thrown away afterwards): the installer a person
 # downloads, the finishing step of Host settings, the connection request and its approval, a real stream, an update
-# under a running stream (-From), the Windows app against this Host (-App) and the removal. -Before: an earlier Host is
+# under a running stream (-From, asked for at the server as an administrator does when -Catalog names that release's multitap-release-input.json), the Windows app against this Host (-App), a shared folder, printing and files dragged onto the desktop through both (-Devices) and the removal. -Before: an earlier Host is
 # installed and removed first.
-#   $env:MULTITAP_THROWAWAY_MACHINE = 'yes'; run.ps1 -Installer <MultitapHost-x.y.z.exe> -Out <folder> [-From <an earlier MultitapHost-x.y.z.exe>] [-App <Multitap-x.y.z.exe>] [-Before <an earlier MultitapHost-x.y.z.exe>] [-SoakMinutes n] [-Seed n] [-RemoveAfter seconds]
+#   $env:MULTITAP_THROWAWAY_MACHINE = 'yes'; run.ps1 -Installer <MultitapHost-x.y.z.exe> -Out <folder> [-From <an earlier MultitapHost-x.y.z.exe>] [-App <Multitap-x.y.z.exe> [-AppRounds n | -Devices folders,printing,drops]] [-Before <an earlier MultitapHost-x.y.z.exe>] [-SoakMinutes n] [-Seed n] [-SoakOnly <names of actions>] [-RemoveAfter seconds] [-Stops rounds [-StopsHeap] [-StopsMinutes minutes of use before each]]
 # Writes <Out>\result.json (one row for each step) and pictures of the screen. Never run it on a machine somebody uses:
 # it installs a display driver and, with the Host's own consent step, the certificate that driver is signed with.
-param([Parameter(Mandatory)][string]$Installer, [Parameter(Mandatory)][string]$Out, [string]$From = '', [string]$App = '', [string]$Before = '', [int]$SoakMinutes = 0, [int]$Seed = 1, [int]$RemoveAfter = 0)
+param([Parameter(Mandatory)][string]$Installer, [Parameter(Mandatory)][string]$Out, [string]$From = '', [string]$Catalog = '', [ValidateSet('console', 'app', 'auto')][string]$Via = 'console', [string]$App = '', [int]$AppRounds = 0, [string]$Before = '', [int]$SoakMinutes = 0, [int]$Seed = 1, [string]$SoakOnly = '', [int]$RemoveAfter = 0, [int]$Stops = 0, [switch]$StopsHeap, [double]$StopsMinutes = 0, [ValidatePattern('^((folders|printing|defaults|drops)(,(folders|printing|defaults|drops))*)?$')][string]$Devices = '')
 $ErrorActionPreference = 'Stop'
 # GitHub starts this below normal priority, and what it starts inherits that: not what a person gets.
 (Get-Process -Id $PID).PriorityClass = 'Normal'
 if ($env:MULTITAP_THROWAWAY_MACHINE -ne 'yes') { throw 'Set MULTITAP_THROWAWAY_MACHINE=yes on a machine made for this.' }
 $here = $PSScriptRoot; New-Item -ItemType Directory -Force $Out | Out-Null; $Out = (Resolve-Path $Out).Path; $Installer = (Resolve-Path $Installer).Path; if ($From) { $From = (Resolve-Path $From).Path }; if ($Before) { $Before = (Resolve-Path $Before).Path }; $appInstaller = if ($App) { (Resolve-Path $App).Path }
+# A notification of Windows would lie on the test picture. The one about a program that starts with Windows comes from Windows itself and
+# has its own switch; the notification service reads them when it starts.
+$toasts = 'HKCU:\Software\Microsoft\Windows\CurrentVersion\PushNotifications'; if (-not (Test-Path $toasts)) { New-Item $toasts -Force | Out-Null }; New-ItemProperty $toasts ToastEnabled -Value 0 -PropertyType DWord -Force | Out-Null
+$startup = 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Notifications\Settings\Windows.SystemToast.StartupApp'; if (-not (Test-Path $startup)) { New-Item $startup -Force | Out-Null }; New-ItemProperty $startup Enabled -Value 0 -PropertyType DWord -Force | Out-Null
+Get-Service WpnUserService* -ErrorAction SilentlyContinue | Restart-Service -Force -ErrorAction SilentlyContinue
 $origin = 'http://127.0.0.1:8080'; $control = 'http://127.0.0.1:8181'
 $bin = Join-Path $env:ProgramFiles 'Multitap\Host\bin'
 . (Join-Path $here 'steps.ps1')
@@ -60,11 +65,13 @@ function Remove-Host([string]$log) {
   $nodes = @(Get-PnpDevice -Class Display -ErrorAction SilentlyContinue | Where-Object { $_.InstanceId -like 'ROOT\DISPLAY\*' }); if ($nodes) { $left.displays = @($nodes.InstanceId) }
   $certificates = @('Root', 'TrustedPublisher' | Where-Object { Test-Path "Cert:\LocalMachine\$_\37E100B2B382866FA7CE04EE33FE53DF53AEDC6D" }); if ($certificates) { $left.certificate = $certificates }
   $packages = @((& pnputil.exe /enum-drivers) -match 'sunshinevirtualdisplaydriver\.inf'); if ($packages) { $left.driver = $packages.Count }
+  $printers = @(Get-Printer -ErrorAction SilentlyContinue | Where-Object Name -like 'Multitap*') + @(Get-PrinterPort -ErrorAction SilentlyContinue | Where-Object Name -like 'Multitap*'); if ($printers) { $left.printers = @($printers.Name) }
   $programs = @(Get-Process Multitap* -ErrorAction SilentlyContinue); if ($programs) { $left.programs = @($programs.ProcessName) }
   # Windows and the Host's own programs may need a moment more; only what is left then counts.
   Start-Sleep 5; $still = @(Get-CimInstance Win32_Process -Filter "Name like 'Multitap%'" | ForEach-Object { "$($_.ProcessId) session $($_.SessionId) $($_.CommandLine -replace '^"[^"]*\\', '') [$($_.ExecutablePath)]" }); if ($still) { $left.programs = $still } elseif ($left.Contains('programs')) { $left.Remove('programs') }
   $events = @(Get-ChildItem (Join-Path $env:ProgramData 'Multitap') -Recurse -Filter 'events*.jsonl' -ErrorAction SilentlyContinue | Sort-Object LastWriteTime | ForEach-Object { [IO.File]::ReadAllLines($_.FullName) })
-  $events | Select-Object -Last 400 | Set-Content (Join-Path $Out "$log.events.jsonl") -Encoding UTF8
+  # The last rows, and every start and slow display of the hours before them.
+  @($events | Select-Object -SkipLast 400 | Where-Object { $_ -match '"action":202\b|"action":200\b.*"stage":10\b|"stage":10\b.*"action":200\b' }) + @($events | Select-Object -Last 400) | Set-Content (Join-Path $Out "$log.events.jsonl") -Encoding UTF8
   $cleanup = "$($events -match '"action":285' | Select-Object -Last 1)"; $after = & $look
   [ordered]@{ exit = $p.ExitCode; seconds = $took; looked = [int]((Get-Date) - $at).TotalSeconds - $took; left = $left; cleanup = $cleanup; before = $before; after = $after }
 }
@@ -80,9 +87,16 @@ $windows = [ordered]@{ name = $os.Caption; build = $os.Version; session = $sessi
 $windows | ConvertTo-Json -Depth 4 | Write-Host
 $uuid = (Get-CimInstance Win32_ComputerSystemProduct).UUID.ToLowerInvariant()
 
-$broker = Start-Process node -ArgumentList (@("`"$here\server.mjs`"", $origin, $uuid, ([Uri]$control).Port) + @(if ($App) { 'line' })) -RedirectStandardOutput (Join-Path $Out 'server.log') -RedirectStandardError (Join-Path $Out 'server-errors.log') -PassThru -WindowStyle Hidden
+# The server offers the Host's update as the published one does: the release's own entry, with its signature.
+$env:PROBE_DOWNLOADS = ''; $offered = $null
+if ($From -and $Catalog) {
+  $offered = @(Get-Content -LiteralPath $Catalog -Raw -Encoding UTF8 | ConvertFrom-Json | ForEach-Object { $_ } | Where-Object { $_.product -eq 'host' -and $_.filename -eq (Split-Path -Leaf $Installer) }); if ($offered.Count -ne 1) { throw "$($offered.Count) entries for $Installer" }
+  $env:PROBE_DOWNLOADS = (New-Item -ItemType Directory -Force (Join-Path $env:TEMP 'multitap-offered')).FullName; Copy-Item -LiteralPath $Installer $env:PROBE_DOWNLOADS
+  [IO.File]::WriteAllText((Join-Path $env:PROBE_DOWNLOADS 'releases.json'), (ConvertTo-Json @($offered) -Depth 5))
+}
+$env:PROBE_DEVICES = $Devices; $broker = Start-Process node -ArgumentList (@("`"$here\server.mjs`"", $origin, $uuid, ([Uri]$control).Port) + @(if ($App) { 'line' })) -RedirectStandardOutput (Join-Path $Out 'server.log') -RedirectStandardError (Join-Path $Out 'server-errors.log') -PassThru -WindowStyle Hidden
 $broker.PriorityClass = 'High'
-$screen = $null; $sampler = $null
+$screen = $null; $sampler = $null; $waiting = $null; $loads = $null
 try {
   $null = Step 'server' { (Wait-For 'the server' 30 { Invoke-RestMethod "$origin/healthz" }).version }
   # What an earlier version left behind when it was removed must not stay either (the last step looks).
@@ -121,41 +135,153 @@ try {
     $connected = Step 'host' { $state = Wait-For 'the Host at the server' 60 { $v = Invoke-RestMethod "$control/state"; if ($v.host.connected -and $v.host.capabilities.streaming) { $v } }; [ordered]@{ version = $state.host.version; monitors = @($state.host.capabilities.monitors).Count; capabilities = @($state.host.capabilities.PSObject.Properties).Count } }
     if (-not $connected) { (Invoke-RestMethod "$control/state" | ConvertTo-Json -Depth 8) | Set-Content (Join-Path $Out 'state.json') }
     $screen = Start-Process powershell.exe -ArgumentList '-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', "`"$here\screen.ps1`"", '-Out', "`"$Out`"" -PassThru -WindowStyle Hidden -RedirectStandardError (Join-Path $Out 'screen-errors.txt')
-    $null = Step 'stream' {
+    & (Join-Path $here 'above.ps1') -Out $Out -Register
+    # wake-relay-v1 (a Host from 1.1.99 on): the server here sends no wake packet itself, as a Docker install. The real Host names its
+    # network, and sends the packets for a made-up PC that is off when an administrator starts it (server.mjs /wake).
+    # The version is read from the installed program. (A step gives back only whether it passed, so the version was
+    # never in $connected or $installed: read from there the comparison was false and this step was left out without
+    # a word, then it stopped the whole run on an empty text; 2026-12-25.)
+    $hostVersion = [version]("$((Get-Item (Join-Path $bin 'MultitapHost.exe')).VersionInfo.ProductVersion)" -replace '[^0-9.].*$', '')
+    if ($connected -and -not $From -and $hostVersion -ge [version]'1.1.99') { $null = Step 'wake' {
+      $until = (Get-Date).AddSeconds(60)
+      while ($true) {
+        $v = Invoke-RestMethod -Method Post "$control/wake"; if ($v.step -eq 'wake') { break }
+        if ((Get-Date) -gt $until) { throw "the Host named no network: $($v | ConvertTo-Json -Compress -Depth 6)" }; Start-Sleep 2
+      }
+      if ($v.listed.wakeSender -ne 'host' -or $v.status -ne 'running' -or @($v.audit) -notcontains "pc_wake_sent:pc-5a5a5a5a-0000-4000-8000-000000000001:host:pve-60000") { throw "the Host did not send: $($v | ConvertTo-Json -Compress -Depth 6)" }
+      [ordered]@{ networks = $v.networks; sender = $v.listed.wakeSender; status = $v.status; listeners = $v.listeners; heard = $v.heard }
+    } }
+    # The tests of folders and printing stream through the app only.
+    if (-not $Devices) { $null = Step 'stream' {
+      $env:HOST_VERSION = (Get-Item (Join-Path $bin 'MultitapHost.exe')).VersionInfo.ProductVersion
       & node (Join-Path $here 'client.mjs') $origin $control $Out | Write-Host
       if ($LASTEXITCODE) { throw "client exit $LASTEXITCODE" }; 'see client.json'
-    }
+    } }
     # The update while somebody watches: the stream may stop for a moment and must come back by itself.
     if ($From) {
       $watch = Start-Process node -ArgumentList "`"$here\watch.mjs`"", $origin, $control, "`"$Out`"" -PassThru -WindowStyle Hidden -RedirectStandardOutput (Join-Path $Out 'watch.log') -RedirectStandardError (Join-Path $Out 'watch-errors.log')
       $null = Step 'update' {
         $null = Wait-For 'the stream to watch' 60 { Test-Path (Join-Path $Out 'watch-ready') }
+        if ($offered -and $Via -eq 'auto') {
+          # "Host 자동 업데이트" is turned on while somebody watches: the server may ask for nothing. Then the watcher leaves, and
+          # the server asks by itself once nobody has been connected for its idle time (the product's own, 10 minutes).
+          $on = Invoke-RestMethod -Method Post "$control/update?version=$($offered[0].version)&via=auto"; if ($on.status -ne 200 -or -not $on.body.enabled) { throw ($on | ConvertTo-Json -Compress -Depth 6) }
+          Start-Sleep -Seconds 50; $held = Invoke-RestMethod "$control/update"
+          if ($held.steps -or $held.auto.state -ne 'waiting' -or $held.auto.inUse -ne 1 -or $held.auto.version -ne $offered[0].version) { throw "while watched: $($held | ConvertTo-Json -Compress -Depth 6)" }
+          Set-Content (Join-Path $Out 'watch-end') 'end'; if (-not $watch.WaitForExit(90000)) { $watch.Kill() }
+          $done = Wait-For 'the end of the update the server asks for by itself' ([int]($held.auto.idleMs / 1000) + 300) { $v = Invoke-RestMethod "$control/update"; if ($v.steps -and $v.steps[-1].status -in 'completed', 'failed', 'rejected', 'unknown', 'expired') { $v } }
+          $installing = @($done.steps | Where-Object status -eq 'installing'); $gone = @($installing | Where-Object { -not $_.host })[0]; $first = $done.steps[0]; $last = $done.steps[-1]
+          if ($last.status -ne 'completed' -or $last.code) { throw ($done.steps | ConvertTo-Json -Compress) }
+          $idle = $first.ms - $done.watchedMs
+          if ($first.source -ne 'auto' -or $idle -lt $held.auto.idleMs -or @($done.steps | Where-Object sessions).Count) { throw "asked $idle ms after the last connection (idle time $($held.auto.idleMs)): $($done | ConvertTo-Json -Compress -Depth 6)" }
+          # The first desktop is watched on the new version for the product's two minutes before the version counts as good.
+          $watched = (Invoke-RestMethod "$control/update").auto
+          $settled = Wait-For 'the switch to say every desktop is current' ([int]($held.auto.settleMs / 1000) + 120) { $v = Invoke-RestMethod "$control/update"; if ($v.auto.state -eq 'current') { $v.auto } }
+          $events = @((Invoke-RestMethod "$control/state").events); $turned = @($events | Where-Object event -eq 'host_auto_update_on').Count; $requested = @($events | Where-Object { $_.event -eq 'host_update_requested' -and $_.subject -like '*:auto' }).Count
+          if ($turned -ne 1 -or $requested -ne 1 -or @($events | Where-Object event -eq 'host_auto_update_stopped').Count) { throw "records: on $turned, requested $requested" }
+          return [ordered]@{ asked = $false; via = $Via; whileWatched = $held.auto.state; askedAfterIdleMs = $idle; idleMs = $held.auto.idleMs; downloadedMs = $installing[0].ms - $first.ms; goneMs = $gone.ms - $first.ms; backMs = $last.ms - $first.ms; afterUpdate = $watched.state; after = $settled.state; version = (Get-Item (Join-Path $bin 'MultitapHost.exe')).VersionInfo.ProductVersion; driver = (Invoke-Host @{ action = 'prerequisiteStatus' }).prerequisites.display.state; steps = $done.steps }
+        }
+        if ($offered) {
+          $asked = Invoke-RestMethod -Method Post "$control/update?version=$($offered[0].version)&via=$Via"; if ($asked.status -ne 202 -or -not $asked.body.results[0].started) { throw ($asked | ConvertTo-Json -Compress -Depth 6) }
+          $done = Wait-For 'the end of the update' 300 { $v = Invoke-RestMethod "$control/update"; if ($v.steps -and $v.steps[-1].status -in 'completed', 'failed', 'rejected', 'unknown', 'expired') { $v } }
+          $installing = @($done.steps | Where-Object status -eq 'installing'); $gone = @($installing | Where-Object { -not $_.host })[0]; $last = $done.steps[-1]
+          if ($last.status -ne 'completed' -or $last.code) { throw ($done.steps | ConvertTo-Json -Compress) }
+          return [ordered]@{ asked = $true; via = $Via; downloadedMs = $installing[0].ms; goneMs = $gone.ms; backMs = $last.ms; watchedAtInstall = $installing[0].sessions; version = (Get-Item (Join-Path $bin 'MultitapHost.exe')).VersionInfo.ProductVersion; driver = (Invoke-Host @{ action = 'prerequisiteStatus' }).prerequisites.display.state; steps = $done.steps }
+        }
         $at = Get-Date; $setup = Start-Process $Installer -PassThru; if (-not $setup.WaitForExit(600000)) { Save-Screen 'update-waiting'; $setup.Kill(); throw 'the installer did not end within 10 minutes' }
         $took = [int]((Get-Date) - $at).TotalSeconds; if ($setup.ExitCode -ne 0) { throw "exit code $($setup.ExitCode)" }
         $null = Wait-For 'the Host service' 30 { Get-Service MultitapHost | Where-Object Status -eq Running }
         [ordered]@{ exit = $setup.ExitCode; seconds = $took; version = (Get-Item (Join-Path $bin 'MultitapHost.exe')).VersionInfo.ProductVersion; driver = (Invoke-Host @{ action = 'prerequisiteStatus' }).prerequisites.display.state }
       }
       Set-Content (Join-Path $Out 'watch-end') 'end'; if (-not $watch.WaitForExit(90000)) { $watch.Kill() }
-      $null = Step 'updateStream' { $v = Get-Content (Join-Path $Out 'watch.json') -Raw | ConvertFrom-Json; if (-not $v.ok) { throw ($v | ConvertTo-Json -Compress -Depth 5) }; $v }
-      $null = Step 'afterUpdate' { & node (Join-Path $here 'client.mjs') $origin $control $Out | Write-Host; if ($LASTEXITCODE) { throw "client exit $LASTEXITCODE" }; 'see client.json' }
+      # With -Via auto the watcher left before anything was asked: its one connection must have gone on to its own end.
+      $null = Step 'updateStream' { $v = Get-Content (Join-Path $Out 'watch.json') -Raw | ConvertFrom-Json; if (-not $v.ok -or ($Via -eq 'auto' -and $offered -and ($v.connections -ne 1 -or $v.ended))) { throw ($v | ConvertTo-Json -Compress -Depth 5) }; $v }
+      $null = Step 'afterUpdate' { $env:HOST_VERSION = (Get-Item (Join-Path $bin 'MultitapHost.exe')).VersionInfo.ProductVersion; & node (Join-Path $here 'client.mjs') $origin $control $Out | Write-Host; if ($LASTEXITCODE) { throw "client exit $LASTEXITCODE" }; 'see client.json' }
     }
     if ($appInstaller) {
       # The test desktop's picture covers everything: a small one takes its place, the app needs the room.
       Stop-Process -Id $screen.Id -Force
       $screen = Start-Process powershell.exe -ArgumentList '-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', "`"$here\screen.ps1`"", '-Out', "`"$Out`"", '-Small' -PassThru -WindowStyle Hidden -RedirectStandardError (Join-Path $Out 'screen-errors.txt')
+      if ($AppRounds -gt 0) { $sampler = Start-Process powershell.exe -ArgumentList '-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', "`"$here\sampler.ps1`"", '-Out', "`"$Out`"", '-Broker', $broker.Id -PassThru -WindowStyle Hidden }
+      # Which programs take the processor while the devices are used (load.txt, every two seconds): a step that is slow here says so by itself, not why.
+      if ($Devices) { $loads = Start-Process powershell.exe -ArgumentList '-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', "`"$here\..\windows-app-qa\load.ps1`"", '-Out', "`"$Out`"" -PassThru -WindowStyle Hidden }
       . (Join-Path $here '..\windows-app-qa\app.ps1'); . (Join-Path $here 'with-app.ps1')
     }
     if ($SoakMinutes -gt 0) {
-      $sampler = Start-Process powershell.exe -ArgumentList '-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', "`"$here\sampler.ps1`"", '-Out', "`"$Out`"", '-Broker', $broker.Id -PassThru -WindowStyle Hidden
+      if (-not $sampler) { $sampler = Start-Process powershell.exe -ArgumentList '-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', "`"$here\sampler.ps1`"", '-Out', "`"$Out`"", '-Broker', $broker.Id -PassThru -WindowStyle Hidden }
+      $waiting = Start-Process powershell.exe -ArgumentList '-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', "`"$here\waiting.ps1`"", '-Out', "`"$Out`"" -PassThru -WindowStyle Hidden
       $null = Step 'soak' {
-        & node (Join-Path $here 'soak.mjs') $origin $control $Out $SoakMinutes $Seed | Write-Host
+        & node (Join-Path $here 'soak.mjs') $origin $control $Out $SoakMinutes $Seed $SoakOnly | Write-Host
         if ($LASTEXITCODE) { throw "soak exit $LASTEXITCODE" }; 'see soak.json'
       }
     }
+    # The service stopped and started again and again: none of its processes may die instead of ending (stops.mjs).
+    if ($Stops -gt 0) { $null = Step 'stops' {
+      & node (Join-Path $here 'stops.mjs') $origin $control $Out $Stops $(if ($StopsHeap) { 'heap' } else { 'plain' }) $StopsMinutes $Seed | Write-Host
+      if ($LASTEXITCODE) { throw "stops exit $LASTEXITCODE" }; 'see stops.json'
+    } }
+    # host-awake-v1 (a Host from 1.1.101 on): the keep-awake switch, after every stream of this run: the step restarts
+    # the Host's service, and the streams above are to run on the process that lived through the installation. The
+    # real Host asks Windows not to go to sleep by itself (powercfg lists the request under SYSTEM with the Host's
+    # reason), keeps the choice over a restart of its service without anybody asking again, gives the request back
+    # when the switch is turned off, and takes a choice made in Host settings without a restart. The removal below
+    # then follows a restarted service in this run; the runs with an update remove the process that streamed.
+    if ($connected -and -not $From -and $hostVersion -ge [version]'1.1.101') { $null = Step 'awake' {
+      $listed = { @(@(& powercfg.exe /requests) -match 'Multitap Host') }
+      $file = Join-Path $env:ProgramData 'Multitap\Host\private\host-awake.json'
+      # The Host appends to its record and renames a full one while this reads it: opened so that it may.
+      $lines = { param($path) $stream = New-Object IO.FileStream $path, 'Open', 'Read', 'ReadWrite,Delete'; try { (New-Object IO.StreamReader $stream).ReadToEnd() -split "`n" } finally { $stream.Dispose() } }
+      $rows = { @(Get-ChildItem (Join-Path $env:ProgramData 'Multitap') -Recurse -Filter 'events*.jsonl' -ErrorAction SilentlyContinue | ForEach-Object { & $lines $_.FullName } | Where-Object { $_ -match '"action":289\b' }) }
+      # The question as the server asks it. One that got no answer within the server's 5 s is asked again and counted.
+      $asks = @{ on = 0; off = 0 }
+      $ask = { param($want) $word = if ($want) { 'on' } else { 'off' }; Wait-For "the Host's answer to $word" 40 { $v = Invoke-RestMethod -Method Post "$control/awake?on=$([int]$want)"; if ($v.step -eq 'awake') { $asks[$word]++; if ($v.answer) { $v } } } }
+      $told = { param($want, $what) Wait-For $what 40 { $v = Invoke-RestMethod "$control/awake"; if ($v.connected -and $v.told -eq $want) { $v } } }
+      $before = & $listed; if ($before) { throw "a request before anybody asked: $($before -join ' | ')" }
+      $on = & $ask $true
+      if ($on.answer.enabled -ne $true -or $on.answer.code -ne '' -or $on.told -ne $true) { throw "not turned on: $($on | ConvertTo-Json -Compress -Depth 6)" }
+      $held = & $listed; if (-not $held) { throw "Windows lists no request: $((& powercfg.exe /requests) -join ' | ')" }
+      $saved = [IO.File]::ReadAllText($file); if ($saved -ne '{"awake":true}') { throw "the file says: $saved" }
+      # A restart of the service: the new process holds the request again by itself, from the file.
+      Restart-Service MultitapHost -Force
+      $again = Wait-For 'the request after the restart' 60 { $v = & $listed; if ($v) { $v } }
+      $back = Wait-For 'the Host back at the server' 90 { $v = Invoke-RestMethod "$control/awake"; $s = Invoke-RestMethod "$control/state"; if ($v.connected -and $v.told -eq $true -and $s.host.capabilities.streaming) { $v } }
+      $started = Wait-For 'the row of the start' 20 { $v = @(& $rows | Where-Object { $_ -match '"stage":2\b' }); if ($v) { $v } }
+      $off = & $ask $false
+      if ($off.answer.enabled -ne $false -or $off.answer.code -ne '' -or $off.told -ne $false) { throw "not turned off: $($off | ConvertTo-Json -Compress -Depth 6)" }
+      $after = & $listed; if ($after) { throw "the request stayed: $($after -join ' | ')" }
+      $saved = [IO.File]::ReadAllText($file); if ($saved -ne '{"awake":false}') { throw "the file says: $saved" }
+      # Host settings (its own helper, as the window calls it): shown, turned on and off at the PC itself, taken by
+      # the running service, and told to the server without anybody asking from there.
+      $shown = (Invoke-Host @{ action = 'status' } 120).status.keepAwake.enabled; if ($shown -ne $false) { throw "Host settings shows: $shown" }
+      $set = Invoke-Host @{ action = 'setKeepAwake'; enabled = $true } 60
+      if ($set.keepAwake.enabled -ne $true -or $set.keepAwake.serviceTold -ne $true) { throw "Host settings did not turn it on: $($set | ConvertTo-Json -Compress -Depth 6)" }
+      $local = Wait-For 'the request asked for in Host settings' 30 { $v = & $listed; if ($v) { $v } }
+      $null = & $told $true 'the server told of the choice made at the PC'
+      $shown = (Invoke-Host @{ action = 'status' } 120).status.keepAwake.enabled; if ($shown -ne $true) { throw "Host settings shows: $shown" }
+      $null = Wait-For 'the row of the change at the PC' 20 { $v = @(& $rows | Where-Object { $_ -match '"stage":3\b' }); if ($v) { $v } }
+      $unset = Invoke-Host @{ action = 'setKeepAwake'; enabled = $false } 60
+      if ($unset.keepAwake.enabled -ne $false -or $unset.keepAwake.serviceTold -ne $true) { throw "Host settings did not turn it off: $($unset | ConvertTo-Json -Compress -Depth 6)" }
+      $null = Wait-For 'the request given back' 30 { -not (& $listed) }
+      $null = & $told $false 'the server told that it is off'
+      $null = Wait-For 'the row of the change back at the PC' 20 { $v = @(& $rows | Where-Object { $_ -match '"stage":4\b' }); if ($v) { $v } }
+      $saved = [IO.File]::ReadAllText($file); if ($saved -ne '{"awake":false}') { throw "the file says: $saved" }
+      [ordered]@{ held = @($held).Count; afterRestart = @($again).Count; fromSettings = @($local).Count; told = $back.told; asksOn = $asks.on; asksOff = $asks.off; rows = $(try { @(& $rows).Count } catch { -1 }); request = "$($held | Select-Object -First 1)" }
+    } }
     # Read before the removal takes them away.
     try { (Invoke-Host @{ action = 'logs' } 30) | ConvertTo-Json -Depth 8 | Set-Content (Join-Path $Out 'host-log.json') -Encoding UTF8 } catch { "no Host log: $_" }
     if ($screen -and -not $screen.HasExited) { Stop-Process -Id $screen.Id -Force }
     Get-Process MultitapHostSettings -ErrorAction SilentlyContinue | Stop-Process -Force
+    # A printer that waits for somebody who is signed out (print_redirection.hpp), and a port: nobody is left to take them away.
+    $null = Step 'printer left' {
+      if (-not (Get-PrinterDriver -Name 'Microsoft Print To PDF' -ErrorAction SilentlyContinue)) { return 'no PDF driver here' }
+      $name = "Multitap $([char]0xD504)$([char]0xB9B0)$([char]0xD130) (PC)"
+      foreach ($n in 50998, 50999) { Add-PrinterPort -Name "Multitap_Print_$n" -PrinterHostAddress '127.0.0.1' -PortNumber $n }; Add-Printer -Name $name -DriverName 'Microsoft Print To PDF' -PortName 'Multitap_Print_50999'
+      # Off its port, as the Host leaves it. Some Windows Server has no "nul:" port: the Host's queue stays on its own port there.
+      $nul = @(Get-PrinterPort | ForEach-Object Name); if ($nul -notcontains 'nul:') { try { Add-PrinterPort -Name 'nul:' -ErrorAction Stop; $nul = 'made' } catch { $nul = "none: $_" } } else { $nul = 'there' }
+      Start-Process rundll32.exe -ArgumentList 'printui.dll,PrintUIEntry', '/q', '/Xs', '/n', "`"$name`"", 'PortName', '"nul:"' -Wait
+      $on = (Get-Printer -Name $name).PortName; if ($on -ne 'nul:' -and $nul -notlike 'none*') { throw "still on $on, nul: $nul, ports: $(@(Get-PrinterPort | ForEach-Object Name) -join ' ')" }
+      @("nul: $nul") + @(Get-Printer | Where-Object Name -like 'Multitap*' | ForEach-Object { "$($_.Name) on $($_.PortName)" }) + @(Get-PrinterPort | Where-Object Name -like 'Multitap*' | ForEach-Object Name)
+    }
     # Everything the Host brought goes (host_removal.hpp).
     if ($RemoveAfter) { Start-Sleep $RemoveAfter }
     $null = Step 'remove' {
@@ -163,11 +289,20 @@ try {
       if ($v.exit -ne 0 -or $v.left.Count) { throw ($v | ConvertTo-Json -Compress -Depth 5) }
       [ordered]@{ exit = $v.exit; seconds = $v.seconds; winfsp = [bool](Get-Service WinFsp.Launcher -ErrorAction SilentlyContinue); screens = @([Windows.Forms.Screen]::AllScreens).Count }
     }
+    # A program of ours that died instead of ending, at any time of this run: Windows wrote it down even when nothing else showed it (a
+    # Host that died behind its last word was found this way only by chance; 2026-12-26). The earlier version that -From or -Before installed is told, not judged.
+    $null = Step 'no crash' {
+      $earlier = @($From, $Before | Where-Object { $_ } | ForEach-Object { if ((Split-Path -Leaf $_) -match '-(\d+\.\d+\.\d+)-') { $Matches[1] } })
+      $died = @(Get-WinEvent -FilterHashtable @{ LogName = 'Application'; ProviderName = 'Application Error'; Id = 1000; StartTime = $began } -ErrorAction SilentlyContinue | Where-Object { "$($_.Properties[0].Value)" -like 'Multitap*' } | ForEach-Object {
+        [pscustomobject]@{ at = $_.TimeCreated.ToString('HH:mm:ss'); program = "$($_.Properties[0].Value)"; version = "$($_.Properties[1].Value)"; module = "$($_.Properties[3].Value)"; code = "$($_.Properties[6].Value)"; offset = "$($_.Properties[7].Value)" } })
+      $mine = @($died | Where-Object { $v = $_.version; -not @($earlier | Where-Object { $v -like "$_.*" }) })
+      if ($mine) { throw ($mine | ConvertTo-Json -Compress) }; [ordered]@{ earlierVersion = $died }
+    }
   }
 } finally {
   if (-not (Test-Path (Join-Path $Out 'host-log.json'))) { try { (Invoke-Host @{ action = 'logs' } 30) | ConvertTo-Json -Depth 8 | Set-Content (Join-Path $Out 'host-log.json') -Encoding UTF8 } catch { "no Host log: $_" } }
   try { Invoke-RestMethod "$control/state" | ConvertTo-Json -Depth 10 | Set-Content (Join-Path $Out 'state-end.json') -Encoding UTF8 } catch { }
-  foreach ($p in $sampler, $screen, $broker) { if ($p -and -not $p.HasExited) { Stop-Process -Id $p.Id -Force } }
+  foreach ($p in $waiting, $sampler, $loads, $screen, $broker) { if ($p -and -not $p.HasExited) { Stop-Process -Id $p.Id -Force } }
   Get-ChildItem $env:TEMP -Directory -Filter 'MultitapHostSetup-*' -ErrorAction SilentlyContinue | ForEach-Object { Get-ChildItem $_.FullName -Filter *.log | Copy-Item -Destination $Out }
   Get-WinEvent -FilterHashtable @{ LogName = 'System', 'Application'; Level = 1, 2; StartTime = $began } -ErrorAction SilentlyContinue | Select-Object TimeCreated, ProviderName, Id, Message | ConvertTo-Json -Depth 3 | Set-Content (Join-Path $Out 'windows-errors.json') -Encoding UTF8
 }
