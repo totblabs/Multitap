@@ -38,7 +38,11 @@ void main() {
       SessionTool.pin,
       SessionTool.guide,
     ]);
-    expect(of(4), [SessionTool.minimize, SessionTool.restore]);
+    expect(of(4), [
+      SessionTool.next,
+      SessionTool.minimize,
+      SessionTool.restore,
+    ]);
     expect(of(5), [SessionTool.disconnect]);
     // Only the three groups have a caption (Android, the narrow 메뉴).
     expect(SessionTool.caption(1), '화면');

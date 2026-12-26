@@ -173,7 +173,7 @@ The numeric keypad follows the **NumLock** of your own keyboard: with its light 
 2. To send it to the desktop again, click inside the screen.
 
 Opening the toolbar or moving to another window also returns input to your PC.
-With several desktops open, `Ctrl+Alt+Shift+Tab` goes to the next desktop window. The keyboard goes along, so you can type at once without a click. With only one open, the desktop list comes up.
+With several desktops open, `Ctrl+Alt+Shift+Tab` goes to the next desktop window. The keyboard goes along, so you can type at once without a click. With only one open, the desktop list comes up, and the same keys take you back from the list to that desktop.
 `Ctrl+Alt+Del` cannot be sent over streaming. Open Task Manager with `Ctrl+Shift+Esc`.
 
 ## Session toolbar

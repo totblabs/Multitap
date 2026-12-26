@@ -220,6 +220,32 @@ function Need-Same($drop, [string]$root, [string[]]$tops) {
   [ordered]@{ files = $files.Count; bytes = ($files | Measure-Object size -Sum).Sum; ms = $drop.ms; at = "$($drop.x),$($drop.y)" }
 }
 function Next-Drop([int]$had, [int]$seconds) { Wait-For 'the files at the other desktop' $seconds { $d = @((Second-Says).drops); if ($d.Count -gt $had -and ($d[-1].error -or $null -ne $d[-1].ms)) { $d[-1] } } }
+# desktop-switch-v1: Ctrl+Alt+Shift+Tab goes to the other desktop's window and the keyboard goes along; the keys held through it
+# are up everywhere afterwards. F24 shows where a key goes: nothing on either desktop does anything with it.
+$next = [version]((Get-Item $app).VersionInfo.ProductVersion -replace '\+.*') -ge [version]'1.1.102'
+function Front-Desktop([string]$title, [string]$when) {
+  In-Second { param($title, $when) $at = Get-Date; $null = Wait-For "$title in front ($when)" 5 { $w = [ProbeView]::GetForegroundWindow(); foreach ($id in App-Ids) { foreach ($v in [ProbeView]::Windows($id)) { if ($v.Key -eq $w -and $v.Value -like "$title*") { $true } } } }; [int]((Get-Date) - $at).TotalMilliseconds } @($title, $when)
+}
+function Chord-There { In-Second { [Probe.Keys]::Chord(9, @(17, 18, 16)) } }
+function Second-Keys { [int](Second-Says).inputs.key }
+# F24 held at the PC is down on the real desktop (and the other one hears nothing), or the other one hears it (and here it stays up).
+function Need-Keyboard([switch]$Second, [string]$when) {
+  $had = Second-Keys; $null = In-Second { [Probe.Keys]::Hold(135, $true) }; Start-Sleep -Milliseconds 400; $here = [bool]([Probe.Held]::GetAsyncKeyState(135) -band 0x8000); $null = In-Second { [Probe.Keys]::Hold(135, $false) }; Start-Sleep -Milliseconds 300
+  $there = (Second-Keys) - $had; if ($here -eq [bool]$Second -or ($there -gt 0) -ne [bool]$Second) { throw "$when`: the key was $(if (-not $here) { 'not ' })down on the first desktop and the second one heard $there" }
+}
+function Need-KeysUp([string]$when) {
+  $down = @(17, 18, 16, 9, 135 | Where-Object { [Probe.Held]::GetAsyncKeyState($_) -band 0x8000 }); if ($down.Count) { throw "$when`: down on the first desktop: $($down -join ', ')" }
+  $down = @(In-Second { Add-Type -Namespace Probe -Name HeldHere -MemberDefinition '[DllImport("user32.dll")] public static extern short GetAsyncKeyState(int key);' -ErrorAction SilentlyContinue; 17, 18, 16, 9, 135 | Where-Object { [Probe.HeldHere]::GetAsyncKeyState($_) -band 0x8000 } } | Where-Object { $_ }); if ($down.Count) { throw "$when`: down at the PC: $($down -join ', ')" }
+}
+# One desktop open: from the list the keys go to it, from it to the list, and back once more.
+if ($next) { Drag-Step 'nextList' {
+  $null = In-Second { foreach ($id in App-Ids) { foreach ($v in [ProbeView]::Windows($id)) { if ($v.Value -eq 'Multitap') { [void][ProbeView]::ShowWindow($v.Key, 9); [void][ProbeView]::SetForegroundWindow($v.Key) } } }; Start-Sleep 1 }
+  $said = [ordered]@{}; $null = Front-Desktop 'Multitap' 'the list'
+  $null = Chord-There; $said.toDesktopMs = Front-Desktop 'Probe desktop' 'from the list'; Need-Keyboard -when 'from the list'; Need-KeysUp 'from the list'
+  $null = Chord-There; $said.toListMs = Front-Desktop 'Multitap' 'to the list'; $null = In-Second { [Probe.Keys]::Hold(135, $true) }; Start-Sleep -Milliseconds 400; $here = [bool]([Probe.Held]::GetAsyncKeyState(135) -band 0x8000); $null = In-Second { [Probe.Keys]::Hold(135, $false) }; if ($here) { throw 'a key at the list went to the desktop' }; Need-KeysUp 'at the list'
+  $null = Chord-There; $said.backMs = Front-Desktop 'Probe desktop' 'back from the list'; Need-Keyboard -when 'back from the list'; Need-KeysUp 'back from the list'
+  $null = In-Second { foreach ($id in App-Ids) { foreach ($v in [ProbeView]::Windows($id)) { if ($v.Value -eq 'Multitap') { [void][ProbeView]::ShowWindow($v.Key, 7) } } } }; $said
+} }
 if ($drags) { Drag-Step 'dragSecondOpen' {
   $null = Invoke-RestMethod -Method Post "$control/second"; $null = Wait-For 'the second desktop at the server' 10 { (Second-Says).connected }
   $said = In-Second {
@@ -257,23 +283,6 @@ if ($drags) { Drag-Step 'dragFromSecond' {
   $said = [ordered]@{ files = 0 }; foreach ($file in (Second-Says).files) { $at = Join-Path $desk $file.path.Replace('/', '\'); $null = Wait-For "$at from the other desktop" 60 { (Test-Path -LiteralPath $at) -and (Get-Item -LiteralPath $at).Length -eq $file.size -and [ProbeFiles]::Hash($at) -eq (Short-Hash $file.sha256) }; $said.files++ }
   $said.thereMs = [int]((Get-Date) - $script:let).TotalMilliseconds; Need-Free; $said.ends = (Second-Says).ends -join ' '; if ((Second-Says).ends[-1] -ne 'dropped') { throw "the drag ended as $($said.ends)" }; $said
 } }
-# desktop-switch-v1: Ctrl+Alt+Shift+Tab goes to the other desktop's window and the keyboard goes along; the keys held through it
-# are up everywhere afterwards. F24 shows where a key goes: nothing on either desktop does anything with it.
-$next = [version]((Get-Item $app).VersionInfo.ProductVersion -replace '\+.*') -ge [version]'1.1.102'
-function Front-Desktop([string]$title, [string]$when) {
-  In-Second { param($title, $when) $at = Get-Date; $null = Wait-For "$title in front ($when)" 5 { $w = [ProbeView]::GetForegroundWindow(); foreach ($id in App-Ids) { foreach ($v in [ProbeView]::Windows($id)) { if ($v.Key -eq $w -and $v.Value -like "$title*") { $true } } } }; [int]((Get-Date) - $at).TotalMilliseconds } @($title, $when)
-}
-function Chord-There { In-Second { [Probe.Keys]::Chord(9, @(17, 18, 16)) } }
-function Second-Keys { [int](Second-Says).inputs.key }
-# F24 held at the PC is down on the real desktop (and the other one hears nothing), or the other one hears it (and here it stays up).
-function Need-Keyboard([switch]$Second, [string]$when) {
-  $had = Second-Keys; $null = In-Second { [Probe.Keys]::Hold(135, $true) }; Start-Sleep -Milliseconds 400; $here = [bool]([Probe.Held]::GetAsyncKeyState(135) -band 0x8000); $null = In-Second { [Probe.Keys]::Hold(135, $false) }; Start-Sleep -Milliseconds 300
-  $there = (Second-Keys) - $had; if ($here -eq [bool]$Second -or ($there -gt 0) -ne [bool]$Second) { throw "$when`: the key was $(if (-not $here) { 'not ' })down on the first desktop and the second one heard $there" }
-}
-function Need-KeysUp([string]$when) {
-  $down = @(17, 18, 16, 9, 135 | Where-Object { [Probe.Held]::GetAsyncKeyState($_) -band 0x8000 }); if ($down.Count) { throw "$when`: down on the first desktop: $($down -join ', ')" }
-  $down = @(In-Second { Add-Type -Namespace Probe -Name HeldHere -MemberDefinition '[DllImport("user32.dll")] public static extern short GetAsyncKeyState(int key);' -ErrorAction SilentlyContinue; 17, 18, 16, 9, 135 | Where-Object { [Probe.HeldHere]::GetAsyncKeyState($_) -band 0x8000 } } | Where-Object { $_ }); if ($down.Count) { throw "$when`: down at the PC: $($down -join ', ')" }
-}
 if ($next) { Drag-Step 'nextDesktop' {
   Need-Both; $null = In-Second { Click 1280 760; Start-Sleep -Milliseconds 600 }; $said = [ordered]@{}
   $null = Front-Desktop 'Second desktop' 'after a click'; Need-Keyboard -Second -when 'after a click'
