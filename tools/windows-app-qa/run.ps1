@@ -15,6 +15,7 @@ $here = $PSScriptRoot; New-Item -ItemType Directory -Force $Out | Out-Null; $Out
 $origin = 'http://127.0.0.1:8080'; $control = 'http://127.0.0.1:8081'
 . (Join-Path $here '..\windows-desktop-qa\steps.ps1')
 . (Join-Path $here 'app.ps1')
+. (Join-Path $here 'starts.ps1')
 
 if ($Person) {
   $ordinary = New-Account $Person 'S-1-5-32-545'; $approver = New-Account 'approver' 'S-1-5-32-544'
@@ -59,6 +60,7 @@ try {
     $own = $env:TEMP; if ([version][regex]::Match((Split-Path $From -Leaf), '\d+\.\d+\.\d+').Value -lt [version]'1.1.76') { New-Item -ItemType Directory -Force C:\t | Out-Null; $env:TEMP = $env:TMP = 'C:\t' }
     try { Run-Setup $From } finally { $env:TEMP = $env:TMP = $own }
   } -Needed
+  if (-not $Person) { App-Step 'firstScreen' { $null = Wait-For 'the app opened by the setup' 20 { App-Ids }; $null = Wait-For 'its first screen' 40 { Find-Words $apps 'Server setup needed' }; Measure-Starts } }
   First-Use
   App-Step 'connect' { Connect } -Needed
   App-Step 'click' {
