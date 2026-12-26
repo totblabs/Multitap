@@ -37,7 +37,8 @@ const actions = {
   // its own at the desktop. A connection that meets it must wait for it, not be refused.
   soon: [0, async () => {
     await stream.stop(); await until('the session to be gone', 10_000, async () => (await state()).sessions.length === 0); await sleep(Math.max(0, countAt + 13_000 - now())); countAt = now();
-    await twoDisplays(); await oneDisplay(); const waitMs = roll(30) * 100, [w, h] = sizes[roll(sizes.length)].map(even); await sleep(waitMs);
+    // The two rest long enough for the Host to have looked at them: only then its look after the change begins at one monitor.
+    await twoDisplays(); await sleep(11_000); await oneDisplay(); countAt = now(); const waitMs = roll(30) * 100, [w, h] = sizes[roll(sizes.length)].map(even); await sleep(waitMs);
     try { stream = await connect(w, h, { audio: false }); await stream.pictures(20, 15_000); } catch (error) { throw Error(`${waitMs} ms after the count: ${error.message}`); } return { waitMs, firstPictureMs: stream.firstPictureMs };
   }],
   // What the list says of the desktop in the four seconds after its stream is ended, read every 25 ms. The apps decide

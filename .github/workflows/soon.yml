@@ -31,6 +31,7 @@ jobs:
       fail-fast: false
       matrix:
         seed: [11, 12, 13]
+        host: [released, repaired]
     runs-on: windows-2025
     timeout-minutes: 50
     permissions:
@@ -46,6 +47,9 @@ jobs:
       - shell: pwsh
         run: cd server; npm ci --ignore-scripts --no-audit --no-fund
       - run: node tools/probes/second/patch.mjs
+      - if: matrix.host == 'released'
+        shell: pwsh
+        run: Remove-Item swap -Recurse -Force
       - name: Soon
         shell: powershell
         run: |
@@ -54,5 +58,5 @@ jobs:
       - uses: actions/upload-artifact@v4
         if: always()
         with:
-          name: desktop-${{ matrix.seed }}
+          name: desktop-${{ matrix.host }}-${{ matrix.seed }}
           path: desktop
