@@ -337,7 +337,7 @@ class _Tip extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     final p = AppPalette.of(context);
-    // Four grey circles: a colour here would mean something, and blue,
+    // Grey circles: a colour here would mean something, and blue,
     // yellow, amber and green meant nothing. Whether it can be used is the
     // chip beside the name.
     final icon = switch (tip.feature) {
@@ -345,6 +345,7 @@ class _Tip extends StatelessWidget {
       SessionGuideFeature.usb => Icons.usb_rounded,
       SessionGuideFeature.folders => Icons.folder_shared_outlined,
       SessionGuideFeature.clipboard => Icons.content_paste_rounded,
+      SessionGuideFeature.shortcuts => Icons.keyboard_outlined,
     };
     final ready = tip.availability == SessionGuideAvailability.ready;
     final caption = switch (tip.availability) {

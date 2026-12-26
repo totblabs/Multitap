@@ -45,6 +45,19 @@ class KeyboardHook {
   }
   // With the lock: the window keys go to now.
   RemoteInput* active() const { return active_; }
+  // With the lock: the shortcut of desktop-switch-v1 was pressed. The hook
+  // stays until its keys are up, or the next window's capture has them.
+  void Carry(const KeysDown& down, HWND window) {
+    if (thread_id_) carried_.Begin(down, window, GetTickCount());
+  }
+  void Watch(HWND window, bool in_front) {
+    if (in_front ? !Start() : !thread_id_) return;
+    Lock lock;
+    if (in_front == (watched_ == window)) return;
+    watched_ = in_front ? window : nullptr;
+    ++serial_;
+    PostThreadMessageW(thread_id_, kSync, 0, 0);
+  }
 
  private:
   KeyboardHook() = default;
@@ -77,12 +90,24 @@ class KeyboardHook {
   void Sync() {
     RemoteInput* wanted = nullptr;
     uint64_t serial = 0;
-    { Lock lock; wanted = wanted_; serial = serial_; if (serial == settled_) return; }
-    // Put in anew each time: the hook set last is asked first.
-    if (hook_) { UnhookWindowsHookEx(hook_); hook_ = nullptr; }
+    bool begins = false, needed = false;
+    {
+      Lock lock;
+      serial = serial_;
+      if (serial == settled_) return;
+      wanted = wanted_;
+      begins = wanted && active_ != wanted;
+      needed = wanted || watched_ || carried_.any();
+    }
+    // Put in anew for each capture: the hook set last is asked first. The old
+    // one goes after the new one is in, so that no key passes between them.
+    if (begins || needed != (hook_ != nullptr)) {
+      const HHOOK old = std::exchange(hook_, nullptr);
+      if (needed) hook_ = SetWindowsHookExW(WH_KEYBOARD_LL, Hook, GetModuleHandleW(nullptr), 0);
+      if (old) UnhookWindowsHookEx(old);
+    }
     std::array<bool, 256> outside{};
-    if (wanted) {
-      hook_ = SetWindowsHookExW(WH_KEYBOARD_LL, Hook, GetModuleHandleW(nullptr), 0);
+    if (begins) {
       // Read once the hook is in: from here every key event waits for this
       // thread, so what Windows has down now is exactly what went down before.
       if (hook_) for (size_t vk = 1; vk < outside.size(); ++vk) {
@@ -91,7 +116,7 @@ class KeyboardHook {
     }
     {
       Lock lock;
-      if (serial == serial_ && wanted && hook_) { active_ = wanted; wanted->Begin(outside); }
+      if (serial == serial_ && begins && hook_) { active_ = wanted; wanted->Begin(outside, carried_.TakeDown(GetTickCount())); }
       settled_ = serial;
     }
     SetEvent(settled_event_);
@@ -100,9 +125,40 @@ class KeyboardHook {
     if (code >= 0) {
       const auto& key = *reinterpret_cast<const KBDLLHOOKSTRUCT*>(data);
       Lock lock;
-      if (RemoteInput* const input = Get().active_; input && input->TakeKey(message, key)) return 1;
+      if (RemoteInput* const input = Get().active_) { if (input->TakeKey(message, key)) return 1; }
+      else if (Get().BetweenWindows(message, key)) return 1;
     }
     return CallNextHookEx(nullptr, code, message, data);
+  }
+  // With the lock, on the hook's thread, while no window has the keys: is it
+  // the shortcut of desktop-switch-v1, or a key it left down? True: Windows
+  // does not get it.
+  bool BetweenWindows(WPARAM message, const KBDLLHOOKSTRUCT& key) {
+    const bool down = message == WM_KEYDOWN || message == WM_SYSKEYDOWN;
+    const bool tab = watched_ && down && key.vkCode == VK_TAB;
+    if (!(carried_.any() || tab) || RemoteInput::NotTheUsers(key)) return false;
+    KeysDown windows{};
+    for (const int vk : {VK_LCONTROL, VK_RCONTROL, VK_LMENU, VK_RMENU, VK_LSHIFT, VK_RSHIFT})
+      windows[static_cast<size_t>(vk)] = (GetAsyncKeyState(vk) & 0x8000) != 0;
+    if (carried_.any()) {
+      const HWND window = carried_.window();
+      const auto take = carried_.Key(key.vkCode, down, windows, GetTickCount());
+      if (take == CarriedKeys::Take::kSwitch) PostMessageW(window, kNextDesktopMessage, 0, 0);
+      if (!carried_.any() && !wanted_ && !watched_) {
+        ++serial_;
+        PostThreadMessageW(thread_id_, kSync, 0, 0);
+      }
+      if (take != CarriedKeys::Take::kPass) return true;
+    }
+    // Windows has the three down here, and gets their releases. Not a Tab that
+    // was down before them.
+    if (!tab || carried_.any() || !SwitchModifiersDown(windows) || (GetAsyncKeyState(VK_TAB) & 0x8000) ||
+        GetAncestor(GetForegroundWindow(), GA_ROOT) != watched_) return false;
+    KeysDown held{};
+    held[VK_TAB] = true;
+    carried_.Begin(held, watched_, GetTickCount());
+    PostMessageW(watched_, kNextDesktopMessage, 0, 0);
+    return true;
   }
   HANDLE settled_event_ = nullptr;
   DWORD thread_id_ = 0;
@@ -110,6 +166,8 @@ class KeyboardHook {
   // Under the lock.
   RemoteInput* wanted_ = nullptr;
   RemoteInput* active_ = nullptr;
+  CarriedKeys carried_;
+  HWND watched_ = nullptr;  // the window in front that knows the shortcut
   uint64_t serial_ = 0, settled_ = 0;
 };
 
@@ -133,6 +191,7 @@ bool RemoteInput::RelativeTogglePending(WPARAM generation) const {
   Lock lock;
   return captured_ && RelativeToggleCurrent(generation);
 }
+void RemoteInput::WatchSwitchKeys(HWND window, bool in_front) { KeyboardHook::Get().Watch(window, in_front); }
 DWORD RemoteInput::TakeLongestWait() { return std::exchange(longest_wait_, 0); }
 bool RemoteInput::Capture(HWND window, bool enabled) {
   if (!enabled) {
@@ -167,10 +226,12 @@ bool RemoteInput::Capture(HWND window, bool enabled) {
   { Lock lock; window_ = window; }
   return KeyboardHook::Get().Install(this);
 }
-void RemoteInput::Begin(const std::array<bool, 256>& outside) {
+void RemoteInput::Begin(const std::array<bool, 256>& outside, const KeysDown& carried) {
   ++relative_toggle_generation_;
   pressed_.fill(false);
   outside_ = outside;
+  carried_ = carried;
+  for (size_t vk = 0; vk < carried.size(); ++vk) outside_[vk] = outside_[vk] || carried[vk];
   toggle_held_ = false;
   captured_ = true;
 }
@@ -178,6 +239,7 @@ void RemoteInput::Release() {
   ++relative_toggle_generation_;
   pressed_.fill(false);
   outside_.fill(false);
+  carried_.fill(false);
   toggle_held_ = false;
   text_input_enabled_ = false;
   text_high_surrogate_ = 0;
@@ -252,12 +314,37 @@ LRESULT CALLBACK RemoteInput::MailProc(HWND window, UINT message, WPARAM wparam,
   }
   return DefWindowProcW(window, message, wparam, lparam);
 }
+// desktop-switch-v1: true when the key belongs to the shortcut, and stays here.
+bool RemoteInput::SwitchDesktop(UINT vk, bool down) {
+  if (carried_[vk] && !pressed_[vk]) {
+    // Down since the window before this one, and never told to this desktop.
+    if (!down) { carried_[vk] = outside_[vk] = false; return true; }
+    if (vk == VK_TAB) return true;  // the Tab that led here, still held
+  }
+  if (vk != VK_TAB || !down || pressed_[VK_TAB]) return false;
+  KeysDown held{}, kept{};
+  for (const UINT key : {VK_LCONTROL, VK_RCONTROL, VK_LMENU, VK_RMENU, VK_LSHIFT, VK_RSHIFT}) {
+    held[key] = pressed_[key] || outside_[key];
+    // Windows has the others down itself.
+    kept[key] = held[key] && (carried_[key] || !outside_[key]);
+  }
+  if (!SwitchModifiersDown(held)) return false;
+  kept[VK_TAB] = true;
+  const HWND window = GetAncestor(window_, GA_ROOT);
+  KeyboardHook::Get().Carry(kept, window);
+  Release();
+  PostMessageW(window, kNextDesktopMessage, 0, 0);
+  return true;
+}
+bool RemoteInput::NotTheUsers(const KBDLLHOOKSTRUCT& key) {
+  return (key.flags & LLKHF_LOWER_IL_INJECTED) ||
+      ((key.flags & LLKHF_INJECTED) && key.dwExtraInfo == ULONG_PTR(0x54425141));
+}
 bool RemoteInput::HandleKey(WPARAM message, const KBDLLHOOKSTRUCT& key, bool foreground) {
   // A foreground nested client receives legitimate outer Host SendInput.
   // Keep lower-integrity and explicitly marked integrity-QA input excluded.
   // The QA marker is not provenance for unmarked same-PC network feedback.
-  if ((key.flags & LLKHF_LOWER_IL_INJECTED) ||
-      ((key.flags & LLKHF_INJECTED) && key.dwExtraInfo == ULONG_PTR(0x54425141))) return false;
+  if (NotTheUsers(key)) return false;
   if (message != WM_KEYDOWN && message != WM_SYSKEYDOWN &&
       message != WM_KEYUP && message != WM_SYSKEYUP) return false;
   if (!foreground) { Release(); return false; }
@@ -266,13 +353,14 @@ bool RemoteInput::HandleKey(WPARAM message, const KBDLLHOOKSTRUCT& key, bool for
   // Alt+Tab and Ctrl+Shift+Esc work. A key the desktop has down comes up there.
   if (!waiting_.empty() && waiting_.front().time && key_time_ - waiting_.front().time >= kStuckMs &&
       (key.vkCode >= pressed_.size() || !pressed_[key.vkCode])) {
-    if (key.vkCode < outside_.size()) outside_[key.vkCode] = down;
+    if (key.vkCode < outside_.size()) { outside_[key.vkCode] = down; carried_[key.vkCode] = false; }
     return false;
   }
   if (key.vkCode == VK_PACKET) return HandleTextPacket(key, down);
   // Ordinary editing/modifier keys interrupt a partial Unicode scalar.
   text_high_surrogate_ = 0;
   if (key.vkCode == 0 || key.vkCode >= pressed_.size()) return false;
+  if (SwitchDesktop(key.vkCode, down)) return true;
   // Dedicated Korean language keys can arrive as a break-only F2/F1 event.
   // Sending that release alone cannot perform the Host's semantic IME action.
   // Complete only this exact unpaired shape; paired 101-key Right Alt/Ctrl,
@@ -307,8 +395,8 @@ bool RemoteInput::HandleKey(WPARAM message, const KBDLLHOOKSTRUCT& key, bool for
   pressed_[key.vkCode] = down;
   if (down && key.vkCode == VK_ESCAPE && drags_under_way) drag_escaped = true;
   // Pressed before capture: the release is sent and also passed on.
-  const bool to_windows = !down && outside_[key.vkCode];
-  if (!down) outside_[key.vkCode] = false;
+  const bool to_windows = !down && outside_[key.vkCode] && !carried_[key.vkCode];
+  if (!down) outside_[key.vkCode] = carried_[key.vkCode] = false;
   const bool ctrl = pressed_[VK_CONTROL] || pressed_[VK_LCONTROL] || pressed_[VK_RCONTROL];
   const bool alt = pressed_[VK_MENU] || pressed_[VK_LMENU] || pressed_[VK_RMENU];
   const bool shift = pressed_[VK_SHIFT] || pressed_[VK_LSHIFT] || pressed_[VK_RSHIFT];

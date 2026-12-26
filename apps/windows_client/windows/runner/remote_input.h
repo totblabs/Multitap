@@ -8,6 +8,7 @@
 #include <deque>
 #include <functional>
 #include <string>
+#include "desktop_switch.h"
 #include "relative_mouse.h"
 namespace multitap {
 // The keyboard of a session window while the remote view owns input focus.
@@ -37,6 +38,11 @@ class RemoteInput {
   // capture or a previous arm/disarm cycle before the root dispatches them.
   void SetRelativeToggle(bool enabled);
   bool RelativeTogglePending(WPARAM generation) const;
+  // desktop-switch-v1: [window] is in front, or no longer. Meanwhile
+  // Ctrl+Alt+Shift+Tab is taken from Windows there also while no capture is on
+  // (the toolbar is in use, the connection has ended, a question is open, or
+  // it is the list of desktops).
+  static void WatchSwitchKeys(HWND window, bool in_front);
   // How long a key waited for the window thread at most, since the last asking.
   DWORD TakeLongestWait();
  private:
@@ -63,9 +69,14 @@ class RemoteInput {
   bool TakeKey(WPARAM message, const KBDLLHOOKSTRUCT& key);
   bool HandleKey(WPARAM message, const KBDLLHOOKSTRUCT& key, bool foreground);
   bool HandleTextPacket(const KBDLLHOOKSTRUCT& key, bool down);
+  // Put in by a program of lower rights, or by the integrity check.
+  static bool NotTheUsers(const KBDLLHOOKSTRUCT& key);
   void EmitText(uint32_t scalar);
   void Emit(flutter::EncodableMap value, UINT held = 0);
-  void Begin(const std::array<bool, 256>& outside);
+  // [outside]: what Windows has down. [carried]: what is down without Windows
+  // knowing, from the window before this one (desktop-switch-v1).
+  void Begin(const std::array<bool, 256>& outside, const KeysDown& carried = {});
+  bool SwitchDesktop(UINT vk, bool down);
   // The capture ends; what waits is still told, and then that it ended.
   void Release();
   bool RelativeToggleCurrent(WPARAM generation) const {
@@ -84,6 +95,9 @@ class RemoteInput {
   // Down for Windows here when capture began: the press went to Windows, so
   // the first release goes there too, or Windows keeps the key down.
   std::array<bool, 256> outside_{};
+  // Of those, the ones whose press another window's capture kept from Windows
+  // (desktop-switch-v1): their release does not go there either.
+  KeysDown carried_{};
   uintptr_t relative_toggle_generation_ = 0;
   bool relative_toggle_ = false, toggle_held_ = false;
   bool text_input_enabled_ = false;

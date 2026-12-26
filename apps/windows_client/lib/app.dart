@@ -291,6 +291,56 @@ class _MultitapAppState extends State<MultitapApp> with WidgetsBindingObserver {
   }
   StreamSubscription<List<LiveResourceSample>>? _resourceFeed;
 
+  /// tray-desktops-v1: what the tray icon's menu names now.
+  List<TrayDesktop> _trayDesktops = const [];
+
+  /// The desktop chosen there last, for the desktop list to start.
+  DesktopChoice? _trayChoice;
+  int _trayChoiceSerial = 0;
+
+  /// Every change of the list or of the sign-in goes through here, so the menu
+  /// never names a desktop of an account that has left.
+  @override
+  void setState(VoidCallback fn) {
+    super.setState(fn);
+    _offerTrayDesktops();
+  }
+
+  void _offerTrayDesktops() {
+    final tray = _tray, origin = _origin;
+    if (tray is! TrayDesktops) return;
+    final next = _session == null || origin == null
+        ? const <TrayDesktop>[]
+        : trayDesktopsOf(_desktops, origin);
+    if (listEquals(next, _trayDesktops)) return;
+    _trayDesktops = next;
+    unawaited(
+      (tray as TrayDesktops).showDesktops(next).catchError((Object _) {}),
+    );
+  }
+
+  /// A desktop was chosen in the tray menu and the window is back on screen.
+  /// While it rested nothing kept the list current, so the list is read first;
+  /// a server that does not answer soon leaves what is known.
+  Future<void> _desktopFromTray(String desktopId) async {
+    final session = _session, serial = ++_trayChoiceSerial;
+    if (!mounted || session == null || _previewOpen || _signingOut) return;
+    await _refresh(
+      quiet: true,
+      force: true,
+    ).timeout(_trayListWait, onTimeout: () {});
+    if (!mounted ||
+        _session != session ||
+        _signingOut ||
+        serial != _trayChoiceSerial) {
+      return;
+    }
+    // With the list, in one build: the choice is answered from what was read.
+    setState(() => _trayChoice = (id: desktopId, serial: serial));
+  }
+
+  static const _trayListWait = Duration(seconds: 3);
+
   /// The broker said the public download catalog changed (update badges).
   final _catalogPushes = StreamController<void>.broadcast();
   final _liveChannel = ValueNotifier<bool>(false);
@@ -580,6 +630,12 @@ class _MultitapAppState extends State<MultitapApp> with WidgetsBindingObserver {
   void initState() {
     super.initState();
     WidgetsBinding.instance.addObserver(this);
+    final tray = _tray;
+    if (tray is TrayDesktops) {
+      (tray as TrayDesktops).attachDesktops(
+        (id) => unawaited(_desktopFromTray(id)),
+      );
+    }
     final lifecycle = WidgetsBinding.instance.lifecycleState;
     _foreground = lifecycle == null || _visible(lifecycle);
     _powerRefresh = Timer.periodic(const Duration(seconds: 2), (_) {
@@ -2571,6 +2627,20 @@ class _MultitapAppState extends State<MultitapApp> with WidgetsBindingObserver {
     );
   }
 
+  /// 연결 that this screen did not take (recordConnectStep stage 27): nothing
+  /// reaches the server then, so the press leaves a record here.
+  void _recordConnectRefused(String desktopId, int reason) {
+    final session = _session, api = _api;
+    if (session == null || api is! HttpBrokerApi) return;
+    api.recordConnectStep(
+      session.token,
+      desktopId,
+      27,
+      ok: false,
+      reason: reason,
+    );
+  }
+
   /// 절전하지 않기 of an approved PC (host-awake-v1). The list shows the
   /// broker's answer; a read that started before it is dropped so it cannot
   /// bring the old state back.
@@ -2909,6 +2979,7 @@ class _MultitapAppState extends State<MultitapApp> with WidgetsBindingObserver {
                 ? null
                 : _setPcAwake,
             onPowerRefused: _previewOpen ? null : _recordPowerRefused,
+            onConnectRefused: _previewOpen ? null : _recordConnectRefused,
             // Desktop groups only where the broker keeps them.
             groups: _previewOpen || _api is! DesktopGroupBrokerApi
                 ? null
@@ -2939,6 +3010,7 @@ class _MultitapAppState extends State<MultitapApp> with WidgetsBindingObserver {
             thumbnails: _previewOpen ? null : _thumbnailSource,
             previews: _previewOpen ? null : _previewSource,
             catalogChanges: _previewOpen ? null : _catalogPushes.stream,
+            desktopChoice: _previewOpen ? null : _trayChoice,
             notices: _previewOpen ? null : _notices,
             noticesActive: _foreground,
             liveChannel: _previewOpen ? null : _liveChannel,

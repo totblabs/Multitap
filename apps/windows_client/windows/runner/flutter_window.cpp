@@ -51,7 +51,7 @@ constexpr UINT kPosted[]{kReleaseKey, kSessionWindowsChanged, kSessionWindowClos
     multitap::ProductUpdateTask::close_message, multitap::ThumbnailWriter::completed_message, multitap::kRelativeMouseToggleMessage,
     multitap::kGameMouseWakeMessage, multitap::kGamepadMessage, multitap::ClientDriveChannel::completed_message,
     multitap::ClientPrintChannel::completed_message, multitap::UsbCaptureChannel::completed_message,
-    multitap::StreamSizeQueryChannel::completed_message, multitap::PasteTargetChannel::completed_message};
+    multitap::StreamSizeQueryChannel::completed_message, multitap::PasteTargetChannel::completed_message, multitap::kNextDesktopMessage};
 static_assert(EachOnce(kPosted), "two messages of this window have the same number");
 constexpr UINT_PTR kSessionCloseTimer = 19040;
 constexpr UINT_PTR kAuthenticationIdleTimer = 19042;
@@ -137,6 +137,25 @@ const std::string* CredentialArgument(const flutter::EncodableMap& arguments,
   return std::get_if<std::string>(&value->second);
 }
 
+// The desktops the app offers in the tray menu: at most a menu's worth, each
+// with an id, its window's key and a name that can be shown.
+std::optional<std::vector<multitap::tray::DesktopRow>> TrayDesktopRows(const flutter::EncodableValue* arguments) {
+  const auto* list = arguments ? std::get_if<flutter::EncodableList>(arguments) : nullptr;
+  if (!list || list->size() > multitap::tray::kMaxMenuDesktops) return std::nullopt;
+  std::vector<multitap::tray::DesktopRow> rows;
+  for (const auto& value : *list) {
+    const auto* row = std::get_if<flutter::EncodableMap>(&value);
+    const auto* id = row ? CredentialArgument(*row, "id") : nullptr;
+    const auto* key = row ? CredentialArgument(*row, "key") : nullptr;
+    const auto* name = row ? CredentialArgument(*row, "name") : nullptr;
+    auto shown = name ? SessionWindowTitle(*name) : std::wstring();
+    if (!id || id->empty() || id->size() > 128 || !key || key->empty() || key->size() > 512 || shown.empty())
+      return std::nullopt;
+    rows.push_back({*id, *key, std::move(shown)});
+  }
+  return rows;
+}
+
 void HandleCredentials(
     const flutter::MethodCall<flutter::EncodableValue>& call,
     std::unique_ptr<flutter::MethodResult<flutter::EncodableValue>> result) {
@@ -215,6 +234,7 @@ void FlutterWindow::ResolveThumbnail() {
   const FlutterWindow* owner = session_owner_;
   // The account key is a hash.
   const auto* launch = std::get_if<flutter::EncodableMap>(&session_payload_);
+  if (const auto* name = launch ? CredentialArgument(*launch, "name") : nullptr) session_name_ = *name;
   const auto* account = launch ? CredentialArgument(*launch, "thumbnailKey") : nullptr;
   const auto* desktop = launch ? CredentialArgument(*launch, "desktopId") : nullptr;
   const auto* epoch=launch?CredentialArgument(*launch,"thumbnailEpoch"):nullptr;
@@ -1413,7 +1433,7 @@ bool FlutterWindow::OnCreate() {
       flutter_controller_->engine()->messenger(), "multitap/window/events", &flutter::StandardMethodCodec::GetInstance());
   window_events_->SetStreamHandler(std::make_unique<flutter::StreamHandlerFunctions<flutter::EncodableValue>>(
       [this](const auto*, auto sink) -> std::unique_ptr<flutter::StreamHandlerError<flutter::EncodableValue>> {
-        window_sink_ = std::move(sink); return nullptr;
+        window_sink_ = std::move(sink); told_next_.reset(); TellNextDesktop(); return nullptr;
       }, [this](const auto*) -> std::unique_ptr<flutter::StreamHandlerError<flutter::EncodableValue>> {
         window_sink_.reset(); return nullptr;
       }));
@@ -1672,6 +1692,20 @@ bool FlutterWindow::OnCreate() {
       }
       result->Success(); return;
     }
+    if (call.method_name() == "leaving") {
+      const auto* leaving = std::get_if<bool>(call.arguments());
+      if (!leaving) { result->Error("invalid_arguments", "Expected whether this window closes."); return; }
+      session_leaving_ = *leaving;
+      if (session_owner_) session_owner_->TellNextDesktops();
+      result->Success(); return;
+    }
+    if (call.method_name() == "nextDesktop") {
+      // desktop-switch-v1: the bar's button in full screen.
+      if (!session_owner_) { result->Error("not_a_remote_window", "Only a remote window has a next one."); return; }
+      result->Success();
+      if (remote_input_) remote_input_->Capture(nullptr, false);
+      session_owner_->SwitchSessionWindow(this); return;
+    }
     if (call.method_name() == "minimize") {
       remote_input_->Capture(nullptr, false);
       ShowWindow(GetHandle(), SW_MINIMIZE);
@@ -1871,6 +1905,7 @@ void FlutterWindow::OnDestroy() {
   // an already retired object's state must never be reset for reuse.
   if(!GetHandle() && !flutter_controller_ && !session_started_ && !session_teardown_in_progress_) return;
   if(GetHandle())KillTimer(GetHandle(),kAuthenticationIdleTimer);
+  if(GetHandle())multitap::RemoteInput::WatchSwitchKeys(GetHandle(),false);
   authentication_deadline_tick_=0;authentication_retired_=true;
   if (cloak_hook_) { UnhookWinEvent(cloak_hook_); cloak_hook_ = nullptr; }
   if (visibility_owner_ == this) visibility_owner_ = nullptr;
@@ -2270,6 +2305,15 @@ FlutterWindow::MessageHandler(HWND hwnd, UINT const message,
       default: return 0;
     }
   }
+  // Alt let go of after Ctrl+Alt+Shift+Tab, with the Tab kept from Windows,
+  // looks like Alt alone: Windows would open the window's own menu for it and
+  // give that the next keys. Alt+Space still opens it.
+  if (message == WM_SYSCOMMAND && (wparam & 0xFFF0) == SC_KEYMENU && lparam == 0) return 0;
+  if (message == multitap::kNextDesktopMessage) {
+    // Ctrl+Alt+Shift+Tab; a second one can come from the window left first.
+    (session_owner_ ? session_owner_ : this)->SwitchSessionWindow(this);
+    return 0;
+  }
   if ((message == WM_HOTKEY && wparam == 4312) || message == kReleaseKey) {
     if (remote_input_) remote_input_->Capture(nullptr, false);
     if (cursor_presenter_) cursor_presenter_->Refresh();
@@ -2294,6 +2338,7 @@ FlutterWindow::MessageHandler(HWND hwnd, UINT const message,
     const bool foreground = LOWORD(wparam) != WA_INACTIVE &&
         GetAncestor(GetForegroundWindow(), GA_ROOT) == hwnd;
     password_ime_.Activate(flutter_controller_->view()->GetNativeWindow(), foreground);
+    multitap::RemoteInput::WatchSwitchKeys(hwnd, foreground && (session_owner_ || LatestSessionWindow()));
     if (!foreground) ReleaseForegroundOwnership();
     else if (presentation_.fullscreen())
       RegisterHotKey(hwnd, 4312, MOD_CONTROL | MOD_ALT | MOD_SHIFT | MOD_NOREPEAT, VK_F12);
@@ -2390,12 +2435,23 @@ void FlutterWindow::ConfigureTray() {
       if (show) tray_->Balloon(wide_title, wide_text);
       result->Success(V(show)); return;
     }
+    if (call.method_name() == "desktops") {
+      // tray-desktops-v1: the desktops the menu offers. A list this cannot
+      // read leaves none in the menu, never the previous account's.
+      auto rows = TrayDesktopRows(call.arguments());
+      const bool taken = rows.has_value();
+      if (tray_) tray_->SetDesktops(taken ? std::move(*rows) : std::vector<multitap::tray::DesktopRow>());
+      if (taken) result->Success();
+      else result->Error("invalid_arguments", "A short list of desktops is required.");
+      return;
+    }
     result->NotImplemented();
   });
 #endif
 }
 
 void FlutterWindow::UpdateTrayTooltip() {
+  TellNextDesktops();
   if (tray_) tray_->SetTooltip(multitap::tray::Tooltip(OpenSessionWindowCount()));
 }
 
@@ -2480,7 +2536,107 @@ void FlutterWindow::TrayToggle() {
 
 void FlutterWindow::TrayOpen() { RestoreFromTray(); }
 
-// ?꾩쟾 醫낅즺 from the tray menu: a quit request like any other (exits at once
+bool FlutterWindow::SessionUsable() const {
+  return GetHandle() && !session_teardown_in_progress_ && !authentication_retired_;
+}
+
+FlutterWindow* FlutterWindow::OpenSessionWindow(const std::string& key) const {
+  for (const auto& child : session_windows_)
+    if (child->session_key_ == key && child->SessionUsable()) return child.get();
+  return nullptr;
+}
+
+void FlutterWindow::BringForward(HWND window) {
+#ifndef MULTITAP_SESSION_WINDOWS_QA
+  ShowWindow(window, IsIconic(window) ? SW_RESTORE : SW_SHOW);
+  // A window behind its own dialog (Windows' folder picker) takes no keys.
+  const HWND dialog = IsWindowEnabled(window) ? nullptr : GetLastActivePopup(window);
+  const HWND front = dialog ? dialog : window;
+  BringWindowToTop(front);
+  SetForegroundWindow(front);
+#else
+  (void)window;
+#endif
+}
+
+FlutterWindow* FlutterWindow::NextSessionWindow(const FlutterWindow* from) const {
+  const auto at = std::find_if(session_windows_.begin(), session_windows_.end(),
+      [&](const auto& child) { return child.get() == from; });
+  if (at == session_windows_.end()) return nullptr;
+  const size_t here = static_cast<size_t>(at - session_windows_.begin());
+  const size_t next = multitap::NextWindow(session_windows_.size(), here,
+      [&](size_t i) { return session_windows_[i]->SwitchTarget(); });
+  return next == here ? nullptr : session_windows_[next].get();
+}
+
+FlutterWindow* FlutterWindow::LatestSessionWindow() const {
+  struct Search { const FlutterWindow* dashboard; FlutterWindow* found; } search{this, nullptr};
+  // Windows lists the windows from the front to the back, minimized ones last.
+  EnumThreadWindows(GetCurrentThreadId(), [](HWND window, LPARAM data) -> BOOL {
+    auto& search = *reinterpret_cast<Search*>(data);
+    for (const auto& child : search.dashboard->session_windows_)
+      if (child->GetHandle() == window && child->SwitchTarget()) search.found = child.get();
+    return !search.found;
+  }, reinterpret_cast<LPARAM>(&search));
+  return search.found;
+}
+
+// desktop-switch-v1. The keys can be pressed again before the first press is
+// done with: they go on from the window of this app that is in front by then.
+// With no other remote window the list of desktops comes up, where one is
+// opened, and from the list the keys go back to the remote window used last.
+void FlutterWindow::SwitchSessionWindow(const FlutterWindow* from) {
+  // Behind its own dialog a window counts as in front.
+  const HWND front = GetAncestor(GetForegroundWindow(), GA_ROOTOWNER);
+  if (front && front == GetHandle()) from = this;
+  for (const auto& child : session_windows_)
+    if (child->GetHandle() && child->GetHandle() == front) from = child.get();
+#ifndef MULTITAP_SESSION_WINDOWS_QA
+  // Another program is in front by now: it stays there.
+  if (from->GetHandle() != front) return;
+#endif
+  auto* const next = from == this ? LatestSessionWindow() : NextSessionWindow(from);
+  if (!next) { if (from != this) RestoreFromTray(); return; }
+  BringForward(next->GetHandle());
+  // The keyboard goes along; without this the next window waits for a click.
+  if (next->window_sink_) {
+    using V = flutter::EncodableValue;
+    next->window_sink_->Success(V(flutter::EncodableMap{{V("type"), V("switchedTo")}}));
+  }
+}
+
+void FlutterWindow::TellNextDesktops() {
+  for (const auto& child : session_windows_) child->TellNextDesktop();
+  // The list may be in front while a remote window opens or closes.
+  if (GetHandle() && GetAncestor(GetForegroundWindow(), GA_ROOT) == GetHandle())
+    multitap::RemoteInput::WatchSwitchKeys(GetHandle(), LatestSessionWindow() != nullptr);
+}
+
+void FlutterWindow::TellNextDesktop() {
+  if (!session_owner_ || !window_sink_ || !SessionUsable()) return;
+  const auto* const next = session_owner_->NextSessionWindow(this);
+  const std::string name = next ? next->session_name_ : std::string();
+  if (told_next_ == name) return;
+  told_next_ = name;
+  using V = flutter::EncodableValue;
+  window_sink_->Success(V(flutter::EncodableMap{{V("type"), V("nextDesktop")}, {V("name"), name.empty() ? V() : V(name)}}));
+}
+
+bool FlutterWindow::TrayDesktopOpen(const std::string& key) { return OpenSessionWindow(key) != nullptr; }
+
+// A desktop's row in the tray menu. Its open window comes to the front; for
+// any other the app's window does, and the app asks there before it connects.
+void FlutterWindow::TrayDesktop(const multitap::tray::DesktopRow& desktop) {
+  if (const auto* open = OpenSessionWindow(desktop.key)) {
+    BringForward(open->GetHandle());
+    return;
+  }
+  RestoreFromTray();
+  if (tray_channel_)
+    tray_channel_->InvokeMethod("desktop", std::make_unique<flutter::EncodableValue>(desktop.id));
+}
+
+// 완전 종료 from the tray menu: a quit request like any other (exits at once
 // when nothing is open, asks first when remote connections would end).
 void FlutterWindow::TrayExit() {
   if (GetHandle()) PostMessageW(GetHandle(), WM_CLOSE, 0, 0);

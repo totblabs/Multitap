@@ -29,6 +29,16 @@ constexpr GUID kIconGuid = {0x7b3e5a1c, 0x4d52, 0x4f6b,
                             {0x9a, 0x0e, 0x2c, 0x8d, 0x1f, 0x6b, 0x7a, 0x31}};
 constexpr wchar_t kHostClass[] = L"MULTITAP_CLIENT_TRAY";
 constexpr int kMenuOpen = 1, kMenuExit = 2;
+// tray-desktops-v1: the first desktop's row; the others follow it.
+constexpr int kMenuDesktop = 100;
+constexpr size_t kMaxMenuDesktops = 8;
+
+// One desktop the signed-in account may open, as the app names it.
+struct DesktopRow {
+  std::string id;     // what the app calls it
+  std::string key;    // its remote window's key (session windows)
+  std::wstring name;
+};
 
 inline std::wstring Tooltip(int connections) {
   if (connections <= 0) return L"Multitap";
@@ -247,16 +257,16 @@ class Icon {
 // --- the menu ----------------------------------------------------------------
 
 struct MenuColors {
-  COLORREF background, hover, ink, muted, line, danger;
+  COLORREF background, hover, ink, muted, line, danger, open;
 };
 
 inline MenuColors ColorsFor(bool dark) {
-  // The app's palette (ui/app_palette.dart): surface, quiet, ink, muted, line, red.
+  // The app's palette (ui/app_palette.dart): surface, quiet, ink, muted, line, red, green.
   if (dark)
     return {RGB(20, 28, 33), RGB(34, 40, 45), RGB(233, 241, 243),
-            RGB(154, 173, 182), RGB(43, 57, 65), RGB(255, 138, 122)};
+            RGB(154, 173, 182), RGB(43, 57, 65), RGB(255, 138, 122), RGB(98, 227, 169)};
   return {RGB(255, 255, 255), RGB(237, 240, 242), RGB(25, 38, 45),
-          RGB(89, 108, 118), RGB(220, 227, 231), RGB(184, 64, 75)};
+          RGB(89, 108, 118), RGB(220, 227, 231), RGB(184, 64, 75), RGB(20, 118, 82)};
 }
 
 // A dark/light popup in the app's colours. Windows draws the frame, shadow and
@@ -264,10 +274,21 @@ inline MenuColors ColorsFor(bool dark) {
 class Menu {
  public:
   struct Item {
-    int id = 0;  // 0: separator
+    int id = 0;  // 0: separator, or with a label a heading
     std::wstring label;
     wchar_t glyph = 0;  // Segoe Fluent Icons / MDL2 Assets code point
     bool danger = false;
+    bool open = false;  // a desktop whose window is open: a green dot
+    bool heading() const { return id == 0 && !label.empty(); }
+    bool separator() const { return id == 0 && label.empty(); }
+    // The row in words, as Windows hands it to a screen reader: a single &
+    // would make the letter after it a shortcut.
+    std::wstring spoken() const {
+      std::wstring words;
+      for (const wchar_t ch : label) words.append(ch == L'&' ? 2 : 1, ch);
+      if (open) words += multitap::Tr(L", 열려 있음", L", open");
+      return words;
+    }
   };
 
   explicit Menu(bool dark) : dark_(dark), colors_(ColorsFor(dark)) {}
@@ -278,10 +299,18 @@ class Menu {
   Menu(const Menu&) = delete;
   Menu& operator=(const Menu&) = delete;
 
-  static std::vector<Item> ClientItems() {
-    return {{kMenuOpen, multitap::Tr(L"열기", L"Open"), 0xE8A7, false},
-            {0, L"", 0, false},
-            {kMenuExit, multitap::Tr(L"완전 종료", L"Quit"), 0xE7E8, true}};
+  static std::vector<Item> ClientItems(const std::vector<DesktopRow>& desktops = {},
+                                       const std::function<bool(const std::string&)>& open = {}) {
+    std::vector<Item> items{{kMenuOpen, multitap::Tr(L"열기", L"Open"), 0xE8A7, false}, {}};
+    if (!desktops.empty()) {
+      items.push_back({0, multitap::Tr(L"바로 연결", L"Connect to")});
+      for (size_t i = 0; i < desktops.size() && i < kMaxMenuDesktops; ++i)
+        items.push_back({kMenuDesktop + static_cast<int>(i), desktops[i].name, 0xE7F4, false,
+                         open && open(desktops[i].key)});
+      items.push_back({});
+    }
+    items.push_back({kMenuExit, multitap::Tr(L"완전 종료", L"Quit"), 0xE7E8, true});
+    return items;
   }
 
   // Shows the menu at [at] (the monitor holding that point) and returns the
@@ -297,12 +326,17 @@ class Menu {
     info.hbrBack = background_;
     SetMenuInfo(menu_, &info);
     for (const auto& item : items_) {
-      if (item.id == 0)
-        AppendMenuW(menu_, MF_OWNERDRAW | MF_SEPARATOR, 0,
-                    reinterpret_cast<LPCWSTR>(&item));
-      else
-        AppendMenuW(menu_, MF_OWNERDRAW | MF_STRING, static_cast<UINT_PTR>(item.id),
-                    reinterpret_cast<LPCWSTR>(&item));
+      // The rows are drawn here, and their words are given to Windows as well:
+      // a screen reader and the letter keys go by them.
+      MENUITEMINFOW entry{sizeof(entry)};
+      entry.fMask = MIIM_FTYPE | MIIM_ID | MIIM_DATA | MIIM_STATE | (item.separator() ? 0u : MIIM_STRING);
+      entry.fType = MFT_OWNERDRAW | (item.separator() ? MFT_SEPARATOR : 0u);
+      entry.fState = item.heading() ? MFS_DISABLED : MFS_ENABLED;
+      entry.wID = static_cast<UINT>(item.id);
+      entry.dwItemData = reinterpret_cast<ULONG_PTR>(&item);
+      auto words = item.spoken();
+      entry.dwTypeData = words.data();
+      InsertMenuItemW(menu_, static_cast<UINT>(GetMenuItemCount(menu_)), TRUE, &entry);
     }
     // A menu that does not own the foreground does not close on a click away.
     SetForegroundWindow(owner);
@@ -326,14 +360,14 @@ class Menu {
     HDC dc = GetDC(window);
     FontSet fonts(dc, scale);
     SIZE text{};
-    if (item->id != 0)
+    if (!item->separator())
       GetTextExtentPoint32W(dc, item->label.c_str(),
                             static_cast<int>(item->label.size()), &text);
     fonts.Release(dc);
     ReleaseDC(window, dc);
     measure->itemWidth = static_cast<UINT>(
-        (std::max)(132 * scale, (12 + 22 + 8 + 28) * scale + text.cx));
-    measure->itemHeight = static_cast<UINT>((item->id == 0 ? 9 : 32) * scale);
+        (std::max)(132 * scale, (12 + 22 + 8 + 28) * scale + (std::min)(static_cast<double>(text.cx), 260 * scale)));
+    measure->itemHeight = static_cast<UINT>((item->separator() ? 9 : item->heading() ? 26 : 32) * scale);
     return true;
   }
 
@@ -347,7 +381,7 @@ class Menu {
     HBRUSH background = CreateSolidBrush(colors_.background);
     FillRect(dc, &row, background);
     DeleteObject(background);
-    if (item->id == 0) {
+    if (item->separator()) {
       RECT line{row.left + static_cast<LONG>(8 * scale),
                 row.top + (row.bottom - row.top) / 2,
                 row.right - static_cast<LONG>(8 * scale),
@@ -358,7 +392,7 @@ class Menu {
       return true;
     }
     const int inset = static_cast<int>(4 * scale);
-    if (draw->itemState & ODS_SELECTED) {
+    if ((draw->itemState & ODS_SELECTED) && !item->heading()) {
       HBRUSH hover = CreateSolidBrush(colors_.hover);
       HGDIOBJ old_brush = SelectObject(dc, hover);
       HGDIOBJ old_pen = SelectObject(dc, GetStockObject(NULL_PEN));
@@ -371,7 +405,7 @@ class Menu {
     }
     FontSet fonts(dc, scale);
     SetBkMode(dc, TRANSPARENT);
-    const COLORREF ink = item->danger ? colors_.danger : colors_.ink;
+    const COLORREF ink = item->danger ? colors_.danger : item->heading() ? colors_.muted : colors_.ink;
     if (item->glyph && fonts.has_glyphs) {
       SelectObject(dc, fonts.glyph);
       SetTextColor(dc, item->danger ? colors_.danger : colors_.muted);
@@ -382,7 +416,18 @@ class Menu {
     }
     SelectObject(dc, fonts.text);
     SetTextColor(dc, ink);
-    RECT text{row.left + static_cast<LONG>(44 * scale), row.top, row.right - inset, row.bottom};
+    RECT text{row.left + static_cast<LONG>((item->heading() ? 14 : 44) * scale), row.top, row.right - inset, row.bottom};
+    if (item->open) {
+      const int size = static_cast<int>(8 * scale), left = row.right - static_cast<LONG>(14 * scale) - size;
+      const int top = row.top + (row.bottom - row.top - size) / 2;
+      HBRUSH dot = CreateSolidBrush(colors_.open);
+      HGDIOBJ old_brush = SelectObject(dc, dot), old_pen = SelectObject(dc, GetStockObject(NULL_PEN));
+      Ellipse(dc, left, top, left + size + 1, top + size + 1);
+      SelectObject(dc, old_pen);
+      SelectObject(dc, old_brush);
+      DeleteObject(dot);
+      text.right = left - inset;
+    }
     DrawTextW(dc, item->label.c_str(), static_cast<int>(item->label.size()), &text,
               DT_SINGLELINE | DT_VCENTER | DT_LEFT | DT_NOPREFIX | DT_END_ELLIPSIS);
     fonts.Release(dc);
@@ -463,6 +508,9 @@ struct Delegate {
   virtual void TrayToggle() = 0;  // left click / Enter
   virtual void TrayOpen() = 0;    // double click, 열기, a clicked balloon
   virtual void TrayExit() = 0;    // 완전 종료
+  // tray-desktops-v1: a desktop's row was chosen; whether its window is open.
+  virtual void TrayDesktop(const DesktopRow&) {}
+  virtual bool TrayDesktopOpen(const std::string& /*key*/) { return false; }
 };
 
 // A hidden top-level window of its own: it receives the icon's callbacks and
@@ -517,6 +565,9 @@ class Host {
     if (icon_state_) icon_state_->Balloon(title, text);
   }
   void SetDark(bool dark) { dark_ = dark; }
+  // The desktops the menu offers, in their order; none while nobody is signed in.
+  void SetDesktops(std::vector<DesktopRow> desktops) { desktops_ = std::move(desktops); }
+  const std::vector<DesktopRow>& desktops() const { return desktops_; }
   bool icon_added() const { return icon_state_ && icon_state_->added(); }
   HWND window() const { return window_; }
   const Icon* icon() const { return icon_state_.get(); }
@@ -593,18 +644,22 @@ class Host {
     if (menu_open_) return;
     menu_open_ = true;
     int chosen = 0;
+    // The list may be replaced while the menu is open: a row stays what it said.
+    const auto desktops = desktops_;
     if (menu_runner_) {
       chosen = menu_runner_(window, at, dark_);
     } else {
       Menu menu(dark_);
       active_menu_ = &menu;
-      chosen = menu.Show(window, at, Menu::ClientItems());
+      chosen = menu.Show(window, at, Menu::ClientItems(desktops, [this](const std::string& key) { return delegate_.TrayDesktopOpen(key); }));
       active_menu_ = nullptr;
       menu_stats_ = {menu.measured(), menu.drawn()};
     }
     menu_open_ = false;
     if (chosen == kMenuOpen) delegate_.TrayOpen();
     else if (chosen == kMenuExit) delegate_.TrayExit();
+    else if (chosen >= kMenuDesktop && static_cast<size_t>(chosen - kMenuDesktop) < desktops.size())
+      delegate_.TrayDesktop(desktops[static_cast<size_t>(chosen - kMenuDesktop)]);
   }
 
   ShellApi& shell_;
@@ -616,6 +671,7 @@ class Host {
   std::unique_ptr<Icon> icon_state_;
   Input input_;
   Menu* active_menu_ = nullptr;
+  std::vector<DesktopRow> desktops_;
   bool menu_open_ = false;
   MenuStats menu_stats_;
   std::function<int(HWND, POINT, bool)> menu_runner_;

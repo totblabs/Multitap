@@ -88,7 +88,7 @@ The resolution is set automatically to fit the device screen.
 **How to check:** after you connect, the desktop screen appears in the app.
 If the list is empty, ask your administrator for a desktop assignment. If you see a readiness error, follow the notice on the card.
 
-![My desktops list on Android](../images/android-launcher.png)
+![My desktops list on Android](../images/en/android-launcher.webp)
 
 ## Three amber buttons
 
@@ -105,7 +105,7 @@ Drag the button group to move it where you want.
 When you let go, it sticks to the edge of the screen, and it fades when you do not use it for a while.
 You can use **Input mode** and **Keyboard** directly without opening the menu.
 
-![The three amber buttons on the Android desktop screen, with the session menu open](../images/android-session.png)
+![The three amber buttons on the Android desktop screen, with the session menu open](../images/en/android-session.webp)
 
 ### Session menu
 

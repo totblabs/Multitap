@@ -3590,6 +3590,8 @@
   },
   "filesTransferredWhenYouPaste": "\n파일은 붙여넣을 때 전송해요.",
   "@filesTransferredWhenYouPaste": {},
+  "guideShortcuts": "Ctrl+Alt+Shift+Tab · 다음 데스크톱 창으로\nCtrl+Alt+Shift+F12 · 키보드를 PC로 돌리기",
+  "@guideShortcuts": {},
   "useCtrlCCtrlV": "{clipboardState}Ctrl+C / Ctrl+V를 사용하세요.\n{n}{policy}",
   "@useCtrlCCtrlV": {
     "placeholders": {
@@ -8644,5 +8646,17 @@
   "saveCantRead": "데스크톱에서 파일을 읽지 못했어요",
   "@saveCantRead": {},
   "saveAfterSending": "보내기가 끝나면 받을 수 있어요",
-  "@saveAfterSending": {}
+  "@saveAfterSending": {},
+  "trayCloseFirst": "열려 있는 창을 닫고 다시 골라 주세요",
+  "@trayCloseFirst": {},
+  "nextDesktop": "다음 데스크톱",
+  "@nextDesktop": {},
+  "nextDesktopNamed": "다음 데스크톱: {name}",
+  "@nextDesktopNamed": {
+    "placeholders": {
+      "name": {
+        "type": "String"
+      }
+    }
+  }
 }

@@ -64,10 +64,51 @@ struct FakeShell final : ShellApi {
 
 struct FakeDelegate final : Delegate {
   int toggles = 0, opens = 0, exits = 0;
+  std::vector<std::string> desktops;     // the ids that were chosen
+  std::set<std::string> open;            // keys whose remote window is open
+  std::vector<std::string> asked;        // keys the menu asked about
   void TrayToggle() override { ++toggles; }
   void TrayOpen() override { ++opens; }
   void TrayExit() override { ++exits; }
+  void TrayDesktop(const DesktopRow& row) override { desktops.push_back(row.id); }
+  bool TrayDesktopOpen(const std::string& key) override {
+    asked.push_back(key);
+    return open.count(key) != 0;
+  }
 };
+
+std::vector<DesktopRow> Rows(int count) {
+  std::vector<DesktopRow> rows;
+  for (int i = 1; i <= count; ++i)
+    rows.push_back({"d" + std::to_string(i), "https://vdi.test|d" + std::to_string(i), L"데스크톱 " + std::to_wstring(i)});
+  return rows;
+}
+
+// What a menu that is open now holds, as Windows keeps it for a screen reader.
+struct Entry { UINT id = 0, type = 0, state = 0; std::wstring words; };
+std::vector<Entry> Entries(HMENU menu) {
+  std::vector<Entry> all;
+  for (int i = 0; i < GetMenuItemCount(menu); ++i) {
+    wchar_t words[256]{};
+    MENUITEMINFOW item{sizeof(item)};
+    item.fMask = MIIM_FTYPE | MIIM_ID | MIIM_STATE | MIIM_STRING;
+    item.dwTypeData = words;
+    item.cch = 256;
+    require(GetMenuItemInfoW(menu, static_cast<UINT>(i), TRUE, &item));
+    all.push_back({item.wID, item.fType, item.fState, words});
+  }
+  return all;
+}
+std::vector<Entry> shown_entries;        // filled while a real menu is open
+void CALLBACK ReadMenu(HWND window, UINT, UINT_PTR timer, DWORD) {
+  KillTimer(window, timer);
+  GUITHREADINFO gui{sizeof(gui)};
+  if (GetGUIThreadInfo(GetCurrentThreadId(), &gui))
+    if (HWND popup = FindWindowW(L"#32768", nullptr))
+      if (HMENU menu = reinterpret_cast<HMENU>(SendMessageW(popup, 0x01E1 /* MN_GETHMENU */, 0, 0)))
+        shown_entries = Entries(menu);
+  EndMenu();
+}
 
 bool SameGuid(const GUID& a, const GUID& b) { return !memcmp(&a, &b, sizeof(GUID)); }
 
@@ -134,6 +175,30 @@ void TestPure() {
   require(d.command == Command::kOpen);
   d = legacy.Decode(false, 2, WM_LBUTTONUP, 3000, cursor);
   require(d.command == Command::kNone);
+}
+
+// tray-desktops-v1: what the menu holds with and without desktops.
+void TestMenuItems() {
+  const auto plain = Menu::ClientItems();
+  require(plain.size() == 3 && plain[0].id == kMenuOpen && plain[1].separator() && plain[2].id == kMenuExit);
+  require(plain[2].danger && !plain[0].heading() && !plain[0].separator());
+
+  std::set<std::string> open{"https://vdi.test|d2"};
+  const auto items = Menu::ClientItems(Rows(3), [&](const std::string& key) { return open.count(key) != 0; });
+  require(items.size() == 8);   // open, line, heading, three desktops, line, exit
+  require(items[0].id == kMenuOpen && items[1].separator());
+  require(items[2].heading() && items[2].label == L"바로 연결" && !items[2].separator());
+  for (int i = 0; i < 3; ++i)
+    require(items[3 + i].id == kMenuDesktop + i && items[3 + i].label == L"데스크톱 " + std::to_wstring(i + 1) &&
+            items[3 + i].open == (i == 1) && !items[3 + i].danger && !items[3 + i].heading());
+  require(items[6].separator() && items[7].id == kMenuExit && items[7].danger);
+  require(items[4].spoken() == L"데스크톱 2, 열려 있음" && items[3].spoken() == L"데스크톱 1");
+  Menu::Item named{kMenuDesktop, L"R&D"};
+  require(named.spoken() == L"R&&D");
+
+  // More than a menu holds: the first eight.
+  const auto many = Menu::ClientItems(Rows(12));
+  require(many.size() == 5 + kMaxMenuDesktops && many[many.size() - 3].label == L"데스크톱 8");
 }
 
 void TestIcon(HWND window) {
@@ -299,6 +364,26 @@ void TestHost() {
   SendMessageW(window, kCallbackMessage, At(10, 10), V4(WM_CONTEXTMENU));
   require(delegate.exits == 1 && delegate.opens == 3);
 
+  // The desktops of the signed-in account: the chosen row reaches the
+  // delegate with its own id; a list replaced while the menu was open does
+  // not change what the row said; a row that is not there does nothing.
+  host.SetDesktops(Rows(3));
+  answer = kMenuDesktop + 1;
+  SendMessageW(window, kCallbackMessage, At(10, 10), V4(WM_CONTEXTMENU));
+  require(delegate.desktops == std::vector<std::string>{"d2"} && delegate.opens == 3 && delegate.exits == 1);
+  host.SetMenuRunner([&](HWND, POINT, bool) {
+    host.SetDesktops({});              // signed out meanwhile
+    return kMenuDesktop + 2;
+  });
+  SendMessageW(window, kCallbackMessage, At(10, 10), V4(WM_CONTEXTMENU));
+  require((delegate.desktops == std::vector<std::string>{"d2", "d3"}) && host.desktops().empty());
+  SendMessageW(window, kCallbackMessage, At(10, 10), V4(WM_CONTEXTMENU));
+  host.SetMenuRunner([&](HWND, POINT, bool) { return kMenuDesktop + 40; });
+  host.SetDesktops(Rows(2));
+  SendMessageW(window, kCallbackMessage, At(10, 10), V4(WM_CONTEXTMENU));
+  require(delegate.desktops.size() == 2 && delegate.opens == 3 && delegate.exits == 1);
+  host.SetDesktops({});
+
   // The tooltip follows the connection count.
   host.SetTooltip(Tooltip(3));
   require(shell.calls.back().message == NIM_MODIFY && shell.calls.back().tip == L"Multitap · 연결 3개");
@@ -330,6 +415,31 @@ void TestHost() {
   SendMessageW(window, kCallbackMessage, At(200, 200), V4(WM_CONTEXTMENU));
   KillTimer(window, 78);
   require(host.menu_stats().drawn >= 3);
+  // With desktops: every row is measured and drawn, the menu asks once per
+  // desktop whether its window is open, and Windows holds the words of each
+  // row. The heading cannot be chosen.
+  delegate.asked.clear();
+  delegate.open = {"https://vdi.test|d3"};
+  auto rows = Rows(3);
+  rows[0].name = L"R&D " + std::wstring(100, L'가');   // cut short, not a wider menu
+  host.SetDesktops(rows);
+  for (const bool dark : {true, false}) {
+    host.SetDark(dark);
+    shown_entries.clear();
+    SetTimer(window, 79, 400, ReadMenu);
+    SendMessageW(window, kCallbackMessage, At(200, 200), V4(WM_CONTEXTMENU));
+    const auto with = host.menu_stats();
+    require(with.measured == 8 && with.drawn >= 8);
+    require(shown_entries.size() == 8);
+    require(shown_entries[2].words == L"바로 연결" && (shown_entries[2].state & MFS_DISABLED));
+    require(shown_entries[3].id == static_cast<UINT>(kMenuDesktop) && shown_entries[3].words == L"R&&D " + std::wstring(100, L'가') &&
+            !(shown_entries[3].state & MFS_DISABLED));
+    require(shown_entries[5].words == L"데스크톱 3, 열려 있음" && shown_entries[4].words == L"데스크톱 2");
+    require((shown_entries[1].type & MFT_SEPARATOR) && (shown_entries[6].type & MFT_SEPARATOR));
+  }
+  require(delegate.asked.size() == 6 && delegate.desktops.size() == 2 && delegate.exits == 1 && delegate.opens == 3);
+  host.SetDesktops({});
+  host.SetDark(true);
 
   // Logoff / shutdown: never blocked, and the icon goes quietly.
   require(SendMessageW(window, WM_QUERYENDSESSION, 0, 0) == TRUE);
@@ -379,6 +489,7 @@ int wmain() {
   }).detach();
   try {
     TestPure();
+    TestMenuItems();
     // Everything below creates windows: on a private desktop, so nothing
     // appears on the user's screen and no real window receives the broadcast.
     const std::wstring name = L"Multitap.TrayQa." + std::to_wstring(GetCurrentProcessId());
