@@ -7,7 +7,7 @@
 import { appendFileSync, existsSync, readFileSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { execFileSync } from 'node:child_process';
-import { act, connect, desktop, now, oneDisplay, out, settled, signIn, signOut, sleep, state, twoDisplays, until } from './viewer.mjs';
+import { act, connect, desktop, now, oneDisplay, out, signIn, signOut, sleep, state, twoDisplays, until } from './viewer.mjs';
 
 const minutes = Number(process.argv[5]), seed = Number(process.argv[6] ?? 1); if (!(minutes > 0)) throw Error('how many minutes?');
 let random = seed >>> 0; const roll = n => { random = (Math.imul(random, 1664525) + 1013904223) >>> 0; return Math.floor(random / 2 ** 32 * n); };
@@ -43,13 +43,13 @@ const actions = {
   }],
   // Eight changes of the count, each up to seven seconds after the one before (by several administrators: the server takes ten a minute
   // from one). The Host looks at its new screens by itself in those seconds; a change that meets that look must wait for it. Once
-  // (12-26) it was refused, and the desktop then took nobody for more than half a minute. A desktop that says it is not
-  // ready yet is asked again: that is no fault.
+  // (12-26) it was refused, and the desktop then took nobody for more than half a minute. It is asked at once, as the app
+  // does, without looking first whether the desktop is ready. "Not ready yet" is asked again: that is no fault.
   twice: [0, async () => {
     await stream.stop(); await until('the session to be gone', 10_000, async () => (await state()).sessions.length === 0); const took = [];
     for (let n = 0; n < 8; n++) {
       const waitMs = n ? roll(70) * 100 : 0, count = n % 2 ? 1 : 2; await sleep(waitMs); let answer, notYet = 0;
-      for (const at = now(); ; notYet++) { await until('the desktop to be free', 45_000, async () => settled(await desktop()), 50); answer = await (await act(`monitors?n=${count}&by=${1 + asked++ % 6}`)).json(); if (answer.ok || answer.error || now() - at > 30_000) break; await sleep(400); }
+      for (const at = now(); ; notYet++) { answer = await (await act(`monitors?n=${count}&by=${1 + asked++ % 6}`)).json(); if (answer.ok || answer.error || now() - at > 30_000) break; await sleep(200); }
       if (!answer.ok) {
         const at = now(); while (now() - at < 90_000 && !(await (await act(`monitors?n=${count}&by=${1 + asked++ % 6}`)).json()).ok) await sleep(1500);
         throw Error(`change ${n + 1} to ${count}, ${waitMs} ms after the one before: ${JSON.stringify(answer)}; the desktop took it again after ${Math.round(now() - at)} ms`);
