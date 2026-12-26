@@ -13,25 +13,39 @@ import 'package:multitap_client/ui/desktop_tile.dart';
 import 'android_launcher_test.dart' show FakeBroker, MemoryStore, vm;
 import 'android_ui_audit.dart';
 
-class _VisualBroker extends FakeBroker {
+class _VisualBroker extends FakeBroker implements SessionActivityBrokerApi {
   _VisualBroker() : super([vm(name: '내 작업 PC'), vm(id: 'pve-150', name: '개발 PC')]);
 
-  @override
-  Future<BrokerSession> login(String username, String password) async {
+  SessionAccess _access(bool enabled) {
     final now = DateTime.now().toUtc();
-    return BrokerSession(
-      token: 'synthetic-visual-session',
-      username: username,
-      expiresAt: now.add(const Duration(hours: 1)),
-      sessionAccess: SessionAccess(
-        idleTimeout: const Duration(minutes: 30),
-        warning: const Duration(minutes: 1),
-        serverTime: now,
-        idleEnabled: true,
-        idleDeadline: now.add(const Duration(minutes: 30)),
-      ),
+    return SessionAccess(
+      idleTimeout: const Duration(minutes: 30),
+      warning: const Duration(minutes: 1),
+      serverTime: now,
+      idleEnabled: enabled,
+      idleDeadline: enabled ? now.add(const Duration(minutes: 30)) : null,
     );
   }
+
+  bool idle = true;
+
+  @override
+  Future<SessionAccess> recordHumanActivity(String token) async => _access(idle);
+
+  @override
+  Future<SessionAccess> setIdleEnabled(String token, bool enabled) async {
+    calls.add('idle:$enabled');
+    return _access(idle = enabled);
+  }
+
+  @override
+  Future<BrokerSession> login(String username, String password) async =>
+      BrokerSession(
+        token: 'synthetic-visual-session',
+        username: username,
+        expiresAt: DateTime.now().toUtc().add(const Duration(hours: 1)),
+        sessionAccess: _access(true),
+      );
 }
 
 Future<void> _capture(WidgetTester t, GlobalKey boundary, String name) async {
@@ -116,6 +130,20 @@ void main() {
       await t.pumpAndSettle();
       expect(find.byType(DesktopTile), findsNWidgets(2));
       expect(find.byKey(const Key('session-idle-badge')), findsOneWidget);
+      // Auto sign-out is switched right on the main screen, and back.
+      final idle = find.byKey(const Key('session-idle-switch'));
+      expect(find.textContaining('자동 로그아웃 '), findsOneWidget);
+      expect(t.widget<Switch>(idle).value, isTrue);
+      await t.tap(find.byKey(const Key('session-idle-button')));
+      await t.pumpAndSettle();
+      expect(broker.calls.last, 'idle:false');
+      expect(t.widget<Switch>(idle).value, isFalse);
+      expect(find.text('자동 로그아웃 꺼짐'), findsOneWidget);
+      await _capture(t, boundary, 'launcher-off-360-${dark ? 'dark' : 'light'}');
+      await t.tap(find.byKey(const Key('session-idle-button')));
+      await t.pumpAndSettle();
+      expect(broker.calls.last, 'idle:true');
+      expect(t.widget<Switch>(idle).value, isTrue);
       final filter = t.getRect(find.byKey(const Key('desktop-status-row')));
       for (final key in ['desktop-search-open', 'desktop-previews']) {
         final target = t.getRect(find.byKey(Key(key)));
@@ -127,7 +155,8 @@ void main() {
       expect(status.right, lessThanOrEqualTo(filter.right + .1),
         reason: 'All three actual status segments must fit, including disabled ones.');
       expect(t.getRect(find.byKey(const Key('card-pve-149'))).top,
-        lessThanOrEqualTo(220),
+        // (48 of it is auto sign-out's own line.)
+        lessThanOrEqualTo(268),
         reason: 'Compact chrome frees space above the unchanged card.');
       await _capture(t, boundary, 'launcher-360-${dark ? 'dark' : 'light'}');
       await t.tap(find.byKey(const Key('account-menu')));
@@ -162,11 +191,29 @@ void main() {
       await t.tap(find.widgetWithText(TextButton, '취소'));
       await t.pumpAndSettle();
       t.view.physicalSize = const Size(915, 412);
+      await t.pumpAndSettle();
+      expect(t.getRect(find.byKey(const Key('workspace-header'))).height,
+        lessThanOrEqualTo(56));
+      expect(idle, findsOneWidget);
+      expect(find.textContaining('자동 로그아웃 '), findsOneWidget);
+      // A smaller phone: the name stays, the time gives way.
+      t.view.physicalSize = const Size(780, 360);
+      await t.pumpAndSettle();
+      expect(idle, findsOneWidget);
+      expect(find.text('자동 로그아웃'), findsOneWidget);
+      expect(t.getRect(find.byKey(const Key('desktop-status'))).right,
+        lessThanOrEqualTo(
+          t.getRect(find.byKey(const Key('desktop-search-open'))).left));
+      await _capture(t, boundary, 'launcher-landscape-780-${dark ? 'dark' : 'light'}');
+      t.view.physicalSize = const Size(915, 412);
+      await t.pumpAndSettle();
+      await _capture(t, boundary, 'launcher-landscape-915-${dark ? 'dark' : 'light'}');
       t.platformDispatcher.textScaleFactorTestValue = 1.3;
       addTearDown(t.platformDispatcher.clearTextScaleFactorTestValue);
       await t.pumpAndSettle();
       expect(t.getRect(find.byKey(const Key('workspace-header'))).height,
         lessThanOrEqualTo(56));
+      expect(find.textContaining('자동 로그아웃'), findsOneWidget);
       await _capture(t, boundary, 'launcher-landscape-915-130-${dark ? 'dark' : 'light'}');
       expect(broker.calls.where((call) => call == 'connect' || call.startsWith('power:')), isEmpty);
       expect(t.takeException(), isNull);

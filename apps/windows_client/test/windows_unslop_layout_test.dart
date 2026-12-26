@@ -125,19 +125,22 @@ void main() {
             closeTo(size.width - 16, .1),
             reason: 'No unused trailing flex allocation',
           );
-          expect(update.right, lessThanOrEqualTo(idle.left));
-          expect(idle.right, lessThanOrEqualTo(account.left));
+          // Room for it between the buttons: from 1000 text-scaled pixels on;
+          // else a line of its own below them, at the same edge.
+          final wide = size.width / scale >= HeaderControl.idleSwitchWidth;
+          final toggle = tester.getRect(_key('session-idle-switch'));
+          expect(idle.right, lessThanOrEqualTo(toggle.left + .1));
+          if (wide) {
+            expect(toggle.right, lessThanOrEqualTo(account.left));
+          } else {
+            expect(idle.top, greaterThanOrEqualTo(account.bottom));
+            expect(toggle.right, closeTo(size.width - 16, 2));
+          }
           expect((account.center.dy - update.center.dy).abs(), lessThan(.1));
           expect(account.height, greaterThanOrEqualTo(36));
           expect(update.height, greaterThanOrEqualTo(36));
-          // Room for its name and switch: from 1000 text-scaled pixels on.
-          final wide = size.width / scale >= HeaderControl.idleSwitchWidth;
-          final name = wide ? '자동 로그아웃 ' : '';
-          expect(
-            _key('session-idle-switch'),
-            wide ? findsOneWidget : findsNothing,
-          );
-          expect(_key('session-idle-open'), wide ? findsNothing : findsOneWidget);
+          // Always by name with its switch, at every width.
+          const name = '자동 로그아웃 ';
           final paragraph = tester.renderObject<RenderParagraph>(
             find.descendant(
               of: find.text('${name}30:00'),
@@ -163,11 +166,7 @@ void main() {
           await tester.tap(_key('check-client-updates'));
           await tester.pump();
           expect(updates, 1);
-          if (wide) {
-            await tester.tap(_key('session-idle-switch'));
-          } else {
-            await activity.setIdleEnabled(false);
-          }
+          await tester.tap(_key('session-idle-switch'));
           await tester.pump();
           expect(activity.idleEnabled, isFalse);
           expect(find.text('${name}꺼짐'), findsOneWidget);

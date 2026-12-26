@@ -159,8 +159,10 @@ void warmUp() {
   {  // A capture that arrives while the device is still being created waits for it.
     World w; w.block = true; CaptureDevices devices(w.access());
     devices.warm(false);
-    std::shared_ptr<ID3D11Device> taken; std::thread capture([&] { taken = devices.take(); });
-    std::this_thread::sleep_for(std::chrono::milliseconds(30));
+    // (On a busy machine the new thread itself may take longer than the pause to begin.)
+    std::atomic<bool> begun{false}; std::shared_ptr<ID3D11Device> taken; std::thread capture([&] { begun = true; taken = devices.take(); });
+    while (!begun) std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    std::this_thread::sleep_for(std::chrono::milliseconds(100));
     w.block = false; capture.join(); devices.join();
     require(taken.get() == w.fakes.device(5).get() && devices.lastTake() == captureTakeHanded, "A capture during the warm-up did not wait for its device");
     require(w.warmedEncoder == 0 && devices.awaitEncoder(), "An encoder was warmed for a capture that was already waiting");

@@ -17095,47 +17095,11 @@ abstract class AppLocalizations {
   /// **'키보드·마우스·터치 입력이 없으면 Multitap에서 로그아웃해요. 끄면 이번 로그인에서는 로그아웃하지 않아요.'**
   String get signsYouOutMultitapWhen;
 
-  /// No description provided for @cantCheckServerSetting.
-  ///
-  /// In ko, this message translates to:
-  /// **'서버 설정을 확인할 수 없어요.'**
-  String get cantCheckServerSetting;
-
-  /// No description provided for @changingSetting.
-  ///
-  /// In ko, this message translates to:
-  /// **'설정을 바꾸는 중이에요.'**
-  String get changingSetting;
-
-  /// No description provided for @youStaySignedWithoutInput2.
-  ///
-  /// In ko, this message translates to:
-  /// **'이번 로그인에서는 입력이 없어도 로그아웃하지 않아요.'**
-  String get youStaySignedWithoutInput2;
-
-  /// No description provided for @checkingTimeLeft.
-  ///
-  /// In ko, this message translates to:
-  /// **'남은 시간을 확인하고 있어요.'**
-  String get checkingTimeLeft;
-
-  /// No description provided for @withoutInputYoureSignedOut.
-  ///
-  /// In ko, this message translates to:
-  /// **'입력이 없으면 {left} 후 로그아웃해요.'**
-  String withoutInputYoureSignedOut(Object left);
-
   /// No description provided for @autoSignOut2.
   ///
   /// In ko, this message translates to:
   /// **'자동 로그아웃'**
   String get autoSignOut2;
-
-  /// No description provided for @couldntChangeSettingTryAgain.
-  ///
-  /// In ko, this message translates to:
-  /// **'설정을 바꾸지 못했어요. 다시 시도해 주세요.'**
-  String get couldntChangeSettingTryAgain;
 
   /// No description provided for @couldntConfirmScreenWasRestored.
   ///
