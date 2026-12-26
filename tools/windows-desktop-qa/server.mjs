@@ -154,7 +154,10 @@ async function awake(on) {
 let chief = null;
 async function monitors(count) {
   const app = async (path, body) => { const answer = await fetch(publicOrigin + path, { method: body ? 'POST' : 'GET', body: body && JSON.stringify(body), headers: { ...(body ? { 'Content-Type': 'application/json' } : {}), ...(chief ? { Authorization: `Bearer ${chief}` } : {}) } }); return { status: answer.status, body: await answer.json().catch(() => null) }; };
-  if (!chief) { const login = await app('/api/v1/auth/login', { username: 'chief', password: 'Probe-admin-1280' }); if (login.status !== 200) return { step: 'login', ...login }; chief = login.body.sessionToken; }
+  if (!chief) { let login = await app('/api/v1/auth/login', { username: 'chief', password: 'Probe-admin-1280' });
+    // An earlier step signed this administrator in: that sign-in ends here.
+    if (login.body?.error?.code === 'login_confirmation_required') login = await app('/api/v1/auth/login/confirm', { challengeToken: login.body.error.details.challengeToken, confirm: true });
+    if (login.status !== 200) return { step: 'login', ...login }; chief = login.body.sessionToken; }
   const asked = await app('/api/v1/desktops/pve-60000/display', { count }); if (asked.status === 401) chief = null; if (asked.status >= 300) return { ok: false, ...asked };
   for (let i = 0; i < 150; i++) {
     const d = (await app('/api/v1/desktops')).body?.desktops?.find(one => one.id === 'pve-60000'), ids = d?.host?.capabilities?.monitors?.length;
