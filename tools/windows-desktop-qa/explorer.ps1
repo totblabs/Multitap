@@ -32,6 +32,39 @@ public static class ProbeDrag {
     try { int size; if (!OpenProcessToken(process, 8, out token)) return -2; try { return GetTokenInformation(token, 25, data, 256, out size) ? Marshal.ReadInt32(GetSidSubAuthority(Marshal.ReadIntPtr(data), 0)) : -3; } finally { CloseHandle(token); } } finally { Marshal.FreeHGlobal(data); CloseHandle(process); } }
 }
 '@
+# What the mouse of this session did, whoever moved it: every press and release, and now and then where it was.
+Add-Type -TypeDefinition @'
+using System; using System.Collections.Generic; using System.Runtime.InteropServices; using System.Text; using System.Threading;
+public static class ProbeMouse {
+  delegate IntPtr Hook(int code, IntPtr what, IntPtr data);
+  [StructLayout(LayoutKind.Sequential)] struct Point { public int X, Y; }
+  [StructLayout(LayoutKind.Sequential)] struct Event { public Point At; public uint Data, Flags, Time; public UIntPtr Extra; }
+  [StructLayout(LayoutKind.Sequential)] struct Message { public IntPtr Window; public uint What; public IntPtr W, L; public uint Time; public Point At; }
+  [DllImport("user32.dll", SetLastError = true)] static extern IntPtr SetWindowsHookExW(int kind, Hook call, IntPtr module, uint thread);
+  [DllImport("user32.dll")] static extern IntPtr CallNextHookEx(IntPtr hook, int code, IntPtr what, IntPtr data);
+  [DllImport("user32.dll")] static extern int GetMessageW(out Message message, IntPtr window, uint first, uint last);
+  [DllImport("user32.dll")] static extern IntPtr WindowFromPoint(Point at);
+  [DllImport("user32.dll", CharSet = CharSet.Unicode)] static extern int GetClassNameW(IntPtr window, StringBuilder name, int size);
+  [DllImport("kernel32.dll", CharSet = CharSet.Unicode)] static extern IntPtr GetModuleHandleW(string name);
+  static readonly List<string> lines = new List<string>(); static Hook kept; static uint last;
+  static IntPtr Seen(int code, IntPtr what, IntPtr data) {
+    if (code >= 0) {
+      var e = (Event)Marshal.PtrToStructure(data, typeof(Event)); int kind = (int)what;
+      if (kind != 0x200 || e.Time - last >= 60) {
+        last = e.Time; var name = new StringBuilder(64); GetClassNameW(WindowFromPoint(e.At), name, 64);
+        var word = kind == 0x200 ? "move" : kind == 0x201 ? "DOWN" : kind == 0x202 ? "UP" : "0x" + kind.ToString("x");
+        lock (lines) if (lines.Count < 2000) lines.Add(DateTime.UtcNow.ToString("HH:mm:ss.fff") + " " + word + " " + e.At.X + "," + e.At.Y + " " + name + (e.Flags != 0 ? " given" : ""));
+      }
+    }
+    return CallNextHookEx(IntPtr.Zero, code, what, data);
+  }
+  public static void Watch() {
+    if (kept != null) return; kept = Seen;
+    var thread = new Thread(() => { SetWindowsHookExW(14, kept, GetModuleHandleW(null), 0); Message message; while (GetMessageW(out message, IntPtr.Zero, 0, 0) > 0) { } }); thread.IsBackground = true; thread.Start(); Thread.Sleep(200);
+  }
+  public static string[] Lines() { lock (lines) { var all = lines.ToArray(); lines.Clear(); return all; } }
+}
+'@
 $shell = New-Object -ComObject Shell.Application
 # An Explorer window of a folder at a place of the screen; the one that is open already is used again.
 function Open-Folder([string]$path, [int]$x, [int]$y, [int]$w, [int]$h) {
@@ -57,12 +90,12 @@ function Item-Place([IntPtr]$window, [string]$name) {
   }
   $at = @([int]($r.X + [Math]::Min(30, $r.Width / 2)), [int]($r.Y + [Math]::Min(20, $r.Height / 2))); Need-Top $window $at; $at
 }
-# The free part of a folder's window: under its last item, above the bar that scrolls sideways.
-function Free-Place([IntPtr]$window) {
+# The free part of a folder's window: under its last item, above the bar that scrolls sideways, at a share of its width.
+function Free-Place([IntPtr]$window, [double]$share = 0.6) {
   $all = [Windows.Automation.AutomationElement]::FromHandle($window)
   $list = Wait-For 'the list of a folder' 20 { $all.FindAll([Windows.Automation.TreeScope]::Descendants, (New-Object Windows.Automation.PropertyCondition ([Windows.Automation.AutomationElement]::ClassNameProperty), 'UIItemsView')) | Where-Object { -not $_.Current.BoundingRectangle.IsEmpty } | Select-Object -First 1 }
   $r = $list.Current.BoundingRectangle; $under = $r.Top
   foreach ($item in $list.FindAll([Windows.Automation.TreeScope]::Descendants, (New-Object Windows.Automation.PropertyCondition ([Windows.Automation.AutomationElement]::ControlTypeProperty), ([Windows.Automation.ControlType]::ListItem)))) { $b = $item.Current.BoundingRectangle; if (-not $b.IsEmpty -and $b.Bottom -gt $under) { $under = $b.Bottom } }
   $left = $r.Bottom - 20 - $under; if ($left -lt 12) { throw "no free place in the folder: its list ends at $($r.Bottom), its last item at $under" }
-  @([int]($r.Left + $r.Width * 0.6), [int]($under + $left / 2))
+  @([int]($r.Left + $r.Width * $share), [int]($under + $left / 2))
 }

@@ -39,10 +39,6 @@ function Push-Aside {
   $w = Session-Window; if (-not $w) { throw 'no window of the desktop' }; $script:half = [int]($room.Width / 2); [void][ProbeView]::SetWindowPos($w, [IntPtr]::Zero, -$script:half, 0, 0, 0, 0x15); Start-Sleep 1
   $frame = [ProbeView]::Frame($w); if ($frame -notlike "-$($script:half),0 *") { throw "the window went to $frame" }; $frame
 }
-# Explorer of Windows 11 gives the files the time they had; the one before (Server 2022, Windows 10) the time of the copy.
-$script:keepsTimes = [Environment]::OSVersion.Version.Build -ge 22000
-function Read-Tree([string]$root, [bool]$times) { $tree = [ProbeFiles]::Tree($root); if (-not $times) { foreach ($key in @($tree.Keys)) { $tree[$key] = $tree[$key] -replace ' \d{4}-\d\d-\d\d \d\d:\d\d:\d\d ', ' ' } }; $tree }
-function Times-Kept([string]$wanted, [string]$found) { if ([ProbeFiles]::Differences((Read-Tree $wanted $true), (Read-Tree $found $true))) { 'the time of the copy' } else { 'as they were' } }
 function Wait-Same([string]$wanted, [string]$found, [int]$seconds) {
   $end = (Get-Date).AddSeconds($seconds); while ($true) { $said = try { [ProbeFiles]::Differences((Read-Tree $wanted $script:keepsTimes), (Read-Tree $found $script:keepsTimes)) } catch { "$_" }; if (-not $said) { break }; if ((Get-Date) -gt $end) { throw "$wanted in $found after $seconds s: $said" }; Start-Sleep -Milliseconds 300 }
   [int]((Get-Date) - $script:let).TotalMilliseconds

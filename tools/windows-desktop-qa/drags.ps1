@@ -40,7 +40,7 @@ function Wait-There([string]$wanted, [string]$found, [int]$seconds) {
   $null = Wait-For "$found, the same as $wanted" $seconds { (Test-Path $found) -and [ProbeFiles]::Hash($found) -eq [ProbeFiles]::Hash($wanted) }; [int]((Get-Date) - $script:let).TotalMilliseconds
 }
 function Whole-Tree([string]$wanted, [string]$found, [int]$seconds) {
-  $end = (Get-Date).AddSeconds($seconds); while ($true) { $said = try { [ProbeFiles]::Differences([ProbeFiles]::Tree($wanted), [ProbeFiles]::Tree($found)) } catch { "$_" }; if (-not $said) { break }; if ((Get-Date) -gt $end) { throw "$wanted in $found after $seconds s: $said" }; Start-Sleep -Milliseconds 300 }
+  $end = (Get-Date).AddSeconds($seconds); while ($true) { $said = try { [ProbeFiles]::Differences((Read-Tree $wanted $script:keepsTimes), (Read-Tree $found $script:keepsTimes)) } catch { "$_" }; if (-not $said) { break }; if ((Get-Date) -gt $end) { throw "$wanted in $found after $seconds s: $said" }; Start-Sleep -Milliseconds 300 }
   [int]((Get-Date) - $script:let).TotalMilliseconds
 }
 
@@ -81,7 +81,7 @@ Drag-Step 'dragFile' {
   $held = [Windows.Forms.Clipboard]::GetText(); $there = In-Second { [Windows.Forms.Clipboard]::GetText() }; if ($held -ne 'what was copied before' -or $there -ne $held) { throw "the clipboards hold `"$held`" and `"$there`"" }; $said
 }
 # A folder with 300 small files, a big one and an empty folder.
-Drag-Step 'dragFolder' { $to = Folder-Free "$pc\folder"; Drag-To (Item-Place $script:source 'all') $to 'drag-folder'; $said = Host-Found 1; $said.wholeMs = Whole-Tree "$desk\all" "$pc\folder\all" 180; Need-Free; $said }
+Drag-Step 'dragFolder' { $to = Folder-Free "$pc\folder"; Drag-To (Item-Place $script:source 'all') $to 'drag-folder'; $said = Host-Found 1; $said.wholeMs = Whole-Tree "$desk\all" "$pc\folder\all" 180; $said.times = Times-Kept "$desk\all" "$pc\folder\all"; Need-Free; $said }
 # Two files picked with Ctrl.
 Drag-Step 'dragTwo' {
   $a = At-Pc (Item-Place $script:source 'one.txt'); $b = At-Pc (Item-Place $script:source 'two.txt'); $to = Folder-Free "$pc\two"
@@ -90,6 +90,8 @@ Drag-Step 'dragTwo' {
 }
 Drag-Step 'dragDesktop' {
   $at = In-Second { foreach ($w in @($shell.Windows())) { $w.Quit() }; Start-Sleep 1; $file = Join-Path ([Environment]::GetFolderPath('Desktop')) 'one.txt'; if (Test-Path $file) { Remove-Item $file }; 'ready' }
+  # What is picked from before (two files) would go along.
+  $null = In-Second { param($x, $y) Click $x $y; Start-Sleep -Milliseconds 400 } (At-Pc (Free-Place $script:source))
   Drag-To (Item-Place $script:source 'one.txt') @(1300, 650) 'drag-desktop'; $said = Host-Found 1; $said.there = In-Second { $file = Join-Path ([Environment]::GetFolderPath('Desktop')) 'one.txt'; $null = Wait-For 'the file on the bare desktop' 20 { (Test-Path $file) -and (Get-Item $file).Length -eq 2000 }; [ProbeFiles]::Hash($file) }
   if ($said.there -ne [ProbeFiles]::Hash("$desk\one.txt")) { throw 'another file' }; $said
 }
@@ -106,9 +108,9 @@ Drag-Step 'dragWhileCopying' {
 }
 # Out of the picture and back in: the desktop's own drag goes on, into another folder of the desktop, and the PC gets nothing.
 Drag-Step 'dragBack' {
-  $null = Folder-Free "$pc\after"; $window = Open-Folder $other 250 ([int]([ProbeDrag]::Height * 0.56)) ([ProbeDrag]::Width - 250) ([int]([ProbeDrag]::Height * 0.38)); Start-Sleep 1; $into = At-Pc (Free-Place $window)
-  Drag-To (Item-Place $script:source 'two.txt') @(1300, 300) 'drag-back' -Hold; $said = Host-Found 1; In-Second { param($x, $y) [ProbeDrag]::Carry(1300, 300, $x, $y); [ProbeDrag]::Release() } $into
-  $null = Wait-For 'the file in the other folder of the desktop' 20 { Test-Path "$other\two.txt" }; Need-Free; if (Test-Path "$pc\after\two.txt") { throw 'the PC got it too' }; if (-not (Test-Path "$desk\two.txt")) { Copy-Item "$other\two.txt" "$desk\two.txt" }; $said
+  $null = Folder-Free "$pc\after"; $window = Open-Folder $other 250 ([int]([ProbeDrag]::Height * 0.56)) ([ProbeDrag]::Width - 250) ([int]([ProbeDrag]::Height * 0.38)); Start-Sleep 2; $into = At-Pc (Free-Place $window 0.25); [ProbeMouse]::Watch(); $null = [ProbeMouse]::Lines(); $null = In-Second { [ProbeMouse]::Watch(); $null = [ProbeMouse]::Lines() }
+  Drag-To (Item-Place $script:source 'two.txt') @(1300, 300) 'drag-back' -Hold; $said = Host-Found 1; In-Second { param($x, $y) [ProbeDrag]::Carry(1300, 300, $x, $y); Start-Sleep -Milliseconds 300 } $into; Save-Screen 'drag-back-over'; In-Second { [ProbeDrag]::Release() }
+  try { $null = Wait-For 'the file in the other folder of the desktop' 20 { Test-Path "$other\two.txt" } } catch { @('== the mouse on the desktop') + [ProbeMouse]::Lines() + '== the mouse at the PC' + (In-Second { [ProbeMouse]::Lines() }) | Add-Content (Join-Path $Out 'drags.txt') -Encoding UTF8; throw }; Need-Free; if (Test-Path "$pc\after\two.txt") { throw 'the PC got it too' }; if (-not (Test-Path "$desk\two.txt")) { Copy-Item "$other\two.txt" "$desk\two.txt" }; $said
 }
 # Escape outside the picture, and a selection drawn with the mouse that leaves it: nothing goes to the PC, and the desktop can be used at once.
 Drag-Step 'dragNot' {

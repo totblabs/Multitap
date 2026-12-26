@@ -217,4 +217,15 @@ function First-Use {
   } -Needed
   App-Step 'address' { Give-Address } -Needed
   App-Step 'signIn' { Sign-In; $at = Get-Date; $null = Wait-For 'the desktop list' 30 { Find-Words $apps 'Probe desktop' }; [int]((Get-Date) - $at).TotalMilliseconds } -Needed
+  App-Step 'autoSignOut' {
+    if ([version]((Get-Item $app).VersionInfo.ProductVersion -replace '\+.*') -lt [version]'1.1.99') { return 'from 1.1.99' }
+    # On the first screen: by name with its switch, or in a narrow window the time left, which opens the switch.
+    $switch = { foreach ($id in App-Ids) { $of = New-Object Windows.Automation.PropertyCondition ([Windows.Automation.AutomationElement]::ProcessIdProperty), $id
+        foreach ($w in [Windows.Automation.AutomationElement]::RootElement.FindAll([Windows.Automation.TreeScope]::Children, $of)) { $w.FindAll([Windows.Automation.TreeScope]::Descendants, (New-Object Windows.Automation.PropertyCondition ([Windows.Automation.AutomationElement]::NameProperty), 'Auto sign-out')) | Where-Object { $p = $null; $_.TryGetCurrentPattern([Windows.Automation.TogglePattern]::Pattern, [ref]$p) } | Select-Object -First 1 } } }
+    $null = Wait-For 'the time left' 10 { Find-Words $apps '^Auto sign-out in \d+:\d\d' }; $narrow = -not (& $switch); if ($narrow) { $null = Click-Words $apps '^Auto sign-out in \d+:\d\d' 5 }
+    $r = (Wait-For 'the switch' 5 $switch).Current.BoundingRectangle; $x = [int]($r.X + $r.Width / 2); $y = [int]($r.Y + $r.Height / 2); $at = Get-Date
+    Click $x $y; $null = Wait-For 'auto sign-out off' 10 { Find-Words $apps '^Auto sign-out off' }; $ms = [int]((Get-Date) - $at).TotalMilliseconds; Save-Screen 'auto-sign-out-off'
+    Click $x $y; $null = Wait-For 'auto sign-out on again' 10 { Find-Words $apps '^Auto sign-out in \d+:\d\d' }; if ($narrow) { [Probe.Keys]::Press(27, 0); Start-Sleep -Milliseconds 500 }
+    [ordered]@{ narrow = $narrow; offMs = $ms; switch = "$($r.Width)x$($r.Height)" }
+  }
 }
