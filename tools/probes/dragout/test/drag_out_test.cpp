@@ -237,6 +237,8 @@ struct App {
   std::map<std::string, int> seen;
   std::vector<std::string> ended;
   std::vector<std::pair<UINT, POINT>> mouse;
+  std::string invented;  // presses and releases that only a movement told of
+  bool held = false;     // what the picture last heard of the button
   int requests = 0, starts = 0;
   uint64_t longest = 0, last = 0;  // the longest time the window's thread did not come round
   std::optional<std::string> refused;
@@ -334,6 +336,10 @@ struct App {
       if (message == WM_LBUTTONDOWN || message == WM_LBUTTONUP || message == WM_MOUSEMOVE) {
         std::lock_guard lock(self->mutex);
         self->mouse.push_back({message, {GET_X_LPARAM(lparam), GET_Y_LPARAM(lparam)}});
+        // Flutter's view takes the buttons of every movement for what is held: one that says otherwise is a press or a release to it.
+        const bool held = message == WM_MOUSEMOVE ? (wparam & MK_LBUTTON) != 0 : message == WM_LBUTTONDOWN;
+        if (message == WM_MOUSEMOVE && held != self->held) self->invented += std::string(held ? "a press" : "a release") + " at " + std::to_string(GET_X_LPARAM(lparam)) + "," + std::to_string(GET_Y_LPARAM(lparam)) + "; ";
+        self->held = held;
       }
       // As Flutter's view does.
       if (message == WM_LBUTTONDOWN) { SetCapture(hwnd); TRACKMOUSEEVENT track{sizeof(track), TME_LEAVE, hwnd, 0}; TrackMouseEvent(&track); self->drag->Arm(); }
@@ -406,6 +412,7 @@ struct App {
     hand.join();
     pump([] { return false; }, 60);
     if (failure) std::rethrow_exception(failure);
+    require(invented.empty(), "movements told the picture of presses that were none: " + invented + told());
   }
   void press() {
     SetCursorPos(kInside.x, kInside.y);
