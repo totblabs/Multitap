@@ -1,11 +1,16 @@
 #pragma once
 #include "machine.hpp"
 #include "stream_observability.hpp"
+#include <atomic>
+#include <condition_variable>
 #include <deque>
+#include <functional>
 #include <initializer_list>
 #include <iomanip>
 #include <sstream>
+#include <map>
 #include <mutex>
+#include <thread>
 #include <vector>
 namespace host {
 inline bool operationalLogEnabled=false;
@@ -92,6 +97,7 @@ inline std::string safeHostLogRecord(const Json& value) {
   }
   return "{\"time\":"+jsonQuote(time)+",\"event\":"+jsonQuote(event)+",\"values\":"+data+"}}";
 }
+// The file's lock in this process: held for as long as the disk takes.
 inline std::mutex& hostLogProcessMutex(){static std::mutex mutex;return mutex;}
 // Caller holds the process lock. Both legacy events and async observations use
 // this same cross-process gate, rotation and trusted-file checks.
@@ -115,6 +121,92 @@ inline bool appendHostLogRecordLocked(const std::string& line) {
   if(!WriteFile(output.value,record.data(),DWORD(record.size()),&wrote,nullptr)||wrote!=record.size())return false;
   FlushFileBuffers(output.value);return true;
 }
+// journal-thread-v1: every row is on the disk before the next one is begun, and a busy disk takes seconds for that. The threads
+// that hand on the picture, answer the client or run the service's loop write rows too, and stood still for as long. In the
+// service one thread writes them all; whoever has a row only leaves it here. In every other process (the installer, the settings
+// app, the service before and after) the writer does not run, and the row is written where it is made.
+class HostLogWriter {
+ public:
+  struct Row { std::string event,fields,record; };
+  using Write=std::function<bool(const std::string& record)>;
+  // What a stuck disk may leave here; the oldest rows go first then.
+  static constexpr size_t most=512;
+  static constexpr int tries=3;
+  // Once per process at a time. Without a thread the rows are written where they are made, as before.
+  void start(Write write) noexcept {
+    try{
+      std::lock_guard lock(mutex_);if(running_||thread_.joinable())return;
+      write_=std::move(write);ending_=false;thread_=std::thread([this]{run();});running_=true;
+    }catch(...){ }
+  }
+  // Every row left until now is written first. Rows after it are written where they are made.
+  void stop() noexcept {
+    try{{std::lock_guard lock(mutex_);if(!thread_.joinable())return;ending_=true;}wake_.notify_all();thread_.join();}catch(...){ }
+  }
+  // False: written by nobody else, so the caller does it. A row that repeats the event's last one is not one (`once`).
+  enum class Left { repeated, taken, yours };
+  Left leave(Row& row,bool once) {
+    std::lock_guard lock(mutex_);
+    if(once&&last_[row.event]==row.fields)return Left::repeated;
+    row.record="{\"time\":"+jsonQuote(hostLogTime())+",\"event\":"+jsonQuote(row.event)+",\"values\":"+row.fields+"}";
+    last_[row.event]=row.fields;
+    if(!running_)return Left::yours;
+    // (A row pushed out was never said: the same one is news again.)
+    if(rows_.size()>=most){forget(rows_.front());rows_.pop_front();++lost_;--unwritten_;}
+    rows_.push_back(row);++unwritten_;wake_.notify_one();return Left::taken;
+  }
+  // It could not be written: the same row is news the next time.
+  void unwritten(const Row& row) {
+    std::lock_guard lock(mutex_);++lost_;forget(row);
+  }
+  uint64_t lost()const{std::lock_guard lock(mutex_);return lost_;}
+  // Waits, not for longer than this, until every row left here is on the disk: before the service says "stopped", after which the
+  // process may be gone, and in the crash filter. Takes no lock, since the thread that crashed may hold it.
+  bool written(uint32_t limitMs)const noexcept {
+    for(uint32_t waited=0;unwritten_.load();waited+=10){if(waited>=limitMs)return false;Sleep(10);}
+    return true;
+  }
+ private:
+  void run() noexcept {
+    for(;;){
+      Row row;
+      {std::unique_lock lock(mutex_);wake_.wait(lock,[&]{return ending_||!rows_.empty();});
+        // From here on nobody leaves a row: the last one is taken under the same lock that says so.
+        if(rows_.empty()){running_=false;return;}
+        row=std::move(rows_.front());rows_.pop_front();}
+      bool written=false;
+      // Another process may have the file for a moment.
+      for(int n=0;n<tries&&!written;++n){if(n)std::this_thread::sleep_for(std::chrono::milliseconds(50));try{written=write_(row.record);}catch(...){ }}
+      if(!written)try{unwritten(row);}catch(...){ }
+      // The disk answers again and nothing waits any more: one row says how many went missing (held_record.hpp, stage 7).
+      else try{
+        Row gap{"hostAction",{},{}};uint64_t lost=0;
+        {std::lock_guard lock(mutex_);if(rows_.empty())lost=lost_-toldLost_;}
+        if(lost){
+          gap.record="{\"time\":"+jsonQuote(hostLogTime())+",\"event\":\"hostAction\",\"values\":{\"action\":277,\"stage\":7,\"ok\":false,\"items\":"+std::to_string(lost)+"}}";
+          if(write_(gap.record)){std::lock_guard lock(mutex_);toldLost_+=lost;}
+        }
+      }catch(...){ }
+      --unwritten_;
+    }
+  }
+  // Lock held.
+  void forget(const Row& row){if(const auto found=last_.find(row.event);found!=last_.end()&&found->second==row.fields)last_.erase(found);}
+  mutable std::mutex mutex_;std::condition_variable wake_;std::thread thread_;Write write_;
+  std::deque<Row> rows_;std::map<std::string,std::string> last_;bool running_=false,ending_=false;uint64_t lost_=0,toldLost_=0;
+  std::atomic<uint32_t> unwritten_{0};
+};
+// Never destroyed: threads that outlive the service's main function still leave rows.
+inline HostLogWriter& hostLogWriter(){static auto& writer=*new HostLogWriter;return writer;}
+inline bool writeHostLogRecord(const std::string& record){std::lock_guard lock(hostLogProcessMutex());return appendHostLogRecordLocked(record);}
+// How long the end of the service waits for the rows it left: a disk that is only slow has written them by then, and Windows gives
+// a service that stops with it little more.
+inline constexpr uint32_t hostLogStopMs=3000;
+// The writer runs for as long as this lives.
+struct HostLogWriting {
+  void start() noexcept {hostLogWriter().start(writeHostLogRecord);}
+  ~HostLogWriting(){hostLogWriter().stop();}
+};
 // Fixed public diagnostics only; never accepts exception text or credentials.
 // Journal errors cannot fail service control or a streaming transaction.
 inline std::string hostLogEventFields(std::initializer_list<std::pair<const char*,int64_t>> values){
@@ -124,12 +216,8 @@ inline void recordHostEvent(const char* event,std::initializer_list<std::pair<co
   try {
     if(!operationalLogEnabled)return;
     if(!hostLogEvent(event))return;
-    const auto fields=hostLogEventFields(values);
-    std::lock_guard processLock(hostLogProcessMutex());
-    static std::map<std::string,std::string> last;
-    if(deduplicate&&last[event]==fields)return;
-    const auto record="{\"time\":"+jsonQuote(hostLogTime())+",\"event\":"+jsonQuote(event)+",\"values\":"+fields+"}";
-    if(appendHostLogRecordLocked(record))last[event]=fields;
+    HostLogWriter::Row row{event,hostLogEventFields(values),{}};
+    if(hostLogWriter().leave(row,deduplicate)==HostLogWriter::Left::yours&&!writeHostLogRecord(row.record))hostLogWriter().unwritten(row);
   }catch(...){ }
 }
 // The newest records, at most 192 in 60,000 bytes: when they do not all fit,

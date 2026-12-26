@@ -10556,6 +10556,22 @@ class AppLocalizationsEn extends AppLocalizations {
   String get keepUsing => 'Keep using';
 
   @override
+  String get autoSignOutPostponed => 'Auto sign-out postponed';
+
+  @override
+  String get autoSignOutTurnOff => 'Turn off';
+
+  @override
+  String get autoSignOutTurningOff => 'Turning auto sign-out off…';
+
+  @override
+  String get autoSignOutTurnedOff => 'Auto sign-out is off';
+
+  @override
+  String get autoSignOutWhere =>
+      'To turn this off, use Auto sign-out above the desktop list.';
+
+  @override
   String get checkingAutoSignOut => 'Checking auto sign-out';
 
   @override

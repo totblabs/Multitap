@@ -134,6 +134,17 @@ abstract final class SessionHumanSource {
 
 /// One local authentication owner. Media, renewal and polling never call human().
 /// Server receipt time owns extension; failed requests cannot invent a deadline.
+/// idle-notice-v1: what the notice under the header says once the one-minute
+/// warning is over. The warning itself ends with the first movement of the
+/// mouse, so nobody could reach a button on it.
+enum IdleNotice {
+  /// The user came back in the last minute and may turn it off now.
+  postponed,
+  turningOff,
+  turnedOff,
+  failed,
+}
+
 class SessionActivity extends ChangeNotifier {
   SessionActivity({DateTime Function()? clock})
     : _clock = clock ?? DateTime.now;
@@ -141,9 +152,11 @@ class SessionActivity extends ChangeNotifier {
   SessionAccess? _policy;
   Future<SessionAccess?> Function()? _record;
   Future<SessionAccess> Function(bool)? _setIdle;
+  Future<void> Function()? _askIdleOff;
   Future<void> Function(SessionAccess)? _onPolicy;
   void Function(String)? _onTerminal;
-  Timer? _warningTimer, _expiryTimer, _activityTimer;
+  Timer? _warningTimer, _expiryTimer, _activityTimer, _noticeTimer;
+  IdleNotice? _notice;
   Timer? _displayTimer;
   final _elapsed = Stopwatch();
   Duration _lifetime = Duration.zero;
@@ -179,6 +192,9 @@ class SessionActivity extends ChangeNotifier {
   final _retirementAttempts = <SessionRetirementOutcome>[];
   String? get reason => _reason;
   bool get warning => _warning && _reason == null;
+
+  /// Never beside the warning: a new minute without input says its own.
+  IdleNotice? get idleNotice => _reason == null && !_warning ? _notice : null;
   bool get retirementFinished => _retirementFinished;
   bool get retirementFailed => _retirementFailed;
   bool get retirementRecovering => _retirementRecoveryPending != null;
@@ -230,6 +246,11 @@ class SessionActivity extends ChangeNotifier {
   bool get idleEnabled => _policy?.idleEnabled == true;
   bool get idleSupported => _policy != null;
   bool get canChangeIdle => _setIdle != null && _expiryAuthority && active;
+
+  /// A session window (another engine) asks the launcher's controller, whose
+  /// answer comes back as a policy.
+  bool get canTurnIdleOff =>
+      active && idleEnabled && (canChangeIdle || _askIdleOff != null);
   bool get idleChangePending => _idleChangePending;
   String? get idleChangeError => _idleChangeError;
   Duration? get remaining {
@@ -246,6 +267,7 @@ class SessionActivity extends ChangeNotifier {
     required Future<SessionAccess?> Function() record,
     required void Function(String) onTerminal,
     Future<SessionAccess> Function(bool)? setIdle,
+    Future<void> Function()? askIdleOff,
     Future<void> Function(SessionAccess)? onPolicy,
     bool expiryAuthority = true,
   }) {
@@ -256,6 +278,7 @@ class SessionActivity extends ChangeNotifier {
     _retirementAttempts.clear();
     _record = record;
     _setIdle = setIdle;
+    _askIdleOff = askIdleOff;
     _onPolicy = onPolicy;
     _expiryAuthority = expiryAuthority;
     _idleChangePending = false;
@@ -274,10 +297,13 @@ class SessionActivity extends ChangeNotifier {
     _expiryTimer?.cancel();
     _activityTimer?.cancel();
     _displayTimer?.cancel();
+    _noticeTimer?.cancel();
+    _notice = null;
     _elapsed.stop();
     _policy = null;
     _record = null;
     _setIdle = null;
+    _askIdleOff = null;
     _onPolicy = null;
     _onTerminal = null;
     owner = null;
@@ -286,6 +312,7 @@ class SessionActivity extends ChangeNotifier {
   }
 
   void _apply(SessionAccess value) {
+    final warned = _warning;
     _policy = value;
     _warningTimer?.cancel();
     _expiryTimer?.cancel();
@@ -296,6 +323,10 @@ class SessionActivity extends ChangeNotifier {
       _dirty = false;
       _activityTimer?.cancel();
       _activityTimer = null;
+      _say(
+        _notice == IdleNotice.turningOff ? IdleNotice.turnedOff : null,
+        const Duration(seconds: 4),
+      );
       return;
     }
     final left = value.remaining!;
@@ -311,6 +342,9 @@ class SessionActivity extends ChangeNotifier {
     _warningTimer?.cancel();
     _expiryTimer?.cancel();
     _warning = _lifetime <= value.warning;
+    if (warned && !_warning && canTurnIdleOff) {
+      _say(IdleNotice.postponed, const Duration(seconds: 10));
+    }
     if (_lifetime > value.warning) {
       _warningTimer = Timer(_lifetime - value.warning, () {
         if (!check()) return;
@@ -322,6 +356,51 @@ class SessionActivity extends ChangeNotifier {
     _displayTimer = Timer.periodic(const Duration(seconds: 1), (_) {
       if (!_disposed && active && idleEnabled) notifyListeners();
     });
+  }
+
+  void _say(IdleNotice? notice, [Duration? shown]) {
+    _noticeTimer?.cancel();
+    _noticeTimer = null;
+    _notice = notice;
+    if (notice == null || shown == null) return;
+    _noticeTimer = Timer(shown, () {
+      _noticeTimer = null;
+      _notice = null;
+      if (!_disposed) notifyListeners();
+    });
+  }
+
+  /// The notice's button. Off for this sign-in, as the header's switch does.
+  Future<void> turnIdleOff() async {
+    if (!check() || !canTurnIdleOff || _notice == IdleNotice.turningOff) {
+      return;
+    }
+    final generation = _generation;
+    void failed() {
+      if (_disposed || generation != _generation || !active || !idleEnabled) {
+        return;
+      }
+      if (_notice != IdleNotice.turningOff) return;
+      _say(IdleNotice.failed, const Duration(seconds: 6));
+      notifyListeners();
+    }
+
+    _say(IdleNotice.turningOff);
+    notifyListeners();
+    if (canChangeIdle) {
+      await setIdleEnabled(false);
+      return failed();
+    }
+    try {
+      await _askIdleOff!();
+    } catch (_) {
+      return failed();
+    }
+    if (_disposed || generation != _generation || !idleEnabled) return;
+    if (_notice != IdleNotice.turningOff) return;
+    // The launcher's answer is the policy; without one nothing was changed. (Its request may take 15 seconds to be answered and
+    // 15 more to be read.)
+    _noticeTimer = Timer(const Duration(seconds: 32), failed);
   }
 
   /// Called before resume/source events. An expired owner cannot be revived.

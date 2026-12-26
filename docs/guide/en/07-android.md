@@ -300,7 +300,7 @@ Change the app settings with **⚙** (Settings) at the top of your desktop list.
 ### Auto sign-out
 
 With no input for 30 minutes you are signed out, with a warning 1 minute before.
-Tap the time left at the top of the desktop list (for example **29:43**) for the **Auto sign-out** switch. Turned off, you stay signed in this time; it is on again the next time you sign in.
+Tap the time left at the top of the desktop list (for example **29:43**) for the **Auto sign-out** switch. Turned off, you stay signed in this time; it is on again the next time you sign in. When you touch the screen after the notice of the last minute, a **Turn off** button is in its place for ten seconds.
 
 ## Android TV
 

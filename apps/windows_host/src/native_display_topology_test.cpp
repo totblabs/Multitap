@@ -268,6 +268,16 @@ int main(int argc,char** argv){if(argc==2&&std::string(argv[1])=="--identity-pro
     gate.observed(key,true,false,true);require(!gate.readinessAllowed(key+":new-generation"),"Stale no-op proof acknowledged a new lease");++passed;}
   {NativeActivationGate gate;require(gate.begin("unacknowledged"),"Lost no-op fixture did not begin");gate.observed("unacknowledged",false,false,true);
     require(!gate.readinessAllowed("unacknowledged")&&!gate.begin("unacknowledged"),"Unacknowledged no-op claim made streaming ready");++passed;}
+  {// activation-wait-v1: an activation is waited for, a look that only reads is not, and a stuck one is given up after the limit.
+    uint32_t waited=99,naps=0;auto look=DisplayLook::activating;
+    const auto nap=[&](uint32_t ms){naps+=ms;if(naps>=700)look=DisplayLook::none;};
+    require(activationSettled([&]{return look;},nap,waited)&&waited==700&&naps==700,"A stream did not wait for the activation it met");
+    look=DisplayLook::beginning;naps=0;
+    const auto reads=[&](uint32_t ms){naps+=ms;look=naps>=30?DisplayLook::reading:DisplayLook::beginning;};
+    require(activationSettled([&]{return look;},reads,waited)&&waited==30,"A look that turned out to read was waited for to its end");
+    look=DisplayLook::reading;naps=0;require(activationSettled([&]{return look;},reads,waited)&&!waited&&!naps,"A look that only reads held a stream up");
+    look=DisplayLook::none;require(activationSettled([&]{return look;},reads,waited)&&!waited&&!naps,"No look at all held a stream up");
+    look=DisplayLook::activating;naps=0;require(!activationSettled([&]{return look;},[&](uint32_t ms){naps+=ms;},waited)&&waited==activationWaitMs&&naps==activationWaitMs,"A stuck activation held a stream for longer than the limit");++passed;}
   {NativeActivationGate gate;std::atomic<int> winners=0;std::barrier start(16);std::vector<std::thread> threads;
     for(int i=0;i<16;++i)threads.emplace_back([&]{start.arrive_and_wait();if(gate.begin("same-generation"))++winners;(void)gate.readinessAllowed("same-generation");});
     for(auto& thread:threads)thread.join();require(winners==1&&!gate.readinessAllowed("same-generation"),"Concurrent native probes acquired duplicate activation ownership");

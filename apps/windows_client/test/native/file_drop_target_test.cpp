@@ -1,6 +1,7 @@
 // file-drop-v1: what Windows is told while files are dragged over the window of a desktop (file_drop_target.h). Windows' calls are made
 // here by hand: no real drag, the pointer and the clipboard of this PC are not touched.
 #include "file_drop_target.h"
+#include "drag_out_state.h"
 #include <objbase.h>
 #include <ole2.h>
 #include <atomic>
@@ -69,12 +70,17 @@ struct Fixture {
   std::vector<POINT> asked;
   int left = 0;
   std::vector<std::pair<POINT, std::vector<fs::path>>> dropped;
+  std::vector<std::pair<POINT, std::shared_ptr<multitap::clipboard::PullOffer>>> handed;
+  multitap::FileDropTarget::Dragged dragged;  // what the app says of the drag that comes in
+  std::vector<IDataObject*> looked;
   std::unique_ptr<multitap::FileDropTarget> target;
   Fixture() {
     multitap::FileDropTarget::Hooks hooks;
     hooks.ask = [this](POINT at) { asked.push_back(at); };
     hooks.left = [this] { ++left; };
     hooks.dropped = [this](POINT at, std::vector<fs::path> paths) { dropped.emplace_back(at, std::move(paths)); };
+    hooks.dragged = [this](IDataObject* data) { looked.push_back(data); return dragged; };
+    hooks.handed = [this](POINT at, std::shared_ptr<multitap::clipboard::PullOffer> files) { handed.emplace_back(at, std::move(files)); };
     target = std::make_unique<multitap::FileDropTarget>(window, window, std::move(hooks), 3);
   }
   ~Fixture() { target.reset(); DestroyWindow(window); }
@@ -142,6 +148,42 @@ void whatIsNoFile() {
   auto* long_name = new Files({L"C:\\" + std::wstring(4000, L'가')});
   f.enter(long_name, 5, 5); f.target->Answer(yes); expect(f.drop(long_name, 5, 5) == DROPEFFECT_COPY && f.dropped.size() == 1 && f.dropped[0].second[0].native().size() == 4003); long_name->Release();
 }
+// desktop-drag-v1: what another desktop's window of this app drags has no paths; it is handed on as it is.
+void anotherDesktopsFiles() {
+  // (Only passed on here: an offer that nobody looks into.)
+  int nothing = 0;
+  const std::shared_ptr<multitap::clipboard::PullOffer> offer(std::make_shared<int>(), reinterpret_cast<multitap::clipboard::PullOffer*>(&nothing));
+  Fixture f;
+  expect(GetPropW(f.window, multitap::takes_files_property) != nullptr);
+  auto* data = new Files({}, false);
+  f.dragged = {true, offer};
+  expect(f.enter(data, 10, 20) == DROPEFFECT_NONE && f.looked == std::vector<IDataObject*>{data} && f.asked.size() == 1);
+  f.target->Answer(yes);
+  expect(f.over(10, 20) == DROPEFFECT_COPY && f.over(10, 20, DROPEFFECT_MOVE) == DROPEFFECT_NONE);
+  expect(f.drop(data, 12, 22) == DROPEFFECT_COPY && f.handed.size() == 1 && f.handed[0].first.x == 12 && f.handed[0].first.y == 22 && f.handed[0].second == offer);
+  expect(f.dropped.empty() && f.left == 0 && data->reads == 0);
+  f.handed.clear();
+  // Where the desktop takes nothing it is not handed on, and nothing of it is kept.
+  f.enter(data, 5, 5); f.target->Answer(refused);
+  expect(f.drop(data, 5, 5) == DROPEFFECT_NONE && f.handed.empty() && f.left == 1 && offer.use_count() == 2);
+  f.enter(data, 5, 5); f.target->Answer(yes); f.target->target()->DragLeave();
+  expect(f.left == 2 && offer.use_count() == 2);
+  // The next drag is another program's: its files have paths, and the ones before are not mistaken for them.
+  f.dragged = {};
+  auto* files = new Files({L"C:\\a.txt"});
+  f.enter(files, 5, 5); f.target->Answer(yes);
+  expect(f.drop(files, 5, 5) == DROPEFFECT_COPY && f.handed.empty() && f.dropped.size() == 1);
+  // This window's own files, which may have paths too (they would come through the thread that waits for them here): not taken.
+  f.dragged = {true, nullptr};
+  const auto asked = f.asked.size();
+  expect(f.enter(files, 5, 5) == DROPEFFECT_NONE && f.over(6, 6) == DROPEFFECT_NONE && f.asked.size() == asked);
+  const auto reads = files->reads;
+  expect(f.drop(files, 6, 6) == DROPEFFECT_NONE && f.dropped.size() == 1 && files->reads == reads);
+  expect(files->references == 1 && data->references == 1); files->Release(); data->Release();
+  const HWND window = f.window;
+  f.target.reset();
+  expect(GetPropW(window, multitap::takes_files_property) == nullptr);
+}
 void theWindowGoes() {
   auto* files = new Files({L"C:\\a.txt"}); IDropTarget* held = nullptr;
   { Fixture f; f.enter(files, 5, 5); f.target->Answer(yes); held = f.target->target(); held->AddRef(); }
@@ -151,11 +193,36 @@ void theWindowGoes() {
   effect = DROPEFFECT_COPY; expect(held->Drop(files, 0, {205, 105}, &effect) == S_OK && effect == DROPEFFECT_NONE);
   expect(held->Release() == 0 && files->references == 1); files->Release();
 }
+// The window closes while its drop target asks what comes in (the question lets other calls in): what it asks with lasts until it is
+// answered, and nothing is taken any more.
+void theWindowGoesWhileItIsAsked() {
+  struct Noted { std::string text; std::vector<std::string>* said; ~Noted() { said->push_back("gone"); } };
+  std::vector<std::string> said;
+  const HWND window = CreateWindowExW(0, L"STATIC", L"file drop QA", WS_POPUP, 200, 100, 400, 300, nullptr, nullptr, GetModuleHandleW(nullptr), nullptr);
+  std::unique_ptr<multitap::FileDropTarget> target;
+  multitap::FileDropTarget::Hooks hooks;
+  hooks.ask = [&](POINT) { said.push_back("asked"); };
+  hooks.dragged = [&, noted = std::shared_ptr<Noted>(new Noted{"a text of its own, longer than what fits in place", &said})](IDataObject*) {
+    target.reset();
+    said.push_back(noted->text);
+    return multitap::FileDropTarget::Dragged{};
+  };
+  target = std::make_unique<multitap::FileDropTarget>(window, window, std::move(hooks), 3);
+  auto* held = target->target(); held->AddRef();
+  auto* files = new Files({L"C:\\a.txt"});
+  DWORD effect = DROPEFFECT_COPY;
+  expect(held->DragEnter(files, MK_LBUTTON, {205, 105}, &effect) == S_OK && effect == DROPEFFECT_NONE);
+  expect(said == std::vector<std::string>({"a text of its own, longer than what fits in place", "gone"}));
+  expect(held->Release() == 0); held = nullptr;
+  expect(files->references == 1); files->Release();
+  DestroyWindow(window);
+}
 }  // namespace
 int main() {
   if (FAILED(OleInitialize(nullptr))) return 2;
   const struct { const char* name; void (*run)(); } cases[] = {{"a drop is taken", aDropIsTaken}, {"a place that takes nothing", aPlaceThatTakesNothing},
-      {"leaving and coming back", leavingAndComingBack}, {"what is no file", whatIsNoFile}, {"the window goes", theWindowGoes}};
+      {"leaving and coming back", leavingAndComingBack}, {"what is no file", whatIsNoFile}, {"another desktop's files", anotherDesktopsFiles}, {"the window goes", theWindowGoes},
+      {"the window goes while it is asked", theWindowGoesWhileItIsAsked}};
   int failed = 0;
   for (const auto& value : cases) try { value.run(); } catch (const std::exception& error) { ++failed; std::cerr << value.name << ": " << error.what() << '\n'; }
   OleUninitialize();

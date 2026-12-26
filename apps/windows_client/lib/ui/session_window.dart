@@ -183,6 +183,7 @@ class _SessionWindowState extends State<SessionWindow> {
           await SessionWindows.forwardHuman(owner);
           return null; // Only the parent's actual server response extends idle.
         },
+        askIdleOff: () => SessionWindows.forwardIdleOff(owner),
         onTerminal: _retireAuthentication,
       );
     }

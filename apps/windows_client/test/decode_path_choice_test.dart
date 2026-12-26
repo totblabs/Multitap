@@ -114,6 +114,38 @@ void main() {
       expect(DecodePathReason.hardwareStill.hardware, isTrue);
     });
 
+    test('slow graphics that just keep up are not good enough', () {
+      // Field 2026-12-26, the integrated graphics at 58 and at 100 pictures a
+      // second: always within a picture's time, and much later than the CPU.
+      for (final (frame, hardware, cpu) in [
+        (1000 / 58, 16.0, 4.7),
+        (1000 / 100, 8.0, 1.9),
+      ]) {
+        final late = _record(120, hardware, frame);
+        expect(late.behindShare, 0);
+        expect(
+          DecodePathRule.decide(late, DecodePathRecord()),
+          DecodePathReason.cpuMeasuring,
+        );
+        expect(
+          DecodePathRule.decide(late, _record(120, cpu, frame)),
+          DecodePathReason.cpuSooner,
+        );
+        expect(
+          DecodePathRule.decide(late, _record(120, hardware * 0.9, frame)),
+          DecodePathReason.hardwareStill,
+        );
+      }
+      // The PC with a card, nine in ten of its pictures: nothing is tried.
+      expect(
+        DecodePathRule.decide(
+          _record(108, 4.7, 1000 / 120)..add(12, 8.6, 1000 / 120, false),
+          DecodePathRecord(),
+        ),
+        DecodePathReason.hardwareKeepsUp,
+      );
+    });
+
     test('a slower stream that keeps up does not hide a fast one that does not', () {
       // Five minutes of 60 fps video within its picture time, then a game.
       final hardware = _record(300, 7, 1000 / 60);

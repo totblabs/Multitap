@@ -17035,6 +17035,36 @@ abstract class AppLocalizations {
   /// **'계속 사용'**
   String get keepUsing;
 
+  /// Shown for ten seconds after somebody comes back during the last minute; beside it a button that turns the auto sign-out off.
+  ///
+  /// In ko, this message translates to:
+  /// **'자동 로그아웃을 미뤘어요'**
+  String get autoSignOutPostponed;
+
+  /// No description provided for @autoSignOutTurnOff.
+  ///
+  /// In ko, this message translates to:
+  /// **'끄기'**
+  String get autoSignOutTurnOff;
+
+  /// No description provided for @autoSignOutTurningOff.
+  ///
+  /// In ko, this message translates to:
+  /// **'자동 로그아웃을 끄는 중…'**
+  String get autoSignOutTurningOff;
+
+  /// No description provided for @autoSignOutTurnedOff.
+  ///
+  /// In ko, this message translates to:
+  /// **'자동 로그아웃을 껐어요'**
+  String get autoSignOutTurnedOff;
+
+  /// Under 'signed out after a long time with no input'.
+  ///
+  /// In ko, this message translates to:
+  /// **'끄려면 데스크톱 목록 위쪽의 자동 로그아웃을 누르세요.'**
+  String get autoSignOutWhere;
+
   /// No description provided for @checkingAutoSignOut.
   ///
   /// In ko, this message translates to:

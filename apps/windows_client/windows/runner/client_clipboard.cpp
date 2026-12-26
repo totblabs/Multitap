@@ -250,7 +250,15 @@ struct ClientClipboardState::State {
   // stops at its next step, also when the cancel came before it started. The latest few are kept.
   std::mutex walkMutex; std::deque<std::string> cancelledWalks;
   // Files dropped on the picture that the session has not named an offer yet (HoldDrop, keepDrop).
-  std::mutex dropMutex; std::deque<std::pair<int64_t,std::vector<std::filesystem::path>>> heldDrops; int64_t lastDrop=0;
+  // Paths of this PC, or the offer of the desktop they were dragged out of (desktop-drag-v1).
+  struct HeldDrop { int64_t token=0; std::vector<std::filesystem::path> paths; std::shared_ptr<clip::PullOffer> files; };
+  std::mutex dropMutex; std::deque<HeldDrop> heldDrops; int64_t lastDrop=0;
+  int64_t HoldDrop(std::vector<std::filesystem::path> paths,std::shared_ptr<clip::PullOffer> files) {
+    std::lock_guard lock(dropMutex);
+    heldDrops.push_back({++lastDrop,std::move(paths),std::move(files)});
+    while(heldDrops.size()>clip::maxKeptDrops) heldDrops.pop_front();
+    return lastDrop;
+  }
   bool WalkCancelled(const std::string& walk) { std::lock_guard lock(walkMutex); return std::find(cancelledWalks.begin(),cancelledWalks.end(),walk)!=cancelledWalks.end(); }
   std::mutex eventMutex; std::deque<PullEvent> events; std::function<void()> notify;
   std::atomic<DWORD>* ownSequence = nullptr;
@@ -764,10 +772,11 @@ void ClientClipboardState::Pull(const std::string& method, const M& args) {
   // is neither read nor changed. One the desktop did not take leaves again.
   if (method=="keepDrop") {
     const auto offerId=String(args,"offerId");const auto token=int64_t(Number(args,"token")); Require(!owner.empty()&&clip::dropRequestId(offerId));
-    std::vector<std::filesystem::path> paths;
-    { std::lock_guard lock(s.dropMutex); for(auto at=s.heldDrops.begin();at!=s.heldDrops.end();++at) if(at->first==token){ paths=std::move(at->second);s.heldDrops.erase(at);break; } }
-    if (paths.empty()) throw std::runtime_error("clipboard_offer_expired");
-    s.offers.addDropped(offerId,std::move(paths),owner);
+    State::HeldDrop drop;
+    { std::lock_guard lock(s.dropMutex); for(auto at=s.heldDrops.begin();at!=s.heldDrops.end();++at) if(at->token==token){ drop=std::move(*at);s.heldDrops.erase(at);break; } }
+    if (drop.files) { s.offers.addDropped(offerId,std::move(drop.files),owner); return; }
+    if (drop.paths.empty()) throw std::runtime_error("clipboard_offer_expired");
+    s.offers.addDropped(offerId,std::move(drop.paths),owner);
     return;
   }
   // The desktop drags files and the pointer has left the picture (file-drag-v1): their offer, without its list. DragOffer gives it to the
@@ -933,12 +942,8 @@ std::vector<PullEvent> ClientClipboardState::TakePullEvents() {
   while (!state_->events.empty()) { out.push_back(std::move(state_->events.front())); state_->events.pop_front(); }
   return out;
 }
-int64_t ClientClipboardState::HoldDrop(std::vector<std::filesystem::path> paths) {
-  auto& s=*state_; std::lock_guard lock(s.dropMutex);
-  const int64_t token=++s.lastDrop; s.heldDrops.emplace_back(token,std::move(paths));
-  while(s.heldDrops.size()>clip::maxKeptDrops) s.heldDrops.pop_front();
-  return token;
-}
+int64_t ClientClipboardState::HoldDrop(std::vector<std::filesystem::path> paths) { return state_->HoldDrop(std::move(paths),nullptr); }
+int64_t ClientClipboardState::HoldDrop(std::shared_ptr<clip::PullOffer> files) { if(files)files->handOver(); return state_->HoldDrop({},std::move(files)); }
 DragOutOffer ClientClipboardState::DragOffer(const std::string& owner,const std::string& offerId) {
   auto& s=*state_; DragOutOffer out;
   { std::lock_guard lock(s.pullMutex); for(const auto& [offer,who]:s.dragOffers)if(who==owner&&offer->id()==offerId)out.offer=offer; }
@@ -952,7 +957,7 @@ DragOutOffer ClientClipboardState::DragOffer(const std::string& owner,const std:
     options.storage=std::make_shared<clip::Storage>(st->Parent()); options.stagingParent=options.storage->parent();
     std::shared_ptr<clip::PullOffer> files;
     try { files=clip::PullOffer::create(offerId,std::move(entries),std::move(mtimes),st->MakeHooks(offerId,holder),{},options); } catch(...) { return nullptr; }
-    *holder=files; if(!files->realFiles())return nullptr;
+    *holder=files; files->madeIn(offer->madeIn()); if(!files->realFiles())return nullptr;
     std::lock_guard kept(st->pullMutex);
     for(auto& [kept_offer,who]:st->dragOffers)if(kept_offer==offer){kept_offer=files;return files;}
     return nullptr;
@@ -1187,6 +1192,7 @@ void ClientClipboardChannel::ForegroundLost(){state_->watch.close();}
 void ClientClipboardChannel::SetChanged(std::function<void(const std::string&,DWORD)> changed){state_->onChanged=std::move(changed);}
 void ClientClipboardChannel::SetPullHandler(std::function<void(const PullEvent&)> handler){state_->onPull=std::move(handler);}
 int64_t ClientClipboardChannel::HoldDrop(std::vector<std::filesystem::path> paths){return state_->core.HoldDrop(std::move(paths));}
+int64_t ClientClipboardChannel::HoldDrop(std::shared_ptr<clip::PullOffer> files){return state_->core.HoldDrop(std::move(files));}
 DragOutOffer ClientClipboardChannel::DragOffer(const std::string& owner,const std::string& offerId){return state_->core.DragOffer(owner,offerId);}
 void ClientClipboardChannel::DeliverPullEvents(){ if(!state_->onPull)return; for(const auto& event:state_->core.TakePullEvents()) state_->onPull(event); }
 void ClientClipboardChannel::Enqueue(const flutter::MethodCall<V>& call,std::unique_ptr<flutter::MethodResult<V>> result) {

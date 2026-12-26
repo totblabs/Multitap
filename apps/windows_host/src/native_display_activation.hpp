@@ -43,6 +43,20 @@ class NativeActivationGate {
   }
  private:mutable std::mutex mutex_;std::string attempted_;bool blocked_=false;
 };
+// activation-wait-v1: what the service's own look at the display is doing. After the outputs changed, that look is an
+// activation: the new lease counts as not ready from its beginning to its end (NativeActivationGate), about a second.
+// A stream asked for in that second used to end it and was refused, and the ended activation was then a recovery that
+// took ten to twenty seconds (GitHub 51832904767, 51906239397: the first connection after two monitors became one).
+// Whoever wants the display therefore waits for it first; a look that only reads is ended at once as before.
+enum class DisplayLook : uint8_t { none, beginning, reading, activating };
+inline constexpr uint32_t activationWaitMs = 5000;
+template<class Look,class Nap> bool activationSettled(Look&& look,Nap&& nap,uint32_t& waitedMs,uint32_t limitMs=activationWaitMs){
+  constexpr uint32_t step=10;
+  for(waitedMs=0;;waitedMs+=step){
+    const DisplayLook now=look();if(now!=DisplayLook::beginning&&now!=DisplayLook::activating)return true;
+    if(waitedMs>=limitMs)return false;nap(step);
+  }
+}
 inline bool nativeActivationPublished(const Json& snapshot){
   for(const auto* field:{"activationVerified","configurationPending","recoveryRequired"})if(!std::holds_alternative<bool>(snapshot.get(field).value))return false;
   if(!snapshot.get("activationVerified").boolean()||snapshot.get("configurationPending").boolean()||snapshot.get("recoveryRequired").boolean())return false;
