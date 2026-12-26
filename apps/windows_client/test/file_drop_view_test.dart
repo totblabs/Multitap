@@ -96,8 +96,12 @@ class _Clipboard extends ClipboardSession {
     notifyListeners();
   }
   @override
-  Future<void> dropFiles(int token, {required double x, required double y, String? track, void Function(bool taken)? ended}) async =>
-      drops.add((token, x, y, track));
+  Future<void> dropFiles(int token, {required double x, required double y, String? track, String? from, void Function(bool taken)? ended}) async {
+    drops.add((token, x, y, track));
+    this.from.add(from);
+  }
+
+  final from = <String?>[];
   @override
   Future<void> close({String reason = 'clipboard_transport_closed'}) async {}
 }
@@ -118,8 +122,9 @@ void main() {
     Offset at(double x, double y) => fixture.point(t, x, y) * 1.5;
     var answer = view.filesOver(at(.5, .5));
     expect((answer.allowed, answer.text, answer.name), (true, l10n.dropCopyTo, name));
-    view.filesDropped(at(.25, .75), 7);
+    view.filesDropped(at(.25, .75), 7, from: '디자인');
     expect(clipboard.drops, hasLength(1));
+    expect(clipboard.from, ['디자인']);
     final (token, x, y, track) = clipboard.drops.single;
     expect((token, track), (7, null));
     expect(x, closeTo(.25, .002));

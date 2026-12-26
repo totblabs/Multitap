@@ -155,7 +155,7 @@ struct Reader {
 std::string bodyOf(const std::filesystem::path& path) { std::ifstream in(path, std::ios::binary); return {std::istreambuf_iterator<char>(in), {}}; }
 
 struct Room {
-  Pc pc; ClipboardWorkerAccess access; std::atomic<bool> explorer{true}, allowed{true}; std::atomic<size_t> window{0x100}, touched{0}, puts{0}; std::atomic<bool> held{false};
+  Pc pc; ClipboardWorkerAccess access; std::atomic<bool> explorer{true}, allowed{true}; std::atomic<int> beginsAfter{0}; std::atomic<size_t> window{0x100}, touched{0}, puts{0}; std::atomic<bool> held{false};
   std::filesystem::path root; std::unique_ptr<ClipboardWorker> worker; std::string place;
   std::function<clip::DropResult(IDataObject*, const clip::DropHooks&)> put = [](IDataObject* data, const clip::DropHooks&) { (void)namesOf(data); return clip::DropResult::taken; };
   explicit Room(const std::filesystem::path& root) : root(root) {
@@ -177,7 +177,7 @@ struct Room {
     access.dropAt = [this](IDataObject* data, POINT, const clip::DropHooks& hooks) { ++puts; return put(data, hooks); };
   }
   void open(bool drop = true) {
-    worker = std::make_unique<ClipboardWorker>("qa-drop", [this](const std::string& text) { pc.output(text); }, [this] { return allowed.load(); }, root, access);
+    worker = std::make_unique<ClipboardWorker>("qa-drop", [this](const std::string& text) { pc.output(text); }, [this] { if (const int wait = beginsAfter.exchange(0)) Sleep(DWORD(wait)); return allowed.load(); }, root, access);
     pc.worker = worker.get(); pc.start(); pc.say(readyJson(drop));
   }
 };
@@ -264,6 +264,13 @@ void refusalCases(const std::filesystem::path& root) {
   { Room room(root); room.pc.files = two; room.open(false); room.pc.drop("drop-1"); require(room.pc.outcome("drop-1", std::chrono::milliseconds(200)) == "nothing" && room.puts == 0, "a drop nobody agreed on"); }
   { Room room(root); room.pc.files = two; room.open(); for (const char* bad : {",\"x\":1.5,\"y\":0", ",\"x\":0", ",\"x\":0,\"y\":0,\"track\":\"12a\""}) room.pc.drop("drop-1", bad); room.pc.drop("drop-01"); room.pc.drop("copy-1");
     require(room.pc.outcome("drop-1", std::chrono::milliseconds(200)) == "nothing" && room.puts == 0, "a request that is no drop"); }
+}
+// The worker's own thread comes to the connection's beginning late (a busy desktop): the drop that came with it is put down, and one that
+// waited too long is refused; never is there no answer.
+void lateBeginningCases(const std::filesystem::path& root) {
+  { Room room(root); room.pc.files = two; room.beginsAfter = 2300; room.open(); room.pc.drop("drop-1"); require(room.pc.outcome("drop-1") == "taken" && room.puts == 1, "a drop that came just before the connection began"); }
+  { Room room(root); room.pc.files = two; room.beginsAfter = 400; room.access.dropReadyWait = std::chrono::milliseconds(100); room.open(); room.pc.drop("drop-1");
+    require(room.pc.outcome("drop-1") == "failed/clipboard_busy" && room.puts == 0, "a drop that waited too long for the connection to begin"); }
 }
 void takenBackCase(const std::filesystem::path& root) {
   Room room(root); room.pc.files = two; std::atomic<bool> inside{false};
@@ -395,7 +402,7 @@ int main() {
   const auto root = std::filesystem::path(temporary) / (L"multitap-drop-test-" + std::to_wstring(GetCurrentProcessId()));
   try {
     std::filesystem::create_directories(root);
-    explorerCase(root / L"a"); savesNothingCase(root / L"i"); programCase(root / L"b"); slowListCase(root / L"c"); refusalCases(root / L"d"); takenBackCase(root / L"e"); whileCopyingCases(root / L"h"); lifeCases(root / L"f"); dragCases(root / L"drag"); stuckCase(root / L"g");
+    explorerCase(root / L"a"); savesNothingCase(root / L"i"); programCase(root / L"b"); slowListCase(root / L"c"); refusalCases(root / L"d"); lateBeginningCases(root / L"j"); takenBackCase(root / L"e"); whileCopyingCases(root / L"h"); lifeCases(root / L"f"); dragCases(root / L"drag"); stuckCase(root / L"g");
     std::error_code ignored; std::filesystem::remove_all(root, ignored);
     std::cout << "{\"kind\":\"clipboard-drop\",\"passed\":" << checks << ",\"failed\":0,\"pointerTouched\":false,\"clipboardTouched\":false}\n"; return 0;
   } catch (const std::exception& failure) {

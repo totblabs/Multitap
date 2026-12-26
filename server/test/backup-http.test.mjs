@@ -182,7 +182,9 @@ test('making a file asks for the password again, says who and how large, and kee
   assert.deepEqual(made.info.counts, { accounts: 4, admins: 2, desktops: 4, hosts: 4, assignments: 4, adminNames: ['ownera', 'seconda'] });
   const rows = auditRows(fresh.store).filter(row => row.event.startsWith('backup_'));
   assert.deepEqual(rows, [{ event: 'backup_exported', actor: ids.owner, subject: String(made.info.size) }, { event: 'backup_downloaded', actor: ids.owner, subject: String(made.info.size) }]);
-  const last = JSON.parse(fresh.store.setting('backup_last_export'));
+  // The server hears of the last byte a moment after the browser has it.
+  for (let n = 0; n < 100 && JSON.parse(fresh.store.setting('backup_last_export')).saved === null; n++) await new Promise(resolve => setTimeout(resolve, 20));
+  const last = JSON.parse(fresh.store.setting('backup_last_export')); assert.equal(last.saved, last.at);
   assert.deepEqual({ size: last.size, actor: last.actor }, { size: made.info.size, actor: 'ownera' });
   assert.deepEqual((await fresh.call('/backup')).body.export.last, last);
   assert.equal(fresh.store.db.prepare('SELECT count(*) AS n FROM sessions').get().n > 0, true, 'the live server keeps its sign-ins');

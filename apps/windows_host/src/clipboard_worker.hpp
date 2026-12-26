@@ -94,6 +94,8 @@ struct ClipboardWorkerAccess {
   // How long a drop waits for the PC's list before it is put down without one (a large folder is still being walked; Explorer waits for
   // it in the background), and how long the real files for a program other than Explorer may take to arrive.
   std::chrono::milliseconds dropListWait{3000},dropFilesWait{20000},dropUseWait{1000};
+  // How late the connection's beginning may be for a drop that came with it (runDrop).
+  std::chrono::milliseconds dropReadyWait{4000};
   std::function<ClipboardDropTarget(POINT)> dropTarget=clipboardDropTargetAt;
   std::function<clip::DropResult(IDataObject*,POINT,const clip::DropHooks&)> dropAt=[](IDataObject* data,POINT at,const clip::DropHooks& hooks){return clip::dropAt(data,at,hooks);};
 };
@@ -1100,9 +1102,11 @@ class ClipboardWorker {
       if(drop->off){retireDrop(drop->id);return;}
       const char* reason=dropReason(what);endDrop(drop->id,"failed",reason,generation);diagnosticDrop(ClipboardDiagnostic::dropFailed,reason,target,took());retireDrop(drop->id);};
     try{
-      // The connection's first message may still be with the worker's own thread.
-      while(!ready_&&!drop->off&&!stopped_&&took()<2000)Sleep(5);
+      // The connection's first message may still be with the worker's own thread, and nothing can be said before it: a drop that waited
+      // too long for it is answered then, not left without a word (the PC gives up after 30 s).
+      while(!ready_&&!drop->off&&!stopped_&&took()<20000)Sleep(5);
       if(drop->off||stopped_||!ready_||(generation&&generation!=pairGeneration_)){retireDrop(drop->id);return;}
+      if(took()>uint64_t(access_.dropReadyWait.count()))return failed("clipboard_busy");
       const auto L=limits();
       if(!filesToRemote_)return failed("clipboard_policy_denied");
       if(!check_())return failed("clipboard_desktop_unavailable");

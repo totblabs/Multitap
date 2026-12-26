@@ -13,9 +13,9 @@
 // file-drag-v1: files dragged out of the picture of a desktop into another window of this PC (File Explorer, a mail, a browser).
 // While a press that began in the picture is held, the window looks whether the pointer is over a window of somebody else's; the
 // session (Dart) then asks the desktop what it is dragging, and when those are files Start() lets the same drag go on as one of
-// Windows' own. (A window of this app is never such a target: another monitor of the same desktop may be shown there, and the
-// desktop's drag simply goes on.) The drag runs on a thread of its own (StaLane): what takes the files may read them inside its drop, and their bytes
-// come through the window's thread. OLE takes the mouse only for a thread that shares the input of the window where the button went
+// Windows' own. Of this app's windows only one that shows another desktop is such a target (desktop-drag-v1, takes_files_property):
+// over the others, where another monitor of the same desktop may be shown, the desktop's drag simply goes on. The drag runs on a
+// thread of its own (StaLane): what takes the files may read them inside its drop, and their bytes come through the window's thread. OLE takes the mouse only for a thread that shares the input of the window where the button went
 // down, so the two are attached to each other while the drag is over windows, not any longer once the button is up.
 namespace multitap {
 struct DragOutOffer {
@@ -34,7 +34,7 @@ class DragOut {
   static constexpr UINT message = WM_APP + 194;
   static constexpr UINT_PTR timer = 19049;
   struct Hooks {
-    // While a press is held: the pointer went over a window of another program, or came back.
+    // While a press is held: the pointer went over a window of another program or of another desktop, or came back.
     std::function<void(bool outside)> outside;
     std::function<void(const std::string& id, DragOutEnd end)> ended;
   };
@@ -53,8 +53,13 @@ class DragOut {
   std::optional<DragOutEnd> Start(const std::string& id, DragOutOffer offer);
   // On `message`.
   void Finished();
-  // A drag of this process is under way: its own windows take no files from it (their thread is the one the bytes come through).
+  // A drag of this process is under way.
   static bool Active();
+  // desktop-drag-v1: the drag of this app that brings `data` to one of its windows, and the window it began in; nothing for the files
+  // of any other program. The files are handed over as the offer they are: this window's thread is the one their bytes come through,
+  // so a drop there could never read them. On any thread that may call `data`.
+  struct Origin { HWND window = nullptr; std::shared_ptr<clipboard::PullOffer> offer; };
+  static std::optional<Origin> From(IDataObject* data);
 
  private:
   struct Run;

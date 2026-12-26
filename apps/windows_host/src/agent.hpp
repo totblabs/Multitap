@@ -46,6 +46,7 @@
 #include "send_queue.hpp"
 #include "websocket_send.hpp"
 #include "operational_log.hpp"
+#include "held_record.hpp"
 #include "boot_timeline.hpp"
 #include "resource_sampler.hpp"
 #include "stream_observability.hpp"
@@ -1088,7 +1089,8 @@ class Agent {
     bool recovery = false;
     if (!packet.text && packet.bytes.size() > 1 && packet.bytes[0] == 1 && (packet.bytes[1] & 2)) { recovery = true; packet.bytes[1] &= uint8_t(~2); }
     if (adaptive) { if (packet.text) adaptive_.annotate(packet.bytes); adaptive_.outgoing(packet.text, packet.bytes); }
-    if (bridge_) if (const auto leg = udpProbe_.load(); leg && leg->outgoing(packet.text, packet.bytes, recovery)) return;
+    relayDid(RelayStep::sendRate);
+    if (bridge_) { const auto leg = udpProbe_.load(); const bool taken = leg && leg->outgoing(packet.text, packet.bytes, recovery); relayDid(RelayStep::sendUdp); if (taken) return; }
     packet.queuedAt = Clock::now();
     SendQueueAdmission admission; uint64_t oldestUs = 0; size_t depthBytes = 0, depthPackets = 0;
     { std::lock_guard lock(queueMutex_); if (queueClosed_) return;
@@ -1096,6 +1098,7 @@ class Agent {
       // used to close this whole channel and with it every session of the Host.
       admission = queue_.admit(std::move(packet), adaptive ? adaptiveHostQueuePackets : 32);
       if (admission.queued) { oldestUs = uint64_t(std::chrono::duration_cast<std::chrono::microseconds>(Clock::now() - queue_.oldest()).count()); depthBytes = queue_.bytes(); depthPackets = queue_.packets(); } }
+    relayDid(RelayStep::sendQueue);
     if (admission.stalled) { report(L"서버 전송이 멈췄습니다 · 연결을 다시 설정합니다."); closeTransport("send_queue_stalled"); return; }
     if (admission.droppedVideo || admission.droppedOther) mediaDropped(admission);
     if (admission.droppedAudio) audioSend_.dropped(admission.droppedAudio);

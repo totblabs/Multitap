@@ -13,7 +13,7 @@ class _DragView extends _View implements FileDragView {
 }
 
 class _View implements FileDropView {
-  final over = <Offset>[], dropped = <(Offset, int)>[];
+  final over = <Offset>[], dropped = <(Offset, int)>[], from = <String?>[];
   FileDropAnswer answer = const FileDropAnswer.no();
   @override
   FileDropAnswer filesOver(Offset place) {
@@ -22,7 +22,10 @@ class _View implements FileDropView {
   }
 
   @override
-  void filesDropped(Offset place, int token) => dropped.add((place, token));
+  void filesDropped(Offset place, int token, {String? from}) {
+    dropped.add((place, token));
+    this.from.add(from);
+  }
 }
 
 void main() {
@@ -59,6 +62,10 @@ void main() {
     expect(await native('over', {'x': 1, 'y': 2}), {'allowed': false, 'text': '관리자', 'name': ''});
     await native('drop', {'x': 5, 'y': 6, 'token': 7, 'count': 2});
     expect(view.dropped, [(const Offset(5, 6), 7)]);
+    // Files dragged here out of another desktop's window say which one.
+    await native('drop', {'x': 5, 'y': 6, 'token': 8, 'count': 0, 'from': '디자인'});
+    expect(view.dropped.last, (const Offset(5, 6), 8));
+    expect(view.from, [null, '디자인']);
     // Something else is no place.
     expect(await native('over', null), isNull);
     expect(await native('left', null), isNull);
