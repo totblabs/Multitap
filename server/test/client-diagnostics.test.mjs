@@ -287,6 +287,13 @@ test('what held the client\'s window thread is kept inside its bounds',()=>{
   for(const key of Object.keys(told))assert.equal(dropped[key],undefined,key);
 });
 
+test('how long the app took to open is kept inside its bounds',()=>{
+  for(const [openMs,kept] of [[1720,1720],[0,0],[3600000,3600000],[3600001,undefined],[-1,undefined],[1.5,undefined],['1720',undefined]]){
+    const value=statsReport(1);value.events[0]={time:value.events[0].time,event:'appStarted',values:{openMs}};
+    assert.equal(safeClientDiagnosticReport(value).events[0].values.openMs,kept,String(openMs));
+  }
+});
+
 test('direct-present-v1: what went straight to Windows is kept inside its bounds',()=>{
   const told={directFrames:1800,directEntered:2,directLate:0,directFailure:0x887a0005,directStep:6};
   const value=statsReport(1);Object.assign(value.events[0].values,told);

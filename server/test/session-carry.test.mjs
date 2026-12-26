@@ -115,19 +115,24 @@ test('A stream is carried over several restarts, each with the token of the one 
   assert.equal(history(f).length, 1); assert.equal(history(f)[0].ended_at, null);
 });
 
-test('Media over UDP goes on where it was, from the two addresses it came from and no other', async t => {
-  const f = await fixture(t), host = await f.host(), s = await streaming(f, host), grants = [await s.client.take(type('udp.grant')), await host.take(type('udp.grant'))];
+// Both sides' UDP legs, bound with the tickets of the grants they were given.
+async function mediaLegs(t, f, s, host) {
+  const grants = [await s.client.take(type('udp.grant')), await host.take(type('udp.grant'))];
   const peer = async () => {
     const socket = createSocket('udp4'), received = []; socket.on('message', data => received.push(data)); await new Promise(done => socket.bind(0, '127.0.0.1', done)); t.after(() => new Promise(done => socket.close(done)));
     return { received, send: data => new Promise(done => socket.send(data, f.udpPort, '127.0.0.1', done)) };
   };
   const repeated = (send, seen) => until(() => { void send(); return seen(); });
-  const legs = [];
-  for (const grant of grants) {
+  const bound = async grant => {
     const leg = { ...await peer(), id: Buffer.from(grant.id, 'base64'), ticket: Buffer.from(grant.ticket, 'base64') }, ack = ackDatagram(leg.ticket, leg.id);
-    await repeated(() => leg.send(bindDatagram(leg.ticket, leg.id)), () => leg.received.some(data => data.equals(ack))); legs.push(leg);
-  }
-  const [mine, theirs] = legs, passes = async (from, to, value) => { const data = dataDatagram(from.id, Buffer.from(value)); await repeated(() => from.send(data), () => to.received.some(got => got.equals(data))); };
+    await repeated(() => leg.send(bindDatagram(leg.ticket, leg.id)), () => leg.received.some(data => data.equals(ack))); return leg;
+  };
+  const passes = async (from, to, value) => { const data = dataDatagram(from.id, Buffer.from(value)); await repeated(() => from.send(data), () => to.received.some(got => got.equals(data))); };
+  return { grants, peer, bound, passes, legs: [await bound(grants[0]), await bound(grants[1])] };
+}
+
+test('Media over UDP goes on where it was, from the two addresses it came from and no other', async t => {
+  const f = await fixture(t), host = await f.host(), s = await streaming(f, host), { peer, passes, legs } = await mediaLegs(t, f, s, host), [mine, theirs] = legs;
   await passes(mine, theirs, 'before'); await passes(theirs, mine, 'before'); const port = f.udpPort;
   await f.stop(); const file = readFileSync(join(f.directory, carryFile), 'utf8'); assert.equal(JSON.parse(file).sessions[0].udp.length, 2);
   for (const { ticket } of legs) for (const form of ['hex', 'base64']) assert.equal(file.includes(ticket.toString(form)), false, 'no ticket is written');
@@ -139,6 +144,30 @@ test('Media over UDP goes on where it was, from the two addresses it came from a
   // It ends with the session.
   f.server.relay.stop(f.server.relay.sessions.get(s.id), 'client_stopped'); await until(() => f.server.relay.udp.stats().bindings === 0);
   await delay(50); const late = dataDatagram(theirs.id, Buffer.from('late')); await theirs.send(late); await delay(50); assert.equal(mine.received.some(got => got.equals(late)), false);
+});
+
+// udp-rebind-v1: a phone that leaves Wi-Fi comes back over mobile data, and its datagrams from another address.
+test('A client that comes back over another network takes its media there, also after a restart', async t => {
+  const f = await fixture(t), host = await f.host(), s = await streaming(f, host), { grants, bound, passes, legs } = await mediaLegs(t, f, s, host), [home, theirs] = legs;
+  await passes(theirs, home, 'before');
+  s.client.terminate(); await until(() => f.server.relay.sessions.get(s.id).detached);
+  const client = await f.client(s.id, resuming(s.token)), { token } = await client.take(type('session.resumed')), again = await client.take(type('udp.grant'));
+  assert.equal(again.id, grants[0].id, 'the leg it had'); assert.notEqual(again.ticket, grants[0].ticket);
+  assert.deepEqual({ ...again, id: 0, ticket: 0, expiresAt: 0 }, { ...grants[0], id: 0, ticket: 0, expiresAt: 0 }, 'a client reads it as it read the first');
+  await host.take(type('stream.keyframe')); assert.equal(host.messages.some(type('udp.grant')), false, 'the Host has nothing to do');
+  // A client that ignores the second grant has what it had.
+  await passes(theirs, home, 'ignored'); await passes(home, theirs, 'ignored');
+  const asked = performance.now(), mobile = await bound(again);
+  // The key frame its return asked for went to the address it left: it is asked for again, at once.
+  await host.take(type('stream.keyframe')); assert.ok(performance.now() - asked < 400, 'without waiting for the next one due');
+  await passes(theirs, mobile, 'mobile'); await passes(mobile, theirs, 'mobile');
+  const gone = dataDatagram(home.id, Buffer.from('gone')); await home.send(gone); await delay(50); assert.equal(theirs.received.some(got => got.equals(gone)), false);
+  // The server restarts, and meanwhile the phone is on Wi-Fi again: no ticket went over, and it is given one.
+  await until(() => f.server.relay.sessions.get(s.id).resumeTokens.open.length === 1);
+  assert.equal(await f.restart(), 1); await returning(f, s); await passes(theirs, mobile, 'after');
+  const last = await f.client(s.id, resuming(token)); await last.take(type('session.resumed'));
+  const back = await bound(await last.take(type('udp.grant'))); await passes(theirs, back, 'home'); await passes(back, theirs, 'home');
+  assert.equal(f.server.relay.udp.stats().bindings, 2);
 });
 
 test('A stream nobody comes back to ends by itself, at the time the server stopped', async t => {

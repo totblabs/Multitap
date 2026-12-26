@@ -2,6 +2,7 @@ import 'dart:async';
 import 'dart:convert';
 import 'dart:math';
 
+import 'app_opening.dart';
 import 'client_build_version.dart';
 import 'product_log.dart';
 import 'client_diagnostic_codes.dart';
@@ -75,7 +76,7 @@ class ClientDiagnostics {
         inheritSession: entry.inheritSession,
       );
     });
-    record('appStarted');
+    record('appStarted', values: {'openMs': ?AppOpening.take()});
   }
   final Future<DiagnosticDelivery> Function(Map<String, Object?> report) send;
   final String? desktopId, mode;

@@ -694,6 +694,23 @@ and fills the diagnostics (round trip, loss). Where only one or two answers
 come back, the key goes out when the burst ends. The Host moves video to UDP
 only after the client's first sealed FEEDBACK and from a key frame.
 
+A client that comes back to its session (session-resume-v1) may do so over
+another network, a phone that left Wi-Fi for one, and the relay knows a leg
+only by the address it bound from. So the broker sends the client its
+`udp.grant` once more after each resume (udp-rebind-v1): the same leg `id`, a
+new `ticket`, the relay list as it is now. A client that has the leg looks
+the relay's names up again (another network may give the server another
+address) and sends a bind proof made with the new ticket every 200 ms, for up
+to 10 s, until the relay answers it with that ticket's ack; the relay then
+takes the leg from there and refuses the address it had. The new ticket works
+once and for 30 s, like the first. The keys, the sequences and the Host's leg
+stay, and the Host hears nothing of it. Until the proof comes the binding is
+as it was, so a client that ignores a second grant, as clients before the
+Windows app 1.1.103 and the Android app 1.1.68 do, loses nothing. When the
+address did change, the broker asks the Host for a key frame: the one the
+resume asked for went to the address the client had left. This holds after a
+restart of the server too (restart-resume-v1), which carries no ticket over.
+
 Sound on UDP is not asked for again. Where `stream.info` says the sound is
 Opus, the Host sends each sound message (one datagram) again, unchanged and
 under its own message ID, right before each of the next two. A client plays
@@ -906,7 +923,8 @@ stream that already shows pictures (`server/src/session-resume.mjs`).
   with every shown shape and by the heartbeat). A state goes again without
   its position, and the client keeps records that come before the key frame
   of their decoder until it is there. A udp-tracks-v1 grant is given anew with
-  every resume.
+  every resume, and the client's leg of a udp-media-v1 stream gets a new
+  ticket ([UDP media](#udp-media-udp-media-v1), udp-rebind-v1).
 - `host-resume-v1`: a Host that keeps its worker through a lost channel
   advertises `hostResumeProtocol`; its first message on the new channel is
   `{type:'host.session.resume', sessions:[id]}`, answered with

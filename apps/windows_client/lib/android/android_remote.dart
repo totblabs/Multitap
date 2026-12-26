@@ -1338,6 +1338,7 @@ class _AndroidRemoteViewState extends State<AndroidRemoteView>
       }
     }
     _wasCaptured = captured;
+    _watchResume(session);
     setState(() {});
     // Input released, a resize or the end: the mouse comes back.
     _syncRelativeMouse();
@@ -1400,9 +1401,10 @@ class _AndroidRemoteViewState extends State<AndroidRemoteView>
   BrokerConnection? _unreleased;
   int _markedResumes = 0;
 
-  /// The network the connection is on is gone: end it now and reconnect
-  /// quietly instead of waiting for a timeout; a new network: retry now,
-  /// once per wait for the network. The engine repeats `available` while
+  /// The network the connection is on is gone: go on over the one that is
+  /// left, or end it now and reconnect quietly, instead of waiting for a
+  /// timeout ([RemoteSession.networkLost]); a new network: retry now, once
+  /// per wait for the network. The engine repeats `available` while
   /// another network than the marked one stays the default (each change of
   /// its capabilities), and a Host that refused (409 while it restarts) is
   /// not helped by a network: those waits keep their back-off (otherwise
@@ -1427,6 +1429,27 @@ class _AndroidRemoteViewState extends State<AndroidRemoteView>
       _reconnectAttempts++;
       unawaited(_connect(auto: true));
     }
+  }
+
+  /// The stream goes on over a new socket, or its Host comes back
+  /// (session-resume-v1), and that takes longer than a moment: said over the
+  /// still picture as for a quiet reconnect.
+  static const resumeSaidAfter = Duration(seconds: 1);
+  Timer? _resumeTimer;
+  bool _resumeSlow = false;
+
+  void _watchResume(RemoteSession? session) {
+    if (session != null && !session.closed && session.resuming) {
+      _resumeTimer ??= Timer(resumeSaidAfter, () {
+        if (mounted && _session?.resuming == true) {
+          setState(() => _resumeSlow = true);
+        }
+      });
+      return;
+    }
+    _resumeTimer?.cancel();
+    _resumeTimer = null;
+    _resumeSlow = false;
   }
 
   // --- quiet reconnect -------------------------------------------------------
@@ -5091,6 +5114,7 @@ class _AndroidRemoteViewState extends State<AndroidRemoteView>
     if (widget.handle?._leave == _leaveFor) widget.handle?._leave = null;
     if (widget.handle?._shown == _menuShown) widget.handle?._shown = null;
     widget.handle?.listed?.removeListener(_othersListed);
+    _resumeTimer?.cancel();
     _planned?.complete();
     _planned = null;
     _sharpReductionTimer?.cancel();
@@ -5842,7 +5866,28 @@ class _AndroidRemoteViewState extends State<AndroidRemoteView>
                           ),
                         ),
                       ),
-                    if (ready && session.resizing)
+                    if (ready && _resumeSlow) ...[
+                      const Positioned.fill(
+                        child: IgnorePointer(
+                          child: ColoredBox(color: Color(0x40000000)),
+                        ),
+                      ),
+                      Positioned(
+                        left: 0,
+                        right: 0,
+                        top: area.top + 44,
+                        child: IgnorePointer(
+                          child: Center(
+                            child: _Chip(
+                              key: const Key('android-resuming'),
+                              busy: true,
+                              label: l10n.reconnecting2,
+                              chrome: chrome,
+                            ),
+                          ),
+                        ),
+                      ),
+                    ] else if (ready && session.resizing)
                       Center(
                         child: _Chip(
                           busy: true,

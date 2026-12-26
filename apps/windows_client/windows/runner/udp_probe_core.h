@@ -61,6 +61,9 @@ class Probe {
     if (relay == chosen()) pong(data, size, nowUs);
   }
 
+  // The relay answers from another of the grant's endpoints now (Rebind).
+  void moved(size_t relay) { if (bound()) report_.relay = int(relay); }
+
   // The socket is gone: what was measured stays.
   void socketLost() {
     if (stage_ == Stage::over) return;
@@ -172,5 +175,37 @@ class Probe {
   std::map<uint32_t, uint64_t> pending_;  // PINGs awaiting a PONG: sequence -> stamp
   std::vector<double> rttsMs_;
   Report report_;
+};
+
+// udp-rebind-v1: the connection came back, perhaps over another network, and the relay must
+// learn where this leg's datagrams come from now. A proof with the resume's own ticket goes
+// out every 200 ms until the relay answers it. The keys, the sequences and the Host's leg
+// stay as they are; without an answer the session goes on over WSS.
+constexpr uint64_t rebindLookupUs = 500000, rebindBudgetUs = 10000000;
+class Rebind {
+ public:
+  Rebind(const Probe::Proof& bind, const Probe::Proof& ack, uint64_t nowUs) : bind_(bind), ack_(ack), startedAt_(nowUs), timerAt_(nowUs) {}
+
+  const Probe::Proof& bind() const { return bind_; }
+  // A place to ask was found: it is asked with the next pass.
+  void found() { timerAt_ = startedAt_; }
+  bool due(uint64_t nowUs) {
+    if (nowUs < timerAt_) return false;
+    timerAt_ = nowUs + bindIntervalUs;
+    return true;
+  }
+  // The name gave no answer for this long: the address used so far is asked too.
+  bool unresolved(uint64_t nowUs) const { return nowUs - startedAt_ >= rebindLookupUs; }
+  bool over(uint64_t nowUs) const { return nowUs - startedAt_ >= rebindBudgetUs; }
+  bool answers(const uint8_t* data, size_t size) const {
+    if (size != ack_.size()) return false;
+    uint8_t difference = 0;
+    for (size_t n = 0; n < ack_.size(); ++n) difference |= uint8_t(data[n] ^ ack_[n]);
+    return !difference;
+  }
+
+ private:
+  Probe::Proof bind_, ack_;
+  uint64_t startedAt_, timerAt_;
 };
 }

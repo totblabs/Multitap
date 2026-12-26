@@ -198,6 +198,12 @@ export class Relay {
       }
       this.send(role === 'host' ? session.host.ws : session.ws, { type: 'udp.peer', protocol: udpDirectProtocol, sessionId: id, candidates });
     };
+    // udp-rebind-v1: the client's leg is now somewhere else. The key frame its return asked for went to where it was.
+    if (this.udp) this.udp.onMoved = id => {
+      const session = this.sessions.get(id);
+      if (!session?.ws || session.hostHeld || !this.current(session)) return;
+      session.keyFrameRequestedAt = 0; this.requestKeyFrame(session);
+    };
     // restart-resume-v1: the streams the server before this one left to be gone on with.
     this.carriedSessions = restoreCarried(this, carried);
     this.timer = setInterval(() => this.revalidate(), authorizationMs); this.timer.unref();
@@ -1890,6 +1896,15 @@ export class Relay {
     const keys = udpMediaAllowed(this.udp, session.desktopId);
     this.send(session.ws, udpGrantMessage(grant, relays.client, grant.client, keys, session.udpDirect, this.udp.stun, allowPeerDirect));
     this.send(session.host.ws, udpGrantMessage(grant, relays.host, grant.host, keys, session.udpDirect, this.udp.stun, allowPeerDirect));
+  }
+  // udp-rebind-v1: a client that came back may be on another network (Wi-Fi to mobile data), and the UDP relay knows
+  // only the address it had. It is given its grant again with a new ticket for the same leg: a client that knows this
+  // proves its new address with it, one that does not ignores a second grant as it always did.
+  regrantUdpMedia(session) {
+    if (!this.udp || session.udpTracks || !session.udpGranted) return;
+    const relays = this.udpRelays(session), grant = relays && this.udp.rebind(session.id);
+    if (!grant) return;
+    this.send(session.ws, udpGrantMessage(grant, relays.client, grant.client, udpMediaAllowed(this.udp, session.desktopId), session.udpDirect, this.udp.stun, udpPeerDirectAllowed(this.udp)));
   }
   retireUdpTracks(session) {
     if (!session.udpTracks) return;

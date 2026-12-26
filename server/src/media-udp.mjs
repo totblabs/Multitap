@@ -6,6 +6,9 @@ import { createHmac } from 'node:crypto';
 //   sees a first datagram in flight can race it and take that leg's binding.
 // - There is no return-routability check: a ticket holder that spoofs its
 //   source aims the other leg's traffic at that address, up to the buckets.
+// - A leg moves only with a new ticket, given over the client's own signed-in
+//   connection when it came back (udp-rebind-v1). A proof seen on its way is
+//   spent by then, and a race for the new one is the race above.
 // - DATA is not authenticated here. Only the pinned source guards injection;
 //   the end-to-end protection planned for media is what must reject forgeries.
 //

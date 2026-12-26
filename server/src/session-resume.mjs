@@ -205,6 +205,7 @@ export class SessionResume {
     if (resumed && session.udpGranted) r.retireUdpTracks(session);
     r.send(session.ws, { type: resumed ? 'session.resumed' : 'session.resume.token', sessionId: session.id, token: issueResumeToken(session), graceMs: this.clientGraceMs, retry: true, ...(session.channelResume === true ? { channelResumeProtocol } : {}) });
     if (!resumed) return this.ping(session);
+    r.regrantUdpMedia(session);
     // channel-resume-v1: the Host may dial this session's side channels again.
     if (detached) r.channels?.clientBack(session); else r.channels?.restart(session);
     // What the client is not known to have: a rescaled encoder (stream-size-v1),

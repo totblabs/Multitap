@@ -287,13 +287,14 @@ const steps = {
   // question, then its picture; and back the same way.
   async others() {
     if (!since('1.1.68')) return 'from 1.1.68';
-    const look = name => writeFileSync(join(out, name + '.png'), adb('exec-out', 'screencap', '-p')), seen = {};
+    const look = name => writeFileSync(join(out, name + '.png'), adb('exec-out', 'screencap', '-p')), seen = {}, whole = picture();
     const menu = async () => { await act('hold'); await press(/^Open menu/); await press(/^Another desktop/); };
     const go = async (name, desktop) => {
       const { starts } = await state(); await see(new RegExp('^' + name), 40_000); look('others-' + desktop); await press(new RegExp('^' + name));
       await see(new RegExp('^Connect to ' + name)); look('others-question-' + desktop); await press(/^Disconnect and connect$/); const at = Date.now(); await act('move');
       await until(name + ': session.start at its Host', 20_000, async () => { const s = await state(); return s.desktop === desktop && s.starts > starts; });
-      const startMs = Date.now() - at; await moving(name, 20_000); return { startMs, movesMs: Date.now() - at };
+      // Its picture has the whole screen as the one before it had: Android's own bars are gone here as well.
+      const startMs = Date.now() - at; await moving(name, 20_000, p => p.y === whole.y && p.height === whole.height); return { startMs, movesMs: Date.now() - at };
     };
     try {
       await menu(); const { value: off } = await until('the desktop without a Host', 10_000, () => nodes().find(n => /^Second desktop/.test(n.label)));
@@ -301,8 +302,24 @@ const steps = {
       await act('second'); seen.there = await go('Second desktop', 1); await menu(); seen.back = await go('Probe desktop', 0); return seen;
     } catch (e) {
       // Whatever stops it, the steps after it find the first desktop open.
-      look('others-stopped'); await act('move'); sh('am', 'force-stop', app); start(); await see(/^Sign in$/, 40_000); await signIn(); await see(/Probe desktop/, 30_000); await connect(); throw e;
+      look('others-stopped'); writeFileSync(join(out, 'others-stopped.txt'), adb('shell', 'dumpsys', 'activity', 'top')); await act('move'); sh('am', 'force-stop', app); start(); await see(/^Sign in$/, 40_000); await signIn(); await see(/Probe desktop/, 30_000); await connect(); throw e;
     } finally { await act('secondaway'); }
+  },
+  async bars() {
+    const rows = [], look = name => writeFileSync(join(out, name + '.png'), adb('exec-out', 'screencap', '-p'));
+    const dump = name => { writeFileSync(join(out, name + '-top.txt'), adb('shell', 'dumpsys', 'activity', 'top')); writeFileSync(join(out, name + '-window.txt'), adb('shell', 'dumpsys', 'window')); };
+    const whole = picture(); dump('bars-first'); await act('second'); await sleep(4000);
+    for (let n = 0; n < 10; n++) {
+      const name = n % 2 ? 'Probe desktop' : 'Second desktop', desktop = n % 2 ? 0 : 1, row = { n, name }; rows.push(row);
+      try {
+        await act('hold'); await press(/^Open menu/); await press(/^Another desktop/); const { starts } = await state(); await see(new RegExp('^' + name), 40_000); await press(new RegExp('^' + name));
+        await press(/^Disconnect and connect$/); const at = Date.now(); await act('move');
+        await until(name + ': session.start at its Host', 20_000, async () => { const s = await state(); return s.desktop === desktop && s.starts > starts; }); row.startMs = Date.now() - at;
+        const { value: p } = await until('the picture', 20_000, picture); row.pictureMs = Date.now() - at; row.first = [p.y, p.height]; await sleep(3000); const q = picture(); row.later = [q?.y, q?.height]; row.whole = q?.height === whole.height && q?.y === whole.y;
+        look('bars-' + n); dump('bars-' + n);
+      } catch (e) { row.error = String(e.message).slice(0, 200); look('bars-' + n + '-error'); }
+    }
+    await act('secondaway'); if (!rows.every(r => r.whole)) throw Error(JSON.stringify(rows)); return rows;
   },
   async udp() { const { ms } = await until('video on UDP', 15_000, async () => { const s = await state(); return s.path === 'udp' && s.udp.feedbacks > 5; }); return { ms, ...await moving('on UDP', 5000), udp: (await state()).udp }; },
   async loss() {
@@ -338,8 +355,8 @@ const steps = {
       return { stoodMs: w.stoodMs, looks: w.looks, unread: w.unread, over: said.split('\n').find(l => l.includes('NetworkAgentInfo') && l.includes(id))?.match(/Transports: (\w+)/)?.[1] ?? id, path: (await state()).path };
     };
     try { seen.withoutWifi = await wifi(false); } finally { seen.wifiAgain = await wifi(true); }
-    // Up to 1.1.68 the app connects anew over the network that is left; from 1.1.69 on the same session goes on.
-    const p = await moving('after both', 15_000), same = (await state()).starts === starts; if (!same && since('1.1.69')) throw Error('a new session instead of the same one: ' + JSON.stringify(seen));
+    // Up to 1.1.67 the app connects anew over the network that is left; from 1.1.68 on the same session goes on.
+    const p = await moving('after both', 15_000), same = (await state()).starts === starts; if (!same && since('1.1.68')) throw Error('a new session instead of the same one: ' + JSON.stringify(seen));
     if (Math.max(seen.withoutWifi.stoodMs, seen.wifiAgain.stoodMs) > 5000) throw Error('the picture stood still: ' + JSON.stringify(seen)); return { same, ...seen, ...p };
   },
   // restart-resume-v1: the server is told to stop, and another one starts 3 s later.

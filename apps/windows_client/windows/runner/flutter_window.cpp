@@ -291,8 +291,8 @@ void FlutterWindow::RestoreUpdatePlacement() {
 
 bool FlutterWindow::ApplyUpdatePlacement(const WINDOWPLACEMENT& placement, int show_command) {
   SetInitialPlacement(placement, show_command);
-  // Create() can deliver the one-shot frame callback before main restores the
-  // update placement. That restoration hides the HWND while moving it; show
+  // The one-shot frame callback can arrive before the update placement is
+  // restored. That restoration hides the HWND while moving it; show
   // the saved placement now if the first frame has already arrived. A pending
   // first frame still owns its normal Show(), and retired authentication wins.
   if (!GetHandle() || !first_frame_completed_ ||
@@ -413,7 +413,20 @@ void FlutterWindow::GiveLaunch(const std::string& owner, flutter::EncodableValue
   if (first_frame_completed_) ShowFirstFrame();
 }
 
+namespace {
+// From this process's start to the first screen of its first window; below 0 until then.
+int64_t opened_ms = -1;
+}  // namespace
+
 void FlutterWindow::ShowFirstFrame() {
+  if (!session_owner_ && opened_ms < 0) {
+    FILETIME now{};
+    GetSystemTimeAsFileTime(&now);
+    const uint64_t at = (uint64_t(now.dwHighDateTime) << 32) | now.dwLowDateTime, made = multitap::earlier_ends::ProcessCreated(GetCurrentProcess());
+    if (made && at >= made) opened_ms = static_cast<int64_t>((at - made) / 10000);
+  }
+  // On the screen since OnCreate; it may have been minimized or put away since.
+  if (opening_.Remove()) return;
 #ifndef MULTITAP_SESSION_WINDOWS_QA
   if((session_owner_?session_owner_:this)->CheckAuthenticationDeadline() && !authentication_retired_) this->Show();
 #endif
@@ -834,10 +847,26 @@ void FlutterWindow::ConfigureSessionWindows() {
   });
 }
 
+void FlutterWindow::OpenAtOnce() {
+  // The caption and the picture in the colours the app is about to have.
+  SetDarkAppearance(multitap::ReadDarkAppearance());
+  // After an update the installer relaunched: reopen where the window was.
+  RestoreUpdatePlacement();
+  // Without the picture the window stays hidden until its first frame.
+  if (!opening_.Show(GetHandle(), dark_appearance(), IDI_APP_ICON)) return;
+  Show();
+  opening_.Fit();
+  opening_.Paint();
+}
+
 bool FlutterWindow::OnCreate() {
   if (!Win32Window::OnCreate()) {
     return false;
   }
+
+#if !defined(MULTITAP_WINDOW_LAYOUT_QA) && !defined(MULTITAP_SESSION_WINDOWS_QA)
+  if (!session_owner_) OpenAtOnce();
+#endif
 
   RECT frame = GetClientArea();
 
@@ -1516,6 +1545,11 @@ bool FlutterWindow::OnCreate() {
     if (call.method_name() == "productVersion") {
       result->Success(flutter::EncodableValue(FLUTTER_VERSION)); return;
     }
+    if (call.method_name() == "openedMs") {
+      // Null when it is not known (app_opening.dart).
+      if (opened_ms < 0) result->Success(); else result->Success(flutter::EncodableValue(opened_ms));
+      return;
+    }
     if (call.method_name() == "machineUuid") {
       // The PC's SMBIOS UUID as the Host registers it (machine_uuid.h), or null when it cannot be read. The app
       // compares a value derived from it with each listed desktop (same_pc.dart); it is never sent anywhere.
@@ -1752,6 +1786,7 @@ bool FlutterWindow::OnCreate() {
   });
   ConfigureRelativeMouse();
   SetChildContent(flutter_controller_->view()->GetNativeWindow(), !waiting_for_launch_);
+  opening_.Fit();
 
   flutter_controller_->engine()->SetNextFrameCallback([&]() {
     first_frame_completed_ = true;
@@ -2111,6 +2146,7 @@ FlutterWindow::MessageHandler(HWND hwnd, UINT const message,
     // A close that arrives while Windows ends the session passes every question.
     if (message == WM_CLOSE && session_ending_) close_guard_.RequestClose();
   }
+  if (message == WM_SIZE) opening_.Fit();
   // Hidden windows (backlog #62): any move, resize, minimize, show, z-order or
   // activation change of this client's windows can hide or reveal a session.
   if (message == WM_WINDOWPOSCHANGED || message == WM_SIZE || message == WM_SHOWWINDOW ||

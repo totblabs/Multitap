@@ -3856,14 +3856,14 @@ class RemoteSession extends ChangeNotifier {
 
   /// udp-media-v1: a leg beside the stream, started and never awaited. A
   /// malformed grant, or one this session did not ask for, changes nothing. The
-  /// Broker grants once per session, so a repeat changes nothing either.
+  /// Broker grants once per session, and once more after each resume.
   void _startUdp(Map<String, dynamic> event) {
-    if (!connection.udpMedia || _tracks != null || _closed || _udp != null) {
-      return;
-    }
+    if (!connection.udpMedia || _tracks != null || _closed) return;
     try {
       final grant = UdpGrant.parse(event);
       if (grant == null) return;
+      final current = _udp;
+      if (current != null) return current.rebind(grant);
       final udp = _udp = UdpMedia(
         grant,
         udpLegFactory?.call() ?? NativeUdpLeg(),
@@ -5478,7 +5478,17 @@ class RemoteSession extends ChangeNotifier {
 
   /// An observed OS network loss is not the user's explicit disconnect.
   /// Keep an earlier failure authoritative and release only this reservation.
+  ///
+  /// Where the broker keeps the stream for its next socket (session-resume-v1)
+  /// that one is dialled now, on whatever network is left: a phone between
+  /// Wi-Fi and mobile data goes on with the same stream, its folders and its
+  /// clipboard. Without a network the stream ends once the window is over.
   Future<void> networkLost() {
+    final abandon = _abandonSocket;
+    if (_closing == null && _resumeEligible && abandon != null) {
+      if (!_resumingTransport && !abandon.isCompleted) abandon.complete();
+      return Future<void>.value();
+    }
     if (!_closed && _closing == null && diagnosticCode == null) {
       diagnosticCode = 'network_error';
       error = status = l10n.networkConnectionDropped;

@@ -69,9 +69,15 @@ class AndroidUdp(engine: FlutterEngine) {
             }
         }
         val slot = registry[called]
-        if (slot == null) { pending.remove(called); result.success(null); return }
+        if (slot == null) { (args["ticket"] as? ByteArray)?.fill(0); pending.remove(called); result.success(null); return }
         val current = slot.leg
         when (call.method) {
+            // udp-rebind-v1: the leg's grant again, with the ticket of a resume.
+            "rebind" -> {
+                val grant = udpGrant(args)
+                if (grant == null) { (args["ticket"] as? ByteArray)?.fill(0); result.error("invalid_arguments", "UDP grant required.", null); return }
+                current.rebind(grant); result.success(null)
+            }
             "input" -> {
                 val sequence=udpInteger(args["sequence"]);val epoch=udpInteger(args["epoch"]);val bytes=args["bytes"] as? ByteArray
                 if(sequence==null||sequence<1||sequence>0xffffffffL||epoch==null||epoch<0||epoch>65535||bytes==null||bytes.isEmpty()||bytes.size>Udp.MAX_PLAINTEXT-9){result.error("invalid_arguments","Direct input required.",null);return}

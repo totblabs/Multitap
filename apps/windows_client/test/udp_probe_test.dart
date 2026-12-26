@@ -530,6 +530,27 @@ void main() {
       expect(reading.report, {'udpProbe': 1});
     });
 
+    test('a new ticket reaches the channel as the first grant did', () async {
+      TestWidgetsFlutterBinding.ensureInitialized();
+      const channel = MethodChannel('multitap/udp');
+      final messenger =
+          TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger;
+      final calls = <(String, Map<Object?, Object?>)>[];
+      messenger.setMockMethodCallHandler(channel, (call) async {
+        calls.add((call.method, {...call.arguments as Map}));
+        return null;
+      });
+      addTearDown(() => messenger.setMockMethodCallHandler(channel, null));
+      final leg = NativeUdpLeg(), grant = UdpGrant.parse(_event())!;
+      await leg.start(grant, 'session', 5);
+      await leg.rebind(grant, 'session');
+      expect([for (final (name, _) in calls) name], ['start', 'rebind']);
+      for (final name in ['leg', 'relays', 'id', 'ticket', 'sessionId']) {
+        expect(calls[1].$2[name], calls[0].$2[name], reason: name);
+        expect(calls[1].$2[name], isNotNull, reason: name);
+      }
+    });
+
     test('close leaves no timer and stops the leg once', () {
       fakeAsync((async) {
         final leg = _FakeLeg();
@@ -636,7 +657,7 @@ void main() {
     }
 
     test(
-      'a grant starts the leg once; a repeat changes nothing; close ends it',
+      'a grant starts the leg once; a repeat proves the address again; close ends it',
       () async {
         final session = await open();
         await control(_event());
@@ -652,10 +673,27 @@ void main() {
         );
         expect(sessionId, 'resize-session');
         expect(clockUs, greaterThan(0));
-        await control(_event());
-        expect(legs, hasLength(1), reason: 'the Broker grants once');
+        // udp-rebind-v1: after a resume the Broker gives the grant again.
+        final ticket = base64.encode(List.filled(32, 9));
+        await control({..._event(), 'ticket': ticket});
+        expect(legs, hasLength(1), reason: 'the leg stays, and its keys');
         expect(leg.stops, 0);
         expect(leg.started, hasLength(1));
+        expect(leg.calls.last, 'rebind resize-session');
+        expect(leg.rebound.single.$1, base64.decode(_id));
+        expect(leg.rebound.single.$2, base64.decode(ticket));
+        expect(leg.rebound.single.$3, grant.relays);
+        expect(leg.reboundGrants.single.ticket, everyElement(0));
+        // Not this leg's: nothing is proven with it.
+        final other = base64.encode(List.filled(8, 9));
+        await control({..._event(), 'id': other, 'ticket': ticket});
+        expect(leg.rebound, hasLength(1));
+        // A leg that cannot (an app part of an earlier version): as before.
+        leg.failing = 'rebind';
+        await control({..._event(), 'ticket': ticket});
+        expect(leg.rebound, hasLength(2));
+        leg.failing = null;
+        expectUntouched(session);
         await session.close();
         expect(leg.stops, 1);
         await media.events.close();
@@ -1322,6 +1360,16 @@ class _FakeLeg implements UdpLeg {
   @override
   Future<void> peer(List<(String, int)> candidates) async {
     peers.add(candidates);
+  }
+
+  final rebound = <(Uint8List, Uint8List, List<(String, int)>)>[];
+  final reboundGrants = <UdpGrant>[];
+  @override
+  Future<void> rebind(UdpGrant grant, String sessionId) async {
+    calls.add('rebind $sessionId');
+    rebound.add((grant.id, Uint8List.fromList(grant.ticket), grant.relays));
+    reboundGrants.add(grant);
+    _fail('rebind');
   }
 
   final calls = <String>[];
