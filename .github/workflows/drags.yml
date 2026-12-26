@@ -17,9 +17,9 @@ jobs:
       - env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          gh release download dev-drags --repo "$GITHUB_REPOSITORY" --pattern '*.zip' --dir swap
-          gh release download v1.2.110 --repo "$GITHUB_REPOSITORY" --pattern 'Multitap-Host-*.exe' --dir installer
-          gh release download v1.2.110 --repo "$GITHUB_REPOSITORY" --pattern 'Multitap-[0-9]*-windows-x64.exe' --dir installer/app
+          gh release download dev-drags --repo "$GITHUB_REPOSITORY" --pattern app.zip --dir swap
+          gh release download v1.2.111 --repo "$GITHUB_REPOSITORY" --pattern 'Multitap-Host-*.exe' --dir installer
+          gh release download v1.2.111 --repo "$GITHUB_REPOSITORY" --pattern 'Multitap-[0-9]*-windows-x64.exe' --dir installer/app
           (cd swap && for z in *.zip; do mkdir ${z%.zip} && unzip -q $z -d ${z%.zip} && rm $z; done); ls -R swap | head -40
           mkdir all && mv swap installer all/
       - uses: actions/upload-artifact@v4
@@ -39,6 +39,7 @@ jobs:
       contents: read
     env:
       MULTITAP_THROWAWAY_MACHINE: 'yes'
+      PROBE_DRAGS: 'dragFile,dragSecondOpen,dragToSecond,dragTreeToSecond,dragFromSecond'
     steps:
       - uses: actions/checkout@v4
       - uses: actions/download-artifact@v4
