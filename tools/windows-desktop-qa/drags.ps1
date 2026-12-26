@@ -146,7 +146,7 @@ if ($drags) { Drag-Step 'dragSecondOpen' {
   $null = Invoke-RestMethod -Method Post "$control/second"; $null = Wait-For 'the second desktop at the server' 10 { (Second-Says).connected }
   $said = In-Second {
     foreach ($id in App-Ids) { foreach ($v in [ProbeView]::Windows($id)) { if ($v.Value -eq 'Multitap') { [void][ProbeView]::ShowWindow($v.Key, 9); [void][ProbeView]::SetForegroundWindow($v.Key) } } }
-    Start-Sleep 1; if (-not (Find-Words $apps '^Second desktop$')) { $null = Click-Words $apps '^Refresh list$' 10 }
+    Start-Sleep 1; if (-not (Find-Words $apps '^Second desktop')) { $null = Click-Words $apps '^Refresh' 10 }
     $name = Wait-For 'the second desktop in the list' 20 { Find-Words $apps '^Second desktop' }; $r = $name.Current.BoundingRectangle
     # Its own button: the one nearest to its name.
     $best = $null; $near = 1e9; foreach ($id in App-Ids) { $of = New-Object Windows.Automation.PropertyCondition ([Windows.Automation.AutomationElement]::ProcessIdProperty), $id
