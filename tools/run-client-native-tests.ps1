@@ -39,7 +39,7 @@ $buildCode = $LASTEXITCODE
 $buildFailures = @($buildLog -split "`n" | Where-Object { $_ -match '^FAILED: ' })
 "build: $($names.Count) targets, ninja exit $buildCode, $($buildFailures.Count) failed steps"
 if ($buildFailures.Count) { $buildFailures | ForEach-Object { "  $($_.Trim())" } }
-if ($buildCode) { $buildLog -split "`n" | Where-Object { $_.Trim() } | Select-Object -Last 25 | ForEach-Object { "  | $($_.Trim())" } }
+if ($buildCode) { $said = @($buildLog -split "`n" | Where-Object { $_.Trim() }); @($said -match '\berror\b' | Select-Object -Unique -First 20) + @($said | Select-Object -Last 5) | ForEach-Object { "  | $($_.Trim())" } }
 
 $scratch = Join-Path $root ('.artifacts\ct-' + [guid]::NewGuid().ToString('N').Substring(0, 12))
 $fixtures = Join-Path $scratch 'fixtures'
@@ -60,6 +60,10 @@ $arguments = @{
   multitap_client_clipboard_smoke  = @((Join-Path $scratch 'run-clipboard'))
   multitap_earlier_ends_test       = @('--live')
 }
+# A GitHub machine has no graphics card; the parts that need one are counted as not measured there.
+if ($PathTools) { $arguments.multitap_lossless_engine_smoke = @('--without-card') }
+# The texts these tests expect are the Korean ones.
+$env:MULTITAP_UI_LANGUAGE = 'ko'
 # A normal user has no right to a window station of its own; the parts on the real clipboard are run by hand.
 $env:MULTITAP_CLIPBOARD_QA_SUBSTITUTED_ONLY = '1'
 $ok = 0; $failed = @()
@@ -79,7 +83,7 @@ foreach ($name in $names) {
   if ($last -and $last.Length -gt 120) { $last = $last.Substring(0, 120) }
   '{0,-42} {1,-10} {2,6:n1}s  {3}' -f $name, $code, $watch.Elapsed.TotalSeconds, $last
 }
-Remove-Item Env:\MULTITAP_CLIPBOARD_QA_SUBSTITUTED_ONLY
+Remove-Item Env:\MULTITAP_CLIPBOARD_QA_SUBSTITUTED_ONLY, Env:\MULTITAP_UI_LANGUAGE
 foreach ($name in $notRun.Keys) { "not run: $name ($($notRun[$name]))" }
 if ($product) {
   $same = (Get-FileHash -LiteralPath $product.FullName).Hash -eq $before

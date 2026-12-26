@@ -6,6 +6,7 @@
 #include "remote_media_session.h"
 #include "remote_track_configuration.h"
 #include "thumbnail_writer.h"
+#include "own_folder.h"
 #include <wrl/client.h>
 #include <filesystem>
 #include <fstream>
@@ -121,6 +122,7 @@ int main(int argc, char** argv) {
   try {
     // The writer makes the folders below its root, never the root itself.
     std::filesystem::create_directories(root);
+    require(OwnFolder(root), "The folder's owner");
     ComPtr<IWICImagingFactory> factory;
     require(SUCCEEDED(CoCreateInstance(CLSID_WICImagingFactory, nullptr, CLSCTX_INPROC_SERVER, IID_PPV_ARGS(&factory))), "WIC unavailable");
     const auto tracksTarget = multitap::ThumbnailWriter::Resolve("0123456789abcdef", "pve-149", root.wstring());
