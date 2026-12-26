@@ -361,7 +361,7 @@ target_include_directories(multitap_direct_picture_test PRIVATE "${CMAKE_CURRENT
 target_compile_definitions(multitap_direct_picture_test PRIVATE NOMINMAX _WIN32_WINNT=0x0A00)
 target_compile_features(multitap_direct_picture_test PRIVATE cxx_std_17)
 target_compile_options(multitap_direct_picture_test PRIVATE /W4 /WX /permissive- /EHsc /utf-8)
-target_link_libraries(multitap_direct_picture_test PRIVATE "d3d11.lib" "dxgi.lib" "dcomp.lib" "mfplat.lib" "mfuuid.lib" "ole32.lib" "user32.lib" "gdi32.lib")
+target_link_libraries(multitap_direct_picture_test PRIVATE "d3d11.lib" "dxgi.lib" "dcomp.lib" "mfplat.lib" "mfuuid.lib" "ole32.lib" "user32.lib" "gdi32.lib" "winmm.lib")
 set_target_properties(multitap_direct_picture_test PROPERTIES RUNTIME_OUTPUT_DIRECTORY_RELEASE "${CMAKE_BINARY_DIR}/qa")
 
 # Bounded audio buffer and media push outcomes (full / stopped / invalid) without

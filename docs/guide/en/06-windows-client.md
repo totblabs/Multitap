@@ -36,7 +36,8 @@ You can check yourself that the downloaded installer is the published one ([Secu
 
 The app runs without administrator rights.
 Windows asks for administrator approval only when you install, update or install the USB driver.
-Clicking X on the window hides the app in the tray. To close it completely, click **Quit** in the account menu. On the sign-in screen it is the power button right of the theme button in the top corner.
+Clicking X on the window hides the app in the tray. Right-click the tray icon and your desktops are listed under **Connect to**: choose one, confirm, and it connects. A desktop that is already open comes to the front.
+To close it completely, click **Quit** in the account menu. On the sign-in screen it is the power button right of the theme button in the top corner.
 
 ### Save the server address
 
@@ -75,7 +76,7 @@ Accounts with two-step verification are asked once more for the 6-digit code fro
 **How to check:** the **My desktops** list appears instead of the sign-in screen.
 If the password does not work, ask your administrator about your account. If the list is empty, ask for a desktop assignment.
 
-![Windows client sign-in and server setup](../images/client-signin.jpg)
+![Windows client sign-in and server setup](../images/en/client-signin.webp)
 
 ## Find your desktops
 
@@ -97,7 +98,7 @@ Cards are laid out automatically to fit the window width.
 A preview is a recent screen and may differ from the current one.
 The lock screen and the Windows sign-in screen are never captured for previews.
 
-![My desktops list in the Windows client](../images/client-launcher.jpg)
+![My desktops list in the Windows client](../images/en/client-launcher.webp)
 
 ### Start and shut down
 
@@ -172,6 +173,7 @@ The numeric keypad follows the **NumLock** of your own keyboard: with its light 
 2. To send it to the desktop again, click inside the screen.
 
 Opening the toolbar or moving to another window also returns input to your PC.
+With several desktops open, `Ctrl+Alt+Shift+Tab` goes to the next desktop window. The keyboard goes along, so you can type at once without a click. With only one open, the desktop list comes up.
 `Ctrl+Alt+Del` cannot be sent over streaming. Open Task Manager with `Ctrl+Shift+Esc`.
 
 ## Session toolbar
@@ -179,7 +181,7 @@ Opening the toolbar or moving to another window also returns input to your PC.
 The toolbar opens when you click the small handle at the top center of the desktop window.
 The handle shows the latency. There are five items.
 
-![Windows session toolbar, and the five scale steps in the panel opened from Screen](../images/client-toolbar.png)
+![Windows session toolbar, and the five scale steps in the panel opened from Screen](../images/en/client-toolbar.webp)
 
 | Item | What it does |
 | --- | --- |
@@ -191,7 +193,7 @@ The handle shows the latency. There are five items.
 
 The toolbar folds when you use an item or click the desktop screen. `Esc` folds it too.
 To keep it open, turn on **Keep toolbar open** in **Settings**.
-In full screen there is no window title bar, so the toolbar also shows **Minimize** and **Windowed** buttons.
+In full screen there is no window title bar, so the toolbar also shows **Minimize** and **Windowed** buttons. While another desktop is open, a **Next desktop** button comes before them.
 In a narrow window, the middle items are grouped into one **Menu**.
 
 For a grayed-out item, hover over it to see the reason.
@@ -231,7 +233,7 @@ The automatic bitrate adjusts to the connection. You can see how much you are re
 With **Hardware decoding** on, the app uses the GPU or the CPU, whichever gets a picture ready sooner on your PC. It decides after a few minutes of a fast-moving connection, and the decision applies from the next connection.
 If the screen looks broken, turn **Hardware decoding** off and check again. Off uses the CPU only.
 
-![Windows streaming settings](../images/client-settings.jpg)
+![The Picture quality panel opened from Settings on the toolbar, with the quality mode, Advanced settings and Reconnect](../images/en/client-quality.webp)
 
 ### Sound
 

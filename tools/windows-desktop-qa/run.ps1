@@ -155,7 +155,8 @@ try {
     if (-not $Devices) { $null = Step 'stream' {
       $env:HOST_VERSION = (Get-Item (Join-Path $bin 'MultitapHost.exe')).VersionInfo.ProductVersion
       & node (Join-Path $here 'client.mjs') $origin $control $Out | Write-Host
-      if ($LASTEXITCODE) { throw "client exit $LASTEXITCODE" }; 'see client.json'
+      # The Host keeps its last rows only: what it wrote up to a failure is taken now, not after the steps that follow.
+      if ($LASTEXITCODE) { $exit = $LASTEXITCODE; try { (Invoke-Host @{ action = 'logs' } 30) | ConvertTo-Json -Depth 8 | Set-Content (Join-Path $Out 'host-log-stream.json') -Encoding UTF8 } catch { "no Host log: $_" }; throw "client exit $exit" }; 'see client.json'
     } }
     # The update while somebody watches: the stream may stop for a moment and must come back by itself.
     if ($From) {

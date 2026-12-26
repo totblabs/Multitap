@@ -28,6 +28,14 @@ class WindowPresentation extends ChangeNotifier {
   bool sizeMoving = false;
   ValueChanged<bool>? onSizeMove;
 
+  /// desktop-switch-v1: the desktop whose remote window comes after this one,
+  /// or null while this is the only one open. Ctrl+Alt+Shift+Tab goes there
+  /// (the runner does it by itself), and so does the bar in full screen.
+  String? nextDesktop;
+
+  /// That switch led to this window: its picture takes the keyboard.
+  VoidCallback? onSwitchedTo;
+
   bool _maximizeOptIn = false;
 
   /// Remote views treat maximize as fullscreen, like remote desktop clients.
@@ -63,6 +71,18 @@ class WindowPresentation extends ChangeNotifier {
           event is Map &&
           event['type'] == 'restoredByUser') {
         onRestoredByUser?.call();
+      } else if (!_disposed &&
+          _active == _lease &&
+          event is Map &&
+          event['type'] == 'switchedTo') {
+        onSwitchedTo?.call();
+      } else if (!_disposed &&
+          _active == _lease &&
+          event is Map &&
+          event['type'] == 'nextDesktop') {
+        final name = event['name'];
+        nextDesktop = name is String && name.isNotEmpty ? name : null;
+        notifyListeners();
       } else if (!_disposed &&
           _active == _lease &&
           event is Map &&
@@ -103,6 +123,31 @@ class WindowPresentation extends ChangeNotifier {
     }
   }
 
+  /// The user is leaving this desktop: its window stays until the connection
+  /// is cleaned up, and the way to the next desktop passes it by meanwhile.
+  Future<void> leaving(bool value) async {
+    if (_disposed || _active != _lease) return;
+    try {
+      await _channel.invokeMethod<void>('leaving', value);
+    } on MissingPluginException {
+      // A preview has no native window.
+    } on PlatformException {
+      // Closed already.
+    }
+  }
+
+  /// Goes to [nextDesktop]'s window.
+  Future<void> goToNextDesktop() async {
+    if (_disposed || _active != _lease) return;
+    try {
+      await _channel.invokeMethod<void>('nextDesktop');
+    } on MissingPluginException {
+      // A preview has no native window.
+    } on PlatformException {
+      // Not a remote window of its own.
+    }
+  }
+
   Future<void> minimize() async {
     if (_disposed || _active != _lease) return;
     try {
@@ -117,6 +162,7 @@ class WindowPresentation extends ChangeNotifier {
     _disposed = true;
     onMaximizeRequested = null;
     onRestoredByUser = null;
+    onSwitchedTo = null;
     onSizeMove = null;
     unawaited(_subscription?.cancel());
     if (_active == _lease) {

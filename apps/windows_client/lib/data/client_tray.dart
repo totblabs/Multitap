@@ -2,6 +2,8 @@ import 'dart:async';
 
 import 'package:flutter/services.dart';
 import '../l10n/l10n.dart';
+import '../models/desktop_machine.dart';
+import 'session_windows.dart';
 
 /// The words of the client's notification-area notices (balloons).
 class TrayNotices {
@@ -39,19 +41,113 @@ abstract class ClientTray {
   void dispose();
 }
 
-class NativeClientTray implements ClientTray {
+/// One desktop in the tray icon's menu. [key] is its remote window's key: the
+/// menu marks a desktop whose window is open, and choosing it brings that
+/// window to the front without asking the app.
+class TrayDesktop {
+  const TrayDesktop({required this.id, required this.key, required this.name});
+  final String id, key, name;
+
+  Map<String, Object> toMap() => {'id': id, 'key': key, 'name': name};
+
+  @override
+  bool operator ==(Object other) =>
+      other is TrayDesktop &&
+      other.id == id &&
+      other.key == key &&
+      other.name == name;
+
+  @override
+  int get hashCode => Object.hash(id, key, name);
+}
+
+/// tray-desktops-v1: the tray icon's menu names the desktops of the signed-in
+/// account, so a connection starts there while the window rests.
+abstract interface class TrayDesktops {
+  /// [onChosen] runs with the id of a desktop chosen in the menu, once the
+  /// app's window is back on screen.
+  void attachDesktops(void Function(String desktopId) onChosen);
+
+  /// Replaces the menu's desktops; none while nobody is signed in.
+  Future<void> showDesktops(List<TrayDesktop> desktops);
+}
+
+/// As many desktops as the menu names (client_tray.h kMaxMenuDesktops).
+const trayDesktopLimit = 8;
+
+/// The desktops the menu names: favourites as the list has them, then the ones
+/// used last, then the rest of the list. Never the PC the app runs on, nor a
+/// PC nobody approved: neither can be connected to.
+List<TrayDesktop> trayDesktopsOf(Iterable<DesktopMachine> machines, Uri origin) {
+  final all = [
+    for (final machine in machines)
+      if (!machine.samePc &&
+          (machine.kind != MachineKind.pc || machine.localPcApproved) &&
+          machine.name.trim().isNotEmpty)
+        machine,
+  ];
+  final place = {for (final (index, machine) in all.indexed) machine: index};
+  int byUse(DesktopMachine a, DesktopMachine b) {
+    final first = a.organize.lastUsedAt, second = b.organize.lastUsedAt;
+    if (first != null && second != null && first != second) {
+      return second.compareTo(first);
+    }
+    if ((first == null) != (second == null)) return first == null ? 1 : -1;
+    return place[a]!.compareTo(place[b]!);
+  }
+
+  final rest = [
+    for (final machine in all)
+      if (!machine.organize.favorite) machine,
+  ]..sort(byUse);
+  return [
+    for (final machine in [
+      ...all.where((machine) => machine.organize.favorite),
+      ...rest,
+    ].take(trayDesktopLimit))
+      TrayDesktop(
+        id: machine.id,
+        key: SessionWindows.keyOf(origin, machine.id),
+        name: machine.name.trim(),
+      ),
+  ];
+}
+
+class NativeClientTray implements ClientTray, TrayDesktops {
   static const _channel = MethodChannel('multitap/tray');
   static const _window = MethodChannel('multitap/window');
   static int _next = 0, _active = 0;
   final int _lease = ++_next;
   bool _disposed = false;
+  void Function(String desktopId)? _onChosen;
+
+  @override
+  void attachDesktops(void Function(String desktopId) onChosen) =>
+      _onChosen = onChosen;
+
+  @override
+  Future<void> showDesktops(List<TrayDesktop> desktops) async {
+    if (_disposed || _active != _lease) return;
+    try {
+      await _channel.invokeMethod<void>('desktops', [
+        for (final desktop in desktops.take(trayDesktopLimit)) desktop.toMap(),
+      ]);
+    } on PlatformException {
+      // The menu then holds none: 열기 is still there.
+    } on MissingPluginException {
+      // No tray icon in this window.
+    }
+  }
 
   @override
   void attach(Future<void> Function() onHidden) {
     _active = _lease;
     _channel.setMethodCallHandler((call) async {
-      if (!_disposed && _active == _lease && call.method == 'hidden') {
-        await onHidden();
+      if (_disposed || _active != _lease) return;
+      if (call.method == 'hidden') await onHidden();
+      if (call.method == 'desktop') {
+        final id = call.arguments;
+        if (id is String && id.isNotEmpty) _onChosen?.call(id);
       }
     });
   }

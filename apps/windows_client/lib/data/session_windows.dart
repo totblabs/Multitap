@@ -405,7 +405,8 @@ class SessionWindows {
     return value == null ? null : SessionWindowLaunch.fromMap(value);
   }
 
-  static String _key(Uri origin, String desktopId) => '$origin|$desktopId';
+  /// Which remote window is the one of [desktopId] on the server [origin].
+  static String keyOf(Uri origin, String desktopId) => '$origin|$desktopId';
   static String _title(String name) =>
       '$name · ${l10n.streaming} · Multitap';
 
@@ -420,7 +421,7 @@ class SessionWindows {
   }) {
     final asked = _quiet(
       channel.invokeMethod<bool>('prepare', {
-        'key': _key(origin, desktopId),
+        'key': keyOf(origin, desktopId),
         'title': _title(name),
       }),
     );
@@ -452,7 +453,7 @@ class SessionWindows {
     // The runner makes one window at a time.
     await _preparing;
     final result = await channel.invokeMapMethod<Object?, Object?>('open', {
-      'key': _key(launch.origin, launch.desktopId),
+      'key': keyOf(launch.origin, launch.desktopId),
       'title': _title(launch.name),
       'payload': launch.toMap(),
     });
