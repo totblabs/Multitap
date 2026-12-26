@@ -18,7 +18,7 @@ jobs:
         run: |
           mkdir -p all/swap/host all/installer
           gh release download v1.2.112 --repo "$GITHUB_REPOSITORY" --pattern 'Multitap-Host-*.exe' --dir all/installer
-          mkdir -p all/swap/host; ls -R all
+          echo none > all/swap/host/none.txt
       - uses: actions/upload-artifact@v4
         with:
           name: files
