@@ -246,7 +246,8 @@ struct App {
   std::map<std::string, int> seen;
   std::vector<std::string> ended;
   std::vector<std::pair<UINT, POINT>> mouse;
-  std::string invented;  // presses and releases that only a movement told of
+  std::string invented;  // presses and releases that only a movement, or a pointer said to have left, told of
+  bool tracked = false;  // a leave was asked for
   bool held = false;     // what the picture last heard of the button
   int requests = 0, starts = 0;
   uint64_t longest = 0, last = 0;  // the longest time the window's thread did not come round
@@ -351,9 +352,16 @@ struct App {
         self->held = held;
       }
       // As Flutter's view does.
-      if (message == WM_LBUTTONDOWN) { SetCapture(hwnd); TRACKMOUSEEVENT track{sizeof(track), TME_LEAVE, hwnd, 0}; TrackMouseEvent(&track); self->drag->Arm(); }
+      if (message == WM_MOUSEMOVE && !self->tracked) { TRACKMOUSEEVENT track{sizeof(track), TME_LEAVE, hwnd, 0}; self->tracked = TrackMouseEvent(&track) != FALSE; }
+      if (message == WM_LBUTTONDOWN) { SetCapture(hwnd); self->drag->Arm(); }
       if (message == WM_LBUTTONUP) { ReleaseCapture(); self->drag->Disarm(); }
-      if (message == WM_MOUSELEAVE) self->saw("leave");
+      if (message == WM_MOUSELEAVE) {
+        // To Flutter the pointer is gone, its press with it: the next movement begins another one.
+        self->saw("leave");
+        self->tracked = false;
+        std::lock_guard lock(self->mutex);
+        if (std::exchange(self->held, false)) self->invented += "a leave; ";
+      }
     } else {
       if (message == DragOut::message) { self->drag->Finished(); return 0; }
       if (message == WM_TIMER && wparam == DragOut::timer) { self->drag->Tick(); return 0; }

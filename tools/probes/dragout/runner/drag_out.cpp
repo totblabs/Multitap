@@ -1,5 +1,8 @@
 #include "drag_out.h"
 #include <commctrl.h>
+#include <cstdarg>
+#include <cstdio>
+#include <share.h>
 #include <ole2.h>
 #include <windowsx.h>
 #include <algorithm>
@@ -32,6 +35,14 @@ bool PointerOutside() {
 }
 }  // namespace
 
+static void Dbg(const char* format, ...) {  // TEMPORARY-DEBUG
+  static FILE* file = _wfsopen(L"C:\\Users\\Public\\mt-debug-native.txt", L"a", 0x40);
+  if (!file) return;
+  SYSTEMTIME t; GetSystemTime(&t);
+  fprintf(file, "%02d:%02d:%02d.%03d ", t.wHour, t.wMinute, t.wSecond, t.wMilliseconds);
+  va_list args; va_start(args, format); vfprintf(file, format, args); va_end(args);
+  fputc('\n', file); fflush(file);
+}
 struct DragOut::Run {
   std::string id;
   HWND window = nullptr;
@@ -209,6 +220,7 @@ std::optional<DragOutEnd> DragOut::Start(const std::string& id, DragOutOffer off
 }
 
 void DragOut::Finished() {
+  Dbg("Finished running %d let_go %d over %d end %d", !!running_, running_ ? running_->let_go.load() : -1, running_ ? running_->over.load() : -1, running_ ? int(running_->end.load()) : -1);
   // The drag no longer has the mouse. A program that reads the files inside its drop may take long: another drag can begin meanwhile.
   if (running_ && (running_->let_go || running_->over)) {
     const auto run = std::exchange(running_, nullptr);
@@ -225,6 +237,7 @@ void DragOut::Finished() {
 }
 
 void DragOut::Returned(bool let_go, DragOutEnd end) {
+  Dbg("Returned let_go %d end %d held %d", let_go, int(end), ButtonHeld());
   // The view never saw what became of its button: OLE had the mouse.
   if (!let_go && ButtonHeld()) {
     SetCapture(view_);
@@ -276,8 +289,11 @@ WPARAM DragOut::Buttons(WPARAM wparam) {
 LRESULT CALLBACK DragOut::ViewProcedure(HWND view, UINT what, WPARAM wparam, LPARAM lparam, UINT_PTR, DWORD_PTR data) {
   auto* self = reinterpret_cast<DragOut*>(data);
   if (what == WM_MOUSEMOVE || what == WM_LBUTTONDOWN) self->last_ = lparam;
+  const auto raw = wparam;
   if (what == WM_LBUTTONDOWN || what == WM_LBUTTONDBLCLK) self->up_ = self->dragged_ = false;
   if (what == WM_MOUSEMOVE && self->dragged_) wparam = self->Buttons(wparam);
+  if (what >= WM_MOUSEFIRST && what <= WM_MOUSELAST || what == WM_MOUSELEAVE || what == WM_CAPTURECHANGED || (what >= 0x0245 && what <= 0x024F))
+    Dbg("msg %x raw %llx now %llx at %d,%d held %d up %d dragged %d running %d extra %llx capture %d", what, (unsigned long long)raw, (unsigned long long)wparam, GET_X_LPARAM(lparam), GET_Y_LPARAM(lparam), ButtonHeld(), self->up_, self->dragged_, !!self->running_, (unsigned long long)GetMessageExtraInfo(), GetCapture() == view);
   // The one Finished() told, and the real one, let go of as the drag ended.
   if (what == WM_LBUTTONUP && std::exchange(self->up_, true)) return 0;
   // To the view the button is still held in it: a pointer that "left" would end the press on the desktop too.
