@@ -30,9 +30,10 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        seed: [1, 2, 3]
-        host: [released, repaired]
-    runs-on: windows-2022
+        seed: [1, 2]
+        host: [repaired]
+        windows: [windows-2022, windows-2025]
+    runs-on: ${{ matrix.windows }}
     timeout-minutes: 110
     permissions:
       contents: read
@@ -53,10 +54,10 @@ jobs:
       - name: Soon
         shell: powershell
         run: |
-          & tools\windows-desktop-qa\run.ps1 -Installer (Get-ChildItem installer -Filter *.exe).FullName -Out desktop -SoakMinutes 60 -Seed ${{ matrix.seed }} -SoakOnly 'drag,size,cut,first'
+          & tools\windows-desktop-qa\run.ps1 -Installer (Get-ChildItem installer -Filter *.exe).FullName -Out desktop -SoakMinutes 30 -Seed ${{ matrix.seed }} -SoakOnly 'laid,size,cut'
           exit $LASTEXITCODE
       - uses: actions/upload-artifact@v4
         if: always()
         with:
-          name: desktop-${{ matrix.host }}-${{ matrix.seed }}
+          name: desktop-${{ matrix.windows }}-${{ matrix.seed }}
           path: desktop

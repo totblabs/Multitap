@@ -2,7 +2,7 @@
 // keeps count of (and, when asked, the bytes of) the pictures it is sent.
 //   node client.mjs|soak.mjs <origin> <control> <out folder> ...
 import { appendFileSync, readFileSync, rmSync, writeFileSync, existsSync } from 'node:fs';
-import { execFile } from 'node:child_process';
+import { execFile, spawn } from 'node:child_process';
 import { createRequire } from 'node:module';
 import { join } from 'node:path';
 
@@ -17,9 +17,19 @@ export const api = async (path, body) => {
 };
 export const state = async () => (await fetch(control + '/state')).json();
 export const act = name => fetch(`${control}/${name}`, { method: 'POST' });
-// A Host from 1.1.91 on reaches the windows of SYSTEM processes.
-const reachesSystem = () => process.env.HOST_VERSION.split('.').reduce((sum, n) => sum * 1000 + Number(n), 0) >= 1_001_091;
+const hostVersion = () => process.env.HOST_VERSION.split('.').reduce((sum, n) => sum * 1000 + Number(n), 0);
+// A Host from 1.1.91 on reaches the windows of SYSTEM processes; one from 1.1.108 on puts the layout of its stream back when Windows lays the displays out anew.
+const reachesSystem = () => hostVersion() >= 1_001_091;
+export const keepsLayout = () => hostVersion() >= 1_001_108;
 const task = name => new Promise((done, fail) => execFile('schtasks.exe', ['/run', '/tn', name], error => error ? fail(error) : done()));
+// Windows lays its displays out anew (layout.ps1), or with 'read' only says how they are; `line` gets each row as it comes.
+export const layout = (how, line = () => {}, limitMs = 20_000) => new Promise((done, fail) => {
+  const rows = [], run = spawn('powershell.exe', ['-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', join(import.meta.dirname, 'layout.ps1'), how, String(limitMs)], { stdio: ['ignore', 'pipe', 'pipe'], windowsHide: true }); let rest = '', errors = '';
+  run.stderr.on('data', data => { errors += data; }); run.stdout.on('data', data => { const parts = (rest + data).split(/\r?\n/); rest = parts.pop(); for (const part of parts.filter(Boolean)) { const row = JSON.parse(part); rows.push(row); line(row); } });
+  run.on('error', fail); run.on('close', code => code || !rows.length ? fail(Error(`layout.ps1 ${code}: ${errors.slice(-400)}`)) : done(rows));
+});
+export const displays = async () => (await layout('read'))[0].displays;
+const became = rows => { const set = rows.find(r => r.event === 'set'), end = rows.at(-1); return { set: set?.code, setMs: set?.ms, changed: end.changed, backMs: end.backMs, layouts: rows.filter(r => r.displays).map(r => [r.at, ...r.displays]) }; };
 // What screen.ps1 wrote down at the desktop.
 export const seen = () => existsSync(join(out, 'screen-events.txt')) ? readFileSync(join(out, 'screen-events.txt'), 'utf8').trim().split('\n').filter(Boolean).map(v => JSON.parse(v)) : [];
 export async function until(what, ms, test, every = 20) { const began = now(); for (;;) { const value = await test(); if (value) return { value, ms: Math.round(now() - began) }; if (now() - began > ms) throw Error(`${what}: not within ${ms} ms`); await sleep(every); } }
@@ -135,6 +145,18 @@ class Stream {
     const { resume } = this; if (!resume) throw Error('no resume token'); const from = now(); await act('cut'); await until('the socket to end', 5000, () => this.closed); this.closed = null; if (away) await sleep(away);
     const frames = this.frames, back = now(); await this.open(); await until('session.resumed', 5000, () => this.live() && this.resume !== resume); await until('a picture', 15_000, () => this.live() && this.frames > frames);
     const ms = Math.round(now() - (away ? back : from)); await this.pictures(20, 10_000); return ms;
+  }
+  // Windows lays its displays out anew by itself: the desktop's own display is on again beside the one this stream shows, or in its place.
+  // The Host puts the stream's layout back and the same connection goes on. A layout Windows does not know changes nothing: told, not judged.
+  async laidOut(how) {
+    const from = now(), told = became(await layout(how)); this.live(); if (!told.changed) return told; if (told.backMs === null) throw Error('the layout of the stream did not come back: ' + JSON.stringify(told));
+    const { longestGapMs } = this.rate(now() - from); await this.pictures(30, 20_000); return { ...told, longestGapMs, after: await this.click() };
+  }
+  // The same, and the stream ends `wait` ms after Windows changed the layout: the desktop must have its own displays again, those of `own`.
+  async endLaidOut(how, wait, own) {
+    let end; const told = became(await layout(how, row => { if (row.event === 'set') end = sleep(wait).then(() => this.stop()).then(closed => ({ closed }), error => ({ error })); }, 6000)), { closed, error } = await end; if (error) throw error;
+    let last; const { ms } = await until('the end of the stream', 25_000, async () => JSON.stringify(last = await displays()) === JSON.stringify(own), 250).catch(() => { throw Error(`the desktop is left with ${JSON.stringify(last)}, not ${JSON.stringify(own)}: ${JSON.stringify(told)}`); });
+    return { ...told, closed, ownAgainMs: ms };
   }
   // The F key and the left button go down at the desktop. letGo(): the person lets go, also while nothing passes it on.
   async hold() {
