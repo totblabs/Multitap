@@ -39,6 +39,7 @@ $buildCode = $LASTEXITCODE
 $buildFailures = @($buildLog -split "`n" | Where-Object { $_ -match '^FAILED: ' })
 "build: $($names.Count) targets, ninja exit $buildCode, $($buildFailures.Count) failed steps"
 if ($buildFailures.Count) { $buildFailures | ForEach-Object { "  $($_.Trim())" } }
+if ($buildCode) { $buildLog -split "`n" | Where-Object { $_.Trim() } | Select-Object -Last 25 | ForEach-Object { "  | $($_.Trim())" } }
 
 $scratch = Join-Path $root ('.artifacts\ct-' + [guid]::NewGuid().ToString('N').Substring(0, 12))
 $fixtures = Join-Path $scratch 'fixtures'
