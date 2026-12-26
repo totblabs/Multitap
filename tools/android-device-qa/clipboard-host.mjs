@@ -45,7 +45,7 @@ export class ClipboardHost {
       return;
     }
     if (m.type === 'clipboard.item.ack' && m.requestId === this.pushed) { this.send({ type: 'clipboard.commit', requestId: m.requestId }); return; }
-    if (m.type === 'clipboard.chunk.ack' && m.requestId === this.pushed) return;
+    if (m.type === 'clipboard.chunk.ack') return; // (a picture's, or a file's that has ended)
     if (m.type === 'clipboard.applied' || m.type === 'clipboard.complete' || m.type === 'clipboard.watch') return;
     const one = this.waiting.get(m.requestId); if (one) one.take(m); else this.say('clipboard', m.type, m.reason ?? '');
   }
@@ -84,11 +84,12 @@ export class ClipboardHost {
     const file = this.offers.get(offerId)?.[index]; if (!file) { this.send({ type: 'clipboard.error', requestId, reason: 'clipboard_offer_expired' }); this.next(); return; }
     this.serving = { id: requestId, index, bytes: file.bytes, at: offset, from: offset, written: offset }; this.pump();
   }
-  // At most four pieces on their way.
+  // At most four pieces on their way. The end follows the last piece at once, as from a Host: the app acknowledges every few pieces
+  // only, so the last ones never are.
   pump() {
     const s = this.serving, piece = 45000;
     while (s.at < s.bytes.length && s.at - s.written < piece * 4) { const end = Math.min(s.bytes.length, s.at + piece); this.send({ type: 'clipboard.chunk', requestId: s.id, index: s.index, offset: s.at, data: s.bytes.subarray(s.at, end).toString('base64') }); s.at = end; }
-    if (s.written === s.bytes.length) { this.serving = null; this.send({ type: 'clipboard.item.end', requestId: s.id, index: s.index, sha256: createHash('sha256').update(s.bytes.subarray(s.from)).digest('hex') }); this.next(); }
+    if (s.at === s.bytes.length) { this.serving = null; this.send({ type: 'clipboard.item.end', requestId: s.id, index: s.index, sha256: createHash('sha256').update(s.bytes.subarray(s.from)).digest('hex') }); this.next(); }
   }
   async drop({ requestId, x, y }) {
     const row = { x, y, items: [], result: null }, from = performance.now(); this.drops.push(row); this.say('files dropped at', x, y);
