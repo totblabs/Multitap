@@ -129,6 +129,9 @@ try {
     if ($configExit -ne 0 -and [IO.File]::ReadAllText($configLog) -notmatch 'Unable to find suitable Visual Studio toolchain') { throw "Unexpected Flutter configuration failure. See $configLog" }
     $defines = [regex]::Match($config, '"DART_DEFINES=([^"\r\n]*)"').Groups[1].Value
     $assemble = @('assemble','--no-version-check','--output=build','-dTargetPlatform=windows-x64','-dTrackWidgetCreation=true','-dBuildMode=release','-dTargetFile=lib/main.dart','-dTreeShakeIcons=true','-dDartObfuscation=false',"-dBuildName=$BuildName","-dBuildNumber=$BuildNumber","--DartDefines=$defines",'release_bundle_windows-x64_assets')
+    # What a "flutter test" of this checkout left there is not this build's: the install step below copies the whole folder.
+    $assetsOfTests = Join-Path $app 'build/native_assets/windows'
+    if (Test-Path -LiteralPath $assetsOfTests) { Get-ChildItem -LiteralPath $assetsOfTests -Force | Remove-Item -Recurse -Force }
     Invoke-LoggedNative $flutter $assemble "$logPrefix-flutter-assemble.log" | Out-Null
     Invoke-LoggedNative $cmake @('-S','windows','-B',$build,'-G','Ninja','-DCMAKE_BUILD_TYPE=Release',"-DCMAKE_MAKE_PROGRAM=$ninja","-DCMAKE_INSTALL_PREFIX=$bundle","-DMULTITAP_WINDOWS_VARIANT=$Variant") "$logPrefix-cmake-configure.log" | Out-Null
     Invoke-LoggedNative $cmake @('--build',$build,'--target','Multitap','--parallel',[string]$Parallel) "$logPrefix-cmake-build.log" | Out-Null
