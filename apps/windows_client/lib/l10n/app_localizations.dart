@@ -20325,6 +20325,18 @@ abstract class AppLocalizations {
   /// **'목록에 없는 데스크톱이에요'**
   String get shortcutNotListed;
 
+  /// No description provided for @otherDesktop.
+  ///
+  /// In ko, this message translates to:
+  /// **'다른 데스크톱'**
+  String get otherDesktop;
+
+  /// No description provided for @chooseToSwitch.
+  ///
+  /// In ko, this message translates to:
+  /// **'골라서 바로 연결'**
+  String get chooseToSwitch;
+
   /// No description provided for @connectionEndsForNext.
   ///
   /// In ko, this message translates to:

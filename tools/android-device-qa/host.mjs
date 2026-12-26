@@ -1,4 +1,4 @@
-// The real broker code with one made-up desktop and a stand-in Host that streams a test picture in the size the
+// The real broker code with a made-up desktop (and one that is off) and a stand-in Host that streams a test picture in the size the
 // app asks for, for the Android app on an emulator (run.mjs). Memory database and a throwaway account.
 //   node host.mjs <folder for the clips> <public origin> [port] [control port] [UDP port]
 // SERVER_CLOCK_BEHIND=<hours> with node --import clock.mjs: this server's clock is behind the machine's.
@@ -41,9 +41,10 @@ function clipOf(width, height) {
 const state = { version: VERSION, frames: 0, keyRequests: 0, starts: 0, stops: 0, resets: 0, inputs: {}, taps: [], text: [], lastInputAt: null, streaming: false, source: null, encoded: null, resizes: [], sessions: 0, cuts: 0, path: 'websocket', udp: null, restarts: [], drops: [] };
 
 const store = new Store(':memory:'), machineUuid = randomUUID();
-store.syncProxmox([{ node: 'synthetic', vmid: 60000, name: 'Probe desktop', status: 'running', machineUuid }], 'synthetic');
+store.syncProxmox([{ node: 'synthetic', vmid: 60000, name: 'Probe desktop', status: 'running', machineUuid },
+  { node: 'synthetic', vmid: 60001, name: 'Second desktop', status: 'stopped', machineUuid: randomUUID() }], 'synthetic');
 store.addUser({ name: 'probe', passwordHash: await hashPassword('Probe-desk-1280') });
-store.assign('probe', 'pve-60000');
+store.assign('probe', 'pve-60000'); store.assign('probe', 'pve-60001');
 // Files may go to the desktop and come from it; no text, so neither clipboard is looked at.
 store.updateAssignmentPolicy('probe', 'pve-60000', { clipboardPolicy: { textToRemote: false, textToLocal: false, filesToRemote: true, filesToLocal: true } }, 'synthetic');
 const hostToken = newToken(), enrollment = tokenHash(newToken());

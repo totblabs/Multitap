@@ -160,11 +160,26 @@ async function drop(x, y, ...names) {
 
 // home-shortcuts-v1, the way a person does it: the phone's own home screen and list of apps.
 const named = name => nodes().filter(n => n.label.split(' | ').includes(name)).sort((a, b) => a.w * a.h - b.w * b.h)[0];
-async function hold() {
-  sh('input', 'keyevent', '3'); await sleep(1500); sh('input', 'swipe', '540', '1900', '540', '500', '300');
-  let icon = null;
-  for (let looks = 0; !icon; looks++) { if (looks > 10) throw Error('Multitap is not in the list of apps'); await sleep(900); icon = named('Multitap'); if (!icon && looks > 2) sh('input', 'swipe', '540', '1700', '540', '900', '300'); }
-  sh('input', 'swipe', icon.x, icon.y, icon.x, icon.y, '900');
+// The app's icon is held until its menu names the desktop: on the home screen where the launcher put it there by itself (Android 14 and
+// later), else in the list of apps. A launcher that was still moving takes a hold for something else, so it is done up to three times;
+// how often, and what each hold showed, is in the result.
+async function hold(name) {
+  for (let tries = 1; ; tries++) {
+    sh('input', 'keyevent', '3'); await sleep(2500);
+    let icon = tries === 2 ? null : named('Multitap'); const where = icon ? 'home' : 'apps';
+    if (!icon) sh('input', 'swipe', '540', '1400', '540', '200', '250');
+    for (let looks = 0; !icon; looks++) { if (looks > 10) throw Error('Multitap is not in the list of apps'); await sleep(1500); icon = named('Multitap'); if (!icon && looks > 2) sh('input', 'swipe', '540', '1700', '540', '900', '300'); }
+    sh('input', 'swipe', icon.x, icon.y, icon.x, icon.y, '1200');
+    for (const until = Date.now() + 8000; Date.now() < until;) { const item = named(name); if (item) return { item, tries, where }; await sleep(300); }
+    writeFileSync(join(out, `shortcut-hold-${tries}.png`), adb('exec-out', 'screencap', '-p'));
+    if (tries === 3) throw Error(`no ${name} in the menu of the icon (${where})`);
+  }
+}
+// ⋯ on the card of the desktop that can be connected to: its name is a tooltip, which the dump does not have.
+async function manage() {
+  const { value: stream } = await see(/^Stream$/);
+  const { value: more } = await until('⋯ on the card', 10_000, () => nodes().filter(n => n.enabled && !n.label && n.kind === 'android.widget.Button' && n.y < stream.y && n.w < 200).sort((a, b) => b.y - a.y || b.x - a.x)[0]);
+  tap(more.x, more.y);
 }
 async function homeIcon(name) {
   sh('input', 'keyevent', '3'); await sleep(1500);
@@ -175,6 +190,17 @@ async function homeIcon(name) {
 async function asked() {
   const { ms } = await see(/^Connect to Probe desktop/, 30_000);
   const { value: no } = await until('the Cancel button in the question', 10_000, () => nodes().filter(n => n.enabled && /^Cancel$/.test(n.label)).at(-1)); tap(no.x, no.y); await see(/^Stream$/); return ms;
+}
+
+async function fromTheIcon() {
+  const { item, ...held } = await hold('Probe desktop'), seen = { held };
+  writeFileSync(join(out, 'shortcut-menu.png'), adb('exec-out', 'screencap', '-p')); tap(item.x, item.y); seen.menuMs = await asked();
+  await manage(); await press(/^Add to Home screen$/); await until("Android's own question", 15_000, () => !front());
+  writeFileSync(join(out, 'shortcut-pin.png'), adb('exec-out', 'screencap', '-p')); await press(/^add (automatically|to home screen)$/i);
+  await until('the app again', 15_000, () => { if (front()) return true; const p = sh('dumpsys', 'shortcut'); return /\bPin\b/.test(p.split(app).slice(1).join('')); });
+  const told = sh('dumpsys', 'shortcut'); if (told.includes('10.0.2.2')) throw Error("the server's address is in what the launcher can read");
+  const icon = await homeIcon('Probe desktop'); writeFileSync(join(out, 'shortcut-home.png'), adb('exec-out', 'screencap', '-p')); tap(icon.x, icon.y);
+  return { ...seen, page: icon.page, homeMs: await asked() };
 }
 
 const steps = {
@@ -207,15 +233,8 @@ const steps = {
   // The desktop in the menu of the app's icon, then on the home screen by itself.
   async shortcut() {
     if (!since('1.1.68')) return 'from 1.1.68';
-    const seen = {}; await hold();
-    const { value: item } = await until('the desktop in the menu of the icon', 10_000, () => named('Probe desktop'));
-    writeFileSync(join(out, 'shortcut-menu.png'), adb('exec-out', 'screencap', '-p')); tap(item.x, item.y); seen.menuMs = await asked();
-    await press(/^Manage desktop/); await press(/^Add to Home screen$/); await until("Android's own question", 15_000, () => !front());
-    writeFileSync(join(out, 'shortcut-pin.png'), adb('exec-out', 'screencap', '-p')); await press(/^add (automatically|to home screen)$/i);
-    await until('the app again', 15_000, () => { if (front()) return true; const p = sh('dumpsys', 'shortcut'); return /\bPin\b/.test(p.split(app).slice(1).join('')); });
-    const told = sh('dumpsys', 'shortcut'); if (told.includes('10.0.2.2')) throw Error("the server's address is in what the launcher can read");
-    const icon = await homeIcon('Probe desktop'); writeFileSync(join(out, 'shortcut-home.png'), adb('exec-out', 'screencap', '-p')); tap(icon.x, icon.y);
-    return { ...seen, page: icon.page, homeMs: await asked() };
+    // Whatever stops it, the steps after it find the app in front.
+    try { return await fromTheIcon(); } finally { if (!front()) start(); }
   },
   connect,
   async touch() {
@@ -259,6 +278,18 @@ const steps = {
     } finally { await act('move'); }
     return { ...seen, ...await moving('still open', 15_000) };
   },
+  // The desktops beside this one, in the session menu: one question to leave, then what the other one needs (it is off).
+  async others() {
+    if (!since('1.1.68')) return 'from 1.1.68';
+    const { stops } = await state(); await act('hold');
+    try {
+      await press(/^Open menu/); await press(/^Another desktop/); await see(/^Second desktop/); writeFileSync(join(out, 'others.png'), adb('exec-out', 'screencap', '-p'));
+      await press(/^Second desktop/); await see(/^Connect to Second desktop/); writeFileSync(join(out, 'others-question.png'), adb('exec-out', 'screencap', '-p')); await press(/^Disconnect and connect$/);
+      await see(/^Start the /);
+    } finally { await act('move'); }
+    const { value: no } = await until('the Cancel button in the question', 10_000, () => nodes().filter(n => n.enabled && /^Cancel$/.test(n.label)).at(-1)); tap(no.x, no.y);
+    const { ms } = await until('the end of the first one at the Host', 10_000, async () => (await state()).stops > stops); return { endedMs: ms, ...await connect() };
+  },
   async udp() { const { ms } = await until('video on UDP', 15_000, async () => { const s = await state(); return s.path === 'udp' && s.udp.feedbacks > 5; }); return { ms, ...await moving('on UDP', 5000), udp: (await state()).udp }; },
   async loss() {
     const before = (await state()).udp; path('loss', '2%', 'delay', '4ms', '1ms'); const seen = await watch(15_000); path('delay', '0ms'); const after = (await state()).udp;
@@ -285,6 +316,16 @@ const steps = {
     const { starts, frames } = await state(); await act('refuse'); await act('cut'); await sleep(6000); await act('accept'); const at = Date.now();
     const p = await moving('after 6 s without a server', 25_000, () => true, 25_000); const after = await state();
     if (after.starts !== starts && since('1.1.51')) throw Error('a new session instead of the same one'); return { ...p, backAfterMs: Date.now() - at, sameSession: after.starts === starts, frames: after.frames - frames };
+  },
+  // Wi-Fi goes, the desktop goes on over mobile data, and Wi-Fi comes back (mobile data then rests after its own while).
+  async handover() {
+    const { starts } = await state(), seen = {}, wifi = async on => {
+      sh('svc', 'wifi', on ? 'enable' : 'disable'); const w = await watch(on ? 45_000 : 12_000), said = sh('dumpsys', 'connectivity'), id = said.match(/Active default network: (\w+)/)?.[1];
+      return { stoodMs: w.stoodMs, looks: w.looks, unread: w.unread, over: said.split('\n').find(l => l.includes('NetworkAgentInfo') && l.includes(id))?.match(/Transports: (\w+)/)?.[1] ?? id, path: (await state()).path };
+    };
+    try { seen.withoutWifi = await wifi(false); } finally { seen.wifiAgain = await wifi(true); }
+    const p = await moving('after both', 15_000); if ((await state()).starts !== starts) throw Error('a new session instead of the same one: ' + JSON.stringify(seen));
+    if (Math.max(seen.withoutWifi.stoodMs, seen.wifiAgain.stoodMs) > 5000) throw Error('the picture stood still: ' + JSON.stringify(seen)); return { ...seen, ...p };
   },
   // restart-resume-v1: the server is told to stop, and another one starts 3 s later.
   async serverRestart() {

@@ -1859,6 +1859,8 @@ class _AndroidHomeState extends State<AndroidHome> with WidgetsBindingObserver {
       if (mounted && _refreshAgain && !_streaming) {
         _refreshAgain = false;
         unawaited(_refresh(quiet: true));
+      } else {
+        _openNext();
       }
     }
   }
@@ -2211,6 +2213,7 @@ class _AndroidHomeState extends State<AndroidHome> with WidgetsBindingObserver {
       _busy = false;
       _error = pcLoginTerminalMessage(code);
     });
+    _offerShortcuts();
     if (api != null) {
       unawaited(
         api
@@ -2302,6 +2305,7 @@ class _AndroidHomeState extends State<AndroidHome> with WidgetsBindingObserver {
       _flows.clear();
       _error = l10n.signHasExpiredSignAgain;
     });
+    _offerShortcuts();
     _syncTicker();
     _stopUpdateChecks();
     await _restoreSavedLogin();
@@ -2629,6 +2633,8 @@ class _AndroidHomeState extends State<AndroidHome> with WidgetsBindingObserver {
       _busy = true;
       _signingOut = true;
     });
+    // At once, not after the server's answer: it may not come.
+    _offerShortcuts();
     _syncTicker();
     _stopUpdateChecks();
     _stopKeeping();
@@ -2818,10 +2824,60 @@ class _AndroidHomeState extends State<AndroidHome> with WidgetsBindingObserver {
   /// away nothing kept it current), for at most [_shortcutWait].
   Timer? _shortcutRead;
   static const _shortcutWait = Duration(seconds: 3);
-  final _remote = AndroidRemoteHandle();
+  late final _remote = AndroidRemoteHandle(
+    others: _others,
+    listed: _revision,
+    read: () => unawaited(_refresh(quiet: true)),
+    choose: (id) {
+      final desktop = _find(id);
+      if (desktop != null) unawaited(_leaveFor(desktop, source: 6));
+    },
+  );
 
-  /// Agreed to while another desktop was open: it opens once that is closed.
-  String? _nextDesktop;
+  /// 다른 데스크톱 in the menu of an open desktop.
+  List<AndroidOtherDesktop> _others(String desktopId) {
+    final origin = _origin;
+    if (origin == null || _session == null) return const [];
+    final machines = [for (final desktop in _desktops) _machine(desktop)];
+    final phases = {
+      for (final machine in machines) machine.id: _readiness(machine),
+    };
+    return [
+      for (final desktop in trayDesktopsOf(
+        machines,
+        origin,
+        limit: machines.length,
+      ))
+        if (desktop.id != desktopId)
+          (
+            id: desktop.id,
+            name: desktop.name,
+            state: switch (phases[desktop.id]!) {
+              DesktopReadiness(phase: TilePhase.ready) => null,
+              final state when _opens(state) => state.chip,
+              final state => state.headline,
+            },
+            opens: _opens(phases[desktop.id]!),
+          ),
+    ];
+  }
+
+  /// Whether leaving another desktop for this one leads on: it connects, or
+  /// 켜기 asks. What the others need is on their cards in the list.
+  static bool _opens(DesktopReadiness readiness) =>
+      readiness.phase == TilePhase.ready || readiness.phase == TilePhase.off;
+
+  /// Agreed to while another desktop was open ([at]): it opens once that is
+  /// closed and the list was read again.
+  ({String id, BrokerSession session, DateTime at})? _nextDesktop;
+
+  /// The view of the desktop opened last is gone from the screen. It stays
+  /// until its way out was drawn, and only then gives back what the phone has
+  /// once: the system bars, the screen's turning, the network's signals.
+  Future<void>? _viewGone;
+
+  /// How long after its yes a desktop still opens without another question.
+  static const _nextWait = Duration(seconds: 30);
 
   void _shortcutsChanged() {
     if (mounted) setState(() {});
@@ -2843,7 +2899,7 @@ class _AndroidHomeState extends State<AndroidHome> with WidgetsBindingObserver {
         _changingPassword == session) {
       return;
     }
-    if (!read && !_streaming) {
+    if (!read) {
       _shortcutRead ??= Timer(
         _shortcutWait,
         () => _shortcutChosen(read: true),
@@ -2881,24 +2937,45 @@ class _AndroidHomeState extends State<AndroidHome> with WidgetsBindingObserver {
 
   /// Another desktop is on screen: one question covers leaving it and opening
   /// this one. The one on screen is simply back in front.
-  Future<void> _leaveFor(BrokerDesktop desktop) async {
-    if (_openingDesktop == desktop.id) return;
+  Future<void> _leaveFor(BrokerDesktop desktop, {int source = 5}) async {
+    final session = _session;
+    if (_openingDesktop == desktop.id || session == null) return;
+    final readiness = _readiness(_machine(desktop));
+    if (!_opens(readiness)) {
+      return _notice('${desktop.name}: ${readiness.headline}');
+    }
     final asked = await _remote.leaveFor(
       desktop.name,
-      () => _nextDesktop = desktop.id,
+      () => _nextDesktop = (
+        id: desktop.id,
+        session: session,
+        at: widget.clock(),
+      ),
+      source: source,
     );
     if (asked != true && mounted) {
       _notice(asked == null ? l10n.anotherConnectionOpening : l10n.trayCloseFirst);
     }
   }
 
-  /// The view of the desktop before it is gone and the list was read again.
+  /// Called as the desktop before is closed and as each reading of the list
+  /// ends: the agreed one opens by what a reading after the close said. Not
+  /// while nobody looks: as [_advanceFlows], nothing opens by itself later.
   void _openNext() {
     final next = _nextDesktop;
+    if (next == null) return;
+    if (!mounted || _session != next.session || !_foreground) {
+      _nextDesktop = null;
+      return;
+    }
+    if (_openingDesktop != null || _refreshing) return;
     _nextDesktop = null;
-    final desktop = next == null || !mounted ? null : _find(next);
-    if (desktop == null || _session == null) return;
-    if (_readiness(_machine(desktop)).phase == TilePhase.ready) {
+    final desktop = _find(next.id);
+    if (desktop == null) return _notice(l10n.shortcutNotListed);
+    if (!_streamConnectPromptOpen &&
+        ModalRoute.of(context)?.isCurrent != false &&
+        widget.clock().difference(next.at) < _nextWait &&
+        _readiness(_machine(desktop)).phase == TilePhase.ready) {
       unawaited(_requestStreamConnect(desktop, agreed: true));
     } else {
       _openChosen(desktop);
@@ -3439,6 +3516,8 @@ class _AndroidHomeState extends State<AndroidHome> with WidgetsBindingObserver {
         }
       }
       if (!mounted || !current()) return;
+      await _viewGone;
+      if (!mounted || !current()) return;
       final remoteRoute = MaterialPageRoute<void>(
         builder: (_) => AndroidRemoteView(
           onAuthenticationEnded: (code) => _retireAuthentication(session, code),
@@ -3530,6 +3609,7 @@ class _AndroidHomeState extends State<AndroidHome> with WidgetsBindingObserver {
         ),
       );
       _remoteRoute = remoteRoute;
+      _viewGone = remoteRoute.completed;
       step(24);
       await Navigator.of(context).push(remoteRoute);
       if (_remoteRoute == remoteRoute) _remoteRoute = null;
