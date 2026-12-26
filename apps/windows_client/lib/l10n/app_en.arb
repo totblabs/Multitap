@@ -3361,5 +3361,9 @@
   "saveAfterSending": "You can get them once sending is done",
   "trayCloseFirst": "Close the open window, then choose again",
   "nextDesktop": "Next desktop",
-  "nextDesktopNamed": "Next desktop: {name}"
+  "nextDesktopNamed": "Next desktop: {name}",
+  "addToHomeScreen": "Add to Home screen",
+  "couldntAddToHomeScreen": "Couldn’t add it to the Home screen",
+  "shortcutNotListed": "That desktop isn’t in your list",
+  "connectionEndsForNext": "The connection to {name} ends."
 }

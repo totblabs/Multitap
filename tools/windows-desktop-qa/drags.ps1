@@ -229,9 +229,10 @@ function Front-Desktop([string]$title, [string]$when) {
 function Chord-There { In-Second { [Probe.Keys]::Chord(9, @(17, 18, 16)) } }
 function Second-Keys { [int](Second-Says).inputs.key }
 # F24 held at the PC is down on the real desktop (and the other one hears nothing), or the other one hears it (and here it stays up).
-function Need-Keyboard([switch]$Second, [string]$when) {
-  $had = Second-Keys; $null = In-Second { [Probe.Keys]::Hold(135, $true) }; Start-Sleep -Milliseconds 400; $here = [bool]([Probe.Held]::GetAsyncKeyState(135) -band 0x8000); $null = In-Second { [Probe.Keys]::Hold(135, $false) }; Start-Sleep -Milliseconds 300
-  $there = (Second-Keys) - $had; if ($here -eq [bool]$Second -or ($there -gt 0) -ne [bool]$Second) { throw "$when`: the key was $(if (-not $here) { 'not ' })down on the first desktop and the second one heard $there" }
+# (Not named Second: In-Second counts its steps in $second.)
+function Need-Keyboard([switch]$OnTwo, [string]$when) {
+  $had = Second-Keys; $null = In-Second { [Probe.Keys]::Hold(135, $true) }; Start-Sleep -Milliseconds 400; $onOne = [bool]([Probe.Held]::GetAsyncKeyState(135) -band 0x8000); $null = In-Second { [Probe.Keys]::Hold(135, $false) }; Start-Sleep -Milliseconds 300
+  $more = (Second-Keys) - $had; if ($onOne -eq [bool]$OnTwo -or ($more -gt 0) -ne [bool]$OnTwo) { throw "$when`: the key was $(if (-not $onOne) { 'not ' })down on the first desktop and the second one heard $more" }
 }
 function Need-KeysUp([string]$when) {
   $down = @(17, 18, 16, 9, 135 | Where-Object { [Probe.Held]::GetAsyncKeyState($_) -band 0x8000 }); if ($down.Count) { throw "$when`: down on the first desktop: $($down -join ', ')" }
@@ -242,7 +243,7 @@ if ($next) { Drag-Step 'nextList' {
   $null = In-Second { foreach ($id in App-Ids) { foreach ($v in [ProbeView]::Windows($id)) { if ($v.Value -eq 'Multitap') { [void][ProbeView]::ShowWindow($v.Key, 9); [void][ProbeView]::SetForegroundWindow($v.Key) } } }; Start-Sleep 1 }
   $said = [ordered]@{}; $null = Front-Desktop 'Multitap' 'the list'
   $null = Chord-There; $said.toDesktopMs = Front-Desktop 'Probe desktop' 'from the list'; Need-Keyboard -when 'from the list'; Need-KeysUp 'from the list'
-  $null = Chord-There; $said.toListMs = Front-Desktop 'Multitap' 'to the list'; $null = In-Second { [Probe.Keys]::Hold(135, $true) }; Start-Sleep -Milliseconds 400; $here = [bool]([Probe.Held]::GetAsyncKeyState(135) -band 0x8000); $null = In-Second { [Probe.Keys]::Hold(135, $false) }; if ($here) { throw 'a key at the list went to the desktop' }; Need-KeysUp 'at the list'
+  $null = Chord-There; $said.toListMs = Front-Desktop 'Multitap' 'to the list'; $null = In-Second { [Probe.Keys]::Hold(135, $true) }; Start-Sleep -Milliseconds 400; $onOne = [bool]([Probe.Held]::GetAsyncKeyState(135) -band 0x8000); $null = In-Second { [Probe.Keys]::Hold(135, $false) }; if ($onOne) { throw 'a key at the list went to the desktop' }; Need-KeysUp 'at the list'
   $null = Chord-There; $said.backMs = Front-Desktop 'Probe desktop' 'back from the list'; Need-Keyboard -when 'back from the list'; Need-KeysUp 'back from the list'
   $null = In-Second { foreach ($id in App-Ids) { foreach ($v in [ProbeView]::Windows($id)) { if ($v.Value -eq 'Multitap') { [void][ProbeView]::ShowWindow($v.Key, 7) } } } }; $said
 } }
@@ -285,9 +286,9 @@ if ($drags) { Drag-Step 'dragFromSecond' {
 } }
 if ($next) { Drag-Step 'nextDesktop' {
   Need-Both; $null = In-Second { Click 1280 760; Start-Sleep -Milliseconds 600 }; $said = [ordered]@{}
-  $null = Front-Desktop 'Second desktop' 'after a click'; Need-Keyboard -Second -when 'after a click'
+  $null = Front-Desktop 'Second desktop' 'after a click'; Need-Keyboard -OnTwo -when 'after a click'
   $null = Chord-There; $said.firstMs = Front-Desktop 'Probe desktop' 'after the keys'; Need-Keyboard -when 'after the keys'; Need-KeysUp 'after the keys'; Save-Screen 'next-first'
-  $null = Chord-There; $said.secondMs = Front-Desktop 'Second desktop' 'after the keys again'; Need-Keyboard -Second -when 'after the keys again'; Need-KeysUp 'after the keys again'
+  $null = Chord-There; $said.secondMs = Front-Desktop 'Second desktop' 'after the keys again'; Need-Keyboard -OnTwo -when 'after the keys again'; Need-KeysUp 'after the keys again'
   # The three held down, Tab twice, and a third time as fast as a hand can: round two windows, that ends at the first one.
   $null = In-Second { foreach ($k in 17, 18, 16) { [Probe.Keys]::Hold($k, $true) }; foreach ($pause in 400, 60, 0) { [Probe.Keys]::Hold(9, $true); Start-Sleep -Milliseconds 40; [Probe.Keys]::Hold(9, $false); Start-Sleep -Milliseconds $pause }; foreach ($k in 16, 18, 17) { [Probe.Keys]::Hold($k, $false) } }
   Start-Sleep 1; $null = Front-Desktop 'Probe desktop' 'after three Tabs'; Need-Keyboard -when 'after three Tabs'; Need-KeysUp 'after three Tabs'
@@ -299,10 +300,10 @@ if ($next) { Drag-Step 'nextDesktop' {
   $null = Chord-There; $said.freeMs = Front-Desktop 'Probe desktop' 'without the keyboard'; Need-Keyboard -when 'without the keyboard'; Need-KeysUp 'without the keyboard'
   # Alt down last and up last: Windows takes an Alt alone for the way into a window's menu.
   $null = In-Second { [Probe.Keys]::Chord(123, @(17, 18, 16)); Start-Sleep 1; foreach ($k in 17, 16, 18, 9) { [Probe.Keys]::Hold($k, $true) }; foreach ($k in 9, 16, 17, 18) { [Probe.Keys]::Hold($k, $false) } }
-  $said.altLastMs = Front-Desktop 'Second desktop' 'with Alt last'; Need-Keyboard -Second -when 'with Alt last'; Need-KeysUp 'with Alt last'
+  $said.altLastMs = Front-Desktop 'Second desktop' 'with Alt last'; Need-Keyboard -OnTwo -when 'with Alt last'; Need-KeysUp 'with Alt last'
   # From full screen and back into it.
-  $null = In-Second { $w = [ProbeView]::GetForegroundWindow(); [void][ProbeView]::ShowWindow($w, 3); Start-Sleep 4; Save-Screen 'next-full' }; $null = Chord-There; $said.fromFullMs = Front-Desktop 'Probe desktop' 'from full screen'; Need-Keyboard -when 'from full screen'
-  $null = Chord-There; $said.toFullMs = Front-Desktop 'Second desktop' 'back in full screen'; Need-Keyboard -Second -when 'back in full screen'
+  $null = In-Second { $w = [ProbeView]::GetForegroundWindow(); [void][ProbeView]::ShowWindow($w, 3); Start-Sleep 4 }; Save-Screen 'next-full'; $null = Chord-There; $said.fromFullMs = Front-Desktop 'Probe desktop' 'from full screen'; Need-Keyboard -when 'from full screen'
+  $null = Chord-There; $said.toFullMs = Front-Desktop 'Second desktop' 'back in full screen'; Need-Keyboard -OnTwo -when 'back in full screen'
   if (-not (In-Second { [ProbeView]::FullScreen([ProbeView]::GetForegroundWindow()) })) { throw 'full screen was left by the switch' }; $null = In-Second { [Probe.Keys]::Chord(123, @(17, 18, 16)); Start-Sleep 2 }; Need-KeysUp 'at the end'; $said
 } }
 Drag-Step 'dragEnd' {

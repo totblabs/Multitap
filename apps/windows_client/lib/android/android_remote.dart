@@ -104,6 +104,17 @@ class _SessionTouchContacts implements AndroidTouchContacts {
   }
 }
 
+/// What the desktop list asks of the remote view that is over it.
+class AndroidRemoteHandle {
+  Future<bool> Function(String next, VoidCallback leaving)? _leave;
+
+  /// Asks once whether to leave this desktop for [next]; at a yes [leaving]
+  /// runs and the view closes. False: it could not ask, something else is
+  /// open over it. Null: no remote view.
+  Future<bool?> leaveFor(String next, VoidCallback leaving) async =>
+      await _leave?.call(next, leaving);
+}
+
 /// Android presentation; authorization, epochs and relay framing stay in
 /// RemoteSession. The picture fills the screen (outside a display cutout);
 /// fingers drive the remote mouse through [AndroidTouchInput], the phone
@@ -148,7 +159,11 @@ class AndroidRemoteView extends StatefulWidget {
     this.awaitHostReturn,
     this.onAuthenticationEnded,
     this.onBrokerNotices,
+    this.handle,
   });
+
+  /// How the desktop list reaches this view.
+  final AndroidRemoteHandle? handle;
 
   /// notice-v1 (android_notices.dart): the broker said on this stream's
   /// control socket that the account has notices to read.
@@ -544,6 +559,7 @@ class _AndroidRemoteViewState extends State<AndroidRemoteView>
       _mouseSideButton,
     );
     WidgetsBinding.instance.addObserver(this);
+    widget.handle?._leave = _leaveFor;
     widget.share?.addListener(_shareChanged);
     // Where Android's folder picker cannot open: this app's own folder list.
     _driveFiles.chooser = _chooseFolder;
@@ -4761,8 +4777,14 @@ class _AndroidRemoteViewState extends State<AndroidRemoteView>
   }
 
   /// [source]: who asked (the record of a view that closed, [_step] 30):
-  /// 1 Back, 2 the session bar's 연결 끊기, 3 the menu's, 4 a command.
-  Future<void> _close({int source = 0}) async {
+  /// 1 Back, 2 the session bar's 연결 끊기, 3 the menu's, 4 a command, 5 a
+  /// shortcut on the phone's screen ([next]: the desktop it stands for, which
+  /// opens after this one without another question; [leaving] runs at a yes).
+  Future<void> _close({
+    int source = 0,
+    String? next,
+    VoidCallback? leaving,
+  }) async {
     if (_closing || _allowPop || !mounted) return;
     ++_takeoverRevision;
     _closing = true;
@@ -4773,14 +4795,29 @@ class _AndroidRemoteViewState extends State<AndroidRemoteView>
     final session = _session;
     final active = session != null && !session.closed;
     _step(30, ok: active, reason: source * 10 + (_loading ? 1 : 2));
-    var approved = !active;
-    if (active) {
+    var approved = !active && next == null;
+    if (!approved) {
+      final prints = session?.printer?.waiting ?? 0;
       _menuOpen = true;
-      approved = await confirmDisconnect(
-        context,
-        machine: widget.name,
-        printsWaiting: session.printer?.waiting ?? 0,
-      );
+      approved = next == null
+          ? await confirmDisconnect(
+              context,
+              machine: widget.name,
+              printsWaiting: prints,
+            )
+          : await showAppConfirm(
+              context,
+              dialogKey: const Key('leave-for-dialog'),
+              icon: Icons.desktop_windows_rounded,
+              title: l10n.connect(next),
+              message: [
+                l10n.connectionEndsForNext(widget.name),
+                if (active && prints > 0) l10n.text14(prints),
+              ].join('\n'),
+              confirmLabel: l10n.disconnectConnect,
+              confirmKey: const Key('confirm-leave-for'),
+              cancelKey: const Key('cancel-leave-for'),
+            );
       _menuOpen = false;
     }
     _closing = false;
@@ -4800,6 +4837,7 @@ class _AndroidRemoteViewState extends State<AndroidRemoteView>
       }
       return;
     }
+    leaving?.call();
     // Invalidate pending output preparation before closing; a late successful
     // count change must never attach a new controller to an abandoned route.
     ++_generation;
@@ -4813,6 +4851,18 @@ class _AndroidRemoteViewState extends State<AndroidRemoteView>
     setState(() => _allowPop = true);
     await WidgetsBinding.instance.endOfFrame;
     if (mounted) Navigator.pop(context);
+  }
+
+  Future<bool> _leaveFor(String next, VoidCallback leaving) async {
+    // A menu or a question of this view is open: the person ends that first.
+    if (!mounted ||
+        _closing ||
+        _allowPop ||
+        ModalRoute.of(context)?.isCurrent != true) {
+      return false;
+    }
+    await _close(source: 5, next: next, leaving: leaving);
+    return true;
   }
 
   Future<void> _stopFromNotification() async {
@@ -4943,6 +4993,7 @@ class _AndroidRemoteViewState extends State<AndroidRemoteView>
 
   @override
   void dispose() {
+    if (widget.handle?._leave == _leaveFor) widget.handle?._leave = null;
     _planned?.complete();
     _planned = null;
     _sharpReductionTimer?.cancel();

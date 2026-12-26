@@ -12632,4 +12632,18 @@ class AppLocalizationsEn extends AppLocalizations {
   String nextDesktopNamed(String name) {
     return 'Next desktop: $name';
   }
+
+  @override
+  String get addToHomeScreen => 'Add to Home screen';
+
+  @override
+  String get couldntAddToHomeScreen => 'Couldn’t add it to the Home screen';
+
+  @override
+  String get shortcutNotListed => 'That desktop isn’t in your list';
+
+  @override
+  String connectionEndsForNext(String name) {
+    return 'The connection to $name ends.';
+  }
 }

@@ -158,6 +158,25 @@ async function drop(x, y, ...names) {
   return { ms, x: got.x, y: got.y, bytes: have.reduce((sum, f) => sum + f.size, 0), sendMs: got.ms };
 }
 
+// home-shortcuts-v1, the way a person does it: the phone's own home screen and list of apps.
+const named = name => nodes().filter(n => n.label.split(' | ').includes(name)).sort((a, b) => a.w * a.h - b.w * b.h)[0];
+async function hold() {
+  sh('input', 'keyevent', '3'); await sleep(1500); sh('input', 'swipe', '540', '1900', '540', '500', '300');
+  let icon = null;
+  for (let looks = 0; !icon; looks++) { if (looks > 10) throw Error('Multitap is not in the list of apps'); await sleep(900); icon = named('Multitap'); if (!icon && looks > 2) sh('input', 'swipe', '540', '1700', '540', '900', '300'); }
+  sh('input', 'swipe', icon.x, icon.y, icon.x, icon.y, '900');
+}
+async function homeIcon(name) {
+  sh('input', 'keyevent', '3'); await sleep(1500);
+  for (let page = 0; page < 5; page++) { const icon = named(name); if (icon) return { ...icon, page }; sh('input', 'swipe', '900', '1100', '150', '1100', '200'); await sleep(1200); }
+  throw Error(`no ${name} on the home screen`);
+}
+// The question of the desktop chosen, answered with a no: the list is there again.
+async function asked() {
+  const { ms } = await see(/^Connect to Probe desktop/, 30_000);
+  const { value: no } = await until('the Cancel button in the question', 10_000, () => nodes().filter(n => n.enabled && /^Cancel$/.test(n.label)).at(-1)); tap(no.x, no.y); await see(/^Stream$/); return ms;
+}
+
 const steps = {
   async install() { adb('install', '-r', apk); try { sh('pm', 'grant', app, 'android.permission.POST_NOTIFICATIONS'); } catch { /* before Android 13 */ } return version = sh('dumpsys', 'package', app).match(/versionName=(\S+)/)?.[1] ?? ''; },
   async open() { const ms = start(); await see(/Server setup needed/, 40_000); return { startMs: Number(ms) }; },
@@ -184,6 +203,19 @@ const steps = {
     const { value: control } = await until('the switch', 10_000, () => nodes().filter(n => n.enabled && /^Auto sign-out$/.test(n.label)).sort((a, b) => b.x - a.x)[0]);
     tap(control.x, control.y); const { ms } = await see(/^This time you stay signed in without input/, 10_000); writeFileSync(join(out, 'auto-sign-out.png'), adb('exec-out', 'screencap', '-p'));
     tap(control.x, control.y); await see(/^Without input, you're signed out in/, 10_000); sh('input', 'keyevent', '4'); await see(time); return { offMs: ms, control: [control.w, control.h] };
+  },
+  // The desktop in the menu of the app's icon, then on the home screen by itself.
+  async shortcut() {
+    if (!since('1.1.68')) return 'from 1.1.68';
+    const seen = {}; await hold();
+    const { value: item } = await until('the desktop in the menu of the icon', 10_000, () => named('Probe desktop'));
+    writeFileSync(join(out, 'shortcut-menu.png'), adb('exec-out', 'screencap', '-p')); tap(item.x, item.y); seen.menuMs = await asked();
+    await press(/^Manage desktop/); await press(/^Add to Home screen$/); await until("Android's own question", 15_000, () => !front());
+    writeFileSync(join(out, 'shortcut-pin.png'), adb('exec-out', 'screencap', '-p')); await press(/^add (automatically|to home screen)$/i);
+    await until('the app again', 15_000, () => { if (front()) return true; const p = sh('dumpsys', 'shortcut'); return /\bPin\b/.test(p.split(app).slice(1).join('')); });
+    const told = sh('dumpsys', 'shortcut'); if (told.includes('10.0.2.2')) throw Error("the server's address is in what the launcher can read");
+    const icon = await homeIcon('Probe desktop'); writeFileSync(join(out, 'shortcut-home.png'), adb('exec-out', 'screencap', '-p')); tap(icon.x, icon.y);
+    return { ...seen, page: icon.page, homeMs: await asked() };
   },
   connect,
   async touch() {
@@ -267,6 +299,12 @@ const steps = {
     if (!since('1.1.51') || Number(device.api) < 30) return { asked };
     const { value } = await until('the reason of the earlier end', 30_000, async () => (await (await fetch(control + '/events')).json()).find(e => e.event === 'appStarted' && e.values?.endReason !== undefined)); return { asked, ...value.values };
   },
+  // The icon on the home screen starts the app: the question comes once somebody has signed in.
+  async shortcutCold() {
+    if (!since('1.1.68')) return 'from 1.1.68';
+    sh('am', 'force-stop', app); await until('the app to end', 10_000, () => !running());
+    const icon = await homeIcon('Probe desktop'); tap(icon.x, icon.y); await see(/^Sign in$/, 40_000); await signIn(); return { askedMs: await asked() };
+  },
   // A text shared while the app is not running: it is in the phone's clipboard, and the app that opens says so.
   async shareText() {
     if (!since('1.1.63')) return 'from 1.1.63';
@@ -286,6 +324,12 @@ const steps = {
     sh('input', 'keyevent', '3'); await sleep(1500); sh('am', 'start', '-W', '-a', 'android.intent.action.MAIN', '-c', 'android.intent.category.LAUNCHER', '-n', app + '/.MainActivity');
     // (The files may have failed with the desktop open all the same: the picture says it.)
     const seen = await until('the desktop', 5000, picture).catch(() => null); return seen ? moving('still open', 15_000) : connect();
+  },
+  // The desktop that is open, chosen on the home screen: it is simply in front again.
+  async shortcutOpen() {
+    if (!since('1.1.68')) return 'from 1.1.68';
+    const { starts } = await state(), icon = await homeIcon('Probe desktop'); tap(icon.x, icon.y);
+    const p = await moving('still open', 15_000); if ((await state()).starts !== starts) throw Error('a new session instead of the same one'); return p;
   },
 };
 
