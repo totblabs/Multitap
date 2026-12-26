@@ -3,6 +3,7 @@
 import 'dart:async';
 import 'dart:convert';
 
+import 'package:flutter/gestures.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
@@ -21,7 +22,14 @@ import 'remote_session_test.dart' show SessionSocket;
 import 'stream_display_entry_test.dart' show entryMachine;
 import 'track_stream_test.dart' as track_fixture;
 
-class _Drags implements FileDropSource {
+class _Drags implements FileDropSource, FileDragSource {
+  final told = <String>[];
+  @override
+  void arm() => told.add('arm');
+  @override
+  void disarm() => told.add('disarm');
+  @override
+  Future<String> drag(String owner, String offerId) async => 'started';
   FileDropView? view;
   @override
   void attach(FileDropView view) => this.view = view;
@@ -41,7 +49,15 @@ class _Clipboard extends ClipboardSession {
       ) {
     ready = true;
   }
-  bool takes = true, allowed = true, running = false;
+  bool takes = true, allowed = true, running = false, gives = false;
+  int asked = 0;
+  @override
+  bool get givesDrags => ready && gives;
+  @override
+  ClipboardGrab grabFiles() {
+    asked++;
+    return super.grabFiles();
+  }
 
   /// A Ctrl+V in the desktop that waits for the copy.
   Completer<bool>? paste;
@@ -173,6 +189,54 @@ void main() {
 
     await fixture.close(t);
     expect(drags.view, isNull);
+  });
+
+  testWidgets('only a left press in the picture is watched for files that leave the window', (t) async {
+    final fixture = pointer.PointerFixture(), drags = _Drags(), clipboard = _Clipboard();
+    fixture.session.clipboard = clipboard;
+    await fixture.mount(t, fileDrop: drags);
+    final view = drags.view! as FileDragView, mouse = fixture.mouse;
+    // A desktop that does not give files: nothing is looked at.
+    await mouse.down(fixture.point(t, .5, .5));
+    await t.pump();
+    await mouse.up();
+    await t.pump();
+    expect(drags.told, isEmpty);
+
+    clipboard.gives = true;
+    await mouse.down(fixture.point(t, .5, .5));
+    await t.pump();
+    expect(drags.told, ['arm']);
+    view.pointerOutside(true);
+    await t.pump();
+    expect(clipboard.asked, 1);
+    await mouse.moveTo(fixture.point(t, .9, .5));
+    await t.pump();
+    expect(drags.told, ['arm']);
+    await mouse.up();
+    await t.pump();
+    expect(drags.told, ['arm', 'disarm']);
+    // Not held: the pointer is where it likes.
+    view.pointerOutside(true);
+    await t.pump();
+    expect(clipboard.asked, 1);
+
+    // The right button drags nothing out.
+    final right = TestPointer(90, PointerDeviceKind.mouse, 90, kSecondaryMouseButton), at = fixture.point(t, .5, .5);
+    await t.sendEventToBinding(right.addPointer(location: at));
+    await t.sendEventToBinding(right.down(at));
+    await t.pump();
+    await t.sendEventToBinding(right.up());
+    await t.pump();
+    await t.sendEventToBinding(right.removePointer(location: at));
+    expect(drags.told, ['arm', 'disarm']);
+
+    // A view that goes with the button held lets go of the press.
+    await mouse.down(fixture.point(t, .5, .5));
+    await t.pump();
+    expect(drags.told, ['arm', 'disarm', 'arm']);
+    await fixture.close(t);
+    expect(drags.told, ['arm', 'disarm', 'arm', 'disarm']);
   });
 
   testWidgets('with two monitors the drop names the one it was let go on', (t) async {

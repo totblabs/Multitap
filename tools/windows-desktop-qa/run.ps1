@@ -1,11 +1,11 @@
 # The Host on a Windows that never had it (a machine made for this, thrown away afterwards): the installer a person
 # downloads, the finishing step of Host settings, the connection request and its approval, a real stream, an update
-# under a running stream (-From, asked for at the server as an administrator does when -Catalog names that release's multitap-release-input.json), the Windows app against this Host (-App), a shared folder, printing and files dragged onto the desktop through both (-Devices) and the removal. -Before: an earlier Host is
+# under a running stream (-From, asked for at the server as an administrator does when -Catalog names that release's multitap-release-input.json), the Windows app against this Host (-App), a shared folder, printing and files dragged onto the desktop and from it through both (-Devices; drags opens a second session of this Windows and has to be the last one named) and the removal. -Before: an earlier Host is
 # installed and removed first.
-#   $env:MULTITAP_THROWAWAY_MACHINE = 'yes'; run.ps1 -Installer <MultitapHost-x.y.z.exe> -Out <folder> [-From <an earlier MultitapHost-x.y.z.exe>] [-App <Multitap-x.y.z.exe> [-AppRounds n | -Devices folders,printing,drops]] [-Before <an earlier MultitapHost-x.y.z.exe>] [-SoakMinutes n] [-Seed n] [-SoakOnly <names of actions>] [-RemoveAfter seconds]
+#   $env:MULTITAP_THROWAWAY_MACHINE = 'yes'; run.ps1 -Installer <MultitapHost-x.y.z.exe> -Out <folder> [-From <an earlier MultitapHost-x.y.z.exe>] [-App <Multitap-x.y.z.exe> [-AppRounds n | -Devices folders,printing,drops,drags]] [-Before <an earlier MultitapHost-x.y.z.exe>] [-SoakMinutes n] [-Seed n] [-SoakOnly <names of actions>] [-RemoveAfter seconds] [-Stops rounds [-StopsHeap] [-StopsMinutes minutes of use before each]]
 # Writes <Out>\result.json (one row for each step) and pictures of the screen. Never run it on a machine somebody uses:
 # it installs a display driver and, with the Host's own consent step, the certificate that driver is signed with.
-param([Parameter(Mandatory)][string]$Installer, [Parameter(Mandatory)][string]$Out, [string]$From = '', [string]$Catalog = '', [ValidateSet('console', 'app', 'auto')][string]$Via = 'console', [string]$App = '', [int]$AppRounds = 0, [string]$Before = '', [int]$SoakMinutes = 0, [int]$Seed = 1, [string]$SoakOnly = '', [int]$RemoveAfter = 0, [ValidatePattern('^((folders|printing|defaults|drops)(,(folders|printing|defaults|drops))*)?$')][string]$Devices = '')
+param([Parameter(Mandatory)][string]$Installer, [Parameter(Mandatory)][string]$Out, [string]$From = '', [string]$Catalog = '', [ValidateSet('console', 'app', 'auto')][string]$Via = 'console', [string]$App = '', [int]$AppRounds = 0, [string]$Before = '', [int]$SoakMinutes = 0, [int]$Seed = 1, [string]$SoakOnly = '', [int]$RemoveAfter = 0, [int]$Stops = 0, [switch]$StopsHeap, [double]$StopsMinutes = 0, [ValidatePattern('^((folders|printing|defaults|drops|drags)(,(folders|printing|defaults|drops|drags))*)?$')][string]$Devices = '')
 $ErrorActionPreference = 'Stop'
 # GitHub starts this below normal priority, and what it starts inherits that: not what a person gets.
 (Get-Process -Id $PID).PriorityClass = 'Normal'
@@ -215,6 +215,11 @@ try {
         if ($LASTEXITCODE) { throw "soak exit $LASTEXITCODE" }; 'see soak.json'
       }
     }
+    # The service stopped and started again and again: none of its processes may die instead of ending (stops.mjs).
+    if ($Stops -gt 0) { $null = Step 'stops' {
+      & node (Join-Path $here 'stops.mjs') $origin $control $Out $Stops $(if ($StopsHeap) { 'heap' } else { 'plain' }) $StopsMinutes $Seed | Write-Host
+      if ($LASTEXITCODE) { throw "stops exit $LASTEXITCODE" }; 'see stops.json'
+    } }
     # host-awake-v1 (a Host from 1.1.101 on): the keep-awake switch, after every stream of this run: the step restarts
     # the Host's service, and the streams above are to run on the process that lived through the installation. The
     # real Host asks Windows not to go to sleep by itself (powercfg lists the request under SYSTEM with the Host's
@@ -283,6 +288,15 @@ try {
       $v = Remove-Host 'remove.log'
       if ($v.exit -ne 0 -or $v.left.Count) { throw ($v | ConvertTo-Json -Compress -Depth 5) }
       [ordered]@{ exit = $v.exit; seconds = $v.seconds; winfsp = [bool](Get-Service WinFsp.Launcher -ErrorAction SilentlyContinue); screens = @([Windows.Forms.Screen]::AllScreens).Count }
+    }
+    # A program of ours that died instead of ending, at any time of this run: Windows wrote it down even when nothing else showed it (a
+    # Host that died behind its last word was found this way only by chance; 2026-12-26). The earlier version that -From or -Before installed is told, not judged.
+    $null = Step 'no crash' {
+      $earlier = @($From, $Before | Where-Object { $_ } | ForEach-Object { if ((Split-Path -Leaf $_) -match '-(\d+\.\d+\.\d+)-') { $Matches[1] } })
+      $died = @(Get-WinEvent -FilterHashtable @{ LogName = 'Application'; ProviderName = 'Application Error'; Id = 1000; StartTime = $began } -ErrorAction SilentlyContinue | Where-Object { "$($_.Properties[0].Value)" -like 'Multitap*' } | ForEach-Object {
+        [pscustomobject]@{ at = $_.TimeCreated.ToString('HH:mm:ss'); program = "$($_.Properties[0].Value)"; version = "$($_.Properties[1].Value)"; module = "$($_.Properties[3].Value)"; code = "$($_.Properties[6].Value)"; offset = "$($_.Properties[7].Value)" } })
+      $mine = @($died | Where-Object { $v = $_.version; -not @($earlier | Where-Object { $v -like "$_.*" }) })
+      if ($mine) { throw ($mine | ConvertTo-Json -Compress) }; [ordered]@{ earlierVersion = $died }
     }
   }
 } finally {

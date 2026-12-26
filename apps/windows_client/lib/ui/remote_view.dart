@@ -55,6 +55,7 @@ import '../data/session_guide_memory.dart';
 import '../data/relative_mouse.dart';
 import '../data/usb_game_mouse.dart';
 import '../data/remote_cursor.dart';
+import '../data/file_drag.dart';
 import '../data/file_drop.dart';
 import '../data/paste_target.dart';
 import '../data/transfer_notice_window.dart';
@@ -326,7 +327,7 @@ class _PendingRemotePress {
 
 class _RemoteViewState extends State<RemoteView>
     with WidgetsBindingObserver
-    implements FileDropView {
+    implements FileDropView, FileDragView {
   final _focus = FocusNode();
   final _presentation = WindowPresentation();
   RemoteSession? _session;
@@ -4834,6 +4835,21 @@ class _RemoteViewState extends State<RemoteView>
       widget.fileDrop ??
       (NativeFileDrop.supported ? NativeFileDrop.instance : null);
 
+  // file-drag-v1: files the desktop drags, taken along when the pointer leaves for another window of this PC.
+  late final PictureDrag? _pictureDrag = switch (_fileDrop) {
+    final FileDragSource source => PictureDrag(
+      source,
+      () => _session?.clipboard,
+    ),
+    _ => null,
+  };
+  @override
+  void pointerOutside(bool outside) =>
+      unawaited(_pictureDrag?.outside(outside));
+  @override
+  void dragEnded(String owner, String offerId, String result) =>
+      _pictureDrag?.ended(owner, offerId, result);
+
   /// The place of the picture at [place] (physical pixels of the window's view); null where something else is, or no picture.
   ({String? track, double x, double y})? _picturePoint(Offset place) {
     final session = _session;
@@ -5043,6 +5059,7 @@ class _RemoteViewState extends State<RemoteView>
 
   @override
   void dispose() {
+    _pictureDrag?.dispose();
     _fileDrop?.detach(this);
     _dismissSessionGuide();
     _waitClock.stop();
@@ -5157,9 +5174,15 @@ class _RemoteViewState extends State<RemoteView>
               if (mouse) {
                 _syncRelativeMouse();
                 _relativeMouse?.pressed();
+                if (event.buttons == kPrimaryMouseButton &&
+                    pending?.up == null &&
+                    !_gameMouse) {
+                  _pictureDrag?.pressed();
+                }
               }
             },
             onPointerUp: (event) {
+              _pictureDrag?.released();
               final pending = _pendingPress;
               if (pending != null &&
                   identical(pending.session, session) &&
@@ -5178,6 +5201,7 @@ class _RemoteViewState extends State<RemoteView>
             // Flutter can cancel a pan by pointer id alone, even after a
             // mouse press has taken over. Only the held press owns release.
             onPointerCancel: (event) {
+              _pictureDrag?.released();
               if (_heldPointer == event.pointer) {
                 _release();
               } else {

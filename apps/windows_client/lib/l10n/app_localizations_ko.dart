@@ -738,9 +738,6 @@ class AppLocalizationsKo extends AppLocalizations {
   }
 
   @override
-  String get idleAutoSignOut => '유휴 자동 로그아웃';
-
-  @override
   String get serverSetupNeeded => '서버 설정 필요';
 
   @override
@@ -9849,7 +9846,8 @@ class AppLocalizationsKo extends AppLocalizations {
       '입력이 없어도 로그아웃하지 않아요. 다른 곳에서 로그인하거나 로그인이 만료되면 로그아웃돼요.';
 
   @override
-  String get signsYouOutMultitapWhen => '키보드·마우스·터치 입력이 없으면 Multitap에서 로그아웃해요.';
+  String get signsYouOutMultitapWhen =>
+      '키보드·마우스·터치 입력이 없으면 Multitap에서 로그아웃해요. 끄면 이번 로그인에서는 로그아웃하지 않아요.';
 
   @override
   String get cantCheckServerSetting => '서버 설정을 확인할 수 없어요.';
@@ -9858,7 +9856,7 @@ class AppLocalizationsKo extends AppLocalizations {
   String get changingSetting => '설정을 바꾸는 중이에요.';
 
   @override
-  String get youStaySignedWithoutInput2 => '입력이 없어도 로그아웃하지 않아요.';
+  String get youStaySignedWithoutInput2 => '이번 로그인에서는 입력이 없어도 로그아웃하지 않아요.';
 
   @override
   String get checkingTimeLeft => '남은 시간을 확인하고 있어요.';

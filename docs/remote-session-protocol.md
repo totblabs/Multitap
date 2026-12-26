@@ -2397,6 +2397,51 @@ copied picture to Pictures/Multitap. A file is seen by other apps once its diges
 was checked, and one that cannot be had is left out while the rest go on. The
 offers of automatic reads are refused as before.
 
+### Files dragged out (file-drag-v1)
+
+The other way round: files the desktop is dragging go on as a drag of the PC when
+the pointer leaves the picture with the button held. No clipboard changes.
+
+- **Selection.** Both peers send `X-Multitap-Clipboard-Drag: 1` on top of
+  file-drop-v1 (the Windows app from 1.1.99 and Hosts from 1.1.105 do); the relay
+  then answers `clipboardDrag:'file-drag-v1'` in `clipboard.ready`. The files
+  permission of the desktop-to-PC direction applies.
+- **The question.** While a left press that began in the picture is held, the
+  client looks every 15 ms whether the pointer is over a window of another
+  program of the PC (another window of the app is not one: a second monitor of the
+  desktop may be shown there). It then sends `clipboard.grab {requestId:'grab-<n>'}`,
+  ids rising by any step.
+- **The answer.** Windows tells what a drag carries only to the window under the
+  pointer, and nothing to an elevated one. So the Host's service keeps a helper with
+  the signed-in user's own token (`--drag-files`), which puts a small, all but
+  transparent window under the pointer, reads the paths, and says that it takes
+  nothing. `clipboard.grab.result {requestId, result}` is `files` with `count` (what
+  was picked up, not what is inside), `none` (no drag, or one of something else:
+  the press stays what it was) or `failed` with a `reason`. The files are then an
+  offer without its list beside the copies, four of them at the relay and at both
+  peers. Without an answer within 5 s the client says `back` (below) and goes on as
+  with `none`.
+- **The drag of the PC.** An ordinary OLE drag (copy only) with virtual files; a
+  small set (16 MiB, 256 entries) whose list has come within 0.4 s also as real files
+  (`CF_HDROP`), which are brought over when the button is let go of and not for a
+  pointer that passes by. The list and the bytes are read with `clipboard.manifest`
+  and `clipboard.pull` as for a paste; the list request counts as one of the four
+  pulls, and waits for a free place when a copy has them all. The drag runs on a thread of its own, because
+  a program may read the files inside its drop and their bytes come through the
+  window's thread. A program that does not answer keeps the drag for 3 s at most
+  after it should have ended.
+- **The end.** `clipboard.grab.end {requestId, result}`: `dropped` (the files stay
+  readable, because the program may still be copying), `back` (the pointer is over
+  the app again and the desktop's own drag goes on; it can leave again with the next
+  id) or `cancelled`. What was still being read of a set that is `back` or
+  `cancelled` ends for both sides: `clipboard.error` to the client and
+  `clipboard.cancel` to the Host. A drag of the PC that ends by itself while the
+  button is held (its list cannot be read) is told as `back` when the pointer is over
+  the app again and as `cancelled` when the button is up, not before: until then the
+  desktop's own drag must not drop anything where the pointer left the picture. The button that goes up outside the picture is sent as an
+  ordinary button event at the last place of the pointer. There the helper's window
+  still stands, so nothing on the desktop takes the files.
+
 ### A copy pasted in another desktop (desktop-copy-v1)
 
 Files copied in one desktop can be pasted in another one that is open in the

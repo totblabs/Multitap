@@ -1,4 +1,5 @@
 #include "remote_input.h"
+#include "drag_out_state.h"
 #include <algorithm>
 #include <utility>
 namespace multitap {
@@ -304,6 +305,7 @@ bool RemoteInput::HandleKey(WPARAM message, const KBDLLHOOKSTRUCT& key, bool for
   // captured stream itself, including left/right modifier release and repeats.
   const bool was_down = pressed_[key.vkCode];
   pressed_[key.vkCode] = down;
+  if (down && key.vkCode == VK_ESCAPE && drags_under_way) drag_escaped = true;
   // Pressed before capture: the release is sent and also passed on.
   const bool to_windows = !down && outside_[key.vkCode];
   if (!down) outside_[key.vkCode] = false;

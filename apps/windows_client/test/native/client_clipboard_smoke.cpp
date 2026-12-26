@@ -327,6 +327,7 @@ void servedSelection(const fs::path& root){
 }
 // file-drop-v1: files dropped on the picture are walked and read like a copy that is pasted, whatever the clipboard holds, and end apart
 // from the copies.
+std::string sha256Of(const std::vector<uint8_t>& bytes);
 void droppedFiles(const fs::path& root){
   const auto source=root/L"dropped-source";fs::create_directories(source/L"폴더"/L"빈 폴더");
   write(source/L"폴더"/L"안쪽.txt",{'a','b','c'});write(source/L"한 파일.bin",{1,2,3,4});
@@ -370,6 +371,63 @@ void droppedFiles(const fs::path& root){
     call("closeOffers");
   }
   DestroyWindow(window);fs::remove_all(root/L"dropped-state");fs::remove_all(source);
+}
+// file-drag-v1: files dragged out of a desktop's picture are an offer for a drag of this PC, never on the clipboard; their list and
+// their bytes are asked for when something reads them, and with real paths only for a small set, once the button was let go of.
+void draggedFiles(const fs::path& root){
+  clip::Snapshot board;board.owner=reinterpret_cast<HWND>(static_cast<uintptr_t>(0x20));board.sequence=7;multitap::ClientClipboardAccess access;int reads=0;
+  access.read=[&](HWND,bool,bool){++reads;return board;};access.readFormats=[&](HWND,const clip::ReadOptions&){++reads;return board;};
+  access.sequence=[&]{return board.sequence;};access.owner=[&]{return board.owner;};
+  const HWND window=messageWindow(L"QA drags");const std::vector<uint8_t> bytes{'d','r','a','g'};
+  const auto entry=[](const char* kind,const char* name,int64_t size){return V(M{{V("size"),V(size)},{V("kind"),V(std::string(kind))},{V("name"),V(std::string(name))},{V("attrs"),V(int64_t(32))},{V("mtime"),V(int64_t(1700000001000))}});};
+  const flutter::EncodableList list{entry("dir","\xED\x8F\xB4\xEB\x8D\x94",0),entry("file","\xED\x8F\xB4\xEB\x8D\x94/\xEC\x95\x88.txt",4),entry("file","empty.txt",0)};
+  {
+    multitap::ClientClipboardState state(root/L"dragged-state",access);const std::string scope="qa-drags";
+    const auto keep=[&](const std::string& id,const std::string& owner){state.Pull("keepDrag",M{{V("owner"),V(owner)},{V("offerId"),V(id)},{V("prefetchDepth"),V(int64_t(4))},{V("desktop"),V(std::string("First-PC"))}});};
+    const auto release=[&](const std::string& id){state.Pull("releaseDrag",M{{V("owner"),V(scope)},{V("offerId"),V(id)}});};
+    const auto next=[&](const std::string& kind)->std::optional<multitap::PullEvent>{
+      for(int i=0;i<400;++i){for(const auto& event:state.TakePullEvents())if(event.kind==kind)return event;Sleep(5);}return std::nullopt;};
+    rejects([&]{keep("drop-1",scope);});rejects([&]{keep("pullc-1",scope);});rejects([&]{keep("grab-0",scope);});rejects([&]{keep("grab-1","");});
+    require(!state.DragOffer(scope,"grab-1").offer);
+    keep("grab-1",scope);
+    // A drag of one session is not another's, and nothing is asked for a drag that only passes by.
+    require(!state.DragOffer("qa-other","grab-1").offer&&!state.DragOffer(scope,"grab-2").offer);
+    const auto given=state.DragOffer(scope,"grab-1");require(given.offer&&given.real&&!given.offer->used()&&state.TakePullEvents().empty());
+    require(!given.real([]{return false;}));  // no list, no real paths
+    std::string told="not told";std::thread waits([&]{told=given.offer->awaitList(std::chrono::milliseconds(5000));});
+    const auto asked=next("manifest");
+    if(asked)state.Pull("manifestDeliver",M{{V("owner"),V(scope)},{V("offerId"),V(asked->offerId)},{V("items"),V(list)}});
+    waits.join();require(asked&&asked->offerId=="grab-1"&&told.empty());
+    std::atomic<bool> held{true};const auto files=given.real([&]{return held.load();});require(files&&files->id()=="grab-1"&&files->realFiles());
+    // The drag reads the same offer from now on.
+    require(state.DragOffer(scope,"grab-1").offer==files);
+    IDataObject* data=files->dataObject();require(data!=nullptr);
+    FORMATETC drop{CF_HDROP,nullptr,DVASPECT_CONTENT,-1,TYMED_HGLOBAL};STGMEDIUM medium{};
+    require(FAILED(data->GetData(&drop,&medium))&&state.TakePullEvents().empty());  // the button is still held
+    held=false;HRESULT result=E_FAIL;std::vector<fs::path> paths;
+    std::thread reader([&]{(void)OleInitialize(nullptr);result=data->GetData(&drop,&medium);
+      if(SUCCEEDED(result)){const auto dropped=static_cast<HDROP>(medium.hGlobal);wchar_t path[MAX_PATH]{};for(UINT i=0,n=DragQueryFileW(dropped,0xFFFFFFFF,nullptr,0);i<n;++i){DragQueryFileW(dropped,i,path,MAX_PATH);paths.push_back(path);}ReleaseStgMedium(&medium);}OleUninitialize();});
+    const auto wanted=next("request");
+    if(wanted){
+      state.Pull("pullData",M{{V("owner"),V(scope)},{V("rangeId"),V(int64_t(wanted->rangeId))},{V("offset"),V(int64_t(0))},{V("bytes"),V(bytes)}});
+      state.Pull("pullEnd",M{{V("owner"),V(scope)},{V("rangeId"),V(int64_t(wanted->rangeId))},{V("digest"),V(sha256Of(bytes))}});
+      if(const auto more=next("request"))state.Pull("pullEnd",M{{V("owner"),V(scope)},{V("rangeId"),V(int64_t(more->rangeId))},{V("digest"),V(sha256Of({}))}});
+    }
+    reader.join();require(wanted&&wanted->offerId=="grab-1"&&SUCCEEDED(result)&&paths.size()==2);
+    for(const auto& path:paths){if(path.filename()==L"empty.txt")require(fs::file_size(path)==0);
+      else{std::ifstream in(path/L"\uC548.txt",std::ios::binary);const std::vector<uint8_t> got((std::istreambuf_iterator<char>(in)),std::istreambuf_iterator<char>());require(got==bytes);}}
+    data->Release();
+    require(reads==0);  // the clipboard has no part in it
+    // Nothing took it: it is over, for whoever still holds it too.
+    release("grab-1");release("grab-1");require(!state.DragOffer(scope,"grab-1").offer);
+    // The latest few are kept; one whose session ended is over.
+    constexpr int most=int(clip::maxLiveDrops);for(int i=2;i<=most+2;++i)keep("grab-"+std::to_string(i),scope);
+    require(!state.DragOffer(scope,"grab-2").offer&&state.DragOffer(scope,"grab-3").offer&&state.DragOffer(scope,"grab-"+std::to_string(most+2)).offer);
+    keep("grab-1","qa-next");const auto old=state.DragOffer(scope,"grab-6").offer;
+    M closing;closing[V("owner")]=V(scope);state.Run("closeOffers",closing,window);
+    require(!state.DragOffer(scope,"grab-6").offer&&old&&!old->awaitList(std::chrono::milliseconds(500)).empty()&&state.DragOffer("qa-next","grab-1").offer);
+  }
+  DestroyWindow(window);fs::remove_all(root/L"dragged-state");
 }
 // Through the channel as the application runs it: the capture on the clipboard thread, the paste's walk on the file-serving thread,
 // which reads what the clipboard names now with a window of its own thread.
@@ -1162,6 +1220,7 @@ int wmain(int argc,wchar_t** argv){try{
   claimBeforeCommit(root);
   onPasteCapture(root);
   droppedFiles(root);
+  draggedFiles(root);
   servedSelection(root);
   channelServeWindow(root);
   stagingStops(root);

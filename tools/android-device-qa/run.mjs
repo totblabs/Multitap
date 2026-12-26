@@ -165,6 +165,14 @@ const steps = {
     await press(/^Test connection$/); await press(/^Use HTTP for this address$/); const { value } = await see(/Connection OK/); await press(/^Save$/); return value.label;
   },
   async signIn() { await signIn(); const { ms } = await see(/Probe desktop/, 30_000); return { listMs: ms }; },
+  // The time left in the header opens the switch; off and on again, as the server says.
+  async autoSignOut() {
+    if (!since('1.1.65')) return 'from 1.1.65';
+    const time = /^Auto sign-out in \d+:\d\d/; await press(time); await see(/^Without input, you're signed out in/);
+    const { value: control } = await until('the switch', 10_000, () => nodes().filter(n => n.enabled && /^Auto sign-out$/.test(n.label)).sort((a, b) => b.x - a.x)[0]);
+    tap(control.x, control.y); const { ms } = await see(/^This time you stay signed in without input/, 10_000); writeFileSync(join(out, 'auto-sign-out.png'), adb('exec-out', 'screencap', '-p'));
+    tap(control.x, control.y); await see(/^Without input, you're signed out in/, 10_000); sh('input', 'keyevent', '4'); await see(time); return { offMs: ms, control: [control.w, control.h] };
+  },
   connect,
   async touch() {
     const p = picture(), before = await state(); if (!p) throw Error('no picture'); tap(p.x + p.width * 3 / 4, p.y + p.height / 4);
@@ -180,7 +188,7 @@ const steps = {
   async save() {
     if (!since('1.1.64')) return 'from 1.1.64';
     const home = '/sdcard/Download/Multitap', here = path => sh('sha256sum', `'${home}/${path}'`).split(' ')[0], seen = {};
-    const ask = async () => { await press(/^Menu$/); await press(/^Shared folder/); await press(/^Get copied files$/); };
+    const ask = async () => { await press(/^Open menu/); await press(/^Shared folder/); await press(/^Get copied files$/); };
     const same = async (rename = p => p) => { for (const f of (await state()).copied) { const got = here(rename(f.path)); if (got !== f.sha256) throw Error(`not the same file: ${f.path} ${got}`); } };
     await act('hold');
     try {
@@ -202,7 +210,8 @@ const steps = {
       seen.many = sh(`ls '${home}'`).trim().split(/\r?\n/).filter(n => /^many/.test(n)).length;
       await act('copypicture'); await ask(); await see(/^Saved desk-3\.png$/, 30_000); await same();
       await press(/^Open$/); seen.opened = (await until('another app with the picture', 15_000, () => !front() && sh('dumpsys', 'window').match(/mCurrentFocus=.* ([\w.]+)\//)?.[1])).value;
-      sh('input', 'keyevent', '4'); await until('this app again', 10_000, front);
+      // A picture app that has only just come up may not hear the first Back, or shows its album with it: pressed again, as a person would.
+      seen.backs = 0; while (!front()) { if (++seen.backs > 4) throw Error('Back does not lead to this app again'); await sleep(1500); if (!front()) sh('input', 'keyevent', '4'); for (let wait = 0; wait < 8 && !front(); ++wait) await sleep(250); }
     } finally { await act('move'); }
     return { ...seen, ...await moving('still open', 15_000) };
   },

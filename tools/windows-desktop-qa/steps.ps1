@@ -10,6 +10,7 @@ Add-Type -Namespace Probe -Name Mouse -MemberDefinition '[DllImport("user32.dll"
 # The keyboard as a real one gives it: every key with its scan code (SendKeys leaves it out).
 Add-Type -Namespace Probe -Name Keys -MemberDefinition '[DllImport("user32.dll")] static extern void keybd_event(byte key, byte scan, uint flags, UIntPtr extra); [DllImport("user32.dll")] static extern uint MapVirtualKey(uint key, uint type); [DllImport("user32.dll", CharSet = CharSet.Unicode)] static extern short VkKeyScan(char letter);
   static void Key(int key, bool down) { keybd_event((byte)key, (byte)MapVirtualKey((uint)key, 0), down ? 0u : 2u, UIntPtr.Zero); System.Threading.Thread.Sleep(12); }
+  public static void Hold(int key, bool down) { Key(key, down); }
   public static void Press(int key, int with) { if (with != 0) Key(with, true); Key(key, true); Key(key, false); if (with != 0) Key(with, false); }
   public static void Chord(int key, int[] with) { foreach (int held in with) Key(held, true); Key(key, true); Key(key, false); for (int i = with.Length - 1; i >= 0; i--) Key(with[i], false); }
   public static void Type(string text) { foreach (char letter in text) { short k = VkKeyScan(letter); Press(k & 255, (k & 256) != 0 ? 16 : 0); } }'

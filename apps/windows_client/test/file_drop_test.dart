@@ -4,6 +4,14 @@ import 'package:multitap_client/data/file_drop.dart';
 
 // The runner's multitap/file-drop channel: what Windows is told while files are dragged over the window (file_drop_target_test is its
 // native side).
+class _DragView extends _View implements FileDragView {
+  final told = <Object>[];
+  @override
+  void pointerOutside(bool outside) => told.add(outside);
+  @override
+  void dragEnded(String owner, String offerId, String result) => told.add((owner, offerId, result));
+}
+
 class _View implements FileDropView {
   final over = <Offset>[], dropped = <(Offset, int)>[];
   FileDropAnswer answer = const FileDropAnswer.no();
@@ -69,6 +77,41 @@ void main() {
     expect(watched, [true, true]);
     expect((await native('over', {'x': 1, 'y': 1}) as Map)['allowed'], isTrue);
     source.detach(next);
+  });
+
+  // file-drag-v1 on the same channel (drag_out_test is its native side).
+  test('a press is armed, its files go on as a drag, and the view hears where the pointer is and how it ended', () async {
+    final calls = <(String, Object?)>[];
+    Object? answer = 'started';
+    messenger.setMockMethodCallHandler(NativeFileDrop.channel, (call) async {
+      calls.add((call.method, call.arguments));
+      return call.method == 'drag' ? answer : null;
+    });
+    source.arm();
+    source.disarm();
+    expect(await source.drag('clipboard-1', 'grab-1'), 'started');
+    expect(calls.map((c) => c.$1), ['arm', 'disarm', 'drag']);
+    expect(calls.last.$2, {'owner': 'clipboard-1', 'offerId': 'grab-1'});
+    answer = 'back';
+    expect(await source.drag('clipboard-1', 'grab-1'), 'back');
+    answer = null;
+    expect(await source.drag('clipboard-1', 'grab-1'), 'cancelled');
+    messenger.setMockMethodCallHandler(NativeFileDrop.channel, null);
+    expect(await source.drag('clipboard-1', 'grab-1'), 'cancelled');
+
+    final view = _DragView();
+    source.attach(view);
+    await native('outside', {'outside': true});
+    await native('outside', {'outside': false});
+    await native('dragEnded', {'owner': 'clipboard-1', 'offerId': 'grab-1', 'result': 'dropped'});
+    // Something else is told to nobody.
+    await native('outside', {'outside': 1});
+    await native('dragEnded', {'offerId': 'grab-1', 'result': 'dropped'});
+    expect(view.told, [true, false, ('clipboard-1', 'grab-1', 'dropped')]);
+    expect(view.over, isEmpty);
+    source.detach(view);
+    await native('outside', {'outside': true});
+    expect(view.told, hasLength(3));
   });
 
   test('a runner without the channel costs nothing', () async {

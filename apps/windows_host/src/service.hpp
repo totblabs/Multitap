@@ -18,6 +18,7 @@
 #include "worker_exit_fence.hpp"
 #include "service_worker_drain.hpp"
 #include "process_exit_record.hpp"
+#include "service_end.hpp"
 #include "windows_stop_record.hpp"
 #include "worker_relay_diagnostic.hpp"
 #include "worker_session_end.hpp"
@@ -94,6 +95,7 @@
 #include "gamepad_device.hpp"
 #include "desktop_name.hpp"
 #include "ime_state_native.hpp"
+#include "drag_files_native.hpp"
 
 namespace host {
 // sessionUnlocked: secure_desktop_notice.hpp (the worker's capture loop asks it too).
@@ -489,7 +491,7 @@ class ServiceBridge final : public AgentBridge {
   signin::native::Handle signinWorkerQuery(){std::lock_guard lock(signinWorkerMutex_);HANDLE copy=nullptr;if(!signinWorkerQuery_.value||!DuplicateHandle(GetCurrentProcess(),signinWorkerQuery_.value,GetCurrentProcess(),&copy,PROCESS_QUERY_LIMITED_INFORMATION|SYNCHRONIZE,FALSE,0))return {};return signin::native::Handle(copy);}
   bool signinOriginalRestored(){try{std::lock_guard lifecycle(lifecycleMutex_);return workerQuiescentNow()&&v2Session_&&nativeDisplay_&&nativeDisplay_->streamStopClean(nativeStopInstance_)&&!displayV2FileStore(displayV2StatePath()).load();}catch(...){return false;}}
   void diagnosticActivityChanged(){invalidateDisplay();readinessChanged_=true;}
-  void closeSchedulingAndJoin() { stopMainAdapters();profileRecoveryClosing_=true;drives_.closeSchedulingAndJoin();stop();{std::lock_guard launch(profileRecoveryLaunchMutex_);if(profileRecoveryWorker_.joinable())profileRecoveryWorker_.join();}probeStopped_ = true; if (probe_.joinable()) probe_.join(); ime_.stop(); }
+  void closeSchedulingAndJoin() { stopMainAdapters();profileRecoveryClosing_=true;drives_.closeSchedulingAndJoin();stop();{std::lock_guard launch(profileRecoveryLaunchMutex_);if(profileRecoveryWorker_.joinable())profileRecoveryWorker_.join();}probeStopped_ = true; if (probe_.joinable()) probe_.join(); ime_.stop(); dragFiles_.stop(); }
   ~ServiceBridge() override { closeSchedulingAndJoin(); }
   // Display manager v2: one protected state file; if it exists and no stream is
   // active, an interactive worker restores it once per (backed-off) attempt.
@@ -1461,7 +1463,7 @@ class ServiceBridge final : public AgentBridge {
         // channel-resume-v1 (channel_redial.hpp): before the channels start, so no end of theirs is missed. Only a
         // session whose Broker named the protocol dials print, drives and USB again; the clipboard channel does by itself.
         channelRedials(!stopped_&&request.get("channelResumeProtocol").string()==channelResumeProtocol);
-        if(!stopped_&&!request.get("clipboardUrl").string().empty())try{clipboard_.start(credentials_,id_,request.get("clipboardUrl").string(),[this,expected=id_](const std::string& payload){if(stopped_)return;(void)pipe_.use([&](HANDLE pipe){(void)clipboardCommand(pipe,"{\"type\":\"clip.packet\",\"sessionId\":"+jsonQuote(expected)+",\"generation\":"+std::to_string(clipboard_.generation())+",\"payload\":"+payload+'}');});});}catch(...){/* The clipboard channel did not start: record it (hostAction 253, stage watchFailed) instead of losing it. */recordHostEvent("hostAction",{{"action",clipboardDiagnosticAction},{"stage",ClipboardDiagnostic::watchFailed},{"ok",0}});}
+        if(!stopped_&&!request.get("clipboardUrl").string().empty())try{clipboard_.start(credentials_,id_,request.get("clipboardUrl").string(),[this,expected=id_](const std::string& payload){if(!stopped_&&!dragMessage(payload,expected))clipboardPacket(expected,clipboard_.generation(),payload);});}catch(...){/* The clipboard channel did not start: record it (hostAction 253, stage watchFailed) instead of losing it. */recordHostEvent("hostAction",{{"action",clipboardDiagnosticAction},{"stage",ClipboardDiagnostic::watchFailed},{"ok",0}});}
         // print-v1: the broker granted this session's printers permission.
         if(!stopped_){const auto printUrl=printSessionUrl(request,id_);if(!printUrl.empty())try{print_.start(credentials_,id_,printUrl,session_);}catch(...){recordPrintEvent(PrintStage::channelClosed,false);}}
         // drive-v1: only a session the broker granted it (its own channel; file data never uses this pipe).
@@ -1679,14 +1681,14 @@ class ServiceBridge final : public AgentBridge {
         relayProbe.capture();
         endChannelRedials();
         commandsEnd();  // the clipboard's thread may wait in it
-        clipboard_.stop();print_.stop();drives_.stop();usb_.stop();gamepadsEnd();
+        clipboard_.stop();dragFiles_.close();print_.stop();drives_.stop();usb_.stop();gamepadsEnd();
         // `terminal`: a packet that ends the stream went to the Broker in this pass, so it knows. A worker that
         // stopped with nobody having asked (its own stop packet, or its pipe ending) sent no such packet: the
         // Broker is told here. Field 2026-11-26: it was not, and a client waited out its resize (90 s).
         const bool wasStopped=stopped_.exchange(true);const bool unexpected=!wasStopped&&!stopping_;streaming_=false;if(unexpected){invalidateDisplay();if(!terminal)if(const auto reason=unaskedWorkerEnd([process=child.process.value,ended=workerPipeFailed(relayFacts.cause)](DWORD ms){return ended?heldWorkerExitCode(process,ms):std::nullopt;}))unavailable(reason);}
         publishedPipe.withdraw();
         // In the handler below no pipe is published either: `publishedPipe` went before `child` closed it.
-      } catch (...) { relayFacts.ended(WorkerRelayCause::exception);if(!relayFacts.captured)relayFacts.requested=stopped_||stopping_;preparationLog(false,prepareStage);if(trackSession)tracks_.stop();endChannelRedials();clipboard_.stop();print_.stop();drives_.stop();usb_.stop();gamepadsEnd();const bool wasStopped=stopped_.exchange(true);const bool unexpected=!wasStopped&&!stopping_;streaming_=false;if(unexpected){invalidateDisplay();if(const auto reason=initialFallback?"host_maintenance":initialSdkUnsupported?"unsupported_display_mode":unaskedWorkerEnd([&workerExit](DWORD){return workerExit.observed?std::optional<DWORD>(workerExit.code):std::nullopt;}))unavailable(reason);} }
+      } catch (...) { relayFacts.ended(WorkerRelayCause::exception);if(!relayFacts.captured)relayFacts.requested=stopped_||stopping_;preparationLog(false,prepareStage);if(trackSession)tracks_.stop();endChannelRedials();clipboard_.stop();dragFiles_.close();print_.stop();drives_.stop();usb_.stop();gamepadsEnd();const bool wasStopped=stopped_.exchange(true);const bool unexpected=!wasStopped&&!stopping_;streaming_=false;if(unexpected){invalidateDisplay();if(const auto reason=initialFallback?"host_maintenance":initialSdkUnsupported?"unsupported_display_mode":unaskedWorkerEnd([&workerExit](DWORD){return workerExit.observed?std::optional<DWORD>(workerExit.code):std::nullopt;}))unavailable(reason);} }
       v2Rpc_=false;
       if(nativeDisplay_)nativeDisplay_->cancelViewportSession(id_);
     });
@@ -1744,6 +1746,25 @@ class ServiceBridge final : public AgentBridge {
   bool clipboardCommand(HANDLE pipe,const std::string& line){
     if(const auto commands=commands_.load())return commands->sendPaced(line,[this]{return stopping_||stopped_;});
     return pipePacket(pipe,true,{line.begin(),line.end()},stopped_,writeMutex_);
+  }
+  void clipboardPacket(const std::string& session,uint64_t generation,const std::string& payload){
+    (void)pipe_.use([&](HANDLE pipe){(void)clipboardCommand(pipe,"{\"type\":\"clip.packet\",\"sessionId\":"+jsonQuote(session)+",\"generation\":"+std::to_string(generation)+",\"payload\":"+payload+'}');});
+  }
+  // file-drag-v1 (drag_files.hpp): the PC asks which files this desktop drags. The session user's helper is asked here, off the
+  // channel's thread, and the worker gets what it found; true: the message is not the worker's.
+  bool dragMessage(const std::string& payload,const std::string& session){
+    if(payload.size()>8192)return false;
+    const auto of=[&](const char* type){return payload.find("\""+std::string(type)+"\"")!=std::string::npos;};
+    if(of("clipboard.ready")){if(JsonParser::parse(payload).get("clipboardDrag").string()==dragfiles::protocol)dragFiles_.prepare();return false;}
+    if(payload.find("\"clipboard.grab")==std::string::npos)return false;
+    const auto message=JsonParser::parse(payload);const auto type=message.get("type").string(),id=message.get("requestId").string();
+    // Back in the picture: the drag goes on here. Else the PC's button is up or about to be, and that message comes over another channel:
+    // the helper's window stays until this desktop has seen it, so that nothing under the pointer takes the files.
+    if(type=="clipboard.grab.end"){if(message.get("result").string()=="back")dragFiles_.end();return false;}
+    if(type!="clipboard.grab"||!multitap::clipboard::grabRequestId(id))return false;
+    dragFiles_.ask([this,session,id,generation=clipboard_.generation()](const dragfiles::Answer& answer,uint32_t milliseconds){
+      for(const auto& page:dragfiles::pathPages(id,answer,milliseconds)){if(stopped_)return;clipboardPacket(session,generation,page);}});
+    return true;
   }
   void commandsBegin(HANDLE pipe,bool trackSession){
     try{
@@ -1803,7 +1824,7 @@ class ServiceBridge final : public AgentBridge {
     trackRate_.stop();pendingTrackRate_=false;
     {std::lock_guard lock(consoleMutex_);if(consoleOperation_){consoleOperation_->cancelled=true;consoleOperation_->hold.release();consoleOperation_->result.ok=false;consoleOperation_->result.reason="qemu_console_cancelled";}}if(consoleWorker_.joinable())consoleWorker_.join();consoleRunning_=!qemuConsoleQuiescent();
     {std::lock_guard lock(resizeMutex_);encoderDiagnosticEpoch_=0;pendingResize_.reset();pendingEncoderLimits_.reset();pendingTrack_.reset();currentTrack_.reset();initialCompletion_={};initialGroupCompletion_={};resizeVerified_=false;trackMedia_=trackMetadataReady_=trackResizeVerified_=initialTrack_=false;resizeDeadline_=0;}
-    {std::lock_guard lock(displayOperationMutex_);if(displayOperation_)displayOperation_->cancelled=true;}if(displayOperationWorker_.joinable())displayOperationWorker_.join();endChannelRedials();clipboard_.stop();print_.stop();drives_.stop();usb_.stop();
+    {std::lock_guard lock(displayOperationMutex_);if(displayOperation_)displayOperation_->cancelled=true;}if(displayOperationWorker_.joinable())displayOperationWorker_.join();endChannelRedials();clipboard_.stop();dragFiles_.close();print_.stop();drives_.stop();usb_.stop();
     if(!stopped_){const auto command="{\"type\":\"session.stop\",\"sessionId\":"+jsonQuote(id_)+'}';(void)pipe_.use([&](HANDLE pipe){(void)workerCommand(pipe,command);});}
     // No pipe-reader mutex is held here. Keep reads alive until the capture has
     // stopped and the worker has durably restored its exact profile, or timed out.
@@ -2180,6 +2201,8 @@ class ServiceBridge final : public AgentBridge {
   std::atomic<std::shared_ptr<secure::ServiceSecure>> secure_;  // Role::secure of the running relay (none between streams)
   // ime-state-v1: the console session's 한/영 mode, read by the session user's helper only when the Broker asks.
   ime::Service ime_{[]{auto access=ime::nativeWatchAccess([]()->std::optional<DWORD>{const DWORD session=interactiveSession();if(!sameInteractiveConsole(session)||!sessionUnlocked(session))return std::nullopt;return session;});access.record=[](uint32_t stage,uint32_t error,uint32_t format){recordHostEvent("hostAction",{{"action",uint32_t(296)},{"stage",stage},{"error",error},{"format",format},{"ok",stage==4}});};return access;}()};
+  // file-drag-v1: which files the console session drags, read by the session user's helper.
+  dragfiles::Files dragFiles_{{[this]()->std::optional<DWORD>{const DWORD session=session_;if(!sameInteractiveConsole(session)||!sessionUnlocked(session))return std::nullopt;return session;},dragfiles::startChannel}};
   std::atomic<std::shared_ptr<sysinput::ServiceSystemInput>> systemInput_;  // the running relay's system input (system_input.hpp)
   std::atomic<uint64_t> pendingRecover_{0};  // udp-media-v1 LOSS for the worker: last good PTS + 1 (0 = none)
   std::atomic<bool> pendingTilesHold_{false};  // tiles-hold-v1
@@ -3621,6 +3644,8 @@ inline DWORD ensureServiceRecovery() noexcept {
   CloseServiceHandle(manager);return error;
 }
 inline void WINAPI serviceMain(DWORD, LPWSTR*) {
+  // First, so that it goes last: the main thread ends the process after everything below was let go of (runService).
+  ServiceEnd::Main leaving(serviceEnd);
   // boot-ready-v1 (boot_timeline.hpp): its stages count from here.
   auto& boot=bootTimeline();
   serviceStopRequested=false;service_workers::ServiceLifetime physicalWorkers;
@@ -3816,5 +3841,5 @@ inline void WINAPI serviceMain(DWORD, LPWSTR*) {
     profileCleanupHeartbeat.start([&]{return nativeDisplay.refreshOwnedCleanupLease();});if(catalogMaintenance)catalogMaintenance->shutdown();brokerStatus.stop();pendingConnection.reset(); if(agent)agent->stop();agent.reset();if(bridge)bridge->closeSchedulingAndJoin();if(signinRuntime)signinRuntime->closeSchedulingAndJoin();physicalWorkers.drain([](const service_workers::DrainFacts&){});bridge.reset();usb::servicePointerDevice()=nullptr;pointerDevice.reset();usb::serviceGamepads()=nullptr;gamepads.reset();signinRuntime.reset();profileCleanupHeartbeat.stop();catalogMaintenance.reset();brokerStatusServer.reset();nativeDisplay.shutdown();windowsStop.reset();if(runMarker)runMarker->failed(ERROR_SERVICE_SPECIFIC_ERROR);stopHeartbeat->stop();reportService(SERVICE_STOPPED, ERROR_SERVICE_SPECIFIC_ERROR); }
   CloseHandle(serviceStopEvent); CloseHandle(serviceChangeEvent); serviceStopEvent = serviceChangeEvent = nullptr;
 }
-inline int runService(const std::wstring& name, bool qa) { if (name.empty() || name.size() > 64 || name.find_first_not_of(L"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789_") != std::wstring::npos) throw std::runtime_error("Invalid host service name"); serviceName = name; qaService = qa; SERVICE_TABLE_ENTRYW table[] = {{serviceName.data(), serviceMain}, {nullptr, nullptr}}; winCheck(StartServiceCtrlDispatcherW(table), "Start Windows service dispatcher"); return 0; }
+inline int runService(const std::wstring& name, bool qa) { if (name.empty() || name.size() > 64 || name.find_first_not_of(L"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789_") != std::wstring::npos) throw std::runtime_error("Invalid host service name"); serviceName = name; qaService = qa; SERVICE_TABLE_ENTRYW table[] = {{serviceName.data(), serviceMain}, {nullptr, nullptr}}; winCheck(StartServiceCtrlDispatcherW(table), "Start Windows service dispatcher"); serviceEnd.process(serviceEndWaitMs); }
 }

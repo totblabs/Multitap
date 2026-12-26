@@ -44,8 +44,8 @@ const store = new Store(':memory:'), machineUuid = randomUUID();
 store.syncProxmox([{ node: 'synthetic', vmid: 60000, name: 'Probe desktop', status: 'running', machineUuid }], 'synthetic');
 store.addUser({ name: 'probe', passwordHash: await hashPassword('Probe-desk-1280') });
 store.assign('probe', 'pve-60000');
-// Files of the app may go to the desktop; nothing else is shared, so neither clipboard is looked at.
-store.updateAssignmentPolicy('probe', 'pve-60000', { clipboardPolicy: { textToRemote: false, textToLocal: false, filesToRemote: true, filesToLocal: false } }, 'synthetic');
+// Files may go to the desktop and come from it; no text, so neither clipboard is looked at.
+store.updateAssignmentPolicy('probe', 'pve-60000', { clipboardPolicy: { textToRemote: false, textToLocal: false, filesToRemote: true, filesToLocal: true } }, 'synthetic');
 const hostToken = newToken(), enrollment = tokenHash(newToken());
 store.issueEnrollment('pve-60000', machineUuid, enrollment, 'synthetic');
 store.consumeEnrollment(enrollment, machineUuid, { hostname: 'Probe', version: '1.1.86', tokenHash: tokenHash(hostToken) });

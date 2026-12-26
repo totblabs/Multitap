@@ -36,6 +36,8 @@ export class ClipboardHost {
       if (m.type === 'clipboard.chunk.ack') { this.serving.written = m.offset; this.pump(); } else if (m.type === 'clipboard.cancel' || m.type === 'clipboard.error') { this.say('the app gave a file up'); this.serving = null; }
       return;
     }
+    if (m.type === 'clipboard.item.ack' && m.requestId === this.pushed) { this.send({ type: 'clipboard.commit', requestId: m.requestId }); return; }
+    if (m.type === 'clipboard.chunk.ack' && m.requestId === this.pushed) return;
     if (m.type === 'clipboard.applied' || m.type === 'clipboard.complete' || m.type === 'clipboard.watch') return;
     const one = this.waiting.get(m.requestId); if (one) one.take(m); else this.say('clipboard', m.type, m.reason ?? '');
   }
@@ -48,12 +50,13 @@ export class ClipboardHost {
       this.send({ ...question, requestId });
     });
   }
-  // A copied picture of a few kilobytes goes at once, without an offer.
+  // A copied picture of a few kilobytes goes at once, without an offer; it is closed when the app has all of it (the relay ends the
+  // channel of a side that closes it earlier).
   push(requestId, { bytes, image }) {
+    this.pushed = requestId;
     this.send({ type: 'clipboard.begin', requestId, format: 'image', items: [{ kind: 'png', size: bytes.length, ...image }] });
     this.send({ type: 'clipboard.chunk', requestId, index: 0, offset: 0, data: bytes.toString('base64') });
     this.send({ type: 'clipboard.item.end', requestId, index: 0, sha256: createHash('sha256').update(bytes).digest('hex') });
-    this.send({ type: 'clipboard.commit', requestId });
   }
   // The copy's list: every folder before what is in it.
   list({ requestId, offerId }) {
