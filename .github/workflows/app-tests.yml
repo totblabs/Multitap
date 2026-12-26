@@ -91,6 +91,9 @@ jobs:
           New-Item -ItemType Directory -Force app-native | Out-Null
           cmake -S apps/windows_client/windows -B app-native/build-client -G Ninja -DCMAKE_BUILD_TYPE=Release *> app-native/configure.txt
           if ($LASTEXITCODE) { Get-Content app-native/configure.txt -Tail 40; exit $LASTEXITCODE }
+          # Flutter's own headers and library, which the test programs are linked with.
+          cmake --build app-native/build-client --target flutter_assemble *> app-native/flutter.txt
+          if ($LASTEXITCODE) { Get-Content app-native/flutter.txt -Tail 40; exit $LASTEXITCODE }
           powershell -NoProfile -ExecutionPolicy Bypass -File tools/run-client-native-tests.ps1 -ArtifactRoot app-native -Parallel 4 -PathTools | Tee-Object app-native/tests.txt
           exit $LASTEXITCODE
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
