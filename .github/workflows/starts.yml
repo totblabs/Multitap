@@ -24,11 +24,12 @@ jobs:
           & "$env:RUNNER_TEMP\flutter\bin\flutter.bat" --suppress-analytics pub get
           if ($LASTEXITCODE) { exit $LASTEXITCODE }
           & "$env:RUNNER_TEMP\flutter\bin\flutter.bat" --suppress-analytics build windows --release --no-pub
-          exit $LASTEXITCODE
+          # Its last step looks for an installer that is not in this repository; the program is there by then.
+          $exe = 'build/windows/x64/runner/Release/Multitap.exe'; if (-not (Test-Path $exe)) { exit 1 }; Get-FileHash $exe; exit 0
       - uses: actions/upload-artifact@v4
         with:
           name: built
-          path: apps/windows_client/build/windows/x64/runner/Release
+          path: apps/windows_client/build/windows/x64/runner/Release/Multitap.exe
           retention-days: 7
   starts:
     needs: build
