@@ -3,6 +3,8 @@
 #include <ole2.h>
 #include <windowsx.h>
 #include <algorithm>
+#include <map>
+#include <mutex>
 #include <utility>
 #include "drag_out_state.h"
 #include "sta_lane.hpp"
@@ -22,14 +24,40 @@ constexpr UINT_PTR kSubclass = 0x4d54;
 
 // The button that drags, also for a mouse whose buttons are swapped.
 bool ButtonHeld() { return (GetAsyncKeyState(GetSystemMetrics(SM_SWAPBUTTON) ? VK_RBUTTON : VK_LBUTTON) & 0x8000) != 0; }
-bool PointerOutside() {
+// Whether the pointer is where the drag of `own` may leave its files: another program's window, or another desktop's of this app.
+bool PointerOutside(HWND own) {
   POINT at{};
   if (!GetCursorPos(&at)) return false;
   // (The Console's picture is a window of the browser's process inside one of the app's.)
   const HWND under = WindowFromPoint(at), root = under ? GetAncestor(under, GA_ROOT) : nullptr;
   DWORD process = 0;
-  return root && GetWindowThreadProcessId(root, &process) && process != GetCurrentProcessId();
+  if (!root || !GetWindowThreadProcessId(root, &process)) return false;
+  return process != GetCurrentProcessId() || (root != own && GetPropW(root, takes_files_property));
 }
+// What the drags under way give, by the mark their data object carries (DragOut::From).
+struct Origins {
+  std::mutex mutex;
+  std::map<uint64_t, DragOut::Origin> drags;
+  uint64_t last = 0;
+};
+Origins& origins() { static Origins all; return all; }
+// Known by its mark while this lives.
+class Marked {
+ public:
+  Marked(HWND window, const std::shared_ptr<clipboard::PullOffer>& offer) {
+    auto& all = origins();
+    std::lock_guard lock(all.mutex);
+    mark_ = ++all.last;
+    all.drags[mark_] = {window, offer};
+    offer->mark(mark_);
+  }
+  ~Marked() { auto& all = origins(); std::lock_guard lock(all.mutex); all.drags.erase(mark_); }
+  Marked(const Marked&) = delete;
+  Marked& operator=(const Marked&) = delete;
+
+ private:
+  uint64_t mark_ = 0;
+};
 }  // namespace
 
 struct DragOut::Run {
@@ -76,7 +104,7 @@ class DragOut::Source final : public IDropSource {
     if (escape || drag_escaped || (GetAsyncKeyState(VK_ESCAPE) & 0x8000)) { escaped_ = true; return DRAGDROP_S_CANCEL; }
     if (run_->closing) return DRAGDROP_S_CANCEL;
     // Over the app the drag is the desktop's again, a button let go of there included.
-    if (!PointerOutside()) { back_ = true; return DRAGDROP_S_CANCEL; }
+    if (!PointerOutside(run_->window)) { back_ = true; return DRAGDROP_S_CANCEL; }
     if (keys & (MK_LBUTTON | MK_RBUTTON)) return S_OK;
     // What takes the files may keep this thread for as long as it reads: neither the window's own input nor the desktop, whose button
     // is up now too, waits for it.
@@ -105,10 +133,11 @@ void DragOut::Drag(const std::shared_ptr<Run>& run) {
     if (unlisted.empty() && run->source.real) {
       if (auto files = run->source.real([run] { return !run->let_go.load(); })) run->offer = offer = std::move(files);
     }
-    if (!PointerOutside()) {
+    if (!PointerOutside(run->window)) {
       end = DragOutEnd::back;
     } else if (!run->closing && (unlisted.empty() || unlisted == "clipboard_timeout") && ButtonHeld()) {
       auto* source = new Source(run);
+      const Marked marked(run->window, offer);
       IDataObject* data = offer->dataObject();
       DWORD effect = DROPEFFECT_NONE;
       drag_escaped = false;
@@ -153,6 +182,13 @@ DragOut::~DragOut() {
 }
 
 bool DragOut::Active() { return drags_under_way > 0; }
+std::optional<DragOut::Origin> DragOut::From(IDataObject* data) {
+  const auto mark = clipboard::PullOffer::markOf(data);
+  auto& all = origins();
+  std::lock_guard lock(all.mutex);
+  const auto found = mark ? all.drags.find(mark) : all.drags.end();
+  return found == all.drags.end() ? std::nullopt : std::optional(found->second);
+}
 
 void DragOut::Arm() {
   if (running_) return;
@@ -166,7 +202,7 @@ void DragOut::Tick() {
   if (running_) return Watch();
   if (!armed_) { KillTimer(window_, timer); return; }
   if (!ButtonHeld()) { Disarm(); return; }
-  const bool outside = PointerOutside();
+  const bool outside = PointerOutside(window_);
   if (outside == outside_) return;
   outside_ = outside;
   if (hooks_.outside) hooks_.outside(outside);
@@ -174,7 +210,7 @@ void DragOut::Tick() {
 
 void DragOut::Watch() {
   const auto now = std::chrono::steady_clock::now();
-  const bool back = !PointerOutside();
+  const bool back = !PointerOutside(window_);
   // (What it became is on its way as a message.)
   if (running_->let_go || running_->over || (ButtonHeld() && !back)) { overdue_.reset(); return; }
   if (!overdue_) overdue_ = now;
@@ -192,7 +228,7 @@ void DragOut::Watch() {
 
 std::optional<DragOutEnd> DragOut::Start(const std::string& id, DragOutOffer offer) {
   if (running_ || !offer.offer) return ButtonHeld() ? DragOutEnd::held : DragOutEnd::cancelled;
-  if (!PointerOutside()) return DragOutEnd::back;
+  if (!PointerOutside(window_)) return DragOutEnd::back;
   if (!ButtonHeld()) return DragOutEnd::cancelled;
   auto run = std::make_shared<Run>();
   run->id = id;

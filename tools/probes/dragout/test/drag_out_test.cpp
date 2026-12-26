@@ -23,6 +23,7 @@
 #include <thread>
 #include <vector>
 #include "drag_out_state.h"
+#include "file_drop_target.h"
 #include "storage.hpp"
 
 using Microsoft::WRL::ComPtr;
@@ -488,6 +489,47 @@ struct Target {
     return false;
   }
 };
+// Another desktop's window of the app, on the same thread: it is handed the files as the offer they are (desktop-drag-v1).
+struct Other {
+  HWND window;
+  std::unique_ptr<multitap::FileDropTarget> target;
+  std::atomic<int> asked{0}, left{0}, paths{0}, taken{0};
+  std::shared_ptr<clip::PullOffer> files;
+  bool takes;
+  Other(App& app, bool takes = true, int y = 300) : takes(takes) {
+    window = CreateWindowExW(WS_EX_TOPMOST | WS_EX_NOACTIVATE, L"STATIC", L"other", WS_POPUP, 700, y, 240, 240, nullptr, nullptr, GetModuleHandleW(nullptr), nullptr);
+    multitap::FileDropTarget::Hooks hooks;
+    // The session answers a message later.
+    hooks.ask = [this, &app](POINT) { ++asked; app.post([this] { if (target) target->Answer({this->takes, L"", L""}); }); };
+    hooks.left = [this] { ++left; };
+    hooks.dropped = [this](POINT, std::vector<fs::path>) { ++paths; };
+    hooks.dragged = [this](IDataObject* data) {
+      auto from = DragOut::From(data);
+      return multitap::FileDropTarget::Dragged{from.has_value(), from && from->window != window ? from->offer : nullptr};
+    };
+    hooks.handed = [this](POINT, std::shared_ptr<clip::PullOffer> offer) { files = std::move(offer); ++taken; };
+    target = std::make_unique<multitap::FileDropTarget>(window, window, std::move(hooks), clip::maxEntries);
+    require(target->registered(), "the other window takes no files");
+    ShowWindow(window, SW_SHOWNOACTIVATE);
+  }
+  ~Other() { target.reset(); DestroyWindow(window); }
+};
+// What the other desktop is sent: the list and the bytes of each file, read as its session reads them.
+std::string passedOn(const std::shared_ptr<clip::PullOffer>& files, const std::vector<Item>& items) {
+  const auto failure = files->awaitListFor([] {});
+  if (!failure.empty()) return "no list: " + failure;
+  const auto offer = clip::SourceOffer::fromOffer("drop-1", files);
+  std::string text;
+  size_t ordinal = 0;
+  for (const auto& item : items) {
+    if (item.folder) { text += fs::path(item.name).u8string() + " folder\n"; continue; }
+    const auto reader = offer->open(ordinal++, 0);
+    Bytes bytes;
+    for (;;) { const auto piece = reader->next(65536); if (piece.empty()) break; bytes.insert(bytes.end(), piece.begin(), piece.end()); }
+    text += fs::path(item.name).u8string() + " " + std::to_string(bytes.size()) + " " + sha256(bytes) + "\n";
+  }
+  return text;
+}
 std::string expected(const std::vector<Item>& items) {
   std::string text;
   for (const auto& item : items) text += fs::path(item.name).u8string() + " " + (item.folder ? std::string("folder") : std::to_string(item.bytes.size()) + " " + sha256(item.bytes)) + "\n";
@@ -522,6 +564,27 @@ void alone() {
       require(end && *end != DragOutEnd::dropped, "a drag began without a button held");
       require(!offer.offer->used(), "files were asked for without a drag");
     }
+  }
+  {  // What the other windows of the app know a drag by: its mark, which only this process reads, and only while it is dragged.
+    clip::PullHooks hooks;
+    hooks.request = [](uint64_t, const std::string&, size_t, uint64_t) {};
+    hooks.cancel = [](uint64_t) {};
+    hooks.failed = [](uint64_t, size_t, const std::string&) {};
+    hooks.ackChunk = [](uint64_t, size_t, uint64_t) {};
+    hooks.manifest = [](const std::string&) {};
+    hooks.manifestCancel = [](const std::string&, const std::string&) {};
+    const auto offer = clip::PullOffer::createDeferred("grab-3", std::move(hooks), {}, {});
+    ComPtr<IDataObject> data;
+    data.Attach(offer->dataObject());
+    require(clip::PullOffer::markOf(data.Get()) == 0 && clip::PullOffer::markOf(nullptr) == 0, "an offer without a mark has one");
+    offer->mark(77);
+    require(clip::PullOffer::markOf(data.Get()) == 77 && !DragOut::From(data.Get()), "a mark that belongs to no drag was taken for one");
+    require(!offer->used(), "reading the mark counts as asking for the files");
+    ComPtr<IEnumFORMATETC> formats;
+    require(SUCCEEDED(data->EnumFormatEtc(DATADIR_GET, &formats)), "no formats");
+    for (FORMATETC format{}; formats->Next(1, &format, nullptr) == S_OK;) require(format.cfFormat != RegisterClipboardFormatW(L"Multitap.DragMark"), "the mark is shown to other programs");
+    offer->shutdown("clipboard_offer_expired");
+    require(clip::PullOffer::markOf(data.Get()) == 0, "files that are gone still have their mark");
   }
   require(!outside && !ended && !DragOut::Active(), "something was told without a drag");
   DestroyWindow(window);
@@ -816,6 +879,68 @@ void live(int explorers) {
     });
     require(back || !fs::exists(into.folder / L"entered.txt"), "a drag without a list reached the other program");
     require(app.ups() == 1 && GetCapture() == nullptr, "the mouse stayed taken");
+  }
+  for (const bool real : {false, true}) {  // Into another desktop's window of the app: its session reads them, on a thread of its own.
+    App app(folder);
+    app.items = several;
+    app.withReal = real;
+    app.chunkDelay = 5;
+    Other other(app);
+    std::string got;
+    app.run([&] {
+      app.press();
+      move(kOutside);
+      require(until([&] { return other.asked > 0; }), "the drag did not reach the other desktop: " + app.stuck());
+      Sleep(200);
+      require(app.requests == 0 && DragOut::Active(), "bytes were asked for while the pointer passed by: " + app.told());
+      button(false);
+      require(until([&] { return other.taken > 0; }), "the files were not handed over: " + app.stuck());
+      require(app.over("grab-1 dropped"), "the drop was not told: " + app.told());
+      got = passedOn(other.files, several);
+    });
+    require(got == expected(several), "other files were passed on:\n" + got);
+    require(other.paths == 0 && other.taken == 1 && app.ups() == 1 && app.longest < 250, "a drop on another desktop: " + app.told());
+    require(GetCapture() == nullptr && !DragOut::Active(), "the mouse stayed taken");
+    std::cout << "into another desktop's window" << (real ? ", with real files" : "") << ": longest pause of the window " << app.longest << " ms\n";
+  }
+  {  // Over the other desktop and back: the first one's own drag goes on. And let go of where the other one takes nothing.
+    App app(folder);
+    app.items = several;
+    Other other(app), refuses(app, false, 20);
+    app.run([&] {
+      app.press();
+      move(kOutside);
+      require(until([&] { return other.asked > 0; }), "the drag did not reach the other desktop: " + app.stuck());
+      move(kInside);
+      require(app.over("grab-1 back") && app.ups() == 0, "the way back was not told: " + app.told());
+      require(until([&] { return other.left == 1; }), "the other desktop was not told that the files left");
+      move(kAbove);
+      require(until([&] { return refuses.asked > 0; }), "the drag did not reach the desktop that takes nothing: " + app.stuck());
+      Sleep(100);
+      button(false);
+      require(app.over("grab-2 cancelled"), "a drop that nothing takes was not told: " + app.told());
+      require(until([&] { return app.ups() == 1; }), "the picture was not told that the button is up");
+    });
+    require(!other.taken && !refuses.taken && refuses.left == 1 && app.requests == 0, "files were handed over that were not dropped: " + app.told());
+  }
+  {  // A window of the app that takes no files, over which a desktop's drag simply goes on.
+    const HWND plain = CreateWindowExW(WS_EX_TOPMOST | WS_EX_NOACTIVATE, L"STATIC", L"plain", WS_POPUP, 700, 300, 240, 240, nullptr, nullptr, GetModuleHandleW(nullptr), nullptr);
+    ShowWindow(plain, SW_SHOWNOACTIVATE);
+    App app(folder);
+    app.items = several;
+    std::exception_ptr failure;
+    try {
+      app.run([&] {
+        app.press();
+        move(kOutside);
+        Sleep(200);
+        require(app.count("outside") == 0 && !DragOut::Active(), "a drag began over a window that takes no files: " + app.told());
+        button(false);
+        require(until([&] { return app.ups() == 1; }), "the picture was not told that the button is up");
+      });
+    } catch (...) { failure = std::current_exception(); }
+    DestroyWindow(plain);
+    if (failure) std::rethrow_exception(failure);
   }
   explorer(folder, L"explorer");
   std::error_code ignored;
