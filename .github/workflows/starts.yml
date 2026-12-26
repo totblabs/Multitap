@@ -1,0 +1,40 @@
+name: Starts
+on:
+  push:
+    branches: ['starts-*']
+permissions: {}
+concurrency:
+  group: starts-${{ github.ref }}
+  cancel-in-progress: true
+jobs:
+  starts:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [windows-2022, windows-2025]
+        machine: [1, 2]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 15
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@v4
+      - shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release download v1.2.115 --repo $env:GITHUB_REPOSITORY --pattern 'Multitap-[0-9]*-windows-x64.exe' --dir installer
+          cd server; npm ci --ignore-scripts --no-audit --no-fund
+      - shell: powershell
+        env:
+          MULTITAP_THROWAWAY_MACHINE: 'yes'
+          STARTS_ONLY: 'yes'
+        run: |
+          & tools\windows-app-qa\run.ps1 -Installer (Get-ChildItem installer -Filter *.exe).FullName -Out app
+          exit $LASTEXITCODE
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: app-${{ matrix.os }}-${{ matrix.machine }}
+          path: app
+          retention-days: 14
