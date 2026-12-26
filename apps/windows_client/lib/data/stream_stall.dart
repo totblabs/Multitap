@@ -37,6 +37,12 @@ const streamStallFields = <String>{
   'stallPending', 'stallSkipped', 'stallWaitMs',
   // Kind 1: how far apart the Host stamped the two frames around the gap (ms).
   'stallPtsGapMs',
+  // Kind 1 (stall-part-v1): the part of its work the decoding thread spent most
+  // of the gap in (part_clock.h: 1 waiting for a packet, 2 decoding, 3 waiting
+  // for the GPU, 4 taking tiles, 5 putting them over a picture, 6 showing new
+  // ones at once, 7 telling Flutter, 8 the rest), how long that was, and the
+  // processor time the thread used in the gap (ms).
+  'stallPart', 'stallPartMs', 'stallCpuMs',
   // The longest gap between two video arrivals that overlaps the stall.
   'stallArrivalMs',
   // UDP leg, during the stall: datagrams given up, KEYFRAME requests, video
@@ -187,8 +193,8 @@ class StallWatch {
     final parsed = <List<int>>[];
     final newest = <int, int>{};
     for (final record in records) {
-      // 15: with ptsGapMs (engines before it had 14).
-      if (record is! List || record.length < 14 || record.length > 15) continue;
+      // 15: with ptsGapMs (engines before it had 14); 18: with the thread's part.
+      if (record is! List || !const {14, 15, 18}.contains(record.length)) continue;
       final r = [for (final value in record) value is int ? value : -1];
       if (r.any((value) => value < 0) || (r[0] != 1 && r[0] != 2)) continue;
       parsed.add(r);
@@ -219,7 +225,12 @@ class StallWatch {
             'stallPending': r[11],
             'stallSkipped': r[12],
             'stallWaitMs': r[13],
-            if (kind == 1 && r.length == 15) 'stallPtsGapMs': r[14],
+            if (kind == 1 && r.length >= 15) 'stallPtsGapMs': r[14],
+            if (kind == 1 && r.length == 18) ...{
+              'stallPart': r[15],
+              'stallPartMs': r[16],
+              'stallCpuMs': r[17],
+            },
           },
           startUs,
           endUs,

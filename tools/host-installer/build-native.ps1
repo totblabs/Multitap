@@ -39,6 +39,9 @@ $configure = @('-S', $Source, '-B', $tree, '-G', 'Ninja', '-DCMAKE_BUILD_TYPE=Re
   "-DGIT_EXECUTABLE:FILEPATH=$git", '-DFETCHCONTENT_FULLY_DISCONNECTED=ON',
   "-DMULTITAP_OPUS_ARCHIVE:FILEPATH=$opusArchive", "-DFETCHCONTENT_SOURCE_DIR_MULTITAP_OPUS:PATH=$opusSource",
   '-DMULTITAP_PRIVATE_SIGNIN_DIAGNOSTIC_TRIAL=OFF', '-DMULTITAP_SIGNIN_BACKEND=OFF')
+# The compiler uses every core for minutes, and somebody may be looking at this machine over a stream: below normal, and what it starts with
+# it. The tests keep the priority this was started with (some of them measure time).
+$self = Get-Process -Id $PID; $priority = $self.PriorityClass; $self.PriorityClass = 'BelowNormal'
 & $cmake @configure; if ($LASTEXITCODE) { throw 'configure failed' }
 & $cmake --build $tree --config Release --parallel $Parallel --target MultitapHost MultitapHostTool; if ($LASTEXITCODE) { throw 'build failed' }
 if (-not $SkipTests) {
@@ -102,6 +105,7 @@ if (-not $SkipTests) {
     # The picture's size and capture rate under load: the Host's own and the client decoder's (stream_size.hpp).
     'MultitapHostStreamSizeTest')
   & $cmake --build $tree --config Release --parallel $Parallel --target @tests; if ($LASTEXITCODE) { throw 'test build failed' }
+  $self.PriorityClass = $priority
   foreach ($t in $tests) { & (Join-Path $tree "$t.exe") | Out-Null; if ($LASTEXITCODE) { throw "test failed: $t" }; "ok $t" }
 }
 foreach ($e in 'MultitapHost.exe', 'MultitapHostTool.exe') { $p = Join-Path $tree $e; "{0} {1} {2}" -f $e, (Get-Item $p).VersionInfo.ProductVersion, (Get-FileHash $p).Hash.ToLowerInvariant() }

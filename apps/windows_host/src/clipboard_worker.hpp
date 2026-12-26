@@ -140,6 +140,9 @@ class ClipboardWorker {
       return;
     }
     if(type=="clipboard.drop"){if(!stopped_)try{takeDrop(value,generation);}catch(...){}return;}
+    if(type=="clipboard.grab.paths"){if(!stopped_)try{takeGrab(value,generation);}catch(...){}return;}
+    // The files that were not dropped on the PC are nobody's any more.
+    if(type=="clipboard.grab.end"){if(clip::grabRequestId(id)&&value.get("result").string()!="dropped")offers_.remove(id);return;}
     std::lock_guard lock(mutex_);
     if(stopped_)return;
     // What is still in flight for a pull this Host served (pullc-<n>) after it ended is dropped. In a pull queue the PC may also cancel
@@ -210,10 +213,12 @@ class ClipboardWorker {
       deferred_=limits_.onPaste&&value.get("clipboardDeferred").string()=="manifest-on-paste-v1";
       // Files dropped on the picture (file-drop-v1): each is a deferred copy that is put down at a place instead of on the clipboard.
       drop_=deferred_&&value.get("clipboardDrop").string()=="file-drop-v1";
+      // Files dragged out of the picture (file-drag-v1): asked for and read like a deferred copy, beside the ones on the clipboard.
+      drag_=drop_&&value.get("clipboardDrag").string()=="file-drag-v1";
       requestedWatchEpoch_=0;++watchSerial_;watchWanted_=false;
       if(!activeId_.empty())cancelled_=true;endServes();SetEvent(wake_.value);
     }
-    if(type=="clipboard.channel.closed"||(type=="clipboard.error"&&id.empty())){ready_=false;settled_=false;intent_=false;pullQueue_=false;deferred_=false;drop_=false;watchWanted_=false;cancelled_=true;endServes();waitingPulls_.clear();queue_.clear();acks_.clear();queue_.push_front(queued(value,generation));condition_.notify_all();SetEvent(wake_.value);return;}
+    if(type=="clipboard.channel.closed"||(type=="clipboard.error"&&id.empty())){ready_=false;settled_=false;intent_=false;pullQueue_=false;deferred_=false;drop_=false;drag_=false;watchWanted_=false;cancelled_=true;endServes();waitingPulls_.clear();queue_.clear();acks_.clear();queue_.push_front(queued(value,generation));condition_.notify_all();SetEvent(wake_.value);return;}
     if(sequenceSync_&&!id.empty()&&id!=activeId_&&type!="clipboard.read"&&type!="clipboard.begin"&&type!="clipboard.offer"&&type!="clipboard.pull"&&type!="clipboard.manifest") {
       if(requestSequence_.inspect(id)==clip::RequestSequenceStatus::Retired)return;
       // A newer copy ends the older one still crossing (sync); a paste this Host serves (pullc-<n>: a file, a list) is the
@@ -258,6 +263,8 @@ class ClipboardWorker {
   // Dropped files (clipboardDrop: file-drop-v1): the drops of this connection, oldest first, and the threads that have not ended yet
   // (pullMutex_; none is added after `dropsOver_`). `dropping_`: one of them is inside a program's drop now, or about to be.
   // `dropLife_`: what outlasts this worker when a thread is left behind; its lock is taken before pullMutex_, and again by its holder.
+  // Dragged files (clipboardDrag: file-drag-v1): the paths the service's helper reads out of a drag, as they come (message thread).
+  std::atomic<bool> drag_{false};struct Grab{std::string id;std::vector<std::filesystem::path> paths;};Grab grab_;
   struct DropLife{std::recursive_mutex mutex;bool alive=true;};
   std::atomic<bool> drop_{false},dropping_{false};bool dropsOver_=false;std::vector<std::shared_ptr<ClipboardDrop>> drops_;std::vector<std::shared_ptr<ClipboardDropLane>> dropLanes_;
   std::shared_ptr<DropLife> dropLife_=std::make_shared<DropLife>();
@@ -590,7 +597,8 @@ class ClipboardWorker {
     const auto* fieldsOf=std::get_if<Json::Object>(&request.value);require(fieldsOf&&fieldsOf->size()==3+fieldsOf->count("_channelGeneration"));
     const auto offerId=request.get("offerId").string();require(clipboardRequestId(offerId));
     const auto stub=offers_.deferred(offerId);
-    const auto selected=[&]{return stub&&(access_.watch.sequence()==stub->sequence||(!stub->virtualFiles()&&clip::sameSelection(currentFiles(),stub->selection)));};
+    // Files dragged out of the picture never were on the clipboard: they stay as long as they are kept.
+    const auto selected=[&]{return stub&&(stub->dropped||access_.watch.sequence()==stub->sequence||(!stub->virtualFiles()&&clip::sameSelection(currentFiles(),stub->selection)));};
     // Files and folders are named by their paths: a paste that began while they were selected stays one after a newer copy, also while its
     // list waits its turn. (Virtual files can only be read while they are on the clipboard.)
     const auto wanted=[&]{return selected()||(stub&&!stub->virtualFiles()&&offers_.pasting(offerId));};
@@ -1006,6 +1014,30 @@ class ClipboardWorker {
     std::lock_guard lock(pullMutex_);auto live=pullOffers_;
     for(auto& drop:drops_){if(endDrops)drop->off=true;if(drop->offer)live.push_back(drop->offer);}
     return live;
+  }
+  // ---- Dragged files (file-drag-v1) --------------------------------------------------------------------
+  // The service's helper has looked into the drag of this desktop (drag_files.hpp): the paths come in pages, then the PC is told how
+  // many there are. Their list and their bytes are asked for as a paste asks for a deferred copy's. Message thread.
+  void takeGrab(const Json& value,uint64_t generation){
+    const auto id=value.get("requestId").string(),result=value.get("result").string();const auto* paths=std::get_if<Json::Array>(&value.get("paths").value);
+    if(!drag_||!clip::grabRequestId(id)||!paths||(result!="files"&&result!="none"&&result!="failed"))return;
+    if(grab_.id!=id)grab_=Grab{id,{}};
+    const auto answer=[&](const char* word,const std::string& more){grab_=Grab{};try{emit(fields("clipboard.grab.result",id)+",\"result\":"+jsonQuote(word)+more+'}',generation?generation:pairGeneration_.load());}catch(...){}};
+    const auto milliseconds=uint64_t(std::clamp(value.get("ms").number(0),0.0,600000.0));
+    const auto failed=[&](const char* reason){diagnosticGrab(ClipboardDiagnostic::dragFailed,reason,0,milliseconds);answer("failed",",\"reason\":"+jsonQuote(reason));};
+    if(result=="none")return answer("none",{});
+    if(result=="failed")return failed(check_()?"clipboard_transfer_failed":"no_interactive_session");
+    const auto L=limits();
+    for(const auto& path:*paths){grab_.paths.emplace_back(wide(path.string()));if(grab_.paths.size()>L.maxFiles)return failed("clipboard_limits_exceeded");}
+    if(value.get("more").boolean())return;
+    if(!filesToLocal_)return failed("clipboard_policy_denied");
+    if(grab_.paths.empty())return failed("clipboard_transfer_failed");
+    const auto count=grab_.paths.size();offers_.addDropped(id,std::move(grab_.paths));
+    diagnosticGrab(ClipboardDiagnostic::dragFound,nullptr,count,milliseconds);answer("files",",\"count\":"+std::to_string(count));
+  }
+  void diagnosticGrab(uint32_t stage,const char* reason,size_t items,uint64_t milliseconds){
+    if(stopped_)return;
+    try{send_("{\"type\":\"clip.diag\",\"sessionId\":"+jsonQuote(sessionId_)+",\"stage\":"+std::to_string(stage)+",\"ok\":"+(reason?"false":"true")+",\"error\":"+std::to_string(reason?clipboardReasonCode(reason):0)+",\"cause\":0,\"format\":6,\"items\":"+std::to_string(std::min<size_t>(items,65535))+",\"kib\":"+std::to_string(milliseconds)+'}');}catch(...){}
   }
   // ---- Dropped files (file-drop-v1) --------------------------------------------------------------------
   // The PC's user let go of files over the picture. They cross like a deferred copy: the list and the bytes are asked for by whoever

@@ -1,7 +1,12 @@
+import 'dart:async';
+
 import 'package:flutter/material.dart';
 
 import '../data/session_activity.dart';
+import 'app_menu.dart';
 import 'app_theme.dart';
+import 'app_toast.dart';
+import 'workspace_header.dart';
 import '../l10n/l10n.dart';
 
 String _countdown(Duration value) {
@@ -18,11 +23,15 @@ class SessionIdleBadge extends StatelessWidget {
     required this.activity,
     this.compact = false,
     this.flat = false,
+    this.ink,
   });
 
   final SessionActivity activity;
   final bool compact;
   final bool flat;
+
+  /// Another colour for the time, on a button that fills when it is focused.
+  final Color? ink;
 
   @override
   Widget build(BuildContext context) => AnimatedBuilder(
@@ -34,20 +43,23 @@ class SessionIdleBadge extends StatelessWidget {
       final known = activity.idleSupported;
       final off = known && !activity.idleEnabled;
       final warning = left != null && left <= const Duration(minutes: 1);
-      final text = !known || (!off && left == null)
+      final full = !known || (!off && left == null)
           ? l10n.checkingAutoSignOut
           : off
-          ? (compact ? l10n.off : l10n.autoSignOutOff)
-          : compact
-          ? _countdown(left!)
+          ? l10n.autoSignOutOff
           : l10n.autoSignOut(_countdown(left!));
-      final color = warning ? p.amberInk : p.muted;
+      final text = !compact || !known || (!off && left == null)
+          ? full
+          : off
+          ? l10n.off
+          : _countdown(left!);
+      final color = ink ?? (warning ? p.amberInk : p.muted);
       return Tooltip(
         message: off
             ? l10n.youStaySignedWithoutInput
             : l10n.signsYouOutMultitapWhen,
         child: Semantics(
-          label: off ? l10n.autoSignOutOff : text,
+          label: full,
           // A changing second must not interrupt a screen reader every second.
           liveRegion: false,
           child: ExcludeSemantics(
@@ -96,7 +108,106 @@ class SessionIdleBadge extends StatelessWidget {
   );
 }
 
-/// Account-menu control. Only the launcher controller can offer a switch.
+/// The header's auto sign-out: its name, the time left and its switch, in
+/// front of everybody (behind 설정 nobody found it). Where there is no room
+/// for that ([wide] false: a narrow window, a phone) the time is a button
+/// that opens the same switch under it. Only the launcher's controller can
+/// change it; anywhere else this is the time alone.
+class SessionIdleHeader extends StatelessWidget {
+  const SessionIdleHeader({
+    super.key,
+    required this.activity,
+    required this.wide,
+    this.touch = false,
+    this.style,
+    this.ink,
+  });
+
+  final SessionActivity activity;
+  final bool wide, touch;
+
+  /// The surrounding header's button style (Android brings its own).
+  final ButtonStyle? style;
+  final Color? ink;
+
+  Future<void> _open(BuildContext context) async {
+    final box = context.findRenderObject() as RenderBox?;
+    if (box == null || !box.hasSize) return;
+    await Navigator.of(context).push(
+      AnchoredPanelRoute<void>(
+        anchor: box.localToGlobal(Offset.zero) & box.size,
+        width: 300,
+        label: l10n.autoSignOut2,
+        builder: (_) => SingleChildScrollView(
+          padding: const EdgeInsets.symmetric(vertical: 4),
+          child: SessionIdleControl(activity: activity, touch: touch),
+        ),
+      ),
+    );
+  }
+
+  Future<void> _set(BuildContext context, bool enabled) async {
+    await activity.setIdleEnabled(enabled);
+    final error = activity.idleChangeError;
+    if (error == null || !context.mounted) return;
+    showAppToast(context, error, kind: AppToastKind.failed);
+  }
+
+  @override
+  Widget build(BuildContext context) => AnimatedBuilder(
+    animation: activity,
+    builder: (context, _) {
+      if (activity.reason != null) return const SizedBox.shrink();
+      final badge = SessionIdleBadge(
+        activity: activity,
+        compact: !wide,
+        flat: true,
+        ink: ink,
+      );
+      if (!activity.canChangeIdle) return badge;
+      if (wide) {
+        return Row(
+          mainAxisSize: MainAxisSize.min,
+          children: [
+            badge,
+            MergeSemantics(
+              child: Semantics(
+                label: l10n.autoSignOut2,
+                // As high as the text beside it asks for; the switch itself
+                // is made for a settings row.
+                child: SizedBox(
+                  height: 28,
+                  child: FittedBox(
+                    child: Switch(
+                      key: const Key('session-idle-switch'),
+                      value: activity.idleEnabled,
+                      onChanged: activity.idleChangePending
+                          ? null
+                          : (value) => unawaited(_set(context, value)),
+                    ),
+                  ),
+                ),
+              ),
+            ),
+          ],
+        );
+      }
+      return TextButton(
+        key: const Key('session-idle-open'),
+        onPressed: () => unawaited(_open(context)),
+        style:
+            style ??
+            HeaderControl.quiet(AppPalette.of(context)).copyWith(
+              maximumSize: const WidgetStatePropertyAll(Size.infinite),
+            ),
+        child: badge,
+      );
+    },
+  );
+}
+
+/// The switch with its name and what it does now. Only the launcher
+/// controller can offer a switch.
 class SessionIdleControl extends StatelessWidget {
   const SessionIdleControl({
     super.key,

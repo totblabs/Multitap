@@ -323,6 +323,9 @@ Future<void> _session(WidgetTester t, {bool tv = false}) async {
           connection: connection,
           token: 'not-persisted',
           media: media,
+          // The only picture comes at the start: on a busy machine real
+          // seconds pass and the session would be taken for a silent one.
+          clock: Stopwatch(),
           dialer: (_, _) async {
             final socket = SessionSocket();
             sockets.add(socket);

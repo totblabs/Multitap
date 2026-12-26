@@ -127,6 +127,22 @@ void main() {
     _Fit('sharedNoSpace', 13, 296),
     _Fit('sharedCantRead', 13, 296),
     _Fit('sendPhotosVideos', 14, 240, bold: true),
+    // phone-save-v1: the same line with two things to do and the cross, and
+    // what is told (two lines).
+    _Fit('saveCopiedFiles', 14, 240, bold: true),
+    _Fit('saveRunningPercent', 13, 240, bold: true, sample: '100'),
+    _Fit('saveDoneFiles', 13, 118, bold: true, sample: '1000'),
+    _Fit('savePartly', 13, 150, bold: true, sample: '99'),
+    _Fit('saveNothingCopied', 13, 296),
+    _Fit('saveNoSpace', 13, 296),
+    _Fit('saveNeedsStorage', 13, 296),
+    _Fit('saveInterrupted', 13, 296),
+    _Fit('saveCopyGone', 13, 296),
+    _Fit('saveNoApp', 13, 296),
+    _Fit('saveFailed', 13, 296),
+    _Fit('saveCantRead', 13, 296),
+    _Fit('saveAfterSending', 13, 296),
+    _Fit('dropAfterCopy', 13, 296),
     // This device refused a new picture size (two lines at most).
     _Fit('couldntPrepareNewScreenSize', 13, 296),
     _Fit('shareFolderDesktopAsDrive', 17, 240, bold: true, sample: 'Documents'),

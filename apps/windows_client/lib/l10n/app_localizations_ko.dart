@@ -738,9 +738,6 @@ class AppLocalizationsKo extends AppLocalizations {
   }
 
   @override
-  String get idleAutoSignOut => '유휴 자동 로그아웃';
-
-  @override
   String get serverSetupNeeded => '서버 설정 필요';
 
   @override
@@ -9849,7 +9846,8 @@ class AppLocalizationsKo extends AppLocalizations {
       '입력이 없어도 로그아웃하지 않아요. 다른 곳에서 로그인하거나 로그인이 만료되면 로그아웃돼요.';
 
   @override
-  String get signsYouOutMultitapWhen => '키보드·마우스·터치 입력이 없으면 Multitap에서 로그아웃해요.';
+  String get signsYouOutMultitapWhen =>
+      '키보드·마우스·터치 입력이 없으면 Multitap에서 로그아웃해요. 끄면 이번 로그인에서는 로그아웃하지 않아요.';
 
   @override
   String get cantCheckServerSetting => '서버 설정을 확인할 수 없어요.';
@@ -9858,7 +9856,7 @@ class AppLocalizationsKo extends AppLocalizations {
   String get changingSetting => '설정을 바꾸는 중이에요.';
 
   @override
-  String get youStaySignedWithoutInput2 => '입력이 없어도 로그아웃하지 않아요.';
+  String get youStaySignedWithoutInput2 => '이번 로그인에서는 입력이 없어도 로그아웃하지 않아요.';
 
   @override
   String get checkingTimeLeft => '남은 시간을 확인하고 있어요.';
@@ -11688,4 +11686,57 @@ class AppLocalizationsKo extends AppLocalizations {
 
   @override
   String get sendPhotosVideos => '사진·동영상 보내기';
+
+  @override
+  String get saveCopiedFiles => '복사한 파일 받기';
+
+  @override
+  String get saveRunning => '받는 중';
+
+  @override
+  String saveRunningPercent(Object percent) {
+    return '받는 중 $percent%';
+  }
+
+  @override
+  String saveDone(Object name) {
+    return '$name 저장함';
+  }
+
+  @override
+  String saveDoneFiles(num count) {
+    return '파일 $count개 저장함';
+  }
+
+  @override
+  String savePartly(Object count, Object total) {
+    return '파일 $total개 중 $count개 저장함';
+  }
+
+  @override
+  String get saveNothingCopied => '데스크톱에서 복사한 파일이 없어요';
+
+  @override
+  String get saveNoSpace => '저장 공간이 부족해서 받지 못했어요';
+
+  @override
+  String get saveNeedsStorage => '저장 공간 권한이 있어야 받을 수 있어요';
+
+  @override
+  String get saveInterrupted => '연결이 끊겨서 다 받지 못했어요';
+
+  @override
+  String get saveCopyGone => '데스크톱에서 다시 복사한 뒤 받아 주세요';
+
+  @override
+  String get saveNoApp => '이 파일을 열 수 있는 앱이 없어요';
+
+  @override
+  String get saveFailed => '파일을 저장하지 못했어요';
+
+  @override
+  String get saveCantRead => '데스크톱에서 파일을 읽지 못했어요';
+
+  @override
+  String get saveAfterSending => '보내기가 끝나면 받을 수 있어요';
 }

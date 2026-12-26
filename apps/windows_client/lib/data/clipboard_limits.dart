@@ -59,6 +59,13 @@ const clipboardDropHeader = 'X-Multitap-Clipboard-Drop';
 const clipboardDropHeaderValue = '1';
 const clipboardDropProtocol = 'file-drop-v1';
 
+/// Files dragged out of the picture (on top of the dropped files): clipboard.grab asks what the desktop is dragging when the pointer
+/// leaves the window with the button held, and what the PC then drops is read as a paste is. docs/remote-session-protocol.md, "Files
+/// dragged out".
+const clipboardDragHeader = 'X-Multitap-Clipboard-Drag';
+const clipboardDragHeaderValue = '1';
+const clipboardDragProtocol = 'file-drag-v1';
+
 /// This client takes a pair's clipboard.ready policy as its own (so a grant the administrator widens during the
 /// stream applies when the relay replaces the pair). A client without it intersected the ready with the stream's
 /// start and would refuse what the Host is then allowed to offer, so the relay widens only where it is sent.

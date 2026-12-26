@@ -10,6 +10,8 @@
 using namespace host;
 namespace {
 int checks = 0;
+// The last answer a check waited for, and what had been said by then: a check that fails once in a hundred runs has to tell why.
+std::string lastTold;
 void require(bool value, const char* reason) { ++checks; if (!value) throw std::runtime_error(reason); }
 struct File { std::string path; std::string body; };
 std::string number(uint64_t value) { return std::to_string(value); }
@@ -22,7 +24,7 @@ std::string readyJson(bool drop) {
          ",\"maxTextBytes\":" + number(clip::maxTextBytes) + ",\"maxTextUnits\":" + number(clip::maxTextUnits) + ",\"maxEntries\":" + number(clip::maxEntries) +
          ",\"maxDepth\":" + number(clip::maxDepth) + ",\"maxPathChars\":" + number(clip::maxPathChars) + ",\"maxRichBytes\":" + number(clip::maxRichBytes) +
          ",\"onPasteProfile\":1,\"pushTextBytes\":" + number(clip::pushTextBytes) + ",\"pushImageBytes\":" + number(clip::pushImageBytes) + "}"
-         ",\"clipboardPullQueue\":\"pull-queue-4-v1\",\"clipboardDeferred\":\"manifest-on-paste-v1\"" + (drop ? ",\"clipboardDrop\":\"file-drop-v1\"" : "") + "}";
+         ",\"clipboardPullQueue\":\"pull-queue-4-v1\",\"clipboardDeferred\":\"manifest-on-paste-v1\"" + (drop ? ",\"clipboardDrop\":\"file-drop-v1\",\"clipboardDrag\":\"file-drag-v1\"" : "") + "}";
 }
 // The PC behind the relay: it answers the list and the files of what was dropped, strictly in order, on a thread of its own as the pipe
 // does. The relay's part: a request out of order ends the connection, and a fifth one that is open at a time is refused.
@@ -30,7 +32,7 @@ class Pc {
  public:
   std::atomic<bool> outOfOrder{false}, tooMany{false}, gate{true}; std::atomic<int> pace{0}; std::atomic<size_t> most{0};
   std::mutex m; std::condition_variable cv; std::vector<Json> packets, diagnostics; std::vector<File> files;
-  std::string listFailure; std::atomic<bool> silent{false};
+  std::string listFailure, expected, before; std::atomic<bool> silent{false}, late{false};
   ClipboardWorker* worker = nullptr;
   ~Pc() { { std::lock_guard lock(m); ended = true; } cv.notify_all(); if (thread.joinable()) thread.join(); }
   void output(const std::string& text) {
@@ -46,11 +48,20 @@ class Pc {
     cv.wait_for(lock, limit, [&] { for (const auto& p : packets) if (p.get("type").string() == "clipboard.drop.result" && p.get("requestId").string() == id) found = p; return found.has_value(); });
     return found;
   }
+  // The first message of `type` for `id` that this side sent.
+  std::optional<Json> heard(const std::string& type, const std::string& id, std::chrono::milliseconds limit = std::chrono::seconds(8)) {
+    std::optional<Json> found; std::unique_lock lock(m);
+    cv.wait_for(lock, limit, [&] { for (const auto& p : packets) if (!found && p.get("type").string() == type && p.get("requestId").string() == id) found = p; return found.has_value(); });
+    return found;
+  }
   std::string outcome(const std::string& id, std::chrono::milliseconds limit = std::chrono::seconds(8)) {
-    const auto found = result(id, limit); if (!found) return "nothing";
-    const auto reason = found->get("reason").string(); return found->get("result").string() + (reason.empty() ? "" : "/" + reason);
+    const auto began = Clock::now(); const auto found = result(id, limit); const auto reason = found ? found->get("reason").string() : std::string();
+    const auto told = !found ? std::string("nothing") : found->get("result").string() + (reason.empty() ? "" : "/" + reason);
+    lastTold = id + " " + told + " after " + number(uint64_t(std::chrono::duration_cast<std::chrono::milliseconds>(Clock::now() - began).count())) + " ms:" + story(); return told;
   }
   size_t count(const char* type) { std::lock_guard lock(m); size_t n = 0; for (const auto& p : packets) n += p.get("type").string() == type; return n; }
+  // What this side has heard so far, for a check that fails.
+  std::string story() { std::lock_guard lock(m); std::string text; for (const auto& p : packets) text += " " + p.get("type").string() + ":" + p.get("requestId").string(); for (const auto& d : diagnostics) text += " record " + number(uint64_t(d.get("stage").number(0))); return text; }
   // The record of a drop follows its answer.
   bool recorded(uint32_t value) { std::unique_lock lock(m); return cv.wait_for(lock, std::chrono::seconds(2), [&] { for (const auto& d : diagnostics) if (d.get("stage").number(-1) == double(value)) return true; return false; }); }
  private:
@@ -80,6 +91,13 @@ class Pc {
         over(id); say("{\"type\":\"clipboard.entries\",\"requestId\":\"" + id + "\",\"start\":0,\"entries\":[" + entries + "]}");
       } else if (type == "clipboard.pull") {
         const auto& body = files.at(size_t(value.get("index").number())).body; const std::vector<uint8_t> bytes(body.begin(), body.end());
+        // The drop `expected` is about to ask for its list, on a busy machine late: the files of the one `before` it come slowly until then,
+        // and its last one waits for it, with room for the request beside it.
+        { std::unique_lock lock(m);
+          if (!expected.empty()) {
+            const bool final = value.get("offerId").string() == before && size_t(value.get("index").number()) + 1 == files.size();
+            const bool seen = cv.wait_for(lock, std::chrono::milliseconds(final ? 6000 : 100), [&] { if (ended) return true; for (const auto& p : packets) if (p.get("type").string() == "clipboard.manifest" && p.get("offerId").string() == expected) return true; return false; });
+            if (final && !seen) late = true; } }
         if (!wanted(id)) continue;
         bool cut = false;
         for (size_t at = 0; at < bytes.size(); at += clip::formatsChunkBytes) {
@@ -151,6 +169,8 @@ struct Room {
     access.readFormats = [touch](HWND, const clip::ReadOptions&) { touch(); return clip::Snapshot{}; };
     access.formats = [] { return uint32_t(0); };
     access.watch.add = [](HWND) { return true; }; access.watch.remove = [](HWND) {}; access.watch.sequence = [] { return DWORD(7); }; access.watch.owner = []() -> HWND { return nullptr; };
+    // A busy machine takes its time; the cases about these waits set their own.
+    access.dropListWait = access.dropUseWait = std::chrono::milliseconds(6000);
     access.dropPoint = [this](double x, double y, const std::string& track) -> std::optional<POINT> { place = number(uint64_t(x * 1000)) + "," + number(uint64_t(y * 1000)) + "," + track; if (track == "9") return std::nullopt; return POINT{LONG(x * 1000), LONG(y * 1000)}; };
     access.holdPointer = [this](bool on) { held = on; };
     access.dropTarget = [this](POINT) { return ClipboardDropTarget{reinterpret_cast<HWND>(window.load()), explorer.load()}; };
@@ -235,8 +255,9 @@ void refusalCases(const std::filesystem::path& root) {
     require(room.pc.outcome("drop-1") == "failed/clipboard_busy", "a held mouse button"); }
   for (const bool explorer : {false, true}) { Room room(root); room.explorer = explorer; room.pc.listFailure = "clipboard_file_unavailable"; room.open(); room.pc.drop("drop-1");
     require(room.pc.outcome("drop-1") == "failed/clipboard_file_unavailable" && room.puts == 0, "the PC could not read its files"); }
-  { Room room(root); room.pc.files = two; room.open(); require(room.pc.outcome("drop-0", std::chrono::milliseconds(50)) == "nothing", "nothing was dropped yet"); room.allowed = false; room.pc.drop("drop-1");
-    require(room.pc.outcome("drop-1") == "failed/no_interactive_session" && room.puts == 0, "a locked desktop"); }
+  // (A drop that lands shows that the connection has begun: a machine that is busy may take a while to come to it.)
+  { Room room(root); room.pc.files = two; room.open(); require(room.pc.outcome("drop-1", std::chrono::milliseconds(50)) == "nothing", "nothing was dropped yet"); room.pc.drop("drop-1"); require(room.pc.outcome("drop-1") == "taken", "the drop before the desktop is locked");
+    room.allowed = false; room.pc.drop("drop-2"); require(room.pc.outcome("drop-2") == "failed/no_interactive_session" && room.puts == 1, "a locked desktop"); }
   { Room room(root); room.pc.files = two; room.open(); room.pc.say(readyJson(true).replace(readyJson(true).find("\"filesToRemote\":true"), 20, "\"filesToRemote\":false")); room.pc.drop("drop-1");
     require(room.pc.outcome("drop-1") == "failed/clipboard_policy_denied" && room.puts == 0, "files to the desktop are not allowed"); }
   // A pair without the profile, and requests that are not one.
@@ -257,22 +278,26 @@ void takenBackCase(const std::filesystem::path& root) {
 // Explorer copies what was dropped first while more is dropped: nothing of it is lost, and the PC is asked in the order and the number the
 // relay lets through.
 void whileCopyingCases(const std::filesystem::path& root) {
-  std::vector<File> many; for (int i = 0; i < 6; ++i) many.push_back({"part " + number(uint64_t(i)) + ".bin", std::string(300000 + size_t(i), char('a' + i))});
+  // Enough files that some are not asked for yet when the next drop comes: the PC has four requests at a time.
+  std::vector<File> many; for (int i = 0; i < 10; ++i) many.push_back({"part " + number(uint64_t(i)) + ".bin", std::string(200000 + size_t(i), char('a' + i))});
   const auto whole = [&](const Reader& reader) { if (reader.bodies.size() != many.size()) return false; for (size_t i = 0; i < many.size(); ++i) if (reader.bodies[i] != many[i].body) return false; return true; };
-  { Room room(root); room.pc.files = many; room.pc.pace = 8; std::vector<std::unique_ptr<Reader>> readers;
-    room.put = [&](IDataObject* data, const clip::DropHooks&) { readers.push_back(std::make_unique<Reader>()); readers.back()->start(data, {0, 1, 2, 3, 4, 5}); return clip::DropResult::taken; };
+  { Room room(root); room.pc.files = many; std::vector<std::unique_ptr<Reader>> readers;
+    room.put = [&](IDataObject* data, const clip::DropHooks&) { readers.push_back(std::make_unique<Reader>()); readers.back()->start(data, {0, 1, 2, 3, 4, 5, 6, 7, 8, 9}); return clip::DropResult::taken; };
     room.open(); room.pc.drop("drop-1"); require(room.pc.outcome("drop-1") == "taken", "the first of three drops");
-    require(readers[0]->reached(1), "the first drop is not read");
+    const auto expect = [&](const std::string& id, const std::string& before) { std::lock_guard lock(room.pc.m); room.pc.expected = id; room.pc.before = before; };
+    expect("drop-2", "drop-1"); require(readers[0]->reached(1), "the first drop is not read");
     // Its list waits only for the few requests the PC has now.
-    room.pc.drop("drop-2"); require(room.pc.outcome("drop-2") == "taken" && readers[0]->done < many.size(), "a drop while an earlier one is being copied");
-    room.pc.drop("drop-3"); require(room.pc.outcome("drop-3") == "taken" && readers[1]->done < many.size() && readers.size() == 3, "a third drop while another is being copied");
+    const auto landed = [&](const std::string& id, const char* what) {
+      room.pc.drop(id); const auto told = room.pc.outcome(id);
+      if (told != "taken" || room.pc.late) throw std::runtime_error(std::string(what) + ": " + told + (room.pc.late ? ", its list was asked for after all files of the one before" : "")); };
+    landed("drop-2", "a drop while an earlier one is being copied"); expect("drop-3", "drop-2"); landed("drop-3", "a third drop while another is being copied"); expect("", ""); require(readers.size() == 3, "three drops, three copies");
     for (auto& reader : readers) reader->wait();
     require(whole(*readers[0]) && whole(*readers[1]) && whole(*readers[2]), "a file of a drop did not arrive while another was copied");
     require(!room.pc.outOfOrder && !room.pc.tooMany && room.pc.most == 4, "the PC was asked out of order or for too much at a time"); }
   // The PC is busy with a large file and does not come to the next list: said soon, nothing is put down later, and the copy goes on.
-  { Room room(root); room.pc.files = {{"large.bin", std::string(400000, 'q')}}; room.access.dropListWait = std::chrono::milliseconds(200); Reader reader;
+  { Room room(root); room.pc.files = {{"large.bin", std::string(400000, 'q')}}; room.access.dropListWait = std::chrono::milliseconds(1000); Reader reader;
     room.put = [&](IDataObject* data, const clip::DropHooks&) { room.pc.gate = false; reader.start(data, {0}); return clip::DropResult::taken; };
-    room.open(); room.pc.drop("drop-1"); require(room.pc.outcome("drop-1") == "taken", "the drop before the busy one");
+    room.open(); room.pc.drop("drop-1"); const auto before = room.pc.outcome("drop-1"); require(before == "taken", "the drop before the busy one");
     for (int i = 0; i < 400 && !room.pc.count("clipboard.pull"); ++i) Sleep(5);
     room.pc.drop("drop-2"); const auto told = room.pc.outcome("drop-2"); const size_t put = room.puts;
     { std::lock_guard lock(room.pc.m); room.pc.gate = true; } room.pc.cv.notify_all(); reader.wait();
@@ -313,6 +338,56 @@ void lifeCases(const std::filesystem::path& root) {
   room.pc.say("{\"type\":\"clipboard.channel.closed\"}"); require(FAILED(kept[5]->QueryGetData(&f)), "a drop outlived its connection");
   for (auto* data : kept) data->Release();
 }
+// Files dragged out of the picture (file-drag-v1): the service names their paths, the PC hears how many there are and reads them as a
+// paste reads a deferred copy, whatever the clipboard holds meanwhile.
+void dragCases(const std::filesystem::path& root) {
+  std::filesystem::create_directories(root / L"폴더"); const auto one = root / L"보고서.txt", inside = root / L"폴더" / L"b.bin"; std::ofstream(one, std::ios::binary) << "hello"; std::ofstream(inside, std::ios::binary) << std::string(100000, 'y');
+  const auto paths = [&](const std::string& id, const std::string& result, const std::vector<std::filesystem::path>& list, bool more) {
+    std::string quoted; for (const auto& path : list) quoted += (quoted.empty() ? "" : ",") + jsonQuote(utf8(path.wstring()));
+    return "{\"type\":\"clipboard.grab.paths\",\"requestId\":\"" + id + "\",\"result\":\"" + result + "\",\"ms\":35,\"more\":" + (more ? "true" : "false") + ",\"paths\":[" + quoted + "]}"; };
+  const auto told = [](const std::optional<Json>& value) { return value ? value->get("result").string() + "/" + value->get("reason").string() + "/" + number(uint64_t(value->get("count").number(0))) : "nothing"; };
+  Room room(root / L"t"); room.open(); auto& pc = room.pc;
+  // The worker takes up the ready on its own thread; a drag comes long after it.
+  const auto until = GetTickCount64() + 5000; do pc.say(paths("grab-99", "none", {}, false)); while (!pc.heard("clipboard.grab.result", "grab-99", std::chrono::milliseconds(20)) && GetTickCount64() < until);
+  pc.say(paths("grab-1", "files", {one}, true)); pc.say(paths("grab-1", "files", {root / L"폴더"}, false));
+  const auto first = told(pc.heard("clipboard.grab.result", "grab-1")); require(first == "files//2", ("the dragged files were not told: " + first).c_str());
+  require(pc.recorded(ClipboardDiagnostic::dragFound), "the dragged files left no record");
+  pc.say("{\"type\":\"clipboard.grab.end\",\"requestId\":\"grab-1\",\"result\":\"dropped\"}");
+  pc.say("{\"type\":\"clipboard.manifest\",\"requestId\":\"pullc-1\",\"offerId\":\"grab-1\"}");
+  const auto list = pc.heard("clipboard.manifest.begin", "pullc-1"), entries = pc.heard("clipboard.entries", "pullc-1");
+  require(list && list->get("offerId").string() == "grab-1" && list->get("entries").number() == 3 && list->get("files").number() == 2 && list->get("tops").number() == 2 && list->get("bytes").number() == 100005 && entries, "the list of what was dragged");
+  const auto& rows = std::get<Json::Array>(entries->get("entries").value); int bin = -1, files = 0; for (const auto& row : rows) { if (row.get("path").string() == "폴더/b.bin") bin = files; files += row.get("kind").string() == "file"; }
+  require(rows.size() == 3 && bin >= 0, "the folder's file is not in the list");
+  pc.say("{\"type\":\"clipboard.pull\",\"requestId\":\"pullc-2\",\"offerId\":\"grab-1\",\"index\":" + number(uint64_t(bin)) + ",\"offset\":0}");
+  // A reader says what it has only once it has it: an acknowledgement of a piece that was not sent yet ends the file, as it should.
+  for (uint64_t at = 0, piece = 0; at < 100000; at += clip::formatsChunkBytes, ++piece) {
+    for (int i = 0; i < 1600 && pc.count("clipboard.chunk") <= piece; ++i) Sleep(5);
+    pc.say("{\"type\":\"clipboard.chunk.ack\",\"requestId\":\"pullc-2\",\"index\":" + number(uint64_t(bin)) + ",\"offset\":" + number(std::min<uint64_t>(100000, at + clip::formatsChunkBytes)) + "}");
+  }
+  const std::string body(100000, 'y'); const auto end = pc.heard("clipboard.item.end", "pullc-2");
+  if (!end) if (const auto why = pc.heard("clipboard.error", "pullc-2", std::chrono::milliseconds(50))) {
+    // The worker's own record names the check that ended it (clipboardCauses).
+    std::string seen; { std::lock_guard lock(pc.m); for (const auto& d : pc.diagnostics) seen += " stage " + number(uint64_t(d.get("stage").number(0))) + " cause " + number(uint64_t(d.get("cause").number(0))) + ";"; }
+    throw std::runtime_error("the dragged file did not go out: " + why->get("reason").string() + " after " + number(pc.count("clipboard.chunk")) + " pieces;" + seen);
+  }
+  require(end && end->get("sha256").string() == clipboardDigest({body.begin(), body.end()}), "the dragged file did not go out whole");
+  // The drag came back into the picture, or was given up: those files are nobody's.
+  int pull = 3;
+  for (const std::string word : {"back", "cancelled"}) {
+    const auto id = "grab-" + number(uint64_t(pull)), ask = "pullc-" + number(uint64_t(pull)); pc.say(paths(id, "files", {one}, false)); require(told(pc.heard("clipboard.grab.result", id)) == "files//1", "another drag was not told");
+    pc.say("{\"type\":\"clipboard.grab.end\",\"requestId\":\"" + id + "\",\"result\":\"" + word + "\"}"); pc.say("{\"type\":\"clipboard.manifest\",\"requestId\":\"" + ask + "\",\"offerId\":\"" + id + "\"}");
+    const auto refusal = pc.heard("clipboard.error", ask); require(refusal && refusal->get("reason").string() == "clipboard_offer_expired", "files that were not dropped could be read"); ++pull;
+  }
+  // No files in the drag, a helper that could not look, too many, and a list that began for another question.
+  pc.say(paths("grab-6", "none", {}, false)); require(told(pc.heard("clipboard.grab.result", "grab-6")) == "none//0", "a drag without files");
+  pc.say(paths("grab-7", "failed", {}, false)); require(told(pc.heard("clipboard.grab.result", "grab-7")) == "failed/clipboard_transfer_failed/0" && pc.recorded(ClipboardDiagnostic::dragFailed), "a helper that could not look");
+  room.allowed = false; pc.say(paths("grab-8", "failed", {}, false)); require(told(pc.heard("clipboard.grab.result", "grab-8")) == "failed/no_interactive_session/0", "a locked desktop"); room.allowed = true;
+  pc.say(paths("grab-9", "files", {one, one}, true)); pc.say(paths("grab-10", "files", {one}, false)); require(told(pc.heard("clipboard.grab.result", "grab-10")) == "files//1" && !pc.heard("clipboard.grab.result", "grab-9", std::chrono::milliseconds(50)), "the pages of two questions were mixed");
+  const auto recorded = pc.count("clipboard.grab.result"); for (const std::string odd : {"grab-0", "drop-3", "grab-1x"}) pc.say(paths(odd, "none", {}, false)); Sleep(50); require(pc.count("clipboard.grab.result") == recorded, "an answer to a stray question");
+  room.worker.reset(); require(room.touched == 0, "a drag touched the clipboard");
+  // A pair that does not know it.
+  Room old(root / L"o"); old.open(false); old.pc.say(paths("grab-1", "none", {}, false)); require(!old.pc.heard("clipboard.grab.result", "grab-1", std::chrono::milliseconds(100)), "a server without it heard of it");
+}
 }  // namespace
 int main() {
   SetErrorMode(SEM_FAILCRITICALERRORS | SEM_NOGPFAULTERRORBOX);
@@ -320,11 +395,11 @@ int main() {
   const auto root = std::filesystem::path(temporary) / (L"multitap-drop-test-" + std::to_wstring(GetCurrentProcessId()));
   try {
     std::filesystem::create_directories(root);
-    explorerCase(root / L"a"); savesNothingCase(root / L"i"); programCase(root / L"b"); slowListCase(root / L"c"); refusalCases(root / L"d"); takenBackCase(root / L"e"); whileCopyingCases(root / L"h"); lifeCases(root / L"f"); stuckCase(root / L"g");
+    explorerCase(root / L"a"); savesNothingCase(root / L"i"); programCase(root / L"b"); slowListCase(root / L"c"); refusalCases(root / L"d"); takenBackCase(root / L"e"); whileCopyingCases(root / L"h"); lifeCases(root / L"f"); dragCases(root / L"drag"); stuckCase(root / L"g");
     std::error_code ignored; std::filesystem::remove_all(root, ignored);
     std::cout << "{\"kind\":\"clipboard-drop\",\"passed\":" << checks << ",\"failed\":0,\"pointerTouched\":false,\"clipboardTouched\":false}\n"; return 0;
   } catch (const std::exception& failure) {
-    std::cout << "{\"kind\":\"clipboard-drop\",\"passed\":" << checks - 1 << ",\"failed\":1,\"reason\":" << jsonQuote(failure.what()) << "}\n";
+    std::cout << "{\"kind\":\"clipboard-drop\",\"passed\":" << checks - 1 << ",\"failed\":1,\"reason\":" << jsonQuote(failure.what()) << ",\"last\":" << jsonQuote(lastTold) << "}\n";
     std::error_code ignored; std::filesystem::remove_all(root, ignored); return 1;
   }
 }

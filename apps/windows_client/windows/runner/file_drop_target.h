@@ -30,6 +30,8 @@ class FileDropTarget {
     // The files left again, or were dropped where they may not be.
     std::function<void()> left;
     std::function<void(POINT, std::vector<std::filesystem::path>)> dropped;
+    // Asked when a drag comes in: true for one whose files this window cannot take (it would wait for itself, see DragOut::Active).
+    std::function<bool()> refuse;
   };
   // `window` takes the files (its child windows with it), `view` is what places are measured in. On the window's thread, which has OLE.
   FileDropTarget(HWND window, HWND view, Hooks hooks, size_t most);

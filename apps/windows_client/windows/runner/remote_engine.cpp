@@ -4,11 +4,12 @@
 #include "gpu_lossless.h"
 #include "session_power_activity.h"
 #include "process_load.h"
+#include "screen_rate.h"
 #include "../../../../native/windows_video/color.hpp"
 #include "../../../../native/windows_video/delayed_output.hpp"
 #include <cstring>
 #include <algorithm>
-// The screen's refresh rate (CompositionRefreshHz) for the presentation depth.
+// The screen's refresh rate (screen_rate.h) for the presentation depth.
 #pragma comment(lib, "dwmapi.lib")
 namespace multitap {
 #ifdef MULTITAP_ENGINE_WAIT_HOOK
@@ -175,6 +176,7 @@ int64_t RemoteEngine::Start(uint32_t width, uint32_t height, bool audio_enabled,
     lossless_packets_=lossless_republishes_=lossless_deferred_=0; lossless_present_=0; lossless_compose_ms_=lossless_republish_ms_=0; lossless_poisoned_=lossless_scaled_=false; lossless_restarts_=lossless_rebases_=0; watched_.clear(); signal_->remark=signal_->reveal=false; deferred_=0;
     hardware_decode_=decoder_prestarted_=false; decode_tier_=0; decode_vendor_=0; decoder_fallbacks_=gpu_dropped_=0; decoder_fallback_reason_=0; gpu_convert_total_ms_=gpu_convert_max_ms_=gpu_wait_total_ms_=0; gpu_pipelined_=0; publish_delay_total_ms_=0; publish_delay_frames_=0;
     since_={}; stalls_.clear(); stall_serial_=0; publishing_key_=false; depth_checked_={}; }
+  ScreenRate::Instance().Hz();  // starts the readings: the first pictures already know the screen
   error_ = S_OK; running_ = true; audio_enabled_=audio_enabled;
   if (audio_enabled_) audio_.Start(audio_opus);
   worker_ = std::thread([this, width, height] { Run(width, height); });
@@ -217,6 +219,7 @@ void RemoteEngine::NoteDeferred(uint64_t pts) {
   ++deferred_;
   // A publication for the stall records: gaps between a hidden window's pictures are no stalls.
   since_ = {}; since_.at = std::chrono::steady_clock::now(); since_.queue_max = uint32_t(queue_.size()); since_.skipped = skipped_total; since_.pts = pts;
+  parts_.Restart();
 }
 void RemoteEngine::Stop() {
   Quiesce();
@@ -369,14 +372,16 @@ flutter::EncodableMap RemoteEngine::Stats() {
       // microseconds (decoder work + publication; not display scan-out).
       {V("inputFrames"), [this] { flutter::EncodableList list; for (const auto& [pts, us] : watched_) list.push_back(V(flutter::EncodableList{V(static_cast<int64_t>(pts)), V(us)})); return V(std::move(list)); }()},
       // Stall records (kStall), each [kind, serial, gapMs, agoMs, key, queue, queueMax,
-      // offers, full, decodes, decodeMaxUs, pending, skipped, waitMs, ptsGapMs]; serials per kind.
+      // offers, full, decodes, decodeMaxUs, pending, skipped, waitMs, ptsGapMs, part, partMs, cpuMs];
+      // serials per kind; the last three are 0 for kind 2.
       {V("stalls"), [this] {
         flutter::EncodableList list; const auto now = std::chrono::steady_clock::now();
         const auto add = [&](const Stall& s) {
           const auto ms = [](double value) { return static_cast<int64_t>(std::clamp(value, 0.0, 600000.0)); };
           list.push_back(V(flutter::EncodableList{V(int64_t(s.kind)), V(static_cast<int64_t>(s.serial)), V(ms(s.gap_ms)), V(ms(std::chrono::duration<double, std::milli>(now - s.at).count())),
             V(int64_t(s.key ? 1 : 0)), V(int64_t(s.queue)), V(int64_t(s.queue_max)), V(int64_t(s.offers)), V(int64_t(s.full)), V(int64_t(s.decodes)), V(ms(s.decode_max_ms * 1000)),
-            V(int64_t(s.pending)), V(int64_t(s.skipped)), V(ms(s.wait_ms)), V(ms(s.pts_gap_ms))}));
+            V(int64_t(s.pending)), V(int64_t(s.skipped)), V(ms(s.wait_ms)), V(ms(s.pts_gap_ms)),
+            V(int64_t(s.part.part)), V(ms(s.part.part_ms)), V(ms(s.part.cpu_ms))}));
         };
         for (const auto& s : stalls_) add(s);
         if (frames_) { std::lock_guard<std::mutex> frame_lock(frames_->mutex); for (const auto& s : frames_->present_stalls) add(s); }
@@ -402,6 +407,8 @@ void RemoteEngine::Run(uint32_t width, uint32_t height) {
     // everything else of the stream are released before Media Foundation is shut down.
     try {
       const auto buffers = buffers_;
+      parts_ = {}; parts_.Restart();
+      if (converter_) converter_->set_parts(&parts_);
       RemoteDecoder decoder;
       // Watched video packets waiting for their first published frame.
       std::deque<std::pair<uint64_t, std::chrono::steady_clock::time_point>> watching;
@@ -489,6 +496,7 @@ void RemoteEngine::Run(uint32_t width, uint32_t height) {
       const auto deliver = [&](DecodedFrame&& frame) {
         if (lossless.active()) {
           const auto composing = std::chrono::steady_clock::now();
+          const PartScope part(&parts_, PartClock::compose);
           const HRESULT composed = compose(frame);
           if (FAILED(composed) && SUCCEEDED(compose_error)) compose_error = composed;
           compose_ms += std::chrono::duration<double,std::milli>(std::chrono::steady_clock::now()-composing).count();
@@ -541,7 +549,9 @@ void RemoteEngine::Run(uint32_t width, uint32_t height) {
       };
       while (SUCCEEDED(hr) && running_) {
         std::vector<uint8_t> packet; bool watch = false, video_next = false; std::chrono::steady_clock::time_point enqueued;
-        { std::unique_lock<std::mutex> lock(mutex_); wake_.wait(lock, [this] {
+        // (A finished conversion wakes this wait too: with a picture held back it is the GPU that is waited for.)
+        { const PartScope part(&parts_, in_flight.empty() ? PartClock::waiting : PartClock::gpu);
+          std::unique_lock<std::mutex> lock(mutex_); wake_.wait(lock, [this] {
             const bool ready = !running_ || !queue_.empty() || signal_->remark || signal_->reveal || signal_->completed;
 #ifdef MULTITAP_ENGINE_WAIT_HOOK
             if (!ready && engine_wait_hook) engine_wait_hook();
@@ -571,6 +581,7 @@ void RemoteEngine::Run(uint32_t width, uint32_t height) {
           if (signal_->remark) {
             // Flutter took a frame and another one waits: request its frame.
             signal_->remark = false; ++texture_remarks_; lock.unlock();
+            const PartScope handover(&parts_, PartClock::handover);
             registrar_->MarkTextureFrameAvailable(texture_id_);
             continue;
           }
@@ -596,13 +607,14 @@ void RemoteEngine::Run(uint32_t width, uint32_t height) {
         const double delivered_before = texture_notify_ms + compose_ms;
         if (in_flight.size() >= kGpuInFlight && FAILED(hr = wait_for(in_flight.front().gpu_ticket))) continue;
         if (FAILED(hr = settle(false))) continue;
+        { const PartScope part(&parts_, PartClock::decoding);
         hr = decoder.Decode(packet.data() + 12, packet.size() - 12, pts, [&](DecodedFrame&& frame) {
           if (frame.gpu_ticket && !lossless.active()) { in_flight.push_back(std::move(frame)); ++pipelined; return; }
-          // Tiles in play (or a picture that needs no wait): everything before it first.
-          if (frame.gpu_ticket) { const HRESULT waited = wait_for(frame.gpu_ticket); if (FAILED(waited) && SUCCEEDED(compose_error)) compose_error = waited; frame.gpu_ticket = 0; }
+          // Tiles in play (or a picture that needs no wait): everything before it first. The picture's own
+          // conversion is waited for once, together with the tiles drawn over it (gpu_lossless.h).
           if (!in_flight.empty()) { const HRESULT settled = settle(true); if (FAILED(settled) && SUCCEEDED(compose_error)) compose_error = settled; }
           deliver(std::move(frame));
-        });
+        }); }
         if (SUCCEEDED(hr) && FAILED(compose_error)) hr = compose_error;
         publish_decoder_state();
         if (compose_ms > 0) { std::lock_guard<std::mutex> lock(mutex_); lossless_compose_ms_ += compose_ms; lossless_present_ = lossless.presentTiles(); lossless_poisoned_ = lossless.poisoned(); }
@@ -643,10 +655,10 @@ void RemoteEngine::Publish(DecodedFrame&& frame, bool replaceable) {
   // The screen's rate can change in a session (another monitor, another mode).
   size_t depth = 0; double refresh_ms = 0;
   if (const auto now = std::chrono::steady_clock::now(); now - depth_checked_ >= std::chrono::seconds(1)) {
-    depth_checked_ = now;
     const int64_t forced = test_refresh_hz;
-    const int64_t hz = forced > 0 ? forced : CompositionRefreshHz();
-    depth = PresentDepth(hz); refresh_ms = hz > 0 ? 1000.0 / double(hz) : 0;
+    const int64_t hz = forced > 0 ? forced : ScreenRate::Instance().Hz();
+    // Not read yet (the stream just started): the next picture asks again.
+    if (hz >= 0) { depth_checked_ = now; depth = PresentDepth(hz); refresh_ms = hz > 0 ? 1000.0 / double(hz) : 0; }
   }
   std::shared_ptr<DecodedFrame> previous;
   std::deque<Frames::Pending> dropped;  // released outside the lock
@@ -690,13 +702,17 @@ void RemoteEngine::Publish(DecodedFrame&& frame, bool replaceable) {
       stall.decodes = since_.decodes; stall.decode_max_ms = since_.decode_max_ms; stall.pending = waiting;
       stall.skipped = uint32_t(std::min<uint64_t>(skipped_total - since_.skipped, UINT32_MAX)); stall.key = publishing_key_;
       stall.pts_gap_ms = pts > since_.pts ? double(pts - since_.pts) / 1000 : 0;
+      stall.part = parts_.Longest();
       stalls_.push_back(stall);
       while (stalls_.size() > kStallRecords) stalls_.pop_front();
     }
     since_ = {}; since_.at = now; since_.queue_max = uint32_t(queue_.size()); since_.skipped = skipped_total; since_.pts = pts;
+    parts_.Restart();
   }
   previous.reset(); dropped.clear();
-  if (!hidden) registrar_->MarkTextureFrameAvailable(texture_id_);
+  if (hidden) return;
+  const PartScope part(&parts_, PartClock::handover);
+  registrar_->MarkTextureFrameAvailable(texture_id_);
 }
 DecodedFrame RemoteEngine::TakeFrame(uint32_t width, uint32_t height, uint64_t pts) {
   DecodedFrame frame; frame.width = width; frame.height = height; frame.pts_us = pts;
@@ -715,6 +731,7 @@ HRESULT RemoteEngine::ComposeGpu(lossless::Compositor& compositor, GpuWorker& gp
 }
 void RemoteEngine::AcceptLossless(lossless::Compositor& compositor, const std::vector<uint8_t>& packet, bool republish, GpuWorker& gpu_worker) {
   const auto began = std::chrono::steady_clock::now();
+  const PartScope part(&parts_, PartClock::tiles);
   // The tiles go to the overlay texture once, when they arrive (a restarted
   // source's too); a scaled source makes the decoder produce source-size
   // pictures from now on.
@@ -733,6 +750,7 @@ void RemoteEngine::AcceptLossless(lossless::Compositor& compositor, const std::v
 bool RemoteEngine::RepublishLossless(lossless::Compositor& compositor, GpuWorker& gpu_worker) {
   // New tiles appear now instead of at the next video frame: a copy of the
   // newest frame (which already has every earlier tile) plus the added tiles.
+  const PartScope part(&parts_, PartClock::republish);
   std::shared_ptr<const DecodedFrame> latest;
   { std::lock_guard<std::mutex> lock(frames_->mutex); latest = frames_->latest; }
   if (gpu_worker.converter && gpu_worker.overlay) {

@@ -155,6 +155,9 @@ class AndroidShareStrip extends StatelessWidget {
     this.icon,
     this.action,
     this.onAction,
+    this.secondIcon,
+    this.secondLabel,
+    this.onSecond,
     this.onClose,
     this.closeLabel,
   });
@@ -164,6 +167,11 @@ class AndroidShareStrip extends StatelessWidget {
   final IconData? icon;
   final String? action, closeLabel;
   final VoidCallback? onAction, onClose;
+
+  /// Another thing to do, as its icon only: the line has no room for its word.
+  final IconData? secondIcon;
+  final String? secondLabel;
+  final VoidCallback? onSecond;
 
   static const height = 48.0;
   static const labelStyle = TextStyle(
@@ -221,6 +229,19 @@ class AndroidShareStrip extends StatelessWidget {
                 ),
                 child: Text(action!, maxLines: 1),
               ),
+            if (secondIcon != null)
+              IconButton(
+                key: const Key('android-share-second'),
+                onPressed: onSecond,
+                tooltip: secondLabel,
+                constraints: const BoxConstraints.tightFor(
+                  width: 48,
+                  height: height,
+                ),
+                iconSize: 18,
+                color: chrome.accent,
+                icon: Icon(secondIcon),
+              ),
             if (onClose != null)
               IconButton(
                 key: const Key('android-share-close'),
@@ -243,10 +264,16 @@ class AndroidShareStrip extends StatelessWidget {
   }
 }
 
-/// How far the files are on their way to the desktop; the way out ends it.
+/// How far the files are on their way to the desktop, or from it to this
+/// device ([receiving], phone-save-v1); the way out ends it.
 class AndroidShareSending extends StatefulWidget {
-  const AndroidShareSending({super.key, required this.clipboard});
+  const AndroidShareSending({
+    super.key,
+    required this.clipboard,
+    this.receiving = false,
+  });
   final ClipboardSession clipboard;
+  final bool receiving;
 
   /// Files of this phone are on their way: put down and not answered yet, or
   /// still read by what took them.
@@ -277,13 +304,13 @@ class _AndroidShareSendingState extends State<AndroidShareSending> {
 
   bool _read() {
     final progress = widget.clipboard.progress;
-    final sending = progress != null && progress.sending;
-    final percent = sending && progress.total > 0
+    final moving = progress != null && progress.sending != widget.receiving;
+    final percent = moving && progress.total > 0
         ? (progress.transferred * 100 ~/ progress.total).clamp(0, 100)
         : null;
-    final changed = percent != _percent || sending != _stoppable;
+    final changed = percent != _percent || moving != _stoppable;
     _percent = percent;
-    _stoppable = sending;
+    _stoppable = moving;
     return changed;
   }
 
@@ -295,10 +322,15 @@ class _AndroidShareSendingState extends State<AndroidShareSending> {
 
   @override
   Widget build(BuildContext context) => AndroidShareStrip(
-    key: const Key('android-share-sending'),
+    key: widget.receiving
+        ? const Key('android-save-running')
+        : const Key('android-share-sending'),
     label: switch (_percent) {
-      final percent? => l10n.sharedSendingPercent(percent),
-      null => l10n.sharedSending,
+      final percent? =>
+        widget.receiving
+            ? l10n.saveRunningPercent(percent)
+            : l10n.sharedSendingPercent(percent),
+      null => widget.receiving ? l10n.saveRunning : l10n.sharedSending,
     },
     onClose: _stoppable
         ? () => unawaited(

@@ -4,8 +4,6 @@ import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 
 import '../data/appearance_settings.dart';
-import '../data/session_activity.dart';
-import 'session_access_controls.dart';
 import 'app_dialog.dart';
 import 'app_menu.dart';
 import 'app_theme.dart';
@@ -917,14 +915,13 @@ class _Segment extends StatelessWidget {
 }
 
 /// 설정: the header's ⚙ (Windows) or the menu's 설정
-/// (Android) opens this window: 언어 / Language, 자동 로그아웃, 2단계 인증 and
-/// 비밀번호 변경, each one line with a short hint. The last two open what
+/// (Android) opens this window: 언어 / Language, 2단계 인증 and 비밀번호 변경,
+/// each one line with a short hint (자동 로그아웃 is in the header itself). The last two open what
 /// they opened from the account menu before. A plain heading and plain rows:
 /// no gear beside the title, no icon before a row.
 Future<void> showAppSettings(
   BuildContext context, {
   required bool touch,
-  SessionActivity? sessionAccess,
   VoidCallback? onManageMfa,
   VoidCallback? onChangePassword,
   ButtonStyle Function(BuildContext context, ButtonStyle base)? focusStyle,
@@ -946,7 +943,6 @@ Future<void> showAppSettings(
       body: [
         AppSettingsPanel(
           touch: touch,
-          sessionAccess: sessionAccess,
           onManageMfa: then(onManageMfa),
           onChangePassword: then(onChangePassword),
           focusStyle: focusStyle,
@@ -961,13 +957,11 @@ class AppSettingsPanel extends StatelessWidget {
   const AppSettingsPanel({
     super.key,
     required this.touch,
-    this.sessionAccess,
     this.onManageMfa,
     this.onChangePassword,
     this.focusStyle,
   });
   final bool touch;
-  final SessionActivity? sessionAccess;
   final VoidCallback? onManageMfa, onChangePassword;
   final ButtonStyle Function(BuildContext context, ButtonStyle base)?
   focusStyle;
@@ -1017,10 +1011,6 @@ class AppSettingsPanel extends StatelessWidget {
       children: [
         _LanguageRow(metrics: m, focusStyle: focus),
         _SettingHint(metrics: m, text: l10n.languageHint),
-        if (sessionAccess case final activity?) ...[
-          rule(),
-          SessionIdleControl(activity: activity, touch: touch),
-        ],
         if (onManageMfa case final action?) ...[
           rule(),
           command(

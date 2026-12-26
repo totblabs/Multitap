@@ -24,6 +24,26 @@ abstract interface class FileDropView {
   void filesDropped(Offset place, int token);
 }
 
+/// file-drag-v1, the other way round: files dragged out of the picture into another program of this PC. Told to a view that is this too.
+abstract interface class FileDragView {
+  /// While a press that [FileDragSource.arm] announced is held: the pointer went over another program's window, or came back.
+  void pointerOutside(bool outside);
+
+  /// The drag that [FileDragSource.drag] began is over: `dropped`, `back` or `cancelled`.
+  void dragEnded(String owner, String offerId, String result);
+}
+
+/// What the runner does for [FileDragView] (drag_out.h).
+abstract interface class FileDragSource {
+  /// The left button went down in the picture.
+  void arm();
+  void disarm();
+
+  /// The press goes on as a drag of the files kept as [offerId] by [owner] (ClipboardDragBridge.keepDrag): `started`, or why not:
+  /// `back` (the pointer is in the app again), `cancelled` (the button is up) or `held` (it is still down).
+  Future<String> drag(String owner, String offerId);
+}
+
 /// Where the drags of this PC come from; one view at a time has them.
 abstract interface class FileDropSource {
   void attach(FileDropView view);
@@ -33,7 +53,7 @@ abstract interface class FileDropSource {
 }
 
 /// The runner's `multitap/file-drop` channel (file_drop_target.h).
-class NativeFileDrop implements FileDropSource {
+class NativeFileDrop implements FileDropSource, FileDragSource {
   NativeFileDrop._();
   static final instance = NativeFileDrop._();
   static const channel = MethodChannel('multitap/file-drop');
@@ -56,14 +76,48 @@ class NativeFileDrop implements FileDropSource {
     _watch(false);
   }
 
-  void _watch(bool enabled) => unawaited(
+  void _watch(bool enabled) => _tell('watch', {'enabled': enabled});
+  void _tell(String method, [Object? values]) => unawaited(
     channel
-        .invokeMethod<Object?>('watch', {'enabled': enabled})
+        .invokeMethod<Object?>(method, values)
         .catchError((Object _) => null),
   );
 
+  @override
+  void arm() => _tell('arm');
+  @override
+  void disarm() => _tell('disarm');
+  @override
+  Future<String> drag(String owner, String offerId) async {
+    try {
+      final said = await channel.invokeMethod<Object?>('drag', {
+        'owner': owner,
+        'offerId': offerId,
+      });
+      return said is String ? said : 'cancelled';
+    } catch (_) {
+      return 'cancelled';
+    }
+  }
+
   Future<Object?> _call(MethodCall call) async {
     final view = _view, values = call.arguments;
+    if (view is FileDragView && values is Map) {
+      final drags = view as FileDragView;
+      if (values case {'outside': final bool outside}
+          when call.method == 'outside') {
+        drags.pointerOutside(outside);
+        return null;
+      }
+      if (values case {
+        'owner': final String owner,
+        'offerId': final String offer,
+        'result': final String result,
+      } when call.method == 'dragEnded') {
+        drags.dragEnded(owner, offer, result);
+        return null;
+      }
+    }
     final x = values is Map ? values['x'] : null;
     final y = values is Map ? values['y'] : null;
     if (x is! int || y is! int) return null;

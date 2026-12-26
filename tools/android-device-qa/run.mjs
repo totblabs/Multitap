@@ -165,6 +165,14 @@ const steps = {
     await press(/^Test connection$/); await press(/^Use HTTP for this address$/); const { value } = await see(/Connection OK/); await press(/^Save$/); return value.label;
   },
   async signIn() { await signIn(); const { ms } = await see(/Probe desktop/, 30_000); return { listMs: ms }; },
+  // The time left in the header opens the switch; off and on again, as the server says.
+  async autoSignOut() {
+    if (!since('1.1.65')) return 'from 1.1.65';
+    const time = /^Auto sign-out in \d+:\d\d/; await press(time); await see(/^Without input, you're signed out in/);
+    const { value: control } = await until('the switch', 10_000, () => nodes().filter(n => n.enabled && /^Auto sign-out$/.test(n.label)).sort((a, b) => b.x - a.x)[0]);
+    tap(control.x, control.y); const { ms } = await see(/^This time you stay signed in without input/, 10_000); writeFileSync(join(out, 'auto-sign-out.png'), adb('exec-out', 'screencap', '-p'));
+    tap(control.x, control.y); await see(/^Without input, you're signed out in/, 10_000); sh('input', 'keyevent', '4'); await see(time); return { offMs: ms, control: [control.w, control.h] };
+  },
   connect,
   async touch() {
     const p = picture(), before = await state(); if (!p) throw Error('no picture'); tap(p.x + p.width * 3 / 4, p.y + p.height / 4);
@@ -175,6 +183,37 @@ const steps = {
     if (!since('1.1.63')) return 'from 1.1.63';
     const { starts } = await state(); await act('hold');
     try { const listMs = await share('probe-1.png'); const seen = await drop(0.25, 0.75, 'probe-1.png'); if ((await state()).starts !== starts) throw Error('a new session instead of the same one'); return { listMs, ...seen }; } finally { await act('move'); }
+  },
+  // phone-save-v1: what was copied on the desktop, from the menu into this device's downloads, compared byte for byte.
+  async save() {
+    if (!since('1.1.64')) return 'from 1.1.64';
+    const home = '/sdcard/Download/Multitap', here = path => sh('sha256sum', `'${home}/${path}'`).split(' ')[0], seen = {};
+    const ask = async () => { await press(/^Open menu/); await press(/^Shared folder/); await press(/^Get copied files$/); };
+    const same = async (rename = p => p) => { for (const f of (await state()).copied) { const got = here(rename(f.path)); if (got !== f.sha256) throw Error(`not the same file: ${f.path} ${got}`); } };
+    await act('hold');
+    try {
+      await act('copynothing'); await ask();
+      // Android 9 asks for its storage permission, once, before anything is asked of the desktop.
+      if (Number(device.api) < 29) await press(/^allow$/i, 10_000);
+      seen.nothingMs = (await see(/^No file is copied on the desktop/)).ms;
+      await act('copyfolder'); await ask();
+      seen.folderMs = (await see(/^Saved 3 files$/, 60_000)).ms; await same();
+      // The same again: beside it, not into it.
+      await ask(); await see(/^Saved 3 files$/, 60_000); await same(p => p.replace(/^Reports\//, 'Reports (1)/').replace(/^desk-2\.txt$/, 'desk-2 (1).txt'));
+      seen.files = sh('find', home, '-type', 'f').trim().split(/\r?\n/).map(p => p.slice(home.length + 1)).sort();
+      const sums = where => sh('sha256sum', where).trim().split(/\r?\n/).map(line => line.split(/\s+/)[0]), one = async () => (await state()).copied[0].sha256;
+      // A picture that was copied itself, not its file: among the pictures.
+      await act('copyimage'); await ask(); await see(/^Saved Multi.*\.png$/, 30_000); if (!sums("'/sdcard/Pictures/Multitap/'*.png").includes(await one())) throw Error('the copied picture is not there');
+      // Android numbers a name that is taken up to (31) only.
+      sh(`echo x > '${home}/many.txt'; for i in $(seq 1 31); do echo x > "${home}/many ($i).txt"; done`);
+      await act('copymany'); await ask(); await see(/^Saved many/, 30_000); if (!sums(`'${home}/'many*`).includes(await one())) throw Error('the file with a name taken 32 times is not there');
+      seen.many = sh(`ls '${home}'`).trim().split(/\r?\n/).filter(n => /^many/.test(n)).length;
+      await act('copypicture'); await ask(); await see(/^Saved desk-3\.png$/, 30_000); await same();
+      await press(/^Open$/); seen.opened = (await until('another app with the picture', 15_000, () => !front() && sh('dumpsys', 'window').match(/mCurrentFocus=.* ([\w.]+)\//)?.[1])).value;
+      // A picture app that has only just come up may not hear the first Back, or shows its album with it: pressed again, as a person would.
+      seen.backs = 0; while (!front()) { if (++seen.backs > 4) throw Error('Back does not lead to this app again'); await sleep(1500); if (!front()) sh('input', 'keyevent', '4'); for (let wait = 0; wait < 8 && !front(); ++wait) await sleep(250); }
+    } finally { await act('move'); }
+    return { ...seen, ...await moving('still open', 15_000) };
   },
   async udp() { const { ms } = await until('video on UDP', 15_000, async () => { const s = await state(); return s.path === 'udp' && s.udp.feedbacks > 5; }); return { ms, ...await moving('on UDP', 5000), udp: (await state()).udp }; },
   async loss() {

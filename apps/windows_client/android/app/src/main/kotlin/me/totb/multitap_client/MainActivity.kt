@@ -542,6 +542,7 @@ class MainActivity : FlutterActivity() {
     }
     override fun onRequestPermissionsResult(requestCode: Int, permissions: Array<out String>, grantResults: IntArray) {
         super.onRequestPermissionsResult(requestCode, permissions, grantResults)
+        if (clipboard?.permissionResult(requestCode, grantResults) == true) return
         if (requestCode == 7321) {
             notificationReply?.success(AndroidRemoteSessionService.notificationsVisible(this))
             notificationReply = null
