@@ -9,6 +9,7 @@
 
 #include <memory>
 #include <atomic>
+#include <functional>
 #include <optional>
 #include <vector>
 
@@ -19,6 +20,7 @@
 #include "wlan_streaming.h"
 #include "udp_media_channel.h"
 #include "render_environment.h"
+#include "screen_rate.h"
 #include "remote_input.h"
 #include "window_presentation.h"
 #include "window_close_guard.h"
@@ -28,6 +30,8 @@
 #include "client_print.h"
 #include "transfer_notice.h"
 #include "paste_target.h"
+#include "file_drop_target.h"
+#include "drag_out.h"
 #include "drive_channel.h"
 #include "usb_capture.h"
 #include "product_update_task.hpp"
@@ -38,6 +42,7 @@
 #include "stream_size_query.h"
 #include "console_webview.h"
 #include "session_visibility.h"
+#include "session_place.h"
 
 // A window that does nothing but host a Flutter view.
 class FlutterWindow : public Win32Window, private multitap::tray::Delegate {
@@ -48,6 +53,8 @@ class FlutterWindow : public Win32Window, private multitap::tray::Delegate {
   virtual ~FlutterWindow();
   // The Host settings role updates the Host product; the dashboard the client.
   void SetHostSettings(bool host_settings) { host_settings_ = host_settings; }
+  // Runs once when this window starts to close for good while the app still ends its sign-in (QuietExit).
+  void SetOnLeaving(std::function<void()> leaving) { leaving_ = std::move(leaving); }
   // Reopens at the placement saved before an update, when the installer
   // relaunched exactly this version (update-handoff-v1). Call before showing.
   void RestoreUpdatePlacement();
@@ -66,6 +73,25 @@ class FlutterWindow : public Win32Window, private multitap::tray::Delegate {
   FlutterWindow(const flutter::DartProject& project, FlutterWindow* owner,
                 std::string key, flutter::EncodableValue payload);
   void ConfigureSessionWindows();
+  // spare-window-v1: the session window of a desktop is made while its user
+  // still reads "연결할까요?", because an engine and the app's own start take
+  // longer than the rest of opening it. Until "open" gives it the payload it is
+  // hidden, knows no sign-in and asks the server nothing.
+  std::unique_ptr<FlutterWindow> MakeSessionWindow(const std::string& key, const std::wstring& title,
+                                                   flutter::EncodableValue payload);
+  void CentreSessionWindow(FlutterWindow& child);
+  bool PrepareSpare(const std::string& key, const std::wstring& title);
+  bool SpareUsable() const;
+  // Destroys the spare from the launcher's own message, never from a callback.
+  void DropSpareSoon(UINT after = 10);
+  void GiveLaunch(const std::string& owner, flutter::EncodableValue payload);
+  void ResolveThumbnail();
+  void BindThumbnail();
+  void ShowFirstFrame();
+  std::unique_ptr<FlutterWindow> spare_;
+  bool spare_dropped_ = false;
+  bool waiting_for_launch_ = false;
+  std::unique_ptr<flutter::MethodResult<flutter::EncodableValue>> bootstrap_result_;
   void RequestSessionWindowsClose(const std::string& reason, bool close_parent);
   void CheckSessionWindowsClosed();
   void DeliverSessionClose();
@@ -141,6 +167,7 @@ class FlutterWindow : public Win32Window, private multitap::tray::Delegate {
   bool close_for_setup_ = false;
   // A quiet exit was handed to the app (QuietExit); a second quit request exits at once.
   bool quiet_exit_pending_ = false;
+  std::function<void()> leaving_;
   // WM_ENDSESSION: the wait ran (once), and while it waits the app's "close"
   // only ends the wait (Windows ends the process).
   bool session_end_started_ = false, session_end_waiting_ = false, session_end_answered_ = false;
@@ -165,6 +192,8 @@ class FlutterWindow : public Win32Window, private multitap::tray::Delegate {
   // Whether this view's Flutter renderer is a hardware GPU (stream statistics).
   multitap::RenderEnvironment render_environment_;
   std::unique_ptr<multitap::RemoteMediaSession> remote_media_;
+  // direct-present-v1: the stream's pictures straight to Windows while nothing covers them.
+  std::unique_ptr<multitap::DirectPicture> direct_picture_;
   // Held from a stream's start to its stop: this PC's Wi-Fi adapter does not scan meanwhile.
   multitap::WlanStreaming wlan_streaming_;
   std::unique_ptr<multitap::UdpMediaChannel> udp_media_;
@@ -177,6 +206,11 @@ class FlutterWindow : public Win32Window, private multitap::tray::Delegate {
   std::unique_ptr<flutter::EventChannel<flutter::EncodableValue>> remote_events_;
   std::unique_ptr<flutter::EventSink<flutter::EncodableValue>> remote_sink_;
   multitap::WindowPresentation presentation_;
+  // A remote window's place on the screen, for the next time (session_place.h).
+  multitap::session_place::Keeper place_;
+  bool placed_by_user_ = false;
+  void NotePlace();
+  void SavePlace();
   // A remote view opted in: maximizing the window asks Dart for fullscreen
   // instead of a maximized window with its title bar.
   bool maximize_to_fullscreen_ = false;
@@ -204,6 +238,12 @@ class FlutterWindow : public Win32Window, private multitap::tray::Delegate {
   // Where a paste on this PC goes, and 폴더 열기 (paste_target.h).
   std::unique_ptr<multitap::PasteTargetChannel> paste_target_worker_;
   std::unique_ptr<flutter::MethodChannel<flutter::EncodableValue>> paste_target_channel_;
+  // file-drop-v1: files dragged onto the picture; the target exists while a desktop is shown in this window (file_drop_target.h).
+  void ConfigureFileDrop();
+  std::shared_ptr<multitap::FileDropTarget> file_drop_;
+  // file-drag-v1: files dragged out of the picture (drag_out.h), over the same channel and as long as the target.
+  std::unique_ptr<multitap::DragOut> drag_out_;
+  std::unique_ptr<flutter::MethodChannel<flutter::EncodableValue>> file_drop_channel_;
   // drive-v1: folders shared with a streaming VM (drive_channel.h).
   std::unique_ptr<multitap::ClientDriveChannel> drive_worker_;
   std::unique_ptr<flutter::MethodChannel<flutter::EncodableValue>> drive_channel_;

@@ -10,7 +10,8 @@ namespace multitap {
 class StreamSizeQueryChannel {
  public:
   static constexpr UINT completed_message=WM_APP+193;
-  static constexpr UINT_PTR timeout_timer=19043;
+  // Its own number: the mouse lock (relative_mouse.h, 19043) runs a timer on the same window.
+  static constexpr UINT_PTR timeout_timer=19048;
   static constexpr ULONGLONG observer_timeout_ms=5000;
   using V=flutter::EncodableValue;
   using Result=flutter::MethodResult<V>;
@@ -91,7 +92,7 @@ class StreamSizeQueryChannel {
   static V Encode(const Request& request,const NativeStreamSizeResult& value){
     flutter::EncodableList tracks;
     for(size_t i=0;i<request.count;++i){const auto& s=request.shapes[i];tracks.emplace_back(flutter::EncodableMap{{V("width"),V(int64_t(s.width))},{V("height"),V(int64_t(s.height))},{V("fps"),V(int64_t(s.fps))},{V("accepted"),V(value.accepted[i])},{V("reason"),value.accepted[i]?V():V(value.reason?value.reason:"stream_decoder_type")},{V("decoderPath"),value.accepted[i]?V(value.hardware[i]?"dxva-d3d11-type":"software-mft-type"):V()},{V("widthAlignment"),V(2)},{V("heightAlignment"),V(2)}});}
-    return V(flutter::EncodableMap{{V("schema"),V(1)},{V("accepted"),V(!value.reason)},{V("reason"),value.reason?V(value.reason):V()},{V("hresult"),V(int32_t(value.hresult))},{V("tracks"),V(tracks)},{V("validation"),V("exact-candidate")},{V("decoder"),V("microsoft-h264")},{V("maxWidth"),V(int64_t(kMaximumVideoWidth))},{V("maxHeight"),V(int64_t(kMaximumVideoHeight))},{V("maxPixels"),V(int64_t(kMaximumVideoPixels))},{V("maxPixelRate"),V(0)}});
+    return V(flutter::EncodableMap{{V("schema"),V(1)},{V("accepted"),V(!value.reason)},{V("reason"),value.reason?V(value.reason):V()},{V("hresult"),V(int32_t(value.hresult))},{V("tracks"),V(tracks)},{V("validation"),V("exact-candidate")},{V("stage"),V(std::string(value.decoderStage?value.decoderStage:""))},{V("decoder"),V("microsoft-h264")},{V("maxWidth"),V(int64_t(kMaximumVideoWidth))},{V("maxHeight"),V(int64_t(kMaximumVideoHeight))},{V("maxPixels"),V(int64_t(kMaximumVideoPixels))},{V("maxPixelRate"),V(0)}});
   }
   std::shared_ptr<Endpoint> endpoint_;std::unique_ptr<Result> pending_;Request request_;StreamSizeQueryObserver::Stamp stamp_{};ULONGLONG began_=0;bool closed_=false;
 };

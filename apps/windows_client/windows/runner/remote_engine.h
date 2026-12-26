@@ -11,8 +11,10 @@
 #include <thread>
 #include "media_push.h"
 #include "remote_audio.h"
+#include "direct_picture.h"
 #include "remote_decoder.h"
 #include "gpu_video.h"
+#include "part_clock.h"
 #include "../../../../native/windows_video/lossless_tiles.hpp"
 namespace multitap {
 #ifdef MULTITAP_ENGINE_WAIT_HOOK
@@ -71,6 +73,8 @@ class RemoteEngine {
   static constexpr size_t kWatchedFrames = 32, kWatchingPackets = 8;
   // decode-path-v1: packets whose pictures are not published yet (two wait for the GPU at most).
   static constexpr size_t kArrivingPackets = 64;
+  // direct-present-v1: this stream for the window's DirectPicture (empty: not running).
+  DirectPicture::Source Direct() const;
   // UI thread: a shared reference to the newest published frame and its
   // publication count. The CPU path copies no pixels and does not touch the
   // decoder; a GPU frame is read back once per publication (thumbnails).
@@ -79,9 +83,8 @@ class RemoteEngine {
   // display refresh. A frame published while an earlier one still waits for
   // Flutter is queued (not replaced), so two frames that arrive within one
   // refresh are both shown, on consecutive refreshes. Bounds keep latency:
-  // at most PresentDepth frames wait; a queue that has not emptied after that
-  // many takes in a row (a standing backlog) or a frame older than kStaleFrame
-  // shows the newest. The same rules apply to both texture kinds.
+  // at most PresentDepth frames wait, and a take shows the newest for one of
+  // the reasons of TakeCut. The same rules apply to both texture kinds.
   // The depth is what the screen can catch up on within kCatchUpMs: frames come
   // in bursts after a radio pause, and a fast screen shows a burst of four in
   // the time a 60 Hz screen shows one (2 at 60 to 165 Hz, 3 at 180, 4 from 240).
@@ -99,6 +102,58 @@ class RemoteEngine {
   // Tests only: every GPU picture is waited for before the next packet, as before gpu-pipeline.
   static inline std::atomic<bool> test_no_gpu_pipeline{false};
   static constexpr std::chrono::milliseconds kStaleFrame{100};
+  // present-pace-v1: why a take skips the pictures that wait in front of the newest one.
+  //   kBehind  a picture was left waiting by depth - 1 takes in a row, and the screen cannot show them all:
+  //            either Flutter, asked for this take at once, came later than the next refresh (the PC does not
+  //            draw as fast as pictures come), or pictures come faster than the screen refreshes (a 60 fps
+  //            stream on a 50 Hz screen; measured over kArrivalWindow). A queue would only add delay: it
+  //            stayed full for the whole session in a model of that screen, 11 ms more for every picture.
+  //   kStood   takes came at the screen's pace, but no take has left the queue empty for kStandHold: pictures
+  //            come exactly as fast as the screen shows them, so the waiting one's delay would stay for good.
+  //   kStale   the oldest picture has waited kStaleFrame.
+  // Otherwise the oldest is shown. A queue that stands while takes come on time is the stream's own unevenness
+  // (two pictures within one refresh, none in the next): it empties at the next refresh without a picture.
+  // Until then it costs the refreshes of the pictures that wait: one on screens up to 176 Hz (depth 2), up to
+  // two up to 235 Hz and up to three above (12.5 ms at 240 Hz), for kStandHold at most. Cutting it at once, as
+  // before, dropped a picture and repeated another each time: 2 to 5% of the pictures on 60 Hz screens whose
+  // takes came at the screen's pace (2026-12-24).
+  // An unknown refresh rate counts as late (the rule before present-pace-v1).
+  enum class TakeCut { kNone, kBehind, kStood, kStale };
+  static constexpr double kLateTake = 1.5;  // refresh intervals between two takes
+  static constexpr std::chrono::milliseconds kStandHold{250};
+  // Pictures come faster than the screen refreshes: their mean interval over kArrivalWindow is under this
+  // share of the refresh interval. Four seconds hold 240 pictures at 60 a second, so a bunch that falls on
+  // either side of the window's end moves the mean by about 1%; 60.00 pictures a second on a 59.94 Hz
+  // screen are 0.1% apart and stay with kStood.
+  static constexpr double kFasterStream = 0.985;
+  static constexpr std::chrono::milliseconds kArrivalWindow{4000};
+  // Tests only: another window (0 = kArrivalWindow).
+  static inline std::atomic<int64_t> test_arrival_window_ms{0};
+  // The mean time between two pictures that came for showing, over the last whole window (0 = not measured yet).
+  // A window with a pause in it (a still screen) has a long mean, which is no faster stream.
+  struct ArrivalPace {
+    double ms = 0;
+    std::chrono::steady_clock::time_point from{};
+    uint32_t count = 0;
+    void Came(std::chrono::steady_clock::time_point at, std::chrono::steady_clock::duration window = kArrivalWindow) {
+      if (from == std::chrono::steady_clock::time_point{}) { from = at; count = 0; return; }
+      ++count;
+      if (at - from < window) return;
+      ms = std::chrono::duration<double, std::milli>(at - from).count() / double(count);
+      from = at; count = 0;
+    }
+  };
+  static TakeCut ChooseTakeCut(size_t waiting, uint32_t backlog, size_t depth, double gap_ms, double refresh_ms, double stood_ms, double oldest_ms, double arrival_ms = 0) {
+    if (waiting < 2) return TakeCut::kNone;
+    const bool late = refresh_ms <= 0 || gap_ms > kLateTake * refresh_ms;
+    const bool faster = arrival_ms > 0 && arrival_ms < kFasterStream * refresh_ms;
+    if (backlog > 0 && backlog + 1 >= depth && (late || faster)) return TakeCut::kBehind;
+    if (stood_ms >= double(kStandHold.count())) return TakeCut::kStood;
+    if (oldest_ms > double(kStaleFrame.count())) return TakeCut::kStale;
+    return TakeCut::kNone;
+  }
+  // show-rate-v1: a longer time between two takes is a pause of the presenter, not its drawing rate.
+  static constexpr std::chrono::milliseconds kTakeHold{50};
   // 0 = CPU pixel buffer (glTexImage2D upload by Flutter's raster thread),
   // 1 = GPU surface (DXGI shared handle of a BGRA texture, no CPU copy).
   static constexpr int64_t kTexturePathPixelBuffer = 0, kTexturePathGpuSurface = 1;
@@ -116,6 +171,9 @@ class RemoteEngine {
     double gap_ms = 0, decode_max_ms = 0, wait_ms = 0, pts_gap_ms = 0;
     uint32_t queue = 0, queue_max = 0, offers = 0, full = 0, decodes = 0, pending = 0, skipped = 0;
     bool key = false;
+    // stall-part-v1 (kind 1): what the decoding thread spent the longest part of the gap in (part_clock.h),
+    // how long that was, and the processor time the thread used during the gap.
+    PartClock::Reading part;
   };
  private:
   struct Frames {
@@ -131,17 +189,42 @@ class RemoteEngine {
       bool replaceable = false;
     };
     std::deque<Pending> pending;
-    // Consecutive takes that left a frame waiting.
+    // Consecutive takes that left a frame waiting, and the first of them (none: the last take emptied the queue).
     uint32_t backlog = 0;
-    // How many frames may wait (PresentDepth of the screen, kept current by the worker).
+    std::chrono::steady_clock::time_point standing_since{};
+    // How many frames may wait (PresentDepth of the screen) and the screen's refresh interval
+    // (0 = unknown), both kept current by the worker.
     size_t depth = kPresentQueue;
+    double refresh_ms = 0;
+    // How fast pictures come for showing (a lossless republish is none; a hidden window measures nothing).
+    ArrivalPace arrival;
     uint64_t published = 0, texture_frames = 0, skipped = 0, queued = 0, uploads = 0;
+    // What `skipped` is made of (show-rate-v1). A picture that came and was never
+    // handed to Flutter while the window was shown: the queue was full when the
+    // next one came (lost_depth), a standing queue was cut (lost_backlog: TakeCut
+    // kBehind or kStood; lost_stood are those of kStood among them), or it had
+    // waited kStaleFrame (lost_stale). A lossless
+    // republish is the same picture again and counts in none of them: of all
+    // publications `republished` were such, and `replaced` waiting frames gave
+    // way to one or were one. backlog_takes: takes that left a frame waiting.
+    uint64_t republished = 0, replaced = 0, lost_depth = 0, lost_backlog = 0, lost_stood = 0, lost_stale = 0, backlog_takes = 0;
+    // How often Flutter draws when it is asked without a pause: the time from a take that left a frame
+    // waiting to the next take (the worker asked for that one at once), summed over such takes. A free
+    // presenter answers in one refresh; one that cannot draw that often takes longer, and that time is
+    // the most pictures a second the PC shows. A wait of kTakeHold or more is a pause, not a rate.
+    uint64_t backlog_intervals = 0;
+    double backlog_interval_ms = 0;
     // Published -> taken by Flutter; Flutter's callback -> buffer release
     // (the raster thread's texture upload). Lifetime totals since Start.
     double wait_total_ms = 0, upload_total_ms = 0;
     // CPU copy of `latest` when it is a GPU frame (Latest(), thumbnails).
     std::shared_ptr<DecodedFrame> cpu_copy;
     uint64_t cpu_copy_serial = 0;
+    // direct-present-v1: set while the pictures go straight to Windows (the event to signal when one waits), how many
+    // Flutter took, how many went straight, and what copying those took.
+    void* direct_came = nullptr;
+    uint64_t flutter_takes = 0, direct_frames = 0;
+    double direct_total_ms = 0;
     // Kind 2 stalls: the last take of a new frame, and the records.
     std::chrono::steady_clock::time_point last_take{};
     std::deque<Stall> present_stalls;
@@ -184,6 +267,8 @@ class RemoteEngine {
   void Run(uint32_t width, uint32_t height);
   // Flutter's take, shared by both texture kinds: the next frame to show (see
   // kPresentQueue) or the newest again; null before the first frame.
+  // Its first half: the next waiting frame by the queue's rules, null when none waits. `remark`: another one waits.
+  static std::shared_ptr<DecodedFrame> TakeWaiting(Frames& frames, std::chrono::steady_clock::time_point taken, bool& remark);
   static std::shared_ptr<DecodedFrame> TakeForFlutter(const std::shared_ptr<Frames>& frames, const std::shared_ptr<Signal>& signal, std::chrono::steady_clock::time_point& taken);
   // Worker thread only: frame publication, and a tiles-v1 packet (decoded into
   // the compositor, republished over a copy of the newest frame). A tile
@@ -193,6 +278,8 @@ class RemoteEngine {
   // Hidden windows: a decoded picture kept unconverted, and the newest one shown again.
   void NoteDeferred(uint64_t pts);
   void ShowLatest();
+  // A picture waits: whoever shows this stream now is told.
+  void Announce();
   void AcceptLossless(lossless::Compositor& compositor, const std::vector<uint8_t>& packet, bool republish, GpuWorker& gpu);
   bool RepublishLossless(lossless::Compositor& compositor, GpuWorker& gpu);
   // GPU path: present tiles over a freshly converted frame (due drops first).
@@ -254,6 +341,7 @@ class RemoteEngine {
   uint64_t stall_serial_ = 0;
   bool publishing_key_ = false;  // worker only: the packet being decoded is a key frame
   std::chrono::steady_clock::time_point depth_checked_{};  // worker only: when the screen's rate was last read
+  PartClock parts_;  // worker only: where its time went since the last decoded picture
   bool audio_enabled_ = true;
   RemoteAudio audio_;
 };

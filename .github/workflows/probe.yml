@@ -13,22 +13,26 @@ jobs:
         machine: [1, 2]
     runs-on: ${{ matrix.os }}
     timeout-minutes: 15
+    env:
+      MULTITAP_THROWAWAY_MACHINE: 'yes'
     steps:
       - uses: actions/checkout@v4
       - name: Build
         shell: cmd
-        working-directory: tools/probes/direct
         run: |
           for /f "usebackq delims=" %%i in (`"C:\Program Files (x86)\Microsoft Visual Studio\Installer\vswhere.exe" -latest -products * -property installationPath`) do call "%%i\VC\Auxiliary\Build\vcvars64.bat"
-          cl /nologo /DNOMINMAX /DUNICODE /D_UNICODE /D_WIN32_WINNT=0x0A00 /EHsc /O2 /MD /W4 /std:c++17 /utf-8 direct_probe.cpp /Fe:direct_probe.exe /link user32.lib gdi32.lib d3d11.lib d3dcompiler.lib dxgi.lib dcomp.lib ole32.lib winmm.lib || exit /b 1
-      - name: Measure
+          cl /nologo /DNOMINMAX /DUNICODE /D_UNICODE /D_WIN32_WINNT=0x0A00 /EHsc /O2 /MD /W4 /WX /wd4100 /std:c++17 /utf-8 /Iapps\windows_client\windows\runner apps\windows_client\test\native\direct_picture_test.cpp apps\windows_client\windows\runner\direct_picture.cpp /Fe:direct.exe /link user32.lib gdi32.lib d3d11.lib d3dcompiler.lib dxgi.lib dcomp.lib ole32.lib winmm.lib || exit /b 1
+      - name: First
         shell: cmd
-        timeout-minutes: 4
-        working-directory: tools/probes/direct
-        run: direct_probe.exe warp 6
-      - name: Once more
+        timeout-minutes: 3
+        run: direct.exe
+      - name: Second
         if: always()
         shell: cmd
-        timeout-minutes: 4
-        working-directory: tools/probes/direct
-        run: direct_probe.exe warp 6
+        timeout-minutes: 3
+        run: direct.exe
+      - name: Third
+        if: always()
+        shell: cmd
+        timeout-minutes: 3
+        run: direct.exe

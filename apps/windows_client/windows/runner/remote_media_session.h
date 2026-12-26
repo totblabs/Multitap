@@ -1,10 +1,12 @@
 #pragma once
+#include "gpu_prepare.h"
 #include "remote_engine.h"
 #include "remote_track_engine.h"
 #include "udp_path_gate.h"
 #include "../../../../native/windows_video/udp_track_media.hpp"
 #include "video_bounds.h"
 #include <new>
+#include <utility>
 
 namespace multitap {
 // UI-thread dispatcher shared by legacy and independent-track streaming. Every
@@ -38,11 +40,31 @@ class RemoteMediaSession {
   // expected stream (a guess, see RemoteDecoder::Options::prestart). The next
   // Start/StartTracks takes them; a later Prepare replaces them; Close, or
   // DecoderPrestart::kUnused without a start, releases them.
-  void Prepare(uint32_t width,uint32_t height,uint32_t fps,size_t outputs){
+  // gpu-prepare-v1: `hardware` (the stream may use the graphics card) makes
+  // what the first start needs of it as well; with a stream running it is there.
+  void Prepare(uint32_t width,uint32_t height,uint32_t fps,size_t outputs,bool hardware=false){
     const auto state=state_;if(state->closed)return;
     state->prestarts.clear();
     for(size_t i=0;i<outputs&&i<2;++i)if(auto prestart=DecoderPrestart::Begin(width,height,fps))state->prestarts.push_back(std::move(prestart));
+    if(!hardware||state->gpu||state->legacy||state->tracks)return;
+    gpu::SelectionOptions choice;choice.allow_software_render=state->allow_software_render;choice.warp_render=state->warp_render;
+    state->gpu=GpuPreparation::Begin([adapter=state->render_adapter,width,height,choice,first=state->before_gpu]{if(first)first();return GpuPreparation::Select(adapter.Get(),width,height,choice);});
   }
+  // False while that is still being made: a start that uses the graphics card
+  // would hold the window's thread until it is.
+  // direct-present-v1: the single stream's pictures for this window's DirectPicture (empty without one), and what
+  // lets go of them before that engine stops or is held (window thread).
+  DirectPicture::Source Direct(int64_t lease)const{const auto state=state_;return Current(lease)&&!state->busy&&state->legacy?state->legacy->Direct():DirectPicture::Source{};}
+  void OnEngineRetires(std::function<void()> retires){state_->retires=std::move(retires);}
+  bool GpuPrepared()const{return !state_->gpu||state_->gpu->Done();}
+  // How long it took (ms), once; -1: nothing new.
+  int64_t TakeGpuPrepareMs(){
+    const auto state=state_;
+    if(state->gpu&&state->gpu->Done()&&(state->legacy||state->tracks)){state->gpuMs=state->gpu->Ms();state->gpu.reset();}
+    return std::exchange(state->gpuMs,int64_t(-1));
+  }
+  // Tests only: runs on the preparing thread first (a card that takes its time).
+  void BeforeGpuForTests(std::function<void()> first){state_->before_gpu=std::move(first);}
   // The held picture's texture is no longer shown: stop that engine.
   bool ReleaseHeld(int64_t texture){
     const auto state=state_;
@@ -131,7 +153,7 @@ class RemoteMediaSession {
     try{if(reset)reset();state->lease=0;Shutdown(*state);return state->closed?E_ABORT:S_OK;}
     catch(...){state->lease=0;Shutdown(*state);return E_FAIL;}
   }
-  void Close(){const auto state=state_;state->closed=true;state->lease=0;state->prestarts.clear();if(!state->busy)Shutdown(*state);}
+  void Close(){const auto state=state_;state->closed=true;state->lease=0;state->prestarts.clear();state->gpu.reset();if(!state->busy)Shutdown(*state);}
   bool LatestAttempt(int64_t lease)const{return lease>0&&state_->highest==lease;}
   // Receives the last frame of every engine that ends (stop, replacement,
   // failure cleanup or window close), after that engine stopped. It must only
@@ -152,6 +174,7 @@ class RemoteMediaSession {
     bool allow_software_render=false,warp_render=false;
     FrameNotification notification;
     RetiredFrame retired;
+    std::function<void()> retires;
     std::shared_ptr<UdpPathGate> gate;
     std::shared_ptr<RemoteEngine> legacy;
     std::shared_ptr<RemoteTrackEngine> tracks;
@@ -161,11 +184,13 @@ class RemoteMediaSession {
     // A previous engine kept only for its texture (Start with `hold`).
     std::shared_ptr<RemoteEngine> held;
     std::vector<std::shared_ptr<DecoderPrestart>> prestarts;
+    std::shared_ptr<GpuPreparation> gpu;std::function<void()> before_gpu;int64_t gpuMs=-1;
     int64_t lease=0,highest=0;
     bool closed=false,busy=false,hidden=false;
   };
   struct Command {explicit Command(std::shared_ptr<State> held):state(std::move(held)){state->busy=true;}~Command(){state->busy=false;if(state->closed)Shutdown(*state);}std::shared_ptr<State> state;};
   static void Shutdown(State& state){
+    if(state.retires&&(state.legacy||state.held))state.retires();
     // First: after this no receive thread is inside the engine that stops below.
     if(state.gate)state.gate->Attach({});
     for(auto& [id,slot]:state.trackGates)slot.gate->Attach({});
@@ -185,11 +210,14 @@ class RemoteMediaSession {
     Command command(state);
     // Taken by this start whatever its outcome; unused ones are released.
     auto prestarts=std::move(state->prestarts);state->prestarts.clear();
+    // Kept until this start has run, which finds its devices made. One still at work stays for the next.
+    std::shared_ptr<GpuPreparation> gpu;if(state->gpu&&state->gpu->Done()){gpu=std::move(state->gpu);state->gpuMs=gpu->Ms();}
     try{
       state->highest=lease;state->lease=0;
       if(hold&&!tracks&&state->legacy&&!state->tracks){
         // No receive thread may be inside the engine that stops decoding.
         if(state->gate)state->gate->Attach({});
+        if(state->retires)state->retires();
         auto previous=std::move(state->legacy);Shutdown(*state);previous->Quiesce();state->held=std::move(previous);
       }else Shutdown(*state);
       if(state->closed)return E_ABORT;
