@@ -2,6 +2,7 @@
 // The window below stands for Flutter's: it is painted red, and it "draws" when it is asked to, as Flutter would.
 #include "direct_picture.h"
 #include <windows.h>
+#include <mmsystem.h>
 #include <cstdio>
 #include <deque>
 #include <string>
@@ -79,6 +80,7 @@ int wmain() {
   wchar_t throwaway[8]{}; if (!GetEnvironmentVariableW(L"MULTITAP_THROWAWAY_MACHINE", throwaway, 8) || wcscmp(throwaway, L"yes")) { std::printf("direct picture: %d checks, %d failures (nothing was shown)\n", checks, failures); return failures ? 1 : 0; }
 
   SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2); CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED);
+  timeBeginPeriod(1);  // as the app has it: a screen without hardware counts its refreshes by this clock
   WNDCLASSW c{}; c.lpfnWndProc = Proc; c.hInstance = GetModuleHandleW(nullptr); c.lpszClassName = L"direct"; c.hCursor = LoadCursorW(nullptr, IDC_ARROW); RegisterClassW(&c);
   const uint32_t W = 640, H = 400; const POINT o{100, 80};
   HWND top = CreateWindowExW(WS_EX_TOPMOST | WS_EX_TOOLWINDOW, L"direct", L"direct", WS_POPUP | WS_VISIBLE | WS_CLIPCHILDREN, o.x, o.y, W + 40, H + 40, nullptr, nullptr, c.hInstance, nullptr);
