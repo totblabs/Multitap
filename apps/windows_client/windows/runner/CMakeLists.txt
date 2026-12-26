@@ -48,6 +48,7 @@ add_executable(${BINARY_NAME} WIN32
   "cursor_presenter.cpp"
   "remote_cursor.cpp"
   "remote_engine.cpp"
+  "direct_picture.cpp"
   "remote_track_engine.cpp"
   "remote_track_decoder.cpp"
   "remote_track_presenter.cpp"
@@ -352,6 +353,16 @@ target_include_directories(multitap_audio_jitter_test PRIVATE "${CMAKE_CURRENT_S
 target_compile_features(multitap_audio_jitter_test PRIVATE cxx_std_17)
 target_compile_options(multitap_audio_jitter_test PRIVATE /W4 /WX /permissive- /EHsc /utf-8)
 set_target_properties(multitap_audio_jitter_test PROPERTIES RUNTIME_OUTPUT_DIRECTORY_RELEASE "${CMAKE_BINARY_DIR}/qa")
+
+# direct-present-v1: pictures over a window that stands for Flutter's, read back from the screen (it shows windows:
+# only with MULTITAP_THROWAWAY_MACHINE=yes; without it the parts that need no screen).
+add_executable(multitap_direct_picture_test EXCLUDE_FROM_ALL "../../test/native/direct_picture_test.cpp" "direct_picture.cpp")
+target_include_directories(multitap_direct_picture_test PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}")
+target_compile_definitions(multitap_direct_picture_test PRIVATE NOMINMAX _WIN32_WINNT=0x0A00)
+target_compile_features(multitap_direct_picture_test PRIVATE cxx_std_17)
+target_compile_options(multitap_direct_picture_test PRIVATE /W4 /WX /permissive- /EHsc /utf-8)
+target_link_libraries(multitap_direct_picture_test PRIVATE "d3d11.lib" "dxgi.lib" "dcomp.lib" "mfplat.lib" "mfuuid.lib" "ole32.lib" "user32.lib" "gdi32.lib")
+set_target_properties(multitap_direct_picture_test PROPERTIES RUNTIME_OUTPUT_DIRECTORY_RELEASE "${CMAKE_BINARY_DIR}/qa")
 
 # Bounded audio buffer and media push outcomes (full / stopped / invalid) without
 # a VM, relay or audio device.

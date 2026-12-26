@@ -1062,6 +1062,9 @@ bool FlutterWindow::OnCreate() {
   remote_media_ = std::make_unique<multitap::RemoteMediaSession>(remote_registrar_->texture_registrar(), multitap::RemoteMediaSession::FrameNotification{}, render_adapter);
   udp_media_ = std::make_unique<multitap::UdpMediaChannel>(flutter_controller_->engine()->messenger(), [this](const multitap::udp::TrackBinding& binding){return remote_media_?remote_media_->TrackPathGate(binding):nullptr;});
   remote_media_->UsePathGate(udp_media_->gate());
+  direct_picture_ = std::make_shared<multitap::DirectPicture>();
+  // (An engine may end after this window: it holds nothing of it.)
+  remote_media_->OnEngineRetires([direct = std::weak_ptr<multitap::DirectPicture>(direct_picture_)] { if (const auto picture = direct.lock()) picture->Leave(); });
   BindThumbnail();
   remote_input_ = std::make_unique<multitap::RemoteInput>([this](flutter::EncodableMap event) {
     if(NoticeText(&event,"type")=="input" &&
@@ -1102,6 +1105,8 @@ bool FlutterWindow::OnCreate() {
     // decode-path-v1: null when Flutter's adapter could not be read.
     // gpu-prepare-v1: whether a start that uses the graphics card finds it ready (gpu_prepare.h).
     if (call.method_name() == "gpuPrepared") { result->Success(V(remote_media_->GpuPrepared())); return; }
+    // direct-present-v1: whatever stream it is, Flutter shows it again; true once that is so. A start asks for it first.
+    if (call.method_name() == "directBack") { if (direct_picture_) direct_picture_->Leave(); result->Success(V(!direct_picture_ || direct_picture_->away())); return; }
     if (call.method_name() == "renderAdapter") { if (render_adapter_id.empty()) result->Success(); else result->Success(V(render_adapter_id)); return; }
     // Compatibility tuple is ABI-only, never a decoder-supported rectangle.
     // stream-size-v2 clients must validate their actual encoded shape(s).
@@ -1204,6 +1209,28 @@ bool FlutterWindow::OnCreate() {
       picture.sourceWidth=uint32_t(sourceWidth);picture.sourceHeight=uint32_t(sourceHeight);
       if(FAILED(cursor_presenter_->SetPicture(lease,picture)))result->Error("invalid_arguments","Picture geometry rejected.");else result->Success();return;
     }
+    // direct-present-v1. "direct": the picture's place in the view (physical pixels) and the image of the toolbar's
+    // folded handle over it; false: this window cannot, not to be asked again. "directHandle": another image.
+    // "directLeave": Flutter shows the stream again.
+    if(call.method_name()=="directLeave"){if(direct_picture_)direct_picture_->Leave();result->Success(V(true));return;}
+    if(call.method_name()=="direct"||call.method_name()=="directHandle"){
+      const auto integer=[&](const char* name,int64_t least,int64_t most,int64_t& out){const auto* field=multitap::MediaField(*args,name);return field&&multitap::MediaInteger(field,out)&&out>=least&&out<=most;};
+      multitap::DirectPicture::Image handle;
+      if(const auto* field=multitap::MediaField(*args,"handle")){
+        const auto* bytes=std::get_if<std::vector<uint8_t>>(field);int64_t w=0,h=0,x=0,y=0;
+        if(!bytes||!integer("handleWidth",1,4096,w)||!integer("handleHeight",1,4096,h)||bytes->size()!=size_t(w)*size_t(h)*4||!integer("handleLeft",-4096,65535,x)||!integer("handleTop",-4096,65535,y)){result->Error("invalid_arguments","Handle image is invalid.");return;}
+        handle={*bytes,uint32_t(w),uint32_t(h),int(x),int(y)};
+      }
+      if(!direct_picture_){result->Success(V(false));return;}
+      if(call.method_name()=="directHandle"){direct_picture_->Handle(std::move(handle));result->Success(V(true));return;}
+      int64_t left=0,top=0,width=0,height=0,texture=0;
+      if(!integer("texture",0,INT64_MAX,texture)||!integer("left",-65535,65535,left)||!integer("top",-65535,65535,top)||!integer("width",1,65535,width)||!integer("height",1,65535,height)){result->Error("invalid_arguments","Picture place is invalid.");return;}
+      auto source=remote_media_->Direct(lease,texture);
+      if(!source.take){result->Error("session_replaced","Native media owner retired.");return;}
+      POINT at{LONG(left),LONG(top)};
+      if(flutter_controller_&&flutter_controller_->view())MapWindowPoints(flutter_controller_->view()->GetNativeWindow(),GetHandle(),&at,1);
+      result->Success(V(direct_picture_->Show(GetHandle(),at,uint32_t(width),uint32_t(height),std::move(source),std::move(handle))));return;
+    }
     if(call.method_name()=="stats"){
       flutter::EncodableMap stats;const HRESULT hr=remote_media_->Stats(lease,stats);
       if(FAILED(hr)){complete(hr);return;}
@@ -1243,6 +1270,12 @@ bool FlutterWindow::OnCreate() {
       // preparation (both on threads of their own), and the longest anything held it since the last reading (held_calls.h).
       if(const auto ms=wlan_streaming_.TakeAnswerMs();ms>=0)stats[V("wlanAnswerMs")]=V(ms);
       if(const auto ms=remote_media_->TakeGpuPrepareMs();ms>=0)stats[V("gpuPrepareMs")]=V(ms);
+      if(direct_picture_){
+        const auto direct=direct_picture_->stats();
+        stats[V("directShowing")]=V(direct_picture_->showing());stats[V("directFrames")]=V(int64_t(direct.frames));stats[V("directEntered")]=V(int64_t(direct.entered));stats[V("directLate")]=V(int64_t(direct.late));
+        stats[V("directFailure")]=V(int64_t(uint32_t(direct.failure)));stats[V("directStep")]=V(int64_t(direct.step));
+        stats[V("directEnterMs")]=V(direct.enterMs);stats[V("directLeaveMs")]=V(direct.leaveMs);
+      }
       // How long a key waited for this thread at most: 100 ms and more is told.
       if(const auto ms=remote_input_?remote_input_->TakeLongestWait():0;ms>=100)stats[V("keyWaitMs")]=V(int64_t(ms));
       if(const auto longest=multitap::HeldCalls::Get().Take();longest.kind){stats[V("heldCallMs")]=V(longest.ms);stats[V("heldCall")]=V(longest.kind);if(longest.message)stats[V("heldMessage")]=V(int64_t(longest.message));}
@@ -1931,7 +1964,7 @@ void FlutterWindow::OnDestroy() {
   if (cursor_presenter_) cursor_presenter_->Detach();
   cursor_presenter_.reset();
   udp_media_.reset();
-  remote_input_.reset(); remote_media_.reset(); wlan_streaming_.Release();
+  remote_input_.reset(); direct_picture_.reset(); remote_media_.reset(); wlan_streaming_.Release();
   if (remote_events_) remote_events_->SetStreamHandler(nullptr);
   remote_sink_.reset(); remote_events_.reset(); remote_channel_.reset(); remote_registrar_.reset();
   password_ime_.Set(nullptr, false);

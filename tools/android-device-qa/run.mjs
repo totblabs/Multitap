@@ -149,7 +149,8 @@ async function drop(x, y, ...names) {
   const before = (await state()).drops.length, { value: p } = await until('the picture under the shared files', 15_000, picture); await press(/^Choose where$/);
   try { await see(/^Tap where the files should go/); } catch (e) { sh('input', 'keyevent', '4'); throw e; }
   tap(Math.round(p.x + p.width * x), Math.round(p.y + p.height * y));
-  const { value: got, ms } = await until('the files at the desktop', 60_000, async () => { const d = (await state()).drops[before]; return d && (d.ms || d.error) ? d : null; });
+  // (63 MB took 10 to 72 s on GitHub's machines; how long is in the result.)
+  const { value: got, ms } = await until('the files at the desktop', 180_000, async () => { const d = (await state()).drops[before]; return d && (d.ms || d.error) ? d : null; });
   if (got.error || got.result !== 'taken') throw Error('the desktop did not get them: ' + JSON.stringify(got));
   const want = names.map(n => made[n]).sort((a, b) => a.path.localeCompare(b.path)), have = got.items.map(({ path, size, sha256 }) => ({ path, size, sha256 })).sort((a, b) => a.path.localeCompare(b.path));
   if (JSON.stringify(want) !== JSON.stringify(have)) throw Error('not the same files: ' + JSON.stringify({ want, have }));

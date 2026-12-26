@@ -28,6 +28,8 @@ import 'app_dialog.dart'
     show AppConfirmDialog, AppDialog, AppTone, confirmDisconnect, showAppNotice;
 import 'app_palette.dart';
 import 'clipboard_notices.dart';
+import 'direct_picture.dart';
+import 'drawn_frame.dart';
 import 'drive_panel.dart';
 import 'primary_region.dart';
 import 'session_toolbar.dart';
@@ -3177,6 +3179,7 @@ class _RemoteViewState extends State<RemoteView>
       retire: _retireView,
     );
     WidgetsBinding.instance.addObserver(this);
+    _direct = DirectPictureSwitch(() => _session?.directPicture);
     GestureBinding.instance.pointerRouter.addGlobalRoute(_globalPointer);
     _presentation.addListener(_presentationChanged);
     _presentation.onMaximizeRequested = _maximizeRequested;
@@ -3949,10 +3952,8 @@ class _RemoteViewState extends State<RemoteView>
         // the host's negotiated viewport capability and fresh media evidence.
         // A window minimized while it waited for the desktop draws no frame
         // until it is restored: it connects all the same.
-        if (WidgetsBinding.instance.framesEnabled) {
-          await WidgetsBinding.instance.endOfFrame;
-          if (!current()) return;
-        }
+        await drawnFrame();
+        if (!current()) return;
         _presentationReady = true;
         // A separate remote window treats maximize as fullscreen.
         if (widget.windowActions != null) {
@@ -3998,10 +3999,8 @@ class _RemoteViewState extends State<RemoteView>
         // One frame lays out the window's current size first. A minimized
         // window draws none until it is restored: its last laid-out size is
         // the one it returns to, so that is asked for.
-        if (WidgetsBinding.instance.framesEnabled) {
-          await WidgetsBinding.instance.endOfFrame;
-          if (!current()) return;
-        }
+        await drawnFrame();
+        if (!current()) return;
         final viewport = _viewportKey.currentContext;
         final box = viewport?.findRenderObject();
         final automaticPixels =
@@ -5065,6 +5064,7 @@ class _RemoteViewState extends State<RemoteView>
 
   @override
   void dispose() {
+    _direct.dispose();
     _pictureDrag?.dispose();
     _fileDrop?.detach(this);
     _dismissSessionGuide();
@@ -5368,6 +5368,10 @@ class _RemoteViewState extends State<RemoteView>
         ? child
         : Positioned.fromRect(rect: region, child: child);
   }
+
+  /// direct-present-v1: the pictures go straight to Windows while nothing lies
+  /// over them.
+  late final DirectPictureSwitch _direct;
 
   // The region handed to the app's PrimaryRegionScope, so its dialogs,
   // menus and panels stay on the primary monitor too.
