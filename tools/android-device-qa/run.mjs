@@ -149,7 +149,8 @@ async function drop(x, y, ...names) {
   const before = (await state()).drops.length, { value: p } = await until('the picture under the shared files', 15_000, picture); await press(/^Choose where$/);
   try { await see(/^Tap where the files should go/); } catch (e) { sh('input', 'keyevent', '4'); throw e; }
   tap(Math.round(p.x + p.width * x), Math.round(p.y + p.height * y));
-  const { value: got, ms } = await until('the files at the desktop', 60_000, async () => { const d = (await state()).drops[before]; return d && (d.ms || d.error) ? d : null; });
+  // (63 MB took 10 to 72 s on GitHub's machines; how long is in the result.)
+  const { value: got, ms } = await until('the files at the desktop', 180_000, async () => { const d = (await state()).drops[before]; return d && (d.ms || d.error) ? d : null; });
   if (got.error || got.result !== 'taken') throw Error('the desktop did not get them: ' + JSON.stringify(got));
   const want = names.map(n => made[n]).sort((a, b) => a.path.localeCompare(b.path)), have = got.items.map(({ path, size, sha256 }) => ({ path, size, sha256 })).sort((a, b) => a.path.localeCompare(b.path));
   if (JSON.stringify(want) !== JSON.stringify(have)) throw Error('not the same files: ' + JSON.stringify({ want, have }));
@@ -165,10 +166,21 @@ const steps = {
     await press(/^Test connection$/); await press(/^Use HTTP for this address$/); const { value } = await see(/Connection OK/); await press(/^Save$/); return value.label;
   },
   async signIn() { await signIn(); const { ms } = await see(/Probe desktop/, 30_000); return { listMs: ms }; },
-  // The time left in the header opens the switch; off and on again, as the server says.
+  // Auto sign-out by its name with its switch on the list itself: off and on again, as the server says; then with the device on its side.
   async autoSignOut() {
     if (!since('1.1.65')) return 'from 1.1.65';
-    const time = /^Auto sign-out in \d+:\d\d/; await press(time); await see(/^Without input, you're signed out in/);
+    const time = /^Auto sign-out in \d+:\d\d/;
+    if (since('1.1.66')) {
+      const n = await press(time); const { ms } = await see(/^Auto sign-out off/, 10_000); writeFileSync(join(out, 'auto-sign-out.png'), adb('exec-out', 'screencap', '-p'));
+      await press(/^Auto sign-out off/); await see(time, 10_000);
+      sh('settings', 'put', 'system', 'accelerometer_rotation', '0'); sh('settings', 'put', 'system', 'user_rotation', '1');
+      try {
+        const { value: wide } = await until('the switch beside the filters', 15_000, () => { const all = nodes(), at = all.find(v => time.test(v.label)); return at && Math.max(...all.map(v => v.x + v.w / 2)) > Math.max(...all.map(v => v.y + v.h / 2)) ? at : null; });
+        await sleep(1000); writeFileSync(join(out, 'auto-sign-out-wide.png'), adb('exec-out', 'screencap', '-p')); return { offMs: ms, control: [n.w, n.h], onItsSide: [wide.w, wide.h] };
+      } finally { sh('settings', 'put', 'system', 'user_rotation', '0'); await sleep(1500); }
+    }
+    // In 1.1.65 the time left opened the switch.
+    await press(time); await see(/^Without input, you're signed out in/);
     const { value: control } = await until('the switch', 10_000, () => nodes().filter(n => n.enabled && /^Auto sign-out$/.test(n.label)).sort((a, b) => b.x - a.x)[0]);
     tap(control.x, control.y); const { ms } = await see(/^This time you stay signed in without input/, 10_000); writeFileSync(join(out, 'auto-sign-out.png'), adb('exec-out', 'screencap', '-p'));
     tap(control.x, control.y); await see(/^Without input, you're signed out in/, 10_000); sh('input', 'keyevent', '4'); await see(time); return { offMs: ms, control: [control.w, control.h] };

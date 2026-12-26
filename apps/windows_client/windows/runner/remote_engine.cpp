@@ -17,56 +17,61 @@ void (*engine_wait_hook)() = nullptr;
 #endif
 
 
+std::shared_ptr<DecodedFrame> RemoteEngine::TakeWaiting(Frames& frames, std::chrono::steady_clock::time_point taken, bool& remark) {
+  auto& pending = frames.pending;
+  remark = false;
+  if (pending.empty()) return nullptr;
+  const auto ms = [](std::chrono::steady_clock::duration time) { return std::chrono::duration<double, std::milli>(time).count(); };
+  const bool took = frames.last_take != std::chrono::steady_clock::time_point{};
+  const double gap_ms = ms(taken - frames.last_take);
+  // Frames still waiting from the previous take, or a frame kept while Flutter
+  // drew nothing: the oldest is shown unless TakeCut gives a reason for the newest.
+  uint32_t skipped = 0;
+  const TakeCut cut = ChooseTakeCut(pending.size(), frames.backlog, frames.depth, took ? gap_ms : 0, frames.refresh_ms,
+      frames.standing_since != std::chrono::steady_clock::time_point{} ? ms(taken - frames.standing_since) : 0, ms(taken - pending.front().published), frames.arrival.ms);
+  if (cut != TakeCut::kNone) {
+    skipped = uint32_t(pending.size() - 1);
+    frames.skipped += pending.size() - 1;
+    auto& lost = cut == TakeCut::kStale ? frames.lost_stale : frames.lost_backlog;
+    for (auto it = pending.begin(); it != pending.end() - 1; ++it) if (!it->replaceable) { ++lost; if (cut == TakeCut::kStood) ++frames.lost_stood; }
+    pending.erase(pending.begin(), pending.end() - 1);
+  }
+  const double wait_ms = ms(taken - pending.front().published);
+  // A take gap the waiting frame spent most of: Flutter did not take it (kind 2).
+  // A frame published just now was late itself, which kind 1 records.
+  if (took && taken - frames.last_take >= kStall && wait_ms * 2 >= gap_ms) {
+    Stall stall; stall.serial = ++frames.present_serial; stall.kind = 2; stall.at = taken; stall.gap_ms = gap_ms; stall.wait_ms = wait_ms;
+    stall.pending = uint32_t(pending.size()); stall.skipped = skipped;
+    frames.present_stalls.push_back(stall);
+    while (frames.present_stalls.size() > kStallRecords) frames.present_stalls.pop_front();
+  }
+  // show-rate-v1: the last take left a frame waiting, so Flutter was asked for this one at once.
+  if (frames.backlog > 0 && took && taken - frames.last_take < kTakeHold) {
+    frames.backlog_interval_ms += gap_ms; ++frames.backlog_intervals;
+  }
+  frames.last_take = taken;
+  frames.wait_total_ms += wait_ms;
+  auto frame = std::move(pending.front().frame);
+  pending.pop_front();
+  ++frames.texture_frames;
+  remark = !pending.empty();
+  frames.backlog = remark ? frames.backlog + 1 : 0;
+  if (!remark) frames.standing_since = {};
+  else if (frames.standing_since == std::chrono::steady_clock::time_point{}) frames.standing_since = taken;
+  if (remark) ++frames.backlog_takes;
+  return frame;
+}
 std::shared_ptr<DecodedFrame> RemoteEngine::TakeForFlutter(const std::shared_ptr<Frames>& frames, const std::shared_ptr<Signal>& signal, std::chrono::steady_clock::time_point& taken) {
-  std::shared_ptr<DecodedFrame> frame;
   taken = std::chrono::steady_clock::now();
   bool remark = false;
+  std::shared_ptr<DecodedFrame> frame;
   {
     std::lock_guard<std::mutex> lock(frames->mutex);
-    auto& pending = frames->pending;
-    if (!pending.empty()) {
-      const auto ms = [](std::chrono::steady_clock::duration time) { return std::chrono::duration<double, std::milli>(time).count(); };
-      const bool took = frames->last_take != std::chrono::steady_clock::time_point{};
-      const double gap_ms = ms(taken - frames->last_take);
-      // Frames still waiting from the previous take, or a frame kept while Flutter
-      // drew nothing: the oldest is shown unless TakeCut gives a reason for the newest.
-      uint32_t skipped = 0;
-      const TakeCut cut = ChooseTakeCut(pending.size(), frames->backlog, frames->depth, took ? gap_ms : 0, frames->refresh_ms,
-          frames->standing_since != std::chrono::steady_clock::time_point{} ? ms(taken - frames->standing_since) : 0, ms(taken - pending.front().published), frames->arrival.ms);
-      if (cut != TakeCut::kNone) {
-        skipped = uint32_t(pending.size() - 1);
-        frames->skipped += pending.size() - 1;
-        auto& lost = cut == TakeCut::kStale ? frames->lost_stale : frames->lost_backlog;
-        for (auto it = pending.begin(); it != pending.end() - 1; ++it) if (!it->replaceable) { ++lost; if (cut == TakeCut::kStood) ++frames->lost_stood; }
-        pending.erase(pending.begin(), pending.end() - 1);
-      }
-      const double wait_ms = ms(taken - pending.front().published);
-      // A take gap the waiting frame spent most of: Flutter did not take it (kind 2).
-      // A frame published just now was late itself, which kind 1 records.
-      if (took && taken - frames->last_take >= kStall && wait_ms * 2 >= gap_ms) {
-        Stall stall; stall.serial = ++frames->present_serial; stall.kind = 2; stall.at = taken; stall.gap_ms = gap_ms; stall.wait_ms = wait_ms;
-        stall.pending = uint32_t(pending.size()); stall.skipped = skipped;
-        frames->present_stalls.push_back(stall);
-        while (frames->present_stalls.size() > kStallRecords) frames->present_stalls.pop_front();
-      }
-      // show-rate-v1: the last take left a frame waiting, so Flutter was asked for this one at once.
-      if (frames->backlog > 0 && took && taken - frames->last_take < kTakeHold) {
-        frames->backlog_interval_ms += gap_ms; ++frames->backlog_intervals;
-      }
-      frames->last_take = taken;
-      frames->wait_total_ms += wait_ms;
-      frame = std::move(pending.front().frame);
-      pending.pop_front();
-      ++frames->texture_frames;
-      remark = !pending.empty();
-      frames->backlog = remark ? frames->backlog + 1 : 0;
-      if (!remark) frames->standing_since = {};
-      else if (frames->standing_since == std::chrono::steady_clock::time_point{}) frames->standing_since = taken;
-      if (remark) ++frames->backlog_takes;
-    } else {
-      // Nothing new: Flutter redraws the newest frame.
-      frame = frames->latest;
-    }
+    // Flutter draws for something else while the pictures go straight to Windows: none of them is taken away from there.
+    if (!frames->direct_came) frame = TakeWaiting(*frames, taken, remark);
+    ++frames->flutter_takes;
+    // Nothing new: Flutter redraws the newest frame.
+    if (!frame) frame = frames->latest;
   }
   // The next waiting frame needs its own Flutter frame; the worker asks.
   if (remark) {
@@ -74,6 +79,36 @@ std::shared_ptr<DecodedFrame> RemoteEngine::TakeForFlutter(const std::shared_ptr
     signal->wake.notify_one();
   }
   return frame;
+}
+void RemoteEngine::Announce() {
+  { std::lock_guard<std::mutex> lock(frames_->mutex); if (frames_->direct_came) { SetEvent(frames_->direct_came); return; } }
+  registrar_->MarkTextureFrameAvailable(texture_id_);
+}
+DirectPicture::Source RemoteEngine::Direct() const {
+  DirectPicture::Source source;
+  const auto frames = frames_;
+  if (!frames || texture_id_ < 0) return source;
+  source.adapter = options_.render_adapter;
+  source.take = [frames](bool newest) {
+    const auto now = std::chrono::steady_clock::now(); bool more = false;
+    std::lock_guard<std::mutex> lock(frames->mutex);
+    auto frame = TakeWaiting(*frames, now, more);
+    // (More than one may wait when this begins: the newest is wanted then, and nothing older after it.)
+    while (newest && more) frame = TakeWaiting(*frames, now, more);
+    if (!frame && newest) frame = frames->latest;
+    return frame;
+  };
+  source.look = [frames] { std::lock_guard<std::mutex> lock(frames->mutex); return frames->latest; };
+  source.route = [frames, registrar = registrar_, texture = texture_id_](void* came) {
+    { std::lock_guard<std::mutex> lock(frames->mutex); frames->direct_came = came; }
+    // What came between the last look and now is waiting already.
+    if (came) SetEvent(came); else registrar->MarkTextureFrameAvailable(texture);
+  };
+  source.ask = [registrar = registrar_, texture = texture_id_] { registrar->MarkTextureFrameAvailable(texture); };
+  source.flutterTakes = [frames] { std::lock_guard<std::mutex> lock(frames->mutex); return frames->flutter_takes; };
+  source.gone = [frames] { std::lock_guard<std::mutex> lock(frames->mutex); return frames->texture_gone; };
+  source.shown = [frames](double ms) { std::lock_guard<std::mutex> lock(frames->mutex); frames->upload_total_ms += ms; ++frames->uploads; };
+  return source;
 }
 
 int64_t RemoteEngine::Start(uint32_t width, uint32_t height, bool audio_enabled, bool audio_opus) {
@@ -210,7 +245,7 @@ void RemoteEngine::ShowLatest() {
     }
   }
   dropped.clear();
-  registrar_->MarkTextureFrameAvailable(texture_id_);
+  Announce();
 }
 void RemoteEngine::NoteDeferred(uint64_t pts) {
   uint64_t skipped_total = 0;
@@ -223,6 +258,7 @@ void RemoteEngine::NoteDeferred(uint64_t pts) {
 }
 void RemoteEngine::Stop() {
   Quiesce();
+  if (const auto frames = frames_) { std::lock_guard<std::mutex> lock(frames->mutex); frames->texture_gone = true; }
   if (texture_ && texture_id_ >= 0) {
     auto* texture = texture_.release(); registrar_->UnregisterTexture(texture_id_, [texture] { delete texture; });
   }
@@ -582,7 +618,7 @@ void RemoteEngine::Run(uint32_t width, uint32_t height) {
             // Flutter took a frame and another one waits: request its frame.
             signal_->remark = false; ++texture_remarks_; lock.unlock();
             const PartScope handover(&parts_, PartClock::handover);
-            registrar_->MarkTextureFrameAvailable(texture_id_);
+            Announce();
             continue;
           }
           packet = std::move(queue_.front().bytes); watch = queue_.front().watch; enqueued = queue_.front().enqueued; queue_.pop_front(); queued_bytes_ -= packet.size();
@@ -712,7 +748,7 @@ void RemoteEngine::Publish(DecodedFrame&& frame, bool replaceable) {
   previous.reset(); dropped.clear();
   if (hidden) return;
   const PartScope part(&parts_, PartClock::handover);
-  registrar_->MarkTextureFrameAvailable(texture_id_);
+  Announce();
 }
 DecodedFrame RemoteEngine::TakeFrame(uint32_t width, uint32_t height, uint64_t pts) {
   DecodedFrame frame; frame.width = width; frame.height = height; frame.pts_us = pts;

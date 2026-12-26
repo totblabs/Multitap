@@ -22,7 +22,7 @@ export class ClipboardHost {
   close() { this.closed = true; clearTimeout(this.again); this.ws.close(); }
   send(m) { if (this.ws.readyState === 1) this.ws.send(JSON.stringify(m)); }
   async received(m) {
-    if (m.type === 'clipboard.ready') { this.say('clipboard ready', m.clipboardDrop ?? 'without files dropped'); return; }
+    if (m.type === 'clipboard.ready') { this.window = m.clipboardPullQueue === 'pull-queue-4-v1' ? { units: 128, bytes: 4 * 1024 * 1024 } : { units: 32, bytes: 1024 * 1024 }; this.say('clipboard ready', m.clipboardDrop ?? 'without files dropped'); return; }
     if (m.type === 'clipboard.drop') { await this.drop(m); return; }
     if (m.type === 'clipboard.grab') {
       const files = this.dragged?.() ?? []; if (files.length) this.offers.set(m.requestId, files);
@@ -84,11 +84,15 @@ export class ClipboardHost {
     const file = this.offers.get(offerId)?.[index]; if (!file) { this.send({ type: 'clipboard.error', requestId, reason: 'clipboard_offer_expired' }); this.next(); return; }
     this.serving = { id: requestId, index, bytes: file.bytes, at: offset, from: offset, written: offset }; this.pump();
   }
-  // As much on its way as from a Host (4 MiB, 128 pieces: clipboard_worker.hpp): the app acknowledges about every 1 MiB, so a smaller
-  // window would wait for ever. The end follows the last piece at once: the last ones are never acknowledged.
+  // As much on its way as from a Host (clipboard_worker.hpp): 4 MiB in 128 pieces to an app that queues its pulls and acknowledges
+  // about every 1 MiB, 1 MiB in 32 pieces to any other (a phone): the relay ends the channel of a side that sends more. The end follows
+  // the last piece at once: the last ones are never acknowledged.
   pump() {
     const s = this.serving, piece = 45000;
-    while (s.at < s.bytes.length && s.at - s.written < Math.min(piece * 128, 4 * 1024 * 1024)) { const end = Math.min(s.bytes.length, s.at + piece); this.send({ type: 'clipboard.chunk', requestId: s.id, index: s.index, offset: s.at, data: s.bytes.subarray(s.at, end).toString('base64') }); s.at = end; }
+    for (;;) {
+      const end = Math.min(s.bytes.length, s.at + piece); if (end === s.at || end - s.written > this.window.bytes || Math.ceil((end - s.written) / piece) > this.window.units) break;
+      this.send({ type: 'clipboard.chunk', requestId: s.id, index: s.index, offset: s.at, data: s.bytes.subarray(s.at, end).toString('base64') }); s.at = end;
+    }
     if (s.at === s.bytes.length) { this.serving = null; this.send({ type: 'clipboard.item.end', requestId: s.id, index: s.index, sha256: createHash('sha256').update(s.bytes.subarray(s.from)).digest('hex') }); this.next(); }
   }
   async drop({ requestId, x, y }) {

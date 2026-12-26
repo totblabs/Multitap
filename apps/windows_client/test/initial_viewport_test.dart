@@ -428,6 +428,86 @@ void main() {
     );
   }
 
+  // The connection waits for one drawn frame before it asks for the window's
+  // size. That frame may never come: it must not wait for it.
+  for (final (name, noFrame) in [
+    (
+      'a window minimized while it waits for its frame',
+      (WidgetTester t) async {
+        for (final state in [
+          AppLifecycleState.inactive,
+          AppLifecycleState.hidden,
+        ]) {
+          t.binding.handleAppLifecycleStateChanged(state);
+        }
+      },
+    ),
+    (
+      'a window that draws no frame for two seconds',
+      (WidgetTester t) => t.binding.delayed(const Duration(seconds: 2)),
+    ),
+  ]) {
+    testWidgets('$name connects all the same, with its last size', (t) async {
+      t.view.physicalSize = const Size(2560, 1440);
+      t.view.devicePixelRatio = 1.5;
+      addTearDown(t.view.resetPhysicalSize);
+      addTearDown(t.view.resetDevicePixelRatio);
+      addTearDown(
+        () => t.binding.handleAppLifecycleStateChanged(
+          AppLifecycleState.resumed,
+        ),
+      );
+      final messenger =
+          TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger;
+      const window = MethodChannel('multitap/window'),
+          events = MethodChannel('multitap/window/events');
+      messenger.setMockMethodCallHandler(window, (_) async => false);
+      messenger.setMockMethodCallHandler(events, (_) async => null);
+      addTearDown(() => messenger.setMockMethodCallHandler(window, null));
+      addTearDown(() => messenger.setMockMethodCallHandler(events, null));
+      final prepared = Completer<void>();
+      InitialViewport? sent;
+      await t.pumpWidget(
+        MaterialApp(
+          home: RemoteView(
+            machine: entryMachine(2, initialViewport: true),
+            prepareDisplaysOnEntry: true,
+            initialOptions: requestedOptions,
+            load: () async => throw StateError('Legacy capture must not run.'),
+            onConfigureDisplays: (count) async {
+              await prepared.future;
+              return entryMachine(
+                1,
+                initialViewport: true,
+                viewportEncoderLimits: true,
+              );
+            },
+            onConnectViewport: (viewport, options) async {
+              sent = viewport;
+              throw const BrokerException('network_error');
+            },
+          ),
+        ),
+      );
+      await t.pump();
+      await t.pump(const Duration(milliseconds: 100));
+      await t.pump();
+      prepared.complete();
+      await t.idle();
+      expect(sent, isNull, reason: 'it waits for a frame first');
+      // No pump from here on: a pump would be the frame that never comes.
+      await noFrame(t);
+      await t.idle();
+      expect(sent?.toJson(), target().toJson());
+      t.binding.handleAppLifecycleStateChanged(AppLifecycleState.inactive);
+      t.binding.handleAppLifecycleStateChanged(AppLifecycleState.resumed);
+      await t.pumpAndSettle();
+      expect(t.takeException(), isNull);
+      await t.pumpWidget(const SizedBox());
+      await t.pump();
+    });
+  }
+
   testWidgets(
     'Verified physical source fills its viewport even when encoder caps are smaller',
     (t) async {

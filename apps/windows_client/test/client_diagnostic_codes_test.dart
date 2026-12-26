@@ -101,7 +101,15 @@ void main() {
     final udp = RegExp(
       r'\b([A-Za-z][A-Za-z0-9_]*)\s*:\s*(?:0x[0-9a-fA-F]+|[0-9]+|maxUdpRelays)\b',
     ).allMatches(udpBlock![1]!).map((match) => match[1]).toSet();
-    final accepted = {...quoted, ...imported, ...udp};
+    // So are those of the pictures handed straight to Windows.
+    final directBlock = RegExp(
+      r'const directBounds = Object\.freeze\(\{([\s\S]*?)\}\);',
+    ).firstMatch(server);
+    expect(server, contains('...Object.keys(directBounds)'));
+    final direct = RegExp(
+      r'\b([A-Za-z][A-Za-z0-9_]*)\s*:',
+    ).allMatches(directBlock![1]!).map((match) => match[1]).toSet();
+    final accepted = {...quoted, ...imported, ...udp, ...direct};
     final missing = streamStatsFields.where((field) => !accepted.contains(field)).toList();
     expect(missing, isEmpty);
     // streamStall rows too (stall-v2 added stallPtsGapMs and hostChangeLateMs).

@@ -192,6 +192,8 @@ class FlutterWindow : public Win32Window, private multitap::tray::Delegate {
   // Whether this view's Flutter renderer is a hardware GPU (stream statistics).
   multitap::RenderEnvironment render_environment_;
   std::unique_ptr<multitap::RemoteMediaSession> remote_media_;
+  // direct-present-v1: the stream's pictures straight to Windows while nothing covers them.
+  std::shared_ptr<multitap::DirectPicture> direct_picture_;
   // Held from a stream's start to its stop: this PC's Wi-Fi adapter does not scan meanwhile.
   multitap::WlanStreaming wlan_streaming_;
   std::unique_ptr<multitap::UdpMediaChannel> udp_media_;
