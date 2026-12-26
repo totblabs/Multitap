@@ -52,6 +52,10 @@ class RemoteMediaSession {
   }
   // False while that is still being made: a start that uses the graphics card
   // would hold the window's thread until it is.
+  // direct-present-v1: the single stream's pictures for this window's DirectPicture (empty without one), and what
+  // lets go of them before that engine stops or is held (window thread).
+  DirectPicture::Source Direct(int64_t lease,int64_t texture)const{const auto state=state_;return Current(lease)&&!state->busy&&state->legacy&&state->legacy->TextureId()==texture?state->legacy->Direct():DirectPicture::Source{};}
+  void OnEngineRetires(std::function<void()> retires){state_->retires=std::move(retires);}
   bool GpuPrepared()const{return !state_->gpu||state_->gpu->Done();}
   // How long it took (ms), once; -1: nothing new.
   int64_t TakeGpuPrepareMs(){
@@ -170,6 +174,7 @@ class RemoteMediaSession {
     bool allow_software_render=false,warp_render=false;
     FrameNotification notification;
     RetiredFrame retired;
+    std::function<void()> retires;
     std::shared_ptr<UdpPathGate> gate;
     std::shared_ptr<RemoteEngine> legacy;
     std::shared_ptr<RemoteTrackEngine> tracks;
@@ -185,6 +190,7 @@ class RemoteMediaSession {
   };
   struct Command {explicit Command(std::shared_ptr<State> held):state(std::move(held)){state->busy=true;}~Command(){state->busy=false;if(state->closed)Shutdown(*state);}std::shared_ptr<State> state;};
   static void Shutdown(State& state){
+    if(state.retires&&(state.legacy||state.held))state.retires();
     // First: after this no receive thread is inside the engine that stops below.
     if(state.gate)state.gate->Attach({});
     for(auto& [id,slot]:state.trackGates)slot.gate->Attach({});
@@ -211,6 +217,7 @@ class RemoteMediaSession {
       if(hold&&!tracks&&state->legacy&&!state->tracks){
         // No receive thread may be inside the engine that stops decoding.
         if(state->gate)state->gate->Attach({});
+        if(state->retires)state->retires();
         auto previous=std::move(state->legacy);Shutdown(*state);previous->Quiesce();state->held=std::move(previous);
       }else Shutdown(*state);
       if(state->closed)return E_ABORT;

@@ -1639,6 +1639,7 @@
   "desktopPaused": "The desktop is paused",
   "letAdministratorKnow": "Let your administrator know.",
   "cleaningUpConnectionJustEnded": "Cleaning up · press to connect when done",
+  "checkingScreenForMoment": "Checking the screen · press to connect when done",
   "screenRestoreNotConfirmed": "Restore not confirmed",
   "cleaningUpLastConnection": "Cleaning up",
   "youCanConnectWhenDone": "You can connect when it is done.",

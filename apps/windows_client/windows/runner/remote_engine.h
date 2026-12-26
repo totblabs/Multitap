@@ -11,6 +11,7 @@
 #include <thread>
 #include "media_push.h"
 #include "remote_audio.h"
+#include "direct_picture.h"
 #include "remote_decoder.h"
 #include "gpu_video.h"
 #include "part_clock.h"
@@ -72,6 +73,8 @@ class RemoteEngine {
   static constexpr size_t kWatchedFrames = 32, kWatchingPackets = 8;
   // decode-path-v1: packets whose pictures are not published yet (two wait for the GPU at most).
   static constexpr size_t kArrivingPackets = 64;
+  // direct-present-v1: this stream for the window's DirectPicture (empty: not running).
+  DirectPicture::Source Direct() const;
   // UI thread: a shared reference to the newest published frame and its
   // publication count. The CPU path copies no pixels and does not touch the
   // decoder; a GPU frame is read back once per publication (thumbnails).
@@ -217,6 +220,11 @@ class RemoteEngine {
     // CPU copy of `latest` when it is a GPU frame (Latest(), thumbnails).
     std::shared_ptr<DecodedFrame> cpu_copy;
     uint64_t cpu_copy_serial = 0;
+    // direct-present-v1: set while the pictures go straight to Windows (the event to signal when one waits); how many
+    // times Flutter took a picture, and whether it can still take any.
+    void* direct_came = nullptr;
+    uint64_t flutter_takes = 0;
+    bool texture_gone = false;
     // Kind 2 stalls: the last take of a new frame, and the records.
     std::chrono::steady_clock::time_point last_take{};
     std::deque<Stall> present_stalls;
@@ -259,6 +267,8 @@ class RemoteEngine {
   void Run(uint32_t width, uint32_t height);
   // Flutter's take, shared by both texture kinds: the next frame to show (see
   // kPresentQueue) or the newest again; null before the first frame.
+  // Its first half: the next waiting frame by the queue's rules, null when none waits. `remark`: another one waits.
+  static std::shared_ptr<DecodedFrame> TakeWaiting(Frames& frames, std::chrono::steady_clock::time_point taken, bool& remark);
   static std::shared_ptr<DecodedFrame> TakeForFlutter(const std::shared_ptr<Frames>& frames, const std::shared_ptr<Signal>& signal, std::chrono::steady_clock::time_point& taken);
   // Worker thread only: frame publication, and a tiles-v1 packet (decoded into
   // the compositor, republished over a copy of the newest frame). A tile
@@ -268,6 +278,8 @@ class RemoteEngine {
   // Hidden windows: a decoded picture kept unconverted, and the newest one shown again.
   void NoteDeferred(uint64_t pts);
   void ShowLatest();
+  // A picture waits: whoever shows this stream now is told.
+  void Announce();
   void AcceptLossless(lossless::Compositor& compositor, const std::vector<uint8_t>& packet, bool republish, GpuWorker& gpu);
   bool RepublishLossless(lossless::Compositor& compositor, GpuWorker& gpu);
   // GPU path: present tiles over a freshly converted frame (due drops first).
