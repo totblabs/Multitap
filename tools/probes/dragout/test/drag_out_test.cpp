@@ -467,6 +467,18 @@ struct Target {
     CloseHandle(process);
   }
   bool has(const wchar_t* name, uint64_t limit = 20000) { return until([&] { return fs::exists(folder / name); }, limit); }
+  // The drag is over it. Seen once, with the first drag of a machine: a pointer that already rests there when the drag begins is not
+  // told to the program until it moves, as the one in a hand does.
+  bool reached() {
+    if (has(L"entered.txt", 2000)) return true;
+    for (int n = 0; n < 40; ++n) {
+      POINT at{};
+      GetCursorPos(&at);
+      place(at.x + (n % 2 ? -1 : 1), at.y);
+      if (has(L"entered.txt", 250)) { std::cout << "a pointer at rest did not reach the program, a movement did\n"; return true; }
+    }
+    return false;
+  }
 };
 std::string expected(const std::vector<Item>& items) {
   std::string text;
@@ -535,7 +547,7 @@ void live(int explorers) {
     app.run([&] {
       app.press();
       move(kOutside);
-      require(into.has(L"entered.txt"), "the drag did not reach the other program: " + app.stuck());
+      require(into.reached(), "the drag did not reach the other program: " + app.stuck());
       require(app.requests == 0, "bytes were asked for while the pointer passed by");
       require(app.count("leave") == 0, "the picture was told that the pointer left while the button is held");
       Sleep(200);
@@ -557,7 +569,7 @@ void live(int explorers) {
     app.run([&] {
       app.press();
       move(kOutside);
-      require(into.has(L"entered.txt"), "the drag did not reach the other program: " + app.told());
+      require(into.reached(), "the drag did not reach the other program: " + app.told());
       require(read(into.folder / L"entered.txt").find("no files") != std::string::npos && app.requests == 0, "real files were made for a pointer that only passes by");
       button(false);
       require(into.has(L"dropped.txt"), "the files were not dropped: " + app.told());
@@ -574,7 +586,7 @@ void live(int explorers) {
     app.run([&] {
       app.press();
       move(kOutside);
-      require(into.has(L"entered.txt"), "the drag did not reach the other program: " + app.told());
+      require(into.reached(), "the drag did not reach the other program: " + app.told());
       move(kInside);
       require(app.over("grab-1 back"), "the way back was not told: " + app.told());
       require(app.ups() == 0, "a button that is held was told as up");
@@ -584,7 +596,7 @@ void live(int explorers) {
       require(app.get<bool>([&] { return app.held && app.invented.empty(); }), "the press does not go on in the picture: " + app.get<std::string>([&] { return app.invented; }));
       fs::remove(into.folder / L"entered.txt");
       move(kOutside);
-      require(into.has(L"entered.txt"), "the second way out did not become a drag: " + app.told());
+      require(into.reached(), "the second way out did not become a drag: " + app.told());
       button(false);
       require(into.has(L"dropped.txt") && app.over("grab-2 dropped"), "the second way out was not dropped: " + app.told());
     });
@@ -598,7 +610,7 @@ void live(int explorers) {
     app.run([&] {
       app.press();
       move(kOutside);
-      require(into.has(L"entered.txt"), "the drag did not reach the other program: " + app.told());
+      require(into.reached(), "the drag did not reach the other program: " + app.told());
       place(kInside.x + 10, kInside.y + 10);
       button(false);
       require(app.over("grab-1 back"), "the way back was not told: " + app.told());
@@ -617,7 +629,7 @@ void live(int explorers) {
     app.run([&] {
       app.press();
       move(kOutside);
-      require(into.has(L"entered.txt"), "the drag did not reach the other program: " + app.told());
+      require(into.reached(), "the drag did not reach the other program: " + app.told());
       const auto began = GetTickCount64();
       if (hook) multitap::drag_escaped = true;
       else { INPUT key[2]{}; key[0].type = key[1].type = INPUT_KEYBOARD; key[0].ki.wVk = key[1].ki.wVk = VK_ESCAPE; key[1].ki.dwFlags = KEYEVENTF_KEYUP; SendInput(1, key, sizeof(INPUT)); Sleep(80); SendInput(1, key + 1, sizeof(INPUT)); }
@@ -637,7 +649,7 @@ void live(int explorers) {
     app.run([&] {
       app.press();
       move(kOutside);
-      require(into.has(L"entered.txt"), "the drag did not reach the other program: " + app.told());
+      require(into.reached(), "the drag did not reach the other program: " + app.told());
       button(false);
       require(app.over("grab-1 cancelled"), "a drop that nothing takes was not told: " + app.told());
       require(until([&] { return app.ups() == 1; }), "the picture was not told that the button is up");
@@ -651,7 +663,7 @@ void live(int explorers) {
     app.run([&] {
       app.press();
       move(kOutside);
-      require(into.has(L"entered.txt"), "the drag did not reach the other program: " + app.stuck());
+      require(into.reached(), "the drag did not reach the other program: " + app.stuck());
       const auto began = GetTickCount64();
       if (back) move(kInside); else button(false);
       require(app.over(back ? "grab-1 back" : "grab-1 cancelled"), "the app waits for a program that does not answer: " + app.stuck());
@@ -669,7 +681,7 @@ void live(int explorers) {
       Target next(L"virtual", folder / (back ? L"next2" : L"next1"), 20);
       app.press();
       move(kAbove);
-      require(next.has(L"entered.txt"), "no other drag after one that was given up: " + app.stuck());
+      require(next.reached(), "no other drag after one that was given up: " + app.stuck());
       button(false);
       require(next.has(L"dropped.txt") && app.over("grab-2 dropped"), "the drag after one that was given up was not dropped: " + app.stuck());
       require(read(next.folder / L"dropped.txt") == expected(several), "other files arrived after a drag that was given up");
@@ -685,13 +697,13 @@ void live(int explorers) {
     app.run([&] {
       app.press();
       move(kOutside);
-      require(into.has(L"entered.txt"), "the drag did not reach the other program: " + app.stuck());
+      require(into.reached(), "the drag did not reach the other program: " + app.stuck());
       button(false);
       require(into.has(L"dropping.txt"), "the files were not dropped: " + app.stuck());
       require(until([&] { return app.ups() == 1; }, 1000), "the picture waits for the other program to learn that the button is up: " + app.stuck());
       app.press();
       move(kAbove);
-      require(next.has(L"entered.txt"), "no other drag while a program reads: " + app.stuck());
+      require(next.reached(), "no other drag while a program reads: " + app.stuck());
       button(false);
       require(next.has(L"dropped.txt") && app.over("grab-2 dropped"), "the second drag was not dropped: " + app.stuck());
       require(!fs::exists(into.folder / L"dropped.txt"), "the first program was not busy any more");
@@ -760,7 +772,7 @@ void live(int explorers) {
     app.run([&] {
       app.press();
       move(kOutside);
-      require(into.has(L"entered.txt"), "a drag waited for its list: " + app.told());
+      require(into.reached(), "a drag waited for its list: " + app.told());
       button(false);
       require(into.has(L"dropped.txt") && app.over("grab-1 dropped"), "a late list was not waited for: " + app.told());
     });
@@ -783,7 +795,7 @@ void live(int explorers) {
         move(kInside);
         require(until([&] { return app.count("inside") == 1; }), "the way back was not told: " + app.told());
         move(kOutside);
-        require(into.has(L"entered.txt"), "the press cannot leave again: " + app.told());
+        require(into.reached(), "the press cannot leave again: " + app.told());
         button(false);
         require(into.has(L"dropped.txt") && app.over("grab-2 dropped"), "the second way out was not dropped: " + app.told());
       } else {
