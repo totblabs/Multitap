@@ -15,6 +15,8 @@ constexpr UINT kLook = 15;
 // A drag that has not ended this long after it should have (the button is up, or the pointer is over the app again) stands in a
 // program that does not answer, or was lost by Windows: the app goes on without it.
 constexpr std::chrono::milliseconds kOverdue{3000};
+// How long the view may be behind the button: its release is still among the messages.
+constexpr std::chrono::milliseconds kBehind{500};
 constexpr size_t kKept = clipboard::maxLiveDrops;
 constexpr UINT_PTR kSubclass = 0x4d54;
 
@@ -199,6 +201,7 @@ std::optional<DragOutEnd> DragOut::Start(const std::string& id, DragOutOffer off
   run->source = std::move(offer);
   if (!SetTimer(window_, timer, kLook, nullptr)) return DragOutEnd::held;
   running_ = run;
+  dragged_ = true;
   overdue_.reset();
   left_ = false;
   if (!run->lane->post([run] { Drag(run); })) { running_.reset(); return DragOutEnd::held; }
@@ -259,10 +262,22 @@ void DragOut::Ended(const std::shared_ptr<Run>& run) {
   if (hooks_.ended) hooks_.ended(run->id, end);
 }
 
+// Threads that share their input, and those that stop to, lose what Windows had noted of keys and buttons, and OLE keeps the release it
+// saw for itself: until the next press a movement may call a held button up, or one that is up held. The view would make a release and a
+// press of its own out of that, in the middle of the desktop's drag.
+WPARAM DragOut::Buttons(WPARAM wparam) {
+  const auto now = std::chrono::steady_clock::now();
+  const bool held = ButtonHeld();
+  if (up_) return held ? wparam : wparam & ~WPARAM(MK_LBUTTON);
+  if (held) held_ = now;
+  return now - held_ < kBehind ? wparam | MK_LBUTTON : wparam;
+}
+
 LRESULT CALLBACK DragOut::ViewProcedure(HWND view, UINT what, WPARAM wparam, LPARAM lparam, UINT_PTR, DWORD_PTR data) {
   auto* self = reinterpret_cast<DragOut*>(data);
   if (what == WM_MOUSEMOVE || what == WM_LBUTTONDOWN) self->last_ = lparam;
-  if (what == WM_LBUTTONDOWN || what == WM_LBUTTONDBLCLK) self->up_ = false;
+  if (what == WM_LBUTTONDOWN || what == WM_LBUTTONDBLCLK) self->up_ = self->dragged_ = false;
+  if (what == WM_MOUSEMOVE && self->dragged_) wparam = self->Buttons(wparam);
   // The one Finished() told, and the real one, let go of as the drag ended.
   if (what == WM_LBUTTONUP && std::exchange(self->up_, true)) return 0;
   // To the view the button is still held in it: a pointer that "left" would end the press on the desktop too.

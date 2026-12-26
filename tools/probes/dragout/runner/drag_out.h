@@ -64,11 +64,15 @@ class DragOut {
   // The mouse is the window's again. let_go: the button is up, whatever it does by now.
   void Returned(bool let_go, DragOutEnd end);
   void Ended(const std::shared_ptr<Run>& run);
+  // What a movement in the view says of the left button, put right after a drag.
+  WPARAM Buttons(WPARAM wparam);
   static LRESULT CALLBACK ViewProcedure(HWND view, UINT message, WPARAM wparam, LPARAM lparam, UINT_PTR id, DWORD_PTR self);
   HWND window_, view_;
   Hooks hooks_;
   bool armed_ = false, outside_ = false, left_ = false;
   bool up_ = false;  // the view has heard that the button is up, and of no press since
+  bool dragged_ = false;  // the view's last press became a drag of this PC
+  std::chrono::steady_clock::time_point held_{};  // when that press was last seen held, back in the view
   LPARAM last_ = 0;  // where the view last saw the pointer
   // The drag over other windows, and since when it should have ended.
   std::shared_ptr<Run> running_;
