@@ -2,11 +2,12 @@
 // and new connections, in an order drawn from a seed. Every action must give pictures again in its time; a stream that
 // ends by itself, a picture that stands still and a process that keeps growing (samples.csv of run.ps1) are faults.
 // With names of actions ("again", "size,drag") only these are drawn: many more of a thing that goes wrong rarely.
-// "count", "soon", "twice", "two" and "states" are drawn only when they are named.
+// "count", "soon", "twice", "two", "welcome" and "states" are drawn only when they are named.
 //   node soak.mjs <origin> <control> <out folder> <minutes> [seed] [names]
 import { appendFileSync, existsSync, readFileSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
-import { execFileSync } from 'node:child_process';
+import { execFile, execFileSync } from 'node:child_process';
+import { promisify } from 'node:util';
 import { act, connect, connectBoth, desktop, now, oneDisplay, out, signIn, signOut, sleep, state, twoDisplays, until } from './viewer.mjs';
 
 const minutes = Number(process.argv[5]), seed = Number(process.argv[6] ?? 1); if (!(minutes > 0)) throw Error('how many minutes?');
@@ -72,6 +73,18 @@ const actions = {
       }
     } catch (error) { last = true; throw Error(`round ${rounds.length + 1}: ${error.message}; ${JSON.stringify(both.messages.slice(-8))}`); }
     await both.stop(); await until('the session to be gone', 10_000, async () => (await state()).sessions.length === 0); stream = await start(); return { rounds, firstPictureMs: both.firstPictureMs };
+  }],
+  // The Host's service starts while the welcome screen shows, as it does after Windows has started (welcome.ps1), and the person's
+  // desktop shows half a second to four and a half seconds later: how long after that the server hears of a desktop that can be used.
+  welcome: [0, async () => {
+    await stream.stop(); await until('the session to be gone', 10_000, async () => (await state()).sessions.length === 0);
+    const waitMs = 500 + roll(40) * 100, seen = []; let last = null, done = false;
+    const watching = (async () => { while (!done) { const { host } = await state(), usable = !!(host?.connected && host.capabilities?.streaming), at = Date.now(); if (usable !== last) { last = usable; seen.push([usable, at]); } await sleep(20); } })();
+    try {
+      const { running, back } = JSON.parse((await promisify(execFile)('powershell.exe', ['-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', join(import.meta.dirname, 'welcome.ps1'), String(waitMs)], { encoding: 'utf8', timeout: 60_000 })).stdout.trim().split(/\r?\n/).at(-1));
+      const usable = () => seen.find(([value, at]) => value && at > running); await until('a desktop that can be used', 30_000, async () => usable(), 20);
+      const early = usable()[1] < back; stream = await start(); return { ms: usable()[1] - back, waitMs, early, afterStartMs: usable()[1] - running, firstPictureMs: stream.firstPictureMs };
+    } finally { done = true; await watching; }
   }],
   // What the list says of the desktop in the four seconds after its stream is ended, read every 25 ms. The apps decide
   // from it whether the next connection may start: one asked for within a second (a setting changed in the window)

@@ -1,7 +1,7 @@
 name: Soon
 on:
   push:
-    branches: [soon-1]
+    branches: ['soon-*']
 permissions: {}
 concurrency:
   group: soon-${{ github.ref }}
@@ -30,8 +30,8 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        seed: [71, 72, 73, 74, 75, 76, 77, 78, 79, 80, 81, 82]
-        host: [repaired]
+        seed: [91, 92, 93, 94]
+        host: [released, repaired]
     runs-on: windows-2025
     timeout-minutes: 50
     permissions:
@@ -53,7 +53,7 @@ jobs:
       - name: Soon
         shell: powershell
         run: |
-          & tools\windows-desktop-qa\run.ps1 -Installer (Get-ChildItem installer -Filter *.exe).FullName -Out desktop -SoakMinutes 15 -Seed ${{ matrix.seed }} -SoakOnly 'two'
+          & tools\windows-desktop-qa\run.ps1 -Installer (Get-ChildItem installer -Filter *.exe).FullName -Out desktop -SoakMinutes 12 -Seed ${{ matrix.seed }} -SoakOnly 'welcome'
           exit $LASTEXITCODE
       - uses: actions/upload-artifact@v4
         if: always()
