@@ -214,7 +214,7 @@ class _DeferredCaptureSession extends RemoteSession {
   Completer<void>? gate;
   int held = 0;
   @override
-  Future<void> capture(bool enabled) async {
+  Future<void> capture(bool enabled, {bool again = false}) async {
     await super.capture(enabled);
     final pending = gate;
     if (enabled && pending != null) {

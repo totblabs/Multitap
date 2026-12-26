@@ -710,6 +710,12 @@ Windows app 1.1.103 and the Android app 1.1.68 do, loses nothing. When the
 address did change, the broker asks the Host for a key frame: the one the
 resume asked for went to the address the client had left. This holds after a
 restart of the server too (restart-resume-v1), which carries no ticket over.
+`udpRebindProtocol` beside each resume token says that the broker does this. An
+Android app whose network goes takes up its session over the next one only
+then, or without UDP; otherwise it connects again, and gets its UDP with that.
+A leg whose key never went out has nothing to keep, and where the network
+before let no UDP through it is over: the client starts a new one with the
+second grant, which binds a leg that never was as the first would have.
 
 Sound on UDP is not asked for again. Where `stream.info` says the sound is
 Opus, the Host sends each sound message (one datagram) again, unchanged and
@@ -899,7 +905,10 @@ stream that already shows pictures (`server/src/session-resume.mjs`).
 
 - `session-resume-v1` (client <-> broker): the desktop list shows
   `sessionResumeProtocol` for a Host with keyframe-v1; a client sends it back
-  in the connect body and the grant adds `resumeGraceMs` (15 s). Each attach
+  in the connect body and the grant adds `resumeGraceMs` (35 s from server
+  1.2.116: the broker keeps the session for 15 s once it has noticed the loss,
+  and a path that breaks without a word is noticed only with the second
+  heartbeat after it, up to 20 s later; before, 15 s). Each attach
   gives the client `{type:'session.resume.token', token, graceMs}`. A socket
   that ends without a close frame (or by a transport error, the heartbeat or
   the send bound) leaves the session waiting; the client returns by opening

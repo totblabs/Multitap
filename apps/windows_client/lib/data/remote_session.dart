@@ -61,6 +61,14 @@ abstract interface class RemoteMedia {
   Stream<Map<String, dynamic>> get input;
 }
 
+/// come-back-keys-v1: a window in front again takes the keyboard it had when
+/// it was left. Until a key is typed or [captureUsed], Alt+Tab is still
+/// Windows' own there, and leads away as it led here.
+abstract interface class ReturningCaptureMedia {
+  Future<bool> captureAgain();
+  Future<void> captureUsed();
+}
+
 abstract interface class RemoteTrackMedia implements RemoteMedia {
   Future<Map<String, int>> startTracks(Map<String, dynamic> configuration);
 }
@@ -203,6 +211,7 @@ class NativeRemoteMedia
         LosslessResyncMedia,
         LosslessKeepMedia,
         InputFrameWatchMedia,
+        ReturningCaptureMedia,
         RemoteCursorMedia,
         RemoteThumbnailPrivacy,
         PictureChangeMedia,
@@ -606,7 +615,27 @@ class NativeRemoteMedia
   }
 
   @override
-  Future<bool> capture(bool enabled) async {
+  Future<bool> capture(bool enabled) => _capture(enabled);
+
+  @override
+  Future<bool> captureAgain() => _capture(true, again: true);
+
+  @override
+  Future<void> captureUsed() async {
+    final lease = _lease;
+    if (lease == 0 || _activeLease != lease) return;
+    try {
+      await _channel.invokeMethod<bool>('capture', {
+        'lease': lease,
+        'enabled': true,
+        'used': true,
+      });
+    } on PlatformException {
+      // The capture is over, and what it kept for Windows with it.
+    }
+  }
+
+  Future<bool> _capture(bool enabled, {bool again = false}) async {
     if (_lease == 0 || _activeLease != _lease) return false;
     final generation = _generation, lease = _lease;
     try {
@@ -614,6 +643,7 @@ class NativeRemoteMedia
         'lease': lease,
         'enabled': enabled,
         if (enabled && textInputAllowed) 'textInput': true,
+        if (again) 'again': true,
       });
       return _activeLease == lease &&
           generation == _generation &&
@@ -1136,6 +1166,9 @@ class RemoteSession extends ChangeNotifier {
   /// Builds the udp-media-v1 leg of a grant (tests only).
   final UdpLegFactory? udpLegFactory;
   UdpMedia? _udp;
+
+  /// The broker gives a leg its grant again after a resume (udp-rebind-v1).
+  bool _udpRebinds = false;
   final _directInputSequence = DirectInputSequence();
   final _udpTracks = <String, UdpMedia>{};
   final _udpScopes = <String, UdpTrackScope>{};
@@ -1354,6 +1387,10 @@ class RemoteSession extends ChangeNotifier {
   int? sourceWidth, sourceHeight, appliedFps, appliedBitrate;
   int receivedBytes = 0;
   bool captured = false;
+
+  /// come-back-keys-v1: the keyboard was here as the window left the front.
+  /// False once the user gave it back, and once it was asked for or released.
+  bool leftCaptured = false;
   String status = l10n.connectingServer;
   String? error;
   String? diagnosticCode;
@@ -2716,6 +2753,7 @@ class RemoteSession extends ChangeNotifier {
         if (event['type'] == 'capture.released') {
           _discardPointerInput?.call();
           _captureRevision++;
+          leftCaptured = captured && event['left'] == true;
           captured = false;
           _inputGate.reset();
           unawaited(clipboard?.setSharingActive(false));
@@ -3818,6 +3856,7 @@ class RemoteSession extends ChangeNotifier {
         if (next != null) {
           _resumeToken = next;
           _resumeRetry = event['retry'] == true;
+          _udpRebinds = event['udpRebindProtocol'] == udpRebindProtocol;
           // Heard on this socket: the earlier token is spent, and nothing
           // still on its way from a failed attempt can take the session.
           if (event['type'] == 'session.resumed' && _ping == null) {
@@ -3856,14 +3895,18 @@ class RemoteSession extends ChangeNotifier {
 
   /// udp-media-v1: a leg beside the stream, started and never awaited. A
   /// malformed grant, or one this session did not ask for, changes nothing. The
-  /// Broker grants once per session, and once more after each resume.
+  /// Broker grants once per session, and once more after each resume
+  /// (udp-rebind-v1): the leg goes on with it where the connection is now. One
+  /// whose key never went out has nothing to go on with, and where the network
+  /// before let no UDP through it is over: a new one asks from here.
   void _startUdp(Map<String, dynamic> event) {
     if (!connection.udpMedia || _tracks != null || _closed) return;
     try {
       final grant = UdpGrant.parse(event);
       if (grant == null) return;
       final current = _udp;
-      if (current != null) return current.rebind(grant);
+      if (current?.keyOffered ?? false) return current!.rebind(grant);
+      current?.close();
       final udp = _udp = UdpMedia(
         grant,
         udpLegFactory?.call() ?? NativeUdpLeg(),
@@ -5437,9 +5480,12 @@ class RemoteSession extends ChangeNotifier {
     _send({'type': 'input.reset'});
   }
 
-  Future<void> capture(bool enabled) async {
+  /// [again]: the window is in front again with the keyboard it was left with
+  /// (come-back-keys-v1).
+  Future<void> capture(bool enabled, {bool again = false}) async {
     if (enabled && _clipboardTransferBlocked) return;
     if ((_closed || resizing || !_inputReady) && enabled) return;
+    leftCaptured = false;
     final revision = ++_captureRevision;
     final clipboardAtRequest = clipboard;
     if (!enabled) {
@@ -5448,9 +5494,11 @@ class RemoteSession extends ChangeNotifier {
     }
     var accepted = false;
     try {
-      accepted = await _media
-          .capture(enabled)
-          .timeout(const Duration(seconds: 2));
+      final media = _media;
+      final claim = enabled && again && media is ReturningCaptureMedia
+          ? (media as ReturningCaptureMedia).captureAgain()
+          : media.capture(enabled);
+      accepted = await claim.timeout(const Duration(seconds: 2));
     } catch (_) {
       // Native errors and timeouts also mean capture was not confirmed.
     }
@@ -5469,6 +5517,14 @@ class RemoteSession extends ChangeNotifier {
     if (!_closed) notifyListeners();
   }
 
+  /// The picture was clicked: the keyboard is the desktop's as after any click.
+  void captureUsed() {
+    final media = _media;
+    if (media is ReturningCaptureMedia) {
+      unawaited((media as ReturningCaptureMedia).captureUsed());
+    }
+  }
+
   Future<void> _fail(String message) async {
     if (_closed) return;
     error = message;
@@ -5483,9 +5539,14 @@ class RemoteSession extends ChangeNotifier {
   /// that one is dialled now, on whatever network is left: a phone between
   /// Wi-Fi and mobile data goes on with the same stream, its folders and its
   /// clipboard. Without a network the stream ends once the window is over.
+  /// Not with a broker that would go on sending the picture where this device
+  /// was (one before udp-rebind-v1): a new connection gets its UDP again.
   Future<void> networkLost() {
     final abandon = _abandonSocket;
-    if (_closing == null && _resumeEligible && abandon != null) {
+    if (_closing == null &&
+        _resumeEligible &&
+        abandon != null &&
+        (_udp == null || _udpRebinds)) {
       if (!_resumingTransport && !abandon.isCompleted) abandon.complete();
       return Future<void>.value();
     }

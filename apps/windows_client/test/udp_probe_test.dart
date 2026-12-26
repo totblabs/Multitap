@@ -657,7 +657,7 @@ void main() {
     }
 
     test(
-      'a grant starts the leg once; a repeat proves the address again; close ends it',
+      'a grant starts the leg once; close ends it',
       () async {
         final session = await open();
         await control(_event());
@@ -673,32 +673,56 @@ void main() {
         );
         expect(sessionId, 'resize-session');
         expect(clockUs, greaterThan(0));
-        // udp-rebind-v1: after a resume the Broker gives the grant again.
-        final ticket = base64.encode(List.filled(32, 9));
-        await control({..._event(), 'ticket': ticket});
-        expect(legs, hasLength(1), reason: 'the leg stays, and its keys');
-        expect(leg.stops, 0);
-        expect(leg.started, hasLength(1));
-        expect(leg.calls.last, 'rebind resize-session');
-        expect(leg.rebound.single.$1, base64.decode(_id));
-        expect(leg.rebound.single.$2, base64.decode(ticket));
-        expect(leg.rebound.single.$3, grant.relays);
-        expect(leg.reboundGrants.single.ticket, everyElement(0));
-        // Not this leg's: nothing is proven with it.
-        final other = base64.encode(List.filled(8, 9));
-        await control({..._event(), 'id': other, 'ticket': ticket});
-        expect(leg.rebound, hasLength(1));
-        // A leg that cannot (an app part of an earlier version): as before.
-        leg.failing = 'rebind';
-        await control({..._event(), 'ticket': ticket});
-        expect(leg.rebound, hasLength(2));
-        leg.failing = null;
         expectUntouched(session);
         await session.close();
         expect(leg.stops, 1);
         await media.events.close();
       },
     );
+
+    // udp-rebind-v1: after a resume the Broker gives the grant again. The
+    // network before may have let no UDP through (a company's Wi-Fi): that leg
+    // is over, and the one the phone is on now is asked anew.
+    test('a repeat starts a leg anew whose key never went out', () async {
+      final ticket = base64.encode(List.filled(32, 9));
+      for (final (code, running) in const [
+        (udpProbeBindTimeout, false),
+        (udpProbeNoPong, true),
+        (0, true),
+      ]) {
+        final session = await open();
+        await control({..._event(), 'keys': true});
+        final before = legs.single;
+        before.reading = UdpLegReading(
+          report: {if (code != 0) 'udpProbe': code},
+          running: running,
+        );
+        await reading();
+        await control({..._event(), 'keys': true, 'ticket': ticket});
+        expect(before.stops, 1);
+        expect(before.rebound, isEmpty);
+        final leg = legs.last;
+        expect(legs, hasLength(2));
+        expect(leg.calls, ['stream 0/1', 'start']);
+        expect(leg.tickets.single, base64.decode(ticket));
+        // It passes here, and the picture may come this way.
+        final polls = before.polls;
+        final key = Uint8List.fromList(List.filled(32, 7));
+        leg.reading = UdpLegReading(
+          report: const {'udpProbe': udpProbeReachable},
+          publicKey: key,
+        );
+        for (var i = 0; i < 20 && keysSent().isEmpty; i++) {
+          await reading();
+        }
+        expect(keysSent().single['publicKey'], base64.encode(key));
+        expect(before.polls, polls, reason: 'the first one is read no more');
+        expectUntouched(session);
+        await finish(session);
+        expect(leg.stops, 1);
+        expect(before.stops, 1);
+      }
+    });
 
     test('a malformed grant changes nothing', () async {
       final session = await open();
@@ -1016,6 +1040,43 @@ void main() {
           expect(keysSent(), hasLength(answered ? 1 : 2));
           expectUntouched(session);
           await finish(session);
+        });
+      }
+
+      // udp-rebind-v1: after a resume the Broker gives the grant again, and the
+      // leg proves the address it has now.
+      for (final answered in [false, true]) {
+        test('a repeat after the key${answered ? ' and its answer' : ''} proves the address again; the leg and its keys stay', () async {
+          final session = await granted(true);
+          if (answered) await control(hostKey);
+          final leg = legs.single;
+          final ticket = base64.encode(List.filled(32, 9));
+          Map<String, dynamic> again() => {
+            ..._event(),
+            'keys': true,
+            'ticket': ticket,
+          };
+          await control(again());
+          expect(legs, hasLength(1));
+          expect(leg.stops, 0);
+          expect(leg.started, hasLength(1));
+          expect(leg.calls.last, 'rebind resize-session');
+          expect(leg.rebound.single.$1, base64.decode(_id));
+          expect(leg.rebound.single.$2, base64.decode(ticket));
+          expect(leg.rebound.single.$3, leg.started.single.$1.relays);
+          expect(leg.reboundGrants.single.ticket, everyElement(0));
+          // Not this leg's: nothing is proven with it.
+          final other = base64.encode(List.filled(8, 9));
+          await control({...again(), 'id': other});
+          expect(leg.rebound, hasLength(1));
+          // A leg that cannot: as before.
+          leg.failing = 'rebind';
+          await control(again());
+          expect(leg.rebound, hasLength(2));
+          leg.failing = null;
+          expectUntouched(session);
+          await finish(session);
+          expect(leg.stops, 1);
         });
       }
 

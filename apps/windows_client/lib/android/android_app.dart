@@ -2877,8 +2877,21 @@ class _AndroidHomeState extends State<AndroidHome> with WidgetsBindingObserver {
 
   /// The view of the desktop opened last is gone from the screen. It stays
   /// until its way out was drawn, and only then gives back what the phone has
-  /// once: the system bars, the screen's turning, the network's signals.
+  /// once: the screen's turning, the network's signals.
   Future<void>? _viewGone;
+
+  /// The next desktop is being opened, until its view is there.
+  Object? _following;
+
+  /// The phone's own bars come back once no desktop is on the screen and none
+  /// follows. Not for the moment between two: hidden again while they still
+  /// come back, Android 11 and 12 can leave them over the second picture (the
+  /// end of their way in takes back the order to hide them).
+  void _barsBack() {
+    if (_remoteRoute == null && _nextDesktop == null && _following == null) {
+      unawaited(SystemChrome.setEnabledSystemUIMode(SystemUiMode.edgeToEdge));
+    }
+  }
 
   /// How long after its yes a desktop still opens without another question.
   static const _nextWait = Duration(seconds: 30);
@@ -2970,20 +2983,29 @@ class _AndroidHomeState extends State<AndroidHome> with WidgetsBindingObserver {
     if (next == null) return;
     if (!mounted || _session != next.session || !_foreground) {
       _nextDesktop = null;
-      return;
+      return _barsBack();
     }
     if (_openingDesktop != null || _refreshing) return;
     _nextDesktop = null;
     final desktop = _find(next.id);
-    if (desktop == null) return _notice(l10n.shortcutNotListed);
-    if (!_streamConnectPromptOpen &&
+    if (desktop != null &&
+        !_streamConnectPromptOpen &&
         ModalRoute.of(context)?.isCurrent != false &&
         widget.clock().difference(next.at) < _nextWait &&
         _readiness(_machine(desktop)).phase == TilePhase.ready) {
-      unawaited(_requestStreamConnect(desktop, agreed: true));
-    } else {
-      _openChosen(desktop);
+      final following = _following = Object();
+      unawaited(
+        _requestStreamConnect(desktop, agreed: true).whenComplete(() {
+          if (_following != following) return;
+          _following = null;
+          _barsBack();
+        }),
+      );
+      return;
     }
+    _barsBack();
+    if (desktop == null) return _notice(l10n.shortcutNotListed);
+    _openChosen(desktop);
   }
 
   /// 홈 화면에 추가: Android itself asks where, and shows the result.
@@ -3613,7 +3635,8 @@ class _AndroidHomeState extends State<AndroidHome> with WidgetsBindingObserver {
         ),
       );
       _remoteRoute = remoteRoute;
-      _viewGone = remoteRoute.completed;
+      _following = null;
+      _viewGone = remoteRoute.completed.then((_) => _barsBack());
       step(24);
       await Navigator.of(context).push(remoteRoute);
       if (_remoteRoute == remoteRoute) _remoteRoute = null;

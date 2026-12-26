@@ -8,6 +8,7 @@
 #include <deque>
 #include <functional>
 #include <string>
+#include "come_back_keys.h"
 #include "desktop_switch.h"
 #include "relative_mouse.h"
 namespace multitap {
@@ -27,7 +28,13 @@ class RemoteInput {
   ~RemoteInput();
   RemoteInput(const RemoteInput&) = delete;
   RemoteInput& operator=(const RemoteInput&) = delete;
-  bool Capture(HWND window, bool enabled);
+  // [came_back]: the window is in front again and had the keyboard when it
+  // was left (come-back-keys-v1).
+  bool Capture(HWND window, bool enabled, bool came_back = false);
+  // The window is no longer in front: the capture ends, and its end says so.
+  void Leave();
+  // The picture was clicked: what [came_back] keeps for Windows is over.
+  void Used();
   // Keyboard capture is active (the remote view owns input focus).
   bool captured() const { return captured_; }
   // The current captured session negotiated committed Unicode text. A new
@@ -78,7 +85,9 @@ class RemoteInput {
   void Begin(const std::array<bool, 256>& outside, const KeysDown& carried = {});
   bool SwitchDesktop(UINT vk, bool down);
   // The capture ends; what waits is still told, and then that it ended.
-  void Release();
+  // [left]: because the window is no longer in front, not by the user's word.
+  void Release(bool left = false);
+  void End(bool left);
   bool RelativeToggleCurrent(WPARAM generation) const {
     return relative_toggle_ && generation == relative_toggle_generation_;
   }
@@ -98,6 +107,8 @@ class RemoteInput {
   // Of those, the ones whose press another window's capture kept from Windows
   // (desktop-switch-v1): their release does not go there either.
   KeysDown carried_{};
+  bool came_back_ = false;
+  ReturningKeys returning_;
   uintptr_t relative_toggle_generation_ = 0;
   bool relative_toggle_ = false, toggle_held_ = false;
   bool text_input_enabled_ = false;

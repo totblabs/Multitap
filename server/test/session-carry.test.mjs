@@ -151,7 +151,8 @@ test('A client that comes back over another network takes its media there, also 
   const f = await fixture(t), host = await f.host(), s = await streaming(f, host), { grants, bound, passes, legs } = await mediaLegs(t, f, s, host), [home, theirs] = legs;
   await passes(theirs, home, 'before');
   s.client.terminate(); await until(() => f.server.relay.sessions.get(s.id).detached);
-  const client = await f.client(s.id, resuming(s.token)), { token } = await client.take(type('session.resumed')), again = await client.take(type('udp.grant'));
+  const client = await f.client(s.id, resuming(s.token)), { token, udpRebindProtocol } = await client.take(type('session.resumed')), again = await client.take(type('udp.grant'));
+  assert.equal(udpRebindProtocol, 'udp-rebind-v1', 'a phone goes on over its next network only where it hears this');
   assert.equal(again.id, grants[0].id, 'the leg it had'); assert.notEqual(again.ticket, grants[0].ticket);
   assert.deepEqual({ ...again, id: 0, ticket: 0, expiresAt: 0 }, { ...grants[0], id: 0, ticket: 0, expiresAt: 0 }, 'a client reads it as it read the first');
   await host.take(type('stream.keyframe')); assert.equal(host.messages.some(type('udp.grant')), false, 'the Host has nothing to do');

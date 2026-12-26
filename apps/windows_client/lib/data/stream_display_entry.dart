@@ -397,11 +397,12 @@ Future<DesktopMachine> waitForStreamDisplayControl(
 /// within [limit], is asked again every [restartPollInterval] until [within]
 /// has passed; then the last failure stands. Any other failure stands at
 /// once, and a retired caller ([current] false) ends it as
-/// operation_cancelled.
+/// operation_cancelled. [before] is done ahead of every further question.
 Future<void> askWhileRecovering(
   Future<void> Function() request, {
   required bool Function() current,
   required Duration within,
+  Future<void> Function()? before,
   Duration limit = const Duration(seconds: 20),
 }) async {
   var over = within <= Duration.zero;
@@ -424,6 +425,10 @@ Future<void> askWhileRecovering(
       }
       await Future<void>.delayed(restartPollInterval);
       check();
+      if (before != null) {
+        await before();
+        check();
+      }
     }
   } finally {
     deadline?.cancel();

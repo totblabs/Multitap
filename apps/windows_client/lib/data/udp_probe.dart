@@ -11,6 +11,10 @@ import 'package:flutter/services.dart';
 /// everything here catches everything: nothing UDP does reaches the session
 /// except media the leg delivered and the fixed numbers of [UdpMedia.report].
 const udpMediaProtocol = 'udp-media-v1';
+
+/// Beside a resume token: the broker gives this session's leg its grant again
+/// after a resume.
+const udpRebindProtocol = 'udp-rebind-v1';
 const udpDirectProtocol = 'udp-direct-v1';
 const udpTracksProtocol = 'udp-tracks-v1';
 bool udpTracksAdvertised(Object? capabilities) =>
@@ -450,6 +454,9 @@ class UdpMedia {
   // A key went out at least once: the Host's answer to it is taken even after
   // [resumed] cleared [_keySent] to send it again.
   bool _keyOffered = false;
+
+  /// The Host may hold this leg's one key: only this leg goes on with it.
+  bool get keyOffered => _keyOffered;
   Uint8List? _publicKey;
   int _generation = 0;
 

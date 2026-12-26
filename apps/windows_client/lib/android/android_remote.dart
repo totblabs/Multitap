@@ -5159,7 +5159,8 @@ class _AndroidRemoteViewState extends State<AndroidRemoteView>
     _field.removeListener(_typed);
     _field.dispose();
     _fieldFocus.dispose();
-    unawaited(SystemChrome.setEnabledSystemUIMode(SystemUiMode.edgeToEdge));
+    // (The phone's own bars come back with the list: AndroidVdiApp, which
+    // knows whether another desktop follows.)
     // The list follows the device's rotation again.
     if (_orientation != null && _orientation != AndroidOrientation.auto) {
       unawaited(

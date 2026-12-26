@@ -1,6 +1,7 @@
 import { timingSafeEqual } from 'node:crypto';
 import { newToken, tokenHash } from './security.mjs';
 import { channelResumeProtocol } from './channel-resume.mjs';
+import { udpRebindProtocol } from './udp-media.mjs';
 import { neutralGamepadState } from './gamepad.mjs';
 import { clientStopReason } from './session-stop.mjs';
 
@@ -132,6 +133,11 @@ export class SessionResume {
   constructor(relay, { clientGraceMs = 15000, hostGraceMs = 30000 } = {}) {
     Object.assign(this, { relay, clientGraceMs, hostGraceMs });
   }
+  // What a client is told: how long it may go on asking, counted from when it noticed the loss. A path that
+  // breaks says nothing here, and this side notices with the second heartbeat after it; only then its own
+  // grace begins. A client told the grace alone gave up while its session was still kept, and its new
+  // connection then ended that session with its folders, USB devices and display. Asked too long, it is refused.
+  get clientWindowMs() { return this.clientGraceMs + 2 * this.relay.heartbeatMs; }
   // Either side (or the Host's track tunnel) is away and the session waits for it.
   held(session) { return !!(session.detached || session.hostHeld || session.trackHeld); }
   // The client socket is gone (abrupt end, transport error, heartbeat or send
@@ -203,7 +209,7 @@ export class SessionResume {
     session.detached = null;
     // udp-tracks-v1: a grant this socket's predecessor may never have delivered is given again.
     if (resumed && session.udpGranted) r.retireUdpTracks(session);
-    r.send(session.ws, { type: resumed ? 'session.resumed' : 'session.resume.token', sessionId: session.id, token: issueResumeToken(session), graceMs: this.clientGraceMs, retry: true, ...(session.channelResume === true ? { channelResumeProtocol } : {}) });
+    r.send(session.ws, { type: resumed ? 'session.resumed' : 'session.resume.token', sessionId: session.id, token: issueResumeToken(session), graceMs: this.clientWindowMs, retry: true, udpRebindProtocol, ...(session.channelResume === true ? { channelResumeProtocol } : {}) });
     if (!resumed) return this.ping(session);
     r.regrantUdpMedia(session);
     // channel-resume-v1: the Host may dial this session's side channels again.
