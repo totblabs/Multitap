@@ -17,6 +17,21 @@ enum CheckState { ok, pending, warn, unknown }
 /// [releaseConsole]: a console connection holds the VM; end it and stream.
 enum ReadinessAction { start, reboot, refresh, console, releaseConsole }
 
+/// How long a state that needs a person has to last before a start that was
+/// to connect by itself (켜고 연결) stops waiting. A boot may pass one for a
+/// moment.
+const startNeedsPersonSeconds = 10;
+
+/// Whether a desktop on its way up after a start waits for a person: its Host
+/// is there, and what is missing is not one of the ordinary steps the broker
+/// calls 'preparing' for their first minutes (somebody has to sign in or
+/// unlock Windows, the display needs a repair). The tile says which, and has
+/// the button for it.
+bool startNeedsPerson(DesktopMachine m, DesktopReadiness r) =>
+    m.hostOnline == true &&
+    m.vmState != 'preparing' &&
+    r.phase == TilePhase.attention;
+
 class ReadinessCheck {
   const ReadinessCheck(this.label, this.state, this.detail, {this.action});
   final String label;

@@ -515,7 +515,7 @@ void main() {
       addTearDown(t.view.reset);
       await mockWindow(t);
       final fixtures = <ViewFixture>[], steps = <String>[];
-      var releaseFailures = 0, reconnects = 0;
+      var releaseFailures = 0, checkFailures = 0, reconnects = 0;
       ViewFixture create() {
         final socket = SessionSocket(), media = ResizeMedia();
         final id = 'unreleased-${fixtures.length}';
@@ -551,7 +551,14 @@ void main() {
             machine: machine(1),
             load: () async => first.session,
             onRefreshDesktop: () async => machine(1),
-            onCheckTakeover: () async => steps.add('takeover check'),
+            onCheckTakeover: () async {
+              if (checkFailures > 0) {
+                checkFailures--;
+                steps.add('takeover check failed');
+                throw const BrokerException('network_error', 0, 'dns');
+              }
+              steps.add('takeover check');
+            },
             onReconnect: (_) async {
               if (++reconnects == 1) {
                 steps.add('reconnect failed');
@@ -595,6 +602,34 @@ void main() {
           'takeover check',
           'reconnect',
         ], reason: 'Released before the takeover check asks.');
+        await t.pump();
+        await fixtures.last.initialFrame(t);
+        steps.clear();
+        // Lost again within the minute: 재연결 asks. The network is back
+        // only after some questions: the release goes ahead of each of
+        // them, and the one that gets an answer finds the lost session gone
+        // instead of "connected somewhere else".
+        final second = fixtures.last;
+        releaseFailures = 4;
+        checkFailures = 2;
+        second.socket.incoming.addError(const SocketException('PRIVATE_TEXT'));
+        for (var pass = 0; pass < 20 && retry.evaluate().isEmpty; pass++) {
+          await t.pump(const Duration(milliseconds: 100));
+        }
+        await t.tap(retry);
+        for (var pass = 0; pass < 60 && reconnects == 2; pass++) {
+          await t.pump(const Duration(milliseconds: 100));
+        }
+        expect(steps, [
+          'release failed unreleased-1',
+          'release failed unreleased-1',
+          'takeover check failed',
+          'release failed unreleased-1',
+          'takeover check failed',
+          'release failed unreleased-1',
+          'takeover check',
+          'reconnect',
+        ]);
         await t.pump();
         await fixtures.last.initialFrame(t);
         steps.clear();

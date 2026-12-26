@@ -35,14 +35,27 @@ function transmit(leg, datagram, target) {
   return true;
 }
 
+function pin(leg, from) {
+  const moved = !!leg.address;
+  leg.address = from.address; leg.port = from.port;
+  if (!moved) counts[slot.bindings]++;
+  parentPort.postMessage({ type: 'bound', session: leg.session, id: leg.id, address: leg.address, port: leg.port, moved });
+}
+
 function bind(leg, datagram, from, pinned) {
-  if (!leg.bind || datagram.length !== BIND_BYTES || !timingSafeEqual(datagram, leg.bind)) return drop('bad_proof');
+  if (datagram.length !== BIND_BYTES) return drop('bad_proof');
+  if (leg.next && timingSafeEqual(datagram, leg.next.bind)) {
+    if (Date.now() >= leg.next.expiresAt) return drop('ticket_expired');
+    // The ticket of a resume (rebind, below), spent like the first: from here on it answers only where it is pinned.
+    leg.bind = leg.next.bind; leg.ack = leg.next.ack; leg.next = null;
+    if (!pinned) pin(leg, from);
+    return void transmit(leg, leg.ack, leg);
+  }
+  if (!leg.bind || !timingSafeEqual(datagram, leg.bind)) return drop('bad_proof');
   if (leg.address && !pinned) return drop('ticket_reused');
   if (!leg.address) {
     if (Date.now() >= leg.expiresAt) return drop('ticket_expired');
-    leg.address = from.address; leg.port = from.port;
-    counts[slot.bindings]++;
-    parentPort.postMessage({ type: 'bound', session: leg.session, id: leg.id, address: leg.address, port: leg.port });
+    pin(leg, from);
   }
   // Repeated for a pinned peer that lost the ack. It binds nothing new, and the
   // ack is exactly the size of the proof it answers.
@@ -83,6 +96,14 @@ function restore({ session, legs: rows }) {
   grants.set(session, pair);
 }
 
+// udp-rebind-v1: a client that came back (session-resume-v1) may be on another network, where its datagrams leave
+// from another address. It gets one new ticket for the leg it has; whoever proves it is where the leg is from then on.
+// The binding it has stays until then, so a client that never asks loses nothing.
+function rebind({ session, id, bind, ack, expiresAt }) {
+  const leg = grants.get(session)?.find(row => row.id === id);
+  if (leg) leg.next = { bind, ack, expiresAt };
+}
+
 function revoke({ session }) {
   for (const leg of grants.get(session) ?? []) {
     legs.delete(leg.id);
@@ -91,7 +112,7 @@ function revoke({ session }) {
   grants.delete(session);
 }
 
-const orders = { grant, restore, revoke };
+const orders = { grant, restore, rebind, revoke };
 parentPort.on('message', message => orders[message.type](message));
 socket.on('message', receive);
 // No 'error' listener: a socket failure ends this worker and the controller,

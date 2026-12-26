@@ -60,6 +60,9 @@ class _Harness {
   final requestedScales = <int?>[];
   final released = <String>[];
 
+  /// Holds the next socket until completed: no network to dial it on.
+  Completer<void>? dialGate;
+
   /// Releases that fail next (no network), before [released] counts one.
   int releaseFailures = 0;
 
@@ -211,7 +214,7 @@ class _DeferredCaptureSession extends RemoteSession {
   Completer<void>? gate;
   int held = 0;
   @override
-  Future<void> capture(bool enabled) async {
+  Future<void> capture(bool enabled, {bool again = false}) async {
     await super.capture(enabled);
     final pending = gate;
     if (enabled && pending != null) {
@@ -396,6 +399,7 @@ Future<_Harness> _open(
     },
     sessionFactory: (connection, media, statsSink) {
       Future<SessionSocket> dial(Uri _, String token) async {
+        await h.dialGate?.future;
         final socket = SessionSocket();
         h.sockets.add(socket);
         return socket;
@@ -4497,6 +4501,70 @@ void main() {
     expect(find.byKey(const Key('android-reconnecting')), findsNothing);
     await tester.pump(const Duration(milliseconds: 100));
     expect(network.marks, 2);
+    await network.events.close();
+    await _close(tester);
+  });
+
+  testWidgets('a lost network goes on over the next one: the same stream, and '
+      'a word only when that takes a while', (tester) async {
+    final network = _FakeNetwork();
+    final h = await _open(
+      tester,
+      network: network,
+      resume: true,
+      sharedFolders: 1,
+    );
+    await tester.pump(const Duration(milliseconds: 100));
+    expect(network.marks, 1);
+    Map<String, Object> message(String type, String token) => {
+      'type': type,
+      'sessionId': 'android-session',
+      'token': token,
+      'graceMs': 15000,
+    };
+    h.socket.incoming.add(
+      jsonEncode(message('session.resume.token', 'A' * 43)),
+    );
+    await tester.pump(const Duration(milliseconds: 20));
+    final chip = find.byKey(const Key('android-resuming'));
+    // From Wi-Fi to mobile data: the next socket stands within a moment.
+    network.events.add('lost');
+    for (var n = 0; n < 20; n++) {
+      await tester.pump(const Duration(milliseconds: 5));
+    }
+    expect(h.sockets, hasLength(2));
+    expect(h.session.closed, isFalse, reason: h.session.diagnosticCode);
+    expect(chip, findsNothing);
+    h.socket.incoming.add(jsonEncode(message('session.resumed', 'B' * 43)));
+    h.socket.incoming.add(_video(33333, key: true));
+    for (var n = 0; n < 60; n++) {
+      await tester.pump(const Duration(milliseconds: 20));
+    }
+    expect(chip, findsNothing);
+    expect(network.marks, 2, reason: 'mobile data is where it goes on');
+    // An elevator: nothing to go on over for a while.
+    h.dialGate = Completer<void>();
+    network.events.add('lost');
+    await tester.pump(const Duration(milliseconds: 900));
+    expect(chip, findsNothing);
+    await tester.pump(const Duration(milliseconds: 200));
+    await tester.pump(const Duration(milliseconds: 20));
+    expect(chip, findsOneWidget);
+    expect(find.text('다시 연결 중'), findsOneWidget);
+    expect(find.byKey(const Key('android-reconnecting')), findsNothing);
+    h.dialGate!.complete();
+    for (var n = 0; n < 20; n++) {
+      await tester.pump(const Duration(milliseconds: 5));
+    }
+    h.socket.incoming.add(jsonEncode(message('session.resumed', 'C' * 43)));
+    h.socket.incoming.add(_video(66666, key: true));
+    for (var n = 0; n < 6; n++) {
+      await tester.pump(const Duration(milliseconds: 20));
+    }
+    expect(chip, findsNothing);
+    expect(h.session.closed, isFalse, reason: h.session.diagnosticCode);
+    expect(h.requested, hasLength(1), reason: 'one stream all along');
+    expect(find.textContaining('폴더 공유를 끝냈어요'), findsNothing);
     await network.events.close();
     await _close(tester);
   });

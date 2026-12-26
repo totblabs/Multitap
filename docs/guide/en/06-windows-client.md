@@ -108,7 +108,7 @@ The lock screen and the Windows sign-in screen are never captured for previews.
 
 | Action | What it does |
 | --- | --- |
-| **Start** | Starts the desktop. A local PC can be started only when Wake-on-LAN is set up. |
+| **Start** | Starts the desktop. With **Start and connect** in the confirmation window, you are connected as soon as Windows is ready. A local PC can be started only when Wake-on-LAN is set up. |
 | **Shut down** | Asks Windows to shut down normally. |
 | **Restart** | Restarts Windows. The connection is closed. |
 | **Stop** | Cuts the VM's power at once. Not available for local PCs. |
@@ -127,7 +127,8 @@ If a power action is disabled, check the reason shown.
 
 ## Connect via streaming
 
-If the card is **Off**, start it first with **Start**. You can connect once it is on.
+If the card is **Off**, click **Start** and choose **Start and connect**. You are connected as soon as Windows is ready, without another question.
+While you wait, the card shows how far it has come. Click **Cancel** there and the desktop only starts, without connecting.
 If you see a readiness error, read that message first ([Troubleshooting](09-troubleshooting.md)).
 
 1. Click **Stream** on the card. The **▶** on the card picture does the same.

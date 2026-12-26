@@ -179,6 +179,83 @@ test('A ticket binds once: a replay elsewhere is refused and only the pinned pee
   assert.equal(thief.received.length, 0);
 });
 
+// udp-rebind-v1: a client that came back from another network has another address.
+test('A new ticket moves the client\'s leg to where it is proven, once, and the keys and the other leg stay', async t => {
+  const relay = await udpRelay(t), { grant, client, host } = await pair(t, relay), moves = [];
+  relay.onMoved = id => moves.push(id);
+  const again = relay.rebind('one'), mobile = await peer(t, relay), thief = await peer(t, relay);
+  assert.deepEqual(again.client.id, grant.client.id, 'the leg is the one it had');
+  assert.notDeepEqual(again.client.ticket, grant.client.ticket);
+  assert.equal(again.host, undefined, 'the Host\'s leg gets nothing');
+  // Until the new proof comes, everything is as it was: a client that never asks loses nothing.
+  await host.send(dataDatagram(grant.host.id, Buffer.from('before')));
+  await until(() => client.received.length === 1);
+  // The spent ticket moves nothing.
+  await counted(relay, dropped('ticket_reused'), () => mobile.send(bindDatagram(grant.client.ticket, grant.client.id)));
+  await bind(mobile, again.client);
+  await until(() => moves.length === 1);
+  assert.deepEqual(moves, ['one']);
+  assert.equal(relay.stats().bindings, 2, 'a leg that moved is one binding');
+  assert.deepEqual(relay.carried('one').map(leg => leg.port), [mobile.port, host.port], 'a restart goes on at the new address');
+  client.received.length = 0;
+  await host.send(dataDatagram(grant.host.id, Buffer.from('after')));
+  await until(() => mobile.received.length === 1);
+  assert.equal(mobile.received[0].subarray(HEADER_BYTES).toString(), 'after');
+  await mobile.send(dataDatagram(grant.client.id, Buffer.from('report')));
+  await until(() => host.received.length === 1);
+  await counted(relay, dropped('wrong_source'), () => client.send(dataDatagram(grant.client.id, Buffer.from('late'))));
+  // Spent: whoever saw it on its way cannot take the leg with it, nor can the address it left.
+  await counted(relay, dropped('ticket_reused'), () => thief.send(bindDatagram(again.client.ticket, again.client.id)));
+  await counted(relay, dropped('ticket_reused'), () => client.send(bindDatagram(again.client.ticket, again.client.id)));
+  assert.equal(client.received.length + thief.received.length, 0);
+  assert.equal(moves.length, 1);
+  // The peer that lost the ack gets it again.
+  await bind(mobile, again.client);
+});
+
+test('A new ticket at the same address changes nothing, binds a leg that never was, and lapses', async t => {
+  const relay = await udpRelay(t, { ticketMs: 400 }), { client, host, grant } = await pair(t, relay), moves = [];
+  relay.onMoved = id => moves.push(id);
+  await bind(client, relay.rebind('one').client);
+  await host.send(dataDatagram(grant.host.id, Buffer.from('same')));
+  await until(() => client.received.length === 1);
+  assert.deepEqual(moves, []);
+  // Two resumes in a row: only the newest ticket counts.
+  const older = relay.rebind('one'), newer = relay.rebind('one'), mobile = await peer(t, relay);
+  await counted(relay, dropped('bad_proof'), () => mobile.send(bindDatagram(older.client.ticket, older.client.id)));
+  await delay(450);
+  await counted(relay, dropped('ticket_expired'), () => mobile.send(bindDatagram(newer.client.ticket, newer.client.id)));
+  assert.equal(mobile.received.length, 0);
+  // A client whose first grant was lost with its connection.
+  const first = relay.issue('two'), late = await peer(t, relay);
+  assert.ok(first);
+  await bind(late, relay.rebind('two').client);
+  assert.equal(relay.stats().bindings, 3);
+  assert.deepEqual(moves, [], 'a first binding is no move');
+  // No leg to move: no grant, a session that ended, independent outputs.
+  assert.equal(relay.rebind('three'), null);
+  relay.sessions.delete('one');
+  assert.equal(relay.rebind('one'), null);
+  assert.ok(relay.issue('two', { tracks: [{ track: '0', topologyEpoch: 1, epoch: 1, generation: 1 }] }));
+  assert.equal(relay.rebind('two'), null);
+});
+
+test('A leg restored after a restart moves with a new ticket too', async t => {
+  const before = await udpRelay(t), { grant, client, host } = await pair(t, before);
+  await until(() => before.carried('one'));
+  const legs = before.carried('one'), { port } = before;
+  await before.close();
+  const relay = await udpRelay(t, { port });
+  assert.equal(relay.restore('one', legs), true);
+  const again = relay.rebind('one'), mobile = await peer(t, relay);
+  assert.deepEqual(again.client.id, grant.client.id);
+  await bind(mobile, again.client);
+  await host.send(dataDatagram(grant.host.id, Buffer.from('on')));
+  await until(() => mobile.received.length === 1);
+  assert.equal(client.received.length, 0);
+  assert.equal(relay.stats().bindings, 2);
+});
+
 test('An expired ticket binds nothing and gets no reply', async t => {
   const relay = await udpRelay(t, { ticketMs: 25 }), grant = relay.issue('one'), client = await peer(t, relay);
   await delay(50);

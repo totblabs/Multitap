@@ -143,6 +143,14 @@ class UdpMediaChannel {
       result.Success();
       return;
     }
+    // udp-rebind-v1: the leg's grant again, with the ticket of a resume.
+    if (method == "rebind") {
+      UdpMediaLeg::Grant grant;
+      if (!ParseGrant(*args, grant)) { result.Error("invalid_arguments", "UDP grant required."); return; }
+      leg_->Rebind(std::move(grant));
+      result.Success();
+      return;
+    }
     if (method == "stop") { gate->Disengage(); legs_.erase(found); result.Success(); return; }
     result.NotImplemented();
   }

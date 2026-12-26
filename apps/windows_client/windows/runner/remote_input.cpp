@@ -193,24 +193,35 @@ bool RemoteInput::RelativeTogglePending(WPARAM generation) const {
 }
 void RemoteInput::WatchSwitchKeys(HWND window, bool in_front) { KeyboardHook::Get().Watch(window, in_front); }
 DWORD RemoteInput::TakeLongestWait() { return std::exchange(longest_wait_, 0); }
-bool RemoteInput::Capture(HWND window, bool enabled) {
+void RemoteInput::End(bool left) {
+  {
+    Lock lock;
+    // Ended by what a key or an earlier click led to: the rest belongs to nobody.
+    if (delivering_) waiting_.erase(std::remove_if(waiting_.begin(), waiting_.end(), [](const Event& event) { return event.key; }), waiting_.end());
+    Release(left);
+  }
+  Deliver(true);
+}
+void RemoteInput::Leave() { End(true); }
+void RemoteInput::Used() {
+  Lock lock;
+  returning_.End();
+}
+bool RemoteInput::Capture(HWND window, bool enabled, bool came_back) {
   if (!enabled) {
-    {
-      Lock lock;
-      // Ended by what a key or an earlier click led to: the rest belongs to nobody.
-      if (delivering_) waiting_.erase(std::remove_if(waiting_.begin(), waiting_.end(), [](const Event& event) { return event.key; }), waiting_.end());
-      Release();
-    }
-    Deliver(true);
+    End(false);
     return true;
   }
   // An end that the hook's thread found is told before a new beginning.
   Deliver(true);
-  if (captured()) return true;
+  if (captured()) {
+    if (!came_back) Used();
+    return true;
+  }
   if (!window || GetAncestor(GetForegroundWindow(), GA_ROOT) != GetAncestor(window, GA_ROOT)) return false;
   RemoteInput* other = nullptr;
   { Lock lock; other = KeyboardHook::Get().active(); }
-  if (other && other != this) other->Capture(nullptr, false);
+  if (other && other != this) other->Leave();
   if (!mail_) {
     WNDCLASSW type{};
     type.lpfnWndProc = MailProc;
@@ -223,7 +234,7 @@ bool RemoteInput::Capture(HWND window, bool enabled) {
     Lock lock;
     mail_ = mail;
   }
-  { Lock lock; window_ = window; }
+  { Lock lock; window_ = window; came_back_ = came_back; }
   return KeyboardHook::Get().Install(this);
 }
 void RemoteInput::Begin(const std::array<bool, 256>& outside, const KeysDown& carried) {
@@ -233,9 +244,10 @@ void RemoteInput::Begin(const std::array<bool, 256>& outside, const KeysDown& ca
   carried_ = carried;
   for (size_t vk = 0; vk < carried.size(); ++vk) outside_[vk] = outside_[vk] || carried[vk];
   toggle_held_ = false;
+  returning_.Begin(came_back_, outside_[VK_LMENU] ? VK_LMENU : outside_[VK_RMENU] ? VK_RMENU : 0);
   captured_ = true;
 }
-void RemoteInput::Release() {
+void RemoteInput::Release(bool left) {
   ++relative_toggle_generation_;
   pressed_.fill(false);
   outside_.fill(false);
@@ -247,7 +259,9 @@ void RemoteInput::Release() {
   captured_ = false;
   KeyboardHook::Get().Remove(this);
   waiting_.push_back({{{V("type"), V("input.reset")}}});
-  waiting_.push_back({{{V("type"), V("capture.released")}}});
+  flutter::EncodableMap ended{{V("type"), V("capture.released")}};
+  if (left) ended[V("left")] = V(true);
+  waiting_.push_back({std::move(ended)});
   if (mail_) PostMessageW(mail_, kMail, 0, 0);
 }
 bool RemoteInput::TakeKey(WPARAM message, const KBDLLHOOKSTRUCT& key) {
@@ -332,7 +346,7 @@ bool RemoteInput::SwitchDesktop(UINT vk, bool down) {
   kept[VK_TAB] = true;
   const HWND window = GetAncestor(window_, GA_ROOT);
   KeyboardHook::Get().Carry(kept, window);
-  Release();
+  Release(true);
   PostMessageW(window, kNextDesktopMessage, 0, 0);
   return true;
 }
@@ -347,7 +361,7 @@ bool RemoteInput::HandleKey(WPARAM message, const KBDLLHOOKSTRUCT& key, bool for
   if (NotTheUsers(key)) return false;
   if (message != WM_KEYDOWN && message != WM_SYSKEYDOWN &&
       message != WM_KEYUP && message != WM_SYSKEYUP) return false;
-  if (!foreground) { Release(); return false; }
+  if (!foreground) { Release(true); return false; }
   const bool down = message == WM_KEYDOWN || message == WM_SYSKEYDOWN;
   // The window thread does not answer: Windows gets the keyboard back, so that
   // Alt+Tab and Ctrl+Shift+Esc work. A key the desktop has down comes up there.
@@ -356,7 +370,7 @@ bool RemoteInput::HandleKey(WPARAM message, const KBDLLHOOKSTRUCT& key, bool for
     if (key.vkCode < outside_.size()) { outside_[key.vkCode] = down; carried_[key.vkCode] = false; }
     return false;
   }
-  if (key.vkCode == VK_PACKET) return HandleTextPacket(key, down);
+  if (key.vkCode == VK_PACKET) { returning_.End(); return HandleTextPacket(key, down); }
   // Ordinary editing/modifier keys interrupt a partial Unicode scalar.
   text_high_surrogate_ = 0;
   if (key.vkCode == 0 || key.vkCode >= pressed_.size()) return false;
@@ -372,17 +386,26 @@ bool RemoteInput::HandleKey(WPARAM message, const KBDLLHOOKSTRUCT& key, bool for
     make.flags &= ~DWORD(LLKHF_UP);
     HandleKey(message == WM_SYSKEYUP ? WM_SYSKEYDOWN : WM_KEYDOWN, make, true);
   }
+  // come-back-keys-v1: Alt+Tab leads away again. Alt by itself is told below,
+  // as a press before its release.
+  const auto returning = returning_.Key(key.vkCode, down);
+  if (returning == ReturningKeys::Take::kToWindows) {
+    outside_[key.vkCode] = down;
+    carried_[key.vkCode] = false;
+    return false;
+  }
+  const bool alone = returning == ReturningKeys::Take::kAltAlone;
   // Shift, Ctrl and Alt down before capture went to Windows, not the desktop.
   // A key pressed with them tells the desktop first: Ctrl held in a PC
   // program, then V here, pastes there. Alone they are never pressed there.
-  if (down) {
+  if (down || alone) {
     struct Held { UINT vk; int32_t scan; bool extended; };
     static constexpr Held kHeld[] = {
         {VK_LSHIFT, 0x2a, false}, {VK_RSHIFT, 0x36, false},
         {VK_LCONTROL, 0x1d, false}, {VK_RCONTROL, 0x1d, true},
         {VK_LMENU, 0x38, false}, {VK_RMENU, 0x38, true}};
     for (const auto& held : kHeld) {
-      if (held.vk == key.vkCode || !outside_[held.vk] || pressed_[held.vk]) continue;
+      if ((held.vk == key.vkCode) != alone || !outside_[held.vk] || pressed_[held.vk]) continue;
       pressed_[held.vk] = true;
       Emit({
           {V("type"), V("input")}, {V("event"), V("key")}, {V("vk"), V(static_cast<int32_t>(held.vk))},

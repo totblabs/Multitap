@@ -11,6 +11,7 @@ import 'package:flutter_test/flutter_test.dart';
 import 'package:multitap_client/data/broker_api.dart';
 import 'package:multitap_client/data/remote_session.dart';
 import 'package:multitap_client/data/session_resume.dart';
+import 'package:multitap_client/data/udp_probe.dart';
 import 'package:multitap_client/ui/remote_view.dart';
 
 import 'display_change_robustness_test.dart' show mockWindow;
@@ -53,8 +54,11 @@ RemoteSession resumable(
   bool cursor = false,
   bool scale = false,
   BrokerSessionReservation? reservation,
+  UdpLegFactory? udp,
 }) => RemoteSession(
+  udpLegFactory: udp,
   connection: BrokerConnection(
+    udpMedia: udp != null,
     sessionId: sessionId,
     reservation: reservation,
     webSocketUrl: Uri.parse(
@@ -77,13 +81,25 @@ RemoteSession resumable(
   resumeDialer: dials.call,
 );
 
-String message(String type, [String? token, bool retry = false]) => jsonEncode({
+String message(
+  String type, [
+  String? token,
+  bool retry = false,
+  bool rebinds = false,
+]) => jsonEncode({
   'type': type,
   'sessionId': sessionId,
   'token': ?token,
   if (retry) 'retry': true,
   if (token != null) 'graceMs': 15000,
+  if (rebinds) 'udpRebindProtocol': 'udp-rebind-v1',
 });
+
+/// A UDP leg that only stands there.
+class _Leg implements UdpLeg {
+  @override
+  dynamic noSuchMethod(Invocation invocation) => Future<UdpLegReading?>.value();
+}
 
 Future<void> streaming(
   WidgetTester t,
@@ -265,6 +281,124 @@ void main() {
       expect(session.transportResumes, 2);
       await session.close();
       await settle(t);
+    },
+  );
+
+  testWidgets(
+    'A phone whose network is gone goes on over the next one, with the same stream',
+    (t) async {
+      final first = SessionSocket(), dials = Dials()..gate = Completer<void>();
+      var releases = 0;
+      final session = resumable(
+        first,
+        dials,
+        reservation: BrokerSessionReservation(() async => releases++),
+      );
+      await streaming(t, session, first, token: tokenA);
+      await settle(t);
+      // The system says so; the socket itself has not noticed anything.
+      unawaited(session.networkLost());
+      await settle(t);
+      expect(session.closed, isFalse, reason: session.diagnosticCode);
+      expect(session.resuming, isTrue);
+      // Said once more while the new socket is on its way: that one stays.
+      await session.networkLost();
+      await settle(t);
+      dials.gate!.complete();
+      await settle(t);
+      expect(dials.calls, [tokenA]);
+      expect(first.wasClosed, isTrue);
+      final second = dials.sockets.single;
+      second.incoming.add(message('session.resumed', tokenB));
+      second.incoming.add(packet());
+      await settle(t);
+      expect(session.resuming, isFalse);
+      expect(session.transportResumes, 1);
+      // Back on the first network, and the other one goes.
+      unawaited(session.networkLost());
+      await settle(t);
+      expect(dials.calls, [tokenA, tokenB]);
+      expect(session.closed, isFalse, reason: session.diagnosticCode);
+      expect(releases, 0, reason: 'the broker keeps the desktop for it');
+      await session.close();
+      await settle(t);
+      expect(releases, 1);
+      expect(session.diagnosticCode, 'client_stopped');
+    },
+  );
+
+  // A server before 1.2.116 knows a UDP leg only where it was first: the
+  // picture would go on to the network that is gone.
+  for (final rebinds in [false, true]) {
+    testWidgets(
+      'With UDP a phone whose network is gone ${rebinds ? 'goes on' : 'connects again'} where the server ${rebinds ? 'gives the leg a new ticket' : 'cannot move the leg'}',
+      (t) async {
+        final first = SessionSocket(), dials = Dials();
+        final session = resumable(first, dials, udp: _Leg.new);
+        await streaming(t, session, first);
+        first.incoming.add(
+          message('session.resume.token', tokenA, true, rebinds),
+        );
+        await settle(t);
+        first.incoming.add(
+          jsonEncode({
+            'type': 'udp.grant',
+            'protocol': 'udp-media-v1',
+            'relays': [
+              {'host': '192.0.2.1', 'port': 18481},
+            ],
+            'id': base64.encode(List.filled(8, 1)),
+            'ticket': base64.encode(List.filled(32, 2)),
+            'expiresAt': 1793520000000,
+          }),
+        );
+        await settle(t);
+        unawaited(session.networkLost());
+        await settle(t);
+        expect(dials.calls, rebinds ? [tokenA] : isEmpty);
+        expect(session.closed, !rebinds, reason: session.diagnosticCode);
+        if (!rebinds) {
+          expect(session.diagnosticCode, 'network_error');
+          expect(session.canAutomaticallyReconnect, isTrue);
+        }
+        await session.close();
+        await settle(t);
+      },
+    );
+  }
+
+  testWidgets(
+    'Without another network the stream ends after the window, to be connected again',
+    (t) async {
+      final first = SessionSocket(), clock = ManualClock();
+      final dials = Dials()..failure = const SocketException('no network');
+      final session = resumable(first, dials, clock: clock);
+      await streaming(t, session, first, token: tokenA);
+      await settle(t);
+      unawaited(session.networkLost());
+      await settle(t);
+      await tick(t, clock, 14);
+      expect(session.closed, isFalse);
+      expect(session.resuming, isTrue);
+      await tick(t, clock, 2);
+      expect(session.closed, isTrue);
+      expect(session.canAutomaticallyReconnect, isTrue);
+      expect(session.endedByHostLoss, isFalse);
+    },
+  );
+
+  testWidgets(
+    'A lost network ends a stream its broker cannot keep, as before',
+    (t) async {
+      final first = SessionSocket(), dials = Dials();
+      final session = resumable(first, dials, granted: false);
+      await streaming(t, session, first);
+      unawaited(session.networkLost());
+      await settle(t);
+      expect(dials.calls, isEmpty);
+      expect(session.closed, isTrue);
+      expect(session.diagnosticCode, 'network_error');
+      expect(session.canAutomaticallyReconnect, isTrue);
     },
   );
 

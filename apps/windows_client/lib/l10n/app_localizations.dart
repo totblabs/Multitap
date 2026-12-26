@@ -9372,6 +9372,24 @@ abstract class AppLocalizations {
   /// **'켜진 뒤에 연결할 수 있어요.'**
   String get youCanConnectOnceIts;
 
+  /// No description provided for @startThenConnect.
+  ///
+  /// In ko, this message translates to:
+  /// **'켜고 연결'**
+  String get startThenConnect;
+
+  /// No description provided for @startsThenConnects.
+  ///
+  /// In ko, this message translates to:
+  /// **'켜고 연결은 Windows가 준비되면 바로 연결해요.'**
+  String get startsThenConnects;
+
+  /// No description provided for @startsLocalPcThenConnects.
+  ///
+  /// In ko, this message translates to:
+  /// **'네트워크로 로컬 PC를 켜요. 켜고 연결은 준비되면 바로 연결해요.'**
+  String get startsLocalPcThenConnects;
+
   /// No description provided for @cutsPowerRightAwayUnsaved.
   ///
   /// In ko, this message translates to:

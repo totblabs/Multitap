@@ -63,6 +63,10 @@ class _StartFlow {
   int seconds = 0;
   bool powered = false, connecting = false;
 
+  /// How many of them, up to now, the started desktop has waited for a person
+  /// ([startNeedsPerson]).
+  int needsPerson = 0;
+
   /// Waits only for the previous connection's cleanup (no power request).
   bool settle = false;
 
@@ -1374,6 +1378,8 @@ class _WorkspaceShellState extends State<WorkspaceShell> {
         for (final id in expired) {
           _flows.remove(id);
         }
+        // The tile now says what to do instead.
+        _flows.removeWhere((id, flow) => _waitsForPerson(id, flow));
       });
       if (expired.isNotEmpty) {
         ScaffoldMessenger.maybeOf(context)?.showSnackBar(
@@ -1676,6 +1682,20 @@ class _WorkspaceShellState extends State<WorkspaceShell> {
     _advanceFlows();
   }
 
+  /// Counted once a second: a start that was to connect by itself and whose
+  /// desktop has needed a person for some seconds.
+  bool _waitsForPerson(String id, _StartFlow flow) {
+    if (!flow.powered || flow.settle || flow.console || flow.connecting) {
+      return false;
+    }
+    final machine = widget.machines.where((m) => m.id == id).firstOrNull;
+    flow.needsPerson =
+        machine != null && startNeedsPerson(machine, _readiness(machine))
+        ? flow.needsPerson + 1
+        : 0;
+    return flow.needsPerson >= startNeedsPersonSeconds;
+  }
+
   void _cancelFlow(String id) {
     if (_flows.remove(id) == null) return;
     setState(() {});
@@ -1685,11 +1705,21 @@ class _WorkspaceShellState extends State<WorkspaceShell> {
     );
   }
 
+  /// Ends a wait without a word: what ended it says why itself.
+  void _dropFlow(String id, [_StartFlow? flow]) {
+    final waiting = _flows[id];
+    if (!mounted || waiting == null || (flow != null && waiting != flow)) {
+      return;
+    }
+    setState(() => _flows.remove(id));
+    _syncTicker();
+  }
+
   void _advanceFlows() {
     if (_streamConnectPromptOpen) return;
     for (final entry in _flows.entries.toList()) {
       final flow = entry.value;
-      if (flow.connecting) continue;
+      if (flow.connecting || !flow.powered) continue;
       final match = widget.machines.where((m) => m.id == entry.key);
       if (match.isEmpty) continue;
       final machine = match.first;
@@ -1816,20 +1846,42 @@ class _WorkspaceShellState extends State<WorkspaceShell> {
     }
     // The same words as the tile menu and the attention button.
     final label = powerActionLabel(action);
-    if (!await confirmPowerAction(
-          context,
-          action: action,
-          desktopId: machine.id,
-          name: machine.name,
-          pc: pc,
-          unreachable: machine.unreachable,
-        ) ||
-        !mounted) {
-      return;
+    final answer = await confirmPowerAction(
+      context,
+      action: action,
+      desktopId: machine.id,
+      name: machine.name,
+      pc: pc,
+      unreachable: machine.unreachable,
+      connects:
+          !machine.samePc &&
+          (!pc || machine.localPcApproved) &&
+          (widget.onConnect != null || widget.onOpenWindow != null),
+    );
+    if (answer == PowerAnswer.no || !mounted) return;
+    // Another power action of this desktop is not the way to the connection
+    // that was being waited for.
+    if (action != 'start') _dropFlow(machine.id);
+    // 켜고 연결: agreed to here, so the wait's own card and its 취소 take over
+    // from the first second, and no question follows.
+    final flow =
+        answer == PowerAnswer.actThenConnect && !_flows.containsKey(machine.id)
+        ? _StartFlow(_modeFor(machine))
+        : null;
+    if (flow != null) {
+      setState(() => _flows[machine.id] = flow);
+      _syncTicker();
     }
     final messenger = ScaffoldMessenger.of(context);
     try {
       await widget.onPower!(machine.id, action);
+      if (flow != null) {
+        // Its card says how far it is; canceled meanwhile, 켜기 alone is done.
+        if (!mounted || _flows[machine.id] != flow) return;
+        setState(() => flow.powered = true);
+        _advanceFlows();
+        return;
+      }
       if (messenger.mounted) {
         messenger.showSnackBar(
           SnackBar(
@@ -1845,6 +1897,7 @@ class _WorkspaceShellState extends State<WorkspaceShell> {
         );
       }
     } catch (error) {
+      if (flow != null) _dropFlow(machine.id, flow);
       if (error is BrokerException && error.code == 'power_superseded') return;
       // 켜기 that did not bring the PC up: one line and what WOL needs.
       final wake = error is BrokerException ? pcWakeFailure(error.code) : null;
