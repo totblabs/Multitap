@@ -58,7 +58,7 @@ on:
         type: number
         default: 0
       devices:
-        description: With app, a shared folder, printing or files dragged onto the desktop (folders, printing, drops, or several with commas) through both instead of that app's other steps
+        description: With app, a shared folder, printing, files dragged onto the desktop or from it (folders, printing, drops, drags, or several with commas, drags last) through both instead of that app's other steps
         type: string
         default: ''
       question:
@@ -67,6 +67,18 @@ on:
         default: false
       wait:
         description: Seconds between the last connection and the removal
+        type: number
+        default: 0
+      stops:
+        description: Rounds of stopping and starting the Host's service after the test, with a stream before, under it and without (0 to 300); a process that dies instead of ending fails it
+        type: number
+        default: 0
+      heap:
+        description: With stops, Windows checks every piece of memory of the Host's program (full page heap)
+        type: boolean
+        default: false
+      use:
+        description: With stops, minutes of mixed use before each stop; 0 is one short stream at most
         type: number
         default: 0
       windows:
@@ -80,7 +92,7 @@ on:
 permissions: {}
 
 concurrency:
-  group: windows-desktop-${{ github.ref }}-${{ inputs.draft }}-${{ inputs.soak || 0 }}-${{ inputs.seed || 1 }}-${{ inputs.only }}-${{ inputs.from }}-${{ inputs.wait || 0 }}-${{ inputs.app || false }}-${{ inputs.rounds || 0 }}-${{ inputs.devices }}-${{ inputs.before }}-${{ inputs.question || false }}-${{ inputs.windows }}-${{ inputs.ask }}-${{ inputs.via }}
+  group: windows-desktop-${{ github.ref }}-${{ inputs.draft }}-${{ inputs.soak || 0 }}-${{ inputs.seed || 1 }}-${{ inputs.only }}-${{ inputs.from }}-${{ inputs.wait || 0 }}-${{ inputs.app || false }}-${{ inputs.rounds || 0 }}-${{ inputs.devices }}-${{ inputs.before }}-${{ inputs.question || false }}-${{ inputs.windows }}-${{ inputs.ask }}-${{ inputs.via }}-${{ inputs.stops || 0 }}-${{ inputs.heap || false }}-${{ inputs.use || 0 }}
   cancel-in-progress: true
 
 jobs:
@@ -113,7 +125,7 @@ jobs:
     needs: candidate
     if: ${{ !cancelled() && needs.candidate.result != 'failure' }}
     runs-on: ${{ inputs.windows || 'windows-2025' }}
-    timeout-minutes: ${{ (inputs.soak || inputs.rounds) && 358 || inputs.via == 'auto' && 65 || 45 }}
+    timeout-minutes: ${{ (inputs.soak || inputs.rounds || inputs.stops) && 358 || inputs.via == 'auto' && 65 || 45 }}
     permissions:
       contents: read
     steps:
@@ -168,6 +180,9 @@ jobs:
           DEVICES: ${{ inputs.devices }}
           ASK: ${{ inputs.ask }}
           VIA: ${{ inputs.via || 'console' }}
+          STOPS: ${{ inputs.stops || 0 }}
+          HEAP: ${{ inputs.heap || false }}
+          USE: ${{ inputs.use || 0 }}
         run: |
           $installer = @(Get-ChildItem installer -Filter *.exe)
           if ($installer.Count -ne 1) { throw "$($installer.Count) installers" }
@@ -175,7 +190,7 @@ jobs:
           $more = @{}; if (Test-Path earlier) { $more.From = (Get-ChildItem earlier -Filter *.exe).FullName; if ("$env:ASK" -ne 'false') { $more.Catalog = (Resolve-Path installer\multitap-release-input.json).Path; $more.Via = "$env:VIA" } }
           if (Test-Path before) { $more.Before = (Get-ChildItem before -Filter *.exe).FullName }
           if ($env:APP -eq 'true') { $more.App = (Get-ChildItem installer\app -Filter *.exe).FullName; $more.Devices = "$env:DEVICES" }
-          & tools\windows-desktop-qa\run.ps1 -Installer $installer[0].FullName -Out desktop @more -SoakMinutes ([Math]::Min(330, [int]$env:SOAK)) -Seed ([int]$env:SEED) -SoakOnly "$env:ONLY" -RemoveAfter ([int]$env:WAIT) -AppRounds ([Math]::Min(500, [int]$env:ROUNDS))
+          & tools\windows-desktop-qa\run.ps1 -Installer $installer[0].FullName -Out desktop @more -SoakMinutes ([Math]::Min(330, [int]$env:SOAK)) -Seed ([int]$env:SEED) -SoakOnly "$env:ONLY" -RemoveAfter ([int]$env:WAIT) -AppRounds ([Math]::Min(500, [int]$env:ROUNDS)) -Stops ([Math]::Min(300, [int]$env:STOPS)) -StopsHeap:($env:HEAP -eq 'true') -StopsMinutes ([Math]::Min(60, [double]$env:USE))
           exit $LASTEXITCODE
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         if: always()

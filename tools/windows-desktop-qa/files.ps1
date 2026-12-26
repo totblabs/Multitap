@@ -49,4 +49,9 @@ public static class ProbeFiles {
 '@
 $korean = -join [char[]](0xD55C, 0xAE00, 0x20, 0xD30C, 0xC77C)  # "Korean file", in Korean
 $picture = [char]::ConvertFromUtf32(0x1F4C1)                     # a letter outside the first 65,536
+# Explorer of Windows 11 gives the files the time they had; the one before (Server 2022, Windows 10) the time of the copy, as it writes
+# the mark of a file from elsewhere into each.
+$script:keepsTimes = [Environment]::OSVersion.Version.Build -ge 22000
+function Read-Tree([string]$root, [bool]$times) { $tree = [ProbeFiles]::Tree($root); if (-not $times) { foreach ($key in @($tree.Keys)) { $tree[$key] = $tree[$key] -replace ' \d{4}-\d\d-\d\d \d\d:\d\d:\d\d ', ' ' } }; $tree }
+function Times-Kept([string]$wanted, [string]$found) { if ([ProbeFiles]::Differences((Read-Tree $wanted $true), (Read-Tree $found $true))) { 'the time of the copy' } else { 'as they were' } }
 function Same-Trees([string]$wanted, [string]$found) { $said = [ProbeFiles]::Differences([ProbeFiles]::Tree($wanted), [ProbeFiles]::Tree($found)); if ($said) { throw "$found is not $wanted`: $said" } }

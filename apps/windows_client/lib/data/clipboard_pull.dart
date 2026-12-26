@@ -294,6 +294,9 @@ class ClipboardPulls {
   // Deferred manifest: offers published without a list, the list asked for (one at a time) and the list being walked for the peer.
   final _deferredOffers = <String>{};
   _ManifestIn? _manifestIn;
+
+  /// Lists to be asked for once it is their turn: one at a time, and as one of the pulls the relay takes at once.
+  final _manifestWaiting = <String>[];
   _ManifestServe? _manifestServe;
   // Bounded observation correlation for a platform failure following its cancel
   // notice. These local range IDs never enter diagnostics.
@@ -338,6 +341,7 @@ class ClipboardPulls {
               !(onPaste != null && (_between?.served ?? false) && !_pasteWaiting)) ||
           // A paste here waits for the list of a deferred copy; the VM's paste waits for this side's list.
           (_manifestIn != null && !_relayed.contains(_manifestIn!.offerId)) ||
+          _manifestWaiting.any((offerId) => !_relayed.contains(offerId)) ||
           (_manifestServe != null && (onPaste == null || _pasteWaiting)) ||
           (_serve != null && (onPaste == null || _pasteWaiting)) ||
           (onPaste != null && _pasteWaiting));
@@ -386,6 +390,7 @@ class ClipboardPulls {
     _deferredOffers.remove(offerId);
     // The relay has already failed a list request for it; the platform's wait for that list ends with the withdrawal (pullRetire).
     if (_manifestIn?.offerId == offerId) _manifestIn = null;
+    _manifestWaiting.remove(offerId);
     _offers.remove(offerId);
     _listedAt.remove(offerId);
     _relayed.remove(offerId);
@@ -398,6 +403,7 @@ class ClipboardPulls {
       _lingering = false;
       _lingerTimer?.cancel();
     }
+    _startNext();
     changed();
   }
 
@@ -415,6 +421,7 @@ class ClipboardPulls {
           _queue.isNotEmpty ||
           _serve != null ||
           _manifestIn != null ||
+          _manifestWaiting.isNotEmpty ||
           _manifestServe != null ||
           _lingering);
 
@@ -512,6 +519,7 @@ class ClipboardPulls {
     final reading = received
         ? _active?.offerId == offerId ||
             _manifestIn?.offerId == offerId ||
+            _manifestWaiting.contains(offerId) ||
             _queue.any((pull) => pull.offerId == offerId) ||
             _operations.containsKey(offerId)
         : (_serve != null && _lastServedOfferId == offerId) ||
@@ -532,13 +540,13 @@ class ClipboardPulls {
   /// into the VM (clipboard_offer_expired) when the user copies twice more meanwhile. A paste is waited for between two files as long as
   /// the offering side keeps its copy (OfferRegistry::pasteHold). While pastes are reading every older one, up to four stay, then the
   /// one read the longest time ago goes (OfferRegistry::trimLocked and the relay do the same). Files dropped on the picture
-  /// (`drop-<n>`) are neither: the latest four of them are kept beside the copies, as the relay does.
+  /// (`drop-<n>`) and dragged out of it (`grab-<n>`) are neither: the latest four of each are kept beside the copies, as the relay does.
   void _trimOffers() {
-    for (final (received, dropped, most, pasted) in const [(true, false, 2, 4), (false, false, 2, 4), (false, true, 4, 4)]) {
+    for (final (received, dragged, most, pasted) in const [(true, false, 2, 4), (false, false, 2, 4), (false, true, 4, 4), (true, true, 4, 4)]) {
       while (true) {
         final keys = [
           for (final key in _offers.keys)
-            if (_receivedOffers.contains(key) == received && key.startsWith('drop-') == dropped) key,
+            if (_receivedOffers.contains(key) == received && (key.startsWith('drop-') || key.startsWith('grab-')) == dragged) key,
         ];
         if (keys.length <= most) break;
         final now = DateTime.now();
@@ -572,6 +580,32 @@ class ClipboardPulls {
   /// The peer did not take the drop [offerId], or it never answered: nothing of it is served any more.
   void dropEnded(String offerId) {
     if (!_closed) _forgetOffer(offerId);
+  }
+
+  /// The desktop drags files, and the pointer has left the picture: a drag of this PC may ask for their list and read them.
+  void grabOffered(String offerId) {
+    _offers[offerId] = _Received(offerId, const [], 0, const [], 'tree');
+    _deferredOffers.add(offerId);
+    _receivedOffers.add(offerId);
+    _touchOperation(offerId);
+    _trimOffers();
+  }
+
+  /// Nothing on this PC took the files of [offerId]: a list still asked for is not wanted any more.
+  void grabEnded(String offerId) {
+    if (_closed) return;
+    final asked = _manifestIn;
+    _manifestWaiting.remove(offerId);
+    if (asked != null && asked.offerId == offerId) {
+      _manifestIn = null;
+      try {
+        send({'type': 'clipboard.cancel', 'requestId': asked.requestId});
+      } catch (_) {}
+    }
+    if (_current == offerId) _current = null;
+    _forgetOffer(offerId);
+    _startNext();
+    changed();
   }
 
   /// This side withdrew its own idle offer [offerId] (dropped natively, withdrawn at the relay): it is not served any more.
@@ -762,10 +796,13 @@ class ClipboardPulls {
           _readBy(event.offerId, relayed: event.relayed);
           await _requestManifest(event.offerId);
         case ClipboardPullManifestCancel():
-          final asked = _manifestIn;
-          if (asked != null && asked.offerId == event.offerId) {
-            _manifestIn = null;
-            send({'type': 'clipboard.cancel', 'requestId': asked.requestId});
+          final asked = _manifestIn, waited = _manifestWaiting.remove(event.offerId);
+          if (waited || (asked != null && asked.offerId == event.offerId)) {
+            if (!waited) {
+              _manifestIn = null;
+              send({'type': 'clipboard.cancel', 'requestId': asked!.requestId});
+              _startNext();
+            }
             // The peer was silent too long: that paste failed (a paste that gave up is no failure to report).
             if (event.reason == 'clipboard_timeout') _pasteFailed(event.offerId, 'clipboard_timeout');
             changed();
@@ -786,7 +823,7 @@ class ClipboardPulls {
     }
   }
 
-  /// Something on this PC pastes the peer's deferred offer: ask the peer for its list (one request at a time).
+  /// Something on this PC pastes the peer's deferred offer: ask the peer for its list.
   Future<void> _requestManifest(String offerId) async {
     final bridge = deferred;
     if (bridge == null) return;
@@ -797,12 +834,20 @@ class ClipboardPulls {
     }
 
     if (!_deferredOffers.contains(offerId) || !_offers.containsKey(offerId)) return refuse('clipboard_offer_expired');
-    final asked = _manifestIn;
-    if (asked != null) {
-      if (asked.offerId == offerId) return;  // already asked (the platform asks once per attempt)
-      return refuse('clipboard_busy');
-    }
+    // Already asked (the platform asks once per attempt).
+    if (_manifestIn?.offerId == offerId || _manifestWaiting.contains(offerId)) return;
     if (_counter >= 999999999) return refuse('clipboard_session_limit');
+    // A running copy of many files may have asked for all the pulls the relay takes at once: refused, this paste or drag would fail,
+    // so it waits its turn. (The platform's patience for a list counts from the last piece of any copy.)
+    _manifestWaiting.add(offerId);
+    _startNext();
+    changed();
+  }
+
+  /// The next list that waits, before any further file.
+  void _nextManifest() {
+    if (_manifestIn != null || _manifestWaiting.isEmpty || _outstanding >= depth) return;
+    final offerId = _manifestWaiting.removeAt(0);
     final request = _ManifestIn('$idPrefix-${++_counter}', offerId);
     _manifestIn = request;
     _current = offerId;
@@ -810,7 +855,6 @@ class ClipboardPulls {
     _lingerTimer?.cancel();
     started();
     send({'type': 'clipboard.manifest', 'requestId': request.requestId, 'offerId': offerId});
-    changed();
   }
 
   /// The peer's answer to this side's list request: progress, the counts, the entry pages, or its error.
@@ -819,6 +863,7 @@ class ClipboardPulls {
     final type = value['type'];
     Future<void> end(String reason) async {
       if (identical(_manifestIn, request)) _manifestIn = null;
+      _startNext();
       try {
         await bridge.manifestFail(owner, request.offerId, reason);
       } catch (_) {}
@@ -885,6 +930,7 @@ class ClipboardPulls {
         }
         if (!identical(_manifestIn, request)) return;
         _manifestIn = null;
+        _startNext();
         if (!_offers.containsKey(request.offerId)) return;  // withdrawn meanwhile
         // The data object checks the list too: one it refuses fails this paste with its reason, and the copy stays deferred (the
         // next paste asks again) instead of looking listed.
@@ -986,13 +1032,14 @@ class ClipboardPulls {
     changed();
   }
 
-  /// Pulls outstanding at the relay: the one being received and those of a pull queue asked for ahead of it.
+  /// Pulls outstanding at the relay: the one being received, those of a pull queue asked for ahead of it, and a list.
   int get _outstanding =>
-      (_active != null ? 1 : 0) + _queue.where((pull) => pull.sent).length;
+      (_active != null ? 1 : 0) + _queue.where((pull) => pull.sent).length + (_manifestIn != null ? 1 : 0);
 
   void _startNext() {
     if (_closed) return;
-    if (_active == null && _finishing == null && _queue.isNotEmpty) {
+    _nextManifest();
+    if (_active == null && _finishing == null && _queue.isNotEmpty && (_queue.first.sent || _outstanding < depth)) {
       final pull = _queue.removeAt(0);
       final offer = _offers[pull.offerId];
       if (offer != null && pull.index == offer.firstPulled && pull.offset == 0) {
@@ -1755,6 +1802,13 @@ class ClipboardPulls {
     // A list asked for or being walked ends too.
     final asked = _manifestIn, walking = _manifestServe;
     _manifestIn = null;
+    final waited = List.of(_manifestWaiting);
+    _manifestWaiting.clear();
+    for (final offerId in waited) {
+      try {
+        await deferred?.manifestFail(owner, offerId, 'clipboard_cancelled');
+      } catch (_) {}
+    }
     if (asked != null) {
       try {
         send({'type': 'clipboard.cancel', 'requestId': asked.requestId});
@@ -1839,6 +1893,7 @@ class ClipboardPulls {
     _active = null;
     _queue.clear();
     _manifestIn = null;
+    _manifestWaiting.clear();
     final walking = _manifestServe;
     walking?.cancelled = true;
     _manifestServe = null;

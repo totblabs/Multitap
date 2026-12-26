@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.20)
-project(MultitapHost VERSION 1.1.104 LANGUAGES CXX)
+project(MultitapHost VERSION 1.1.105 LANGUAGES CXX)
 # No build-machine folder in the programs (__FILE__, std::source_location); before any target.
 include(../../native/cmake/msvc-source-paths.cmake)
 option(MULTITAP_SIGNIN_BACKEND "Compile the broker-admitted signin backend (machine preference defaults ON)" OFF)
@@ -958,6 +958,10 @@ add_executable(MultitapHostClipboardTest src/clipboard_test.cpp)
 add_executable(MultitapHostClipboardPullCancelTest src/clipboard_pull_cancel_test.cpp)
 # Files dropped on the picture (file-drop-v1), the worker with stand-ins: no pointer, no button, no clipboard.
 add_executable(MultitapHostClipboardDropTest EXCLUDE_FROM_ALL src/clipboard_drop_test.cpp)
+# file-drag-v1: the helper that names the files a desktop drags, its frames and the questions of a stream (live: real drags, on a test machine).
+add_executable(MultitapHostDragFilesTest EXCLUDE_FROM_ALL src/drag_files_test.cpp)
+target_link_libraries(MultitapHostDragFilesTest PRIVATE host_engine host_clipboard winhttp crypt32 advapi32 shell32 ole32 user32 imm32 wtsapi32 userenv bcrypt ws2_32 iphlpapi setupapi cfgmgr32)
+target_compile_options(MultitapHostDragFilesTest PRIVATE /W4 /WX /permissive- /EHsc /utf-8)
 target_link_libraries(MultitapHostClipboardDropTest PRIVATE host_engine host_clipboard winhttp crypt32 advapi32 shell32 ole32 user32 imm32 wtsapi32 userenv bcrypt ws2_32 iphlpapi setupapi cfgmgr32)
 target_compile_options(MultitapHostClipboardDropTest PRIVATE /W4 /WX /permissive- /EHsc /utf-8)
 # Received clipboard files on disk: relative-to-handle creation and removal, links refused.

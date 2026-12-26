@@ -130,9 +130,17 @@ void main() {
           expect((account.center.dy - update.center.dy).abs(), lessThan(.1));
           expect(account.height, greaterThanOrEqualTo(36));
           expect(update.height, greaterThanOrEqualTo(36));
+          // Room for its name and switch: from 1000 text-scaled pixels on.
+          final wide = size.width / scale >= HeaderControl.idleSwitchWidth;
+          final name = wide ? '자동 로그아웃 ' : '';
+          expect(
+            _key('session-idle-switch'),
+            wide ? findsOneWidget : findsNothing,
+          );
+          expect(_key('session-idle-open'), wide ? findsNothing : findsOneWidget);
           final paragraph = tester.renderObject<RenderParagraph>(
             find.descendant(
-              of: find.text('30:00'),
+              of: find.text('${name}30:00'),
               matching: find.byType(RichText),
             ),
           );
@@ -151,13 +159,18 @@ void main() {
             tester.getRect(_key('session-idle-badge')).width,
             closeTo(beforeWidth, .1),
           );
-          expect(find.text('29:59'), findsOneWidget);
+          expect(find.text('${name}29:59'), findsOneWidget);
           await tester.tap(_key('check-client-updates'));
           await tester.pump();
           expect(updates, 1);
-          await activity.setIdleEnabled(false);
+          if (wide) {
+            await tester.tap(_key('session-idle-switch'));
+          } else {
+            await activity.setIdleEnabled(false);
+          }
           await tester.pump();
-          expect(find.text('꺼짐'), findsOneWidget);
+          expect(activity.idleEnabled, isFalse);
+          expect(find.text('${name}꺼짐'), findsOneWidget);
           expect(
             tester.getRect(_key('workspace-account')).right,
             closeTo(size.width - 16, .1),

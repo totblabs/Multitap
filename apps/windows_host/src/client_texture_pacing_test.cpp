@@ -432,9 +432,11 @@ std::string stalls(const multitap::RemoteEngine::Options& options) {
   const auto list = records();
   require(list.size() == before + 1, "A 300 ms publication gap did not leave one stall record");
   const auto& stall = std::get<flutter::EncodableList>(list.back());
-  require(stall.size() == 15 && std::get<int64_t>(stall[0]) == 1 && std::get<int64_t>(stall[2]) >= 300, "The stall record is not kind 1 with the gap");
+  require(stall.size() == 18 && std::get<int64_t>(stall[0]) == 1 && std::get<int64_t>(stall[2]) >= 300, "The stall record is not kind 1 with the gap");
   // ptsGapMs (the 15th field, read by stream_stall.dart): the Host stamped the two frames one frame apart.
   require(std::get<int64_t>(stall[14]) == 1000 / kFps, "The stall record does not carry the frames' PTS gap");
+  // stall-part-v1 (part_clock.h), the 16th to 18th field: no frame came for the whole gap, so the picture's thread waited, and used no processor.
+  require(std::get<int64_t>(stall[15]) == multitap::PartClock::waiting && std::get<int64_t>(stall[16]) >= 290 && std::get<int64_t>(stall[16]) <= std::get<int64_t>(stall[2]) + 1 && std::get<int64_t>(stall[17]) < 100, "The stall record does not say that the thread waited");
   engine.Stop();
   return "{\"case\":\"stall\",\"gapMs\":" + std::to_string(std::get<int64_t>(stall[2])) + "}";
 }

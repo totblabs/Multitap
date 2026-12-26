@@ -339,7 +339,6 @@ class AndroidWorkspaceHeader extends StatelessWidget {
           showAppSettings(
             context,
             touch: true,
-            sessionAccess: sessionAccess,
             onManageMfa: onManageMfa,
             onChangePassword: onChangePassword,
             focusStyle: AndroidTvFocus.style,
@@ -565,17 +564,25 @@ class AndroidWorkspaceHeader extends StatelessWidget {
                   ),
                   if (supportedIdle) ...[
                     const SizedBox(width: 4),
-                    Semantics(
-                      label: l10n.idleAutoSignOut,
-                      child: SizedBox(
-                        key: const Key('android-header-countdown-slot'),
-                        width: timerWidth,
-                        height: 48,
-                        child: Center(
-                        child: SessionIdleBadge(
-                            activity: sessionAccess!,
-                          compact: true,
-                          flat: true,
+                    SizedBox(
+                      key: const Key('android-header-countdown-slot'),
+                      width: timerWidth,
+                      height: 48,
+                      child: AndroidTvFocus(
+                        builder: (context, focused) => SessionIdleHeader(
+                          activity: sessionAccess!,
+                          wide: false,
+                          touch: true,
+                          ink: focused && AndroidTvScope.of(context)
+                              ? AndroidTvFocus.ink(context)
+                              : null,
+                          style: AndroidTvFocus.style(
+                            context,
+                            _touch(HeaderControl.quiet(p)).copyWith(
+                              padding: const WidgetStatePropertyAll(
+                                EdgeInsets.zero,
+                              ),
+                            ),
                           ),
                         ),
                       ),

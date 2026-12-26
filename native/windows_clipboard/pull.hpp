@@ -36,6 +36,10 @@ inline bool dropRequestId(const std::string& id) {
   for (size_t i = 6; i < id.size(); ++i) if (id[i] < '0' || id[i] > '9') return false;
   return true;
 }
+// The id of one set of files dragged out of the desktop's picture (file-drag-v1): grab-<n>, n rising within the session.
+inline bool grabRequestId(const std::string& id) {
+  return id.size() >= 6 && id.size() <= 14 && id.compare(0, 5, "grab-") == 0 && dropRequestId("drop-" + id.substr(5));
+}
 
 // ---- On paste (a copy is silent, data moves when pasted) --------------------------------------------------
 // Text (and rich text) up to this many bytes of UTF-8, and images up to this many bytes of PNG, are still pushed at copy time (silently);

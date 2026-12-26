@@ -1376,12 +1376,6 @@ abstract class AppLocalizations {
   /// **'계정 메뉴 · {account}'**
   String accountMenu(Object account);
 
-  /// No description provided for @idleAutoSignOut.
-  ///
-  /// In ko, this message translates to:
-  /// **'유휴 자동 로그아웃'**
-  String get idleAutoSignOut;
-
   /// No description provided for @serverSetupNeeded.
   ///
   /// In ko, this message translates to:
@@ -17068,7 +17062,7 @@ abstract class AppLocalizations {
   /// No description provided for @signsYouOutMultitapWhen.
   ///
   /// In ko, this message translates to:
-  /// **'키보드·마우스·터치 입력이 없으면 Multitap에서 로그아웃해요.'**
+  /// **'키보드·마우스·터치 입력이 없으면 Multitap에서 로그아웃해요. 끄면 이번 로그인에서는 로그아웃하지 않아요.'**
   String get signsYouOutMultitapWhen;
 
   /// No description provided for @cantCheckServerSetting.
@@ -17086,7 +17080,7 @@ abstract class AppLocalizations {
   /// No description provided for @youStaySignedWithoutInput2.
   ///
   /// In ko, this message translates to:
-  /// **'입력이 없어도 로그아웃하지 않아요.'**
+  /// **'이번 로그인에서는 입력이 없어도 로그아웃하지 않아요.'**
   String get youStaySignedWithoutInput2;
 
   /// No description provided for @checkingTimeLeft.

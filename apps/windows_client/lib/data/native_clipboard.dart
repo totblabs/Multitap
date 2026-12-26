@@ -349,6 +349,17 @@ abstract interface class ClipboardDropBridge {
   Future<void> releaseDrop(String owner, String offerId);
 }
 
+/// Files dragged out of the picture (file-drag-v1): the platform holds their offer for a drag of its own, beside the clipboard.
+abstract interface class ClipboardDragBridge {
+  bool get supportsDrag;
+
+  /// The files the desktop drags are [offerId] from now on; their list is asked for when something wants it (NativeFileDrop.drag).
+  Future<void> keepDrag(String owner, String offerId);
+
+  /// Nothing took them.
+  Future<void> releaseDrag(String owner, String offerId);
+}
+
 abstract interface class ClipboardOnPasteBridge {
   bool get supportsOnPaste;
   set onPaste(bool value);
@@ -566,6 +577,7 @@ class NativeClipboardBridge
         ClipboardOriginBridge,
         ClipboardDeferredBridge,
         ClipboardDropBridge,
+        ClipboardDragBridge,
         ClipboardSaveBridge,
         ClipboardClaimBridge,
         ClipboardPendingBridge,
@@ -999,6 +1011,21 @@ class NativeClipboardBridge
   @override
   Future<void> releaseDrop(String owner, String offerId) =>
       _channel.invokeMethod<void>('releaseDrop', {'owner': owner, 'offerId': offerId});
+
+  @override
+  bool get supportsDrag => !android && supportsDrop;
+
+  @override
+  Future<void> keepDrag(String owner, String offerId) => _channel.invokeMethod<void>('keepDrag', {
+    'owner': owner,
+    'offerId': offerId,
+    'desktop': ?desktop,
+    if (pullDepth > 1) 'prefetchDepth': pullDepth,
+  });
+
+  @override
+  Future<void> releaseDrag(String owner, String offerId) =>
+      _channel.invokeMethod<void>('releaseDrag', {'owner': owner, 'offerId': offerId});
 
   @override
   bool get supportsSave => android && supportsDeferred;
