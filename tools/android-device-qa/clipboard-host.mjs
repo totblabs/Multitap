@@ -9,14 +9,14 @@ const announced = Object.fromEntries(['Limits:2', 'Formats:2', 'Pull:1', 'Scale:
 
 export class ClipboardHost {
   constructor(url, token, say, drops, copied = () => [], { dragged = null, ends = [] } = {}) {
-    Object.assign(this, { url, token, say, drops, copied, dragged, ends, offers: new Map(), serving: null, pulls: 0, waiting: new Map(), closed: false }); this.dial();
+    Object.assign(this, { url, token, say, drops, copied, dragged, ends, offers: new Map(), serving: null, asked: [], pulls: 0, waiting: new Map(), closed: false }); this.dial();
   }
   dial() {
     if (this.closed) return;
     const ws = this.ws = new WebSocket(this.url, { perMessageDeflate: false, headers: { Authorization: 'Host ' + this.token, ...announced, ...(this.dragged ? { 'X-Multitap-Clipboard-Drag': '1' } : {}) } });
     ws.on('error', e => this.say('clipboard error', e.message));
     // The pair ends with either side of it (the app came back over another connection): the next one is asked for, as the Host does.
-    ws.on('close', (code, why) => { this.say('clipboard closed', code, why.toString()); for (const w of this.waiting.values()) w.fail(Error('the clipboard connection ended')); this.waiting.clear(); this.again = setTimeout(() => this.dial(), 1000); });
+    ws.on('close', (code, why) => { this.say('clipboard closed', code, why.toString()); for (const w of this.waiting.values()) w.fail(Error('the clipboard connection ended')); this.waiting.clear(); this.serving = null; this.asked = []; this.again = setTimeout(() => this.dial(), 1000); });
     ws.on('message', d => { const m = JSON.parse(d.toString()); this.received(m).catch(e => this.say('clipboard', m.type, 'FAILED', e.stack)); });
   }
   close() { this.closed = true; clearTimeout(this.again); this.ws.close(); }
@@ -38,8 +38,10 @@ export class ClipboardHost {
     }
     if (m.type === 'clipboard.manifest') { this.list(m); return; }
     if (m.type === 'clipboard.pull') { this.serve(m); return; }
+    // Given up before its turn came.
+    if ((m.type === 'clipboard.cancel' || m.type === 'clipboard.error') && this.asked.some(a => a.requestId === m.requestId)) { this.asked = this.asked.filter(a => a.requestId !== m.requestId); return; }
     if (this.serving && m.requestId === this.serving.id) {
-      if (m.type === 'clipboard.chunk.ack') { this.serving.written = m.offset; this.pump(); } else if (m.type === 'clipboard.cancel' || m.type === 'clipboard.error') { this.say('the app gave a file up'); this.serving = null; }
+      if (m.type === 'clipboard.chunk.ack') { this.serving.written = m.offset; this.pump(); } else if (m.type === 'clipboard.cancel' || m.type === 'clipboard.error') { this.say('the app gave a file up'); this.serving = null; this.next(); }
       return;
     }
     if (m.type === 'clipboard.item.ack' && m.requestId === this.pushed) { this.send({ type: 'clipboard.commit', requestId: m.requestId }); return; }
@@ -75,15 +77,18 @@ export class ClipboardHost {
     this.send({ type: 'clipboard.manifest.begin', requestId, offerId, entries: entries.length, files: files.length, bytes: files.reduce((sum, f) => sum + f.bytes.length, 0), tops: entries.filter(e => !e.path.includes('/')).length, skipped: 0 });
     this.send({ type: 'clipboard.entries', requestId, start: 0, entries });
   }
-  serve({ requestId, offerId, index, offset }) {
-    const file = this.offers.get(offerId)?.[index]; if (!file) { this.send({ type: 'clipboard.error', requestId, reason: 'clipboard_offer_expired' }); return; }
+  // One file after another, in the order they were asked for (the app asks for the next ones while one is on its way).
+  serve(pull) { this.asked.push(pull); if (!this.serving) this.next(); }
+  next() {
+    if (!this.asked.length) return; const { requestId, offerId, index, offset } = this.asked.shift();
+    const file = this.offers.get(offerId)?.[index]; if (!file) { this.send({ type: 'clipboard.error', requestId, reason: 'clipboard_offer_expired' }); this.next(); return; }
     this.serving = { id: requestId, index, bytes: file.bytes, at: offset, from: offset, written: offset }; this.pump();
   }
   // At most four pieces on their way.
   pump() {
     const s = this.serving, piece = 45000;
     while (s.at < s.bytes.length && s.at - s.written < piece * 4) { const end = Math.min(s.bytes.length, s.at + piece); this.send({ type: 'clipboard.chunk', requestId: s.id, index: s.index, offset: s.at, data: s.bytes.subarray(s.at, end).toString('base64') }); s.at = end; }
-    if (s.written === s.bytes.length) { this.serving = null; this.send({ type: 'clipboard.item.end', requestId: s.id, index: s.index, sha256: createHash('sha256').update(s.bytes.subarray(s.from)).digest('hex') }); }
+    if (s.written === s.bytes.length) { this.serving = null; this.send({ type: 'clipboard.item.end', requestId: s.id, index: s.index, sha256: createHash('sha256').update(s.bytes.subarray(s.from)).digest('hex') }); this.next(); }
   }
   async drop({ requestId, x, y }) {
     const row = { x, y, items: [], result: null }, from = performance.now(); this.drops.push(row); this.say('files dropped at', x, y);

@@ -170,7 +170,7 @@ const state = () => {
 };
 const events = () => store.db.prepare('SELECT report FROM client_diagnostics ORDER BY received_at').all().flatMap(r => { try { return JSON.parse(r.report).events ?? []; } catch { return []; } });
 createServer(async (q, r) => {
-  const answer = (status, value) => { r.writeHead(status, { 'Content-Type': 'application/json' }); r.end(JSON.stringify(value)); };
+  const answer = (status, value) => { r.writeHead(status, { 'Content-Type': 'application/json; charset=utf-8' }); r.end(JSON.stringify(value)); };
   try {
     if (q.method === 'GET' && q.url === '/state') return answer(200, state());
     if (q.method === 'GET' && q.url === '/events') return answer(200, events());
