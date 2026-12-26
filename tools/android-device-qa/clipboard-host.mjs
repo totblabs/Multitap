@@ -94,9 +94,10 @@ export class ClipboardHost {
         if (begin && entries.length === begin.entries) done();
       });
       this.send({ type: 'clipboard.drop.result', requestId, result: 'taken' }); row.result = 'taken';
-      for (const [index, entry] of entries.entries()) {
+      let files = 0; // A pull names a file by its number among the files: folders are not counted.
+      for (const entry of entries) {
         if (entry.kind !== 'file') { row.items.push({ path: entry.path, kind: entry.kind }); continue; }
-        const hash = createHash('sha256'); let size = 0;
+        const index = files++, hash = createHash('sha256'); let size = 0;
         await this.ask({ type: 'clipboard.pull', offerId: requestId, index, offset: 0 }, (m, done, id) => {
           if (m.type === 'clipboard.chunk') { const b = Buffer.from(m.data, 'base64'); if (m.offset !== size) throw Error('a chunk out of order'); hash.update(b); size += b.length; this.send({ type: 'clipboard.chunk.ack', requestId: id, index, offset: size }); }
           else if (m.type === 'clipboard.item.end') done();
