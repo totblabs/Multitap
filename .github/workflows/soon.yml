@@ -53,7 +53,7 @@ jobs:
       - name: Soon
         shell: powershell
         run: |
-          & tools\windows-desktop-qa\run.ps1 -Installer (Get-ChildItem installer -Filter *.exe).FullName -Out desktop -SoakMinutes 15 -Seed ${{ matrix.seed }} -SoakOnly twice,two
+          & tools\windows-desktop-qa\run.ps1 -Installer (Get-ChildItem installer -Filter *.exe).FullName -Out desktop -SoakMinutes 15 -Seed ${{ matrix.seed }} -SoakOnly 'twice,two'
           exit $LASTEXITCODE
       - uses: actions/upload-artifact@v4
         if: always()
