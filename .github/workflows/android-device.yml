@@ -57,6 +57,16 @@ jobs:
           [ -n "$RELEASE" ] || exit 0
           [[ "$RELEASE" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]] || { echo "::error::A release is vX.Y.Z, not $RELEASE"; exit 1; }
           gh release download "$RELEASE" --repo "$GITHUB_REPOSITORY" --pattern '*-android-x86_64.apk' --output app.apk
+      # What Gradle downloaded before: Maven Central refuses a machine whose address asked too often (429).
+      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            ~/.gradle/caches/modules-2
+            ~/.gradle/wrapper
+          key: gradle-app-${{ hashFiles('apps/windows_client/android/**/*.gradle.kts', 'apps/windows_client/android/gradle/wrapper/*', 'apps/windows_client/pubspec.lock', 'tools/setup-flutter.ps1') }}
+          restore-keys: |
+            gradle-app-
+            gradle-
       - name: The app from this commit, signed with a key made here
         run: |
           [ ! -f app.apk ] || { echo "a release's app is used"; exit 0; }
