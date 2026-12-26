@@ -120,13 +120,14 @@ if ($direct) { Drag-Step 'directPicture' {
 if ($direct) { Drag-Step 'directWindow' {
   $since = Get-Date; $said = [ordered]@{}
   $place = { param($x, $y, $w, $h) $v = Session-Window; [void][ProbeView]::ShowWindow($v, 9); [void][ProbeView]::SetWindowPos($v, [IntPtr]::Zero, $x, $y, $w, $h, 0x44) }
-  $look = { param($name) Start-Sleep 3; $null = Read-Map; Start-Sleep 1; $seen = See-Picture $name; $said[$name] = "$([ProbeDrag]::Width)x$([ProbeDrag]::Height) at $($script:map.x),$($script:map.y) $($seen.handle)/$($seen.beside)"; if ($seen.handle -gt $seen.beside - 40) { throw "${name}: the handle is not over the picture: $($said | ConvertTo-Json -Compress)" } }
+  # (Over the whole screen the app sends the mouse again after a click, as it does after connecting.)
+  $look = { param($name) Start-Sleep 3; In-Second { Click 700 620; Start-Sleep -Milliseconds 600 }; $null = Read-Map; Start-Sleep 1; $seen = See-Picture $name; $said[$name] = "$([ProbeDrag]::Width)x$([ProbeDrag]::Height) at $($script:map.x),$($script:map.y) $($seen.handle)/$($seen.beside)"; if ($seen.handle -gt $seen.beside - 40) { throw "${name}: the handle is not over the picture: $($said | ConvertTo-Json -Compress)" } }
   In-Second $place @(60, 40, 1000, 760); & $look 'moved'
   In-Second $place @(0, 0, 1300, 840); $null = Wait-For 'the desktop in the larger size' 30 { [ProbeDrag]::Width -gt 1200 }; & $look 'larger'
   In-Second { [void][ProbeView]::ShowWindow((Session-Window), 3) }; $null = Wait-For 'the desktop over the whole screen' 30 { [ProbeDrag]::Width -gt 1500 }; & $look 'whole'
   In-Second { $v = Session-Window; [void][ProbeView]::ShowWindow($v, 6); Start-Sleep 3; [void][ProbeView]::ShowWindow($v, 9); [void][ProbeView]::SetForegroundWindow($v) }; & $look 'back'
   In-Second $place @(0, 0, 1000, 760); In-Second $place @(0, 0, 1000, 760); $null = Wait-For 'the desktop in the first size' 30 { [ProbeDrag]::Width -lt 1010 }; & $look 'first'
-  $script:source = Open-Folder $desk 250 0 ([ProbeDrag]::Width - 250) ([int]([ProbeDrag]::Height * 0.55)); Start-Sleep 1; In-Second { Click 700 620; Start-Sleep -Milliseconds 600 }
+  $script:source = Open-Folder $desk 250 0 ([ProbeDrag]::Width - 250) ([int]([ProbeDrag]::Height * 0.55)); Start-Sleep 1
   # Each change of the size gives the picture to Flutter and takes it again.
   $sum = { param($name) (@(App-Rows $since) | ForEach-Object { $_.values.$name } | Measure-Object -Sum).Sum }
   $null = Wait-For 'the pictures that went straight again' 60 { (& $sum 'directEntered') -ge 4 }; $said.entered = & $sum 'directEntered'; $said.late = & $sum 'directLate'
