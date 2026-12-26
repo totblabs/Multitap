@@ -3,6 +3,7 @@
 // lifecycle changes are simulated; no device, MediaCodec, IME or host.
 import 'dart:async';
 import 'dart:convert';
+import 'dart:io' show HandshakeException, HttpException;
 
 import 'package:flutter/material.dart';
 import 'package:flutter/gestures.dart';
@@ -62,6 +63,9 @@ class _Harness {
 
   /// Holds the next socket until completed: no network to dial it on.
   Completer<void>? dialGate;
+
+  /// How the next dials end instead of bringing a socket.
+  final dialFailures = <Object>[];
 
   /// Releases that fail next (no network), before [released] counts one.
   int releaseFailures = 0;
@@ -400,6 +404,7 @@ Future<_Harness> _open(
     sessionFactory: (connection, media, statsSink) {
       Future<SessionSocket> dial(Uri _, String token) async {
         await h.dialGate?.future;
+        if (h.dialFailures.isNotEmpty) throw h.dialFailures.removeAt(0);
         final socket = SessionSocket();
         h.sockets.add(socket);
         return socket;
@@ -4731,6 +4736,33 @@ void main() {
     await _close(tester);
   });
 
+  // The broker answered the request, and the dial right after it is cut (a
+  // phone between two networks): one more try that failed, not the end.
+  testWidgets('a try whose dial is cut in its TLS or HTTP exchange is followed '
+      'by the next one', (tester) async {
+    final h = await _open(tester);
+    h.dialFailures.addAll(const [
+      HandshakeException('Connection terminated during handshake'),
+      HttpException('Connection reset by peer'),
+    ]);
+    unawaited(h.session.networkLost());
+    await tester.pump(const Duration(milliseconds: 50));
+    final reconnecting = find.byKey(const Key('android-reconnecting'));
+    expect(reconnecting, findsOneWidget);
+    for (final (tries, wait) in [(2, 1), (3, 2), (4, 4)]) {
+      await tester.pump(Duration(seconds: wait));
+      await tester.pump(const Duration(milliseconds: 100));
+      await tester.pump(const Duration(milliseconds: 100));
+      expect(h.requested, hasLength(tries));
+      expect(reconnecting, findsOneWidget, reason: 'try ${tries - 1}');
+      expect(find.byKey(const Key('android-retry')), findsNothing);
+    }
+    expect(h.dialFailures, isEmpty);
+    await _frame(tester, h);
+    expect(reconnecting, findsNothing);
+    await _close(tester);
+  });
+
   testWidgets('reconnecting gives up after its tries with a clear action and '
       'never loops', (tester) async {
     final h = await _open(tester);
@@ -4754,6 +4786,82 @@ void main() {
     await tester.pump(const Duration(milliseconds: 100));
     expect(h.requested, hasLength(tries + 1));
     await _frame(tester, h);
+    await _close(tester);
+  });
+
+  // The card at the end says what the last try was told. Only a try that did
+  // not reach the server is about the network.
+  for (final (kind, failures, said) in <(String, List<Object?>, String)>[
+    (
+      'the desktop does not answer',
+      List.filled(
+        20,
+        const BrokerException('host_not_registered', 409, 'host_offline'),
+      ),
+      '데스크톱이 응답하지 않아요. 잠시 후 다시 연결하고, 계속되면 관리자에게 알려 주세요.',
+    ),
+    (
+      'the server stays away behind its proxy',
+      List.filled(20, const BrokerException('server_restarting', 502)),
+      '서버가 응답하지 않아요.\n잠시 후 다시 시도하세요.',
+    ),
+    (
+      'the server\'s port stays closed',
+      List.filled(20, _refused),
+      '서버가 응답하지 않아요.\n잠시 후 다시 시도하세요.',
+    ),
+    (
+      'the network goes after the desktop did not answer',
+      [
+        ...List.filled(
+          5,
+          const BrokerException('host_not_registered', 409, 'host_offline'),
+        ),
+        ...List.filled(15, const BrokerException('network_error', 0, 'dns')),
+      ],
+      '연결이 끊겼고 다시 연결하지 못했어요. 네트워크를 확인하고 다시 연결하세요.',
+    ),
+  ]) {
+    testWidgets('a reconnect given up says why: $kind', (tester) async {
+      final h = await _open(tester);
+      h.loadFailures.addAll(failures);
+      unawaited(h.socket.incoming.close());
+      for (var i = 0; i < 90; i++) {
+        await tester.pump(const Duration(seconds: 1));
+      }
+      expect(find.byKey(const Key('android-reconnecting')), findsNothing);
+      expect(h.requested, hasLength(11));
+      expect(find.text(said), findsOneWidget);
+      expect(find.byKey(const Key('android-retry')), findsOneWidget);
+      await _close(tester);
+    });
+  }
+
+  testWidgets('a reconnect given up says why: its Host goes away in every '
+      'new stream', (tester) async {
+    final h = await _open(tester);
+    void hostGone() => h.socket.incoming.add(
+      jsonEncode({'type': 'session.ended', 'reason': 'host_disconnected'}),
+    );
+    // Once the network was away: that is not what ends the tries.
+    h.loadFailures.add(const BrokerException('network_error', 0, 'dns'));
+    hostGone();
+    var streams = 1;
+    for (var i = 0; i < 900; i++) {
+      await tester.pump(const Duration(milliseconds: 100));
+      if (h.sockets.length == streams) continue;
+      streams = h.sockets.length;
+      hostGone();
+    }
+    expect(streams, 10, reason: 'the first one and nine of the ten tries');
+    expect(find.byKey(const Key('android-reconnecting')), findsNothing);
+    expect(
+      find.text(
+        'Host 연결이 끊겼어요. 잠시 후 다시 연결하고, 계속되면 관리자에게 알려 주세요.',
+      ),
+      findsOneWidget,
+    );
+    expect(find.byKey(const Key('android-retry')), findsOneWidget);
     await _close(tester);
   });
 

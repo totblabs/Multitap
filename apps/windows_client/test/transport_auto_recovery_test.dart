@@ -6,6 +6,7 @@ import 'dart:io';
 import 'package:flutter/material.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:multitap_client/data/broker_api.dart';
+import 'package:multitap_client/data/broker_probe.dart';
 import 'package:multitap_client/data/remote_session.dart';
 import 'package:multitap_client/data/session_failure.dart';
 import 'package:multitap_client/models/stream_options.dart';
@@ -149,6 +150,51 @@ void main() {
       expect(SessionFailure.transientTransportEnd(code), isFalse, reason: code);
     }
   });
+
+  // The first dial has no socket to lose yet, but its way is cut like one:
+  // by a proxy that reloads, or by a phone between two networks. What the
+  // server itself says stays an end: its certificate, no upgrade.
+  for (final (Object failure, cut) in [
+    (const SocketException('PRIVATE_TEXT'), true),
+    (const HandshakeException('Connection terminated during handshake'), true),
+    (const HttpException('Connection reset by peer'), true),
+    (const BrokerProbeException('connection_refused'), true),
+    (
+      const HandshakeException(
+        'Handshake error in client',
+        OSError('CERTIFICATE_VERIFY_FAILED: certificate has expired'),
+      ),
+      false,
+    ),
+    (const WebSocketException('PRIVATE_TEXT', 403), false),
+    (const BrokerProbeException('wrong_server'), false),
+  ]) {
+    testWidgets(
+      'A first dial that ends with $failure ${cut ? 'is cut by the network' : 'stays an end'}',
+      (t) async {
+        final media = RecoveryMedia();
+        final current = RemoteSession(
+          connection: BrokerConnection(
+            sessionId: 'qa-session',
+            webSocketUrl: Uri.parse('wss://fixture.invalid/sessions/qa'),
+            options: const StreamOptions(),
+          ),
+          token: 'fixture-only',
+          media: media,
+          dialer: (_, _) async => throw failure,
+        );
+        unawaited(current.start());
+        await t.pump();
+        await t.pump();
+        expect(current.closed, isTrue);
+        expect(current.canAutomaticallyReconnect, cut);
+        expect(current.diagnosticCode == 'network_error', cut);
+        expect(current.endedByHostLoss, isFalse);
+        expect(current.error, isNot(contains('PRIVATE_TEXT')));
+        await media.events.close();
+      },
+    );
+  }
 
   for (final code in [1002, 1003, 1007, 1008, 1010]) {
     testWidgets(

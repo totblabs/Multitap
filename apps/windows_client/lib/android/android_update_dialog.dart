@@ -12,7 +12,6 @@ import 'android_updates.dart';
 import '../l10n/l10n.dart';
 
 enum _Stage {
-  ready,
   preparing,
   permission,
   downloading,
@@ -34,9 +33,11 @@ enum _Stage {
 
 String _megabytes(int bytes) => (bytes / (1024 * 1024)).toStringAsFixed(1);
 
-/// The version and changelog of a newer APK, then (only on the user's
-/// confirmation) download, size/SHA-256 check and the hand-off to Android's
-/// installer, which asks once more. Owns and closes [updates].
+/// The update to [release], from the moment 업데이트 was pressed beside its
+/// notes (android_update_panel.dart): download, size/SHA-256 check and the
+/// hand-off to Android's installer, which asks once more. Nothing is asked
+/// here a second time; where Android does not allow installs yet, its settings
+/// are the one step in between. Owns and closes [updates].
 ///
 /// Every step shows that it is running and what it is. A bar is filled only
 /// from measured bytes (the download, and the copy into Android's install
@@ -62,7 +63,7 @@ class AndroidUpdateDialog extends StatefulWidget {
 
 class _AndroidUpdateDialogState extends State<AndroidUpdateDialog>
     with WidgetsBindingObserver {
-  _Stage _stage = _Stage.ready;
+  _Stage _stage = _Stage.preparing;
   int _received = 0;
 
   /// Bytes copied into Android's install session of [_copyTotal], as the
@@ -122,6 +123,7 @@ class _AndroidUpdateDialogState extends State<AndroidUpdateDialog>
             });
           });
     }
+    unawaited(_install());
   }
 
   /// The installer's reports after (or just before) the hand-off returned.
@@ -157,7 +159,7 @@ class _AndroidUpdateDialogState extends State<AndroidUpdateDialog>
 
   @override
   void didChangeAppLifecycleState(AppLifecycleState state) {
-    // Back from Android settings: say whether the permission is now on.
+    // Back from Android settings: go on if installs are allowed now.
     if (state == AppLifecycleState.resumed && _stage == _Stage.permission) {
       unawaited(_recheck());
     }
@@ -183,18 +185,14 @@ class _AndroidUpdateDialogState extends State<AndroidUpdateDialog>
       allowed = false;
     }
     if (!_current(request) || _stage != _Stage.permission || !allowed) return;
-    setState(() {
-      _stage = _Stage.ready;
-      _note = l10n.installPermissionConfirmedTapDownload;
-    });
+    _again();
   }
 
-  Future<void> _install() async {
-    if (_closing || (_stage != _Stage.ready && _stage != _Stage.failed)) return;
-    final request = ++_request;
-    _clock
-      ..reset()
-      ..start();
+  /// 다시 시도, and once Android allows installs.
+  void _again() {
+    if (_closing || (_stage != _Stage.permission && _stage != _Stage.failed)) {
+      return;
+    }
     setState(() {
       _stage = _Stage.preparing;
       _failure = _note = null;
@@ -203,6 +201,14 @@ class _AndroidUpdateDialogState extends State<AndroidUpdateDialog>
       _confirmOpen = _awayForConfirm = false;
       _earlyResult = null;
     });
+    unawaited(_install());
+  }
+
+  Future<void> _install() async {
+    final request = ++_request;
+    _clock
+      ..reset()
+      ..start();
     try {
       final allowed = await widget.platform.canInstall();
       if (!_current(request)) return;
@@ -308,7 +314,7 @@ class _AndroidUpdateDialogState extends State<AndroidUpdateDialog>
       style: uiText(size: 13.5, height: 1.6, color: color ?? p.muted),
     );
     // One step of the update: the bar ([value] only when measured), the
-    // sentence, and the time since 다운로드 및 설치 was pressed.
+    // sentence, and the time since it began.
     Widget step(String sentence, Key key, {double? value, String? detail}) =>
         AppProgressBlock(
           step: sentence,
@@ -318,30 +324,7 @@ class _AndroidUpdateDialogState extends State<AndroidUpdateDialog>
           elapsed: () => _clock.elapsed,
         );
     final reportsCopy = widget.platform is AndroidUpdateInstallProgress;
-    final notes = release.changelog.trim();
     final body = <Widget>[
-      if (_stage == _Stage.ready || _stage == _Stage.failed) ...[
-        Container(
-          key: const Key('android-update-changelog'),
-          constraints: const BoxConstraints(maxHeight: 220),
-          padding: const EdgeInsets.all(12),
-          decoration: BoxDecoration(
-            color: p.tileWell,
-            borderRadius: BorderRadius.circular(12),
-            border: Border.all(color: p.tileLine),
-          ),
-          child: SingleChildScrollView(
-            child: text(
-              notes.isEmpty ? l10n.noChangeLogRegisteredServer : notes,
-              color: p.ink,
-            ),
-          ),
-        ),
-        const SizedBox(height: 12),
-        text(
-          l10n.appDataSignSettingsKept,
-        ),
-      ],
       if (_stage == _Stage.permission)
         text(
           l10n.androidSettingsAllowInstallUnknown,
@@ -390,6 +373,14 @@ class _AndroidUpdateDialogState extends State<AndroidUpdateDialog>
             l10n.openingAndroidInstaller,
             const Key('android-update-installing'),
           ),
+      // What stays and what comes next, for as long as nothing is to be done.
+      if (_stage == _Stage.preparing ||
+          _stage == _Stage.downloading ||
+          _stage == _Stage.verifying ||
+          _stage == _Stage.installing) ...[
+        const SizedBox(height: 12),
+        text(l10n.appDataSignSettingsKept),
+      ],
       if (_stage == _Stage.handedOff)
         if (!_confirmOpen)
           step(
@@ -419,21 +410,19 @@ class _AndroidUpdateDialogState extends State<AndroidUpdateDialog>
           key: const Key('android-update-installed'),
           color: p.ink,
         ),
-      if (_failure != null) ...[
-        const SizedBox(height: 12),
+      if (_failure != null)
         text(
           androidUpdateMessage(_failure!),
           key: const Key('android-update-failure'),
           color: p.red,
         ),
-      ],
       if (_note != null) ...[
-        const SizedBox(height: 12),
+        if (_stage == _Stage.permission) const SizedBox(height: 12),
         text(_note!, key: const Key('android-update-note'), color: p.amberInk),
       ],
     ];
     final actions = switch (_stage) {
-      _Stage.ready || _Stage.failed => [
+      _Stage.failed => [
         TextButton(
           key: const Key('android-update-later'),
           onPressed: _close,
@@ -441,13 +430,10 @@ class _AndroidUpdateDialogState extends State<AndroidUpdateDialog>
           child: Text(l10n.later),
         ),
         FilledButton(
-          key: const Key('android-update-install'),
-          onPressed: _install,
+          key: const Key('android-update-again'),
+          onPressed: _again,
           style: AppButtons.filled(p),
-          child: KeepAllText(
-            _stage == _Stage.failed ? l10n.tryAgain : l10n.downloadInstall,
-            textAlign: TextAlign.center,
-          ),
+          child: KeepAllText(l10n.tryAgain, textAlign: TextAlign.center),
         ),
       ],
       _Stage.permission => [

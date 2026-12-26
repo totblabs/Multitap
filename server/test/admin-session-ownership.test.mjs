@@ -120,6 +120,16 @@ test('newer same-session sync inventory wins while old refresh still releases on
  old.resolve(response(inventory('older-refresh')));await pending;
  assert.equal(h.qa.state.data.owner,'newer-sync');assert.equal(h.qa.state.loading,false);assert.equal(h.node('#refresh').disabled,false);
 });
+for(const first of ['check','save'])test(`the inventory read after a save and the one of a Proxmox check overlap, the ${first} answered first: the newer one stays and the check counts`,async t=>{
+ const h=await app(t),ofCheck=deferred(),ofSave=deferred(),answer=owner=>response({...inventory(owner),proxmox:{configured:true}});h.qa.state.data.proxmox.configured=true;
+ h.queue('/inventory',ofCheck.promise);h.queue('/inventory',ofSave.promise);
+ const check=h.qa.syncProxmox();await h.settle();const save=h.qa.refresh({sync:false});await h.settle();
+ if(first==='check'){ofCheck.resolve(answer('check'));await h.settle();assert.equal(h.qa.state.data.owner,'check','what the check found does not wait for the other read');ofSave.resolve(answer('save'));}
+ else{ofSave.resolve(answer('save'));await h.settle();assert.equal(h.qa.state.data.owner,'save');ofCheck.resolve(answer('check'));}
+ await check;await save;
+ assert.equal(h.qa.state.data.owner,'save');assert.equal(h.qa.state.pveLoaded,true,'the list is not called unchecked');assert.equal(h.qa.state.pveBusy,false);
+ assert.equal(h.requests.filter(r=>r.path==='/proxmox/status').length,1);assert.equal(h.requests.filter(r=>r.path==='/proxmox/sync').length,1);
+});
 test('retired login failure/finally cannot erase a newer pending login field or enable its button',async t=>{
  const h=await app(t),old=deferred(),fresh=deferred();h.qa.showLogin();
  const form=h.node('#login-form');form.elements.username.value='older';form.elements.password.value='older-fixture';h.queue('/login',old.promise);form.dispatchEvent(new h.window.Event('submit',{cancelable:true}));

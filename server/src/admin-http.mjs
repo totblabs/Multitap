@@ -5,6 +5,7 @@ import { clientDiagnostics } from './client-diagnostics.mjs';
 import { activeSessions, enrolledHosts, streamStatsSessions } from './admin-monitoring.mjs';
 import { connectionCounts } from './activity.mjs';
 import { usageLive, usageEvents, usageSummaryShared } from './usage.mjs';
+import { auditPage } from './audit-log.mjs';
 import { approvedPcSql } from './local-pc.mjs';
 import { createHash } from 'node:crypto';
 import { readRegisteredInventory } from './vm-relocate.mjs';
@@ -387,6 +388,15 @@ export function adminRoutes({ store, vault, proxmox, proxmoxReadMs = 15000, rela
         if (!result) throw new HttpError(400, 'invalid_usage_range');
         send(200, result, false); return true;
       }
+      // 관리 기록 (audit-log.mjs), read-only: what was recorded in a range of time, newest first, 200 a page. Times are
+      // epoch milliseconds in the path: /audit/<from>/<to>[/routine][/page/<n>]; `routine` adds the bookkeeping rows.
+      const auditRange = /^\/api\/v1\/admin\/audit\/(\d{1,15})\/(\d{1,15})(\/routine)?(?:\/page\/([1-9]\d{0,3}))?$/.exec(path);
+      if (auditRange) {
+        if (req.method !== 'GET') throw new HttpError(405, 'method_not_allowed');
+        const result = auditPage(store, { from: Number(auditRange[1]), to: Number(auditRange[2]), routine: !!auditRange[3], page: auditRange[4] ? Number(auditRange[4]) : 1 });
+        if (!result) throw new HttpError(400, 'invalid_audit_range');
+        send(200, result, false); return true;
+      }
       // 공지 보내기 (notices.mjs), administrators only like everything here:
       // GET /notices (who is signed in or connected now, the limits and the sent
       // history), POST /notices (send), POST /notices/<id>/withdraw (stop showing).
@@ -697,7 +707,7 @@ export function adminRoutes({ store, vault, proxmox, proxmoxReadMs = 15000, rela
           status = { expiryCheckedAt: new Date().toISOString(), expiryError: error instanceof HttpError ? error.code : 'proxmox_expiry_unavailable' };
         }
         if (store.setting('proxmox') !== revision) throw new HttpError(409, 'proxmox_settings_changed');
-        store.saveSetting('proxmox_token_status', JSON.stringify(status), actor);
+        store.keepFinding('proxmox_token_status', status, actor);
         send(200, { proxmox: metadata(), onboarding: store.onboarding(user) }); return true;
       }
       if (path === '/api/v1/admin/proxmox/vms' && req.method === 'GET') {
@@ -751,20 +761,13 @@ export function adminRoutes({ store, vault, proxmox, proxmoxReadMs = 15000, rela
           }); }
           catch (error) { if (error.message === 'host_registration_changed') throw new HttpError(409, error.message); if (/^invalid_/.test(error.message)) throw new HttpError(502, 'proxmox_invalid_response'); throw error; }
           if (permissions) consoleAccess.record(vmsPrivilege(permissions, 'VM.Console'));
-          // Every registered VM failed on the certificate: the connection itself
-          // is refused (a pinned certificate was replaced, for one). The rows
-          // stay as recorded above; the connection says why.
-          if (vms.length && vms.every(vm => vm?.powerError === 'proxmox_certificate_error')) {
-            store.saveSetting('proxmox_sync', JSON.stringify({ ...readStatus('proxmox_sync'), state: 'error', attemptedAt: new Date().toISOString(), errorCode: 'proxmox_certificate_error' }), actor);
-          }
           // Registered VMs looked up by UUID in this refresh and what came of it.
           const relocated = relocations.map(({ desktopId, state, from, to }) => ({ desktopId, state, from, ...(to ? { to } : {}) }));
           send(200, { ...result, ...(relocated.length ? { relocations: relocated } : {}), proxmox: metadata(), onboarding: store.onboarding(user) }); return true;
         } catch (error) {
           currentAdmin();
           if (store.setting('proxmox') === revision && syncSequences.get(store) === sequence && !(error instanceof HttpError && error.status === 409)) {
-            const previous = readStatus('proxmox_sync');
-            store.saveSetting('proxmox_sync', JSON.stringify({ ...previous, state: 'error', attemptedAt: new Date().toISOString(), errorCode: error instanceof HttpError ? error.code : 'proxmox_invalid_response' }), actor);
+            store.keepVmCheck({ ...readStatus('proxmox_sync'), state: 'error', attemptedAt: new Date().toISOString(), errorCode: error instanceof HttpError ? error.code : 'proxmox_invalid_response' }, actor);
           }
           throw error;
         }

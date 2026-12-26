@@ -120,6 +120,36 @@ void main() {
     }
   });
 
+  test('the last try is told in the broker\'s own words, and as the network '
+      'only when it got nowhere', () {
+    const offline = BrokerException('host_not_registered', 409, 'host_offline');
+    expect(androidReconnectAnswer(offline)?.message, offline.message);
+    const busy = BrokerException('desktop_busy', 409, null, true);
+    expect(androidReconnectAnswer(busy)?.code, 'desktop_busy');
+    expect(androidReconnectAnswer(busy)?.takeover, isTrue);
+    // A proxy without its broker and a closed port say the same.
+    for (final away in const [
+      BrokerException('server_restarting', 502),
+      BrokerException('network_error', 0, 'connection_refused'),
+      BrokerException('network_error', 0, 'connection_reset'),
+    ]) {
+      expect(
+        androidReconnectAnswer(away)?.message,
+        const BrokerException('server_restarting').message,
+        reason: '${away.code} ${away.reason}',
+      );
+    }
+    for (final nowhere in <Object>[
+      const BrokerException('network_error'),
+      const BrokerException('network_error', 0, 'dns'),
+      const BrokerException('network_error', 0, 'timeout'),
+      const SocketException('x'),
+      TimeoutException('x'),
+    ]) {
+      expect(androidReconnectAnswer(nowhere), isNull, reason: '$nowhere');
+    }
+  });
+
   test('refusals of the request or of access end the tries; a Host or '
       'broker state does not', () {
     for (final status in const [400, 401, 403, 404, 410, 422]) {

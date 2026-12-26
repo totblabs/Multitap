@@ -8,6 +8,7 @@ import 'dart:io';
 
 import '../data/broker_api.dart';
 import '../data/desktop_mapping.dart';
+import '../data/session_failure.dart';
 import '../data/stream_display_entry.dart';
 import '../models/desktop_machine.dart';
 
@@ -32,6 +33,16 @@ bool androidReconnectOffline(Object error) =>
     (error is BrokerException &&
         error.status == 0 &&
         error.code == 'network_error');
+
+/// What the last try was told, for the card once the tries are over: the
+/// broker's own answer, or that it is away while its address was reached (its
+/// port refused). Null when the try got nowhere: the network is what to check.
+SessionFailure? androidReconnectAnswer(Object error) =>
+    error is BrokerException && error.serverRestarting
+    ? SessionFailure.request(const BrokerException('server_restarting'))
+    : androidReconnectOffline(error)
+    ? null
+    : SessionFailure.request(error);
 
 /// A refusal that trying again cannot change: the broker rejected the
 /// request itself or this account's access to the VM.

@@ -6,6 +6,7 @@ import 'package:flutter/foundation.dart';
 import 'package:flutter/services.dart';
 
 import 'broker_api.dart';
+import 'broker_probe.dart';
 import 'session_activity.dart';
 import 'android_watchdog_observation.dart';
 import 'audio_codec.dart';
@@ -804,6 +805,18 @@ Future<WebSocket> _dialResume(
   onConnected: onConnected,
   answerWithin: answerWithin,
 );
+
+/// The network alone ended it: no route, a socket that went, a TLS handshake
+/// or an HTTP exchange that stopped half way (a proxy that reloads, a phone
+/// between two networks). Over plain HTTP the probe before the dial says so
+/// in its own words. A refused certificate is an answer, not a cut.
+bool _cutByNetwork(Object failure) =>
+    failure is SocketException ||
+    failure is HttpException ||
+    (failure is HandshakeException &&
+        brokerHandshakeFailureCode(failure) == 'connection_reset') ||
+    (failure is BrokerProbeException &&
+        clipboardProbeNetworkCodes.contains(failure.code));
 
 /// Creates the print-v1 session of a connection the broker granted it
 /// ([BrokerConnection.printWebSocketUrl]); see print_session.dart.
@@ -3010,7 +3023,7 @@ class RemoteSession extends ChangeNotifier {
           ? 'invalid_stream_message'
           : failure is WebSocketException
           ? 'websocket_handshake_or_transport'
-          : failure is SocketException
+          : _cutByNetwork(failure)
           ? 'network_error'
           : failure is TimeoutException
           ? 'media_timeout'

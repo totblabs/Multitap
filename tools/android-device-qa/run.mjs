@@ -222,7 +222,7 @@ const steps = {
   // Auto sign-out by its name with its switch on the list itself: off and on again, as the server says; then with the device on its side.
   async autoSignOut() {
     if (!since('1.1.65')) return 'from 1.1.65';
-    const time = /^Auto sign-out in \d+:\d\d/;
+    const time = /^Auto sign-out in \d+(:\d\d| min)/;  // up to 1.1.67 the seconds too
     if (since('1.1.66')) {
       const n = await press(time); const { ms } = await see(/^Auto sign-out off/, 10_000); writeFileSync(join(out, 'auto-sign-out.png'), adb('exec-out', 'screencap', '-p'));
       await press(/^Auto sign-out off/); await see(time, 10_000);

@@ -5,12 +5,13 @@
 import { el, icon, button, stateDot, panel, emptyState, loadingState, errorState, select, segmented, queryBox, queryField, queryText, conditions, detailWindow } from './dom.js';
 import { collect, logBoard, logWindow } from './timeline.js';
 import { sessionHeadline, metricRow, sessionDetail } from './perf.js';
+import { localDay } from './usage.js';
 import { t } from './i18n.js';
 
 export const logTabs = ['problems', 'quality', 'admin'];
 const tabOf = route => logTabs.includes(route?.id) ? route.id : logTabs[0];
-export const logNeeds = route => ({ problems: ['clientDiagnostics', 'hosts', 'sessions'], quality: ['sessions', 'streamStats'], admin: ['sessions'] })[tabOf(route)];
-const logUi = ctx => ctx.state.ui.log ??= { query: '', source: 'all', vm: 'all', account: 'all', days: 7, failures: true, stats: false, routine: false, adminRoutine: false, perfVm: 'all', perfAccount: 'all', adminQuery: '' };
+export const logNeeds = (ctx, route) => ({ problems: ['clientDiagnostics', 'hosts', 'sessions'], quality: ['sessions', 'streamStats'], admin: ['sessions', ...auditRange(logUi(ctx)).names] })[tabOf(route)];
+const logUi = ctx => ctx.state.ui.log ??= { query: '', source: 'all', vm: 'all', account: 'all', days: 7, failures: true, stats: false, routine: false, adminRoutine: false, perfVm: 'all', perfAccount: 'all', adminQuery: '', adminFrom: '', adminTo: '', adminPages: 1 };
 // Opens 기록 for one desktop or account (the links "기록에서 보기").
 export function openLog(ctx, patch = {}, tab = null) {
   Object.assign(logUi(ctx), { query: '', source: 'all', vm: 'all', account: 'all', days: 7, failures: true, ...patch });
@@ -101,20 +102,55 @@ function quality(ctx) {
       el('p', { class: 'field-hint' }, t('monitor.38', { value: statsEntry?.limit ?? 480, value2: statsEntry?.truncated ? t('monitor.37') : '' }))]), detail];
 }
 
-// 관리 작업: what administrators and the server did (the audit trail).
-function adminWork(ctx) {
-  const ui = logUi(ctx), q = ui.adminQuery.trim().toLowerCase();
-  const all = collect(ctx, { clientRows: [], hostList: [] }), show = showEntry(ctx);
+// 관리 작업: what administrators and the server did (the audit trail), of the chosen days, a page (200) at a time from
+// the newest. The days are this browser's, whose time the list shows; without them the list goes back to the oldest
+// record kept. `names` are the pages asked for so far (app.js resourceDefs).
+const auditPagesMax = 50, noEnd = 99999999999999;
+const midnight = (day, offset = 0) => { const [y, m, d] = day.split('-').map(Number); return new Date(y, m - 1, d + offset).getTime(); };
+function auditRange(ui) {
+  const from = ui.adminFrom ? midnight(ui.adminFrom) : 0, to = ui.adminTo ? midnight(ui.adminTo, 1) : noEnd;
+  return { from, to, names: Array.from({ length: ui.adminPages }, (_, index) => `audit:${from}/${to}${ui.adminRoutine ? '/routine' : ''}${index ? `/page/${index + 1}` : ''}`) };
+}
+function adminWork(ctx, route) {
+  const ui = logUi(ctx), q = ui.adminQuery.trim().toLowerCase(), { from, to, names } = auditRange(ui), show = showEntry(ctx);
+  // The page that is not here yet, and whether these days have records that are not shown.
+  const waiting = names.find(name => !ctx.value(name)), unread = !!waiting || ctx.value(names.at(-1)).more;
+  const rows = new Map(names.flatMap(name => ctx.value(name)?.audit ?? []).map(row => [row.id, row]));
+  // A search also finds the stops of Windows that the inventory brings from months back (server/src/audit-log.mjs).
+  if (q && unread) for (const row of ctx.state.data.audit ?? []) if (row.created_at >= from && row.created_at < to) rows.set(row.id, row);
+  const all = collect(ctx, { clientRows: [], hostList: [], audit: [...rows.values()] });
   const entries = all.filter(e => (ui.adminRoutine || !e.routine) && (!q || [e.title, e.detail.join(' '), e.code, e.account, e.actor, ctx.desktopById(e.desktopId)?.name].filter(Boolean).join(' ').toLowerCase().includes(q)));
-  const terms = conditions(ui, ['adminQuery', 'adminRoutine'], { adminQuery: '', adminRoutine: false }), draft = terms.values();
-  const apply = (refocus = { key: 'query-apply' }) => { terms.apply(); ctx.render({ refocus }); };
+  const terms = conditions(ui, ['adminFrom', 'adminTo', 'adminQuery', 'adminRoutine'], { adminFrom: '', adminTo: '', adminQuery: '', adminRoutine: false }), draft = terms.values();
+  // Draws the list that was asked for and reads what it does not have yet; a list looked at before is let go.
+  const read = options => {
+    ctx.render(options);
+    const needs = logNeeds(ctx, route);
+    for (const name of [...ctx.state.resources.keys()]) if (name.startsWith('audit:') && !needs.includes(name)) ctx.state.resources.delete(name);
+    for (const name of needs) void ctx.load(name);
+  };
+  const apply = (refocus = { key: 'query-apply' }) => {
+    terms.apply();
+    if (ui.adminFrom && ui.adminTo && ui.adminFrom > ui.adminTo) [ui.adminFrom, ui.adminTo] = [ui.adminTo, ui.adminFrom];
+    // Another text is looked for in the pages already read; other days start again from their newest record.
+    if (auditRange(ui).names[0] !== names[0]) ui.adminPages = 1;
+    read({ refocus });
+  };
+  // A year that is still being typed (0002) is no day.
+  const dayField = (label, key, name) => queryField(label, el('input', { type: 'date', value: draft[name], max: localDay(), 'data-focus': key, onchange: event => terms.set({ [name]: /^2\d{3}-\d\d-\d\d$/.test(event.target.value) ? event.target.value : '' }) }), 'is-day');
+  const what = t('monitor.adminRecords'), first = waiting === names[0] ? resourceState(ctx, waiting, what) : null;
+  const next = first ? null : waiting && ctx.resource(waiting)?.error ? resourceState(ctx, waiting, what)
+    : unread && !waiting && names.length >= auditPagesMax ? el('p', { class: 'field-hint log-limit' }, t('timeline.218', { limit: rows.size }))
+    : unread ? el('div', { class: 'usage-more' }, button(waiting ? t('usage.50') : t('usage.51'), () => { ui.adminPages++; read({ refocus: { key: 'admin-more' } }); }, 'secondary', null, { 'data-focus': 'admin-more', disabled: !!waiting })) : null;
+  // "Nothing matches" only once everything of these days was read.
+  const empty = unread ? [t('monitor.noneYet'), t('usage.97')] : q || ui.adminFrom || ui.adminTo ? [t('common.130'), t('monitor.25')] : [t('monitor.42'), t('monitor.43')];
   return [queryBox(t('monitor.39'), [
+      dayField(t('monitor.from'), 'admin-from', 'adminFrom'), dayField(t('monitor.to'), 'admin-to', 'adminTo'),
       toggle(t('monitor.15'), draft.adminRoutine, v => terms.set({ adminRoutine: v }), 'admin-routine'),
       queryField(t('common.89'), queryText({ key: 'admin-search', value: draft.adminQuery, placeholder: t('monitor.40'), onInput: v => terms.set({ adminQuery: v }), onApply: apply }), 'is-search')],
-      apply, () => { terms.clear(); ctx.render(); }),
-    panel({ className: 'activity-panel' },
-    el('div', { class: 'result-bar' }, el('span', {}, t('monitor.17'), el('strong', {}, t('monitor.18', { entriesCount: entries.length }))), el('small', { class: 'muted' }, t('monitor.41'))),
-    logBoard(ctx, entries, { limit: 300, cause: false, open: show, emptyTitle: all.length ? t('common.130') : t('monitor.42'), emptyText: all.length ? t('common.132') : t('monitor.43') })), opened(ctx, all)];
+      apply, () => { terms.clear(); ui.adminPages = 1; read(); }),
+    panel({ className: 'activity-panel' }, first ?? [
+    el('div', { class: 'result-bar' }, el('span', {}, unread ? null : t('monitor.17'), el('strong', {}, unread ? t('usage.95', { shownCount: entries.length }) : t('monitor.18', { entriesCount: entries.length }))), el('small', { class: 'muted' }, unread ? t('usage.97') : t('monitor.41'))),
+    logBoard(ctx, entries, { limit: Infinity, cause: false, open: show, emptyTitle: empty[0], emptyText: empty[1] }), next]), opened(ctx, all)];
 }
 
 export function log(ctx, route) {
@@ -124,7 +160,7 @@ export function log(ctx, route) {
   const bar = el('div', { class: 'log-tabs', role: 'tablist', 'aria-label': t('monitor.46') }, tabs.map(([key, title], index) =>
     button(title, () => pick(key), 'log-tab' + (tab === key ? ' selected' : ''), null, { id: 'log-tab-' + key, role: 'tab', 'aria-selected': String(tab === key), 'aria-controls': 'log-panel', tabindex: tab === key ? '0' : '-1', 'data-focus': 'log-tab-' + key,
       onkeydown: event => { const delta = event.key === 'ArrowRight' ? 1 : event.key === 'ArrowLeft' ? -1 : null; if (delta !== null || ['Home', 'End'].includes(event.key)) { event.preventDefault(); pick(tabs[event.key === 'Home' ? 0 : event.key === 'End' ? tabs.length - 1 : (index + delta + tabs.length) % tabs.length][0]); } } })));
-  const refresh = button(t('common.42'), async () => { await ctx.refresh(); for (const name of logNeeds(route)) void ctx.load(name, { force: true }); }, 'secondary', 'refresh');
+  const refresh = button(t('common.42'), async () => { await ctx.refresh(); for (const name of logNeeds(ctx, route)) void ctx.load(name, { force: true }); }, 'secondary', 'refresh');
   return [ctx.pageHeader({ title: t('common.2'), actions: [refresh] }), bar,
-    el('div', { id: 'log-panel', class: 'log-panel', role: 'tabpanel', 'aria-labelledby': 'log-tab-' + tab }, { problems, quality, admin: adminWork }[tab](ctx))];
+    el('div', { id: 'log-panel', class: 'log-panel', role: 'tabpanel', 'aria-labelledby': 'log-tab-' + tab }, { problems, quality, admin: adminWork }[tab](ctx, route))];
 }

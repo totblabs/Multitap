@@ -8,6 +8,7 @@ import '../data/print_session.dart';
 import 'app_dialog.dart';
 import 'app_form.dart';
 import 'app_theme.dart';
+import 'keyboard_start.dart';
 import 'korean_text.dart';
 import 'print_preview.dart';
 import '../l10n/l10n.dart';
@@ -78,10 +79,24 @@ class _PrintDialogState extends State<PrintDialog> {
   LocalPrintProgress? _progress;
   bool _showProgress = false, _printing = false;
 
+  /// The dialog comes up by itself, so nobody has clicked in it yet: the bar
+  /// holds the keyboard while the printers are listed (Esc is heard only with
+  /// the focus inside), then [_action], the button Enter presses. That is
+  /// 인쇄, or PDF로 저장 without a printer. After one that failed or was closed
+  /// it is the same one again: Enter must not print what was to be a file.
+  /// Whoever goes on typing on the desktop as it comes up presses nothing here
+  /// ([KeyboardStart.unasked]).
+  final _listing = FocusNode(skipTraversal: true);
+  final _printFocus = FocusNode(), _saveFocus = FocusNode();
+  late FocusNode _action = _printFocus;
+
   @override
   void dispose() {
     _poll?.cancel();
     _slow?.cancel();
+    for (final node in [_listing, _printFocus, _saveFocus]) {
+      node.dispose();
+    }
     super.dispose();
   }
 
@@ -183,6 +198,7 @@ class _PrintDialogState extends State<PrintDialog> {
                     .map((value) => value.name)
                     .firstOrNull ??
                 printers.firstOrNull?.name;
+      if (printers.isEmpty) _action = _saveFocus;
     });
     unawaited(_checkStatus());
   }
@@ -202,6 +218,7 @@ class _PrintDialogState extends State<PrintDialog> {
     setState(() {
       _busy = true;
       _error = null;
+      _action = _printFocus;
     });
     _startProgress();
     final result = await widget.bridge.print(
@@ -233,6 +250,7 @@ class _PrintDialogState extends State<PrintDialog> {
     setState(() {
       _busy = true;
       _error = null;
+      _action = _saveFocus;
     });
     final result = await widget.bridge.save(
       widget.document.file.path,
@@ -255,7 +273,17 @@ class _PrintDialogState extends State<PrintDialog> {
       : '${(bytes / (1024 * 1024)).toStringAsFixed(1)} MB';
 
   @override
-  Widget build(BuildContext context) {
+  Widget build(BuildContext context) => KeyboardStart(
+    unasked: true,
+    node: _busy
+        ? null
+        : _printers == null
+        ? _listing
+        : _action,
+    child: _dialog(context),
+  );
+
+  Widget _dialog(BuildContext context) {
     final p = AppPalette.of(context);
     final printers = _printers;
     final loading = printers == null;
@@ -300,7 +328,10 @@ class _PrintDialogState extends State<PrintDialog> {
             ],
             const SizedBox(height: 14),
             if (loading)
-              const LinearProgressIndicator(minHeight: 2)
+              Focus(
+                focusNode: _listing,
+                child: const LinearProgressIndicator(minHeight: 2),
+              )
             else if (none)
               AppStatusLine(
                 l10n.noPrinterInstalledPcYou,
@@ -414,6 +445,7 @@ class _PrintDialogState extends State<PrintDialog> {
             ),
             OutlinedButton(
               key: const Key('print-save'),
+              focusNode: _saveFocus,
               onPressed: _busy ? null : _save,
               style: AppButtons.outlined(p),
               child: KeepAllText(l10n.saveAsPdf),
@@ -422,7 +454,7 @@ class _PrintDialogState extends State<PrintDialog> {
               message: _printer == null && !loading ? l10n.noPrinterPrint : '',
               child: FilledButton(
                 key: const Key('print-confirm'),
-                autofocus: true,
+                focusNode: _printFocus,
                 onPressed: _busy || _printer == null ? null : _print,
                 style: AppButtons.filled(p),
                 child: KeepAllText(l10n.print),

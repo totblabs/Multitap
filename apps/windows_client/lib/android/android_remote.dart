@@ -1229,7 +1229,7 @@ class _AndroidRemoteViewState extends State<AndroidRemoteView>
             !androidReconnectRefusalFinal(error)) {
           // Still offline (or the old connection not released yet, or the
           // Host not back): the next attempt follows, within the budget.
-          _lastReconnectFailure = failure;
+          _lastReconnectFailure = androidReconnectAnswer(error);
           if (_hostUpdate && asked && updateWait != null) {
             // The update is over and something else refuses the connection
             // (somebody else was faster): the ordinary tries from now.
@@ -1478,6 +1478,8 @@ class _AndroidRemoteViewState extends State<AndroidRemoteView>
   int _reconnectAttempts = 0;
   Timer? _reconnectTimer;
   RemoteSession? _endedSession;
+
+  /// What the last try was told; null when it did not reach the server.
   SessionFailure? _lastReconnectFailure;
 
   /// The wait is for the network (the broker was not reached), and a newly
@@ -1581,6 +1583,9 @@ class _AndroidRemoteViewState extends State<AndroidRemoteView>
     _offlineWait = !session.endedByHostLoss && !restarting && !updating;
     _hostLossWait =
         session.endedByHostLoss && !restarting && !updating && !serverRestart;
+    _lastReconnectFailure = session.endedByHostLoss
+        ? SessionFailure.ended('host_disconnected')
+        : null;
     if (!_reconnecting) _earlyRetry = true;
     if (_reconnectSince == null) {
       _waitClock
@@ -1686,8 +1691,8 @@ class _AndroidRemoteViewState extends State<AndroidRemoteView>
           ? SessionFailure.ended('host_update').message
           : restart
           ? l10n.desktopWasntReadyWithin3
-          : failure?.code == 'desktop_busy'
-          ? _takeoverFailureMessage(failure!)
+          : failure != null
+          ? _takeoverFailureMessage(failure)
           : l10n.connectionEndedCouldntReconnectCheck;
       _canRetry = true;
       _canTakeover =

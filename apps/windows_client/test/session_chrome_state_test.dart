@@ -10,7 +10,9 @@ import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:multitap_client/data/broker_api.dart';
 import 'package:multitap_client/data/clipboard_session.dart';
+import 'package:multitap_client/data/launcher_memory.dart';
 import 'package:multitap_client/data/remote_session.dart';
+import 'package:multitap_client/data/session_guide_memory.dart';
 import 'package:multitap_client/data/session_windows.dart';
 import 'package:multitap_client/data/track_stream.dart';
 import 'package:multitap_client/models/session_display_mode.dart';
@@ -202,6 +204,8 @@ Future<void> _mount(
   Future<RemoteSession> Function(StreamOptions options)? onReconnect,
   SessionWindowActions? windowActions,
   ValueChanged<SessionDisplayMode>? onDisplayMode,
+  LauncherMemory? memory,
+  String? account,
 }) async {
   tester.view.devicePixelRatio = 1;
   tester.view.physicalSize = size;
@@ -224,6 +228,8 @@ Future<void> _mount(
         load: () async => stream.session,
         onReconnect: onReconnect,
         windowActions: windowActions,
+        pointerMemory: memory,
+        guideAccountKey: account,
       ),
     ),
   );
@@ -730,6 +736,75 @@ void main() {
         expect(tester.takeException(), isNull);
       } finally {
         await _unmount(tester, [stream]);
+      }
+    },
+  );
+
+  testWidgets(
+    '툴바 열어 두기 and the place of the handle are there again at the next connection of the same account',
+    (tester) async {
+      final memory = SessionLauncherMemory();
+      String account(String id) =>
+          sessionGuideAccountKey(Uri.parse('https://fixture.invalid'), id)!;
+      final streams = <_Stream>[];
+      // Each connection is a window of its own; the one before it is closed.
+      Future<void> connect(String id) async {
+        final stream = _Stream(viewport: false, id: 'bar-${streams.length}');
+        streams.add(stream);
+        await tester.pumpWidget(const SizedBox.shrink());
+        await _mount(
+          tester,
+          stream,
+          mode: SessionDisplayMode.windowed,
+          memory: memory,
+          account: account(id),
+        );
+        await stream.firstFrame(tester);
+      }
+
+      double place() => tester.getCenter(find.byKey(_handle)).dx;
+      Future<void> fold() async {
+        await tester.tap(find.byKey(const Key('session-toolbar-fold')));
+        await tester.pump();
+      }
+
+      try {
+        // Nothing kept yet: folded, in the middle.
+        await connect('one');
+        expect(find.byKey(_bar), findsNothing);
+        expect(place(), 400);
+        await tester.drag(find.byKey(_handle), const Offset(-120, 0));
+        await tester.pump();
+        final moved = place();
+        expect(moved, lessThan(320));
+
+        await connect('one');
+        expect(find.byKey(_bar), findsNothing);
+        expect(place(), moved);
+        await _openBar(tester);
+        await _togglePin(tester, pinned: true);
+
+        await connect('one');
+        expect(find.byKey(_bar), findsOneWidget, reason: 'Kept open.');
+        // Folded for a look at what lies under it, it is open next time.
+        await fold();
+        expect(place(), moved);
+
+        await connect('one');
+        expect(find.byKey(_bar), findsOneWidget);
+        await _togglePin(tester, pinned: false);
+
+        await connect('one');
+        expect(find.byKey(_bar), findsNothing);
+        expect(place(), moved);
+
+        // Another account on the same PC has its own.
+        await connect('two');
+        expect(find.byKey(_bar), findsNothing);
+        expect(place(), 400);
+        expect(tester.takeException(), isNull);
+      } finally {
+        await _unmount(tester, streams);
       }
     },
   );

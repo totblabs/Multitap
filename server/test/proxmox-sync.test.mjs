@@ -88,6 +88,46 @@ test('Failed/malformed scoped observations preserve data and never infer VM dele
   assert.deepEqual((await f.call('/inventory')).body.desktops.map(d => d.id), ['pve-710']);
 });
 
+test('Opening pages records a check of Proxmox only when it found something else than the last one', async t => {
+  let answer = 'ok', expiresAt = '2030-01-01T00:00:00.000Z';
+  const powerErrors = { missing: 'proxmox_request_failed', certificate: 'proxmox_certificate_error' };
+  const f = await fixture(t, {
+    inventory: async (_config, { targets }) => {
+      if (answer instanceof Error) throw answer;
+      return targets.map(target => answer === 'certificate' || answer === 'missing' && target.vmid === 711
+        ? { ...target, status: 'unknown', powerError: powerErrors[answer] }
+        : { node: target.node, vmid: target.vmid, machineUuid: target.expectedUuid, name: 'Windows', status: 'running' });
+    },
+    tokenStatus: async () => ({ tokenExpiresAt: expiresAt, accountExpiresAt: null, accountExpiryKnown: true, expiresAt }),
+  });
+  f.store.syncProxmox([vm(710), vm(711)], 'fixture-seed-only'); enrollFixtureHosts(f.store, ['pve-710', 'pve-711']);
+  // What the console asks each time 데스크톱, a user or the Proxmox page is opened (admin/app.js syncProxmox); the rows it left.
+  const visit = async () => {
+    const last = f.store.db.prepare('SELECT max(id) AS id FROM audit_events').get().id;
+    await f.call('/proxmox/sync', 'POST', {}); await f.call('/proxmox/status');
+    return f.store.db.prepare('SELECT event,subject FROM audit_events WHERE id>? ORDER BY id').all(last).map(row => `${row.event} ${row.subject}`);
+  };
+  assert.deepEqual(await visit(), ['registered_hosts_refreshed 2:0', 'integration_updated proxmox_token_status']);
+  // The times of the last check still move on, with nothing to record.
+  const old = '2026-01-01T00:00:00.000Z', kept = key => JSON.parse(f.store.setting(key));
+  f.store.keepSetting('proxmox_sync', JSON.stringify({ ...kept('proxmox_sync'), checkedAt: old }));
+  f.store.keepSetting('proxmox_token_status', JSON.stringify({ ...kept('proxmox_token_status'), expiryCheckedAt: old }));
+  for (let index = 0; index < 5; index++) assert.deepEqual(await visit(), []);
+  assert.ok(kept('proxmox_sync').checkedAt > old); assert.ok(kept('proxmox_token_status').expiryCheckedAt > old);
+
+  const changes = async (value, rows) => { answer = value; assert.deepEqual(await visit(), rows); assert.deepEqual(await visit(), [], 'the same answer again'); };
+  await changes('missing', ['registered_hosts_refreshed 2:1']);
+  await changes('ok', ['registered_hosts_refreshed 2:0']);
+  // A refused certificate is one finding (the connection's), not a check that worked and one that did not.
+  await changes('certificate', ['registered_hosts_refreshed 2:2:proxmox_certificate_error']);
+  assert.equal((await f.call('/inventory')).body.proxmox.state, 'error');
+  await changes('ok', ['registered_hosts_refreshed 2:0']);
+  await changes(new HttpError(502, 'proxmox_unreachable'), ['registered_hosts_refreshed 2:0:proxmox_unreachable']);
+  await changes('ok', ['registered_hosts_refreshed 2:0']);
+  expiresAt = '2031-01-01T00:00:00.000Z';
+  await changes('ok', ['integration_updated proxmox_token_status']);
+});
+
 test('A changed connection configuration cannot commit a pending inventory result', async t => {
   let begin, finish;
   const started = new Promise(resolve => { begin = resolve; });

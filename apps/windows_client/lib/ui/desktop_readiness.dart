@@ -3,6 +3,7 @@ import '../models/host_update.dart';
 import '../models/stream_preparation.dart';
 import '../l10n/l10n.dart';
 import 'display_moment.dart';
+import 'power_failure.dart';
 
 /// What a launcher tile shows first. Derived only from broker fields the
 /// client already has; nothing here is a measurement or an estimate.
@@ -56,9 +57,15 @@ class DesktopReadiness {
     this.hostUpdating = false,
     this.hostMissing = false,
     this.samePc = false,
+    this.powerFailure,
   });
 
   final TilePhase phase;
+
+  /// This account's last power action did not work and the desktop is still as
+  /// that left it: an off or ready desktop says so in its [detail], any other
+  /// one only in the power row of [checks].
+  final PowerFailure? powerFailure;
 
   /// This desktop's Host runs on the PC this app runs on
   /// ([DesktopMachine.samePc]): no connection starts from here, and the main
@@ -222,6 +229,7 @@ class DesktopReadiness {
         !preview && !m.isReady && consoleRecovery && m.canRecoverConsole;
     final ready =
         (preview && m.status == MachineStatus.ready) || m.isReady || console;
+    final failure = PowerFailure.of(m);
 
     ReadinessCheck power() {
       if (m.powerBusy) {
@@ -229,6 +237,14 @@ class DesktopReadiness {
           l10n.power,
           CheckState.unknown,
           l10n.checkedAfterPowerActionFinishes,
+        );
+      }
+      if (failure != null) {
+        return ReadinessCheck(
+          l10n.power,
+          CheckState.warn,
+          failure.reason,
+          action: m.canStart ? ReadinessAction.start : null,
         );
       }
       if (running) {
@@ -470,6 +486,7 @@ class DesktopReadiness {
       hostUpdating: hostUpdating,
       hostMissing: hostMissing,
       samePc: samePc,
+      powerFailure: failure,
     );
 
     if (preview && ready) {
@@ -519,7 +536,12 @@ class DesktopReadiness {
               l10n.takeOverWindowsScreenConnect,
               l10n.bringsWindowsScreenUsedRdp,
             )
-          : make(TilePhase.ready, l10n.running, l10n.readyConnect, l10n.serverSaysYouCanConnect);
+          : make(
+              TilePhase.ready,
+              l10n.running,
+              l10n.readyConnect,
+              failure?.headline ?? l10n.serverSaysYouCanConnect,
+            );
     }
     if (stopped) {
       return make(
@@ -527,7 +549,7 @@ class DesktopReadiness {
         l10n.off,
         l10n.off4,
         // One short sentence: the second was cut on narrow cards.
-        l10n.pressStartStartDesktop,
+        failure?.headline ?? l10n.pressStartStartDesktop,
       );
     }
     if (paused) {

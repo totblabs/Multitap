@@ -210,11 +210,11 @@ async function saveProxmox(ctx, input) {
     await ctx.api('/proxmox', 'PUT', input); action.check(); saved = true;
     ctx.state.pveLoaded = false; ctx.state.pveError = '';
     const inventory = await ctx.api('/inventory'); action.check(); ctx.state.data = inventory;
-    const result = await ctx.syncProxmox({ notify: false }); action.check();
+    const result = await ctx.syncProxmox(); action.check();
     if (ctx.state.pveError) throw new Error(ctx.state.pveError);
     const count = result?.unavailableCount ?? ctx.state.data?.proxmox?.unavailableCount;
-    if (Number.isSafeInteger(count) && count > 0) ctx.notice(t('system.66', { count }), true);
-    else ctx.notice(count === 0 ? t('system.67') : t('system.68'));
+    // The check names the VMs it could not read by itself.
+    if (!(Number.isSafeInteger(count) && count > 0)) ctx.notice(count === 0 ? t('system.67') : t('system.68'));
   } catch (error) {
     action.check();
     if (saved) throw new Error(t('system.69') + error.message);

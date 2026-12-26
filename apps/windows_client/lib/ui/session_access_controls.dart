@@ -14,6 +14,11 @@ String _countdown(Duration value) {
   return '$minutes:${(seconds % 60).toString().padLeft(2, '0')}';
 }
 
+int _minutes(Duration value) {
+  final minutes = (value.inMilliseconds + 59999) ~/ 60000;
+  return minutes < 1 ? 1 : minutes;
+}
+
 /// Displays the controller's deadline; never creates activity or a timer.
 class SessionIdleBadge extends StatelessWidget {
   const SessionIdleBadge({
@@ -46,6 +51,7 @@ class SessionIdleBadge extends StatelessWidget {
       final known = activity.idleSupported;
       final off = known && !activity.idleEnabled;
       final warning = left != null && left <= const Duration(minutes: 1);
+      final running = known && !off && left != null;
       final full = !known || (!off && left == null)
           ? l10n.checkingAutoSignOut
           : off
@@ -64,8 +70,12 @@ class SessionIdleBadge extends StatelessWidget {
             ? l10n.youStaySignedWithoutInput
             : l10n.signsYouOutMultitapWhen,
         child: Semantics(
-          label: full,
-          // A changing second must not interrupt a screen reader every second.
+          // Whole minutes for a screen reader: "29:32" is read like a time of
+          // day, and with a label that changes every second Android never
+          // finds the screen at rest (nothing there can be read then).
+          label: running
+              ? l10n.autoSignOutMinutes('${_minutes(left)}')
+              : full,
           liveRegion: false,
           child: ExcludeSemantics(
             child: Container(

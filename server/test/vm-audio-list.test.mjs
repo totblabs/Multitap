@@ -65,6 +65,25 @@ test('the state follows what Proxmox shows (an audio device added there is pendi
   assert.equal(f.proxmox.reads.every(([, kind]) => ['effective', 'current'].includes(kind)), true, 'config reads only');
 });
 
+test('a VM whose config cannot be read is asked again after a minute, not at every look of an open list, and holds no other VM', async () => {
+  const f = unitFixture(), read = f.proxmox.vmConfig, asked = [];
+  let gone = new Set([149]);
+  f.proxmox.vmConfig = async (config, node, vmid, options) => { asked.push(vmid); if (gone.has(vmid)) throw new Error('proxmox_request_failed'); return read(config, node, vmid, options); };
+  // An open list looks once a second.
+  for (let second = 0; second < 60; second++) { await f.control.refreshStale(); f.tick(1000); }
+  assert.deepEqual(asked, [149, 150, 150]); assert.equal(f.control.listView('pve-149', f.viewer), undefined, 'unknown stays unknown');
+  await f.control.refreshStale(); assert.deepEqual(asked, [149, 150, 150, 149]);
+  // One VM a run: the one that fails does not take the turn of the other every time.
+  gone = new Set(); f.tick(600000); asked.length = 0; gone.add(149);
+  await f.control.refreshStale({ limit: 1 }); f.tick(1000); await f.control.refreshStale({ limit: 1 });
+  assert.deepEqual(asked, [149, 150]);
+  // A power action asks sooner, every five seconds. A read that works ends it.
+  f.control.markDue('pve-149'); asked.length = 0;
+  for (let second = 0; second < 9; second++) { f.tick(1000); await f.control.refreshStale(); }
+  assert.deepEqual(asked, [149, 149]);
+  gone = new Set(); f.tick(5000); await f.control.refreshStale(); assert.deepEqual(f.control.listView('pve-149', f.viewer), { state: 'absent', canAdd: false });
+});
+
 test('the admin inventory sync seeds the states from the configs it already read', async () => {
   const f = unitFixture();
   await f.control.observeInventory({}, [{ vmid: 149, node: 'fixture', audioConfig: { digest: 'a'.repeat(40) } }, { vmid: 150, node: 'fixture', audioConfig: f.proxmox.configs[150].effective }, { vmid: 151, node: 'fixture', audioConfig: {} }]);

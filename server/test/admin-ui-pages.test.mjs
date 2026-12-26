@@ -429,7 +429,7 @@ test('기록 › 문제 찾기 shows failures first and, under 전체, audit, cl
   f.change(content.querySelector('[data-focus=admin-routine]'), false); lookUp();
   assert.deepEqual(titles(), ['VM 전원 요청 실패', '클립보드 권한 변경', 'Host 업데이트 실패']);
   assert.equal(content.querySelector('.result-bar strong').textContent, '3건');
-  f.change(content.querySelector('[data-focus=admin-routine]'), true); lookUp();
+  f.change(content.querySelector('[data-focus=admin-routine]'), true); lookUp(); await f.settle();
   assert.deepEqual(titles(), ['VM 전원 요청 실패', 'Proxmox VM 동기화', '클립보드 권한 변경', 'Host 업데이트 실패']);
   const adminSearch = content.querySelector('[data-focus=admin-search]');
   adminSearch.value = 'hash_mismatch'; adminSearch.dispatchEvent(new f.window.Event('input')); lookUp();

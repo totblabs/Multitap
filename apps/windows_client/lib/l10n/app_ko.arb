@@ -1344,8 +1344,6 @@
   "@shortcuts": {},
   "backRemoteScreen": "원격 화면으로",
   "@backRemoteScreen": {},
-  "installPermissionConfirmedTapDownload": "설치 허용을 확인했어요. ‘받고 설치’를 누르세요.",
-  "@installPermissionConfirmedTapDownload": {},
   "couldntCheckInstallPermissionDownload": "설치 권한이나 다운로드 위치를 확인하지 못했어요. 다시 시도해 주세요.",
   "@couldntCheckInstallPermissionDownload": {},
   "couldntOpenAndroidSettingsAllow": "Android 설정을 열지 못했어요. 설정 → 앱 → Multitap에서 직접 허용해 주세요.",
@@ -1372,8 +1370,6 @@
   "@tapUpdateAndroidInstallerOpen": {},
   "later": "나중에",
   "@later": {},
-  "downloadInstall": "받고 설치",
-  "@downloadInstall": {},
   "newVersion3": "새 버전 {version}",
   "@newVersion3": {
     "placeholders": {
@@ -4254,6 +4250,16 @@
   "@serverSaysYouCanConnect": {},
   "pressStartStartDesktop": "‘켜기’를 누르면 데스크톱이 켜져요.",
   "@pressStartStartDesktop": {},
+  "powerStartFailed": "켜지 못했어요",
+  "@powerStartFailed": {},
+  "powerShutdownFailed": "종료하지 못했어요",
+  "@powerShutdownFailed": {},
+  "powerRestartFailed": "다시 시작하지 못했어요",
+  "@powerRestartFailed": {},
+  "powerStopFailed": "정지하지 못했어요",
+  "@powerStopFailed": {},
+  "tellAdministratorIfItKeeps": "계속되면 관리자에게 알려 주세요.",
+  "@tellAdministratorIfItKeeps": {},
   "paused": "일시 중지",
   "@paused": {},
   "desktopPaused": "데스크톱이 일시 중지돼 있어요",
@@ -7162,6 +7168,13 @@
   "@autoSignOut": {
     "placeholders": {
       "left": {}
+    }
+  },
+  "autoSignOutMinutes": "자동 로그아웃까지 {minutes}분",
+  "@autoSignOutMinutes": {
+    "description": "Read by a screen reader in place of the running time.",
+    "placeholders": {
+      "minutes": {}
     }
   },
   "youStaySignedWithoutInput": "입력이 없어도 로그아웃하지 않아요. 다른 곳에서 로그인하거나 로그인이 만료되면 로그아웃돼요.",

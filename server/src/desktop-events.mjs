@@ -54,8 +54,8 @@ function resourceMap(desktops) {
   return map;
 }
 export class DesktopEvents {
-  constructor({store,publicOrigin,snapshot,refresh,tickMs=1000,authorizationMs=250,heartbeatMs=10000,refreshTimeoutMs=9000,maxClients=500,maxQueue=16384,now=Date.now}) {
-    Object.assign(this,{store,publicOrigin,snapshot,refresh,refreshTimeoutMs,maxClients:Math.min(500,maxClients),maxQueue,now});
+  constructor({store,publicOrigin,snapshot,refresh,tickMs=1000,authorizationMs=250,heartbeatMs=10000,refreshTimeoutMs=9000,redialMs=700,maxClients=500,maxQueue=16384,now=Date.now}) {
+    Object.assign(this,{store,publicOrigin,snapshot,refresh,refreshTimeoutMs,redialMs,maxClients:Math.min(500,maxClients),maxQueue,now});
     this.clients=new Map();this.catalogRevision=0;this.noticesRevision=0;this.closed=false;this.ticking=false;this.scheduled=false;
     this.wss=new WebSocketServer({noServer:true,maxPayload:1024,maxFragments:16,perMessageDeflate:false,closeTimeout:1000});
     this.timer=setInterval(()=>this.notify(),tickMs);this.timer.unref();
@@ -75,10 +75,15 @@ export class DesktopEvents {
     const hash=token?tokenHash(token):null,user=hash?this.identity(hash):null;
     if(!user){reject(401,'Unauthorized');return true;}
     if(this.closed){reject(503,'Unavailable');return true;}
-    if(this.clients.has(hash)){reject(409,'Conflict');return true;}
+    const held=this.clients.get(hash);
+    if(held) {
+      if(held.asked)reject(409,'Conflict');
+      else this.ask(held,socket,()=>reject(409,'Conflict'),()=>this.upgrade(req,socket,head,url,reject));
+      return true;
+    }
     if(this.wss.clients.size>=this.maxClients){reject(503,'Unavailable');return true;}
     this.wss.handleUpgrade(req,socket,head,ws=>{
-      const entry={ws,hash,userId:user.id,live:liveFeatures(req.headers['x-totb-live']),sentResources:new Map(),resourcesRevision:0,fingerprint:null,revision:0,alive:true,createdAt:this.now(),windowStart:this.now(),controls:0};
+      const entry={ws,hash,userId:user.id,live:liveFeatures(req.headers['x-totb-live']),sentResources:new Map(),resourcesRevision:0,fingerprint:null,revision:0,alive:true,asked:false,createdAt:this.now(),windowStart:this.now(),controls:0};
       this.clients.set(hash,entry);
       const cleanup=()=>{if(this.clients.get(hash)===entry)this.clients.delete(hash);};
       ws.on('close',cleanup);ws.on('error',cleanup);
@@ -88,6 +93,24 @@ export class DesktopEvents {
       this.notify();
     });
     return true;
+  }
+  // A sign-in has one channel, its app's (the app's session windows open none).
+  // After a change of network the app dials again while the broker still holds
+  // the earlier channel: a path that broke says nothing, and the heartbeat needs
+  // 10 to 20 s to notice. Until then every dial was refused, and the app's next
+  // one comes up to 15 s later. So a dial makes the broker ask the held channel
+  // at once, and waits for the answer. A channel that answers stays, and the dial
+  // is refused as before: two programs with one sign-in never push each other
+  // out. One that stays silent for redialMs, the time a Host's channel has
+  // (host-redial-v1, relay.mjs), is cut off, not closed with a reason: 1008 would
+  // sign the app out. Once it is gone the dial starts over, with every check.
+  ask(held,socket,stays,gone) {
+    held.asked=true;
+    const lost=()=>socket.destroy(),silent=setTimeout(()=>held.ws.terminate(),this.redialMs);silent.unref();
+    const settle=next=>{held.asked=false;clearTimeout(silent);held.ws.off('pong',answered);held.ws.off('close',ended);socket.off('error',lost);next();};
+    const answered=()=>settle(stays),ended=()=>settle(gone);
+    held.ws.on('pong',answered);held.ws.on('close',ended);socket.on('error',lost);
+    held.ws.ping();
   }
   revalidate() {
     if(this.closed)return;

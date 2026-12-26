@@ -16,6 +16,7 @@ import 'launcher_scenes.dart';
 import '../models/desktop_machine.dart';
 import 'app_progress.dart';
 import 'app_theme.dart';
+import 'app_toast.dart' show noticeBar;
 import 'components.dart';
 import 'session_preview.dart';
 import 'app_info_dialog.dart';
@@ -618,12 +619,10 @@ class _WorkspaceShellState extends State<WorkspaceShell> {
     } catch (error) {
       if (messenger.mounted) {
         messenger.showSnackBar(
-          SnackBar(
-            content: KeepAllText(
-              error is BrokerException && error.status == 404
-                  ? l10n.desktopNoLongerAssignedYou
-                  : l10n.couldntChangeFavoritesTryAgain,
-            ),
+          noticeBar(
+            error is BrokerException && error.status == 404
+                ? l10n.desktopNoLongerAssignedYou
+                : l10n.couldntChangeFavoritesTryAgain,
           ),
         );
       }
@@ -667,7 +666,7 @@ class _WorkspaceShellState extends State<WorkspaceShell> {
     if (messenger.mounted) {
       messenger
         ..hideCurrentSnackBar()
-        ..showSnackBar(SnackBar(content: KeepAllText(message)));
+        ..showSnackBar(noticeBar(message));
     }
   }
 
@@ -755,9 +754,9 @@ class _WorkspaceShellState extends State<WorkspaceShell> {
 
   void _groupFailed(Object error) {
     if (!mounted) return;
-    ScaffoldMessenger.of(context).showSnackBar(
-      SnackBar(content: KeepAllText(desktopGroupFailureText(error))),
-    );
+    ScaffoldMessenger.of(
+      context,
+    ).showSnackBar(noticeBar(desktopGroupFailureText(error)));
   }
 
   /// Puts [machine] in [group] (null: in none); the card moves at once and
@@ -774,9 +773,7 @@ class _WorkspaceShellState extends State<WorkspaceShell> {
       await send(machine.id, group);
     } catch (error) {
       if (messenger.mounted) {
-        messenger.showSnackBar(
-          SnackBar(content: KeepAllText(desktopGroupFailureText(error))),
-        );
+        messenger.showSnackBar(noticeBar(desktopGroupFailureText(error)));
       }
     } finally {
       if (mounted) {
@@ -853,7 +850,7 @@ class _WorkspaceShellState extends State<WorkspaceShell> {
     if (!mounted) return;
     void say(String text) => ScaffoldMessenger.maybeOf(
       context,
-    )?.showSnackBar(SnackBar(content: KeepAllText(text)));
+    )?.showSnackBar(noticeBar(text));
     // The question about this very desktop is on screen already.
     if (_streamConnectPromptFor == desktopId) return;
     if (_confirming ||
@@ -1382,13 +1379,9 @@ class _WorkspaceShellState extends State<WorkspaceShell> {
         _flows.removeWhere((id, flow) => _waitsForPerson(id, flow));
       });
       if (expired.isNotEmpty) {
-        ScaffoldMessenger.maybeOf(context)?.showSnackBar(
-          SnackBar(
-            content: KeepAllText(
-              l10n.autoConnectStoppedBecauseConnection,
-            ),
-          ),
-        );
+        ScaffoldMessenger.maybeOf(
+          context,
+        )?.showSnackBar(noticeBar(l10n.autoConnectStoppedBecauseConnection));
       }
       _syncTicker();
     });
@@ -1454,19 +1447,17 @@ class _WorkspaceShellState extends State<WorkspaceShell> {
         () => open(current),
       );
       if (mounted && result?.opened == false) {
-        ScaffoldMessenger.of(context).showSnackBar(
-          SnackBar(
-            content: Text(l10n.broughtDesktopsOpenWindowFront),
-          ),
-        );
+        ScaffoldMessenger.of(
+          context,
+        ).showSnackBar(noticeBar(l10n.broughtDesktopsOpenWindowFront));
       }
     } catch (error) {
       if (mounted) {
         ScaffoldMessenger.of(context).showSnackBar(
-          SnackBar(
-            content: Text(
-              error is BrokerException ? error.message : l10n.couldntOpenConsoleWindow,
-            ),
+          noticeBar(
+            error is BrokerException
+                ? error.message
+                : l10n.couldntOpenConsoleWindow,
           ),
         );
       }
@@ -1510,9 +1501,9 @@ class _WorkspaceShellState extends State<WorkspaceShell> {
 
     if (!eligible(current)) {
       widget.onConnectRefused?.call(current.id, 4);
-      ScaffoldMessenger.maybeOf(context)?.showSnackBar(
-        SnackBar(content: KeepAllText(l10n.connectionReadinessChangedCheckList)),
-      );
+      ScaffoldMessenger.maybeOf(
+        context,
+      )?.showSnackBar(noticeBar(l10n.connectionReadinessChangedCheckList));
       return;
     }
     if (widget.isDemo) {
@@ -1592,7 +1583,7 @@ class _WorkspaceShellState extends State<WorkspaceShell> {
       leaveNoneBehind();
       widget.onConnectRefused?.call(current.id, 4);
       messenger?.showSnackBar(
-        SnackBar(content: KeepAllText(l10n.connectionReadinessChangedCheckList)),
+        noticeBar(l10n.connectionReadinessChangedCheckList),
       );
       return;
     }
@@ -1651,10 +1642,10 @@ class _WorkspaceShellState extends State<WorkspaceShell> {
     } catch (error) {
       if (mounted) {
         ScaffoldMessenger.of(context).showSnackBar(
-          SnackBar(
-            content: KeepAllText(
-              error is BrokerException ? error.message : l10n.couldntEndConsoleConnection,
-            ),
+          noticeBar(
+            error is BrokerException
+                ? error.message
+                : l10n.couldntEndConsoleConnection,
           ),
         );
       }
@@ -1700,9 +1691,9 @@ class _WorkspaceShellState extends State<WorkspaceShell> {
     if (_flows.remove(id) == null) return;
     setState(() {});
     _syncTicker();
-    ScaffoldMessenger.of(context).showSnackBar(
-      SnackBar(content: KeepAllText(l10n.autoConnectCanceled)),
-    );
+    ScaffoldMessenger.of(
+      context,
+    ).showSnackBar(noticeBar(l10n.autoConnectCanceled));
   }
 
   /// Ends a wait without a word: what ended it says why itself.
@@ -1798,12 +1789,10 @@ class _WorkspaceShellState extends State<WorkspaceShell> {
     } catch (error) {
       if (mounted) {
         ScaffoldMessenger.of(context).showSnackBar(
-          SnackBar(
-            content: KeepAllText(
-              error is BrokerException
-                  ? error.message
-                  : l10n.couldntOpenRemoteWindowTry,
-            ),
+          noticeBar(
+            error is BrokerException
+                ? error.message
+                : l10n.couldntOpenRemoteWindowTry,
           ),
         );
       }
@@ -1884,15 +1873,13 @@ class _WorkspaceShellState extends State<WorkspaceShell> {
       }
       if (messenger.mounted) {
         messenger.showSnackBar(
-          SnackBar(
-            content: KeepAllText(
-              pc && action == 'start'
-                  ? l10n.localPc4(machine.name)
-                  // Accepted is not done: Windows still closes its apps.
-                  : pc
-                  ? l10n.windowsReceivedRequest(machine.name, label)
-                  : l10n.finished(machine.name, label),
-            ),
+          noticeBar(
+            pc && action == 'start'
+                ? l10n.localPc4(machine.name)
+                // Accepted is not done: Windows still closes its apps.
+                : pc
+                ? l10n.windowsReceivedRequest(machine.name, label)
+                : l10n.finished(machine.name, label),
           ),
         );
       }
@@ -1919,7 +1906,7 @@ class _WorkspaceShellState extends State<WorkspaceShell> {
           // Runtime text of another error is not a message for a person.
           : l10n.couldntProcessRequestTryAgain3(label);
       if (messenger.mounted) {
-        messenger.showSnackBar(SnackBar(content: KeepAllText(message)));
+        messenger.showSnackBar(noticeBar(message));
       }
     }
   }
@@ -1964,24 +1951,20 @@ class _WorkspaceShellState extends State<WorkspaceShell> {
       );
       if (messenger.mounted) {
         messenger.showSnackBar(
-          SnackBar(
-            content: KeepAllText(
-              update.sessionActive && choice == HostUpdateChoice.update
-                  ? l10n.hostUpdateStartsWhenConnection(machine.name, '${update.latestVersion}')
-                  : l10n.hostUpdateRequested(machine.name, '${update.latestVersion}'),
-            ),
+          noticeBar(
+            update.sessionActive && choice == HostUpdateChoice.update
+                ? l10n.hostUpdateStartsWhenConnection(machine.name, '${update.latestVersion}')
+                : l10n.hostUpdateRequested(machine.name, '${update.latestVersion}'),
           ),
         );
       }
     } catch (error) {
       if (messenger.mounted) {
         messenger.showSnackBar(
-          SnackBar(
-            content: KeepAllText(
-              error is BrokerException
-                  ? error.toString()
-                  : l10n.couldntRequestHostUpdateTry,
-            ),
+          noticeBar(
+            error is BrokerException
+                ? error.toString()
+                : l10n.couldntRequestHostUpdateTry,
           ),
         );
       }
@@ -2015,13 +1998,9 @@ class _WorkspaceShellState extends State<WorkspaceShell> {
         (widget.localMonitors != 2 ||
             !target.independentDisplayStreaming ||
             (widget.onOpenWindow == null && widget.onConnectTracks == null))) {
-      ScaffoldMessenger.of(context).showSnackBar(
-        SnackBar(
-          content: KeepAllText(
-            l10n.allMonitorsWorksOnlyWhen,
-          ),
-        ),
-      );
+      ScaffoldMessenger.of(
+        context,
+      ).showSnackBar(noticeBar(l10n.allMonitorsWorksOnlyWhen));
       return;
     }
     if (!isDemo) _remember(target, mode);

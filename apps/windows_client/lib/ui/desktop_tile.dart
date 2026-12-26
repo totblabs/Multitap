@@ -1018,6 +1018,7 @@ class DesktopStatusArea extends StatelessWidget {
           detailOverride ??
           (r.phase == TilePhase.ready && !preview && !r.console
               ? machine.use.labelFor(machine.useAccount) ??
+                    r.powerFailure?.headline ??
                     (mode == null
                         ? r.detail
                         : l10n.defaultStreaming(streamModeLabel(mode!)))
@@ -1051,7 +1052,11 @@ class DesktopStatusArea extends StatelessWidget {
         : working != null
         ? p.amberInk
         : !hostUpdateLine
-        ? (warn ? p.ink.withValues(alpha: .85) : p.muted)
+        ? (warn
+              ? p.ink.withValues(alpha: .85)
+              : detail == r.powerFailure?.headline
+              ? p.warn
+              : p.muted)
         : machine.hostUpdate.failed
         ? p.red
         : machine.hostUpdate.completed
@@ -1059,8 +1064,8 @@ class DesktopStatusArea extends StatelessWidget {
         : p.amberInk;
     final hasDetails =
         progress == null &&
-        r.phase != TilePhase.ready &&
-        r.phase != TilePhase.off &&
+        (r.powerFailure != null ||
+            r.phase != TilePhase.ready && r.phase != TilePhase.off) &&
         onDetails != null;
     final detailsLabel = Padding(
       padding: const EdgeInsets.symmetric(horizontal: 6, vertical: 2),
@@ -2277,6 +2282,11 @@ class _DesktopRowState extends State<DesktopRow> {
     final hot = _hovered || _focused || _menu.isOpen;
     final phase = progress == null ? r.phase : TilePhase.power;
     final working = progress == null ? a.working : null;
+    // An off or ready one says it here, the others only in 자세히.
+    final failed =
+        progress == null &&
+        r.powerFailure != null &&
+        (phase == TilePhase.ready || phase == TilePhase.off);
     final headline = progress != null
         ? '${progress.waiting} · ${progress.clock}'
         : r.phase == TilePhase.ready && !r.console
@@ -2299,7 +2309,8 @@ class _DesktopRowState extends State<DesktopRow> {
       headline,
       if (uptime != null) uptimeText(uptime),
       if (!r.hostUpdating && !r.hostMissing) ?m.hostUpdate.tileStatus(),
-      if (!dense && r.phase != TilePhase.ready && progress == null) r.detail,
+      if (!dense && progress == null)
+        ?(r.phase == TilePhase.ready ? r.powerFailure?.headline : r.detail),
     ].join(' · ');
     final info = Column(
       mainAxisSize: MainAxisSize.min,
@@ -2349,13 +2360,15 @@ class _DesktopRowState extends State<DesktopRow> {
                   overflow: TextOverflow.ellipsis,
                   style: uiText(
                     size: 12,
-                    color: phase == TilePhase.attention ? p.warn : p.muted,
+                    color: phase == TilePhase.attention || failed
+                        ? p.warn
+                        : p.muted,
                   ),
                 ),
               ),
             ),
-            if (phase != TilePhase.ready &&
-                phase != TilePhase.off &&
+            if ((failed ||
+                    phase != TilePhase.ready && phase != TilePhase.off) &&
                 progress == null &&
                 a.details != null)
               IconButton(

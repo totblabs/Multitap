@@ -1747,10 +1747,6 @@ class AppLocalizationsKo extends AppLocalizations {
   String get backRemoteScreen => '원격 화면으로';
 
   @override
-  String get installPermissionConfirmedTapDownload =>
-      '설치 허용을 확인했어요. ‘받고 설치’를 누르세요.';
-
-  @override
   String get couldntCheckInstallPermissionDownload =>
       '설치 권한이나 다운로드 위치를 확인하지 못했어요. 다시 시도해 주세요.';
 
@@ -1787,9 +1783,6 @@ class AppLocalizationsKo extends AppLocalizations {
 
   @override
   String get later => '나중에';
-
-  @override
-  String get downloadInstall => '받고 설치';
 
   @override
   String newVersion3(Object version) {
@@ -5780,6 +5773,21 @@ class AppLocalizationsKo extends AppLocalizations {
 
   @override
   String get pressStartStartDesktop => '‘켜기’를 누르면 데스크톱이 켜져요.';
+
+  @override
+  String get powerStartFailed => '켜지 못했어요';
+
+  @override
+  String get powerShutdownFailed => '종료하지 못했어요';
+
+  @override
+  String get powerRestartFailed => '다시 시작하지 못했어요';
+
+  @override
+  String get powerStopFailed => '정지하지 못했어요';
+
+  @override
+  String get tellAdministratorIfItKeeps => '계속되면 관리자에게 알려 주세요.';
 
   @override
   String get paused => '일시 중지';
@@ -9871,6 +9879,11 @@ class AppLocalizationsKo extends AppLocalizations {
   @override
   String autoSignOut(Object left) {
     return '자동 로그아웃 $left';
+  }
+
+  @override
+  String autoSignOutMinutes(Object minutes) {
+    return '자동 로그아웃까지 $minutes분';
   }
 
   @override

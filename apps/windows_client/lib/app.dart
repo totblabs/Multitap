@@ -2223,6 +2223,7 @@ class _MultitapAppState extends State<MultitapApp> with WidgetsBindingObserver {
               action: task?.action,
               taskStatus: task?.status,
               exitStatus: task?.exitStatus,
+              taskAt: task?.checkedAt,
             ),
       ],
     );

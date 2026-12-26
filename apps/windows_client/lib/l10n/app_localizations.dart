@@ -3126,12 +3126,6 @@ abstract class AppLocalizations {
   /// **'원격 화면으로'**
   String get backRemoteScreen;
 
-  /// No description provided for @installPermissionConfirmedTapDownload.
-  ///
-  /// In ko, this message translates to:
-  /// **'설치 허용을 확인했어요. ‘받고 설치’를 누르세요.'**
-  String get installPermissionConfirmedTapDownload;
-
   /// No description provided for @couldntCheckInstallPermissionDownload.
   ///
   /// In ko, this message translates to:
@@ -3191,12 +3185,6 @@ abstract class AppLocalizations {
   /// In ko, this message translates to:
   /// **'나중에'**
   String get later;
-
-  /// No description provided for @downloadInstall.
-  ///
-  /// In ko, this message translates to:
-  /// **'받고 설치'**
-  String get downloadInstall;
 
   /// No description provided for @newVersion3.
   ///
@@ -9953,6 +9941,36 @@ abstract class AppLocalizations {
   /// In ko, this message translates to:
   /// **'‘켜기’를 누르면 데스크톱이 켜져요.'**
   String get pressStartStartDesktop;
+
+  /// No description provided for @powerStartFailed.
+  ///
+  /// In ko, this message translates to:
+  /// **'켜지 못했어요'**
+  String get powerStartFailed;
+
+  /// No description provided for @powerShutdownFailed.
+  ///
+  /// In ko, this message translates to:
+  /// **'종료하지 못했어요'**
+  String get powerShutdownFailed;
+
+  /// No description provided for @powerRestartFailed.
+  ///
+  /// In ko, this message translates to:
+  /// **'다시 시작하지 못했어요'**
+  String get powerRestartFailed;
+
+  /// No description provided for @powerStopFailed.
+  ///
+  /// In ko, this message translates to:
+  /// **'정지하지 못했어요'**
+  String get powerStopFailed;
+
+  /// No description provided for @tellAdministratorIfItKeeps.
+  ///
+  /// In ko, this message translates to:
+  /// **'계속되면 관리자에게 알려 주세요.'**
+  String get tellAdministratorIfItKeeps;
 
   /// No description provided for @paused.
   ///
@@ -17112,6 +17130,12 @@ abstract class AppLocalizations {
   /// In ko, this message translates to:
   /// **'자동 로그아웃 {left}'**
   String autoSignOut(Object left);
+
+  /// Read by a screen reader in place of the running time.
+  ///
+  /// In ko, this message translates to:
+  /// **'자동 로그아웃까지 {minutes}분'**
+  String autoSignOutMinutes(Object minutes);
 
   /// No description provided for @youStaySignedWithoutInput.
   ///

@@ -78,6 +78,11 @@ export function assignable(ctx) {
   return ctx.state.data.desktops.filter(d => registered?.has(d.id) && (localPc(d) || d.kind !== 'pc' && d.pve_available !== 0));
 }
 
+// A save names every desktop the account keeps, without those Proxmox did not have when the list was read; the server
+// keeps these as long as they are gone. One that the check under way brings back would lose its assignment, so an
+// account that has such a desktop waits for the check. Nobody else does.
+export const awaitsCheck = (ctx, username) => ctx.state.pveBusy && ctx.state.data.assignments.some(a => a.username === username && ctx.desktopById(a.desktop_id)?.pve_available === 0);
+
 // Whether the account is connected to the desktop now; null while the session list is unknown.
 export function connectedTo(ctx, username, desktopId) {
   const sessions = ctx.value('sessions')?.sessions;
@@ -99,7 +104,7 @@ function markSaved(ctx, keys) {
 // session list is unknown): a clipboard item ends that connection, a device
 // only leaves it.
 function saveSharing(ctx, entries, request, text) {
-  if (ctx.state.assignmentSaving || ctx.state.pveBusy) return;
+  if (ctx.state.assignmentSaving) return;
   entries = entries.filter(entry => !samePermissions(entry.before, entry.after));
   if (!entries.length) { ctx.render(); return; }
   const work = async () => {
@@ -108,7 +113,7 @@ function saveSharing(ctx, entries, request, text) {
     ctx.state.assignmentSaving = true; ctx.render();
     try {
       const reply = await request(entries); action.check();
-      await ctx.refresh(); action.check();
+      await ctx.refresh({ sync: false }); action.check();
       markSaved(ctx, entries.map(entry => `${entry.owner.id}:${entry.desktop.id}`));
       // A device channel newly allowed reaches a stream that is already connected with its next connection.
       ctx.notice(t('permissions.27') + text(entries) + (reply?.devicesAfterReconnect > 0 ? '\n' + t('permissions.52') : ''));
@@ -139,6 +144,7 @@ export function saveUserSharing(ctx, owner, changes) {
   let entries, current;
   try { current = requireAccountOwner(ctx, owner); entries = changes.map(({ desktop, value }) => { const before = savedPermissions(ctx, current, desktop.id); return { owner: current, desktop, before, after: keepHidden(value, before) }; }); }
   catch (error) { ctx.notice(error.message, true); return; }
+  if (awaitsCheck(ctx, current.username)) return;
   saveSharing(ctx, entries, list => {
     const changed = new Map(list.map(entry => [entry.desktop.id, entry])), available = new Set(assignable(ctx).map(d => d.id));
     const assignments = ctx.state.data.assignments.filter(a => a.username === current.username && available.has(a.desktop_id)).map(a => changed.has(a.desktop_id) ? { desktopId: a.desktop_id, ...policyOf(changed.get(a.desktop_id).after) } : { desktopId: a.desktop_id });
@@ -147,10 +153,11 @@ export function saveUserSharing(ctx, owner, changes) {
 }
 // 빼기: the account loses this desktop and the assignment's sharing with it.
 export function removeAssignment(ctx, owner, desktop) {
-  if (ctx.state.assignmentSaving || ctx.state.pveBusy) return;
+  if (ctx.state.assignmentSaving) return;
   let current;
   try { current = requireAccountOwner(ctx, owner); }
   catch (error) { ctx.notice(error.message, true); return; }
+  if (awaitsCheck(ctx, current.username)) return;
   const live = connectedTo(ctx, current.username, desktop.id);
   ctx.modal(t('permissions.37'), [
     { label: t('common.7'), value: current.username, readonly: true }, { label: t('common.5'), value: `${localPc(desktop) ? t('common.22') : `VM ${desktop.pve_vmid}`} · ${desktop.name}`, readonly: true },
@@ -163,7 +170,7 @@ export function removeAssignment(ctx, owner, desktop) {
     ctx.state.assignmentSaving = true;
     try {
       await ctx.api('/assignments/batch', 'PUT', { username: current.username, expectedAccountId: current.id, desktopIds });
-      action.check(); await ctx.refresh(); action.check();
+      action.check(); await ctx.refresh({ sync: false }); action.check();
       ctx.notice(t('permissions.40', { username: current.username, name: desktop.name }));
     } finally { if (action.current()) { ctx.state.assignmentSaving = false; if (ctx.state.user) ctx.render(); } }
   }, { save: t('common.52'), danger: true, safeFocus: true, reload: false, description: t('permissions.41') });

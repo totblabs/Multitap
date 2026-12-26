@@ -14,8 +14,8 @@ const url=new URL('../admin/js/system.js',import.meta.url);
 const source=(await readFile(url,'utf8')).replace(/from '(\.[^']+)'/g,(_,path)=>`from '${new URL(path,url).href}'`);
 const system=await import('data:text/javascript;base64,'+Buffer.from(source+'\nexport {saveProxmox};').toString('base64'));
 
-function fixture({count=0,direct=count,vmCount=3,changeSession=false}={}){
-  const notices=[],calls=[],rows=Array.from({length:vmCount},(_,i)=>({id:'pve-'+(100+i),registered:true}));
+function fixture({count=0,direct=count,vmCount=3,changeSession=false,unread=[]}={}){
+  const notices=[],calls=[],rows=Array.from({length:vmCount},(_,i)=>({id:'pve-'+(100+i),registered:true,...(unread[i]?{name:unread[i],pve_power_error:'proxmox_vm_not_found'}:{})}));
   const state={user:{id:'admin-a'},csrf:'csrf-a',pveBusy:false,pveError:'',pveLoaded:true,route:{page:'proxmox'},data:{desktops:rows,proxmox:{configured:true}}};
   const config=()=>({configured:true,state:'ok',vmCount,unavailableCount:count});
   const api=async(path,method='GET')=>{
@@ -54,6 +54,14 @@ for(const [label,count] of [['partial',1],['all',3]])test(label+' failure warns 
   assert.match(f.notices[0].text,/기존 목록.*유지/);
   assert.doesNotMatch(f.notices[0].text,/상태를 확인했어요/);
   assert.equal(f.state.data.desktops.length,3);assert.equal(f.state.pveError,'');assert.equal(f.state.pveLoaded,true);
+});
+test('the warning names the VMs it is about, five at most, after a refresh and after saving the connection',async()=>{
+  const one=fixture({count:1,unread:['회계']});await one.methods.syncProxmox();
+  assert.deepEqual(one.notices,[{text:'등록된 VM 1대의 상태를 확인하지 못했어요: 회계. 기존 목록은 유지돼요.',error:true}]);
+  const saved=fixture({count:2,unread:['회계','디자인 1']});await saved.save();
+  assert.deepEqual(saved.notices,[{text:'등록된 VM 2대의 상태를 확인하지 못했어요: 회계, 디자인 1. 기존 목록은 유지돼요.',error:true}]);
+  const many=fixture({count:7,vmCount:9,unread:['A','B','C','D','E','F','G']});await many.methods.syncProxmox();
+  assert.deepEqual(many.notices,[{text:'등록된 VM 7대의 상태를 확인하지 못했어요: A, B, C, D, E 외 2대. 기존 목록은 유지돼요.',error:true}]);
 });
 test('unknown status count does not invent a successful VM check',async()=>{
   const f=fixture({count:null,direct:null});await f.save();
