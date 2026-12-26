@@ -30,8 +30,8 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        seed: [91, 92, 93, 94]
-        host: [released, repaired]
+        seed: [101, 102, 103, 104, 105, 106, 107, 108]
+        host: [repaired]
     runs-on: windows-2025
     timeout-minutes: 50
     permissions:
@@ -53,7 +53,7 @@ jobs:
       - name: Soon
         shell: powershell
         run: |
-          & tools\windows-desktop-qa\run.ps1 -Installer (Get-ChildItem installer -Filter *.exe).FullName -Out desktop -SoakMinutes 12 -Seed ${{ matrix.seed }} -SoakOnly 'welcome'
+          & tools\windows-desktop-qa\run.ps1 -Installer (Get-ChildItem installer -Filter *.exe).FullName -Out desktop -SoakMinutes 14 -Seed ${{ matrix.seed }} -SoakOnly 'twice,two,welcome'
           exit $LASTEXITCODE
       - uses: actions/upload-artifact@v4
         if: always()
