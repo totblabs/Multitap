@@ -228,7 +228,7 @@ struct App {
   struct Range { size_t file; uint64_t offset; };
   std::vector<Item> items;
   DWORD listDelay = 30, chunkDelay = 0;  // the desktop's answers take a while
-  bool withReal = false;
+  bool withReal = false, unlisted = false;
   HWND window = nullptr, view = nullptr;
   std::unique_ptr<DragOut> drag;
   std::shared_ptr<clip::PullOffer> offer, real;
@@ -276,7 +276,14 @@ struct App {
       saw("list");
       std::thread([this, holder] {
         Sleep(listDelay);
-        post([this, holder] { std::vector<int64_t> times; auto entries = list(times); if (const auto live = holder->lock()) live->deliverManifest(std::move(entries), std::move(times)); });
+        post([this, holder] {
+          const auto live = holder->lock();
+          if (!live) return;
+          if (unlisted) { live->failManifest("clipboard_transfer_failed"); return; }
+          std::vector<int64_t> times;
+          auto entries = list(times);
+          live->deliverManifest(std::move(entries), std::move(times));
+        });
       }).detach();
     };
     hooks.manifestCancel = [this](const std::string&, const std::string&) { saw("list cancel"); };
@@ -319,7 +326,7 @@ struct App {
     const auto end = drag->Start("grab-" + std::to_string(starts), std::move(out));
     if (end) { std::lock_guard lock(mutex); refused = name(*end); }
   }
-  static std::string name(DragOutEnd end) { return end == DragOutEnd::dropped ? "dropped" : end == DragOutEnd::back ? "back" : "cancelled"; }
+  static std::string name(DragOutEnd end) { return end == DragOutEnd::dropped ? "dropped" : end == DragOutEnd::back ? "back" : end == DragOutEnd::held ? "held" : "cancelled"; }
   static LRESULT CALLBACK procedure(HWND hwnd, UINT message, WPARAM wparam, LPARAM lparam) {
     auto* self = reinterpret_cast<App*>(GetWindowLongPtrW(hwnd, GWLP_USERDATA));
     if (!self) return DefWindowProcW(hwnd, message, wparam, lparam);
@@ -741,6 +748,34 @@ void live(int explorers) {
       require(into.has(L"dropped.txt") && app.over("grab-1 dropped"), "a late list was not waited for: " + app.told());
     });
     require(read(into.folder / L"dropped.txt") == expected(several), "other files arrived after a late list");
+  }
+  for (const bool back : {false, true}) {  // The files cannot be listed: no drag here, and the desktop's own waits until the pointer is back.
+    Target into(L"virtual", folder / (back ? L"9" : L"10"));
+    App app(folder);
+    app.items = several;
+    app.unlisted = true;
+    app.run([&] {
+      app.press();
+      move(kOutside);
+      require(app.over("grab-1 held"), "a list that fails was not told: " + app.told());
+      require(!DragOut::Active() && app.ups() == 0, "a button that is held was told as up: " + app.told());
+      Sleep(100);
+      require(app.count("outside") == 1 && app.count("inside") == 0, "the pointer was told again where it is: " + app.told());
+      if (back) {
+        app.unlisted = false;
+        move(kInside);
+        require(until([&] { return app.count("inside") == 1; }), "the way back was not told: " + app.told());
+        move(kOutside);
+        require(into.has(L"entered.txt"), "the press cannot leave again: " + app.told());
+        button(false);
+        require(into.has(L"dropped.txt") && app.over("grab-2 dropped"), "the second way out was not dropped: " + app.told());
+      } else {
+        button(false);
+      }
+      require(until([&] { return app.ups() == 1; }), "the picture was not told that the button is up: " + app.told());
+    });
+    require(back || !fs::exists(into.folder / L"entered.txt"), "a drag without a list reached the other program");
+    require(app.ups() == 1 && GetCapture() == nullptr, "the mouse stayed taken");
   }
   explorer(folder, L"explorer");
   std::error_code ignored;

@@ -25,13 +25,14 @@ struct DragOutOffer {
   std::function<std::shared_ptr<clipboard::PullOffer>(std::function<bool()> refuse)> real;
 };
 // dropped: a program took them (and may still be reading). back: the pointer returned to the app, where the desktop's own drag
-// goes on. cancelled: Escape, or nothing took them.
-enum class DragOutEnd { dropped, back, cancelled };
+// goes on. cancelled: Escape, or nothing took them. held: it ended by itself (the files could not be listed, Windows gave no drag) and the
+// button is still down: the desktop hears of it when the pointer is back over the app or the button is up.
+enum class DragOutEnd { dropped, back, cancelled, held };
 
 class DragOut {
  public:
-  static constexpr UINT message = WM_APP + 183;
-  static constexpr UINT_PTR timer = 19048;
+  static constexpr UINT message = WM_APP + 194;
+  static constexpr UINT_PTR timer = 19049;
   struct Hooks {
     // While a press is held: the pointer went over a window of another program, or came back.
     std::function<void(bool outside)> outside;
@@ -47,7 +48,7 @@ class DragOut {
   void Disarm();
   void Tick();
   // The press goes on as a drag of these files; hooks.ended follows, for files that were dropped once the program that took them has
-  // answered. Otherwise why not: back (the pointer is over the app again) or cancelled (the button is up, or another drag of this
+  // answered. Otherwise why not: back (the pointer is over the app again), cancelled (the button is up) or held (another drag of this
   // window is under way).
   std::optional<DragOutEnd> Start(const std::string& id, DragOutOffer offer);
   // On `message`.

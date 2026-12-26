@@ -50,6 +50,7 @@ class DragOut::Source final : public IDropSource {
  public:
   explicit Source(std::shared_ptr<Run> run) : run_(std::move(run)) { Attach(true); }
   bool back() const { return back_; }
+  bool escaped() const { return escaped_; }
   void Attach(bool on) {
     if (on == attached_) return;
     if (AttachThreadInput(GetCurrentThreadId(), run_->window_thread, on)) attached_ = on;
@@ -70,7 +71,8 @@ class DragOut::Source final : public IDropSource {
     return left;
   }
   STDMETHODIMP QueryContinueDrag(BOOL escape, DWORD keys) override {
-    if (run_->closing || escape || drag_escaped || (GetAsyncKeyState(VK_ESCAPE) & 0x8000)) return DRAGDROP_S_CANCEL;
+    if (escape || drag_escaped || (GetAsyncKeyState(VK_ESCAPE) & 0x8000)) { escaped_ = true; return DRAGDROP_S_CANCEL; }
+    if (run_->closing) return DRAGDROP_S_CANCEL;
     // Over the app the drag is the desktop's again, a button let go of there included.
     if (!PointerOutside()) { back_ = true; return DRAGDROP_S_CANCEL; }
     if (keys & (MK_LBUTTON | MK_RBUTTON)) return S_OK;
@@ -88,11 +90,11 @@ class DragOut::Source final : public IDropSource {
   ~Source() = default;
   std::shared_ptr<Run> run_;
   std::atomic<ULONG> references_{1};
-  bool back_ = false, attached_ = false;
+  bool back_ = false, escaped_ = false, attached_ = false;
 };
 
 void DragOut::Drag(const std::shared_ptr<Run>& run) {
-  auto end = DragOutEnd::cancelled;
+  auto end = DragOutEnd::held;
   try {
     auto offer = run->source.offer;
     run->offer = offer;
@@ -113,12 +115,14 @@ void DragOut::Drag(const std::shared_ptr<Run>& run) {
       source->Attach(false);
       // A program that copies in the background may answer before it has decided; it is reading by then.
       if (source->back()) end = DragOutEnd::back;
+      else if (source->escaped()) end = DragOutEnd::cancelled;
       else if (result == DRAGDROP_S_DROP && (effect != DROPEFFECT_NONE || offer->reading())) end = DragOutEnd::dropped;
       data->Release();
       source->Release();
     }
   } catch (...) {
   }
+  if (end == DragOutEnd::held && (run->closing || run->let_go || !ButtonHeld())) end = DragOutEnd::cancelled;
   run->Count(false);
   run->end = end;
   run->over = true;
@@ -132,7 +136,12 @@ DragOut::~DragOut() {
   hooks_ = {};
   Disarm();
   RemoveWindowSubclass(view_, ViewProcedure, kSubclass);
-  if (running_) dropping_.push_back(std::exchange(running_, nullptr));
+  if (running_) {
+    // One that stands in a program that does not answer would keep the input of every window of the app waiting for it.
+    running_->closing = true;
+    if (running_->thread) AttachThreadInput(running_->thread, running_->window_thread, FALSE);
+    dropping_.push_back(std::exchange(running_, nullptr));
+  }
   KillTimer(window_, timer);
   for (const auto& run : dropping_) { run->closing = true; run->Count(false); kept_.push_back(run); }
   for (const auto& run : kept_) run->lane->end();
@@ -180,7 +189,7 @@ void DragOut::Watch() {
 }
 
 std::optional<DragOutEnd> DragOut::Start(const std::string& id, DragOutOffer offer) {
-  if (running_ || !offer.offer) return DragOutEnd::cancelled;
+  if (running_ || !offer.offer) return ButtonHeld() ? DragOutEnd::held : DragOutEnd::cancelled;
   if (!PointerOutside()) return DragOutEnd::back;
   if (!ButtonHeld()) return DragOutEnd::cancelled;
   auto run = std::make_shared<Run>();
@@ -188,11 +197,11 @@ std::optional<DragOutEnd> DragOut::Start(const std::string& id, DragOutOffer off
   run->window = window_;
   run->window_thread = GetCurrentThreadId();
   run->source = std::move(offer);
-  if (!SetTimer(window_, timer, kLook, nullptr)) return DragOutEnd::cancelled;
+  if (!SetTimer(window_, timer, kLook, nullptr)) return DragOutEnd::held;
   running_ = run;
   overdue_.reset();
   left_ = false;
-  if (!run->lane->post([run] { Drag(run); })) { running_.reset(); return DragOutEnd::cancelled; }
+  if (!run->lane->post([run] { Drag(run); })) { running_.reset(); return DragOutEnd::held; }
   return std::nullopt;
 }
 
@@ -217,6 +226,8 @@ void DragOut::Returned(bool let_go, DragOutEnd end) {
   if (!let_go && ButtonHeld()) {
     SetCapture(view_);
     if (end == DragOutEnd::back) Arm();
+    // Looked for again until the pointer is back: only that is told (a pointer that already is, at once).
+    if (end == DragOutEnd::held) { Arm(); outside_ = true; }
   } else {
     POINT at{};
     LPARAM place = last_;
