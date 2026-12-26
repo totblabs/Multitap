@@ -165,6 +165,14 @@ const steps = {
     await press(/^Test connection$/); await press(/^Use HTTP for this address$/); const { value } = await see(/Connection OK/); await press(/^Save$/); return value.label;
   },
   async signIn() { await signIn(); const { ms } = await see(/Probe desktop/, 30_000); return { listMs: ms }; },
+  // The time left in the header opens the switch; off and on again, as the server says.
+  async autoSignOut() {
+    if (!since('1.1.65')) return 'from 1.1.65';
+    const time = /^Auto sign-out in \d+:\d\d/; await press(time); await see(/^Without input, you're signed out in/);
+    const { value: control } = await until('the switch', 10_000, () => nodes().filter(n => n.enabled && /^Auto sign-out$/.test(n.label)).sort((a, b) => b.x - a.x)[0]);
+    tap(control.x, control.y); const { ms } = await see(/^This time you stay signed in without input/, 10_000); writeFileSync(join(out, 'auto-sign-out.png'), adb('exec-out', 'screencap', '-p'));
+    tap(control.x, control.y); await see(/^Without input, you're signed out in/, 10_000); sh('input', 'keyevent', '4'); await see(time); return { offMs: ms, control: [control.w, control.h] };
+  },
   connect,
   async touch() {
     const p = picture(), before = await state(); if (!p) throw Error('no picture'); tap(p.x + p.width * 3 / 4, p.y + p.height / 4);

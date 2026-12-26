@@ -1,18 +1,19 @@
 // The desktop's side of files that come from the app (file-drop-v1, docs/remote-session-protocol.md): takes the place, asks for the list,
 // then for one file after another as Explorer does, and keeps the length and SHA-256 of what really arrived. The other way
 // (phone-save-v1): what was copied here ({ path, bytes } each) is announced without its list and served as it is asked for.
+// With `dragged` this desktop is dragging those files whenever the app asks (file-drag-v1); how each drag ended goes to `ends`.
 import { createHash } from 'node:crypto';
 import { createRequire } from 'node:module';
 const { WebSocket } = createRequire(new URL('../../server/package.json', import.meta.url))('ws');
 const announced = Object.fromEntries(['Limits:2', 'Formats:2', 'Pull:1', 'Scale:1', 'OnPaste:1', 'PullQueue:1', 'Deferred:1', 'Drop:1'].map(v => v.split(':')).map(([k, v]) => ['X-Multitap-Clipboard-' + k, v]));
 
 export class ClipboardHost {
-  constructor(url, token, say, drops, copied = () => []) {
-    Object.assign(this, { url, token, say, drops, copied, offers: new Map(), serving: null, pulls: 0, waiting: new Map(), closed: false }); this.dial();
+  constructor(url, token, say, drops, copied = () => [], { dragged = null, ends = [] } = {}) {
+    Object.assign(this, { url, token, say, drops, copied, dragged, ends, offers: new Map(), serving: null, pulls: 0, waiting: new Map(), closed: false }); this.dial();
   }
   dial() {
     if (this.closed) return;
-    const ws = this.ws = new WebSocket(this.url, { perMessageDeflate: false, headers: { Authorization: 'Host ' + this.token, ...announced } });
+    const ws = this.ws = new WebSocket(this.url, { perMessageDeflate: false, headers: { Authorization: 'Host ' + this.token, ...announced, ...(this.dragged ? { 'X-Multitap-Clipboard-Drag': '1' } : {}) } });
     ws.on('error', e => this.say('clipboard error', e.message));
     // The pair ends with either side of it (the app came back over another connection): the next one is asked for, as the Host does.
     ws.on('close', (code, why) => { this.say('clipboard closed', code, why.toString()); for (const w of this.waiting.values()) w.fail(Error('the clipboard connection ended')); this.waiting.clear(); this.again = setTimeout(() => this.dial(), 1000); });
@@ -23,6 +24,11 @@ export class ClipboardHost {
   async received(m) {
     if (m.type === 'clipboard.ready') { this.say('clipboard ready', m.clipboardDrop ?? 'without files dropped'); return; }
     if (m.type === 'clipboard.drop') { await this.drop(m); return; }
+    if (m.type === 'clipboard.grab') {
+      const files = this.dragged?.() ?? []; if (files.length) this.offers.set(m.requestId, files);
+      this.send({ type: 'clipboard.grab.result', requestId: m.requestId, result: files.length ? 'files' : 'none', ...(files.length ? { count: new Set(files.map(f => f.path.split('/')[0])).size } : {}) }); return;
+    }
+    if (m.type === 'clipboard.grab.end') { this.ends.push(m.result); if (m.result !== 'dropped') this.offers.delete(m.requestId); return; }
     if (m.type === 'clipboard.read') {
       const files = this.copied(); this.say('the app reads what was copied:', files.length, 'files');
       if (!files.length) { this.send({ type: 'clipboard.error', requestId: m.requestId, reason: m.textImageOnly ? 'unsupported_clipboard_format' : 'clipboard_empty' }); return; }

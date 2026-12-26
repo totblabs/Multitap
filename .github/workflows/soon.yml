@@ -1,11 +1,10 @@
-name: Drags
+name: Soon
 on:
-  workflow_dispatch:
   push:
-    branches: [drags-1]
+    branches: [soon-1]
 permissions: {}
 concurrency:
-  group: drags-${{ github.ref }}
+  group: soon-${{ github.ref }}
   cancel-in-progress: true
 jobs:
   files:
@@ -17,24 +16,23 @@ jobs:
       - env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          gh release download dev-drags --repo "$GITHUB_REPOSITORY" --pattern '*.zip' --dir swap
-          gh release download v1.2.110 --repo "$GITHUB_REPOSITORY" --pattern 'Multitap-Host-*.exe' --dir installer
-          gh release download v1.2.110 --repo "$GITHUB_REPOSITORY" --pattern 'Multitap-[0-9]*-windows-x64.exe' --dir installer/app
-          (cd swap && for z in *.zip; do mkdir ${z%.zip} && unzip -q $z -d ${z%.zip} && rm $z; done); ls -R swap | head -40
-          mkdir all && mv swap installer all/
+          mkdir -p all/swap/host all/installer
+          gh release download dev-drags --repo "$GITHUB_REPOSITORY" --pattern host.zip --dir dl
+          gh release download v1.2.111 --repo "$GITHUB_REPOSITORY" --pattern 'Multitap-Host-*.exe' --dir all/installer
+          { unzip -q dl/host.zip -d all/swap/host || [ $? -eq 1 ]; }; ls -R all
       - uses: actions/upload-artifact@v4
         with:
           name: files
           path: all
           retention-days: 1
-  drags:
+  soon:
     needs: files
     strategy:
       fail-fast: false
       matrix:
-        os: [windows-2022, windows-2025]
-    runs-on: ${{ matrix.os }}
-    timeout-minutes: 40
+        seed: [11, 12, 13]
+    runs-on: windows-2025
+    timeout-minutes: 50
     permissions:
       contents: read
     env:
@@ -48,13 +46,13 @@ jobs:
       - shell: pwsh
         run: cd server; npm ci --ignore-scripts --no-audit --no-fund
       - run: node tools/probes/second/patch.mjs
-      - name: Drags
+      - name: Soon
         shell: powershell
         run: |
-          & tools\windows-desktop-qa\run.ps1 -Installer (Get-ChildItem installer -Filter *.exe).FullName -Out desktop -App (Get-ChildItem installer\app -Filter *.exe).FullName -Devices drags
+          & tools\windows-desktop-qa\run.ps1 -Installer (Get-ChildItem installer -Filter *.exe).FullName -Out desktop -SoakMinutes 14 -Seed ${{ matrix.seed }} -SoakOnly soon
           exit $LASTEXITCODE
       - uses: actions/upload-artifact@v4
         if: always()
         with:
-          name: desktop-${{ matrix.os }}
+          name: desktop-${{ matrix.seed }}
           path: desktop
