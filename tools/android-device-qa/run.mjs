@@ -195,7 +195,9 @@ async function asked() {
 async function fromTheIcon() {
   const { item, ...held } = await hold('Probe desktop'), seen = { held };
   writeFileSync(join(out, 'shortcut-menu.png'), adb('exec-out', 'screencap', '-p')); tap(item.x, item.y); seen.menuMs = await asked();
-  await manage(); await press(/^Add to Home screen$/); await until("Android's own question", 15_000, () => !front());
+  await manage(); const { value: row } = await see(/^Add to Home screen$/);
+  writeFileSync(join(out, 'shortcut-card.png'), adb('exec-out', 'screencap', '-p')); const now = named('Add to Home screen'); tap(row.x, row.y);
+  await until("Android's own question", 15_000, () => !front()).catch(e => { throw Error(`${e.message}; the row was at ${[row.x, row.y, row.w, row.h]}, then at ${now && [now.x, now.y, now.w, now.h]}`); });
   writeFileSync(join(out, 'shortcut-pin.png'), adb('exec-out', 'screencap', '-p')); await press(/^add (automatically|to home screen)$/i);
   await until('the app again', 15_000, () => { if (front()) return true; const p = sh('dumpsys', 'shortcut'); return /\bPin\b/.test(p.split(app).slice(1).join('')); });
   const told = sh('dumpsys', 'shortcut'); if (told.includes('10.0.2.2')) throw Error("the server's address is in what the launcher can read");
@@ -233,8 +235,11 @@ const steps = {
   // The desktop in the menu of the app's icon, then on the home screen by itself.
   async shortcut() {
     if (!since('1.1.68')) return 'from 1.1.68';
-    // Whatever stops it, the steps after it find the app in front.
-    try { return await fromTheIcon(); } finally { if (!front()) start(); }
+    // Whatever stops it, the steps after it find the list in front.
+    try { return await fromTheIcon(); } catch (e) {
+      writeFileSync(join(out, 'shortcut-stopped.png'), adb('exec-out', 'screencap', '-p')); if (!front()) start();
+      const open = nodes().find(n => n.enabled && /^(Dismiss|Cancel)$/.test(n.label)); if (open) tap(open.x, open.y); throw e;
+    } finally { if (!front()) start(); }
   },
   connect,
   async touch() {
