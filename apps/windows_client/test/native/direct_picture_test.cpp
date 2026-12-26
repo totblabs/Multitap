@@ -35,6 +35,7 @@ struct Stream : std::enable_shared_from_this<Stream> {
   HANDLE came = nullptr;
   uint64_t takes = 0, asked = 0, shown = 0;
   bool draws = true;  // Flutter draws when it is asked
+  bool ended = false;  // its texture is let go of
   void Came(std::shared_ptr<DecodedFrame> frame) {
     std::lock_guard<std::mutex> lock(mutex); latest = frame; waiting.push_back(std::move(frame)); while (waiting.size() > 3) waiting.pop_front();
     if (came) SetEvent(came); else if (draws) { ++takes; waiting.clear(); }
@@ -46,6 +47,7 @@ struct Stream : std::enable_shared_from_this<Stream> {
     s.route = [self](void* event) { { std::lock_guard<std::mutex> lock(self->mutex); self->came = event; } if (event) SetEvent(event); else self->Ask(); };
     s.ask = [self] { self->Ask(); };
     s.flutterTakes = [self] { std::lock_guard<std::mutex> lock(self->mutex); return self->takes; };
+    s.gone = [self] { std::lock_guard<std::mutex> lock(self->mutex); return self->ended; };
     s.shown = [self](double) { std::lock_guard<std::mutex> lock(self->mutex); ++self->shown; };
     return s;
   }
@@ -75,7 +77,7 @@ int wmain() {
     Check(!p.Show(nullptr, {}, 10, 10, s->Source(), {}), "no window");
     Check(!p.Show(GetDesktopWindow(), {}, 0, 10, s->Source(), {}), "no size");
     Check(!p.Show(GetDesktopWindow(), {}, 10, 10, {}, {}), "no stream");
-    p.Leave(); p.Handle({}); Check(!p.showing() && p.stats().entered == 0, "never shown"); p.Close(); Check(!p.Show(GetDesktopWindow(), {}, 10, 10, s->Source(), {}), "closed");
+    p.Leave(); p.Handle({}); Check(!p.showing() && p.away() && p.stats().entered == 0, "never shown"); p.Close(); Check(!p.Show(GetDesktopWindow(), {}, 10, 10, s->Source(), {}), "closed");
   }
   wchar_t throwaway[8]{}; if (!GetEnvironmentVariableW(L"MULTITAP_THROWAWAY_MACHINE", throwaway, 8) || wcscmp(throwaway, L"yes")) { std::printf("direct picture: %d checks, %d failures (nothing was shown)\n", checks, failures); return failures ? 1 : 0; }
 
@@ -97,7 +99,7 @@ int wmain() {
     // Nothing to show yet: Flutter's window stays, and the first picture brings it.
     Check(p.Show(top, {20, 10}, W, H, s->Source(), Half(80, 20, 100, 0)), kind); Pump(150ms); Check(!p.showing() && seen(200, 200) == kRed, "no picture yet", kind);
     s->Came(make(W, H, kGreen)); Check(Within(2000ms, shows(200, 200, kGreen)), "the first picture", std::string(kind) + " " + Hex(seen(200, 200)) + " step " + std::to_string(p.stats().step));
-    Check(p.showing(), "showing", kind);
+    Check(p.showing() && !p.away(), "showing", kind);
     // Its place, to the pixel; the handle over it; the pointer below it.
     Check(seen(19, 200) == kRed && Near(seen(20, 200), kGreen) && Near(seen(20 + W - 1, 200), kGreen) && seen(20 + W, 200) == kRed && seen(200, 9) == kRed && seen(200, 10 + H) == kRed, "its place", kind);
     const COLORREF half = RGB((20 * 127 + 128 * 255) / 255, (180 * 127 + 128 * 255) / 255, (60 * 127 + 128 * 255) / 255);
@@ -113,7 +115,7 @@ int wmain() {
       std::printf("%s: %llu of 120 shown, entered in %.1f ms\n", kind, static_cast<unsigned long long>(shown), p.stats().enterMs); }
     // Away: Flutter draws first (twice), then this goes; and back.
     { const auto asked = s->Asked(); p.Leave(); Check(Within(1000ms, [&] { return p.stats().left == 1; }), "left", kind); Check(s->Asked() - asked >= 2 && p.stats().late == 0, "Flutter drew first", std::string(kind) + " " + std::to_string(s->Asked() - asked));
-      Check(Within(500ms, shows(200, 200, kRed)), "away", kind); Check(!p.showing(), "not showing", kind); std::printf("%s: left in %.1f ms\n", kind, p.stats().leaveMs); }
+      Check(p.away() && p.stats().frames == s->Shown(), "it says so", kind); Check(Within(500ms, shows(200, 200, kRed)), "away", kind); Check(!p.showing(), "not showing", kind); std::printf("%s: left in %.1f ms\n", kind, p.stats().leaveMs); }
     s->Came(make(W, H, kBlue)); Pump(100ms); Check(seen(200, 200) == kRed, "a picture for Flutter", kind);
     Check(p.Show(top, {20, 10}, W, H, s->Source(), {}) && Within(1000ms, shows(200, 200, kBlue)), "the newest picture at once", std::string(kind) + " " + Hex(seen(200, 200)));
     // Flutter does not draw: gone all the same.
@@ -133,7 +135,29 @@ int wmain() {
     ShowWindow(top, SW_HIDE); Pump(200ms); Check(!Near(At(o.x + 55, o.y + 35), kBlue), "it hides with the window", kind); for (int i = 0; i < 5; ++i) { next->Came(make(W, H, kGreen)); Pump(20ms); }
     ShowWindow(top, SW_SHOWNOACTIVATE); SetWindowPos(top, HWND_TOPMOST, o.x, o.y, 0, 0, SWP_NOSIZE | SWP_NOACTIVATE); Check(Within(1500ms, shows(5, 5, kGreen)), "and comes back with the newest", std::string(kind) + " " + Hex(seen(5, 5)));
     p.Close(); Check(Within(1000ms, shows(5, 5, kRed)), "closed", kind);
+
+    // A picture that comes while this begins is the one that stays: before the pictures come here Flutter took it, after that it waits here.
+    for (const int when : {int(DirectPicture::kPresent), int(DirectPicture::kVisual)}) {
+      auto still = std::make_shared<Stream>(); DirectPicture q; q.WarpForTests(); still->Came(make(W, H, kGreen)); int once = 0; q.AtForTests([&](int step) { if (step == when && !once++) still->Came(make(W, H, kBlue)); });
+      q.Show(top, {0, 0}, W, H, still->Source(), {}); Check(Within(2000ms, shows(200, 200, kBlue)), "the last picture stays", std::string(kind) + " " + std::to_string(when) + " " + Hex(seen(200, 200))); Pump(100ms); Check(Near(seen(200, 200), kBlue), "and stays", kind);
+      q.Close(); Pump(50ms);
+    }
+    // Covered while it begins: it does not go up at all, and Flutter has the stream.
+    for (const int when : {int(DirectPicture::kPresent), int(DirectPicture::kVisual)}) {
+      auto covered = std::make_shared<Stream>(); DirectPicture q; q.WarpForTests(); covered->Came(make(W, H, kGreen)); std::atomic<int> once{0}; q.AtForTests([&](int step) { if (step == when && !once++) q.Leave(); });
+      q.Show(top, {0, 0}, W, H, covered->Source(), {}); bool never = true; const auto until = Clock::now() + 300ms; while (Clock::now() < until) { Pump(2ms); never = never && seen(200, 200) == kRed; }
+      Check(once == 1 && never && q.stats().entered == 0 && q.away(), "covered while it begins", std::string(kind) + " " + std::to_string(when)); { std::lock_guard<std::mutex> lock(covered->mutex); Check(covered->came == nullptr, "Flutter has it", kind); }
+      covered->Came(make(W, H, kBlue)); Check(q.Show(top, {0, 0}, W, H, covered->Source(), {}) && Within(1000ms, shows(200, 200, kBlue)), "and the next time it does", kind); q.Close(); Pump(50ms);
+    }
+    // The stream ends: soon away, which is no fault of Flutter's. Nothing of the stream is kept, its device neither.
+    { auto last = std::make_shared<Stream>(); std::weak_ptr<Stream> kept = last; DirectPicture q; q.WarpForTests(); last->Came(make(W, H, kGreen)); q.Show(top, {0, 0}, W, H, last->Source(), {}); Check(Within(2000ms, shows(200, 200, kGreen)), "a stream that ends", kind);
+      { std::lock_guard<std::mutex> lock(last->mutex); last->ended = true; last->draws = false; } q.Leave(); Check(Within(150ms, [&] { return q.away(); }) && q.stats().late == 0 && q.stats().left == 1, "it goes with its stream", std::string(kind) + " " + std::to_string(q.stats().leaveMs));
+      last.reset(); Check(Within(500ms, [&] { return kept.expired(); }), "nothing of it is kept", kind); }
   }
+  // The stream's own device is not kept alive after it.
+  { std::weak_ptr<multitap::gpu::Device> device; DirectPicture q; q.WarpForTests();
+    { auto own = multitap::gpu::Device::Create(nullptr, true); device = own; auto s = std::make_shared<Stream>(); s->Came(OnCard(own, W, H, kGreen)); q.Show(top, {0, 0}, W, H, s->Source(), {}); Check(Within(2000ms, shows(200, 200, kGreen)), "a card of its own"); }
+    q.Leave(); Check(Within(500ms, [&] { return device.expired(); }), "the card is let go of"); }
   // Whatever fails, Flutter shows the stream, for good.
   for (int step = DirectPicture::kDevice; step <= DirectPicture::kHandle; ++step) {
     auto s = std::make_shared<Stream>(); DirectPicture p; p.WarpForTests(); p.FailForTests(step); s->Came(Colour(W, H, kGreen));

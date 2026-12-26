@@ -43,6 +43,8 @@ class DirectPicture {
     // Asks Flutter for the newest picture, and how many pictures it has taken so far.
     std::function<void()> ask;
     std::function<uint64_t()> flutterTakes;
+    // Flutter's texture of this stream is let go of: it will take none any more.
+    std::function<bool()> gone;
     // A picture was handed over: what the copy took.
     std::function<void(double ms)> shown;
     // Where pictures of the CPU path are uploaded (null: the default adapter).
@@ -50,14 +52,17 @@ class DirectPicture {
   };
   struct Image { std::vector<uint8_t> rgba; uint32_t width = 0, height = 0; int left = 0, top = 0; };  // premultiplied; place in the picture
   struct Stats {
+    uint64_t frames = 0;  // shown here
     uint64_t entered = 0, left = 0, late = 0;  // late: Flutter did not draw within kHandover
     HRESULT failure = S_OK;
     int step = 0;  // where it failed (Step)
     double enterMs = 0, leaveMs = 0;  // the last ones
   };
   enum Step { kNone = 0, kDevice, kSwapChain, kTarget, kVisual, kCopy, kPresent, kHandle };
-  // How long Flutter may take to draw the newest picture before this one is taken away all the same.
-  static constexpr std::chrono::milliseconds kHandover{120};
+  // How long Flutter may take to draw the newest picture before this one is taken away all the same. (Whatever covers
+  // the picture is drawn by the same frames, so nothing is held up by it.) Shorter when the stream has ended: Flutter
+  // draws something else then.
+  static constexpr std::chrono::milliseconds kHandover{200}, kEnded{50};
 
   DirectPicture() = default;
   ~DirectPicture() { Close(); }
@@ -69,8 +74,10 @@ class DirectPicture {
   bool Show(HWND top, POINT at, uint32_t width, uint32_t height, Source source, Image handle);
   // The handle looks different now.
   void Handle(Image handle);
-  // Flutter shows the stream again.
+  // Flutter shows the stream again, and when that is so (nothing of this lies over the window any more). An engine
+  // is only stopped after that: while it stops, the window's thread draws nothing.
   void Leave();
+  bool away() const { std::lock_guard<std::mutex> lock(mutex_); return !want_.on && !up_; }
   // The window goes away. Joins the thread.
   void Close();
   // Pictures go here now, not to Flutter. (Pictures of another size than Show was given are Flutter's, until one fits again.)
@@ -79,6 +86,8 @@ class DirectPicture {
   // Tests only: the next one fails at this step.
   void FailForTests(int step) { fail_at_ = step; }
   void WarpForTests() { warp_ = true; }
+  // Tests only: called on the presenting thread when everything is ready and the picture is not taken yet (kPresent), and when it waits for the layer (kVisual).
+  void AtForTests(std::function<void(int)> at) { at_ = std::move(at); }
 
  private:
   struct Want {
@@ -102,7 +111,8 @@ class DirectPicture {
   std::shared_ptr<Image> handle_;
   uint64_t handle_change_ = 0;
   Stats stats_;
-  bool stop_ = false;
+  bool stop_ = false, up_ = false;  // up_: the layer is, or is about to be, over the window
+  std::function<void(int)> at_;
   void* wake_ = nullptr;  // HANDLE of an auto-reset event
   std::thread thread_;
   std::atomic<bool> showing_{false};

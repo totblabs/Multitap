@@ -50,11 +50,13 @@ struct DirectPicture::Stage {
 void DirectPicture::Wake() { if (wake_) SetEvent(wake_); }
 
 bool DirectPicture::Show(HWND top, POINT at, uint32_t width, uint32_t height, Source source, Image handle) {
-  if (!top || !width || !height || !source.take || !source.look || !source.route || !source.ask || !source.flutterTakes) return false;
+  if (!top || !width || !height || !source.take || !source.look || !source.route || !source.ask || !source.flutterTakes || !source.gone) return false;
+  std::shared_ptr<Source> before;  // (let go of outside the lock)
   {
     std::lock_guard<std::mutex> lock(mutex_);
     if (stop_ || FAILED(stats_.failure)) return false;
     if (!wake_ && !(wake_ = CreateEventW(nullptr, FALSE, FALSE, nullptr))) return false;
+    before = std::move(want_.source);
     want_ = {true, want_.change + 1, top, at, width, height, std::make_shared<Source>(std::move(source))};
     handle_ = std::make_shared<Image>(std::move(handle)); ++handle_change_;
     if (!thread_.joinable()) thread_ = std::thread([this] { Run(); });
@@ -67,7 +69,8 @@ void DirectPicture::Handle(Image handle) {
   Wake();
 }
 void DirectPicture::Leave() {
-  { std::lock_guard<std::mutex> lock(mutex_); if (!want_.on) return; want_.on = false; ++want_.change; }
+  std::shared_ptr<Source> before;  // (the stream's pictures, and with them its device, are not kept)
+  { std::lock_guard<std::mutex> lock(mutex_); if (!want_.on) return; want_.on = false; ++want_.change; before = std::move(want_.source); }
   Wake();
 }
 void DirectPicture::Close() {
@@ -78,7 +81,8 @@ void DirectPicture::Close() {
 }
 
 void DirectPicture::Fail(Stage& stage, int step, HRESULT why) {
-  { std::lock_guard<std::mutex> lock(mutex_); stats_.failure = FAILED(why) ? why : E_FAIL; stats_.step = step; want_.on = false; ++want_.change; }
+  std::shared_ptr<Source> before;
+  { std::lock_guard<std::mutex> lock(mutex_); stats_.failure = FAILED(why) ? why : E_FAIL; stats_.step = step; want_.on = false; ++want_.change; before = std::move(want_.source); }
   HandOver(stage);
   stage.Drop();
 }
@@ -87,24 +91,26 @@ void DirectPicture::Fail(Stage& stage, int step, HRESULT why) {
 void DirectPicture::HandOver(Stage& stage) {
   const auto source = std::exchange(stage.source, nullptr);
   showing_ = false;
-  if (!source) { stage.Hide(); return; }
+  const bool up = stage.up;
   const auto began = Clock::now();
-  const uint64_t before = source->flutterTakes();
-  source->route(nullptr);  // (asks Flutter)
   bool late = false;
-  if (stage.up) {
-    for (uint64_t asked = 0;;) {
+  if (source) {
+    const uint64_t before = source->flutterTakes();
+    source->route(nullptr);  // (asks Flutter)
+    for (uint64_t asked = 0; up;) {
       const uint64_t taken = source->flutterTakes() - before;
       if (taken >= 2) break;
       if (taken > asked) { asked = taken; source->ask(); }
-      if (Clock::now() - began >= kHandover) { late = true; break; }
+      const bool gone = source->gone();
+      if (Clock::now() - began >= (gone ? kEnded : kHandover)) { late = !gone; break; }
       { std::lock_guard<std::mutex> lock(mutex_); if (stop_) break; }
       Sleep(1);
     }
   }
   stage.Hide();
   std::lock_guard<std::mutex> lock(mutex_);
-  ++stats_.left; if (late) ++stats_.late; stats_.leaveMs = Ms(began);
+  up_ = false;
+  if (up) { ++stats_.left; if (late) ++stats_.late; stats_.leaveMs = Ms(began); }
 }
 
 // Copies the picture into the chain and presents it.
@@ -121,6 +127,7 @@ bool DirectPicture::Picture(Stage& stage, const DecodedFrame& frame) {
   if (FAILED(hr)) { Fail(stage, kPresent, hr); return false; }
   stage.may = false;
   if (stage.source && stage.source->shown) stage.source->shown(Ms(began));
+  { std::lock_guard<std::mutex> lock(mutex_); ++stats_.frames; }
   return true;
 }
 
@@ -146,19 +153,20 @@ bool DirectPicture::DrawHandle(Stage& stage, const Image& image) {
       SUCCEEDED(stage.grip->SetOffsetX(float(image.left))) && SUCCEEDED(stage.grip->SetOffsetY(float(image.top)));
 }
 
-// The newest picture first, then the layer that shows it: nothing older is ever seen. False: not now.
+// Everything is made ready while Flutter still shows the stream. Only then the pictures come here, the newest first, and
+// the layer with it goes up: nothing older is ever seen, and none that came meanwhile is lost. False: not now.
 bool DirectPicture::Enter(Stage& stage, const Want& want) {
   const auto began = Clock::now();
-  const auto fits = [&](const std::shared_ptr<DecodedFrame>& f) { return f && f->width == want.width && f->height == want.height; };
-  if (!fits(want.source->look())) return false;  // (the queue stays as it is for Flutter)
-  const auto frame = want.source->take(true);
-  if (!fits(frame)) return false;
-  const bool gpu = frame->gpu != nullptr;
-  if (gpu ? !frame->gpu->owner || !frame->gpu->texture : frame->rgba.size() != size_t(frame->width) * frame->height * 4) return false;
-  if (!stage.device || (gpu ? stage.shared != frame->gpu->owner : stage.shared != nullptr)) {
-    stage.DropDevice();
+  const auto usable = [&](const std::shared_ptr<DecodedFrame>& f) {
+    return f && f->width == want.width && f->height == want.height && (f->gpu ? f->gpu->owner && f->gpu->texture : f->rgba.size() == size_t(f->width) * f->height * 4);
+  };
+  std::shared_ptr<gpu::Device> owner;
+  { const auto newest = want.source->look(); if (!usable(newest)) return false; if (newest->gpu) owner = newest->gpu->owner; }
+  const bool gpu = owner != nullptr;
+  if (!stage.device || stage.shared != owner) {
+    stage.Drop();
     HRESULT hr = fail_at_ == kDevice ? E_FAIL : S_OK;
-    if (SUCCEEDED(hr) && gpu) { stage.shared = frame->gpu->owner; stage.device = stage.shared->device; stage.context = stage.shared->context; }
+    if (SUCCEEDED(hr) && gpu) { stage.shared = owner; stage.device = stage.shared->device; stage.context = stage.shared->context; }
     else if (SUCCEEDED(hr)) {
       const D3D_FEATURE_LEVEL levels[] = {D3D_FEATURE_LEVEL_11_0, D3D_FEATURE_LEVEL_10_1, D3D_FEATURE_LEVEL_10_0};
       const auto adapter = want.source->adapter;
@@ -201,9 +209,6 @@ bool DirectPicture::Enter(Stage& stage, const Want& want) {
     if (FAILED(hr)) { Fail(stage, kTarget, hr); return false; }
     stage.top = want.top;
   }
-  stage.source = want.source;
-  if (!stage.may) WaitForSingleObject(stage.ready, 100);
-  if (!Picture(stage, *frame)) return false;
   HRESULT hr = fail_at_ == kVisual ? E_FAIL : stage.picture->SetContent(stage.chain.Get());
   if (SUCCEEDED(hr)) hr = stage.root->SetOffsetX(float(want.at.x));
   if (SUCCEEDED(hr)) hr = stage.root->SetOffsetY(float(want.at.y));
@@ -211,11 +216,26 @@ bool DirectPicture::Enter(Stage& stage, const Want& want) {
   { std::lock_guard<std::mutex> lock(mutex_); handle = handle_; handleChange = handle_change_; }
   if (SUCCEEDED(hr) && handle && !DrawHandle(stage, *handle)) { Fail(stage, kHandle, E_FAIL); return false; }
   stage.handleChange = handleChange;
+  if (!stage.may && WaitForSingleObject(stage.ready, 100) != WAIT_OBJECT_0) return false;
+  stage.may = true;
+  const auto current = [&] { std::lock_guard<std::mutex> lock(mutex_); return !stop_ && want_.on && want_.change == want.change; };
+  if (at_) at_(kPresent);
+  if (!current()) return false;
+  // From here on Flutter takes none, so what comes now is shown after this one.
+  stage.source = want.source;
+  want.source->route(wake_);
+  const auto frame = want.source->take(true);
+  if (!usable(frame) || (frame->gpu ? frame->gpu->owner : nullptr) != owner) { HandOver(stage); return false; }
+  if (SUCCEEDED(hr) && !Picture(stage, *frame)) return false;
+  if (at_) at_(kVisual);
+  // Covered meanwhile: a layer that goes up now would hide what covers it.
+  bool covered = false;
+  { std::lock_guard<std::mutex> lock(mutex_); covered = stop_ || !want_.on || want_.change != want.change; up_ = !covered; }
+  if (covered) { HandOver(stage); return false; }
   if (SUCCEEDED(hr)) hr = stage.target->SetRoot(stage.root.Get());
   if (SUCCEEDED(hr)) hr = stage.composition->Commit();
   if (FAILED(hr)) { Fail(stage, kVisual, hr); return false; }
   stage.up = true; stage.change = want.change;
-  want.source->route(wake_);
   showing_ = true;
   std::lock_guard<std::mutex> lock(mutex_);
   ++stats_.entered; stats_.enterMs = Ms(began);
@@ -231,7 +251,13 @@ void DirectPicture::Run() noexcept {
       Want want; std::shared_ptr<Image> handle; uint64_t handleChange = 0;
       { std::lock_guard<std::mutex> lock(mutex_); if (stop_) break; want = want_; handle = handle_; handleChange = handle_change_; }
       if (!want.on) {
-        if (stage.source) { HandOver(stage); stage.DropChain(); continue; }
+        if (stage.source) {
+          HandOver(stage);
+          // (The stream's own device goes with its stream: a card that was reset is not kept alive from here.)
+          if (stage.shared) stage.Drop(); else stage.DropChain();
+          continue;
+        }
+        if (stage.shared) stage.Drop();
         WaitForSingleObject(wake_, INFINITE); continue;
       }
       if (!stage.source || stage.change != want.change) {
@@ -265,6 +291,7 @@ void DirectPicture::Run() noexcept {
   if (stage.source) { stage.source->route(nullptr); stage.source.reset(); }
   showing_ = false;
   stage.Drop();
+  { std::lock_guard<std::mutex> lock(mutex_); up_ = false; }
   if (com) CoUninitialize();
 }
 }  // namespace multitap
