@@ -607,6 +607,7 @@ void live(int explorers) {
       require(into.reached(), "the second way out did not become a drag: " + app.told());
       button(false);
       require(into.has(L"dropped.txt") && app.over("grab-2 dropped"), "the second way out was not dropped: " + app.told());
+      require(until([&] { return app.count("leave") > 0; }), "the picture never heard that the pointer left: " + app.told());
     });
     require(read(into.folder / L"dropped.txt") == expected(several), "other files arrived the second time");
     require(app.ups() == 1, "the button was told wrongly");
@@ -625,6 +626,8 @@ void live(int explorers) {
       require(until([&] { return app.ups() == 1; }), "the picture was not told that the button is up: " + app.told());
       Sleep(100);
       require(app.ups() == 1, "the picture was told twice that the button is up");
+      move(kOutside);
+      require(until([&] { return app.count("leave") > 0; }), "the picture never heard that the pointer left: " + app.told());
     });
     const auto place = app.get<POINT>([&] { POINT at{}; for (const auto& event : app.mouse) if (event.first == WM_LBUTTONUP) at = event.second; return at; });
     require(place.x == kInside.x + 10 - 300 && place.y == kInside.y + 10 - 300, "the button went up at another place: " + std::to_string(place.x) + "," + std::to_string(place.y));
