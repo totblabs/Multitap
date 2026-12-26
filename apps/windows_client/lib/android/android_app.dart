@@ -1202,7 +1202,7 @@ class _AndroidHomeState extends State<AndroidHome> with WidgetsBindingObserver {
       _watchChanges = watch.changes.listen((_) {
         if (!mounted || _watch != watch) return;
         // While streaming the list is read when the stream ends.
-        if (!_streaming) unawaited(_refresh(quiet: true));
+        if (_listShown) unawaited(_refresh(quiet: true));
       }, onError: (Object _) => _stopWatch());
       if (watch is LiveDesktopFeeds) {
         final feeds = watch as LiveDesktopFeeds;
@@ -1422,7 +1422,7 @@ class _AndroidHomeState extends State<AndroidHome> with WidgetsBindingObserver {
       return;
     }
     _poll ??= Timer.periodic(androidFallbackPollInterval, (_) {
-      if (_foreground && !_streaming) unawaited(_refresh(quiet: true));
+      if (_foreground && _listShown) unawaited(_refresh(quiet: true));
     });
   }
 
@@ -1856,7 +1856,7 @@ class _AndroidHomeState extends State<AndroidHome> with WidgetsBindingObserver {
     } finally {
       if (mounted) setState(() => _refreshing = false);
       if (_shortcutRead != null) _shortcutChosen(read: true);
-      if (mounted && _refreshAgain && !_streaming) {
+      if (mounted && _refreshAgain && _listShown) {
         _refreshAgain = false;
         unawaited(_refresh(quiet: true));
       } else {
@@ -2833,6 +2833,10 @@ class _AndroidHomeState extends State<AndroidHome> with WidgetsBindingObserver {
       if (desktop != null) unawaited(_leaveFor(desktop, source: 6));
     },
   );
+
+  /// The desktops are on the screen: the list, or 다른 데스크톱 in the menu of
+  /// the open one.
+  bool get _listShown => !_streaming || _remote.othersShown;
 
   /// 다른 데스크톱 in the menu of an open desktop.
   List<AndroidOtherDesktop> _others(String desktopId) {
